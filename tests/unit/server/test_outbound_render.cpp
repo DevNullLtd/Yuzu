@@ -1381,8 +1381,12 @@ TEST_CASE("T12r render auth: checked, never applied", "[outbound_render]") {
         CHECK(auth_fault("Authorization") == Fault::BadAuthHeader);
     }
     // A scheme outside the enum.
-    CHECK(go_auth(AuthScheme::kCount, "").error() == Fault::Unimplemented);
-    CHECK(go_auth(static_cast<AuthScheme>(200), "X-Vendor-Key").error() == Fault::Unimplemented);
+    const auto count = go_auth(AuthScheme::kCount, "");
+    REQUIRE_FALSE(count.has_value());
+    CHECK(count.error() == Fault::Unimplemented);
+    const auto unknown = go_auth(static_cast<AuthScheme>(200), "X-Vendor-Key");
+    REQUIRE_FALSE(unknown.has_value());
+    CHECK(unknown.error() == Fault::Unimplemented);
     // The default is no auth.
     const auto def = go(d, kHello, "", "kk");
     REQUIRE(def.has_value());

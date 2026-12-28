@@ -291,7 +291,7 @@ enum class RequestError : std::uint8_t {
     case RequestError::ConnectionPaused:
         return "the connection is paused";
     case RequestError::DefinitionNotAllowed:
-        return "the connection does not allow that request definition";
+        return "that request definition cannot be submitted on this connection";
     case RequestError::BadVariables:
         return "the variables are not accepted by the request definition";
     case RequestError::BodyTooLarge:

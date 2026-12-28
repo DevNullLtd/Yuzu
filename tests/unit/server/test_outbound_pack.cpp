@@ -1358,6 +1358,7 @@ void run_def(const std::vector<DefRow>& rows, const std::function<json()>& base)
         INFO(row.label);
         const auto f = fault_of(j);
         CHECK(pack_fault_name(f.code) == pack_fault_name(Fault::Definition));
+        REQUIRE(f.definition.has_value());
         CHECK(definition_fault_name(*f.definition) == definition_fault_name(row.code));
         if (row.where != nullptr)
             CHECK(f.where == row.where);
@@ -1419,6 +1420,8 @@ TEST_CASE("T-PACK probe class: the documented spelling parses and maps to the mo
     def1(j)["matches"]["result_pointer"] = "";
     const auto q = parse(j);
     REQUIRE(q.has_value());
+    REQUIRE(q->definitions().size() == 2);
+    REQUIRE(q->definitions()[1].matches.has_value());
     CHECK_FALSE(q->definitions()[1].matches->reference_pointer.has_value());
     CHECK(q->definitions()[1].matches->result_pointer.text.empty());
 

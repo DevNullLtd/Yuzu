@@ -29,6 +29,8 @@
 #include "outbound_registry.hpp"
 
 #include "outbound_connection_pg_support.hpp"
+#include "outbound_enqueue_service.hpp"
+#include "outbound_request_support.hpp"
 #include "approval_manager.hpp"
 #include "mcp_jsonrpc.hpp"
 #include "mcp_policy.hpp"
@@ -679,6 +681,9 @@ struct Harness {
     std::optional<ob::RequestError> dry_error;
     std::optional<ob::RequestError> submit_error;
     std::optional<ob::KeyMatch> existing;
+    /// When set, the dry run and the submit go to this real service and the two errors above are
+    /// not used.
+    ob::OutboundEnqueueService* service{nullptr};
     ob::SubmitRequest last_submit;
     std::vector<ob::RequestRecord> records;
     std::optional<ob::RequestError> read_error;
@@ -731,7 +736,8 @@ struct Harness {
             p.dry_run = [this](const ob::SubmitRequest& r)
                 -> std::expected<ob::DryRunResult, ob::RequestError> {
                 ++dry_run_calls;
-                (void)r;
+                if (service != nullptr)
+                    return service->dry_run(r);
                 if (dry_error)
                     return std::unexpected(*dry_error);
                 ob::DryRunResult out;
@@ -747,6 +753,8 @@ struct Harness {
                     const ob::SubmitRequest& r) -> std::expected<ob::Accepted, ob::RequestError> {
                 ++submit_calls;
                 last_submit = r;
+                if (service != nullptr)
+                    return service->submit(r);
                 if (submit_error)
                     return std::unexpected(*submit_error);
                 ob::Accepted a;
@@ -1361,6 +1369,102 @@ TEST_CASE("outbound submit ticket[pg]: a refusal that is already certain mints n
         CHECK(s.pending() == 0);
         CHECK(s.h.submit_calls == 0);
     }
+}
+
+namespace {
+
+/// A class ProbeReconcile mutation and the read that finds its record: the read is a check
+/// request, which no submitter queues.
+const char* const kCheckRequestPack =
+    R"({"pack_format":1,"registry_version":6,"name":"example_api","version":1,"definitions":[)"
+    R"({"id":"create_ticket","effect":"mutation","method":"post","path_segments":["records"],)"
+    R"("variables":[{"name":"title","type":"string","data_class":"operational","max_len":64}],)"
+    R"("body_template":{"ref":{"$wire_key":true},"title":{"$var":"title"}},)"
+    R"("guarantee":{"class":"probe_reconcile","body_pointer":"/ref","probe":"find_record",)"
+    R"("settle_delay_seconds":30,"on_absent":"hold"}},)"
+    R"({"id":"find_record","effect":"read","method":"get","path_segments":["records"],)"
+    R"("query":[{"name":"filter","value":{"$key_filter":"ref"}},{"name":"limit","value":"2"}],)"
+    R"("matches":{"result_pointer":"/result","key_pointer":"/ref","reference_pointer":"/id"}}]})";
+
+/// The store seam of the real enqueue service with nothing behind it: it holds a connection that
+/// allows both definitions of the pack above and counts what the service asks of it.
+class CountingBackend final : public ob::SubmitBackend {
+public:
+    ob::Connection conn = yuzu::test::request_connection();
+    mutable int connection_reads = 0;
+    int enqueues = 0;
+
+    CountingBackend() {
+        conn.spec.allowed = {{"example_api", "create_ticket"}, {"example_api", "find_record"}};
+    }
+
+    bool open() const override { return true; }
+    std::expected<ob::Connection, ob::ConnectionError> connection(std::int64_t) const override {
+        ++connection_reads;
+        return conn;
+    }
+    std::expected<ob::EnqueueOutcome, ob::RequestError> enqueue(const ob::NewRequest&) override {
+        ++enqueues;
+        return std::unexpected(ob::RequestError::Unavailable);
+    }
+    std::expected<std::optional<ob::KeyHit>, ob::RequestError>
+    find_by_key(const ob::Sha256Digest&, std::string_view) const override {
+        return std::optional<ob::KeyHit>{};
+    }
+    std::expected<bool, ob::RequestError> has_room(std::string_view, std::int32_t) const override {
+        return true;
+    }
+};
+
+} // namespace
+
+TEST_CASE("outbound submit ticket[pg]: a check request is refused by the real service, with no "
+          "ticket minted and nothing read or stored",
+          "[pg][mcp][outbound_request]") {
+    Supervised s;
+    CountingBackend backend;
+    const auto catalogue = yuzu::test::request_catalogue(kCheckRequestPack);
+    std::vector<ob::SubmitAuditRow> audit_rows;
+    ob::OutboundEnqueueService service{backend, catalogue,
+                                       [&audit_rows](const ob::SubmitAuditRow& row) {
+                                           audit_rows.push_back(row);
+                                           return true;
+                                       }};
+    s.h.service = &service;
+
+    auto args = submit_args();
+    args["connection_id"] = 7;
+    args["pack"] = "example_api";
+    args["definition_id"] = "find_record";
+    args["variables"] = json::object();
+    const auto e = error_of(s.h.call(kSubmit, args));
+    CHECK(e["code"] == kInvalidParams);
+    CHECK(e["message"] ==
+          std::string{ob::request_error_message(ob::RequestError::DefinitionNotAllowed)});
+    CHECK(e["data"]["reason"] == "definition_not_allowed");
+    CHECK(e["data"]["retry_after_ms"].is_null());
+    const auto remediation = e["data"]["remediation"].get<std::string>();
+    CHECK(remediation.find("a check request (a read with `matches`) cannot be submitted") !=
+          std::string::npos);
+
+    // The dry run before the mint refused it: no ticket, no submit, no read of the connection, no
+    // stored request and no audit row of the service.
+    CHECK(s.h.dry_run_calls == 1);
+    CHECK(s.h.submit_calls == 0);
+    CHECK(s.pending() == 0);
+    CHECK(backend.connection_reads == 0);
+    CHECK(backend.enqueues == 0);
+    CHECK(audit_rows.empty());
+
+    // The mutation that names the check is not refused by the definition rule: its dry run reads
+    // the connection and a ticket is minted for it.
+    auto keyed = submit_args();
+    keyed["connection_id"] = 7;
+    keyed["pack"] = "example_api";
+    keyed["definition_id"] = "create_ticket";
+    keyed["variables"] = {{"title", "hello"}};
+    CHECK_FALSE(s.mint(keyed).empty());
+    CHECK(backend.connection_reads > 0);
 }
 
 TEST_CASE("outbound submit ticket[pg]: a refusal at the recall does not spend the approval",

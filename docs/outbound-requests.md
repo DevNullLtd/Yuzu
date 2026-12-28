@@ -112,7 +112,7 @@ earlier attempts may be missing. It is advisory and is not a delivery state.
 | `413` | the body is over 1 MiB | |
 | `403` | the caller lacks `OutboundRequest:Execute`, is a federated principal (`federated_principal`), or is a lower-tier token | |
 | `404` | no such request (get); a request that was deleted by retention also answers `404` | |
-| `409` | the caller key was used with a different payload (an ordering key that differs counts as a different payload), the connection is paused, or the definition is not on the connection's list | change the key, or fix the connection |
+| `409` | the caller key was used with a different payload (an ordering key that differs counts as a different payload), the connection is paused, the definition is not on the connection's list, or it is a check request, which no connection setting makes submittable | change the key, or fix the connection; a check request cannot be submitted |
 | `429` | the queue is full | `Retry-After: 30` and `retry_after_ms: 30000`, a fixed value |
 | `503` | the audit store or the request store is unavailable, or the store is busy | `Retry-After: 5`, `retry_after_ms: 5000`, a fixed value |
 | `503` `outcome_unknown` | the commit was lost: the request may or may not be queued; the audit row is `failure` although the request may exist | no hint: repeat with the same caller key only |

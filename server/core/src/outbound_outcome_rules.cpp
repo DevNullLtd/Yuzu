@@ -247,8 +247,8 @@ bool extract_all(const RequestDefinition& def, LazyBody& body, HeaderView header
 
 // --- probe --------------------------------------------------------------------------------------
 
-/// A 2xx answer that is not a complete, checked list: a read that failed, undecidable. No rule
-/// decided the verdict, so no rule is named.
+/// A 2xx answer that is not a complete, checked list, or a refused definition or wire key at any
+/// status: a read that failed, undecidable. No rule decided the verdict, so no rule is named.
 void probe_unreadable(Evaluation& e) {
     e.outcome = Out::ReadFailed;
     e.by_rule = false;

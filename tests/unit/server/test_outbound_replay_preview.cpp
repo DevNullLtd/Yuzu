@@ -8,8 +8,10 @@
 
 #include "outbound_pack.hpp"
 #include "outbound_render.hpp"
+#include "outbound_strict_json.hpp"
 
 #include <catch2/catch_test_macros.hpp>
+#include <nlohmann/json.hpp>
 
 #include <algorithm>
 #include <cstdint>
@@ -18,10 +20,12 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <variant>
 #include <vector>
 
 using namespace yuzu::server::outbound;
 using Refusal = PreviewRefusal;
+using json = nlohmann::json;
 
 namespace {
 
@@ -64,6 +68,15 @@ const char* preview_pack_json() {
                     "is_reference": true}],
     "rules": [{"status_lo": 201, "status_hi": 201, "pointer": "/id", "outcome": "delivered"}],
     "guarantee": {"class": "none"}},
+   {"id": "create_probed", "effect": "mutation", "method": "post",
+    "path_segments": ["api", "probed"],
+    "variables": [{"name": "title", "type": "string", "data_class": "operational", "max_len": 64}],
+    "body_template": {"ref": {"$wire_key": true}, "title": {"$var": "title"}},
+    "guarantee": {"class": "probe_reconcile", "body_pointer": "/ref", "probe": "find_record",
+                  "settle_delay_seconds": 30, "on_absent": "hold"}},
+   {"id": "find_record", "effect": "read", "method": "get", "path_segments": ["api", "records"],
+    "query": [{"name": "filter", "value": {"$key_filter": "ref"}}, {"name": "limit", "value": "2"}],
+    "matches": {"result_pointer": "/result", "key_pointer": "/ref", "reference_pointer": "/id"}},
    {"id": "ping", "effect": "read", "method": "get", "path_segments": ["api", "ping"]}]
 })json";
 }
@@ -95,6 +108,7 @@ Connection make_connection(AuthScheme auth = AuthScheme::BearerStatic) {
     c.spec.allowed = {{"preview_api", "create_record"},
                       {"preview_api", "create_tight"},
                       {"preview_api", "create_range"},
+                      {"preview_api", "create_probed"},
                       {"preview_api", "ping"}};
     return c;
 }
@@ -106,6 +120,8 @@ VariableValues default_values(const std::string& definition) {
         return {{"note", "abc"}};
     if (definition == "create_range")
         return {{"level", "7"}};
+    if (definition == "create_probed")
+        return {{"title", "plain-title"}};
     return {};
 }
 
@@ -218,6 +234,49 @@ TEST_CASE("preview: a dead request previews as the next generation's send", "[ou
     CHECK(carrier->value == *next_key);
     CHECK(carrier->value != *last_key);
     CHECK_FALSE(carrier->credential);
+}
+
+TEST_CASE("preview: a class C request shows the next generation's key at the declared body "
+          "pointer and carries no key header",
+          "[outbound_replay]") {
+    for (const auto state : {RequestState::Dead, RequestState::NeedsResolution}) {
+        Fixture f{"create_probed"};
+        f.record.state = state;
+        const auto p = f.preview();
+        REQUIRE(p.has_value());
+        INFO(state_name(state));
+        CHECK(p->guarantee == GuaranteeClass::ProbeReconcile);
+        CHECK(p->next_generation == kGeneration + 1);
+        CHECK(p->method == "POST");
+        CHECK(p->url == "https://" + f.connection.host_port() + "/a/b/api/probed");
+        CHECK(p->body_shown);
+        CHECK(p->masked.empty());
+
+        const auto next_key = derive_wire_key(kId, kGeneration + 1);
+        const auto last_key = derive_wire_key(kId, kGeneration);
+        REQUIRE(next_key.has_value());
+        REQUIRE(last_key.has_value());
+        const auto* def = f.catalogue.find("preview_api", "create_probed");
+        REQUIRE(def != nullptr);
+        REQUIRE(def->guarantee.has_value());
+        REQUIRE(std::holds_alternative<ProbeReconcileDecl>(*def->guarantee));
+        const auto& declared = std::get<ProbeReconcileDecl>(*def->guarantee).body_pointer;
+        CHECK(declared.text == "/ref");
+
+        const auto body = json::parse(p->body, nullptr, false);
+        REQUIRE_FALSE(body.is_discarded());
+        const auto* at = pointer_get(body, declared.ptr);
+        REQUIRE(at != nullptr);
+        CHECK(*at == json(*next_key));
+        CHECK(*at != json(*last_key));
+        CHECK(body.at("title") == "plain-title");
+
+        // The key rides in the body alone: no header carries it.
+        for (const auto& h : p->headers) {
+            CHECK(h.name != "Idempotency-Key");
+            CHECK(h.value.find(*next_key) == std::string::npos);
+        }
+    }
 }
 
 TEST_CASE("preview: a needs_resolution request previews the same way", "[outbound_replay]") {

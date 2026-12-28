@@ -226,8 +226,9 @@ enum class ProbeFinding : std::uint8_t { None, One, Many, kCount };
 
 /// The verdict on one probe response.
 ///   evaluation: the verdict under the read's rules and table, as evaluate_response gives it for
-///               any read, except that a 2xx answer that is not a complete, checked list is
-///               `ReadFailed` with `undecidable` set (and `by_rule` false, no `rule_index`).
+///               any read, except that a 2xx answer that is not a complete, checked list, and
+///               a refused definition or wire key at any status, is `ReadFailed` with
+///               `undecidable` set (and `by_rule` false, no `rule_index`).
 ///   finding:    set exactly when `evaluation.outcome` is `Delivered`.
 ///   reference:  set only for `One` and only when the definition declares a `reference_pointer`
 ///               whose value could be read.

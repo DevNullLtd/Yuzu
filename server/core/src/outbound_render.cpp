@@ -23,7 +23,8 @@ using Fault = RenderFault;
 using Json = nlohmann::json;
 
 static_assert(std::variant_size_v<TemplatePart> == 4,
-              "every place that reads a template part names each of the four part kinds");
+              "each place that reads a template part refuses a kind it does not accept: "
+              "review them when a kind is added");
 using Check = std::optional<Fault>;
 template <class T> using Result = std::expected<T, Fault>;
 

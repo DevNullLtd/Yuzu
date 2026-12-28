@@ -1974,6 +1974,8 @@ TEST_CASE("sender: the quota series are seeded at zero", "[outbound_sender][metr
 TEST_CASE("sender: an unclear send of a class C mutation waits for an operator and nothing is sent "
           "after it",
           "[outbound_sender]") {
+    // A regression pin: the sender does not read the guarantee class, so a class D mutation gives
+    // the same result. It fails when the sender treats class C in its own way.
     Rig rig;
     rig.backend.queue = {rig.pack_record("probe_api", "create_record")};
     SECTION("the response was lost") {

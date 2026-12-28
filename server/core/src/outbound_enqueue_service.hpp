@@ -6,11 +6,12 @@
 /// row, hands it to the request store and writes the outcome audit row.
 ///
 /// Every check here is advisory: a connection that exists and is unpaused now can be paused or
-/// removed before the request is sent, so the sender (a later release) must repeat each of them on
+/// removed before the request is sent, so the sender repeats the connection checks on
 /// the claimed row.
 /// A definition that is a check request (a read with `matches`, the probe of a probe-and-reconcile
 /// mutation) is refused with DefinitionNotAllowed right after it is found, before the connection
-/// is read, whatever the connection allows: a submitter never queues one.
+/// is read, whatever the connection allows: a submitter never queues one. The sender does not
+/// repeat this one check.
 /// This service opens no credential and sends nothing. The caller authorises the submitter (the
 /// submit surface, a later release); this service only records who it was told.
 ///

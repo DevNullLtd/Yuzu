@@ -111,6 +111,10 @@ T_O_RETRY = "T-PROBE a 429 states Retry-After, and it is read for every answer"
 T_O_OVERRIDE = "T-PROBE evaluate_response never says Delivered for a read with matches"
 T_O_INVALID = "T-PROBE a definition that is invalid or has no matches decides nothing"
 T_O_KEY = "T-PROBE a wire key that is not a wire key decides nothing"
+T_O_ARRAY_ROW = ("T-PROBE a row that is an array is not a row, even when the key pointer is an "
+                 "index")
+T_O_TEXT_KEY = ("T-PROBE a number, a boolean or a null is not our key even when its text equals "
+                "it")
 T_P_SPELLING = "T-PACK probe class: the documented spelling parses and maps to the model"
 T_P_REQUIRED = "T-PACK probe class: every required key is required, one row per key"
 T_P_MISPLACED = "T-PACK probe class: an unknown or misplaced key is refused"
@@ -155,10 +159,13 @@ VALIDATE_SET = "std::optional<DefinitionFault> validate_definitions("
 DEDUP_GUARANTEE = "Result<GuaranteeDecl> read_dedup_guarantee(const Json& g, const std::string& where) {"
 PROBE_GUARANTEE = "Result<GuaranteeDecl> read_probe_guarantee(const Json& g, const std::string& where) {"
 READ_GUARANTEE = "Result<GuaranteeDecl> read_guarantee(const Json& g, const std::string& where) {"
+CHECK_MATCHES = "Check check_matches(const Ctx& ctx) {"
+CHECK_PROBE_RECONCILE = ("Check check_probe_reconcile(const ProbeReconcileDecl& a, "
+                         "const BodyFacts& facts) {")
+POINTER_OK = "bool pointer_ok(const PackPointer& p) {"
 
 # The probe-read refusal in check_shape, whole, so each rule of it can be dropped on its own.
-SHAPE_RULE = ("d.matches.has_value() && (mutation || d.method != HttpMethod::Get || "
-              "!d.variables.empty())")
+SHAPE_RULE = "d.matches.has_value() && (d.method != HttpMethod::Get || !d.variables.empty())"
 
 # name, test case expected to kill it, [(file under server/core/src, patch)]
 MUTANTS = [
@@ -178,169 +185,218 @@ MUTANTS = [
         (DEFINITION_CPP, replace_once(
             "if (facts.wire_keys != 1 || !(*facts.first_wire_key == a.body_pointer.ptr))",
             "if (facts.wire_keys != 1 && false)"))]),
-    # 5 `matches` is accepted on a mutation
-    ("05-matches-on-a-mutation-allowed", T_MATCH, [
+    # 5 `matches` is accepted on a method that is not GET (HEAD); the rule is also the only one that
+    # refuses a mutation with `matches` (a mutation is never a GET), so this lets that through too
+    ("05-matches-on-a-non-get-allowed", T_MATCH, [
+        (DEFINITION_CPP, replace_once(SHAPE_RULE,
+                                      "d.matches.has_value() && !d.variables.empty()"))]),
+    # 6 `matches` is accepted on a read that declares variables
+    ("06-matches-with-variables-allowed", T_MATCH, [
         (DEFINITION_CPP, replace_once(
-            SHAPE_RULE,
-            "d.matches.has_value() && (d.method != HttpMethod::Get || !d.variables.empty())"))]),
-    # 6 `matches` is accepted on a read that is not a GET (HEAD)
-    ("06-matches-on-a-non-get-allowed", T_MATCH, [
-        (DEFINITION_CPP, replace_once(
-            SHAPE_RULE, "d.matches.has_value() && (mutation || !d.variables.empty())"))]),
-    # 7 `matches` is accepted on a read that declares variables
-    ("07-matches-with-variables-allowed", T_MATCH, [
-        (DEFINITION_CPP, replace_once(
-            SHAPE_RULE, "d.matches.has_value() && (mutation || d.method != HttpMethod::Get)"))]),
-    # 8 the count of key filters is not checked: none or two are accepted
-    ("08-key-filter-count-check-dropped", T_FILTER, [
+            SHAPE_RULE, "d.matches.has_value() && d.method != HttpMethod::Get"))]),
+    # 7 the count of key filters is not checked: none or two are accepted
+    ("07-key-filter-count-check-dropped", T_FILTER, [
         (DEFINITION_CPP, replace_once("if (filters != 1)", "if (filters != 1 && false)"))]),
-    # 9 a key filter is accepted in any position (a path segment, a header value)
-    ("09-key-filter-allowed-in-any-position", T_FILTER, [
+    # 8 a key filter is accepted in any position (a path segment, a header value)
+    ("08-key-filter-allowed-in-any-position", T_FILTER, [
         (DEFINITION_CPP, replace_once(
             "(pos == Pos::Query && ctx.def.matches.has_value() && is_key_filter_field(k->field))",
             "(ctx.def.matches.has_value() && is_key_filter_field(k->field))"))]),
-    # 10 a key filter is accepted in a definition that has no `matches` (a plain read, a mutation)
-    ("10-key-filter-allowed-without-matches", T_FILTER, [
+    # 9 a key filter is accepted in a definition that has no `matches` (a plain read, a mutation)
+    ("09-key-filter-allowed-without-matches", T_FILTER, [
         (DEFINITION_CPP, replace_once(
             "pos == Pos::Query && ctx.def.matches.has_value() && is_key_filter_field",
             "pos == Pos::Query && is_key_filter_field"))]),
-    # 11 the field of a key filter is not checked
-    ("11-key-filter-field-unchecked", T_FILTER, [
+    # 10 the field of a key filter is not checked
+    ("10-key-filter-field-unchecked", T_FILTER, [
         (DEFINITION_CPP, replace_once("&& is_key_filter_field(k->field))", ")"))]),
-    # 12 the set rule is dropped: a class C probe may name nothing
-    ("12-probe-set-rule-dropped", T_SET, [
+    # 11 the set rule is dropped: a class C probe may name nothing
+    ("11-probe-set-rule-dropped", T_SET, [
         (DEFINITION_CPP, in_region(VALIDATE_SET, FN_END, "!probes.contains(decl->probe))",
                                    "!probes.contains(decl->probe) && false)"))]),
-    # 13 every member counts as a probe read: a class C probe may name a plain read or a mutation
-    ("13-set-rule-accepts-any-member", T_SET, [
+    # 12 every member counts as a probe read: a class C probe may name a plain read or a mutation
+    ("12-set-rule-accepts-any-member", T_SET, [
         (DEFINITION_CPP, in_region(VALIDATE_SET, FN_END, "if (d.matches.has_value())\n"
                                    "            probes.insert(d.id);",
                                    "probes.insert(d.id);"))]),
+    # 13 the key pointer of `matches` may be the root pointer
+    ("13-key-pointer-root-allowed", T_MATCH, [
+        (DEFINITION_CPP, in_region(CHECK_MATCHES, FN_END,
+                                   " || m->key_pointer.text.empty()", ""))]),
+    # 14 the reference pointer of `matches` may be the root pointer
+    ("14-reference-pointer-root-allowed", T_MATCH, [
+        (DEFINITION_CPP, in_region(CHECK_MATCHES, FN_END,
+                                   " || m->reference_pointer->text.empty()", ""))]),
+    # 15 the result pointer of `matches` need not agree with its text
+    ("15-result-pointer-halves-unchecked", T_MATCH, [
+        (DEFINITION_CPP, in_region(CHECK_MATCHES, FN_END, "if (!pointer_ok(m->result_pointer))",
+                                   "if (false && !pointer_ok(m->result_pointer))"))]),
+    # 16 the key pointer of `matches` need not agree with its text
+    ("16-key-pointer-halves-unchecked", T_MATCH, [
+        (DEFINITION_CPP, in_region(CHECK_MATCHES, FN_END, "!pointer_ok(m->key_pointer) || ", ""))]),
+    # 17 the reference pointer of `matches` need not agree with its text
+    ("17-reference-pointer-halves-unchecked", T_MATCH, [
+        (DEFINITION_CPP, in_region(CHECK_MATCHES, FN_END,
+                                   "!pointer_ok(*m->reference_pointer) || ", ""))]),
+    # 18 a pointer's text may be of any length
+    ("18-pointer-length-bound-dropped", T_MATCH, [
+        (DEFINITION_CPP, in_region(POINTER_OK, FN_END, "p.text.size() <= kMaxConstantBytes && ",
+                                   ""))]),
+    # 19 the class C body pointer need not agree with its text
+    ("19-class-c-body-pointer-halves-unchecked", T_CLASS_C, [
+        (DEFINITION_CPP, in_region(CHECK_PROBE_RECONCILE, FN_END, "if (!pointer_ok(a.body_pointer))",
+                                   "if (false && !pointer_ok(a.body_pointer))"))]),
+    # 20 the class C key may sit at another pointer than the declared one
+    ("20-class-c-key-pointer-comparison-dropped", T_CLASS_C, [
+        (DEFINITION_CPP, in_region(
+            CHECK_PROBE_RECONCILE, FN_END,
+            "if (facts.wire_keys != 1 || !(*facts.first_wire_key == a.body_pointer.ptr))",
+            "if (facts.wire_keys != 1)"))]),
+    # 21 a class C body may hold more than one key (the count is only checked for none; the first
+    # key is the one at the declared pointer in the test, so the comparison does not refuse it)
+    ("21-class-c-key-count-only-checked-for-none", T_CLASS_C, [
+        (DEFINITION_CPP, in_region(CHECK_PROBE_RECONCILE, FN_END, "facts.wire_keys != 1 ||",
+                                   "facts.wire_keys == 0 ||"))]),
+    # 22 the `probe` of a class C declaration need not be an identifier
+    ("22-class-c-probe-identifier-unchecked", T_CLASS_C, [
+        (DEFINITION_CPP, in_region(CHECK_PROBE_RECONCILE, FN_END, "if (!is_identifier(a.probe))",
+                                   "if (false && !is_identifier(a.probe))"))]),
     # --- encoders (outbound_encoders.hpp) ---
-    # 14 a key filter field may start with a digit or an underscore
-    ("14-key-filter-field-letter-first-dropped", T_FIELD, [
+    # 23 a key filter field may start with a digit or an underscore
+    ("23-key-filter-field-letter-first-dropped", T_FIELD, [
         (ENCODERS_HPP, replace_once("if (!(letter || (i > 0 && other)))",
                                     "if (!(letter || other))"))]),
-    # 15 the equality filter does not check its field
-    ("15-equality-filter-field-unchecked", T_EQUALITY, [
+    # 24 the equality filter does not check its field
+    ("24-equality-filter-field-unchecked", T_EQUALITY, [
         (ENCODERS_HPP, in_region(BUILD_EQUALITY, FN_END, "if (!is_key_filter_field(field))",
                                  "if (false && !is_key_filter_field(field))"))]),
-    # 16 the equality filter does not check its wire key: a key with `&` or `=` reaches the text
-    ("16-equality-filter-wire-key-unchecked", T_EQUALITY, [
+    # 25 the equality filter does not check its wire key: a key with `&` or `=` reaches the text
+    ("25-equality-filter-wire-key-unchecked", T_EQUALITY, [
         (ENCODERS_HPP, in_region(BUILD_EQUALITY, FN_END, "if (!is_wire_key(wire_key))",
                                  "if (false && !is_wire_key(wire_key))"))]),
     # --- render (outbound_render.cpp) ---
-    # 17 a class C mutation is not keyed: a bad wire key renders
-    ("17-class-c-not-keyed", T_R_CLASS_C, [
+    # 26 a class C mutation is not keyed: a bad wire key renders
+    ("26-class-c-not-keyed", T_R_CLASS_C, [
         (RENDER_CPP, replace_once("k.keyed = k.decl != nullptr || probe;",
                                   "k.keyed = k.decl != nullptr;"))]),
-    # 18 a probe read is not keyed: a bad wire key renders
-    ("18-probe-read-not-keyed", T_R_PROBE, [
+    # 27 a probe read is not keyed: a bad wire key renders
+    ("27-probe-read-not-keyed", T_R_PROBE, [
         (RENDER_CPP, replace_once("        k.keyed = true;\n        k.in_query = true;",
                                   "        k.in_query = true;"))]),
-    # 19 the key of a class C mutation is not carried in the body or the path
-    ("19-class-c-key-not-in-the-body", T_R_CLASS_C, [
+    # 28 the key of a class C mutation is not carried in the body or the path
+    ("28-class-c-key-not-in-the-body", T_R_CLASS_C, [
         (RENDER_CPP, replace_once("k.in_body = probe || (k.decl != nullptr",
                                   "k.in_body = (k.decl != nullptr"))]),
-    # 20 a key filter renders in any definition
-    ("20-key-filter-allowed-everywhere", T_R_FILTER, [
+    # 29 a key filter renders in any definition
+    ("29-key-filter-allowed-everywhere", T_R_FILTER, [
         (RENDER_CPP, replace_once("if (!env.key_filter_allowed)",
                                   "if (false && !env.key_filter_allowed)"))]),
-    # 21 the filter text `field=key` reaches the wire without query encoding
-    ("21-key-filter-rendered-unencoded", T_R_PROBE, [
+    # 30 the filter text `field=key` reaches the wire without query encoding
+    ("30-key-filter-rendered-unencoded", T_R_PROBE, [
         (RENDER_CPP, in_region(RENDER_QUERY, FN_END, "out += *enc;",
                                "out += std::holds_alternative<KeyFilter>(p.value) "
                                "? std::string{text} : *enc;"))]),
-    # 22 a `matches` definition is keyed whatever its method and effect (a mutation, a POST)
-    ("22-matches-keyed-on-any-method-and-effect", T_R_FILTER, [
+    # 31 a `matches` definition is keyed whatever its method and effect (a mutation, a POST)
+    ("31-matches-keyed-on-any-method-and-effect", T_R_FILTER, [
         (RENDER_CPP, replace_once(
             "if (def.matches.has_value() && def.effect == Effect::Read && "
             "def.method == HttpMethod::Get) {", "if (def.matches.has_value()) {"))]),
-    # 23 a key filter in a path segment of a body-carried key is read as the wire key
-    ("23-key-filter-path-segment-read-as-the-wire-key", T_R_PATH_PART, [
+    # 32 a key filter in a path segment of a body-carried key is read as the wire key
+    ("32-key-filter-path-segment-read-as-the-wire-key", T_R_PATH_PART, [
         (RENDER_CPP, replace_once("} else if (std::holds_alternative<WireKeyRef>(part)) {",
                                   "} else if (true) {"))]),
     # --- evaluator (outbound_outcome_rules.cpp) ---
-    # 24 the key of every row is not compared with ours
-    ("24-every-row-key-check-dropped", T_O_UNRELATED, [
+    # 33 the key of every row is not compared with ours
+    ("33-every-row-key-check-dropped", T_O_UNRELATED, [
         (OUTCOME_CPP, replace_once("|| key->get_ref<const std::string&>() != wire_key)", ")"))]),
-    # 25 a result that is not an array reads as none
-    ("25-non-array-read-as-none", T_O_NOT_ARRAY, [
+    # 34 a result that is not an array reads as none
+    ("34-non-array-read-as-none", T_O_NOT_ARRAY, [
         (OUTCOME_CPP, replace_once("if (!list.is_array())\n        return std::nullopt;",
                                    "if (!list.is_array())\n        return std::size_t{0};"))]),
-    # 26 any 2xx is a complete list, not only 200
-    ("26-200-only-relaxed-to-2xx", T_O_200, [
+    # 35 any 2xx is a complete list, not only 200
+    ("35-200-only-relaxed-to-2xx", T_O_200, [
         (OUTCOME_CPP, replace_once("response.status == 200 ? body.get() : nullptr",
                                    "(response.status >= 200 && response.status < 300) "
                                    "? body.get() : nullptr"))]),
-    # 27 more than one row reads as one
-    ("27-many-read-as-one", T_O_COUNT, [
+    # 36 more than one row reads as one
+    ("36-many-read-as-one", T_O_COUNT, [
         (OUTCOME_CPP, replace_once("*count == 1 ? ProbeFinding::One",
                                    "*count >= 1 ? ProbeFinding::One"))]),
-    # 28 evaluate_response says Delivered for a read with `matches`
-    ("28-evaluate-response-override-removed", T_O_OVERRIDE, [
+    # 37 evaluate_response says Delivered for a read with `matches`
+    ("37-evaluate-response-override-removed", T_O_OVERRIDE, [
         (OUTCOME_CPP, replace_once("if (def.matches.has_value() && e.outcome == Out::Delivered) {",
                                    "if (false) {"))]),
-    # 29 the wire key is not checked: a key that is no wire key still decides
-    ("29-wire-key-check-removed", T_O_KEY, [
+    # 38 the wire key is not checked: a key that is no wire key still decides
+    ("38-wire-key-check-removed", T_O_KEY, [
         (OUTCOME_CPP, replace_once("!is_wire_key(wire_key)) {", "false) {"))]),
-    # 30 the definition is not validated: an invalid read still decides
-    ("30-definition-validation-removed", T_O_INVALID, [
+    # 39 the definition is not validated: an invalid read still decides
+    ("39-definition-validation-removed", T_O_INVALID, [
         (OUTCOME_CPP, replace_once("validate_definition(def).has_value() || !def.matches",
                                    "false || !def.matches"))]),
-    # 31 an outcome that is not Delivered is not passed through: the body is read anyway
-    ("31-non-delivered-outcome-not-passed-through", T_O_PASSED, [
+    # 40 an outcome that is not Delivered is not passed through: the body is read anyway
+    ("40-non-delivered-outcome-not-passed-through", T_O_PASSED, [
         (OUTCOME_CPP, replace_once("if (e.outcome != Out::Delivered)\n        return verdict;",
                                    "if (e.outcome != Out::Delivered && false)\n"
                                    "        return verdict;"))]),
-    # 32 Retry-After is not read for a probe answer
-    ("32-retry-after-not-read", T_O_RETRY, [
+    # 41 Retry-After is not read for a probe answer
+    ("41-retry-after-not-read", T_O_RETRY, [
         (OUTCOME_CPP, in_region(
             PROBE_FN, FN_END,
             "e.retry_after = read_throttle(ThrottleSource::RetryAfter, response.headers, ctx);",
             "(void)ctx;"))]),
-    # 33 a reference is read from the first row of a Many answer
-    ("33-reference-read-for-many", T_O_COUNT, [
+    # 42 a reference is read from the first row of a Many answer
+    ("42-reference-read-for-many", T_O_COUNT, [
         (OUTCOME_CPP, replace_once("*verdict.finding == ProbeFinding::One && "
                                    "m.reference_pointer.has_value()",
                                    "*verdict.finding != ProbeFinding::None && "
                                    "m.reference_pointer.has_value()"))]),
+    # 43 an element that is not an object is read through the key pointer (an array row, at an index)
+    ("43-non-object-row-read-through-the-key-pointer", T_O_ARRAY_ROW, [
+        (OUTCOME_CPP, replace_once("        if (!row.is_object())\n            return std::nullopt;\n",
+                                   ""))]),
+    # 44 a key that is not a string is compared by its JSON text (123456 against "123456")
+    ("44-non-string-key-compared-by-its-text", T_O_TEXT_KEY, [
+        (OUTCOME_CPP, replace_once(
+            "if (key == nullptr || !key->is_string() || key->get_ref<const std::string&>() != "
+            "wire_key)",
+            "if (key == nullptr || "
+            "(key->is_string() ? key->get<std::string>() : key->dump()) != wire_key)"))]),
     # --- pack (outbound_pack.cpp) ---
-    # 34 class C falls through to the dedup reader
-    ("34-probe-class-read-as-dedup", T_P_SPELLING, [
+    # 45 class C falls through to the dedup reader
+    ("45-probe-class-read-as-dedup", T_P_SPELLING, [
         (PACK_CPP, replace_once("return read_probe_guarantee(g, where);",
                                 "return read_dedup_guarantee(g, where);"))]),
-    # 35 `on_absent` is not required
-    ("35-on-absent-not-required", T_P_REQUIRED, [
+    # 46 `on_absent` is not required
+    ("46-on-absent-not-required", T_P_REQUIRED, [
         (PACK_CPP, replace_once('{"body_pointer", "probe", "settle_delay_seconds", "on_absent"}',
                                 '{"body_pointer", "probe", "settle_delay_seconds"}'))]),
-    # 36 a dedup key is accepted in a class C guarantee
-    ("36-dedup-keys-allowed-in-the-probe-class", T_P_MISPLACED, [
+    # 47 a dedup key is accepted in a class C guarantee
+    ("47-dedup-keys-allowed-in-the-probe-class", T_P_MISPLACED, [
         (PACK_CPP, in_region(
             PROBE_GUARANTEE, FN_END,
             '{"carrier", "scope", "same_key_diff", "window_seconds", "header"}',
             '{"zz_unused_key"}'))]),
-    # 37 a class C key is accepted in a receiver-dedup guarantee
-    ("37-probe-keys-allowed-in-the-dedup-class", T_P_MISPLACED, [
+    # 48 a class C key is accepted in a receiver-dedup guarantee
+    ("48-probe-keys-allowed-in-the-dedup-class", T_P_MISPLACED, [
         (PACK_CPP, in_region(DEDUP_GUARANTEE, FN_END,
                              '{"probe", "settle_delay_seconds", "on_absent"}',
                              '{"zz_unused_key"}'))]),
-    # 38 a class C key is accepted in a guarantee of class none
-    ("38-probe-keys-allowed-in-class-none", T_P_MISPLACED, [
+    # 49 a class C key is accepted in a guarantee of class none
+    ("49-probe-keys-allowed-in-class-none", T_P_MISPLACED, [
         (PACK_CPP, in_region(READ_GUARANTEE, FN_END,
                              '{"probe", "settle_delay_seconds", "on_absent"}',
                              '{"zz_unused_key"}'))]),
-    # 39 `matches` is not a key of a definition
-    ("39-matches-not-a-definition-key", T_P_SPELLING, [
+    # 50 `matches` is not a key of a definition
+    ("50-matches-not-a-definition-key", T_P_SPELLING, [
         (PACK_CPP, replace_once('"guarantee", "matches"}', '"guarantee"}'))]),
     # --- enqueue (outbound_enqueue_service.cpp) ---
-    # 40 a check request is not refused
-    ("40-enqueue-refusal-of-a-check-dropped", T_E_CHECK, [
+    # 51 a check request is not refused
+    ("51-enqueue-refusal-of-a-check-dropped", T_E_CHECK, [
         (ENQUEUE_CPP, replace_once("    if (out.definition->matches.has_value())\n"
                                    "        return std::unexpected(E::DefinitionNotAllowed);\n",
                                    ""))]),
-    # 41 the refusal is made after the connection is read
-    ("41-enqueue-refusal-after-the-connection-read", T_E_CHECK, [
+    # 52 the refusal is made after the connection is read
+    ("52-enqueue-refusal-after-the-connection-read", T_E_CHECK, [
         (ENQUEUE_CPP, replace_once("    if (out.definition->matches.has_value())\n"
                                    "        return std::unexpected(E::DefinitionNotAllowed);\n",
                                    "")),

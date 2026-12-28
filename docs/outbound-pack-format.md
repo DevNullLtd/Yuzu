@@ -133,8 +133,8 @@ segment). The `probe` is the id of another definition of the same pack: a GET re
 |---|---|---|
 | `body_pointer` | `guarantee` | a JSON pointer; the key must be in the body exactly once, there |
 | `probe` | `guarantee` | the id of a read in the same pack that has `matches` |
-| `settle_delay_seconds` | `guarantee` | integer, 1 to 3,600: the wait before a check |
-| `on_absent` | `guarantee` | `hold`, the only value: a check that finds nothing leaves the request for an operator, and it is never sent again by itself |
+| `settle_delay_seconds` | `guarantee` | integer, 1 to 3,600: the wait before a check (this build sends none) |
+| `on_absent` | `guarantee` | `hold`, the only value: a check that finds nothing is to leave the request for an operator, never to send it again by itself (this build sends no check) |
 | `result_pointer` | `matches` | where the answer holds the array of rows; the root pointer is allowed |
 | `key_pointer` | `matches` | where one row holds the key, as a string; not the root pointer |
 | `reference_pointer` | `matches` | optional; where one row holds the vendor's record reference; not the root pointer |
@@ -151,7 +151,7 @@ unusable body, or a row without the key or with another one is a failed read; a 
 throttle or another refusal keeps its own outcome, as for any read. Details:
 [`outbound-delivery-contract.md`](outbound-delivery-contract.md#probe-evaluation).
 
-Three limits are documented and not enforced, because they depend on the vendor:
+Five limits are documented and not enforced, because they depend on the vendor:
 
 - Ask the vendor for at least two rows (its limit parameter, spelled as the vendor spells it): one
   row hides a duplicate, and the answer reads as one record.
@@ -160,6 +160,11 @@ Three limits are documented and not enforced, because they depend on the vendor:
 - An empty list means the connection's account sees no record with the key, not that no record
   exists. An account without read access to the record gets the same answer, so give the account that
   sends the request read access to what it creates.
+- A vendor may answer `200` with an error field beside an empty list. Give the read a `rejected`
+  rule with the `pointer` of that field; without one the answer reads as no record.
+- Only the one answer is read. A vendor that pages first and filters afterwards can answer an empty
+  first page while the record is on a later one, and no next-page signal is read. Use the class only
+  for a vendor that filters the whole table before it pages.
 
 What this build does not do: send a check. The sender does not know the class, so an unclear send of
 a class C mutation goes to `needs_resolution` as a class D one does, and a check request cannot be

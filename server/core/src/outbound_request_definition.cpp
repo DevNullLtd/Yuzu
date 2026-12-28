@@ -28,7 +28,8 @@ using Code = DefinitionFaultCode;
 using Json = nlohmann::json;
 
 static_assert(std::variant_size_v<TemplatePart> == 4,
-              "check_part, check_query and check_headers name every kind of template part");
+              "check_part, check_query and check_headers refuse a kind they do not accept: review "
+              "them when a kind is added");
 
 struct Fail {
     Code code;
@@ -172,7 +173,7 @@ Check check_shape(const RequestDefinition& d) {
     if (d.body_template.has_value() && !takes_body)
         return fail(Code::BodyNotAllowed, "body_template");
     // A probe read is a GET with no variables: nothing a submitter supplied can reach it.
-    if (d.matches.has_value() && (mutation || d.method != HttpMethod::Get || !d.variables.empty()))
+    if (d.matches.has_value() && (d.method != HttpMethod::Get || !d.variables.empty()))
         return fail(Code::ProbeMatchFault, "matches");
     if (!mutation) {
         if (d.guarantee.has_value())
@@ -681,7 +682,7 @@ Check check_receiver_dedup(const Ctx& ctx, const ReceiverDedupDecl& a, const Bod
         a.same_key_diff >= SameKeyDifferentPayload::kCount)
         return fail(Code::CarrierFault, "guarantee");
     if (a.window < kMinDedupWindow || a.window > kMaxDedupWindow)
-        return fail(Code::BoundOutOfRange, "guarantee.window");
+        return fail(Code::BoundOutOfRange, "guarantee.window_seconds");
     return check_carrier(ctx, a, facts);
 }
 
@@ -692,7 +693,7 @@ Check check_probe_reconcile(const ProbeReconcileDecl& a, const BodyFacts& facts)
     if (a.on_absent >= OnAbsent::kCount)
         return fail(Code::BoundOutOfRange, "guarantee.on_absent");
     if (a.settle_delay < kMinProbeSettleDelay || a.settle_delay > kMaxProbeSettleDelay)
-        return fail(Code::BoundOutOfRange, "guarantee.settle_delay");
+        return fail(Code::BoundOutOfRange, "guarantee.settle_delay_seconds");
     if (!pointer_ok(a.body_pointer))
         return fail(Code::CarrierFault, "guarantee.body_pointer");
     if (facts.wire_keys != 1 || !(*facts.first_wire_key == a.body_pointer.ptr))

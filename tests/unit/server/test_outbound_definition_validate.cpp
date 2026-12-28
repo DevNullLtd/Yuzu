@@ -201,8 +201,12 @@ TEST_CASE("parse_pack_pointer: well-formed pointers parse, malformed ones are a 
         CHECK(p.error() == Code::BadPointer);
     }
     CHECK(parse_pack_pointer("/" + std::string(255, 'a')).has_value());
-    CHECK(parse_pack_pointer("/" + std::string(256, 'a')).error() == Code::BadPointer);
-    CHECK(parse_pack_pointer("/a\0b"s).error() == Code::BadPointer);
+    const auto too_long = parse_pack_pointer("/" + std::string(256, 'a'));
+    REQUIRE_FALSE(too_long.has_value());
+    CHECK(too_long.error() == Code::BadPointer);
+    const auto with_nul = parse_pack_pointer("/a\0b"s);
+    REQUIRE_FALSE(with_nul.has_value());
+    CHECK(with_nul.error() == Code::BadPointer);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1708,7 +1712,9 @@ TEST_CASE("validate_definitions: 64 accepted, 65 refused; a fault carries the me
     CHECK_FALSE(over->index.has_value());
     // The count is judged before any member.
     defs[0].method = HttpMethod::Post;
-    CHECK(validate_definitions(defs)->code == Code::TooManyEntries);
+    const auto counted = validate_definitions(defs);
+    REQUIRE(counted.has_value());
+    CHECK(counted->code == Code::TooManyEntries);
 
     defs.resize(3);
     defs[0].method = HttpMethod::Get;
@@ -1837,6 +1843,9 @@ TEST_CASE("T-CLS guarantee class: refusals per class", "[outbound_definition]") 
     d = mutation_a_body();
     decl_of(d).window = std::chrono::seconds{0};
     CHECK(code_of(d) == Code::BoundOutOfRange);
+    CHECK(where_of(d) == "guarantee.window_seconds");
+    decl_of(d).window = std::chrono::seconds{30 * 24 * 3600 + 1};
+    CHECK(where_of(d) == "guarantee.window_seconds");
     CHECK(guarantee_class(GuaranteeDecl{NoGuaranteeDecl{}}) == GuaranteeClass::None);
     CHECK(guarantee_class(GuaranteeDecl{ReceiverDedupDecl{}}) == GuaranteeClass::ReceiverDedup);
     ProbeReconcileDecl probe_decl;
@@ -2016,6 +2025,12 @@ TEST_CASE("class C: the declaration, its bounds and the key in the body", "[outb
                      json::parse(R"({"ref":{"$wire_key":true},"again":{"$wire_key":true}})");
              },
              Code::KeyPointerFault},
+            {"two wire keys in the body, the first at the declared pointer",
+             [](auto& d) {
+                 d.body_template =
+                     json::parse(R"({"ref":{"$wire_key":true},"tail":{"$wire_key":true}})");
+             },
+             Code::KeyPointerFault},
             {"the key also as one path segment",
              [](auto& d) { d.path_segments.push_back(WireKeyRef{}); }, std::nullopt},
             {"the key as two path segments",
@@ -2055,7 +2070,7 @@ TEST_CASE("class C: the declaration, its bounds and the key in the body", "[outb
     CHECK(where_of(d) == "guarantee.probe");
     d = mutation_c();
     probe_decl_of(d).settle_delay = std::chrono::seconds{0};
-    CHECK(where_of(d) == "guarantee.settle_delay");
+    CHECK(where_of(d) == "guarantee.settle_delay_seconds");
     // A class D mutation may not hold a wire key.
     d = mutation_d();
     d.body_template = json::parse(R"({"ref":{"$wire_key":true}})");

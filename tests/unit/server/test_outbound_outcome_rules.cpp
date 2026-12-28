@@ -1568,6 +1568,135 @@ TEST_CASE("T-PROBE a wire key that is not a wire key decides nothing", "[outboun
           std::optional<ProbeFinding>{ProbeFinding::One});
 }
 
+TEST_CASE("T-PROBE a 200 with an error member beside an empty list is none unless a rule names "
+          "the member",
+          "[outbound_outcome]") {
+    const std::string body = R"({"error":"x","result":[]})";
+    // No rule reads the member: the empty list is the answer, decided by no rule.
+    const auto plain = probe(probe_read(), 200, body);
+    CHECK(plain.evaluation.outcome == Out::Delivered);
+    CHECK_FALSE(plain.evaluation.by_rule);
+    CHECK_FALSE(plain.evaluation.rule_index.has_value());
+    CHECK_FALSE(plain.evaluation.undecidable);
+    CHECK(plain.finding == std::optional<ProbeFinding>{ProbeFinding::None});
+
+    // A rejected rule on 200 to 299 that points at the member: the answer is Rejected, by that
+    // rule, and the empty list is no finding.
+    const auto d = probe_read({ptr_rule(200, 299, "/error", RuleOutcome::Rejected)});
+    const auto v = probe(d, 200, body);
+    CHECK(v.evaluation.outcome == Out::Rejected);
+    CHECK(v.evaluation.by_rule);
+    CHECK(v.evaluation.rule_index == std::optional<std::size_t>{0});
+    CHECK_FALSE(v.evaluation.undecidable);
+    CHECK_FALSE(v.finding.has_value());
+    CHECK_FALSE(v.reference.has_value());
+    CHECK_FALSE(v.reference_fault.has_value());
+
+    // The same rule does not fire when the member is absent or null: the empty list is none.
+    for (const char* clean : {R"({"result":[]})", R"({"error":null,"result":[]})"}) {
+        INFO(clean);
+        const auto n = probe(d, 200, clean);
+        CHECK(n.evaluation.outcome == Out::Delivered);
+        CHECK_FALSE(n.evaluation.by_rule);
+        CHECK(n.finding == std::optional<ProbeFinding>{ProbeFinding::None});
+    }
+}
+
+TEST_CASE("T-PROBE a duplicate member anywhere in the body is no finding", "[outbound_outcome]") {
+    // The strict parser refuses a document whose object holds a name twice, so the evaluator
+    // never reads one of the two values as the answer, whichever comes first.
+    for (const char* body : {
+             R"({"result":[{"ref":"abc123","ref":"x"}]})",
+             R"({"result":[{"ref":"x","ref":"abc123"}]})",
+             R"({"result":[{"ref":"abc123","ref":"abc123"}]})",
+             R"({"result":[],"result":[{"ref":"abc123"}]})",
+             R"({"result":[{"ref":"abc123"}],"result":[]})",
+             R"({"result":[{"ref":"abc123","id":"r1","id":"r2"}]})",
+         }) {
+        INFO(body);
+        check_no_finding(probe(probe_read(), 200, body));
+    }
+}
+
+TEST_CASE("T-PROBE a number, a boolean or a null is not our key even when its text equals it",
+          "[outbound_outcome]") {
+    const auto d = probe_read();
+    struct Case {
+        const char* value; // the row's `ref`, as JSON text
+        std::string_view key;
+    };
+    for (const auto& c : {Case{"123456", "123456"}, Case{"0", "0"}, Case{"true", "true"},
+                          Case{"false", "false"}, Case{"null", "null"}}) {
+        INFO(c.value);
+        const std::string row = std::string{R"({"result":[{"ref":)"} + c.value + "}]}";
+        check_no_finding(probe(d, 200, row, c.key));
+        // The same text as a JSON string is the key.
+        const std::string quoted = std::string{R"({"result":[{"ref":")"} + c.value + R"("}]})";
+        const auto v = probe(d, 200, quoted, c.key);
+        CHECK(v.evaluation.outcome == Out::Delivered);
+        CHECK(v.finding == std::optional<ProbeFinding>{ProbeFinding::One});
+    }
+    // A number among strings that equal the key spoils the whole list.
+    check_no_finding(probe(d, 200, R"({"result":[{"ref":"123456"},{"ref":123456}]})", "123456"));
+}
+
+TEST_CASE("T-PROBE a nested key pointer finds our row, and a row without it is no finding",
+          "[outbound_outcome]") {
+    auto d = probe_read();
+    d.matches->key_pointer = ptr("/fields/ref");
+    REQUIRE_FALSE(validate_definition(d).has_value());
+
+    const auto one = probe(d, 200, R"({"result":[{"fields":{"ref":"abc123"},"id":"r1"}]})");
+    CHECK(one.evaluation.outcome == Out::Delivered);
+    CHECK_FALSE(one.evaluation.undecidable);
+    CHECK(one.finding == std::optional<ProbeFinding>{ProbeFinding::One});
+    CHECK(one.reference == std::optional<std::string>{"r1"});
+
+    const auto many =
+        probe(d, 200, R"({"result":[{"fields":{"ref":"abc123"}},{"fields":{"ref":"abc123"}}]})");
+    CHECK(many.evaluation.outcome == Out::Delivered);
+    CHECK(many.finding == std::optional<ProbeFinding>{ProbeFinding::Many});
+
+    const auto none = probe(d, 200, R"({"result":[]})");
+    CHECK(none.finding == std::optional<ProbeFinding>{ProbeFinding::None});
+
+    // A row that lacks the nested member, or holds something else there, is not a row of ours.
+    for (const char* body : {
+             R"({"result":[{"fields":{}}]})",
+             R"({"result":[{"fields":"abc123"}]})",
+             R"({"result":[{"fields":null}]})",
+             R"({"result":[{"fields":{"ref":123}}]})",
+             R"({"result":[{"fields":{"ref":"other"}}]})",
+             R"({"result":[{"ref":"abc123"}]})", // the member at the top of the row, not nested
+             R"({"result":[{"fields":{"ref":"abc123"}},{"id":"r2"}]})", // one good row, one without
+             R"({"result":[{"id":"r1"},{"fields":{"ref":"abc123"}}]})",
+         }) {
+        INFO(body);
+        check_no_finding(probe(d, 200, body));
+    }
+}
+
+TEST_CASE("T-PROBE a row that is an array is not a row, even when the key pointer is an index",
+          "[outbound_outcome]") {
+    auto d = probe_read();
+    d.matches->key_pointer = ptr("/0");
+    REQUIRE_FALSE(validate_definition(d).has_value());
+
+    // The pointer would read "abc123" out of an array row; only an object is a row.
+    for (const char* body : {
+             R"({"result":[["abc123"]]})",
+             R"({"result":[["abc123"],["abc123"]]})",
+             R"({"result":[{"0":"abc123"},["abc123"]]})",
+         }) {
+        INFO(body);
+        check_no_finding(probe(d, 200, body));
+    }
+    // An object whose member is named "0" is a row.
+    const auto v = probe(d, 200, R"({"result":[{"0":"abc123","id":"r1"}]})");
+    CHECK(v.evaluation.outcome == Out::Delivered);
+    CHECK(v.finding == std::optional<ProbeFinding>{ProbeFinding::One});
+}
+
 TEST_CASE("T-PROBE a finding is set exactly when the outcome is Delivered", "[outbound_outcome]") {
     const auto d = probe_read();
     const std::string bodies[] = {R"({"result":[]})",

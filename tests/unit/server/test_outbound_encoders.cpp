@@ -636,7 +636,9 @@ TEST_CASE("key filter: build_equality_filter refuses a bad field or a bad wire k
         CHECK(r.error() == EncodeFault::InvalidWireKey);
     }
     // Both bad: the field is checked first.
-    CHECK(build_equality_filter("", "").error() == EncodeFault::InvalidFilterField);
+    const auto both = build_equality_filter("", "");
+    REQUIRE_FALSE(both.has_value());
+    CHECK(both.error() == EncodeFault::InvalidFilterField);
     CHECK(encode_fault_name(EncodeFault::InvalidFilterField) == "invalid_filter_field");
     CHECK(encode_fault_name(EncodeFault::InvalidWireKey) == "invalid_wire_key");
 }
