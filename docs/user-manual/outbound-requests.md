@@ -225,7 +225,8 @@ leader and are dropped by a restart or a change of leader. The
 - Revoking a token does not recall requests it already queued.
 - A pack change after a request is queued ends the request `dead`; resubmitting with the same
   caller key then conflicts: read the first request's state before using a new key, or the vendor can get
-  a second record. A `dead`, `expired`, `cancelled` or `abandoned` request keeps its caller key
+  a second record. If the list does not hold it (an ended request is kept for 180 days), search the vendor
+  for the record first. A `dead`, `expired`, `cancelled` or `abandoned` request keeps its caller key
   for 210 days after it ended (see "Data kept").
 - A `dead` request with an ordering key keeps its row until an operator cancels it, or replays it and it then ends, and counts toward its
   submitter's own queue cap (2,500) until then. It does not count toward the global request cap or the

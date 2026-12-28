@@ -16,9 +16,12 @@ pack, the registry version it states included, and `version` alone does not deci
 replayed. A repeat of a caller key first used under other bytes answers `key_conflict` until at
 least 210 days after the first request ended. Read that request's state before using a new caller key,
 or the vendor can get a second record; the answer does not name the request, so find it in the request
-list by its connection, definition and creation time. The list holds an ended request for 180 days; if it
-is not there, search the ServiceNow table for the record before using a new caller key. A `dead` request
-with an ordering key holds the ordering key until it is cancelled.
+list by its connection, definition and creation time. The list holds an ended request for 180 days. If it
+is not there, search the ServiceNow table before using a new caller key: by `correlation_id` if you kept the
+request id (see [Definitions](#definitions), "Request trace"), otherwise by the field values you submitted.
+A `dead` request can follow an earlier attempt that reached ServiceNow: check its `generation` as the
+[runbook](outbound-runbook.md) says. A `dead` request with an ordering key holds the ordering key until it
+is cancelled.
 
 ## Definitions
 

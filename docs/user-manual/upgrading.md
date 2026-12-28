@@ -268,7 +268,8 @@ The server now runs two extra background threads, on the leader only: the outbou
 - **Deployment:** this describes the build in a fresh deployment (see "Deployment contract (hard cutover)" in the Forensics section of this page): every replica runs this build, and this page gives no procedure for an in-place, rolling or mixed-version upgrade.
 - **Pack changes:** a changed pack digest or definition ends queued requests `dead` (`pack_changed`), and
   a repeat of a caller key first used under another digest answers `key_conflict` until at least
-  210 days after the first request ended. The shipped
+  210 days after the first request ended: check what the first request did before using a new key, or the
+  vendor can get a second record. The shipped
   ServiceNow pack states registry version 6, which is part of its digest: see
   [the ServiceNow pack](../outbound-servicenow-pack.md).
 

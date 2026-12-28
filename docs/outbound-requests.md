@@ -698,7 +698,8 @@ Every timestamp is written by Postgres (`now()`). No server clock value is bound
   that submitted it, for the audit trail only; the send-time check is on the submitting user.
 - **A pack change after a request is queued ends it `dead`** (`pack_changed`). A resubmit with the
   same caller key is then a key conflict: read the first request's state before using a new key, or the
-  vendor can get a second record.
+  vendor can get a second record. If the list does not hold it (an ended request is kept for 180 days),
+  search the vendor for the record first.
 - **Local administrators only.** A federated principal cannot submit (see How to submit).
 - **A caller key is not a complete duplicate guard** (see above).
 - **A `dead`, `expired`, `cancelled` or `abandoned` request keeps its caller key** for the 210 days of
