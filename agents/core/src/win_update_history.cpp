@@ -106,6 +106,7 @@ UpdateHistoryRead read_raw() {
     hr = history->get_Count(&count);
     if (FAILED(hr) || count < 0)
         return fail(UpdateHistoryStage::entry, FAILED(hr) ? hr : E_UNEXPECTED);
+    out.short_collection = count < wanted;
     out.entries.reserve(static_cast<std::size_t>(std::min(count, wanted)));
 
     for (LONG i = 0; i < count && i < wanted; ++i) {

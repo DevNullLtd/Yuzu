@@ -54,6 +54,7 @@ struct UpdateHistoryRead {
     UpdateHistoryStage stage = UpdateHistoryStage::none; ///< the failed step, or none
     std::int32_t hresult = 0;  ///< HRESULT of the failed step; 0 for com_init
     bool truncated = false;    ///< the service reports more than kMaxUpdateHistoryEntries; the newest are kept
+    bool short_collection = false; ///< the collection held fewer entries than the walk asked for
     std::vector<UpdateHistoryEntry> entries; ///< newest first (index 0 of the history is the newest)
 };
 

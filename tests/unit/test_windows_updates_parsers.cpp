@@ -379,6 +379,16 @@ TEST_CASE("installed_answer_windows: a history or a QFE cut at its cap is CONSTR
     CHECK(a.provenance == "windows_updates:wua_history:row_cap");
     REQUIRE(a.lines.size() == 1);
 
+    // A collection shorter than the service's count keeps its rows and says so, ahead of the cap.
+    auto shorter = history_of({entry("Update (KB1)", "id-1")});
+    shorter.short_collection = true;
+    shorter.truncated = true;
+    const auto s = installed_answer_windows(shorter, qfe_of({}));
+    CHECK(s.status == YUZU_RESULT_STATUS_CONSTRAINED);
+    CHECK(s.completeness == YUZU_RESULT_COMPLETENESS_PARTIAL);
+    CHECK(s.provenance == "windows_updates:wua_history:short_collection");
+    REQUIRE(s.lines.size() == 1);
+
     auto qfe_cut = qfe_of({HotfixRow{"KB2", "Security Update", "9/2/2026"}});
     qfe_cut.truncated = true;
     const auto q = installed_answer_windows(history_of({entry("Update (KB1)", "id-1")}), qfe_cut);

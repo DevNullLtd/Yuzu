@@ -294,7 +294,8 @@ struct InstalledAnswer {
 /// connection itself failed), else CONSTRAINED: a history read that did not complete (timed out,
 /// busy, abandoned, rejected) is CONSTRAINED (ADR-3008 D4). A history read cut at its entry cap, or
 /// a QFE query cut at its row cap, is CONSTRAINED and PARTIAL (ADR-3008 D4: a read that stopped at a
-/// cap). A read that answered with nothing is a sentinel row
+/// cap), and so is a history collection shorter than the count the service reported
+/// (`short_collection`). A read that answered with nothing is a sentinel row
 /// saying so, never a statement that nothing is installed.
 [[nodiscard]] inline InstalledAnswer installed_answer_windows(
     const yuzu::agent::win::UpdateHistoryRead& history, const QfeRead& qfe) {
@@ -337,6 +338,10 @@ struct InstalledAnswer {
         out.status = YUZU_RESULT_STATUS_CONSTRAINED;
         out.completeness = YUZU_RESULT_COMPLETENESS_PARTIAL;
         out.provenance = history_failed ? history_error : qfe_error;
+    } else if (history.short_collection) {
+        out.status = YUZU_RESULT_STATUS_CONSTRAINED;
+        out.completeness = YUZU_RESULT_COMPLETENESS_PARTIAL;
+        out.provenance = "windows_updates:wua_history:short_collection";
     } else if (history.truncated) {
         out.status = YUZU_RESULT_STATUS_CONSTRAINED;
         out.completeness = YUZU_RESULT_COMPLETENESS_PARTIAL;
