@@ -10,6 +10,7 @@
 #include <yuzu/plugin.h>
 
 #include "local_dispatcher.hpp"
+#include "test_getenv.hpp"
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -32,7 +33,7 @@ inline constexpr const char* kPluginExt = ".so";
 inline fs::path find_plugin(const std::string& name) {
     const std::string lib = name + kPluginExt;
     std::vector<fs::path> candidates;
-    if (auto* root = std::getenv("MESON_BUILD_ROOT"))
+    if (auto* root = yuzu::test::get_env("MESON_BUILD_ROOT"))
         candidates.emplace_back(fs::path{root} / "agents" / "plugins" / name / lib);
     candidates.emplace_back(fs::path{"agents"} / "plugins" / name / lib);
     candidates.emplace_back(fs::path{".."} / "agents" / "plugins" / name / lib);

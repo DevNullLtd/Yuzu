@@ -63,7 +63,15 @@ owner_restart_test_() ->
       {timeout, 60, {"a superseded session's heartbeats stay refused while its restarted owner "
                      "is mid-recovery", fun superseded_refused_mid_recovery/0}},
       {timeout, 60, {"an `ending' row with a dead owner admits no heartbeat",
-                     fun ending_row_refused/0}}]}.
+                     fun ending_row_refused/0}},
+      {timeout, 60, {"CH-16 (b): a give-up inside the recovery window still owes the agent, "
+                     "with the session id kept", fun ch16_b_give_up_in_the_window/0}},
+      {timeout, 60, {"CH-16 (c): an owed row survives signal ticks through the recovery window "
+                     "and the recovered session is held", fun ch16_c_row_survives_the_window/0}},
+      {timeout, 60, {"CH-16 (d): the same with the upstream process restarted inside the window",
+                     fun ch16_d_upstream_restart_in_the_window/0}},
+      {timeout, 60, {"CH-16 (a), non-gating pin of #5695: a report that arrives while the owner "
+                     "is down is dropped by the stream, unseen", fun ch16_a_frame_in_the_window_pin/0}}]}.
 
 setup() ->
     _ = application:stop(yuzu_gw),
@@ -146,6 +154,9 @@ open_stream_is_recovered() ->
     #{owner := Owner, session := S, home := Home, relay := Relay, conn := Conn} =
         start_relayed(Id),
     TKill = erlang:monotonic_time(microsecond),
+    %% The gateway owes this agent a replay: a recovered session is the same stream, which
+    %% the agent will not resend on, so the row stays.
+    ok = yuzu_gw_guardian_store:mark_owed(Id, erlang:monotonic_time(millisecond)),
     exit(Owner, kill),
     %% DISCONNECTED, then the session presented again, then CONNECTED again,
     %% with the same session id and the same stream home.
@@ -165,7 +176,100 @@ open_stream_is_recovered() ->
                                                     plugin => <<"p">>, action => <<"a">>},
                                              #{}),
     ?assertEqual(ok, wait_until(fun() -> frames_with(Conn, <<"or-cmd-1">>) > 0 end, ?PROMPT_MS)),
+    ?assertMatch(#{state := owed}, yuzu_gw_guardian_store:owed(Id)),
     ?assertEqual([recovered], outcomes()).
+
+%% CH-16 (#10803, UP-15). The window between an owner's death and its successor's
+%% re-registration (the registry has dropped the session; the stream is alive and re-attaches).
+%% Held open with the agent supervisor suspended, so the successor does not start until the test
+%% lets it.
+in_window(Id, InWindow) ->
+    in_window(Id, fun(_) -> ok end, InWindow).
+
+%% Before runs once the session is up and before the kill (a row marked before the session
+%% registered would be deleted by the registration).
+in_window(Id, Before, InWindow) ->
+    {ok, _} = application:ensure_all_started(yuzu_gw),
+    #{owner := Owner, session := S, conn := Conn} = Ctx = start_relayed(Id),
+    Before(Ctx),
+    ok = sys:suspend(yuzu_gw_agent_sup),
+    try
+        exit(Owner, kill),
+        ?assertEqual(ok, wait_until(fun() -> yuzu_gw_registry:lookup_session(S) =:= error end,
+                                    ?PROMPT_MS)),
+        ?assertEqual(error, yuzu_gw_registry:lookup_local_session(Id)),
+        InWindow(Ctx)
+    after
+        sys:resume(yuzu_gw_agent_sup)
+    end,
+    ?assertEqual(ok, wait_until(fun() -> length(notices(S, 'CONNECTED')) >= 2 end, ?PROMPT_MS)),
+    ?assertMatch({ok, _}, yuzu_gw_registry:lookup_local_session(Id)),
+    Conn.
+
+tick_now(Sig) ->
+    yuzu_gw_guardian_signal:tick(erlang:monotonic_time(millisecond), closed, Sig).
+
+%% (b) A held entry of the agent expires inside the window: the give-up marks the agent owed
+%% although the registry has no session for it at that moment, and the mark is still there once
+%% the session is back (the stream never closed, so the agent will not resend by itself).
+ch16_b_give_up_in_the_window() ->
+    Id = <<"or-ch16b">>,
+    in_window(Id, fun(_) ->
+                      ok = yuzu_gw_guardian:give_up(Id, ttl),
+                      ?assertMatch(#{state := owed}, yuzu_gw_guardian_store:owed(Id))
+                  end),
+    ?assertMatch(#{state := owed}, yuzu_gw_guardian_store:owed(Id)).
+
+%% (c) The row existed before the kill, and the signal tick runs, every second, through the
+%% window: it finds no session and leaves the row alone. After recovery the recovered session is
+%% sent a hold (the agent is asked, not just marked).
+ch16_c_row_survives_the_window() ->
+    Id = <<"or-ch16c">>,
+    Conn = in_window(Id, fun(_) -> ok = yuzu_gw_guardian_store:mark_owed(Id, erlang:monotonic_time(millisecond)) end,
+                     fun(_) ->
+                             lists:foldl(fun(_, Sig) -> tick_now(Sig) end,
+                                         yuzu_gw_guardian_signal:new(), lists:seq(1, 5)),
+                             ?assertMatch(#{state := owed}, yuzu_gw_guardian_store:owed(Id))
+                     end),
+    ?assertMatch(#{state := owed}, yuzu_gw_guardian_store:owed(Id)),
+    %% FLIPPED (#10803): the recovered session is the same session, and on entering
+    %% `streaming' it sends the hold the row has not had answered, without waiting for a tick
+    %% (it used to be held by the first tick after recovery).
+    ?assertEqual(ok, wait_until(fun() -> frames_with(Conn, <<"gwg-">>) >= 1 end, ?PROMPT_MS)),
+    ?assertMatch(#{hold_id := <<"gwg-", _/binary>>, hold_acked := false},
+                 yuzu_gw_guardian_store:owed(Id)),
+    %% and the tick right after finds the hold fresh: not sent again
+    _ = tick_now(yuzu_gw_guardian_signal:new()),
+    ?assertEqual(1, frames_with(Conn, <<"gwg-">>)).
+
+%% (d) As (c), with the upstream process (and so the tick's memory) restarted inside the window:
+%% the rows are in the supervisor's table, so nothing is lost.
+ch16_d_upstream_restart_in_the_window() ->
+    Id = <<"or-ch16d">>,
+    Conn = in_window(Id, fun(_) -> ok = yuzu_gw_guardian_store:mark_owed(Id, erlang:monotonic_time(millisecond)) end,
+                     fun(_) ->
+                             Sig1 = tick_now(yuzu_gw_guardian_signal:new()),
+                             _ = tick_now(Sig1),
+                             %% the upstream process dies here: a new tick state follows
+                             _ = tick_now(tick_now(yuzu_gw_guardian_signal:new())),
+                             ?assertMatch(#{state := owed}, yuzu_gw_guardian_store:owed(Id))
+                     end),
+    ?assertMatch(#{state := owed}, yuzu_gw_guardian_store:owed(Id)),
+    _ = tick_now(yuzu_gw_guardian_signal:new()),
+    ?assertEqual(ok, wait_until(fun() -> frames_with(Conn, <<"gwg-">>) >= 1 end, ?PROMPT_MS)).
+
+%% (a) PRE-EXISTING #5695 behaviour, pinned and not gated by this branch: a report that reaches
+%% the stream while the owner is down is read by the stream's await_owner and discarded; it is
+%% not admitted to the hold and nothing counts it. The owner's decision on it (a counted drop or
+%% an accepted residual) is open; when it is made, this test is the one to change.
+ch16_a_frame_in_the_window_pin() ->
+    Id = <<"or-ch16a">>,
+    in_window(Id, fun(#{relay := Relay}) ->
+                      [{stream_ref, Relay, Ref}] = ets:lookup(?TAB, stream_ref),
+                      Relay ! {Ref, #{plugin => <<"__guard__">>, output => <<"drift">>}},
+                      timer:sleep(50)
+                  end),
+    ?assertEqual(0, maps:get(count, yuzu_gw_guardian_store:counts())).
 
 %% The RegisterRequest is stored once, in the owner-table row.
 %% A restarted owner re-registers from that row, the registry row still names
@@ -222,10 +326,16 @@ gone_stream_is_not_resurrected() ->
     Id = <<"or-gone">>,
     %% A stand-in stream that ends when its owner dies (no re-attach).
     #{owner := Owner, session := S} = start_with_stream(Id, fun mortal_stream/1),
+    %% the row names the session that ends (a row naming none is left to the absence reaper:
+    %% a session's end drops only its own row)
+    {ok, created, _} = yuzu_gw_guardian_store:mark(Id, #{session => S, peer => <<"p">>, from => upstream},
+                                                   erlang:monotonic_time(millisecond), undefined),
     exit(Owner, kill),
     ?assertEqual(ok, wait_until(fun() -> notices(S, 'DISCONNECTED') =/= [] end, ?PROMPT_MS)),
     ?assertEqual(ok, wait_until(fun() -> children() =:= [] end, ?PROMPT_MS)),
     timer:sleep(300),
+    %% the restarted owner ended the session (#10803): its owed row goes with it
+    ?assertEqual(none, yuzu_gw_guardian_store:owed(Id)),
     ?assertEqual(1, length(notices(S, 'DISCONNECTED'))),
     ?assertEqual(1, length(notices(S, 'CONNECTED'))),
     ?assertEqual([], presented(Id, S)),
@@ -618,7 +728,9 @@ relay_stream({Conn, Owner}) ->
     Stream = #yuzu_grpc_stream{conn = Conn, stream_id = 1, ctx = undefined,
                                method = <<"/yuzu.agent.v1.AgentService/Subscribe">>,
                                pb = agent_pb, output = 'yuzu.agent.v1.CommandRequest'},
-    yuzu_gw_agent_service:stream_loop(make_ref(), Stream, Owner).
+    Ref = make_ref(),
+    ets:insert(?TAB, {stream_ref, self(), Ref}),
+    yuzu_gw_agent_service:stream_loop(Ref, Stream, Owner).
 
 %% A stream that ends when its owner dies, and never re-attaches.
 mortal_stream({_Conn, Owner}) ->

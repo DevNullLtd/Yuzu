@@ -234,19 +234,11 @@ std::expected<std::vector<macos::ApfsContainer>, std::string> read_apfs_containe
 }
 
 partitions::Report partitions_report() {
-    const auto disks = read_physical_disks();
-    return disks ? macos::build_partitions_report(*disks, {})
-                 : macos::build_partitions_report({}, disks.error());
+    return macos::partitions_report(read_physical_disks);
 }
 
 partitions::Report topology_report() {
-    const auto containers = read_apfs_containers();
-    if (!containers)
-        return macos::build_topology_report({}, {}, containers.error());
-    const auto disks = read_physical_disks();
-    if (!disks)
-        return macos::build_topology_report({}, {}, disks.error());
-    return macos::build_topology_report(*containers, *disks, {});
+    return macos::topology_report(read_apfs_containers, read_physical_disks);
 }
 
 /// One `partitions` or `topology` answer. The typed status goes first, so a failure part way

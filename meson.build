@@ -145,6 +145,12 @@ build_tests    = get_option('build_tests')
 if get_option('build_contract_tests') and not build_tests
   error('build_contract_tests requires build_tests=true')
 endif
+# The development peer identity makes the agent daemon accept any helper signed with the helper's
+# identifier (docs/user-session-bridge.md). A build that ships is never one: allow it for debug builds only.
+if host_machine.system() == 'darwin' and get_option('macos_session_peer_identity') == 'adhoc' and \
+   not (get_option('buildtype') in ['debug', 'debugoptimized'])
+  error('-Dmacos_session_peer_identity=adhoc is a development value and is accepted only with --buildtype=debug or debugoptimized (this build is ' + get_option('buildtype') + '). A release build passes the Team ID.')
+endif
 
 # ── Dependencies ──────────────────────────────────────────────────────────────
 # All third-party includes are marked `include_type: 'system'` so the compiler
@@ -785,7 +791,8 @@ if _gw_otp_bin != ''
   # EUnit runs as SHARDS (`gateway eunit shard A`, `... B`, `... C`), each a
   # deterministic share of the top-level apps/yuzu_gw/test modules
   # (`test_gateway.py ... eunit --shard K/N`; partition, and why the shards
-  # together run exactly what `rebar3 eunit --dir apps/yuzu_gw/test` does,
+  # together run the tests `rebar3 eunit --dir apps/yuzu_gw/test` runs, plus
+  # one prelude test per shard (#10979),
   # in scripts/gateway_eunit_shards.py, pinned by
   # tests/test_gateway_eunit_shards.py). One whole-suite run took 461s on
   # the Windows MSVC leg at 56f3e0df6 (85% of the wrapper's 540s deadline)

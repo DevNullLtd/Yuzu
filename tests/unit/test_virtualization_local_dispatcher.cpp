@@ -22,6 +22,7 @@
 #include "local_dispatcher.hpp"
 
 #include "virtualization_legs.hpp" // execute_action / report_host
+#include "test_getenv.hpp"
 
 #include <algorithm>
 #include <cstdlib>
@@ -59,7 +60,7 @@ bool starts_with(const std::string& s, const std::string& p) { return s.rfind(p,
 #pragma warning(disable : 4996)
 #endif
 void require_plugin_or_skip() {
-    if (std::getenv("MESON_BUILD_ROOT") != nullptr) {
+    if (yuzu::test::get_env("MESON_BUILD_ROOT") != nullptr) {
         FAIL("virtualization plugin library not found under meson test -- the plugin did not "
              "build, or link_depends is not forcing it to build before this test runs");
     }
@@ -84,7 +85,7 @@ fs::path find_plugin() {
 #pragma warning(push)
 #pragma warning(disable : 4996)
 #endif
-    auto* build_root = std::getenv("MESON_BUILD_ROOT");
+    auto* build_root = yuzu::test::get_env("MESON_BUILD_ROOT");
 #if defined(_MSC_VER)
 #pragma warning(pop)
 #endif

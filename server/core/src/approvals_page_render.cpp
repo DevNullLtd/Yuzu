@@ -183,6 +183,8 @@ void append_row(std::string& out, const ApprovalRowView& r, int64_t now) {
     if (r.unapprovable ||
         (!r.redacted && !r.request_json.empty() && !bound_request_is_readable(r.request_json)))
         out += R"( data-unreadable="1")";
+    if (!r.can_decide)
+        out += R"( data-can-decide="0")";
     out += (r.excluded && !r.redacted) ? R"( data-excluded="1")" : R"( data-excluded="0")";
     out += r.mine ? R"( data-mine="1")" : R"( data-mine="0")";
     out += r.mcp ? R"( data-mcp="1">)" : R"( data-mcp="0">)";

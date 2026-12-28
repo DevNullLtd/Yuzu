@@ -22,6 +22,7 @@
 #include <string>
 #include <type_traits>
 #include <vector>
+#include "test_getenv.hpp"
 
 using namespace yuzu::agent;
 using Desired = ServiceGuard::Desired;
@@ -260,7 +261,7 @@ TEST_CASE("systemd_decide_emit: service-stopped compliance direction",
 // the guard must emit a "stopped" drift via the PropertiesChanged path.
 TEST_CASE("live: SystemdServiceGuard detects a real unit transition",
           "[guardian][guard][systemd][live]") {
-    const char* unit = std::getenv("YUZU_SYSTEMD_LIVE_UNIT");
+    const char* unit = yuzu::test::get_env("YUZU_SYSTEMD_LIVE_UNIT");
     if (!unit || !*unit) {
         SUCCEED("YUZU_SYSTEMD_LIVE_UNIT unset — skipping live systemd integration test");
         return;

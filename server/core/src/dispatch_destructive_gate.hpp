@@ -220,6 +220,16 @@ remediation_for_refusal_reason(std::string_view refusal_reason) noexcept {
     return cap.dispatch_class == DispatchClass::Destructive || cap.securable == kForensicsSecurable;
 }
 
+/// True for a `Forensics` row that WRITES (`app_usage.foreground_switch`): it names exactly one
+/// device on every path. A schedule or a queued occurrence dispatches by scope and never names
+/// the device (`ScheduleRunner` sends `agent_ids` empty), so the scheduled-read exception above
+/// does not reach it: `schedule_arming_permitted` refuses such a row at the fire and at the
+/// delivery of every occurrence, so one approved occurrence can never switch collection on across
+/// a group.
+[[nodiscard]] inline bool forensics_write_names_one_device(const CommandCapability& cap) noexcept {
+    return cap.securable == kForensicsSecurable && cap.operation != authz::Operation::Read;
+}
+
 /// Verdict of the Destructive-dispatch targeting decision.
 ///
 /// A `switch` over this with no `default:` is the structural fix for #3685

@@ -1,6 +1,7 @@
 /**
  * hardware_linux_estate.hpp -- the pure half of the Linux legs of the hardware-estate actions
- * (chassis, baseboard, swap, machine_id) and of the Linux `memory` / `processors` identity columns.
+ * (chassis, baseboard, swap, machine_id, model_name) and of the Linux `memory` / `processors`
+ * identity columns.
  *
  * Everything here is data in, an estate::Report (hardware_estate_parsers.hpp: the one outcome
  * contract every OS leg shares) out. No OS call, no file read: the reads happen in
@@ -19,6 +20,8 @@
  *                       3. the sysfs fields that WERE readable, serial "-", `constrained`,
  *                          linux:dmi:serial_denied.
  *                       No /sys/class/dmi/id at all: `unavailable`, linux:dmi:absent.
+ *   model_name          /sys/class/dmi/id/{sys_vendor,product_name,product_version}, all world-readable;
+ *                       source "/sys/class/dmi/id". No directory: `unavailable`, linux:dmi:absent.
  *   memory              type 17 structures of the table (dimm_rows_from_table: ALL OR NOTHING), else
  *                       the existing dmidecode rung, else the /proc/meminfo total row.
  *   machine_id          /etc/machine-id, hashed with the fixed-label HMAC; the raw id goes no further.
@@ -41,6 +44,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <format>
 #include <functional>
 #include <initializer_list>
 #include <optional>
@@ -65,6 +69,7 @@ inline constexpr std::string_view kSourceMachineId = "/etc/machine-id";
 inline constexpr std::string_view kTokDmiAbsent = "linux:dmi:absent";
 inline constexpr std::string_view kTokDmiSerialDenied = "linux:dmi:serial_denied";
 inline constexpr std::string_view kTokDmiReadFailed = "linux:dmi:read_failed";
+inline constexpr std::string_view kTokDmiModelNameAbsent = "linux:dmi:model_name_absent";
 inline constexpr std::string_view kTokMachineIdAbsent = "linux:machine_id:absent";
 inline constexpr std::string_view kTokMachineIdDenied = "linux:machine_id:denied";
 inline constexpr std::string_view kTokMachineIdEmpty = "linux:machine_id:empty";
@@ -74,6 +79,7 @@ inline constexpr std::string_view kTokSwapAbsent = "linux:swap:absent";
 inline constexpr std::string_view kTokSwapUnrecognised = "linux:swap:unrecognised";
 inline constexpr std::string_view kTokSwapMalformedRows = "linux:swap:malformed_rows";
 inline constexpr std::string_view kTokSwapReadFailed = "linux:swap:read_failed";
+inline constexpr std::string_view kTokSwapDenied = "linux:swap:denied";
 
 // -- the SMBIOS table ladder -----------------------------------------------------------------
 
@@ -113,11 +119,12 @@ read_dmi_table(const std::function<TableBytes()>& live,
 
 // -- chassis and baseboard -------------------------------------------------------------------
 
-/// The six /sys/class/dmi/id attributes. `present` is false when the directory itself is absent.
+/// The nine /sys/class/dmi/id attributes. `present` is false when the directory itself is absent.
 struct SysfsDmi {
     bool present = false;
     SysRead chassis_type, chassis_serial, chassis_asset_tag;
     SysRead board_vendor, board_name, board_serial;
+    SysRead sys_vendor, product_name, product_version;
 };
 
 namespace detail {
@@ -180,6 +187,28 @@ namespace detail {
                              d.board_serial, {&d.board_vendor, &d.board_name});
 }
 
+/// model_name|<name>|/sys/class/dmi/id from the three system attributes (all world-readable). A directory that is
+/// absent is the dmi:absent report; a name that cleans to `-` is unavailable, or constrained when an
+/// attribute could not be read (the missing read, not the firmware, may be why).
+[[nodiscard]] inline est::Report model_name_report_linux(const SysfsDmi& d) {
+    if (!d.present)
+        return est::Report::failure(est::Outcome::unavailable, std::string{kTokDmiAbsent});
+    const auto bad = [](const SysRead& s) {
+        return s.status == SysRead::Status::denied || s.status == SysRead::Status::failed;
+    };
+    const auto raw = [](const SysRead& s) {
+        return s.status == SysRead::Status::ok ? std::string_view{s.data} : std::string_view{};
+    };
+    est::Report r = est::model_name_report(
+        est::model_name_from_system(raw(d.sys_vendor), raw(d.product_name), raw(d.product_version)),
+        kSourceSysfsDmi, kTokDmiModelNameAbsent);
+    if (bad(d.sys_vendor) || bad(d.product_name) || bad(d.product_version)) {
+        r.outcome = est::Outcome::constrained;
+        r.token = std::string{kTokDmiReadFailed};
+    }
+    return r;
+}
+
 // -- memory (type 17) and processors (type 4) -------------------------------------------------
 
 /// One dimm row per populated type 17 device, or nullopt when the table cannot give a COMPLETE list.
@@ -232,6 +261,128 @@ namespace detail {
     }
     if (out.size() != package_count)
         return {};
+    return out;
+}
+
+// -- the memory and processors ladders --------------------------------------------------------
+
+/// One rung that gave no answer, and why. The reason is a closed token (no host data), logged once
+/// per skipped rung so an empty or reduced list is explained.
+struct Skip {
+    std::string_view rung;
+    std::string reason;
+};
+
+inline constexpr std::string_view kRungTable = "table";
+inline constexpr std::string_view kRungDmidecode = "dmidecode";
+inline constexpr std::string_view kRungMeminfo = "meminfo";
+
+inline constexpr std::string_view kSkipTableUnread = "table_unread";
+inline constexpr std::string_view kSkipTableIncomplete = "table_incomplete";
+inline constexpr std::string_view kSkipNoDimmRows = "no_dimm_rows";
+inline constexpr std::string_view kSkipToolAbsent = "tool_absent";
+inline constexpr std::string_view kSkipTotalUnread = "total_unread";
+inline constexpr std::string_view kSkipSocketsUnmatched = "sockets_unmatched";
+
+/// What the dmidecode rung answers. `cause` is the one failure token of the run (empty for a run that
+/// exited 0 with its whole output): a cut-short run is never parsed.
+struct DmidecodeRun {
+    bool tool_absent = false;
+    std::string cause;
+    std::string output;
+};
+
+struct MemoryLadder {
+    std::vector<std::string> rows;
+    std::string_view rung; ///< the rung that answered; empty when none did
+    std::vector<Skip> skipped;
+};
+
+/// The MemTotal line of /proc/meminfo as megabytes. Never throws; nullopt when the line is absent or
+/// its number does not parse.
+[[nodiscard]] inline std::optional<std::uint64_t> parse_meminfo_total_mb(std::string_view text) {
+    constexpr std::string_view kKey = "MemTotal:";
+    std::size_t pos = 0;
+    while (pos < text.size()) {
+        auto eol = text.find('\n', pos);
+        if (eol == std::string_view::npos)
+            eol = text.size();
+        std::string_view line = text.substr(pos, eol - pos);
+        pos = eol + 1;
+        if (!line.starts_with(kKey))
+            continue;
+        line.remove_prefix(kKey.size());
+        const auto kb = line.ends_with(" kB") ? line.substr(0, line.size() - 3) : line;
+        const auto v = yuzu::hardware::linuxutil::detail::parse_uint(kb);
+        return v ? std::optional<std::uint64_t>{*v / 1024} : std::nullopt;
+    }
+    return std::nullopt;
+}
+
+/// The Linux `memory` ladder over three injected rungs; the first to answer wins and the later ones
+/// are never called. 1. the SMBIOS type 17 structures (all or nothing). 2. dmidecode. 3. the
+/// /proc/meminfo total. A rung that gave nothing is named in `skipped` with its reason.
+[[nodiscard]] inline MemoryLadder
+memory_rows_linux(const std::function<std::optional<TableRead>()>& table_fn,
+                  const std::function<DmidecodeRun()>& dmidecode_fn,
+                  const std::function<std::optional<std::string>()>& meminfo_fn) {
+    MemoryLadder out;
+    if (const auto table = table_fn()) {
+        if (auto rows = dimm_rows_from_table(table->table)) {
+            out.rows = std::move(*rows);
+            out.rung = kRungTable;
+            return out;
+        }
+        out.skipped.push_back({kRungTable, std::string{kSkipTableIncomplete}});
+    } else {
+        out.skipped.push_back({kRungTable, std::string{kSkipTableUnread}});
+    }
+    const DmidecodeRun run = dmidecode_fn();
+    if (run.tool_absent) {
+        out.skipped.push_back({kRungDmidecode, std::string{kSkipToolAbsent}});
+    } else if (!run.cause.empty()) {
+        out.skipped.push_back({kRungDmidecode, run.cause});
+    } else if (auto rows = yuzu::hardware::linuxutil::parse_dmidecode_memory(run.output); !rows.empty()) {
+        out.rows = std::move(rows);
+        out.rung = kRungDmidecode;
+        return out;
+    } else {
+        out.skipped.push_back({kRungDmidecode, std::string{kSkipNoDimmRows}});
+    }
+    const auto text = meminfo_fn();
+    if (const auto mb = text ? parse_meminfo_total_mb(*text) : std::nullopt) {
+        out.rows.push_back(std::format("dimm|total|{}|unknown|0|-|-|-", *mb));
+        out.rung = kRungMeminfo;
+    } else {
+        out.skipped.push_back({kRungMeminfo, std::string{kSkipTotalUnread}});
+    }
+    return out;
+}
+
+struct CpuLadder {
+    std::vector<std::string> rows;
+    std::vector<Skip> skipped;
+};
+
+/// The Linux `processors` rows. The SMBIOS table is read once, and only when /proc/cpuinfo gave a
+/// package; the socket column is filled when the table's type 4 list agrees with the packages, else
+/// it is '-' and the skip names why.
+[[nodiscard]] inline CpuLadder
+cpu_rows_linux(std::string_view cpuinfo, const yuzu::hardware::linuxutil::ReadFileFn& read_file,
+               const std::function<std::optional<TableRead>()>& table_fn) {
+    CpuLadder out;
+    std::vector<std::string> sockets;
+    const std::size_t packages = yuzu::hardware::linuxutil::parse_cpuinfo(cpuinfo).size();
+    if (packages != 0) {
+        if (const auto table = table_fn()) {
+            sockets = socket_designations(table->table, packages);
+            if (sockets.empty())
+                out.skipped.push_back({kRungTable, std::string{kSkipSocketsUnmatched}});
+        } else {
+            out.skipped.push_back({kRungTable, std::string{kSkipTableUnread}});
+        }
+    }
+    out.rows = yuzu::hardware::linuxutil::build_cpu_rows(cpuinfo, read_file, sockets);
     return out;
 }
 
@@ -320,6 +471,8 @@ struct SwapParse {
     using S = SysRead::Status;
     if (file.status == S::absent)
         return est::Report::failure(est::Outcome::unavailable, std::string{kTokSwapAbsent});
+    if (file.status == S::denied)
+        return est::Report::failure(est::Outcome::denied, std::string{kTokSwapDenied});
     if (file.status != S::ok)
         return est::Report::failure(est::Outcome::unavailable, std::string{kTokSwapReadFailed});
     const auto p = parse_proc_swaps(file.data);

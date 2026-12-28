@@ -22,6 +22,7 @@
 #include "virtualization_runtime_parsers.hpp"
 
 #include <constraint_accumulator.hpp>
+#include <network_fstype.hpp>
 #include <yuzu/plugin.hpp>
 #include <yuzu/string_utils.hpp>
 
@@ -186,7 +187,7 @@ struct RuntimeFs {
 /// Fills the facts of the data-root guard from the shell's one read of the network mounts. `mounts` is the shared reader's
 /// whole answer (agents/shared/mount_table_read.hpp, whole_mounts): nullopt for a table that could not be had in full or has a
 /// row the parser cannot take, which sets `mountinfo_unreadable` and leaves no mount, so the posture carries the
-/// `mountinfo:unreadable` token and the data roots are stat'd anyway. The shell and the unit test both call it.
+/// `mountinfo:unreadable` token and no data root is stat'd. The shell and the unit test both call it.
 inline void set_network_mounts(RuntimeFs& fs, std::optional<std::vector<std::string>> mounts) {
     fs.mountinfo_unreadable = !mounts;
     fs.network_mounts = std::move(mounts).value_or(std::vector<std::string>{});
@@ -296,16 +297,13 @@ inline Posture runtime_posture_linux(const RuntimeFs& fs, const Transport& trans
         if (d.config_field == "absent" && config_unreadable)
             d.config_field = "unreadable";
 
-        // The data root: stat'd only when it is not on, under or containing a network mount (a
-        // stat on a dead network mount has no deadline). A skipped root reads absent.
+        // The data root: stat'd only when the mount table was read whole and the root is not on, under or containing
+        // a network mount (a stat on a dead network mount has no deadline). A skipped or unguarded root reads absent.
         const std::string root{spec.data_root};
-        bool on_network = false;
-        for (const auto& m : fs.network_mounts)
-            if (path_touches_mount(root, m)) {
-                on_network = true;
-                break;
-            }
-        if (on_network) {
+        const bool on_network = yuzu::shared::touches_network_mount(root, fs.network_mounts);
+        if (fs.mountinfo_unreadable) {
+            // no guard to judge the root by: it is not stat'd, and the token above says why
+        } else if (on_network) {
             acc.add_failure(rt_token(d.name + ":network_fs_skipped"));
         } else {
             const StatResult st = fs.stat(root);

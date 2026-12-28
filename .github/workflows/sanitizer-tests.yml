@@ -203,7 +203,7 @@ jobs:
         run: ccache -z
 
       - name: Setup vcpkg
-        uses: lukka/run-vcpkg@b1a0dd252f06b9e25b3c022a9a03bd7a427fb6a2 # v11.6
+        uses: lukka/run-vcpkg@c44e6faf1a63061f4191a7cca2814d3873963165 # v11.7
         with:
           vcpkgDirectory: '${{ github.workspace }}/vcpkg'
           vcpkgGitCommitId: '${{ env.VCPKG_COMMIT }}'
@@ -281,6 +281,7 @@ jobs:
             build-linux-asan/meson-logs/testlog.junit.xml
             build-linux-asan/meson-logs/testlog.txt
           if-no-files-found: warn
+          retention-days: 7
 
   tsan:
     name: "Sanitizers (TSan)"
@@ -366,7 +367,7 @@ jobs:
         run: ccache -z
 
       - name: Setup vcpkg
-        uses: lukka/run-vcpkg@b1a0dd252f06b9e25b3c022a9a03bd7a427fb6a2 # v11.6
+        uses: lukka/run-vcpkg@c44e6faf1a63061f4191a7cca2814d3873963165 # v11.7
         with:
           vcpkgDirectory: '${{ github.workspace }}/vcpkg'
           vcpkgGitCommitId: '${{ env.VCPKG_COMMIT }}'
@@ -453,3 +454,4 @@ jobs:
             build-linux-tsan/meson-logs/testlog.junit.xml
             build-linux-tsan/meson-logs/testlog.txt
           if-no-files-found: warn
+          retention-days: 7

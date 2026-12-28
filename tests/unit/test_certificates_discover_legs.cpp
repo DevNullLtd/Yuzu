@@ -360,7 +360,7 @@ TEST_CASE("discover file leg: an entry created below the resume point between tw
     write_file(root / "b.pem", pem("CERTIFICATE", a));
     write_file(root / "d.pem", pem("CERTIFICATE", b));
     const auto read = cd::file_reader(root_of(root), real_leg());
-    cd::Chunk first = read("", 256, 1u << 24);
+    cd::Chunk first = read("", 1, 1u << 24); // one file: the batch ends at the walker's own position after it
     REQUIRE(first.ok);
     REQUIRE(first.items.size() == 1);
     CHECK(fs::path(first.items[0].occ.store_or_path).filename() == "b.pem");
@@ -584,6 +584,484 @@ TEST_CASE("discover file leg: a record-capped DER certificate file is delivered,
     CHECK(cap_bytes > 0);
 }
 
+// ---- an object over 4 MiB in a file is delivered in pieces ----
+
+namespace {
+
+/// A certificate of exactly `target` bytes: one unknown extension grown to fit.
+std::string grown_cert_of(std::size_t target) {
+    std::size_t n = target - 400;
+    for (int i = 0; i < 8; ++i) {
+        const corpus::Bytes b = corpus::synthetic_cert(
+            corpus::tlv(0x30, corpus::cat({corpus::oid_of({0x55, 0x1D, 0x63}), corpus::tlv(0x04, corpus::Bytes(n, 0x5a))})));
+        if (b.size() == target)
+            return std::string(b.begin(), b.end());
+        n = n + target - b.size();
+    }
+    FAIL("no extension size gives the certificate size");
+    return {};
+}
+
+/// A key (a PKCS#8 shape) of `target` bytes: an opening that does not read as a certificate.
+std::string grown_key_of(std::size_t target) {
+    const corpus::Bytes k = corpus::tlv(0x30, corpus::cat({corpus::tlv(0x02, corpus::Bytes{0}),
+                                                            corpus::tlv(0x30, corpus::oid_of({0x2B, 0x65, 0x70})),
+                                                            corpus::tlv(0x04, corpus::Bytes(target - 40, 0x33))}));
+    return std::string(k.begin(), k.end());
+}
+
+/// A file reader over the real leg that counts the reads of a file from its start (one read of a file is one such call)
+/// and the most item bytes one chunk held.
+struct Spied {
+    cd::ReadFn read;
+    std::shared_ptr<std::size_t> file_reads = std::make_shared<std::size_t>(0);
+    std::shared_ptr<std::size_t> widest_chunk = std::make_shared<std::size_t>(0);
+};
+
+Spied spied_reader(const fs::path& root) {
+    cd::FileLeg leg = real_leg();
+    Spied out;
+    leg.read_chunk = [inner = std::move(leg.read_chunk), reads = out.file_reads](const std::string& path, std::uint64_t offset,
+                                                                                std::size_t max_bytes) {
+        if (offset == 0)
+            ++*reads;
+        return inner(path, offset, max_bytes);
+    };
+    out.read = [inner = cd::file_reader(root_of(root), std::move(leg)), widest = out.widest_chunk](
+                   const std::string& position, std::size_t max_items, std::size_t max_bytes) {
+        cd::Chunk c = inner(position, max_items, max_bytes);
+        std::size_t bytes = 0;
+        for (const auto& i : c.items)
+            bytes += i.bytes.size();
+        *widest = (std::max)(*widest, bytes);
+        return c;
+    };
+    return out;
+}
+
+/// The bytes of the pieces of `id`, in the order walked, and whether their offsets are the ones a walk of pieces gives.
+struct Assembly {
+    std::string bytes;
+    std::size_t pieces = 0;
+    bool offsets_in_order = true;
+    std::uint64_t total = 0;
+};
+
+Assembly assembly_of(const Walked& walked, const std::string& id) {
+    Assembly a;
+    for (const auto& item : walked.items) {
+        if (item.id != id)
+            continue;
+        a.offsets_in_order = a.offsets_in_order && item.piece_offset == a.bytes.size();
+        a.bytes.append(reinterpret_cast<const char*>(item.bytes.data()), item.bytes.size());
+        a.total = item.der_len;
+        ++a.pieces;
+    }
+    return a;
+}
+
+std::size_t items_of(const Walked& walked, const std::string& id) {
+    return static_cast<std::size_t>(std::ranges::count_if(walked.items, [&](const cd::Item& i) { return i.id == id; }));
+}
+
+bool has_gap(const std::vector<cd::SourceStatus>& gaps, std::string_view reason, std::string_view at) {
+    return std::ranges::any_of(gaps, [&](const cd::SourceStatus& g) { return g.reason.view() == reason && g.at == at; });
+}
+
+} // namespace
+
+TEST_CASE("discover file leg: a DER certificate file over 4 MiB is delivered in pieces, one read of the file for each",
+          "[certificates_discover_legs][pieces][pieces_heavy]") {
+    const std::string whole = grown_cert_of(5u << 20);
+    yuzu::test::TempDir tmp("yuzu_test_certdiscover_");
+    fs::create_directories(tmp.path / "certs");
+    const fs::path root = fs::canonical(tmp.path / "certs");
+    write_file(root / "big.der", whole);
+    const std::string id = object_id_of(whole);
+
+    const Spied spy = spied_reader(root);
+    const Walked walked = walk_all(spy.read);
+    REQUIRE(walked.failures.empty());
+    const Assembly a = assembly_of(walked, id);
+    REQUIRE(walked.items.size() == 2);
+    CHECK(a.pieces == 2);
+    CHECK(a.offsets_in_order);
+    CHECK(a.total == whole.size());
+    CHECK((a.bytes == whole)); // parenthesised: a failed compare of megabytes is never printed
+    CHECK(walked.items[0].piece_offset == 0);
+    CHECK(walked.items[1].piece_offset == sc::kPieceBytes);
+    for (const auto& item : walked.items) {
+        CHECK(item.pieced());
+        CHECK(item.bytes.size() <= sc::kPieceBytes);
+    }
+    CHECK(walked.items[1].last_piece());
+    CHECK_FALSE(walked.items[0].last_piece());
+    CHECK(walked.gaps.empty());
+    CHECK(*spy.file_reads == 2);                    // the file is read from its start once for each piece, never for the walk after the last
+    CHECK(*spy.widest_chunk <= cd::kChunkBytes);    // and a piece is a chunk of its own
+    CHECK(*spy.widest_chunk == sc::kPieceBytes);
+}
+
+TEST_CASE("discover file leg: the same position twice gives the same piece", "[certificates_discover_legs][pieces][pieces_heavy]") {
+    const std::string whole = grown_cert_of(5u << 20);
+    yuzu::test::TempDir tmp("yuzu_test_certdiscover_");
+    fs::create_directories(tmp.path / "certs");
+    const fs::path root = fs::canonical(tmp.path / "certs");
+    write_file(root / "big.der", whole);
+    const auto read = cd::file_reader(root_of(root), real_leg());
+    const cd::Chunk first = read("", 256, 1u << 24);
+    REQUIRE(first.ok);
+    REQUIRE(first.items.size() == 1);
+    REQUIRE_FALSE(first.finished);
+    const cd::Chunk once = read(first.end_position, 256, 1u << 24);
+    const cd::Chunk twice = read(first.end_position, 256, 1u << 24);
+    REQUIRE(once.items.size() == 1);
+    REQUIRE(twice.items.size() == 1);
+    CHECK(once.items[0].piece_offset == sc::kPieceBytes);
+    CHECK(twice.items[0].piece_offset == once.items[0].piece_offset);
+    CHECK((twice.items[0].bytes == once.items[0].bytes));
+    CHECK(twice.end_position == once.end_position);
+    CHECK(once.items[0].position_before == first.end_position); // the piece names the place it was read from
+}
+
+TEST_CASE("discover file leg: an oversize PEM block among others is delivered in pieces between its whole neighbours",
+          "[certificates_discover_legs][pieces][pieces_heavy]") {
+    const std::string big = grown_cert_of(5u << 20);
+    const std::string a = raw_of(corpus::kEd25519Hex), b = raw_of(corpus::kEcCaHex);
+    yuzu::test::TempDir tmp("yuzu_test_certdiscover_");
+    fs::create_directories(tmp.path / "certs");
+    const fs::path root = fs::canonical(tmp.path / "certs");
+    write_file(root / "a_before.pem", pem("CERTIFICATE", a));
+    write_file(root / "bundle.pem", pem("CERTIFICATE", a) + "text between\n" + pem("CERTIFICATE", big) + pem("CERTIFICATE", b));
+    write_file(root / "z_after.pem", pem("CERTIFICATE", b));
+
+    const Spied spy = spied_reader(root);
+    const Walked walked = walk_all(spy.read);
+    REQUIRE(walked.failures.empty());
+    CHECK(walked.gaps.empty());
+    const Assembly pieces = assembly_of(walked, object_id_of(big));
+    CHECK(pieces.pieces == 2);
+    CHECK(pieces.offsets_in_order);
+    CHECK(pieces.total == big.size());
+    CHECK((pieces.bytes == big)); // decoded from the text, byte for byte
+    // each neighbour is delivered once from its own file, and once more where the bundle holds it
+    CHECK(items_of(walked, object_id_of(a)) == 2);
+    CHECK(items_of(walked, object_id_of(b)) == 2);
+    // the order of the walk: the file before, the bundle (block, the pieces, block), the file after
+    std::vector<std::string> order;
+    for (const auto& item : walked.items)
+        order.push_back(fs::path(item.occ.store_or_path).filename().string() + ":" + (item.id == object_id_of(big) ? "big" : item.id == object_id_of(a) ? "a" : "b") +
+                        (item.pieced() ? "@" + std::to_string(item.piece_offset) : ""));
+    const std::vector<std::string> expected = {"a_before.pem:a", "bundle.pem:a", "bundle.pem:big@0",
+                                               "bundle.pem:big@" + std::to_string(sc::kPieceBytes), "bundle.pem:b", "z_after.pem:b"};
+    CHECK(order == expected);
+    CHECK(*spy.widest_chunk <= cd::kChunkBytes);
+}
+
+TEST_CASE("discover file leg: a CERTIFICATE block over 4 MiB whose opening is a key gives no item and a gap, its neighbours are delivered",
+          "[certificates_discover_legs][pieces][pieces_heavy]") {
+    const std::string key = grown_key_of(5u << 20);
+    const std::string a = raw_of(corpus::kEd25519Hex), b = raw_of(corpus::kEcCaHex);
+    yuzu::test::TempDir tmp("yuzu_test_certdiscover_");
+    fs::create_directories(tmp.path / "certs");
+    const fs::path root = fs::canonical(tmp.path / "certs");
+    const std::string path = (root / "bundle.pem").string();
+    write_file(root / "bundle.pem", pem("CERTIFICATE", a) + pem("CERTIFICATE", key) + pem("CERTIFICATE", b));
+
+    const Walked walked = walk_all(spied_reader(root).read);
+    REQUIRE(walked.failures.empty());
+    CHECK(items_of(walked, object_id_of(key)) == 0); // not a byte of it, not its identity
+    for (const auto& item : walked.items)
+        CHECK(item.bytes.size() < 4096);
+    CHECK(items_of(walked, object_id_of(a)) == 1);
+    CHECK(items_of(walked, object_id_of(b)) == 1);
+    CHECK(has_gap(walked.gaps, "unreadable_file", path));
+}
+
+TEST_CASE("discover file leg: an object over 4 MiB of a kind that is not pieced is an item with over_object_bound and no bytes, never a gap",
+          "[certificates_discover_legs][pieces][pieces_heavy]") {
+    // the smallest size over the bound, read by a parser that offers the file as one OpenPGP object
+    const std::string whole(sc::kMaxObjectBytes + 1, 'p');
+    yuzu::test::TempDir tmp("yuzu_test_certdiscover_");
+    fs::create_directories(tmp.path / "certs");
+    const fs::path root = fs::canonical(tmp.path / "certs");
+    write_file(root / "ring.pgp", whole);
+    cd::FileRoot r = root_of(root);
+    r.parse = [](const std::string&, std::string_view bytes, sc::Budget&) {
+        cd::ParsedFile parsed;
+        cd::FileObject o;
+        o.kind = sc::Kind::openpgp;
+        cd::assign_der(o, bytes);
+        parsed.objects.push_back(std::move(o));
+        return parsed;
+    };
+    const Walked walked = walk_all(cd::file_reader(std::move(r), real_leg()));
+    REQUIRE(walked.failures.empty());
+    REQUIRE(walked.items.size() == 1);
+    CHECK(walked.items[0].over_object_bound);
+    CHECK(walked.items[0].bytes.size() == 0); // not a byte of it
+    CHECK(walked.items[0].der_len == whole.size());
+    CHECK(walked.items[0].id == object_id_of(whole));
+    CHECK(walked.gaps.empty()); // the object bound stands for it: no unreadable_file
+}
+
+TEST_CASE("discover file leg: a batch holds the property values of its files, and ends at a file boundary once the bytes and values reach the cap",
+          "[certificates_discover_legs][pieces][pieces_heavy]") {
+    // six files of one small certificate each and a 1 MiB property: the bytes alone are a few hundred, the values are 6 MiB
+    const std::string small = raw_of(corpus::kEd25519Hex);
+    yuzu::test::TempDir tmp("yuzu_test_certdiscover_");
+    fs::create_directories(tmp.path / "certs");
+    const fs::path root = fs::canonical(tmp.path / "certs");
+    for (int i = 0; i < 6; ++i)
+        write_file(root / ("f" + std::to_string(i) + ".der"), small);
+    constexpr std::size_t kValue = 1u << 20;
+    const auto reader = [&] {
+        cd::FileRoot r = root_of(root);
+        r.parse = [&small](const std::string&, std::string_view bytes, sc::Budget&) {
+            cd::ParsedFile parsed;
+            cd::FileObject o;
+            cd::assign_der(o, bytes);
+            o.props.push_back({"test.long", sc::FieldType::text, std::string(kValue, 'v'), kValue, false, false});
+            parsed.objects.push_back(std::move(o));
+            return parsed;
+        };
+        return cd::file_reader(std::move(r), real_leg());
+    };
+    // 2.5 MiB: the third file is the one that takes the batch over it, and the batch ends after it
+    const cd::Chunk first = reader()("", 256, 5u << 19);
+    REQUIRE(first.ok);
+    CHECK(first.items.size() == 3);
+    CHECK_FALSE(first.finished);
+    for (const cd::Item& item : first.items)
+        CHECK(item.bytes.size() < 1024); // the bytes alone would never have ended it
+    // a cap past everything the six files hold delivers them in the one read (the control)
+    const cd::Chunk all = reader()("", 256, 1u << 24);
+    REQUIRE(all.ok);
+    CHECK(all.items.size() == 6);
+    CHECK(all.finished);
+}
+
+TEST_CASE("discover file leg: a DER file over 4 MiB that is a key is no certificate file at all",
+          "[certificates_discover_legs][pieces][pieces_heavy]") {
+    yuzu::test::TempDir tmp("yuzu_test_certdiscover_");
+    fs::create_directories(tmp.path / "certs");
+    const fs::path root = fs::canonical(tmp.path / "certs");
+    write_file(root / "key.der", grown_key_of(5u << 20));
+    const Walked walked = walk_all(spied_reader(root).read);
+    CHECK(walked.items.empty());
+    CHECK(walked.gaps.empty());
+}
+
+TEST_CASE("discover file leg: a file rewritten between two pieces restarts from its start with a changed gap that names it",
+          "[certificates_discover_legs][pieces][pieces_heavy]") {
+    const std::string big = grown_cert_of(5u << 20);
+    const std::string a = raw_of(corpus::kEd25519Hex);
+    yuzu::test::TempDir tmp("yuzu_test_certdiscover_");
+    fs::create_directories(tmp.path / "certs");
+    const fs::path root = fs::canonical(tmp.path / "certs");
+    const std::string path = (root / "bundle.pem").string();
+    write_file(root / "bundle.pem", pem("CERTIFICATE", a) + pem("CERTIFICATE", big));
+    const auto read = cd::file_reader(root_of(root), real_leg());
+    const cd::Chunk first = read("", 256, 1u << 24);
+    REQUIRE(first.ok);
+    REQUIRE(first.items.size() == 2); // the block before, then the first piece
+    REQUIRE(first.items[1].pieced());
+    CHECK(first.items[1].piece_offset == 0);
+    REQUIRE_FALSE(first.finished);
+
+    // control: the file as it was gives the second piece, and no gap
+    const cd::Chunk same = read(first.end_position, 256, 1u << 24);
+    REQUIRE(same.items.size() == 1);
+    CHECK(same.items[0].piece_offset == sc::kPieceBytes);
+    CHECK_FALSE(same.restarted);
+    CHECK(same.gaps.empty());
+
+    // the file is rewritten after the first piece was delivered: its stamp moved
+    write_file(root / "bundle.pem", pem("CERTIFICATE", a) + pem("CERTIFICATE", big) + "# touched\n");
+    const cd::Chunk after = read(first.end_position, 256, 1u << 24);
+    REQUIRE(after.ok);
+    CHECK(after.restarted);
+    CHECK(has_gap(after.gaps, "changed", path));
+    REQUIRE(after.items.size() == 2); // from the start of the file
+    CHECK(after.items[0].id == object_id_of(a));
+    CHECK(after.items[1].id == object_id_of(big));
+    CHECK(after.items[1].piece_offset == 0); // never the second piece of the file the first read saw
+}
+
+TEST_CASE("discover file leg: a file that is a different size by the time its pieces are asked for is read from its start",
+          "[certificates_discover_legs][pieces][pieces_heavy]") {
+    // the same walk as above, with the count of objects (not the size of the file) the thing that moved
+    const std::string big = grown_cert_of(5u << 20);
+    const std::string a = raw_of(corpus::kEd25519Hex);
+    yuzu::test::TempDir tmp("yuzu_test_certdiscover_");
+    fs::create_directories(tmp.path / "certs");
+    const fs::path root = fs::canonical(tmp.path / "certs");
+    const std::string path = (root / "bundle.pem").string();
+    write_file(root / "bundle.pem", pem("CERTIFICATE", big));
+    const auto read = cd::file_reader(root_of(root), real_leg());
+    const cd::Chunk first = read("", 256, 1u << 24);
+    REQUIRE(first.items.size() == 1);
+    // one more block after it, the file otherwise the same bytes: the position's count of objects does not match the file
+    write_file(root / "bundle.pem", pem("CERTIFICATE", big) + pem("CERTIFICATE", a));
+    const cd::Chunk after = read(first.end_position, 256, 1u << 24);
+    CHECK(after.restarted);
+    CHECK(has_gap(after.gaps, "changed", path));
+    REQUIRE_FALSE(after.items.empty());
+    CHECK(after.items[0].piece_offset == 0);
+}
+
+namespace {
+
+/// `end` (a position a read of a file ended at) with the object it names and the byte offset into it replaced, the stamp and
+/// the count of objects kept: a position that says the file is the one it was made at, and names another object, or an offset
+/// past the one it holds. The file is as it was and so its stamp is, as it is when two files of one size and time swap.
+std::string forged_position(const std::string& end, std::size_t skip, std::size_t piece_offset) {
+    auto pos = cd::detail::decode_file_pos(end);
+    REQUIRE(pos.has_value());
+    pos->skip = skip;
+    pos->piece = piece_offset;
+    return cd::detail::encode_file_pos(*pos);
+}
+
+} // namespace
+
+TEST_CASE("discover file leg: a piece offset past the end of the object at the position restarts the file, never a copy past the object",
+          "[certificates_discover_legs][pieces][pieces_heavy]") {
+    const std::string big = grown_cert_of(sc::kMaxObjectBytes + 1);
+    yuzu::test::TempDir tmp("yuzu_test_certdiscover_");
+    fs::create_directories(tmp.path / "certs");
+    const fs::path root = fs::canonical(tmp.path / "certs");
+    const std::string path = (root / "big.der").string();
+    write_file(root / "big.der", big);
+    const auto read = cd::file_reader(root_of(root), real_leg());
+    const cd::Chunk first = read("", 256, 1u << 24);
+    REQUIRE(first.items.size() == 1);
+    REQUIRE_FALSE(first.finished);
+
+    // control: the position as it was gives the rest of the object
+    const cd::Chunk rest = read(first.end_position, 256, 1u << 24);
+    REQUIRE(rest.items.size() == 1);
+    CHECK(rest.items[0].piece_offset == sc::kPieceBytes);
+    CHECK_FALSE(rest.restarted);
+
+    // the same stamp and count, an offset that is past the end of the object that is there
+    const cd::Chunk past = read(forged_position(first.end_position, 0, 2 * sc::kPieceBytes), 256, 1u << 24);
+    REQUIRE(past.ok);
+    CHECK(past.restarted);
+    CHECK(has_gap(past.gaps, "changed", path));
+    REQUIRE(past.items.size() == 1); // from the start of the file
+    CHECK(past.items[0].id == object_id_of(big));
+    CHECK(past.items[0].piece_offset == 0);
+}
+
+TEST_CASE("discover file leg: a piece offset is applied to the object at the position's skip and to no later object",
+          "[certificates_discover_legs][pieces][pieces_heavy]") {
+    // the position names the small certificate and an offset into it: the pieced object after it is not that object
+    const std::string big = grown_cert_of(sc::kMaxObjectBytes + 1);
+    const std::string a = raw_of(corpus::kEd25519Hex);
+    yuzu::test::TempDir tmp("yuzu_test_certdiscover_");
+    fs::create_directories(tmp.path / "certs");
+    const fs::path root = fs::canonical(tmp.path / "certs");
+    const std::string path = (root / "bundle.pem").string();
+    write_file(root / "bundle.pem", pem("CERTIFICATE", a) + pem("CERTIFICATE", big));
+    const auto read = cd::file_reader(root_of(root), real_leg());
+    const cd::Chunk first = read("", 256, 1u << 24);
+    REQUIRE(first.items.size() == 2); // the small certificate, then the first piece of the big one
+    REQUIRE_FALSE(first.finished);
+
+    // control: the position as it was gives the rest of the big one, as its second piece
+    const cd::Chunk rest = read(first.end_position, 256, 1u << 24);
+    REQUIRE(rest.items.size() == 1);
+    CHECK(rest.items[0].id == object_id_of(big));
+    CHECK(rest.items[0].piece_offset == sc::kPieceBytes);
+    CHECK_FALSE(rest.restarted);
+
+    const cd::Chunk swapped = read(forged_position(first.end_position, 0, sc::kPieceBytes), 256, 1u << 24);
+    REQUIRE(swapped.ok);
+    CHECK(swapped.restarted);
+    CHECK(has_gap(swapped.gaps, "changed", path));
+    REQUIRE(swapped.items.size() == 2); // from the start of the file: the small certificate, then the big one's first piece
+    CHECK(swapped.items[0].id == object_id_of(a));
+    CHECK(swapped.items[0].piece_offset == 0);
+    CHECK(swapped.items[1].id == object_id_of(big));
+    CHECK(swapped.items[1].piece_offset == 0); // never a later piece of it without its first
+}
+
+TEST_CASE("discover file leg: a piece offset into an object whose opening is no certificate restarts the file and delivers none of it",
+          "[certificates_discover_legs][pieces][pieces_heavy]") {
+    // the object at the position is over the bound and its opening is a key: no piece of it is offered at any offset
+    const std::string key = grown_key_of(sc::kMaxObjectBytes + 64); // the key's own framing is a few dozen bytes
+    REQUIRE(key.size() > sc::kMaxObjectBytes);
+    yuzu::test::TempDir tmp("yuzu_test_certdiscover_");
+    fs::create_directories(tmp.path / "certs");
+    const fs::path root = fs::canonical(tmp.path / "certs");
+    const std::string path = (root / "key.pem").string();
+    write_file(root / "key.pem", pem("CERTIFICATE", key));
+    const auto leg = real_leg();
+    const auto stamp = leg.read_chunk(path, 0, 1).stamp; // the file is as it is: the stamp a position of it carries
+    cd::detail::FilePos pos{};
+    pos.skip = 0;
+    pos.stamp = stamp;
+    pos.count = 1;
+    pos.piece = sc::kPieceBytes;
+    const auto read = cd::file_reader(root_of(root), real_leg());
+    const cd::Chunk chunk = read(cd::detail::encode_file_pos(pos), 256, 1u << 24);
+    REQUIRE(chunk.ok);
+    CHECK(chunk.restarted);
+    CHECK(has_gap(chunk.gaps, "changed", path));
+    CHECK(has_gap(chunk.gaps, "unreadable_file", path)); // read from its start, the opening is ruled and refused
+    CHECK(chunk.items.empty());                           // no byte of the key at any offset
+}
+
+TEST_CASE("discover file leg: a DER file up to the 16 MiB window is pieced, one octet more is a walk_budget gap with nothing delivered",
+          "[certificates_discover_legs][pieces][pieces_heavy]") {
+    yuzu::test::TempDir tmp("yuzu_test_certdiscover_");
+    fs::create_directories(tmp.path / "certs");
+    const fs::path root = fs::canonical(tmp.path / "certs");
+    const std::string path = (root / "ceiling.der").string();
+    // one octet under the window: the read reaches the end of the file, so nothing about it is partial
+    const std::string under = grown_cert_of(sc::kMaxPiecedObjectBytes - 1);
+    write_file(root / "ceiling.der", under);
+    const Walked below = walk_all(spied_reader(root).read);
+    REQUIRE(below.failures.empty());
+    const Assembly most = assembly_of(below, object_id_of(under));
+    CHECK(most.pieces == 5); // 16 MiB less one octet, in pieces of 4080 KiB
+    CHECK(most.offsets_in_order);
+    CHECK((most.bytes == under));
+    CHECK(below.gaps.empty());
+
+    // exactly the window: the object is whole and pieced, but a read that spent its window has not seen the end of the file
+    const std::string ceiling = grown_cert_of(sc::kMaxPiecedObjectBytes);
+    write_file(root / "ceiling.der", ceiling);
+    const Walked at = walk_all(spied_reader(root).read);
+    REQUIRE(at.failures.empty());
+    const Assembly all = assembly_of(at, object_id_of(ceiling));
+    CHECK(all.pieces == 5);
+    CHECK((all.bytes == ceiling));
+    CHECK(has_gap(at.gaps, "walk_budget", path));
+
+    const std::string over = grown_cert_of(sc::kMaxPiecedObjectBytes + 1);
+    write_file(root / "ceiling.der", over);
+    const Walked past = walk_all(spied_reader(root).read);
+    CHECK(past.items.empty()); // the window ends inside the certificate: what was read is not one
+    CHECK(has_gap(past.gaps, "walk_budget", path));
+}
+
+TEST_CASE("discover file leg: a PEM block over 16 MiB is not pieced, its neighbours still are delivered",
+          "[certificates_discover_legs][pieces][pieces_heavy]") {
+    // the framing budget ends at 16 MiB of decoded octets: the block cuts the scan, the blocks before it are delivered
+    const std::string a = raw_of(corpus::kEd25519Hex);
+    yuzu::test::TempDir tmp("yuzu_test_certdiscover_");
+    fs::create_directories(tmp.path / "certs");
+    const fs::path root = fs::canonical(tmp.path / "certs");
+    write_file(root / "bundle.pem", pem("CERTIFICATE", a) + pem("CERTIFICATE", std::string(sc::kMaxPiecedObjectBytes + 3, 'q')));
+    const Walked walked = walk_all(spied_reader(root).read);
+    REQUIRE(walked.failures.empty());
+    CHECK(items_of(walked, object_id_of(a)) == 1);
+    CHECK(walked.items.size() == 1);
+    CHECK_FALSE(walked.gaps.empty()); // partial: never a clean sweep
+}
+
 TEST_CASE("discover file leg: the POSIX leg's page listing is interrupted by the stop it is handed, and lists whole without one",
           "[certificates_discover_legs]") {
     yuzu::test::TempDir tmp("yuzu_test_certpagestop_");
@@ -605,6 +1083,78 @@ TEST_CASE("discover file leg: the POSIX leg's page listing is interrupted by the
         names.push_back(e.name);
     std::ranges::sort(names);
     CHECK(names == std::vector<std::string>{"a.pem", "b.pem", "c.pem"});
+}
+
+TEST_CASE("walk file leg: the held leg continues the directory pass a slice cut, and the reader counts the asks that moved it",
+          "[certificates_discover_legs][kept_pass]") {
+    // Real files, because this is the one proof that the held POSIX leg continues a kept directory pass and answers the new
+    // call's stop hook across the pass's own ask boundary, which a fake page listing cannot show (the fake-leg tests cover
+    // the driver's rules). 2,100 names: the pass asks its stop hook before the first name and then every 1,024 names, so a
+    // hook that turns true at the third ask cuts it after 2,048 names, and a call that continues the pass asks no more
+    // (names 2,049 to 2,100); fewer names do not reach the third ask. The directory is a yuzu_test_ TempDir, one small file
+    // for each name.
+    const std::string certificate = "-----BEGIN CERTIFICATE-----\nY2VydGlmaWNhdGU=\n-----END CERTIFICATE-----\n";
+    yuzu::test::TempDir tmp("yuzu_test_certkeptpass_");
+    for (int i = 0; i < 2100; ++i)
+        write_file(tmp.path / "certs" / ("f" + std::to_string(10000 + i) + ".pem"), certificate);
+    const std::string root = fs::canonical(tmp.path / "certs").string();
+    cd::walk_held_leg().drop();
+    std::size_t page_asks = 0; // asks of the walker's hook that reached the pass, in the call being made
+    std::size_t cut_at = 3;
+    bool in_page = false;
+    cd::FileLeg leg = cd::make_held_posix_file_leg(root, {}, {}, [&] { return in_page && page_asks >= cut_at; });
+    REQUIRE(leg.keeps_pass); // the held leg continues the pass it was cut in
+    const auto page = leg.fs.list_page;
+    leg.fs.list_page = [&, page](const std::string& dir, const cd::fsw::ListFloor& floor, std::size_t cap,
+                                 const std::function<bool()>& stop) {
+        in_page = true;
+        const std::function<bool()> asked = [&] {
+            ++page_asks;
+            return stop && stop();
+        };
+        auto result = page(dir, floor, cap, asked);
+        in_page = false;
+        return result;
+    };
+    cd::FileRoot file_root;
+    file_root.id = "test:" + root;
+    file_root.kind = "file";
+    file_root.root = root;
+    file_root.store_id = root;
+    file_root.paged_dirs = true;
+    file_root.parse = [](const std::string& name, std::string_view bytes, sc::Budget& budget) { return cd::parse_cert_file(name, bytes, budget); };
+    const cd::Chunk first = cd::file_reader(file_root, leg)("", 256, 1u << 24);
+    CHECK(page_asks == 3);
+    REQUIRE(first.ok);
+    CHECK_FALSE(first.finished);
+    const auto at = cd::detail::decode_file_pos(first.end_position);
+    REQUIRE(at.has_value());
+    CHECK(at->passes == 1); // the pass moved: no try, the pass count is one
+    CHECK(at->tries == 0);
+    // the next call continues the kept pass: its hook is asked for names no earlier call asked at, here none
+    cut_at = 1'000'000;
+    page_asks = 0;
+    const cd::Chunk second = cd::file_reader(file_root, leg)(first.end_position, 256, 1u << 24);
+    CHECK(page_asks == 0); // a pass read again from its start would ask three times
+    REQUIRE(second.ok);
+    // the directory is read to its end: every file once, and no gap of a stall or a restart
+    std::size_t delivered = first.items.size() + second.items.size();
+    std::vector<cd::SourceStatus> gaps = first.gaps;
+    gaps.insert(gaps.end(), second.gaps.begin(), second.gaps.end());
+    bool finished = second.finished;
+    std::string position = second.end_position;
+    for (int reads = 0; !finished && reads < 20; ++reads) {
+        const cd::Chunk next = cd::file_reader(file_root, leg)(position, 256, 1u << 24);
+        REQUIRE(next.ok);
+        delivered += next.items.size();
+        gaps.insert(gaps.end(), next.gaps.begin(), next.gaps.end());
+        finished = next.finished;
+        position = next.end_position;
+    }
+    CHECK(finished);
+    CHECK(delivered == 2100);
+    CHECK(gaps.empty()); // no no_progress and no walk_budget
+    cd::walk_held_leg().drop();
 }
 
 TEST_CASE("walk file leg: a folded network mount of the unit is a mount the held leg never opens, one it was not given is a directory",
@@ -959,6 +1509,35 @@ TEST_CASE("discover links: links past the walker's bound are one more gap with n
     CHECK(chunk.gaps[0].at.empty());
 }
 
+TEST_CASE("discover p11-kit parser: a label over 64 KiB is kept whole, and the object's long values stop at the ceiling",
+          "[certificates_discover_legs][p11kit][props]") {
+    const std::string der = raw_of(corpus::kEd25519Hex);
+    const auto stanza = [&](const std::string& label, const std::string& server) {
+        return "[p11-kit-object-v1]\nlabel: \"" + label + "\"\nnss-server-distrust-after: \"" + server + "\"\n" +
+               pem("CERTIFICATE", der) + "\n";
+    };
+    const auto prop = [](const yuzu::certificates_p11kit::Object& o, std::string_view key) -> const sc::Prop* {
+        const auto it = std::ranges::find_if(o.props, [&](const sc::Prop& p) { return p.key == key; });
+        return it == o.props.end() ? nullptr : &*it;
+    };
+    // 64 KiB is inline; one octet more is kept whole as raw text
+    const std::string edge(sc::kMaxPropBytes, 'e'), over(sc::kMaxPropBytes + 1, 'o');
+    const auto at = yuzu::certificates_p11kit::parse(stanza(edge, "20240401000000Z"));
+    REQUIRE(at.objects.size() == 1);
+    CHECK((!prop(at.objects[0], "p11kit.label")->over_bound && prop(at.objects[0], "p11kit.label")->value == edge));
+    const auto past = yuzu::certificates_p11kit::parse(stanza(over, "20240401000000Z"));
+    REQUIRE(past.objects.size() == 1);
+    const sc::Prop* label = prop(past.objects[0], "p11kit.label");
+    CHECK((label->over_bound && label->pieced && label->len == over.size() && label->value == over));
+    // a second long value of the same object that does not fit the ceiling keeps its length and no value
+    const std::string three(3u * 1024 * 1024, 't'), two(2u * 1024 * 1024, 'w');
+    const auto both = yuzu::certificates_p11kit::parse(stanza(three, two));
+    REQUIRE(both.objects.size() == 1);
+    CHECK(prop(both.objects[0], "p11kit.label")->pieced);
+    const sc::Prop* server = prop(both.objects[0], "p11kit.distrust_after.server");
+    CHECK((server->over_bound && !server->pieced && server->value.empty() && server->len == two.size()));
+}
+
 TEST_CASE("discover p11-kit parser: trust attributes, distrust-after times, and an object with no certificate",
           "[certificates_discover_legs]") {
     const std::string a = raw_of(corpus::kEd25519Hex), b = raw_of(corpus::kEcCaHex);
@@ -1107,7 +1686,7 @@ TEST_CASE("discover windows mapping: a store context with a key provider answers
     with_key.props.push_back(friendly);
     wcs_ns::CertStoreProp over;
     over.id = 4000;
-    over.real_len = 70000;
+    over.real_len = static_cast<std::uint32_t>(wcs_ns::kMaxCertPiecedPropBytes + 1);
     over.over_bound = true;
     over.bytes = {0x41, 0x42, 0x43}; // a reader hands over no value for an over-bound property; if one arrived, it must not be copied
     with_key.props.push_back(over);
@@ -1149,7 +1728,8 @@ TEST_CASE("discover windows mapping: a store context with a key provider answers
     REQUIRE(prop_of(occ, "win.prop.4000") != nullptr);
     CHECK(prop_of(occ, "win.prop.4000")->over_bound); // the driver turns this into a partial source
     CHECK(prop_of(occ, "win.prop.4000")->value.empty()); // an over-bound property carries its real length, never a value
-    CHECK(prop_of(occ, "win.prop.4000")->len == 70000);
+    CHECK(prop_of(occ, "win.prop.4000")->len == wcs_ns::kMaxCertPiecedPropBytes + 1);
+    CHECK_FALSE(prop_of(occ, "win.prop.4000")->pieced);
     // no key provider information: none, and no provider rows
     sc::Occurrence plain;
     win::live_props(store_item_of(der, false), plain);
@@ -1157,6 +1737,118 @@ TEST_CASE("discover windows mapping: a store context with a key provider answers
     CHECK(prop_of(plain, "key.association")->value == "none");
     CHECK(prop_of(plain, "key.provider") == nullptr);
     CHECK(prop_of(plain, "win.key_prov.provider") == nullptr);
+}
+
+namespace {
+
+/// A store property of `n` octets that the reader copied (a long one is copied raw up to the certificate's ceiling).
+wcs_ns::CertStoreProp store_prop(std::uint32_t id, std::size_t n, std::uint8_t fill = 0x5a) {
+    wcs_ns::CertStoreProp p;
+    p.id = id;
+    p.real_len = static_cast<std::uint32_t>(n);
+    p.bytes.assign(n, fill);
+    return p;
+}
+
+/// UTF-16LE of `n` copies of one BMP character.
+std::vector<std::uint8_t> utf16le_of(char16_t c, std::size_t n) {
+    std::vector<std::uint8_t> out;
+    out.reserve(n * 2);
+    for (std::size_t i = 0; i < n; ++i) {
+        out.push_back(static_cast<std::uint8_t>(c & 0xFF));
+        out.push_back(static_cast<std::uint8_t>(c >> 8));
+    }
+    return out;
+}
+
+} // namespace
+
+TEST_CASE("discover windows mapping: a property of 64 KiB is hex and one octet more is kept whole as raw octets",
+          "[certificates_discover_legs][windows_blob][props]") {
+    auto item = store_item_of(raw_of(corpus::kEd25519Hex), false);
+    item.props.push_back(store_prop(4010, sc::kMaxPropBytes));
+    item.props.push_back(store_prop(4011, sc::kMaxPropBytes + 1));
+    sc::Occurrence occ;
+    win::live_props(item, occ);
+    const auto* at = prop_of(occ, "win.prop.4010");
+    REQUIRE(at != nullptr);
+    std::string hex_of_fill;
+    for (std::size_t i = 0; i < sc::kMaxPropBytes; ++i)
+        hex_of_fill += "5a";
+    CHECK((!at->over_bound && !at->pieced && at->len == sc::kMaxPropBytes && at->value == hex_of_fill));
+    const auto* over = prop_of(occ, "win.prop.4011");
+    REQUIRE(over != nullptr);
+    CHECK((over->over_bound && over->pieced && over->len == sc::kMaxPropBytes + 1));
+    CHECK((over->value == std::string(sc::kMaxPropBytes + 1, '\x5a'))); // the raw octets, not hex
+}
+
+TEST_CASE("discover windows mapping: the long properties of one certificate are kept up to 4 MiB in total",
+          "[certificates_discover_legs][windows_blob][props]") {
+    auto item = store_item_of(raw_of(corpus::kEd25519Hex), false);
+    const std::size_t third = 3u * 1024 * 1024;
+    item.props.push_back(store_prop(4020, third));
+    item.props.push_back(store_prop(4021, sc::kMaxPiecedPropBytes - third));      // fills the ceiling exactly
+    item.props.push_back(store_prop(4022, sc::kMaxPropBytes + 1));                 // nothing is left
+    item.props.push_back(store_prop(4023, 12));                                    // a short value spends nothing
+    sc::Occurrence occ;
+    win::live_props(item, occ);
+    CHECK(prop_of(occ, "win.prop.4020")->pieced);
+    CHECK(prop_of(occ, "win.prop.4021")->pieced);
+    const auto* refused = prop_of(occ, "win.prop.4022");
+    REQUIRE(refused != nullptr);
+    CHECK((refused->over_bound && !refused->pieced && refused->value.empty() && refused->len == sc::kMaxPropBytes + 1));
+    CHECK((!prop_of(occ, "win.prop.4023")->over_bound && prop_of(occ, "win.prop.4023")->value.size() == 24));
+}
+
+TEST_CASE("discover windows mapping: a friendly name is ruled on its UTF-8 text, not on its UTF-16 bytes",
+          "[certificates_discover_legs][windows_blob][props]") {
+    auto item = store_item_of(raw_of(corpus::kEd25519Hex), false);
+    wcs_ns::CertStoreProp ascii; // 80000 UTF-16 bytes, 40000 text bytes: inline text
+    ascii.id = 11;
+    ascii.bytes = utf16le_of(u'a', 40000);
+    ascii.real_len = static_cast<std::uint32_t>(ascii.bytes.size());
+    item.props.push_back(ascii);
+    wcs_ns::CertStoreProp cjk; // 80000 UTF-16 bytes, 120000 text bytes: over 64 KiB, kept whole
+    cjk.id = 13;
+    cjk.bytes = utf16le_of(u'\u4e2d', 40000);
+    cjk.real_len = static_cast<std::uint32_t>(cjk.bytes.size());
+    item.props.push_back(cjk);
+    sc::Occurrence occ;
+    win::live_props(item, occ);
+    const auto* name = prop_of(occ, "win.friendly_name");
+    REQUIRE(name != nullptr);
+    CHECK((!name->over_bound && !name->pieced && name->len == 40000 && name->value == std::string(40000, 'a')));
+    const auto* description = prop_of(occ, "win.description");
+    REQUIRE(description != nullptr);
+    CHECK((description->over_bound && description->pieced && description->len == 120000));
+    CHECK((description->value.size() == 120000 && description->value.substr(0, 3) == "\xe4\xb8\xad"));
+}
+
+TEST_CASE("discover windows mapping: a friendly name whose text is past the ceiling keeps its length and no value",
+          "[certificates_discover_legs][windows_blob][props]") {
+    auto item = store_item_of(raw_of(corpus::kEd25519Hex), false);
+    wcs_ns::CertStoreProp big; // 4,000,000 UTF-16 bytes read whole by the reader, 6,000,000 bytes of text
+    big.id = 11;
+    big.bytes = utf16le_of(u'\u4e2d', 2000000);
+    big.real_len = static_cast<std::uint32_t>(big.bytes.size());
+    REQUIRE(big.bytes.size() <= wcs_ns::kMaxCertPiecedPropBytes);
+    item.props.push_back(big);
+    sc::Occurrence occ;
+    win::live_props(item, occ);
+    const auto* name = prop_of(occ, "win.friendly_name");
+    REQUIRE(name != nullptr);
+    CHECK((name->over_bound && !name->pieced && name->value.empty() && name->len == 6000000));
+}
+
+TEST_CASE("discover windows mapping: the reader's copy rule and the row layer's property rule agree",
+          "[certificates_discover_legs][windows_blob][props]") {
+    const std::uint64_t sizes[] = {0, 1, sc::kMaxPropBytes, sc::kMaxPropBytes + 1, 1u << 20, 3u << 20, sc::kMaxPiecedPropBytes - 1,
+                                   sc::kMaxPiecedPropBytes, sc::kMaxPiecedPropBytes + 1};
+    for (const std::uint64_t kept : sizes)
+        for (const std::uint64_t cb : sizes) {
+            INFO("cb " << cb << " kept " << kept);
+            CHECK((wcs_ns::cert_prop_copied(cb, kept) == (sc::prop_fit(cb, kept) != sc::PropFit::over_bound)));
+        }
 }
 
 TEST_CASE("discover windows mapping: a store's identity columns by location", "[certificates_discover_legs][windows_blob]") {
@@ -1460,22 +2152,72 @@ TEST_CASE("discover macos mapping: a keychain certificate carries its label, dat
     CHECK(none.occ.source_kind == "trust");
     it.key_association = ya::KeychainKeyAssociation::unknown;
     CHECK(prop_of(cd::keychain_item(it, "machine", "mac:x", "/x").occ, "key.association")->value == "unknown");
-    // a label the read found over the property bound follows the one rule: its real length, no value, over_bound set. The
+    // a label the read found past the long-property ceiling follows the one rule: its real length, no value, over_bound set. The
     // read builds no text for it, so the label is empty and the flag and the length are what the mapping sees
     it.label.clear();
     it.label_over_bound = true;
-    it.label_length = sc::kMaxPropBytes + 1;
+    it.label_length = sc::kMaxPiecedPropBytes + 1;
     const auto big = cd::keychain_item(it, "machine", "mac:x", "/x");
     REQUIRE(prop_of(big.occ, "mac.label") != nullptr);
     CHECK(prop_of(big.occ, "mac.label")->over_bound);
+    CHECK_FALSE(prop_of(big.occ, "mac.label")->pieced);
     CHECK(prop_of(big.occ, "mac.label")->value.empty());
-    CHECK(prop_of(big.occ, "mac.label")->len == sc::kMaxPropBytes + 1);
+    CHECK(prop_of(big.occ, "mac.label")->len == sc::kMaxPiecedPropBytes + 1);
     it.label_over_bound = false;
     it.label = std::string(sc::kMaxPropBytes, 'L'); // exactly the bound is still a value
     it.label_length = sc::kMaxPropBytes;
     const auto whole = cd::keychain_item(it, "machine", "mac:x", "/x");
     CHECK_FALSE(prop_of(whole.occ, "mac.label")->over_bound);
     CHECK(prop_of(whole.occ, "mac.label")->value.size() == sc::kMaxPropBytes);
+}
+
+TEST_CASE("discover macos mapping: a label over 64 KiB is kept whole as raw text, up to the long-property ceiling",
+          "[certificates_discover_legs][props]") {
+    namespace ya = yuzu::agent;
+    ya::KeychainItem it;
+    it.id = std::string(64, 'c');
+    it.der = {1};
+    it.der_len = 1;
+    it.label = std::string(sc::kMaxPropBytes + 1, 'L');
+    it.label_length = it.label.size();
+    const auto over = cd::keychain_item(it, "machine", "mac:x", "/x");
+    const auto* p = prop_of(over.occ, "mac.label");
+    REQUIRE(p != nullptr);
+    CHECK((p->over_bound && p->pieced && p->len == sc::kMaxPropBytes + 1 && p->value == it.label));
+    it.label = std::string(sc::kMaxPiecedPropBytes, 'M'); // the whole ceiling in one label
+    it.label_length = it.label.size();
+    const auto whole = cd::keychain_item(it, "machine", "mac:x", "/x");
+    CHECK((prop_of(whole.occ, "mac.label")->pieced && prop_of(whole.occ, "mac.label")->value == it.label));
+}
+
+TEST_CASE("discover macos mapping: constraint texts over 64 KiB are kept whole while the certificate's long ones fit the ceiling",
+          "[certificates_discover_legs][props]") {
+    namespace ya = yuzu::agent;
+    ya::TrustSettingsItem it;
+    it.id = std::string(64, 'd');
+    it.der = {9};
+    it.der_len = 1;
+    it.constraints = {"result=1", std::string(sc::kMaxPropBytes + 1, 'a'), std::string(3u * 1024 * 1024, 'b'),
+                      std::string(sc::kMaxPiecedPropBytes, 'c')}; // the last does not fit next to the two before it
+    const auto k = cd::trust_item(it, "system", "mac:trust:system");
+    REQUIRE(k.occ.props.size() == 4);
+    CHECK((!k.occ.props[0].over_bound && k.occ.props[0].value == "result=1"));
+    CHECK((k.occ.props[1].pieced && k.occ.props[1].len == sc::kMaxPropBytes + 1));
+    CHECK((k.occ.props[2].pieced && k.occ.props[2].len == 3u * 1024 * 1024));
+    CHECK((k.occ.props[3].over_bound && !k.occ.props[3].pieced && k.occ.props[3].value.empty() &&
+           k.occ.props[3].len == sc::kMaxPiecedPropBytes));
+}
+
+TEST_CASE("discover macos mapping: the keychain reader's text rule and the row layer's property rule agree",
+          "[certificates_discover_legs][props]") {
+    namespace ya = yuzu::agent;
+    const std::uint64_t sizes[] = {0, 1, sc::kMaxPropBytes, sc::kMaxPropBytes + 1, 1u << 20, 3u << 20, sc::kMaxPiecedPropBytes - 1,
+                                   sc::kMaxPiecedPropBytes, sc::kMaxPiecedPropBytes + 1};
+    for (const std::uint64_t kept : sizes)
+        for (const std::uint64_t len : sizes) {
+            INFO("len " << len << " kept " << kept);
+            CHECK((ya::keychain_text_kept(len, kept) == (sc::prop_fit(len, kept) != sc::PropFit::over_bound)));
+        }
 }
 
 TEST_CASE("discover macos mapping: a trust-settings certificate carries one property per constraint",
@@ -1621,6 +2363,101 @@ TEST_CASE("held leg: a call that does not own the slot never releases it, whatev
     }
     CHECK(r.alive());
     CHECK(r.held.holds());
+}
+
+TEST_CASE("kept carry: only an answer that may continue and carries a cursor leaves the carry for the next call",
+          "[certificates_discover_legs][held_leg][kept_carry]") {
+    for (const char* status : {"ok", "busy", "partial"}) {
+        CHECK(cd::leaves_carry_to_continue(status, true));
+        CHECK_FALSE(cd::leaves_carry_to_continue(status, false)); // an answer with no cursor: nothing to continue
+    }
+    CHECK_FALSE(cd::leaves_carry_to_continue("invalid", true));        // a refused cursor
+    CHECK_FALSE(cd::leaves_carry_to_continue("internal_error", true)); // a failed slice
+
+    using Holder = yuzu::shared::fs_walk::KeptLeg<int>;
+    Holder held{std::chrono::minutes(5)};
+    const Holder::Clock::time_point now = Holder::Clock::time_point{} + std::chrono::hours(1);
+    const auto fill = [&] { (void)held.take("key", now, [] { return 7; }); };
+
+    fill();
+    {
+        cd::KeptRelease<Holder> release(held, true);
+        release.settle(true);
+    }
+    CHECK(held.holds());
+    {
+        cd::KeptRelease<Holder> release(held, true);
+        release.settle(false);
+    }
+    CHECK_FALSE(held.holds());
+
+    fill();
+    try { // a slice that throws never settles
+        cd::KeptRelease<Holder> release(held, true);
+        throw std::runtime_error("slice");
+    } catch (const std::runtime_error&) {
+    }
+    CHECK_FALSE(held.holds());
+
+    fill();
+    {
+        cd::KeptRelease<Holder> release(held, false); // a call that does not own the slot touches nothing
+        release.settle(false);
+    }
+    CHECK(held.holds());
+    {
+        const cd::KeptRelease<Holder> release(held, true, true); // a call that starts anew drops it at construction
+        CHECK_FALSE(held.holds());
+    }
+}
+
+namespace {
+
+cd::CarriedChunk carried_of(std::size_t n, const std::string& end) {
+    cd::CarriedChunk c;
+    for (std::size_t i = 0; i < n; ++i) {
+        cd::Item item;
+        item.id = "i" + std::to_string(i);
+        item.position_before = "p" + std::to_string(i);
+        c.items.push_back(std::move(item));
+    }
+    c.end_position = end;
+    return c;
+}
+
+} // namespace
+
+TEST_CASE("kept carry: the holder hands a carry over once, under its own key only, and forgets it for any other key",
+          "[certificates_discover_legs][held_leg][kept_carry]") {
+    cd::CarryHolder held{cd::kWalkHeldIdleLimit};
+    cd::HeldCarry slot(held);
+    const std::string k1 = cd::carry_key("token-1");
+    const std::string k2 = cd::carry_key("token-2");
+
+    CHECK_FALSE(slot.take(k1).has_value()); // nothing kept
+    slot.keep(k1, carried_of(3, "end-1"));
+    auto taken = slot.take(k1);
+    REQUIRE(taken.has_value());
+    CHECK(taken->items.size() == 3);
+    CHECK(taken->end_position == "end-1");
+    CHECK_FALSE(slot.take(k1).has_value()); // handed over once
+
+    slot.keep(k1, carried_of(2, "end-2"));
+    CHECK_FALSE(slot.take(k2).has_value()); // another token finds nothing
+    CHECK_FALSE(slot.take(k1).has_value()); // and what was kept is gone
+
+    slot.keep(k1, carried_of(2, "first"));
+    slot.keep(k1, carried_of(4, "second")); // the same key again: the later carry is the one kept
+    taken = slot.take(k1);
+    REQUIRE(taken.has_value());
+    CHECK(taken->items.size() == 4);
+    CHECK(taken->end_position == "second");
+
+    slot.keep(k1, carried_of(1, "old"));
+    slot.keep(k2, carried_of(5, "new")); // a carry under another key replaces the held one
+    CHECK_FALSE(slot.take(k1).has_value());
+    slot.keep(k2, carried_of(5, "new"));
+    CHECK(slot.take(k2).has_value());
 }
 
 TEST_CASE("held leg: a plan under another key replaces the leg, and the first leg is closed by the time the second is built",

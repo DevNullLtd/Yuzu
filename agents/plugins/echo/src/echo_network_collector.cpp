@@ -73,6 +73,7 @@
 #include <atomic>
 #include <cstring>
 #include <win_str.hpp> // shared yuzu::win wide<->UTF-8 helpers (#1681)
+#include <win_tcp_state.hpp> // the one Windows TCP state-name table (shared with netstat and agent core)
 #endif
 
 // Need netdb.h for getnameinfo on POSIX (included via arpa/inet.h on some
@@ -635,24 +636,6 @@ std::string_view netqual_effective_capture_method() {
 
 namespace {
 
-constexpr std::string_view tcp_state_str_win(DWORD st) noexcept {
-    switch (st) {
-    case 1:  return "CLOSED";
-    case 2:  return "LISTEN";
-    case 3:  return "SYN_SENT";
-    case 4:  return "SYN_RECV";
-    case 5:  return "ESTABLISHED";
-    case 6:  return "FIN_WAIT1";
-    case 7:  return "FIN_WAIT2";
-    case 8:  return "CLOSE_WAIT";
-    case 9:  return "CLOSING";
-    case 10: return "LAST_ACK";
-    case 11: return "TIME_WAIT";
-    case 12: return "DELETE_TCB";
-    default: return "UNKNOWN";
-    }
-}
-
 std::string format_win_addr4(DWORD addr) {
     struct in_addr in{};
     in.s_addr = addr;
@@ -695,7 +678,7 @@ void collect_tcp4(std::vector<NetConnection>& out) {
         nc.local_port = ntohs(static_cast<u_short>(row.dwLocalPort));
         nc.remote_addr = format_win_addr4(row.dwRemoteAddr);
         nc.remote_port = ntohs(static_cast<u_short>(row.dwRemotePort));
-        nc.state = tcp_state_str_win(row.dwState);
+        nc.state = yuzu::shared::win_tcp_state_name(row.dwState);
         nc.pid = static_cast<uint32_t>(row.dwOwningPid);
         out.push_back(std::move(nc));
     }
@@ -729,7 +712,7 @@ void collect_tcp6(std::vector<NetConnection>& out) {
         nc.local_port = ntohs(static_cast<u_short>(row.dwLocalPort));
         nc.remote_addr = format_win_addr6(row.ucRemoteAddr);
         nc.remote_port = ntohs(static_cast<u_short>(row.dwRemotePort));
-        nc.state = tcp_state_str_win(row.dwState);
+        nc.state = yuzu::shared::win_tcp_state_name(row.dwState);
         nc.pid = static_cast<uint32_t>(row.dwOwningPid);
         out.push_back(std::move(nc));
     }

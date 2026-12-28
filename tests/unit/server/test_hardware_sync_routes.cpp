@@ -300,7 +300,7 @@ TEST_CASE("sync route: a group run is 202 with counts only; audited before anyth
     REQUIRE(h.audit_rows.size() == 1);
     CHECK(h.audit_rows[0] == "inventory.sync.request|requested|Scope|group:g");
     CHECK(h.audit_details[0] ==
-          "scope=group:g arm=group requested=4 reached=2 skipped_offline=1 skipped_version=1 "
+          "scope=group:g arm=group source=installed_software requested=4 reached=2 skipped_offline=1 skipped_version=1 "
           "skipped_fresh=0 delay_max_s=0");
 }
 
@@ -328,7 +328,7 @@ TEST_CASE("sync route: the fleet is audited under its own verb; every other arm 
     REQUIRE(h.audit_rows.size() == 1);
     CHECK(h.audit_rows[0] == "software_estate.sync.fleet_wide|requested|Scope|__all__");
     CHECK(h.audit_details[0] ==
-          "scope=__all__ arm=broadcast requested=4 reached=4 skipped_offline=0 skipped_version=0 "
+          "scope=__all__ arm=broadcast source=installed_software requested=4 reached=4 skipped_offline=0 skipped_version=0 "
           "skipped_fresh=0 delay_max_s=0");
     CHECK_FALSE(h.audited("inventory.sync.request"));
 

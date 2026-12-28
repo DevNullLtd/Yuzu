@@ -46,13 +46,30 @@ template <typename Fn> inline void for_each_line(std::string_view text, Fn&& fn)
 
 enum class ProcVisibility { visible, hidden, unknown };
 
-/// A line counts when its mount point (field 5) is exactly `/proc` and the filesystem type
-/// after the ` - ` separator is `proc`. The LAST counting line decides (a later mount covers an
-/// earlier one). In its super-options, `hidepid=<v>`: absent, 0, off, 1 or noaccess -> visible
-/// (under hidepid=1 the open is refused with EPERM, not ENOENT; measured as permission_denied for
-/// uid 65534 on a WSL2 6.18 kernel, README Privileges); any other value
-/// (2, invisible, 4, ptraceable, or one this code does not know) -> hidden. Kernels before 5.8
-/// print the number, later ones the name, so both are accepted. No counting line -> unknown.
+/// The verdict of one /proc mount's comma-separated super-options: `hidepid=<v>` absent, 0, off, 1 or noaccess ->
+/// visible (under hidepid=1 the open is refused with EPERM, not ENOENT; measured as permission_denied for uid 65534 on a
+/// WSL2 6.18 kernel, README Privileges); any other value (2, invisible, 4, ptraceable, or one this code does not know)
+/// -> hidden. Kernels before 5.8 print the number, later ones the name, so both are accepted.
+[[nodiscard]] inline ProcVisibility hidepid_visibility(std::string_view super_options) {
+    ProcVisibility v = ProcVisibility::visible;
+    while (!super_options.empty()) {
+        const std::size_t c = super_options.find(',');
+        const std::string_view o = super_options.substr(0, c);
+        if (o.starts_with("hidepid=")) {
+            const std::string_view val = o.substr(8);
+            if (!(val == "0" || val == "off" || val == "1" || val == "noaccess"))
+                v = ProcVisibility::hidden;
+        }
+        if (c == std::string_view::npos)
+            break;
+        super_options.remove_prefix(c + 1);
+    }
+    return v;
+}
+
+/// A line counts when its mount point (field 5) is exactly `/proc` and the filesystem type after the ` - ` separator is
+/// `proc`. The LAST counting line decides (a later mount covers an earlier one) through hidepid_visibility over its
+/// super-options. No counting line -> unknown.
 [[nodiscard]] inline ProcVisibility proc_visibility(std::string_view mountinfo) {
     std::optional<ProcVisibility> verdict;
     mount_text::for_each_line(mountinfo, [&](std::string_view line) {
@@ -79,20 +96,7 @@ enum class ProcVisibility { visible, hidden, unknown };
             return;
         std::string_view opts = post.substr(t2 + 1);
         opts = opts.substr(0, opts.find(' '));
-        ProcVisibility v = ProcVisibility::visible;
-        while (!opts.empty()) {
-            const std::size_t c = opts.find(',');
-            const std::string_view o = opts.substr(0, c);
-            if (o.starts_with("hidepid=")) {
-                const std::string_view val = o.substr(8);
-                if (!(val == "0" || val == "off" || val == "1" || val == "noaccess"))
-                    v = ProcVisibility::hidden;
-            }
-            if (c == std::string_view::npos)
-                break;
-            opts.remove_prefix(c + 1);
-        }
-        verdict = v;
+        verdict = hidepid_visibility(opts);
     });
     return verdict.value_or(ProcVisibility::unknown);
 }

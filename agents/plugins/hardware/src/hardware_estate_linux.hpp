@@ -1,5 +1,5 @@
 /**
- * hardware_estate_linux.hpp -- declaration of the Linux leg of the four estate actions, and the
+ * hardware_estate_linux.hpp -- declaration of the Linux leg of the five estate actions, and the
  * untrusted snapshot reader it shares with the `memory` and `processors` reads.
  *
  * run_linux and read_system_dmi_table are defined in hardware_estate_linux.cpp (Linux builds only);

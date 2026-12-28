@@ -44,6 +44,10 @@ public:
     ScopedExposedPlaceholderView(const ScopedExposedPlaceholderView&) = delete; // a copy would restore twice
     ScopedExposedPlaceholderView& operator=(const ScopedExposedPlaceholderView&) = delete;
 
+    /// Whether the exposed view is on for the calling thread. False where the export is absent or the call failed:
+    /// a caller that must judge a file by attributes the default view hides refuses, and does not read, then.
+    [[nodiscard]] bool engaged() const noexcept { return set_ != nullptr; }
+
 private:
     using SetModeFn = CHAR(NTAPI*)(CHAR);
 

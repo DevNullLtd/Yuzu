@@ -11,10 +11,11 @@
  *   "drivers_inventory" — Stable-ordered driver rows with signer/signed/INF/hardware id
  *                    (Windows + Linux; one unsupported status row on macOS).
  *   "system"       — Serial number + system UUID (CMDB correlation key).
- *   "chassis", "baseboard", "swap", "machine_id" — the hardware-estate actions. Windows reads
- *                    them (hardware_estate_win.cpp) and Linux reads them (hardware_estate_linux.cpp);
- *                    macOS reads `swap` and answers the other three `unsupported`, naming the
- *                    absent source (hardware_macos_estate.hpp).
+ *   "chassis", "baseboard", "swap", "machine_id", "model_name" — the hardware-estate actions.
+ *                    Windows reads them (hardware_estate_win.cpp) and Linux reads them
+ *                    (hardware_estate_linux.cpp); macOS reads `swap` and `model_name` and answers
+ *                    the other three `unsupported`, naming the absent source
+ *                    (hardware_macos_estate.hpp).
  *
  * Output is pipe-delimited, one field per line via write_output():
  *   key|value   (for scalar actions)
@@ -24,14 +25,13 @@
 #include <yuzu/plugin.hpp>
 
 #include "hardware_estate_emit.hpp"    // report_wmi_failure (typed status for a failed WMI query)
-#include "hardware_estate_legs.hpp"    // chassis/baseboard/swap/machine_id Kind
+#include "hardware_estate_legs.hpp"    // chassis/baseboard/swap/machine_id/model_name Kind
 #include "hardware_estate_parsers.hpp"  // pure field hygiene shared by every OS leg
 #include "hardware_estate_win.hpp"      // run_windows (Windows builds only)
 #include "hardware_estate_linux.hpp"    // run_linux, read_system_dmi_table (Linux builds only)
 #include "hardware_wmi_rows.hpp"        // shared WMI row accessors (Windows builds only)
 #include "hardware_drivers_inventory.hpp" // drivers_inventory: pure compose + Linux read shell
 
-#include <planned_leg.hpp> // shared planned-leg reporter (agents/shared)
 
 #include <algorithm>
 #include <cstdint>
@@ -53,6 +53,7 @@
 #include <iterator>
 
 #include <yuzu/agent/subprocess_runner.hpp> // yuzu::agent::run_bounded_subprocess/probe_tool_path (Wave 3, ADR-3002)
+#include <yuzu/agent/run_failure_cause.hpp>  // run_failure_cause: the one cause token of a finished run
 
 #include "hardware_linux_estate.hpp" // dimm_rows_from_table, socket_designations
 #include "hardware_linux_parsers.hpp"
@@ -170,7 +171,7 @@ int emit_rows_with_status(yuzu::CommandContext& ctx, std::string_view action,
     if (r.outcome != estate::Outcome::ok) {
         const auto code = estate::result_code_for(r.outcome);
         ctx.set_result_status(code.status, code.completeness, r.token);
-        if (r.token != estate::kMacosPerDimmAbsent) // every Mac's clean `memory` read
+        if (!r.expected)
             spdlog::warn("hardware: {} degraded read ({})", action, r.token);
     }
     for (const auto& row : r.rows)
@@ -182,6 +183,8 @@ constexpr std::chrono::seconds kSpMemoryDeadline{20};
 
 yuzu::hardware::estate::Report build_macos(yuzu::hardware::estate::Kind kind) {
     namespace estate = yuzu::hardware::estate;
+    if (kind == estate::Kind::model_name)
+        return estate::model_name_report_macos(sysctl_string("hw.model"));
     if (kind != estate::Kind::swap)
         return estate::absent_report(kind);
     std::optional<estate::SwapUsage> usage;
@@ -190,7 +193,7 @@ yuzu::hardware::estate::Report build_macos(yuzu::hardware::estate::Kind kind) {
     return estate::swap_report_macos(usage, sysctl_string("vm.swapfileprefix"));
 }
 
-/// chassis / baseboard / swap / machine_id. Same catch shape as run_windows.
+/// chassis / baseboard / swap / machine_id / model_name. Same catch shape as run_windows.
 int run_macos(yuzu::CommandContext& ctx, yuzu::hardware::estate::Kind kind) noexcept {
     namespace estate = yuzu::hardware::estate;
     try {
@@ -460,29 +463,37 @@ int do_system(yuzu::CommandContext& ctx) {
     return 0;
 }
 
+#ifdef __linux__
+// One info line per rung that gave no answer, so an empty or reduced result is explained. The reason
+// is a closed token; the line carries no host data.
+void log_skipped_rungs(std::string_view action,
+                       const std::vector<yuzu::hardware::linuxestate::Skip>& skipped) {
+    for (const auto& k : skipped)
+        spdlog::info("hardware: {} rung '{}' skipped ({})", action, k.rung, k.reason);
+}
+#endif
+
 // ── processors action ─────────────────────────────────────────────────────
 
 int do_processors(yuzu::CommandContext& ctx, [[maybe_unused]] std::string_view data_dir) {
 #ifdef __linux__
     // The pure parser groups /proc/cpuinfo by physical id and reads the nominal clock (never the live
-    // "cpu MHz" sample: #6863); the two cpufreq attributes it may use come through read_file_fn.
+    // "cpu MHz" sample: #6863); the two cpufreq attributes it may use come through read_file_fn. The
+    // socket designation comes from the SMBIOS type 4 structures, read once, paired by ordinal with the
+    // packages (cpu_rows_linux: every socket "-" when the two lists do not agree).
     const auto read_file_fn = [](const std::string& path) -> std::string {
         std::ifstream f(path, std::ios::binary);
         return f ? std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>())
                  : std::string{};
     };
-    const std::string cpuinfo_text = read_file_fn("/proc/cpuinfo");
-    // The socket designation comes from the SMBIOS type 4 structures, paired by ordinal with the
-    // packages; socket_designations answers {} (every socket "-") when the two lists do not agree.
-    std::vector<std::string> sockets;
-    if (const auto table = yuzu::hardware::linuxestate::read_system_dmi_table(data_dir))
-        sockets = yuzu::hardware::linuxestate::socket_designations(
-            table->table, yuzu::hardware::linuxutil::parse_cpuinfo(cpuinfo_text).size());
-    const auto rows = yuzu::hardware::linuxutil::build_cpu_rows(cpuinfo_text, read_file_fn, sockets);
-    if (rows.empty()) {
+    namespace lx = yuzu::hardware::linuxestate;
+    const auto ladder = lx::cpu_rows_linux(read_file_fn("/proc/cpuinfo"), read_file_fn,
+                                           [&] { return lx::read_system_dmi_table(data_dir); });
+    log_skipped_rungs("processors", ladder.skipped);
+    if (ladder.rows.empty()) {
         ctx.write_output("cpu|0|unknown|0|0|0|-|-");
     } else {
-        for (const auto& row : rows)
+        for (const auto& row : ladder.rows)
             ctx.write_output(row);
     }
 
@@ -491,11 +502,10 @@ int do_processors(yuzu::CommandContext& ctx, [[maybe_unused]] std::string_view d
     const auto packages = sysctl_value<int32_t>("hw.packages");
     const auto cores = sysctl_value<int32_t>("hw.physicalcpu");
     const auto threads = sysctl_value<int32_t>("hw.logicalcpu");
-    // hw.cpufrequency is absent on Apple Silicon (sysctlbyname fails ==
-    // ENOENT), same as the prior `sysctl -n` invocation printing nothing --
-    // mhz stays 0.0 in that case, matching the pre-Wave-3 fallback exactly.
-    auto freq = sysctl_value<uint64_t>("hw.cpufrequency");
-    double mhz = freq ? static_cast<double>(*freq) / 1e6 : 0.0;
+    // hw.cpufrequency is absent on Apple Silicon (sysctlbyname fails with ENOENT): the clock is then
+    // unknown and the cell reads `-`.
+    const auto mhz =
+        yuzu::hardware::estate::cpu_mhz_from_hz(sysctl_value<uint64_t>("hw.cpufrequency"));
     return emit_rows_with_status(
         ctx, "processors",
         yuzu::hardware::estate::cpu_report_macos(brand, packages, cores, threads, mhz));
@@ -547,57 +557,38 @@ int do_processors(yuzu::CommandContext& ctx, [[maybe_unused]] std::string_view d
 
 int do_memory(yuzu::CommandContext& ctx, [[maybe_unused]] std::string_view data_dir) {
 #ifdef __linux__
-    // Ladder: the SMBIOS type 17 structures read in-process (the live table, else the start-up
-    // snapshot); then dmidecode (needs root); then the /proc/meminfo total. The table rung is all or
-    // nothing: this action carries no status row, so a partial DIMM list would read as a smaller RAM
-    // total, and an incomplete table falls through to the next rung.
-    // hardware/do_memory#1 — dmidecode runs unprivileged here: it typically
-    // fails EPERM/empty (docs/agent-spawn-sink-manifest.md), and the
-    // existing EPERM->empty->/proc/meminfo fallback is preserved exactly
-    // below. Rung 2 via the bounded runner instead of a raw popen; the text
-    // parsing itself is now the pure, unit-tested
-    // hardware_linux_parsers.hpp::parse_dmidecode_memory.
-    auto dmidecode_path =
-        yuzu::agent::probe_tool_path({"/usr/sbin/dmidecode", "/sbin/dmidecode"});
-    std::vector<std::string> dimm_rows;
-    if (const auto table = yuzu::hardware::linuxestate::read_system_dmi_table(data_dir))
-        if (auto rows = yuzu::hardware::linuxestate::dimm_rows_from_table(table->table))
-            dimm_rows = std::move(*rows);
-    if (dimm_rows.empty() && !dmidecode_path.empty()) {
-        auto res = yuzu::agent::run_bounded_subprocess(
-            {dmidecode_path, "-t", "memory"},
-            yuzu::agent::SubprocessOptions{.deadline = std::chrono::seconds(10)});
-        // A deadline/truncation partway through dmidecode's per-DIMM block
-        // stream can leave tool_ran=true over a partial device list -- treat
-        // that the same as a failed run (falls through to /proc/meminfo)
-        // rather than silently accepting a reduced RAM total.
-        if (res.tool_ran && !res.timed_out && !res.output_truncated && res.exit_code == 0) {
-            dimm_rows = yuzu::hardware::linuxutil::parse_dmidecode_memory(res.output);
-        } else {
-            spdlog::warn("hardware: degraded shell-out (timed_out={}, tool_ran={}, "
-                         "truncated={}, exit_code={}): {} -t memory",
-                         res.timed_out, res.tool_ran, res.output_truncated, res.exit_code,
-                         dmidecode_path);
-        }
-    }
-    if (!dimm_rows.empty()) {
-        for (const auto& row : dimm_rows)
-            ctx.write_output(row);
-    } else {
-        // Fallback: just report total memory from /proc/meminfo
-        std::ifstream meminfo("/proc/meminfo");
-        std::string line;
-        while (std::getline(meminfo, line)) {
-            if (line.starts_with("MemTotal:")) {
-                auto pos = line.find_first_of("0123456789");
-                if (pos != std::string::npos) {
-                    auto kb = std::stoull(line.substr(pos));
-                    ctx.write_output(std::format("dimm|total|{}|unknown|0|-|-|-", kb / 1024));
-                }
-                break;
-            }
-        }
-    }
+    // Ladder (memory_rows_linux): the SMBIOS type 17 structures read in-process (the live table, else
+    // the start-up snapshot); then dmidecode (needs root); then the /proc/meminfo total. The table rung
+    // is all or nothing: this action carries no status row, so a partial DIMM list would read as a
+    // smaller RAM total, and an incomplete table falls through to the next rung.
+    namespace lx = yuzu::hardware::linuxestate;
+    const auto ladder = lx::memory_rows_linux(
+        [&] { return lx::read_system_dmi_table(data_dir); },
+        [] {
+            // hardware/do_memory#1 -- dmidecode runs unprivileged here: it typically fails
+            // EPERM/empty (docs/agent-spawn-sink-manifest.md). Rung 2 via the bounded runner instead of
+            // a raw popen; the text parsing is the pure, unit-tested parse_dmidecode_memory. A run cut
+            // short (deadline, truncation, a non-zero exit) names its cause and is never parsed: a
+            // partial device list would read as a reduced RAM total.
+            const auto path = yuzu::agent::probe_tool_path({"/usr/sbin/dmidecode", "/sbin/dmidecode"});
+            if (path.empty())
+                return lx::DmidecodeRun{.tool_absent = true, .cause = {}, .output = {}};
+            auto res = yuzu::agent::run_bounded_subprocess(
+                {path, "-t", "memory"},
+                yuzu::agent::SubprocessOptions{.deadline = std::chrono::seconds(10)});
+            return lx::DmidecodeRun{.tool_absent = false,
+                                    .cause = yuzu::agent::run_failure_cause(res),
+                                    .output = std::move(res.output)};
+        },
+        []() -> std::optional<std::string> {
+            std::ifstream meminfo("/proc/meminfo");
+            if (!meminfo)
+                return std::nullopt;
+            return std::string((std::istreambuf_iterator<char>(meminfo)), std::istreambuf_iterator<char>());
+        });
+    log_skipped_rungs("memory", ladder.skipped);
+    for (const auto& row : ladder.rows)
+        ctx.write_output(row);
 
 #elif defined(__APPLE__)
     const auto mem = sysctl_value<uint64_t>("hw.memsize");
@@ -606,14 +597,8 @@ int do_memory(yuzu::CommandContext& ctx, [[maybe_unused]] std::string_view data_
     const auto res = yuzu::agent::run_bounded_subprocess(
         {"/usr/sbin/system_profiler", "SPMemoryDataType", "-json"},
         yuzu::agent::SubprocessOptions{.deadline = kSpMemoryDeadline});
-    using yuzu::agent::TerminationReason;
-    const auto why = res.termination_reason;
-    const auto cause = yuzu::shared::subprocess_failure_cause(
-        why == TerminationReason::spawn_error,
-        why == TerminationReason::deadline || why == TerminationReason::cancelled,
-        why == TerminationReason::exited, res.exit_code, res.output_truncated);
     return emit_rows_with_status(ctx, "memory",
-                                 yuzu::hardware::estate::memory_report_macos(mem, cause, res.output));
+                                 yuzu::hardware::estate::memory_report_macos(mem, res));
 
 #elif defined(_WIN32)
     bool found = false;
@@ -921,11 +906,13 @@ int do_drivers_inventory(yuzu::CommandContext& ctx) {
 // unsupported on macOS (no public per-driver/kext enumeration API). "memory"
 // stays CONSTRAINED on Linux/macOS: Linux falls back to an aggregate total without
 // privilege, and macOS has no per-DIMM source, so it reports the total with the type
-// and manufacturer from system_profiler (rung 2). The four hardware-estate actions
-// (chassis/baseboard/swap/machine_id) are read on Windows (rung 1,
-// hardware_estate_win.cpp) and on Linux (rung 1, hardware_estate_linux.cpp; chassis and
-// baseboard CONSTRAINED because their serials are root-only); macOS reads swap (rung 1)
-// and declares the other three UNSUPPORTED, naming the absent source.
+// and manufacturer from system_profiler (rung 2). The five hardware-estate actions
+// (chassis/baseboard/swap/machine_id/model_name) are read on Windows (rung 1,
+// hardware_estate_win.cpp; model_name from the SMBIOS type 1 structure) and on Linux (rung 1,
+// hardware_estate_linux.cpp; chassis and baseboard CONSTRAINED because their serials are
+// root-only; model_name from three world-readable sysfs attributes); macOS reads swap and
+// model_name (hw.model), both rung 1, and declares the other three UNSUPPORTED, naming the
+// absent source.
 const YuzuActionDescriptor kActionDescriptors[] = {
     {
         /* .action      = */ "manufacturer",
@@ -982,8 +969,10 @@ const YuzuActionDescriptor kActionDescriptors[] = {
          "-json)",
          "one aggregate row, no per-DIMM breakdown (macOS has no public per-DIMM API); type and "
          "manufacturer are read where system_profiler reports its two top-level fields (measured "
-         "on one Apple Silicon host), else unknown and - with "
-         "macos:system_profiler_memory:aggregate_fields_absent"},
+         "on one Apple Silicon host); when only one is reported, that field is kept, the other is "
+         "unknown or - and the answer is macos:system_profiler_memory:aggregate_fields_absent; a "
+         "system_profiler run that fails or whose output does not parse keeps the total, shows "
+         "unknown and -, and answers macos:system_profiler_memory:<cause>"},
         /* .windows_leg = */
         {YUZU_SUPPORT_SUPPORTED, 1, "WMI Win32_PhysicalMemory", nullptr},
     },
@@ -1077,6 +1066,17 @@ const YuzuActionDescriptor kActionDescriptors[] = {
         {YUZU_SUPPORT_SUPPORTED, 1, "WMI Win32_PageFileUsage + Win32_PageFileSetting", nullptr},
     },
     {
+        /* .action      = */ "model_name",
+        /* .linux_leg   = */
+        {YUZU_SUPPORT_SUPPORTED, 1,
+         "/sys/class/dmi/id/{sys_vendor,product_name,product_version}", nullptr},
+        /* .macos_leg   = */
+        {YUZU_SUPPORT_SUPPORTED, 1, "sysctlbyname(hw.model)", nullptr},
+        /* .windows_leg = */
+        {YUZU_SUPPORT_SUPPORTED, 1,
+         "GetSystemFirmwareTable('RSMB') SMBIOS type 1 via the shared SMBIOS walker", nullptr},
+    },
+    {
         /* .action      = */ "machine_id",
         /* .linux_leg   = */
         {YUZU_SUPPORT_SUPPORTED, 1, "HMAC-SHA256 (fixed public label) of /etc/machine-id", nullptr},
@@ -1098,13 +1098,13 @@ public:
     std::string_view version() const noexcept override { return "1.0.0"; }
     std::string_view description() const noexcept override {
         return "Reports hardware inventory: manufacturer, model, BIOS, CPU, memory, disks, "
-               "drivers, chassis, baseboard, swap, machine id";
+               "drivers, chassis, baseboard, swap, machine id, model name";
     }
 
     const char* const* actions() const noexcept override {
         static const char* acts[] = {"manufacturer", "model",   "bios",   "processors", "memory",
                                      "disks",        "drivers", "drivers_inventory", "system",
-                                     "chassis",      "baseboard", "swap", "machine_id", nullptr};
+                                     "chassis",      "baseboard", "swap", "machine_id", "model_name", nullptr};
         return acts;
     }
 
@@ -1161,7 +1161,7 @@ private:
 #elif defined(__APPLE__)
             return run_macos(ctx, *k);
 #else
-            return yuzu::shared::report_planned(ctx, yuzu::hardware::estate::kind_name(*k));
+#error "the hardware plugin has a leg for Windows, Linux and macOS only"
 #endif
         }
 

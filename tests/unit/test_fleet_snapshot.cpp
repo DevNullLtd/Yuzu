@@ -450,6 +450,19 @@ TEST_CASE("parse_proc_status: Name, PPid and Uid parse with many trailing lines"
     CHECK(in.eof());           // the whole stream was read, not cut after the third field
 }
 
+TEST_CASE("parse_proc_status: a name keeps its leading whitespace", "[echo][fleet][procread]") {
+    std::istringstream spaced("Name:\t abcdefghijklmn\nPPid:\t1\nUid:\t0\t0\t0\t0\n");
+    ProcessInfo pi;
+    yuzu::agent::detail::parse_proc_status(spaced, pi);
+    CHECK(pi.name == " abcdefghijklmn");
+    CHECK(pi.name.size() == 15);
+
+    std::istringstream tabbed("Name:\t\tx\nPPid:\t1\nUid:\t0\t0\t0\t0\n");
+    ProcessInfo second;
+    yuzu::agent::detail::parse_proc_status(tabbed, second);
+    CHECK(second.name == "\tx");
+}
+
 TEST_CASE("parse_proc_status: the first occurrence of a field wins", "[echo][fleet][procread]") {
     std::istringstream in("Name:\tfirst\nPPid:\t7\nUid:\t0\t0\t0\t0\n"
                           "Name:\tsecond\nPPid:\t99\nUid:\t12345\t0\t0\t0\n");
@@ -505,3 +518,12 @@ TEST_CASE("parse_proc_status: a stream that throws part-way keeps what parsed", 
 }
 
 #endif // __linux__ || __APPLE__
+
+// One real listing: the failure branches need an injected seam the enumerator does not have.
+TEST_CASE("enumerate_processes_checked: a real listing has no error and holds a process",
+          "[echo][fleet][procread]") {
+    const auto listing = yuzu::agent::enumerate_processes_checked();
+    CHECK(listing.error == 0);
+    CHECK_FALSE(listing.processes.empty());
+    CHECK_FALSE(yuzu::agent::enumerate_processes().empty());
+}

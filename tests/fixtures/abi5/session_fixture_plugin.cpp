@@ -1,5 +1,6 @@
 // Fixture plugin for the session bridge (ABI v5): one action that runs in a user session, one
-// ordinary action, and a collector with its result and cancel actions, on all three OS bits.
+// ordinary action, a collector with its result and cancel actions, and a standing collector (one
+// no session action names) with its result and switch actions, on all three OS bits.
 // What an action or a collector does is chosen by its `mode` parameter, so one library serves every
 // test. Built a second time with -DYUZU_SESSION_FIXTURE_INVALID as a plugin whose session table names
 // an action it does not list, which PluginLoader must refuse.
@@ -7,6 +8,7 @@
 
 #include <yuzu/plugin.hpp>
 
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -206,6 +208,16 @@ int ask_collector(YuzuPluginContext* plugin, YuzuStreamContext* stream, const Yu
                    ? YUZU_COLLECT_RETRY
                    : YUZU_COLLECT_DONE;
     }
+    if (mode == "cb_throws_later") { // a callback that throws when the Cancel arrives
+        const auto seen = g_releases.now();
+        s.on_cancel([](void*) { throw std::runtime_error{"cancel callback"}; }, nullptr);
+        s.emit("ready|1");
+        // the test cancels this run, then releases it; the wait is bounded so a failed check
+        // before the release cannot hold the harness's teardown
+        g_releases.wait_past_for(seen, std::chrono::seconds{30});
+        s.on_cancel(nullptr, nullptr);
+        return YUZU_COLLECT_DONE;
+    }
     if (mode == "bytes") { // 4000-byte rows: eight fit in 32768 bytes, the ninth does not
         const std::string row = "k|" + std::string(3998, 'x');
         for (int i = 0; i < 10; ++i)
@@ -223,9 +235,32 @@ int ask_collector(YuzuPluginContext* plugin, YuzuStreamContext* stream, const Yu
     return YUZU_COLLECT_DONE;
 }
 
+/// A standing collector: one slice of rows per run, and no session action names it.
+int tick_collector(YuzuPluginContext*, YuzuStreamContext* stream, const YuzuParam* params,
+                   size_t n) {
+    yuzu::StreamContext s{stream};
+    if (param(params, n, "mode") == "cancel_then_emit") {
+        // The callback is registered before the first row, so a Cancel after that row finds it.
+        std::atomic<int> fired{0};
+        s.on_cancel([](void* self) { ++*static_cast<std::atomic<int>*>(self); }, &fired);
+        const auto seen = g_releases.now();
+        s.emit("ready|1");
+        // the test cancels this run, then releases it; the wait is bounded so a failed check
+        // before the release cannot hold the harness's teardown
+        g_releases.wait_past_for(seen, std::chrono::seconds{30});
+        const bool refused = !s.emit("late|1");
+        s.on_cancel(nullptr, nullptr);
+        return refused && fired.load() == 1 ? YUZU_COLLECT_DONE : YUZU_COLLECT_RETRY;
+    }
+    s.emit("foreground|a.exe|1000");
+    s.emit("foreground|b.exe|2000");
+    return YUZU_COLLECT_DONE;
+}
+
 const YuzuSessionAction kSessionActions[] = {{kFlaggedAction, kAllOs, 30, "ask_collector"}};
 const YuzuSessionCollector kSessionCollectors[] = {
-    {"ask_collector", kAllOs, ask_collector, "ask_result", "ask_cancel"}};
+    {"ask_collector", kAllOs, ask_collector, "ask_result", "ask_cancel"},
+    {"tick_collector", kAllOs, tick_collector, "tick_result", "tick_switch"}};
 const char* const kStorageKeys[] = {"fixture_pref", nullptr};
 
 } // namespace
@@ -239,7 +274,8 @@ public:
     }
 
     const char* const* actions() const noexcept override {
-        static const char* acts[] = {"ask", "local", "ask_result", "ask_cancel", nullptr};
+        static const char* acts[] = {"ask",        "local",       "ask_result", "ask_cancel",
+                                     "tick_result", "tick_switch", nullptr};
         return acts;
     }
 
@@ -248,7 +284,7 @@ public:
     const YuzuSessionCollector* session_collectors() const noexcept override {
         return kSessionCollectors;
     }
-    size_t session_collector_count() const noexcept override { return 1; }
+    size_t session_collector_count() const noexcept override { return 2; }
     const char* const* session_storage_keys() const noexcept override { return kStorageKeys; }
 
     yuzu::Result<void> init(yuzu::PluginContext& ctx) override {

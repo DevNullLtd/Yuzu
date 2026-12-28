@@ -9,6 +9,7 @@
  */
 
 #include "server_guardian_reconcile_options.hpp"
+#include "../test_getenv.hpp"
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -50,7 +51,7 @@ std::optional<std::string> get_env(const std::string& name) {
     std::free(buf);
     return v;
 #else
-    if (const char* v = std::getenv(name.c_str()))
+    if (const char* v = yuzu::test::get_env(name.c_str()))
         return std::string(v);
     return std::nullopt;
 #endif

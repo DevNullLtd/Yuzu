@@ -164,9 +164,9 @@
       return D.form({
         title: 'Remove stored data for ' + label + '?',
         body: [
-          'This erases the device from ten stores: inventory, installed software, device ' +
+          'This erases the device from eleven stores: inventory, installed software, device ' +
             'configuration, application performance, detected licences, application usage, the ' +
-            'endpoint presence row, fleet certificates, Guardian compliance results and management-group ' +
+            'endpoint presence row, fleet certificates, Guardian compliance results, protection state and management-group ' +
             'memberships. ' +
             'Guardian event history and DEX observations are kept until retention expires (30 ' +
             'days by default). It cannot be undone.',

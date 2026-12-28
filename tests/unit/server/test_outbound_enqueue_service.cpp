@@ -11,6 +11,8 @@
 #include <yuzu/metrics.hpp>
 
 #include <functional>
+#include <optional>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -28,6 +30,12 @@ public:
         EnqueueOutcome{"11111111-2222-3333-4444-555555555555", RequestState::Pending, false};
     std::vector<NewRequest> stored;
     mutable int connection_reads = 0;
+    std::expected<std::optional<KeyHit>, RequestError> key_hit = std::optional<KeyHit>{};
+    std::expected<bool, RequestError> room = true;
+    std::expected<bool, RequestError> cleared_answer = true;
+    std::vector<std::string> cleared_ids;
+    mutable int key_lookups = 0;
+    mutable int room_checks = 0;
 
     bool open() const override { return is_open; }
     std::expected<Connection, ConnectionError> connection(std::int64_t id) const override {
@@ -39,6 +47,19 @@ public:
         stored.push_back(request);
         return result;
     }
+    std::expected<std::optional<KeyHit>, RequestError>
+    find_by_key(const Sha256Digest&, std::string_view) const override {
+        ++key_lookups;
+        return key_hit;
+    }
+    std::expected<bool, RequestError> has_room(std::string_view, std::int32_t) const override {
+        ++room_checks;
+        return room;
+    }
+    std::expected<bool, RequestError> mark_submit_audit_written(std::string_view id) override {
+        cleared_ids.emplace_back(id);
+        return cleared_answer;
+    }
 };
 
 struct Rig {
@@ -47,8 +68,14 @@ struct Rig {
     std::vector<SubmitAuditRow> rows;
     bool audit_ok = true;
     bool fail_outcome_only = false;
+    bool throw_outcome_only = false;
+    bool throw_attempted = false;
     OutboundEnqueueService service{backend, catalogue, [this](const SubmitAuditRow& row) {
                                        rows.push_back(row);
+                                       if (throw_attempted && row.result == "attempted")
+                                           throw std::runtime_error("sink down");
+                                       if (throw_outcome_only && row.result != "attempted")
+                                           throw std::runtime_error("sink down");
                                        if (fail_outcome_only && row.result != "attempted")
                                            return false;
                                        return audit_ok;
@@ -118,6 +145,22 @@ TEST_CASE("submit: the audit rows are an attempt and an outcome and hold no requ
     CHECK(rig.rows[1].detail.find("pack=example_api") != std::string::npos);
 }
 
+TEST_CASE("submit: every audit row of a submit carries the request attribution",
+          "[outbound_enqueue]") {
+    Rig rig;
+    auto request = rig.request();
+    request.attribution = {"agent", "203.0.113.9", "curl/8", "sess-digest", "admin"};
+    REQUIRE(rig.service.submit(request).has_value());
+    REQUIRE(rig.rows.size() == 2);
+    for (const auto& row : rig.rows) {
+        CHECK(row.attribution.principal_class == "agent");
+        CHECK(row.attribution.source_ip == "203.0.113.9");
+        CHECK(row.attribution.user_agent == "curl/8");
+        CHECK(row.attribution.session_id == "sess-digest");
+        CHECK(row.attribution.principal_role == "admin");
+    }
+}
+
 TEST_CASE("submit: the principal and correlation id are made safe for an audit row",
           "[outbound_enqueue]") {
     Rig rig;
@@ -150,6 +193,13 @@ TEST_CASE("submit: every refusal stores nothing and writes no audit row, in orde
          Err::BadSubmitter},
         {"bad caller key", [](Rig&, SubmitRequest& r) { r.caller_key = "no spaces"; },
          Err::BadCallerKey},
+        {"bad ordering key", [](Rig&, SubmitRequest& r) { r.ordering_key = "no spaces"; },
+         Err::BadOrderingKey},
+        {"empty ordering key", [](Rig&, SubmitRequest& r) { r.ordering_key = ""; },
+         Err::BadOrderingKey},
+        {"long ordering key",
+         [](Rig&, SubmitRequest& r) { r.ordering_key = std::string(129, 'k'); },
+         Err::BadOrderingKey},
         {"zero ttl", [](Rig&, SubmitRequest& r) { r.ttl = std::chrono::seconds{0}; }, Err::BadTtl},
         {"ttl over the maximum",
          [](Rig&, SubmitRequest& r) { r.ttl = kMaxTtl + std::chrono::seconds{1}; }, Err::BadTtl},
@@ -232,7 +282,7 @@ TEST_CASE("submit: a request the renderer would refuse is refused now", "[outbou
         body += std::string{i ? "," : ""} + "\"" + name + R"(":{"$var":")" + name + "\"}";
     }
     const std::string json =
-        R"({"pack_format":1,"registry_version":4,"name":"example_api","version":1,"definitions":[)"
+        R"({"pack_format":1,"registry_version":5,"name":"example_api","version":1,"definitions":[)"
         R"({"id":"big","effect":"mutation","method":"post","repeat_safe":true,"path_segments":["api"],)"
         R"("variables":[)" +
         vars + R"(],"body_template":{)" + body + "}}]}";
@@ -254,6 +304,52 @@ TEST_CASE("submit: a request the renderer would refuse is refused now", "[outbou
     for (auto& [name, value] : r.variables)
         value = "x";
     CHECK(rig.service.submit(r).has_value());
+}
+
+namespace {
+
+/// A pack whose one definition writes the request id into its body.
+const char* const kTracedPack =
+    R"({"pack_format":1,"registry_version":5,"name":"example_api","version":1,"definitions":[)"
+    R"({"id":"traced","effect":"mutation","method":"post","repeat_safe":true,)"
+    R"("path_segments":["api"],)"
+    R"("variables":[{"name":"title","type":"string","data_class":"operational","max_len":64}],)"
+    R"("body_template":{"title":{"$var":"title"},"trace":{"$request_id":true}}}]})";
+
+} // namespace
+
+TEST_CASE("submit: a definition that writes the request id is accepted, and the queue counts its "
+          "exact size",
+          "[outbound_enqueue]") {
+    Rig rig;
+    rig.catalogue = yuzu::test::request_catalogue(kTracedPack);
+    rig.backend.conn->spec.allowed = {{"example_api", "traced"}};
+    auto r = rig.request();
+    r.definition_id = "traced";
+    r.caller_key.reset();
+    r.variables = {{"title", "hello"}};
+    const auto out = rig.service.submit(r);
+    // The request id does not exist before the store chooses it: the dry render uses a stand-in
+    // of the same length, so the size is the one the sent body will have.
+    REQUIRE(out.has_value());
+    REQUIRE(rig.backend.stored.size() == 1);
+    const auto& row = rig.backend.stored[0];
+    CHECK(
+        static_cast<std::size_t>(row.body_bytes) ==
+        std::string{R"({"title":"hello","trace":"11111111-2222-3333-4444-555555555555"})"}.size());
+    // The stand-in is not in the stored variables and not in an audit row.
+    const std::string stand_in = "00000000-0000-0000-0000-000000000000";
+    CHECK(row.variables.find(stand_in) == std::string::npos);
+    for (const auto& audit : rig.rows) {
+        const std::string all = audit.principal + audit.correlation_id + audit.action +
+                                audit.result + audit.target_id + audit.detail;
+        CHECK(all.find(stand_in) == std::string::npos);
+    }
+    // A dry run counts the same size and stores nothing.
+    const auto dry = rig.service.dry_run(r);
+    REQUIRE(dry.has_value());
+    CHECK(dry->body_bytes == row.body_bytes);
+    CHECK(rig.backend.stored.size() == 1);
 }
 
 TEST_CASE("submit: an attempted-audit failure queues nothing", "[outbound_enqueue]") {
@@ -296,6 +392,46 @@ TEST_CASE("submit: an existing key is returned as existing", "[outbound_enqueue]
     CHECK(out->request_id == "99999999-2222-3333-4444-555555555555");
 }
 
+TEST_CASE("submit and dry run: an answer from a dedup record of a deleted request is the same as "
+          "one from a live row",
+          "[outbound_enqueue][outbound_retention]") {
+    // After retention deletes a keyed request, the store answers its key from the dedup record: the
+    // original id and final state, existing true. The service passes it on unchanged, whatever the
+    // ended state, and a record under another payload is the same key conflict as a live row.
+    const std::string old_id = "99999999-2222-3333-4444-555555555555";
+    for (const auto state : {RequestState::Delivered, RequestState::Dead, RequestState::Cancelled,
+                             RequestState::Expired, RequestState::Abandoned}) {
+        INFO(state_name(state));
+        Rig rig;
+        rig.backend.result = EnqueueOutcome{old_id, state, true};
+        const auto out = rig.service.submit(rig.request());
+        REQUIRE(out.has_value());
+        CHECK(out->existing);
+        CHECK(out->state == state);
+        CHECK(out->request_id == old_id);
+        REQUIRE(rig.rows.size() == 2);
+        CHECK(rig.rows[1].result == "success");
+        CHECK(rig.rows[1].target_id == old_id);
+        // An existing answer set no repair flag, so none is cleared.
+        CHECK(rig.backend.cleared_ids.empty());
+
+        Rig dry;
+        const auto first = dry.service.dry_run(dry.request());
+        REQUIRE(first.has_value());
+        dry.backend.key_hit =
+            std::optional<KeyHit>{KeyHit{old_id, state, to_hex(first->payload_digest)}};
+        dry.backend.room = std::unexpected(Err::QueueFull);
+        const auto again = dry.service.dry_run(dry.request());
+        REQUIRE(again.has_value());
+        REQUIRE(again->existing.has_value());
+        CHECK(again->existing->request_id == old_id);
+        CHECK(again->existing->state == state);
+    }
+    Rig conflict;
+    conflict.backend.result = std::unexpected(Err::KeyConflict);
+    CHECK(error_of(conflict.service.submit(conflict.request())) == Err::KeyConflict);
+}
+
 TEST_CASE("submit: a store refusal is passed on and its outcome row says failure",
           "[outbound_enqueue]") {
     for (const auto e : {Err::KeyConflict, Err::QueueFull, Err::Busy, Err::DbError}) {
@@ -319,6 +455,72 @@ TEST_CASE("submit: a request with no caller key is bound to no key", "[outbound_
     REQUIRE(rig.service.submit(r).has_value());
     CHECK_FALSE(rig.backend.stored.at(0).caller_key.has_value());
     CHECK(rig.rows.at(1).detail.find("keyed=false") != std::string::npos);
+}
+
+TEST_CASE("submit: an ordering key is stored, bound into the payload digest and never shown",
+          "[outbound_enqueue][outbound_ordering]") {
+    Rig rig;
+    auto keyed = rig.request();
+    keyed.ordering_key = "record:42";
+    REQUIRE(rig.service.submit(keyed).has_value());
+    REQUIRE(rig.service.submit(rig.request()).has_value());
+    const auto& with_key = rig.backend.stored.at(0);
+    const auto& without = rig.backend.stored.at(1);
+    CHECK(with_key.ordering_key == "record:42");
+    CHECK_FALSE(without.ordering_key.has_value());
+    CHECK(with_key.payload_digest == *payload_digest("example_api", 1, with_key.pack_digest,
+                                                     "create_record", 7, kOutboundRegistryVersion,
+                                                     with_key.variables, "record:42"));
+    // The unkeyed row's digest is the one computed with no ordering key at all.
+    CHECK(without.payload_digest == *payload_digest("example_api", 1, without.pack_digest,
+                                                    "create_record", 7, kOutboundRegistryVersion,
+                                                    without.variables));
+    CHECK(with_key.payload_digest != without.payload_digest);
+    // The audit rows say only whether there was a key, never its value.
+    CHECK(rig.rows.at(1).detail.find("ordered=true") != std::string::npos);
+    CHECK(rig.rows.at(3).detail.find("ordered=false") != std::string::npos);
+    for (const auto& row : rig.rows) {
+        const std::string all = row.principal + row.correlation_id + row.action + row.result +
+                                row.target_id + row.detail;
+        CHECK(all.find("record:42") == std::string::npos);
+    }
+    // Another ordering key is another payload.
+    auto other = rig.request();
+    other.ordering_key = "record:43";
+    REQUIRE(rig.service.submit(other).has_value());
+    CHECK(rig.backend.stored.at(2).payload_digest != with_key.payload_digest);
+}
+
+TEST_CASE("submit: an ordering key is judged before the definition and the connection",
+          "[outbound_enqueue][outbound_ordering]") {
+    Rig rig;
+    auto r = rig.request();
+    r.ordering_key = "bad key";
+    r.pack = "nope";
+    CHECK(error_of(rig.service.submit(r)) == Err::BadOrderingKey);
+    CHECK(rig.backend.connection_reads == 0);
+    CHECK(rig.rows.empty());
+}
+
+TEST_CASE("dry run: the same caller key with another ordering key is a conflict",
+          "[outbound_enqueue][outbound_ordering]") {
+    Rig rig;
+    auto first = rig.request();
+    first.ordering_key = "record:42";
+    const auto done = rig.service.dry_run(first);
+    REQUIRE(done.has_value());
+    rig.backend.key_hit =
+        std::optional<KeyHit>{KeyHit{"99999999-2222-3333-4444-555555555555", RequestState::Pending,
+                                     to_hex(done->payload_digest)}};
+    // The same key and the same ordering key is the stored request.
+    const auto same = rig.service.dry_run(first);
+    REQUIRE(same.has_value());
+    CHECK(same->existing.has_value());
+    // Another ordering key, or none, is another payload under the same caller key.
+    auto changed = rig.request();
+    changed.ordering_key = "record:43";
+    CHECK(error_of(rig.service.dry_run(changed)) == Err::KeyConflict);
+    CHECK(error_of(rig.service.dry_run(rig.request())) == Err::KeyConflict);
 }
 
 TEST_CASE("submit: the same payload under two submitters has two namespaces",
@@ -356,7 +558,264 @@ TEST_CASE("submit: refusals are counted by reason and the set is closed", "[outb
           std::string::npos);
     CHECK(text.find("yuzu_server_outbound_submit_refused_total{reason=\"queue_full\"} 0") !=
           std::string::npos);
+    CHECK(text.find("yuzu_server_outbound_submit_refused_total{reason=\"bad_ordering_key\"} 0") !=
+          std::string::npos);
     CHECK(text.find("pack=") == std::string::npos);
     CHECK(text.find("connection=") == std::string::npos);
     CHECK(text.find("definition=") == std::string::npos);
+}
+
+// --- PR 1.8: submit surface changes -----------------------------------------------------------
+
+TEST_CASE("submit: a bad submitter is a caller fault even when the stores are down",
+          "[outbound_enqueue][outbound_submit]") {
+    Rig rig;
+    rig.backend.is_open = false;
+    auto r = rig.request();
+    r.submitter.clear();
+    CHECK(error_of(rig.service.submit(r)) == Err::BadSubmitter);
+    r.submitter = "ali\nce";
+    CHECK(error_of(rig.service.submit(r)) == Err::BadSubmitter);
+    r.submitter = std::string("al\0ice", 6);
+    CHECK(error_of(rig.service.submit(r)) == Err::BadSubmitter);
+    r.submitter = "alice";
+    CHECK(error_of(rig.service.submit(r)) == Err::Unavailable);
+    CHECK(rig.rows.empty());
+}
+
+TEST_CASE("submit: a token id that cannot be stored is refused before anything is written",
+          "[outbound_enqueue][outbound_submit]") {
+    Rig rig;
+    auto r = rig.request();
+    r.token_id = std::string(kMaxTokenIdBytes + 1, 't');
+    CHECK(error_of(rig.service.submit(r)) == Err::BadSubmitter);
+    r.token_id = std::string{};
+    CHECK(error_of(rig.service.submit(r)) == Err::BadSubmitter);
+    CHECK(rig.backend.stored.empty());
+    CHECK(rig.rows.empty());
+}
+
+TEST_CASE("submit: the token id is stored and the surface, token and approval reach the rows",
+          "[outbound_enqueue][outbound_submit]") {
+    Rig rig;
+    auto r = rig.request();
+    r.surface = SubmitSurface::Mcp;
+    r.token_id = "tok 1=x";
+    r.approval_id = "appr-9";
+    REQUIRE(rig.service.submit(r).has_value());
+    REQUIRE(rig.backend.stored.size() == 1);
+    CHECK(rig.backend.stored[0].token_id == "tok 1=x");
+    REQUIRE(rig.rows.size() == 2);
+    for (const auto& row : rig.rows) {
+        CHECK(row.detail.find(" surface=mcp") != std::string::npos);
+        CHECK(row.detail.find(" token=tok_1_x") != std::string::npos);
+        CHECK(row.detail.find(" approval=appr-9") != std::string::npos);
+    }
+    // A REST submit with no token says its surface and no token or approval.
+    Rig plain;
+    REQUIRE(plain.service.submit(plain.request()).has_value());
+    CHECK(plain.rows.at(0).detail.find(" surface=rest") != std::string::npos);
+    CHECK(plain.rows.at(0).detail.find("token=") == std::string::npos);
+    CHECK(plain.rows.at(0).detail.find("approval=") == std::string::npos);
+    CHECK_FALSE(plain.backend.stored.at(0).token_id.has_value());
+}
+
+TEST_CASE("submit: the principal on an audit row is cut to its cap",
+          "[outbound_enqueue][outbound_submit]") {
+    Rig rig;
+    auto r = rig.request();
+    r.audit_principal = std::string(kMaxAuditPrincipalBytes + 50, 'p');
+    REQUIRE(rig.service.submit(r).has_value());
+    for (const auto& row : rig.rows)
+        CHECK(row.principal.size() == kMaxAuditPrincipalBytes);
+    // A cut never lands inside a multi-byte character.
+    Rig utf;
+    auto u = utf.request();
+    u.audit_principal = std::string(kMaxAuditPrincipalBytes - 1, 'p') + "\xC3\xA9\xC3\xA9";
+    REQUIRE(utf.service.submit(u).has_value());
+    CHECK(utf.rows.at(0).principal == std::string(kMaxAuditPrincipalBytes - 1, 'p'));
+}
+
+TEST_CASE("submit: a sink that throws before the request is stored queues nothing",
+          "[outbound_enqueue][outbound_submit]") {
+    Rig rig;
+    rig.throw_attempted = true;
+    const auto out = rig.service.submit(rig.request());
+    REQUIRE_FALSE(out.has_value());
+    CHECK(error_of(out) == Err::AuditUnavailable);
+    CHECK(rig.backend.stored.empty());
+}
+
+TEST_CASE("submit: a sink that throws after the commit still answers the queued request",
+          "[outbound_enqueue][outbound_submit]") {
+    Rig rig;
+    rig.throw_outcome_only = true;
+    const auto out = rig.service.submit(rig.request());
+    REQUIRE(out.has_value());
+    CHECK(out->request_id == "11111111-2222-3333-4444-555555555555");
+    CHECK_FALSE(out->audit_persisted);
+    CHECK(rig.backend.stored.size() == 1);
+}
+
+TEST_CASE("submit: a failure row that throws does not hide the store's refusal",
+          "[outbound_enqueue][outbound_submit]") {
+    Rig rig;
+    rig.throw_outcome_only = true;
+    rig.backend.result = std::unexpected(Err::OutcomeUnknown);
+    CHECK(error_of(rig.service.submit(rig.request())) == Err::OutcomeUnknown);
+}
+
+TEST_CASE("submit: the repair flag is cleared only when the success row is stored, and only for a "
+          "new request",
+          "[outbound_enqueue][outbound_submit]") {
+    // A lost success row leaves the flag the insert set: nothing is cleared.
+    Rig rig;
+    rig.fail_outcome_only = true;
+    REQUIRE(rig.service.submit(rig.request()).has_value());
+    CHECK(rig.backend.cleared_ids.empty());
+    // A stored success row clears the flag of the new request.
+    Rig fine;
+    REQUIRE(fine.service.submit(fine.request()).has_value());
+    REQUIRE(fine.backend.cleared_ids.size() == 1);
+    CHECK(fine.backend.cleared_ids[0] == "11111111-2222-3333-4444-555555555555");
+    // An existing request had no flag set by this call: a re-post clears nothing.
+    Rig again;
+    again.backend.result =
+        EnqueueOutcome{"99999999-2222-3333-4444-555555555555", RequestState::Pending, true};
+    REQUIRE(again.service.submit(again.request()).has_value());
+    CHECK(again.backend.cleared_ids.empty());
+    // A flag that cannot be cleared does not turn the submit into a refusal or hide the row.
+    Rig broken;
+    broken.backend.cleared_answer = std::unexpected(Err::DbError);
+    const auto out = broken.service.submit(broken.request());
+    REQUIRE(out.has_value());
+    CHECK(out->audit_persisted);
+}
+
+TEST_CASE("submit: a lost commit is outcome_unknown, written as a failure row and counted",
+          "[outbound_enqueue][outbound_submit]") {
+    yuzu::MetricsRegistry metrics;
+    Rig rig;
+    rig.service.set_metrics(&metrics);
+    rig.backend.result = std::unexpected(Err::OutcomeUnknown);
+    const auto out = rig.service.submit(rig.request());
+    REQUIRE_FALSE(out.has_value());
+    CHECK(error_of(out) == Err::OutcomeUnknown);
+    REQUIRE(rig.rows.size() == 2);
+    CHECK(rig.rows[1].result == "failure");
+    CHECK(rig.rows[1].detail.find("reason=outcome_unknown") != std::string::npos);
+    const std::string text = metrics.serialize();
+    CHECK(text.find("yuzu_server_outbound_submit_refused_total{reason=\"outcome_unknown\"} 1") !=
+          std::string::npos);
+}
+
+TEST_CASE("retry hints: queue full 30 s, store and audit faults 5 s, the rest none",
+          "[outbound_enqueue][outbound_submit]") {
+    CHECK(retry_after_seconds(Err::QueueFull) == 30);
+    CHECK(retry_after_seconds(Err::QueueFull) == kQueueFullRetrySeconds);
+    for (const auto e : {Err::Busy, Err::AuditUnavailable, Err::Unavailable, Err::DbError})
+        CHECK(retry_after_seconds(e) == 5);
+    // No hint where waiting does not help, and none for a lost commit: the caller must first
+    // find out whether the request exists.
+    for (const auto e : {Err::BadSubmitter, Err::BadCallerKey, Err::BadOrderingKey, Err::BadTtl,
+                         Err::BadId, Err::UnknownDefinition, Err::UnknownConnection,
+                         Err::ConnectionPaused, Err::DefinitionNotAllowed, Err::BadVariables,
+                         Err::BodyTooLarge, Err::KeyConflict, Err::NotFound, Err::OutcomeUnknown})
+        CHECK(retry_after_seconds(e) == 0);
+}
+
+TEST_CASE("dry run: makes every pre-write check, writes nothing and counts nothing",
+          "[outbound_enqueue][outbound_submit]") {
+    yuzu::MetricsRegistry metrics;
+    Rig rig;
+    rig.service.set_metrics(&metrics);
+    const auto out = rig.service.dry_run(rig.request());
+    REQUIRE(out.has_value());
+    CHECK_FALSE(out->existing.has_value());
+    CHECK(static_cast<std::size_t>(out->body_bytes) ==
+          std::string{R"({"title":"secret-title-value"})"}.size());
+    CHECK(rig.rows.empty());
+    CHECK(rig.backend.stored.empty());
+    CHECK(rig.backend.cleared_ids.empty());
+    CHECK(rig.backend.key_lookups == 1);
+    CHECK(rig.backend.room_checks == 1);
+    // The digest is the one a real submit stores.
+    REQUIRE(rig.service.submit(rig.request()).has_value());
+    CHECK(out->payload_digest == rig.backend.stored.at(0).payload_digest);
+    // A dry run that is refused is not a refused submit.
+    auto bad = rig.request();
+    bad.pack = "nope";
+    CHECK(error_of(rig.service.dry_run(bad)) == Err::UnknownDefinition);
+    CHECK(metrics.serialize().find("{reason=\"unknown_definition\"} 0") != std::string::npos);
+}
+
+TEST_CASE("dry run: a key used for the same payload is existing, for another payload a conflict",
+          "[outbound_enqueue][outbound_submit]") {
+    Rig rig;
+    const auto first = rig.service.dry_run(rig.request());
+    REQUIRE(first.has_value());
+    rig.backend.key_hit =
+        std::optional<KeyHit>{KeyHit{"99999999-2222-3333-4444-555555555555",
+                                     RequestState::Delivered, to_hex(first->payload_digest)}};
+    // An existing key is answered before the cap, so a full queue does not matter.
+    rig.backend.room = std::unexpected(Err::QueueFull);
+    const auto same = rig.service.dry_run(rig.request());
+    REQUIRE(same.has_value());
+    REQUIRE(same->existing.has_value());
+    CHECK(same->existing->request_id == "99999999-2222-3333-4444-555555555555");
+    CHECK(same->existing->state == RequestState::Delivered);
+    rig.backend.key_hit = std::optional<KeyHit>{KeyHit{
+        "99999999-2222-3333-4444-555555555555", RequestState::Pending, std::string(64, 'a')}};
+    CHECK(error_of(rig.service.dry_run(rig.request())) == Err::KeyConflict);
+}
+
+TEST_CASE("dry run: a full queue, an audit store that cannot take a row and a lookup fault refuse",
+          "[outbound_enqueue][outbound_submit]") {
+    Rig full;
+    full.backend.room = std::unexpected(Err::QueueFull);
+    CHECK(error_of(full.service.dry_run(full.request())) == Err::QueueFull);
+
+    Rig no_key_check;
+    no_key_check.backend.room = std::unexpected(Err::QueueFull);
+    auto r = no_key_check.request();
+    r.caller_key.reset();
+    CHECK(error_of(no_key_check.service.dry_run(r)) == Err::QueueFull);
+    CHECK(no_key_check.backend.key_lookups == 0);
+
+    Rig probe;
+    probe.service.set_audit_ready_probe([] { return false; });
+    CHECK(error_of(probe.service.dry_run(probe.request())) == Err::AuditUnavailable);
+    probe.service.set_audit_ready_probe([] { return true; });
+    CHECK(probe.service.dry_run(probe.request()).has_value());
+
+    FakeBackend backend;
+    const auto catalogue = yuzu::test::request_catalogue();
+    OutboundEnqueueService no_sink{backend, catalogue, SubmitAuditSink{}};
+    Rig sample;
+    CHECK(error_of(no_sink.dry_run(sample.request())) == Err::AuditUnavailable);
+
+    Rig lookup;
+    lookup.backend.key_hit = std::unexpected(Err::DbError);
+    CHECK(error_of(lookup.service.dry_run(lookup.request())) == Err::DbError);
+}
+
+TEST_CASE("dry run: a backend that cannot look a key up refuses (the base defaults fail closed)",
+          "[outbound_enqueue][outbound_submit]") {
+    class Bare final : public SubmitBackend {
+    public:
+        bool open() const override { return true; }
+        std::expected<Connection, ConnectionError> connection(std::int64_t) const override {
+            return yuzu::test::request_connection();
+        }
+        std::expected<EnqueueOutcome, RequestError> enqueue(const NewRequest&) override {
+            return std::unexpected(Err::DbError);
+        }
+    };
+    Bare backend;
+    const auto catalogue = yuzu::test::request_catalogue();
+    OutboundEnqueueService service{backend, catalogue, [](const SubmitAuditRow&) {
+                                       return true;
+                                   }};
+    Rig sample;
+    CHECK(error_of(service.dry_run(sample.request())) == Err::Unavailable);
 }

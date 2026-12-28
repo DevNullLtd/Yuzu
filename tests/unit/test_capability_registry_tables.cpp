@@ -25,6 +25,7 @@
 #include <yuzu/agent/guard_service.hpp>
 
 #include "spark_mechanism.hpp" // agent_core-private header; same include path test_spark_mechanism.cpp uses
+#include "test_getenv.hpp"
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -50,7 +51,7 @@ namespace {
 /// build-tree artifact.
 fs::path find_repo_file(const std::string& relative) {
     std::vector<fs::path> candidates;
-    if (auto* src_root = std::getenv("MESON_SOURCE_ROOT"))
+    if (auto* src_root = yuzu::test::get_env("MESON_SOURCE_ROOT"))
         candidates.emplace_back(fs::path{src_root} / relative);
     candidates.emplace_back(fs::path{relative});
 

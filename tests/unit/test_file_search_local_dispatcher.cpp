@@ -66,6 +66,7 @@
 #include "local_dispatcher.hpp"
 #include "test_helpers.hpp"
 #include "win_junction_test_support.hpp"
+#include "test_getenv.hpp"
 
 #include <file_search_names.hpp>
 #include <network_fstype.hpp>
@@ -122,7 +123,7 @@ std::vector<std::string> captured_rows(const std::string& captured) {
 #pragma warning(disable : 4996)
 #endif
 void require_plugin_or_skip() {
-    if (std::getenv("MESON_BUILD_ROOT") != nullptr) {
+    if (yuzu::test::get_env("MESON_BUILD_ROOT") != nullptr) {
         FAIL("file_search plugin library not found under meson test -- the plugin did not build, or "
              "link_depends is not forcing it to build before this test runs");
     }
@@ -147,7 +148,7 @@ fs::path find_plugin() {
 #pragma warning(push)
 #pragma warning(disable : 4996)
 #endif
-    auto* build_root = std::getenv("MESON_BUILD_ROOT");
+    auto* build_root = yuzu::test::get_env("MESON_BUILD_ROOT");
 #if defined(_MSC_VER)
 #pragma warning(pop)
 #endif
@@ -1316,7 +1317,7 @@ TEST_CASE("file_search plugin: shutdown ends the next search cancelled and the n
     yuzu::test::ScopeExit shutdown_on_exit{[&] { plugin->descriptor->shutdown(pctx.get()); }};
     const Search running = search_all(plugin->descriptor, call);
 
-    // The cancelled end is reached only by a walk, so a fixture the plan refuses cannot show it.
+    // A fixture the plan refuses cannot show the cancelled end on every platform.
     const bool searched = fixture_was_searched(running);
     require_searched_when_searchable(fx.root, running, searched);
     if (!searched) {
@@ -1326,7 +1327,15 @@ TEST_CASE("file_search plugin: shutdown ends the next search cancelled and the n
     const auto stopped_rows = captured_rows(stopped.captured);
     REQUIRE_FALSE(stopped_rows.empty());
     CHECK(starts(stopped_rows.back(), "search|failed|cancelled|"));
+#if defined(_WIN32)
+    // a named root's volume query takes no stop flag, so the walk's worker reads the load
     check_quiet_coverage(stopped_rows);
+#else
+    // the mount read ends on the stop flag before any worker runs: no load check is made
+    CHECK(std::ranges::any_of(stopped_rows, [](const std::string& r) {
+        return starts(r, "coverage|") && r.ends_with("|load_busy=none|load_unchecked=all");
+    }));
+#endif
     check_quiet_coverage(running.rows);
     CHECK(std::ranges::none_of(stopped_rows, [](const std::string& r) { return starts(r, "cursor|"); }));
 

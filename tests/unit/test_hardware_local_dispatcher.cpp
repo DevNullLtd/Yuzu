@@ -13,6 +13,7 @@
 #include <yuzu/plugin.hpp>
 
 #include "local_dispatcher.hpp"
+#include "test_getenv.hpp"
 
 #include <algorithm>
 #include <cstdlib>
@@ -36,7 +37,8 @@ constexpr const char* kPluginExt = ".dylib";
 constexpr const char* kPluginExt = ".so";
 #endif
 
-constexpr const char* kEstateActions[] = {"chassis", "baseboard", "swap", "machine_id"};
+constexpr const char* kEstateActions[] = {"chassis", "baseboard", "swap", "machine_id",
+                                          "model_name"};
 
 std::vector<std::string> captured_rows(const std::string& captured) {
     std::vector<std::string> out;
@@ -72,7 +74,7 @@ std::vector<std::string> split_pipes(const std::string& row) {
 
 // Under `meson test` a missing plugin means the build is broken -- never "All tests passed".
 void require_plugin_or_skip() {
-    if (std::getenv("MESON_BUILD_ROOT") != nullptr)
+    if (yuzu::test::get_env("MESON_BUILD_ROOT") != nullptr)
         FAIL("hardware plugin library not found under meson test -- the plugin did not build, or "
              "link_depends does not order it before this test");
     WARN("hardware plugin library not found -- skipping (run from the build root)");
@@ -87,7 +89,7 @@ std::optional<LoadedPlugin> load_plugin() {
     const fs::path rel =
         fs::path{"agents"} / "plugins" / "hardware" / (std::string{"hardware"} + kPluginExt);
     std::vector<fs::path> candidates;
-    if (auto* root = std::getenv("MESON_BUILD_ROOT")) candidates.push_back(fs::path{root} / rel);
+    if (auto* root = yuzu::test::get_env("MESON_BUILD_ROOT")) candidates.push_back(fs::path{root} / rel);
     for (const char* dir : {".", "..", "build-macos", "build-windows", "build-linux"})
         candidates.push_back(fs::path{dir} / rel);
     for (const auto& p : candidates) {
@@ -114,20 +116,20 @@ TEST_CASE("hardware plugin: the estate action descriptors on each OS", "[hardwar
     auto plugin = load_plugin();
     if (!plugin) return require_plugin_or_skip();
 
-    CHECK(plugin->descriptor->action_descriptor_count == 13);
+    CHECK(plugin->descriptor->action_descriptor_count == 14);
     for (const char* name : kEstateActions) {
         INFO("action: " << name);
         const auto* d = find_descriptor(plugin->descriptor, name);
         REQUIRE(d != nullptr);
         // Linux (H.11) reads them in-process (rung 1). The two DMI serials are root-only, so chassis and
-        // baseboard declare a fallback; swap and machine_id read world-readable files and declare none.
+        // baseboard declare a fallback; swap, machine_id and model_name read world-readable files and declare none.
         const bool dmi = std::string_view{name} == "chassis" || std::string_view{name} == "baseboard";
         CHECK(d->linux_leg.support == (dmi ? YUZU_SUPPORT_CONSTRAINED : YUZU_SUPPORT_SUPPORTED));
         CHECK(d->linux_leg.rung == 1);
         CHECK(d->linux_leg.mechanism != nullptr);
         CHECK((d->linux_leg.fallback != nullptr) == dmi);
-        // macOS reads swap; the other three name the absent source.
-        const bool read_on_macos = std::string_view{name} == "swap";
+        // macOS reads swap and model_name; the other three name the absent source.
+        const bool read_on_macos = std::string_view{name} == "swap" || std::string_view{name} == "model_name";
         CHECK(d->macos_leg.support ==
               (read_on_macos ? YUZU_SUPPORT_SUPPORTED : YUZU_SUPPORT_UNSUPPORTED));
         CHECK(d->macos_leg.rung == (read_on_macos ? 1 : 0));
@@ -150,7 +152,7 @@ TEST_CASE("hardware plugin: the estate action descriptors on each OS", "[hardwar
     CHECK(mem->macos_leg.rung == 2);
 }
 
-TEST_CASE("hardware plugin: the actions list names exactly the thirteen actions",
+TEST_CASE("hardware plugin: the actions list names exactly the fourteen actions",
           "[hardware][descriptors]") {
     auto plugin = load_plugin();
     if (!plugin) return require_plugin_or_skip();
@@ -160,7 +162,7 @@ TEST_CASE("hardware plugin: the actions list names exactly the thirteen actions"
     const std::set<std::string> want{"manufacturer", "model",   "bios",      "processors",
                                      "memory",       "disks",   "drivers",   "drivers_inventory",
                                      "system",       "chassis", "baseboard", "swap",
-                                     "machine_id"};
+                                     "machine_id",   "model_name"};
     CHECK(got == want);
 }
 
@@ -197,23 +199,25 @@ TEST_CASE("hardware plugin (macos): swap is read from the sysctl", "[hardware][a
     auto result = dispatcher.run(plugin->descriptor, "swap");
     CHECK(result.rc == 0);
     const auto rows = captured_rows(result.captured);
-    REQUIRE_FALSE(rows.empty());
-    // A native sysctl has no environmental failure: any other answer is a broken read.
+    // A native sysctl has no environmental failure: any other answer is a broken read. A Mac
+    // always answers one swap row, whatever the total.
+    REQUIRE(rows.size() == 2);
     CHECK(rows[0] == "status|swap|supported|-");
     CHECK(result.result_status == YUZU_RESULT_STATUS_OK);
     CHECK(result.result_provenance.empty());
-    for (std::size_t i = 1; i < rows.size(); ++i) {
-        INFO("row: " << rows[i]);
-        const auto f = split_pipes(rows[i]);
-        REQUIRE(f.size() == 5);
-        CHECK(f[0] == "swap");
-        CHECK(f[4] == "sysctl");
-    }
+    const auto f = split_pipes(rows[1]);
+    REQUIRE(f.size() == 5);
+    CHECK(f[0] == "swap");
+    CHECK(f[2].find_first_not_of("0123456789") == std::string::npos);
+    CHECK_FALSE(f[2].empty());
+    CHECK(f[3].find_first_not_of("0123456789") == std::string::npos);
+    CHECK_FALSE(f[3].empty());
+    CHECK(f[4] == "sysctl");
 }
 #endif // __APPLE__
 
 #if !defined(_WIN32)
-TEST_CASE("hardware plugin: cpu and dimm rows carry the appended columns (macOS '-', Linux a value or '-')",
+TEST_CASE("hardware plugin: cpu rows carry the appended columns (macOS '-', Linux a value or '-')",
           "[hardware][actions]") {
     auto plugin = load_plugin();
     if (!plugin) return require_plugin_or_skip();
@@ -241,6 +245,16 @@ TEST_CASE("hardware plugin: cpu and dimm rows carry the appended columns (macOS 
             CHECK(std::all_of(f[7].begin(), f[7].end(), [](char c) { return c >= '0' && c <= '9'; }));
 #endif
     }
+}
+
+// Real host: the memory action runs system_profiler (macOS) or dmidecode (Linux), so it is not part of
+// the default suite (the same hidden tag as the other cases that spawn a real tool).
+TEST_CASE("hardware plugin: dimm rows carry the appended columns (macOS '-', Linux a value or '-')",
+          "[hardware][actions][.live_tools]") {
+    auto plugin = load_plugin();
+    if (!plugin) return require_plugin_or_skip();
+
+    yuzu::agent::LocalDispatcher dispatcher;
 
     auto mem = dispatcher.run(plugin->descriptor, "memory");
     CHECK(mem.rc == 0);

@@ -36,9 +36,11 @@ Source keychain_source(const std::string& path, const std::string& kind) {
     Source s;
     s.id = "mac:" + path;
     s.kind = kind;
-    s.read = keyed_reader([path, kind, id = s.id](const std::string& floor, std::size_t items, std::size_t bytes) {
+    s.read = keyed_reader([path, kind, id = s.id](const std::string& floor, std::size_t items, std::size_t bytes, const std::string& piece_id,
+                                         std::size_t piece_offset) {
         KeyedPage page;
-        const ya::KeychainPage read = ya::read_keychain_page_bounded(path, floor, items, bytes, ya::kKeychainPageDeadline);
+        const ya::KeychainPage read = ya::read_keychain_page_bounded(path, floor, items, bytes, piece_id, piece_offset,
+                                                                  ya::kKeychainPageDeadline);
         if (read.status != ya::BoundedStatus::Completed) {
             page.ok = false;
             page.failure = *bounded_gap(read.status);
@@ -65,10 +67,11 @@ Source trust_source(ya::TrustDomain domain) {
     const std::string name = ya::trust_domain_name(domain);
     s.id = "mac:trust:" + name;
     s.kind = "trust";
-    s.read = keyed_reader([domain, name, id = s.id](const std::string& floor, std::size_t items, std::size_t bytes) {
+    s.read = keyed_reader([domain, name, id = s.id](const std::string& floor, std::size_t items, std::size_t bytes, const std::string& piece_id,
+                                           std::size_t piece_offset) {
         KeyedPage page;
         const ya::TrustSettingsRead read =
-            ya::read_trust_settings_page_bounded(domain, floor, items, bytes, ya::kTrustSettingsDeadline);
+            ya::read_trust_settings_page_bounded(domain, floor, items, bytes, piece_id, piece_offset, ya::kTrustSettingsDeadline);
         if (read.status != ya::BoundedStatus::Completed) {
             page.ok = false;
             page.failure = *bounded_gap(read.status);
@@ -122,40 +125,8 @@ Source login_source(const PlatformCtx& ctx) {
         const sc::PemScan scan = sc::scan_pem(lk.pem, budget);
         if (scan.cut)
             chunk.gaps.push_back(budget_gap(budget));
-        std::vector<const sc::PemBlock*> blocks; // the blocks that frame, in order
-        std::vector<std::string> ids;
-        for (const sc::PemBlock& block : scan.blocks) {
-            if (!block.der && !block.oversize) {
-                chunk.gaps.push_back({CoverageState::partial, "unreadable_file"});
-                continue;
-            }
-            blocks.push_back(&block);
-            ids.push_back(block.oversize ? block.oversize->id
-                                         : sc::object_id({reinterpret_cast<const unsigned char*>(block.der->data()), block.der->size()}));
-        }
-        // the position names an index and the object there: a list that shifted between two slices is found by id
-        for (std::size_t index = indexed_resume(position, ids); index < blocks.size(); ++index) {
-            const sc::PemBlock& block = *blocks[index];
-            Item item;
-            item.id = ids[index];
-            item.over_object_bound = block.oversize.has_value();
-            if (block.der) {
-                item.bytes.assign(std::span<const unsigned char>(reinterpret_cast<const unsigned char*>(block.der->data()),
-                                                                 block.der->size()));
-                item.der_len = item.bytes.size();
-            } else {
-                item.der_len = block.oversize->octets; // never held: named by its id and length
-            }
-            place_occurrence(item.occ, "user", "mac:login", lk.path, lk.path);
-            item.occ.user = lk.user;
-            item.occ.ordinal = index;
-            item.occ.offset = block.offset;
-            item.occ.discriminator = std::to_string(block.offset);
-            for (auto& p : key_answer("unknown")) // the PEM output carries no key information
-                item.occ.props.push_back(std::move(p));
-            item.position_before = indexed_position(index, item.id);
-            chunk.items.push_back(std::move(item));
-        }
+        // the position names an index and the occurrence there: a list that shifted between two slices is found by id
+        pem_list_chunk(chunk, scan, lk.pem, position, {"user", "mac:login", lk.path, lk.user});
         return chunk;
     };
     return s;
@@ -214,7 +185,8 @@ std::vector<Source> build_platform_plan(const PlatformCtx& ctx) {
     auto mounts = ::yuzu::shared::read_macos_network_mounts();
     plan.push_back(ko::key_source("mac:ssh:" + std::string(ko::kMacosSshRoot), "machine", std::string(ko::kMacosSshRoot),
                                   ko::kKeyDirDepth, ko::ssh_machine_dir_admit, true,
-                                  mounts ? std::optional<FileLeg>(paced(make_posix_file_leg(std::move(*mounts), ctx.stop), ctx.pace))
+                                  mounts ? std::optional<FileLeg>(
+                                             paced(make_posix_file_leg(std::move(*mounts), ctx.stop), ctx.pace, ctx.yielding))
                                          : std::nullopt));
 
     // macOS has no firmware variable read: the two firmware sources and the TPM source each say so.

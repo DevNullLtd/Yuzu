@@ -40,6 +40,24 @@ namespace yuzu::server::stream_attach {
     return credential_id(a) == credential_id(b);
 }
 
+/// What a stream lease is counted against. A service-scoped API token is its own principal for
+/// the per-principal cap (`key`), and its creating account carries an overall ceiling across all
+/// its tokens (`ceiling`); every other session is its username with no ceiling. ONLY the budget
+/// key: the recheck and the audit rows keep naming `session.username`, so the stream's authority
+/// identity does not change. The token key starts with a control character, which no account
+/// name or federated principal id can contain, so it can never equal another principal's key.
+/// A service-scoped session with no token id (it has none in production) keeps the username.
+struct BudgetPrincipal {
+    std::string key;
+    std::string ceiling; ///< empty = no ceiling
+};
+
+[[nodiscard]] inline BudgetPrincipal budget_principal(const auth::Session& session) {
+    if (session.token_scope_service.empty() || session.api_token_id.empty())
+        return {session.username, {}};
+    return {std::string("\x1f" "tok:") + session.api_token_id, session.username};
+}
+
 /// The session-bound audit writer a stream route takes (`AuthRoutes::audit_as_session_fn()`), so
 /// a row names the admitted session and not whatever the request resolves to at write time.
 using AuditAsSessionFn = std::function<bool(

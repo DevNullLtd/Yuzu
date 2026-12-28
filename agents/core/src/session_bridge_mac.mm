@@ -16,8 +16,8 @@
 //   * The peer is proved by the operating system, never by a process id: the listener's code-signing
 //     requirement (session_bridge_mac_rules.hpp, peer_requirement) refuses every connection whose code
 //     does not meet it, and the peer's effective user id and audit session id come from the public
-//     getters. The audit session id is the bridge's session id; the portable check refuses a helper that
-//     is in another session (wrong_session).
+//     getters. The audit session id is the bridge's session id; the wait slot takes only a helper in the
+//     audit session its start waits for, and the accept handler drops any other peer.
 //
 // ARC owns every XPC object here: no xpc_release is spelled. A connection is cancelled in one place, the
 // destructor of its ConnectionHandle. Every block body is contained(): nothing thrown reaches the XPC
@@ -34,6 +34,7 @@
 #include <spdlog/spdlog.h>
 
 #include <dispatch/dispatch.h>
+#include <os/log.h>
 #include <xpc/xpc.h>
 
 #include <algorithm>
@@ -138,6 +139,9 @@ void on_event(const std::shared_ptr<ChannelState>& state, xpc_object_t event) {
     case MessageClass::frame:
         break;
     }
+    // classify_message above has already checked the frame's length against the bound, so the copy into the
+    // inbox below is of a frame no larger than that bound. What XPC itself received before this handler ran
+    // is not bounded here (docs/user-session-bridge.md, "The frames").
     // A frame is sent with a reply expected; a message that cannot be answered is not the protocol.
     xpc_object_t reply = xpc_dictionary_create_reply(event);
     if (reply == nullptr) {
@@ -157,31 +161,43 @@ void on_event(const std::shared_ptr<ChannelState>& state, xpc_object_t event) {
 // ── One connection, owned ────────────────────────────────────────────────────
 
 /// An XPC connection, cancelled by its destructor: the one place a connection of this file is cancelled. A
-/// connection must be cancelled before its last release.
+/// connection must be cancelled before its last release, and the library defines the release only of a
+/// connection that was activated: the destructor cancels, then activates one that never was (every
+/// connection of this file has its event handler set before its handle is dropped; activating an active
+/// connection has no effect, so a cancelled one is not touched twice).
 class ConnectionHandle {
 public:
     ConnectionHandle() = default;
     explicit ConnectionHandle(xpc_connection_t connection) : connection_{connection} {}
     ConnectionHandle(const ConnectionHandle&) = delete;
     ConnectionHandle& operator=(const ConnectionHandle&) = delete;
-    ConnectionHandle(ConnectionHandle&& other) noexcept : connection_{other.connection_} {
+    ConnectionHandle(ConnectionHandle&& other) noexcept
+        : connection_{other.connection_}, activated_{other.activated_} {
         other.connection_ = nullptr;
     }
     ConnectionHandle& operator=(ConnectionHandle&& other) noexcept {
         // Swap: what this held is cancelled when `other` goes.
-        xpc_connection_t held = connection_;
-        connection_ = other.connection_;
-        other.connection_ = held;
+        std::swap(connection_, other.connection_);
+        std::swap(activated_, other.activated_);
         return *this;
     }
     ~ConnectionHandle() {
-        if (connection_ != nullptr)
-            xpc_connection_cancel(connection_);
+        if (connection_ == nullptr)
+            return;
+        xpc_connection_cancel(connection_);
+        if (!activated_)
+            xpc_connection_activate(connection_);
+    }
+    /// Start delivering events. The only activation of a connection of this file.
+    void activate() {
+        activated_ = true;
+        xpc_connection_activate(connection_);
     }
     [[nodiscard]] xpc_connection_t get() const { return connection_; }
 
 private:
     xpc_connection_t connection_{nullptr};
+    bool activated_{false};
 };
 
 /// A connection with its state, its reply queue and the audit session id of its peer. Dropping a link that
@@ -195,8 +211,8 @@ struct XpcLink {
 };
 
 /// Wire one connection into a link and activate it: its event handler on its own serial queue, its
-/// reply queue made. A connection is never left inactive: the library crashes on the last release of
-/// one that was not activated, so the handle takes ownership and the activation happens in one function.
+/// reply queue made. The handle takes ownership first, so the connection is cancelled whatever happens
+/// next, and the activation happens in this one function.
 XpcLink make_link(xpc_connection_t connection, bool expect_knock, std::optional<std::uint32_t> asid) {
     auto handle = std::make_shared<ConnectionHandle>(connection);
     auto state = std::make_shared<ChannelState>(expect_knock);
@@ -205,7 +221,7 @@ XpcLink make_link(xpc_connection_t connection, bool expect_knock, std::optional<
     xpc_connection_set_event_handler(connection, ^(xpc_object_t event) {
         contained([&] { on_event(state, event); }, [&] { state->shut(); });
     });
-    xpc_connection_activate(connection);
+    handle->activate();
     return XpcLink{std::move(handle), std::move(state),
                    dispatch_queue_create("com.yuzu.session-bridge.replies", DISPATCH_QUEUE_SERIAL), asid};
 }
@@ -319,7 +335,7 @@ void accept_peer(const std::shared_ptr<ListenerCore>& core, xpc_connection_t pee
     const auto uid = static_cast<std::uint32_t>(xpc_connection_get_euid(peer));
     const auto asid = static_cast<std::uint32_t>(xpc_connection_get_asid(peer));
     XpcLink link = make_link(peer, /*expect_knock=*/true, asid);
-    if (core->broken.load() || !core->waiters.deliver(uid, link))
+    if (core->broken.load() || !core->waiters.deliver(uid, asid, link))
         spdlog::warn("session bridge: a helper that no start expects dialled in (uid {})", uid);
 }
 
@@ -349,7 +365,7 @@ public:
         if (!ensure_listener(*requirement))
             return start_error(kMacServiceUnavailable);
         // The slot first, so a helper that dials in at once finds it.
-        auto slot = core_->waiters.expect(*uid);
+        auto slot = core_->waiters.expect(*uid, target.session_id);
         if (!slot)
             return start_error(kMacStartInProgress);
         const auto kick_bound = (std::min)(kSessionKickDeadline, time_left(until));
@@ -396,15 +412,13 @@ private:
         const bool accepted =
             xpc_connection_set_peer_code_signing_requirement(listener.get(), requirement.c_str()) == 0;
         if (!accepted) {
-            // Broken before it is active, so no peer reaches a start through a listener with no
-            // requirement; it is activated only because the library crashes on the release of a
-            // connection that never was, and the handle cancels it on the way out.
+            // Broken, and cancelled before it accepts a connection: no peer reaches a start through a
+            // listener with no requirement. The handle cancels it on the way out.
             core_->broken.store(true);
             spdlog::error("session bridge: the peer code-signing requirement was refused");
-        }
-        xpc_connection_activate(listener.get());
-        if (!accepted)
             return false;
+        }
+        listener.activate();
         listener_ = std::move(listener);
         return true;
     }
@@ -457,9 +471,14 @@ int run_mac_session_helper() {
     }
     // A worker still running (a form on screen, a wedged plugin call) cannot be stopped from outside its
     // own thread, and a std::thread destroyed while joinable ends the process badly. The helper's whole
-    // job is over: end the process, which takes the workers with it (hard_exit.hpp).
-    if (!ended.workers.empty())
+    // job is over: end the process, which takes the workers with it (hard_exit.hpp). The helper's own exit
+    // line (session_helper_mac_main.mm) is never reached on this path, so it is written here, to the same
+    // subsystem and category.
+    if (!ended.workers.empty()) {
+        os_log_error(os_log_create("com.yuzu.session-helper", "lifecycle"),
+                     "session helper ended with a worker still running: exit code %d", code);
         hard_exit(code);
+    }
     return code;
 }
 

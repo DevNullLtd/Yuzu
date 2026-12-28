@@ -102,13 +102,20 @@ fuzz_targets = {
       '../../agents/plugins/files/src',
     )],
   },
+  # The sealed cursor of the certificates actions: certificates_cursor.hpp (agents/plugins/certificates/src) over the
+  # sealed token (agents/shared, found through server_src_inc). Mirror this -I path in .clusterfuzzlite/build.sh.
+  'fuzz_cert_cursor': {
+    'sources': files('fuzz_cert_cursor.cpp'),
+    'deps': [],
+    'inc': [include_directories('../../agents/plugins/certificates/src')],
+  },
   'fuzz_ntfs_usn': {
     'sources': files('fuzz_ntfs_usn.cpp'),
     'deps': [],
   },
-  # The mount-table parsers of agents/shared/network_fstype.hpp (mount_entries, the lenient reading and the strict
-  # rule) and the strict stream reader of agents/shared/mount_table_read.hpp: agents/shared only, found through
-  # server_src_inc.
+  # The mount-table parsers of agents/shared/network_fstype.hpp (mount_entries and the strict
+  # rule) and the readers of agents/shared/mount_table_read.hpp (the strict stream reader, and the listed reader with
+  # keep_mounts held against an independent kept table): agents/shared only, found through server_src_inc.
   'fuzz_mount_entries': {
     'sources': files('fuzz_mount_entries.cpp'),
     'deps': [],

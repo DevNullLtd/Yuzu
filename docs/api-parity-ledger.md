@@ -235,7 +235,7 @@ raw route is tracked by `#5856` (revisit by 2026-11-14).
 | devices | 24 | 16 | 8 |
 | inventory | 6 | 5 | 1 |
 | dex | 32 | 25 | 7 |
-| guardian | 18 | 12 | 6 |
+| guardian | 18 | 14 | 4 |
 | echo | 12 | 3 | 9 |
 | auto-preflight | 4 | 1 | 3 |
 | auto-deploy | 6 | 3 | 3 |
@@ -246,7 +246,7 @@ raw route is tracked by `#5856` (revisit by 2026-11-14).
 | scope-result-sets | 1 | 0 | 1 |
 | instructions | 27 | 22 | 5 |
 | compliance-policy | 23 | 5 | 18 |
-| settings | 30 | 11 | 19 |
+| settings | 31 | 12 | 19 |
 | rbac | 17 | 6 | 11 |
 | auth-mfa | 7 | 0 | 7 |
 | engine-principals | 3 | 1 | 2 |
@@ -256,11 +256,11 @@ raw route is tracked by `#5856` (revisit by 2026-11-14).
 | enrollment | 21 | 4 | 17 |
 | crypto | 5 | 5 | 0 |
 | other | 87 | 38 | 49 |
-| **Total** | **360** | **168** | **192** |
+| **Total** | **361** | **171** | **190** |
 
-Registered `/api/vN/*` routes: 329. OpenAPI `paths` entries: 328. Missing from OpenAPI: 1 (1 carried in `check-api-parity.py`'s `ALLOWLIST_OPENAPI_MISSING` pending F2, 0 unallowlisted). MCP tools: 265.
+Registered `/api/vN/*` routes: 339. OpenAPI `paths` entries: 338. Missing from OpenAPI: 1 (1 carried in `check-api-parity.py`'s `ALLOWLIST_OPENAPI_MISSING` pending F2, 0 unallowlisted). MCP tools: 275.
 
-Ratchet baseline (untwinned rows; shrinks as routes are twinned, or rises only with a reviewed reason stated in the change that raises it): 192. Generic `planned:#2146` placeholder baseline (shrinks only; a new row names a specific issue): 61.
+Ratchet baseline (untwinned rows; shrinks as routes are twinned, or rises only with a reviewed reason stated in the change that raises it): 190. Generic `planned:#2146` placeholder baseline (shrinks only; a new row names a specific issue): 59.
 
 <!-- END GENERATED -->
 

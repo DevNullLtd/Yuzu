@@ -154,6 +154,9 @@ inline constexpr TopologyFloorEntry kTopologyFloor[] = {
     // Outbound connections (PR 1.4): the list names the hosts the server may send to. Write and
     // Delete are already admin-only in the legacy branch, so only Read needs a floor entry.
     {"OutboundConnection", "Read"},
+    // Outbound requests (PR 1.8): the list names what the server sends and for whom. Execute and
+    // Write are already admin-only in the legacy branch, so only Read needs a floor entry.
+    {"OutboundRequest", "Read"},
 };
 
 /// True when `(securable, operation)` is in the topology floor, i.e. the

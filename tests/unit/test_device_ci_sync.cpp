@@ -41,6 +41,7 @@ using yuzu::agent::CollectorCallResult;
 using yuzu::agent::CollectorRunner;
 using yuzu::agent::CollectorWorkers;
 using yuzu::agent::drain_collector_workers;
+using yuzu::agent::required_action_skips_cycle;
 using yuzu::agent::SyncScheduler;
 using yuzu::agent::SyncSource;
 using yuzu::agent::CiRecord;
@@ -516,6 +517,23 @@ TEST_CASE("device_ci v2 row projection", "[sync][device_ci][v2]") {
         CHECK(p.rows.at("volume").size() == 1);
         CHECK(p.rows.at("partition").size() == 1);
     }
+    SECTION("a sysctl swap row carries no total; two totals give one blob") {
+        in.swap = cap("swap|/System/Volumes/VM/swapfile|4096|3044|sysctl");
+        const auto blob_a = device_ci_canonical_blob_v2(sample(), in);
+        const auto p = parse_blob(blob_a);
+        REQUIRE(p.rows.at("swap").size() == 1);
+        CHECK(p.rows.at("swap")[0] == Rec{"/System/Volumes/VM/swapfile", "-", "sysctl"});
+        in.swap = cap("swap|/System/Volumes/VM/swapfile|0|0|sysctl");
+        CHECK(device_ci_canonical_blob_v2(sample(), in) == blob_a); // a zero total is the same row
+        in.swap = cap("swap|/System/Volumes/VM/swapfile|1024|5|sysctl");
+        CHECK(device_ci_canonical_blob_v2(sample(), in) == blob_a);
+    }
+    SECTION("a /proc/swaps row keeps its total") {
+        in.swap = cap("swap|/swapfile|2048|0|proc_swaps");
+        const auto p = parse_blob(device_ci_canonical_blob_v2(sample(), in));
+        REQUIRE(p.rows.at("swap").size() == 1);
+        CHECK(p.rows.at("swap")[0] == Rec{"/swapfile", "2048", "proc_swaps"});
+    }
     SECTION("fc_hba and iscsi keep the stored columns and drop the volatile ones") {
         const auto p = parse_blob(device_ci_canonical_blob_v2(sample(), in));
         REQUIRE(p.rows.at("fc_hba").size() == 1);
@@ -607,6 +625,15 @@ TEST_CASE("device_ci v2: an escaped pipe stays inside its field and shifts no co
         REQUIRE(p.rows.at("volume").size() == 1);
         CHECK(p.rows.at("volume")[0][1] == "[redacted]");
         CHECK(level_of(p, "volume") == "constrained");
+    }
+    SECTION("a /media mount whose label holds a comma is redacted whole") {
+        // The Linux volumes row for a mount at /media/alice/My,Disk: the comma is not escaped.
+        in.volumes = cap("volume|sda1|/media/alice/My,Disk|sda|ext4|1048576|sysfs");
+        const auto p = parse_blob(device_ci_canonical_blob_v2(sample(), in));
+        REQUIRE(p.rows.at("volume").size() == 1);
+        CHECK(p.rows.at("volume")[0][1] == "[redacted],[redacted]");
+        CHECK(level_of(p, "volume") == "constrained");
+        CHECK(reason_of(p, "volume") == "agent:mount_points_redacted");
     }
     SECTION("list rows: a pipe in the fc_hba model and in the iscsi target") {
         in.fc_hba = cap("fc_hba|0123456789abcdef|fedcba9876543210|Model\\|X|drv|sysfs|1|online");
@@ -1083,6 +1110,56 @@ TEST_CASE("device_ci collect(): a required action failing still aborts before an
         CHECK(!dispatched(a));
 }
 
+TEST_CASE("required_action_skips_cycle: true only for memory with a bounded cause",
+          "[sync][device_ci][v2][collect]") {
+    for (const char* cause : {"deadline_exceeded", "call_in_progress", "abandoned_call_pending"}) {
+        CAPTURE(cause);
+        CHECK(required_action_skips_cycle("memory",
+                                          std::string{"macos:system_profiler_memory:"} + cause));
+        CHECK_FALSE(required_action_skips_cycle("disks", std::string{"windows:disks:"} + cause));
+    }
+    CHECK_FALSE(required_action_skips_cycle("memory", "macos:system_profiler_memory:exit_2"));
+    CHECK_FALSE(required_action_skips_cycle("memory", "macos:per_dimm_api:absent"));
+    CHECK_FALSE(required_action_skips_cycle("memory", ""));
+}
+
+TEST_CASE("device_ci collect(): a memory read that did not complete skips the cycle",
+          "[sync][device_ci][v2][collect]") {
+    // The sized row, and the unread-size row that carries the same cause.
+    for (const char* row : {"dimm|total|32768|unknown|0|-|-|-", "dimm|total|unknown|unknown|0|-|-|-"}) {
+        CAPTURE(row);
+        reset_ci_fakes();
+        g_ci[0].out["memory"] = row;
+        g_ci[0].typed["memory"] = {YUZU_RESULT_STATUS_CONSTRAINED,
+                                   "macos:system_profiler_memory:deadline_exceeded"};
+        CHECK_FALSE(collect_ci().has_value());
+        REQUIRE_FALSE(g_dispatched.empty());
+        CHECK(g_dispatched.back() == "memory"); // nothing after it was dispatched
+    }
+}
+
+TEST_CASE("device_ci collect(): a memory read that completed and failed is reported",
+          "[sync][device_ci][v2][collect]") {
+    reset_ci_fakes();
+    g_ci[0].out["memory"] = "dimm|total|32768|unknown|0|-|-|-";
+    g_ci[0].typed["memory"] = {YUZU_RESULT_STATUS_CONSTRAINED,
+                               "macos:system_profiler_memory:exit_2"};
+    const auto r = collect_ci();
+    REQUIRE(r.has_value());
+    CHECK(parse_blob(r->first).status.at("dimm") ==
+          Rec{"constrained", "macos:system_profiler_memory:exit_2"});
+}
+
+TEST_CASE("device_ci collect(): disks with a bounded cause keeps its rows and is constrained",
+          "[sync][device_ci][v2][collect]") {
+    reset_ci_fakes();
+    g_ci[0].typed["disks"] = {YUZU_RESULT_STATUS_CONSTRAINED, "windows:disks:deadline_exceeded"};
+    const auto r = collect_ci();
+    REQUIRE(r.has_value());
+    CHECK(parse_blob(r->first).status.at("disk") ==
+          Rec{"constrained", "windows:disks:deadline_exceeded"});
+}
+
 TEST_CASE("device_ci collect(): the existing actions' typed metadata reaches the writer",
           "[sync][device_ci][v2][collect]") {
     // One row of each of the three pre-existing section actions, each with its own provenance.
@@ -1245,8 +1322,8 @@ TEST_CASE("build_device_ci_record tolerates appended cpu/dimm columns", "[sync][
 
 TEST_CASE("build_device_ci_record keeps the raw pipe split of the frozen v1 positions",
           "[sync][device_ci][pipe]") {
-    // The v2 projections split on an UNESCAPED pipe, and since #7040 so do the v1 cpu and dimm
-    // aggregations. The other v1 positions deliberately do not, because their bytes (and so the hash
+    // The v2 projections split on an UNESCAPED pipe, and so do the v1 cpu, dimm and adapter
+    // aggregations (#7040, #8152). The disk position deliberately does not, because its bytes (and so the hash
     // of every fielded device) are frozen. A disk model holding an escaped pipe is therefore still
     // cut at it here. Switching the disk loop to the unescaped split would change disks_summary for
     // such a device and must be a coordinated, versioned change.
@@ -1298,6 +1375,24 @@ TEST_CASE("build_device_ci_record: a pipe inside a CPU model or DIMM locator shi
         CHECK(r.cpu_model == "Odd\\Model");
         CHECK(r.cpu_cores == "2");
     }
+}
+
+TEST_CASE("build_device_ci_record: an adapter name holding an escaped pipe shifts no MAC column (#8152)",
+          "[sync][device_ci][pipe]") {
+    using yuzu::agent::build_device_ci_record;
+    using yuzu::agent::CiPluginOutputs;
+    CiPluginOutputs o;
+    o.adapters = "adapter|Eth \\| 1|aa:bb:cc:dd:ee:01|1000|up|ethernet\nadapter|eth1|aa:bb:cc:dd:ee:02|0|down|ethernet";
+    auto r = build_device_ci_record(o);
+    CHECK(r.nic_count == "2");
+    CHECK(r.primary_mac == "aa:bb:cc:dd:ee:01");
+    CHECK(r.macs_summary == "aa:bb:cc:dd:ee:01,aa:bb:cc:dd:ee:02");
+    // a six-field row yields the same MAC set as its five-field form
+    CiPluginOutputs five;
+    five.adapters = "adapter|eth0|aa:bb:cc:dd:ee:01|1000|up\nadapter|eth1|aa:bb:cc:dd:ee:02|0|down";
+    CiPluginOutputs six;
+    six.adapters = "adapter|eth0|aa:bb:cc:dd:ee:01|1000|up|ethernet\nadapter|eth1|aa:bb:cc:dd:ee:02|0|down|tunnel";
+    CHECK(build_device_ci_record(five).macs_summary == build_device_ci_record(six).macs_summary);
 }
 
 TEST_CASE("build_device_ci_record: a pipe-free device still hashes to the frozen cross-pin (#7040)",

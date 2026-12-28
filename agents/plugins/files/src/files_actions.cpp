@@ -549,14 +549,22 @@ bool is_reserved_canonical(const std::string& canonical) {
     return path_is_reserved_raw(canonical);
 }
 
-void add_reserved(yuzu::filesystem::reserved::Set& set, std::string_view raw, bool is_dir) {
+// The one `agent.*` path key the agent publishes as UTF-8 text (agent.cpp, `path_to_utf8`); every other
+// key is the active code page's spelling (`.string()`), which the narrow path constructor reads back.
+inline constexpr std::string_view kUtf8PathKey = "agent.data_dir";
+
+void add_reserved(yuzu::filesystem::reserved::Set& set, std::string_view raw, bool is_dir,
+                  bool utf8) {
     if (raw.empty())
         return;
     std::error_code ec;
+    fs::path named = utf8 ? path_from_bytes(std::string{raw}) : fs::path{};
+    if (named.empty()) // never reserve nothing: fall back to the narrow spelling
+        named = fs::path{std::string{raw}};
     // weakly_canonical: the key/log may not exist yet; resolves the existing prefix's symlinks.
-    auto c = fs::weakly_canonical(fs::path{std::string{raw}}, ec);
+    auto c = fs::weakly_canonical(named, ec);
     if (ec)
-        c = fs::path{std::string{raw}}.lexically_normal(); // never drop a reserved entry
+        c = named.lexically_normal(); // never drop a reserved entry
     (is_dir ? set.dirs : set.files).push_back(path_bytes(c));
 }
 
@@ -2615,9 +2623,9 @@ void yuzu::filesystem::init_reserved_set(yuzu::PluginContext& ctx) {
     yuzu::filesystem::reserved::Set set = baseline_reserved(); // init only ADDS to the baseline
     // Derived from the ONE authoritative list (agent_reserved_path_keys.hpp).
     for (auto key : yuzu::shared::agent_paths::kReservedDirKeys)
-        add_reserved(set, ctx.get_config(key), /*is_dir=*/true);
+        add_reserved(set, ctx.get_config(key), /*is_dir=*/true, key == kUtf8PathKey);
     for (auto key : yuzu::shared::agent_paths::kReservedFileKeys)
-        add_reserved(set, ctx.get_config(key), /*is_dir=*/false);
+        add_reserved(set, ctx.get_config(key), /*is_dir=*/false, key == kUtf8PathKey);
     std::lock_guard lk(g_reserved_mu);
     g_reserved_set() = std::move(set);
 }

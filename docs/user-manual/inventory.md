@@ -1226,7 +1226,7 @@ The generic blob store (`InventoryStore`) holds one stored JSON text per device 
 
 Confinement of these reads to a caller's own devices applies only while RBAC enforcement is on (it is off by default); with it off, every authenticated non-engine caller reads unconfined. A service-scoped token is refused in both states.
 
-**On a stock deployment this store is empty, and an empty answer from those reads is normal, not a fault.** The agent's daily sync registers five sources (`installed_software`, `app_perf`, `device_ci`, `software_licensing` and `app_usage`), and every one of them is a typed source that is skipped by this store. The only writer of the generic store is the gateway-proxied inventory report (`ProxyInventory`), and it stores only a report key that is not a typed source (the direct `ReportInventory` path has no generic write). So rows appear only when a source outside the typed set reports through a gateway. Typed software data is read through the software routes and `query_installed_software`, not these.
+**On a stock deployment this store is empty, and an empty answer from those reads is normal, not a fault.** The agent's daily sync registers six sources (`installed_software`, `app_perf`, `device_ci`, `software_licensing`, `app_usage` and `protection`), and every one of them is a typed source that is skipped by this store. The only writer of the generic store is the gateway-proxied inventory report (`ProxyInventory`), and it stores only a report key that is not a typed source (the direct `ReportInventory` path has no generic write). So rows appear only when a source outside the typed set reports through a gateway. Typed software data is read through the software routes and `query_installed_software`, not these.
 
 Reads of this store are confined to the caller's own devices (the scope is applied inside the query, on every page and before `limit`), the MCP tools are gated on `Inventory:Read`, and a row whose stored text nests deeper than the shared depth bound is left out of a read and counted (see Troubleshooting below).
 
@@ -1405,7 +1405,10 @@ place, **Hardware** and **Software**, each its own page:
     vendor, product and serial, machine-ID hash and algorithm, each group with its source and
     its status) and one table per stored section in registry order: **Processors**,
     **Memory**, **Disks**, **Swap**, **Volumes**, **Partitions**, **Storage topology**,
-    **Fibre Channel adapters** and **iSCSI sessions**.
+    **Fibre Channel adapters** and **iSCSI sessions**. The Identity block shows the chassis
+    type the agent stored; the derived cells (`device_type`, `cpu_family`, `cpu_generation`
+    and `marketing_name`) are not on the page and are described under Versioned record (v2)
+    below.
     They are the sections, statuses, reasons, sources and rows that
     `GET /api/v1/hardware/{id}` serves, and every status is written in words: **OK**,
     **Constrained** (rows shown, with the reason), **Unavailable** or **Permission denied**
@@ -2331,10 +2334,32 @@ and levels the agent sends.
   layer it cannot list; Windows reports `windows:planned` for topology, meaning not read; Fibre
   Channel adapters and iSCSI sessions are planned everywhere. A Mac reports chassis, baseboard and
   machine-id as unsupported (`macos:public_smbios_api:absent`, `macos:os_machine_id:absent`),
-  and its one DIMM row is the memory total, constrained `macos:per_dimm_api:absent`; its swap
-  row is what macOS has allocated at collection time, so the total moves. The stored sections are served by
+  and its one DIMM row is the memory total, constrained `macos:per_dimm_api:absent`; its `cpu` section is constrained with `macos:sysctl_hw_physicalcpu:unread`, `macos:sysctl_hw_logicalcpu:unread` or `macos:sysctl_machdep_cpu_brand_string:unread` when the core count, thread count or brand string could not be read; its one
+  swap row names the swap device and carries no sizes, because macOS grows swap on demand and the
+  total moves: `total_mb` reads null. A Linux `/proc/swaps` read that is refused is
+  `permission_denied` with `linux:swap:denied`. The stored sections are served by
   `GET /api/v1/hardware/{id}` and the MCP `get_hardware_ci` tool, and the Overview lens of the
   device's Hardware page renders them.
+  Four derived cells ride beside the stored scalars on `GET /api/v1/hardware/{id}`,
+  `GET /api/v1/hardware-ci` and the MCP tools `get_hardware_ci` and `list_hardware_ci_records`:
+  `device_type`, `cpu_family`, `cpu_generation` and `marketing_name`, each with a `_source` key
+  that is `derived` when the value is set. The server computes them when it serves the record,
+  from the stored chassis type, model and CPU model. They are not stored, they do not change
+  `content_hash` or `changed_at`, and the Hardware page does not show them. `device_type` is
+  `laptop`, `desktop`, `server` or `tablet`, taken from the stored chassis type when there is
+  one and otherwise from a Mac's model identifier. `cpu_generation` is the number the vendor
+  encodes in the model number, so a model number that encodes none gives a family alone, and a
+  CPU model string outside the rules gives nothing. For an Apple chip the family and generation
+  name the chip number only (`Apple M3`, generation 3), so a Pro, Max or Ultra tier is not
+  reported. For a Ryzen the generation is the first digit of the four-digit model number
+  (`7735HS` reads 7), which is the vendor's series number and not the processor architecture
+  generation. `marketing_name` is set only for a model identifier in the server's built-in table
+  and is `null` for every other, so a Mac whose identifier is not in the table has none. A bare
+  `Mac<N>,<M>` identifier that is not in the table gives no device type either when the record
+  has no chassis type, while one with a family prefix such as `MacBookPro` or `iMac` still gives
+  one. A consumer takes the
+  derived cells from every row of a full walk; a delta pull does not deliver them on a record
+  whose stored content did not change (see [REST API](rest-api.md)).
   `blob_version` says which format an agent last sent. A device whose agent is still on
   the original format has **no** section rows stored — read that as "not stored", not
   "the device has none". A section reported `constrained` with reason `server_cap:<n>`
@@ -2371,9 +2396,8 @@ and levels the agent sends.
   software only and do not repair a section, and there is no MCP tool that does: an agentic
   client should ask an operator to run Sync now on the device, or call
   `POST /api/v1/hardware/{id}/sync` if it holds REST access. Otherwise it clears on the device's next hardware
-  change or its weekly full report (at most 7 days). A section stored before these checks existed
-  (before migration 3) has neither a recorded count nor a digest and is not verified until that
-  device's next full sync, so a freshly upgraded server verifies a device only after that sync.
+  change or its weekly full report (at most 7 days). A section with neither a recorded count nor a
+  digest is not verified; the device's next full sync stores both.
   The digest is computed by the server from the rows it was about to insert (the same projection
   that is stored; never taken from the agent) and is an integrity check against accident and
   non-malicious drift, not tamper resistance: someone who can write the table can rewrite the
@@ -2384,7 +2408,7 @@ and levels the agent sends.
   by a colon and a non-empty remainder). Any other stored value that is not the current form (an
   empty or damaged value, `V1:`, a bare hex string, a malformed version) is compared as a
   mismatch and reported as `server:content_digest_mismatch`, so a damaged column cannot let an
-  edited section read as complete. Only an absent value (a section stored before migration 3, or
+  edited section read as complete. Only an absent value (a section with no stored digest, or
   a status-only kind) or a well-formed digest of another layout version is left unchecked (no
   token). A section
   whose row count already disagrees reports the count token alone, and an `unavailable` or
@@ -2489,6 +2513,40 @@ seconds, first/last-seen, and a distinct-user count over a 30-day sliding window
   `get_agent_app_usage`), scoped to the device and floored to Administrator under
   RBAC-off. See `docs/authz-model.md` §4 and the `execution_artifacts`/`app_usage`
   rows in `.claude/routed-concerns.md`.
+
+## Protection state (`protection`)
+
+A further daily-sync source, **`protection`**, reports each device's anti-virus and disk-encryption
+state and persists it in the typed Postgres schema **`protection_store`** (five tables: a device
+header, one status row per section, anti-virus products, the real-time status and per-volume
+encryption). The agent's side (what is read, the caps, the opt-out) is in
+[The Daily Sync](daily-sync.md#protection-state-protection).
+
+- **What is stored.** Per device: the products (name, state), the real-time state and definitions
+  date, and per volume its encryption state and method. Each of the three sections also keeps its
+  own status (`ok`, `constrained`, `unsupported`, `unavailable`, `permission_denied` or
+  `disabled`), a reason token and a `confirmed_at` time. Definition versions, scan timestamps and
+  the percentage encrypted are not stored. Rows are stored only from an answer in the protection row
+  schema (`agents/shared/protection_row_schema.hpp`); in this build neither plugin answers in it, so
+  the tables hold each section's status and no rows.
+- **A status-only section keeps its rows.** When a section is not `ok` the server records the new
+  status and reason and leaves the rows it holds for that section; `confirmed_at` moves only when
+  the section is `ok`, so a reader sees how old the rows are. A hash-only report touches the
+  device's last-seen time and the `confirmed_at` of every `ok` section, and leaves every row alone.
+- **Times** are the database clock at receipt, never the agent's `collected_at`.
+- **Read surface.** The records are written and erased with the device; this build adds no REST
+  route, MCP tool or dashboard page that reads them, and the generic inventory read endpoints do
+  not return them.
+- **Decommission.** `DELETE /api/v1/sle/agents/{agent_id}` removes the device's protection records
+  with its other stores. A still-running agent stores its record again on its next report: stop the
+  agent first and re-run the DELETE, which is idempotent.
+- **Observability.** Ingest uses `yuzu_inventory_ingest_total{source="protection"}` and
+  `yuzu_inventory_ingest_duration_seconds{source="protection"}`; a failed read of the store counts on
+  `yuzu_inventory_read_degrade_total{source="protection",reason}` (`store_not_open`,
+  `pool_acquire_timeout` or `query_error`); devices that have not synced in two
+  missed cycles are on `yuzu_inventory_stale_agents{source="protection"}`. The store is a
+  `protection_store` entry on `/readyz`, and the server does not start when it
+  cannot open it.
 
 ## Certificate inventory (`certificate_inventory`) - server side
 

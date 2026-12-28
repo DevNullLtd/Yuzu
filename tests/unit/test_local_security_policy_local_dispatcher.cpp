@@ -14,6 +14,7 @@
 #include <yuzu/plugin.h>
 
 #include "local_dispatcher.hpp"
+#include "test_getenv.hpp"
 
 #include <cstdlib>
 #include <filesystem>
@@ -38,7 +39,7 @@ constexpr const char* kExt = ".so";
 std::optional<yuzu::agent::PluginHandle> load_plugin() {
     const std::string lib = std::string{"local_security_policy"} + kExt;
     std::vector<fs::path> candidates;
-    if (auto* root = std::getenv("MESON_BUILD_ROOT"))
+    if (auto* root = yuzu::test::get_env("MESON_BUILD_ROOT"))
         candidates.emplace_back(fs::path{root} / "agents" / "plugins" / "local_security_policy" / lib);
     for (const char* b : {"", "..", "build-macos", "build-windows", "build-linux"})
         candidates.emplace_back(fs::path{b} / "agents" / "plugins" / "local_security_policy" / lib);
@@ -48,7 +49,7 @@ std::optional<yuzu::agent::PluginHandle> load_plugin() {
         auto h = yuzu::agent::PluginHandle::load(fs::absolute(c, ec));
         if (h.has_value() && h->descriptor() != nullptr) return std::move(*h);
     }
-    if (std::getenv("MESON_BUILD_ROOT") != nullptr)
+    if (yuzu::test::get_env("MESON_BUILD_ROOT") != nullptr)
         FAIL("local_security_policy plugin library not found under meson test");
     WARN("local_security_policy plugin library not found -- skipping (run via `meson test`)");
     return std::nullopt;

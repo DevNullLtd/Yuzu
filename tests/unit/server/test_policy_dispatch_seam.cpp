@@ -399,6 +399,9 @@ TEST_CASE("policy dispatch seam: a DispatchClass value no branch names is refuse
 // #9402: a policy check on an ungated Forensics-tier action is scored for its verdict
 // (policy_restricted_verdict.hpp), so the set of such pairs is a reviewed list. A new ungated
 // Forensics-tier row is a new verdict path: it joins this list on purpose, or it carries a gate.
+// `imprint.status` is listed on purpose: it reads the plugin's own store in place, starts no walk and
+// carries no gate, as `certificates.discover` does; `imprint.find` and `imprint.configure` are
+// AdminOrApproval and refuse as Gated.
 TEST_CASE("policy dispatch seam: the Forensics-tier pairs a policy may dispatch are exactly the reviewed list",
           "[policy][dispatch_seam]") {
     const auto& reg = full_registry();
@@ -413,8 +416,8 @@ TEST_CASE("policy dispatch seam: the Forensics-tier pairs a policy may dispatch 
             allowed.emplace(std::string(cap.plugin), std::string(cap.action));
     });
     const std::set<std::pair<std::string, std::string>> reviewed{
-        {"certificates", "list"},     {"certificates", "details"}, {"certificates", "discover"},
-        {"certificates", "protocols"}, {"interaction", "survey_result"}};
+        {"certificates", "list"},      {"certificates", "details"}, {"certificates", "discover"},
+        {"certificates", "protocols"}, {"imprint", "status"},       {"interaction", "survey_result"}};
     CHECK(allowed == reviewed);
 }
 

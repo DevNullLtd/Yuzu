@@ -526,7 +526,7 @@ it was read from:
   user. If the token is service-scoped (`scope_service` non-empty), the
   role is floored to `user` regardless of the creator's live role — an
   `ITServiceOwner` RBAC grant is the sole authority ceiling for such a
-  token (#3201, shipped after this design was written; closes a
+  token, further bounded by what the creating account can do (ADR-1006) (#3201, shipped after this design was written; closes a
   privilege-inheritance gap the original "re-resolve their current role"
   wording here didn't anticipate). Otherwise, unchanged from before this
   design: re-resolve the creator's current role.
@@ -721,7 +721,7 @@ mutations.
   on principal-lifecycle routes, and the engine-principal lifecycle surface
   itself (create/rotate/revoke/transfer-owner) requires a **human admin
   session + MFA step-up** (same posture as the other step-up surfaces,
-  which are now enforced by the central step-up check on 48 routes). One
+  which are enforced by the central step-up check on 54 routes). One
   defensive addition: those routes deny any engine-classed
   session outright (fail-closed belt to the structural braces), audited as
   `denied` in the route handler. On a route the central check enforces, the

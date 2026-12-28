@@ -12,6 +12,7 @@
 #include <yuzu/plugin.h>
 
 #include "local_dispatcher.hpp"
+#include "test_getenv.hpp"
 
 #include <atomic>
 #include <cstdlib>
@@ -35,7 +36,7 @@ constexpr const char* kExt = ".so";
 fs::path find_tags_plugin() {
     const std::string lib = std::string{"tags"} + kExt;
     std::vector<fs::path> candidates;
-    if (auto* root = std::getenv("MESON_BUILD_ROOT"))
+    if (auto* root = yuzu::test::get_env("MESON_BUILD_ROOT"))
         candidates.emplace_back(fs::path{root} / "agents" / "plugins" / "tags" / lib);
     candidates.emplace_back(fs::path{"agents"} / "plugins" / "tags" / lib);
     candidates.emplace_back(fs::path{".."} / "agents" / "plugins" / "tags" / lib);
@@ -55,7 +56,7 @@ TEST_CASE("tags plugin: concurrent set/get_all/delete/clear/count stay coherent"
           "[agent][tags_plugin][tsan]") {
     const auto path = find_tags_plugin();
     if (path.empty()) {
-        if (std::getenv("MESON_BUILD_ROOT") != nullptr)
+        if (yuzu::test::get_env("MESON_BUILD_ROOT") != nullptr)
             FAIL("tags plugin library not found under meson test");
         WARN("tags plugin library not found -- skipping");
         return;

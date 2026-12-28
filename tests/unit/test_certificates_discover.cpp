@@ -12,8 +12,9 @@
  *  - coverage: the reservation of a coverage row per source, and a coverage row per source touched, fail the
  *    500-empty-sources case; a failed source that changes another's rows or the final coverage fails the
  *    failure case.
- *  - cursor: a token with a bad mac, another query, another plan or another key must answer bad_cursor with no
- *    source read; a replay must repeat its slice exactly.
+ *  - cursor: a token with a bad mac, another query or another key must answer bad_cursor with no source read; a
+ *    plan that differs from the one the token was issued over is reported as plan_changed, never refused; a replay
+ *    must repeat its slice exactly.
  *  - keyed adapter: `changed` read once more and then reported, a resume inside a run of identical
  *    certificates that re-reads a delivered copy, and a run longer than the page that loops fail the adapter
  *    cases.
@@ -32,13 +33,18 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <base64.hpp>
 #include <certificates_contained.hpp>
 #include <certificates_discover.hpp>
 #include <certificates_discover_linux_plan.hpp>
 #include <certificates_firmware.hpp>
 #include <certificates_governor.hpp>
+#include <certificates_scan.hpp>
+#include <certificates_walk.hpp>
 #include <protocols_action.hpp>
 
+#include "cert_corpus_fixtures.hpp"
+#include "certificates_counting_fakes.hpp"
 #include "secret_wipe_probe.hpp"
 
 #include <algorithm>
@@ -158,7 +164,7 @@ cd::Source keyed(const std::string& id, const std::string& kind, FakeStore& stor
     cd::Source s;
     s.id = id;
     s.kind = kind;
-    s.read = cd::keyed_reader([&store](const std::string& floor, std::size_t items, std::size_t bytes) {
+    s.read = cd::keyed_reader([&store](const std::string& floor, std::size_t items, std::size_t bytes, const std::string&, std::size_t) {
         auto p = store.page(floor, items, bytes);
         for (auto& it : p.items) {
             it.occ.source_kind = "machine";
@@ -813,13 +819,16 @@ TEST_CASE("discover cursor: a sealed token round-trips, and a flipped byte, anot
           "[certificates_discover]") {
     cd::CursorState c;
     c.query = request_of({{"issuer", "x"}}).query_hash;
-    c.plan = {1, 2, 3, 4, 5, 6, 7, 8};
+    c.done_digest = {1, 2, 3, 4, 5, 6, 7, 8};
+    c.plan_digest = {8, 7, 6, 5, 4, 3, 2, 1};
     c.sequence = 77;
     c.generation = 3;
     c.prior_gaps = 5;
     c.prior_not_attempted = 2;
     c.source_counted = true;
-    c.source_index = 9;
+    c.key = "win:A";
+    c.kind = "machine";
+    c.stalls = 2;
     c.position = std::string(300, 'p');
     c.pending_occ = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
     c.pending_row = 123456;
@@ -830,13 +839,16 @@ TEST_CASE("discover cursor: a sealed token round-trips, and a flipped byte, anot
     const auto back = cd::decode_cursor(token, test_key());
     REQUIRE(back.has_value());
     CHECK(back->query == c.query);
-    CHECK(back->plan == c.plan);
+    CHECK(back->done_digest == c.done_digest);
+    CHECK(back->plan_digest == c.plan_digest);
     CHECK(back->sequence == 77);
     CHECK(back->generation == 3);
     CHECK(back->prior_gaps == 5);
     CHECK(back->prior_not_attempted == 2);
     CHECK(back->source_counted);
-    CHECK(back->source_index == 9);
+    CHECK(back->key == "win:A");
+    CHECK(back->kind == "machine");
+    CHECK(back->stalls == 2);
     CHECK(back->position == c.position);
     CHECK(back->pending_occ == c.pending_occ);
     CHECK(back->pending_row == 123456);
@@ -1113,7 +1125,7 @@ TEST_CASE("discover slices: 500 empty sources each deliver a coverage row and no
     CHECK(whole[0].cursor().empty());
 }
 
-TEST_CASE("discover slices: a cursor from another query, plan or key is refused before any source is read",
+TEST_CASE("discover slices: a cursor from another query or key is refused before any source is read",
           "[certificates_discover]") {
     FakeStore a;
     for (int i = 0; i < 200; ++i)
@@ -1144,11 +1156,6 @@ TEST_CASE("discover slices: a cursor from another query, plan or key is refused 
     refused(request_of({{"subject", "cert"}, {"cursor", good}}), other_key);
     // another query
     refused(request_of({{"subject", "other"}, {"cursor", good}}), env);
-    // another plan
-    FakeStore b;
-    std::vector<cd::Source> other_plan = {keyed("win:A", "machine", a), keyed("win:B", "user", b)};
-    auto env_other_plan = env_for(req, &other_plan, 64u << 10, 8u << 10);
-    refused(request_of({{"subject", "cert"}, {"cursor", good}}), env_other_plan);
     // a flipped byte, a truncation, garbage
     std::string flipped = good;
     flipped[flipped.size() / 2] = flipped[flipped.size() / 2] == 'A' ? 'B' : 'A';
@@ -1171,6 +1178,46 @@ TEST_CASE("discover slices: a cursor from another query, plan or key is refused 
     auto no_key = env;
     no_key.key.value = st::Key{};
     CHECK(run(no_key, req).trailer().starts_with("discover|internal_error|key_unavailable|"));
+}
+
+TEST_CASE("discover slices: a token another process's key sealed is bad_cursor for each of the four shapes, with no plan built and no read",
+          "[certificates_discover]") {
+    struct Shape {
+        const char* name;
+        cd::CursorShape shape;
+    };
+    const std::array<Shape, 4> shapes = {{{"discover", cd::CursorShape{}},
+                                          {"scan", yuzu::certificates_scan::kScanCursor},
+                                          {"walk", yuzu::certificates_walk::kWalkCursor},
+                                          {"protocols", cd::CursorShape{.label = yuzu::certificates_protocols::kProtocolsCursorLabel}}}};
+    FakeStore a;
+    a.certs = {"a-cert-0", "a-cert-1", "a-cert-2"};
+    int plans = 0;
+    const auto req = request_of();
+    for (const Shape& s : shapes) {
+        INFO(s.name);
+        cd::CursorState state;
+        state.query = req.query_hash;
+        const std::string foreign = cd::encode_cursor(state, test_key(0x11), s.shape); // another process drew another key
+        REQUIRE_FALSE(foreign.empty());
+        auto env = env_for(req, nullptr);
+        env.cursor = s.shape;
+        env.make_plan = [&] {
+            ++plans;
+            return std::vector<cd::Source>{keyed("win:A", "machine", a)};
+        };
+        plans = 0;
+        const int before = a.page_calls;
+        const Answer refused = run(env, request_of({{"cursor", foreign}}));
+        CHECK(refused.result.exit_code == 1);
+        CHECK(refused.trailer().starts_with("discover|invalid|bad_cursor|"));
+        CHECK(refused.rows.size() == 1);
+        CHECK(plans == 0);
+        CHECK(a.page_calls == before);
+        // the control: the key that sealed it is believed
+        env.key.value = test_key(0x11);
+        CHECK(run(env, request_of({{"cursor", foreign}})).result.exit_code == 0);
+    }
 }
 
 TEST_CASE("discover slices: a replayed cursor repeats its slice exactly and skips nothing", "[certificates_discover]") {
@@ -1204,6 +1251,255 @@ TEST_CASE("discover slices: a replayed cursor repeats its slice exactly and skip
         cursor = ans.cursor();
     }
     CHECK(ids.size() == 600);
+}
+
+namespace {
+
+namespace cc = yuzu::test::certcount;
+
+/// The rows of every slice of one run, in the order the slices ran.
+std::vector<cc::SliceRows> rows_of(const std::vector<Answer>& answers) {
+    std::vector<cc::SliceRows> out;
+    for (const Answer& a : answers)
+        out.push_back(a.rows);
+    return out;
+}
+
+} // namespace
+
+TEST_CASE("discover slices: one object id on both sides of a slice boundary is scan-equal to the unpaged answer",
+          "[certificates_discover][equivalence]") {
+    FakeStore store;
+    for (int i = 0; i < 200; ++i)
+        store.certs.push_back("the-same-certificate"); // one id, two hundred occurrences
+    store.certs.push_back("another-certificate");
+    std::vector<cd::Source> plan = {keyed("win:A", "machine", store)};
+    const auto req = request_of();
+    const std::vector<Answer> whole = run_all(env_for(req, &plan));
+    REQUIRE(whole.size() == 1);
+    const std::vector<Answer> paged = run_all(env_for(req, &plan, 20u << 10, 12u << 10));
+    REQUIRE(paged.size() > 2);
+    const std::string id = sc::object_id(bytes_of("the-same-certificate"));
+    std::size_t slices_with_identity = 0;
+    for (const Answer& a : paged)
+        slices_with_identity += std::ranges::any_of(a.rows, [&](const std::string& r) { return r.starts_with("cert|" + id + "|"); });
+    CHECK(slices_with_identity >= 2); // the identity's rows are written in each slice that holds an occurrence
+    CHECK(cc::scan_equal(rows_of(paged), rows_of(whole)));
+    // the negative control: a run that lost one occurrence is not equal
+    store.certs.pop_back();
+    store.certs.pop_back();
+    CHECK_FALSE(cc::scan_equal(rows_of(run_all(env_for(req, &plan, 20u << 10, 12u << 10))), rows_of(whole)));
+}
+
+TEST_CASE("discover slices: an object split across a slice boundary joins its rows to the unpaged rows",
+          "[certificates_discover][equivalence]") {
+    constexpr std::size_t kSans = 3000;
+    cd::Source src;
+    src.id = "fake:split";
+    src.kind = "file";
+    src.read = [](const std::string& position, std::size_t, std::size_t) {
+        cd::Chunk c;
+        for (const std::string name : {"first", "second"}) {
+            if (position == "second" && name == "first")
+                continue; // a read from the second object's position starts at it
+            cd::Item item;
+            item.id = "unused";
+            item.bytes.assign(bytes_of(name));
+            item.der_len = item.bytes.size();
+            item.occ.source_kind = "file";
+            item.occ.source_id = "fake:split";
+            item.occ.store_or_path = "/tmp/split.pem";
+            item.occ.discriminator = name;
+            item.position_before = name == "first" ? "" : "second";
+            c.items.push_back(std::move(item));
+        }
+        return c;
+    };
+    std::vector<cd::Source> plan = {src};
+    const auto req = request_of();
+    auto env = env_for(req, &plan, 4u << 20, 512u << 10);
+    env.decode = [](sc::Kind, std::span<const unsigned char> bytes, std::optional<std::int64_t>, sc::Budget&) {
+        sc::ObjectRecord rec;
+        rec.id = sc::object_id(bytes);
+        rec.decode = sc::DecodeStatus::ok;
+        rec.walked_as_object = true;
+        rec.subject = "CN=split";
+        if (bytes.size() == 5) // the first object holds the SANs
+            for (std::size_t i = 0; i < kSans; ++i)
+                rec.sans.push_back({"subject", i, "dns", "host" + std::to_string(i) + ".example.com", sc::Span{0, 1}});
+        return rec;
+    };
+    const std::vector<Answer> whole = run_all(env);
+    REQUIRE(whole.size() == 1);
+    auto small = env_for(req, &plan, 64u << 10, 16u << 10);
+    small.decode = env.decode;
+    const std::vector<Answer> paged = run_all(small);
+    REQUIRE(paged.size() > 3);
+    const auto first_cursor = cd::decode_cursor(paged.front().cursor(), test_key());
+    REQUIRE(first_cursor.has_value());
+    CHECK(first_cursor->pending_row > 0); // the boundary falls inside the first object's group
+    CHECK(cc::scan_equal(rows_of(paged), rows_of(whole)));
+}
+
+TEST_CASE("file position: each field is refused over its bound, a guard is fourteen lower-case hex digits exactly when a candidate was passed",
+          "[certificates_discover][file_position]") {
+    cd::detail::FilePos part;
+    part.skip = 3;
+    part.stamp = cd::rd::FileStamp{1, 2, 3, 4, 5, 6, 7};
+    part.count = 5;
+    part.tries = 1;
+    part.passed = cd::kBatchCandidates;
+    part.guard = std::string(cd::kPosGuardHex, 'a');
+    part.passes = cd::kMaxPassSlices - 1;
+    part.piece = cd::kCursorPieceBytes;
+    const std::string whole = cd::detail::encode_file_pos(part);
+    const auto back = cd::detail::decode_file_pos(whole);
+    REQUIRE(back.has_value());
+    CHECK(back->skip == 3);
+    CHECK(back->stamp == part.stamp);
+    CHECK(back->count == 5);
+    CHECK(back->tries == 1);
+    CHECK(back->passed == 999);
+    CHECK(back->guard == part.guard);
+    CHECK(back->passes == 15);
+    CHECK(back->piece == cd::kCursorPieceBytes);
+    CHECK(cd::detail::encode_file_pos(*back) == whole);
+
+    const std::string token = whole.substr(0, whole.find('|'));
+    const std::string stamp = cd::detail::stamp_text(*part.stamp);
+    const std::string hex(cd::kPosGuardHex, 'a');
+    const auto decodes = [&](const std::string& skip, const std::string& count, const std::string& tries,
+                             const std::string& passed, const std::string& guard, const std::string& passes,
+                             const std::string& piece = "0") {
+        return cd::detail::decode_file_pos(token + "|" + skip + "|" + stamp + "|" + count + "|" + tries + "|" + passed + "|" +
+                                           guard + "|" + passes + "|" + piece)
+            .has_value();
+    };
+    CHECK(decodes("3", "5", "1", "999", hex, "15")); // the control: the spelling is right
+    CHECK(decodes("999999", "999999", "2", "999", hex, "15")); // every number at its bound
+    CHECK(decodes("0", "0", "0", "0", "", "0"));                  // and at its least
+    CHECK_FALSE(decodes("1000000", "5", "1", "999", hex, "15")); // skip over its bound
+    CHECK_FALSE(decodes("3", "1000000", "1", "999", hex, "15")); // count over its bound
+    CHECK_FALSE(decodes("3", "5", "3", "999", hex, "15"));        // tries at kMaxReadTries
+    CHECK_FALSE(decodes("3", "5", "1", "1000", hex, "15"));       // passed over 999
+    CHECK_FALSE(decodes("3", "5", "1", "999", hex, "16"));        // passes at kMaxPassSlices
+    for (const char* bad : {"", "-1", "+1", " 1", "1 ", "1x", "0x1", "99999999999999999999999"}) {
+        CHECK_FALSE(decodes(bad, "5", "1", "999", hex, "15"));
+        CHECK_FALSE(decodes("3", bad, "1", "999", hex, "15"));
+        CHECK_FALSE(decodes("3", "5", bad, "999", hex, "15"));
+        CHECK_FALSE(decodes("3", "5", "1", bad, hex, "15"));
+        CHECK_FALSE(decodes("3", "5", "1", "999", hex, bad));
+    }
+    // the piece is an index: 1 to 4 are the pieces under the 16 MiB ceiling, 5 would start past it
+    constexpr std::size_t kLastPiece = cd::kCursorMaxPiecedBytes / cd::kCursorPieceBytes;
+    static_assert(kLastPiece == 4 && kLastPiece * cd::kCursorPieceBytes < cd::kCursorMaxPiecedBytes &&
+                  (kLastPiece + 1) * cd::kCursorPieceBytes >= cd::kCursorMaxPiecedBytes);
+    for (std::size_t i = 1; i <= kLastPiece; ++i)
+        CHECK(decodes("3", "5", "1", "999", hex, "15", std::to_string(i)));
+    CHECK_FALSE(decodes("3", "5", "1", "999", hex, "15", std::to_string(kLastPiece + 1))); // past the ceiling
+    CHECK_FALSE(decodes("3", "5", "1", "999", hex, "15", ""));
+    CHECK_FALSE(decodes("3", "5", "1", "999", hex, "15", "-1"));
+    CHECK_FALSE(decodes("3", "5", "1", "999", hex, "15", std::to_string(cd::kCursorPieceBytes))); // an offset is not an index
+    // the index is judged before it is multiplied: 2^50 pieces of 255 x 2^14 bytes are 255 x 2^64, which is 0 in 64 bits
+    CHECK_FALSE(decodes("3", "5", "1", "999", hex, "15", "1125899906842624"));  // 2^50
+    CHECK_FALSE(decodes("3", "5", "1", "999", hex, "15", "1125899906842625"));  // 2^50 + 1
+    CHECK_FALSE(decodes("3", "5", "1", "999", hex, "15", "18446744073709551615")); // the largest 64-bit number
+    // a piece needs the file's stamp and count: it is the place in a file the first piece was read from
+    CHECK(cd::detail::decode_file_pos(token + "|0|||0|0||0|0").has_value()); // the control: the same with no piece
+    CHECK_FALSE(cd::detail::decode_file_pos(token + "|0|||0|0||0|1").has_value());
+    // the guard: exactly fourteen lower-case hex digits, and present exactly when a candidate was passed
+    CHECK_FALSE(decodes("3", "5", "1", "999", std::string(cd::kPosGuardHex - 1, 'a'), "15"));
+    CHECK_FALSE(decodes("3", "5", "1", "999", std::string(cd::kPosGuardHex + 1, 'a'), "15"));
+    CHECK_FALSE(decodes("3", "5", "1", "999", std::string(cd::kPosGuardHex, 'A'), "15"));
+    CHECK_FALSE(decodes("3", "5", "1", "999", std::string(cd::kPosGuardHex, 'g'), "15"));
+    CHECK_FALSE(decodes("3", "5", "1", "999", "", "15"));  // a candidate passed, nothing to check it by
+    CHECK_FALSE(decodes("3", "5", "1", "0", hex, "15"));   // nothing passed, a guard for it
+    // the number of fields: eight and ten are refused
+    CHECK_FALSE(cd::detail::decode_file_pos(whole.substr(0, whole.rfind('|'))).has_value());
+    CHECK_FALSE(cd::detail::decode_file_pos(whole + "|0").has_value());
+    // tests/fuzz/corpus/fuzz_cert_cursor/seed-file-position.bin is this text: the fuzz target's feed of a position
+    const std::string seed =
+        "fs1:AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABwAAAAAAAAAJAAAAAAAAAAAAAAAAAAABAwBldGMLAAAAAAAAAAwAAAAAAAAAAAAAAAAAAAUAY2VydHM=|"
+        "3|1:2:4096:1700000000:5:1700000001:6|5|1|40|0123456789abcd|2|1";
+    const auto seeded = cd::detail::decode_file_pos(seed);
+    REQUIRE(seeded.has_value());
+    CHECK(seeded->skip == 3);
+    CHECK(seeded->count == 5);
+    CHECK(seeded->tries == 1);
+    CHECK(seeded->passed == 40);
+    CHECK(seeded->guard == "0123456789abcd");
+    CHECK(seeded->passes == 2);
+    CHECK(seeded->piece == cd::kCursorPieceBytes);
+    CHECK(cd::detail::encode_file_pos(*seeded) == seed);
+    // a position at the start of a walk with nothing passed is the empty text
+    CHECK(cd::detail::encode_file_pos({}).empty());
+    cd::detail::FilePos kept;
+    kept.passes = 2; // a kept pass at the start of a walk is a position
+    const std::string kept_text = cd::detail::encode_file_pos(kept);
+    CHECK_FALSE(kept_text.empty());
+    const auto kept_back = cd::detail::decode_file_pos(kept_text);
+    REQUIRE(kept_back.has_value());
+    CHECK(kept_back->passes == 2);
+    cd::detail::FilePos batch;
+    batch.passed = 7;
+    batch.guard = hex;
+    const auto batch_back = cd::detail::decode_file_pos(cd::detail::encode_file_pos(batch));
+    REQUIRE(batch_back.has_value());
+    CHECK(batch_back->passed == 7);
+    CHECK(batch_back->guard == hex);
+}
+
+TEST_CASE("discover cursor key: a source id is its own key to 256 bytes, a longer one is cut and carries a hash of the whole",
+          "[certificates_discover]") {
+    CHECK(cd::cursor_key("win:A") == "win:A");
+    const std::string at_limit(cd::kMaxSourceKeyBytes, 'a');
+    CHECK(cd::cursor_key(at_limit) == at_limit);
+    const std::string long_x = std::string(300, 'a') + "x";
+    const std::string long_y = std::string(300, 'a') + "y";
+    const std::string key = cd::cursor_key(long_x);
+    CHECK(key.size() == cd::kMaxSourceKeyBytes);
+    CHECK(key.starts_with(std::string(cd::kMaxSourceKeyBytes - 17, 'a') + "~"));
+    CHECK(key == cd::cursor_key(long_x));
+    CHECK(key != cd::cursor_key(long_y)); // the ids agree up to the cut and differ after it: the hash keeps them apart
+}
+
+TEST_CASE("discover slices: a plan listed in another order is the same plan, and a bound stage reads in key order",
+          "[certificates_discover]") {
+    FakeStore a, b, c;
+    for (int i = 0; i < 150; ++i) {
+        a.certs.push_back("a-cert-" + std::to_string(i));
+        b.certs.push_back("b-cert-" + std::to_string(i));
+        c.certs.push_back("c-cert-" + std::to_string(i));
+    }
+    std::vector<cd::Source> listed = {keyed("win:C", "machine", c), keyed("win:A", "machine", a), keyed("win:B", "machine", b)};
+    std::vector<cd::Source> reordered = {keyed("win:B", "machine", b), keyed("win:C", "machine", c), keyed("win:A", "machine", a)};
+    const auto req = request_of();
+    const auto first_env = env_for(req, &listed, 64u << 10, 8u << 10);
+    const auto later_env = env_for(req, &reordered, 64u << 10, 8u << 10);
+    const Answer first = run(first_env, req);
+    REQUIRE_FALSE(first.cursor().empty());
+    std::vector<std::string> certs;
+    const auto absorb = [&](const Answer& ans) {
+        for (const auto& r : ans.rows)
+            if (r.starts_with("cert|"))
+                certs.push_back(col(r)[1]);
+    };
+    absorb(first);
+    std::string cursor = first.cursor();
+    std::vector<std::string> covered; // the source of each coverage row, in the order the slices wrote them
+    for (int slices = 0; !cursor.empty() && slices < 100; ++slices) {
+        const Answer ans = run(later_env, request_of({{"cursor", cursor}})); // the shell lists the plan in another order
+        REQUIRE(ans.result.exit_code == 0);
+        absorb(ans);
+        for (const auto& r : ans.rows)
+            if (r.starts_with("coverage|"))
+                covered.push_back(col(r)[1]);
+        cursor = ans.cursor();
+    }
+    CHECK(cursor.empty());
+    CHECK(certs.size() == 450); // every certificate once: nothing skipped and nothing read twice
+    CHECK(std::set<std::string>(certs.begin(), certs.end()).size() == 450);
+    CHECK(std::ranges::is_sorted(covered));
 }
 
 TEST_CASE("discover slices: one source failing leaves the others' rows and positions intact and makes coverage partial",
@@ -1364,27 +1660,34 @@ TEST_CASE("discover slices: a resumed stage whose plan an unanswered read change
     std::vector<cd::Source> degraded = {settled[0], missed};
     const auto env = [](const cd::Request& r, std::vector<cd::Source>* plan) { return env_for(r, plan, 96u << 10, 24u << 10); };
 
-    for (const std::map<std::string, std::string>& params :
-         {std::map<std::string, std::string>{}, std::map<std::string, std::string>{{"source_kinds", "machine"}}}) {
-        const auto first_req = request_of(params);
-        const Answer first = run(env(first_req, &settled), first_req);
-        REQUIRE_FALSE(first.cursor().empty());
-        auto next_params = params;
-        next_params["cursor"] = first.cursor();
-        const auto next_req = request_of(next_params);
-        // the read did not answer: the cursor that was sent comes back with busy and the read's cause, and no row is read
-        // (under `source_kinds`, which drops the status source itself, too)
-        const Answer refused = run(env(next_req, &degraded), next_req);
-        CHECK(refused.result.exit_code == 0);
-        REQUIRE(refused.rows.size() == 2);
-        CHECK(refused.cursor() == first.cursor());
-        CHECK(refused.trailer().starts_with("discover|busy|deadline_exceeded|seq=1|q="));
-        CHECK_FALSE(refused.result.slice_gap);
-        // asked again once it answers, the run goes on from where it was
-        const Answer after = run(env(next_req, &settled), next_req);
-        CHECK(after.trailer().starts_with("discover|ok|-|seq=2|"));
-        CHECK(after.count("cert") > 0);
-    }
+    const auto settled_req = request_of();
+    const Answer settled_first = run(env(settled_req, &settled), settled_req);
+    REQUIRE_FALSE(settled_first.cursor().empty());
+    const auto settled_next = request_of({{"cursor", settled_first.cursor()}});
+    // the read did not answer: the cursor that was sent comes back with busy and the read's cause, and no row is read
+    const Answer refused = run(env(settled_next, &degraded), settled_next);
+    CHECK(refused.result.exit_code == 0);
+    REQUIRE(refused.rows.size() == 2);
+    CHECK(refused.cursor() == settled_first.cursor());
+    CHECK(refused.trailer().starts_with("discover|busy|deadline_exceeded|seq=1|q="));
+    CHECK_FALSE(refused.result.slice_gap);
+    // asked again once it answers, the run goes on from where it was
+    const Answer after = run(env(settled_next, &settled), settled_next);
+    CHECK(after.trailer().starts_with("discover|ok|-|seq=2|"));
+    CHECK(after.count("cert") > 0);
+
+    // `source_kinds` drops the status source itself, and the plan is still not the list the cursor was issued over: the read is
+    // asked again, and once it answers the run goes on
+    const auto kind_req = request_of({{"source_kinds", "machine"}});
+    const Answer kind_first = run(env(kind_req, &settled), kind_req);
+    REQUIRE_FALSE(kind_first.cursor().empty());
+    const auto kind_next = request_of({{"source_kinds", "machine"}, {"cursor", kind_first.cursor()}});
+    const Answer kind_busy = run(env(kind_next, &degraded), kind_next);
+    CHECK(kind_busy.cursor() == kind_first.cursor());
+    CHECK(kind_busy.trailer().starts_with("discover|busy|deadline_exceeded|"));
+    const Answer kind_run = run(env(kind_next, &settled), kind_next);
+    CHECK(kind_run.trailer().starts_with("discover|ok|"));
+    CHECK(kind_run.count("cert") > 0);
 
     // unanswered on both calls: the plan is the same, so the run goes on
     const auto req = request_of();
@@ -1392,10 +1695,12 @@ TEST_CASE("discover slices: a resumed stage whose plan an unanswered read change
     REQUIRE_FALSE(first.cursor().empty());
     const auto next_req = request_of({{"cursor", first.cursor()}});
     CHECK(run(env(next_req, &degraded), next_req).trailer().starts_with("discover|ok|-|seq=2|"));
-    // unanswered when the cursor was made and answered afterwards: the plan changed under a settled read
+    // unanswered when the cursor was made and answered afterwards: the plan changed under a settled read, and is reported
     const Answer stale = run(env(next_req, &settled), next_req);
-    CHECK(stale.trailer().starts_with("discover|invalid|bad_cursor|"));
-    CHECK(stale.result.exit_code == 1);
+    CHECK(stale.result.exit_code == 0);
+    CHECK(stale.trailer().starts_with("discover|ok|"));
+    CHECK(coverage_by_source(stale).at("plan")[2] == "plan_changed");
+    CHECK(stale.count("cert") > 0);
 }
 
 TEST_CASE("discover slices: an empty store and a filter that matches nothing still return coverage and a trailer",
@@ -1569,7 +1874,7 @@ TEST_CASE("discover keyed adapter: a resume inside a run never drops a different
     const std::string &lo = names[0], &mid = names[1], &hi = names[2];
     const std::string mid_id = sc::object_id(bytes_of(mid));
     const auto reader_of = [](FakeStore& st) {
-        return cd::keyed_reader([&st](const std::string& f, std::size_t n, std::size_t b) { return st.page(f, n, b); });
+        return cd::keyed_reader([&st](const std::string& f, std::size_t n, std::size_t b, const std::string&, std::size_t) { return st.page(f, n, b); });
     };
     const auto texts = [&](const cd::Chunk& c) { // the certificates of a chunk, by their text
         std::vector<std::string> out;
@@ -1649,6 +1954,44 @@ TEST_CASE("discover list positions: a resume finds its object by identity, and n
     CHECK(cd::indexed_resume("1@id-b", {}) == 0);
 }
 
+namespace {
+
+/// The chunk of a PEM list that holds `ders` in order (one certificate block each), read from `position`.
+cd::Chunk pem_list_from(const std::vector<std::string>& ders, std::string_view position) {
+    std::string text;
+    for (const std::string& der : ders)
+        text += "-----BEGIN CERTIFICATE-----\n" + yuzu::shared::base64_encode(der) + "\n-----END CERTIFICATE-----\n";
+    sc::Budget budget = sc::production_budget([] { return false; });
+    const sc::PemScan scan = sc::scan_pem(text, budget);
+    cd::Chunk chunk;
+    cd::pem_list_chunk(chunk, scan, text, position, {"user", "mac:login", "/Users/u/login.keychain-db", "u"});
+    return chunk;
+}
+
+} // namespace
+
+TEST_CASE("discover list positions: two equal objects of a PEM list are two occurrences, each found again after a removal",
+          "[certificates_discover]") {
+    const auto all = pem_list_from({"cert-A", "cert-X", "cert-X"}, "");
+    REQUIRE(all.items.size() == 3);
+    CHECK(all.items[1].id == all.items[2].id);
+    CHECK(sc::occ_id(all.items[1].id, all.items[1].occ) != sc::occ_id(all.items[2].id, all.items[2].occ));
+    CHECK(all.items[1].position_before != all.items[2].position_before);
+
+    // the slice ended before the first X; A was removed before the next one: both X are delivered, none skipped
+    const auto after_a = pem_list_from({"cert-X", "cert-X"}, all.items[1].position_before);
+    REQUIRE(after_a.items.size() == 2);
+    CHECK(after_a.items[0].id == all.items[1].id);
+
+    // the slice ended before the second X: only it is delivered, whatever moved before it
+    const auto second = pem_list_from({"cert-X", "cert-X"}, all.items[2].position_before);
+    REQUIRE(second.items.size() == 1);
+    CHECK(second.items[0].occ.ordinal == 1);
+
+    // the position of an occurrence that left the list starts the list over
+    CHECK(pem_list_from({"cert-A", "cert-X"}, all.items[2].position_before).items.size() == 2);
+}
+
 TEST_CASE("discover keyed adapter: positions resume strictly above the floor, and inside a run of identical certificates",
           "[certificates_discover]") {
     FakeStore store;
@@ -1656,7 +1999,7 @@ TEST_CASE("discover keyed adapter: positions resume strictly above the floor, an
         store.certs.push_back("cert-" + std::to_string(i));
     store.certs.push_back("cert-2"); // a second copy of one certificate
     store.certs.push_back("cert-2"); // and a third
-    auto reader = cd::keyed_reader([&store](const std::string& f, std::size_t n, std::size_t b) { return store.page(f, n, b); });
+    auto reader = cd::keyed_reader([&store](const std::string& f, std::size_t n, std::size_t b, const std::string&, std::size_t) { return store.page(f, n, b); });
     const auto all = reader("", 100, 1u << 20);
     REQUIRE(all.ok);
     REQUIRE(all.items.size() == 7);
@@ -1695,7 +2038,7 @@ TEST_CASE("discover keyed adapter: positions resume strictly above the floor, an
     FakeStore dups;
     for (int i = 0; i < 4; ++i)
         dups.certs.push_back("same");
-    auto r2 = cd::keyed_reader([&dups](const std::string& f, std::size_t n, std::size_t b) { return dups.page(f, n, b); });
+    auto r2 = cd::keyed_reader([&dups](const std::string& f, std::size_t n, std::size_t b, const std::string&, std::size_t) { return dups.page(f, n, b); });
     const auto stuck = r2("", 3, 1u << 20);
     CHECK_FALSE(stuck.ok);
     CHECK(stuck.failure.state == cd::CoverageState::partial);
@@ -1703,7 +2046,7 @@ TEST_CASE("discover keyed adapter: positions resume strictly above the floor, an
     // the failure of the store itself passes through
     FakeStore failing;
     failing.fail = true;
-    auto r3 = cd::keyed_reader([&failing](const std::string& f, std::size_t n, std::size_t b) { return failing.page(f, n, b); });
+    auto r3 = cd::keyed_reader([&failing](const std::string& f, std::size_t n, std::size_t b, const std::string&, std::size_t) { return failing.page(f, n, b); });
     const auto f = r3("", 10, 1u << 20);
     CHECK_FALSE(f.ok);
     CHECK(f.failure.reason.view() == "permission_denied");
@@ -1739,6 +2082,10 @@ TEST_CASE("discover slices: a busy device answers busy with the cursor it was gi
     const Answer busy_first = run(env, req);
     CHECK(busy_first.cursor().empty());
     CHECK(busy_first.trailer().starts_with("discover|busy|device_busy|"));
+    // the answer says whether it carries a cursor: a later call may continue only one that does
+    CHECK(first.result.continues);
+    CHECK(busy.result.continues);
+    CHECK_FALSE(busy_first.result.continues);
     // a busy answer read nothing, so it never claims the search complete: not with a cursor, not without
     CHECK(busy.trailer().contains("|coverage=partial|"));
     CHECK(busy_first.trailer().contains("|coverage=partial|"));
@@ -1970,7 +2317,8 @@ TEST_CASE("discover slices: coverage reasons are the closed table, and a reader 
                          "resource_exhausted", "abandoned_call_pending", "call_in_progress", "owner_or_link_refused", ""})
         CHECK(cd::known_reason(r));
     CHECK_FALSE(cd::known_reason("because"));
-    CHECK(sc::kReasons.size() == 73);
+    CHECK(sc::kReasons.size() == 75);
+    CHECK(cd::known_reason("file_busy"));
     for (const auto s : {"complete", "partial", "inaccessible", "unsupported", "not_attempted"})
         CHECK(std::ranges::find(cd::kCoverageStates, std::string_view(s)) != cd::kCoverageStates.end());
 
@@ -2101,17 +2449,32 @@ TEST_CASE("discover slices: an item whose sink throws mid-slice leaves every ite
     CHECK(yuzu::test::WipeProbe::every_record_zero());
 }
 
-TEST_CASE("discover file source: an object over the bound is reported with no bytes and its DER block is wiped",
+TEST_CASE("discover file source: an object over the ceiling is reported with no bytes and its DER block is wiped",
           "[certificates_discover][wipe]") {
     const yuzu::test::WipeProbe probe;
     const void* der_block = nullptr;
-    const std::size_t over = sc::kMaxObjectBytes + 1;
+    const std::size_t over = sc::kMaxPiecedObjectBytes + 1;
     const cd::FileRoot root = one_object_root(over, std::nullopt, der_block);
     const cd::Chunk chunk = cd::file_reader(root, one_file_leg("not read by the fake parser"))("", 256, 1u << 24);
     REQUIRE(chunk.items.size() == 1);
     CHECK(chunk.items[0].over_object_bound);
     CHECK(chunk.items[0].der_len == over);
     CHECK(chunk.items[0].bytes.empty()); // an over-bound object's bytes are never handed on
+    REQUIRE(der_block != nullptr);
+    CHECK(yuzu::test::WipeProbe::wiped_once(der_block, over));
+    CHECK(yuzu::test::WipeProbe::every_record_zero());
+}
+
+TEST_CASE("discover file source: an object over 4 MiB whose opening is not a certificate gives no item and its blocks are wiped",
+          "[certificates_discover][wipe][pieces]") {
+    const yuzu::test::WipeProbe probe;
+    const void* der_block = nullptr;
+    const std::size_t over = sc::kMaxObjectBytes + 1;
+    const cd::FileRoot root = one_object_root(over, std::nullopt, der_block);
+    const cd::Chunk chunk = cd::file_reader(root, one_file_leg("not read by the fake parser"))("", 256, 1u << 24);
+    CHECK(chunk.items.empty()); // the admission refused it: nothing of it leaves
+    REQUIRE(chunk.gaps.size() == 1);
+    CHECK(chunk.gaps[0].reason == "unreadable_file");
     REQUIRE(der_block != nullptr);
     CHECK(yuzu::test::WipeProbe::wiped_once(der_block, over));
     CHECK(yuzu::test::WipeProbe::every_record_zero());
@@ -2129,6 +2492,312 @@ TEST_CASE("discover file source: a read the stop cut, whose parse answers deadli
     REQUIRE(der_block != nullptr);
     CHECK(yuzu::test::WipeProbe::wiped_once(der_block, 64));
     CHECK(yuzu::test::WipeProbe::every_record_zero());
+}
+
+namespace {
+
+/// A file leg over `names`, and a root whose parser finds an object only in `b.pem`. A read of `b.pem` answers a first chunk,
+/// raises `stop_up` and says the file goes on: the slice's time ends while it is read.
+struct CutRig {
+    std::vector<std::string> names;
+    bool stop_up = false;
+    bool throwing_stop = false;
+    bool b_cut = true; ///< `b.pem` is the file the stop cuts
+    bool load_cut = false; ///< the device's load makes the cut: the leg reads as yielding from then on
+    bool yield_up = false;
+    bool a_delivers = false; ///< `a.pem` holds an object too: a read of it delivers before `b.pem` is reached
+    std::function<void()> pace; ///< when set, the leg is paced by it
+
+    [[nodiscard]] cd::FileRoot root() const {
+        return cd::FileRoot{"test:/certs", "trust", "/certs", "/certs",
+                            [a = a_delivers](const std::string& name, std::string_view, yuzu::shared::cert::Budget&) {
+                                cd::ParsedFile parsed;
+                                if (name == "b.pem" || (a && name == "a.pem")) {
+                                    cd::FileObject o;
+                                    const std::vector<unsigned char> der(8, 0x5a);
+                                    o.der.assign(der);
+                                    parsed.objects.push_back(std::move(o));
+                                }
+                                return parsed;
+                            }};
+    }
+
+    [[nodiscard]] cd::FileLeg leg() {
+        cd::FileLeg l;
+        l.fs.list = [this](const std::string&, std::size_t) {
+            cd::fsw::ListResult r;
+            for (const std::string& name : names) {
+                cd::fsw::DirEntry e;
+                e.name = name;
+                e.type = cd::fsw::DirEntry::Type::file;
+                r.entries.push_back(std::move(e));
+            }
+            return r;
+        };
+        l.root_state = [](const std::string&) { return cd::fsw::RootState::ok; };
+        l.read_chunk = [this](const std::string& path, std::uint64_t, std::size_t) {
+            cd::rd::Chunk c;
+            c.status = cd::rd::ReadStatus::ok;
+            c.bytes = yuzu::shared::SecretBytes(std::string_view("0123456789"));
+            c.stamp.size = 1024;
+            c.eof = !(b_cut && path.ends_with("/b.pem"));
+            if (!c.eof) {
+                stop_up = true; // the slice's time ends while this file is read
+                yield_up = load_cut;
+            }
+            return c;
+        };
+        l.yielding = [this] { return yield_up; };
+        l.fs.now = [] { return std::chrono::steady_clock::now(); };
+        l.stop = [this] {
+            if (throwing_stop)
+                throw std::runtime_error("stop hook");
+            return stop_up;
+        };
+        return l;
+    }
+
+    /// One slice's read from `position`, with the stop down at its start.
+    cd::Chunk slice(const std::string& position) {
+        stop_up = false;
+        yield_up = false;
+        return cd::file_reader(root(), pace ? cd::paced(leg(), pace, {}) : leg())(position, 256, 1u << 24);
+    }
+};
+
+[[nodiscard]] std::uint32_t tries_at(const cd::Chunk& chunk) {
+    const auto pos = cd::detail::decode_file_pos(chunk.end_position);
+    REQUIRE(pos.has_value());
+    return pos->tries;
+}
+
+} // namespace
+
+TEST_CASE("discover file source: a file cut as the slice's first read spends a try, and the third cut consumes it",
+          "[certificates_discover]") {
+    CutRig rig;
+    rig.names = {"b.pem"};
+    std::string position;
+    for (std::uint32_t expected = 1; expected < cd::kMaxReadTries; ++expected) {
+        const cd::Chunk cut = rig.slice(position);
+        CHECK(cut.interrupted);
+        CHECK(cut.gaps.empty());
+        CHECK(tries_at(cut) == expected);
+        position = cut.end_position;
+    }
+    const cd::Chunk third = rig.slice(position);
+    REQUIRE(third.gaps.size() == 1);
+    CHECK(third.gaps[0].reason == "deadline_exceeded");
+}
+
+TEST_CASE("discover file source: a file cut after another file of the slice was read spends no try, and the position moves past "
+          "the file read",
+          "[certificates_discover]") {
+    CutRig rig;
+    rig.names = {"a.pem", "b.pem"};
+    for (std::uint32_t slice = 0; slice < 2 * cd::kMaxReadTries; ++slice) { // fails without the fix: the third cut is a gap
+        const cd::Chunk cut = rig.slice("");
+        CHECK(cut.interrupted);
+        CHECK_FALSE(cut.finished);
+        CHECK(cut.gaps.empty());
+        CHECK(cut.items.empty());
+        CHECK(tries_at(cut) == 0);
+        const auto pos = cd::detail::decode_file_pos(cut.end_position);
+        REQUIRE(pos.has_value());
+        CHECK(pos->passed == 1); // a.pem is not read again: b.pem is the first read of the next slice
+    }
+    rig.b_cut = false; // the next slice has the time: the file is read whole
+    const cd::Chunk whole = rig.slice("");
+    CHECK(whole.items.size() == 1);
+    CHECK(whole.gaps.empty());
+}
+
+namespace {
+
+/// The tries the file position of an answer's cursor holds.
+[[nodiscard]] std::uint32_t cursor_tries(const Answer& answer) {
+    const auto cursor = cd::decode_cursor(answer.cursor(), test_key());
+    REQUIRE(cursor.has_value());
+    const auto pos = cd::detail::decode_file_pos(cursor->position);
+    REQUIRE(pos.has_value());
+    return pos->tries;
+}
+
+} // namespace
+
+TEST_CASE("discover slices: a file cut after a file that delivered in the same slice spends no try, and the third cut at a slice's "
+          "start consumes it",
+          "[certificates_discover]") {
+    CutRig rig;
+    rig.names = {"a.pem", "b.pem"};
+    rig.a_delivers = true;
+    cd::Source files;
+    files.id = "test:/certs";
+    files.kind = "trust";
+    files.read = cd::file_reader(rig.root(), rig.leg());
+    std::vector<cd::Source> plan = {files};
+    const auto slice = [&](const std::string& cursor) {
+        rig.stop_up = false;
+        const auto req = cursor.empty() ? request_of() : request_of({{"cursor", cursor}});
+        return run(env_for(req, &plan), req);
+    };
+    const Answer one = slice("");
+    REQUIRE_FALSE(one.cursor().empty());
+    CHECK(one.count("cert") == 1); // a.pem was delivered, b.pem was cut after it
+    CHECK(cursor_tries(one) == 0); // fails without the fix: b.pem's cut is charged
+    const Answer two = slice(one.cursor());
+    CHECK(cursor_tries(two) == 1); // b.pem is the slice's first read
+    const Answer three = slice(two.cursor());
+    CHECK(cursor_tries(three) == 2);
+    const Answer four = slice(three.cursor());
+    CHECK(coverage_by_source(four).at("test:/certs")[2] == "deadline_exceeded"); // the third slice-start cut consumed b.pem
+    CHECK(slice(four.cursor()).cursor().empty());
+}
+
+TEST_CASE("discover slices: a file cut as the first read of a second source, after the first finished in the slice, spends no try",
+          "[certificates_discover]") {
+    FakeStore a;
+    a.certs = {"a-1", "a-2", "a-3"};
+    CutRig rig;
+    rig.names = {"b.pem"};
+    cd::Source files;
+    files.id = "win:F";
+    files.kind = "machine";
+    files.read = cd::file_reader(rig.root(), rig.leg());
+    std::vector<cd::Source> plan = {keyed("win:A", "machine", a), files};
+    const auto slice = [&](const std::string& cursor) {
+        rig.stop_up = false;
+        const auto req = cursor.empty() ? request_of() : request_of({{"cursor", cursor}});
+        return run(env_for(req, &plan), req);
+    };
+    const Answer one = slice("");
+    REQUIRE_FALSE(one.cursor().empty());
+    CHECK(coverage_by_source(one).at("win:A")[2] == "-");
+    CHECK(cd::decode_cursor(one.cursor(), test_key())->key == "win:F");
+    CHECK(cursor_tries(one) == 0); // fails without the fix: win:A was read first and the cut is charged
+    const Answer two = slice(one.cursor());
+    CHECK(cursor_tries(two) == 1); // the slice's first read: it spends a try
+}
+
+TEST_CASE("discover file source: a stop hook that throws every call skips no directory and spends no try",
+          "[certificates_discover]") {
+    CutRig rig;
+    rig.names = {"b.pem"};
+    rig.throwing_stop = true;
+    std::string position;
+    for (std::uint32_t slice = 0; slice < 2 * cd::kMaxReadTries; ++slice) { // fails without the fix: the third throw gives the root up
+        const cd::Chunk threw = rig.slice(position);
+        CHECK(threw.interrupted);
+        CHECK_FALSE(threw.finished);
+        CHECK(threw.gaps.empty());
+        CHECK(threw.items.empty());
+        CHECK(tries_at(threw) == 0);
+        position = threw.end_position;
+    }
+    CHECK(position.empty()); // every slice began where the first did
+}
+
+TEST_CASE("discover file source: a read the device's load cut as the slice's first read spends no try", "[certificates_discover]") {
+    CutRig rig;
+    rig.names = {"b.pem"};
+    rig.load_cut = true;
+    std::string position;
+    for (std::uint32_t slice = 0; slice < 2 * cd::kMaxReadTries; ++slice) { // fails without the fix: the third cut is a gap
+        const cd::Chunk cut = rig.slice(position);
+        CHECK(cut.interrupted);
+        CHECK(cut.gaps.empty());
+        CHECK(tries_at(cut) == 0);
+        position = cut.end_position;
+    }
+}
+
+TEST_CASE("discover file source: a pace hook that threw reads as the device's load, and spends no try", "[certificates_discover]") {
+    CutRig rig;
+    rig.names = {"b.pem"};
+    rig.pace = [] { throw std::runtime_error("pace hook"); };
+    std::string position;
+    for (std::uint32_t slice = 0; slice < 2 * cd::kMaxReadTries; ++slice) { // fails without the fix: the third throw gives the root up
+        const cd::Chunk cut = rig.slice(position);
+        CHECK(cut.interrupted);
+        CHECK_FALSE(cut.finished);
+        CHECK(cut.gaps.empty());
+        CHECK(tries_at(cut) == 0);
+        position = cut.end_position;
+    }
+}
+
+TEST_CASE("discover file source: the action's stop, answering true on any one call of a scan root, loses no file and ends no source "
+          "in no_progress",
+          "[certificates_discover]") {
+    const std::vector<std::string> names = {"a.pem", "b.pem", "c.pem", "d.pem", "e.pem"};
+    std::size_t asked = 0; // the stop calls of one run, the driver's and the walker's alike
+    std::size_t answer_true_at = 0;
+    const auto stop = [&] { return ++asked == answer_true_at; };
+    cd::FileLeg leg;
+    leg.fs.list = [&names](const std::string&, std::size_t) {
+        cd::fsw::ListResult r;
+        for (const std::string& name : names) {
+            cd::fsw::DirEntry e;
+            e.name = name;
+            e.type = cd::fsw::DirEntry::Type::file;
+            r.entries.push_back(std::move(e));
+        }
+        return r;
+    };
+    leg.root_state = [](const std::string&) { return cd::fsw::RootState::ok; };
+    leg.read_chunk = [](const std::string&, std::uint64_t, std::size_t) {
+        cd::rd::Chunk c;
+        c.status = cd::rd::ReadStatus::ok;
+        c.bytes = yuzu::shared::SecretBytes(std::string_view("one file"));
+        c.stamp.size = 8;
+        c.eof = true;
+        return c;
+    };
+    leg.fs.now = [] { return std::chrono::steady_clock::now(); };
+    leg.stop = stop;
+    const cd::FileRoot root{"test:/certs", "trust", "/certs", "/certs",
+                            [](const std::string& name, std::string_view, yuzu::shared::cert::Budget&) {
+                                cd::ParsedFile parsed; // one object per file, told apart by the file's name
+                                cd::FileObject o;
+                                o.der.assign(std::vector<unsigned char>(name.begin(), name.end()));
+                                parsed.objects.push_back(std::move(o));
+                                return parsed;
+                            }};
+    cd::Source src;
+    src.id = "test:/certs";
+    src.kind = "trust";
+    src.read = cd::file_reader(root, leg);
+    std::vector<cd::Source> plan = {src};
+    const auto req = request_of();
+    auto env = env_for(req, &plan);
+    env.stop = stop;
+    std::set<std::string> wanted;
+    for (const std::string& name : names)
+        wanted.insert(sc::object_id({reinterpret_cast<const unsigned char*>(name.data()), name.size()}));
+
+    std::size_t k = 1;
+    for (; k < 200; ++k) { // fails when a stop at any call turns a cut read into a gap or ends the source
+        asked = 0;
+        answer_true_at = k;
+        const auto slices = run_all(env);
+        std::multiset<std::string> delivered;
+        for (const Answer& a : slices)
+            for (const std::string& row : a.rows) {
+                CHECK(row.find("no_progress") == std::string::npos);
+                CHECK(row.find("deadline_exceeded") == std::string::npos);
+                if (row.starts_with("cert|"))
+                    delivered.insert(col(row)[1]);
+            }
+        INFO("the stop answered true on call " << k);
+        CHECK(delivered.size() == wanted.size()); // every file's object, once
+        CHECK(std::set<std::string>(delivered.begin(), delivered.end()) == wanted);
+        CHECK(slices.size() <= 3);
+        CHECK(slices.back().cursor().empty());
+        CHECK(slices.back().trailer().find("coverage=complete") != std::string::npos);
+        if (asked < k) // the stop was never asked k times: the sweep has covered every call the run makes
+            break;
+    }
+    CHECK(k > names.size()); // the run asks the stop more than once per file
 }
 
 // ---- stages, the cursor shape and the busy hook ----
@@ -2155,6 +2824,313 @@ std::vector<std::string> coverage_ids(const Answer& a) {
 }
 
 } // namespace
+
+TEST_CASE("discover slices: a source the cursor stands in leaving the plan ends with its own plan_changed row, the run reads on at the "
+          "next key, and a replay gives the same rows",
+          "[certificates_discover]") {
+    FakeStore a = store_of("a", 3), b = store_of("b", 3), c = store_of("c", 400), d = store_of("d", 5), e = store_of("e", 5);
+    std::vector<cd::Source> settled = {keyed("win:A", "machine", a), keyed("win:B", "machine", b), keyed("win:C", "machine", c),
+                                       keyed("win:D", "machine", d), keyed("win:E", "machine", e)};
+    // a logoff took the source being read and the two before it
+    std::vector<cd::Source> logged_off = {keyed("win:D", "machine", d), keyed("win:E", "machine", e)};
+    const auto env = [](const cd::Request& r, std::vector<cd::Source>* plan) { return env_for(r, plan, 96u << 10, 24u << 10); };
+    const auto req = request_of();
+    const Answer first = run(env(req, &settled), req);
+    REQUIRE_FALSE(first.cursor().empty());
+    REQUIRE(cd::decode_cursor(first.cursor(), test_key()).has_value());
+    CHECK(cd::decode_cursor(first.cursor(), test_key())->key == "win:C"); // inside C, with A and B done
+
+    const auto next = request_of({{"cursor", first.cursor()}});
+    d.page_calls = e.page_calls = 0;
+    const Answer after = run(env(next, &logged_off), next);
+    CHECK(after.result.exit_code == 0);
+    // the sources before C changed too (A and B went with it): that is one row of its own, ahead of C's
+    CHECK(coverage_ids(after) == std::vector<std::string>{"plan", "win:C", "win:D", "win:E"});
+    const auto cov = coverage_by_source(after);
+    CHECK(cov.at("plan")[0] == "plan");
+    CHECK(cov.at("plan")[1] == "partial");
+    CHECK(cov.at("plan")[2] == "plan_changed");
+    CHECK(cov.at("plan")[3] == "objects=0");
+    CHECK(cov.at("win:C")[0] == "machine");
+    CHECK(cov.at("win:C")[1] == "partial");
+    CHECK(cov.at("win:C")[2] == "plan_changed");
+    CHECK(cov.at("win:C")[3] == "objects=0");
+    CHECK(cov.at("win:D")[1] == "complete");
+    CHECK(cov.at("win:E")[1] == "complete");
+    CHECK(after.count("cert") == 10); // D and E whole, none read twice
+    CHECK(after.cursor().empty());
+    CHECK(after.result.slice_gap);
+    CHECK(after.trailer().ends_with("|coverage=partial|gaps=2|not_attempted=0")); // the vanished source and the plan, once each
+
+    // the same cursor over the same plan answers the same rows and counts
+    CHECK(run(env(next, &logged_off), next).rows == after.rows);
+
+    // nothing left above the vanished key: the row is the stage's last, and the run is not complete
+    std::vector<cd::Source> only_below = {keyed("win:A", "machine", a), keyed("win:B", "machine", b)};
+    const Answer ended = run(env(next, &only_below), next);
+    CHECK(coverage_ids(ended) == std::vector<std::string>{"win:C"});
+    CHECK(ended.cursor().empty());
+    CHECK(ended.trailer().ends_with("|coverage=partial|gaps=1|not_attempted=0"));
+}
+
+TEST_CASE("discover slices: a source that left the plan is counted once, however many slices ended in it as a gap",
+          "[certificates_discover]") {
+    // the first slice ends inside C after C's first item named a gap: C is counted, and the cursor says so
+    std::vector<cd::Source> settled = {text_source("win:C", 400, 1000, 0)};
+    FakeStore d = store_of("d", 2);
+    std::vector<cd::Source> moved_on = {keyed("win:D", "machine", d)};
+    const auto env = [](const cd::Request& r, std::vector<cd::Source>* plan) { return env_for(r, plan, 96u << 10, 24u << 10); };
+    const auto req = request_of();
+    const Answer first = run(env(req, &settled), req);
+    REQUIRE_FALSE(first.cursor().empty());
+    REQUIRE(cd::decode_cursor(first.cursor(), test_key())->source_counted);
+    CHECK(first.trailer().ends_with("|coverage=partial|gaps=1|not_attempted=0"));
+
+    const auto next = request_of({{"cursor", first.cursor()}});
+    const Answer after = run(env(next, &moved_on), next);
+    CHECK(coverage_by_source(after).at("win:C")[2] == "plan_changed");
+    CHECK(after.trailer().ends_with("|coverage=partial|gaps=1|not_attempted=0")); // not 2: C was already counted
+}
+
+TEST_CASE("discover slices: a source missing from a plan whose read did not answer is busy with the cursor given, not a plan change",
+          "[certificates_discover]") {
+    FakeStore c = store_of("c", 400), d = store_of("d", 5);
+    cd::Source missed;
+    missed.id = "scan:users";
+    missed.kind = "user";
+    missed.unanswered = "deadline_exceeded";
+    missed.read = [](const std::string&, std::size_t, std::size_t) {
+        cd::Chunk ch;
+        ch.ok = false;
+        ch.failure = {cd::CoverageState::inaccessible, "deadline_exceeded"};
+        return ch;
+    };
+    std::vector<cd::Source> settled = {keyed("win:C", "machine", c), keyed("win:D", "machine", d)};
+    std::vector<cd::Source> unanswered = {keyed("win:D", "machine", d), missed}; // C is not in a plan the read did not answer
+    std::vector<cd::Source> answered = {keyed("win:D", "machine", d)};           // C is not in a plan every read answered
+    const auto env = [](const cd::Request& r, std::vector<cd::Source>* plan) { return env_for(r, plan, 96u << 10, 24u << 10); };
+    const auto req = request_of();
+    const Answer first = run(env(req, &settled), req);
+    REQUIRE_FALSE(first.cursor().empty());
+    const auto next = request_of({{"cursor", first.cursor()}});
+
+    d.page_calls = 0;
+    const Answer busy = run(env(next, &unanswered), next);
+    CHECK(busy.cursor() == first.cursor());
+    CHECK(busy.trailer().starts_with("discover|busy|deadline_exceeded|"));
+    CHECK(busy.count("coverage") == 0);
+    CHECK_FALSE(busy.result.slice_gap);
+    CHECK(d.page_calls == 0); // nothing was read
+
+    const Answer changed = run(env(next, &answered), next);
+    CHECK(coverage_by_source(changed).at("win:C")[2] == "plan_changed");
+    CHECK(changed.trailer().starts_with("discover|ok|"));
+    CHECK(d.page_calls > 0);
+}
+
+namespace {
+
+/// The slices that follow `cursor` over `plan`, to the end of the run.
+std::vector<Answer> finish_over(std::vector<cd::Source>& plan, std::string cursor) {
+    std::vector<Answer> out;
+    for (int i = 0; !cursor.empty() && i < 200; ++i) {
+        const auto req = request_of({{"cursor", cursor}});
+        out.push_back(run(env_for(req, &plan, 96u << 10, 24u << 10), req));
+        cursor = out.back().cursor();
+    }
+    return out;
+}
+
+/// How many slices wrote a coverage row for `id`, and the certificates they wrote.
+std::size_t coverage_rows_of(const std::vector<Answer>& answers, const std::string& id) {
+    std::size_t n = 0;
+    for (const auto& a : answers)
+        n += static_cast<std::size_t>(std::ranges::count(coverage_ids(a), id));
+    return n;
+}
+
+std::size_t certs_of(const std::vector<Answer>& answers) {
+    std::size_t n = 0;
+    for (const auto& a : answers)
+        n += a.count("cert");
+    return n;
+}
+
+} // namespace
+
+TEST_CASE("discover slices: a source added below the cursor is reported once, not read, and the run does not end complete",
+          "[certificates_discover]") {
+    FakeStore a = store_of("a", 3), b = store_of("b", 4), c = store_of("c", 1200), d = store_of("d", 5);
+    std::vector<cd::Source> settled = {keyed("win:A", "machine", a), keyed("win:C", "machine", c), keyed("win:D", "machine", d)};
+    std::vector<cd::Source> grown = {keyed("win:A", "machine", a), keyed("win:B", "machine", b), keyed("win:C", "machine", c),
+                                     keyed("win:D", "machine", d)};
+    const auto req = request_of();
+    const Answer first = run(env_for(req, &settled, 96u << 10, 24u << 10), req);
+    REQUIRE_FALSE(first.cursor().empty());
+    REQUIRE(cd::decode_cursor(first.cursor(), test_key())->key == "win:C");
+
+    const auto rest = finish_over(grown, first.cursor());
+    REQUIRE(rest.size() > 3); // C alone takes several more slices
+    CHECK(coverage_rows_of(rest, "plan") == 1); // the next cursor carries the digest of the grown plan: no later slice counts it again
+    CHECK(coverage_rows_of(rest, "win:B") == 0);
+    CHECK(b.page_calls == 0); // the new source is reported, not read: a rerun finds it
+    CHECK(coverage_by_source(rest.front()).at("plan")[2] == "plan_changed");
+    CHECK(rest.back().trailer().starts_with("discover|ok|"));
+    CHECK(rest.back().trailer().ends_with("|coverage=partial|gaps=1|not_attempted=0")); // one gap, whatever the slice count
+    CHECK(certs_of(rest) > 5); // the rest of C and all of D
+
+    // a replay of the first slice over the grown plan answers the same rows and counts
+    const auto again = request_of({{"cursor", first.cursor()}});
+    CHECK(run(env_for(again, &grown, 96u << 10, 24u << 10), again).rows == rest.front().rows);
+}
+
+TEST_CASE("discover slices: a plan read that did not answer and dropped only a later source is busy, and reads on when the plan is the "
+          "cursor's or the read answers",
+          "[certificates_discover]") {
+    FakeStore c = store_of("c", 400), d = store_of("d", 5);
+    cd::Source missed; // sorts after win:D: the cursor's source and every source before it are as they were
+    missed.id = "win:users";
+    missed.kind = "user";
+    missed.unanswered = "deadline_exceeded";
+    missed.read = [](const std::string&, std::size_t, std::size_t) {
+        cd::Chunk ch;
+        ch.ok = false;
+        ch.failure = {cd::CoverageState::inaccessible, "deadline_exceeded"};
+        return ch;
+    };
+    std::vector<cd::Source> settled = {keyed("win:C", "machine", c), keyed("win:D", "machine", d)};
+    std::vector<cd::Source> unanswered = {keyed("win:C", "machine", c), missed}; // D is not in a plan the read did not answer
+    const auto req = request_of();
+    const auto env = [](const cd::Request& r, std::vector<cd::Source>* plan) { return env_for(r, plan, 96u << 10, 24u << 10); };
+
+    // issued over the settled plan, resumed over the plan that read did not answer: nothing is read, the cursor comes back
+    const Answer first = run(env(req, &settled), req);
+    REQUIRE_FALSE(first.cursor().empty());
+    REQUIRE(cd::decode_cursor(first.cursor(), test_key())->key == "win:C");
+    const auto next = request_of({{"cursor", first.cursor()}});
+    c.page_calls = 0;
+    const Answer busy = run(env(next, &unanswered), next);
+    CHECK(busy.cursor() == first.cursor());
+    CHECK(busy.trailer().starts_with("discover|busy|deadline_exceeded|"));
+    CHECK(busy.count("coverage") == 0);
+    CHECK_FALSE(busy.result.slice_gap);
+    CHECK(c.page_calls == 0);
+
+    // the same plan at issue and at resume: the read is not asked again, the source is read on
+    const Answer same_first = run(env(req, &unanswered), req);
+    REQUIRE_FALSE(same_first.cursor().empty());
+    const auto same_next = request_of({{"cursor", same_first.cursor()}});
+    c.page_calls = 0;
+    const Answer same = run(env(same_next, &unanswered), same_next);
+    CHECK(same.trailer().starts_with("discover|ok|"));
+    CHECK(c.page_calls > 0);
+
+    // issued over the plan that read did not answer, resumed once it answers: D is above the cursor, so it is read
+    const auto rest = finish_over(settled, same_first.cursor());
+    REQUIRE_FALSE(rest.empty());
+    CHECK(coverage_rows_of(rest, "win:D") == 1);
+    CHECK(coverage_rows_of(rest, "plan") == 0);
+    CHECK(rest.back().trailer().starts_with("discover|ok|"));
+}
+
+TEST_CASE("discover slices: a source added above the cursor is read and the run ends complete", "[certificates_discover]") {
+    FakeStore a = store_of("a", 3), c = store_of("c", 400), d = store_of("d", 5), e = store_of("e", 6);
+    std::vector<cd::Source> settled = {keyed("win:A", "machine", a), keyed("win:C", "machine", c), keyed("win:D", "machine", d)};
+    std::vector<cd::Source> grown = {keyed("win:A", "machine", a), keyed("win:C", "machine", c), keyed("win:D", "machine", d),
+                                     keyed("win:E", "machine", e)};
+    const auto req = request_of();
+    const Answer first = run(env_for(req, &settled, 96u << 10, 24u << 10), req);
+    REQUIRE_FALSE(first.cursor().empty());
+
+    const auto rest = finish_over(grown, first.cursor());
+    CHECK(coverage_rows_of(rest, "plan") == 0);
+    CHECK(coverage_rows_of(rest, "win:E") == 1);
+    CHECK(e.page_calls > 0);
+    CHECK(rest.back().trailer().ends_with("|coverage=complete|gaps=0|not_attempted=0"));
+}
+
+TEST_CASE("discover slices: a source done before the cursor leaving the plan is one counted plan_changed row", "[certificates_discover]") {
+    FakeStore a = store_of("a", 3), b = store_of("b", 3), c = store_of("c", 400);
+    std::vector<cd::Source> settled = {keyed("win:A", "machine", a), keyed("win:B", "machine", b), keyed("win:C", "machine", c)};
+    std::vector<cd::Source> shrunk = {keyed("win:B", "machine", b), keyed("win:C", "machine", c)}; // A logged off
+    const auto req = request_of();
+    const Answer first = run(env_for(req, &settled, 96u << 10, 24u << 10), req);
+    REQUIRE_FALSE(first.cursor().empty());
+
+    const auto rest = finish_over(shrunk, first.cursor());
+    CHECK(coverage_rows_of(rest, "plan") == 1);
+    CHECK(coverage_rows_of(rest, "win:B") == 0); // done before the cursor: not read again
+    CHECK(rest.back().trailer().ends_with("|coverage=partial|gaps=1|not_attempted=0"));
+}
+
+TEST_CASE("discover slices: a source key the plan holds twice resumes in the twin the cursor stood in", "[certificates_discover]") {
+    FakeStore a = store_of("a", 3), c1 = store_of("c1", 3), c2 = store_of("c2", 400), d = store_of("d", 5);
+    std::vector<cd::Source> twice = {keyed("win:A", "machine", a), keyed("win:C", "machine", c1), keyed("win:C", "machine", c2),
+                                     keyed("win:D", "machine", d)};
+    const auto req = request_of();
+    const Answer first = run(env_for(req, &twice, 96u << 10, 24u << 10), req);
+    REQUIRE_FALSE(first.cursor().empty());
+    const auto issued = cd::decode_cursor(first.cursor(), test_key());
+    REQUIRE(issued);
+    REQUIRE(issued->key == "win:C");
+    REQUIRE_FALSE(issued->position.empty()); // the first slice ended inside the second C
+
+    const auto rest = finish_over(twice, first.cursor());
+    REQUIRE_FALSE(rest.empty());
+    CHECK(first.count("cert") + certs_of(rest) == 3 + 3 + 400 + 5); // every certificate once: the first C was not read again
+    CHECK(coverage_rows_of(rest, "plan") == 0);
+    CHECK(rest.back().trailer().ends_with("|coverage=complete|gaps=0|not_attempted=0"));
+}
+
+TEST_CASE("discover slices: a cursor no twin's digest names restarts both twins, counted, and the run ends", "[certificates_discover]") {
+    FakeStore a = store_of("a", 3), b = store_of("b", 3), c1 = store_of("c1", 400), c2 = store_of("c2", 7), d = store_of("d", 5);
+    std::vector<cd::Source> settled = {keyed("win:A", "machine", a), keyed("win:B", "machine", b), keyed("win:C", "machine", c1),
+                                       keyed("win:D", "machine", d)};
+    std::vector<cd::Source> twice = {keyed("win:A", "machine", a), keyed("win:C", "machine", c1), keyed("win:C", "machine", c2),
+                                     keyed("win:D", "machine", d)}; // B left and a second C arrived
+    const auto req = request_of();
+    const Answer first = run(env_for(req, &settled, 96u << 10, 24u << 10), req);
+    REQUIRE_FALSE(first.cursor().empty());
+    const auto issued = cd::decode_cursor(first.cursor(), test_key());
+    REQUIRE(issued);
+    REQUIRE(issued->key == "win:C");
+    REQUIRE_FALSE(issued->position.empty());
+
+    const auto rest = finish_over(twice, first.cursor());
+    REQUIRE(rest.size() > 2);
+    REQUIRE(rest.size() < 60); // a restart that repeated for ever would fill the loop's 200 slices
+    CHECK(certs_of(rest) == 400 + 7 + 5); // both C sources from their start, then D: what the first slice read is read again
+    CHECK(coverage_rows_of(rest, "plan") == 1);
+    CHECK(rest.back().trailer().ends_with("|coverage=partial|gaps=1|not_attempted=0"));
+    const auto next = cd::decode_cursor(rest.front().cursor(), test_key());
+    REQUIRE(next);
+    CHECK(next->generation == issued->generation + 1); // the restart is counted
+}
+
+TEST_CASE("discover slices: a restart of both twins reads each from its start, whatever stall count the cursor carried",
+          "[certificates_discover]") {
+    FakeStore a = store_of("a", 3), b = store_of("b", 3), c1 = store_of("c1", 400), c2 = store_of("c2", 7), d = store_of("d", 5);
+    std::vector<cd::Source> settled = {keyed("win:A", "machine", a), keyed("win:B", "machine", b), keyed("win:C", "machine", c1),
+                                       keyed("win:D", "machine", d)};
+    std::vector<cd::Source> twice = {keyed("win:A", "machine", a), keyed("win:C", "machine", c1), keyed("win:C", "machine", c2),
+                                     keyed("win:D", "machine", d)}; // B left and a second C arrived: no twin's digest is the cursor's
+    const auto req = request_of();
+    const Answer first = run(env_for(req, &settled, 96u << 10, 24u << 10), req);
+    REQUIRE_FALSE(first.cursor().empty());
+    auto issued = cd::decode_cursor(first.cursor(), test_key());
+    REQUIRE(issued);
+    REQUIRE(issued->key == "win:C");
+    issued->stalls = cd::kMaxSliceStalls; // the stalls were counted in a source id the plan holds twice
+    issued->missed = true;
+
+    const auto rest = finish_over(twice, cd::encode_cursor(*issued, test_key()));
+    REQUIRE(rest.size() > 2);
+    CHECK(certs_of(rest) == 400 + 7 + 5); // fails without the fix: the first twin ends no_progress before it is read
+    const auto next = cd::decode_cursor(rest.front().cursor(), test_key());
+    REQUIRE(next);
+    CHECK(next->stalls == 0);
+    CHECK_FALSE(next->missed);
+}
 
 TEST_CASE("discover stages: they run in order and a stage's plan is built only when a slice reaches it",
           "[certificates_discover][stages]") {
@@ -2196,7 +3172,7 @@ TEST_CASE("discover stages: they run in order and a stage's plan is built only w
     CHECK(whole.cursor().empty());
 }
 
-TEST_CASE("discover stages: a finished stage's plan may change, the current bound stage's may not, an unbound stage restarts",
+TEST_CASE("discover stages: a finished stage's plan may change, a source that left the current bound stage is reported, an unbound stage restarts",
           "[certificates_discover][stages]") {
     const auto req = request_of();
     std::vector<cd::Source> unused;
@@ -2218,14 +3194,21 @@ TEST_CASE("discover stages: a finished stage's plan may change, the current boun
     CHECK(built[0] == 0);
     CHECK(resumed.trailer().starts_with("discover|ok|"));
 
-    // the current bound stage's plan changed: refused before any read (control: unchanged resumes, above)
+    // the source the current bound stage stands in left the plan: it ends with its own row and the stage reads on at the
+    // next key (control: unchanged resumes, above)
     auto changed_current = env;
     changed_current.stages[1].make_plan = [&] { return one_source("win:B-other", "user", b); };
     b.page_calls = 0;
-    const Answer refused = run(changed_current, cursor_req);
-    CHECK(refused.trailer().starts_with("discover|invalid|bad_cursor|"));
-    CHECK(refused.result.exit_code == 1);
-    CHECK(b.page_calls == 0);
+    const Answer reported = run(changed_current, cursor_req);
+    CHECK(reported.result.exit_code == 0);
+    CHECK(reported.result.slice_gap);
+    const auto left = coverage_by_source(reported);
+    REQUIRE(left.contains("win:B"));
+    CHECK(left.at("win:B")[0] == "user");
+    CHECK(left.at("win:B")[1] == "partial");
+    CHECK(left.at("win:B")[2] == "plan_changed");
+    CHECK(left.contains("win:B-other"));
+    CHECK(b.page_calls > 0);
 
     // an unbound stage resumed mid-list restarts at its first source and never answers bad_cursor
     FakeStore u1 = store_of("u1", 2), u2 = store_of("u2", 200), u3 = store_of("u3", 1);
@@ -2234,7 +3217,7 @@ TEST_CASE("discover stages: a finished stage's plan may change, the current boun
     unbound.stages = {{[&] { return two_sources; }, false}};
     const Answer mid = run(unbound, req);
     REQUIRE_FALSE(mid.cursor().empty());
-    CHECK(cd::decode_cursor(mid.cursor(), test_key())->source_index == 1);
+    CHECK(cd::decode_cursor(mid.cursor(), test_key())->key == "note:2");
     two_sources.push_back(keyed("note:3", "machine", u3)); // the unbound list changed under the cursor
     const Answer again = run(unbound, request_of({{"cursor", mid.cursor()}}));
     CHECK(again.result.exit_code == 0);
@@ -2279,7 +3262,7 @@ TEST_CASE("discover stages: a later plan that throws, or a stop between stages, 
     REQUIRE(at.has_value());
     CHECK(at->stage == 1);
     CHECK_FALSE(at->plan_set);
-    CHECK(at->source_index == 0);
+    CHECK(at->key.empty());
     CHECK(at->position.empty());
 
     // the same cursor, the plan throws again: the trailer alone, the cursor that was sent is still the one to send
@@ -2322,7 +3305,7 @@ TEST_CASE("discover stages: a later plan that throws, or a stop between stages, 
     CHECK(five.cursor().empty());
 }
 
-TEST_CASE("discover cursor: a stage with no plan set carries no hash, index, position or pending row",
+TEST_CASE("discover cursor: a stage with no plan set carries no source, digest, position or pending row",
           "[certificates_discover][cursor]") {
     cd::CursorState c;
     c.query = request_of().query_hash;
@@ -2339,13 +3322,16 @@ TEST_CASE("discover cursor: a stage with no plan set carries no hash, index, pos
         edit(bad);
         CHECK_FALSE(cd::decode_cursor(cd::encode_cursor(bad, test_key()), test_key()).has_value());
     };
-    refused([](cd::CursorState& s) { s.plan = {1, 0, 0, 0, 0, 0, 0, 0}; });
-    refused([](cd::CursorState& s) { s.source_index = 1; });
+    refused([](cd::CursorState& s) { s.done_digest = {1, 0, 0, 0, 0, 0, 0, 0}; });
+    refused([](cd::CursorState& s) { s.plan_digest = {0, 0, 0, 0, 0, 0, 0, 1}; });
+    refused([](cd::CursorState& s) { s.key = "win:A"; });
+    refused([](cd::CursorState& s) { s.kind = "machine"; });
+    refused([](cd::CursorState& s) { s.stalls = 1; });
     refused([](cd::CursorState& s) { s.position = "p"; });
     refused([](cd::CursorState& s) { s.pending_occ[3] = 9; });
     refused([](cd::CursorState& s) { s.pending_row = 1; });
     c.plan_set = true; // the same fields are fine for a stage whose plan was set
-    c.source_index = 1;
+    c.key = "win:A";
     CHECK(cd::decode_cursor(cd::encode_cursor(c, test_key()), test_key()).has_value());
 }
 
@@ -2496,6 +3482,157 @@ TEST_CASE("discover slices: an interrupted chunk ends the slice where it says, a
     const Answer none = run(env_for(req, &stuck_plan), req);
     CHECK(col(none.rows[0])[3] == "partial");
     CHECK(col(none.rows[0])[4] == "no_progress");
+}
+
+namespace {
+
+/// A source whose read the action's stop always cuts where it began, except at the reads named in `moves`: those end at a
+/// position of their own. Every read of it is counted in `reads`.
+cd::Source cut_source(int& reads, std::set<int> moves = {}) {
+    cd::Source src;
+    src.id = "fake:cut";
+    src.kind = "machine";
+    src.read = [&reads, moves = std::move(moves)](const std::string& position, std::size_t, std::size_t) {
+        ++reads;
+        cd::Chunk c;
+        c.finished = false;
+        c.interrupted = true;
+        c.end_position = moves.contains(reads) ? "moved-" + std::to_string(reads) : position;
+        return c;
+    };
+    return src;
+}
+
+} // namespace
+
+TEST_CASE("discover slices: three slices that move nothing end their source on the fourth, and the next source is read",
+          "[certificates_discover][interrupted]") {
+    int reads = 0;
+    FakeStore b = store_of("b", 2);
+    std::vector<cd::Source> plan = {cut_source(reads), keyed("fake:next", "machine", b)};
+    const auto req = request_of();
+    auto env = env_for(req, &plan);
+    std::string cursor;
+    for (int call = 1; call <= 3; ++call) { // fails without the stall count: the source is cut for ever
+        const Answer a = run(env, request_of(cursor.empty() ? std::map<std::string, std::string>{} : std::map<std::string, std::string>{{"cursor", cursor}}));
+        cursor = a.cursor();
+        REQUIRE_FALSE(cursor.empty());
+        CHECK(a.count("cert") == 0);
+        CHECK(reads == call);
+        CHECK(cd::decode_cursor(cursor, test_key())->key == "fake:cut");
+        CHECK(cd::decode_cursor(cursor, test_key())->stalls == call);
+    }
+    const Answer fourth = run(env, request_of({{"cursor", cursor}}));
+    CHECK(reads == 3); // the fourth slice read nothing of it
+    CHECK(fourth.count("cert") == 2); // and read the next source
+    const auto cov = coverage_by_source(fourth);
+    REQUIRE(cov.contains("fake:cut"));
+    CHECK(cov.at("fake:cut")[1] == "partial");
+    CHECK(cov.at("fake:cut")[2] == "no_progress");
+    CHECK(fourth.cursor().empty());
+    CHECK(fourth.result.slice_gap);
+}
+
+TEST_CASE("discover slices: a slice that moved the position resets the stall count", "[certificates_discover][interrupted]") {
+    int reads = 0;
+    std::vector<cd::Source> plan = {cut_source(reads, {3})}; // the third read ends at a position of its own
+    const auto req = request_of();
+    auto env = env_for(req, &plan);
+    std::string cursor;
+    std::vector<int> stalls;
+    for (int call = 1; call <= 6; ++call) {
+        const Answer a = run(env, request_of(cursor.empty() ? std::map<std::string, std::string>{} : std::map<std::string, std::string>{{"cursor", cursor}}));
+        cursor = a.cursor();
+        REQUIRE_FALSE(cursor.empty());
+        stalls.push_back(cd::decode_cursor(cursor, test_key())->stalls);
+    }
+    CHECK(stalls == std::vector<int>{1, 2, 0, 1, 2, 3}); // the moved read is the third
+    const Answer last = run(env, request_of({{"cursor", cursor}}));
+    CHECK(reads == 6);
+    CHECK(coverage_by_source(last).at("fake:cut")[2] == "no_progress");
+}
+
+TEST_CASE("discover slices: a slice with no time counts as one that moved nothing", "[certificates_discover][interrupted]") {
+    int reads = 0;
+    FakeStore b = store_of("b", 1);
+    std::vector<cd::Source> plan = {cut_source(reads), keyed("fake:next", "machine", b)};
+    const auto req = request_of();
+    auto env = env_for(req, &plan);
+    env.stop = [] { return true; }; // no slice has any time: nothing is read
+    std::string cursor;
+    for (int call = 1; call <= 3; ++call) {
+        const Answer a = run(env, request_of(cursor.empty() ? std::map<std::string, std::string>{} : std::map<std::string, std::string>{{"cursor", cursor}}));
+        cursor = a.cursor();
+        REQUIRE_FALSE(cursor.empty());
+        CHECK(cd::decode_cursor(cursor, test_key())->stalls == call);
+    }
+    const Answer fourth = run(env, request_of({{"cursor", cursor}}));
+    CHECK(reads == 0);
+    const auto cov = coverage_by_source(fourth);
+    REQUIRE(cov.contains("fake:cut"));
+    CHECK(cov.at("fake:cut")[2] == "no_progress");
+    REQUIRE_FALSE(fourth.cursor().empty()); // still no time: the cursor stands in the next source, with nothing counted
+    const auto stands = cd::decode_cursor(fourth.cursor(), test_key());
+    CHECK(stands->key == "fake:next");
+    CHECK(stands->stalls == 0);
+}
+
+namespace {
+
+/// A source the device's load cuts at position `x` while `load` is up, and which finishes when it is down.
+cd::Source loaded_source(const bool& load) {
+    cd::Source src;
+    src.id = "fake:loaded";
+    src.kind = "machine";
+    src.read = [&load](const std::string& position, std::size_t, std::size_t) {
+        cd::Chunk c;
+        if (load) {
+            c.finished = false;
+            c.interrupted = true;
+            c.end_position = position.empty() ? "x" : position;
+        }
+        return c;
+    };
+    return src;
+}
+
+} // namespace
+
+TEST_CASE("discover slices: a slice the load cut before it moved answers busy with the cursor it was given, counts no stall, and the "
+          "next one with the load gone reads on",
+          "[certificates_discover][interrupted]") {
+    bool load = false;
+    std::vector<cd::Source> plan = {loaded_source(load)};
+    const auto req = request_of();
+    auto env = env_for(req, &plan);
+    env.yield_reason = [&load]() -> std::string_view { return load ? "device_busy" : std::string_view{}; };
+    load = true;
+    const Answer first = run(env, req); // moved: the read ended at x
+    const std::string cursor = first.cursor();
+    REQUIRE_FALSE(cursor.empty());
+    for (int call = 0; call < 5; ++call) { // fails without the busy answer: the third is a stall and the fifth ends the source
+        const Answer cut = run(env, request_of({{"cursor", cursor}}));
+        CHECK(cut.trailer().starts_with("discover|busy|device_busy|seq=1|"));
+        CHECK(cut.rows.front() == "cursor|" + cursor); // the cursor it was given, as it was
+        CHECK(cut.count("coverage") == 0);
+    }
+    CHECK(cd::decode_cursor(cursor, test_key())->stalls == 0);
+    load = false;
+    const Answer read_on = run(env, request_of({{"cursor", cursor}}));
+    CHECK(read_on.cursor().empty());
+    CHECK(coverage_by_source(read_on).at("fake:loaded")[1] == "complete");
+}
+
+TEST_CASE("discover slices: a first call the load cut before it moved answers busy with no cursor row", "[certificates_discover][interrupted]") {
+    int reads = 0;
+    std::vector<cd::Source> plan = {cut_source(reads)}; // cut where it began
+    const auto req = request_of();
+    auto env = env_for(req, &plan);
+    env.yield_reason = []() -> std::string_view { return "device_busy"; };
+    const Answer cut = run(env, req);
+    REQUIRE(cut.rows.size() == 1);
+    CHECK(cut.rows[0].starts_with("discover|busy|device_busy|seq=0|"));
+    CHECK(cut.cursor().empty());
 }
 
 TEST_CASE("run_contained: a throwing run writes one trailer, sets the status and returns 1; a throwing trailer or status step changes neither",
@@ -2945,8 +4082,8 @@ TEST_CASE("file source: a read the content reader did not answer ends its chunk 
         const cd::ReadFn read = cd::file_reader(root, tree.leg());
         const cd::Chunk first = read("", 256, 1u << 24);
         REQUIRE(first.ok);
-        CHECK(first.items.size() == 1); // /r/a.pem
-        CHECK(first.unanswered.empty());
+        CHECK(first.items.size() == 1);   // /r/a.pem: the file before the one that did not answer stands
+        CHECK(first.unanswered == cause); // and the read of /r/b.pem is asked again at that file
         const cd::Chunk miss = read(first.end_position, 256, 1u << 24);
         REQUIRE(miss.ok);
         CHECK(miss.unanswered == cause);
@@ -2957,7 +4094,7 @@ TEST_CASE("file source: a read the content reader did not answer ends its chunk 
         CHECK(miss.end_position == first.end_position); // the same position, so the same file is read next
         // asked again at that position it answers the same, and no file after it is asked for
         CHECK(read(miss.end_position, 256, 1u << 24).unanswered == cause);
-        CHECK(tree.read_log == std::vector<std::string>{"/r/a.pem", "/r/b.pem", "/r/b.pem"});
+        CHECK(tree.read_log == std::vector<std::string>{"/r/a.pem", "/r/b.pem", "/r/b.pem", "/r/b.pem"});
         // the reader answers: the walk goes past the file, and every file after it is read
         tree.unanswered.clear();
         std::size_t objects = 0;
@@ -3230,6 +4367,19 @@ TEST_CASE("file source: the reader of an image's ranges keeps the cause of a rea
         CHECK(gap->state == cd::CoverageState::partial);
         CHECK(gap->reason.view() == "unreadable_file");
     }
+    // a busy read, an I/O failure, a refusal and a refused mount are each partial with a reason of their own
+    struct Gap {
+        cd::rd::ReadStatus status;
+        const char* reason;
+    };
+    for (const Gap& g : {Gap{cd::rd::ReadStatus::busy, "file_busy"}, Gap{cd::rd::ReadStatus::io, "unreadable_file"},
+                         Gap{cd::rd::ReadStatus::permission_denied, "permission_denied"},
+                         Gap{cd::rd::ReadStatus::mount_refused, "network_mount"}}) {
+        const auto gap = cd::detail::read_gap(g.status);
+        REQUIRE(gap.has_value());
+        CHECK(gap->state == cd::CoverageState::partial);
+        CHECK(gap->reason.view() == g.reason);
+    }
 }
 
 TEST_CASE("bounded_gap: a bounded call that did not answer is inaccessible with its own cause, and one that did is no gap",
@@ -3489,3 +4639,1899 @@ TEST_CASE("linux store plan: a table served through the strict reader, a row tha
     CHECK(read.mounts_seen[0] == std::vector<std::string>{"/mnt/nfs", "/mnt/fuse", "/var/lib/overlay"});
 }
 #endif
+
+// ---- the restarts of a file source are capped ----
+
+namespace {
+
+/// A file source over a tree the test changes between slices. Every slice writes one row and ends there (a stop the sink raises
+/// once a row is written). With chunks of one item the cursor of each slice stands where the walk stands and a change made
+/// between two slices is what the next resume meets; with more, the slice ends between the items of one read.
+struct RestartRig {
+    cc::CountingFs tree;
+    unsigned max_restarts = 3;
+    std::size_t chunk_items = 1; ///< what one read of the file source may hold
+    std::size_t stop_rows = 1;   ///< rows a slice writes before its stop is raised (checked between items, never inside one)
+    std::size_t written = 0;
+
+    [[nodiscard]] static std::string pem(std::size_t seed) {
+        const std::string b64 = yuzu::shared::base64_encode("certificate-" + std::to_string(seed));
+        return "-----BEGIN CERTIFICATE-----\n" + b64 + "\n-----END CERTIFICATE-----\n";
+    }
+
+    struct Out {
+        Answer answer;
+        std::uint32_t generation = 0; ///< what the cursor of the slice carries
+        bool has_cursor = false;
+    };
+
+    Out slice(const std::string& cursor) {
+        written = 0;
+        const cd::Request req = request_of(cursor.empty() ? std::map<std::string, std::string>{}
+                                                          : std::map<std::string, std::string>{{"cursor", cursor}});
+        cd::SliceEnv env;
+        env.request = &req;
+        env.make_plan = [this] { // the reader of a slice is made again: it lists the tree as it is
+            std::vector<cd::Source> plan;
+            cd::Source source;
+            source.id = "test:/r";
+            source.kind = "file";
+            source.read = cd::file_reader(cc::counting_root("/r"), tree.leg());
+            plan.push_back(std::move(source));
+            return plan;
+        };
+        env.key.value = test_key();
+        env.decode = fake_decode;
+        env.chunk_items = chunk_items;
+        env.max_restarts = max_restarts;
+        env.stop = [this] { return written >= stop_rows; };
+        Out out;
+        out.answer.result = cd::run_slice(env, [&](std::string_view row) {
+            out.answer.rows.emplace_back(row);
+            ++written;
+        });
+        const std::string token = out.answer.cursor();
+        if (!token.empty()) {
+            const auto decoded = cd::decode_cursor(token, test_key());
+            REQUIRE(decoded.has_value());
+            out.generation = decoded->generation;
+            out.has_cursor = true;
+        }
+        return out;
+    }
+};
+
+RestartRig nested_tree() {
+    RestartRig rig;
+    std::size_t seed = 0;
+    for (const char* path : {"/r/a/x/f1.pem", "/r/a/x/f2.pem", "/r/a/x/f3.pem", "/r/a/y/g.pem", "/r/b/h.pem"})
+        rig.tree.add(path, RestartRig::pem(++seed));
+    return rig;
+}
+
+bool has_gap_row(const RestartRig::Out& out, std::string_view place) {
+    return std::ranges::any_of(out.answer.rows, [&](const std::string& r) {
+        return r.starts_with("gap|") && r.find("walk_budget") != std::string::npos && r.find(place) != std::string::npos;
+    });
+}
+
+} // namespace
+
+TEST_CASE("a directory replaced before every slice is given up at the third restart, and the source goes on past it",
+          "[certificates_discover][restart_cap]") {
+    RestartRig rig = nested_tree();
+    RestartRig::Out out = rig.slice({}); // stands in /r/a/x after the first file
+    REQUIRE(out.has_cursor);
+    CHECK(out.generation == 0);
+    std::vector<std::uint32_t> generations;
+    std::size_t gave_up_in = 0;
+    for (std::size_t n = 1; n <= 12 && out.has_cursor; ++n) {
+        if (n <= 3)
+            rig.tree.replace_dir("/r/a/x"); // made again between slices, on each of the first three resumes
+        const std::string cursor = out.answer.cursor();
+        out = rig.slice(cursor);
+        generations.push_back(out.generation);
+        if (has_gap_row(out, "/r/a/x")) {
+            gave_up_in = n;
+            CHECK(out.generation == 0); // the count starts again past the place
+        }
+    }
+    CHECK(gave_up_in == 3); // the first two restarts are read again; the third is one too many
+    REQUIRE(generations.size() >= 3);
+    CHECK(generations[0] == 1);
+    CHECK(generations[1] == 2);
+    CHECK_FALSE(out.has_cursor); // the source ended: the rest of the tree was read past the replaced directory
+}
+
+TEST_CASE("a slice that restarts nothing ends the run of restarts the cursor counted", "[certificates_discover][restart_cap]") {
+    RestartRig rig = nested_tree();
+    RestartRig::Out out = rig.slice({});
+    REQUIRE(out.has_cursor);
+    for (int round = 0; round < 4; ++round) {
+        rig.tree.replace_dir("/r/a/x");
+        out = rig.slice(out.answer.cursor());
+        REQUIRE(out.has_cursor);
+        CHECK(out.generation == 1); // one restart
+        CHECK_FALSE(has_gap_row(out, "/r/a/x"));
+        // the next slice reads on from where the restart stands, the directory unchanged: the count is cleared
+        out = rig.slice(out.answer.cursor());
+        if (!out.has_cursor)
+            break;
+        CHECK(out.generation == 0);
+    }
+}
+
+TEST_CASE("a root replaced before every slice ends the source at the third restart", "[certificates_discover][restart_cap]") {
+    RestartRig rig = nested_tree();
+    RestartRig::Out out = rig.slice({});
+    REQUIRE(out.has_cursor);
+    for (int n = 1; n <= 3; ++n) {
+        rig.tree.replace_dir("/r");
+        out = rig.slice(out.answer.cursor());
+        if (n < 3) {
+            REQUIRE(out.has_cursor);
+            CHECK(out.generation == static_cast<std::uint32_t>(n));
+        }
+    }
+    CHECK_FALSE(out.has_cursor);
+    CHECK(has_gap_row(out, "/r"));
+    const auto coverage = std::ranges::find_if(out.answer.rows, [](const std::string& r) { return r.starts_with("coverage|"); });
+    REQUIRE(coverage != out.answer.rows.end());
+    CHECK(coverage->find("partial") != std::string::npos);
+    CHECK(coverage->find("walk_budget") != std::string::npos);
+}
+
+TEST_CASE("the restarts a source may make in a row are the environment's", "[certificates_discover][restart_cap]") {
+    RestartRig rig = nested_tree();
+    rig.max_restarts = 1;
+    RestartRig::Out out = rig.slice({});
+    REQUIRE(out.has_cursor);
+    rig.tree.replace_dir("/r/a/x");
+    out = rig.slice(out.answer.cursor());
+    CHECK(has_gap_row(out, "/r/a/x")); // the first restart is the one too many
+}
+
+TEST_CASE("a directory replaced once is restarted once, though each slice ends between the files of one read",
+          "[certificates_discover][restart_cap]") {
+    for (const char* replaced : {"/r/a/x", "/r"}) {
+        CAPTURE(replaced);
+        RestartRig rig = nested_tree();
+        RestartRig::Out out = rig.slice({}); // reads of one file: the cursor stands in /r/a/x after the first
+        REQUIRE(out.has_cursor);
+        std::set<std::size_t> seen;
+        const auto note_seen = [&](const RestartRig::Out& slice) {
+            for (const std::string& row : slice.answer.rows)
+                for (std::size_t seed = 1; seed <= 5; ++seed)
+                    if (row.starts_with("cert|") && row.find("certificate-" + std::to_string(seed)) != std::string::npos)
+                        seen.insert(seed);
+        };
+        note_seen(out);
+        rig.chunk_items = 4;            // from here a read holds four files and a slice is cut after the first of them
+        rig.tree.replace_dir(replaced); // made again once, between two slices
+        std::vector<std::uint32_t> generations;
+        for (int n = 0; n < 12 && out.has_cursor; ++n) {
+            out = rig.slice(out.answer.cursor());
+            generations.push_back(out.generation);
+            CHECK_FALSE(has_gap_row(out, "/r"));
+            note_seen(out);
+        }
+        REQUIRE_FALSE(out.has_cursor); // the source ended
+        REQUIRE(generations.size() >= 3);
+        CHECK(generations.front() == 1); // the one restart
+        for (std::size_t i = 1; i < generations.size(); ++i)
+            CHECK(generations[i] == 0); // no later slice restarts anything
+        CHECK(seen == std::set<std::size_t>{1, 2, 3, 4, 5});
+    }
+}
+
+// ---- the carried tail of a read (certificates_carry.hpp) ----
+
+namespace {
+
+cd::Item carry_item(const std::string& name, std::size_t bytes = 4, std::size_t path = 0) {
+    cd::Item item;
+    item.id = name;
+    item.bytes.assign(std::vector<unsigned char>(bytes, 'x'));
+    item.position_before = "pos-" + name;
+    item.occ.store_or_path = std::string(path, 'p');
+    return item;
+}
+
+cd::Chunk carry_chunk(std::size_t n, std::size_t bytes = 4, std::size_t path = 0) {
+    cd::Chunk chunk;
+    for (std::size_t i = 0; i < n; ++i)
+        chunk.items.push_back(carry_item("i" + std::to_string(i), bytes, path));
+    chunk.end_position = "end";
+    return chunk;
+}
+
+} // namespace
+
+TEST_CASE("carry: an item is charged for what it holds and for its own size", "[certificates_discover][carry]") {
+    const cd::Item bare = carry_item("a", 0);
+    const std::size_t base = cd::carry_charge(bare);
+    CHECK(base >= sizeof(cd::Item) + bare.id.capacity() + bare.position_before.capacity());
+    // what is allocated is what is charged: a buffer or a string past its length counts at its capacity
+    const cd::Item bytes = carry_item("a", 1000);
+    CHECK(cd::carry_charge(bytes) == base + bytes.bytes.capacity());
+    CHECK(bytes.bytes.capacity() >= 1000);
+    const cd::Item path = carry_item("a", 0, 500);
+    CHECK(cd::carry_charge(path) == base + path.occ.store_or_path.capacity() - bare.occ.store_or_path.capacity());
+    CHECK(cd::carry_charge(path) >= base + 500 - bare.occ.store_or_path.capacity());
+    cd::Item text = carry_item("a", 0);
+    text.row = std::string(300, 'r');
+    CHECK(cd::carry_charge(text) == base + text.row.capacity() - bare.row.capacity());
+    CHECK(text.row.capacity() >= 300);
+    cd::Item props = carry_item("a", 0);
+    props.occ.props.push_back({"key", sc::FieldType::text, std::string(200, 'v'), 200, false});
+    const sc::Prop& p = props.occ.props.front();
+    CHECK(cd::carry_charge(props) == base + props.occ.props.capacity() * sizeof(sc::Prop) + p.key.capacity() + p.value.capacity());
+    cd::Item gapped = carry_item("a", 0);
+    gapped.gap = cd::SourceStatus{cd::CoverageState::partial, "unreadable_file", std::string(400, 'g')};
+    CHECK(cd::carry_charge(gapped) == base + gapped.gap->at.capacity());
+}
+
+TEST_CASE("carry: the leading run that fits is bounded by items and by bytes", "[certificates_discover][carry]") {
+    const cd::Chunk few = carry_chunk(10);
+    CHECK(cd::carry_run(few.items, 0) == 10);
+    CHECK(cd::carry_run(few.items, 7) == 3);
+    CHECK(cd::carry_run(few.items, 10) == 0);
+
+    const cd::Chunk many = carry_chunk(cd::kMaxCarryItems + 5);
+    CHECK(cd::carry_run(many.items, 0) == cd::kMaxCarryItems); // the item bound
+    CHECK(cd::carry_run(many.items, 5) == cd::kMaxCarryItems);
+
+    // items that hold no bytes and a long path: the bound is on what they hold, not on their object bytes
+    const std::size_t path = 1u << 20;
+    const cd::Chunk heavy = carry_chunk(40, 0, path);
+    const std::size_t each = cd::carry_charge(heavy.items[0]);
+    const std::size_t fit = cd::carry_run(heavy.items, 0);
+    CHECK(fit == cd::kMaxCarryBytes / each);
+    CHECK(fit < 40);
+    CHECK(fit * each <= cd::kMaxCarryBytes);
+    CHECK((fit + 1) * each > cd::kMaxCarryBytes);
+
+    // one item over the byte bound: no run
+    const cd::Chunk huge = carry_chunk(1, 0, cd::kMaxCarryBytes);
+    CHECK(cd::carry_run(huge.items, 0) == 0);
+
+    // the gap entries a carry holds are counted before its first item: each takes the room of its own struct
+    const std::size_t entries = cd::kMaxCarryBytes / sizeof(cd::SourceStatus) / 2; // half the bound
+    const std::size_t with_gaps = cd::carry_run(heavy.items, 0, entries);
+    CHECK(with_gaps == (cd::kMaxCarryBytes - entries * sizeof(cd::SourceStatus)) / each);
+    CHECK(with_gaps < fit);
+    CHECK(cd::carry_run(few.items, 0, cd::kMaxCarryBytes / sizeof(cd::SourceStatus) + 1) == 0); // gaps alone over it: nothing is kept
+}
+
+TEST_CASE("carry: a tail that fits is kept whole with what the read said of the source", "[certificates_discover][carry]") {
+    cd::Chunk chunk = carry_chunk(6);
+    chunk.finished = false; // a read the clock cut, or a call that did not answer: the source goes on at `end`
+    chunk.interrupted = true;
+    chunk.unanswered = "deadline_exceeded";
+    chunk.complete_reason = cd::Reason{"absent"};
+    chunk.gaps.push_back({cd::CoverageState::partial, "unreadable_file", "/x"});
+    chunk.tally.add(cd::CoverageState::partial, "prop_over_bound");
+
+    auto carried = cd::carry_of(chunk, 2);
+    REQUIRE(carried.has_value());
+    REQUIRE(carried->items.size() == 4);
+    CHECK(carried->items.front().id == "i2"); // the item the cursor names
+    CHECK(carried->items.back().id == "i5");
+    CHECK(carried->items.front().position_before == "pos-i2");
+    CHECK(carried->end_position == "end");
+    CHECK_FALSE(carried->finished);
+    REQUIRE(carried->gaps.size() == 1);
+    CHECK(carried->gaps.front().state == cd::CoverageState::partial); // the state and the reason go with the tail ...
+    CHECK(carried->gaps.front().reason.view() == "unreadable_file");
+    CHECK(carried->gaps.front().at.empty()); // ... the place stays with the row the read's own slice wrote
+    CHECK(carried->tally.state() == cd::CoverageState::partial);
+
+    const cd::Chunk again = cd::chunk_from_carry(std::move(*carried));
+    CHECK(again.ok);
+    CHECK(again.items.size() == 4);
+    CHECK(again.end_position == "end");
+    CHECK_FALSE(again.finished);
+    CHECK_FALSE(again.interrupted); // the read this tail stood for was cut: the slice that serves it reads on, it is not cut again
+    CHECK(again.unanswered.empty());
+    CHECK(again.gaps.size() == 1);
+    CHECK_FALSE(again.restarted);
+    CHECK_FALSE(again.charged);
+    CHECK_FALSE(again.changed);
+    CHECK_FALSE(again.give_up.has_value());
+
+    cd::Chunk done = carry_chunk(3); // a read that finished: its tail finishes the source
+    done.finished = true;
+    done.complete_reason = cd::Reason{"absent"};
+    const auto last = cd::carry_of(done, 1);
+    REQUIRE(last.has_value());
+    CHECK(last->finished);
+    CHECK(last->complete_reason.view() == "absent");
+}
+
+TEST_CASE("carry: a tail that does not fit ends at the first item left out, and the source goes on from it",
+          "[certificates_discover][carry]") {
+    const std::size_t path = 1u << 20;
+    cd::Chunk chunk = carry_chunk(40, 0, path);
+    chunk.finished = true;
+    chunk.complete_reason = cd::Reason{"absent"};
+    const std::size_t fit = cd::carry_run(chunk.items, 3);
+    REQUIRE(fit > 0);
+    REQUIRE(3 + fit < 40);
+    const std::string first_out = chunk.items[3 + fit].position_before;
+
+    const auto carried = cd::carry_of(chunk, 3);
+    REQUIRE(carried.has_value());
+    CHECK(carried->items.size() == fit);
+    CHECK(carried->end_position == first_out); // not the chunk's end
+    CHECK_FALSE(carried->finished);
+    CHECK(carried->complete_reason.empty()); // the source is not finished where the tail ends
+    CHECK(carried->items.front().id == "i3");
+
+    // the gaps of the chunk take room of their own: enough of them push the last item that fitted out of the tail
+    cd::Chunk gapped = carry_chunk(40, 0, path);
+    const std::size_t whole = cd::carry_run(gapped.items, 0);
+    REQUIRE(whole > 1);
+    const std::size_t entries = (cd::kMaxCarryBytes - cd::carry_run(gapped.items, 0) * cd::carry_charge(gapped.items[0])) / sizeof(cd::SourceStatus) + 1;
+    gapped.gaps.assign(entries, cd::SourceStatus{cd::CoverageState::partial, "unreadable_file", {}});
+    const auto with_gaps = cd::carry_of(gapped, 0);
+    REQUIRE(with_gaps.has_value());
+    CHECK(with_gaps->items.size() == whole - 1);
+    CHECK(with_gaps->gaps.size() == entries);
+
+    // nothing fits: nothing is kept
+    cd::Chunk huge = carry_chunk(2, 0, cd::kMaxCarryBytes);
+    CHECK_FALSE(cd::carry_of(huge, 0).has_value());
+    cd::Chunk done = carry_chunk(3);
+    CHECK_FALSE(cd::carry_of(done, 3).has_value());
+}
+
+TEST_CASE("carry: the key is the digest of the token, and two tokens never share one", "[certificates_discover][carry]") {
+    const std::string a = cd::carry_key("cursor-token-a");
+    CHECK(a.size() == 32);
+    CHECK(a == cd::carry_key("cursor-token-a"));
+    CHECK(a != cd::carry_key("cursor-token-b"));
+    CHECK(a != cd::carry_key("cursor-token-a "));
+    CHECK(cd::carry_key("").size() == 32);
+}
+
+// ---- the driver continues from the tail the last slice ended inside of ----
+
+namespace {
+
+/// One scan of a keyed store of `certs` certificates in small slices, with a carry holder to count with.
+struct CarryRig {
+    FakeStore store;
+    std::vector<cd::Source> plan;
+    cc::CountingCarry carry;
+    cd::Request req = request_of();
+    std::size_t slice_bytes = 20u << 10;
+    std::size_t tail = 12u << 10;
+
+    explicit CarryRig(int certs = 600) {
+        for (int i = 0; i < certs; ++i)
+            store.certs.push_back("carry-certificate-" + std::to_string(i));
+        plan = {keyed("win:A", "machine", store)};
+    }
+    [[nodiscard]] cd::SliceEnv env() {
+        cd::SliceEnv e = env_for(req, &plan, slice_bytes, tail);
+        e.carry = &carry;
+        return e;
+    }
+    void forget_reads() {
+        store.page_calls = 0;
+        store.floors.clear();
+    }
+};
+
+[[nodiscard]] std::size_t gap_rows_in(const std::vector<Answer>& answers) {
+    std::size_t n = 0;
+    for (const Answer& a : answers)
+        n += a.count("gap");
+    return n;
+}
+
+} // namespace
+
+TEST_CASE("carry: the slices of a keyed scan read each page once and are scan-equal to slices that read it again",
+          "[certificates_discover][carry]") {
+    CarryRig r;
+    r.carry.off = true; // the control: the holder keeps nothing, every slice asks the store
+    const std::vector<Answer> again = run_all(r.env());
+    const int pages_again = r.store.page_calls;
+    r.carry.off = false;
+    r.carry.misses = 0;
+    r.forget_reads();
+
+    const std::vector<Answer> kept = run_all(r.env());
+    REQUIRE(kept.size() > 3);
+    CHECK(kept.size() == again.size());
+    CHECK(cc::scan_equal(rows_of(kept), rows_of(again)));
+    CHECK(r.store.page_calls == 3); // 600 certificates over pages of 256: each page once, whatever the slices
+    CHECK(std::set<std::string>(r.store.floors.begin(), r.store.floors.end()).size() == r.store.floors.size());
+    CHECK(pages_again > r.store.page_calls); // fails without the carry: every slice reads the page it stands in again
+    CHECK(r.carry.hits > 0);
+    CHECK(r.carry.hits + r.carry.misses == kept.size() - 1); // every slice with a cursor asked the holder once
+    CHECK_FALSE(r.carry.holds());                            // the slice that ended the scan left none
+    CHECK(kept.back().cursor().empty());
+}
+
+TEST_CASE("carry: only the token the carry was kept under is served it, and a call that names another forgets it",
+          "[certificates_discover][carry]") {
+    CarryRig r;
+    const Answer first = run(r.env(), r.req);
+    const std::string c1 = first.cursor();
+    REQUIRE_FALSE(c1.empty());
+    REQUIRE(r.carry.holds());
+    REQUIRE(r.store.page_calls == 1);
+
+    const Answer second = run(r.env(), request_of({{"cursor", c1}}));
+    const std::string c2 = second.cursor();
+    REQUIRE_FALSE(c2.empty());
+    CHECK(r.carry.hits == 1);
+    CHECK(r.store.page_calls == 1); // served from the tail: the store was not asked
+
+    // the first cursor again: the carry now held is for the second, so this slice reads the store and gives the same answer
+    const Answer replay = run(r.env(), request_of({{"cursor", c1}}));
+    CHECK(r.carry.hits == 1);
+    CHECK(r.carry.misses == 1);
+    CHECK(r.store.page_calls == 2);
+    CHECK(replay.rows == second.rows);
+}
+
+TEST_CASE("carry: a busy answer leaves the carry for the call that is not busy", "[certificates_discover][carry]") {
+    CarryRig r;
+    const std::string c1 = run(r.env(), r.req).cursor();
+    REQUIRE(r.carry.holds());
+    cd::SliceEnv busy_env = r.env();
+    busy_env.busy_reason = [] { return std::string_view("device_busy"); };
+    const Answer busy = run(busy_env, request_of({{"cursor", c1}}));
+    CHECK(busy.result.status == "busy");
+    CHECK(r.carry.holds());
+    CHECK(r.carry.hits == 0);
+    CHECK(r.carry.misses == 0);
+    const Answer next = run(r.env(), request_of({{"cursor", c1}}));
+    CHECK(next.result.status == "ok");
+    CHECK(r.carry.hits == 1);
+    CHECK(r.store.page_calls == 1);
+}
+
+TEST_CASE("carry: a plan without the cursor's source reads none of the carry and keeps none of it",
+          "[certificates_discover][carry]") {
+    CarryRig r;
+    FakeStore other;
+    other.certs = {"another-certificate"};
+    const std::string c1 = run(r.env(), r.req).cursor();
+    REQUIRE(r.carry.holds());
+    r.plan = {keyed("win:0", "machine", other)}; // before the cursor's source, and not the cursor's
+    const Answer changed = run(r.env(), request_of({{"cursor", c1}}));
+    CHECK(changed.count("cert") == 0);
+    CHECK(std::ranges::any_of(changed.rows, [](const std::string& row) { return row.contains("plan_changed"); }));
+    CHECK(r.carry.hits == 1); // taken before the plan was looked at
+    CHECK_FALSE(r.carry.holds());
+    CHECK(r.store.page_calls == 1); // and the cursor's source was not read again
+}
+
+TEST_CASE("carry: slices that move nothing keep the carry in place and the third one's successor closes the source",
+          "[certificates_discover][carry]") {
+    CarryRig r;
+    std::string cursor = run(r.env(), r.req).cursor();
+    REQUIRE(r.carry.holds());
+    REQUIRE(r.carry.kept.size() == 1);
+    bool halt = true; // the action's stop answers true before any read
+    for (std::uint32_t slice = 1; slice <= cd::kMaxSliceStalls; ++slice) {
+        cd::SliceEnv e = r.env();
+        e.stop = [&halt] { return halt; };
+        const Answer a = run(e, request_of({{"cursor", cursor}}));
+        cursor = a.cursor();
+        REQUIRE_FALSE(cursor.empty());
+        CHECK(r.carry.holds());
+        REQUIRE(r.carry.kept.size() == 1 + slice);
+        CHECK(r.carry.kept.back().first == r.carry.kept.front().first); // the same item
+        CHECK(r.carry.kept.back().items == r.carry.kept.front().items);
+        CHECK(r.store.page_calls == 1);
+    }
+    cd::SliceEnv e = r.env();
+    e.stop = [&halt] { return halt; };
+    const Answer closed = run(e, request_of({{"cursor", cursor}}));
+    CHECK(std::ranges::any_of(closed.rows, [](const std::string& row) { return row.contains("no_progress"); }));
+    CHECK(closed.cursor().empty());
+    CHECK_FALSE(r.carry.holds()); // taken, never given back
+    CHECK(r.store.page_calls == 1);
+}
+
+TEST_CASE("carry: a half-written object and the one after it are served from the carry, the source is read once",
+          "[certificates_discover][carry]") {
+    cc::ListSource list;
+    list.n = 400;
+    std::vector<cd::Source> plan = {list.source()};
+    const auto req = request_of();
+    cc::CountingCarry carry;
+    auto small = env_for(req, &plan, 8u << 10, 4u << 10); // a slice of a few objects: it ends often
+    small.carry = &carry;
+    const std::vector<Answer> kept = run_all(small);
+    REQUIRE(kept.size() > 10);
+    CHECK(list.reads == std::vector<std::string>{""}); // one read of the whole list, every other slice from its tail
+    CHECK(carry.hits == kept.size() - 1);
+    CHECK_FALSE(carry.holds());
+
+    list.reads.clear();
+    carry.off = true;
+    const std::vector<Answer> again = run_all(small);
+    CHECK(list.reads.size() == again.size()); // without it each slice reads from the cursor's position
+    CHECK(cc::scan_equal(rows_of(kept), rows_of(again)));
+}
+
+TEST_CASE("carry: a gap the carried read met is written once held and once for each slice that reads it again, and counts in both",
+          "[certificates_discover][carry]") {
+    cc::ListSource list;
+    list.n = 200;
+    list.gaps.push_back({cd::CoverageState::partial, "unreadable_file", "/list/bad"});
+    std::vector<cd::Source> plan = {list.source()};
+    const auto req = request_of();
+    cc::CountingCarry carry;
+    auto small = env_for(req, &plan, 8u << 10, 4u << 10);
+    small.carry = &carry;
+    const std::vector<Answer> kept = run_all(small);
+    REQUIRE(kept.size() > 3);
+    carry.off = true;
+    list.reads.clear();
+    const std::vector<Answer> again = run_all(small);
+    REQUIRE(again.size() >= kept.size()); // each repeated gap row takes room from its slice
+
+    CHECK(gap_rows_in(kept) == 1);            // the slice that read the file wrote the row
+    CHECK(gap_rows_in(again) == again.size()); // every slice that read the file from its position met the gap again
+    CHECK(cc::scan_equal(rows_of(kept), rows_of(again)));
+    // the slice that finished the source reports it partial on both
+    for (const auto* run : {&kept, &again}) {
+        const auto coverage = std::ranges::find_if(run->back().rows, [](const std::string& r) { return r.starts_with("coverage|"); });
+        REQUIRE(coverage != run->back().rows.end());
+        CHECK(col(*coverage)[3] == "partial");
+        CHECK(col(*coverage)[4].contains("unreadable_file"));
+        CHECK(run->back().trailer().contains("|coverage=partial|"));
+        CHECK(run->back().trailer().contains("|gaps=1|"));
+    }
+}
+
+TEST_CASE("carry: a tail over the bound is carried to the bound and the source is read on from the first item left out",
+          "[certificates_discover][carry]") {
+    cc::ListSource list;
+    list.n = 9000;
+    std::vector<cd::Source> plan = {list.source()};
+    const auto req = request_of();
+    cc::CountingCarry carry;
+    auto env = env_for(req, &plan);
+    env.carry = &carry;
+    const std::vector<Answer> kept = run_all(env);
+    REQUIRE(kept.size() > 2);
+    REQUIRE_FALSE(carry.kept.empty());
+    const auto& cut = carry.kept.front();
+    CHECK(cut.items == cd::kMaxCarryItems);
+    CHECK_FALSE(cut.finished);
+    const std::size_t first = std::stoull(cut.first.substr(4));
+    CHECK(cut.end_position == cc::ListSource::position_of(first + cd::kMaxCarryItems));
+    REQUIRE(list.reads.size() == 2); // the whole list once, then the rest of it from where the carry ended
+    CHECK(list.reads[0].empty());
+    CHECK(list.reads[1] == cut.end_position);
+
+    carry.off = true;
+    list.reads.clear();
+    const std::vector<Answer> again = run_all(env);
+    CHECK(list.reads.size() == again.size());
+    CHECK(cc::scan_equal(rows_of(kept), rows_of(again)));
+}
+
+// ---- an object over 4 MiB is delivered in pieces, behind one admission gate ----
+
+namespace {
+
+using PieceBytes = std::vector<unsigned char>;
+namespace corpus = yuzu::test::certcorpus;
+
+/// The size of an object that is pieced and no larger than it must be: a quarter MiB over the 4 MiB bound, two pieces.
+constexpr std::size_t kPieced = sc::kMaxObjectBytes + (256u << 10);
+
+/// A certificate of exactly `target` bytes: one unknown extension grown to fit, filled with `fill`.
+PieceBytes grown_cert(std::size_t target, unsigned char fill = 0x5a) {
+    std::size_t n = target - 400;
+    for (int i = 0; i < 8; ++i) {
+        const PieceBytes b = corpus::synthetic_cert(
+            corpus::tlv(0x30, corpus::cat({corpus::oid_of({0x55, 0x1D, 0x63}), corpus::tlv(0x04, PieceBytes(n, fill))})));
+        if (b.size() == target)
+            return b;
+        n = n + target - b.size();
+    }
+    FAIL("no extension size gives the certificate size");
+    return {};
+}
+
+/// A key (a PKCS#8 shape) of `target` bytes: an opening that does not read as a certificate or a list.
+PieceBytes grown_key(std::size_t target) {
+    return corpus::tlv(0x30, corpus::cat({corpus::tlv(0x02, PieceBytes{0}), corpus::tlv(0x30, corpus::oid_of({0x2B, 0x65, 0x70})),
+                                          corpus::tlv(0x04, PieceBytes(target - 40, 0x33))}));
+}
+
+/// One piece to deliver: `object` of the source's objects, from `offset`.
+struct Step {
+    std::size_t object = 0;
+    std::size_t offset = 0;
+};
+
+/// A source that delivers the pieces of `objects` one per read, in the order of `steps`; its position is the step's index.
+/// Every item is one occurrence of its object (the same store and discriminator), as a store hands out its copy.
+cd::Source piece_source(const std::string& id, std::vector<std::shared_ptr<const PieceBytes>> objects, std::vector<Step> steps,
+                        sc::Kind kind = sc::Kind::x509) {
+    cd::Source s;
+    s.id = id;
+    s.kind = "machine";
+    std::vector<std::string> ids;
+    for (const auto& o : objects)
+        ids.push_back(sc::object_id(*o));
+    s.read = [objects = std::move(objects), ids = std::move(ids), steps = std::move(steps), kind](const std::string& position,
+                                                                                                    std::size_t, std::size_t) {
+        cd::Chunk c;
+        const std::size_t at = position.empty() ? 0 : std::stoul(position);
+        const Step& step = steps[at];
+        const PieceBytes& whole = *objects[step.object];
+        cd::Item it;
+        it.id = ids[step.object];
+        it.kind = kind;
+        it.der_len = whole.size();
+        it.piece_offset = step.offset;
+        it.bytes.assign({whole.data() + step.offset, (std::min)(sc::kPieceBytes, whole.size() - step.offset)});
+        it.occ.source_kind = "machine";
+        it.occ.source_id = "fake";
+        it.occ.store_id = "Fake\\Store";
+        it.occ.store_or_path = "Fake\\Store";
+        it.occ.discriminator = "0";
+        it.position_before = position;
+        c.items.push_back(std::move(it));
+        c.finished = at + 1 >= steps.size();
+        c.end_position = std::to_string(at + 1);
+        return c;
+    };
+    return s;
+}
+
+/// The pieces of one object, front to back.
+std::vector<Step> every_piece(const PieceBytes& whole, std::size_t object = 0) {
+    std::vector<Step> out;
+    for (std::size_t off = 0; off < whole.size(); off += sc::kPieceBytes)
+        out.push_back({object, off});
+    return out;
+}
+
+/// The bytes of `id` the `bytes` rows of some answers hold, in the order written, and whether every row began where the
+/// one before it ended and named one total.
+struct Assembled {
+    std::string bytes;
+    bool contiguous = true;
+    std::set<std::string> totals;
+    std::size_t rows = 0;
+};
+
+Assembled assembled(const std::vector<Answer>& answers, const std::string& id) {
+    Assembled out;
+    for (const auto& a : answers)
+        for (const auto& r : a.rows)
+            if (r.starts_with("bytes|")) {
+                const auto c = col(r);
+                if (c[1] != id)
+                    continue;
+                ++out.rows;
+                out.contiguous = out.contiguous && std::stoull(c[2]) == out.bytes.size();
+                out.totals.insert(c[3]);
+                const auto raw = yuzu::shared::base64_decode(c[4]);
+                REQUIRE(raw.has_value());
+                out.bytes += *raw;
+            }
+    return out;
+}
+
+std::size_t rows_of_kind(const std::vector<Answer>& answers, std::string_view kind) {
+    std::size_t n = 0;
+    for (const auto& a : answers)
+        n += a.count(kind);
+    return n;
+}
+
+std::string as_text(const PieceBytes& b) {
+    return std::string(b.begin(), b.end());
+}
+
+} // namespace
+
+TEST_CASE("pieces: three pieces of one certificate are one object, in order, with no gap or overlap and no over_object_bound",
+          "[certificates_discover][pieces]") {
+    const auto whole = std::make_shared<const PieceBytes>(grown_cert(9u << 20));
+    REQUIRE(whole->size() > 2 * sc::kPieceBytes);
+    std::vector<cd::Source> plan = {piece_source("p", {whole}, every_piece(*whole))};
+    const auto req = request_of();
+    const auto answers = run_all(env_for(req, &plan, 3u << 20, 512u << 10), {}, 40);
+    REQUIRE(answers.size() > 3);
+    const std::string id = sc::object_id(*whole);
+    const Assembled got = assembled(answers, id);
+    CHECK((got.bytes == as_text(*whole)));
+    CHECK(got.contiguous);
+    CHECK(got.totals == std::set<std::string>{std::to_string(whole->size())});
+    CHECK(got.rows == (whole->size() + sc::kBytesChunkRaw - 1) / sc::kBytesChunkRaw);
+    CHECK(rows_of_kind(answers, "occ") == 1); // the first piece writes the group, a later piece no occ or cert row
+    CHECK(rows_of_kind(answers, "cert") == 1);
+    for (const auto& a : answers)
+        for (const auto& r : a.rows) {
+            CHECK(r.find("over_object_bound") == std::string::npos);
+            if (r.starts_with("cert|")) {
+                const auto c = col(r);
+                CHECK(c[3] == "skipped");
+                CHECK(c[11] == "delivered_in_pieces");
+            }
+        }
+    // counted once, on the last piece
+    CHECK(coverage_by_source(answers.back()).at("p")[1] == "complete");
+    CHECK(coverage_by_source(answers.back()).at("p")[3] == "objects=1");
+    for (std::size_t i = 0; i + 1 < answers.size(); ++i)
+        CHECK(coverage_by_source(answers[i]).at("p")[3] == "objects=0");
+    CHECK(answers.back().trailer().ends_with("|coverage=complete|gaps=0|not_attempted=0"));
+}
+
+TEST_CASE("pieces: a slice full inside a piece ends at the same row of the same piece and the next slice goes on from it",
+          "[certificates_discover][pieces]") {
+    const auto whole = std::make_shared<const PieceBytes>(grown_cert(9u << 20));
+    std::vector<cd::Source> plan = {piece_source("p", {whole}, every_piece(*whole))};
+    const auto req = request_of();
+    const auto answers = run_all(env_for(req, &plan, 2u << 20, 512u << 10), {}, 60);
+    REQUIRE(answers.size() > 5);
+    bool inside = false;
+    std::string last_row;
+    for (const auto& a : answers) {
+        const std::string token = a.cursor();
+        if (token.empty())
+            continue;
+        const auto state = cd::decode_cursor(token, test_key());
+        REQUIRE(state.has_value());
+        inside = inside || state->pending_row != 0;
+        // a cursor that ends the slice in a piece holds the occurrence and the row; one that ends between two pieces the first row
+        CHECK_FALSE(cd::detail::all_zero(state->pending_occ));
+    }
+    CHECK(inside);
+    const Assembled got = assembled(answers, sc::object_id(*whole));
+    CHECK((got.bytes == as_text(*whole))); // byte for byte, whichever row a slice ended at
+    CHECK(got.contiguous);
+}
+
+TEST_CASE("pieces: a predicate that matches nothing does not hide a pieced object", "[certificates_discover][pieces]") {
+    const auto whole = std::make_shared<const PieceBytes>(grown_cert(kPieced));
+    std::vector<cd::Source> plan = {piece_source("p", {whole}, every_piece(*whole))};
+    const auto req = request_of({{"issuer", "nobody"}});
+    const auto answers = run_all(env_for(req, &plan, 8u << 20, 512u << 10), {{"issuer", "nobody"}}, 20);
+    CHECK(rows_of_kind(answers, "occ") == 1);
+    CHECK((assembled(answers, sc::object_id(*whole)).bytes == as_text(*whole)));
+    CHECK(coverage_by_source(answers.back()).at("p")[3] == "objects=1");
+}
+
+TEST_CASE("pieces: a first piece whose opening is not the kind it is offered as writes no row and no byte, and the source is partial",
+          "[certificates_discover][pieces][gate]") {
+    const auto key = std::make_shared<const PieceBytes>(grown_key(kPieced));
+    const auto foreign = std::make_shared<const PieceBytes>(corpus::tlv(0x30, PieceBytes(kPieced, 0x11)));
+    const auto certificate = std::make_shared<const PieceBytes>(grown_cert(kPieced));
+    const auto over = std::make_shared<const PieceBytes>(grown_cert(sc::kMaxPiecedObjectBytes + 1));
+    struct Case {
+        std::shared_ptr<const PieceBytes> object;
+        sc::Kind kind;
+    };
+    for (const Case& c : {Case{key, sc::Kind::x509}, Case{key, sc::Kind::crl}, Case{foreign, sc::Kind::x509},
+                          Case{foreign, sc::Kind::crl}, Case{certificate, sc::Kind::crl}, Case{over, sc::Kind::x509},
+                          Case{certificate, sc::Kind::csr}}) {
+        INFO(sc::kind_name(c.kind) << " " << c.object->size());
+        // the source offers the first piece only: a source that checks the opening itself (the keyed and file readers do)
+        // offers no more, and the gate is what holds a source that does not
+        std::vector<cd::Source> plan = {piece_source("p", {c.object}, {{0, 0}}, c.kind)};
+        const auto req = request_of();
+        const Answer a = run(env_for(req, &plan, 8u << 20, 512u << 10), req);
+        CHECK(a.count("occ") == 0);
+        CHECK(a.count("cert") == 0);
+        CHECK(a.count("bytes") == 0);
+        CHECK(a.count("prop") == 0);
+        const auto cov = coverage_by_source(a).at("p");
+        CHECK(cov[1] == "partial");
+        CHECK(cov[2] == "unreadable_file");
+        CHECK(cov[3] == "objects=0");
+    }
+}
+
+TEST_CASE("pieces: a later piece is written only for the occurrence the cursor holds, else no row and the source is partial changed",
+          "[certificates_discover][pieces][gate]") {
+    const auto a = std::make_shared<const PieceBytes>(grown_cert(kPieced, 0x41));
+    const auto b = std::make_shared<const PieceBytes>(grown_cert(kPieced, 0x42));
+    REQUIRE(sc::object_id(*a) != sc::object_id(*b));
+    const auto req = request_of();
+    const auto env = [&](std::vector<cd::Source>& plan) { return env_for(req, &plan, 8u << 20, 512u << 10); };
+    {
+        // a later piece with no first piece before it
+        std::vector<cd::Source> plan = {piece_source("p", {a}, {{0, sc::kPieceBytes}})};
+        const Answer one = run(env(plan), req);
+        CHECK(one.count("bytes") == 0);
+        CHECK(one.count("occ") == 0);
+        const auto cov = coverage_by_source(one).at("p");
+        CHECK(cov[1] == "partial");
+        CHECK(cov[2] == "changed");
+        CHECK(cov[3] == "objects=0");
+    }
+    {
+        // the first piece of A, then a later piece of B: B's piece is not A's, and A is not counted (its last piece never came)
+        std::vector<cd::Source> plan = {piece_source("p", {a, b}, {{0, 0}, {1, sc::kPieceBytes}})};
+        const auto answers = run_all(env(plan), {}, 10);
+        CHECK(assembled(answers, sc::object_id(*b)).rows == 0);
+        CHECK((assembled(answers, sc::object_id(*a)).bytes == as_text(*a).substr(0, sc::kPieceBytes)));
+        CHECK(coverage_by_source(answers.back()).at("p")[2] == "changed");
+        CHECK(coverage_by_source(answers.back()).at("p")[3] == "objects=0");
+    }
+    {
+        // the piece after the first is of another object whose first piece was written: only one object's bytes are written
+        std::vector<cd::Source> plan = {piece_source("p", {a, b}, {{0, 0}, {1, 0}, {0, sc::kPieceBytes}})};
+        const auto answers = run_all(env(plan), {}, 10);
+        CHECK((assembled(answers, sc::object_id(*b)).bytes == as_text(*b).substr(0, sc::kPieceBytes)));
+        CHECK((assembled(answers, sc::object_id(*a)).bytes == as_text(*a).substr(0, sc::kPieceBytes))); // A's tail is not written
+    }
+}
+
+TEST_CASE("pieces: a carried piece keeps its window and its bytes are charged, and a carried request piece writes no row",
+          "[certificates_discover][pieces][carry]") {
+    // text rows fill the slice, so the pieces behind them are carried to the slice that goes on
+    const auto whole = std::make_shared<const PieceBytes>(grown_cert(kPieced));
+    const auto csr = std::make_shared<const PieceBytes>(grown_cert(kPieced, 0x77));
+    cd::Source s;
+    s.id = "m";
+    s.kind = "machine";
+    s.unit = "rows";
+    const std::string whole_id = sc::object_id(*whole);
+    const std::string csr_id = sc::object_id(*csr);
+    s.read = [=](const std::string& position, std::size_t, std::size_t) {
+        cd::Chunk c;
+        if (!position.empty())
+            return c; // everything came in the first read
+        for (std::size_t i = 0; i < 12; ++i) {
+            cd::Item it;
+            it.row = "text|" + std::to_string(i) + "|" + std::string(40u << 10, 'x');
+            it.position_before = "t" + std::to_string(i);
+            c.items.push_back(std::move(it));
+        }
+        const auto piece = [&](const PieceBytes& object, const std::string& id, sc::Kind kind, std::size_t offset,
+                               const std::string& at) {
+            cd::Item it;
+            it.id = id;
+            it.kind = kind;
+            it.der_len = object.size();
+            it.piece_offset = offset;
+            it.bytes.assign({object.data() + offset, (std::min)(sc::kPieceBytes, object.size() - offset)});
+            it.occ.source_kind = "machine";
+            it.occ.source_id = "fake";
+            it.occ.store_id = "Fake\\Store";
+            it.occ.store_or_path = "Fake\\Store";
+            it.occ.discriminator = "0";
+            it.position_before = at;
+            c.items.push_back(std::move(it));
+        };
+        piece(*csr, csr_id, sc::Kind::csr, 0, "r0");
+        piece(*csr, csr_id, sc::Kind::csr, sc::kPieceBytes, "r1");
+        piece(*whole, whole_id, sc::Kind::x509, 0, "w0");
+        piece(*whole, whole_id, sc::Kind::x509, sc::kPieceBytes, "w1");
+        c.finished = true;
+        return c;
+    };
+    std::vector<cd::Source> plan = {s};
+    const auto req = request_of();
+    cc::CountingCarry carry;
+    auto env = env_for(req, &plan, 400u << 10, 200u << 10);
+    env.carry = &carry;
+    const auto answers = run_all(env, {}, 200);
+    CHECK(carry.hits > 0);
+    // the carry holds the pieces whole: the window of each is charged, and the bound that holds a carry holds them
+    REQUIRE_FALSE(carry.kept.empty());
+    cd::Item probe;
+    probe.bytes.assign({whole->data(), sc::kPieceBytes});
+    CHECK(cd::carry_charge(probe) >= sc::kPieceBytes);
+    CHECK(cd::carry_charge(probe) <= cd::kMaxCarryBytes);
+    // a request has no row and no byte of it, carried or not; the object's two pieces are one object
+    CHECK(assembled(answers, csr_id).rows == 0);
+    const Assembled got = assembled(answers, whole_id);
+    CHECK((got.bytes == as_text(*whole)));
+    CHECK(got.contiguous);
+    CHECK(rows_of_kind(answers, "occ") == 1);
+    // the slice that wrote the request's pieces says what it met: the first piece is unreadable, the later one not the cursor's
+    std::set<std::string> reasons;
+    for (const auto& a : answers)
+        if (const auto c = coverage_by_source(a).at("m"); c[1] == "partial")
+            reasons.insert(c[2]);
+    CHECK(reasons == std::set<std::string>{"unreadable_file,changed"});
+}
+
+// ---- a keyed store delivers an object over 4 MiB in pieces ----
+
+namespace {
+
+namespace wcs = yuzu::agent::win;
+
+/// A store as the Windows page read serves it: the real two-pass page over fixed contents, its items mapped as the shell maps
+/// them. Every call is counted, with the piece it was asked for.
+struct OsStore {
+    std::vector<PieceBytes> objects;
+    int page_calls = 0;
+    std::vector<std::pair<std::string, std::size_t>> asked;
+
+    cd::KeyedPage page(const std::string& floor, std::size_t items, std::size_t bytes, const std::string& piece_id,
+                       std::size_t piece_offset) {
+        ++page_calls;
+        asked.emplace_back(piece_id, piece_offset);
+        std::size_t at = 0;
+        wcs::CertStoreOps ops;
+        ops.next = [&]() -> std::optional<std::span<const std::uint8_t>> {
+            if (at >= objects.size())
+                return std::nullopt;
+            return std::span<const std::uint8_t>(objects[at++]);
+        };
+        ops.rewind = [&] { at = 0; };
+        ops.read_props = [](wcs::CertStoreItem&) {};
+        const wcs::CertStorePage read = wcs::detail::page_cert_store(ops, floor, items, bytes, piece_id, piece_offset);
+        cd::KeyedPage p;
+        p.more = read.more;
+        p.changed = read.changed;
+        for (const wcs::CertStoreItem& it : read.items)
+            p.items.push_back(cd::keyed_item_of(it, "machine", "fake", "Fake\\Store"));
+        return p;
+    }
+    cd::ReadFn reader() {
+        return cd::keyed_reader([this](const std::string& floor, std::size_t items, std::size_t bytes, const std::string& piece_id,
+                                       std::size_t piece_offset) { return page(floor, items, bytes, piece_id, piece_offset); });
+    }
+    cd::Source source(const std::string& id) {
+        cd::Source s;
+        s.id = id;
+        s.kind = "machine";
+        s.read = reader();
+        return s;
+    }
+};
+
+std::string id_of_bytes(const PieceBytes& b) {
+    return sc::object_id(b);
+}
+
+/// A certificate of `target` bytes whose id sorts after (`after` true) or before `other`, found by changing its filler.
+PieceBytes grown_cert_beside(std::size_t target, const std::string& other, bool after) {
+    for (unsigned fill = 0x30; fill < 0x7f; ++fill) {
+        PieceBytes b = grown_cert(target, static_cast<unsigned char>(fill));
+        if ((id_of_bytes(b) > other) == after)
+            return b;
+    }
+    FAIL("no filler gives the order");
+    return {};
+}
+
+std::string piece_at(std::size_t offset, const std::string& id) {
+    return "+" + std::to_string(offset) + "@" + id;
+}
+
+} // namespace
+
+TEST_CASE("keyed pieces: a read delivers one piece, its position ends at the next piece, and the last piece goes to the floor",
+          "[certificates_discover][pieces][keyed]") {
+    OsStore os;
+    os.objects = {grown_cert(kPieced)};
+    const std::string id = id_of_bytes(os.objects[0]);
+    const auto read = os.reader();
+
+    const cd::Chunk first = read("", 256, 8u << 20);
+    REQUIRE(first.ok);
+    REQUIRE(first.items.size() == 1);
+    CHECK(first.items[0].pieced());
+    CHECK(first.items[0].piece_offset == 0);
+    CHECK(first.items[0].bytes.size() == sc::kPieceBytes);
+    CHECK(first.items[0].der_len == os.objects[0].size());
+    CHECK(first.items[0].position_before.empty());
+    CHECK_FALSE(first.finished);
+    CHECK(first.end_position == piece_at(sc::kPieceBytes, id));
+    CHECK(os.asked.back() == std::make_pair(std::string{}, std::size_t{0}));
+
+    const cd::Chunk second = read(first.end_position, 256, 8u << 20);
+    REQUIRE(second.ok);
+    REQUIRE(second.items.size() == 1);
+    CHECK(second.items[0].piece_offset == sc::kPieceBytes);
+    CHECK(second.items[0].bytes.size() == os.objects[0].size() - sc::kPieceBytes);
+    CHECK(second.items[0].last_piece());
+    CHECK(second.items[0].position_before == first.end_position); // a slice that ends here resumes at this piece
+    CHECK(second.finished);
+    CHECK(os.asked.back() == std::make_pair(id, sc::kPieceBytes)); // the page was asked for exactly that piece of that object
+    CHECK(os.page_calls == 2);
+}
+
+TEST_CASE("keyed pieces: a piece ends its chunk wherever it stands in the page, and the floor after it is the object's id",
+          "[certificates_discover][pieces][keyed]") {
+    const PieceBytes small = corpus::synthetic_cert(PieceBytes{});
+    const std::string small_id = id_of_bytes(small);
+    {
+        // a small certificate before the piece: it is delivered whole, the piece ends the chunk, and the position names the floor
+        OsStore os;
+        const PieceBytes big = grown_cert_beside(kPieced, small_id, /*after=*/true);
+        os.objects = {big, small};
+        const std::string id = id_of_bytes(big);
+        const cd::Chunk c = os.reader()("", 256, 8u << 20);
+        REQUIRE(c.items.size() == 2);
+        CHECK_FALSE(c.items[0].pieced());
+        CHECK(c.items[0].id == small_id);
+        CHECK(c.items[1].pieced());
+        CHECK(c.items[1].position_before == small_id);
+        CHECK(c.end_position == small_id + piece_at(sc::kPieceBytes, id));
+        CHECK_FALSE(c.finished);
+    }
+    {
+        // a small certificate after the last piece: it is read from the floor
+        OsStore os;
+        const PieceBytes big = grown_cert_beside(kPieced, small_id, /*after=*/false);
+        os.objects = {big, small};
+        const std::string id = id_of_bytes(big);
+        const auto read = os.reader();
+        const cd::Chunk last = read(piece_at(sc::kPieceBytes, id), 256, 8u << 20);
+        REQUIRE(last.items.size() == 1);
+        CHECK(last.items[0].last_piece());
+        CHECK_FALSE(last.finished); // the small certificate is still above the floor
+        CHECK(last.end_position == id);
+        const cd::Chunk rest = read(last.end_position, 256, 8u << 20);
+        REQUIRE(rest.items.size() == 1);
+        CHECK(rest.items[0].id == small_id);
+        CHECK(rest.finished);
+    }
+}
+
+TEST_CASE("keyed pieces: copies of one object are delivered one after the other, each by its own pieces",
+          "[certificates_discover][pieces][keyed]") {
+    OsStore os;
+    os.objects = {grown_cert(kPieced), grown_cert(kPieced)}; // two copies of one certificate
+    const std::string id = id_of_bytes(os.objects[0]);
+    const auto read = os.reader();
+    const std::size_t piece = sc::kPieceBytes;
+
+    const cd::Chunk a = read("", 256, 8u << 20);
+    REQUIRE(a.items.size() == 1);
+    CHECK(a.items[0].occ.discriminator == "0");
+    CHECK(a.end_position == piece_at(piece, id));
+    const cd::Chunk b = read(a.end_position, 256, 8u << 20);
+    REQUIRE(b.items.size() == 1);
+    CHECK(b.items[0].last_piece());
+    CHECK(b.end_position == "#1@" + id + "/2"); // the next copy of the run
+    CHECK_FALSE(b.finished);
+    const cd::Chunk c = read(b.end_position, 256, 8u << 20);
+    REQUIRE(c.items.size() == 1);
+    CHECK(c.items[0].occ.discriminator == "1");
+    CHECK(c.items[0].piece_offset == 0);
+    CHECK(c.items[0].position_before == "#1@" + id + "/2");
+    CHECK(c.end_position == "#1@" + id + "/2" + piece_at(piece, id));
+    const cd::Chunk d = read(c.end_position, 256, 8u << 20);
+    REQUIRE(d.items.size() == 1);
+    CHECK(d.items[0].occ.discriminator == "1");
+    CHECK(d.items[0].piece_offset == piece);
+    CHECK(d.items[0].position_before == c.end_position);
+    CHECK(d.items[0].last_piece());
+    CHECK(d.end_position == id);
+    CHECK(d.finished);
+
+    // three copies are held by no page: the run is the existing duplicate_run_over_page, never a loop
+    OsStore three;
+    three.objects = {os.objects[0], os.objects[0], os.objects[0]};
+    const cd::Chunk none = three.reader()("", 256, 8u << 20);
+    CHECK_FALSE(none.ok);
+    CHECK(none.failure.reason == "duplicate_run_over_page");
+}
+
+TEST_CASE("keyed pieces: a store that changed since the last piece is delivered from its first piece, with one gap and one page call",
+          "[certificates_discover][pieces][keyed]") {
+    const PieceBytes was = grown_cert(kPieced, 0x41);
+    const PieceBytes now = grown_cert(kPieced, 0x42);
+    const std::string was_id = id_of_bytes(was);
+    {
+        // the object the position names is gone and another is in the store
+        OsStore os;
+        os.objects = {now};
+        const cd::Chunk c = os.reader()(piece_at(sc::kPieceBytes, was_id), 256, 8u << 20);
+        REQUIRE(c.ok);
+        REQUIRE(c.items.size() == 1);
+        CHECK(c.items[0].id == id_of_bytes(now));
+        CHECK(c.items[0].piece_offset == 0); // never bytes of one object under the offset of another
+        CHECK(c.items[0].bytes.size() == sc::kPieceBytes);
+        REQUIRE(c.gaps.size() == 1);
+        CHECK(c.gaps[0].state == cd::CoverageState::partial);
+        CHECK(c.gaps[0].reason == "store_changed_during_read");
+        CHECK(os.page_calls == 1);
+    }
+    {
+        // the store holds nothing of the kind: an empty, finished read that says the store changed
+        OsStore os;
+        os.objects = {corpus::synthetic_cert(PieceBytes{})};
+        const cd::Chunk c = os.reader()(piece_at(sc::kPieceBytes, was_id), 256, 8u << 20);
+        REQUIRE(c.ok);
+        REQUIRE(c.gaps.size() == 1);
+        CHECK(c.gaps[0].reason == "store_changed_during_read");
+        CHECK(os.page_calls == 1);
+    }
+    {
+        // the store is as it was: no gap
+        OsStore os;
+        os.objects = {was};
+        const cd::Chunk c = os.reader()(piece_at(sc::kPieceBytes, was_id), 256, 8u << 20);
+        REQUIRE(c.items.size() == 1);
+        CHECK(c.items[0].piece_offset == sc::kPieceBytes);
+        CHECK(c.gaps.empty());
+    }
+}
+
+TEST_CASE("keyed pieces: an object over 4 MiB whose opening is not a certificate is no item and an unreadable_file gap",
+          "[certificates_discover][pieces][keyed][gate]") {
+    const PieceBytes small = corpus::synthetic_cert(PieceBytes{});
+    OsStore os;
+    os.objects = {grown_key(kPieced), small};
+    const auto read = os.reader();
+    const cd::Chunk c = read("", 256, 8u << 20);
+    REQUIRE(c.ok);
+    REQUIRE(c.items.size() == 1); // the small certificate, whatever the order the two sort in
+    CHECK(c.items[0].id == id_of_bytes(small));
+    CHECK_FALSE(c.items[0].pieced());
+    REQUIRE(c.gaps.size() == 1);
+    CHECK(c.gaps[0].state == cd::CoverageState::partial);
+    CHECK(c.gaps[0].reason == "unreadable_file");
+    CHECK(c.finished);
+    CHECK(os.page_calls == 1); // one read, the floor goes past the refused object
+    // the refused object is alone: an empty finished read with the gap
+    OsStore alone;
+    alone.objects = {grown_key(kPieced)};
+    const cd::Chunk one = alone.reader()("", 256, 8u << 20);
+    CHECK(one.items.empty());
+    CHECK(one.finished);
+    REQUIRE(one.gaps.size() == 1);
+    CHECK(one.gaps[0].reason == "unreadable_file");
+}
+
+TEST_CASE("keyed pieces: an object of exactly 16 MiB is in pieces and one byte more is over_object_bound", "[certificates_discover][pieces][keyed][pieces_heavy]") {
+    OsStore at;
+    at.objects = {grown_cert(sc::kMaxPiecedObjectBytes)};
+    const cd::Chunk c = at.reader()("", 256, 8u << 20);
+    REQUIRE(c.items.size() == 1);
+    CHECK(c.items[0].pieced());
+    CHECK(c.items[0].der_len == sc::kMaxPiecedObjectBytes);
+    OsStore over;
+    over.objects = {grown_cert(sc::kMaxPiecedObjectBytes + 1)};
+    const cd::Chunk o = over.reader()("", 256, 8u << 20);
+    REQUIRE(o.items.size() == 1);
+    CHECK(o.items[0].over_object_bound);
+    CHECK_FALSE(o.items[0].pieced());
+    CHECK(o.items[0].bytes.size() == 0);
+}
+
+TEST_CASE("keyed pieces: a store with a certificate over 4 MiB is read through small slices, byte for byte, and counted once",
+          "[certificates_discover][pieces][keyed]") {
+    OsStore os;
+    os.objects = {grown_cert(kPieced), corpus::synthetic_cert(PieceBytes{}), grown_cert(1u << 20, 0x66)};
+    std::vector<cd::Source> plan = {os.source("win:Fake")};
+    const auto req = request_of();
+    const auto answers = run_all(env_for(req, &plan, 2u << 20, 512u << 10), {}, 60);
+    REQUIRE(answers.size() > 3);
+    const std::string big_id = id_of_bytes(os.objects[0]);
+    const Assembled got = assembled(answers, big_id);
+    CHECK((got.bytes == as_text(os.objects[0])));
+    CHECK(got.contiguous);
+    CHECK((assembled(answers, id_of_bytes(os.objects[1])).bytes == as_text(os.objects[1])));
+    CHECK((assembled(answers, id_of_bytes(os.objects[2])).bytes == as_text(os.objects[2])));
+    CHECK(coverage_by_source(answers.back()).at("win:Fake")[1] == "complete");
+    std::size_t counted = 0;
+    for (const auto& a : answers)
+        if (const auto cov = coverage_by_source(a); cov.contains("win:Fake"))
+            counted += std::stoul(cov.at("win:Fake")[3].substr(std::string("objects=").size()));
+    CHECK(counted == 3); // each object once, however many slices its pieces fell in
+    CHECK(rows_of_kind(answers, "occ") == 3);
+    CHECK(answers.back().trailer().ends_with("|coverage=complete|gaps=0|not_attempted=0"));
+}
+
+TEST_CASE("pieces: three certificates over 4 MiB through the production slice budgets are byte for byte what the store holds",
+          "[certificates_discover][pieces][keyed]") {
+    OsStore os;
+    os.objects = {grown_cert(kPieced), grown_cert(kPieced, 0x66), grown_cert(kPieced, 0x77)};
+    std::vector<cd::Source> plan = {os.source("win:Fake")};
+    const auto req = request_of();
+    const auto answers = run_all(env_for(req, &plan, sc::kSliceBytes, sc::kTailReserve), {}, 20);
+    REQUIRE(answers.size() == 3);
+    const std::vector<std::string> states = {"continuing", "continuing", "complete"};
+    for (std::size_t i = 0; i < answers.size(); ++i)
+        CHECK(coverage_by_source(answers[i]).at("win:Fake")[1] == states[i]);
+    for (const PieceBytes& object : os.objects) {
+        const std::string id = id_of_bytes(object);
+        const Assembled got = assembled(answers, id);
+        CHECK((got.bytes == as_text(object)));
+        CHECK(got.contiguous);
+        CHECK(id_of_bytes(PieceBytes(got.bytes.begin(), got.bytes.end())) == id); // the bytes hash to the id the rows carry
+    }
+    CHECK(rows_of_kind(answers, "occ") == 3);
+    for (const auto& a : answers)
+        for (const auto& r : a.rows)
+            CHECK(r.find("over_object_bound") == std::string::npos);
+    CHECK(answers.back().trailer().ends_with("|coverage=complete|gaps=0|not_attempted=0"));
+}
+
+// ---- a PEM list delivers a block over 4 MiB in pieces ----
+
+namespace {
+
+/// A CERTIFICATE block of `der`, its body wrapped at 64 columns.
+std::string pem_block(const PieceBytes& der) {
+    const std::string body = yuzu::shared::base64_encode(as_text(der));
+    std::string out = "-----BEGIN CERTIFICATE-----\n";
+    for (std::size_t i = 0; i < body.size(); i += 64)
+        out += body.substr(i, 64) + "\n";
+    return out + "-----END CERTIFICATE-----\n";
+}
+
+struct PemList {
+    std::string text;
+    sc::PemScan scan;
+    explicit PemList(const std::vector<PieceBytes>& ders) {
+        for (const auto& d : ders)
+            text += pem_block(d);
+        sc::Budget budget = sc::production_budget([] { return false; });
+        scan = sc::scan_pem(text, budget);
+    }
+    cd::Chunk read(std::string_view position) const {
+        cd::Chunk chunk;
+        cd::pem_list_chunk(chunk, scan, text, position, {"user", "mac:login", "/Users/u/login.keychain-db", "u"});
+        return chunk;
+    }
+};
+
+} // namespace
+
+TEST_CASE("pem list pieces: a block over 4 MiB is one piece a read, its position names the next, and its neighbours are whole",
+          "[certificates_discover][pieces][list]") {
+    const PieceBytes a = corpus::synthetic_cert(PieceBytes{});
+    const PieceBytes big = grown_cert(kPieced);
+    const PieceBytes b = grown_cert(300u << 10, 0x31);
+    const PemList list({a, big, b});
+    REQUIRE(list.scan.blocks.size() == 3);
+    REQUIRE(list.scan.blocks[1].oversize.has_value());
+    const std::string id = id_of_bytes(big);
+
+    const cd::Chunk first = list.read("");
+    REQUIRE(first.items.size() == 2); // A whole, then the first piece, which ends the chunk
+    CHECK_FALSE(first.items[0].pieced());
+    CHECK(first.items[0].bytes.size() == a.size());
+    CHECK(first.items[1].pieced());
+    CHECK(first.items[1].id == id);
+    CHECK(first.items[1].piece_offset == 0);
+    CHECK(first.items[1].bytes.size() == sc::kPieceBytes);
+    CHECK(first.items[1].der_len == big.size());
+    CHECK(std::equal(first.items[1].bytes.data(), first.items[1].bytes.data() + sc::kPieceBytes, big.begin()));
+    CHECK_FALSE(first.finished);
+    const std::string block_position = first.items[1].position_before;
+    CHECK(first.end_position == block_position + piece_at(sc::kPieceBytes, id));
+
+    const cd::Chunk second = list.read(first.end_position);
+    REQUIRE(second.items.size() == 1);
+    CHECK(second.items[0].piece_offset == sc::kPieceBytes);
+    CHECK(second.items[0].position_before == first.end_position);
+    CHECK(second.items[0].last_piece());
+    CHECK(second.items[0].bytes.size() == big.size() - sc::kPieceBytes);
+    CHECK(std::equal(second.items[0].bytes.data(), second.items[0].bytes.data() + second.items[0].bytes.size(),
+                     big.begin() + static_cast<std::ptrdiff_t>(sc::kPieceBytes)));
+    CHECK_FALSE(second.finished);
+    const cd::Chunk rest = list.read(second.end_position);
+    REQUIRE(rest.items.size() == 1);
+    CHECK(rest.items[0].id == id_of_bytes(b));
+    CHECK(rest.finished);
+    CHECK(first.gaps.empty());
+}
+
+TEST_CASE("pem list pieces: a block whose body is not a certificate is a gap and no bytes, and the blocks around it are read",
+          "[certificates_discover][pieces][list][gate]") {
+    const PieceBytes a = corpus::synthetic_cert(PieceBytes{});
+    const PemList list({a, grown_key(kPieced), grown_cert(300u << 10, 0x31)});
+    REQUIRE(list.scan.blocks.size() == 3);
+    const cd::Chunk c = list.read("");
+    REQUIRE(c.items.size() == 2); // the two certificates; the key is no item
+    CHECK(c.items[0].id == id_of_bytes(a));
+    CHECK_FALSE(c.items[1].pieced());
+    REQUIRE(c.gaps.size() == 1);
+    CHECK(c.gaps[0].reason == "unreadable_file");
+    CHECK(c.finished);
+    for (const auto& it : c.items)
+        CHECK(it.der_len <= sc::kMaxObjectBytes);
+}
+
+TEST_CASE("pem list pieces: a piece asked of an object that is not at the place is read from its first piece, with a gap",
+          "[certificates_discover][pieces][list]") {
+    const PieceBytes big = grown_cert(kPieced, 0x41);
+    const PieceBytes other = grown_cert(kPieced, 0x42);
+    const PemList list({other});
+    const std::string was = id_of_bytes(big);
+    const cd::Chunk c = list.read("0@" + std::string(64, 'f') + piece_at(sc::kPieceBytes, was));
+    REQUIRE(c.items.size() == 1);
+    CHECK(c.items[0].id == id_of_bytes(other));
+    CHECK(c.items[0].piece_offset == 0);
+    REQUIRE(c.gaps.size() == 1);
+    CHECK(c.gaps[0].reason == "store_changed_during_read");
+    // the same position naming the object that is there is its second piece
+    const std::string now = id_of_bytes(other);
+    const std::string occ = sc::occ_id(now, c.items[0].occ);
+    const cd::Chunk d = list.read("0@" + occ + piece_at(sc::kPieceBytes, now));
+    REQUIRE(d.items.size() == 1);
+    CHECK(d.items[0].piece_offset == sc::kPieceBytes);
+    CHECK(d.gaps.empty());
+}
+
+TEST_CASE("pem list pieces: a block of exactly 16 MiB is in pieces, one byte more is cut by the scan's budget",
+          "[certificates_discover][pieces][list][pieces_heavy]") {
+    const PemList at({grown_cert(sc::kMaxPiecedObjectBytes)});
+    const cd::Chunk c = at.read("");
+    REQUIRE(c.items.size() == 1);
+    CHECK(c.items[0].pieced());
+    CHECK(c.items[0].der_len == sc::kMaxPiecedObjectBytes);
+    CHECK_FALSE(at.scan.cut);
+    const PemList over({grown_cert(sc::kMaxPiecedObjectBytes + 1)});
+    CHECK(over.scan.cut); // no block is framed: the shell reports the budget's reason
+    CHECK(over.read("").items.empty());
+}
+
+// ---- an object in a file is delivered in pieces over slices, and a file that moves between two pieces is read again ----
+
+namespace {
+
+/// Whether the bytes assembled are `whole` (a failed compare of megabytes is never printed).
+bool same_bytes(const Assembled& got, const PieceBytes& whole) {
+    return got.bytes == as_text(whole);
+}
+
+/// The rows of every answer in `out` that start with `kind` and name `place` and `reason`.
+std::size_t gap_rows(const std::vector<Answer>& answers, std::string_view reason, std::string_view place) {
+    std::size_t n = 0;
+    for (const auto& a : answers)
+        for (const auto& r : a.rows)
+            n += r.starts_with("gap|") && r.find(reason) != std::string::npos && r.find(place) != std::string::npos;
+    return n;
+}
+
+/// Slices of `rig` from `cursor` to the end of the source, `between(n)` run before the n-th slice after the first.
+template <typename Between>
+std::vector<RestartRig::Out> slices_to_end(RestartRig& rig, RestartRig::Out first, Between&& between) {
+    std::vector<RestartRig::Out> out;
+    out.push_back(std::move(first));
+    for (std::size_t n = 1; n < 40 && out.back().has_cursor; ++n) {
+        between(n);
+        const std::string cursor = out.back().answer.cursor();
+        out.push_back(rig.slice(cursor));
+    }
+    return out;
+}
+
+std::vector<Answer> answers_of(const std::vector<RestartRig::Out>& outs, std::size_t from = 0) {
+    std::vector<Answer> answers;
+    for (std::size_t i = from; i < outs.size(); ++i)
+        answers.push_back(outs[i].answer);
+    return answers;
+}
+
+} // namespace
+
+TEST_CASE("file pieces: a certificate over 4 MiB in a PEM file is delivered over slices, byte for byte, with no restart",
+          "[certificates_discover][pieces][file][pieces_heavy]") {
+    const PieceBytes big = grown_cert(kPieced);
+    RestartRig rig;
+    rig.tree.add("/r/a.pem", RestartRig::pem(1));
+    rig.tree.add("/r/b.pem", pem_block(big));
+    rig.tree.add("/r/c.pem", RestartRig::pem(2));
+    const auto outs = slices_to_end(rig, rig.slice({}), [](std::size_t) {});
+    REQUIRE(outs.size() > 3);
+    for (const auto& o : outs)
+        CHECK(o.generation == 0);
+    const auto answers = answers_of(outs);
+    const Assembled got = assembled(answers, id_of_bytes(big));
+    CHECK(same_bytes(got, big));
+    CHECK(got.contiguous);
+    CHECK(got.totals == std::set<std::string>{std::to_string(big.size())});
+    CHECK(rows_of_kind(answers, "occ") == 3); // each file's object once: the pieces of the big one are one occurrence
+    CHECK(rows_of_kind(answers, "gap") == 0);
+    for (const auto& a : answers)
+        for (const auto& r : a.rows)
+            CHECK(r.find("over_object_bound") == std::string::npos);
+    CHECK(outs.back().answer.trailer().ends_with("|coverage=complete|gaps=0|not_attempted=0"));
+    // the file is read from its start for each piece, and for no other reason
+    CHECK(rig.tree.reads_of("/r/b.pem") > 0);
+}
+
+TEST_CASE("file pieces: a file rewritten after its first piece is read from its start, with one changed gap that names it",
+          "[certificates_discover][pieces][file][pieces_heavy]") {
+    const PieceBytes big = grown_cert(kPieced);
+    RestartRig rig;
+    rig.tree.add("/r/big.pem", pem_block(big));
+    RestartRig::Out first = rig.slice({});
+    REQUIRE(first.has_cursor);
+    CHECK(assembled({first.answer}, id_of_bytes(big)).bytes.size() == sc::kPieceBytes); // the first piece, and the slice ends
+    rig.tree.add("/r/big.pem", pem_block(big) + "# the file moved\n");
+    const auto outs = slices_to_end(rig, std::move(first), [](std::size_t) {});
+    const auto after = answers_of(outs, 1);
+    REQUIRE(after.size() >= 2);
+    CHECK(outs[1].generation == 1); // one restart
+    CHECK(gap_rows(after, "changed", "/r/big.pem") == 1);
+    const Assembled got = assembled(after, id_of_bytes(big));
+    CHECK(same_bytes(got, big)); // from the first piece of the file as the second read finds it, never the second piece of the file the first read saw
+    CHECK(got.contiguous);
+    CHECK(outs.back().answer.trailer().find("|coverage=partial|") != std::string::npos);
+}
+
+TEST_CASE("file pieces: a file rewritten after every piece is given up at the third restart as a walk_budget gap",
+          "[certificates_discover][pieces][file][restart_cap][pieces_heavy]") {
+    const PieceBytes big = grown_cert(kPieced);
+    RestartRig rig;
+    rig.stop_rows = 2; // a slice that restarts goes on to the first piece of the file as the second read finds it: the gap is one row, the piece is not
+    rig.tree.add("/r/big.pem", pem_block(big));
+    rig.tree.add("/r/z.pem", RestartRig::pem(9));
+    std::size_t rewrites = 0;
+    const auto touch = [&](std::size_t n) {
+        if (n <= 3)
+            rig.tree.add("/r/big.pem", pem_block(big) + std::string(++rewrites, '#') + "\n"); // a new size each time
+    };
+    const auto outs = slices_to_end(rig, rig.slice({}), touch);
+    const auto answers = answers_of(outs);
+    CHECK(gap_rows(answers, "walk_budget", "/r/big.pem") == 1); // the first two restarts are read again, the third is one too many
+    std::size_t gave_up_in = 0;
+    for (std::size_t i = 0; i < outs.size() && gave_up_in == 0; ++i)
+        if (has_gap_row(outs[i], "/r/big.pem"))
+            gave_up_in = i;
+    CHECK(gave_up_in == 3);
+    CHECK(outs[1].generation == 1);
+    CHECK(outs[2].generation == 2);
+    CHECK(outs[gave_up_in].generation == 0); // the count starts again past the file
+    CHECK_FALSE(outs.back().has_cursor);     // and the source went on to the file after it
+    CHECK(gap_rows(answers, "changed", "/r/big.pem") == 2);
+}
+
+TEST_CASE("file pieces: a directory replaced where a read stands is restarted once, and the pieces after it stand in the new directory",
+          "[certificates_discover][pieces][file][restart_cap][pieces_heavy]") {
+    const PieceBytes big = grown_cert(kPieced);
+    RestartRig rig;
+    rig.tree.add("/r/a/x/a0.pem", RestartRig::pem(1));
+    rig.tree.add("/r/a/x/f2.pem", pem_block(big));
+    rig.tree.add("/r/b/h.pem", RestartRig::pem(3));
+    RestartRig::Out first = rig.slice({}); // stands in /r/a/x after the first file
+    REQUIRE(first.has_cursor);
+    rig.tree.files.erase("/r/a/x/a0.pem"); // so the read that finds the directory replaced starts with the big file
+    rig.tree.replace_dir("/r/a/x");
+    const auto outs = slices_to_end(rig, std::move(first), [](std::size_t) {});
+    REQUIRE(outs.size() > 3);
+    CHECK(outs[1].generation == 1); // the one restart, in the read that delivers the first piece
+    for (std::size_t i = 2; i < outs.size(); ++i)
+        CHECK(outs[i].generation == 0); // no later slice meets the replacement again: its positions name the directory as it is
+    const auto after = answers_of(outs, 1);
+    const Assembled got = assembled(after, id_of_bytes(big));
+    CHECK(same_bytes(got, big));
+    CHECK(got.contiguous);
+    CHECK(gap_rows(after, "changed", "/r/a/x") == 0);
+    CHECK(gap_rows(after, "walk_budget", "/r/a/x") == 0);
+    CHECK(outs.back().answer.trailer().ends_with("|coverage=complete|gaps=0|not_attempted=0"));
+}
+
+TEST_CASE("file pieces: a directory replaced between two pieces of a file is read again from the first piece, with no gap",
+          "[certificates_discover][pieces][file][restart_cap][pieces_heavy]") {
+    const PieceBytes big = grown_cert(kPieced);
+    RestartRig rig;
+    rig.tree.add("/r/a/x/a0.pem", RestartRig::pem(1));
+    rig.tree.add("/r/a/x/f2.pem", pem_block(big));
+    RestartRig::Out out = rig.slice({}); // a0; stands in /r/a/x
+    REQUIRE(out.has_cursor);
+    out = rig.slice(out.answer.cursor()); // the first piece of the big file, its position names /r/a/x
+    REQUIRE(out.has_cursor);
+    CHECK(assembled({out.answer}, id_of_bytes(big)).bytes.size() == sc::kPieceBytes);
+    rig.tree.files.erase("/r/a/x/a0.pem"); // the walk the restart makes starts with the file the piece was of
+    rig.tree.replace_dir("/r/a/x");
+    const auto outs = slices_to_end(rig, std::move(out), [](std::size_t) {});
+    REQUIRE(outs.size() > 2);
+    CHECK(outs[1].generation == 1);
+    const auto after = answers_of(outs, 1);
+    const Assembled got = assembled(after, id_of_bytes(big));
+    CHECK(same_bytes(got, big)); // from its first piece: the occurrence the earlier piece went on from is not held
+    CHECK(got.contiguous);
+    CHECK(gap_rows(after, "changed", "/r/a/x") == 0);
+    CHECK(outs.back().answer.trailer().ends_with("|coverage=complete|gaps=0|not_attempted=0"));
+}
+
+// ---- a property over 64 KiB is delivered whole in propbytes rows ----
+
+namespace {
+
+/// A source of one small certificate whose occurrence holds `props`, delivered in one read.
+cd::Source prop_source(std::vector<sc::Prop> props, const std::string& id = "m") {
+    cd::Source s;
+    s.id = id;
+    s.kind = "machine";
+    s.read = [props = std::move(props)](const std::string& position, std::size_t, std::size_t) {
+        cd::Chunk c;
+        c.finished = true;
+        if (!position.empty())
+            return c;
+        const PieceBytes der = corpus::synthetic_cert(PieceBytes{});
+        cd::Item it;
+        it.id = sc::object_id(der);
+        it.kind = sc::Kind::x509;
+        it.der_len = der.size();
+        it.bytes.assign(der);
+        it.occ.source_kind = "machine";
+        it.occ.source_id = "fake";
+        it.occ.store_id = "Fake\\Store";
+        it.occ.store_or_path = "Fake\\Store";
+        it.occ.discriminator = "0";
+        it.occ.props = props;
+        c.items.push_back(std::move(it));
+        return c;
+    };
+    return s;
+}
+
+/// The raw value of property `key` the propbytes rows of some answers hold, with whether they are in order and name one total.
+struct LongProp {
+    std::string value;
+    bool contiguous = true;
+    std::set<std::string> totals;
+    std::size_t rows = 0;
+};
+
+LongProp long_prop_of(const std::vector<Answer>& answers, const std::string& key) {
+    LongProp out;
+    for (const auto& a : answers)
+        for (const auto& r : a.rows)
+            if (r.starts_with("propbytes|")) {
+                const auto c = col(r);
+                if (c[3] != key)
+                    continue;
+                ++out.rows;
+                out.contiguous = out.contiguous && std::stoull(c[4]) == out.value.size();
+                out.totals.insert(c[5]);
+                const auto raw = yuzu::shared::base64_decode(c[6]);
+                REQUIRE(raw.has_value());
+                out.value += *raw;
+            }
+    return out;
+}
+
+std::string bytes_pattern(std::size_t n) {
+    std::string out(n, '\0');
+    for (std::size_t i = 0; i < n; ++i)
+        out[i] = static_cast<char>(i * 7 + (i >> 8));
+    return out;
+}
+
+} // namespace
+
+TEST_CASE("long property: 100 KiB is delivered byte for byte across slices, once, and the source says nothing about a bound",
+          "[certificates_discover][props][pieces]") {
+    const std::string value = bytes_pattern(100u * 1024);
+    std::vector<cd::Source> plan = {prop_source({{"win.prop.7", sc::FieldType::bytes, value, value.size(), true, true}})};
+    const auto req = request_of();
+    const auto answers = run_all(env_for(req, &plan, 120u << 10, 20u << 10), {}, 20);
+    REQUIRE(answers.size() > 1); // the rows of the occurrence are on more than one slice
+    const LongProp got = long_prop_of(answers, "win.prop.7");
+    CHECK((got.value == value));
+    CHECK(got.contiguous);
+    CHECK(got.rows == 3);
+    CHECK(got.totals == std::set<std::string>{std::to_string(value.size())});
+    CHECK(rows_of_kind(answers, "occ") == 1);
+    for (const auto& a : answers)
+        for (const auto& r : a.rows)
+            CHECK(r.find("prop_over_bound") == std::string::npos);
+    CHECK(answers.back().trailer().ends_with("|coverage=complete|gaps=0|not_attempted=0"));
+}
+
+TEST_CASE("long property: at the ceiling it is whole, one octet over it is a prop row with no value and a partial source",
+          "[certificates_discover][props][pieces]") {
+    const auto run_one = [](sc::Prop prop) {
+        std::vector<cd::Source> plan = {prop_source({std::move(prop)})};
+        const auto req = request_of();
+        return run_all(env_for(req, &plan, sc::kSliceBytes, sc::kTailReserve), {}, 20);
+    };
+    const std::string whole = bytes_pattern(sc::kMaxPiecedPropBytes);
+    const auto at = run_one({"win.prop.8", sc::FieldType::bytes, whole, whole.size(), true, true});
+    CHECK(long_prop_of(at, "win.prop.8").rows == sc::kMaxPiecedPropBytes / sc::kBytesChunkRaw + 1);
+    CHECK((long_prop_of(at, "win.prop.8").value == whole));
+    CHECK(at.back().trailer().ends_with("|coverage=complete|gaps=0|not_attempted=0"));
+    const auto over = run_one({"win.prop.8", sc::FieldType::bytes, "", sc::kMaxPiecedPropBytes + 1, true, false});
+    CHECK(long_prop_of(over, "win.prop.8").rows == 0);
+    CHECK(over.back().trailer().find("|coverage=partial|") != std::string::npos);
+    CHECK(coverage_by_source(over.back()).at("m")[2].find("prop_over_bound") != std::string::npos);
+    bool note = false;
+    for (const auto& a : over)
+        for (const auto& r : a.rows)
+            note = note || r.find("prop_over_bound:win.prop.8") != std::string::npos;
+    CHECK(note);
+}
+
+TEST_CASE("long property: a value that changes between slices is not resumed inside, and the source says it changed",
+          "[certificates_discover][props][pieces]") {
+    const std::size_t n = 100u * 1024;
+    const std::string a(n, 'A');
+    const std::string b(n, 'B');
+    auto reads = std::make_shared<int>(0);
+    cd::Source s;
+    s.id = "m";
+    s.kind = "machine";
+    s.read = [reads, a, b](const std::string& position, std::size_t items, std::size_t bytes) {
+        const std::string& v = (*reads)++ == 0 ? a : b; // the store changes after the first read, and there is no carry
+        return prop_source({{"win.prop.7", sc::FieldType::bytes, v, v.size(), true, true}}).read(position, items, bytes);
+    };
+    std::vector<cd::Source> plan = {s};
+    const auto req = request_of();
+    const auto answers = run_all(env_for(req, &plan, 120u << 10, 20u << 10), {}, 20);
+    REQUIRE(answers.size() > 1);
+    const LongProp got = long_prop_of(answers, "win.prop.7");
+    // the second slice does not continue the first slice's value from its row index: it starts the value again, and says the store changed
+    CHECK(!got.contiguous);
+    bool changed = false;
+    for (const auto& an : answers)
+        for (const auto& r : an.rows)
+            changed = changed || (r.starts_with("coverage|m|") && r.find("|changed|") != std::string::npos);
+    CHECK(changed);
+    CHECK(answers.back().trailer().find("|coverage=partial|") != std::string::npos);
+    CHECK(answers.back().cursor().empty()); // the scan finishes
+    CHECK(got.value.ends_with(b));          // and the new value arrives whole, after the rows of the value it replaced
+}
+
+TEST_CASE("long property: a value that is different on every read is no_progress after three slices, never a cursor for ever",
+          "[certificates_discover][props][pieces][stall]") {
+    const std::size_t n = 100u * 1024;
+    auto reads = std::make_shared<int>(0);
+    cd::Source s;
+    s.id = "m";
+    s.kind = "machine";
+    s.read = [reads, n](const std::string& position, std::size_t items, std::size_t bytes) {
+        const std::string v(n, static_cast<char>('A' + (*reads)++ % 26)); // a new value on each read
+        return prop_source({{"win.prop.7", sc::FieldType::bytes, v, v.size(), true, true}}).read(position, items, bytes);
+    };
+    std::vector<cd::Source> plan = {s};
+    const auto req = request_of();
+    const auto answers = run_all(env_for(req, &plan, 120u << 10, 20u << 10), {}, 20);
+    // slice 1 writes part of the value; slices 2-4 restart it and end where the cursor stood; slice 5 ends the source
+    REQUIRE(answers.size() == 5);
+    CHECK(answers.back().cursor().empty());
+    CHECK(answers.back().count("propbytes") == 0);
+    CHECK(coverage_by_source(answers.back()).at("m")[1] == "partial");
+    CHECK(coverage_by_source(answers.back()).at("m")[2].find("no_progress") != std::string::npos);
+}
+
+namespace {
+
+/// A 500 KiB property whose value changes on every `every`-th read: the slices in between resume it and move on, so only a count of
+/// the restarts of the one object ends the source.
+std::vector<Answer> run_property_changing_every(std::size_t every, std::size_t unanswered_every = 0) {
+    const std::size_t n = 500u * 1024;
+    auto reads = std::make_shared<std::size_t>(0);
+    cd::Source s;
+    s.id = "m";
+    s.kind = "machine";
+    s.read = [reads, n, every, unanswered_every](const std::string& position, std::size_t items, std::size_t bytes) {
+        const std::size_t r = (*reads)++;
+        const std::string v(n, static_cast<char>('A' + r / every % 26));
+        cd::Chunk c = prop_source({{"win.prop.7", sc::FieldType::bytes, v, v.size(), true, true}}).read(position, items, bytes);
+        if (unanswered_every != 0 && r % unanswered_every == unanswered_every - 1)
+        { // no answer: nothing read, and the read is asked again at the next slice from the same place
+            cd::Chunk none;
+            none.finished = false;
+            none.end_position = position;
+            none.unanswered = "deadline_exceeded";
+            return none;
+        }
+        return c;
+    };
+    std::vector<cd::Source> plan = {s};
+    const auto req = request_of();
+    return run_all(env_for(req, &plan, 120u << 10, 20u << 10), {}, 40);
+}
+
+} // namespace
+
+TEST_CASE("long property: a value that changes on every second read ends no_progress at the third restart, never a cursor for ever",
+          "[certificates_discover][props][pieces][stall]") {
+    const auto answers = run_property_changing_every(2);
+    // restarts come on slices 3, 5 and 7 (each resumed once in between); slice 8 ends the source
+    REQUIRE(answers.size() == 8);
+    CHECK(answers.back().cursor().empty());
+    CHECK(coverage_by_source(answers.back()).at("m")[1] == "partial");
+    CHECK(coverage_by_source(answers.back()).at("m")[2].find("no_progress") != std::string::npos);
+}
+
+TEST_CASE("long property: reads that do not answer do not clear the restarts counted, so the source still ends no_progress",
+          "[certificates_discover][props][pieces][stall]") {
+    for (const std::size_t unanswered_every : {4u, 6u}) {
+        const auto answers = run_property_changing_every(2, unanswered_every);
+        INFO("unanswered every " << unanswered_every);
+        REQUIRE(answers.size() < 40);
+        CHECK(answers.back().cursor().empty());
+        CHECK(coverage_by_source(answers.back()).at("m")[2].find("no_progress") != std::string::npos);
+    }
+}
+
+TEST_CASE("long property: a value that changes on every third read ends no_progress at the third restart, never a cursor for ever",
+          "[certificates_discover][props][pieces][stall]") {
+    const auto answers = run_property_changing_every(3);
+    // restarts come on slices 4, 7 and 10; slice 11 ends the source
+    REQUIRE(answers.size() == 11);
+    CHECK(answers.back().cursor().empty());
+    CHECK(coverage_by_source(answers.back()).at("m")[2].find("no_progress") != std::string::npos);
+}
+
+namespace {
+
+/// Two objects of one source, each with a 500 KiB property, read in order: the first changes on its first `a_changes` pairs of
+/// reads, the second at the reads numbered in `b_changes`. Returns the restarts each slice's cursor counts (255: no cursor), and
+/// the coverage reasons of the last slice.
+struct TwoObjects {
+    std::vector<unsigned> restarts;
+    std::string last_reasons;
+};
+
+TwoObjects run_two_objects(std::size_t a_changes, std::set<std::size_t> b_changes) {
+    const std::size_t n = 500u * 1024;
+    auto reads = std::make_shared<std::size_t>(0);
+    cd::Source s;
+    s.id = "m";
+    s.kind = "machine";
+    s.read = [reads, n, a_changes, b_changes](const std::string& position, std::size_t, std::size_t) {
+        const std::size_t r = (*reads)++;
+        const auto item = [n](const std::string& at, const std::string& key, char fill) {
+            const PieceBytes der = corpus::synthetic_cert(PieceBytes{});
+            cd::Item it;
+            it.id = sc::object_id(der);
+            it.kind = sc::Kind::x509;
+            it.der_len = der.size();
+            it.bytes.assign(der);
+            it.occ.source_kind = "machine";
+            it.occ.source_id = "fake";
+            it.occ.store_id = "Fake\\Store";
+            it.occ.store_or_path = "Fake\\Store";
+            it.occ.discriminator = at;
+            const std::string v(n, fill);
+            it.occ.props = {{key, sc::FieldType::bytes, v, v.size(), true, true}};
+            it.position_before = at;
+            return it;
+        };
+        cd::Chunk c;
+        c.finished = true;
+        if (position.empty() || position == "0")
+            c.items.push_back(item("0", "win.prop.7", static_cast<char>('A' + std::min(r / 2, a_changes))));
+        c.items.push_back(item("1", "win.prop.8",
+                               static_cast<char>('a' + std::count_if(b_changes.begin(), b_changes.end(), [r](std::size_t k) { return k <= r; }))));
+        return c;
+    };
+    std::vector<cd::Source> plan = {s};
+    const auto req = request_of();
+    const auto answers = run_all(env_for(req, &plan, 120u << 10, 20u << 10), {}, 60);
+    TwoObjects out;
+    for (const Answer& a : answers)
+        out.restarts.push_back(a.cursor().empty() ? 255u : cd::decode_cursor(a.cursor(), test_key())->restarts);
+    out.last_reasons = coverage_by_source(answers.back()).at("m")[2];
+    return out;
+}
+
+} // namespace
+
+TEST_CASE("long property: the object a source holds after one that restarted twice starts with no restarts",
+          "[certificates_discover][props][pieces][stall]") {
+    const TwoObjects run = run_two_objects(2, {});
+    // the first object restarts on slices 3 and 5 and ends whole on slice 13; the second is held from there with none counted
+    const std::vector<unsigned> want = {0, 0, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255};
+    CHECK(run.restarts == want);
+    CHECK(run.last_reasons == "-");
+}
+
+TEST_CASE("long property: the object held after one that restarted twice survives one restart and ends the source at the third",
+          "[certificates_discover][props][pieces][stall]") {
+    // the second object changes once while it is held: one restart, counted from none, and the source ends whole
+    const TwoObjects once = run_two_objects(2, {16});
+    const std::vector<unsigned> want_once = {0, 0, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 255};
+    CHECK(once.restarts == want_once);
+    CHECK(once.last_reasons == "-");
+    // it changes on three reads: the third restart ends the source
+    const TwoObjects thrice = run_two_objects(2, {16, 18, 20});
+    const std::vector<unsigned> want_thrice = {0, 0, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 0, 0, 0, 1, 1, 2, 2, 3, 255};
+    CHECK(thrice.restarts == want_thrice);
+    CHECK(thrice.last_reasons.find("no_progress") != std::string::npos);
+}
+
+TEST_CASE("long property: a restarted object under a busy device answers its rows, not busy, and the cursor counts the restart",
+          "[certificates_discover][props][pieces][stall]") {
+    const std::size_t n = 100u * 1024;
+    auto reads = std::make_shared<int>(0);
+    cd::Source s;
+    s.id = "m";
+    s.kind = "machine";
+    s.read = [reads, n](const std::string& position, std::size_t items, std::size_t bytes) {
+        const std::string v(n, static_cast<char>('A' + (*reads)++ % 26)); // a new value on each read
+        return prop_source({{"win.prop.7", sc::FieldType::bytes, v, v.size(), true, true}}).read(position, items, bytes);
+    };
+    std::vector<cd::Source> plan = {s};
+    const auto req = request_of();
+    auto env = env_for(req, &plan, 120u << 10, 20u << 10);
+    const Answer first = run(env, req);
+    const std::string cursor = first.cursor();
+    REQUIRE_FALSE(cursor.empty());
+    CHECK(cd::decode_cursor(cursor, test_key())->restarts == 0);
+    env.yield_reason = []() -> std::string_view { return "device_busy"; }; // the device is busy from here on
+    const Answer second = run(env, request_of({{"cursor", cursor}}));
+    // the slice rewrote the object from row 0, so it wrote rows: a busy answer would drop them; it answers, and counts the restart
+    CHECK_FALSE(second.trailer().starts_with("discover|busy|"));
+    CHECK(second.count("propbytes") > 0);
+    REQUIRE_FALSE(second.cursor().empty());
+    CHECK(cd::decode_cursor(second.cursor(), test_key())->restarts == 1);
+}
+
+TEST_CASE("pieces: a property that changes while the first piece is half written says changed, and the object ends whole",
+          "[certificates_discover][pieces]") {
+    const auto whole = std::make_shared<const PieceBytes>(grown_cert(kPieced));
+    const cd::Source inner = piece_source("p", {whole}, every_piece(*whole));
+    auto reads = std::make_shared<int>(0);
+    cd::Source s = inner;
+    s.read = [inner, reads](const std::string& position, std::size_t items, std::size_t bytes) {
+        cd::Chunk c = inner.read(position, items, bytes);
+        const std::string v = (*reads)++ == 0 ? "before" : "after"; // the store changes after the first read
+        for (auto& it : c.items)
+            it.occ.props.push_back({"win.prop.1", sc::FieldType::text, v, v.size(), false, false});
+        return c;
+    };
+    std::vector<cd::Source> plan = {s};
+    const auto req = request_of();
+    const auto answers = run_all(env_for(req, &plan, 2u << 20, 512u << 10), {}, 60);
+    CHECK(answers.back().cursor().empty());
+    bool changed = false;
+    for (const auto& an : answers)
+        for (const auto& r : an.rows)
+            changed = changed || (r.starts_with("coverage|p|") && r.find("|changed|") != std::string::npos);
+    CHECK(changed);
+    CHECK(answers.back().trailer().find("|coverage=partial|") != std::string::npos);
+    CHECK(rows_of_kind(answers, "occ") >= 1);
+    // the object ends whole: the bytes rows end with every byte of it, in order, from offset 0 and under its one total, after the
+    // rows of the half-written piece that the restart replaced
+    const Assembled got = assembled(answers, sc::object_id(*whole));
+    CHECK(got.bytes.size() > whole->size());
+    CHECK((got.bytes.ends_with(as_text(*whole))));
+    CHECK_FALSE(got.contiguous);
+    CHECK(got.totals == std::set<std::string>{std::to_string(whole->size())});
+}
+
+TEST_CASE("long property: a carried item is charged for its raw value, and a carried run delivers it whole",
+          "[certificates_discover][props][carry]") {
+    const std::string value = bytes_pattern(100u * 1024);
+    cd::Item probe;
+    probe.occ.props.push_back({"win.prop.7", sc::FieldType::bytes, value, value.size(), true, true});
+    CHECK(cd::carry_charge(probe) >= value.size());
+    cd::Item bare;
+    bare.occ.props.push_back({"win.prop.7", sc::FieldType::bytes, "", value.size(), true, false});
+    CHECK(cd::carry_charge(bare) < value.size()); // an over-bound property holds no value to carry
+    // text rows fill the slice behind the item, so the item is carried to the slice that goes on
+    cd::Source s;
+    s.id = "m";
+    s.kind = "machine";
+    s.unit = "rows";
+    const cd::Source inner = prop_source({{"win.prop.7", sc::FieldType::bytes, value, value.size(), true, true}});
+    s.read = [inner](const std::string& position, std::size_t items, std::size_t bytes) {
+        if (!position.empty())
+            return inner.read(position, items, bytes);
+        cd::Chunk c = inner.read(position, items, bytes);
+        for (std::size_t i = 0; i < 6; ++i) {
+            cd::Item it;
+            it.row = "text|" + std::to_string(i) + "|" + std::string(40u << 10, 'x');
+            it.position_before = "t" + std::to_string(i);
+            c.items.insert(c.items.begin() + static_cast<std::ptrdiff_t>(i), std::move(it));
+        }
+        return c;
+    };
+    std::vector<cd::Source> plan = {s};
+    const auto req = request_of();
+    cc::CountingCarry carry;
+    auto env = env_for(req, &plan, 300u << 10, 150u << 10);
+    env.carry = &carry;
+    const auto answers = run_all(env, {}, 40);
+    CHECK(carry.hits > 0);
+    const LongProp got = long_prop_of(answers, "win.prop.7");
+    CHECK((got.value == value));
+    CHECK(got.contiguous);
+}

@@ -4,7 +4,7 @@
 discover's result columns and filters, takes its one keystore password by reference (ADR-3011), and states the window,
 tiers, depth and unsupported formats the code holds; the walk definition states the bounds of certificates_walk.hpp):
 the row_kind-first field_1..field_N columns against the row shapes
-agents/shared/cert_rows.hpp documents and writes, the twelve row kinds, every parameter and its bound
+agents/shared/cert_rows.hpp documents and writes, the thirteen row kinds, every parameter and its bound
 against the header that enforces it (the convenience table is read from cert_filter.hpp, so a parameter
 added there without a definition entry fails here), the approval mode against the catalogue gate, the
 wording that must not drift, and the roadmap acceptance that nothing shipped under content/ seeds a result
@@ -35,6 +35,7 @@ CERT_COVERAGE = SHARED / "cert_coverage.hpp"
 CERT_FILTER = SHARED / "cert_filter.hpp"
 CERT_OBJECT = SHARED / "cert_object.hpp"
 DISCOVER = PLUGIN_SRC / "certificates_discover.hpp"
+CURSOR = PLUGIN_SRC / "certificates_cursor.hpp"
 GOVERNOR = PLUGIN_SRC / "certificates_governor.hpp"
 CONTAINED = PLUGIN_SRC / "certificates_contained.hpp"
 BUNDLE_SERVICE = REPO_ROOT / "server" / "core" / "src" / "bundle_service.hpp"
@@ -159,9 +160,9 @@ class CertificatesDiscoverColumns(unittest.TestCase):
         names = [c["name"] for c in _definition()["spec"]["result"]["columns"]]
         self.assertEqual(names, ["row_kind"] + [f"field_{i}" for i in range(1, widest + 1)])
 
-    def test_row_kind_values_are_the_twelve_shapes_cert_rows_writes(self):
+    def test_row_kind_values_are_the_thirteen_shapes_cert_rows_writes(self):
         kinds = _row_kinds()
-        self.assertEqual(len(kinds), 12)
+        self.assertEqual(len(kinds), 13)
         row_kind = _definition()["spec"]["result"]["columns"][0]
         self.assertEqual(row_kind["values"], kinds)
         self.assertEqual(sorted(_row_shapes()), sorted(kinds), "the banner documents every kind and no other")
@@ -211,7 +212,7 @@ class CertificatesDiscoverParameters(unittest.TestCase):
     def test_bounds_equal_the_ones_the_agent_enforces(self):
         props = self._params()["properties"]
         self.assertEqual(props["where"]["validation"]["maxLength"], _int_constant(CERT_FILTER, "kMaxWhereBytes"))
-        self.assertEqual(props["cursor"]["validation"]["maxLength"], _int_constant(DISCOVER, "kMaxCursorBytes"))
+        self.assertEqual(props["cursor"]["validation"]["maxLength"], _int_constant(CURSOR, "kMaxCursorBytes"))
         self.assertEqual(props["as_of"]["validation"]["maxLength"], AS_OF_MAX_LENGTH)
         self.assertIn("text.size() != 20", _text(DISCOVER), "the as_of length literal moved")
         # A cursor the definition admits must be one a client can pass back through every execute surface.
@@ -462,7 +463,7 @@ class CertificatesProtocolsDefinition(unittest.TestCase):
                          _expr(PROTOCOLS_ACTION, "kMaxImplementationBytes"))
         # the parameter is NAMED `cursor`: the server erases it from approvals and records by that key name
         self.assertEqual(params["cursor"]["validation"]["maxLength"], _expr(PROTOCOLS_ACTION, "kMaxProtocolsCursorBytes"))
-        self.assertIn('inline constexpr std::string_view kUnretainedInstructionParamKeys[] = {"cursor"}',
+        self.assertIn('inline constexpr std::string_view kUnretainedInstructionParamKeys[] = {"cursor", "digests"}',
                       _text(REPO_ROOT / "server" / "core" / "src" / "sensitive_instruction_params.hpp"))
         for name in params:
             self.assertNotIn("default", params[name], "no parameter has a default")
@@ -973,7 +974,7 @@ class CertificatesWalkDefinition(unittest.TestCase):
         budget = re.search(r"kWalkActionBudget\{(\d+)\}", _text(WALK))
         self.assertTrue(budget, "kWalkActionBudget not found in certificates_walk.hpp")
         self.assertIn(f"after {int(budget.group(1))} seconds", text)
-        self.assertIn(f"{NUMBER_WORDS[_int_constant(DISCOVER, 'kMaxReadTries')]} tries", text)
+        self.assertIn(f"{NUMBER_WORDS[_int_constant(CURSOR, 'kMaxReadTries')]} tries", text)
         window = _product(DISCOVER, "kFileWindowBytes")
         self.assertIn(f"{window // (1024 * 1024)} mib", text)
         self.assertIn(f"{_product(DISCOVER, 'kSniffBytes') // 1024} kib", text)

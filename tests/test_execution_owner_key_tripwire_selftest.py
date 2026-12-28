@@ -195,9 +195,9 @@ def main() -> int:
              "get_targets_checked(exec_id, query, scope_arg)", "get_targets_checked(exec_id, query, {})"),
             ("a default scope on get_targets_checked", "execution_tracker.hpp",
              "const ExecutionTargetQuery& q,\n"
-             "                                                           const ExecutionScope& scope) const;",
+             "                        const ExecutionScope& scope) const;",
              "const ExecutionTargetQuery& q,\n"
-             "                                                           const ExecutionScope& scope = std::nullopt) const;"),
+             "                        const ExecutionScope& scope = std::nullopt) const;"),
             ("a new unchecked read of the tracker", "health_routes.cpp",
              "deps.execution_tracker->query_executions({.limit = 1000})",
              "deps.execution_tracker->query_executions({.limit = 99999})")):

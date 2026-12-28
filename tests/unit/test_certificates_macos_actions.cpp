@@ -61,6 +61,7 @@
 #include "local_dispatcher.hpp"
 #include "test_helpers.hpp" // yuzu::test::TempDir
 #include "scoped_env.hpp"   // yuzu::test::ScopedEnv
+#include "test_getenv.hpp"
 
 #include <Security/Security.h>
 
@@ -86,7 +87,7 @@ fs::path find_certificates_plugin() {
     const std::string lib_name = "certificates.dylib";
 
     std::vector<fs::path> candidates;
-    if (auto* build_root = std::getenv("MESON_BUILD_ROOT")) {
+    if (auto* build_root = yuzu::test::get_env("MESON_BUILD_ROOT")) {
         candidates.emplace_back(fs::path{build_root} / "agents" / "plugins" / "certificates" /
                                 lib_name);
     }

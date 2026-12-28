@@ -5,11 +5,11 @@
  * Windows: one PRIVATE threadpool wait-group (TP_WAIT, min=2/max=4) servicing
  * RegNotifyChangeKeyValue across every watched key — O(mechanism), never
  * O(rules), in its threads, with the ancestor chain OFF. With the chain on (see below) each
- * watch also holds one extra pool wait, one event and up to K-1 ancestor key handles (K = the
- * components of its path): the pool waits are two per watch and the wait-servicing threads about
- * one per 64 waits, neither depending on the path depth, while the handles grow with the watches
- * times (K-1) (create_chain_wait; the ADR-0021 amendment is owed, #9658). This is the
- * #1907-spike mechanism, NOT a port of guard_registry's
+ * watch also holds one extra pool wait, up to K events (one per ancestor node and one shared) and
+ * up to K-1 ancestor key handles (K = the components of its path): the pool waits are two per watch
+ * and the wait-servicing threads about one per 64 waits, neither depending on the path depth, while
+ * the handles grow with the watches times (K-1) (create_chain_wait; the ADR-0021 amendment is owed,
+ * #9658). This is the #1907-spike mechanism, NOT a port of guard_registry's
  * one-dedicated-thread-per-guard + 64-handle WaitForMultipleObjects model
  * (which is the O(rules)-capped ceiling the SparkEngine removes). Two spike
  * facts are load-bearing:
@@ -70,13 +70,13 @@
  *     Ancestor-mode watch (its target does not exist; it holds the nearest existing
  *     ancestor, the "shelter") is re-resolved the same way, every sample, and judged by a
  *     total verdict table (registry_verdict::ancestor_verdict; resolve_ancestor_verify_locked):
- *     a better shelter is re-committed, the target's appearance stages an ordinary confirmed
- *     re-arm, a shelter moved or re-pointed with nothing committable faults, and a result
- *     that cannot decide is a strike (see below). A
+ *     a better shelter stages an ordinary re-arm, the target's appearance stages an ordinary
+ *     confirmed re-arm, a shelter moved or re-pointed with nothing committable faults, and a
+ *     result that cannot decide is a strike (see below). A
  *     Target result is also checked by NAME (#7877 item 31, R1; see resolve_verify_
  *     locked): the probe records the canonical NT name of every key it commits, and
- *     a verification compares the HELD handle's current name (NtQueryKey on a
- *     duplicate of it, taken under mu_ and closed on the worker) with that
+ *     a verification compares the HELD handle's current name (NtQueryKey through
+ *     the worker's own reference to the watch's target set) with that
  *     commit-time name, whether or not its own fresh open succeeded, and then the
  *     fresh open's name with the held one. A parent renamed away with a key
  *     re-created at the original path is therefore detected on the first
@@ -115,7 +115,7 @@
  *     check is enabled) turns the persistent case into a visible fault: an administrator can
  *     FORCE it (UP-1: a link re-pointed, or an HKCR key shadowed, onto a target that denies
  *     only KEY_NOTIFY to the agent, so the fresh open is refused while the held name is
- *     unmoved; also an unreadable name, a failed duplicate, handle exhaustion), and the THIRD
+ *     unmoved; also an unreadable name, handle exhaustion), and the THIRD
  *     consecutive undecided verification RESULT now faults the watch (reason "registry watch
  *     unverifiable") and the ordinary backend retry re-opens the path; refused launches and
  *     never-returning probes are not results, so the time to the fault is an estimate and not a
@@ -126,10 +126,10 @@
  *     the next sample; a refused ancestor of the walk makes the shelter shallower than the path
  *     allows (the pre-existing gap, now counted, warned at most once per commit and verified
  *     as a steady state: ShelterConstrained, tracked as a follow-up issue); a root-sheltered watch
- *     is verified by path and the hive root is never opened, closed, duplicated or armed by a
+ *     is verified by path and the hive root is never opened, closed or armed by a
  *     verification (verification-only root outcome); the strike rule on an unreadable held
  *     name is measured only on Windows build 26100, earlier builds are not covered (on a build
- *     that refuses NtQueryKey on the KEY_NOTIFY-only duplicate, three consecutive refusals
+ *     that refuses NtQueryKey on a KEY_NOTIFY-only handle, three consecutive refusals
  *     fault the watch); a verification of an Ancestor watch runs the walk every sample and
  *     the walk's own traversal budget (kRegProbeTraversalBudget, 50 ms) is NOT widened for it,
  *     so a hive slow enough to exceed it is an undecided result (a strike) each sample, three
@@ -167,20 +167,68 @@
  *     retry, and the File mechanism suppresses it.
  *     OFF BY DEFAULT (REG-15-I2, owner ruling 2026-11-16): each verification
  *     opens the watched key by path, and on a key carrying an auditing SACL
- *     that open can write a Security-log event, so an open per key per
- *     interval can evict older events (irreversible; one peer measurement on one key,
- *     docs/spark-flip-gate.md: 1 event per check with Registry auditing alone, 6 with
- *     Handle Manipulation also on). With the check ON, every establishment, re-arm and
- *     retry of a non-root Target watch (not a verification) whose first name read succeeds
- *     also opens the key by path a second time for the commit-capture confirmation (one
- *     more event with Registry auditing alone, four more with Handle Manipulation also on:
- *     DERIVED from that peer measurement of the by-path open, not measured for the
- *     confirming read itself). With
- *     the check OFF (the default) the only addition of the name check is ONE NtQueryKey
- *     per establishment or re-arm on the handle the probe already holds (a peer measured
- *     no audit event for a name query): no second open, no duplicate, no warn. The
- *     interval is seeded once, at construction, by make_registry_mechanism()'s
- *     path_verify argument (zero = off), which production fills from
+ *     the events it writes can evict older ones (irreversible). A verification
+ *     OPENS, READS THE NAME AND CLOSES: it registers no notification on the target or
+ *     shelter handle it opened (#9604; ProbeResult::armed, and commit_locked refuses a
+ *     result without it). A handle's first registration is what writes the event under
+ *     Registry auditing alone. MEASURED on two builds (#9604; one box, Windows
+ * 11 build 26100.2605, 2026-12-20, one run per cell, by the author; a debug build of
+ *     yuzu_agent_core only; the real mechanism driven through its test controls; a
+ *     success-and-failure audit rule for the Notify right only on a scratch hive root,
+ *     inherited by the keys under it; 10 watches at depth 8, interval 5 s, a 30 s window,
+ *     so 60 checks per cell; a record is a Security-log record 4656, 4658, 4663 or 4690
+ *     that names the probe's own process as ProcessId, SourceProcessId or TargetProcessId):
+ *     records per verification, with Registry auditing alone / with Handle Manipulation also
+ *     on, on dev 553604cdec (the merge of PR #10632) then on the code of PR #10845 (the
+ * healthy-watch and event-verification cells on dev 7f125aabfa, the other cells on its branch head
+ * f7d10f8aff). Periodic check of a healthy complete-chain watch: 1.00 / 8.60 then 0.00 / 7.60. Of
+ * an Ancestor-mode watch (target absent, holding the nearest existing ancestor): 7.00 / 38.60 then
+ * 0.00 / 7.60. Of a watch whose chain is partial (a denied ancestor), a periodic check that repairs
+ * the chain: 7.00 / 39.60 then 6.00 / 38.60 (on dev 553604cdec every check of a partial
+ * chain repaired it), because the repair path reinstalls the chain. A periodic check repairs a
+ * partial chain at every check for a transient cause (budget, exhausted, no_wait) and for a stale
+ * or install_failed chain, and for a permanent cause only while the watch's warn is unclaimed
+ * (periodic_wants_chain), so once, at the first check, and for a chain whose armed nodes have no
+ * wait (wait_missing) at every check whatever its cause. Measured on the same box on the
+ * repair-once build 562f88d685 (one run, 46 s observed): 6 records at that check (repair count
+ * inferred) and 0 at every later check with Registry auditing alone, 38.6 and then 7.6 with Handle
+ * Manipulation also on; the every-check cases are by construction from the code, not measured.
+ * CONSEQUENCE: after that one repair a periodic check does not retry a permanent partial chain:
+ * loosening the ancestor's ACL is noticed only by an event verification, a fire of the watched key,
+ * the retry after a fault, a move of the shelter, a fresh watch (the rule pushed again) or an agent
+ * restart (see docs/user-manual/guaranteed-state.md, which also states the hold-off corner). Event
+ * verification of the chain under sibling churn (all 60 resolved "same" and reinstalled the chain
+ * at depth 8): 8.00 / 42.27 then 7.00 / 41.27, which saves exactly the one record of arming the
+ * target; the other 7 are the chain reinstall. The 7.60 of a healthy periodic check is 456 records
+ * over 60 checks: 60 opens (4656), 228 closes (4658), 168 duplicate-handle records (4690) and no
+ * object-access record (4663), so the second build writes exactly one 4663 less per check, and with
+ * Handle Manipulation on the open, the close and the duplicate of the held handle still write
+ * records. This build duplicates the held handle in no verification, by-path ones included; a
+ * healthy periodic check of it measured 0 and 4.0 (the audit-run record, 3 runs), and the other
+ * by-path verifications are NOT measured on it. A check that finds a moved shelter or an appeared
+ * target re-establishes the watch, and a check that faults the watch is followed by a retry that
+ * re-establishes it; both write events (by construction from the code, not measured). An event
+ * verification answered on the held handles opens nothing and registers the fired nodes again: it
+ * wrote 0 records in the one case measured (60 of 60; the audit-run record). NOT measured: the
+ * other cases of the held check (the by-path verification that follows when it cannot answer), the
+ * fall-through rate of event verification, real fleet SACLs (other rights), many keys, checks that
+ * start together after a boot, the second confirming open below, and a release build. A repair
+ * attempt of a partial chain and every BY-PATH event verification still register on the chain nodes
+ * (an event verification answered on the held handles opens nothing: see the chain paragraph), and
+ * a verdict that moves the shelter opens a second time, in the re-arm it stages, which registers on
+ * the new shelter and arms the chain again. With the check ON, every establishment, re-arm and
+ * retry of a non-root Target watch (not a verification) whose first name read succeeds also opens
+ * the key by path a second time for the commit-capture confirmation (no event with Registry
+ * auditing alone, about four with Handle Manipulation also on: DERIVED from the 2026-12-13
+ * per-operation measurement of an open, name read and close, and still not measured on this code
+ * for the confirming read itself; the same per-operation derivation put a whole periodic check at
+ * about four with Handle Manipulation, and a periodic check then measured 7.60 on dev 7f125aabfa
+ * (it also duplicated the held handle), so about four is a derivation, not an estimate of the
+ * measured cost). With the check OFF (the default) the only addition of the name check is ONE
+ * NtQueryKey per establishment or re-arm on the handle the probe already holds (a peer measured no
+ * audit event for a name query): no second open, no duplicate, no warn. The interval is seeded
+ * once, at construction, by make_registry_mechanism()'s path_verify argument (zero = off), which
+ * production fills from
  *     --spark-registry-path-verify-interval via clamp_registry_path_verify().
  *     A watch whose notify handle has been renamed away from its registered path
  *     is therefore NOT detected unless the operator opted in. This file does not
@@ -204,17 +252,29 @@
  *     path-verification interval is above 0 (and whose root is not HKEY_CLASSES_ROOT and whose
  *     subkey is not empty: chain_enabled) also tries to hold a non-recursive NAME-only
  *     notification on each ancestor of its path that arm_chain can open and register (one open
- *     per level per arm), all on ONE event with ONE threadpool wait, so a rename or delete of
- *     such an ancestor is an event and not only something the next sample finds. The chain can
+ *     per level per arm), all on ONE shared event with ONE threadpool wait, so a rename or delete
+ *     of such an ancestor is an event and not only something the next sample finds. Each node's
+ *     handle carries a second registration on the node's own event (ChainNode), which names the
+ *     node that fired: one event handle per node beside the key handle. THE HELD CHECK (#9604):
+ *     an event verification of a Target watch whose chain is complete and whose name is recorded
+ *     opens nothing. A worker registers the fired nodes again on the held handles and reads the
+ *     held target's name once (HeldVerifyJob). The same name is "same": the debt settles, a
+ *     resync is pushed, the wait is armed again and the watch is Idle (resolve_held_locked).
+ *     It looks at no path, so it leaves every strike state alone, and the periodic check takes a
+ *     visit in which both are due. Anything else (no node fired, a registration refused, a name
+ *     unread or different) is followed at once by the by-path event verification below, and no
+ *     further held check runs on that chain. The chain can
  *     be PARTIAL: an ancestor that was refused, absent, unreadable or beyond the time budget, or a
  *     key with an empty component (a leading or doubled backslash), leaves that part of the path
  *     unwatched; a path deeper than 63 ancestors (`too_deep`) arms NO node at all; and a failed
  *     wait (`no_wait`) leaves the armed nodes with nothing to deliver their signals
  *     (registry_chain::ChainCause names the cause). A persistent change in an unwatched part is
  *     found by the next sample, while a rename away and back through it inside one interval is
- *     found by neither an event nor a sample. The wait is ONE-SHOT: it is armed only by an install
- *     (a commit or a verification harvest), so after a signal the chain is deaf until the
- *     verification that answers it installs again, and a verification that cannot decide strikes
+ *     found by neither an event nor a sample. The wait is ONE-SHOT: it is armed by an install
+ *     (a commit or a verification harvest) and by a held check that answered same, so after a
+ *     signal the chain delivers nothing until the verification that answers it has finished (a
+ *     change meanwhile stays signalled on the shared event and fires once the wait is armed
+ *     again), and a by-path verification that cannot decide strikes
  *     (the third consecutive strike faults the watch, about three floors, 15 s, from the signal).
  *     The interval is the one enable switch: 0 means no chain and no extra open, and a positive
  *     value is not a rate governor (an event verification runs up to once per watch per floor
@@ -226,10 +286,15 @@
  *     has room (kRegVerifyLaneCap, 4 in flight), and that verification is judged by the same
  *     rows as a periodic one (the harvest tells them apart by `chain.snap`). Debt stays owed
  *     only when the harvest has no result or the install degraded at its entry; an installed
- *     partial or empty chain settles a decided harvest and the next periodic verification
- *     repairs it. In that harvest (finish_verify_locked) only an EVENT verification's decided
- *     answer on a Target watch pushes a resync, and only the resync that same harvest set. NO rate
- *     bound is enforced on commits or confirming opens
+ *     partial or empty chain settles a decided harvest, and a periodic verification repairs it
+ *     only when registry_chain::periodic_wants_chain says so (every check for a transient, stale
+ *     or install_failed cause, or a chain whose armed nodes have no wait; for a permanent cause
+ *     otherwise only while its warn is unclaimed, so once:
+ *     a later one is re-armed by an event verification, a fire, a retry, a shelter move, a fresh
+ *     watch or an agent restart, not by a periodic check). In that harvest (finish_verify_locked)
+ *     only an EVENT verification's
+ *     decided answer on a Target watch pushes a resync, and only the resync that same harvest
+ *     set. NO rate bound is enforced on commits or confirming opens
  *     (see the note at the budget-broken resume in sweep_locked); the per-watch, per-kind warn
  *     hold-off (kRegWarnHoldOff, 1 h) bounds the log lines only. After a hive RELOAD alone no
  *     notification is PROMISED to bring a root-sheltered watch back (measured on the rig, cases
@@ -376,9 +441,9 @@ constexpr std::chrono::milliseconds kRegBackendRetryCap{300'000};
 /// (watch_incarnation's rebind) and the backend retry keep the same RegWatch and its stamps.
 constexpr std::chrono::milliseconds kRegWarnHoldOff{std::chrono::hours{1}};
 /// The number of per-watch warning kinds (SweepWork::StagedWarn::Kind): one hold-off stamp and one
-/// `warned_ever` bit each. An eighth kind must extend the mapping table (warn_index), which
+/// `warned_ever` bit each. A seventh kind must extend the mapping table (warn_index), which
 /// static_asserts it, and may not pass 8 (the bitmask is a uint8_t).
-constexpr std::size_t kWarnKinds = 7;
+constexpr std::size_t kWarnKinds = 6;
 static_assert(kWarnKinds <= 8, "warned_ever is a std::uint8_t bitmask");
 constexpr std::size_t kProbeLaneCap = 16; ///< concurrent detached probe workers
 /// Concurrent detached VERIFICATION workers (periodic path checks and chain event verifications):
@@ -720,6 +785,36 @@ enum class ProbeState : std::uint8_t {
     Deferred, ///< a probe will be relaunched at next_retry_at (`armed` can stay true, see RegWatch)
 };
 
+// The watch's handles live in two reference-counted sets (#9604). Each is filled once on the probe
+// worker and never edited after it is published: the watch holds one reference, a held check or a
+// verification worker may hold another, and a replacement swaps the whole set. The handles close
+// when the last reference drops, which is never under mu_. A registration call on a held handle is
+// the one use of a published set, and it changes no member.
+
+/// The target's (or, for an Ancestor watch, the shelter's) notify handle and the event it signals.
+/// Declaration order is the destruction-order pin: the key closes first, then the event.
+struct TargetSet {
+    detail::EventHandle event;
+    RegKeyHandle key;
+};
+
+/// One armed ancestor node. Its one handle carries TWO registrations with the same filter and
+/// subtree flag: first on `fired` (this node's own event), then on the chain's shared event. The
+/// shared event wakes the sweeper; a zero-timeout poll of `fired` names the node that changed, so
+/// a held check registers again only on nodes whose registrations completed (a second call while
+/// one is pending adds a wait that is released only when the handle closes).
+struct ChainNode {
+    detail::EventHandle fired; ///< declared first: destroyed after the key that signals it
+    RegKeyHandle key;          ///< never a predefined root
+};
+
+/// An installed ancestor chain: the shared event and the armed nodes, c1 first.
+struct ChainSet {
+    detail::EventHandle
+        event; ///< the one auto-reset event every node's second registration signals
+    std::vector<std::shared_ptr<ChainNode>> nodes; ///< destroyed before `event`
+};
+
 /// What one detached probe produced. Every OS resource it opened is owned here
 /// (RAII), so a discarded result closes itself on whichever thread drops it -
 /// never under mu_ by construction of the call sites. `core` is declared FIRST
@@ -728,33 +823,43 @@ enum class ProbeState : std::uint8_t {
 struct ProbeResult {
     std::shared_ptr<PoolCore> core;
     TpWaitHandle wait; ///< created (never armed) only for an initial establishment
-    detail::EventHandle event; ///< the per-probe auto-reset event the notify is bound to
+    detail::EventHandle event; ///< the per-probe auto-reset event the notify is bound to; empty
+                               ///< for a verification, which registers none (#9604)
     RegKeyHandle key;          ///< target (Target mode) or nearest ancestor (Ancestor mode); null
-                               ///< only for a verification's root outcome (see probe_once)
+                               ///< only for a verification's root outcome (see probe_once). A
+                               ///< notification is registered on it only when `armed`
+    /// `event` and `key` of an ARMED result, moved here by operator() as the set the commit
+    /// installs; null for every verification, which keeps its handle in `key` until disposal.
+    std::shared_ptr<TargetSet> target;
     /// The ancestor event chain this probe armed (#7877 R3 PR-A), written only by arm_chain and
-    /// only for a job built with `want_chain`; empty otherwise. DECLARATION ORDER IS THE
-    /// DESTRUCTION-ORDER PIN: the members run in reverse, so the node keys close first, then the
-    /// chain event, then the (never armed) chain wait, then the target's own key, event and wait,
-    /// and `core` last (a TP_WAIT must be closed before its pool; keys before the event they
-    /// signal, so a retired registration signals an event nobody waits on).
-    TpWaitHandle chain_wait;         ///< created never armed, only when `create_chain_wait`
-    detail::EventHandle chain_event; ///< the one auto-reset event every node registration signals
-    std::vector<RegKeyHandle>
-        chain_keys; ///< the armed ancestor nodes, c1 first, never a predefined root
+    /// only for a job built with `want_chain`; null otherwise (and for a root-held or too-deep
+    /// result). DECLARATION ORDER IS THE DESTRUCTION-ORDER PIN: the members run in reverse, so the
+    /// chain set closes first (its node keys, then its events), then the (never armed) chain wait,
+    /// then the target's own handles and wait, and `core` last (a TP_WAIT must be closed before
+    /// its pool; keys before the event they signal, so a retired registration signals an event
+    /// nobody waits on).
+    TpWaitHandle chain_wait; ///< created never armed, only when `create_chain_wait`
+    std::shared_ptr<ChainSet> chain_set;
     WatchMode mode{WatchMode::Target};
     bool ok{false};
     DWORD err{0};
     const char* stage{""}; ///< which step failed, for the log / fault reason
+    /// True when a change notification is registered on `key` against `event`. Written only by
+    /// probe_once, directly after a successful RegNotifyChangeKeyValue, so it is false for every
+    /// verification result (a verification opens, reads the name and closes; #9604). commit_locked
+    /// refuses a result without it: installing an unarmed handle would leave the watch deaf.
+    bool armed{false};
     /// Canonical names (#7877 item 31, R1), captured on the worker after the fresh step
     /// whatever its outcome, never under a lock. `key_name` is the fresh key the probe
-    /// armed (captured only when `ok`), `held_name` the watch's HELD handle as seen
-    /// through the duplicate the job was given (captured on every exit path that returns a
-    /// result, including a failed fresh open; a `probe_hook` throw unwinds before any
-    /// capture and yields no result, so the verdict is then undecided). `*_status` is the raw
+    /// opened (captured only when `ok`), `held_name` the watch's HELD handle, read through
+    /// the job's reference to the watch's target set (captured on every exit path that returns
+    /// a result, including a failed fresh open; a `probe_hook` throw unwinds before any
+    /// capture and yields no result, so the verdict is then undecided). A held check
+    /// (HeldVerifyJob) fills the held fields only. `*_status` is the raw
     /// NTSTATUS (0 = the name is valid; on any other value the name is empty), `*_queried`
     /// says a query was attempted at all.
-    /// `held_queried` is false for an establishment, a re-arm, a root-key (empty subkey)
-    /// watch and a failed DuplicateHandle. Plain strings, nothrow-moved like the handles.
+    /// `held_queried` is false for an establishment, a re-arm and a root-key (empty subkey)
+    /// watch. Plain strings, nothrow-moved like the handles.
     std::wstring key_name;
     LONG key_name_status{0};
     bool key_name_queried{false};
@@ -770,7 +875,8 @@ struct ProbeResult {
     /// instead (defer_commit_unconfirmed_locked). Never set for a verification job (its
     /// result is judged) nor when the check was off at launch (no second read is made then).
     /// A verification result that a concurrent fire converted into the re-arm carries no
-    /// confirmation either; resolve_probe_locked retries that one instead of committing it.
+    /// confirmation and no notification; resolve_probe_locked retries that one instead of
+    /// committing it.
     bool commit_unconfirmed{false};
     /// Ancestor-walk evidence (#7877 item 33, Registry R2; written for EVERY probe, read only by
     /// the commit and the verification verdict): `walk_refused` counts the ancestor opens of the
@@ -788,22 +894,28 @@ struct ProbeResult {
     /// recorded, `off` when none (the install derives complete, root and no_wait from it, 6.2).
     std::uint8_t held_components{0};
     std::uint64_t chain_armed_mask{0}; ///< bit k-1 set: node k (c1 = node 1) is armed
-    std::uint8_t chain_nodes{0};       ///< the number of armed nodes (== chain_keys.size())
+    std::uint8_t chain_nodes{0};       ///< the number of armed nodes (== chain_set->nodes.size())
     registry_chain::ChainResult chain_result{registry_chain::ChainResult::NotAttempted};
     registry_chain::ChainCause chain_cause{registry_chain::ChainCause::off};
     /// The Win32 status of the first degrade. The chain_observable refinement at the end of the arm
     /// replaces `chain_cause`, but not this code (it stays that of the first degrade, or 0).
     DWORD chain_err{0};
+    /// A held check's answer (written only by HeldVerifyJob): bit i = the i-th node of the chain
+    /// set. `held_fired` are the nodes whose own event was signalled, `held_registered` those of
+    /// them registered again on both events.
+    std::uint64_t held_fired{0};
+    std::uint64_t held_registered{0};
 };
 static_assert(std::is_nothrow_move_constructible_v<ProbeResult>);
 
 /// True when `r` is a result whose name a commit would record and whose name is worth a second
 /// read: a Target result of a non-root watch whose first name read succeeded. (An Ancestor
 /// commit is not confirmed: the name of a shelter guards nothing against a rename-and-recreate of
-/// the TARGET, and a verification re-commit of one (A1, A4) takes no second by-path open, one more
-/// open on the sibling-churn path and one more audit event on an audited key. A poisoned name is
-/// caught by a later completed verification, with no wall-clock bound. A failed first read
-/// records nothing to confirm.)
+/// the TARGET, and confirming one would take a second by-path open, one more open on the
+/// sibling-churn path and one more audit event on an audited key. A poisoned name is caught by a
+/// later completed verification, with no wall-clock bound. A failed first read records nothing to
+/// confirm.) resolve_probe_locked also asks it of a fire-converted verification's result, only to
+/// decide whether that retry counts as a confirmation retry.
 [[nodiscard]] bool name_worth_confirming(const ProbeResult& r, bool non_root) noexcept {
     return non_root && r.ok && r.mode == WatchMode::Target && r.key_name_queried &&
            r.key_name_status == 0;
@@ -818,24 +930,49 @@ using ProbeHook = std::function<void(std::string_view subkey)>;
 /// Test seam: see RegistryMechanismTestControls::name_hook.
 using NameHook = decltype(RegistryMechanismTestControls::name_hook);
 
+/// One name query on a worker: the test hook (if any), then the real query, all inside try/catch.
+/// A capture failure is a status with an empty name, never a failed establishment and never
+/// WorkerThrew. The hook runs IMMEDIATELY before the query so a test can land a rename between an
+/// open (or a re-registration) and the query.
+void capture_key_name(const NameHook* hook, const std::string& subkey, HKEY key, bool held,
+                      std::wstring& name, LONG& status, bool& queried) noexcept {
+    queried = true;
+    name.clear();
+    status = kStatusNoMemory; // what a throw below leaves behind
+    try {
+        if (hook && *hook) {
+            if (auto injected = (*hook)(subkey, held)) {
+                status = static_cast<LONG>(injected->first);
+                if (status == 0)
+                    name = std::move(injected->second);
+                return;
+            }
+        }
+        status = query_key_name_w(key, name);
+    } catch (...) {
+        status = kStatusNoMemory;
+        name.clear();
+    }
+}
+
 /// The detached probe: reconcile()'s old body minus the final SetThreadpoolWait,
-/// run on a counted worker off every lock. Owns its own auto-reset event, and
-/// for an initial establishment also creates the (unarmed) TP_WAIT - so nothing
+/// run on a counted worker off every lock. An arming probe owns its own
+/// auto-reset event (a verification creates no target event), and an initial
+/// establishment also creates the (unarmed) TP_WAIT - so nothing
 /// that can block, and no allocation of a pool object, happens on the control
 /// path. `wait_ctx` is an opaque RegWatch* handed to CreateThreadpoolWait and
 /// NEVER dereferenced here (the watch may already be retired by the time this
 /// runs; an uncommitted wait is never armed, so that context is never used).
 ///
-/// `held_dup` (#7877 item 31, R1) is a DUPLICATE of the watch's held notify handle,
-/// handed to a VERIFICATION job only (null for an establishment, a re-arm, a root-key
-/// watch, or a failed DuplicateHandle). It has exactly one owner at a time: the sweeper
-/// takes it under mu_ and moves it in (after the job is staged), and operator() moves it
-/// into a local FIRST, so every exit of the call - a return or an exception, including a
-/// probe_hook throw that unwinds before any query - closes it on the worker, off every
-/// lock, inside the F3-counted call. A job that is never launched hands it to
-/// SweepWork::old_keys (reconcile_probe_launches_locked); a refused launch hands the job
-/// back to run_off_lock, which drops it off-lock. Nothing off-lock ever touches the
-/// watch's own `open_key` value, which is what makes a recycled handle value harmless.
+/// `held_target` (#7877 item 31, R1; #9604) is a second reference to the watch's target set,
+/// handed to a by-path VERIFICATION job only (null for an establishment, a re-arm, or a watch
+/// with no held name to read). The sweeper copies it under mu_ and operator() moves it into a
+/// local FIRST, so every exit of the call - a return or an exception, including a probe_hook
+/// throw that unwinds before any query - drops it on the worker, off every lock, inside the
+/// F3-counted call. A job that is never launched hands it to SweepWork::old_targets
+/// (reconcile_probe_launches_locked); a refused launch hands the job back to run_off_lock,
+/// which drops it off-lock. The reference keeps the handle open while the worker reads it, so
+/// a watch retired or re-armed meanwhile cannot leave the worker with a recycled handle value.
 struct ProbeJob {
     HKEY root{nullptr};
     std::wstring subkey_w; ///< pre-widened on the launching thread
@@ -846,7 +983,7 @@ struct ProbeJob {
     std::shared_ptr<const ProbeHook> hook; ///< test seam; may be null
     std::chrono::milliseconds traversal_budget{kRegProbeTraversalBudget};
     std::shared_ptr<const NameHook> name_hook; ///< test seam; may be null
-    RegKeyHandle held_dup;                     ///< see the struct doc; null unless verifying
+    std::shared_ptr<const TargetSet> held_target; ///< see the struct doc; null unless verifying
     /// Run the commit-capture confirmation (confirm_fresh_name): the path-verification check
     /// was ON when this job was launched (`path_verify_interval() > 0`) and the job is not a
     /// verification (`!w.verify_probe`). Fixed at launch under mu_, so a test that raises the
@@ -855,9 +992,12 @@ struct ProbeJob {
     /// open, an audit event on a SACL'd key) is not made: the cost of a default agent stays
     /// one NtQueryKey on the already-open handle per establishment or re-arm.
     bool confirm_commit{false};
-    /// This job is a periodic verification (`w.verify_probe` at launch), with or without its
-    /// duplicate (a failed DuplicateHandle leaves a verification without one). A verification
-    /// is judged, never committed, so it never runs the confirming read.
+    /// This job is a path verification (`w.verify_probe` at launch), periodic or event, with or
+    /// without a held reference (a root-held shelter has none). A
+    /// verification is judged, never committed: it registers no notification on the target or
+    /// shelter handle it opens (probe_once; that handle's first registration is what writes a
+    /// Security-log event under Registry auditing, #9604) and it never runs the confirming read.
+    /// The ancestor chain nodes of a job built with `want_chain` are still registered.
     bool is_verification{false};
     /// The ancestor event chain (#7877 R3 PR-A), the LAST four members, in this order: positional
     /// brace-initialised at the three construction sites, where an omitted trailing member would
@@ -890,7 +1030,8 @@ struct ProbeJob {
     /// successful probe_once of a job built with `want_chain`. For a key of K components it opens
     /// each CONFIGURED prefix c1 .. c(K-1) (the ancestors of the held key; the held key's own
     /// handle already carries the NAME filter) and registers a non-recursive NAME-only
-    /// notification on the ONE chain event, node 1 first. A node that cannot be opened or
+    /// notification twice on the node's one handle, on the node's own event and then on the ONE
+    /// chain event (ChainNode says why), node 1 first. A node that cannot be opened or
     /// registered is unarmed with a cause and the walk goes on; nothing here ever fails the probe:
     /// `ok`, `err`, `stage` and `key` are decided before this runs and are not touched (the
     /// lexical gate pins that), every failure is a degrade, and the catch-all makes the whole body
@@ -928,7 +1069,8 @@ struct ProbeJob {
                 degrade(registry_chain::ChainCause::exhausted, static_cast<DWORD>(*inj));
                 return;
             }
-            r.chain_keys.reserve(last); // after this a per-node push_back cannot throw
+            r.chain_set = std::make_shared<ChainSet>();
+            r.chain_set->nodes.reserve(last); // after this a per-node push_back cannot throw
             if (last == 0)
                 return; // a one-component key has no ancestor: a complete chain of no node needs
                         // no event and no wait (the install adopts an empty chain)
@@ -936,8 +1078,8 @@ struct ProbeJob {
                 degrade(registry_chain::ChainCause::exhausted, static_cast<DWORD>(*inj));
                 return;
             }
-            r.chain_event.reset(::CreateEventW(nullptr, FALSE, FALSE, nullptr)); // auto-reset
-            if (!r.chain_event) {
+            r.chain_set->event.reset(::CreateEventW(nullptr, FALSE, FALSE, nullptr)); // auto-reset
+            if (!r.chain_set->event) {
                 degrade(registry_chain::ChainCause::exhausted, ::GetLastError());
                 return;
             }
@@ -1005,13 +1147,29 @@ struct ProbeJob {
                     degrade(registry_chain::ChainCause::denied, ERROR_INVALID_HANDLE);
                     continue; // reset() never closes a predefined handle
                 }
+                auto armed = std::make_shared<ChainNode>(); // a throw: the catch below degrades
+                armed->fired.reset(::CreateEventW(nullptr, FALSE, FALSE, nullptr)); // auto-reset
+                if (!armed->fired) {
+                    degrade(registry_chain::ChainCause::exhausted, ::GetLastError());
+                    cut_short = true;
+                    break;
+                }
+                armed->key = std::move(node);
                 LONG nrc = ERROR_SUCCESS;
-                if (const auto inj = chain_inject(RegistryChainStage::notify, k))
+                if (const auto inj = chain_inject(RegistryChainStage::notify, k)) {
                     nrc = static_cast<LONG>(*inj); // injected: no real registration
-                else
-                    nrc = ::RegNotifyChangeKeyValue(
-                        node.get(), FALSE, REG_NOTIFY_CHANGE_NAME | REG_NOTIFY_THREAD_AGNOSTIC,
-                        r.chain_event.get(), TRUE /*async*/);
+                } else {
+                    // The node's own event FIRST, then the shared one (ChainNode).
+                    nrc = ::RegNotifyChangeKeyValue(armed->key.get(), FALSE,
+                                                    REG_NOTIFY_CHANGE_NAME |
+                                                        REG_NOTIFY_THREAD_AGNOSTIC,
+                                                    armed->fired.get(), TRUE /*async*/);
+                    if (nrc == ERROR_SUCCESS)
+                        nrc = ::RegNotifyChangeKeyValue(armed->key.get(), FALSE,
+                                                        REG_NOTIFY_CHANGE_NAME |
+                                                            REG_NOTIFY_THREAD_AGNOSTIC,
+                                                        r.chain_set->event.get(), TRUE /*async*/);
+                }
                 if (nrc != ERROR_SUCCESS) { // the node closes again, never kept
                     const bool resources =
                         nrc == ERROR_NO_SYSTEM_RESOURCES || nrc == ERROR_NOT_ENOUGH_MEMORY;
@@ -1024,10 +1182,10 @@ struct ProbeJob {
                     }
                     continue;
                 }
-                r.chain_keys.push_back(std::move(node)); // reserved above: cannot throw
+                r.chain_set->nodes.push_back(std::move(armed)); // reserved above: cannot throw
                 r.chain_armed_mask |= std::uint64_t{1} << (k - 1);
             }
-            r.chain_nodes = static_cast<std::uint8_t>(r.chain_keys.size());
+            r.chain_nodes = static_cast<std::uint8_t>(r.chain_set->nodes.size());
             if (!cut_short) {
                 // A node with no armed neighbour above it is invisible to the chain: name it.
                 const auto obs = registry_chain::chain_observable(r.chain_armed_mask, last);
@@ -1035,7 +1193,8 @@ struct ProbeJob {
                     r.chain_cause = obs.cause;
             }
         } catch (...) { // bad_alloc, a throwing hook: some nodes may be armed, the rest are not
-            r.chain_nodes = static_cast<std::uint8_t>(r.chain_keys.size());
+            r.chain_nodes = r.chain_set ? static_cast<std::uint8_t>(r.chain_set->nodes.size())
+                                        : std::uint8_t{0};
             // A throw is a degrade like any other: the FIRST cause recorded stays, with its own
             // status. A wait that could not be created (no_wait) followed by a throw at the path
             // copy keeps no_wait and its error code; only an arm with no cause yet becomes
@@ -1045,7 +1204,7 @@ struct ProbeJob {
     }
 
     ProbeResult operator()() {
-        RegKeyHandle dup = std::move(held_dup); // FIRST: every exit below closes it, here
+        const auto held = std::move(held_target); // FIRST: every exit below drops it, here
         ProbeResult r;
         r.core = core;
         probe_once(r); // the body below: nine early returns, each leaving `r` as it stood
@@ -1064,15 +1223,25 @@ struct ProbeJob {
         if (r.ok && r.key)
             capture_name(r.key.get(), /*held=*/false, r.key_name, r.key_name_status,
                          r.key_name_queried);
-        if (dup)
-            capture_name(dup.get(), /*held=*/true, r.held_name, r.held_name_status, r.held_queried);
+        if (held)
+            capture_name(held->key.get(), /*held=*/true, r.held_name, r.held_name_status,
+                         r.held_queried);
         // A result that may be COMMITTED (not a judged verification) names the key the watch
         // will hold for its life, so, with the check on, the name just read must be right.
         // See confirm_fresh_name. With the check off (or for a verification, with or without
-        // its duplicate) this read is not made.
-        if (confirm_commit && !is_verification && !dup && name_worth_confirming(r, !subkey.empty()))
+        // a held reference) this read is not made.
+        if (confirm_commit && !is_verification && !held &&
+            name_worth_confirming(r, !subkey.empty()))
             r.commit_unconfirmed = !confirm_fresh_name(r.key_name);
-        return r; // `dup` closes here, on the worker
+        // An armed result's handle and event become the set the commit installs, allocated here
+        // so that nothing is allocated under mu_ for it. A throw leaves `r` owning both.
+        if (r.armed) {
+            auto set = std::make_shared<TargetSet>();
+            set->event = std::move(r.event);
+            set->key = std::move(r.key);
+            r.target = std::move(set);
+        }
+        return r; // `held` drops here, on the worker
     }
 
     /// The commit-capture confirmation (#7877 item 31, R1). The fresh handle was opened and
@@ -1116,41 +1285,29 @@ struct ProbeJob {
         }
     }
 
-    /// The hook (if any), then the real query, all inside try/catch: a capture failure
-    /// is a status with an empty name, never a failed establishment and never
-    /// WorkerThrew. The hook runs IMMEDIATELY before the query so a test can land a
-    /// rename between the fresh open and the fresh-name query.
+    /// capture_key_name with this job's hook and subkey.
     void capture_name(HKEY key, bool held, std::wstring& name, LONG& status,
                       bool& queried) const noexcept {
-        queried = true;
-        name.clear();
-        status = kStatusNoMemory; // what a throw below leaves behind
-        try {
-            if (name_hook && *name_hook) {
-                if (auto injected = (*name_hook)(subkey, held)) {
-                    status = static_cast<LONG>(injected->first);
-                    if (status == 0)
-                        name = std::move(injected->second);
-                    return;
-                }
-            }
-            status = query_key_name_w(key, name);
-        } catch (...) {
-            status = kStatusNoMemory;
-            name.clear();
-        }
+        capture_key_name(name_hook.get(), subkey, key, held, name, status, queried);
     }
 
     /// Today's probe body (the original operator()), unchanged apart from taking `r`.
     void probe_once(ProbeResult& r) {
         if (hook && *hook)
             (*hook)(subkey); // test seam: may park (a "hung hive") or throw
-        r.event.reset(::CreateEventW(nullptr, FALSE, FALSE, nullptr)); // auto-reset
-        if (!r.event) {
-            r.err = ::GetLastError();
-            r.stage = "CreateEventW";
-            return;
+        // A verification registers nothing (#9604), so it has no use for a target event: only an
+        // arming probe creates one. An unarmed result never reaches the target install
+        // (commit_locked refuses it before it reads `event`).
+        if (!is_verification) {
+            r.event.reset(::CreateEventW(nullptr, FALSE, FALSE, nullptr)); // auto-reset
+            if (!r.event) {
+                r.err = ::GetLastError();
+                r.stage = "CreateEventW";
+                return;
+            }
         }
+        // A verification is launched only for a committed watch, which holds its wait already,
+        // so `create_wait` is false for it.
         if (create_wait) {
             r.wait.reset(::CreateThreadpoolWait(&reg_on_wait_cb, wait_ctx, &core->env));
             if (!r.wait) {
@@ -1169,21 +1326,27 @@ struct ProbeJob {
         const LONG trc = ::RegOpenKeyExW(root, subkey_w.c_str(), 0, KEY_NOTIFY, &h);
         if (trc == ERROR_SUCCESS) {
             r.key.reset(h);
-            const LONG nrc = ::RegNotifyChangeKeyValue(r.key.get(), FALSE,
-                                                       kNotifyFilter | REG_NOTIFY_THREAD_AGNOSTIC,
-                                                       r.event.get(), TRUE /*async*/);
-            if (nrc == ERROR_SUCCESS) {
-                r.mode = WatchMode::Target;
-                r.ok = true;
-                r.held_components = registry_chain::held_components(subkey_w); // the wide count
-                return;
+            // A verification registers nothing (#9604): the handle is read for its name and
+            // closed. A key that would refuse a notification is therefore seen only by the next
+            // job that arms it, not by a verification.
+            if (!is_verification) {
+                const LONG nrc = ::RegNotifyChangeKeyValue(
+                    r.key.get(), FALSE, kNotifyFilter | REG_NOTIFY_THREAD_AGNOSTIC, r.event.get(),
+                    TRUE /*async*/);
+                if (nrc != ERROR_SUCCESS) {
+                    // The key EXISTS and refused a notify: that is a backend failure to be
+                    // reported and retried, never a fall-back to the ancestor watch (which
+                    // would leave an existing key silently unobserved - UP-2).
+                    r.key.reset();
+                    r.err = static_cast<DWORD>(nrc);
+                    r.stage = "RegNotifyChangeKeyValue(target)";
+                    return;
+                }
+                r.armed = true;
             }
-            // The key EXISTS and refused a notify: that is a backend failure to be
-            // reported and retried, never a fall-back to the ancestor watch (which
-            // would leave an existing key silently unobserved - UP-2).
-            r.key.reset();
-            r.err = static_cast<DWORD>(nrc);
-            r.stage = "RegNotifyChangeKeyValue(target)";
+            r.mode = WatchMode::Target;
+            r.ok = true;
+            r.held_components = registry_chain::held_components(subkey_w); // the wide count
             return;
         }
         if (trc != ERROR_FILE_NOT_FOUND && trc != ERROR_PATH_NOT_FOUND) {
@@ -1243,21 +1406,24 @@ struct ProbeJob {
             }
             if (rc == ERROR_SUCCESS) {
                 r.key.reset(a);
-                const LONG nrc = ::RegNotifyChangeKeyValue(
-                    r.key.get(), FALSE, REG_NOTIFY_CHANGE_NAME | REG_NOTIFY_THREAD_AGNOSTIC,
-                    r.event.get(), TRUE /*async*/);
-                if (nrc == ERROR_SUCCESS) {
-                    r.mode = WatchMode::Ancestor;
-                    r.ok = true;
-                    r.walk_reached_root = p.empty();
-                    // The shelter's component count, on the narrow path the walk is at (`wp` is
-                    // local to the else branch above): zero when sheltered on the hive root.
-                    r.held_components = registry_chain::held_components(p);
-                    return;
+                if (!is_verification) { // as for the target: a verification registers nothing
+                    const LONG nrc = ::RegNotifyChangeKeyValue(
+                        r.key.get(), FALSE, REG_NOTIFY_CHANGE_NAME | REG_NOTIFY_THREAD_AGNOSTIC,
+                        r.event.get(), TRUE /*async*/);
+                    if (nrc != ERROR_SUCCESS) {
+                        r.key.reset();
+                        r.err = static_cast<DWORD>(nrc);
+                        r.stage = "RegNotifyChangeKeyValue(ancestor)";
+                        return;
+                    }
+                    r.armed = true;
                 }
-                r.key.reset();
-                r.err = static_cast<DWORD>(nrc);
-                r.stage = "RegNotifyChangeKeyValue(ancestor)";
+                r.mode = WatchMode::Ancestor;
+                r.ok = true;
+                r.walk_reached_root = p.empty();
+                // The shelter's component count, on the narrow path the walk is at (`wp` is
+                // local to the else branch above): zero when sheltered on the hive root.
+                r.held_components = registry_chain::held_components(p);
                 return;
             }
             // Evidence only (no behaviour change): an ancestor that EXISTS but refused the open
@@ -1269,7 +1435,7 @@ struct ProbeJob {
             // verification reproducing the same refusals is decided (A6c), never a strike.
             // A NEW refusal below a working shelter is judged by the verdict table
             // (spark_registry_verdict.hpp, Held::Readable x FAc): a deeper shelter reached
-            // through it (FreshDeeper) is re-committed (RecommitDeeper, surfaced by the
+            // through it (FreshDeeper) gets a re-arm (RecommitDeeper, surfaced by the
             // ShelterConstrained warn and counter, not a strike); the same shelter with the
             // refusals already known (Equal + shelter_constrained) is SteadyConstrained; the
             // same shelter with a refusal that was not known at commit, and every other
@@ -1285,6 +1451,73 @@ struct ProbeJob {
 };
 static_assert(std::is_nothrow_move_constructible_v<ProbeJob>);
 
+/// The held check (#9604): an event verification answered on the handles the watch already holds.
+/// It registers again the chain nodes whose registrations completed, then reads the held target's
+/// name once. It opens nothing, closes nothing while the watch still holds the sets, and takes no
+/// duplicate. It never sees a RegWatch: it holds a reference to each set, so the handles stay open
+/// for as long as it runs, and it moves both into locals first so they drop on the worker. The
+/// result is a ProbeResult with only the held fields set; resolve_held_locked judges it, and
+/// anything but "same" is followed by the by-path event verification.
+struct HeldVerifyJob {
+    std::shared_ptr<const TargetSet> target;
+    std::shared_ptr<const ChainSet> chain_set; ///< at least one node
+    std::string subkey;                        ///< for the name_hook seam
+    std::shared_ptr<const NameHook> name_hook; ///< test seam; may be null
+    /// Test seam; may be null. Asked at the `notify` stage for each node about to be registered
+    /// again, with the node's position (1 = first): a non-zero answer stands for a refused call.
+    std::shared_ptr<const RegistryChainHook> chain_hook;
+
+    [[nodiscard]] LONG register_again(const ChainNode& node, HANDLE shared,
+                                      std::size_t position) const noexcept {
+        try {
+            if (chain_hook && *chain_hook) {
+                const std::optional<long> code =
+                    (*chain_hook)(RegistryChainStage::notify, position);
+                if (code && *code != 0)
+                    return static_cast<LONG>(*code);
+            }
+        } catch (...) {
+            return ERROR_GEN_FAILURE;
+        }
+        // The same filter, subtree flag and order as arm_chain: the node's own event first.
+        const LONG own = ::RegNotifyChangeKeyValue(
+            node.key.get(), FALSE, REG_NOTIFY_CHANGE_NAME | REG_NOTIFY_THREAD_AGNOSTIC,
+            node.fired.get(), TRUE /*async*/);
+        if (own != ERROR_SUCCESS)
+            return own;
+        return ::RegNotifyChangeKeyValue(node.key.get(), FALSE,
+                                         REG_NOTIFY_CHANGE_NAME | REG_NOTIFY_THREAD_AGNOSTIC,
+                                         shared, TRUE /*async*/);
+    }
+
+    ProbeResult operator()() noexcept {
+        const auto held = std::move(target); // FIRST: both references drop on the worker
+        const auto set = std::move(chain_set);
+        ProbeResult r;
+        // Cleared BEFORE the nodes are polled: a change that lands from here on stays signalled
+        // and wakes the sweeper once the harvest arms the wait again.
+        ::ResetEvent(set->event.get());
+        std::uint64_t fired = 0;
+        for (std::size_t i = 0; i < set->nodes.size(); ++i)
+            if (::WaitForSingleObject(set->nodes[i]->fired.get(), 0) == WAIT_OBJECT_0)
+                fired |= std::uint64_t{1} << i;
+        r.held_fired = registry_chain::held_reregister_mask(fired, set->nodes.size());
+        for (std::size_t i = 0; i < set->nodes.size(); ++i) {
+            const std::uint64_t bit = std::uint64_t{1} << i;
+            if ((r.held_fired & bit) != 0 &&
+                register_again(*set->nodes[i], set->event.get(), i + 1) == ERROR_SUCCESS)
+                r.held_registered |= bit;
+        }
+        // The name is read AFTER the registrations: a change before them is in the name read, a
+        // change after them signals. Not read when the answer is already "not same".
+        if (r.held_fired != 0 && r.held_registered == r.held_fired)
+            capture_key_name(name_hook.get(), subkey, held->key.get(), /*held=*/true, r.held_name,
+                             r.held_name_status, r.held_queried);
+        return r;
+    }
+};
+static_assert(std::is_nothrow_move_constructible_v<HeldVerifyJob>);
+
 /// One watched registry key. Every field is guarded by the mechanism's mu_
 /// EXCEPT that a retired watch (active=false, moved into a DrainJob) is owned
 /// by its drain worker, which touches only the OS handles - and only after the
@@ -1295,20 +1528,25 @@ struct RegWatch {
     std::string subkey;
     std::wstring subkey_w;
     // committed live resources
-    detail::EventHandle event; ///< auto-reset EVENT the live notify signals; `wait` waits on it
-    RegKeyHandle open_key;      ///< target in Target mode, ancestor in Ancestor mode
-    PTP_WAIT wait{nullptr};     ///< armed at least once => drain before destroy
+    /// The live notify handle (target in Target mode, ancestor in Ancestor mode) and the
+    /// auto-reset event it signals, which `wait` waits on. Null until a commit. Replaced only by
+    /// commit_locked and dropped only by drain_watch (or a retire into SweepWork::old_targets).
+    std::shared_ptr<const TargetSet> target;
+    PTP_WAIT wait{nullptr}; ///< armed at least once => drain before destroy
     /// The installed ancestor event chain (#7877 R3 PR-A), written ONLY by install_chain_locked and
-    /// closed only by drain_watch (or a retire into SweepWork::old_chains / old_events). The
-    /// DECLARATION ORDER is the destruction-order pin of the safety net (members run in reverse):
-    /// the node keys close first, then the chain event they signal. The chain wait is a raw
-    /// PTP_WAIT like `wait`, armed only by install_chain_locked and closed only by drain_watch
-    /// AFTER its callbacks drained, before any handle it could still be waiting on is closed.
-    detail::EventHandle chain_event;
-    std::vector<RegKeyHandle> chain_keys; ///< the armed ancestor nodes, c1 first
+    /// dropped only by drain_watch (or a retire into SweepWork::old_chains). The chain wait is a
+    /// raw PTP_WAIT like `wait`, armed by install_chain_locked and again by resolve_held_locked
+    /// (on the installed set's shared event), and closed only by drain_watch AFTER its callbacks
+    /// drained, before the watch drops the set it could still be waiting on.
+    std::shared_ptr<const ChainSet> chain_set;
     PTP_WAIT chain_wait{nullptr};         ///< armed at least once => drain before destroy
     std::uint64_t chain_armed_mask{0};    ///< bit k-1 set: node k is armed
-    std::uint8_t chain_nodes{0};          ///< == chain_keys.size()
+    std::uint8_t chain_nodes{0};          ///< == chain_set->nodes.size()
+    /// The held-key component count the installed chain was ARMED for (the replacing result's
+    /// `held_components`; zero for a root-held depth or before any install). The KEEP tripwire
+    /// measures a kept PARTIAL chain by this, not by `chain_nodes`: a partial chain holds fewer
+    /// nodes than its depth calls for by construction (registry_chain::kept_chain_stale).
+    std::uint8_t chain_armed_held{0};
     /// Why the installed chain is, or is not, complete (`off` until one is installed: no chain by
     /// design, or never installed). Partial is DERIVED: registry_chain::is_partial(chain_cause).
     registry_chain::ChainCause chain_cause{registry_chain::ChainCause::off};
@@ -1340,7 +1578,7 @@ struct RegWatch {
     std::array<Clock::time_point, kWarnKinds> last_warn_at{};
     std::uint8_t warned_ever{0};
     WatchMode mode{WatchMode::Target};
-    /// Canonical NT name of `open_key` (#7877 item 31, R1): the PROBE-TIME name of the
+    /// Canonical NT name of `target`'s key (#7877 item 31, R1): the PROBE-TIME name of the
     /// handle commit_locked() installed (captured on the probe worker, moved here at
     /// commit - not an atomic snapshot taken at commit). Set for a Target and an Ancestor
     /// commit alike (`mode` says which key it names); EMPTY when the capture failed, the watch
@@ -1354,11 +1592,10 @@ struct RegWatch {
     /// the log call throws) and re-armed where the condition it announced ends: a commit that
     /// records a name clears `name_missing_warned`; a verification that decides, and any
     /// accepted commit (#7877 item 32: the episode ends with the old handle), clears
-    /// `undecided_warned`; a duplicate that succeeds clears `dup_failed_warned`. So a blind
+    /// `undecided_warned`. So a blind
     /// watch warns once per blind episode, never once per agent per boot.
     bool name_missing_warned{false};
     bool undecided_warned{false};
-    bool dup_failed_warned{false};
     /// Set when the "commit could not be confirmed" warn was claimed; cleared by the next
     /// ACCEPTED commit (commit_locked), so a watch that keeps failing its confirmation warns
     /// once per episode.
@@ -1405,12 +1642,23 @@ struct RegWatch {
     /// precomputed due time, so a shortened interval takes effect at once).
     /// `verify_probe` marks the outstanding probe as a verification of an
     /// ARMED watch rather than an establishment or a re-arm: its result is
-    /// judged, never committed. Set only with probe Deferred/Pending, cleared
-    /// only at resolution. A fire that consumes the notification while it is
-    /// outstanding leaves it set: resolve_probe_locked() then sees `armed` false
-    /// and commits the probe as the re-arm.
+    /// judged, never committed. Set only with probe Deferred/Pending. Cleared at
+    /// resolution, and earlier when the verification is converted into the re-arm
+    /// before its job runs (on_fire's Deferred arm, and refuse_launch_locked for a
+    /// launch refused after a fire). A fire that consumes the notification while its
+    /// job is Pending leaves it set: resolve_probe_locked() then sees `armed` false,
+    /// so the result is neither judged nor committed (it holds no notification,
+    /// #9604): an ok result is retried as an ordinary re-arm, a failed one takes the
+    /// ordinary backend retry.
     Clock::time_point last_verify_at{};
     bool verify_probe{false};
+    /// The held check (#9604), under mu_. `verify_held`: the verification staged or outstanding is
+    /// a held check, written at every Deferred staging and consumed at resolution.
+    /// `chain_held_barred`: a held check was launched on the installed chain and has not answered
+    /// Same, so its per-node registrations are in an unknown state and event verifications go by
+    /// path until install_chain_locked adopts a new chain.
+    bool verify_held{false};
+    bool chain_held_barred{false};
     /// Undecided-verification strike state (#7877 item 32, Registry R2), under mu_.
     /// `unverifiable_streak` counts consecutive verification RESULTS that could not decide (one
     /// per result); the kRegVerifyUnverifiableFaultStreak-th faults the watch. Reset by a
@@ -1423,7 +1671,7 @@ struct RegWatch {
     /// most once per commit. Both are written at every commit (commit_locked resets the flag)
     /// and both are cleared by a clean decided sample (finish_verify_locked), but only a
     /// commit sets `shelter_constrained` again, so that clear never produces a second warn
-    /// before the next commit; an Ancestor watch that re-commits on sibling churn can log it
+    /// before the next commit; an Ancestor watch that re-arms on a moved shelter can log it
     /// once per commit.
     /// Read only by the Ancestor verdict (#7877 item 33).
     unsigned unverifiable_streak{0};
@@ -1492,11 +1740,11 @@ struct RegWatch {
 /// True when the handle the watch holds is a predefined hive root (HKLM/HKCU/HKCR/HKU): an
 /// empty-subkey watch, or an Ancestor watch sheltered at the root. Measured on the rig
 /// (#7877 R2, RESULTS R item 1): RegOpenKeyExW(root, null or empty) returns the predefined
-/// value itself, DuplicateHandle on it fails with ERROR_INVALID_HANDLE and NtQueryKey answers
-/// STATUS_INVALID_HANDLE, so such a watch has no held name to read and nothing to duplicate.
+/// value itself and NtQueryKey on it answers STATUS_INVALID_HANDLE, so such a watch has no held
+/// name to read.
 /// One pointer compare; the value compared with is the watch's own `root`.
 [[nodiscard]] inline bool held_is_hive_root(const RegWatch& w) noexcept {
-    return w.open_key && w.open_key.get() == w.root;
+    return w.target && w.target->key && w.target->key.get() == w.root;
 }
 
 /// Disarm + drain + close a watch's wait, then close its handles. Blocking
@@ -1516,16 +1764,15 @@ void drain_watch(RegWatch& w) noexcept {
         w.wait = nullptr;
     }
     // The chain: wait first (both callbacks borrow the RegWatch and must be gone before it is
-    // freed), then the node keys, then the event they signal.
+    // freed), then the watch's reference to the set. A worker still holding a reference closes the
+    // handles when it returns.
     if (w.chain_wait) {
         ::WaitForThreadpoolWaitCallbacks(w.chain_wait, TRUE);
         ::CloseThreadpoolWait(w.chain_wait);
         w.chain_wait = nullptr;
     }
-    w.chain_keys.clear();
-    w.chain_event.reset();
-    w.open_key.reset();
-    w.event.reset();
+    w.chain_set.reset();
+    w.target.reset();
 }
 
 RegWatch::~RegWatch() {
@@ -1555,7 +1802,7 @@ struct SweepWork {
     struct ProbeLaunch {
         std::string key;
         std::uint64_t gen{0};
-        std::optional<ProbeJob> job;
+        std::optional<ProbeJob> job; ///< exactly one of `job` and `held_job` is engaged at staging
         DetachedLaunch status{DetachedLaunch::LaunchFailed};
         std::optional<DetachedCall<ProbeResult>> call;
         /// The lane this launch goes to, recorded at staging from RegWatch::verify_probe as
@@ -1572,6 +1819,8 @@ struct SweepWork {
         /// an omitted trailing member would value-initialise to false SILENTLY, and the
         /// consequence is an event verification counted as a periodic one.
         bool event{false};
+        /// A held check (#9604), engaged instead of `job`; an event verification only.
+        std::optional<HeldVerifyJob> held_job{};
     };
     struct Action {
         enum class Kind : std::uint8_t { Fault, Emit } kind{Kind::Emit};
@@ -1621,37 +1870,37 @@ struct SweepWork {
     std::vector<Action> actions; ///< in recorded order - per-watch ordering matters
     std::vector<PendingEstablished> established; ///< staged coverage reports, dispatch-first order
     // discards (destroyed off-lock)
-    std::vector<detail::EventHandle> old_events;
-    std::vector<RegKeyHandle> old_keys;
+    std::vector<std::shared_ptr<const TargetSet>> old_targets;
     /// Retired ancestor chains (#7877 R3 PR-A): ONE entry per visited watch at most (an install
     /// retires the watch's superseded chain, or disposes the result's, never both). DECLARED AFTER
-    /// `old_events` and `old_keys`, so it is destroyed BEFORE them: retired node keys close first,
-    /// then the retired events they signal, signalling events nobody waits on.
-    std::vector<std::vector<RegKeyHandle>> old_chains;
+    /// `old_targets`, so it is destroyed BEFORE them.
+    std::vector<std::shared_ptr<const ChainSet>> old_chains;
     std::vector<ProbeResult> dead_results;
     std::vector<DetachedCall<ProbeResult>> stale_calls;
     std::vector<std::unique_ptr<RegWatch>> dead_watches;
     /// Per-watch diagnostics staged under mu_ and logged off-lock (a formatted log line is an
     /// allocation): a watch with no recorded name (a Target commit that recorded none, or a
     /// verification of such a watch; only while path verification is on), a verification that
-    /// could not decide, a failed DuplicateHandle, a commit that could not be confirmed, and a
+    /// could not decide, a commit that could not be confirmed, and a
     /// shelter installed or verified as constrained (#7877 item 33, ShelterConstrained), an
     /// installed partial ancestor chain (ChainPartial) and owed chain debt that went unlaunched for
-    /// three floors (DebtStarved): seven kinds, each with its own flag and hold-off slot.
-    /// At most THREE are staged per visited watch per pass (a verification visit can stage a
-    /// no-name warn and one of the undecided and constrained warns, a commit a no-name warn, a
-    /// constrained one and a ChainPartial one, and a verification visit that commits likewise;
-    /// every other visit stages at most one; the Idle arm's DebtStarved comes from
-    /// chain_due_locked, once per Idle visit, and an Idle visit stages no other kind), so the
-    /// per-pass reservation of 3 * `cap` entries bounds it; staged inside a try/catch that drops
-    /// the line on an allocation failure (a lost diagnostic, never a failed pass).
+    /// three floors (DebtStarved): six kinds, each with its own flag and hold-off slot.
+    /// The per-pass reservation is 3 * `cap` entries, three per visited watch: a verification
+    /// visit can stage a no-name warn, one of the undecided and constrained warns and a
+    /// ChainPartial one; a commit a no-name warn, a constrained one and a ChainPartial one;
+    /// every other visit stages at most one (the Idle arm's DebtStarved comes from
+    /// chain_due_locked, once per Idle visit, and an Idle visit stages no other kind). By code
+    /// reading (not tested) one corner stages four: an event verification of an unnamed
+    /// Ancestor watch that reads SteadyConstrained is converted into a strike, so both the
+    /// constrained and the undecided warns are staged beside the other two. The push is inside a
+    /// try/catch that drops the line on an allocation failure (a lost diagnostic, never a failed
+    /// pass).
     /// `watch` and `serial` are the identity the claim re-checks under mu_ (the pointer is
     /// compared, never dereferenced; the serial is what makes a reused address distinct).
     struct StagedWarn {
         enum class Kind : std::uint8_t {
             NameMissing,
             Undecided,
-            DupFailed,
             CommitUnconfirmed,
             ShelterConstrained, ///< an ancestor of the path refused the walk's open (code = Win32)
             ChainPartial, ///< the installed ancestor chain is partial (#7877 R3 PR-A; `what` names the cause)
@@ -1659,7 +1908,7 @@ struct SweepWork {
         } kind{Kind::NameMissing};
         std::string key;
         LONG code{0};            ///< an NTSTATUS, or a Win32 error when `win32`; 0 = none
-        bool win32{false};       ///< `code` is a Win32 error (a refused open, a duplicate)
+        bool win32{false};       ///< `code` is a Win32 error (a refused open)
         const char* what{""};    ///< static text naming the step the code belongs to
         const RegWatch* watch{nullptr};
         std::uint64_t serial{0}; ///< RegWatch::serial of the watch the line was staged for
@@ -1679,7 +1928,7 @@ struct SweepWork {
 
 /// The slot of a warn kind in the hold-off tables (RegWatch::last_warn_at, the `warned_ever`
 /// bit). The static_asserts below are the guard that ties the table to the enum and to the public
-/// StagedWarnKind (an eighth kind fails them until it is given a slot); the switch itself is not
+/// StagedWarnKind (a seventh kind fails them until it is given a slot); the switch itself is not
 /// one: MSVC does not warn about an unhandled enumerator (C4061/C4062 are off). Nothing in this
 /// file forms a kind from an integer, so control never leaves the switch: the closing
 /// `std::unreachable()` says so, the same closing statement as guardian_backend.hpp's two enum
@@ -1690,16 +1939,14 @@ struct SweepWork {
         return 0;
     case SweepWork::StagedWarn::Kind::Undecided:
         return 1;
-    case SweepWork::StagedWarn::Kind::DupFailed:
-        return 2;
     case SweepWork::StagedWarn::Kind::CommitUnconfirmed:
-        return 3;
+        return 2;
     case SweepWork::StagedWarn::Kind::ShelterConstrained:
-        return 4;
+        return 3;
     case SweepWork::StagedWarn::Kind::ChainPartial:
-        return 5;
+        return 4;
     case SweepWork::StagedWarn::Kind::DebtStarved:
-        return 6;
+        return 5;
     }
     std::unreachable();
 }
@@ -1711,8 +1958,6 @@ static_assert(warn_index(SweepWork::StagedWarn::Kind::NameMissing) ==
                       static_cast<std::size_t>(StagedWarnKind::NameMissing) &&
                   warn_index(SweepWork::StagedWarn::Kind::Undecided) ==
                       static_cast<std::size_t>(StagedWarnKind::Undecided) &&
-                  warn_index(SweepWork::StagedWarn::Kind::DupFailed) ==
-                      static_cast<std::size_t>(StagedWarnKind::DupFailed) &&
                   warn_index(SweepWork::StagedWarn::Kind::CommitUnconfirmed) ==
                       static_cast<std::size_t>(StagedWarnKind::CommitUnconfirmed) &&
                   warn_index(SweepWork::StagedWarn::Kind::ShelterConstrained) ==
@@ -1909,7 +2154,7 @@ public:
             // the chain is wanted; its root and subkey are set above).
             const bool chain_wanted = want_chain_locked(*uw, /*verification=*/false);
             job.emplace(ProbeJob{root, std::move(subkey_w), rp->key, core_, w, /*create_wait=*/true,
-                                 probe_hook_, traversal_budget(), name_hook_, RegKeyHandle{},
+                                 probe_hook_, traversal_budget(), name_hook_, nullptr,
                                  /*confirm_commit=*/path_verify_interval().count() > 0,
                                  /*is_verification=*/false, // a new watch has no verification
                                  /*want_chain=*/chain_wanted,
@@ -1940,11 +2185,10 @@ public:
         discards.stale_calls.reserve(1);
         discards.dead_results.reserve(1);
         discards.dead_watches.reserve(1);
-        // A commit retires at most one target event and one chain event, and one chain (the chain
-        // install pushes into these: on a first establishment it pushes an EMPTY chain vector,
-        // since it moves `w.chain_keys` unconditionally, and no event; the reservation is made so a
-        // push can never allocate under mu_).
-        discards.old_events.reserve(2);
+        // A commit retires at most one target set and one chain set (the commit and its chain
+        // install push into these; the reservation is made so a push can never allocate under
+        // mu_).
+        discards.old_targets.reserve(1);
         discards.old_chains.reserve(1);
         discards.warns.reserve(3); // three per call at most (a commit's warns; never logged here)
         {
@@ -2028,9 +2272,12 @@ public:
         // commit recorded no name is announced at its first verification (resolve_verify_locked
         // stages the no-name warn again). A ChainPartial warn staged here (the establishment's own
         // install was partial) is destroyed unread the same way, but it is re-staged only when a
-        // LATER install is again partial: the periodic verification of a partial-chain watch
-        // re-arms the chain (periodic_wants_chain), so a persistent partial chain is logged at the
-        // first such verification, and one that has become complete by then is never logged.
+        // LATER install is again partial: the first periodic verification of a partial-chain watch
+        // whose warn has not been claimed re-arms the chain (periodic_wants_chain), so a persistent
+        // partial chain is logged at that verification, and one that has become complete by then is
+        // never logged. A permanent partial cause is repaired by a periodic check only that once
+        // while the warn is unclaimed (a refused claim, within the hold-off, or a dropped staged
+        // line leaves it unclaimed, so such a watch repairs at every check until a claim succeeds).
         // `discards` destroyed here, with mu_ released.
         if (error)
             return std::unexpected(std::move(*error));
@@ -2239,7 +2486,7 @@ public:
         if (c.verify_lane_cap)
             verify_lane_.set_cap_for_test(c.verify_lane_cap);
         // Assigned on every control call (sticky until a later call clears it), like
-        // verify_fail_duplicate_ below: the lane then answers every launch LaunchFailed.
+        // the hooks above: the lane then answers every launch LaunchFailed.
         verify_lane_.set_fail_launch_for_test(c.verify_lane_fail_launch);
         if (c.drain_lane_cap) {
             drain_lane_.set_cap_for_test(c.drain_lane_cap);
@@ -2273,7 +2520,6 @@ public:
         else
             chain_hook_.reset();
         chain_control_ = c.chain; // under mu_, like the hooks; overrides the seed only
-        verify_fail_duplicate_ = c.verify_fail_duplicate; // under mu_, like the hooks
         fault_serial_skew_ = c.staged_fault_serial_skew;  // under mu_, read at staging
         nudge_locked();
     }
@@ -2311,11 +2557,9 @@ public:
         d.verify_name_undecided = verify_name_undecided_.load(std::memory_order_relaxed);
         d.commit_name_recorded = commit_name_recorded_.load(std::memory_order_relaxed);
         d.commit_name_missing = commit_name_missing_.load(std::memory_order_relaxed);
-        d.verify_dup_failed = verify_dup_failed_.load(std::memory_order_relaxed);
         d.commit_capture_retry = commit_capture_retry_.load(std::memory_order_relaxed);
         d.warns_claimed_name_missing = warns_claimed_name_missing_.load(std::memory_order_relaxed);
         d.warns_claimed_undecided = warns_claimed_undecided_.load(std::memory_order_relaxed);
-        d.warns_claimed_dup_failed = warns_claimed_dup_failed_.load(std::memory_order_relaxed);
         d.warns_claimed_commit_unconfirmed =
             warns_claimed_commit_unconfirmed_.load(std::memory_order_relaxed);
         d.verify_strike_faults = verify_strike_faults_.load(std::memory_order_relaxed);
@@ -2360,6 +2604,11 @@ public:
         d.chain_verify_refused = chain_verify_refused_.load(std::memory_order_relaxed);
         d.chain_same_resync = chain_same_resync_.load(std::memory_order_relaxed);
         d.chain_debt_starved = chain_debt_starved_.load(std::memory_order_relaxed);
+        d.chain_held_launched = chain_held_launched_.load(std::memory_order_relaxed);
+        d.chain_held_same = chain_held_same_.load(std::memory_order_relaxed);
+        d.chain_held_fallthrough = chain_held_fallthrough_.load(std::memory_order_relaxed);
+        d.chain_held_no_fired_node = chain_held_no_fired_node_.load(std::memory_order_relaxed);
+        d.chain_event_path_launched = chain_event_path_launched_.load(std::memory_order_relaxed);
         d.path_verify_ms = path_verify_ms_.load(std::memory_order_relaxed);
         return d;
     }
@@ -2435,15 +2684,15 @@ public:
                 // chain too, since every commit that attempted a chain replaces it.
                 const bool chain_wanted = want_chain_locked(w, w.verify_probe);
                 try {
-                    job.emplace(ProbeJob{w.root, w.subkey_w, w.subkey, core_, &w,
-                                         /*create_wait=*/w.wait == nullptr, probe_hook_,
-                                         traversal_budget(), name_hook_, RegKeyHandle{},
-                                         /*confirm_commit=*/path_verify_interval().count() > 0 &&
-                                             !w.verify_probe,
-                                         /*is_verification=*/w.verify_probe,
-                                         /*want_chain=*/chain_wanted,
-                                         /*create_chain_wait=*/chain_wanted && w.chain_wait == nullptr,
-                                         chain_traversal_budget(), chain_hook_});
+                    job.emplace(ProbeJob{
+                        w.root, w.subkey_w, w.subkey, core_, &w,
+                        /*create_wait=*/w.wait == nullptr, probe_hook_, traversal_budget(),
+                        name_hook_, nullptr,
+                        /*confirm_commit=*/path_verify_interval().count() > 0 && !w.verify_probe,
+                        /*is_verification=*/w.verify_probe,
+                        /*want_chain=*/chain_wanted,
+                        /*create_chain_wait=*/chain_wanted && w.chain_wait == nullptr,
+                        chain_traversal_budget(), chain_hook_});
                 } catch (...) {
                     w.armed = false;
                     if (old_mode == WatchMode::Target) {
@@ -2495,21 +2744,20 @@ public:
                 // nudge explicitly here.
                 if (w.verify_probe) {
                     // It is a path VERIFICATION of this watch (#7836) and `armed` was
-                    // just cleared above, so resolve_probe_locked() will commit it as
-                    // the re-arm. It was staged with grace_counted = true and an old
-                    // accepted_at; restart the ordinary re-arm grace from this fire.
-                    // Scalar writes only (this is a TP_WAIT callback).
+                    // just cleared above, so it now stands for the re-arm. It was staged with
+                    // grace_counted = true and an old accepted_at; restart the ordinary re-arm
+                    // grace from this fire. Scalar writes only (this is a TP_WAIT callback).
                     const auto now = Clock::now();
                     w.accepted_at = now;
                     w.grace_counted = false;
                     if (w.probe == ProbeState::Deferred) {
                         // The verification has NOT launched (a Deferred probe has no job
-                        // and no held duplicate yet), so it is converted outright: it is
-                        // now the re-arm, which the sweeper's Deferred case launches next
-                        // pass as an ordinary one (the confirming read runs, the
-                        // probe lane is used, verify_launched is not counted) at once,
-                        // instead of at a verification backoff deadline stored before the
-                        // fire. The refusals it took as a verification no longer apply.
+                        // and holds no target-set reference yet), so it is converted outright: it
+                        // is now the re-arm, which the sweeper's Deferred case launches next pass
+                        // as an ordinary one (the confirming read runs, the probe lane is used,
+                        // verify_launched is not counted) at once, instead of at a verification
+                        // backoff deadline stored before the fire. The refusals it took as a
+                        // verification no longer apply.
                         w.verify_probe = false;
                         w.verify_admission_attempts = 0;
                         w.next_retry_at = now;
@@ -2521,8 +2769,10 @@ public:
                     }
                     // A Pending verification is unchanged: its job really is running (or
                     // is staged for this pass, where refuse_launch_locked converts it if
-                    // the launch is refused) and resolve_probe_locked commits its result
-                    // as the re-arm.
+                    // the launch is refused), and resolve_probe_locked, seeing the cleared
+                    // `armed`, never commits its result (it holds no notification, #9604): an
+                    // ok result is retried at once as an ordinary re-arm, a failed one takes
+                    // the ordinary backend retry.
                 }
                 nudge_locked();
             }
@@ -2656,22 +2906,24 @@ private:
     /// the three ProbeJob construction sites). Every ARMING job (the establishment in watch(), the
     /// fire's re-arm, every Deferred retry) and every EVENT verification carries it while the
     /// chain is enabled; a PERIODIC verification (`verification` true) only when
-    /// registry_chain::periodic_wants_chain says so: an Ancestor-mode watch (its verdict can move
-    /// the shelter) or a partial chain (the repair path). The EVENT term is `snap != 0`: a
-    /// verification the sweeper staged to answer owed chain debt (chain_due_locked) carries the
-    /// snapshot until its harvest or its void, so it re-arms the chain like any arming job and the
-    /// periodic rule never applies to it. `create_chain_wait` is decided beside it at each site:
-    /// `w.chain_wait == nullptr`, never from the target's `create_wait`. Under mu_; scalar reads,
-    /// noexcept (on_fire calls it from a TP_WAIT callback).
+    /// registry_chain::periodic_wants_chain says so: a partial chain that a retry can help (a
+    /// transient, stale or install-failed cause, or any cause while the armed nodes have no wait
+    /// (`wait_missing`), every interval) or whose warn has not been
+    /// claimed yet (a permanent cause: once, unless the claim is refused by the hold-off or the
+    /// staged line is dropped, which leaves the warn unclaimed), in either mode. The EVENT term is
+    /// `snap != 0`: a verification the sweeper staged to answer owed chain debt (chain_due_locked)
+    /// carries the snapshot until its harvest or its void, so it re-arms the chain like any arming
+    /// job and the periodic rule never applies to it. `create_chain_wait` is decided beside it at
+    /// each site: `w.chain_wait == nullptr`, never from the target's `create_wait`. Under mu_;
+    /// scalar reads, noexcept (on_fire calls it from a TP_WAIT callback).
     [[nodiscard]] bool want_chain_locked(const RegWatch& w, bool verification) const noexcept {
         if (!chain_enabled(w))
             return false;
         if (!verification || w.chain.snap != 0)
             return true;
         return registry_chain::periodic_wants_chain(
-            w.mode == WatchMode::Ancestor ? registry_chain::ChainWatchMode::Ancestor
-                                          : registry_chain::ChainWatchMode::Target,
-            w.chain_cause);
+            w.chain_cause, w.chain_partial_warned,
+            registry_chain::wait_missing(w.chain_nodes, w.chain_wait != nullptr));
     }
 
     /// Under mu_: the chain test hook's `install` stage, at the ENTRY of install_chain_locked. The
@@ -2808,10 +3060,10 @@ private:
     }
 
     /// A VERIFICATION result that a concurrent fire converted into the re-arm (the fire cleared
-    /// `armed` while the verification was outstanding): the job ran no confirming read (it was
-    /// launched as a verification), and its fresh name was read after an open that an
-    /// administrator can race, so it is NOT committed. The watch is retried at once as an
-    /// ordinary re-arm (not a verification, so the retry job runs the confirming read) with
+    /// `armed` while the verification was outstanding), for a result with a name a commit would
+    /// have to confirm: the job registered no notification (#9604) and ran no confirming read
+    /// (it was launched as a verification), so it is NOT committed. The watch is retried at once
+    /// as an ordinary re-arm (not a verification, so the retry job arms and confirms) with
     /// the observation gap the fire already recorded. At once, not on the admission backoff:
     /// the fire is a real change the verification merely collided with, a 50 ms wait would
     /// only push the watch past its 50 ms grace and report a fault for it, and the loop is
@@ -2831,11 +3083,11 @@ private:
         retry_rearm_now_locked(w);
     }
 
-    /// The scalar half of an at-once re-arm retry, shared by retry_fire_converted_locked and by a
-    /// fire-converted verification whose result is the verification-only root outcome (no key to
-    /// commit, no name to confirm: not a confirmation retry, so no `commit_capture_retry` count,
-    /// and the converted-root branch of resolve_probe_locked takes no third cause for it). The
-    /// grace of the obligation the fire recorded restarts here unless it was already reported.
+    /// The scalar half of an at-once re-arm retry, shared by retry_fire_converted_locked, by
+    /// every other fire-converted verification result (an Ancestor-mode result, an unreadable
+    /// name or the verification-only root outcome: no name to confirm, so not a confirmation
+    /// retry and no `commit_capture_retry` count) and by refuse_launch_locked. The grace of the
+    /// obligation the fire recorded restarts here unless it was already reported.
     /// Scalar writes only. Under mu_.
     void retry_rearm_now_locked(RegWatch& w) {
         w.probe = ProbeState::Deferred;
@@ -2847,8 +3099,9 @@ private:
 
     /// A verification of an Ancestor-mode watch found the TARGET present (A3: the key was
     /// re-created above a moved shelter, or the key appeared beside a shelter that vanished): the
-    /// result is NOT committed (its fresh name was read after an open an administrator can race
-    /// and it carried no confirming read), so an ordinary confirmed re-arm is staged at once; its
+    /// result is NOT committed (it holds no notification, its fresh name was read after an open
+    /// an administrator can race and it carried no confirming read), so an ordinary confirmed
+    /// re-arm is staged at once; its
     /// Target commit marks Notification and emits the appearance, both eventually, in no order.
     /// This is a NEW obligation, not a continuation: staging the verification set
     /// `grace_counted` (so grace could not fault it), and only a fire resets that, so the
@@ -2858,6 +3111,19 @@ private:
     /// set so the retry emits only if it lands on the target. Scalar writes only. Under mu_.
     void retry_ancestor_appeared_locked(RegWatch& w) {
         verify_ancestor_appeared_.fetch_add(1, std::memory_order_relaxed);
+        stage_ancestor_rearm_locked(w);
+    }
+
+    /// The scalar tail of an Ancestor-mode verdict that found the watch must MOVE: the appeared
+    /// target (above) and a re-commit verdict (A1, A4 and the RootHeld and Deleted rows with a
+    /// clean walk), which stages an ordinary re-arm here because the verification's own handle
+    /// holds no notification (#9604). The held notify is left in place until that re-arm commits,
+    /// but it need not cover what was found (a moved shelter's handle follows the renamed key, and
+    /// a deleted held key has already completed its notify), so any unobserved window lasts until
+    /// the re-arm commits. The re-arm is a new obligation (grace restarts here) and carries the
+    /// appearance bit, so it emits if the target exists by the time it runs. Scalar writes only.
+    /// Under mu_.
+    void stage_ancestor_rearm_locked(RegWatch& w) noexcept {
         w.probe = ProbeState::Deferred;
         w.call.reset();
         w.next_retry_at = Clock::now();
@@ -2869,9 +3135,9 @@ private:
     }
 
     /// The harvest of an EVENT verification (`snap != 0`: nothing else sets it) ended WITHOUT a
-    /// decided, installed answer: a strike, an excused delete, a fault, an Ancestor re-commit, an
-    /// appearance, or a decided answer whose install degraded. The snapshot is void and the floor
-    /// holds (`snap = 0; due_at = max(now, last_launch_at + floor)`,
+    /// decided, installed answer: a strike, an excused delete, a fault, an Ancestor re-arm verdict,
+    /// an appearance, or a decided answer whose install degraded. The snapshot is void and the
+    /// floor holds (`snap = 0; due_at = max(now, last_launch_at + floor)`,
     /// registry_chain::void_snapshot);
     /// `gen` and `settled` are untouched, so the debt stays owed. A harvest of a PERIODIC job
     /// (`snap == 0`) owed nothing and touches no debt scalar, so the guard is here, once, for
@@ -2905,9 +3171,9 @@ private:
     }
 
     /// THE ancestor chain install (#7877 R3 PR-A): the only WRITER of the chain handles and the
-    /// chain cause of a live watch (`w.chain_keys`, `w.chain_event`, `w.chain_wait`,
-    /// `w.chain_cause`, the node scalars; drain_watch closes the handles at teardown), and the only
-    /// place the chain wait is armed (the twin of the target wait's arm in commit_locked). Other
+    /// chain cause of a live watch (`w.chain_set`, `w.chain_wait`, `w.chain_cause`, the node
+    /// scalars; drain_watch drops the set at teardown). The chain wait is armed here and, for a
+    /// held check that answered Same, again on the same set in resolve_held_locked. Other
     /// `w.chain*` fields are written elsewhere: `chain_due_since` and `chain_starved` by
     /// chain_due_locked and clear_chain_starvation_locked (called from chain_due_locked, from the
     /// sweep for a watch that is not Idle and from the launch of an event verification),
@@ -2922,20 +3188,22 @@ private:
     /// wrong body.
     ///
     /// RULE 0, for every path: the result's chain is taken OUT of `res` (into the watch, or into
-    /// `work.old_chains` / `old_events`), never left in it, because commit_locked's `res` dies at
-    /// scope end UNDER mu_ and would close up to 63 keys there. A visit INSTALLS (retiring the
-    /// WATCH's superseded chain) or DISPOSES (retiring the RESULT's), never both, so at most one
-    /// old_chains entry and one old_events entry per visit are what it pushes (the second event
-    /// entry a visit can add is commit_locked's own target event), inside the reservations every
-    /// caller makes (the sweeper's per pass, watch()'s local `discards`).
+    /// `work.old_chains`), never left in it, because commit_locked's `res` dies at scope end
+    /// UNDER mu_ and would close up to 63 keys there. A visit INSTALLS (retiring the WATCH's
+    /// superseded chain) or DISPOSES (retiring the RESULT's), never both, so at most one
+    /// old_chains entry per visit is what it pushes, inside the reservations every caller makes
+    /// (the sweeper's per pass, watch()'s local `discards`).
     /// Nothing here allocates after that: the one allocation-capable call is the try-guarded
     /// stage_warn_locked.
     ///
     /// RULE 1, a result that attempted no chain (`NotAttempted`: the job was built with
     /// `want_chain` false): KEEP the watch's chain. The KEEP TRIPWIRE: if the watch HAD a chain
-    /// (cause not `off`) whose node count no longer matches the new held depth, mark it `stale`
-    /// (partial, so the next periodic verification re-arms it) and count that once per episode;
-    /// no warn. A watch whose chain is `off` never installed one and is exempt.
+    /// (cause not `off`) that was armed for a different depth than the new held depth, mark it
+    /// `stale` (partial, so the next periodic verification re-arms it) and count that once per
+    /// episode; no warn. A complete, root or stale chain is measured by its node count, a kept
+    /// partial chain by `chain_armed_held`, because a partial chain holds fewer nodes than its
+    /// depth calls for by construction (registry_chain::kept_chain_stale). A watch whose chain is
+    /// `off` never installed one and is exempt.
     ///
     /// Otherwise a REPLACEMENT (the result attempted a chain, with zero or more nodes) of EVERY
     /// node arm_chain armed, in configured-path order: the wait is repointed at the new event, or
@@ -2946,10 +3214,8 @@ private:
         using registry_chain::ChainResult;
         // Rule 0's result-side disposal. Pushes only what exists, inside the reservations.
         const auto dispose_result = [&]() {
-            if (!res.chain_keys.empty())
-                work.old_chains.push_back(std::move(res.chain_keys));
-            if (res.chain_event)
-                work.old_events.push_back(std::move(res.chain_event));
+            if (res.chain_set)
+                work.old_chains.push_back(std::move(res.chain_set));
         };
         try {
             chain_stage_install_locked(); // the test seam: may throw or park, at the ENTRY
@@ -2964,9 +3230,10 @@ private:
         }
         if (res.chain_result == ChainResult::NotAttempted) {
             dispose_result(); // empty in practice: nothing was armed
-            if (registry_chain::kept_chain_stale(w.chain_cause, w.chain_nodes, res.held_components)) {
-                const bool first_of_episode =
-                    registry_chain::kept_chain_counts(w.chain_cause, w.chain_nodes, res.held_components);
+            if (registry_chain::kept_chain_stale(w.chain_cause, w.chain_nodes, res.held_components,
+                                                 w.chain_armed_held)) {
+                const bool first_of_episode = registry_chain::kept_chain_counts(
+                    w.chain_cause, w.chain_nodes, res.held_components, w.chain_armed_held);
                 w.chain_cause = ChainCause::stale;
                 if (first_of_episode) {
                     chain_kept_stale_.fetch_add(1, std::memory_order_relaxed);
@@ -2982,7 +3249,7 @@ private:
             w.chain_wait = res.chain_wait.release();
         // (b) BEFORE anything is retired: repoint the wait at the new event, or disarm it.
         if (res.chain_nodes > 0 && w.chain_wait) {
-            ::SetThreadpoolWait(w.chain_wait, res.chain_event.get(), nullptr);
+            ::SetThreadpoolWait(w.chain_wait, res.chain_set->event.get(), nullptr);
             chain_record_locked(RegistryChainStage::repoint);
         } else if (w.chain_wait) {
             ::SetThreadpoolWait(w.chain_wait, nullptr, nullptr);
@@ -2990,16 +3257,16 @@ private:
         }
         // (c) Retire the superseded chain (every registration on it is on the OLD event).
         chain_record_locked(RegistryChainStage::retire);
-        work.old_chains.push_back(std::move(w.chain_keys));
-        if (w.chain_event)
-            work.old_events.push_back(std::move(w.chain_event));
-        // (d) Adopt the new one. An event with zero nodes is still installed, so a disarmed wait
-        // has nothing stale to point at; it closes at the next replacement.
-        w.chain_keys = std::move(res.chain_keys);
-        w.chain_event = std::move(res.chain_event);
+        if (w.chain_set)
+            work.old_chains.push_back(std::move(w.chain_set));
+        // (d) Adopt the new one. A set with zero nodes is still installed; it closes at the next
+        // replacement. A new chain has all its registrations, so held checks may run on it.
+        w.chain_set = std::move(res.chain_set);
+        w.chain_held_barred = false;
         // (e) Scalars, and the cause by PRECEDENCE (a recorded degrade first, never the count).
         w.chain_armed_mask = res.chain_armed_mask;
         w.chain_nodes = res.chain_nodes;
+        w.chain_armed_held = res.held_components;
         const ChainCause previous_cause = w.chain_cause;
         const ChainCause cause = registry_chain::install_cause(
             res.chain_cause, res.chain_nodes, registry_chain::expected_nodes(res.held_components),
@@ -3011,11 +3278,14 @@ private:
         chain_partial_total_[static_cast<std::size_t>(cause)].fetch_add(1, std::memory_order_relaxed);
         if (registry_chain::is_partial(cause))
             // The line is claimed off-lock once per partial episode (stage_warn_locked checks the
-            // flag); try-guarded inside, so a failure drops the diagnostic and never the install.
-            // A refused empty or doubled-separator cut records `denied` with ERROR_INVALID_NAME
-            // (arm_chain); the shared cause text would read as an access refusal there, so this
-            // site alone says what it is (an open that the registry itself refused as an invalid
-            // name reads the same, hence "or invalid"). The cause enum and its text are unchanged.
+            // flag; a claim the one hour hold-off refuses, or a staged line that is dropped, leaves
+            // the flag clear, so the watch is then repaired at every periodic check until a claim
+            // succeeds); try-guarded inside, so a failure drops the diagnostic and never the
+            // install. A refused empty or doubled-separator cut records `denied` with
+            // ERROR_INVALID_NAME (arm_chain); the shared cause text would read as an access refusal
+            // there, so this site alone says what it is (an open that the registry itself refused
+            // as an invalid name reads the same, hence "or invalid"). The cause enum and its text
+            // are unchanged.
             stage_warn_locked(work, SweepWork::StagedWarn::Kind::ChainPartial, w,
                               static_cast<LONG>(res.chain_err), /*win32=*/true,
                               (cause == ChainCause::denied &&
@@ -3033,7 +3303,7 @@ private:
             // resource error, no wait): without this the watch stays partial until its next
             // PERIODIC verification, which can be a whole interval away (the interval is the
             // operator's, up to 86400 s). The periodic verification already carries the chain for a
-            // partial-chain watch (periodic_wants_chain) and repairs it, so this only moves its
+            // transient partial chain (periodic_wants_chain) and repairs it, so this only moves its
             // next-due time to about one floor from now: last_verify_at is set so that `now -
             // last_verify_at >= interval` holds after one chain floor, and next_wake_locked already
             // reads last_verify_at, so the sweeper's existing wait computes the new wake (no new
@@ -3071,6 +3341,15 @@ private:
     void commit_locked(RegWatch& w, ProbeResult res, SweepWork& work) {
         w.probe = ProbeState::Idle;
         w.call.reset();
+        // The structural guard of #9604: only a result that registered a notification may be
+        // installed. resolve_probe_locked routes every verification result away from here, so
+        // this is not reached; if it ever is, the unarmed handle is disposed off-lock and the
+        // watch takes the visible backend fault and retry instead of going silently deaf.
+        if (!res.armed || !res.target) {
+            work.dead_results.push_back(std::move(res));
+            fail_backend_locked(w, "registry probe result holds no notification");
+            return;
+        }
         if (!w.wait)
             w.wait = res.wait.release(); // initial establishment brought its own wait
         if (!w.wait) {
@@ -3078,18 +3357,16 @@ private:
             fail_backend_locked(w, "no TP_WAIT to arm");
             return;
         }
-        // #7658: a watch has now COMMITTED (the one commit chokepoint: watch(), the sweeper's
-        // retry, the sweeper's re-arm and the ancestor re-commit on the verification path all
-        // reach it), so stats().registry_verify engages once the path check is also configured.
-        // Under mu_, one relaxed atomic store: no OS call, no emit(), no fault(), no allocation.
-        // commit_locked runs on whichever thread holds mu_: watch()'s caller, or the sweeper
-        // thread for its retry, its re-arm and the ancestor re-commit on the verification path
-        // (resolve_ancestor_verify_locked). A fresh establishment that failed returned above and
-        // never reaches this line. Never reset: not by the last unwatch(), not by stop() (which
-        // is sticky).
+        // #7658: a watch has now COMMITTED (the one commit chokepoint: watch() and the sweeper's
+        // harvest of an arm, retry or re-arm both reach it), so stats().registry_verify engages
+        // once the path check is also configured. Under mu_, one relaxed atomic store: no OS call,
+        // no emit(), no fault(), no allocation. commit_locked runs on whichever thread holds mu_:
+        // watch()'s caller, or the sweeper thread for its retry and its re-arm. A fresh
+        // establishment that failed returned above and never reaches this line. Never reset: not by
+        // the last unwatch(), not by stop() (which is sticky).
         registry_engaged_.store(true, std::memory_order_relaxed);
         // Retire the superseded key/event (closing a real key signals the OLD event, which is
-        // exactly why each probe brings its own) - off-lock. A superseded or retired
+        // exactly why each arming probe brings its own) - off-lock. A superseded or retired
         // predefined root is never closed (RegKeyHandle::reset, guard 1): that close would
         // signal every notify pending on the shared pseudo-handle. So its own pending notify
         // registration (about 90 B of kernel paged pool plus the event reference) stays
@@ -3101,17 +3378,13 @@ private:
         // For HKLM and HKCR this was not measured: it is inferred that they drain rarely, so
         // the registration may live until process exit. The cost is bounded per arm or retire
         // cycle, not capped in aggregate. A verification never opens,
-        // arms or closes the root handle itself, but a RootHeld x FA re-commit found by a
-        // verification also retires a root registration (ancestor_verdict answers Recommit and
-        // resolve_ancestor_verify_locked calls this function), as do policy pushes, retries and
-        // abandoned probe results.
+        // arms or closes the root handle itself, but the re-arm staged by a RootHeld x FA verdict
+        // (ancestor_verdict answers Recommit) retires a root registration when it commits, as do
+        // policy pushes, retries and abandoned probe results.
         // Round 2 rig, build 26100.2605, RESULTS.md.
-        if (w.event)
-            work.old_events.push_back(std::move(w.event));
-        if (w.open_key)
-            work.old_keys.push_back(std::move(w.open_key));
-        w.event = std::move(res.event);
-        w.open_key = std::move(res.key);
+        if (w.target)
+            work.old_targets.push_back(std::move(w.target));
+        w.target = std::move(res.target);
         w.mode = res.mode;
         // The ancestor chain, after the target install: REPLACE when the job attempted one, KEEP
         // otherwise (rule 1). Never throws out of here (it degrades), so the commit proceeds.
@@ -3166,7 +3439,8 @@ private:
                                   static_cast<LONG>(res.walk_refused_err), /*win32=*/true,
                                   "an ancestor of the path refused the walk's open");
         }
-        ::SetThreadpoolWait(w.wait, w.event.get(), nullptr); // the ONLY place the TARGET wait is armed
+        ::SetThreadpoolWait(w.wait, w.target->event.get(),
+                            nullptr); // the ONLY place the TARGET wait is armed
         // (the chain's wait is armed only in install_chain_locked)
         w.armed = true;
         w.backend_attempts = 0;
@@ -3210,9 +3484,9 @@ private:
 
     /// The verdict on a periodic path verification (#7836); `r` came from a probe
     /// that was launched against an ARMED watch of either mode (never the empty-subkey root-key
-    /// watch). The result is committed only by the Ancestor-mode re-commit rows (A1, A4: see
-    /// resolve_ancestor_verify_locked); otherwise the live handle and notify stay in place unless
-    /// the path is lost, and whatever the probe opened is discarded off-lock. Under mu_. The name
+    /// watch). The result is never committed: it holds no notification (#9604). The live handle
+    /// and notify stay in place unless the path is lost or a re-arm the verdict staged replaces
+    /// them, and whatever the probe opened is discarded off-lock. Under mu_. The name
     /// verdict (name_verdict_locked) is string compares and counters only (no OS call,
     /// no allocation); the failure branches reach fail_backend_locked, which logs.
     ///
@@ -3221,29 +3495,29 @@ private:
     /// resolve_ancestor_verify_locked: the same C, H, F and the same strike rule, but a TOTAL
     /// table, registry_verdict::ancestor_verdict (held kind or proven loss x fresh class: the
     /// target opened, a clean readable ancestor, a refused ancestor, the hive root, an unreadable
-    /// ancestor name, no result), which re-commits a better shelter (A1, A4), stages an ordinary
-    /// confirmed re-arm when the target appeared (A3), faults on a proven loss with nothing
-    /// committable or a shallower or unrelated shelter (A2, A5f), discards an unchanged shelter
-    /// (A6, A6c) and strikes on every undecided cell (A7). The verification of a root-sheltered
-    /// watch never opens, closes, duplicates, name-queries or arms the hive root (probe_once's root
-    /// outcome); a result that outcome produced for a verification a fire converted into the re-arm
-    /// is retried at once, never committed (resolve_probe_locked). A root-sheltered watch is
-    /// recovered after a hive reload by THIS sampled verification: no notification is PROMISED to
-    /// bring it back (in some runs the load's signal or an owed event verification does, in some
-    /// nothing does; the load's notification can be consumed while the re-arm finds the path not
-    /// yet openable; see the header block near :224-231, and cases W20a and W20b, which run a 1 s
-    /// interval), and no chain signal substitutes. An EVENT verification (staged for owed chain
-    /// debt, `w.chain.snap != 0`) is judged by the same rows; finish_verify_locked tells the two
-    /// apart. R-1 limit: the walk runs every sample, and its 50 ms traversal budget
-    /// (kRegProbeTraversalBudget) is not widened for verification, so a hive slow enough to exceed
-    /// it answers ERROR_TIMEOUT (a failed result, a strike): three in a row fault the watch, and
-    /// the retry re-establishes it. The strike rule on an unreadable held name is measured only on
-    /// Windows build 26100; earlier builds are not covered.
+    /// ancestor name, no result), which stages a re-arm on a better shelter (A1, A4), stages an
+    /// ordinary confirmed re-arm when the target appeared (A3), faults on a proven loss with
+    /// nothing committable or a shallower or unrelated shelter (A2, A5f), discards an unchanged
+    /// shelter (A6, A6c) and strikes on every undecided cell (A7). The verification of a
+    /// root-sheltered watch never opens, closes, duplicates, name-queries or arms the hive root
+    /// (probe_once's root outcome); a result that outcome produced for a verification a fire
+    /// converted into the re-arm is retried at once, never committed (resolve_probe_locked). A
+    /// root-sheltered watch is recovered after a hive reload by THIS sampled verification: no
+    /// notification is PROMISED to bring it back (in some runs the load's signal or an owed event
+    /// verification does, in some nothing does; the load's notification can be consumed while the
+    /// re-arm finds the path not yet openable; see the header block near :224-231, and cases W20a
+    /// and W20b, which run a 1 s interval), and no chain signal substitutes. An EVENT verification
+    /// (staged for owed chain debt, `w.chain.snap != 0`) is judged by the same rows;
+    /// finish_verify_locked tells the two apart. R-1 limit: the walk runs every sample, and its 50
+    /// ms traversal budget (kRegProbeTraversalBudget) is not widened for verification, so a hive
+    /// slow enough to exceed it answers ERROR_TIMEOUT (a failed result, a strike): three in a row
+    /// fault the watch, and the retry re-establishes it. The strike rule on an unreadable held name
+    /// is measured only on Windows build 26100; earlier builds are not covered.
     ///
     /// Notation (#7877 item 31, R1): C = w.committed_name, the probe-time name of
     /// the handle the watch holds; H = r->held_name, that SAME handle's name read now
-    /// through a duplicate; F = r->key_name, the fresh key the probe armed. Precedence,
-    /// first match wins:
+    /// through the verification's own reference to the target set; F = r->key_name, the fresh key
+    /// the probe opened. Precedence, first match wins:
     ///   1. A Target-mode watch whose result is in Ancestor mode: the target path no longer
     ///      resolves (a parent was renamed away, or the key deleted before its notification
     ///      was consumed). The live handle follows the renamed tree and is deaf to the path:
@@ -3290,14 +3564,14 @@ private:
     ///      by a committed case (test_spark_mechanism.cpp, "(#7877 item 31, HKCR)" and
     ///      "(#7877 item 31, link)") and give one fault with this reason.
     ///      Fault: re-pointed.
-    ///   5. Otherwise, UNDECIDED: the open or notify was refused, the hook or probe threw, a
-    ///      name could not be read, or no duplicate could be taken. The watch keeps its handle,
+    ///   5. Otherwise, UNDECIDED: the open was refused, the hook or probe threw, a
+    ///      name could not be read, or no held name was asked for. The watch keeps its handle,
     ///      and an undecided result is a STRIKE (#7877 item 32, R2): the THIRD consecutive strike
     ///      faults the watch with kReasonUnverifiable, owing the observation gap, so an
     ///      administrator who can FORCE the persistent case (UP-1: a link re-pointed, or an HKCR
     ///      key shadowed, onto a target that denies only KEY_NOTIFY to the agent, so the fresh
-    ///      open is refused while the held name does not move; also an unreadable name, a
-    ///      failed duplicate, handle exhaustion) can no longer leave it Healthy and deaf; the
+    ///      open is refused while the held name does not move; also an unreadable name, an
+    ///      unreadable held name, handle exhaustion) cannot leave it Healthy and deaf; the
     ///      ordinary backend retry then re-opens the path. The streak (RegWatch::
     ///      unverifiable_streak) counts RESULTS, one per call of this function however many of
     ///      the path, the fresh name and the held name failed; a refused launch, a job that was
@@ -3316,20 +3590,20 @@ private:
     ///      counts nor resets the streak; a SECOND deleted answer on the same handle means the
     ///      callback did not re-arm within an interval and is a strike, as is a deleted answer
     ///      beside any other indecision. The strike's fault stages today's "could not decide"
-    ///      warn first when this blind episode has not warned (the duplicate's own warn
-    ///      stands in for it when no duplicate could be taken). Residual: a fire-converted
-    ///      re-arm between two blind verifications re-arms that warn, so that episode can log
-    ///      the "could not decide" line twice. A fault cycle of a watch whose names stay
-    ///      unreadable is about four lines: that warn, fail_backend_locked's "establishing ...
-    ///      failed" warn, the engine's FAULTED warn and its "recovered" info after the retry
-    ///      (spark_engine.cpp). One rule for both modes (D13): an
-    ///      Ancestor watch with a deleted held shelter is excused once only beside a DECIDED
-    ///      constrained or root fresh walk (the sole indecision); beside a clean readable walk it
-    ///      re-commits (the Deleted row: the shelter is re-resolved), beside an appeared target
-    ///      it stages the re-arm (A3), and beside an unreadable fresh name or no result it strikes.
+    ///      warn first when this blind episode has not warned (when no held name could be
+    ///      read, that warn already carries the cause: the held key's name could not be read).
+    ///      Residual: a fire-converted re-arm between two blind verifications re-arms that warn, so
+    ///      that episode can log the "could not decide" line twice. A fault cycle of a watch whose
+    ///      names stay unreadable is about four lines: that warn, fail_backend_locked's
+    ///      "establishing ... failed" warn, the engine's FAULTED warn and its "recovered" info
+    ///      after the retry (spark_engine.cpp). One rule for both modes (D13): an Ancestor watch
+    ///      with a deleted held shelter is excused once only beside a DECIDED constrained or root
+    ///      fresh walk (the sole indecision); beside a clean readable walk it stages a re-arm (the
+    ///      Deleted row: the shelter is re-resolved), beside an appeared target it stages the
+    ///      re-arm (A3), and beside an unreadable fresh name or no result it strikes.
     ///   6. Otherwise a Target result: healthy; the path still resolves to the held key.
     /// Any other name-query failure (invalid handle, access-denied, no memory, an unstable
-    /// length, no duplicate; a name past the cap on the held side with NO recorded C, or on the
+    /// length; a name past the cap on the held side with NO recorded C, or on the
     /// fresh side with an unreadable H) is UNDECIDED by name: counted in verify_name_undecided
     /// and a strike (row 5). A deleted held key is counted there too, and excused once.
     ///
@@ -3351,7 +3625,7 @@ private:
     /// `verify_deleted_excused` counts the excused results and `verify_strike_faults` the
     /// threshold-triggered fault transitions (counted when the transition is decided, so a fault
     /// whose dispatch later fails is still counted). For an Ancestor watch `verify_name_lost`
-    /// counts the faulting verdicts only (A2, A5f; never an A1 or A4 re-commit, which
+    /// counts the faulting verdicts only (A2, A5f; never an A1 or A4 staged re-arm, which
     /// `verify_ancestor_recommitted` counts), `verify_ancestor_appeared` the staged re-arms of an
     /// appeared target, and `verify_walk_constrained` the results whose walk was refused at an
     /// ancestor that were decided (A6c) or struck (A7).
@@ -3415,8 +3689,8 @@ private:
         Strike   ///< one undecided result
     };
 
-    /// The tail every verification result that neither faulted on a verdict nor committed
-    /// shares, Target and Ancestor mode alike (under mu_): the no-name warn, the excuse, the
+    /// The tail every verification result that neither faulted on a verdict nor staged a
+    /// re-arm shares, Target and Ancestor mode alike (under mu_): the no-name warn, the excuse, the
     /// streak and its fault at the third strike, the blind-episode warn, and the disposal of the
     /// result. `name_undecided` / `path_undecided` are what the caller already counted; they
     /// only decide whether the blind-episode warn is staged (a strike with both false, such as a
@@ -3486,14 +3760,9 @@ private:
                          (unnamed_converted && w.unnamed_strike_count >= kRegVerifyUnverifiableFaultStreak));
         if (name_undecided || path_undecided || striking) {
             // A blind verification (the watch is not protected against a rename-and-recreate
-            // for this sample). A failed DuplicateHandle already warned with its own error
-            // code (kind DupFailed), so it does not warn a second time here. A watch that holds a
-            // predefined hive root never takes a duplicate, so it is never "missing" one.
-            const bool dup_missing = r.has_value() && !r->held_queried && !w.subkey.empty() &&
-                                     !held_is_hive_root(w);
-            if (!dup_missing)
-                stage_undecided_warn_locked(w, r, work,
-                                            unnamed_converted && !name_undecided && !path_undecided);
+            // for this sample).
+            stage_undecided_warn_locked(w, r, work,
+                                        unnamed_converted && !name_undecided && !path_undecided);
         } else {
             w.undecided_warned = false; // decided (equal names or none to compare): re-arm the warn
             w.unverifiable_streak = 0;  // a decided result ends the streak
@@ -3593,10 +3862,69 @@ private:
         }
     }
 
+    /// The harvest of a held check (#9604) of an ARMED watch (under mu_; rows 6h and 7h).
+    ///
+    /// `Same` (every fired node registered again and the held name still the commit-time name)
+    /// does exactly four things: settle the chain debt, mark and push the resync (Target watches
+    /// only), arm the chain wait again on the installed set's shared event, and go Idle. It never
+    /// tried the fresh open, so it is NOT a decided path verification: `unverifiable_streak`,
+    /// `undecided_warned`, `deleted_excused` and the shelter flags are left exactly as they were,
+    /// and a periodic check that cannot open the path still reaches its third strike.
+    ///
+    /// Anything else settles nothing and faults nothing: the same event verification is staged
+    /// again at once, BY PATH (the snapshot is kept, and `chain_held_barred`, set at the launch,
+    /// keeps the build from choosing a held check), and that verification judges the watch.
+    void resolve_held_locked(RegWatch& w, DetachedResult<ProbeResult> r, SweepWork& work) {
+        using registry_chain::HeldAnswer;
+        w.call.reset();
+        const bool named = r.has_value() && r->held_queried && r->held_name_status == 0;
+        const HeldAnswer answer =
+            registry_chain::held_answer(r.has_value(), r.has_value() ? r->held_fired : 0,
+                                        r.has_value() ? r->held_registered : 0, named,
+                                        named && r->held_name == w.committed_name);
+        if (r.has_value())
+            work.dead_results.push_back(std::move(*r)); // reserved per visit: nothrow
+        w.verify_admission_attempts = 0;                // this launch answered
+        if (answer != HeldAnswer::Same) {
+            chain_held_fallthrough_.fetch_add(1, std::memory_order_relaxed);
+            if (answer == HeldAnswer::NoFiredNode)
+                chain_held_no_fired_node_.fetch_add(1, std::memory_order_relaxed);
+            w.verify_probe = true;
+            w.probe = ProbeState::Deferred;
+            w.next_retry_at = Clock::now();
+            nudged_ = true;
+            return;
+        }
+        chain_held_same_.fetch_add(1, std::memory_order_relaxed);
+        chain_verify_same_.fetch_add(1, std::memory_order_relaxed);
+        registry_chain::settle_decided(w.chain, Clock::now(), chain_floor());
+        w.chain_held_barred = false;
+        const bool stage_resync = w.mode == WatchMode::Target;
+        if (stage_resync) {
+            w.needs_resync = true;
+            w.resync_epoch = ++resync_epoch_;
+        }
+        // The wait is one-shot and nothing was installed: arm it again on the same event. A change
+        // that landed while the check ran left that event signalled, so it fires at once.
+        if (w.chain_wait && w.chain_set)
+            ::SetThreadpoolWait(w.chain_wait, w.chain_set->event.get(), nullptr);
+        w.probe = ProbeState::Idle;
+        w.grace_counted = false;
+        // The ONE allocating step, last, as in finish_verify_locked.
+        if (stage_resync) {
+            work.actions.push_back(
+                {SweepWork::Action::Kind::Emit, w.spark_key, false, "", w.resync_epoch});
+            w.needs_resync = false; // submitted below; restored only if the submit throws
+            synthetic_fires_.fetch_add(1, std::memory_order_relaxed);
+            chain_same_resync_.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+
     /// The verdict on a verification of an ANCESTOR-mode watch (#7877 item 33; under mu_, after
     /// the path-level count). The decision is registry_verdict::ancestor_verdict, a pure TOTAL
-    /// table; this function only performs what it says. A1/A4 re-commit the fresh shelter through
-    /// commit_locked (coverage stays None, attempt counters reset, the appearance bit cleared);
+    /// table; this function only performs what it says. A1/A4 stage an ordinary re-arm
+    /// (stage_ancestor_rearm_locked; nothing of the verification's result is installed, #9604,
+    /// and the re-arm's commit resets the attempt counters and clears the appearance bit);
     /// A3 stages an ordinary confirmed re-arm because the target exists now (the verification's own
     /// result is never committed: its name was read after an open an administrator can race); A2
     /// and A5f fault, owing the appearance bit (never a resync: an Ancestor watch has no key to
@@ -3616,12 +3944,15 @@ private:
         case AncestorAction::Recommit:
         case AncestorAction::RecommitDeeper:
             verify_ancestor_recommitted_.fetch_add(1, std::memory_order_relaxed);
-            // Row 8: an event verification's snapshot is void BEFORE the commit (the commit
-            // installs the carried chain, which REPLACES the old shelter's, and settles nothing:
-            // the first event verification on the new shelter settles with a Discard). A periodic
-            // one touches no debt scalar.
+            // Row 8: the verification's result holds no notification, so nothing of it is
+            // installed: an ordinary re-arm is staged, which arms the shelter it then finds and
+            // builds its chain (and whose commit resets the streak, the flags and the warns). An
+            // event verification's snapshot is void and the debt stays owed: the first event
+            // verification on the new shelter settles with a Discard. A periodic one touches no
+            // debt scalar.
             void_event_snapshot_locked(w);
-            commit_locked(w, std::move(*r), work); // resets the streak, the flags, the warns
+            work.dead_results.push_back(std::move(*r)); // reserved per visit: nothrow
+            stage_ancestor_rearm_locked(w);
             return;
         case AncestorAction::FaultHeldLost:
         case AncestorAction::FaultRepointed:
@@ -3711,17 +4042,17 @@ private:
 
     /// The name half of the verdict (rows 2-4 of resolve_verify_locked's table): the
     /// fault reason if the held tree moved or the path now names another key, else
-    /// nullptr. `out` carries what the strike rule reads: whether a name query (or the
-    /// duplicate it needs) was attempted and could not yield a comparable pair, whether the held
-    /// key answered "deleted", and whether anything other than that was undecided. The raw
-    /// answers are classified by the every-platform header (spark_registry_verdict.hpp) and the
-    /// Target precedence lives there too. Under mu_; compares only, no allocation, no OS call.
+    /// nullptr. `out` carries what the strike rule reads: whether a name query was attempted and
+    /// could not yield a comparable pair, whether the held key answered "deleted", and whether
+    /// anything other than that was undecided. The raw answers are classified by the every-platform
+    /// header (spark_registry_verdict.hpp) and the Target precedence lives there too. Under mu_;
+    /// compares only, no allocation, no OS call.
     [[nodiscard]] const char* name_verdict_locked(const RegWatch& w, const ProbeResult& r,
                                                   registry_verdict::TargetNameOutcome& out) const
         noexcept {
         using namespace registry_verdict;
         // A root-key watch (empty subkey) or a watch holding a predefined hive root has no name
-        // to compare and is skipped by design: no duplicate is taken for it and no undecided
+        // to compare and is skipped by design: no held name is read for it and no undecided
         // count is made.
         const bool root_held = w.subkey.empty() || held_is_hive_root(w);
         const HeldVerdict hv = classify_held(root_held, r.held_queried,
@@ -3737,81 +4068,35 @@ private:
         return out.repointed ? kReasonRepointed : nullptr; // row 4
     }
 
-    /// Take the duplicate of the held handle for the verification job just staged as
-    /// `work.probe_launches.back()`, under mu_ (#7877 item 31, R1). Only for a non-root
-    /// watch (an empty subkey names a predefined root, which cannot be renamed). Measured on
-    /// the rig (build 26100, 2026-11-25, #7877 R1): RegOpenKeyExW(HKCU, HKLM, HKCR or HKU,
-    /// empty or null subkey) returns the predefined pseudo-handle itself (the same value),
-    /// and NtQueryKey on it answers STATUS_INVALID_HANDLE (0xC0000008), so there is no name
-    /// to read. What signals the other notifies pending on that shared handle is the OPEN of
-    /// the pseudo-handle and its CLOSE (it completes every pending notify); ARMING a second
-    /// notify signals nothing (round 1 and 2 rig measurements, build 26100.2605, RESULTS.md).
-    /// A root-key watch (an empty subkey) is never verified at all (the due test and the wake
-    /// exclude it: nothing to resolve; its own Target open of the pseudo-handle is #8846's
-    /// class, and the engine refuses an empty key, so only a direct caller of the mechanism can
-    /// arm one). A root-SHELTERED Ancestor watch is verified, but its verification returns the
-    /// root outcome before the root is touched (probe_once), and the guard below (a held
-    /// predefined root) takes no duplicate for it either.
+    /// The reference to the watch's target set a by-path verification reads the held name
+    /// through (#7877 item 31, R1; #9604), taken under mu_; null when there is no held name to
+    /// read or the job is not a verification of an armed watch. Never for a watch that holds a
+    /// predefined hive root (an empty subkey, or a root-sheltered Ancestor watch): NtQueryKey on
+    /// the pseudo-handle answers STATUS_INVALID_HANDLE (measured on the rig, build 26100,
+    /// 2026-11-25), so there is no name, and opening or closing that handle signals every notify
+    /// pending on it. A root-key watch (an empty subkey) is never verified at all (the due test
+    /// and the wake exclude it).
     ///
-    /// Why under mu_ and not off-lock: under mu_ the watch is in watches_, so it cannot be
-    /// retired or drained, and `open_key` is the handle this watch owns at this instant.
-    /// Duplicating off-lock from a value read here is the handle-recycle hazard (the drain
-    /// closes the original, a later open reuses the value, the duplicate names a
-    /// stranger's key). The call itself rests on the object model, not on a document: it
-    /// references the object through the handle table and inserts an entry, the Key type
-    /// has no open procedure that dispatches into the configuration manager, so no
-    /// registry lock is taken (NtQueryKey does take that lock, which is why it runs only
-    /// on the worker). Measured cost on a healthy hive: p99 under 1 us over 500 keys
-    /// (#7877 step 0, 2026-11-25). Measured against a long hive operation (2026-11-26,
-    /// standalone probe, one box, docs/spark-flip-gate.md): while another process looped
-    /// RegSaveKeyExW over a 276 MB hive that a second process held a KEY_NOTIFY handle in,
-    /// DuplicateHandle stayed at a median of 0.5 us (max 37 us) while NtQueryKey and
-    /// RegOpenKeyExW stalled up to 1.3 s. Not measured: the held key's own hive being
-    /// loaded or unloaded, and Handle Manipulation auditing on.
-    /// Precedent for a microsecond kernel call under mu_: SetThreadpoolWait in unwatch()
-    /// and the drain-lane launch in retire_locked(). The duplicate carries KEY_NOTIFY only
-    /// (DUPLICATE_SAME_ACCESS), which NtQueryKey(KeyNameInformation) accepts. If this ever
-    /// proves too costly the named alternative is shared ownership of the handle
-    /// (shared_ptr<RegKeyHandle> on RegWatch and ProbeResult).
-    ///
-    /// A failure is never a fault by itself and never skips the verification: the path check
-    /// still runs, the verdict counts the name check as undecided (one strike of the item 32
-    /// streak when the result resolves undecided: the third in a row faults the watch), and the
-    /// failure is warned once per watch until a duplicate succeeds (off-lock, with the key
-    /// token and the error code only). Never taken for a watch holding a predefined hive root.
-    /// A duplicate is taken at EVERY staging, so a verification that is deferred and
-    /// retried (a refused launch) re-takes it: with Handle Manipulation auditing on that is
-    /// two more events per retry.
-    /// noexcept: DuplicateHandle and the moves cannot throw; the one allocation (the
-    /// staged warning) sits in a try/catch that drops the line.
-    void stage_held_duplicate_locked(RegWatch& w, SweepWork& work) noexcept {
-        // Never for a watch that holds a predefined hive root (an empty subkey, or a root-sheltered
-        // Ancestor watch): DuplicateHandle on the pseudo-handle fails with ERROR_INVALID_HANDLE
-        // (measured, always), which would count verify_dup_failed and stage DupFailed every
-        // interval for a watch with nothing to duplicate. Nor is it ever closed or opened by name
-        // here: both signal every pending notify on it.
-        if (w.subkey.empty() || held_is_hive_root(w) || !w.open_key ||
-            work.probe_launches.empty() || !work.probe_launches.back().job)
-            return;
-        HANDLE dup = nullptr;
-        DWORD err = ERROR_GEN_FAILURE; // the seam's answer
-        bool ok = false;
-        if (!verify_fail_duplicate_) {
-            ok = ::DuplicateHandle(
-                     ::GetCurrentProcess(), reinterpret_cast<HANDLE>(w.open_key.get()),
-                     ::GetCurrentProcess(), &dup, 0, FALSE, DUPLICATE_SAME_ACCESS) != 0;
-            if (!ok)
-                err = ::GetLastError();
-        }
-        if (ok) {
-            // Into a local owner at once: the job owns it from here (see ProbeJob).
-            work.probe_launches.back().job->held_dup.reset(reinterpret_cast<HKEY>(dup));
-            w.dup_failed_warned = false; // a duplicate works again: re-arm the warn
-            return;
-        }
-        verify_dup_failed_.fetch_add(1, std::memory_order_relaxed);
-        stage_warn_locked(work, SweepWork::StagedWarn::Kind::DupFailed, w, static_cast<LONG>(err),
-                          /*win32=*/true, "DuplicateHandle of the held key");
+    /// The worker's reference keeps the handle open while it is read, so a watch re-armed or
+    /// retired meanwhile cannot hand the worker a recycled handle value. NtQueryKey takes the
+    /// registry lock, which is why it runs only on the worker (measured 2026-11-26, one box,
+    /// docs/spark-flip-gate.md: it stalled up to 1.3 s while another process looped a save of
+    /// the hive).
+    [[nodiscard]] static std::shared_ptr<const TargetSet>
+    held_name_ref_locked(const RegWatch& w) noexcept {
+        if (!w.verify_probe || !w.armed || w.subkey.empty() || held_is_hive_root(w))
+            return nullptr;
+        return w.target;
+    }
+
+    /// Whether the event verification about to be staged can be a held check (#9604): the chain
+    /// is enabled, the watch holds a target set and a chain set with a node and a wait, and
+    /// registry_chain::held_check_eligible says so. Under mu_; scalar and pointer reads only.
+    [[nodiscard]] bool held_check_ready_locked(const RegWatch& w) const noexcept {
+        return chain_enabled(w) && w.chain_wait != nullptr && w.target && w.chain_set &&
+               !w.chain_set->nodes.empty() &&
+               registry_chain::held_check_eligible(w.mode == WatchMode::Target, w.chain_cause,
+                                                   !w.committed_name.empty(), !w.chain_held_barred);
     }
 
     /// The per-watch flag a warn kind claims. Under mu_.
@@ -3828,11 +4113,9 @@ private:
         case SweepWork::StagedWarn::Kind::ChainPartial:
             return w.chain_partial_warned;
         case SweepWork::StagedWarn::Kind::DebtStarved:
-            return w.chain_starved_warned;
-        case SweepWork::StagedWarn::Kind::DupFailed:
             break;
         }
-        return w.dup_failed_warned;
+        return w.chain_starved_warned;
     }
 
     [[nodiscard]] std::chrono::milliseconds warn_holdoff() const {
@@ -3864,9 +4147,9 @@ private:
     /// the kind is already claimed. The claim is NOT taken here but in log_staged_warns (at log
     /// time), so a staged line that is never logged (a pass that threw before run_off_lock, or
     /// watch(), which logs nothing) does not consume the watch's warn: the next occurrence stages
-    /// it again. At most three entries per visited watch per pass (see StagedWarn), so the per-pass
-    /// reservation of 3 * cap (sweep_locked) bounds it. A failed push_back drops the line (a lost
-    /// diagnostic, never a failed pass or commit).
+    /// it again. The per-pass reservation is 3 * cap (sweep_locked), three entries per visited
+    /// watch (see StagedWarn for the one corner with four). A failed push_back drops the line
+    /// (a lost diagnostic, never a failed pass or commit).
     void stage_warn_locked(SweepWork& work, SweepWork::StagedWarn::Kind kind, RegWatch& w,
                            LONG code, bool win32, const char* what) {
         if (warned_flag(w, kind))
@@ -4042,14 +4325,6 @@ private:
                                  "decides, and then at most once an hour",
                                  ::yuzu::log_key_token(wn.key), wn.what, code);
                     break;
-                case SweepWork::StagedWarn::Kind::DupFailed:
-                    spdlog::warn("spark_registry: DuplicateHandle of the held key for '{}' failed "
-                                 "({}) - the name check cannot run for this verification, so the "
-                                 "watch is NOT protected against a parent rename and re-create "
-                                 "until a duplicate succeeds; not logged again for this watch "
-                                 "until one does, and then at most once an hour",
-                                 ::yuzu::log_key_token(wn.key), code);
-                    break;
                 case SweepWork::StagedWarn::Kind::CommitUnconfirmed:
                     spdlog::warn("spark_registry: the key name for '{}' could not be confirmed by a "
                                  "second read when the watch was (re)established ({}: the two "
@@ -4111,9 +4386,6 @@ private:
             case SweepWork::StagedWarn::Kind::Undecided:
                 warns_claimed_undecided_.fetch_add(1, std::memory_order_relaxed);
                 break;
-            case SweepWork::StagedWarn::Kind::DupFailed:
-                warns_claimed_dup_failed_.fetch_add(1, std::memory_order_relaxed);
-                break;
             case SweepWork::StagedWarn::Kind::CommitUnconfirmed:
                 warns_claimed_commit_unconfirmed_.fetch_add(1, std::memory_order_relaxed);
                 break;
@@ -4132,14 +4404,20 @@ private:
 
     void resolve_probe_locked(RegWatch& w, DetachedResult<ProbeResult> r, SweepWork& work) {
         // `&& w.armed` is mandatory: a fire that landed while the verification was
-        // outstanding consumed the notification (armed=false), so this probe is the
-        // watch's RE-ARM and must commit; judging it would leave the watch deaf.
+        // outstanding consumed the notification (armed=false), so this probe now stands
+        // for the watch's RE-ARM; judging it would leave the watch deaf. Its result is
+        // not committed either (it holds no notification, #9604): the branches below
+        // retry it.
         const bool was_verification = std::exchange(w.verify_probe, false);
+        const bool was_held = std::exchange(w.verify_held, false);
         if (was_verification && w.armed) {
-            resolve_verify_locked(w, std::move(r), work);
+            if (was_held)
+                resolve_held_locked(w, std::move(r), work);
+            else
+                resolve_verify_locked(w, std::move(r), work);
             return;
         }
-        // Row 10, common to all five fire-converted resolutions below (10a to 10e): this job was an
+        // Row 10, common to the fire-converted resolutions below (10b, 10c, 10e): this job was an
         // event verification the target's fire turned into the watch's re-arm, so no decided
         // harvest will ever consume its snapshot. Void it here, once, before any branch, so the
         // snapshot invariant holds on every path (`snap != 0` implies an event verification is
@@ -4147,30 +4425,34 @@ private:
         // job (`snap == 0`) owed nothing: the helper leaves every debt scalar alone.
         if (was_verification && !w.armed && w.chain.snap != 0)
             registry_chain::fire_converted_void(w.chain, Clock::now(), chain_floor());
+        // A held check a fire converted into the re-arm (#9604): it opened nothing and holds
+        // nothing to commit, so the watch is retried at once as an ordinary re-arm.
+        if (was_held) {
+            if (r.has_value())
+                work.dead_results.push_back(std::move(*r)); // reserved per visit: nothrow
+            retry_rearm_now_locked(w);
+            return;
+        }
         if (r.has_value() && r->ok) {
+            // A verification a fire converted into the re-arm (the fire cleared `armed`). Its
+            // result registered no notification (#9604), so it is never committed, in either
+            // mode, with or without a key (the verification-only root outcome has none). The
+            // watch is retried at once as an ordinary re-arm, which opens, arms and confirms.
+            // It counts as a confirmation retry (commit_capture_retry) only for a result whose
+            // name a commit would have had to confirm.
+            if (was_verification) {
+                const bool confirmable = path_verify_interval().count() > 0 &&
+                                         name_worth_confirming(*r, !w.subkey.empty());
+                work.dead_results.push_back(std::move(*r)); // reserved per visit: nothrow
+                if (confirmable)
+                    retry_fire_converted_locked(w);
+                else
+                    retry_rearm_now_locked(w);
+                return;
+            }
             if (r->commit_unconfirmed) { // #7877 item 31, R1: retry, never commit it
                 work.dead_results.push_back(std::move(*r)); // reserved per visit: nothrow
                 defer_commit_unconfirmed_locked(w, work);
-                return;
-            }
-            // A verification a fire converted into the re-arm whose result is the verification-only
-            // root outcome (ok, no key: probe_once): there is nothing to commit, and a null key
-            // installed under an event nobody armed would leave the watch deaf. Retried at once
-            // as an ordinary re-arm (scalar writes; not a confirmation retry).
-            if (!r->key) {
-                work.dead_results.push_back(std::move(*r)); // reserved per visit: nothrow
-                retry_rearm_now_locked(w);
-                return;
-            }
-            // A verification a fire converted into the re-arm (the fire cleared `armed`): the job
-            // ran no confirming read, so its name is unconfirmed exactly like one that failed it.
-            // Retried as an ordinary re-arm, which confirms (retry_fire_converted_locked). Only
-            // while the check is on (with it off nothing is confirmed anywhere) and only for a
-            // result a commit would record a name from.
-            if (was_verification && path_verify_interval().count() > 0 &&
-                name_worth_confirming(*r, !w.subkey.empty())) {
-                work.dead_results.push_back(std::move(*r)); // reserved per visit: nothrow
-                retry_fire_converted_locked(w);
                 return;
             }
             commit_locked(w, std::move(*r), work);
@@ -4234,9 +4516,9 @@ private:
     /// invisible to it and the Deferred branch stages with no room check, so a lane that refuses
     /// anyway is row 5's refusal, not a failure here. Staging (row 2): `stage()` writes
     /// `due_at = now + admission seed` FIRST (a staging that fails can never spin), then
-    /// `snap = gen`; it NEVER writes `last_verify_at` (the periodic phase's stamp, row 2b: when the
-    /// periodic due test fires in the same visit it takes its own stamp and skips its own staging,
-    /// so ONE job serves both). Scalar writes only; the one allocation is the starvation warn's
+    /// `snap = gen`; it NEVER writes `last_verify_at` (the periodic phase's stamp; row 2b: when the
+    /// periodic due test fires in the same visit, sweep_locked stages the periodic check and does
+    /// not call this). Scalar writes only; the one allocation is the starvation warn's
     /// staging, inside stage_warn_locked's try/catch (a dropped line, never a throw). Under mu_.
     ///
     /// The starvation observation: the first pass the debt is due and not launched anchors
@@ -4387,28 +4669,26 @@ private:
         work.emit_bookkeeping_hook = emit_bookkeeping_hook_; // shared_ptr copy: nothrow
         work.log_hook = log_hook_;                           // same rule, the warn log-failure seam
         // RESERVE BEFORE MUTATE (governance sg-7/cs-3): every container this pass
-        // can push into is sized here, before any state changes (including the lost-list unlink below), so a
-        // std::bad_alloc surfaces with nothing half-done - the pass-level catch in
+        // can push into is sized here, before any state changes (including the lost-list unlink
+        // below), so a std::bad_alloc surfaces with nothing half-done - the pass-level catch in
         // sweeper_main() then retries with the state exactly as it was. Bounds: at
         // most `cap` watches are visited per pass; each visit stages <= 2 actions
-        // (one Emit, one Fault edge), <= 1 launch, <= 1 superseded event/key, <= 1
+        // (one Emit, one Fault edge), <= 1 launch, <= 1 superseded target set, <= 1
         // dead result, <= 1 stale call.
         const std::size_t cap = std::min(watches_.size(), kSweepMaxItems) + 1;
         work.actions.reserve(2 * cap); // Emit + health edge per visit
         work.probe_launches.reserve(cap);
-        // A commit retires at most one target event AND one chain event, and one retired chain
-        // (the chain install), so events are reserved for two per visit; a visit retires at most
-        // one chain (the install either installs, retiring the watch's, or disposes the result's).
-        work.old_events.reserve(2 * cap);
-        work.old_keys.reserve(cap); // also takes a never-launched job's duplicate (<= 1 per visit)
+        // A commit retires at most one target set and one chain set (the chain install either
+        // installs, retiring the watch's, or disposes the result's). A never-launched job hands
+        // back at most one of each, on a visit that committed nothing.
+        work.old_targets.reserve(cap);
         work.old_chains.reserve(cap);
-        // At most three staged warns per visited watch (one visit runs one arm of the
+        // Three staged warns reserved per visited watch (one visit runs one arm of the
         // switch: a commit's NameMissing plus ShelterConstrained plus ChainPartial, or a
         // deferral's CommitUnconfirmed, a verification's NameMissing plus one of Undecided
-        // and ShelterConstrained (an Ancestor re-commit is a commit: its own three), or a
-        // Deferred launch's DupFailed). An Idle visit runs the one arm that stages at most
-        // one warn (the DebtStarved of chain_due_locked, once per visit), so the Idle arm
-        // stays under the same limit of three.
+        // and ShelterConstrained plus ChainPartial; see
+        // StagedWarn for the one corner with four). An Idle visit runs the one arm that
+        // stages at most one warn (the DebtStarved of chain_due_locked, once per visit).
         work.warns.reserve(3 * cap);
         work.dead_results.reserve(cap);
         work.stale_calls.reserve(cap + kDrainLaneCap);
@@ -4545,25 +4825,31 @@ private:
                     // verification (`snap != 0`, staged by chain_due_locked) always does, a
                     // periodic one only by periodic_wants_chain.
                     const bool chain_wanted = want_chain_locked(w, w.verify_probe);
+                    // An EVENT verification of an eligible watch is answered on the handles it
+                    // holds (#9604), with no open: a HeldVerifyJob instead of a ProbeJob.
+                    const bool held = w.verify_probe && w.armed && w.chain.snap != 0 &&
+                                      held_check_ready_locked(w);
+                    std::optional<ProbeJob> job;
+                    std::optional<HeldVerifyJob> held_job;
+                    if (held)
+                        held_job.emplace(HeldVerifyJob{w.target, w.chain_set, w.subkey, name_hook_,
+                                                       chain_hook_});
+                    else
+                        job.emplace(
+                            ProbeJob{w.root, w.subkey_w, w.subkey, core_, &w,
+                                     /*create_wait=*/w.wait == nullptr, probe_hook_,
+                                     traversal_budget(), name_hook_, held_name_ref_locked(w),
+                                     /*confirm_commit=*/path_verify_interval().count() > 0 &&
+                                         !w.verify_probe,
+                                     /*is_verification=*/w.verify_probe,
+                                     /*want_chain=*/chain_wanted,
+                                     /*create_chain_wait=*/chain_wanted && w.chain_wait == nullptr,
+                                     chain_traversal_budget(), chain_hook_});
                     work.probe_launches.push_back(
-                        {w.spark_key, gen_ + 1,
-                         ProbeJob{w.root, w.subkey_w, w.subkey, core_, &w,
-                                  /*create_wait=*/w.wait == nullptr, probe_hook_,
-                                  traversal_budget(), name_hook_, RegKeyHandle{},
-                                  /*confirm_commit=*/path_verify_interval().count() > 0 &&
-                                      !w.verify_probe,
-                                  /*is_verification=*/w.verify_probe,
-                                  /*want_chain=*/chain_wanted,
-                                  /*create_chain_wait=*/chain_wanted && w.chain_wait == nullptr,
-                                  chain_traversal_budget(), chain_hook_},
-                         DetachedLaunch::LaunchFailed, std::nullopt, /*verify=*/w.verify_probe,
-                         /*event=*/w.verify_probe && w.chain.snap != 0});
-                    // The duplicate for the name compare, taken only AFTER the push_back
-                    // above (its string copies are the only throw sites in this block): a
-                    // throw before the duplicate exists leaves nothing to close, and
-                    // everything from here down cannot throw.
-                    if (w.verify_probe && w.armed)
-                        stage_held_duplicate_locked(w, work);
+                        {w.spark_key, gen_ + 1, std::move(job), DetachedLaunch::LaunchFailed,
+                         std::nullopt, /*verify=*/w.verify_probe,
+                         /*event=*/w.verify_probe && w.chain.snap != 0, std::move(held_job)});
+                    w.verify_held = held;
                     w.probe = ProbeState::Pending;
                     w.probe_gen = ++gen_;
                 } else {
@@ -4581,32 +4867,32 @@ private:
                     w.needs_resync = false;
                     resync_retries_.fetch_add(1, std::memory_order_relaxed);
                 }
-                // Owed chain debt (#7877 R3 PR-A, rows 2 and 3): stage ONE event verification when
-                // it is due and the verification lane has room. AFTER the restored-resync block
-                // and BEFORE the periodic due test, outside its interval guard (lexical pin 6b):
-                // the chain is a function of the debt and the floor, never of the interval.
-                const bool chain_staged = chain_due_locked(w, work, now);
                 // Periodic path verification (#7836, #7877 item 33): an idle, healthy watch of
                 // either mode is due (an empty subkey names a predefined root: nothing to
                 // resolve, never verified). Stage it as a Deferred probe due now, so the NEXT
                 // pass launches it through the ordinary launch/publish path (a plain
                 // Pending state would let grace_check_locked fault a healthy watch
-                // after the grace period: grace_counted = true pre-empts that).
-                // When the chain helper staged an event verification in this visit (row 2b), that
-                // job serves both needs: the periodic stamp is taken as ever and the periodic
-                // staging is skipped, so ONE verification runs. A plain periodic verification
-                // (the chain debt inside its floor, or none owed) is staged exactly as before.
-                // Scalar writes only, nothing here can throw.
+                // after the grace period: grace_counted = true pre-empts that). Scalar writes
+                // only, nothing here can throw.
+                //
+                // ELSE owed chain debt (#7877 R3 PR-A, rows 2 and 3): stage ONE event
+                // verification when it is due and the verification lane has room. The periodic
+                // check takes a visit in which both are due (row 2b, #9604): an event
+                // verification may be answered on the held handles, which looks at no path, so
+                // letting it stand for the sample would drop the by-path check of that interval.
+                // The debt stays owed with its due time unchanged and is staged at a later Idle
+                // visit. The chain call sits outside the interval test (lexical pin 6b): the
+                // chain is a function of the debt and the floor, never of the interval.
                 if (w.armed && !w.subkey.empty() && path_verify_interval().count() > 0 &&
                     now - w.last_verify_at >= path_verify_interval()) {
                     w.last_verify_at = now;
-                    if (!chain_staged) {
-                        w.verify_probe = true;
-                        w.probe = ProbeState::Deferred;
-                        w.next_retry_at = now;
-                        w.grace_counted = true;
-                        nudged_ = true;
-                    }
+                    w.verify_probe = true;
+                    w.probe = ProbeState::Deferred;
+                    w.next_retry_at = now;
+                    w.grace_counted = true;
+                    nudged_ = true;
+                } else {
+                    (void)chain_due_locked(w, work, now);
                 }
                 break;
             } // Idle
@@ -4636,10 +4922,16 @@ private:
             // A periodic path verification goes to its own lane (staged as data, `pl.verify`):
             // a hung verification open pins one of kRegVerifyLaneCap slots, never one of the
             // probe lane's.
-            auto lr = (pl.verify ? verify_lane_ : probe_lane_).launch(std::move(*pl.job));
-            pl.job.reset();
-            pl.status = lr.status;
-            pl.call = std::move(lr.call);
+            const auto launch = [&](auto& job) {
+                auto lr = (pl.verify ? verify_lane_ : probe_lane_).launch(std::move(*job));
+                job.reset();
+                pl.status = lr.status;
+                pl.call = std::move(lr.call);
+            };
+            if (pl.held_job)
+                launch(pl.held_job);
+            else
+                launch(pl.job);
         }
         // PR #4225 review: nothing below this point is wrapped in a try/catch
         // that would keep a throw from escaping run_off_lock() entirely - the
@@ -4831,25 +5123,29 @@ private:
     /// MOVED into `work.stale_calls` (pre-reserved by sweep_locked - the move
     /// itself cannot throw) so its handle-closing destructor runs when `work`
     /// is destroyed by the caller, off-lock - never destroyed here, under mu_.
-    /// The same rule covers a never-launched VERIFICATION job's duplicate of the held
-    /// handle (ProbeJob::held_dup, #7877 item 31 R1): it moves into `work.old_keys`
-    /// (reserved to the pass cap; at most one per visited watch), never closed here.
+    /// The same rule covers a never-launched job's references to the watch's sets (a by-path
+    /// verification's ProbeJob::held_target, a held check's two): they move into
+    /// `work.old_targets` / `work.old_chains` (reserved to the pass cap; at most one of each per
+    /// visited watch), never dropped here, since a last reference closes handles.
     void reconcile_probe_launches_locked(SweepWork& work) noexcept {
         for (auto& pl : work.probe_launches) {
-            if (pl.job) {
+            if (pl.job || pl.held_job) {
                 // Never reached run_off_lock's launch call for this entry.
                 auto it = watches_.find(pl.key);
                 if (it != watches_.end() && it->second->probe == ProbeState::Pending &&
                     it->second->probe_gen == pl.gen && !it->second->call)
                     refuse_launch_locked(*it->second, DetachedLaunch::LaunchFailed, pl.event);
-                // A verification job's duplicate of the held handle must not be closed
-                // here, under mu_: hand it to the pass's off-lock disposal (#7877 item 31,
-                // R1). old_keys is reserved to the pass cap and a visited watch stages at
-                // most one launch OR commits one superseded key, never both, so this
-                // nothrow move stays inside the reservation and the function keeps its
-                // noexcept.
-                if (pl.job->held_dup)
-                    work.old_keys.push_back(std::move(pl.job->held_dup));
+                // A job's references to the watch's sets must not be dropped here, under
+                // mu_: hand them to the pass's off-lock disposal (#7877 item 31, R1). Both
+                // vectors are reserved to the pass cap and a visited watch stages at most one
+                // launch OR commits, never both, so these nothrow moves stay inside the
+                // reservation and the function keeps its noexcept.
+                if (pl.job && pl.job->held_target)
+                    work.old_targets.push_back(std::move(pl.job->held_target));
+                if (pl.held_job) {
+                    work.old_targets.push_back(std::move(pl.held_job->target));
+                    work.old_chains.push_back(std::move(pl.held_job->chain_set));
+                }
                 continue;
             }
             auto it = watches_.find(pl.key);
@@ -4881,6 +5177,14 @@ private:
                 if (pl.event) {
                     registry_chain::launched(w->chain, Clock::now());
                     chain_verify_launched_.fetch_add(1, std::memory_order_relaxed);
+                    // A held check leaves the per-node registrations unknown until it answers
+                    // Same (#9604); a by-path one is counted apart.
+                    if (w->verify_held) {
+                        w->chain_held_barred = true;
+                        chain_held_launched_.fetch_add(1, std::memory_order_relaxed);
+                    } else {
+                        chain_event_path_launched_.fetch_add(1, std::memory_order_relaxed);
+                    }
                     clear_chain_starvation_locked(*w);
                 }
                 w->call = std::move(pl.call);
@@ -5337,7 +5641,6 @@ private:
     std::shared_ptr<const NameHook> name_hook_;                  ///< test seam (#7877 item 31, R1)
     std::shared_ptr<const RegistryChainHook> chain_hook_;        ///< test seam (#7877 R3 PR-A)
     std::optional<bool> chain_control_; ///< test seam, under mu_: overrides the chain seed only
-    bool verify_fail_duplicate_{false}; ///< test seam, under mu_: DuplicateHandle treated as failed
     std::uint64_t fault_serial_skew_{0}; ///< test seam, under mu_: added to a staged edge's serial
     std::shared_ptr<const std::function<void()>> sweep_hook_; ///< test seam (sre6-1 coverage)
     std::shared_ptr<const std::function<void()>> emit_bookkeeping_hook_; ///< test seam (PR #4225 review)
@@ -5394,20 +5697,17 @@ private:
     // #7877 item 31, R1: name verdicts (moved, re-pointed, hive unloaded), a name
     // query attempted without a comparable pair (verify_name_undecided_, exported, #7658),
     // commits that recorded a canonical name, Target commits of a non-root watch that recorded
-    // none (commit_name_missing_, exported, #7658), DuplicateHandle failures. The others are
-    // test-only.
+    // none (commit_name_missing_, exported, #7658). The others are test-only.
     std::atomic<std::uint64_t> verify_name_lost_{0};
     std::atomic<std::uint64_t> verify_name_undecided_{0};
     std::atomic<std::uint64_t> commit_name_recorded_{0};
     std::atomic<std::uint64_t> commit_name_missing_{0};
-    std::atomic<std::uint64_t> verify_dup_failed_{0};
     /// Commit-capture confirmations that failed: a commit not accepted and retried.
     std::atomic<std::uint64_t> commit_capture_retry_{0};
     // Per-watch warns whose flag was claimed and whose log call returned (test-only; the
     // per-watch flags are on RegWatch).
     std::atomic<std::uint64_t> warns_claimed_name_missing_{0};
     std::atomic<std::uint64_t> warns_claimed_undecided_{0};
-    std::atomic<std::uint64_t> warns_claimed_dup_failed_{0};
     std::atomic<std::uint64_t> warns_claimed_commit_unconfirmed_{0};
     // #7877 item 32, Registry R2: threshold-triggered strike faults (verify_strike_faults_,
     // exported, #7658), deleted-key results excused once (test-only), and fire callbacks that
@@ -5415,8 +5715,9 @@ private:
     std::atomic<std::uint64_t> verify_strike_faults_{0};
     std::atomic<std::uint64_t> verify_deleted_excused_{0};
     std::atomic<std::uint64_t> notifications_consumed_{0};
-    // #7877 item 33, Registry R2 (test-only): Ancestor-mode verifications that re-committed a
-    // better shelter, that found the target present, results whose walk was refused at an
+    // #7877 item 33, Registry R2 (test-only): Ancestor-mode verifications that staged a re-arm
+    // because the watch must move to another shelter (#9604), that found the target present,
+    // results whose walk was refused at an
     // ancestor and decided or struck, commits that installed such a shelter, and the claimed
     // once-per-episode warn for it.
     std::atomic<std::uint64_t> verify_ancestor_recommitted_{0};
@@ -5448,6 +5749,14 @@ private:
     std::atomic<std::uint64_t> chain_verify_refused_{0};
     std::atomic<std::uint64_t> chain_same_resync_{0};
     std::atomic<std::uint64_t> chain_debt_starved_{0};
+    // The held check (#9604), test-only: launched, answered Same, fell through to the by-path
+    // event verification (any other answer), of which no node had fired, and event
+    // verifications launched by path.
+    std::atomic<std::uint64_t> chain_held_launched_{0};
+    std::atomic<std::uint64_t> chain_held_same_{0};
+    std::atomic<std::uint64_t> chain_held_fallthrough_{0};
+    std::atomic<std::uint64_t> chain_held_no_fired_node_{0};
+    std::atomic<std::uint64_t> chain_event_path_launched_{0};
     std::atomic<std::size_t> retiring_cap_{kRetiringCap};
     std::atomic<std::int64_t> caller_wait_ms_{kRegCallerWaitBudget.count()};
     std::atomic<std::int64_t> health_grace_ms_{kRegHealthGrace.count()};

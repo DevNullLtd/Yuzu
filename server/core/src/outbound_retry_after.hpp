@@ -1,7 +1,8 @@
 #pragma once
 
 /// @file outbound_retry_after.hpp
-/// Reading a vendor's request to slow down (PR 1.1c-1). A Retry-After header value is delta-seconds
+/// Reading a vendor's request to slow down (PR 1.1c-1) and the budget headers a pack declares. A
+/// Retry-After header value is delta-seconds
 /// ("120") or an HTTP date in one of the three forms RFC 9110 allows; this file turns one into a
 /// delay in whole seconds and states one fact: whether that delay is longer than the life the
 /// request has left (the horizon). It reports facts only. It never decides to retry, wait or give
@@ -34,8 +35,31 @@
 ///
 /// The horizon is `expires_at - now` cut toward zero to whole seconds, then held between 0 and
 /// kRetryAfterHorizonCap. A request at or past its expiry has horizon 0.
+///
+/// Budget headers (read_budget). A pack may declare which response headers carry a budget: a
+/// limit, a remaining count and a reset (BudgetHeaders). read_budget reads each declared header
+/// as a fact and nothing more; what the numbers mean for the next send is the quota engine's
+/// business. Rules, for each declared header:
+///   - A header name is found without regard to letter case. When the response holds the name
+///     more than once, that field is unreadable: the reader never chooses between two values.
+///   - SP and HTAB are trimmed at both ends. A value that is empty after the trim, or longer than
+///     128 bytes after the trim, or not of the declared form, is unreadable. An unreadable field
+///     is absent from the result.
+///   - Limit and remaining: one or more ASCII digits; leading zeros are allowed. A value above
+///     kMaxBudgetCount is held at kMaxBudgetCount.
+///   - Reset: for `delta_seconds`, digits, the seconds from now. For `epoch_seconds`, digits, a
+///     Unix time in whole seconds; the seconds from now are the time less `now` cut toward
+///     negative infinity to whole seconds, 0 when that is not positive. For `http_date`, one of
+///     the three date forms parse_retry_after reads, by the same code. In every form the result
+///     is held at kMaxRetryAfterSaturation, as Retry-After is, so a reset further away than the
+///     horizon reads as further than the horizon. The quota engine holds a window at
+///     kRetryAfterHorizonCap.
+///   - A reset is read against the server's clock. A vendor clock that differs by a few seconds
+///     moves the end of the window by that much.
+///   - The result is empty when no declared header is present and readable.
 
 #include <chrono>
+#include <cstdint>
 #include <optional>
 #include <span>
 #include <string>
@@ -47,7 +71,7 @@
 namespace yuzu::server::outbound {
 
 /// A borrowed list of response headers, in the order received; the names keep their case. Valid
-/// for one call only: read_throttle does not keep it.
+/// for one call only: read_throttle and read_budget do not keep it.
 using HeaderView = std::span<const std::pair<std::string, std::string>>;
 
 /// What a Retry-After reading is measured against. `now` is passed in, never read from a clock.
@@ -68,6 +92,27 @@ struct RetryAfter {
     bool beyond_horizon;
 };
 
+/// The response headers a pack declared as its budget, by name. An empty name is not declared.
+/// `reset` is empty only when neither `limit` nor `remaining` is declared. `form` says how the
+/// `reset` header states the end of the window; `scope` says what the budget is kept for (the
+/// reader carries it, the quota engine acts on it).
+struct BudgetHeaders {
+    std::string limit;
+    std::string remaining;
+    std::string reset;
+    ResetForm form = ResetForm::EpochSeconds;
+    ThrottleScope scope = ThrottleScope::Group;
+};
+
+/// The budget facts one response stated. A field the response did not state in a readable way is
+/// empty.
+struct BudgetReading {
+    std::optional<std::int64_t> limit;
+    std::optional<std::int64_t> remaining;
+    /// The time to the end of the window, 0 to kMaxRetryAfterSaturation.
+    std::optional<std::chrono::seconds> reset_in;
+};
+
 /// The horizon of `ctx`: see RetryAfter::horizon. 0 at or past expiry. Never overflows, whatever
 /// the two time points are.
 [[nodiscard]] std::chrono::seconds retry_horizon(const EvalContext& ctx) noexcept;
@@ -83,15 +128,30 @@ struct RetryAfter {
 [[nodiscard]] std::optional<RetryAfter> read_throttle(ThrottleSource source, HeaderView headers,
                                                       const EvalContext& ctx);
 
+/// Reads the budget a response stated under the declaration `declared`, by the rules in the file
+/// comment. nullopt when no declared header is present and readable. Does not keep `headers`.
+[[nodiscard]] std::optional<BudgetReading> read_budget(const BudgetHeaders& declared,
+                                                       HeaderView headers, const EvalContext& ctx);
+
 // --- contract rows ---------------------------------------------------------------------------
-// One table per enum that read_throttle dispatches on. rows_complete proves each enumerator has a
-// row at compile time; the two tests named in each row exercise every enumerator through
-// read_throttle; the seam lexical gate checks each title is a real test case.
+// One table per enum that read_throttle or read_budget dispatches on. rows_complete proves each
+// enumerator has a row at compile time; the two tests named in each row exercise every enumerator
+// through the reader; the seam lexical gate checks each title is a real test case.
 
 inline constexpr ContractRow kRowsThrottleSource[] = {
     {static_cast<std::uint8_t>(ThrottleSource::RetryAfter),
      "T-SWEEP throttle source: every source reads", "T-THR throttle source: unreadable and absent"},
 };
 static_assert(rows_complete<ThrottleSource>(kRowsThrottleSource));
+
+inline constexpr ContractRow kRowsResetForm[] = {
+    {static_cast<std::uint8_t>(ResetForm::EpochSeconds), "T-SWEEP reset form: every form reads",
+     "T-BUD reset form: unreadable and absent"},
+    {static_cast<std::uint8_t>(ResetForm::DeltaSeconds), "T-SWEEP reset form: every form reads",
+     "T-BUD reset form: unreadable and absent"},
+    {static_cast<std::uint8_t>(ResetForm::HttpDate), "T-SWEEP reset form: every form reads",
+     "T-BUD reset form: unreadable and absent"},
+};
+static_assert(rows_complete<ResetForm>(kRowsResetForm));
 
 } // namespace yuzu::server::outbound

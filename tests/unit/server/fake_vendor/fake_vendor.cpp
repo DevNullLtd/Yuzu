@@ -158,6 +158,20 @@ Script Script::respond(Response r) {
     return s;
 }
 
+Script Script::token_response(std::string access_token, std::optional<std::int64_t> expires_in,
+                              std::string extra_members) {
+    std::string body = "{\"access_token\":\"" + access_token + "\",\"token_type\":\"Bearer\"";
+    if (expires_in)
+        body += ",\"expires_in\":" + std::to_string(*expires_in);
+    if (!extra_members.empty())
+        body += "," + extra_members;
+    body += "}";
+    Response r;
+    r.headers.emplace_back("Content-Type", "application/json");
+    r.body = std::move(body);
+    return respond(std::move(r));
+}
+
 Script Script::early_final(int status) {
     Script s;
     s.read = Read::Head;
@@ -842,6 +856,8 @@ private:
     // ── accounting of every application byte read ──
     void account_body(const char* d, std::size_t n) {
         rec_.body_bytes_received += n;
+        if (rec_.request_body.size() < kMaxRecordedBody)
+            rec_.request_body.append(d, std::min(n, kMaxRecordedBody - rec_.request_body.size()));
         if (rec_.request_chunked) {
             tail_.append(d, n);
             if (tail_.find("\r\n0\r\n\r\n") != std::string::npos)

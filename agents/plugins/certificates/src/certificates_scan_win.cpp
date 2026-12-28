@@ -128,7 +128,7 @@ ScanInputs read_scan_inputs(const cd::PlatformCtx& ctx, const WindowsFactsFn& fa
     in.program_files_x86 = cd::known_folder(cd::KnownFolder::program_files_x86);
     if (const auto windows = cd::known_folder(cd::KnownFolder::windows); windows && windows->size() >= 2 && (*windows)[1] == ':')
         in.system_drive = windows->substr(0, 2);
-    in.make_leg = [&ctx](std::vector<std::string>) { return cd::paced(cd::make_win_file_leg(ctx.stop), ctx.pace); };
+    in.make_leg = [&ctx](std::vector<std::string>) { return cd::paced(cd::make_win_file_leg(ctx.stop), ctx.pace, ctx.yielding); };
     return in;
 }
 
