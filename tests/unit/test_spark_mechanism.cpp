@@ -34010,8 +34010,9 @@ public:
                 return;
             }
         }
-        // The real-mechanism held-check cases run in shard B with no [r3chain] tag and record into
-        // the same tally, so they count as chain cases too. Matched by name, not by [9604], which
+        // The real-mechanism held-check cases run in shard B with no [r3chain] tag, under the same
+        // shared-node conditions, so they count as chain cases too (as with [r3chain], whether or
+        // not a given case can record). Matched by name, not by [9604], which
         // other Registry cases also carry.
         if (std::string_view(info.name).starts_with("Registry held check (real mechanism):"))
             ++cases_;
