@@ -294,7 +294,7 @@ TEST_CASE("protection parse: the antivirus plugin's own rows read back as av_pro
     // Status: Defender's row and the detail line that follows it.
     const auto status = parse_status(
         std::string(kStatusOk) +
-        yuzu::antivirus::defender_av_status_row({{"RealTimeProtectionEnabled", "True"},
+        yuzu::antivirus::defender_av_status_row({{"RealTimeProtectionEnabled", "true"},
                                                  {"AntivirusSignatureLastUpdated",
                                                   "20260906211522.000000+000"}}) +
         "\ndefinition_version|1.417.123.0\n");

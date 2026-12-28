@@ -284,12 +284,21 @@ TEST_CASE("format_av_status_row: exact row, vocabulary and date enforced", "[ant
 }
 
 TEST_CASE("defender_av_status_row: realtime and signature date from the WMI row", "[antivirus]") {
-    CHECK(defender_av_status_row({{"RealTimeProtectionEnabled", "True"},
+    CHECK(defender_av_status_row({{"RealTimeProtectionEnabled", "true"},
                                   {"AntivirusSignatureLastUpdated", "20260817120000.000000+000"}}) ==
           "av_status|enabled|2026-08-17");
-    CHECK(defender_av_status_row({{"RealTimeProtectionEnabled", "0"}}) == "av_status|disabled|-");
-    CHECK(defender_av_status_row({{"RealTimeProtectionEnabled", "1"}}) == "av_status|enabled|-");
+    CHECK(defender_av_status_row({{"RealTimeProtectionEnabled", "false"}}) ==
+          "av_status|disabled|-");
     CHECK(defender_av_status_row({}) == "av_status|unknown|-");
+}
+
+TEST_CASE("defender_av_status_row: any realtime text but true or false is unknown",
+          "[antivirus]") {
+    for (const char* text : {"", "maybe", "True", "FALSE", "0", "1"}) {
+        CAPTURE(text);
+        CHECK(defender_av_status_row({{"RealTimeProtectionEnabled", text}}) ==
+              "av_status|unknown|-");
+    }
 }
 
 TEST_CASE("every emitted product and status row is one the reader accepts", "[antivirus]") {
@@ -315,7 +324,7 @@ TEST_CASE("every emitted product and status row is one the reader accepts", "[an
 // ── render_defender_status ──────────────────────────────────────────────────
 
 TEST_CASE("render_defender_status: the detail lines after the schema row", "[antivirus]") {
-    Row row{{"RealTimeProtectionEnabled", "True"},
+    Row row{{"RealTimeProtectionEnabled", "true"},
             {"AntivirusSignatureVersion", "1.417.123.0"},
             {"AntivirusSignatureLastUpdated", "20260817120000.000000+000"},
             {"QuickScanEndTime", "20260816083000.000000+000"}};
