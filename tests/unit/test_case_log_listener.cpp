@@ -38,6 +38,7 @@
 
 #ifdef _WIN32
 #include <process.h>
+#include <share.h>
 #else
 #include <fcntl.h>
 #include <unistd.h>
@@ -80,7 +81,7 @@ public:
         }
         // Not inherited by the programs the tests start.
 #ifdef _WIN32
-        file_ = std::fopen(path, "aN");
+        file_ = ::_fsopen(path, "aN", _SH_DENYNO); // fopen, without its C4996
 #else
         file_ = std::fopen(path, "ae");
         if (file_) // macOS accepts the 'e' and ignores it.
