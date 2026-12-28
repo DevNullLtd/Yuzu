@@ -5925,7 +5925,8 @@ TEST_CASE("MCP supervised tier: every ticket-gated tool answers approval_require
         "import_software_lifecycle_rules", "create_result_set_from_inventory_query",
         "activate_platform_license", "set_plugin_kill_switch", "set_plugin_config",
         "set_plugin_secret", "cancel_software_deployment", "create_software_deployment",
-        "rollback_software_deployment", "set_tag", "mint_upload_grant"};
+        "rollback_software_deployment", "set_tag", "mint_upload_grant",
+        "create_guardian_baseline", "update_guardian_baseline"};
     for (const auto& name : names) {
         INFO(name);
         REQUIRE(gated.count(name) == 1);

@@ -789,7 +789,15 @@ TEST_CASE("update_guardian_baseline: an unknown id, a malformed id, nothing to u
               json{{"baseline_id", id}, {"name", std::string(201, 'n')}}}) {
             INFO(args.dump());
             t.clear_audit();
-            const json r = t.call("update_guardian_baseline", args);
+            // One plain post, no ticket handling: a minted ticket would answer approval_required.
+            const json r = json::parse(
+                t.post(json{{"jsonrpc", "2.0"},
+                            {"method", "tools/call"},
+                            {"id", 7},
+                            {"params", {{"name", "update_guardian_baseline"}, {"arguments", args}}}}
+                           .dump())
+                    ->body);
+            CHECK(r["error"]["code"] == mcp::kInvalidParams);
             check_a4_refusal(r, "input schema");
             CHECK(t.domain.empty());
             CHECK(count_rows(t.generic_rows, "mcp.update_guardian_baseline|denied") == 1);
