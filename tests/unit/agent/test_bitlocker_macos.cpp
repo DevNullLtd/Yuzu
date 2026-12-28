@@ -14,8 +14,14 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <bitlocker_macos_apfs.hpp>
+#include <bitlocker_macos_leg.hpp>
 
+#include <protection_row_schema.hpp>
+
+#include <functional>
 #include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 using namespace yuzu::bitlocker::macos;
@@ -297,4 +303,150 @@ TEST_CASE("APFS rows: a disk id the schema refuses gets no row", "[bitlocker][ma
     }
     v.disk_id = "disk3s1";
     CHECK(format_state_row(v) == "encryption|disk3s1|encrypted|-");
+}
+
+// ── the macOS leg with an injected runner (#11017) ────────────────────────────────────────────
+
+namespace {
+
+using yuzu::agent::SubprocessResult;
+using yuzu::agent::TerminationReason;
+
+SubprocessResult exited(std::string output) {
+    SubprocessResult r;
+    r.tool_ran = true;
+    r.exit_code = 0;
+    r.termination_reason = TerminationReason::exited;
+    r.output = std::move(output);
+    return r;
+}
+
+SubprocessResult cut_short(TerminationReason reason) {
+    SubprocessResult r;
+    r.termination_reason = reason;
+    r.tool_ran = reason != TerminationReason::spawn_error;
+    r.timed_out = reason == TerminationReason::deadline;
+    return r;
+}
+
+// Scripted runner: returns the next canned result and records every argv it was asked to run.
+struct ScriptedRunner {
+    std::vector<SubprocessResult> results;
+    std::vector<std::vector<std::string>> calls;
+    SubprocessResult operator()(const std::vector<std::string>& argv) {
+        calls.push_back(argv);
+        return results.at(calls.size() - 1);
+    }
+};
+
+const std::vector<std::string> kFdesetupArgv{"/usr/bin/fdesetup", "status"};
+const std::vector<std::string> kDiskutilArgv{"/usr/sbin/diskutil", "apfs", "list"};
+
+std::string many_volumes(std::size_t n) {
+    std::string t = "+-- Container disk3 00000000-0000-0000-0000-000000000003\n";
+    for (std::size_t i = 0; i < n; ++i)
+        t += "    +-> Volume disk3s" + std::to_string(i + 1) +
+             " 00000000-0000-0000-0000-000000000000\n    |   FileVault:                 Yes (Unlocked)\n";
+    return t;
+}
+
+} // namespace
+
+TEST_CASE("macOS leg: a clean run reads both tools and returns the rows in disk order",
+          "[bitlocker][macos][leg]") {
+    ScriptedRunner run{{exited("FileVault is On.\n"), exited(kApfsShape)}, {}};
+    const auto leg = run_state_leg(std::ref(run));
+
+    CHECK(run.calls == std::vector<std::vector<std::string>>{kFdesetupArgv, kDiskutilArgv});
+    CHECK(leg.rows == std::vector<std::string>{"encryption|disk3s1|encrypted|-",
+                                               "encryption|disk3s5|encrypted|-",
+                                               "encryption|disk5s1|not_encrypted|-",
+                                               "encryption|disk5s2|unknown|-"});
+    CHECK_FALSE(leg.constraint.any_failure());
+    CHECK_FALSE(leg.failure.has_value());
+}
+
+TEST_CASE("macOS leg: a first tool cut short runs no second tool and carries that outcome",
+          "[bitlocker][macos][leg]") {
+    const std::pair<TerminationReason, std::string_view> cases[] = {
+        {TerminationReason::deadline, "subprocess_runner:deadline"},
+        {TerminationReason::cancelled, "subprocess_runner:cancelled"},
+        {TerminationReason::signaled, "subprocess_runner:signaled"},
+        {TerminationReason::spawn_error, "subprocess_runner:spawn_error"}};
+    for (const auto& [reason, token] : cases) {
+        ScriptedRunner run{{cut_short(reason), exited(kApfsShape)}, {}};
+        const auto leg = run_state_leg(std::ref(run));
+        CAPTURE(token);
+        CHECK(run.calls == std::vector<std::vector<std::string>>{kFdesetupArgv}); // diskutil never run
+        REQUIRE(leg.failure.has_value());
+        CHECK(std::string_view{leg.failure->provenance} == token);
+        CHECK(leg.constraint.reason() == token);
+        CHECK(leg.rows.empty());
+    }
+}
+
+TEST_CASE("macOS leg: a second tool cut short returns no volume rows and forwards its outcome",
+          "[bitlocker][macos][leg]") {
+    ScriptedRunner run{{exited("FileVault is On.\n"), cut_short(TerminationReason::spawn_error)}, {}};
+    const auto leg = run_state_leg(std::ref(run));
+    CHECK(run.calls.size() == 2);
+    CHECK(leg.rows.empty());
+    REQUIRE(leg.failure.has_value());
+    CHECK(std::string_view{leg.failure->provenance} == "subprocess_runner:spawn_error");
+    CHECK(leg.constraint.reason() == "subprocess_runner:spawn_error");
+
+    ScriptedRunner late{{exited("FileVault is On.\n"), cut_short(TerminationReason::deadline)}, {}};
+    const auto timed_out = run_state_leg(std::ref(late));
+    REQUIRE(timed_out.failure.has_value());
+    CHECK(std::string_view{timed_out.failure->provenance} == "subprocess_runner:deadline");
+    CHECK(timed_out.rows.empty());
+}
+
+TEST_CASE("macOS leg: a changing or unreadable FileVault verdict constrains the answer but the "
+          "volumes are still read",
+          "[bitlocker][macos][leg]") {
+    ScriptedRunner changing{{exited("FileVault is On, but needs to be restarted to finish.\n"),
+                             exited(kApfsShape)},
+                            {}};
+    const auto a = run_state_leg(std::ref(changing));
+    CHECK(a.constraint.reason() == "filevault:change_in_progress");
+    CHECK(a.rows.size() == 4);
+    CHECK_FALSE(a.failure.has_value());
+
+    ScriptedRunner unreadable{{exited("Error: Unable to initialize internal structures.\n"),
+                               exited(kApfsShape)},
+                              {}};
+    const auto b = run_state_leg(std::ref(unreadable));
+    CHECK(b.constraint.reason() == "filevault:status_unreadable");
+    CHECK(b.rows.size() == 4);
+}
+
+TEST_CASE("macOS leg: no parsed volume, or a cut-off listing, constrains the answer",
+          "[bitlocker][macos][leg]") {
+    ScriptedRunner none{{exited("FileVault is Off.\n"), exited("not diskutil output\n")}, {}};
+    const auto a = run_state_leg(std::ref(none));
+    CHECK(a.constraint.reason() == "diskutil:no_volumes_parsed");
+    CHECK(a.rows.empty());
+
+    auto cut = exited(kApfsShape);
+    cut.output_truncated = true;
+    ScriptedRunner truncated{{exited("FileVault is Off.\n"), cut}, {}};
+    CHECK(run_state_leg(std::ref(truncated)).constraint.reason() == "diskutil:output_truncated");
+}
+
+TEST_CASE("macOS leg: the row cap holds at the schema's limit and constrains past it",
+          "[bitlocker][macos][leg]") {
+    ScriptedRunner at_cap{{exited("FileVault is On.\n"),
+                           exited(many_volumes(yuzu::shared::kProtectionMaxVolumes))},
+                          {}};
+    const auto a = run_state_leg(std::ref(at_cap));
+    CHECK(a.rows.size() == yuzu::shared::kProtectionMaxVolumes);
+    CHECK_FALSE(a.constraint.any_failure());
+
+    ScriptedRunner over_cap{{exited("FileVault is On.\n"),
+                             exited(many_volumes(yuzu::shared::kProtectionMaxVolumes + 1))},
+                            {}};
+    const auto b = run_state_leg(std::ref(over_cap));
+    CHECK(b.rows.size() == yuzu::shared::kProtectionMaxVolumes);
+    CHECK(b.constraint.reason() == "bitlocker:volume_rows_capped");
 }
