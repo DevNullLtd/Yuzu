@@ -911,32 +911,26 @@ private:
     }
 
     // The one loop of list_tree and list_hashed: each process judged, its image hashed, and the
-    // row `format` makes of a match written. False when the action was refused; the caller reports
-    // the gaps `tally` and `unevaluated` hold.
-    template <typename Format>
-    bool write_image_rows(yuzu::CommandContext& ctx, yuzu::Params params,
-                          yuzu::shared::ProcAccessTally& tally, std::size_t& unevaluated,
-                          const Format& format) {
-        const auto filters = filters_or_refuse(ctx, params, yuzu::processes::kHashedFilters);
-        if (!filters)
-            return false;
-        const auto procs = listing_or_refuse(ctx);
-        if (!procs)
-            return false;
+    // row `format` makes of a match written. `resolve` reads one process's image path; the caller
+    // takes the listing and reports the gaps.
+    template <typename Resolve, typename Format>
+    void write_image_rows(yuzu::CommandContext& ctx, const yuzu::processes::Filters& filters,
+                          const std::vector<ProcessInfo>& procs, const Resolve& resolve,
+                          std::size_t& unevaluated, const Format& format) {
         auto hash_cache = make_action_cache(); // one action only
         const ImageGuard guard;
         const auto action_deadline = std::chrono::steady_clock::now() + kActionBudget;
         yuzu::shared::HelperBudget budget{kMaxStuckHelpers};
-        for (const auto& p : *procs) {
+        for (const auto& p : procs) {
             std::string uncut;
             std::optional<std::string> image; // read once: the name and the row use it
             const auto image_of = [&]() -> const std::string& {
                 if (!image)
-                    image = resolve_exe_path(p.pid, tally);
+                    image = resolve(p);
                 return *image;
             };
             const auto row = yuzu::processes::judge_hashed_row(
-                *filters, listed_subject(p, *filters, image_of, uncut), [&] { return image_of(); },
+                filters, listed_subject(p, filters, image_of, uncut), [&] { return image_of(); },
                 [&](const std::string& path) {
                     return hash_process_image(p.pid, path, hash_cache, guard, action_deadline,
                                               budget);
@@ -947,7 +941,6 @@ private:
             else if (row.verdict == yuzu::processes::FilterVerdict::yes)
                 ctx.write_output(format(p, row));
         }
-        return true;
     }
 
     int do_list_tree(yuzu::CommandContext& ctx, yuzu::Params params) {
@@ -956,8 +949,16 @@ private:
         const auto row_of = [](const ProcessInfo& p, const auto& row) {
             return yuzu::processes::format_tree_row(p.pid, p.ppid, p.name, row.hash, row.path);
         };
-        if (!write_image_rows(ctx, params, tally, unevaluated, row_of))
+        const auto filters = filters_or_refuse(ctx, params, yuzu::processes::kHashedFilters);
+        if (!filters)
             return 1;
+        const auto procs = listing_or_refuse(ctx);
+        if (!procs)
+            return 1;
+        const auto image_of = [&tally](const ProcessInfo& p) {
+            return resolve_exe_path(p.pid, tally);
+        };
+        write_image_rows(ctx, *filters, *procs, image_of, unevaluated, row_of);
         report_exe_gaps(ctx, tally);
         report_unevaluated(ctx, tally, unevaluated);
         return 0;
@@ -975,8 +976,16 @@ private:
         const auto row_of = [](const ProcessInfo& p, const auto& row) {
             return yuzu::processes::format_hashed_row(p.pid, p.name, row.hash, row.path);
         };
-        if (!write_image_rows(ctx, params, tally, unevaluated, row_of))
+        const auto filters = filters_or_refuse(ctx, params, yuzu::processes::kHashedFilters);
+        if (!filters)
             return 1;
+        const auto procs = listing_or_refuse(ctx);
+        if (!procs)
+            return 1;
+        const auto image_of = [&tally](const ProcessInfo& p) {
+            return resolve_exe_path(p.pid, tally);
+        };
+        write_image_rows(ctx, *filters, *procs, image_of, unevaluated, row_of);
         report_exe_gaps(ctx, tally);
         report_unevaluated(ctx, tally, unevaluated);
         return 0;
