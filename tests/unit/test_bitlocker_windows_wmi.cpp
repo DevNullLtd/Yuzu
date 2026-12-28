@@ -1,68 +1,28 @@
 /**
- * test_bitlocker_windows_wmi.cpp — bitlocker_windows_wmi.hpp (Wave-3
- * native-acquisition migration: Win32_EncryptableVolume WMI query +
- * GetConversionStatus()/GetEncryptionMethod() method calls, replacing the
- * raw `manage-bde -status` popen).
+ * test_bitlocker_windows_wmi.cpp -- bitlocker_windows_wmi.hpp: the pure mapping from
+ * Win32_EncryptableVolume rows and GetConversionStatus()/GetEncryptionMethod() results to the
+ * AM-12 `encryption|<volume>|<state>|<method>` row.
  *
- * Portable and unguarded — the header takes plain
- * std::map<std::string, std::string> rows with no COM/<windows.h>
- * dependency, so this TU carries no platform guard and runs on every leg,
- * macOS included. That is deliberate: this is the only part of the
- * Windows WMI path that can be verified off-Windows, mirroring
- * test_discovery_parsers.cpp's format_mac48 precedent and
- * test_users_win_events.cpp's host-agnostic wevtapi-shape parser tests.
- * Fixture rows are synthetic (constructed to the documented WMI property
- * shapes), not a live capture — there is no portable way to run a real WMI
- * query from this suite.
+ * Portable and unguarded: the header takes plain std::map<std::string, std::string> rows with no
+ * COM or <windows.h> dependency, so this TU runs on every leg. Fixture rows are constructed to
+ * the documented WMI property shapes; the method calls go through an injected executor.
  */
 #include "bitlocker_windows_wmi.hpp"
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
+
+#include <protection_row_schema.hpp>
 
 #include <functional>
 #include <map>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
 using namespace yuzu::bitlocker::windows;
-
-TEST_CASE("protection_status_text maps the documented ProtectionStatus enum",
-          "[agent][bitlocker_windows_wmi]") {
-    CHECK(protection_status_text("0") == "Protection Off");
-    CHECK(protection_status_text("1") == "Protection On");
-    CHECK(protection_status_text("2") == "Protection Unknown");
-    CHECK(protection_status_text("") == "Protection Unknown");
-    CHECK(protection_status_text("garbage") == "Protection Unknown");
-}
-
-TEST_CASE("conversion_status_text maps the documented ConversionStatus enum",
-          "[agent][bitlocker_windows_wmi]") {
-    CHECK(conversion_status_text("0") == "Fully Decrypted");
-    CHECK(conversion_status_text("1") == "Fully Encrypted");
-    CHECK(conversion_status_text("2") == "Encryption In Progress");
-    CHECK(conversion_status_text("3") == "Decryption In Progress");
-    CHECK(conversion_status_text("4") == "Encryption Paused");
-    CHECK(conversion_status_text("5") == "Decryption Paused");
-    CHECK(conversion_status_text("6") == "Unknown");
-    CHECK(conversion_status_text("") == "Unknown");
-}
-
-TEST_CASE("format_percentage renders a plain integer with a trailing percent sign",
-          "[agent][bitlocker_windows_wmi]") {
-    CHECK(format_percentage("100") == "100%");
-    CHECK(format_percentage("0") == "0%");
-    CHECK(format_percentage("57") == "57%");
-}
-
-TEST_CASE("format_percentage reports unknown rather than fabricating a value",
-          "[agent][bitlocker_windows_wmi]") {
-    CHECK(format_percentage("") == "unknown");
-    CHECK(format_percentage("N/A") == "unknown");
-    CHECK(format_percentage("-1") == "unknown"); // '-' is not a digit — never a fabricated percent
-    CHECK(format_percentage("50.5") == "unknown");
-}
 
 TEST_CASE("parse_encryptable_volumes maps a full WMI row", "[agent][bitlocker_windows_wmi]") {
     std::vector<WmiRow> rows = {
@@ -103,85 +63,80 @@ TEST_CASE("build_volume_object_path doubles every backslash for the WQL string l
     CHECK(path == R"(Win32_EncryptableVolume.DeviceID="\\\\?\\Volume{GUID}\\")");
 }
 
-TEST_CASE("parse_conversion_status decodes a full method-call result row",
-          "[agent][bitlocker_windows_wmi]") {
-    WmiRow row = {{"ReturnValue", "0"}, {"ConversionStatus", "1"}, {"EncryptionPercentage", "100"}};
-    auto state = parse_conversion_status(row);
-    CHECK(state.conversion_text == "Fully Encrypted");
-    CHECK(state.percent_text == "100%");
+TEST_CASE("encryption_state: every (conversion, protection) pair", "[agent][bitlocker_windows_wmi]") {
+    struct Case {
+        std::string_view conversion;
+        std::string_view protection;
+        std::string_view state;
+    };
+    for (const auto& c : {
+             Case{"0", "0", "not_encrypted"},   Case{"0", "1", "not_encrypted"},
+             Case{"0", "2", "not_encrypted"},   Case{"1", "1", "encrypted"},
+             Case{"1", "0", "suspended"},       Case{"1", "2", "unknown"},
+             Case{"1", "", "unknown"},          Case{"2", "1", "encrypting"},
+             Case{"4", "0", "encrypting"},      Case{"3", "1", "decrypting"},
+             Case{"5", "0", "decrypting"},      Case{"", "1", "unknown"},
+             Case{"6", "1", "unknown"},         Case{"x", "1", "unknown"}}) {
+        CAPTURE(c.conversion, c.protection);
+        CHECK(encryption_state(c.conversion, c.protection) == c.state);
+        CHECK(yuzu::shared::protection_in(yuzu::shared::kProtectionEncryptionStates, c.state));
+    }
 }
 
-TEST_CASE("parse_conversion_status degrades honestly when fields are absent",
+TEST_CASE("encryption_method_token: the documented table and out-of-range values",
           "[agent][bitlocker_windows_wmi]") {
-    WmiRow empty_row;
-    auto state = parse_conversion_status(empty_row);
-    CHECK(state.conversion_text == "Unknown");
-    CHECK(state.percent_text == "unknown");
+    const std::pair<std::string_view, std::string_view> table[] = {
+        {"0", "-"},         {"1", "aes_128_diffuser"}, {"2", "aes_256_diffuser"},
+        {"3", "aes_128"},   {"4", "aes_256"},          {"5", "hardware"},
+        {"6", "xts_aes_128"}, {"7", "xts_aes_256"},    {"8", "-"},
+        {"9", "-"},         {"", "-"},                 {"-1", "-"}};
+    for (const auto& [raw, token] : table) {
+        CAPTURE(raw);
+        CHECK(encryption_method_token(raw) == token);
+        CHECK(yuzu::shared::protection_method_ok(token));
+    }
 }
 
-TEST_CASE("parse_conversion_status rejects a non-zero method ReturnValue",
+TEST_CASE("parse_conversion_status reads the status only from a successful call",
           "[agent][bitlocker_windows_wmi]") {
-    // The WMI method call transported successfully (COM layer OK) but
-    // BitLocker's own method failed — out params must not be trusted even
-    // though ConversionStatus/EncryptionPercentage are present and well-formed.
-    WmiRow row = {{"ReturnValue", "2150694912"}, {"ConversionStatus", "0"},
-                  {"EncryptionPercentage", "0"}};
-    auto state = parse_conversion_status(row);
-    CHECK(state.conversion_text == "Unknown");
-    CHECK(state.percent_text == "unknown");
+    CHECK(parse_conversion_status({{"ReturnValue", "0"}, {"ConversionStatus", "1"}}) == "1");
+    CHECK(parse_conversion_status({}).empty());
+    CHECK(parse_conversion_status({{"ConversionStatus", "1"}}).empty()); // no ReturnValue
+    CHECK(parse_conversion_status({{"ReturnValue", "2150694912"}, {"ConversionStatus", "0"}})
+              .empty()); // the method itself failed
+    CHECK(parse_conversion_status({{"ReturnValue", "0"}}).empty());
 }
 
-TEST_CASE("format_volume_row assembles the frozen 5-field shape with the real method",
+TEST_CASE("parse_encryption_method reads the method only from a successful call",
+          "[agent][bitlocker_windows_wmi]") {
+    CHECK(parse_encryption_method({{"ReturnValue", "0"}, {"EncryptionMethod", "7"}}) ==
+          "xts_aes_256");
+    CHECK(parse_encryption_method({}) == "-");
+    CHECK(parse_encryption_method({{"EncryptionMethod", "7"}}) == "-");
+    CHECK(parse_encryption_method({{"ReturnValue", "5"}, {"EncryptionMethod", "7"}}) == "-");
+    CHECK(parse_encryption_method({{"ReturnValue", "0"}}) == "-");
+}
+
+TEST_CASE("volume_id: the drive letter, else the brace-less GUID, else none",
           "[agent][bitlocker_windows_wmi]") {
     EncryptableVolume vol;
+    vol.device_id = R"(\\?\Volume{7263f4b6-1234-5678-9abc-def012345678}\)";
     vol.drive_letter = "C:";
-    vol.protection_status_raw = "1";
-    ConversionState conv{"Fully Encrypted", "100%"};
-    CHECK(format_volume_row(vol, conv, "XTS-AES 128") ==
-          "volume|C:|Fully Encrypted|100%|XTS-AES 128|Protection On");
-}
+    CHECK(volume_id(vol) == "C:");
 
-TEST_CASE("format_volume_row falls back to unknown for a missing drive letter",
-          "[agent][bitlocker_windows_wmi]") {
-    EncryptableVolume vol; // drive_letter left empty
-    ConversionState conv{"Unknown", "unknown"};
-    CHECK(format_volume_row(vol, conv, "Unknown") ==
-          "volume|unknown|Unknown|unknown|Unknown|Protection Unknown");
-}
+    vol.drive_letter.clear(); // a volume with no letter
+    CHECK(volume_id(vol) == "7263f4b6-1234-5678-9abc-def012345678");
 
-TEST_CASE("encryption_method_text maps the documented EncryptionMethod enum",
-          "[agent][bitlocker_windows_wmi]") {
-    CHECK(encryption_method_text("0") == "None");
-    CHECK(encryption_method_text("1") == "AES 128 with Diffuser");
-    CHECK(encryption_method_text("2") == "AES 256 with Diffuser");
-    CHECK(encryption_method_text("3") == "AES 128");
-    CHECK(encryption_method_text("4") == "AES 256");
-    CHECK(encryption_method_text("5") == "Hardware Encryption");
-    CHECK(encryption_method_text("6") == "XTS-AES 128");
-    CHECK(encryption_method_text("7") == "XTS-AES 256");
-    CHECK(encryption_method_text("8") == "Unknown");
-    CHECK(encryption_method_text("") == "Unknown");
-    CHECK(encryption_method_text("garbage") == "Unknown");
-}
+    vol.drive_letter = "CC"; // not a drive
+    CHECK(volume_id(vol) == "7263f4b6-1234-5678-9abc-def012345678");
 
-TEST_CASE("parse_encryption_method decodes a full method-call result row",
-          "[agent][bitlocker_windows_wmi]") {
-    WmiRow row = {{"ReturnValue", "0"}, {"EncryptionMethod", "6"}};
-    CHECK(parse_encryption_method(row) == "XTS-AES 128");
-}
-
-TEST_CASE("parse_encryption_method degrades honestly when fields are absent",
-          "[agent][bitlocker_windows_wmi]") {
-    WmiRow empty_row;
-    CHECK(parse_encryption_method(empty_row) == "Unknown");
-}
-
-TEST_CASE("parse_encryption_method rejects a non-zero method ReturnValue",
-          "[agent][bitlocker_windows_wmi]") {
-    // Transported fine (COM layer OK) but BitLocker's own method failed —
-    // EncryptionMethod must not be trusted even though present and well-formed.
-    WmiRow row = {{"ReturnValue", "2150694912"}, {"EncryptionMethod", "6"}};
-    CHECK(parse_encryption_method(row) == "Unknown");
+    vol.drive_letter.clear();
+    for (const char* bad : {R"(\\?\Volume\)", R"(\\?\Volume{}\)", R"(\\?\Volume{a b}\)",
+                            R"(\\?\Volume}x{\)", "no-braces"}) {
+        vol.device_id = bad;
+        CAPTURE(bad);
+        CHECK_FALSE(volume_id(vol).has_value());
+    }
 }
 
 TEST_CASE("is_permission_denied recognizes the E_ACCESSDENIED phrasings",
@@ -196,18 +151,6 @@ TEST_CASE("is_permission_denied is false for an unrelated error or no error",
     CHECK_FALSE(is_permission_denied(std::optional<std::string>{"RPC server unavailable"}));
     CHECK_FALSE(is_permission_denied(std::nullopt));
 }
-
-// --- acquire_volume_row: injected-executor wiring proof ---------------------
-//
-// Adversarial-review finding (gate 2, PR3.3-b): test_bitlocker_local_
-// dispatcher.cpp's only pin on the GetEncryptionMethod wiring was
-// `method != "unknown"` (lowercase) -- production initializes
-// `method = "Unknown"` (capitalized) before the call and keeps it on ANY
-// failure, so deleting the GetEncryptionMethod call entirely still passed
-// that test. These fixtures inject a fake executor and assert the exact
-// method NAMES called and the exact VALUES threaded through -- a deleted
-// or mis-wired call fails these directly, no live host or real WMI
-// provider required.
 
 namespace {
 
@@ -229,77 +172,116 @@ struct RecordingExecutor {
 
 } // namespace
 
-TEST_CASE("acquire_volume_row: calls both methods by their documented names",
-          "[agent][bitlocker_windows_wmi]") {
-    EncryptableVolume vol;
-    vol.device_id = R"(\\?\Volume{aaaaaaaa-0000-0000-0000-000000000000}\)";
-    vol.drive_letter = "C:";
-    vol.protection_status_raw = "1";
 
+namespace {
+
+EncryptableVolume volume(std::string drive, std::string protection, std::string guid = "bbbbbbbb-0000-0000-0000-000000000000") {
+    EncryptableVolume v;
+    v.device_id = "\\\\?\\Volume{" + guid + "}\\";
+    v.drive_letter = std::move(drive);
+    v.protection_status_raw = std::move(protection);
+    return v;
+}
+
+} // namespace
+
+TEST_CASE("acquire_volume_row: calls both methods by their documented names, on the volume's path",
+          "[agent][bitlocker_windows_wmi]") {
+    const auto vol = volume("C:", "1");
     RecordingExecutor exec;
-    exec.responses["GetConversionStatus"] = {
-        {"ReturnValue", "0"}, {"ConversionStatus", "1"}, {"EncryptionPercentage", "100"}};
+    exec.responses["GetConversionStatus"] = {{"ReturnValue", "0"}, {"ConversionStatus", "1"}};
     exec.responses["GetEncryptionMethod"] = {{"ReturnValue", "0"}, {"EncryptionMethod", "6"}};
 
-    acquire_volume_row(vol, std::ref(exec));
+    CHECK(acquire_volume_row(vol, std::ref(exec)) == "encryption|C:|encrypted|xts_aes_128");
 
     REQUIRE(exec.calls.size() == 2);
+    CHECK(exec.calls[0].first == build_volume_object_path(vol.device_id));
     CHECK(exec.calls[0].second == "GetConversionStatus");
+    CHECK(exec.calls[1].first == build_volume_object_path(vol.device_id));
     CHECK(exec.calls[1].second == "GetEncryptionMethod");
 }
 
-TEST_CASE("acquire_volume_row: a real (non-Unknown) EncryptionMethod response reaches the "
-          "output row -- the regression pin for a deleted/broken GetEncryptionMethod call",
+TEST_CASE("acquire_volume_row: a failed method call degrades only its own field",
+          "[agent][bitlocker_windows_wmi]") {
+    RecordingExecutor no_method;
+    no_method.responses["GetConversionStatus"] = {{"ReturnValue", "0"}, {"ConversionStatus", "1"}};
+    CHECK(acquire_volume_row(volume("E:", "1"), std::ref(no_method)) ==
+          "encryption|E:|encrypted|-");
+
+    RecordingExecutor no_conversion;
+    no_conversion.responses["GetEncryptionMethod"] = {{"ReturnValue", "0"},
+                                                      {"EncryptionMethod", "6"}};
+    CHECK(acquire_volume_row(volume("F:", "0"), std::ref(no_conversion)) ==
+          "encryption|F:|unknown|xts_aes_128");
+}
+
+TEST_CASE("acquire_volume_row: a volume with no id gets no row and no WMI call",
           "[agent][bitlocker_windows_wmi]") {
     EncryptableVolume vol;
-    vol.device_id = R"(\\?\Volume{bbbbbbbb-0000-0000-0000-000000000000}\)";
-    vol.drive_letter = "D:";
-    vol.protection_status_raw = "1";
-
+    vol.device_id = "no-braces";
     RecordingExecutor exec;
-    exec.responses["GetConversionStatus"] = {
-        {"ReturnValue", "0"}, {"ConversionStatus", "1"}, {"EncryptionPercentage", "100"}};
+    CHECK_FALSE(acquire_volume_row(vol, std::ref(exec)).has_value());
+    CHECK(exec.calls.empty());
+}
+
+TEST_CASE("acquire_state_rows: every emitted row is accepted by the schema",
+          "[agent][bitlocker_windows_wmi]") {
+    RecordingExecutor exec;
+    exec.responses["GetConversionStatus"] = {{"ReturnValue", "0"}, {"ConversionStatus", "1"}};
     exec.responses["GetEncryptionMethod"] = {{"ReturnValue", "0"}, {"EncryptionMethod", "7"}};
+    yuzu::shared::ConstraintAccumulator constraint;
+    const auto rows = acquire_state_rows({volume("C:", "1"), volume("", "1")}, std::ref(exec), constraint);
 
-    auto row = acquire_volume_row(vol, std::ref(exec));
-
-    // If GetEncryptionMethod were never called (or its object_path/method
-    // name were wrong so the fixture map missed), method would stay
-    // "Unknown" -- this fixture's injected value (XTS-AES 256, enum "7")
-    // is deliberately distinct from that fallback so the assertion fails
-    // on exactly that regression.
-    CHECK(row == "volume|D:|Fully Encrypted|100%|XTS-AES 256|Protection On");
+    REQUIRE(rows == std::vector<std::string>{
+                        "encryption|C:|encrypted|xts_aes_256",
+                        "encryption|bbbbbbbb-0000-0000-0000-000000000000|encrypted|xts_aes_256"});
+    CHECK_FALSE(constraint.any_failure());
+    for (const auto& row : rows) {
+        const auto first = row.find('|');
+        const auto second = row.find('|', first + 1);
+        const auto third = row.find('|', second + 1);
+        CHECK(yuzu::shared::protection_volume_id_ok(row.substr(first + 1, second - first - 1)));
+        CHECK(yuzu::shared::protection_in(yuzu::shared::kProtectionEncryptionStates,
+                                          row.substr(second + 1, third - second - 1)));
+        CHECK(yuzu::shared::protection_method_ok(row.substr(third + 1)));
+    }
 }
 
-TEST_CASE("acquire_volume_row: GetEncryptionMethod failure degrades only the method field, "
-          "conversion fields survive",
+TEST_CASE("acquire_state_rows: a volume without an id is skipped and the answer constrained",
           "[agent][bitlocker_windows_wmi]") {
-    EncryptableVolume vol;
-    vol.device_id = R"(\\?\Volume{cccccccc-0000-0000-0000-000000000000}\)";
-    vol.drive_letter = "E:";
-    vol.protection_status_raw = "1";
-
     RecordingExecutor exec;
-    exec.responses["GetConversionStatus"] = {
-        {"ReturnValue", "0"}, {"ConversionStatus", "1"}, {"EncryptionPercentage", "100"}};
-    // No "GetEncryptionMethod" entry -- operator() returns std::nullopt for it.
-
-    auto row = acquire_volume_row(vol, std::ref(exec));
-    CHECK(row == "volume|E:|Fully Encrypted|100%|Unknown|Protection On");
+    EncryptableVolume bad;
+    bad.device_id = "no-braces";
+    yuzu::shared::ConstraintAccumulator constraint;
+    const auto rows = acquire_state_rows({bad, volume("D:", "1")}, std::ref(exec), constraint);
+    CHECK(rows == std::vector<std::string>{"encryption|D:|unknown|-"});
+    CHECK(constraint.reason() == "bitlocker:volume_id_unreadable");
 }
 
-TEST_CASE("acquire_volume_row: GetConversionStatus failure degrades only conversion fields, "
-          "method survives",
+TEST_CASE("acquire_state_rows: no volumes is an empty, unconstrained answer",
           "[agent][bitlocker_windows_wmi]") {
-    EncryptableVolume vol;
-    vol.device_id = R"(\\?\Volume{dddddddd-0000-0000-0000-000000000000}\)";
-    vol.drive_letter = "F:";
-    vol.protection_status_raw = "0";
-
     RecordingExecutor exec;
-    // No "GetConversionStatus" entry.
-    exec.responses["GetEncryptionMethod"] = {{"ReturnValue", "0"}, {"EncryptionMethod", "6"}};
+    yuzu::shared::ConstraintAccumulator constraint;
+    CHECK(acquire_state_rows({}, std::ref(exec), constraint).empty());
+    CHECK_FALSE(constraint.any_failure());
+}
 
-    auto row = acquire_volume_row(vol, std::ref(exec));
-    CHECK(row == "volume|F:|Unknown|unknown|XTS-AES 128|Protection Off");
+TEST_CASE("acquire_state_rows: the row cap holds at the schema's limit and constrains past it",
+          "[agent][bitlocker_windows_wmi]") {
+    const auto volumes = [](std::size_t n) {
+        std::vector<EncryptableVolume> v;
+        for (std::size_t i = 0; i < n; ++i)
+            v.push_back(volume("", "1", "guid-" + std::to_string(i)));
+        return v;
+    };
+    RecordingExecutor exec;
+    yuzu::shared::ConstraintAccumulator at_cap;
+    CHECK(acquire_state_rows(volumes(yuzu::shared::kProtectionMaxVolumes), std::ref(exec), at_cap)
+              .size() == yuzu::shared::kProtectionMaxVolumes);
+    CHECK_FALSE(at_cap.any_failure());
+
+    yuzu::shared::ConstraintAccumulator over_cap;
+    CHECK(acquire_state_rows(volumes(yuzu::shared::kProtectionMaxVolumes + 1), std::ref(exec), over_cap)
+              .size() == yuzu::shared::kProtectionMaxVolumes);
+    CHECK(over_cap.reason() == "bitlocker:volume_rows_capped");
 }
