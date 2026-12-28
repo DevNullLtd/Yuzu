@@ -4,9 +4,11 @@
  * antivirus_parsers.hpp — pure parse/render helpers for the antivirus plugin:
  * the XProtect definition-bundle version (PlistBuddy output) and the
  * system-extension registry (`systemextensionsctl list`) on macOS, the
- * Windows Security Center `productState` bit-decode and WMI row-to-output
- * mapping on Windows, and the Defender exclusion value-name-to-output
- * mapping shared by all three platforms' acquisition shells.
+ * Windows Security Center `productState` bit-decode and the product and
+ * Defender-status mapping onto the `protection` row schema
+ * (protection_row_schema.hpp: av_product, av_status), and the Defender
+ * exclusion value-name-to-output mapping shared by all three platforms'
+ * acquisition shells.
  *
  * Header-only and OS-free so the parsing/rendering is unit-tested on every
  * host (test_antivirus_parsers.cpp — the licensing_parsers.hpp pattern); the
@@ -22,9 +24,16 @@
  * never a false-safe "active".
  */
 
+#include <protection_row_schema.hpp>
+#include <wire_utf8.hpp>
+#include <yuzu/string_utils.hpp>
+
 #include <charconv>
+#include <chrono>
 #include <cstdint>
+#include <cstdio>
 #include <map>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -205,9 +214,7 @@ struct SysExtension {
 ///
 /// This is a widely-corroborated convention, not an officially documented
 /// Win32 contract — MEDIUM confidence, not the HIGH confidence a
-/// header-published Microsoft struct would carry. It replaces the previous
-/// behaviour of passing the raw decimal productState straight through to
-/// the operator unparsed.
+/// header-published Microsoft struct would carry.
 struct WscProductState {
     bool enabled = false;
     bool snoozed = false; // enabled, but the user has temporarily paused it
@@ -224,75 +231,176 @@ struct WscProductState {
     return out;
 }
 
-// ── Windows WMI row -> output-line rendering ────────────────────────────────
+// ── Product and status rows in the protection schema ────────────────────────
 
-/// One row from `SELECT displayName, productState FROM AntiVirusProduct`
-/// (root\SecurityCenter2), rendered to this plugin's `av|<name>|<state>|
-/// <definitions>` wire line. A missing/empty displayName renders as
-/// "unknown" rather than an empty field (a positional-field consumer must
-/// never see a blank column); a missing or non-numeric productState renders
-/// both trailing fields as "unknown" rather than guessing — the previous
-/// raw-hex passthrough at least didn't lie, and this must not either.
-[[nodiscard]] inline std::string render_wsc_product_line(
-    const std::map<std::string, std::string>& row) {
-    std::string name = "unknown";
-    if (auto it = row.find("displayName"); it != row.end() && !it->second.empty())
-        name = sanitize_field(it->second);
-
-    const auto it = row.find("productState");
-    if (it == row.end() || it->second.empty())
-        return "av|" + name + "|unknown|unknown";
-
+/// The av_product state of a WSC `productState` given as the WMI row's decimal text: protection
+/// on -> "active", on but snoozed -> "snoozed", off -> "inactive". A missing or non-numeric value
+/// is "unknown", never a guess.
+[[nodiscard]] inline std::string_view wsc_product_state(std::string_view text) noexcept {
     std::uint32_t state = 0;
-    const auto& s = it->second;
-    const auto [ptr, ec] = std::from_chars(s.data(), s.data() + s.size(), state);
-    if (ec != std::errc{} || ptr != s.data() + s.size())
-        return "av|" + name + "|unknown|unknown"; // non-numeric productState: honest, not guessed
-
+    const auto [ptr, ec] = std::from_chars(text.data(), text.data() + text.size(), state);
+    if (text.empty() || ec != std::errc{} || ptr != text.data() + text.size())
+        return "unknown";
     const auto decoded = decode_wsc_product_state(state);
-    return "av|" + name + "|" + (decoded.enabled ? (decoded.snoozed ? "snoozed" : "enabled")
-                                                 : "disabled") +
-           "|" + (decoded.definitions_up_to_date ? "current" : "stale");
+    return decoded.enabled ? (decoded.snoozed ? "snoozed" : "active") : "inactive";
 }
 
-/// Maps every row from the AntiVirusProduct query to its output line, in
-/// order. An empty `rows` (genuinely zero registered products, distinct from
-/// the caller's own "namespace didn't answer at all" handling) yields an
-/// empty vector — the caller writes the `av_count|0` sentinel for that case.
-[[nodiscard]] inline std::vector<std::string> render_wsc_products(
+/// One product as a plugin leg found it. `state` is a protection_row_schema.hpp product state.
+struct AvProduct {
+    std::string name;
+    std::string state;
+};
+
+/// The name a row carries: bytes outside well-formed UTF-8 become '?', control characters and a
+/// backslash fold to ' ' and '/', then it is cut to the schema's name bound on a character
+/// boundary. Duplicates are judged on this form, the form the reader compares.
+[[nodiscard]] inline std::string av_product_name(std::string_view raw) {
+    std::string name(raw);
+    yuzu::shared::scrub_wire_bytes(name);
+    for (char& c : name) {
+        if (static_cast<unsigned char>(c) < 0x20 || c == 0x7f)
+            c = ' ';
+        else if (c == '\\')
+            c = '/';
+    }
+    name.resize(yuzu::shared::utf8_prefix_len(name, yuzu::shared::kProtectionMaxNameBytes));
+    return name;
+}
+
+/// `av_product|<name>|<state>`, or nullopt when the name is empty. A state outside the
+/// vocabulary is written "unknown".
+[[nodiscard]] inline std::optional<std::string> format_av_product_row(std::string_view name,
+                                                                      std::string_view state) {
+    const std::string n = av_product_name(name);
+    if (n.empty())
+        return std::nullopt;
+    if (!yuzu::shared::protection_in(yuzu::shared::kProtectionProductStates, state))
+        state = "unknown";
+    return "av_product|" + yuzu::util::escape_pipes(n) + "|" + std::string(state);
+}
+
+/// active > snoozed > inactive > installed > unknown.
+[[nodiscard]] constexpr int product_rank(std::string_view state) noexcept {
+    if (state == "active")
+        return 4;
+    if (state == "snoozed")
+        return 3;
+    if (state == "inactive")
+        return 2;
+    if (state == "installed")
+        return 1;
+    return 0;
+}
+
+struct MergedProducts {
+    std::vector<AvProduct> products; ///< de-duplicated, at most kProtectionMaxAvProducts
+    bool truncated{false};           ///< more distinct products were found than the schema holds
+};
+
+/// One entry per distinct name (as av_product_name writes it), keeping the strongest state seen,
+/// in first-seen order and cut at the schema's product cap. An empty name is dropped.
+[[nodiscard]] inline MergedProducts merge_products(const std::vector<AvProduct>& found) {
+    MergedProducts out;
+    for (const auto& p : found) {
+        std::string name = av_product_name(p.name);
+        if (name.empty())
+            continue;
+        const std::string_view state =
+            yuzu::shared::protection_in(yuzu::shared::kProtectionProductStates, p.state)
+                ? std::string_view{p.state}
+                : std::string_view{"unknown"};
+        bool seen = false;
+        for (auto& q : out.products) {
+            if (q.name != name)
+                continue;
+            seen = true;
+            if (product_rank(state) > product_rank(q.state))
+                q.state = std::string(state);
+            break;
+        }
+        if (seen)
+            continue;
+        if (out.products.size() >= yuzu::shared::kProtectionMaxAvProducts) {
+            out.truncated = true;
+            continue;
+        }
+        out.products.push_back({std::move(name), std::string(state)});
+    }
+    return out;
+}
+
+/// The products the Security Center answered, one per `displayName`/`productState` row.
+[[nodiscard]] inline std::vector<AvProduct> wsc_products(
     const std::vector<std::map<std::string, std::string>>& rows) {
-    std::vector<std::string> lines;
-    lines.reserve(rows.size());
-    for (const auto& row : rows)
-        lines.push_back(render_wsc_product_line(row));
-    return lines;
+    std::vector<AvProduct> out;
+    out.reserve(rows.size());
+    for (const auto& row : rows) {
+        const auto name = row.find("displayName");
+        const auto state = row.find("productState");
+        out.push_back({name == row.end() ? std::string{} : name->second,
+                       std::string(wsc_product_state(state == row.end() ? std::string_view{}
+                                                                         : std::string_view{state->second}))});
+    }
+    return out;
 }
 
-/// One MSFT_MpComputerStatus row (root\Microsoft\Windows\Defender) rendered
-/// to this plugin's existing status keys — the same four keys the old
-/// `Get-MpComputerStatus | Select-Object ... | Format-List` text parser
-/// produced, just sourced from a WMI row instead of parsed prose. A key
-/// absent from the row (a WMI provider need not populate every requested
-/// property) is simply omitted from the output, exactly as the old parser
-/// skipped a `Format-List` block it didn't recognise — never fabricated.
-[[nodiscard]] inline std::vector<std::string> render_defender_status(
-    const std::map<std::string, std::string>& row) {
-    std::vector<std::string> lines;
+/// `YYYY-MM-DD` from the first eight digits of a CIM datetime (`20260906211522.000000+000`), or
+/// "-" when they are not a real date.
+[[nodiscard]] inline std::string cim_datetime_to_date(std::string_view cim) {
+    if (cim.size() < 8)
+        return "-";
+    std::string d;
+    d.append(cim.substr(0, 4)).append("-").append(cim.substr(4, 2)).append("-").append(cim.substr(6, 2));
+    return yuzu::shared::protection_date_ok(d) ? d : "-";
+}
 
+/// `YYYY-MM-DD` (UTC) of a file time given in seconds since the Unix epoch, or "-" before 1970.
+[[nodiscard]] inline std::string utc_date_from_epoch(std::int64_t seconds) {
+    using namespace std::chrono;
+    const std::chrono::year_month_day ymd{
+        floor<days>(sys_time<std::chrono::seconds>{std::chrono::seconds{seconds}})};
+    char buf[16];
+    std::snprintf(buf, sizeof(buf), "%04d-%02u-%02u", static_cast<int>(ymd.year()),
+                  static_cast<unsigned>(ymd.month()), static_cast<unsigned>(ymd.day()));
+    return yuzu::shared::protection_date_ok(buf) ? std::string(buf) : "-";
+}
+
+/// `av_status|<realtime>|<definitions date or ->`. A realtime state outside the vocabulary is
+/// "unknown" and a date that is not a real `YYYY-MM-DD` is "-".
+[[nodiscard]] inline std::string format_av_status_row(std::string_view realtime,
+                                                      std::string_view date) {
+    if (!yuzu::shared::protection_in(yuzu::shared::kProtectionRealtimeStates, realtime))
+        realtime = "unknown";
+    if (!yuzu::shared::protection_date_ok(date))
+        date = "-";
+    return "av_status|" + std::string(realtime) + "|" + std::string(date);
+}
+
+/// The av_status row of one MSFT_MpComputerStatus row: realtime from RealTimeProtectionEnabled
+/// (absent -> unknown), date from AntivirusSignatureLastUpdated.
+[[nodiscard]] inline std::string defender_av_status_row(
+    const std::map<std::string, std::string>& row) {
+    std::string_view realtime = "unknown";
     if (auto it = row.find("RealTimeProtectionEnabled"); it != row.end() && !it->second.empty()) {
         std::string v = it->second;
         for (char& c : v)
             c = static_cast<char>((c >= 'A' && c <= 'Z') ? c - 'A' + 'a' : c);
-        const bool enabled = (v == "true" || v == "1");
-        lines.push_back(std::string("realtime_protection|") + (enabled ? "enabled" : "disabled"));
+        realtime = (v == "true" || v == "1") ? "enabled" : "disabled";
     }
+    const auto date = row.find("AntivirusSignatureLastUpdated");
+    return format_av_status_row(realtime,
+                                date == row.end() ? "-" : cim_datetime_to_date(date->second));
+}
+
+/// The detail lines Defender's status row adds after the schema row: the signature version and
+/// the last quick-scan end time, only for a key the row holds.
+[[nodiscard]] inline std::vector<std::string> render_defender_status(
+    const std::map<std::string, std::string>& row) {
+    std::vector<std::string> lines;
     if (auto it = row.find("AntivirusSignatureVersion"); it != row.end() && !it->second.empty())
         lines.push_back("definition_version|" + sanitize_field(it->second));
-    if (auto it = row.find("AntivirusSignatureLastUpdated"); it != row.end() && !it->second.empty())
-        lines.push_back("last_update|" + sanitize_field(it->second));
     if (auto it = row.find("QuickScanEndTime"); it != row.end() && !it->second.empty())
         lines.push_back("last_quick_scan|" + sanitize_field(it->second));
-
     return lines;
 }
 
