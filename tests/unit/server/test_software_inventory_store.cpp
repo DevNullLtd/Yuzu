@@ -7891,9 +7891,8 @@ TEST_CASE("query_software: selects the install_* columns and facet state; the st
     for (const auto& r : *rows) {
         CAPTURE(r.agent_id, r.facet_status, r.facet_enabled);
         // The C++ twin agrees with the SQL on every pair.
-        CHECK(std::string(yuzu::server::software_list::derive_status(r.facet_status,
-                                                                     r.facet_enabled, false)) ==
-              sql_status.at(r.agent_id));
+        CHECK(std::string(yuzu::server::software_list::derive_status(
+                  r.facet_status, r.facet_enabled, r.device_stale)) == sql_status.at(r.agent_id));
         if (r.agent_id != "t-nostate") {
             CHECK(r.entry.install_type == "package_manager");
             CHECK(r.entry.install_scope == "machine");
@@ -8005,7 +8004,7 @@ TEST_CASE("kRowStatusCaseSql: the component facet reads its token; an installed 
     for (const auto& r : *rows) {
         CAPTURE(r.agent_id, r.facet_status, r.facet_enabled, r.facet_token);
         CHECK(std::string(swl::derive_component_status(r.facet_status, r.facet_enabled,
-                                                       r.facet_token, false)) ==
+                                                       r.facet_token, r.device_stale)) ==
               sql_status.at(r.agent_id));
     }
     // The installed facet: the SQL and derive_status agree, and the token is not read.
@@ -8085,6 +8084,9 @@ TEST_CASE("kRowStatusCaseSql: the shared row-status table, the status filter and
         for (const auto& r : *rows)
             have.insert(r.agent_id);
         CHECK(have == matching(installed));
+        for (const auto& r : *rows)
+            CHECK(std::string(yuzu::server::software_list::derive_status(
+                      r.facet_status, r.facet_enabled, r.device_stale)) == want);
         SoftwareComponentQuery cq;
         cq.limit = 100;
         cq.status = want;
@@ -8094,6 +8096,9 @@ TEST_CASE("kRowStatusCaseSql: the shared row-status table, the status filter and
         for (const auto& r : *parts)
             have.insert(r.agent_id);
         CHECK(have == matching(components));
+        for (const auto& r : *parts)
+            CHECK(std::string(yuzu::server::software_list::derive_component_status(
+                      r.facet_status, r.facet_enabled, r.facet_token, r.device_stale)) == want);
     }
 
     REQUIRE(store.refresh_component_rollup());
@@ -8103,6 +8108,35 @@ TEST_CASE("kRowStatusCaseSql: the shared row-status table, the status filter and
     CHECK(totals->devices_unconfirmed ==
           std::count_if(components.begin(), components.end(),
                         [](const auto& e) { return e.second != "current"; }));
+}
+
+TEST_CASE("row reads age with the device: a hash-only report keeps a row current, silence does not",
+          "[pg][software_inventory][lookup]") {
+    SWINV_SHARED(store, pool);
+    apply_components(store, "dev-a", {comp("libfoo", "/a", "1.0")});
+    SoftwareComponentQuery cq;
+    auto read = [&] {
+        const auto got = store.query_components(cq);
+        REQUIRE(got.has_value());
+        REQUIRE(got->size() == 1);
+        return got->front();
+    };
+    CHECK_FALSE(read().device_stale);
+
+    // The device goes silent: only the report's receipt time ages, no facet row is written.
+    REQUIRE(sql_ok(pool, "UPDATE software_inventory_store.inventory_state SET last_seen = "
+                         "last_seen - 259260 WHERE agent_id = 'dev-a'"));
+    CHECK(read().device_stale);
+    const auto hosts = store.query_hosts(yuzu::server::SoftwareHostQuery{});
+    REQUIRE(hosts.has_value());
+    REQUIRE(hosts->size() == 1);
+    REQUIRE_FALSE(hosts->front().facets.empty());
+    for (const auto& f : hosts->front().facets)
+        CHECK(f.device_stale);
+
+    REQUIRE(store.apply_installed_software("dev-a", stored_hash(pool, "dev-a"), std::nullopt, 0) ==
+            InventoryIngestOutcome::kTouched);
+    CHECK_FALSE(read().device_stale);
 }
 
 TEST_CASE("query_components: the status filter, rollup and totals read a partial token as unconfirmed",
@@ -8202,9 +8236,8 @@ TEST_CASE("query_hosts: component_incomplete lists the devices without a current
         const auto it = std::find_if(r.facets.begin(), r.facets.end(), [](const auto& f) {
             return f.facet == "components";
         });
-        if (it == r.facets.end() ||
-            swl::derive_component_status(it->status, it->enabled, it->token, false) !=
-            "current")
+        if (it == r.facets.end() || swl::derive_component_status(it->status, it->enabled, it->token,
+                                                                 it->device_stale) != "current")
             expect.push_back(r.agent_id);
     }
     q.component_kind.clear();

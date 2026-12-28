@@ -2322,7 +2322,8 @@ SoftwareInventoryStore::query_software(const SoftwareFleetQuery& q) {
         "SELECT i.agent_id, i.name, i.version, i.publisher, i.install_date, i.kind, i.ecosystem, "
         "i.epoch, i.release, i.arch, i.signature_status, i.distro_id, i.distro_version, "
         "i.package_id, i.source, i.install_id, i.install_type, i.install_scope, "
-        "i.install_location, i.instance_key, fs.status, fs.enabled, fs.last_confirmed_at, i.purl "
+        "i.install_location, i.instance_key, fs.status, fs.enabled, fs.last_confirmed_at, i.purl, "
+        "NOT " YUZU_SW_DEVICE_FRESH_SQL " "
         "FROM software_inventory_store.installed_software i "
         "LEFT JOIN software_inventory_store.software_facet_state fs "
         "ON fs.agent_id = i.agent_id AND fs.facet = i.source WHERE 1=1";
@@ -2426,6 +2427,7 @@ SoftwareInventoryStore::query_software(const SoftwareFleetQuery& q) {
                                 std::string_view(PQgetvalue(res.get(), i, 21)) == "t";
             row.last_confirmed_at = PQgetisnull(res.get(), i, 22) ? 0 : result_i64(res, i, 22);
             row.entry.purl = PQgetvalue(res.get(), i, 23);
+            row.device_stale = std::string_view(PQgetvalue(res.get(), i, 24)) == "t";
             out.push_back(std::move(row));
         }
         return out;
@@ -3457,7 +3459,8 @@ SoftwareInventoryStore::query_components(const SoftwareComponentQuery& q) {
 
     std::string sql =
         "SELECT c.agent_id, c.kind, c.path_hash, c.name, c.version, c.version_source, c.path, "
-        "c.anchor_app, c.first_seen, fs.status, fs.enabled, fs.last_confirmed_at, fs.token "
+        "c.anchor_app, c.first_seen, fs.status, fs.enabled, fs.last_confirmed_at, fs.token, "
+        "NOT " YUZU_SW_DEVICE_FRESH_SQL " "
         "FROM software_inventory_store.software_components c "
         "LEFT JOIN software_inventory_store.software_facet_state fs "
         "ON fs.agent_id = c.agent_id AND fs.facet = '" +
@@ -3531,6 +3534,7 @@ SoftwareInventoryStore::query_components(const SoftwareComponentQuery& q) {
             row.last_confirmed_at = PQgetisnull(res.get(), i, 11) ? 0 : result_i64(res, i, 11);
             if (!PQgetisnull(res.get(), i, 12))
                 row.facet_token = PQgetvalue(res.get(), i, 12);
+            row.device_stale = std::string_view(PQgetvalue(res.get(), i, 13)) == "t";
             out.push_back(std::move(row));
         }
         return out;
@@ -4061,6 +4065,7 @@ SoftwareInventoryStore::query_hosts(const SoftwareHostQuery& q) {
             f.last_confirmed_at = result_i64(res, i, 5);
             f.duration_ms = result_i64(res, i, 6);
             f.bytes_read = result_i64(res, i, 7);
+            f.device_stale = std::string_view(PQgetvalue(res.get(), i, 8)) == "t";
             out.emplace_back(PQgetvalue(res.get(), i, 0), std::move(f));
         }
         return out;
@@ -4068,9 +4073,10 @@ SoftwareInventoryStore::query_hosts(const SoftwareHostQuery& q) {
     static SiteSamplers facet_samplers;
     auto facets = bounded_query(
         pool_, metrics_, "query_hosts (facets)", facet_samplers,
-        "SELECT agent_id, facet, status, token, enabled, last_confirmed_at, duration_ms, "
-        "bytes_read FROM software_inventory_store.software_facet_state "
-        "WHERE agent_id = ANY($1::text[]) ORDER BY agent_id, facet",
+        "SELECT fs.agent_id, fs.facet, fs.status, fs.token, fs.enabled, fs.last_confirmed_at, "
+        "fs.duration_ms, fs.bytes_read, NOT " YUZU_SW_DEVICE_FRESH_SQL " "
+        "FROM software_inventory_store.software_facet_state fs "
+        "WHERE fs.agent_id = ANY($1::text[]) ORDER BY fs.agent_id, fs.facet",
         std::vector<std::string>{pg::to_text_array(page_ids)}, parse_facets);
     if (!facets)
         return std::nullopt;

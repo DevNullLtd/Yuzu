@@ -65,10 +65,13 @@ struct SoftwareFleetRow {
     /// `query_software` only. facet_status is the raw status ('' = no state row); facet_enabled
     /// is TRUE when there is no state row. The wire `status` is derived from the pair by ONE
     /// rule, kRowStatusCaseSql (SQL) and its C++ twin software_list_model.hpp derive_status
-    /// (the component facet's twin is derive_component_status).
+    /// (the component facet's twin is derive_component_status), with `device_stale`.
     std::string facet_status;
     bool facet_enabled{true};
     std::int64_t last_confirmed_at{0}; ///< facet last_confirmed_at; 0 = never confirmed / no row
+    /// TRUE when the device has sent no installed-software report within the window of
+    /// kRowStatusCaseSql (database clock).
+    bool device_stale{false};
 };
 
 /// How `SoftwareFleetQuery::name` / `SoftwareComponentQuery::name` is matched.
@@ -271,6 +274,7 @@ struct SoftwareComponentRow {
     /// software_facet_state.token of `components` ('' = no state row): the partial
     /// markers `<kind>=part` / `cut=` the status derivation reads (derive_component_status).
     std::string facet_token;
+    bool device_stale{false}; ///< as SoftwareFleetRow::device_stale
 };
 
 /// Keyset position for `SoftwareComponentQuery::after`.
@@ -324,6 +328,7 @@ struct SoftwareHostFacet {
     std::int64_t last_confirmed_at{0};
     std::int64_t duration_ms{0};
     std::int64_t bytes_read{0};
+    bool device_stale{false}; ///< as SoftwareFleetRow::device_stale
 };
 
 /// One reporting device: its `installed_software` receipt time and its facet state rows

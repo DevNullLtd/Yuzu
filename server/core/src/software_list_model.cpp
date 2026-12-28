@@ -510,7 +510,7 @@ nlohmann::json list_row_json(const SoftwareFleetRow& r, const DeviceFacts& facts
     const auto& e = r.entry;
     j["hostname"] = host_or_null(facts, r.agent_id);
     j["last_seen"] = epoch_or_null(last_seen_of(facts, r.agent_id));
-    j["status"] = std::string(derive_status(r.facet_status, r.facet_enabled, false));
+    j["status"] = std::string(derive_status(r.facet_status, r.facet_enabled, r.device_stale));
     j["last_confirmed_at"] = epoch_or_null(r.last_confirmed_at);
     j["install_type"] = e.install_type;
     j["install_scope"] = e.install_scope;
@@ -533,7 +533,7 @@ nlohmann::json component_row_json(const SoftwareComponentRow& r, const DeviceFac
         {"anchor_app", r.anchor_app},
         {"first_seen", r.first_seen},
         {"status", std::string(derive_component_status(r.facet_status, r.facet_enabled,
-                                                        r.facet_token, false))},
+                                                       r.facet_token, r.device_stale))},
         {"component_last_confirmed_at", epoch_or_null(r.last_confirmed_at)},
     };
 }
@@ -578,13 +578,30 @@ nlohmann::json components_response_json(const std::vector<SoftwareComponentRow>&
 std::array<std::string, kListCsvColumns> list_row_cells(const SoftwareFleetRow& r,
                                                         const DeviceFacts& facts) {
     const auto& e = r.entry;
-    return {r.agent_id, e.name, e.version, e.publisher, e.install_date, e.kind,
-            e.ecosystem, e.epoch, e.release, e.arch, e.signature_status, e.distro_id,
-            e.distro_version, e.source, host_text(facts, r.agent_id),
+    return {r.agent_id,
+            e.name,
+            e.version,
+            e.publisher,
+            e.install_date,
+            e.kind,
+            e.ecosystem,
+            e.epoch,
+            e.release,
+            e.arch,
+            e.signature_status,
+            e.distro_id,
+            e.distro_version,
+            e.source,
+            host_text(facts, r.agent_id),
             epoch_text(last_seen_of(facts, r.agent_id)),
-            std::string(derive_status(r.facet_status, r.facet_enabled, false)),
-            epoch_text(r.last_confirmed_at), e.install_type, e.install_scope,
-            e.install_location, e.instance_key, e.purl, e.package_id};
+            std::string(derive_status(r.facet_status, r.facet_enabled, r.device_stale)),
+            epoch_text(r.last_confirmed_at),
+            e.install_type,
+            e.install_scope,
+            e.install_location,
+            e.instance_key,
+            e.purl,
+            e.package_id};
 }
 
 std::string list_csv(const std::vector<SoftwareFleetRow>& rows, const DeviceFacts& facts) {
@@ -605,7 +622,7 @@ std::string components_csv(const std::vector<SoftwareComponentRow>& rows, const 
                          epoch_text(last_seen_of(facts, r.agent_id)), r.kind, r.name, r.version,
                          r.version_source, r.path, r.anchor_app, std::to_string(r.first_seen),
                          std::string(derive_component_status(r.facet_status, r.facet_enabled,
-                                                             r.facet_token, false)),
+                                                             r.facet_token, r.device_stale)),
                          epoch_text(r.last_confirmed_at)});
     return out;
 }
