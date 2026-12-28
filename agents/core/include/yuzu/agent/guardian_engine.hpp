@@ -19,9 +19,9 @@
  *                          will drain the buffered-event queue here.
  */
 
-#include <array>
 #include <yuzu/plugin.h>
 
+#include <array>
 #include <atomic>
 #include <cassert>
 #include <chrono>

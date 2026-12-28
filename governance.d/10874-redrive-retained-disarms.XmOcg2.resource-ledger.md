@@ -28,6 +28,15 @@ that freed the slot.
 
 ## Mutation table (each applied alone, run against `[10874]`)
 
+Recorded at ea22b7640f and not re-run after later commits.
+
+M1 no disarm take on release; M2 take without the Dispatching flip; M3 redrive from the
+claim's own completion; M4 enqueue while stopping; M5 take moved off `registry_mu_`; M6 enqueue a
+non-redrivable refusal; M7 no release-epoch recheck; M7b recheck on the first refusal only;
+M8 no same-class refill skip; M9 no compensating-disarm count; M10 release hook only in
+`on_disarm_complete`; M12 a permit-only release takes a disarm; M13 a stale pop keeps the
+queued flag; M14 a hand-back goes to the back.
+
 | Mutation | Result |
 |---|---|
 | M1, M2, M3, M4, M6, M7, M7b, M8, M10, M12, M13, M14 | killed |

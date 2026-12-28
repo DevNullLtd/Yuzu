@@ -47,8 +47,8 @@ namespace yuzu::agent {
 template <typename TagMap>
 void emit_guardian_io_ceiling_heartbeat_tags(
     TagMap& tags, std::uint64_t rejected_ceiling,
-    const std::array<std::uint64_t, 3>& arm_capacity = {},
-    const std::array<std::uint64_t, 3>& disarm_capacity = {}) {
+    const std::array<std::uint64_t, 3>& arm_capacity,
+    const std::array<std::uint64_t, 3>& disarm_capacity) {
     if (rejected_ceiling != 0)
         tags["yuzu.guardian_io_arm_disarm_rejected_ceiling"] = std::to_string(rejected_ceiling);
     static constexpr std::array<const char*, 3> kArm{

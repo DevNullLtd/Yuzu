@@ -297,6 +297,8 @@ struct FakeBackend : ISparkBackend {
         return id;
     }
     void disarm(std::uint64_t sub) override {
+        // Read before the entry is published: a test clears the flag once it sees the entry.
+        const bool hold = hold_disarms.load();
         {
             std::lock_guard<std::mutex> lk{permit_mu_};
             disarm_entry_ids_.push_back(sub);
@@ -304,7 +306,7 @@ struct FakeBackend : ISparkBackend {
         disarm_entries.fetch_add(1);
         if (throw_next_disarm.exchange(false))
             throw std::runtime_error("disarm boom");
-        if (hold_disarms.load()) {
+        if (hold) {
             std::unique_lock<std::mutex> lk{permit_mu_};
             permit_cv_.wait(lk, [this] { return disarms_opened_ || disarm_permits_ > 0; });
             if (!disarms_opened_)
@@ -18056,7 +18058,8 @@ TEST_CASE("source tripwire: the disarm drive copies nothing between the Dispatch
           "its try (#10874)",
           "[spark][runtime][liveness][source_tripwire][10874]") {
     // The claim is already Dispatching here: a throw outside the try would leave it with no
-    // submitter. An allocation failure at this site is not injectable from this binary.
+    // submitter. test_guardian_spark_disarm_alloc.cpp injects the failure, on unsanitised
+    // Linux only; this check covers the other builds.
     std::ifstream input(std::filesystem::path(YUZU_AGENT_SRC_DIR) / "guardian_spark_runtime.cpp");
     REQUIRE(input.is_open());
     const std::string source((std::istreambuf_iterator<char>(input)),
@@ -18125,7 +18128,6 @@ TEST_CASE("#10874: retained disarms go oldest first, then the parked arm, before
     CHECK(yuzu::test::spin_until(
         [&] { return rig.rt->receipt_status(res->receipt) == RT::ReceiptStatus::Committed; },
         std::chrono::seconds(10)));
-    CHECK(std::chrono::steady_clock::now() < t0 + std::chrono::milliseconds(4999));
     const auto entered = rig.b->disarm_entry_ids();
     const auto armed = rig.b->armed_ids();
     REQUIRE(entered.size() == 4 + kRetained);

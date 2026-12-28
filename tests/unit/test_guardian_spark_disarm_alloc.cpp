@@ -121,11 +121,15 @@ struct Reader : IStateReader {
 struct Backend : ISparkBackend {
     std::atomic<std::uint64_t> next{1};
     std::atomic<bool> throw_next_disarm{false};
+    std::atomic<std::uint64_t> disarmed{0};
     std::expected<std::uint64_t, std::string> arm(const SparkSpec&) override { return next++; }
     void disarm(std::uint64_t) override {
         if (throw_next_disarm.exchange(false))
             throw std::runtime_error("disarm failed");
+        ++disarmed;
     }
+    /// Every subscription handed out has been disarmed.
+    bool all_disarmed() const { return disarmed.load() == next.load() - 1; }
 };
 
 /// Longer than any small-string buffer, so a copy of the key allocates.
@@ -159,7 +163,13 @@ struct Rig {
         settle();
         rt->redrive_retained_disarms();
         settle();
-        return rt->attach_rule("again", spec, rule("again"), true).has_value();
+        if (!rt->attach_rule("again", spec, rule("again"), true).has_value())
+            return false;
+        rt->detach_all();
+        settle();
+        rt->redrive_retained_disarms();
+        settle();
+        return true;
     }
 };
 
@@ -178,6 +188,7 @@ bool survives_failure_at(std::uint64_t n, Prepare prepare, Op op, const SparkSpe
     rig.settle();
     INFO("failed allocation #" << n);
     CHECK(rig.key_can_arm_again(spec));
+    CHECK(rig.backend->all_disarmed());
     return injected;
 }
 

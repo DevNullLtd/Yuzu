@@ -327,9 +327,10 @@ Each simulated agent:
 - registers with the 69-plugin `RegisterRequest` (about 9 KB encoded, as for
   every case);
 - holds `Subscribe` open;
-- sends `Heartbeat` every 30 s (`YUZU_GW_SCALE_HB_MS`) with `sent_at`, the 97
-  `yuzu.*` status tags of `heartbeat_tags.eterm` (every tag key the agent core
-  names, with healthy-agent values; the upper end of the core set) and a
+- sends `Heartbeat` every 30 s (`YUZU_GW_SCALE_HB_MS`) with `sent_at`, the
+  `yuzu.*` status tags of `heartbeat_tags.eterm` (healthy-agent values; most of the keys
+  in `status_tag_classes.hpp`, not all of them; dated results below state their own count)
+  and a
   `fleet_snapshot_json` on every heartbeat.
 
 The fleet snapshot. `agents/core/src/agent.cpp` runs `tar.fleet_snapshot` every

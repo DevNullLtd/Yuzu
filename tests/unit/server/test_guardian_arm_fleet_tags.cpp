@@ -7,6 +7,7 @@
  * agent's REAL emitters.
  */
 #include "guardian_arm_fleet_tags.hpp"
+#include "guardian_health_fleet_tags.hpp"
 #include "guardian_io_ceiling_fleet_tags.hpp"
 
 #include "guardian_arm_heartbeat.hpp"     // agent emitter - the writer side of the arm bind
@@ -119,10 +120,26 @@ TEST_CASE("guardian io ceiling: agent emit key binds exactly to the server table
         CHECK(tags.at(detail::kGuardianIoCeilingMetrics[i].tag) == values[i]);
 }
 
+TEST_CASE("#10874: the retained-disarm and capacity-refusal gauge names are pinned",
+          "[guardian][io][ceiling][fleet][10874]") {
+    // Literal names: docs and alerts use these, so a rename must fail here.
+    std::set<std::string> gauges;
+    for (const auto& m : detail::kGuardianIoCeilingMetrics)
+        gauges.insert(m.gauge);
+    for (const auto& m : detail::kGuardianHealthMetrics)
+        gauges.insert(m.gauge);
+    for (const char* cls : {"file", "registry", "service"})
+        for (const char* op : {"arm", "disarm"})
+            CHECK(gauges.count(std::string("yuzu_fleet_guardian_io_") + cls + "_" + op +
+                               "_rejected_capacity") == 1);
+    CHECK(gauges.count("yuzu_fleet_guardian_disarms_retained") == 1);
+    CHECK(gauges.count("yuzu_fleet_guardian_arms_expired_behind_retained_disarm") == 1);
+}
+
 TEST_CASE("guardian io ceiling: a zero count binds to nothing (sparse writer)",
           "[guardian][io][ceiling][fleet]") {
     std::map<std::string, std::string> tags;
-    emit_guardian_io_ceiling_heartbeat_tags(tags, 0);
+    emit_guardian_io_ceiling_heartbeat_tags(tags, 0, {}, {});
     CHECK(tags.empty());
 }
 

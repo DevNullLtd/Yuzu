@@ -687,6 +687,12 @@ void GuardianSparkRuntime::enqueue_retained_disarm_locked(const std::shared_ptr<
     } catch (...) {
         // Still a retained Queued head: redrive_retained_disarms() reaches it.
         claim_drain_failures_.fetch_add(1, std::memory_order_relaxed);
+        try {
+            spdlog::warn("Guardian spark: queueing the retained disarm for key '{}' threw - "
+                         "the sweep will redrive it",
+                         ::yuzu::log_key_token(claim->key));
+        } catch (...) {
+        }
     }
 }
 
@@ -779,6 +785,11 @@ void GuardianSparkRuntime::dispatch_retained_disarm_guarded(
         // Nothing completes a Dispatching claim that was never submitted: hand it back to
         // the front of its deque.
         claim_drain_failures_.fetch_add(1, std::memory_order_relaxed);
+        try {
+            spdlog::warn("Guardian spark: redriving the retained disarm for key '{}' threw",
+                         ::yuzu::log_key_token(c->key));
+        } catch (...) {
+        }
         try {
             std::lock_guard<std::mutex> lk{registry_mu_};
             const auto eit = claims_.find(c->key);

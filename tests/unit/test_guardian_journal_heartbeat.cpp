@@ -290,7 +290,7 @@ TEST_CASE("every documented Guardian heartbeat tag is one the emitter actually e
     // must not rediscover this same doc/emitter gap.
     GuardianArmStats arm_s{.pending = 1, .failed = 1};
     emit_guardian_arm_heartbeat_tags(emitted, std::optional{arm_s});
-    emit_guardian_io_ceiling_heartbeat_tags(emitted, 1);
+    emit_guardian_io_ceiling_heartbeat_tags(emitted, 1, {}, {});
     // #4045: yuzu.guardian_baseline_persist_failures, so a metrics.md mention of it is checked
     // against its emitter instead of tripping this scrape with no way to satisfy it.
     emit_guardian_baseline_persist_heartbeat_tags(emitted, 1);

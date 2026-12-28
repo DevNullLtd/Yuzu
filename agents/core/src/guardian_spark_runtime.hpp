@@ -1080,7 +1080,9 @@ public:
     /// one orphan's Disarm claim (inside the per-orphan containment); 14 = a throw in the
     /// orphan pass's off-lock collection push, after the Disarm is already durable in
     /// claims_ and keys_ has been erased; 15 = a throw at the top of the orphan pass,
-    /// outside the per-orphan containment (the walk itself). 0 = off.
+    /// outside the per-orphan containment (the walk itself). 10 (between a release take and its
+    /// dispatch) and 11 (a waiter-queue push) each sit on both the parked-arm and the
+    /// retained-disarm path. 0 = off.
     void set_drain_fault_point_for_test(int point) noexcept;
     /// R5.2 detach fault seam (adversarial re-review r2 C1): consumed once by the next
     /// detach_rule_locked that builds a DISARM claim - throws std::bad_alloc at the
