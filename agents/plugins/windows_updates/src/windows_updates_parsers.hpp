@@ -406,7 +406,8 @@ struct UpdateRow {
 /// not complete is CONSTRAINED and PARTIAL with `pkgdb:<bounded cause>` (ADR-3008 D4); a completed
 /// read that failed is CONSTRAINED and PARTIAL with the reader's own token; no database at all is
 /// UNAVAILABLE. A completed read that lists no package is one sentinel row saying so. Never a list
-/// a failed read cut short.
+/// a failed read cut short. A list whose rows are short of something (`degraded`: no dates, an empty
+/// version) keeps its rows and is CONSTRAINED and PARTIAL naming it.
 [[nodiscard]] inline InstalledAnswer installed_answer_linux(const yuzu::agent::PackageChangesRead& read) {
     InstalledAnswer out;
     const std::string failure =
@@ -425,6 +426,11 @@ struct UpdateRow {
         out.lines.push_back(installed_sentinel("package", "no dpkg or rpm database found"));
     } else {
         out.lines = package_change_rows(read.packages);
+        if (!read.degraded.empty()) {
+            out.status = YUZU_RESULT_STATUS_CONSTRAINED;
+            out.completeness = YUZU_RESULT_COMPLETENESS_PARTIAL;
+            out.provenance = "windows_updates:" + read.degraded;
+        }
         if (out.lines.empty())
             out.lines.push_back(installed_sentinel("package", "no packages reported"));
     }

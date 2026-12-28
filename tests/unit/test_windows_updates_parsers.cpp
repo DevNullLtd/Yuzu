@@ -474,6 +474,16 @@ TEST_CASE("installed_answer_linux: rows, a failed read, no database", "[windows_
               std::string("package|none|package database unavailable: pkgdb:") + c.cause + "|-|-");
     }
 
+    // Rows that are short of something are kept, and the answer names what is missing.
+    auto undated = packages_of({{"bash", "5.2-1", "x86_64", std::nullopt, "dpkg"}});
+    undated.degraded = "dpkg_list:unreadable";
+    const auto short_rows = installed_answer_linux(undated);
+    CHECK(short_rows.status == YUZU_RESULT_STATUS_CONSTRAINED);
+    CHECK(short_rows.completeness == YUZU_RESULT_COMPLETENESS_PARTIAL);
+    CHECK(short_rows.provenance == "windows_updates:dpkg_list:unreadable");
+    REQUIRE(short_rows.lines.size() == 1);
+    CHECK(short_rows.lines[0] == "package|bash|5.2-1|-|dpkg");
+
     // A completed read that lists no package is a sentinel row, never zero rows.
     const auto empty = installed_answer_linux(packages_of({}));
     check_plain(empty);

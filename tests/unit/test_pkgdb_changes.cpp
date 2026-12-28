@@ -203,6 +203,7 @@ TEST_CASE("package changes: a host holding packages in both databases lists both
     install(root, kRpm[0]);
     const auto got = pkgdb::read_package_changes(root.str(), pkgdb::Limits{}, {});
     REQUIRE(got.failure.empty());
+    CHECK(got.degraded.empty());
     CHECK(got.database_found);
     REQUIRE(got.packages.size() == std::size(kDeb) + 4);
     CHECK(find(got, "sed")->ecosystem == Eco::dpkg);
@@ -313,14 +314,32 @@ TEST_CASE("package changes, dpkg: a symlinked list file is not followed and give
     CHECK_FALSE(find(got, "login")->changed_at.has_value());
 }
 
-TEST_CASE("package changes, dpkg: an info directory that cannot be opened fails the read with its token",
+TEST_CASE("package changes, dpkg: an absent info directory keeps every row, undated and named",
           "[pkgdb][changes]") {
     Root absent;
     absent.put("var/lib/dpkg/status", fixture("debian12", "status"));
     const auto none = pkgdb::read_package_changes(absent.str(), pkgdb::Limits{}, {});
-    CHECK(none.failure == "dpkg_list:unreadable");
-    CHECK(none.packages.empty());
+    CHECK(none.failure.empty());
+    CHECK(none.degraded == "dpkg_list:unreadable");
+    REQUIRE(none.packages.size() == std::size(kDeb));
+    CHECK(std::ranges::none_of(none.packages, [](const auto& p) { return p.changed_at.has_value(); }));
+}
 
+TEST_CASE("package changes, dpkg: an installed stanza with no Version is kept and named corrupt",
+          "[pkgdb][changes]") {
+    const Root root;
+    root.put_text("var/lib/dpkg/status",
+                  "Package: bare\nStatus: install ok installed\nArchitecture: all\n\n");
+    const auto got = pkgdb::read_package_changes(root.str(), pkgdb::Limits{}, {});
+    CHECK(got.failure.empty());
+    CHECK(got.degraded == "dpkg_list:unreadable,dpkg_status:corrupt");
+    REQUIRE(got.packages.size() == 1);
+    CHECK(got.packages[0].name == "bare");
+    CHECK(got.packages[0].version.empty());
+}
+
+TEST_CASE("package changes, dpkg: an info directory that cannot be opened fails the read with its token",
+          "[pkgdb][changes]") {
     Root file;
     file.put("var/lib/dpkg/status", fixture("debian12", "status"));
     file.put_text("var/lib/dpkg/info", "not a directory");

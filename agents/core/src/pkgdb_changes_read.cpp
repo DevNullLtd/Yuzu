@@ -58,6 +58,7 @@ PackageChangesRead read_live(const std::function<bool()>& expired) {
     PackageChangesRead out;
     out.failure = std::move(read.failure);
     out.database_found = read.database_found;
+    out.degraded = std::move(read.degraded);
     out.packages.reserve(read.packages.size());
     for (auto& p : read.packages)
         out.packages.push_back(

@@ -45,6 +45,7 @@ struct PackageChangesRead {
     BoundedStatus status = BoundedStatus::Rejected;
     bool database_found = false;
     std::string failure;
+    std::string degraded; ///< "<source>:<cause>" tokens, comma-joined, for rows that are listed but short
     std::vector<PackageChangeRow> packages;
 };
 

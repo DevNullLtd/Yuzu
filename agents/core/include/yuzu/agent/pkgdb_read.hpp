@@ -1369,10 +1369,12 @@ struct PackageChange {
 
 /// The installed packages of the host with the record time of each (see PackageChange::changed_at). `failure` set
 /// means NOTHING was returned (the readers' tokens verbatim, or pkgdb:timeout). With no failure,
-/// `database_found` false means no dpkg or rpm database exists.
+/// `database_found` false means no dpkg or rpm database exists. `degraded` names, comma-joined, what
+/// the listed rows are short of; the list itself is whole.
 struct PackageChanges {
     bool database_found = false;
     std::string failure;
+    std::string degraded;
     std::vector<PackageChange> packages;
 };
 
@@ -1396,6 +1398,9 @@ inline constexpr std::size_t kChangesPollEvery = 256;
                                                          const std::function<bool()>& expired) {
     PackageChanges out;
     const auto failed = [](std::string token) { return PackageChanges{.failure = std::move(token)}; };
+    const auto note = [&out](const std::string& token) {
+        out.degraded += out.degraded.empty() ? token : "," + token;
+    };
     const auto lapsed = [&expired](std::size_t n) {
         return n % detail::kChangesPollEvery == 0 && expired && expired();
     };
@@ -1414,34 +1419,48 @@ inline constexpr std::size_t kChangesPollEvery = 256;
         // dpkg rewrites a package's info/<leaf>.list on every install and upgrade, so that file's
         // mtime is the package's last change. The list is stat'ed relative to the opened info
         // directory and never followed: a link, a missing file or a non-file gives no date, never a
-        // failure. The directory itself must open: without it no package could be dated.
+        // failure. An absent directory (an image that ships status.d alone) leaves every row undated
+        // and is named in `degraded`; any other failure to open it fails the read.
         const std::string info_path = detail::join(root, "var/lib/dpkg/info");
         auto info = yuzu::shared::open_dir_no_follow(info_path);
-        if (!info.opened())
-            return failed(detail::failure_token(
-                "dpkg_list", info.err == ENOENT ? PkgDbCause::unreadable
-                                                : detail::dir_open_cause(info_path, info.err)));
-        const auto format = detail::read_infodb_format(info.dir.fd());
-        if (!format)
-            return failed(detail::failure_token("dpkg_list", format.error()));
+        std::optional<yuzu::shared::DpkgInfodbFormat> format;
+        if (info.opened()) {
+            const auto read = detail::read_infodb_format(info.dir.fd());
+            if (!read)
+                return failed(detail::failure_token("dpkg_list", read.error()));
+            format = *read;
+        } else if (info.err == ENOENT) {
+            note(detail::failure_token("dpkg_list", PkgDbCause::unreadable));
+        } else {
+            return failed(
+                detail::failure_token("dpkg_list", detail::dir_open_cause(info_path, info.err)));
+        }
         std::size_t n = 0;
+        bool versionless = false;
         for (auto& p : dpkg.packages) {
             if (p.status != "installed")
                 continue;
             if (lapsed(n++))
                 return timed_out();
+            versionless = versionless || p.version.empty();
             std::optional<std::int64_t> at;
-            if (const auto leaf = yuzu::shared::dpkg_list_leaf(
-                    p.name, p.architecture,
-                    p.multi_arch_same && *format == yuzu::shared::DpkgInfodbFormat::multiarch)) {
-                struct stat st {};
-                if (::fstatat(info.dir.fd(), leaf->c_str(), &st, AT_SYMLINK_NOFOLLOW) == 0 &&
-                    S_ISREG(st.st_mode))
-                    at = static_cast<std::int64_t>(st.st_mtime);
+            if (format) {
+                if (const auto leaf = yuzu::shared::dpkg_list_leaf(
+                        p.name, p.architecture,
+                        p.multi_arch_same && *format == yuzu::shared::DpkgInfodbFormat::multiarch)) {
+                    struct stat st {};
+                    if (::fstatat(info.dir.fd(), leaf->c_str(), &st, AT_SYMLINK_NOFOLLOW) == 0 &&
+                        S_ISREG(st.st_mode))
+                        at = static_cast<std::int64_t>(st.st_mtime);
+                }
             }
             out.packages.push_back({std::move(p.name), std::move(p.version),
                                     std::move(p.architecture), at, HostPackages::Ecosystem::dpkg});
         }
+        // An installed stanza always carries a Version; one without is a damaged record. The row is
+        // kept, with its empty version, and the answer says so.
+        if (versionless)
+            note(detail::failure_token("dpkg_status", PkgDbCause::corrupt));
 
         // The closing half of the bracket: a journal record, or a different roster identity, means
         // dpkg ran since the status read, so a version above may not belong to the list time beside it.
