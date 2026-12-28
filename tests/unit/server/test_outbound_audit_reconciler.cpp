@@ -183,6 +183,90 @@ TEST_CASE("reconciler: a delivery whose reference was unknown is recorded, not a
     CHECK(rig.rows[0].result == "recorded");
 }
 
+TEST_CASE("reconciler: the row of a check carries probe=true and, when the reason records one, "
+          "the finding",
+          "[outbound_reconciler][outbound_probe]") {
+    Rig rig;
+    rig.store.page.rows = {
+        owed("a", S::Delivered, "probe_found", 4, kRefValue),
+        owed("b", S::Delivered, "probe_found_reference_unknown", 5),
+        owed("c", S::NeedsResolution, "probe_found_none", 6),
+        owed("d", S::NeedsResolution, "probe_found_many", 7),
+        owed("e", S::NeedsResolution, "probe_retry", 8),
+        owed("f", S::NeedsResolution, "probe_timed_out", 9),
+        owed("g", S::NeedsResolution, "probe_lost", 10),
+        owed("h", S::NeedsResolution, "probe_submitter_not_permitted", 11),
+        owed("i", S::NeedsResolution, "ambiguous_send", 12),
+    };
+    const auto counts = rig.rec->pass();
+    CHECK(counts.written == 9);
+    REQUIRE(rig.rows.size() == 9);
+    const auto prefix = [](int attempt, const char* state, const char* why, const char* ref) {
+        return "connection=7 pack=example_api definition=create_record attempt=" +
+               std::to_string(attempt) + " state=" + state + " reason=" + why + " has_ref=" + ref;
+    };
+    CHECK(rig.rows[0].result == "success");
+    CHECK(rig.rows[0].detail == prefix(4, "delivered", "probe_found", "true") +
+                                    " probe=true finding=one reconciled=true");
+    // A delivery whose reference was not read is recorded, not a success.
+    CHECK(rig.rows[1].result == "recorded");
+    CHECK(rig.rows[1].detail == prefix(5, "delivered", "probe_found_reference_unknown", "false") +
+                                    " probe=true finding=one reconciled=true");
+    CHECK(rig.rows[2].result == "recorded");
+    CHECK(rig.rows[2].detail == prefix(6, "needs_resolution", "probe_found_none", "false") +
+                                    " probe=true finding=none reconciled=true");
+    CHECK(rig.rows[3].detail == prefix(7, "needs_resolution", "probe_found_many", "false") +
+                                    " probe=true finding=many reconciled=true");
+    // A check that decided nothing, ended at its limit, was lost or was refused is a check but has
+    // no finding.
+    CHECK(rig.rows[4].detail ==
+          prefix(8, "needs_resolution", "probe_retry", "false") + " probe=true reconciled=true");
+    CHECK(rig.rows[5].detail == prefix(9, "needs_resolution", "probe_timed_out", "false") +
+                                    " probe=true reconciled=true");
+    CHECK(rig.rows[6].detail ==
+          prefix(10, "needs_resolution", "probe_lost", "false") + " probe=true reconciled=true");
+    CHECK(rig.rows[7].detail ==
+          prefix(11, "needs_resolution", "probe_submitter_not_permitted", "false") +
+              " probe=true reconciled=true");
+    // A send's row carries neither.
+    CHECK(rig.rows[8].detail ==
+          prefix(12, "needs_resolution", "ambiguous_send", "false") + " reconciled=true");
+    // The reference value never reaches a row.
+    for (const auto& row : rig.rows)
+        CHECK(row.detail.find(kRefValue) == std::string::npos);
+}
+
+TEST_CASE("probe audit helpers: the finding and the suffix come from the reason alone",
+          "[outbound_reconciler][outbound_probe]") {
+    CHECK(probe_reason_finding(reason::kProbeFound) == "one");
+    CHECK(probe_reason_finding(reason::kProbeFoundReferenceUnknown) == "one");
+    CHECK(probe_reason_finding(reason::kProbeFoundNone) == "none");
+    CHECK(probe_reason_finding(reason::kProbeFoundMany) == "many");
+    for (const auto why : {reason::kProbeRetry, reason::kProbeTimedOut, reason::kProbeLost,
+                           reason::kAmbiguousSend, reason::kDelivered})
+        CHECK(probe_reason_finding(why).empty());
+    CHECK(probe_audit_suffix("probe_found_many") == " probe=true finding=many");
+    CHECK(probe_audit_suffix("probe_anything_else") == " probe=true");
+    CHECK(probe_audit_suffix("ambiguous_send").empty());
+    CHECK(probe_audit_suffix("").empty());
+    CHECK(is_clean_success(S::Delivered, "delivered"));
+    CHECK(is_clean_success(S::Delivered, "probe_found"));
+    CHECK_FALSE(is_clean_success(S::Delivered, "delivered_reference_unknown"));
+    CHECK_FALSE(is_clean_success(S::Delivered, "probe_found_reference_unknown"));
+    CHECK_FALSE(is_clean_success(S::NeedsResolution, "probe_found"));
+    CHECK_FALSE(is_clean_success(S::Dead, "delivered"));
+}
+
+TEST_CASE("reconciler: a check's owed row changes no state and sends nothing",
+          "[outbound_reconciler][outbound_probe]") {
+    Rig rig;
+    rig.store.page.rows = {owed("a", S::NeedsResolution, "probe_found_many", 3)};
+    rig.rec->pass();
+    // The only things it does to the store are the flag clear and the list.
+    CHECK(rig.store.marked == std::vector<std::pair<std::string, std::int32_t>>{{"a", 3}});
+    CHECK(rig.store.marked_submit.empty());
+}
+
 TEST_CASE("reconciler: no reference, variable, caller key or vendor text reaches a row",
           "[outbound_reconciler][security]") {
     Rig rig;

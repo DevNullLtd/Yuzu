@@ -48,6 +48,9 @@ struct QueueDepth {
     std::int64_t sending = 0;
     std::int64_t retry_wait = 0;
     std::int64_t needs_resolution = 0;
+    /// The part of `needs_resolution` whose check is open. It is counted in `needs_resolution`
+    /// already, so `total()` does not add it again.
+    std::int64_t checking = 0;
     [[nodiscard]] std::int64_t total() const noexcept {
         return pending + sending + retry_wait + needs_resolution;
     }
@@ -91,7 +94,9 @@ struct RequestHead {
     std::int32_t attempt_no = 0;
     std::int32_t generation = 1;
     std::optional<std::string> outcome_reason;
-    bool audit_owed = false; ///< the sender's outcome audit row for `attempt_no` is still owed
+    bool audit_owed = false;      ///< the sender's outcome audit row for `attempt_no` is still owed
+    bool check_open = false;      ///< a check of an unclear send is open (waiting or being sent)
+    bool duplicate_found = false; ///< a check found more than one row for the request's key
 };
 
 /// One send attempt of a request, as evidence for an operator. Times are milliseconds since the
@@ -105,11 +110,13 @@ struct AttemptEvidence {
     bool late_result = false; ///< the result arrived after the claim was lost
 };
 
-/// Requests held in `needs_resolution` now: how many, and how long the oldest has waited by the
-/// database's clock (0 when none).
+/// Requests held in `needs_resolution` for an operator now: how many, and how long the oldest has
+/// waited by the database's clock (0 when none). A request whose check is open waits for the
+/// check, not for an operator: it is counted in `open_checks` and in neither of the other two.
 struct NeedsResolutionStats {
     std::int64_t count = 0;
     std::int64_t oldest_age_seconds = 0;
+    std::int64_t open_checks = 0;
 };
 
 } // namespace yuzu::server::outbound

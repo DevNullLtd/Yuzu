@@ -35,7 +35,11 @@ when another update has committed since. Pausing does not move it.
 The allowed list and the pause flag are stored data. The sender checks both on the claimed request,
 on one snapshot of the row: a paused connection holds its requests and its credential is not opened,
 and a definition the connection does not allow ends the request ([outbound
-sender](outbound-sender.md#what-is-checked-at-send-time)). 
+sender](outbound-sender.md#what-is-checked-at-send-time)). For a class C mutation the sender also
+sends its check request on the same connection: a connection that allows the mutation authorises its
+check, the allow check is made on the mutation's definition, and the connection's list need not name
+the `probe`. A paused connection holds its checks too (the check waits and its time limit still runs);
+a connection removed ends the check ([the automatic check](outbound-sender.md#the-automatic-check-of-a-class-c-request)).
 
 ## Quota groups
 
@@ -250,6 +254,9 @@ queue counts and the circuit breaker's snapshot.
   `ConnectionQueueCounts` are declared in `outbound_request_types.hpp`. A connection with no queued
   request has four zeros; a count row for a connection that is not in the list is ignored; a count
   that cannot be read fails the whole read (`503`), so no connection shows a zero it did not read.
+  `needs_resolution` counts every request in that state, and `checking` (not a key of the health
+  body) is the part whose check of an unclear class C send is open: those requests wait for the
+  sender, not for an operator.
 - **Circuit.** The breaker's `snapshot(epoch, now)` lists the tracked connections: their state, their
   failure count and the seconds until a test. The breaker lives in the leader's memory (see
   [the circuit breaker](outbound-circuit-breaker.md#leadership-and-restarts)), so the server reads it
@@ -259,7 +266,7 @@ queue counts and the circuit breaker's snapshot.
   today. The snapshot is not `noexcept`: the server calls it inside a try block, and a throw is
   answered as an unavailable circuit, never as a closed one.
 - **Health word.** The first that applies of `paused`, `circuit_open`, `circuit_half_open` and
-  `needs_resolution` (at least one request is held), else `ok`. When this replica does not believe it
+  `needs_resolution` (at least one request is held for an operator: `needs_resolution` less the requests whose check is open is above zero), else `ok`. When this replica does not believe it
   holds leadership the circuit is **unavailable** and the word is `unknown`, unless an earlier rule applied: a pause and a
   held request are stored facts and are right on every replica. `ok` is never reported without a
   circuit that was read.

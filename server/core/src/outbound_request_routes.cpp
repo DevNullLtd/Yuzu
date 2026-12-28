@@ -238,23 +238,37 @@ json request_view(const RequestRecord& r, std::string_view connection_slug) {
         v["blocked_by"] = *r.blocked_by;
     v["payload_digest"] = r.payload_digest_hex.substr(0, kDigestPrefixChars);
     v["audit_pending"] = r.audit_owed;
+    // A check is open while its deadline is set. A request whose check is open, or found more than
+    // one row, is not sent again by an operator: send_again is not among its actions.
+    const bool check_open = r.probe_deadline_ms.has_value();
     json actions = json::array();
-    for (const auto action : accepted_actions(r.state, r.ordering_key.has_value()))
+    for (const auto action :
+         accepted_actions(r.state, r.ordering_key.has_value(), check_open || r.duplicate_found))
         actions.push_back(std::string{action});
     v["accepted_actions"] = std::move(actions);
     v["resolved_by_operator"] =
         r.outcome_reason.has_value() && r.outcome_reason->starts_with(kOperatorReasonPrefix);
+    // Only while the check is open or found more than one row.
+    if (check_open || r.duplicate_found) {
+        json check{{"open", check_open}, {"duplicate_found", r.duplicate_found}};
+        if (check_open)
+            check["deadline_ms"] = *r.probe_deadline_ms;
+        v["check"] = std::move(check);
+    }
     if (r.external_ref)
         v["external_ref"] = *r.external_ref;
     return v;
 }
 
-std::vector<std::string_view> accepted_actions(RequestState state, bool has_ordering_key) {
+std::vector<std::string_view> accepted_actions(RequestState state, bool has_ordering_key,
+                                               bool send_again_refused) {
     switch (state) {
     case RequestState::Pending:
     case RequestState::RetryWait:
         return {"cancel"};
     case RequestState::NeedsResolution:
+        if (send_again_refused)
+            return {"delivered", "abandon"};
         return {"delivered", "send_again", "abandon"};
     case RequestState::Dead:
         // A dead request can always be sent again by an operator. A keyed one also accepts the

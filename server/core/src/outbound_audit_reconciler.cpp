@@ -61,8 +61,7 @@ std::optional<SubmitAuditRow> build_outcome_row(const RequestRecord& r) {
         return std::nullopt;
     if (!r.outcome_reason || r.outcome_reason->empty())
         return std::nullopt;
-    const bool clean_success = r.state == RequestState::Delivered &&
-                               *r.outcome_reason != reason::kDeliveredReferenceUnknown;
+    const bool clean_success = is_clean_success(r.state, *r.outcome_reason);
     SubmitAuditRow row;
     row.principal = kPrincipal;
     row.correlation_id = kCorrelation;
@@ -75,7 +74,8 @@ std::optional<SubmitAuditRow> build_outcome_row(const RequestRecord& r) {
         "connection=" + std::to_string(r.connection_id) + " pack=" + audit_token(r.pack) +
         " definition=" + audit_token(r.definition_id) + " attempt=" + std::to_string(r.attempt_no) +
         " state=" + std::string{state_name(r.state)} + " reason=" + audit_token(*r.outcome_reason) +
-        (r.external_ref ? " has_ref=true" : " has_ref=false") + " reconciled=true";
+        (r.external_ref ? " has_ref=true" : " has_ref=false") +
+        probe_audit_suffix(*r.outcome_reason) + " reconciled=true";
     return row;
 }
 

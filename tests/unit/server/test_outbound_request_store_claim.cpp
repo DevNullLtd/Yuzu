@@ -815,9 +815,14 @@ public:
                std::span<const std::int64_t> excluded) override {
         return store.claim_next(f, ttl, excluded);
     }
-    RequestResult<bool> record_send_intent(std::string_view id, std::string_view t,
-                                           const LeaderFence& f) override {
-        return store.record_send_intent(id, t, f);
+    RequestResult<bool>
+    record_send_intent(std::string_view id, std::string_view t, const LeaderFence& f,
+                       std::optional<std::chrono::seconds> probe_delay) override {
+        return store.record_send_intent(id, t, f, probe_delay);
+    }
+    RequestResult<std::size_t> end_overdue_probes(std::size_t limit,
+                                                  const LeaderFence& f) override {
+        return store.end_overdue_probes(limit, f);
     }
     RequestResult<bool> settle(std::string_view id, std::string_view t, const SettleSpec& s,
                                const LeaderFence& f) override {

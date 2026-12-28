@@ -11,7 +11,10 @@
 /// the view carries none: no credential field, no key reference, no path prefix.
 ///
 /// Health rule, first match wins: `paused`; `circuit_open`; `circuit_half_open`;
-/// `needs_resolution` (at least one request is held for an operator); `unknown` when the breaker
+/// `needs_resolution` (at least one request is held for an operator: a request in
+/// `needs_resolution` whose check is open is waiting for the sender and does not count, so the
+/// word reads `needs_resolution` only when the count of `needs_resolution` less the count of
+/// `checking` is above zero); `unknown` when the breaker
 /// state is not known on the answering replica; otherwise `ok`. A paused connection, and a held
 /// request, come from stored data and are right on any replica. The breaker lives in the leader's
 /// memory, so a replica that is not the leader says `unknown` rather than `ok`.
@@ -76,7 +79,7 @@ struct HealthReport {
 /// Builds the report. One row per connection, in input order. The counts of a connection id that
 /// is not in `connections` are ignored; a connection with no count row has all four counts 0
 /// (the store lists only connections that hold a queued request); several count rows of one
-/// connection are added up. `circuit_known` false means the breaker figures are not the
+/// connection are added up (`checking` too). `circuit_known` false means the breaker figures are not the
 /// replica's to give: `snapshot` is then not read. With it true, a connection absent from
 /// `snapshot` has a closed circuit with no failures.
 [[nodiscard]] HealthReport build_health(std::span<const Connection> connections,
@@ -87,7 +90,9 @@ struct HealthReport {
 /// The body the REST and MCP reads answer (the REST route wraps it in `data`):
 /// `{connections: [{id, slug, origin, auth_scheme, paused, quota_group, queue: {pending, sending,
 /// retry_wait, needs_resolution, total}, circuit: {state, failures, retry_in_seconds} | {state:
-/// "unavailable"}, health}], total, circuit_known}`. The key set is closed.
+/// "unavailable"}, health}], total, circuit_known}`. The key set is closed; `needs_resolution`
+/// counts every request in that state, the ones whose check is open included, and `checking` is not
+/// a key of this body.
 [[nodiscard]] nlohmann::json health_json(const HealthReport& report);
 
 [[nodiscard]] constexpr std::string_view health_name(Health health) noexcept {

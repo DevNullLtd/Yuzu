@@ -11,8 +11,10 @@
 #include <system_error>
 #include <thread>
 #include <utility>
+#include <variant>
 #include <vector>
 
+#include "outbound_audit_reconciler.hpp"
 #include "outbound_credential_injection.hpp"
 #include "outbound_pack.hpp"
 #include "outbound_render.hpp"
@@ -41,6 +43,11 @@ constexpr const char* kCircuitTransitionsMetric = "yuzu_server_outbound_circuit_
 constexpr const char* kCircuitSignalsMetric = "yuzu_server_outbound_circuit_signals_total";
 constexpr const char* kCircuitDeferredMetric = "yuzu_server_outbound_circuit_deferred_total";
 constexpr const char* kCircuitConnectionsMetric = "yuzu_server_outbound_circuit_connections";
+constexpr const char* kProbesMetric = "yuzu_server_outbound_probes_total";
+
+/// The `finding` label values of the probes counter: what a check came to. `undecided` is an
+/// answer that decided nothing (the check asks again).
+constexpr std::string_view kProbeFindings[] = {"none", "one", "many", "undecided"};
 
 // The breaker's table is never smaller than the number of connections the store allows.
 static_assert(OutboundCircuitBreaker::kMaxTracked >= kMaxConnections);
@@ -111,6 +118,13 @@ retry_after_or_reset(ContractOutcome outcome, const std::optional<RetryAfter>& r
 /// How long a request waits after the vendor refused an access token that had been accepted
 /// before: the next attempt fetches a new token.
 constexpr std::chrono::seconds kTokenRefreshDelay{1};
+
+/// The declaration of a class C mutation, or nullptr for any other definition.
+[[nodiscard]] const ProbeReconcileDecl* probe_decl(const RequestDefinition& def) noexcept {
+    if (!def.guarantee)
+        return nullptr;
+    return std::get_if<ProbeReconcileDecl>(&*def.guarantee);
+}
 
 /// The refusal that names why a sealed credential could not be opened.
 [[nodiscard]] SendRefusal credential_refusal(ConnectionError error) noexcept {
@@ -324,12 +338,46 @@ public:
 private:
     [[nodiscard]] Clock::time_point now() const { return deps_.now ? deps_.now() : Clock::now(); }
 
-    [[nodiscard]] static SettleSpec exception_result() {
+    /// What an exception after the intent settles. A send is unclear: needs_resolution, and the
+    /// check of a class C mutation opens. A check asks again (it read nothing, and nothing here
+    /// ever sends the mutation again); the result text stays `exception`, so the mutation's own
+    /// unclear attempt is not hidden.
+    [[nodiscard]] SettleSpec exception_result() const {
         SettleSpec spec;
         spec.to = RequestState::NeedsResolution;
         spec.result = std::string{attempt_result::kException};
+        if (rec_.claim_is_probe) {
+            spec.reason = std::string{reason::kProbeRetry};
+            spec.probe = ProbeStep::Again;
+            spec.probe_delay = kHeldCheckDelay;
+            return spec;
+        }
         spec.reason = std::string{reason::kSenderException};
+        open_check_if_class_c(spec);
         return spec;
+    }
+
+    /// An unclear send of a class C mutation settles with the check opened, after the settle delay
+    /// of its declaration. Any other send, and a spec that is not an unclear one, is left as it is.
+    void open_check_if_class_c(SettleSpec& spec) const {
+        if (rec_.claim_is_probe || spec.to != RequestState::NeedsResolution)
+            return;
+        const ProbeReconcileDecl* decl = mutation_ != nullptr ? probe_decl(*mutation_) : nullptr;
+        if (decl == nullptr)
+            return;
+        spec.probe = ProbeStep::Open;
+        spec.probe_delay = decl->settle_delay;
+    }
+
+    /// The settle delay the intent insert stores for a send of a class C mutation (the store opens
+    /// the check from it when the claim is lost after the intent); empty for every other send and
+    /// for a check.
+    [[nodiscard]] std::optional<std::chrono::seconds> intent_probe_delay() const {
+        if (rec_.claim_is_probe || mutation_ == nullptr)
+            return std::nullopt;
+        if (const ProbeReconcileDecl* decl = probe_decl(*mutation_))
+            return decl->settle_delay;
+        return std::nullopt;
     }
 
     [[nodiscard]] std::string base_detail() const {
@@ -360,8 +408,30 @@ private:
                 .increment();
     }
 
-    /// End the claim before any send: a hold back to retry_wait, or a denial to dead with an audit
-    /// row. `reason_text` is a fixed name.
+    /// The release of a claim that sent nothing and is held: a send goes back to retry_wait, a
+    /// check back to needs_resolution with its check still open (its reason and owed row
+    /// untouched). The one place that picks the state of a give-back; a check never goes to
+    /// retry_wait or dead.
+    [[nodiscard]] ReleaseSpec held_release(std::string reason_text,
+                                           std::chrono::seconds delay) const {
+        ReleaseSpec spec;
+        spec.to = rec_.claim_is_probe ? RequestState::NeedsResolution : RequestState::RetryWait;
+        spec.probe_end = false;
+        spec.reason = std::move(reason_text);
+        spec.delay = delay;
+        spec.audit_owed = false;
+        return spec;
+    }
+
+    /// The audit detail that marks the row of a check.
+    [[nodiscard]] const char* check_tag() const noexcept {
+        return rec_.claim_is_probe ? " probe=true" : "";
+    }
+
+    /// End the claim before any send: a hold back to retry_wait (a check: back to needs_resolution
+    /// with its check open), or a denial to dead with an audit row (a check: its check ends in
+    /// needs_resolution, reason `probe_` and the refusal's name, never dead). `reason_text` is a
+    /// fixed name.
     void finish_unsent(SendRefusal r, const std::string& reason_text) {
         count_refusal(r);
         if (r == SendRefusal::ConnectionRemoved)
@@ -374,10 +444,18 @@ private:
             return;
         }
         ReleaseSpec spec;
-        spec.to = hold ? RequestState::RetryWait : RequestState::Dead;
-        spec.reason = reason_text;
-        spec.delay = hold ? kHeldCheckDelay : std::chrono::seconds{0};
-        spec.audit_owed = !hold;
+        if (hold) {
+            spec = held_release(reason_text, kHeldCheckDelay);
+        } else if (rec_.claim_is_probe) {
+            spec.to = RequestState::NeedsResolution;
+            spec.probe_end = true;
+            spec.reason = std::string{reason::kProbePrefix} + reason_text;
+            spec.audit_owed = true;
+        } else {
+            spec.to = RequestState::Dead;
+            spec.reason = reason_text;
+            spec.audit_owed = true;
+        }
         const auto released = deps_.backend.release_unsent(rec_.id, token_, spec, *f);
         if (!released) {
             spdlog::warn("outbound_sender: request {}: release failed ({}); the claim will expire",
@@ -386,8 +464,9 @@ private:
         }
         if (!*released)
             return; // stale: another leader owns it now
-        const std::string detail = base_detail() + " reason=" + reason_text +
-                                   (hold ? " disposition=held" : " disposition=denied");
+        const std::string detail = base_detail() + " reason=" + spec.reason +
+                                   (hold ? " disposition=held" : " disposition=denied") +
+                                   check_tag();
         if (hold) {
             // One row per connection and reason per window; the counter above is never throttled.
             const std::string key = std::to_string(rec_.connection_id) + ":" + reason_text;
@@ -432,7 +511,8 @@ private:
         give_back_waiting(wait);
     }
 
-    /// The release both twins make: state retry_wait, reason `paced`, the wait as the delay.
+    /// The release both twins make: state retry_wait (a check: needs_resolution, check open),
+    /// reason `paced`, the wait as the delay.
     void give_back_waiting(std::chrono::milliseconds wait) {
         const auto f = fence();
         if (!f) {
@@ -440,11 +520,9 @@ private:
                          rec_.id);
             return;
         }
-        ReleaseSpec spec;
-        spec.to = RequestState::RetryWait;
-        spec.reason = std::string{reason::kPaced};
-        spec.delay =
-            std::max(std::chrono::seconds{1}, std::chrono::ceil<std::chrono::seconds>(wait));
+        const ReleaseSpec spec = held_release(
+            std::string{reason::kPaced},
+            std::max(std::chrono::seconds{1}, std::chrono::ceil<std::chrono::seconds>(wait)));
         const auto released = deps_.backend.release_unsent(rec_.id, token_, spec, *f);
         if (!released)
             spdlog::warn("outbound_sender: request {}: release failed ({}); the claim will expire",
@@ -464,11 +542,9 @@ private:
                          rec_.id);
             return;
         }
-        ReleaseSpec spec;
-        spec.to = RequestState::RetryWait;
-        spec.reason = std::string{reason::kPaced};
-        spec.delay =
-            std::max(std::chrono::seconds{1}, std::chrono::ceil<std::chrono::seconds>(wait));
+        const ReleaseSpec spec = held_release(
+            std::string{reason::kPaced},
+            std::max(std::chrono::seconds{1}, std::chrono::ceil<std::chrono::seconds>(wait)));
         const auto released = deps_.backend.release_unsent(rec_.id, token_, spec, *f);
         if (!released)
             spdlog::warn("outbound_sender: request {}: release failed ({}); the claim will expire",
@@ -698,13 +774,36 @@ private:
             return refuse(SendRefusal::DefinitionNotShipped);
         if (to_hex(pack->digest()) != rec_.pack_digest_hex)
             return refuse(SendRefusal::PackChanged);
+        mutation_ = definition;
+        std::optional<DefinitionRef> check_ref;
+        if (rec_.claim_is_probe) {
+            // A check renders the read its mutation's declaration names. The mutation must still be
+            // a class C one, the read still in the pack and still a probe read, and the check must
+            // carry its deadline: otherwise there is nothing to send.
+            const ProbeReconcileDecl* decl = probe_decl(*definition);
+            const RequestDefinition* read =
+                decl != nullptr ? deps_.catalogue.find(rec_.pack, decl->probe) : nullptr;
+            if (definition->effect != Effect::Mutation || read == nullptr ||
+                read->effect != Effect::Read || !read->matches.has_value())
+                return refuse(SendRefusal::DefinitionNotShipped);
+            if (!rec_.probe_deadline_ms)
+                return refuse(SendRefusal::InternalError);
+            check_ref = DefinitionRef{rec_.pack, read->id};
+            definition = read;
+        } else if (definition->matches.has_value()) {
+            // A check request is sent only as the check of its mutation, never as a request of its
+            // own, so a queued one is refused here.
+            return refuse(SendRefusal::DefinitionNotAllowed);
+        }
         definition_ = definition;
 
         // 4. Row re-validation: rows are not re-validated on read. Only this request's definition
-        // is kept in the list checked, so one other definition a pack update dropped does not
-        // end every request of the connection.
+        // (for a check, its mutation and its read) is kept in the list checked, so one other
+        // definition a pack update dropped does not end every request of the connection.
         ConnectionSpec checked = snapshot.spec;
         checked.allowed = {DefinitionRef{rec_.pack, rec_.definition_id}};
+        if (check_ref)
+            checked.allowed.push_back(*check_ref);
         if (validate_connection(checked, deps_.catalogue))
             return refuse(SendRefusal::ConnectionInvalid);
 
@@ -718,7 +817,7 @@ private:
         const std::optional<BudgetHeaders>& declared = pack->throttle();
         const std::string_view quota_scope =
             declared && declared->scope == ThrottleScope::Definition
-                ? std::string_view{rec_.definition_id}
+                ? std::string_view{definition->id}
                 : std::string_view{};
         {
             QuotaAdmission admission =
@@ -751,10 +850,15 @@ private:
         }
 
         // 6. Render from the stored variables, the snapshot's prefix and the derived wire key.
-        const auto values = decode_canonical_variables(rec_.variables.value_or(std::string{}));
+        // A check is rendered with no variables: its one input is the wire key.
+        const auto values =
+            rec_.claim_is_probe
+                ? std::optional<VariableValues>{VariableValues{}}
+                : decode_canonical_variables(rec_.variables.value_or(std::string{}));
         const auto wire_key = derive_wire_key(rec_.id, rec_.generation);
         if (!wire_key)
             return refuse(SendRefusal::InternalError);
+        wire_key_ = *wire_key;
         if (!values) {
             finish_unsent(SendRefusal::RenderFault, "render_bad_variables");
             return BeforeSend::Stop;
@@ -807,13 +911,14 @@ private:
         // row. The same check runs again after the intent.
         if (!claim_has_room())
             return refuse(SendRefusal::ClaimTooShort);
-        if (!audit(kIntentAction, "attempted", base_detail()))
+        if (!audit(kIntentAction, "attempted", base_detail() + check_tag()))
             return refuse(SendRefusal::AuditUnavailable);
         const auto f = fence();
         if (!f)
             return BeforeSend::Stop;
         intent_tried_ = true;
-        const auto intent = deps_.backend.record_send_intent(rec_.id, token_, *f);
+        const auto intent =
+            deps_.backend.record_send_intent(rec_.id, token_, *f, intent_probe_delay());
         if (!intent) {
             spdlog::warn("outbound_sender: request {}: the intent insert failed ({}); not sent",
                          rec_.id, request_error_name(intent.error()));
@@ -883,7 +988,10 @@ private:
         }
         if (evaluation.by_rule && tokens_.report_rejected(rec_.connection_id, *token_generation_) ==
                                       RejectAction::Refresh) {
-            mapped.spec.delay = kTokenRefreshDelay;
+            if (rec_.claim_is_probe)
+                mapped.spec.probe_delay = kTokenRefreshDelay;
+            else
+                mapped.spec.delay = kTokenRefreshDelay;
             mapped.pacer_hold = std::chrono::seconds{0};
         }
         return mapped;
@@ -924,30 +1032,47 @@ private:
         pacer_.note_send_end(rec_.connection_id, now());
         // 12. Wipe, before anything else runs.
         wipe_.wipe();
-        // 11. Classify; an exception here is ambiguous too.
+        // 11. Classify; an exception here is ambiguous too. A check is read by evaluate_probe and
+        // its expiry is the check's deadline.
         SettleSpec spec;
         try {
-            const EvalContext ctx{std::chrono::system_clock::now(),
-                                  std::chrono::system_clock::time_point{
-                                      std::chrono::milliseconds{rec_.expires_at_ms}}};
-            const auto verdict = classify_send_result(*definition_, result, ctx);
+            const bool check = rec_.claim_is_probe;
+            const std::int64_t horizon_ms =
+                check ? rec_.probe_deadline_ms.value_or(0) : rec_.expires_at_ms;
+            const EvalContext ctx{
+                std::chrono::system_clock::now(),
+                std::chrono::system_clock::time_point{std::chrono::milliseconds{horizon_ms}}};
+            SendVerdict plain;
+            ProbeVerdict probe;
+            if (check)
+                probe = classify_probe_result(*definition_, wire_key_, result, ctx);
+            else
+                plain = classify_send_result(*definition_, result, ctx);
+            const Evaluation& evaluation = check ? probe.evaluation : plain.verdict.evaluation;
             ResultInput in;
-            in.outcome = verdict.verdict.evaluation.outcome;
+            in.outcome = evaluation.outcome;
             in.transport = result.core.outcome;
             std::optional<BudgetObservation> observed;
             if (pack_ != nullptr && pack_->throttle() &&
                 result.core.outcome == SendOutcome::Definite)
                 observed = observe_budget(*pack_->throttle(),
                                           HeaderView{result.core.response_headers}, ctx);
-            in.retry_after = retry_after_or_reset(verdict.verdict.evaluation.outcome,
-                                                  verdict.verdict.evaluation.retry_after,
+            in.retry_after = retry_after_or_reset(evaluation.outcome, evaluation.retry_after,
                                                   observed ? observed->reading : std::nullopt, ctx);
-            in.reference = verdict.verdict.extracted.reference;
+            in.reference = plain.verdict.extracted.reference;
             // The Retry-After reader gives delay 0 and no "beyond" at or past expiry, so the
             // sender checks the request's own expiry itself.
             in.expired = ctx.now >= ctx.expires_at;
             in.attempt_no = rec_.attempt_no;
-            const MappedResult mapped = map_result(in, jitter_);
+            ProbeResultInput probe_in;
+            probe_in.outcome = evaluation.outcome;
+            probe_in.finding = probe.finding;
+            probe_in.reference = probe.reference;
+            probe_in.reference_fault = probe.reference_fault.has_value();
+            probe_in.retry_after = in.retry_after;
+            probe_in.checks_before = rec_.probe_checks;
+            const MappedResult mapped =
+                check ? map_probe_result(probe_in, jitter_) : map_result(in, jitter_);
             note_circuit(breaker_signal(result.core.outcome, result.core.reason, result.core.status,
                                         mapped.throttled));
             // The circuit signal above is the send's own result. The token feedback tells the
@@ -955,10 +1080,10 @@ private:
             // token; the result it returns changes only how long the request and the connection
             // wait.
             const MappedResult settled =
-                token_generation_
-                    ? token_feedback(mapped, verdict.verdict.evaluation, result.core.outcome)
-                    : mapped;
+                token_generation_ ? token_feedback(mapped, evaluation, result.core.outcome)
+                                  : mapped;
             spec = settled.spec;
+            open_check_if_class_c(spec);
             throttled_ = settled.throttled;
             apply_holds(settled, observed, result.core.outcome);
         } catch (...) {
@@ -972,6 +1097,8 @@ private:
 
     /// The counters of a settle that took effect: retries by reason, throttles.
     void count_settled(const SettleSpec& spec) const {
+        if (rec_.claim_is_probe)
+            count_check(spec);
         if (!deps_.metrics)
             return;
         if (spec.to == RequestState::RetryWait)
@@ -980,6 +1107,23 @@ private:
             deps_.metrics->counter(kThrottledMetric).increment();
         if (spec.reason == reason::kThrottleBeyondHorizon)
             deps_.metrics->counter(kThrottleBeyondMetric).increment();
+    }
+
+    /// What one check came to, counted once its settle took effect. A finding is read from the
+    /// settle's reason, as the audit row reads it; any other reason is an answer that decided
+    /// nothing. More than one row is also an error line, with ids only.
+    void count_check(const SettleSpec& spec) const {
+        const std::string_view finding = probe_reason_finding(spec.reason);
+        if (deps_.metrics)
+            deps_.metrics
+                ->counter(kProbesMetric,
+                          {{"finding", std::string{finding.empty() ? std::string_view{"undecided"}
+                                                                   : finding}}})
+                .increment();
+        if (finding == "many")
+            spdlog::error("outbound_sender: request {} on connection {}: the check found more than "
+                          "one row; send_again is refused",
+                          rec_.id, rec_.connection_id);
     }
 
     void count_status(int status) const {
@@ -1036,12 +1180,14 @@ private:
             return false;
         }
         // The value of a reference is never written to an audit row, only whether one is held.
+        // A check's row carries ` probe=true` and its finding, derived from the reason as the
+        // reconciler derives them.
         const std::string detail = base_detail() + " state=" + std::string{state_name(spec.to)} +
                                    " reason=" + spec.reason +
-                                   (spec.external_ref ? " has_ref=true" : " has_ref=false");
+                                   (spec.external_ref ? " has_ref=true" : " has_ref=false") +
+                                   probe_audit_suffix(spec.reason);
         // A delivery whose reference could not be read is flagged: it is recorded, not a success.
-        const bool clean_success =
-            spec.to == RequestState::Delivered && spec.reason != reason::kDeliveredReferenceUnknown;
+        const bool clean_success = is_clean_success(spec.to, spec.reason);
         if (audit(kOutcomeAction, clean_success ? "success" : "recorded", detail)) {
             (void)deps_.backend.mark_audit_written(rec_.id, rec_.attempt_no);
         } else {
@@ -1064,7 +1210,12 @@ private:
     const RequestRecord& rec_;
     Clock::time_point claimed_at_;
     std::string token_;
+    /// What is rendered and read: a send's definition, or a check's read.
     const RequestDefinition* definition_ = nullptr;
+    /// The definition of the request row (a check's mutation).
+    const RequestDefinition* mutation_ = nullptr;
+    /// The key this attempt carries or looks for. Never logged.
+    std::string wire_key_;
     std::optional<PreparedSend> prepared_;
     std::optional<std::uint64_t> token_generation_; ///< the access token this attempt sent
     HeaderWipe wipe_;
@@ -1103,8 +1254,13 @@ StoreSenderBackend::claim_next(const LeaderFence& fence, std::chrono::seconds tt
 }
 SenderBackend::RequestResult<bool>
 StoreSenderBackend::record_send_intent(std::string_view id, std::string_view token,
-                                       const LeaderFence& fence) {
-    return requests_.record_send_intent(id, token, fence);
+                                       const LeaderFence& fence,
+                                       std::optional<std::chrono::seconds> probe_delay) {
+    return requests_.record_send_intent(id, token, fence, probe_delay);
+}
+SenderBackend::RequestResult<std::size_t>
+StoreSenderBackend::end_overdue_probes(std::size_t limit, const LeaderFence& fence) {
+    return requests_.end_overdue_probes(limit, fence);
 }
 SenderBackend::RequestResult<bool> StoreSenderBackend::settle(std::string_view id,
                                                               std::string_view token,
@@ -1271,6 +1427,79 @@ MappedResult map_result(const ResultInput& in, const JitterFn& jitter) {
     return out;
 }
 
+MappedResult map_probe_result(const ProbeResultInput& in, const JitterFn& jitter) {
+    MappedResult out;
+    SettleSpec& spec = out.spec;
+    // Every row of this table leaves the request in needs_resolution (or delivered): a check never
+    // ends in pending, retry_wait or dead, because that would send the mutation again.
+    spec.to = RequestState::NeedsResolution;
+    const auto settle = [&](ProbeStep step, std::string_view why) {
+        spec.probe = step;
+        spec.result = std::string{why};
+        spec.reason = std::string{why};
+    };
+    // An answer that decided nothing: the check asks again after the backoff of the checks made so
+    // far, raised to the vendor's Retry-After; the deadline ends it if it never decides.
+    const auto again = [&](std::chrono::seconds delay) {
+        settle(ProbeStep::Again, reason::kProbeRetry);
+        spec.probe_delay = std::min(delay, kMaxProbeDelay); // the longest wait the store takes
+    };
+
+    // A finding with an outcome other than Delivered is no finding.
+    const std::optional<ProbeFinding> finding =
+        in.outcome == ContractOutcome::Delivered ? in.finding : std::nullopt;
+    if (finding) {
+        switch (*finding) {
+        case ProbeFinding::One: {
+            // One row is the record the mutation made: delivered. A reference that was declared and
+            // could not be read, or does not fit its column, is not stored and is flagged.
+            const bool unknown = in.reference_fault ||
+                                 (in.reference && (in.reference->empty() ||
+                                                   in.reference->size() > kMaxExternalRefBytes));
+            spec.to = RequestState::Delivered;
+            settle(ProbeStep::End,
+                   unknown ? reason::kProbeFoundReferenceUnknown : reason::kProbeFound);
+            if (!unknown && in.reference)
+                spec.external_ref = *in.reference;
+            return out;
+        }
+        case ProbeFinding::Many:
+            // More than one row: the check ends, the request waits for an operator and the
+            // mutation is never sent again.
+            settle(ProbeStep::End, reason::kProbeFoundMany);
+            spec.duplicate_found = true;
+            return out;
+        case ProbeFinding::None:
+            // THE ONE PLACE that decides what no row means: the check ends and the request waits
+            // for an operator. It is not proof the record is absent: the account may not see it.
+            settle(ProbeStep::End, reason::kProbeFoundNone);
+            return out;
+        case ProbeFinding::kCount:
+            break;
+        }
+    }
+
+    switch (in.outcome) {
+    case ContractOutcome::AuthFailed:
+        // A refused credential holds the connection, as it does for a send.
+        again(kAuthHold);
+        out.pacer_hold = kAuthHold;
+        return out;
+    case ContractOutcome::Throttled: {
+        // A throttle holds the whole quota group, as it does for a send.
+        out.throttled = true;
+        const Delay d = next_delay(in.checks_before + 1, in.retry_after, jitter);
+        again(d.seconds);
+        out.group_hold = std::min(d.seconds, kRetryAfterHorizonCap);
+        return out;
+    }
+    default:
+        break;
+    }
+    again(next_delay(in.checks_before + 1, in.retry_after, jitter).seconds);
+    return out;
+}
+
 // --- the sender ------------------------------------------------------------------------------
 
 namespace {
@@ -1324,8 +1553,14 @@ void OutboundSender::seed_metrics() {
         m->counter(kRefusedMetric,
                    {{"reason", std::string{send_refusal_name(static_cast<SendRefusal>(i))}}});
     m->counter(kStaleMetric);
-    for (const char* kind : {"unsent", "ambiguous"})
+    for (const char* kind : {"unsent", "ambiguous", "check"})
         m->counter(kReclaimedMetric, {{"kind", kind}});
+    m->describe(kProbesMetric,
+                "Outbound checks of a class C mutation by what they found (undecided: the answer "
+                "decided nothing and the check asks again)",
+                "counter");
+    for (const auto finding : kProbeFindings)
+        m->counter(kProbesMetric, {{"finding", std::string{finding}}});
     for (const auto label : kStatusClasses)
         m->counter(kStatusClassMetric, {{"class", std::string{label}}});
     m->gauge(kAuditOwedMetric);
@@ -1371,7 +1606,8 @@ std::size_t OutboundSender::work() {
 }
 
 void OutboundSender::housekeeping(const LeaderFence& first) {
-    // Housekeeping first: requests past their time, then claims a crash or a pause left behind.
+    // Housekeeping first: requests past their time, then claims a crash or a pause left behind,
+    // then the checks past their deadline.
     // A request that expires ran out of life before it was delivered (it was never sent, or it was
     // sent and left in retry_wait) and expiry writes no audit row of its own: the count is logged,
     // and nothing else (no id, connection or vendor text).
@@ -1393,7 +1629,18 @@ void OutboundSender::housekeeping(const LeaderFence& first) {
         if (reclaimed->ambiguous > 0)
             deps_.metrics->counter(kReclaimedMetric, {{"kind", "ambiguous"}})
                 .increment(static_cast<double>(reclaimed->ambiguous));
+        if (reclaimed->checks > 0)
+            deps_.metrics->counter(kReclaimedMetric, {{"kind", "check"}})
+                .increment(static_cast<double>(reclaimed->checks));
     }
+    // The checks past their deadline end here, before any claim and whatever state their
+    // connection is in (paused, circuit open, quota held or removed).
+    const auto overdue = deps_.backend.end_overdue_probes(kMaxClaimsPerTick, first);
+    if (!overdue)
+        spdlog::warn("outbound_sender: ending overdue checks failed ({})",
+                     request_error_name(overdue.error()));
+    else if (*overdue > 0)
+        spdlog::warn("outbound_sender: {} check(s) ended at their time limit", *overdue);
     if (deps_.metrics) {
         if (const auto owed = deps_.backend.count_audit_owed())
             deps_.metrics->gauge(kAuditOwedMetric).set(static_cast<double>(*owed));

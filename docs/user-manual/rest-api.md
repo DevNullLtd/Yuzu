@@ -14823,9 +14823,11 @@ The health of every connection: its queue depth, circuit state and one health wo
 requests. Not audited; `Cache-Control: no-store, private`. `data` is `{connections, total,
 circuit_known}`; each connection has `id`, `slug`, `origin` (scheme, host and port, no path),
 `auth_scheme` (the scheme's name only), `paused`, `quota_group`, `queue` (`pending`, `sending`,
-`retry_wait`, `needs_resolution`, `total`), `circuit` (`state` `closed`, `open` or `half_open`, with
+`retry_wait`, `needs_resolution`, `total`; `needs_resolution` counts every request in that state, the
+ones whose automatic check is open included), `circuit` (`state` `closed`, `open` or `half_open`, with
 `failures` and `retry_in_seconds`; or `state: "unavailable"`) and `health` (`ok`, `paused`,
-`circuit_open`, `circuit_half_open`, `needs_resolution` or `unknown`). The circuit is held in the
+`circuit_open`, `circuit_half_open`, `needs_resolution` (a request is held for an operator: one whose
+check is open does not count) or `unknown`). The circuit is held in the
 leader replica's memory: on any other replica `circuit_known` is `false`, every `circuit` is
 `unavailable` and `health` is `unknown` unless the connection is paused or holds a request.
 A snapshot when read. `503` (`retry_after_ms` 5000) when a figure cannot be read. No credential, path
@@ -14982,7 +14984,10 @@ Fields of a list entry: `id`, `connection_id`, `connection_slug`, `pack`, `defin
 `generation`, `pack_version`, `has_caller_key`, `has_ordering_key`, `blocked_by` (the id of the earlier
 request of the same ordering key that keeps this one from being sent; present only while the request is
 held back by its key, and always a request of the same submitter), `payload_digest` (the first 16
-characters), `audit_pending` and `external_ref` (when held). `external_ref` is the vendor's
+characters), `audit_pending`, `check` (only while the sender's check of an unclear class C send is
+open or found more than one row: `{open, duplicate_found}` and, while it is open, `deadline_ms`,
+milliseconds since the epoch, when the check ends if it has no usable answer; the list entries do not
+carry it) and `external_ref` (when held). `external_ref` is the vendor's
 reference: untrusted data, show it as text. The variables, the caller key, the ordering key, the attempt token and any
 vendor text are never returned. The credential failures (unavailable, mismatch, missing) all show as
 one neutral `outcome_reason`. `attempt_no` counts every claim, including claims given back for pacing.
@@ -14992,7 +14997,7 @@ until its row is stored. It does not cover a lost submit row, which the reconcil
 separately.
 
 A single get also returns `accepted_actions`, by the request's state alone (`["cancel"]` for `pending` and `retry_wait`; `["cancel", "replay"]` for a `dead` request that has an
-ordering key and `["replay"]` for one that has none, even when its variables were removed and a replay would be refused `payload_expired`; `["delivered", "send_again", "abandon"]` for `needs_resolution`; empty otherwise) and `resolved_by_operator` (true when
+ordering key and `["replay"]` for one that has none, even when its variables were removed and a replay would be refused `payload_expired`; `["delivered", "send_again", "abandon"]` for `needs_resolution`, without `send_again` while its check is open or after the check found more than one row; empty otherwise) and `resolved_by_operator` (true when
 an operator ended or moved the request). For a request in `needs_resolution` it returns `attempts`:
 each with `attempt_no`, `send_intent_at_ms`, `late_result` and, when set, `result` and `settled_at_ms`,
 so the operator can decide. A stored row the server cannot read answers `422` with the reason
@@ -15048,7 +15053,9 @@ action that already took effect is `200` and changes nothing.
 | `404` | no such request (`not_found`) |
 | `413` | the body is over 4 KiB |
 | `409` `wrong_state` | the request is not in `needs_resolution` (and is not already in the requested end state) |
-| `409` `attempt_mismatch` | `expected_attempt_no` is not the request's current attempt number |
+| `409` `attempt_mismatch` | `expected_attempt_no` is not the request's current attempt number. Each check of a class C request raises the attempt number |
+| `409` `check_open` | `send_again` of a request whose automatic check is open: wait for the check to end, then read the request again; `delivered` and `abandon` are allowed meanwhile and close the check. No retry hint |
+| `409` `duplicate_found` | `send_again` of a request whose check found more than one row, for good: read the vendor's records and mark the request `delivered` or `abandon` it. No retry hint |
 | `409` `preview_stale` | `send_again` with a `preview_token` that does not match the request or its connection's revision as they are now: read the preview again and repeat the call with the new token |
 | `422` `duplicate_risk_unconfirmed` | `send_again` without `confirm_duplicate_risk: true` |
 | `422` `not_replayable` | `send_again` with a `preview_token` for a request that fails a check the preview runs (for example its connection was deleted or its pack changed); the remediation names the refusal token, as for the preview |
@@ -15059,7 +15066,7 @@ action that already took effect is `200` and changes nothing.
 request or its connection's revision changed since that preview, the call is `409` `preview_stale`, and when the preview would be refused (for example the pack changed) it is `422` `not_replayable`; when it is absent nothing is
 checked. A `preview_token` with any other action is `400` `bad_body`.
 
-Audited as `outbound.request.resolve` (a `preview_stale` or `not_replayable` refusal is a `denied` row with that `reason`, and `not_replayable` also carries `refusal=` and the fixed token; an `outcome_unknown` answer leaves a `failure` row with `reason=outcome_unknown`). See the [operator runbook](../outbound-runbook.md).
+Audited as `outbound.request.resolve` (a `preview_stale` or `not_replayable` refusal is a `denied` row with that `reason`, and `not_replayable` also carries `refusal=` and the fixed token; an `outcome_unknown` answer leaves a `failure` row with `reason=outcome_unknown`; a `check_open` or `duplicate_found` refusal found on the first read of the request writes no row, and one found only on the second read writes `attempted` and then a `denied` row). See the [operator runbook](../outbound-runbook.md).
 
 #### `GET /api/v1/outbound/requests/{id}/preview`
 
@@ -15073,7 +15080,7 @@ token, an engine principal and an MCP-tier token are refused with `403`. A previ
 |---|---|
 | `request_id`, `state` | the request and the state it is in |
 | `next_generation` | the generation the next send would carry: it gives the vendor a new idempotency key |
-| `guarantee` | `receiver_dedup`, `none` or `probe_reconcile`, the definition's delivery guarantee class; `probe_reconcile` is a declaration only: this build sends no check, and a request of unclear outcome waits for an operator |
+| `guarantee` | `receiver_dedup`, `none` or `probe_reconcile`, the definition's delivery guarantee class; for `probe_reconcile` the sender asks the vendor with the pack's check request after an unclear send and never sends the request again by itself |
 | `method`, `url` | the method and the URL (`https`, the connection's host and port, then the path and query as rendered) |
 | `headers` | `[{name, value, credential}]` in send order; the header that would carry the connection's credential is listed by name with the value `[credential]` and `credential: true`. The credential is never read |
 | `content_type`, `body` | the rendered body, or empty when there is none or it is not shown |
@@ -15092,6 +15099,7 @@ token, an engine principal and an MCP-tier token are refused with `403`. A previ
 | `401`, `403` | unauthenticated; no `OutboundRequest:Write`, an engine principal, a service-scoped token or an MCP-tier token |
 | `404` | no such request (`not_found`) |
 | `409` `wrong_state` | the request is not `dead` or `needs_resolution` |
+| `409` `check_open`, `duplicate_found` | the request is in `needs_resolution` and its check is open, or found more than one row: it cannot be sent again, so it has no preview |
 | `409` `payload_expired` | the request's variables were removed 30 days after it ended |
 | `422` `not_replayable` | the request fails a check the preview runs; the remediation names the fixed refusal token (`connection_removed`, `definition_not_allowed`, `definition_not_shipped`, `pack_changed`, `connection_invalid`, `render_fault` or `prepare_failed`). A paused connection is not a refusal |
 | `503` | the request store is unavailable: `Retry-After: 5` and `retry_after_ms: 5000` |

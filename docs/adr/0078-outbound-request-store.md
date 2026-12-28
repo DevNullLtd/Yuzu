@@ -327,3 +327,30 @@ decisions below hold for the replay and the preview.
 
 ADR-0079 decision 4 says that a `dead` request can be sent again, and its decision 13 names the replay
 among the operator changes that write a request's owed row first.
+
+## Update: the check of an unclear class C send
+
+The store holds the state of a class C request's check (ADR-0079 decisions 19 to 23).
+
+1. **Schema.** A later migration adds to `request`: `probe_deadline` and `probe_next_at` (the
+   database's time; set together, and only in `needs_resolution` or `sending`), `probe_checks` (the
+   checks sent for this unclear send), `probe_delay_s` (the settle delay, stored with the intent so a
+   reclaim after a lost claim can open the check), `duplicate_found` and `claim_is_probe` (a claim
+   that is a check; only in `sending`, and only with a deadline), with a partial index on
+   `probe_next_at` where a deadline is set.
+2. **One new transition.** `needs_resolution` to `sending` is the claim of a check. The claim picks
+   a send or a check in one order by due time, ignores the request's own expiry for a check and does
+   not apply the ordering-key rule to it (a check is a read by the head itself).
+3. **Settles never leave the check.** A settle of a check goes to `delivered` or back to
+   `needs_resolution`; a release of a check goes back to `needs_resolution`; a reclaim of a lost
+   check goes back to `needs_resolution`. The database's checks refuse a check claim in any other
+   state, so a server that does not know the check cannot move such a row to `retry_wait` (the
+   statement fails instead).
+4. **The sweep.** `end_overdue_probes` closes the checks past their deadline, fenced, whatever the
+   connection's state. `resolve_send_again` matches only a request with no open check and no
+   `duplicate_found`; `resolve_delivered` and `resolve_abandon` match while a check waits and close
+   it. Cancel, `expire_due`, replay and retention do not match a request in `needs_resolution`, and
+   are unchanged.
+5. **Reads.** The queue depth read counts `checking`, the part of `needs_resolution` whose check is
+   open, which is not added again to the total; the needs-resolution stats read leaves open checks out
+   and counts them as `open_checks`.

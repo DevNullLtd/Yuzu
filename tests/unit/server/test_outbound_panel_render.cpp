@@ -148,6 +148,82 @@ TEST_CASE("panel render: the four queue counts and the held badge", "[outbound][
     CHECK_THAT(html, ContainsSubstring("<span class=\"mut\">none</span>"));
 }
 
+TEST_CASE(
+    "panel render: held and checking are shown apart, and checking is part of needs_resolution",
+    "[outbound][panel][render][outbound_probe]") {
+    // Four in needs_resolution, three of them with an open check: one is held for an operator.
+    auto mixed = conn(1, "mixed");
+    mixed.queue.needs_resolution = 4;
+    mixed.queue.checking = 3;
+    // Two in needs_resolution, both checking: nothing is held.
+    auto checking_only = conn(2, "checking_only");
+    checking_only.queue.needs_resolution = 2;
+    checking_only.queue.checking = 2;
+    // Two held, none checking: as before.
+    auto held_only = conn(3, "held_only");
+    held_only.queue.needs_resolution = 2;
+    const auto html =
+        render_outbound_body(report_of({mixed, checking_only, held_only}), kNoHeld, kNow);
+    CHECK_THAT(html, ContainsSubstring("<span class=\"pill warn\">1 held</span> "
+                                       "<span class=\"pill idle\">3 checking</span>"));
+    CHECK_THAT(html, ContainsSubstring("<span class=\"pill idle\">2 checking</span>"));
+    CHECK_THAT(html, ContainsSubstring("<span class=\"pill warn\">2 held</span>"));
+    CHECK(count_of(html, " held</span>") == 2);
+    CHECK(count_of(html, " checking</span>") == 2);
+    // The all-checking connection shows no "0 held" and no held badge.
+    CHECK(!has(html, "0 held"));
+    CHECK(!has(html, "4 held"));
+}
+
+TEST_CASE("panel render: a held row whose check is open says checking",
+          "[outbound][panel][render][outbound_probe]") {
+    auto open = held_request("11111111-1111-1111-1111-111111111111", 7);
+    open.probe_deadline_ms = kNow + 3'600'000;
+    auto waiting = held_request("22222222-2222-2222-2222-222222222222", 7);
+    const auto html =
+        render_outbound_body(report_of({conn(7, "alpha")}), held_of({open, waiting}), kNow);
+    // One row says checking, the other does not.
+    CHECK(count_of(html, "<span class=\"pill idle\">checking</span>") == 1);
+    const auto first = html.find("11111111-1111-1111-1111-111111111111");
+    const auto second = html.find("22222222-2222-2222-2222-222222222222");
+    const auto pill = html.find("<span class=\"pill idle\">checking</span>");
+    REQUIRE(first != std::string::npos);
+    REQUIRE(second != std::string::npos);
+    CHECK(pill > first);
+    CHECK(pill < second);
+}
+
+TEST_CASE("panel render: the reason of a check's outcome has a sentence that never says the "
+          "record does not exist",
+          "[outbound][panel][render][outbound_probe]") {
+    auto none = held_request("11111111-1111-1111-1111-111111111111", 7);
+    none.outcome_reason = std::string{"probe_found_none"};
+    auto many = held_request("22222222-2222-2222-2222-222222222222", 7);
+    many.outcome_reason = std::string{"probe_found_many"};
+    many.duplicate_found = true;
+    const auto html =
+        render_outbound_body(report_of({conn(7, "alpha")}), held_of({none, many}), kNow);
+    CHECK_THAT(html, ContainsSubstring("<span class=\"mono\">probe_found_none</span> "
+                                       "<span class=\"mut\">the check did not find a record this "
+                                       "account can see</span>"));
+    CHECK_THAT(html, ContainsSubstring("the check found more than one row"));
+    // The sentence is said once for a request whose reason already says it.
+    CHECK(count_of(html, "the check found more than one row") == 1);
+    CHECK(!has(html, "does not exist"));
+    CHECK(!has(html, "no such record"));
+    CHECK(!has(html, "checking</span>")); // neither check is open
+}
+
+TEST_CASE("panel render: a request that found more than one row says so after its reason changed",
+          "[outbound][panel][render][outbound_probe]") {
+    auto many = held_request("11111111-1111-1111-1111-111111111111", 7);
+    many.outcome_reason = std::string{"ambiguous_send"}; // an owed audit row kept the reason
+    many.duplicate_found = true;
+    const auto html = render_outbound_body(report_of({conn(7, "alpha")}), held_of({many}), kNow);
+    CHECK_THAT(html, ContainsSubstring("the check found more than one row"));
+    CHECK_THAT(html, ContainsSubstring("ambiguous_send"));
+}
+
 TEST_CASE("panel render: no connections and nothing held are stated, not blank",
           "[outbound][panel][render]") {
     const auto html = render_outbound_body(report_of({}), kNoHeld, kNow);

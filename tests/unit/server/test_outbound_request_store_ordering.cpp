@@ -290,7 +290,7 @@ TEST_CASE("request store[pg]: migration v5 adds the ordering key, its position a
           "[pg][outbound_request][outbound_ordering]") {
     Fixture f;
     CHECK(f.value("SELECT version FROM public.schema_meta WHERE store = "
-                  "'outbound_request_store'") == "5");
+                  "'outbound_request_store'") == "6");
     CHECK(f.value("SELECT string_agg(column_name || ':' || data_type || ':' || is_nullable, ',' "
                   "ORDER BY column_name) FROM information_schema.columns WHERE table_schema = "
                   "'outbound_request_store' AND table_name = 'request' AND column_name IN "

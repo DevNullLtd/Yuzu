@@ -61,6 +61,7 @@ constexpr const char* kBytesMetric = "yuzu_server_outbound_queue_bytes";
 constexpr const char* kNeedsResolutionMetric = "yuzu_server_outbound_needs_resolution";
 constexpr const char* kNeedsResolutionAgeMetric =
     "yuzu_server_outbound_needs_resolution_oldest_age_seconds";
+constexpr const char* kProbesOpenMetric = "yuzu_server_outbound_probes_open";
 constexpr const char* kOldestDueAgeMetric = "yuzu_server_outbound_oldest_due_age_seconds";
 constexpr const char* kPayloadsOverdueMetric = "yuzu_server_outbound_retention_payloads_overdue";
 constexpr const char* kDegradeMetric = "yuzu_server_outbound_request_read_degrade_total";
@@ -240,6 +241,37 @@ std::string migration_v5_sql() {
     return sql;
 }
 
+/// Migration 6, unqualified DDL: the check of an unclear send. `probe_deadline` and `probe_next_at`
+/// are set together while a check is open (the deadline is fixed once, the next time moves);
+/// `probe_checks` counts the checks sent for the unclear send; `probe_delay_s` is the settle delay
+/// a send claim stores with its intent, so a claim lost after that point can still open its check;
+/// `duplicate_found` is set when a check found more than one row; `claim_is_probe` marks the claim
+/// of a check. The CHECKs: the two times come together, a check is open only in `needs_resolution`
+/// (waiting) or `sending` (being sent), the claim mark only on a `sending` row that has a check,
+/// and the stored delay only on a `sending` row. The partial index serves the claim's check arm.
+/// Existing rows get no check, no delay and false in the flags. This text is frozen: it reads no
+/// constant and is never edited once released.
+std::string migration_v6_sql() {
+    return "ALTER TABLE request ADD COLUMN probe_deadline TIMESTAMPTZ;"
+           "ALTER TABLE request ADD COLUMN probe_next_at TIMESTAMPTZ;"
+           "ALTER TABLE request ADD COLUMN probe_checks INTEGER NOT NULL DEFAULT 0 "
+           "CHECK (probe_checks >= 0);"
+           "ALTER TABLE request ADD COLUMN probe_delay_s INTEGER "
+           "CHECK (probe_delay_s IS NULL OR probe_delay_s >= 0);"
+           "ALTER TABLE request ADD COLUMN duplicate_found BOOLEAN NOT NULL DEFAULT FALSE;"
+           "ALTER TABLE request ADD COLUMN claim_is_probe BOOLEAN NOT NULL DEFAULT FALSE;"
+           "ALTER TABLE request ADD CONSTRAINT request_probe_times_together "
+           "CHECK ((probe_deadline IS NULL) = (probe_next_at IS NULL));"
+           "ALTER TABLE request ADD CONSTRAINT request_probe_open_state "
+           "CHECK (probe_deadline IS NULL OR state IN ('needs_resolution','sending'));"
+           "ALTER TABLE request ADD CONSTRAINT request_probe_claim_state "
+           "CHECK (NOT claim_is_probe OR (state = 'sending' AND probe_deadline IS NOT NULL));"
+           "ALTER TABLE request ADD CONSTRAINT request_probe_delay_state "
+           "CHECK (probe_delay_s IS NULL OR state = 'sending');"
+           "CREATE INDEX request_probe_idx ON request (probe_next_at) "
+           "WHERE probe_deadline IS NOT NULL;";
+}
+
 const std::vector<pg::PgMigration>& migrations() {
     // Unqualified DDL: the runner sets search_path to the store schema for the migration txn.
     static const std::vector<pg::PgMigration> kMigrations = {
@@ -320,6 +352,9 @@ const std::vector<pg::PgMigration>& migrations() {
         // v5 (ordering key): the key, its sequence number and indexes, and the retention and queue
         // count indexes recreated for a keyed `dead` request.
         {5, migration_v5_sql()},
+        // v6 (probe and reconcile): the open check of an unclear send, its claim mark, its delay
+        // and its checks, and the partial index the claim reads.
+        {6, migration_v6_sql()},
     };
     return kMigrations;
 }
@@ -410,7 +445,8 @@ std::string ms(const char* column) {
 
 /// The select list of one request. Column 24 is the variables as hex, or NULL; column 25 is the
 /// token id; column 26 is `submit_audit_owed`; column 27 is the ordering key; column 28 is its
-/// sequence number.
+/// sequence number; column 29 is the check deadline in milliseconds, or NULL; column 30 is
+/// `probe_checks`; column 31 is `duplicate_found`; column 32 is `claim_is_probe`.
 std::string record_columns(bool with_variables) {
     return "id::text, connection_id, pack, pack_version, encode(pack_digest, 'hex'), "
            "definition_id, submitter, encode(namespace_key, 'hex'), caller_key, "
@@ -420,7 +456,8 @@ std::string record_columns(bool with_variables) {
            ms("created_at") + ", " + ms("updated_at") +
            ", outcome, outcome_reason, external_ref, audit_owed, " +
            (with_variables ? "encode(variables, 'hex')" : "NULL::text") +
-           ", token_id, submit_audit_owed, ordering_key, ordering_seq";
+           ", token_id, submit_audit_owed, ordering_key, ordering_seq, " + ms("probe_deadline") +
+           ", probe_checks, duplicate_found, claim_is_probe";
 }
 
 std::optional<std::string> optional_text(const pg::PgResult& res, int row, int column) {
@@ -493,6 +530,18 @@ std::optional<RequestRecord> parse_record(const pg::PgResult& res, int row) {
     }
     if (r.ordering_key.has_value() != r.ordering_seq.has_value())
         return std::nullopt;
+    if (!is_null(res, row, 29)) {
+        const auto deadline = int_at(res, row, 29);
+        if (!deadline)
+            return std::nullopt;
+        r.probe_deadline_ms = *deadline;
+    }
+    const auto checks = int_at(res, row, 30);
+    if (!checks || *checks < 0 || *checks > std::numeric_limits<std::int32_t>::max())
+        return std::nullopt;
+    r.probe_checks = static_cast<std::int32_t>(*checks);
+    r.duplicate_found = text_at(res, row, 31) == "t";
+    r.claim_is_probe = text_at(res, row, 32) == "t";
     return r;
 }
 
@@ -504,7 +553,7 @@ struct ColumnSpec {
     const char* column;
     const char* type;
 };
-constexpr std::array<ColumnSpec, 48> kColumns{{
+constexpr std::array<ColumnSpec, 54> kColumns{{
     {"request", "id", "uuid"},
     {"request", "connection_id", "bigint"},
     {"request", "pack", "text"},
@@ -535,6 +584,12 @@ constexpr std::array<ColumnSpec, 48> kColumns{{
     {"request", "payload_dropped_at", "timestamp with time zone"},
     {"request", "ordering_key", "text"},
     {"request", "ordering_seq", "bigint"},
+    {"request", "probe_deadline", "timestamp with time zone"},
+    {"request", "probe_next_at", "timestamp with time zone"},
+    {"request", "probe_checks", "integer"},
+    {"request", "probe_delay_s", "integer"},
+    {"request", "duplicate_found", "boolean"},
+    {"request", "claim_is_probe", "boolean"},
     {"attempt", "request_id", "uuid"},
     {"attempt", "attempt_token", "uuid"},
     {"attempt", "attempt_no", "integer"},
@@ -715,7 +770,28 @@ bool schema_sound(PGconn* conn) {
                      "WHERE n.nspname = 'outbound_request_store' AND t.relname = 'request' "
                      "AND x.relname = 'request_submitter_queue_idx' AND i.indisvalid "
                      "AND i.indpred IS NOT NULL AND "
-                     "pg_get_expr(i.indpred, i.indrelid) LIKE '%ordering_key%'");
+                     "pg_get_expr(i.indpred, i.indrelid) LIKE '%ordering_key%'") &&
+           // The same reasoning for migration 6. Without the four checks a request could hold an
+           // open check in a state the sender never claims it from, or a claim mark without a
+           // check, and a check left open on a `pending` or `retry_wait` request would be sent
+           // again by a build that does not know the columns; without the partial index the
+           // claim's check arm would scan every request.
+           probe_one(conn, "the check constraints on request are missing or not validated",
+                     "SELECT (count(*) = 4)::int FROM pg_constraint c JOIN pg_class t ON t.oid = "
+                     "c.conrelid "
+                     "JOIN pg_namespace n ON n.oid = t.relnamespace "
+                     "WHERE n.nspname = 'outbound_request_store' AND t.relname = 'request' "
+                     "AND c.contype = 'c' AND c.convalidated AND c.conname IN "
+                     "('request_probe_times_together', 'request_probe_open_state', "
+                     "'request_probe_claim_state', 'request_probe_delay_state')") &&
+           probe_one(conn, "the check claim index is missing",
+                     "SELECT count(*) FROM pg_index i JOIN pg_class x ON x.oid = i.indexrelid "
+                     "JOIN pg_class t ON t.oid = i.indrelid "
+                     "JOIN pg_namespace n ON n.oid = t.relnamespace "
+                     "WHERE n.nspname = 'outbound_request_store' AND t.relname = 'request' "
+                     "AND x.relname = 'request_probe_idx' AND i.indisvalid "
+                     "AND i.indnatts = 1 AND i.indpred IS NOT NULL AND "
+                     "pg_get_expr(i.indpred, i.indrelid) LIKE '%probe_deadline%'");
 }
 
 /// The three bounds of one write transaction, each the stricter of the connection's own setting
@@ -977,6 +1053,11 @@ void OutboundRequestStore::set_metrics(yuzu::MetricsRegistry* metrics) {
                        "gauge");
     metrics_->gauge(kNeedsResolutionMetric);
     metrics_->gauge(kNeedsResolutionAgeMetric);
+    metrics_->describe(kProbesOpenMetric,
+                       "Outbound requests in needs_resolution whose check of an unclear send is "
+                       "open",
+                       "gauge");
+    metrics_->gauge(kProbesOpenMetric);
     metrics_->describe(kOldestDueAgeMetric,
                        "Seconds the oldest due outbound request has waited past its next attempt "
                        "time (0 when none is due)",
@@ -1250,7 +1331,7 @@ OutboundRequestStore::Result<RequestRecord> OutboundRequestStore::get(std::strin
         count_degrade(metrics_, kReasonPoolTimeout);
         return std::unexpected(Error::Unavailable);
     }
-    // Column 29: the earliest earlier request of this request's ordering scope that still holds
+    // Column 33: the earliest earlier request of this request's ordering scope that still holds
     // the key, for a request that is waiting (`pending` or `retry_wait`) and has a key; NULL for
     // every other row. The scope is the connection, the submitter and the key, so the id named is
     // always the same submitter's.
@@ -1273,12 +1354,12 @@ OutboundRequestStore::Result<RequestRecord> OutboundRequestStore::get(std::strin
     if (PQntuples(res.get()) == 0)
         return std::unexpected(Error::NotFound);
     auto record = parse_record(res, 0);
-    if (!record || PQnfields(res.get()) != 30) {
+    if (!record || PQnfields(res.get()) != 34) {
         spdlog::error("outbound_request_store: a request row is not what the schema promises");
         count_degrade(metrics_, kReasonQueryError);
         return std::unexpected(Error::DbError);
     }
-    record->blocked_by = optional_text(res, 0, 29);
+    record->blocked_by = optional_text(res, 0, 33);
     if (record->blocked_by && !is_uuid_text(*record->blocked_by)) {
         spdlog::error("outbound_request_store: a request row is not what the schema promises");
         count_degrade(metrics_, kReasonQueryError);
@@ -1380,7 +1461,8 @@ OutboundRequestStore::count_by_connection() const {
     }
     const pg::PgResult res = pg::exec_params(
         lease.get(),
-        "SELECT connection_id, state, count(*) FROM outbound_request_store.request WHERE state "
+        "SELECT connection_id, state, count(*), count(*) FILTER (WHERE probe_deadline IS NOT NULL) "
+        "FROM outbound_request_store.request WHERE state "
         "IN ('pending','sending','retry_wait','needs_resolution') GROUP BY connection_id, state",
         std::vector<std::string>{});
     if (res.status() != PGRES_TUPLES_OK) {
@@ -1393,7 +1475,8 @@ OutboundRequestStore::count_by_connection() const {
         const auto connection = int_at(res, row, 0);
         const auto state = state_from_name(text_at(res, row, 1));
         const auto n = int_at(res, row, 2);
-        if (!connection || !state || !n || *n < 0) {
+        const auto open = int_at(res, row, 3);
+        if (!connection || !state || !n || *n < 0 || !open || *open < 0 || *open > *n) {
             spdlog::error("outbound_request_store: the per-connection count answered an "
                           "unexpected row");
             count_degrade(metrics_, kReasonQueryError);
@@ -1417,6 +1500,7 @@ OutboundRequestStore::count_by_connection() const {
             break;
         case RequestState::NeedsResolution:
             depth.needs_resolution = *n;
+            depth.checking = *open;
             break;
         default:
             spdlog::error("outbound_request_store: the per-connection count answered a state it "
@@ -1552,29 +1636,46 @@ OutboundRequestStore::claim_next(const LeaderFence& fence, std::chrono::seconds 
         // only, never `submit_audit_owed`. A `pending` request is picked whatever its flag says:
         // no statement of this store leaves one owed, and a row built from `pending` is refused,
         // so holding it would only hold it (and its key) until it expires.
+        //
+        // Two arms, one pick, so a send and a check share one due-time order and neither starves
+        // the other: the send arm (the first test of the WHERE), and the check arm, a
+        // `needs_resolution` request with an open check that owes no outcome row, whose next check
+        // has come (`probe_next_at`) and whose deadline has not. The check arm ignores `expires_at`
+        // (a check is a read) and the ordering rule (the request is the head of its key itself);
+        // the one-sending rule and the exclusion set apply to both. The claim of a check sets
+        // `claim_is_probe`; the outer WHERE repeats each arm's guards, so a row that changed since
+        // the pick is not claimed.
+        const std::string send_arm =
+            "r.state IN ('pending','retry_wait') AND r.next_attempt_at <= now() AND r.expires_at > "
+            "now() AND NOT (r.audit_owed AND r.state = 'retry_wait')";
+        const std::string check_arm =
+            "r.state = 'needs_resolution' AND NOT r.audit_owed AND r.probe_next_at <= now() AND "
+            "now() < r.probe_deadline";
         const std::string sql =
             "UPDATE outbound_request_store.request SET state = 'sending', "
             "attempt_token = gen_random_uuid(), "
             "claim_expires_at = now() + make_interval(secs => $1::double precision), "
+            "claim_is_probe = (state = 'needs_resolution'), "
             "attempt_no = attempt_no + 1, updated_at = now() WHERE id = ("
-            "SELECT r.id FROM outbound_request_store.request r WHERE r.state IN "
-            "('pending','retry_wait') AND r.next_attempt_at <= now() AND r.expires_at > now() "
-            "AND r.connection_id <> ALL($2::bigint[]) "
-            "AND NOT (r.audit_owed AND r.state = 'retry_wait') "
+            "SELECT r.id FROM outbound_request_store.request r WHERE (" +
+            send_arm + " OR " + check_arm +
+            ") AND r.connection_id <> ALL($2::bigint[]) "
             "AND NOT EXISTS (SELECT 1 FROM outbound_request_store.request s WHERE "
             "s.connection_id = r.connection_id AND s.state = 'sending') "
             // A keyed request waits for every earlier request of its connection, submitter and
             // key: it is not picked while one of them is pending, sending, retry_wait,
             // needs_resolution or dead. The claim lock makes the check and the claim one step
             // for claimers; a request of the key is enqueued with a larger number or not at all.
-            "AND (r.ordering_key IS NULL OR NOT EXISTS (SELECT 1 FROM "
-            "outbound_request_store.request h WHERE h.connection_id = r.connection_id AND "
+            "AND (r.state = 'needs_resolution' OR r.ordering_key IS NULL OR NOT EXISTS (SELECT 1 "
+            "FROM outbound_request_store.request h WHERE h.connection_id = r.connection_id AND "
             "h.submitter = r.submitter AND h.ordering_key = r.ordering_key AND "
             "h.ordering_seq < r.ordering_seq AND h.state IN (" +
             std::string{kOrderingBlockingStatesSql} +
-            "))) ORDER BY "
-            "r.next_attempt_at, r.created_at LIMIT 1 FOR UPDATE OF r SKIP LOCKED) AND state IN "
-            "('pending','retry_wait') AND NOT (audit_owed AND state = 'retry_wait') AND " +
+            "))) ORDER BY CASE WHEN r.state = 'needs_resolution' THEN r.probe_next_at ELSE "
+            "r.next_attempt_at END, r.created_at LIMIT 1 FOR UPDATE OF r SKIP LOCKED) AND "
+            "((state IN ('pending','retry_wait') AND NOT (audit_owed AND state = 'retry_wait')) "
+            "OR (state = 'needs_resolution' AND NOT audit_owed AND probe_next_at <= now() AND "
+            "now() < probe_deadline)) AND " +
             fence_sql(fence) + " RETURNING " + record_columns(true);
         const pg::PgResult res =
             pg::exec_params(conn, sql.c_str(),
@@ -1604,26 +1705,42 @@ OutboundRequestStore::claim_next(const LeaderFence& fence, std::chrono::seconds 
 
 OutboundRequestStore::Result<bool>
 OutboundRequestStore::record_send_intent(std::string_view id, std::string_view token,
-                                         const LeaderFence& fence) {
+                                         const LeaderFence& fence,
+                                         std::optional<std::chrono::seconds> probe_delay) {
     if (!open_)
         return std::unexpected(Error::Unavailable);
     if (!ids_ok(id, token))
         return std::unexpected(Error::BadId);
+    if (probe_delay && (probe_delay->count() < 0 || *probe_delay > kMaxProbeDelay))
+        return std::unexpected(Error::DbError);
     bool inserted = false;
     const auto done = in_write_txn(pool_, [&](PGconn* conn, Error& fault) {
         // The row is locked first, so a reclaim that checks for an attempt row either sees this
         // insert or finds the row locked and skips it; the same statement checks the token, the
-        // claim's expiry and the fence. A token has one intent: a second insert does nothing.
+        // claim's expiry and the fence. A token has one intent: a second insert does nothing, and
+        // the request row is then left as it was. The request row changes in this statement only
+        // when the attempt row was inserted: a send claim stores the settle delay of a definition
+        // that finds its record by its key (so a claim lost after this point can still open its
+        // check), and the claim of a check counts itself among the checks sent. A delay given on
+        // a check claim is not stored.
         const std::string sql =
             "WITH locked AS (SELECT id, attempt_token, attempt_no FROM "
             "outbound_request_store.request WHERE id = $1::uuid AND attempt_token = $2::uuid AND "
             "state = 'sending' AND claim_expires_at > now() AND " +
             fence_sql(fence) +
-            " FOR UPDATE) INSERT INTO outbound_request_store.attempt (request_id, attempt_token, "
-            "attempt_no) SELECT id, attempt_token, attempt_no FROM locked "
-            "ON CONFLICT DO NOTHING RETURNING request_id";
+            " FOR UPDATE), made AS (INSERT INTO outbound_request_store.attempt (request_id, "
+            "attempt_token, attempt_no) SELECT id, attempt_token, attempt_no FROM locked "
+            "ON CONFLICT DO NOTHING RETURNING request_id) "
+            "UPDATE outbound_request_store.request r SET "
+            "probe_delay_s = CASE WHEN r.claim_is_probe THEN NULL ELSE $3::integer END, "
+            "probe_checks = r.probe_checks + CASE WHEN r.claim_is_probe THEN 1 ELSE 0 END "
+            "FROM made WHERE r.id = made.request_id RETURNING r.id";
         const pg::PgResult res = pg::exec_params(
-            conn, sql.c_str(), std::vector<std::string>{std::string{id}, std::string{token}});
+            conn, sql.c_str(),
+            std::vector<std::optional<std::string>>{
+                std::string{id}, std::string{token},
+                probe_delay ? std::optional<std::string>{std::to_string(probe_delay->count())}
+                            : std::nullopt});
         const auto rows = returning_rows(res, "send intent failed", fault);
         if (!rows)
             return false;
@@ -1647,20 +1764,64 @@ OutboundRequestStore::Result<bool> OutboundRequestStore::settle(std::string_view
         spec.result.size() > 64 || spec.reason.empty() || spec.reason.size() > 128 ||
         (spec.to != RequestState::RetryWait && spec.delay.count() != 0) || spec.delay.count() < 0)
         return std::unexpected(Error::DbError);
+    // The check's steps and their moves. `Open` and `Again` keep the request in needs_resolution
+    // with a check open; `End` closes the check in delivered or needs_resolution; a duplicate is
+    // recorded only by the closing of a check in needs_resolution. A delay is read by `Open` and
+    // `Again` only. A wrong combination is refused here, before any SQL.
+    const bool opens_or_repeats = spec.probe == ProbeStep::Open || spec.probe == ProbeStep::Again;
+    const bool is_check_claim = spec.probe == ProbeStep::Again || spec.probe == ProbeStep::End;
+    if (spec.probe > ProbeStep::End ||
+        (opens_or_repeats && spec.to != RequestState::NeedsResolution) ||
+        (spec.probe == ProbeStep::End && spec.to != RequestState::Delivered &&
+         spec.to != RequestState::NeedsResolution) ||
+        (spec.duplicate_found &&
+         (spec.probe != ProbeStep::End || spec.to != RequestState::NeedsResolution)) ||
+        spec.probe_delay.count() < 0 || spec.probe_delay > kMaxProbeDelay ||
+        (!opens_or_repeats && spec.probe_delay.count() != 0))
+        return std::unexpected(Error::DbError);
     // A reference belongs to a delivery, is never empty and fits its column.
     if (spec.external_ref && (spec.to != RequestState::Delivered || spec.external_ref->empty() ||
                               spec.external_ref->size() > kMaxExternalRefBytes))
         return std::unexpected(Error::DbError);
     bool settled = false;
     const auto done = in_write_txn(pool_, [&](PGconn* conn, Error& fault) {
+        // The claim must be of the kind the step ends: `None` and `Open` end a send, `Again` and
+        // `End` a check, so a settle of the wrong kind matches nothing. `Open` sets the next check
+        // and the deadline once (the delay, then the limit after it) and counts no check yet;
+        // `Again` moves the next check, never past the deadline, and keeps the deadline; `End`
+        // clears both. The claim marks are cleared in every case.
         const std::string sql =
             "UPDATE outbound_request_store.request SET state = $3, outcome = $4, "
             "outcome_reason = $5, next_attempt_at = CASE WHEN $6::double precision IS NULL THEN "
             "next_attempt_at ELSE now() + make_interval(secs => $6::double precision) END, "
             "external_ref = COALESCE($7::text, external_ref), "
+            "probe_next_at = CASE $8::text WHEN 'open' THEN now() + make_interval(secs => "
+            "$9::double precision) WHEN 'again' THEN LEAST(now() + make_interval(secs => "
+            "$9::double precision), probe_deadline) WHEN 'end' THEN NULL ELSE probe_next_at END, "
+            "probe_deadline = CASE $8::text WHEN 'open' THEN now() + make_interval(secs => "
+            "$10::double precision) WHEN 'end' THEN NULL ELSE probe_deadline END, "
+            "probe_checks = CASE WHEN $8::text = 'open' THEN 0 ELSE probe_checks END, "
+            "duplicate_found = duplicate_found OR $11::boolean, "
+            "claim_is_probe = false, probe_delay_s = NULL, "
             "audit_owed = true, attempt_token = NULL, claim_expires_at = NULL, updated_at = now() "
-            "WHERE id = $1::uuid AND attempt_token = $2::uuid AND state = 'sending' AND " +
+            "WHERE id = $1::uuid AND attempt_token = $2::uuid AND state = 'sending' AND "
+            "claim_is_probe = $12::boolean AND " +
             fence_sql(fence) + " RETURNING id";
+        const char* step = "none";
+        switch (spec.probe) {
+        case ProbeStep::None:
+            break;
+        case ProbeStep::Open:
+            step = "open";
+            break;
+        case ProbeStep::Again:
+            step = "again";
+            break;
+        case ProbeStep::End:
+            step = "end";
+            break;
+        }
+        const std::int64_t delay_s = spec.probe_delay.count();
         const pg::PgResult res =
             pg::exec_params(conn, sql.c_str(),
                             std::vector<std::optional<std::string>>{
@@ -1669,7 +1830,9 @@ OutboundRequestStore::Result<bool> OutboundRequestStore::settle(std::string_view
                                 spec.to == RequestState::RetryWait
                                     ? std::optional<std::string>{std::to_string(spec.delay.count())}
                                     : std::nullopt,
-                                spec.external_ref});
+                                spec.external_ref, std::string{step}, std::to_string(delay_s),
+                                std::to_string(delay_s + kProbeLimit.count()),
+                                spec.duplicate_found ? "t" : "f", is_check_claim ? "t" : "f"});
         const auto rows = returning_rows(res, "settle failed", fault);
         if (!rows)
             return false;
@@ -1712,10 +1875,15 @@ OutboundRequestStore::Result<bool> OutboundRequestStore::release_unsent(std::str
         return std::unexpected(Error::Unavailable);
     if (!ids_ok(id, token))
         return std::unexpected(Error::BadId);
-    if ((spec.to != RequestState::RetryWait && spec.to != RequestState::Dead) ||
+    if ((spec.to != RequestState::RetryWait && spec.to != RequestState::Dead &&
+         spec.to != RequestState::NeedsResolution) ||
         !transition_allowed(RequestState::Sending, spec.to) || spec.reason.empty() ||
         spec.reason.size() > 128 || spec.delay.count() < 0)
         return std::unexpected(Error::DbError);
+    // `probe_end` means something only for a check, which is the one claim that goes back to
+    // needs_resolution.
+    const bool for_check = spec.to == RequestState::NeedsResolution;
+    const bool ends_check = for_check && spec.probe_end;
     bool released = false;
     const auto done = in_write_txn(pool_, [&](PGconn* conn, Error& fault) {
         // A request with an attempt row is never released: it may have been sent, so only a
@@ -1725,21 +1893,36 @@ OutboundRequestStore::Result<bool> OutboundRequestStore::release_unsent(std::str
         // of this store leaves a pending request so). When the flag is set, a give-back to
         // retry_wait keeps the stored reason (the earlier outcome's, which a row is still owed
         // for); a release to dead always writes its own reason.
+        //
+        // The claim of a check is given back to needs_resolution, and only there; a send claim
+        // goes to retry_wait or dead and never to needs_resolution here, so each statement
+        // matches only the kind of claim it is for. A check given back keeps its reason and its
+        // flag, and is due after the delay, never past its deadline. A check that is ended
+        // instead loses both probe times, takes the spec's own reason (a check is claimed
+        // only while no row is owed, so there is no earlier reason to keep) and sets the flag
+        // when the spec says so.
         const std::string sql =
             "UPDATE outbound_request_store.request r SET state = $3, outcome_reason = CASE WHEN "
+            "$3 = 'needs_resolution' AND NOT $7::boolean THEN r.outcome_reason WHEN "
             "r.audit_owed AND $3 = 'retry_wait' THEN r.outcome_reason ELSE $4 END, "
             "next_attempt_at = CASE WHEN $3 = 'retry_wait' THEN now() + make_interval(secs => "
-            "$5::double precision) ELSE r.next_attempt_at END, audit_owed = r.audit_owed OR "
-            "$6::boolean, attempt_token = NULL, claim_expires_at = NULL, updated_at = now() "
+            "$5::double precision) ELSE r.next_attempt_at END, "
+            "probe_next_at = CASE WHEN $3 <> 'needs_resolution' THEN r.probe_next_at WHEN "
+            "$7::boolean THEN NULL ELSE LEAST(now() + make_interval(secs => $5::double "
+            "precision), r.probe_deadline) END, "
+            "probe_deadline = CASE WHEN $3 = 'needs_resolution' AND $7::boolean THEN NULL ELSE "
+            "r.probe_deadline END, claim_is_probe = false, "
+            "audit_owed = r.audit_owed OR $6::boolean, attempt_token = NULL, claim_expires_at = "
+            "NULL, updated_at = now() "
             "WHERE r.id = $1::uuid AND r.attempt_token = $2::uuid AND r.state = 'sending' AND "
-            "NOT " +
+            "r.claim_is_probe = ($3 = 'needs_resolution') AND NOT " +
             std::string{kHadIntent} + " AND " + fence_sql(fence) + " RETURNING r.id";
-        const pg::PgResult res =
-            pg::exec_params(conn, sql.c_str(),
-                            std::vector<std::string>{std::string{id}, std::string{token},
-                                                     std::string{state_name(spec.to)}, spec.reason,
-                                                     std::to_string(spec.delay.count()),
-                                                     spec.audit_owed ? "t" : "f"});
+        const pg::PgResult res = pg::exec_params(
+            conn, sql.c_str(),
+            std::vector<std::string>{std::string{id}, std::string{token},
+                                     std::string{state_name(spec.to)}, spec.reason,
+                                     std::to_string(spec.delay.count()),
+                                     spec.audit_owed ? "t" : "f", ends_check ? "t" : "f"});
         const auto rows = returning_rows(res, "release failed", fault);
         if (!rows)
             return false;
@@ -1798,9 +1981,18 @@ OutboundRequestStore::reclaim_expired(std::size_t limit, const LeaderFence& fenc
         // a send intent in progress, is skipped); the second takes its snapshot after the locks
         // are held, so an attempt row committed before the lock is seen and no intent can start
         // on a row this statement holds.
+        //
+        // The pick also reads whether the claim is a check, which cannot change while the row is
+        // locked. A check is a read: losing it is harmless, so its claim goes back to
+        // needs_resolution with the check still open and due now, whether or not it has an
+        // attempt row. With an attempt row (the intent was recorded) the attempt has no result,
+        // so an outcome row is owed (reason probe_lost); without one the reason and the flag are
+        // unchanged. A send claim with an attempt row and a stored settle delay opens its check
+        // as a settle with `Open` does: the send may have reached the vendor. Every other row is
+        // handled as for any lost claim.
         const std::string pick =
-            "SELECT id::text FROM outbound_request_store.request WHERE state = 'sending' AND "
-            "claim_expires_at <= now() AND " +
+            "SELECT id::text, claim_is_probe::int FROM outbound_request_store.request WHERE "
+            "state = 'sending' AND claim_expires_at <= now() AND " +
             fence_sql(fence) +
             " ORDER BY claim_expires_at, id LIMIT $1::bigint FOR UPDATE SKIP LOCKED";
         const pg::PgResult due =
@@ -1811,33 +2003,55 @@ OutboundRequestStore::reclaim_expired(std::size_t limit, const LeaderFence& fenc
         if (*due_rows == 0)
             return true;
         std::vector<std::string_view> ids;
+        std::vector<std::string> probe_ids;
         for (int row = 0; row < *due_rows; ++row) {
-            if (!is_uuid_text(text_at(due, row, 0))) {
+            const auto is_probe = text_at(due, row, 1);
+            if (!is_uuid_text(text_at(due, row, 0)) || (is_probe != "0" && is_probe != "1")) {
                 spdlog::error("outbound_request_store: the reclaim answered an unexpected row");
                 return false;
             }
             ids.push_back(text_at(due, row, 0));
+            if (is_probe == "1")
+                probe_ids.emplace_back(text_at(due, row, 0));
         }
+        const std::string opens = std::string{"(NOT r.claim_is_probe AND "} + kHadIntent +
+                                  " AND r.probe_delay_s IS NOT NULL)";
         const std::string move =
-            std::string{"UPDATE outbound_request_store.request r SET state = CASE WHEN "} +
+            std::string{"UPDATE outbound_request_store.request r SET state = CASE WHEN "
+                        "r.claim_is_probe OR "} +
             kHadIntent +
-            " THEN 'needs_resolution' ELSE 'retry_wait' END, outcome_reason = CASE WHEN " +
-            kHadIntent +
+            " THEN 'needs_resolution' ELSE 'retry_wait' END, outcome_reason = CASE WHEN "
+            "r.claim_is_probe THEN (CASE WHEN " +
+            kHadIntent + " THEN 'probe_lost' ELSE r.outcome_reason END) WHEN " + kHadIntent +
             " THEN 'claim_lost_after_intent' WHEN r.audit_owed THEN r.outcome_reason ELSE "
-            "'claim_lost_before_intent' END, next_attempt_at = CASE WHEN " +
-            kHadIntent + " THEN r.next_attempt_at ELSE now() END, audit_owed = r.audit_owed OR " +
+            "'claim_lost_before_intent' END, next_attempt_at = CASE WHEN r.claim_is_probe OR " +
+            kHadIntent +
+            " THEN r.next_attempt_at ELSE now() END, probe_next_at = CASE WHEN "
+            "r.claim_is_probe THEN now() WHEN " +
+            opens +
+            " THEN now() + make_interval(secs => r.probe_delay_s::double precision) ELSE "
+            "r.probe_next_at END, probe_deadline = CASE WHEN " +
+            opens + " THEN now() + make_interval(secs => r.probe_delay_s::double precision + " +
+            std::to_string(kProbeLimit.count()) +
+            ") ELSE r.probe_deadline END, probe_checks = CASE WHEN " + opens +
+            " THEN 0 ELSE r.probe_checks END, probe_delay_s = NULL, claim_is_probe = false, "
+            "audit_owed = r.audit_owed OR " +
             kHadIntent +
             ", attempt_token = NULL, claim_expires_at = NULL, updated_at = now() "
             "WHERE r.id = ANY($1::uuid[]) AND r.state = 'sending' AND r.claim_expires_at <= now() "
             "AND " +
-            fence_sql(fence) + " RETURNING r.state";
+            fence_sql(fence) + " RETURNING r.id::text, r.state";
         const pg::PgResult res =
             pg::exec_params(conn, move.c_str(), std::vector<std::string>{pg::to_text_array(ids)});
         const auto rows = returning_rows(res, "reclaim failed", fault);
         if (!rows)
             return false;
         for (int row = 0; row < *rows; ++row) {
-            if (text_at(res, row, 0) == "needs_resolution")
+            const std::string_view moved = text_at(res, row, 0);
+            const bool was_check = std::ranges::find(probe_ids, moved) != probe_ids.end();
+            if (was_check)
+                ++counts.checks;
+            else if (text_at(res, row, 1) == "needs_resolution")
                 ++counts.ambiguous;
             else
                 ++counts.unsent;
@@ -1846,18 +2060,59 @@ OutboundRequestStore::reclaim_expired(std::size_t limit, const LeaderFence& fenc
     });
     if (!done)
         return std::unexpected(done.error());
-    if (counts.unsent + counts.ambiguous > 0) {
+    if (counts.unsent + counts.ambiguous + counts.checks > 0) {
         if (metrics_) {
             if (counts.unsent > 0)
                 metrics_->counter(kRequestsMetric, {{"state", "retry_wait"}})
                     .increment(static_cast<double>(counts.unsent));
-            if (counts.ambiguous > 0)
+            if (counts.ambiguous + counts.checks > 0)
                 metrics_->counter(kRequestsMetric, {{"state", "needs_resolution"}})
-                    .increment(static_cast<double>(counts.ambiguous));
+                    .increment(static_cast<double>(counts.ambiguous + counts.checks));
         }
         refresh_queued_gauges();
     }
     return counts;
+}
+
+OutboundRequestStore::Result<std::size_t>
+OutboundRequestStore::end_overdue_probes(std::size_t limit, const LeaderFence& fence) {
+    if (!open_)
+        return std::unexpected(Error::Unavailable);
+    limit = std::min(limit, kMaxRequestPage);
+    std::size_t ended = 0;
+    const auto done = in_write_txn(pool_, [&](PGconn* conn, Error& fault) {
+        // Every `needs_resolution` request whose deadline has come, whatever its connection is
+        // doing, so a paused or held connection cannot keep a check open past its limit. A row
+        // another transaction holds (a claim in progress) is left for the next call; a check in
+        // flight is `sending` and is not in this statement's reach. The row now waits for an
+        // operator. A row that already owes an outcome row keeps its reason: a reason of its own
+        // would replace the one the owed row is built from, so the limit would cost that row. The
+        // flag is set in either case, so the end of the check is itself recorded.
+        const std::string sql =
+            "UPDATE outbound_request_store.request SET probe_next_at = NULL, probe_deadline = "
+            "NULL, outcome_reason = CASE WHEN audit_owed AND outcome_reason IS NOT NULL THEN "
+            "outcome_reason ELSE '" +
+            std::string{reason::kProbeTimedOut} +
+            "' END, audit_owed = true, updated_at = now() WHERE id IN (SELECT id FROM "
+            "outbound_request_store.request WHERE state = 'needs_resolution' AND probe_deadline "
+            "<= now() AND " +
+            fence_sql(fence) +
+            " ORDER BY probe_deadline, id LIMIT $1::bigint FOR UPDATE SKIP LOCKED) AND state = "
+            "'needs_resolution' AND probe_deadline <= now() AND " +
+            fence_sql(fence) + " RETURNING id";
+        const pg::PgResult res =
+            pg::exec_params(conn, sql.c_str(), std::vector<std::string>{std::to_string(limit)});
+        const auto rows = returning_rows(res, "overdue checks failed", fault);
+        if (!rows)
+            return false;
+        ended = static_cast<std::size_t>(*rows);
+        return true;
+    });
+    if (!done)
+        return std::unexpected(done.error());
+    if (ended > 0)
+        refresh_queued_gauges();
+    return ended;
 }
 
 OutboundRequestStore::Result<bool>
@@ -2214,7 +2469,8 @@ OutboundRequestStore::Result<RequestHead> OutboundRequestStore::head_of(std::str
     }
     const pg::PgResult res =
         pg::exec_params(lease.get(),
-                        "SELECT state, attempt_no, generation, outcome_reason, audit_owed FROM "
+                        "SELECT state, attempt_no, generation, outcome_reason, audit_owed, "
+                        "probe_deadline IS NOT NULL, duplicate_found FROM "
                         "outbound_request_store.request WHERE id = $1::uuid",
                         std::vector<std::string>{std::string{id}});
     if (res.status() != PGRES_TUPLES_OK) {
@@ -2238,6 +2494,8 @@ OutboundRequestStore::Result<RequestHead> OutboundRequestStore::head_of(std::str
     head.generation = static_cast<std::int32_t>(*generation);
     head.outcome_reason = optional_text(res, 0, 3);
     head.audit_owed = text_at(res, 0, 4) == "t";
+    head.check_open = text_at(res, 0, 5) == "t";
+    head.duplicate_found = text_at(res, 0, 6) == "t";
     return head;
 }
 
@@ -2295,11 +2553,14 @@ OutboundRequestStore::resolve_delivered(std::string_view id, std::int32_t attemp
     // As for cancel, no resolve statement matches a request that still owes the sender's outcome
     // row (`audit_owed`): that row is built from the state and reason the statement would replace
     // (after a send again the request is `pending`, from which the builder makes no row), so the
-    // resolution service stores it first and then tries again.
+    // resolution service stores it first and then tries again. An open check is closed by this
+    // statement (both probe times cleared with the state change, as the table requires); a check
+    // that is being sent is `sending` and does not match.
     const auto out = run_transition(
         pool_,
         "UPDATE outbound_request_store.request SET state = 'delivered', outcome_reason = $3, "
         "external_ref = $4::text, attempt_token = NULL, claim_expires_at = NULL, "
+        "probe_next_at = NULL, probe_deadline = NULL, "
         "updated_at = now() WHERE id = $1::uuid AND NOT audit_owed AND "
         "state = 'needs_resolution' AND attempt_no = $2::integer RETURNING state, generation",
         {std::string{id}, std::to_string(attempt_no), std::string{reason::kOperatorDelivered},
@@ -2327,13 +2588,18 @@ OutboundRequestStore::resolve_send_again(std::string_view id, std::int32_t attem
     // generation + 1 changes the wire key the vendor sees. `attempt_no` keeps counting, so the
     // evidence of the earlier attempts stays unique. `expires_at` is reset: without it the expiry
     // pass would end the request at once. The caller key and the payload digest are not touched.
+    // A request whose check is open does not match, and neither does one in which a check found
+    // more than one row: a check may still find the record this send made, and a second send
+    // would then be a duplicate. This is the only statement that moves a needs_resolution request
+    // to `pending`, so a request with an open check is never sent again by this store.
     const auto out = run_transition(
         pool_,
         "UPDATE outbound_request_store.request SET state = 'pending', outcome_reason = $3, "
         "generation = generation + 1, attempt_token = NULL, claim_expires_at = NULL, "
         "next_attempt_at = now(), expires_at = now() + make_interval(secs => "
         "$4::double precision), updated_at = now() WHERE id = $1::uuid AND NOT audit_owed AND "
-        "state = 'needs_resolution' AND attempt_no = $2::integer RETURNING state, generation",
+        "state = 'needs_resolution' AND attempt_no = $2::integer AND probe_deadline IS NULL AND "
+        "NOT duplicate_found RETURNING state, generation",
         {std::string{id}, std::to_string(attempt_no), std::string{reason::kOperatorResend},
          std::to_string(ttl.count())},
         "resolve send again failed");
@@ -2503,7 +2769,8 @@ OutboundRequestStore::resolve_abandon(std::string_view id, std::int32_t attempt_
     const auto out = run_transition(
         pool_,
         "UPDATE outbound_request_store.request SET state = 'abandoned', outcome_reason = $3, "
-        "attempt_token = NULL, claim_expires_at = NULL, updated_at = now() WHERE id = $1::uuid "
+        "attempt_token = NULL, claim_expires_at = NULL, probe_next_at = NULL, probe_deadline = "
+        "NULL, updated_at = now() WHERE id = $1::uuid "
         "AND NOT audit_owed AND state = 'needs_resolution' AND attempt_no = $2::integer "
         "RETURNING state, generation",
         {std::string{id}, std::to_string(attempt_no), std::string{reason::kOperatorAbandoned}},
@@ -2575,20 +2842,23 @@ OutboundRequestStore::needs_resolution_stats() const {
     }
     const pg::PgResult res =
         pg::exec_params(lease.get(),
-                        "SELECT count(*), COALESCE(GREATEST(0, floor(EXTRACT(EPOCH FROM (now() - "
-                        "min(updated_at)))))::bigint, 0) FROM outbound_request_store.request WHERE "
-                        "state = 'needs_resolution'",
+                        "SELECT count(*) FILTER (WHERE probe_deadline IS NULL), "
+                        "COALESCE(GREATEST(0, floor(EXTRACT(EPOCH FROM (now() - "
+                        "min(updated_at) FILTER (WHERE probe_deadline IS NULL)))))::bigint, 0), "
+                        "count(*) FILTER (WHERE probe_deadline IS NOT NULL) "
+                        "FROM outbound_request_store.request WHERE state = 'needs_resolution'",
                         std::vector<std::string>{});
     const auto count = res.status() == PGRES_TUPLES_OK && PQntuples(res.get()) == 1
                            ? int_at(res, 0, 0)
                            : std::nullopt;
     const auto age = count ? int_at(res, 0, 1) : std::nullopt;
-    if (!count || !age) {
+    const auto open_checks = age ? int_at(res, 0, 2) : std::nullopt;
+    if (!count || !age || !open_checks) {
         spdlog::error("outbound_request_store: {}", failure(res, "needs_resolution stats failed"));
         count_degrade(metrics_, kReasonQueryError);
         return std::unexpected(Error::DbError);
     }
-    return NeedsResolutionStats{*count, *age};
+    return NeedsResolutionStats{*count, *age, *open_checks};
 }
 
 void OutboundRequestStore::refresh_resolution_gauges() const {
@@ -2599,6 +2869,7 @@ void OutboundRequestStore::refresh_resolution_gauges() const {
         return;
     metrics_->gauge(kNeedsResolutionMetric).set(static_cast<double>(stats->count));
     metrics_->gauge(kNeedsResolutionAgeMetric).set(static_cast<double>(stats->oldest_age_seconds));
+    metrics_->gauge(kProbesOpenMetric).set(static_cast<double>(stats->open_checks));
 }
 
 void OutboundRequestStore::refresh_due_gauge() const {

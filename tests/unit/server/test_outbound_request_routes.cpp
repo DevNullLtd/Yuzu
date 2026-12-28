@@ -1308,6 +1308,82 @@ TEST_CASE("views: accepted actions follow the state, and an operator's reason is
     CHECK_FALSE(request_item_view(r, "records").contains("resolved_by_operator"));
 }
 
+TEST_CASE("views: the check is shown only while it is open or found more than one row, and then "
+          "send_again is not an action",
+          "[outbound_request_routes][views][resolution][outbound_probe]") {
+    using std::string_view;
+    CHECK(accepted_actions(RequestState::NeedsResolution, false, true) ==
+          std::vector<string_view>{"delivered", "abandon"});
+    CHECK(accepted_actions(RequestState::NeedsResolution, false, false) ==
+          std::vector<string_view>{"delivered", "send_again", "abandon"});
+    // The flag changes nothing for another state.
+    CHECK(accepted_actions(RequestState::Dead, false, true) == std::vector<string_view>{"replay"});
+    CHECK(accepted_actions(RequestState::Pending, false, true) ==
+          std::vector<string_view>{"cancel"});
+
+    Harness h;
+    h.start();
+    auto r = sample_record();
+    r.state = RequestState::NeedsResolution;
+    r.outcome_reason = "ambiguous_send";
+    h.get_answer = r;
+    auto j = body_of(*h.call("GET", std::string{kBase} + "/abc"))["data"];
+    CHECK_FALSE(j.contains("check"));
+
+    r.probe_deadline_ms = 1'800'000'000'000;
+    h.get_answer = r;
+    j = body_of(*h.call("GET", std::string{kBase} + "/abc"))["data"];
+    REQUIRE(j.contains("check"));
+    CHECK(j["check"] ==
+          json{{"open", true}, {"deadline_ms", 1'800'000'000'000}, {"duplicate_found", false}});
+    CHECK(j["accepted_actions"] == json::array({"delivered", "abandon"}));
+
+    // The check ended with more than one row: closed, no deadline.
+    r.probe_deadline_ms.reset();
+    r.duplicate_found = true;
+    r.outcome_reason = "probe_found_many";
+    h.get_answer = r;
+    j = body_of(*h.call("GET", std::string{kBase} + "/abc"))["data"];
+    REQUIRE(j.contains("check"));
+    CHECK(j["check"] == json{{"open", false}, {"duplicate_found", true}});
+    CHECK(j["accepted_actions"] == json::array({"delivered", "abandon"}));
+
+    // A check that ended with none: nothing to show, and send_again is allowed.
+    r.duplicate_found = false;
+    r.outcome_reason = "probe_found_none";
+    h.get_answer = r;
+    j = body_of(*h.call("GET", std::string{kBase} + "/abc"))["data"];
+    CHECK_FALSE(j.contains("check"));
+    CHECK(j["accepted_actions"] == json::array({"delivered", "send_again", "abandon"}));
+
+    // The list view carries no check.
+    r.probe_deadline_ms = 1'800'000'000'000;
+    CHECK_FALSE(request_item_view(r, "records").contains("check"));
+}
+
+TEST_CASE("check reasons: each has a sentence, none says the record does not exist, others have "
+          "none",
+          "[outbound_request_routes][views][outbound_probe]") {
+    CHECK(check_reason_text(reason::kProbeFoundNone) ==
+          "the check did not find a record this account can see");
+    CHECK(check_reason_text(reason::kProbeFoundMany) == "the check found more than one row");
+    for (const auto token :
+         {reason::kProbeFound, reason::kProbeFoundReferenceUnknown, reason::kProbeFoundNone,
+          reason::kProbeFoundMany, reason::kProbeRetry, reason::kProbeTimedOut,
+          reason::kProbeLost, std::string_view{"probe_not_permitted"}}) {
+        INFO(token);
+        const auto text = check_reason_text(token);
+        CHECK_FALSE(text.empty());
+        CHECK(text.find("does not exist") == std::string_view::npos);
+        CHECK(text.find("no record") == std::string_view::npos);
+    }
+    // A reason of the engine that is not the check's has no check sentence.
+    for (const auto token : {reason::kAmbiguousSend, reason::kClaimLostAfterIntent,
+                             reason::kOperatorDelivered, std::string_view{""},
+                             std::string_view{"probe"}})
+        CHECK(check_reason_text(token).empty());
+}
+
 TEST_CASE("get: a needs_resolution request lists its attempts as evidence, and no other state does",
           "[outbound_request_routes][views][resolution]") {
     Harness h;

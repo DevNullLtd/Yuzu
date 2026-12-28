@@ -146,19 +146,28 @@ inline constexpr std::string_view kUnreadableRowRemediation =
 /// `payload_digest` (a prefix), `audit_pending`, `accepted_actions` (what an
 /// operator may do with it now: `cancel` for a pending or retry_wait request, or for a `dead`
 /// request that has an ordering key; `delivered`, `send_again` and `abandon` for one in
-/// needs_resolution; `replay` for a dead one; none otherwise),
+/// needs_resolution, without `send_again` while its check is open or after the check found more
+/// than one row; `replay` for a dead one; none otherwise),
 /// `resolved_by_operator` (true when an operator's action set the latest reason: Yuzu did not
-/// verify it) and, when there is one, `external_ref`: untrusted vendor text, or the reference an
-/// operator recorded, shown here only. Still no variables, token, claim or key.
+/// verify it), `check` and, when there is one, `external_ref`: untrusted vendor text, or the
+/// reference an operator recorded, shown here only. Still no variables, token, claim or key.
+///
+/// `check` is present only when the sender's check of an unclear send is open or found more than
+/// one row: `{open, duplicate_found}` and, while it is open, `deadline_ms` (milliseconds since the
+/// epoch: when the check ends if it has no usable answer; fixed when the unclear send is recorded).
+/// The list rows (request_item_view) do not carry it.
 [[nodiscard]] nlohmann::json request_view(const RequestRecord& record,
                                           std::string_view connection_slug);
 
 /// The operator actions a request in `state` accepts, as the route and tool spell them. A `dead`
 /// request accepts `replay`, and, when it carries an ordering key, `cancel` as well (it releases
-/// the key). The list is by state alone: a replay of a request whose data was removed when its
-/// retention period ended is still refused as payload_expired.
+/// the key). The list is by state alone, except that a request in needs_resolution whose check is
+/// open, or found more than one row (`send_again_refused`), does not list `send_again`: a replay of
+/// a request whose data was removed when its retention period ended is still refused as
+/// payload_expired.
 [[nodiscard]] std::vector<std::string_view> accepted_actions(RequestState state,
-                                                             bool has_ordering_key = false);
+                                                             bool has_ordering_key = false,
+                                                             bool send_again_refused = false);
 
 /// The attempts of a request as evidence for an operator: per attempt its number, the time the
 /// send was recorded, its result and settle time when it has them, and `late_result`. Never vendor

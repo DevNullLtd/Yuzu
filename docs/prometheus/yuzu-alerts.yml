@@ -10852,7 +10852,8 @@ groups:
         # A send whose outcome is unknown waits for a person: sending again could create a second
         # record, so the server does not. Four hours is a working half day. Past it the operator is
         # probably not looking, a duplicate or a lost record is aging, and the row holds queue
-        # capacity.
+        # capacity. The gauge leaves out a request whose automatic check (class C) is open: that
+        # request waits for the sender, and its check ends by itself at its deadline.
         expr: |
           max by (job) (yuzu_server_outbound_needs_resolution_oldest_age_seconds) > 14400
         for: 5m
@@ -10862,9 +10863,9 @@ groups:
           summary: "An outbound request has waited over 4 hours for an operator ({{ $labels.job }})"
           description: >-
             The oldest outbound request waiting for resolution is {{ $value | printf "%.0f" }}
-            seconds old. Its send outcome is unknown. Find it with
-            GET /api/v1/outbound/requests?state=needs_resolution, check the vendor for the record,
-            and resolve it.
+            seconds old. Its send outcome is unknown and no automatic check is open for it. Find it
+            with GET /api/v1/outbound/requests?state=needs_resolution, check the vendor for the
+            record, and resolve it. A finding of none by a check is not proof that no record exists.
           runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/outbound-runbook.md#alerts-and-what-to-do"
 
       - alert: YuzuOutboundNeedsResolution
@@ -10873,7 +10874,8 @@ groups:
         # at before this is raised. It covers 1 to 99 waiting requests; 100 or more is the
         # YuzuOutboundNeedsResolutionBacklog band, so only one of the two fires at a time. It
         # does not fire while the oldest waiting request has waited over 4 hours: the critical
-        # YuzuOutboundNeedsResolutionOverdue alert covers that case.
+        # YuzuOutboundNeedsResolutionOverdue alert covers that case. The gauge leaves out a request
+        # whose automatic check (class C) is open.
         expr: |
           (
             max by (job) (yuzu_server_outbound_needs_resolution) > 0
@@ -10888,14 +10890,16 @@ groups:
           summary: "Outbound requests are waiting for an operator ({{ $labels.job }})"
           description: >-
             {{ $value | printf "%.0f" }} outbound requests are waiting for resolution, and for at
-            least the last 30 minutes the count has stayed between 1 and 99. Read them with GET
+            least the last 30 minutes the count has stayed between 1 and 99. A request whose automatic
+            check is open is not counted. Read them with GET
             /api/v1/outbound/requests?state=needs_resolution and resolve each one.
           runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/outbound-runbook.md#alerts-and-what-to-do"
 
       - alert: YuzuOutboundNeedsResolutionBacklog
         # 100 waiting requests is 1 percent of the global queue cap (10,000) and 4 percent of one
         # submitter's cap (2,500): many sends are ending ambiguously at once, which is a vendor
-        # outage or a network fault rather than a few unlucky requests.
+        # outage or a network fault rather than a few unlucky requests. The gauge leaves out a
+        # request whose automatic check (class C) is open.
         expr: |
           max by (job) (yuzu_server_outbound_needs_resolution) >= 100
         for: 10m
@@ -10905,8 +10909,8 @@ groups:
           summary: "100 or more outbound requests are waiting for an operator ({{ $labels.job }})"
           description: >-
             {{ $value | printf "%.0f" }} outbound requests are waiting for resolution. Many sends
-            ended with an unknown outcome at once: check the vendor and the network path before
-            resolving them one by one.
+            ended with an unknown outcome at once and no automatic check is open for them: check the
+            vendor and the network path before resolving them one by one.
           runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/outbound-runbook.md#alerts-and-what-to-do"
 
       - alert: YuzuOutboundQueueNearCap

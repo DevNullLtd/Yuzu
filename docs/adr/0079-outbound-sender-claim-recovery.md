@@ -111,8 +111,9 @@ Each is recorded in `docs/outbound-sender.md`, "Known limits".
     throttle, a not-sent and a no-effect answer wait the larger of a capped exponential backoff with
     full jitter and the vendor's `Retry-After`; every ambiguous answer waits for an operator. A
     class A request with an ambiguous answer is handled as class D: there is no re-send in the
-    vendor's dedup window and no probe, because the only pack in this release is class D and a
-    re-send path with no caller is the code that can send twice.
+    vendor's dedup window, because the only pack shipped is class D and a re-send path with
+    no caller is the code that can send twice. A class C request gets the automatic check of the
+    update "the check of an unclear class C send" below, which is a read and never a send.
 11. **`Retry-After` is a floor.** A stated wait longer than the request's life ends the request
     `dead` with the reason `throttle_beyond_horizon`; so does a throttle at or after the request's
     own expiry. The request ends, but the connection is still held for the vendor's stated wait (at
@@ -141,7 +142,7 @@ Each is recorded in `docs/outbound-sender.md`, "Known limits".
     owed (the resolve changes and the replay do not match a request that owes its row). The expiry of a request that owes its row (`expired`) keeps the stored reason, so the
     reconciler writes one row from the stored columns with that attempt's reason and number. A later
     claim that ends `dead` or `needs_resolution` writes its own reason, and the row describes that
-    outcome. The sender never claims a delivered, dead or needs-resolution request again (only an
+    outcome. The sender never claims a delivered or dead request again, and a needs-resolution one only as the check of a class C mutation while its check is open (only an
     operator's replay of a `dead` request or `send_again` of a `needs_resolution` one queues it
     again, as a new generation, after any owed row is written), so their rows are exact, and no
     send and no state change follows.
@@ -202,3 +203,50 @@ Each is recorded in `docs/outbound-sender.md`, "Known limits".
   counts like a vendor fault.
 - No read surface and no alert rule ship with it: the gauge, the audit rows and the log are the
   signals. See `docs/outbound-circuit-breaker.md`.
+
+## Update: the check of an unclear class C send
+
+A mutation whose pack declares guarantee class C (`probe_reconcile`) names a check request: a GET
+that finds the record carrying the request's wire key. The sender sends it.
+
+19. **A class C request waits in `needs_resolution` with an open check.** An unclear send of such a
+    mutation (an ambiguous answer, an exception after the intent, or a claim lost after the intent)
+    settles to `needs_resolution` as before, and the settle opens a check: due after the declaration's
+    settle delay, with a deadline of that delay plus one hour, fixed when the unclear send is recorded
+    and never extended. The request waits in `needs_resolution`, not in `retry_wait`: `retry_wait`
+    means "send this again", and a store that did not know the new columns would claim a
+    `retry_wait` row and send the mutation again, which is the duplicate this class exists to
+    prevent. No statement moves a request with an open check to `pending`, `retry_wait` or `dead`.
+20. **A check is a claim.** After the delay the claim hands the request out again
+    (`needs_resolution` to `sending`), in one order by due time with the sends so neither starves
+    the other, under the same one-in-flight, exclusion and fence rules. It runs the same send-time
+    steps as a send, with the allow and digest checks on the mutation's definition, the check
+    request rendered with no variables and the same wire key, and every exit before the send giving
+    the claim back to `needs_resolution` (a denial ends the check with the reason `probe_` and the
+    refusal's name). Each check raises the attempt number.
+21. **The answer is read by `evaluate_probe`, and only a complete answer counts.** One row is
+    `delivered` (`probe_found`, or `probe_found_reference_unknown`); none ends the check and an
+    operator decides (`probe_found_none`); more than one ends it with `duplicate_found` set, which
+    refuses `send_again` for good (`probe_found_many`); any answer that decides nothing asks again
+    (`probe_retry`) until the deadline. Nothing sends the mutation again. A finding of none says the
+    check did not find a record this account can see; it is not proof that none exists.
+22. **The deadline holds whatever the connection is doing.** Housekeeping ends the checks past their
+    deadline before it claims, for every connection (`probe_timed_out`, an owed audit row; a request
+    that already owed its row keeps its reason). A lost check claim goes back to `needs_resolution`
+    with its check open.
+23. **Audit and metrics.** The rows of a check end ` probe=true`, and an outcome row with a finding
+    ends ` finding=<none|one|many>`, both built from the stored reason so the sender's row and the
+    reconciler's agree. `yuzu_server_outbound_probes_total{finding}` counts what each check came to
+    and `yuzu_server_outbound_probes_open` is the gauge of open checks; the needs-resolution gauges and
+    alerts leave out requests whose check is open.
+
+### Consequences of the check
+
+- A request with an open check holds its ordering key, as any `needs_resolution` request does.
+- `send_again` is refused while a check is open and for good after a check found more than one row.
+  `delivered` and `abandon` stay allowed and close the check.
+- The check covers the current generation only, finds nothing after a vendor that indexes slowly, and
+  is blind to a record the connection's account cannot see (above all after the credential changed).
+  Its finding of none is final for that check.
+- With no leader nothing ends an overdue check; the next leader's first pass does.
+- See `docs/outbound-sender.md` ("The automatic check of a class C request").

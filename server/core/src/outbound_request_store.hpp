@@ -15,6 +15,17 @@
 /// (PR 2.4) is the same kind of write for a `dead` request, run with the queue-cap check in one
 /// transaction.
 ///
+/// The check of an unclear send (migration 6): a request of a definition that finds its record by
+/// its key is not left to an operator when its send is unclear. It waits in `needs_resolution` with
+/// an open check (`probe_deadline` set), due after the definition's settle delay; the sender claims
+/// it like a send (`claim_next`, the claim marked `claim_is_probe`), sends the definition's read,
+/// and ends or repeats the check with `settle`. The deadline is the settle delay plus kProbeLimit,
+/// fixed once when the unclear send is recorded, on the database's clock, and never moved.
+/// Nothing in this store moves a request with an open check to `pending`, `retry_wait` or `dead`:
+/// the check claim ends in `needs_resolution` (or, by an operator, `delivered` or `abandoned`),
+/// and `resolve_send_again` is refused while a check is open and for good once a check found more
+/// than one row.
+///
 /// Writes here: enqueue (a new `pending` request, deduplicated by caller key, under a global queue
 /// cap), expire_due (a `pending` or `retry_wait` request past its expiry becomes `expired`) and,
 /// for the sender (PR 1.6), claim_next, record_send_intent, settle, release_unsent,
@@ -243,10 +254,17 @@ public:
     // --- the sender's writes (PR 1.6). Every timestamp is the database's; `ttl` and the delays
     // --- are durations the database adds to its own `now()`.
 
-    /// Claims the oldest due `pending` or `retry_wait` request that has not expired, of a
-    /// connection that has no request `sending`: state `sending`, a new attempt token, `attempt_no`
-    /// plus one, a claim that ends `ttl` from now. Returns it WITH its variables (the sender is
-    /// their only reader), or nullopt when none is due or the fence is lost. At most one request
+    /// Claims the oldest due `pending` or `retry_wait` request that has not expired, or the check
+    /// of a `needs_resolution` request that is due, of a connection that has no request `sending`:
+    /// state `sending`, a new attempt token, `attempt_no` plus one, a claim that ends `ttl` from
+    /// now. Returns it WITH its variables (the sender is their only reader), or nullopt when none
+    /// is due or the fence is lost. Sends and checks share one due-time order (`next_attempt_at` of
+    /// a send, `probe_next_at` of a check), so neither starves the other. A check is due when its
+    /// request is `needs_resolution`, owes no outcome audit row, `probe_next_at` has passed and
+    /// `probe_deadline` has not. It ignores `expires_at` (a check is a read) and the ordering-key
+    /// rule (the request is the head of its key itself), and obeys the one-sending rule and the
+    /// excluded connections. The claim of a check has `claim_is_probe` set; a send claim has it
+    /// clear. At most one request
     /// per connection is ever `sending`: the claim takes a short transaction under a claim lock
     /// (Busy when that wait or a statement passes its bound). A `sending` row whose claim has
     /// expired still counts, because its sender may still be sending: the connection is used
@@ -269,20 +287,35 @@ public:
     /// Makes the send intent durable: inserts the `attempt` row of this claim. true means the row
     /// was inserted and the send may follow; false means the token is not current, the claim has
     /// expired or the fence is lost, so nothing may be sent. This insert is the authoritative
-    /// check.
-    [[nodiscard]] Result<bool> record_send_intent(std::string_view id, std::string_view token,
-                                                  const LeaderFence& fence);
+    /// check. In the same statement a send claim stores `probe_delay` (the settle delay of a
+    /// definition that finds its record by its key; nullopt for every other send) so that a claim
+    /// lost after this point can still open its check, and the claim of a check counts itself in
+    /// `probe_checks`. A delay on a check claim is ignored; a negative one, or one over one day,
+    /// is DbError.
+    [[nodiscard]] Result<bool>
+    record_send_intent(std::string_view id, std::string_view token, const LeaderFence& fence,
+                       std::optional<std::chrono::seconds> probe_delay = std::nullopt);
     /// Ends the claim after a send: the new state, `audit_owed` set, the attempt's result stored,
     /// and for a delivery the vendor's reference (never empty, at most kMaxExternalRefBytes; a
-    /// reference on any other state is refused), in one transaction. false means stale (the token
-    /// is not current, the request is not `sending`, or the fence is lost): nothing changed, and
-    /// the caller records the result with record_late_result.
+    /// reference on any other state is refused), in one transaction. A settle of a send claim takes
+    /// `ProbeStep::None` or `Open`, one of a check claim `Again` or `End`; a combination the spec
+    /// does not allow (see SettleSpec) is DbError before any SQL. `Open`: the check is due
+    /// `probe_delay` from now and ends for good `probe_delay` plus kProbeLimit from now, with no
+    /// check sent yet. `Again`: due `probe_delay` from now, never later than the deadline, which
+    /// is kept. `End`: the check is closed. The claim marks are always cleared. false means stale
+    /// (the token is not current, the request is not `sending`, the claim is of the other kind,
+    /// or the fence is lost): nothing changed, and the caller records the result with
+    /// record_late_result.
     [[nodiscard]] Result<bool> settle(std::string_view id, std::string_view token,
                                       const SettleSpec& spec, const LeaderFence& fence);
-    /// Ends a claim that sent nothing (no attempt row): `sending` to retry_wait or dead. A
-    /// give-back to retry_wait keeps the stored reason while `audit_owed` is set (a claimed
-    /// request carries the flag only if it was claimed from `pending` with the flag set); dead
-    /// writes its own. false as for settle.
+    /// Ends a claim that sent nothing (no attempt row): `sending` to retry_wait or dead, or, for
+    /// the claim of a check, to needs_resolution (the only place a check goes). A give-back to
+    /// retry_wait keeps the stored reason while `audit_owed` is set (a claimed request carries the
+    /// flag only if it was claimed from `pending` with the flag set); dead writes its own. A check
+    /// given back keeps its reason and flag and is due `delay` from now (never past its
+    /// deadline); with `probe_end` it is closed with the spec's reason, and `audit_owed` set when
+    /// the spec says so. `retry_wait` and `dead` match only a send claim, `needs_resolution` only
+    /// a check claim. false as for settle.
     [[nodiscard]] Result<bool> release_unsent(std::string_view id, std::string_view token,
                                               const ReleaseSpec& spec, const LeaderFence& fence);
     /// Stores the result of an attempt whose settle was refused as stale. Evidence only: it
@@ -294,9 +327,21 @@ public:
     /// request goes to `needs_resolution` (reason claim_lost_after_intent, `audit_owed` set, the
     /// attempt result left NULL); without one it goes to `retry_wait`, due now (reason
     /// claim_lost_before_intent). Never to `pending`. As for `release_unsent`, the retry_wait
-    /// reason stored is kept while `audit_owed` is set.
+    /// reason stored is kept while `audit_owed` is set. A send claim with an attempt row and a
+    /// stored probe delay opens its check as `settle` with `Open` does. A check claim goes back
+    /// to `needs_resolution` with its check still open and due now: with an attempt row the reason
+    /// is probe_lost and `audit_owed` is set, without one the reason and flag are unchanged.
     [[nodiscard]] Result<ReclaimCounts> reclaim_expired(std::size_t limit,
                                                         const LeaderFence& fence);
+    /// Ends up to `limit` checks whose deadline has passed, whatever state the connection is in:
+    /// `needs_resolution` rows with `probe_deadline` at or before the database's now() lose their
+    /// check, get `audit_owed` set and the reason probe_timed_out, except that a row that already
+    /// owes an outcome row keeps its reason (its own row would otherwise replace the one that is
+    /// lost). Fenced, and a row another transaction holds is left for the next call. A check in
+    /// flight (`sending`) is not touched: it finishes, and a lost one is reclaimed. Returns how
+    /// many checks ended.
+    [[nodiscard]] Result<std::size_t> end_overdue_probes(std::size_t limit,
+                                                         const LeaderFence& fence);
     /// Clears `audit_owed` of the attempt `attempt_no` once its audit row is stored. false when it
     /// was not set or is another attempt's. Not fenced: it only lowers a flag.
     [[nodiscard]] Result<bool> mark_audit_written(std::string_view id, std::int32_t attempt_no);
@@ -355,7 +400,8 @@ public:
     [[nodiscard]] Result<TransitionOutcome> cancel(std::string_view id, RequestState from,
                                                    std::int32_t attempt_no);
     /// `needs_resolution` with `attempt_no` -> `delivered`, reason operator_delivered; a non-empty
-    /// `ref` (at most kMaxExternalRefBytes) is stored as the external reference. A request that
+    /// `ref` (at most kMaxExternalRefBytes) is stored as the external reference. An open check is
+    /// closed by it (a check being sent is `sending` and never matches). A request that
     /// still owes the sender's outcome row (`audit_owed`) does not match, and the flag is never
     /// changed here (see cancel).
     [[nodiscard]] Result<TransitionOutcome>
@@ -363,9 +409,10 @@ public:
     /// `needs_resolution` with `attempt_no` -> `pending`, reason operator_resend: generation plus
     /// one (so the wire key changes), claim fields cleared, due now, `expires_at` = now + `ttl`
     /// (1 second to kMaxTtl). `attempt_no` keeps counting. The caller key and payload digest are
-    /// unchanged. This is the one place the engine knowingly allows a second effect. A request that
-    /// still owes the sender's outcome row (`audit_owed`) does not match, and the flag is never
-    /// changed here (see cancel).
+    /// unchanged. This is the one place the engine knowingly allows a second effect. A request
+    /// whose check is open, or in which a check found more than one row, does not match. A request
+    /// that still owes the sender's outcome row (`audit_owed`) does not match, and the flag is
+    /// never changed here (see cancel).
     [[nodiscard]] Result<TransitionOutcome>
     resolve_send_again(std::string_view id, std::int32_t attempt_no, std::chrono::seconds ttl);
     /// `dead` with `attempt_no` and a payload still held -> `pending`, reason operator_replayed:
@@ -387,9 +434,9 @@ public:
     /// an unknown id. Reads no variables.
     [[nodiscard]] Result<bool> payload_dropped(std::string_view id) const;
     /// `needs_resolution` with `attempt_no` -> `abandoned`, reason operator_abandoned. Frees the
-    /// request's share of the queue cap. The caller key is kept. A request that still owes the
-    /// sender's outcome row (`audit_owed`) does not match, and the flag is never changed here (see
-    /// cancel).
+    /// request's share of the queue cap. The caller key is kept. An open check is closed by it. A
+    /// request that still owes the sender's outcome row (`audit_owed`) does not match, and the
+    /// flag is never changed here (see cancel).
     [[nodiscard]] Result<TransitionOutcome> resolve_abandon(std::string_view id,
                                                             std::int32_t attempt_no);
 
@@ -397,10 +444,12 @@ public:
     /// unknown id gives an empty list; the caller reads the request to tell NotFound.
     [[nodiscard]] Result<std::vector<AttemptEvidence>> attempts_for(std::string_view id) const;
 
-    /// How many requests wait in `needs_resolution` and how long the oldest has waited.
+    /// How many requests wait in `needs_resolution` for an operator and how long the oldest has
+    /// waited, and how many wait there with an open check (counted in neither of the first two).
     [[nodiscard]] Result<NeedsResolutionStats> needs_resolution_stats() const;
-    /// Sets yuzu_server_outbound_needs_resolution and
-    /// yuzu_server_outbound_needs_resolution_oldest_age_seconds from needs_resolution_stats (left
+    /// Sets yuzu_server_outbound_needs_resolution,
+    /// yuzu_server_outbound_needs_resolution_oldest_age_seconds and
+    /// yuzu_server_outbound_probes_open from needs_resolution_stats (left
     /// as they were when the read fails). Every state change here calls it; a periodic caller
     /// keeps the age current while nothing changes. No-op without set_metrics.
     void refresh_resolution_gauges() const;

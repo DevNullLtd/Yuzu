@@ -13,11 +13,13 @@ administrator has created a connection that allows one of its definitions and ha
 for it.
 
 The format can declare the guarantee class `probe_reconcile` (class C) and the check request it
-needs ([Class C](#class-c-probe_reconcile-and-its-check-request)). That is as far as this build
-goes: it parses and validates the declaration, renders both requests and reads the answer to a
-check, and it refuses the direct submission of a check request. The sender does not send checks, so a
-class C mutation whose outcome is unclear waits for an operator, as a class D mutation does. No
-shipped pack uses the class.
+needs ([Class C](#class-c-probe_reconcile-and-its-check-request)). The server parses and validates
+the declaration, renders both requests, sends the check request itself after an unclear send and
+reads the answer, and it refuses the direct submission of a check request. A class C mutation whose
+outcome is unclear waits in `needs_resolution` with an open check ([outbound
+sender](outbound-sender.md#the-automatic-check-of-a-class-c-request)); a check that finds no record
+leaves the request for an operator, and nothing sends the mutation again by itself. No shipped pack
+uses the class.
 
 ## Adding a pack
 
@@ -133,8 +135,8 @@ segment). The `probe` is the id of another definition of the same pack: a GET re
 |---|---|---|
 | `body_pointer` | `guarantee` | a JSON pointer; the key must be in the body exactly once, there |
 | `probe` | `guarantee` | the id of a read in the same pack that has `matches` |
-| `settle_delay_seconds` | `guarantee` | integer, 1 to 3,600: the wait before a check (this build sends none) |
-| `on_absent` | `guarantee` | `hold`, the only value: a check that finds nothing is to leave the request for an operator, never to send it again by itself (this build sends no check) |
+| `settle_delay_seconds` | `guarantee` | integer, 1 to 3,600: the wait before the first check of an unclear send. The check's time limit is this delay plus one hour, fixed when the unclear send is recorded |
+| `on_absent` | `guarantee` | `hold`, the only value: a check that finds nothing leaves the request for an operator and never sends it again by itself |
 | `result_pointer` | `matches` | where the answer holds the array of rows; the root pointer is allowed |
 | `key_pointer` | `matches` | where one row holds the key, as a string; not the root pointer |
 | `reference_pointer` | `matches` | optional; where one row holds the vendor's record reference; not the root pointer |
@@ -157,18 +159,24 @@ Five limits are documented and not enforced, because they depend on the vendor:
   row hides a duplicate, and the answer reads as one record.
 - The key column must hold the whole key (up to 64 bytes). A vendor that truncates it gives rows that
   differ from the key, and the answer is undecidable.
-- An empty list means the connection's account sees no record with the key, not that no record
+- An empty list means the check did not find a record this account can see, not that no record
   exists. An account without read access to the record gets the same answer, so give the account that
-  sends the request read access to what it creates.
+  sends the request read access to what it creates. The sender holds the request for an operator
+  and never sends it again by itself.
 - A vendor may answer `200` with an error field beside an empty list. Give the read a `rejected`
   rule with the `pointer` of that field; without one the answer reads as no record.
 - Only the one answer is read. A vendor that pages first and filters afterwards can answer an empty
   first page while the record is on a later one, and no next-page signal is read. Use the class only
   for a vendor that filters the whole table before it pages.
 
-What this build does not do: send a check. The sender does not know the class, so an unclear send of
-a class C mutation goes to `needs_resolution` as a class D one does, and a check request cannot be
-submitted (the submit refuses it as `definition_not_allowed`, whatever the connection allows).
+A check request cannot be submitted (the submit refuses it as `definition_not_allowed`, whatever the
+connection allows), and a queued one is refused the same way when the sender reaches it. The sender
+sends it only as the check of its mutation. The check is a read with no variables, sent on the same
+connection. A connection that allows the mutation authorises its check: the allow check is made on the
+mutation's definition, and the connection's list need not name the `probe`. How the check settles is in the
+[sender](outbound-sender.md#the-automatic-check-of-a-class-c-request).
+A read that declares `matches` and that no class C mutation names is accepted by the pack parser; it
+can never be submitted and is never sent.
 
 ## Throttle declaration
 
