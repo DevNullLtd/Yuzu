@@ -259,6 +259,21 @@ TEST_CASE("protection parse: exactly one status row is required", "[sync][protec
     }
 }
 
+TEST_CASE("protection parse: a status row with a field past the fourth is a bad status",
+          "[sync][protection][parse]") {
+    for (const std::string text :
+         {std::string("status|products|supported|-|extra\nav_product|A|active\n"),
+          std::string("status|products|supported|-|a|b|c|d\nav_product|A|active\n"),
+          std::string("status|products|constrained|deadline|extra\n"),
+          std::string(kProductsOk) + "status|products|supported|-|extra\n"}) {
+        CAPTURE(text);
+        const auto wide = parse_products(text);
+        CHECK(wide.level == "unavailable");
+        CHECK(wide.reason == "agent:bad_status");
+        CHECK(wide.rows.empty());
+    }
+}
+
 TEST_CASE("protection parse: the answers the plugins give in this build carry no schema rows",
           "[sync][protection][parse]") {
     // Windows, Linux and macOS shapes of antivirus products and status.
