@@ -525,6 +525,7 @@ TEST_CASE("account person MCP twins: a non-administrator is refused every tool b
         INFO(dropped.dump());
         REQUIRE(dropped.contains("error"));
         CHECK(dropped["error"]["code"] == mcp::kPermissionDenied);
+        REQUIRE(dropped["error"]["data"].contains("audit_persisted"));
         CHECK(dropped["error"]["data"]["audit_persisted"] == false);
         fx.h.audit_fail_result.clear();
     }
