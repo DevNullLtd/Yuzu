@@ -4435,6 +4435,33 @@ TEST_CASE("file_search driver: the volume row names the NTFS source, and a walke
           "volume|/C:|NTFS|partial|stalled|extents=collected|entries=0");
 }
 
+TEST_CASE("file_search driver: a slice result names the source of its unit and a read it gave up on",
+          "[file_search][file_search_driver][ntfs]") {
+    Rig walked;
+    walked.mode = Rig::Mode::timeout;
+    const SliceResult walk = checked_slice(make_request(kCtl), walked.b);
+    CHECK(walk.status == Status::failed);
+    CHECK(walk.source == std::optional{UnitSource::walk});
+    CHECK_FALSE(walk.read_given_up);
+
+    NtfsRig records;
+    records.rig.mode = Rig::Mode::timeout;
+    CHECK(checked_slice(make_request(kCtl, "/C:"), records.rig.b).source == std::optional{UnitSource::ntfs_enum});
+
+    Rig unread; // ended before a unit was chosen
+    unread.b.read_mounts = [](const std::string&) { return std::optional<yuzu::shared::MountTable>{}; };
+    CHECK_FALSE(checked_slice(make_request(kCtl), unread.b).source.has_value());
+
+    NtfsRig busy;
+    busy.page_hook = [](yuzu::agent::win::UsnEnumPage& p, std::uint64_t) {
+        p = {};
+        p.status = yuzu::agent::BoundedStatus::Abandoned;
+    };
+    const SliceResult given_up = checked_slice(make_request(kCtl, "/C:"), busy.rig.b);
+    CHECK(given_up.source == std::optional{UnitSource::ntfs_enum});
+    CHECK(given_up.read_given_up);
+}
+
 TEST_CASE("file_search driver: an NTFS search cut by its budgets resumes by cursor and finds what an uncut one finds",
           "[file_search][file_search_driver][ntfs]") {
     for (const bool by_rows : {true, false}) {

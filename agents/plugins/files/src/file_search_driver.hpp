@@ -138,6 +138,7 @@ struct WorkResult {
     bool cancelled{false};         // the stop flag ended the walk
     fsr::LoadReport load;          // the slice's device load check
     std::optional<SourceEnd> source_end; // the NTFS source's own end; the walk has none
+    bool read_given_up{false};           // NtfsEnumResult::read_given_up
 };
 
 /// Everything the driver needs, as references that live as long as the call.
@@ -193,6 +194,8 @@ struct SliceResult {
     // The worker's load check, `yielded` only for a walk that did not complete; untouched where no worker
     // result exists.
     fsr::LoadReport load;
+    std::optional<fsr::UnitSource> source; // how the slice's unit is searched; unset when the slice chose none
+    bool read_given_up{false};             // NtfsEnumResult::read_given_up, from a worker that returned a result
 };
 
 namespace driver_detail {
@@ -627,6 +630,7 @@ inline void add_bounded_gap(std::vector<fsr::Gap>& gaps, std::size_t& dropped, s
                                stop_requested, [&gov] { gov.pace(); }, in.now, in.sleep);
             out.walk = std::move(found.walk);
             out.source_end = found.end;
+            out.read_given_up = found.read_given_up;
         } else {
             out.walk = fsw::walk_ordered(in.walk_root, in.resume, in.walk, ops, gov.deadline(), visit,
                                         fsw::kMaxOrderedRetainedBytes, stop_requested);
@@ -770,6 +774,7 @@ inline void add_bounded_gap(std::vector<fsr::Gap>& gaps, std::size_t& dropped, s
         return conclude(env, {}, Status::ok, fsr::to_token(fsr::Reason::none), {}, 0);
     }
     const Unit& unit = *tree_list[index];
+    out.source = unit.source;
     const bool last_unit = index + 1 >= tree_list.size();
     const Lineage lineage{qh, inner.sequence, inner.generation};
 
@@ -917,6 +922,7 @@ inline void add_bounded_gap(std::vector<fsr::Gap>& gaps, std::size_t& dropped, s
     // Every answer built from a worker's result carries what that worker checked.
     b.state.set_load_latched(w.load.latched);
     out.load = w.load;
+    out.read_given_up = w.read_given_up;
     env.load_busy = fsr::load_signals_token(w.load.busy);
     env.load_unchecked = fsr::load_signals_token(w.load.unchecked);
     // Device busy: the trailer alone, no cursor, nothing recorded or counted, so the same cursor is retried.
