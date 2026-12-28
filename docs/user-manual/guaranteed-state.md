@@ -615,6 +615,23 @@ A deploy replaces what every agent enforces from a Baseline, and the delete of a
 
 **On the dashboard.** The Baseline buttons run the same operation, so the same refusals apply. A deploy button of a Baseline with no member an agent can arm, and the delete button of a deployed Baseline, carry the acknowledgement together with an addition to their confirmation text that says what confirming acknowledges. If the Guard rows cannot be read when the page is drawn, the deploy button carries no acknowledgement and the operation refuses with its own message. A request that arrives without the acknowledgement (a page opened before it was needed, or a hand-made request) is refused with a short message ("Deploy refused: none of this Baseline's Guards can be armed by an agent" or "Delete refused: the Baseline is deployed", each asking to reload the page and confirm again) and nothing is changed. A deploy or delete also compares the version of the Baseline it read, so a Baseline changed while the request was being prepared is refused with a message saying so (`409`) and nothing is deployed or deleted.
 
+#### Baseline deploy and delete controls by surface
+
+Each surface carries a different set of controls, and the controls that an operator might assume are shared are not. Second-person approval exists only on the MCP tools at the supervised tier; a REST call is one human plus, for a cookie session, an MFA step-up; the dashboard has neither a ticket, a step-up nor an `attempted` row.
+
+| Control | REST (`POST .../deploy`, `DELETE .../{baseline_id}`) | MCP (`deploy_guardian_baseline`, `delete_guardian_baseline`) | Dashboard (`/fragments/guardian/baseline/{id}/deploy`, `/delete`) |
+|---|---|---|---|
+| Permission | Global `GuaranteedState:Push` (deploy) or `Delete` (delete); a grant held only through a management group is refused (`403`) | The same global grants, at the supervised tier | `GuaranteedState:Push` or `Delete` through the dashboard's permission check |
+| Service-scoped token | Refused (`403`) | Refused | Refused |
+| Credential that carries an MCP tier | Refused (`403`; use the tools) | The tools are its path | Refused (`403`; use the tools) |
+| MFA step-up | Required of a cookie session (one of the 56 named routes); not asked of an API token | None | None (the routes are classified pending) |
+| Approval ticket | None | Delete: always. Deploy: unless every member Guard, and on a redeploy every dropped previous member, is in `audit` mode | None |
+| `attempted` audit row, refused when it cannot be stored | Yes | Yes | No |
+| `acknowledge_empty_rule_set` | Required where the deploy arms nothing or the delete withdraws a deployed Baseline (`400`) | The same (`-32602`) | The same (`400`) |
+| Version token compare | `If-Match` optional; the operation compares the version it read either way (`412`) | `if_match` optional; the same compare (`-32602`) | The version the route read (`409`) |
+
+Four-eyes does not apply to a Baseline deploy or delete on any surface. Four-eyes refuses the actions whose catalogue row changes a device while it is enforcing, but it exempts the server's own `__guard__.push_rules` push (see [Four-eyes](four-eyes.md#what-still-changes-devices)), and a deploy or delete reaches devices only through that push. The second-person control that exists for these two operations is the MCP approval ticket in the table. A holder of `GuaranteedState:Delete` without `Push` can withdraw a deployed Baseline from the fleet through the delete: the delete changes what agents enforce and is gated by its own permission.
+
 ## Assignment
 
 A Baseline's **assignment** is its device targeting: a set of *included* minus *excluded* management groups (exclude wins). It is **deferred — management-group targeting is not yet wired** (see the targeting note above), so every deploy currently converges the **whole fleet** and the dashboard labels the assignment area "coming soon". Until assignment lands, a *deployed* Baseline applies to every device; do not rely on assignment to contain a Baseline's blast radius.
