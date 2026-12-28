@@ -66,7 +66,8 @@
  *     retries): no new long-lived thread, but one short-lived detached worker per
  *     watched key per check. For a
  *     Target-mode watch a result that resolves in Ancestor mode (the path no longer names a
- *     key) faults the watch and re-opens the path on the ordinary backend retry. An
+ *     key) faults the watch and re-opens the path at once, within the watch's move budget
+ *     (#10167, fail_decided_move_locked), else on the ordinary backend retry. An
  *     Ancestor-mode watch (its target does not exist; it holds the nearest existing
  *     ancestor, the "shelter") is re-resolved the same way, every sample, and judged by a
  *     total verdict table (registry_verdict::ancestor_verdict; resolve_ancestor_verify_locked):
@@ -82,7 +83,9 @@
  *     re-created at the original path is therefore detected on the first
  *     verification after the rename (the held name has moved), including a re-creation
  *     the agent can no longer open; it faults the watch like the Ancestor verdict
- *     and recovers on the same backend retry. An undecided result (open refused,
+ *     and recovers the same way (at once within the move budget; only the 'hive unloaded'
+ *     name verdict stays on the backend retry, and a check that runs once the hive is
+ *     already gone sees the path as lost and re-opens at once). An undecided result (open refused,
  *     probe threw, a name that could not be read) leaves the live handle in place: it
  *     is counted (exported as stats().registry_verify, #7658), warned once per watch per blind
  *     episode in the agent log, which says the watch is not protected until a check
@@ -1707,6 +1710,8 @@ struct RegWatch {
     /// event verification (chain_due_locked), its launch (reconcile_probe_launches_locked), its
     /// harvest (the verify resolvers) and the conversions that void its snapshot.
     registry_chain::ChainDebt chain;
+    /// The at-once re-arms a decided key move may still spend (#10167). No commit resets it.
+    registry_chain::MoveBudget move_budget;
     /// The starvation observation of owed chain debt, under mu_ (chain_due_locked writes it; the
     /// launch of an event verification, a settled debt and any visit that finds the watch not
     /// eligible (unarmed, an event verification outstanding, a probe in flight or waiting out a
@@ -3084,11 +3089,11 @@ private:
     }
 
     /// The scalar half of an at-once re-arm retry, shared by retry_fire_converted_locked, by
-    /// every other fire-converted verification result (an Ancestor-mode result, an unreadable
-    /// name or the verification-only root outcome: no name to confirm, so not a confirmation
-    /// retry and no `commit_capture_retry` count) and by refuse_launch_locked. The grace of the
-    /// obligation the fire recorded restarts here unless it was already reported.
-    /// Scalar writes only. Under mu_.
+    /// fail_decided_move_locked, by every other fire-converted verification result (an
+    /// Ancestor-mode result, an unreadable name or the verification-only root outcome: no name to
+    /// confirm, so not a confirmation retry and no `commit_capture_retry` count) and by
+    /// refuse_launch_locked. The grace of the obligation the fire recorded restarts here unless it
+    /// was already reported. Scalar writes only. Under mu_.
     void retry_rearm_now_locked(RegWatch& w) {
         w.probe = ProbeState::Deferred;
         w.call.reset();
@@ -3162,11 +3167,38 @@ private:
             w.faulted_now = true;
             w.fault_reason = reason;
         }
+        // A decided-move re-arm token does not accrue while the watch waits out this delay.
+        registry_chain::hold_moves(w.move_budget, w.next_retry_at);
         // Genuine backend failure - no coverage, in every calling context
         // (commit_locked's no-TP_WAIT branch, resolve_probe_locked's failure
         // branch) - mark unconditionally.
         mark_coverage_locked(w, SparkCoverage::None);
         spdlog::warn("spark_registry: establishing '{}' failed ({}) - watch is deaf until the retry",
+                     ::yuzu::log_key_token(w.spark_key), reason);
+    }
+
+    /// A verification DECIDED that a Target watch no longer covers its path (#10167): the key
+    /// moved, the path names another key, or the path is lost. That is not a backend failure, so
+    /// while the watch's move budget has a token the fault edge is staged and the watch re-arms at
+    /// once, with no backend attempt counted; the re-arm's commit emits the owed resync. With no
+    /// token, and for the 'hive unloaded' name verdict, it takes the backend retry like any
+    /// failure. That exception covers the name verdict only: a check that runs after a user hive
+    /// is already gone sees the path as lost and re-arms at once, and the ordinary unload route
+    /// (the held handle fires, the watch re-arms by path) does not come through here and was
+    /// already immediate. Under mu_.
+    void fail_decided_move_locked(RegWatch& w, const char* reason) {
+        if (std::string_view{reason} == kReasonHiveUnloaded ||
+            !registry_chain::take_move(w.move_budget, Clock::now(), backend_retry_base())) {
+            fail_backend_locked(w, reason);
+            return;
+        }
+        if (!w.faulted_now) {
+            w.faulted_now = true;
+            w.fault_reason = reason;
+        }
+        mark_coverage_locked(w, SparkCoverage::None);
+        retry_rearm_now_locked(w);
+        spdlog::warn("spark_registry: '{}': {} - re-establishing the watch at once",
                      ::yuzu::log_key_token(w.spark_key), reason);
     }
 
@@ -3521,8 +3553,9 @@ private:
     ///   1. A Target-mode watch whose result is in Ancestor mode: the target path no longer
     ///      resolves (a parent was renamed away, or the key deleted before its notification
     ///      was consumed). The live handle follows the renamed tree and is deaf to the path:
-    ///      fault, owe a synthetic fire, and re-open the path on the ordinary backend retry
-    ///      (which recovers through commit_locked). While the path is still absent that retry
+    ///      fault, owe a synthetic fire, and re-open the path at once within the watch's move
+    ///      budget (#10167, fail_decided_move_locked), else on the ordinary backend retry
+    ///      (either recovers through commit_locked). While the path is still absent that retry
     ///      commits in Ancestor mode, and that watch is then verified like any other (item 33).
     ///   2. PRIMARY, held versus commit-time: H != C, with both readable and C recorded.
     ///      Unconditional on `r->ok`: it runs on every result the worker returns,
@@ -3643,7 +3676,7 @@ private:
             w.needs_resync = true;
             w.resync_epoch = ++resync_epoch_;
             w.undecided_warned = false; // a verdict decides: the blind episode (if any) is over
-            fail_backend_locked(w, kReasonPathLost);
+            fail_decided_move_locked(w, kReasonPathLost);
             return; // grace_counted stays true: this is not a missed obligation
         }
         const bool path_undecided = !(r.has_value() && r->ok);
@@ -3663,7 +3696,7 @@ private:
             w.needs_resync = true;
             w.resync_epoch = ++resync_epoch_;
             w.undecided_warned = false; // a verdict decides
-            fail_backend_locked(w, lost);
+            fail_decided_move_locked(w, lost);
             return; // grace_counted stays true, as for the path verdict above
         }
         const bool name_undecided = names.undecided;

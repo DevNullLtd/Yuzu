@@ -2512,3 +2512,61 @@ TEST_CASE("Registry chain L11: a permanent cause with its wait present is not re
         CHECK_FALSE(periodic_wants_chain(empty.chain_cause, empty.chain_partial_warned,
                                          wait_missing(empty.chain_nodes, empty.chain_has_wait)));
 }
+
+TEST_CASE("Registry chain L12: the decided-move budget allows a burst, then one per refill period "
+          "(#10167)",
+          "[spark][mechanism][7877][r3chain]") {
+    using std::chrono::seconds;
+    const ChainTime t0{seconds{1000}};
+    const std::chrono::milliseconds refill{seconds{30}};
+    MoveBudget b;
+    // Burst: mutant "burst 2 or 4" fails here.
+    CHECK(take_move(b, t0, refill));
+    CHECK(take_move(b, t0 + seconds{1}, refill));
+    CHECK(take_move(b, t0 + seconds{2}, refill));
+    CHECK_FALSE(take_move(b, t0 + seconds{3}, refill));
+    // One token per whole period, counted from the first spend.
+    CHECK_FALSE(take_move(b, t0 + seconds{29}, refill));
+    CHECK(take_move(b, t0 + seconds{30}, refill));
+    CHECK_FALSE(take_move(b, t0 + seconds{31}, refill));
+    // A long quiet spell refills the whole burst and no more.
+    const ChainTime later = t0 + seconds{600};
+    CHECK(take_move(b, later, refill));
+    CHECK(take_move(b, later, refill));
+    CHECK(take_move(b, later, refill));
+    CHECK_FALSE(take_move(b, later, refill));
+}
+
+TEST_CASE("Registry chain L12: a rename loop gets no more than one re-arm per period once the "
+          "burst is spent (#10167)",
+          "[spark][mechanism][7877][r3chain]") {
+    using std::chrono::seconds;
+    const ChainTime t0{seconds{1000}};
+    const std::chrono::milliseconds refill{seconds{30}};
+    MoveBudget b;
+    // One move a second for ten minutes. A refused move waits out the 30 s retry, during which
+    // nothing moves the watch; hold_moves() is what stops that wait from also refilling.
+    int at_once = 0;
+    int delayed = 0;
+    for (ChainTime now = t0; now < t0 + seconds{600}; now += seconds{1}) {
+        if (take_move(b, now, refill)) {
+            ++at_once;
+        } else {
+            ++delayed;
+            hold_moves(b, now + refill);
+            now += refill;
+        }
+    }
+    // Mutant "tokens accrue during the wait" gives about one at-once per delayed retry.
+    CHECK(at_once == kRegMoveBurst);
+    CHECK(delayed <= 600 / 30);
+}
+
+TEST_CASE("Registry chain L12: holding an untouched budget changes nothing (#10167)",
+          "[spark][mechanism][7877][r3chain]") {
+    using std::chrono::seconds;
+    MoveBudget b;
+    hold_moves(b, ChainTime{seconds{5000}});
+    CHECK(b.spent == 0);
+    CHECK(take_move(b, ChainTime{seconds{1000}}, std::chrono::milliseconds{seconds{30}}));
+}
