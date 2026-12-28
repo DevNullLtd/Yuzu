@@ -136,7 +136,8 @@ public:
     [[nodiscard]] std::span<const RequestDefinition> definitions() const noexcept {
         return definitions_;
     }
-    /// The note for class ReceiverDedup: present when a definition claims that class.
+    /// The note for class ReceiverDedup: present when a definition claims that class. Classes None
+    /// and ProbeReconcile need none.
     [[nodiscard]] const std::optional<EvidenceNote>& receiver_dedup_evidence() const noexcept {
         return receiver_dedup_evidence_;
     }
