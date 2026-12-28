@@ -8,7 +8,8 @@ Over agents/plugins/**/*.{cpp,hpp,mm}, with comments and string/char literals bl
       no spelling at all of the three NTFS-only control codes the NTFS reads use and of the
       volume-extents code read_volumes uses (BANNED_CODES: a code is an
       argument, so a call pattern would not see it);
-  (b) no include of the agent-core driver bounded_single_flight.hpp, and no use of a *_for_test
+  (b) no include of the agent-core driver bounded_single_flight.hpp or of agents/core/src/
+      open_descriptor_hash_internal.hpp, and no use of a *_for_test
       seam declared in agents/core/include/yuzu/agent/win_*.hpp, proc_snapshot_read.hpp,
       pkgdb_files_read.hpp, binary_version_read.hpp, efi_variable_read.hpp, macos_firmlinks_read.hpp,
       walk_read.hpp or
@@ -492,6 +493,8 @@ FILE_EA_ALIAS = re.compile(r"\bNoReparseHandle\s+\w+\s*[({]\s*[\w:]+(?:(?:\.|->)
 HANDLE_HASH_RAW_ALIAS = re.compile(
     r"\bNoReparseHandle\s+\w+\s*[({]\s*(?:(?:static|reinterpret)_cast\s*<[^<>]*>\s*\(\s*)?file_handle\b")
 INCLUDE = re.compile(r"^[ \t]*#[ \t]*include\b", re.M)
+# (b): agent-core's own header between the descriptor hash and the mapped-file hash. No plugin includes it.
+HASH_INTERNAL = re.compile(r'[ \t]*[<"][^<>"\n]*\bopen_descriptor_hash_internal\.hpp[>"]')
 DRIVER = re.compile(r'[ \t]*[<"][^<>"\n]*\bbounded_single_flight\.hpp[>"]')
 TOKEN = re.compile(
     r"//(?:\\\n|[^\n])*"                                                 # line comment
@@ -551,6 +554,8 @@ def scan(name, raw, seam):
         found.append(f"{name}: spells {m[1]}: use the bounded agent-core read (ADR-3008)")
     if any(DRIVER.match(raw, m.end()) for m in INCLUDE.finditer(code)):
         found.append(f"{name}: includes bounded_single_flight.hpp, which is agent-core only")
+    if any(HASH_INTERNAL.match(raw, m.end()) for m in INCLUDE.finditer(code)):
+        found.append(f"{name}: includes open_descriptor_hash_internal.hpp, which is agent-core only")
     for m in seam.finditer(code):
         found.append(f"{name}: names {m[1]}, a seam for test binaries")
     if DETACH.search(code):
@@ -946,6 +951,7 @@ class BoundedOsCall(unittest.TestCase):
              "spells IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS"),
             (new, "#include <yuzu/agent/bounded_single_flight.hpp>", "agent-core only"),
             (new, '  #  include "bounded_single_flight.hpp"', "agent-core only"),
+            (new, '#include "open_descriptor_hash_internal.hpp"', "open_descriptor_hash_internal.hpp, which is agent-core only"),
             (new, "auto r = read_vss_snapshots_for_test(d, f);", "seam for test binaries"),
             (new, "auto r = read_proc_snapshot_bounded_for_test(p, d, f);", "seam for test binaries"),
             (new, "auto r = read_binary_version_for_test(q, d, f);", "seam for test binaries"),
