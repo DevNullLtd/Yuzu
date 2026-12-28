@@ -5,7 +5,7 @@
 /// (four-eyes P3): list, set and clear. The MCP twins (the three `*_account_person*` tools in
 /// mcp_server.cpp) answer the same JSON views (account_person_types.hpp) over the same store.
 ///
-///   GET  /api/v1/account-persons?limit=N   every principal with a person or a hand-set row
+///   GET  /api/v1/account-persons?limit=N   every principal with a person or a hand-set person
 ///   PUT  /api/v1/account-persons           {"principal": "...", "person_id": "..."}: set
 ///   POST /api/v1/account-persons/clear     {"principal": "..."}: clear the hand-set person
 ///

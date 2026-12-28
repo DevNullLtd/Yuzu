@@ -193,7 +193,7 @@ public:
     [[nodiscard]] std::expected<MappingWriteOutcome, MappingWriteError>
     clear_person(const std::string& principal, const AuditEvent& audit_template);
 
-    /// Every principal with an effective person or a hand-set row, ascending, at most `limit`
+    /// Every principal with an effective person or a hand-set person, ascending, at most `limit`
     /// (clamped to 1..kAccountPersonListMaxLimit). nullopt on a failed read (never "empty").
     [[nodiscard]] std::optional<AccountPersonList>
     list(std::size_t limit = kAccountPersonListDefaultLimit) const;
