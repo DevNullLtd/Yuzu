@@ -560,7 +560,7 @@ Remediator/MRT engine versions (`security.antivirus.xprotect_status`). `av_exclu
 an unreadable field to `"unknown"` rather than guessing — the honest-empty pattern
 this claim describes is real in the source. Claim holds.)*
 
-The `protection` daily-sync source reads the `products` and `status` actions once a day and stores the answer per device on the server (`protection_store`), with a status per section; it is switched off with the plugin's kill switch. Rows are stored only from an answer in the protection row schema, which neither plugin gives in this build, so the store holds section status only.
+The `protection` daily-sync source reads the `products` and `status` actions once a day and stores the answer per device on the server (`protection_store`), with a status per section; it is switched off with the plugin's kill switch. The plugin answers in the protection row schema: a `status|state|...` row first, then one `encryption|<volume>|<state>|<method>` row per volume, so the store holds a row per volume.
 
 ### 9.2 Firewall Status and Rule Enumeration :white_check_mark: `T1`
 
@@ -589,10 +589,10 @@ reports `unknown`, never a false-safe guess, and each backend emits its own `rul
 ### 9.3 Disk Encryption Status :white_check_mark: `T1`
 
 `bitlocker` plugin (cross-platform): Windows BitLocker via an in-process
-Win32_EncryptableVolume WMI query + per-volume `GetConversionStatus()`
-method call (rung 1, no subprocess), Linux LUKS via in-process libblkid
-enumeration + plain `/sys/class/block/dm-*/dm/uuid` reads (`list_luks_volumes`,
-rung 1, no subprocess), and macOS FileVault (`fdesetup` + per-APFS-volume
+Win32_EncryptableVolume WMI query + per-volume `GetConversionStatus()` and
+`GetEncryptionMethod()` method calls (rung 1, no subprocess), Linux LUKS via
+in-process libblkid enumeration (`list_luks_volumes`, rung 1, no subprocess),
+and macOS FileVault (`fdesetup` + per-APFS-volume
 `diskutil apfs list`, direct argv through the bounded subprocess runner,
 rung 2) — all three dispatched from the plugin's `state` action.
 

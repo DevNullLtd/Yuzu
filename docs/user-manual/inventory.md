@@ -2527,8 +2527,9 @@ encryption). The agent's side (what is read, the caps, the opt-out) is in
   own status (`ok`, `constrained`, `unsupported`, `unavailable`, `permission_denied` or
   `disabled`), a reason token and a `confirmed_at` time. Definition versions, scan timestamps and
   the percentage encrypted are not stored. Rows are stored only from an answer in the protection row
-  schema (`agents/shared/protection_row_schema.hpp`); in this build neither plugin answers in it, so
-  the tables hold each section's status and no rows.
+  schema (`agents/shared/protection_row_schema.hpp`); the `bitlocker` plugin answers in it, so the
+  encryption section holds a row per volume, and the `antivirus` plugin does not, so its two
+  sections hold a status and no rows.
 - **A status-only section keeps its rows.** When a section is not `ok` the server records the new
   status and reason and leaves the rows it holds for that section; `confirmed_at` moves only when
   the section is `ok`, so a reader sees how old the rows are. A hash-only report touches the

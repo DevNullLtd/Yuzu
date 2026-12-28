@@ -18,8 +18,7 @@ if host_machine.system() == 'windows'
 elif host_machine.system() == 'linux'
   # crypto_LUKS TYPE enumeration promoted from an `lsblk` shell-out to
   # genuine rung-1 in-process libblkid (util-linux) -- a system pkg-config
-  # library, not vcpkg. Open/mapped state comes from a plain
-  # /sys/class/block/dm-*/dm/uuid read (no library needed for that half).
+  # library, not vcpkg.
   bitlocker_deps += dependency('blkid', required: true)
 endif
 

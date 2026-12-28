@@ -752,8 +752,8 @@ this is the agent's side.
   skip: its section reads `unavailable` and the report is still sent.
 - **Where it runs.** Where the `antivirus` and `bitlocker` plugins are loaded. A plugin that is not
   loaded gives its section the level `unavailable` and the reason `agent:plugin_not_loaded`. In
-  this build neither plugin answers in the row schema, so a stored report carries a status for each
-  section and no rows.
+  this build the `bitlocker` plugin answers in the row schema, so its section carries a row per
+  volume; the `antivirus` plugin does not, so its two sections carry a status and no rows.
 - **How to opt out.** Switch off the `antivirus` plugin, the `bitlocker` plugin or both with the
   plugin kill switches. The switch is carried to the device with its other collection settings (see
   "Registered apps and the kill switch"), and the section it feeds reads `disabled`. Only the
