@@ -242,7 +242,8 @@ struct ProbeVerdict {
 
 /// The verdict on the answer to a probe: the read `def` declares with `matches`, sent to find the
 /// request that carried `wire_key`. The answer is a finding (`None`, `One` or `Many`) only when
-/// ALL of these hold; otherwise it is `ReadFailed`, undecidable, with no finding:
+/// ALL of these hold; otherwise there is no finding, and the outcome is `ReadFailed`, undecidable,
+/// except where the second item passes another outcome through:
 ///   - `def` passes validate_definition, declares `matches`, and `wire_key` is a wire key
 ///     (is_wire_key);
 ///   - the read's own rules and table say `Delivered` (any other outcome, `AuthFailed`,

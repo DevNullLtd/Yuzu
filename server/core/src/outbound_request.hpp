@@ -530,9 +530,10 @@ struct ReclaimCounts {
     std::size_t ambiguous = 0; ///< claim lost after intent: needs_resolution
 };
 
-/// The key a receiver-dedup definition sends: 32 lower-case hex characters of SHA-256 over the
-/// length-prefixed fields "yuzu-outbound-wire-key-v1", the request id and the generation. Derived,
-/// never stored and never the caller's string. nullopt when the digest provider fails.
+/// The key a receiver-dedup or probe-and-reconcile definition sends: 32 lower-case hex characters
+/// of SHA-256 over the length-prefixed fields "yuzu-outbound-wire-key-v1", the request id and the
+/// generation. Derived, never stored and never the caller's string. nullopt when the digest
+/// provider fails.
 [[nodiscard]] std::optional<std::string> derive_wire_key(std::string_view request_id,
                                                          std::int32_t generation);
 

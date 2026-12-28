@@ -33,9 +33,10 @@
 ///     pointer into the body to justify it: not the empty root pointer, unless the rule also
 ///     compares a literal.
 ///   - the wire key (the key a receiver-dedup mutation sends so the vendor can recognise a
-///     repeat) appears only in a receiver-dedup mutation whose key is carried in the body: as a
-///     whole path segment (at most one) and once in the body at the declared pointer. A
-///     header-carrier mutation may not put it in the path (refused until a pack needs it).
+///     repeat, and a probe-and-reconcile one so a check can find the record) appears only in a
+///     mutation of one of those two classes whose key is carried in the body: as a whole path
+///     segment (at most one) and once in the body at the declared pointer. A header-carrier
+///     mutation may not put it in the path (refused until a pack needs it).
 ///   - a probe-and-reconcile mutation (class ProbeReconcile) carries its wire key once in the body
 ///     at the declared pointer, and may also carry it as one path segment, as a body-carried dedup
 ///     key may. Its `probe` names a read of the same set that declares `matches`, checked by
@@ -122,7 +123,7 @@ enum class DefinitionFaultCode : std::uint8_t {
                            ///< second path segment is a wire key
     DuplicateId,           ///< two definitions in a set share an id
     BoundOutOfRange,       ///< a numeric bound is outside what the registry allows
-    WireKeyWithoutClass,   ///< a wire key where no receiver-dedup mutation carries it
+    WireKeyWithoutClass,   ///< a wire key where no keyed mutation carries it
     RepeatSafeOnRead,      ///< repeat_safe on a read
     LiteralWithoutPointer, ///< a rule compares a literal but names no pointer
     RejectedOn2xxNeedsPointer, ///< "rejected" on a success status with no pointer, or the root one

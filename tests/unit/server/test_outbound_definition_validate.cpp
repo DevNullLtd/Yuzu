@@ -2056,7 +2056,7 @@ TEST_CASE("class C: the declaration, its bounds and the key in the body", "[outb
     d = mutation_c();
     probe_decl_of(d).settle_delay = std::chrono::seconds{0};
     CHECK(where_of(d) == "guarantee.settle_delay");
-    // A class D mutation still refuses a wire key; a probe-class one is the only other carrier.
+    // A class D mutation may not hold a wire key.
     d = mutation_d();
     d.body_template = json::parse(R"({"ref":{"$wire_key":true}})");
     CHECK(code_of(d) == Code::WireKeyWithoutClass);

@@ -525,8 +525,10 @@ when all of these hold:
   byte for byte. A vendor that ignores a filter it does not know answers rows of other requests, and
   those must never read as "none", "one" or "many".
 
-When the definition or key is invalid, or the status, body or rows fail their conditions, the verdict
-is `read_failed`, `undecidable`, `by_rule` false, no `rule_index` and no finding. An empty array is `none`, one element `one`, more than one `many`. For
+When the definition or key is invalid, or the rules and table say `delivered` but the status is not
+200 or the body or rows fail their conditions, the verdict is `read_failed`, `undecidable`, `by_rule`
+false, no `rule_index` and no finding. An empty array is `none`, one element `one`, more than one
+`many`. For
 `one`, a declared `reference_pointer` is read from that row by the rules for a reference (a
 non-empty string or integer of at most 1 KiB, without control bytes); a reference that cannot be read leaves the
 finding `one` with no reference and the fault in `reference_fault`.

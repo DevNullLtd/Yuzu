@@ -141,8 +141,9 @@ Check check_part(const TemplatePart& part, Pos pos, const Ctx& ctx, const std::s
         return std::nullopt;
     }
     if (std::holds_alternative<WireKeyRef>(part)) {
-        // Only as a whole path segment of a receiver-dedup mutation whose key is carried in the
-        // body. Deliberately refused for the header carrier until a pack needs it.
+        // Only as a whole path segment of a mutation whose key is carried in the body
+        // (receiver-dedup or probe-and-reconcile). Deliberately refused for the header carrier
+        // until a pack needs it.
         return (pos == Pos::Path && ctx.key_in_body) ? std::nullopt
                                                      : fail(Code::WireKeyWithoutClass, where);
     }

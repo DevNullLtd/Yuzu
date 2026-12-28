@@ -155,7 +155,7 @@ RequestDefinition probe_mutation() {
     return d;
 }
 
-/// The check request of a class C mutation: GET /records?filter=ref=<key>&limit=2, no variables.
+/// The check request of a class C mutation: GET /records?filter=ref%3D<key>&limit=2, no variables.
 RequestDefinition probe_read() {
     RequestDefinition d = bare();
     d.id = "find_record";

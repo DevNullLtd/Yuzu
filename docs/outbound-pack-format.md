@@ -91,7 +91,8 @@ leaf of the body template, where the renderer writes the Yuzu request id as a st
 vendor to store as a trace. Its value must be `true`. It needs no variable, no guarantee class and
 no `pack_format` or registry change. `{"$key_filter":"<field>"}` is accepted only as the whole value
 of one query parameter of a check request (a read with `matches`); `<field>` is `[A-Za-z][A-Za-z0-9_]{0,63}`. The pack parser only reads the shape; the definition
-rules refuse it anywhere else, or with another field, as `key_filter_fault`.
+rules refuse it in a path segment, a header or a definition without `matches`, or with another field,
+as `key_filter_fault`, and in a body template as `bad_placeholder`.
 
 **Variable**: `name`, `type` (`string`, `integer`, `boolean`) and `data_class` (`operational`,
 `personal`) are required. A `string` also requires `max_len` (1 to 4096); an `integer` requires
@@ -145,8 +146,9 @@ request is a GET read with no variables and exactly one key filter in its query;
 
 How the answer is read (`evaluate_probe`): a record count of none, one or many is stated only for a
 status of exactly 200 whose body holds an array at `result_pointer` in which **every** row is an
-object with our exact key at `key_pointer`. Any other answer (another 2xx, an unusable body, a row
-without the key or with another one) is a failed read, never "none", "one" or "many". Details:
+object with our exact key at `key_pointer`. No other answer gives a record count. Another 2xx, an
+unusable body, or a row without the key or with another one is a failed read; a refused credential, a
+throttle or another refusal keeps its own outcome, as for any read. Details:
 [`outbound-delivery-contract.md`](outbound-delivery-contract.md#probe-evaluation).
 
 Three limits are documented and not enforced, because they depend on the vendor:
