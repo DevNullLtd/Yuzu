@@ -161,9 +161,9 @@ This build is supported in a fresh deployment only, where every writer runs it (
 - **A send that read the connection before a promote is held 60 seconds** and goes out on the new credential; it
   is not failed. A send already on the wire finishes on the credential it started with.
 - **New audit actions** `outbound.connection.credential.stage`, `.promote` and `.discard`.
-- **Three new OpenAPI operations.** The document gains `postOutboundConnectionsByIdCredentialStage`,
-  `postOutboundConnectionsByIdCredentialPromote` and `postOutboundConnectionsByIdCredentialDiscard`, all typed. No existing
-  `operationId` changed, so a generated client only gains three methods.
+- **Three new OpenAPI operations.** The document has `postOutboundConnectionsByIdCredentialStage`,
+  `postOutboundConnectionsByIdCredentialPromote` and `postOutboundConnectionsByIdCredentialDiscard`, all typed. No other
+  `operationId` differs, so a generated client has three more methods.
 
 ## Behaviour change: outbound requests can be submitted and read (REST and MCP)
 
