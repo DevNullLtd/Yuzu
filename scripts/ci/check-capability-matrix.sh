@@ -206,13 +206,42 @@ if [ "$build_examples" = "false" ]; then
   committed_block="$filtered_committed"
 fi
 
+# #8814: the wifi plugin declares what THIS binary wires: a Linux build without libsystemd has the
+# whole sd-bus body compiled out and declares the nmcli rung, so its two Linux wifi rows differ from
+# the committed block, which documents the build with libsystemd. Compare such a build on the rows
+# it shares with the block: drop the two wifi Linux rows from both sides. Only a Linux build whose
+# Meson metadata lists no libsystemd dependency is compared this way; a build with libsystemd, any
+# other OS, and a build directory with no Meson metadata keep the strict comparison.
+compare_committed="$committed_block"
+compare_regen="$regen"
+if [ "$(uname -s)" = "Linux" ] && command -v meson >/dev/null 2>&1; then
+  has_libsystemd="$(meson introspect --dependencies "$BUILDDIR" 2>/dev/null | python3 -c '
+import json, sys
+try:
+    deps = json.load(sys.stdin)
+except Exception:
+    print("unknown")
+    sys.exit(0)
+print("true" if any(d.get("name") == "libsystemd" for d in deps) else "false")
+' 2>/dev/null || echo "unknown")"
+  if [ "$has_libsystemd" = "false" ]; then
+    wifi_linux_rows='^\| wifi \| (list_networks|connected) \| linux \|'
+    compare_committed="$tmp/committed-no-libsystemd.md"
+    compare_regen="$tmp/generated-no-libsystemd.md"
+    grep -Ev "$wifi_linux_rows" "$committed_block" > "$compare_committed"
+    grep -Ev "$wifi_linux_rows" "$regen" > "$compare_regen"
+    echo "check-capability-matrix: NOTICE — no libsystemd in this Linux build; the wifi plugin declares" \
+         "the nmcli rung here, so the two '| wifi | <action> | linux |' rows are left out of the comparison (#8814)"
+  fi
+fi
+
 # git diff --no-index, not the `diff` binary: git is a hard build/CI
 # dependency on every leg (unlike diffutils, which the Windows runner's
 # msys2 bash does not carry) and --no-index is explicitly designed to work
 # on two arbitrary files outside a repo. Exit codes match diff's (0 = no
 # difference, 1 = differs, both with a unified diff on stdout) so the
 # surrounding control flow needs no change.
-if ! git diff --no-index -- "$committed_block" "$regen" > "$tmp/diff.txt"; then
+if ! git diff --no-index -- "$compare_committed" "$compare_regen" > "$tmp/diff.txt"; then
   echo "::error::docs/os-capability-matrix.md's generated block is stale relative to the built plugins." >&2
   echo "::error::regenerate it: \"$capmatrix_gen\" --out <tmp-file> <plugin .so paths...>, then splice the" >&2
   echo "::error::<!-- BEGIN GENERATED --> .. <!-- END GENERATED --> block in docs/os-capability-matrix.md and commit." >&2

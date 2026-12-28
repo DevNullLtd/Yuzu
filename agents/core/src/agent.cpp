@@ -95,6 +95,7 @@ __declspec(allocate(".CRT$XCB"))
 #include "guardian_unsupported_heartbeat.hpp" // emit_guardian_unsupported_heartbeat_tags (F7)
 #include "spark_heartbeat.hpp" // emit_spark_heartbeat_tags — spark fleet telemetry
 #include "spark_mechanism.hpp" // make_{file,registry,service}_mechanism factories
+#include "status_tag_cost.hpp" // ADR-0073 U2: would-be tag cost per policy (measurement only)
 #include "thread_pool.hpp" // bounded dispatch pool + per-task exception firewall (#2037)
 #include <yuzu/protective_actions.hpp> // is_protective_action: the reserved-lane predicate (ADR-2005)
 
@@ -1097,6 +1098,47 @@ public:
         metrics_.describe("yuzu_agent_cert_provision_failed_total",
                           "Per-agent mTLS provisioning failures, labeled by reason "
                           "(persist_failed|no_cert_issued)", "counter");
+        // ADR-0073 unit U2 (slice 2): what the status tags WOULD cost on the wire under each
+        // candidate policy, measured before the wire changes (status_tag_cost.hpp). Nothing
+        // here changes what is sent. Every family and policy label is pre-seeded. The agent has
+        // no /metrics endpoint and nothing serializes this registry today, so these families are
+        // in-process only. Three are named in ADR-0073 D13; `would_be_tag_bytes{policy}` and
+        // `state_changed_total` are U2 additions not yet in D13. The heartbeat loop's summary
+        // log line (every status_tag_cost::kSummaryEveryBeats observed beats, and once when the
+        // session ends) is how `f` and the per-policy cost actually leave the box (owner
+        // decision 122).
+        metrics_.describe("yuzu_agent_heartbeat_bytes",
+                          "Encoded size of each heartbeat the agent sends (ADR-0073 D13)",
+                          "histogram");
+        metrics_.histogram("yuzu_agent_heartbeat_bytes", hb_byte_buckets());
+        metrics_.describe("yuzu_agent_heartbeat_would_be_delta_bytes",
+                          "Size each heartbeat would have if its tags rode as an ADR-0073 delta "
+                          "(status_tags_pb) instead of the flat map; measurement only",
+                          "histogram");
+        metrics_.histogram("yuzu_agent_heartbeat_would_be_delta_bytes", hb_byte_buckets());
+        metrics_.describe("yuzu_agent_heartbeat_would_be_tag_bytes",
+                          "Encoded size of the StatusTags message each heartbeat would carry, by "
+                          "policy (full|delta|full_on_change|delta4_full5); measurement only",
+                          "histogram");
+        for (const auto policy : status_tag_cost::kPolicies)
+            metrics_.histogram("yuzu_agent_heartbeat_would_be_tag_bytes",
+                               {{"policy", std::string{status_tag_cost::policy_label(policy)}}},
+                               hb_byte_buckets());
+        metrics_.describe("yuzu_agent_heartbeat_tag_upserts",
+                          "State tags added or changed since the acknowledged base, per heartbeat",
+                          "histogram");
+        metrics_.histogram("yuzu_agent_heartbeat_tag_upserts",
+                           std::vector<double>{0, 1, 2, 5, 10, 20, 50, 100, 200, 512});
+        metrics_.describe("yuzu_agent_heartbeat_state_changed_total",
+                          "Heartbeats on which any state tag was added, changed or removed since "
+                          "the acknowledged base (the numerator of ADR-0073's f)",
+                          "counter");
+        metrics_.counter("yuzu_agent_heartbeat_state_changed_total");
+    }
+
+    /// ADR-0073 D13's byte buckets for the heartbeat size histograms.
+    static std::vector<double> hb_byte_buckets() {
+        return {256, 512, 1024, 2048, 4096, 8192, 16384, 65536, 262144, 1048576};
     }
 
     void run() override {
@@ -2316,7 +2358,8 @@ public:
         // Reconnect delays use decorrelated jitter (reconnect_backoff.hpp, #5990, HA WS-13):
         // a node loss drops a whole share of the fleet at one instant, and a fixed ladder
         // would bring them all back in lock step. `reconnect_count` still decides WHETHER to
-        // wait; `reconnect_backoff` decides HOW LONG, from its own previous delay. It is reset
+        // wait; `reconnect_backoff` decides HOW LONG, from its own previous delay, unless the
+        // refusal asked for longer (`retry_after_secs`). The backoff is reset
         // when registration has fully succeeded (below), when a provisioned certificate is
         // about to be used for the mTLS re-Register, and on the first enrolled-but-no-cert
         // retry (so that retry grows from the base, not from an approval wait's long delay);
@@ -2327,6 +2370,9 @@ public:
         // Minimum for the NEXT wait only: raised for the no-cert retries (server CSR throttle),
         // consumed at the loop top.
         int reconnect_floor_secs = yuzu::agent::kReconnectBaseSecs;
+        // The seconds the refusal of the last Register asked this agent to stay away, if any.
+        // For the NEXT wait only, consumed at the loop top.
+        std::optional<int> retry_after_secs;
         std::mt19937 reconnect_rng{[] {
             // std::random_device THROWS when no entropy source can be opened, and run() has no
             // handler on this path (main.cpp calls it bare), so a throw here would be a
@@ -2395,14 +2441,21 @@ public:
 
         while (!stop_requested_.load(std::memory_order_acquire)) {
             if (reconnect_count > 0) {
-                // Decorrelated jitter: random in [1 s, 3 x the previous delay], at most 5 min.
-                const int delay = reconnect_backoff.next(
-                    [&reconnect_rng](int lo, int hi) {
-                        return std::uniform_int_distribution<int>{lo, hi}(reconnect_rng);
-                    },
-                    reconnect_floor_secs);
+                // Decorrelated jitter: random in [1 s, 3 x the previous delay], at most 5 min,
+                // unless the refusal asked for longer (retry_after_secs).
+                const auto uniform_in = [&reconnect_rng](int lo, int hi) {
+                    return std::uniform_int_distribution<int>{lo, hi}(reconnect_rng);
+                };
+                int delay = reconnect_backoff.next(uniform_in, reconnect_floor_secs);
                 reconnect_floor_secs = yuzu::agent::kReconnectBaseSecs;
-                spdlog::info("Reconnecting in {}s (attempt #{})", delay, reconnect_count);
+                if (retry_after_secs) {
+                    delay = yuzu::agent::hinted_delay(delay, *retry_after_secs, uniform_in);
+                    spdlog::info("Reconnecting in {}s (attempt #{}; asked to wait {}s)", delay,
+                                 reconnect_count, *retry_after_secs);
+                    retry_after_secs.reset();
+                } else {
+                    spdlog::info("Reconnecting in {}s (attempt #{})", delay, reconnect_count);
+                }
                 plugin_ctx_.config["agent.reconnect_count"] = std::to_string(reconnect_count);
                 for (int i = 0; i < delay && !stop_requested_.load(std::memory_order_acquire); ++i)
                     std::this_thread::sleep_for(std::chrono::seconds(1));
@@ -2566,6 +2619,14 @@ public:
                 auto status = stub->Register(&ctx, req, &resp);
                 if (!status.ok()) {
                     spdlog::error("Failed to register with server: {}", status.error_message());
+                    if (status.error_code() == grpc::StatusCode::UNAVAILABLE) {
+                        const auto& trailers = ctx.GetServerTrailingMetadata();
+                        const auto& name = yuzu::agent::kRetryAfterTrailer;
+                        if (const auto it = trailers.find(grpc::string_ref{name.data(), name.size()});
+                            it != trailers.end())
+                            retry_after_secs = yuzu::agent::parse_retry_after_secs(
+                                {it->second.data(), it->second.size()});
+                    }
                     ++reconnect_count;
                     continue; // Retry registration
                 }
@@ -3300,6 +3361,31 @@ public:
                             }
                             return true;
                         };
+                        // ADR-0073 unit U2: prices this session's tags under each candidate
+                        // wire policy (status_tag_cost.hpp). Lambda-local, so a reconnect starts
+                        // a new base, as a new Register would. Measurement only.
+                        // A second meter prices the per-beat movers as interval keys, so
+                        // the summary shows `f` with and without them (status_tag_cost.hpp).
+                        status_tag_cost::TagCostMeter hb_tag_cost;
+                        status_tag_cost::TagCostMeter hb_tag_cost_ex{
+                            status_tag_cost::Movers::AsInterval};
+                        std::uint64_t hb_tag_cost_failures = 0;
+                        // Logs the session's final summary when the heartbeat thread ends,
+                        // so a session shorter than the summary period still reports.
+                        // Declared after both meters, so it is destroyed before them.
+                        struct HbTagCostFinal {
+                            const status_tag_cost::TagCostMeter& all;
+                            const status_tag_cost::TagCostMeter& ex;
+                            ~HbTagCostFinal() {
+                                try {
+                                    if (all.totals().beats > 0)
+                                        spdlog::info("{} agent_version={} os={}",
+                                                     status_tag_cost::summary_line(
+                                                         all.totals(), ex.totals(), true),
+                                                     yuzu::kFullVersionString, kAgentOs);
+                                } catch (...) {}
+                            }
+                        } hb_tag_cost_final{hb_tag_cost, hb_tag_cost_ex};
                         // #4472 hardening: the Guardian heartbeat emit block below is
                         // split into independently contained groups (the heartbeat loop
                         // has no enclosing try/catch). One failure counter per group,
@@ -3682,12 +3768,15 @@ public:
                                 // zero, mirroring the journal age-gauge pair above.
                                 emit_guardian_arm_heartbeat_tags(tags, guardian_->arm_stats());
                                 // rung 9c PR-3 (Decision 3, Option B): R5.1's physical-
-                                // ceiling refusal count, a plain sparse monitor-only
-                                // counter (0 omits the tag) - not gated on prefer_spark_,
-                                // a zero count is equally truthful whether spark is
-                                // dormant or has simply never hit the ceiling.
+                                // ceiling refusal count and the #10874 per-class
+                                // capacity refusals, sparse monitor-only (0 omits a
+                                // tag) - not gated on prefer_spark_, a zero count is
+                                // equally truthful whether spark is dormant or has
+                                // simply never hit the ceiling.
                                 emit_guardian_io_ceiling_heartbeat_tags(
-                                    tags, guardian_->io_ceiling_rejections());
+                                    tags, guardian_->io_ceiling_rejections(),
+                                    guardian_->io_arm_capacity_refusals(),
+                                    guardian_->io_disarm_capacity_refusals());
                                 // M1: a rule stuck Unknown re-evals every ~5s; guard.unhealthy is
                                 // edge-emitted, each suppressed repeat is counted (unhealthy_
                                 // suppressed), and each errored_refresh_ms-cadence re-emission is
@@ -4078,6 +4167,62 @@ public:
                                 }
                             }
 
+                            // ADR-0073 unit U2: price this beat (measurement only; the request is
+                            // not changed). Contained like the Guardian groups above: a fault here
+                            // must never cost the heartbeat.
+                            try {
+                                const status_tag_cost::TagMap flat(req.status_tags().begin(),
+                                                                   req.status_tags().end());
+                                const auto hb_bytes = req.ByteSizeLong();
+                                // Every series was pre-seeded in the constructor, so the
+                                // bucket-less lookups below find them.
+                                metrics_.histogram("yuzu_agent_heartbeat_bytes")
+                                    .observe(static_cast<double>(hb_bytes));
+                                hb_tag_cost_ex.observe(flat);
+                                if (const auto cost = hb_tag_cost.observe(flat)) {
+                                    const auto delta_tags =
+                                        cost->bytes[status_tag_cost::policy_index(
+                                            status_tag_cost::Policy::Delta)];
+                                    metrics_.histogram("yuzu_agent_heartbeat_would_be_delta_bytes")
+                                        .observe(static_cast<double>(
+                                            status_tag_cost::would_be_delta_heartbeat_bytes(
+                                                hb_bytes, flat, delta_tags)));
+                                    for (const auto policy : status_tag_cost::kPolicies)
+                                        metrics_
+                                            .histogram("yuzu_agent_heartbeat_would_be_tag_bytes",
+                                                       {{"policy",
+                                                         std::string{status_tag_cost::policy_label(
+                                                             policy)}}})
+                                            .observe(static_cast<double>(
+                                                cost->bytes[status_tag_cost::policy_index(
+                                                    policy)]));
+                                    metrics_.histogram("yuzu_agent_heartbeat_tag_upserts")
+                                        .observe(static_cast<double>(cost->upserts));
+                                    if (cost->changed)
+                                        metrics_.counter("yuzu_agent_heartbeat_state_changed_total")
+                                            .increment();
+                                    const auto& t = hb_tag_cost.totals();
+                                    if (t.beats % status_tag_cost::kSummaryEveryBeats == 0)
+                                        spdlog::info("{} agent_version={} os={}",
+                                                     status_tag_cost::summary_line(
+                                                         t, hb_tag_cost_ex.totals(), false),
+                                                     yuzu::kFullVersionString, kAgentOs);
+                                }
+                            } catch (...) {
+                                // A beat measured part-way is never acknowledged into a base.
+                                hb_tag_cost.discard_pending();
+                                hb_tag_cost_ex.discard_pending();
+                                if (++hb_tag_cost_failures == 1 ||
+                                    hb_tag_cost_failures % 100 == 0) {
+                                    try {
+                                        spdlog::warn("ADR-0073 heartbeat tag-cost measurement "
+                                                     "failed (failure count {}; logged on the "
+                                                     "first and every 100th failure)",
+                                                     hb_tag_cost_failures);
+                                    } catch (...) {}
+                                }
+                            }
+
                             pb::HeartbeatResponse resp;
                             // Clock-offset timing: wall clock at send, round trip on the
                             // steady clock (a wall-clock step mid-call cannot corrupt it)
@@ -4203,6 +4348,15 @@ public:
                                 }
                             } else {
                                 spdlog::debug("Heartbeat acknowledged (uptime={}s)", uptime);
+                                // ADR-0073 U2: the base advances on an ack only. Contained: a
+                                // map move can allocate on some standard libraries.
+                                try {
+                                    hb_tag_cost.acknowledged();
+                                    hb_tag_cost_ex.acknowledged();
+                                } catch (...) {
+                                    hb_tag_cost.discard_pending();
+                                    hb_tag_cost_ex.discard_pending();
+                                }
                                 // Healthy beat — session is valid again; clear the
                                 // storm damper so a later isolated rejection starts
                                 // from the base cooldown (#1894).

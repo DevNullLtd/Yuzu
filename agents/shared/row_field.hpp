@@ -5,7 +5,9 @@
  * yuzu::filesystem::acl::row_field, which now forwards here: EXTEND, never fork.
  *
  * One field of a pipe-delimited, newline-separated result row:
- *   - CR and LF fold to a space, so a value cannot start a new row;
+ *   - CR, LF and NUL fold to a space, so a value cannot start a new row, and a name that carries
+ *     a NUL (a Windows name is a counted string) is not cut where the answer is written as a
+ *     C string;
  *   - '|' becomes `\|` (the server decoder's only escape), so it cannot add a column;
  *   - interior backslashes are KEPT (`C:\x` stays `C:\x`), unlike
  *     yuzu::util::safe_output_field, which folds every backslash to '/' and is
@@ -26,14 +28,19 @@
 
 namespace yuzu::shared {
 
-[[nodiscard]] inline std::string row_field(std::string_view value) {
+/// The text a field carries: every rule above but the '|' escape, which the decoder undoes.
+[[nodiscard]] inline std::string row_field_text(std::string_view value) {
     std::string out;
     out.reserve(value.size());
     for (const char ch : value)
-        out += (ch == '\r' || ch == '\n') ? ' ' : ch;
+        out += (ch == '\r' || ch == '\n' || ch == '\0') ? ' ' : ch;
     if (!out.empty() && out.back() == '\\')
         out.back() = '/';
-    return yuzu::util::escape_pipes(out);
+    return out;
+}
+
+[[nodiscard]] inline std::string row_field(std::string_view value) {
+    return yuzu::util::escape_pipes(row_field_text(value));
 }
 
 } // namespace yuzu::shared

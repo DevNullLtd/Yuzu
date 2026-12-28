@@ -35,6 +35,20 @@ from contextlib import redirect_stderr, redirect_stdout
 from types import SimpleNamespace
 from unittest.mock import patch
 
+
+def _import_yaml(case):
+    """PyYAML, or a skip naming why: the workflow-parsing cases need it and it is not stdlib.
+    A server build requires it at configure, so under meson it is present; YUZU_REQUIRE_PYYAML=1
+    turns the skip into a failure (the convention tests/test_metadata_action_flavor.py uses)."""
+    try:
+        import yaml
+    except ImportError:
+        if os.environ.get("YUZU_REQUIRE_PYYAML") == "1":
+            raise
+        case.skipTest("PyYAML is not importable: the workflow YAML was not parsed "
+                      "(install python3-yaml / PyYAML, or set YUZU_REQUIRE_PYYAML=1 to fail instead)")
+    return yaml
+
 ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
 sys.path.insert(0, os.path.join(ROOT, 'scripts'))
 
@@ -158,6 +172,35 @@ class RequireTestsExecuted(unittest.TestCase):
                      'One or more tests were cancelled.'):
             with self.subTest(text=text):
                 self.assertEqual(gts.require_tests_executed(text, 'eunit', 0), 1)
+
+
+class ShardHarnessTests(unittest.TestCase):
+    # #10979: an eunit shard always runs one prelude test ahead of its modules,
+    # and it always passes. Left in the count, it would let a shard whose own
+    # modules ran nothing report "1 tests executed" and pass, the #4800 false
+    # green. The wrapper passes harness_tests for shard runs.
+
+    def test_a_shard_that_ran_only_its_prelude_fails(self):
+        for text in ('  Test passed.', 'All 1 tests passed.'):
+            with self.subTest(text=text):
+                code, level, message = gts.strict_verdict(text, 0, harness_tests=1)
+                self.assertEqual((code, level), (1, 'error'))
+                self.assertIn('ZERO tests', message)
+                self.assertIn('harness', message)
+                self.assertEqual(
+                    gts.require_tests_executed(text, 'eunit shard 1/3', 0, harness_tests=1), 1)
+
+    def test_nothing_at_all_still_fails_with_a_harness_count(self):
+        self.assertEqual(gts.strict_verdict('There were no tests to run.', 0,
+                                            harness_tests=1)[0], 1)
+
+    def test_a_shard_whose_modules_ran_passes(self):
+        self.assertEqual(gts.strict_verdict('  2 tests passed.', 0, harness_tests=1),
+                         (0, None, '2 tests executed.'))
+
+    def test_the_default_counts_every_test(self):
+        # Callers that add no harness test (ct, the whole-suite run) are unchanged.
+        self.assertEqual(gts.strict_verdict('  Test passed.', 0)[0], 0)
 
 
 class FailureDiagnostics(unittest.TestCase):
@@ -839,7 +882,7 @@ class AssertGatewayTests(unittest.TestCase):
         # fork-dynamic-review.yml configures through scripts/setup.sh and
         # ran `meson test` with no Erlang and no assertion until this check
         # existed. Comment lines are ignored.
-        import yaml
+        yaml = _import_yaml(self)
         found = set()
         for path in sorted(glob.glob(os.path.join(ROOT, '.github', 'workflows', '*.yml'))):
             wf = os.path.basename(path)
@@ -869,7 +912,7 @@ class AssertGatewayTests(unittest.TestCase):
         # declared YAML intent only; the actions runner applies its own RUNNER_*
         # values after a step's env (actions/runner NodeScriptActionHandler), so the
         # isolation it names is not established for the Linux leg.
-        import yaml
+        yaml = _import_yaml(self)
         with open(os.path.join(ROOT, '.github', 'workflows', 'ci.yml'), encoding='utf-8') as f:
             doc = yaml.safe_load(f)
         legs = set()
@@ -957,7 +1000,7 @@ class AssertGatewayTests(unittest.TestCase):
         return problems
 
     def test_ci_macos_erlang_step_is_hash_pinned_and_not_setup_beam(self):
-        import yaml
+        yaml = _import_yaml(self)
         with open(os.path.join(ROOT, '.github', 'workflows', 'ci.yml'), encoding='utf-8') as f:
             steps = yaml.safe_load(f)['jobs']['macos']['steps']
         self.assertFalse([s for s in steps if 'setup-beam' in str(s.get('uses', '')).lower()])
@@ -968,7 +1011,7 @@ class AssertGatewayTests(unittest.TestCase):
         # In-memory mutations: each one must make the gate report a problem, so its
         # patterns cannot silently go stale (docs/testing/unit-test-conventions.md).
         import copy
-        import yaml
+        yaml = _import_yaml(self)
         with open(os.path.join(ROOT, '.github', 'workflows', 'ci.yml'), encoding='utf-8') as f:
             steps = yaml.safe_load(f)['jobs']['macos']['steps']
         clean, = [s for s in steps if s.get('name') == 'Install Erlang/OTP and rebar3']
@@ -1025,4 +1068,7 @@ class AssertGatewayTests(unittest.TestCase):
 
 
 if __name__ == '__main__':
-    unittest.main()
+    _result = unittest.main(exit=False).result
+    for _case, _reason in _result.skipped:  # name every skip, so an environment gap is never silent
+        print(f"SKIPPED {_case.id()}: {_reason}", file=sys.stderr)
+    sys.exit(0 if _result.wasSuccessful() else 1)

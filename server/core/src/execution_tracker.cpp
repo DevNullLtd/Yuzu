@@ -2738,11 +2738,19 @@ int ExecutionTracker::reconcile_stale_concurrency_claims(int64_t now) {
         // Part 5 — cap unconditionally. Postgres has no UPDATE ... LIMIT; the
         // ctid-subselect is the standard idiom for a capped, RETURNING-visible
         // bulk update.
+        //
+        // The outer statement repeats the selection condition. Under READ
+        // COMMITTED an UPDATE that had to wait for a row's lock re-checks only
+        // its own WHERE clause on the new row version, so a renewal or a normal
+        // release that committed in the meantime could otherwise be overwritten
+        // by this pass's release. `IS TRUE` keeps the repeat a row filter rather
+        // than an index condition.
         pg::PgResult res = pg::exec_params(
             conn,
             "UPDATE execution_tracker.concurrency_claims SET released_at=$1 "
             "WHERE ctid IN (SELECT ctid FROM execution_tracker.concurrency_claims "
             "  WHERE released_at IS NULL AND expires_at < $1 LIMIT $2::integer) "
+            "AND (released_at IS NULL AND expires_at < $1) IS TRUE "
             "RETURNING definition_id, agent_id, execution_id",
             std::vector<std::string>{std::to_string(now),
                                      std::to_string(kConcurrencyReconcileCapPerPass)});
@@ -3444,8 +3452,8 @@ ExecutionTracker::reap_command_execution_mappings() {
         // created_at feeds the subselect, so the work follows the cap, not the table). The outer
         // `created_at < cutoff` re-tests the age on the row version actually deleted: a row that
         // `record_command_dispatch` refreshed between the subselect and the delete is a live
-        // dispatch, and must not be taken from under it (a refreshed row also changes ctid, which
-        // is skipped by the ctid match; the re-test is the explicit statement of the same rule).
+        // dispatch, and must not be taken from under it. The ctid match alone does not keep a
+        // refreshed row on every supported PostgreSQL version, so the re-test holds the rule.
         pg::PgResult dr = pg::exec_params(
             c,
             "WITH d AS (DELETE FROM execution_tracker.command_execution "

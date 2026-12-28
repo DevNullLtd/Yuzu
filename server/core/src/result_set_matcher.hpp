@@ -76,17 +76,19 @@ bool response_matches(std::string_view matcher_json, int status, std::string_vie
 /// header that names the column over zero data rows (a legitimate empty answer).
 bool answer_lacks_matcher_column(std::string_view matcher_json, std::string_view output);
 
-/// The typed plugin result status meaning the plugin did only part of what it was asked. Mirrors
-/// `CommandResponse::PLUGIN_RESULT_CONSTRAINED` (= 4) in agent.proto.
+/// The typed plugin result statuses of an answer that is not the whole answer. They mirror
+/// `CommandResponse::PLUGIN_RESULT_UNAVAILABLE` (= 2), `_PERMISSION_DENIED` (= 3) and
+/// `_CONSTRAINED` (= 4) in agent.proto.
+inline constexpr int kPluginResultUnavailable = 2;
+inline constexpr int kPluginResultPermissionDenied = 3;
 inline constexpr int kPluginResultConstrained = 4;
 
 /// True when `matcher_json` carries the server-authored `"partial_when_constrained": true` (stored
 /// by `bind_declared_columns` for a definition whose result schema sets `partialWhenConstrained`)
-/// and the answer's stored `plugin_result_status` is CONSTRAINED: the plugin examined only part of
-/// what it was asked to, so an answer with no matching row is not evidence of absence, and the
-/// membership computation counts the agent as failed rather than a clean non-member. False for
-/// every other matcher and status: a definition without the key (find_by_hash, every other plugin,
-/// a stored search_dir 0.4.0) and a row with no typed status (an older agent) are unaffected.
+/// and the answer's stored `plugin_result_status` is CONSTRAINED, UNAVAILABLE or
+/// PERMISSION_DENIED: the plugin read part of what it was asked for, or none of it, so an answer
+/// with no matching row is not evidence of absence, and the membership computation counts the
+/// agent as failed rather than a clean non-member. False for every other matcher and status.
 bool constrained_answer_is_unresolved(std::string_view matcher_json, int plugin_result_status);
 
 /// A stored matcher parsed once. The members read builds one per pending set and asks it about

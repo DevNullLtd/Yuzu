@@ -288,8 +288,9 @@ FRAGMENT_FILES = [
 # Both ship enabled: no kill-switch seed.
 # hardware.model_name (ReadOnly/None, Inventory:Read, Low, gate None): +1 on top of 280 = 281.
 # device_identity.site (ReadOnly/None, Inventory:Read, Low, gate None): +1 on top of 281 = 282, re-derived on the merged tree before a push.
-# 280 rows, re-derived by running this test (parse_fragment_gate_rows over FRAGMENT_FILES).
-EXPECTED_TOTAL_ROWS = 280
+# app_usage.foreground_switch (+1 on top of 282 = 283) and processes.open_files (+1 = 284), then the certificates
+# plugin loses its list and details rows (-2) = 282, re-derived by running this test (parse_fragment_gate_rows over FRAGMENT_FILES).
+EXPECTED_TOTAL_ROWS = 282
 
 # Decision 1 (#1398 design doc): the ONLY prefixes a content-declared pair
 # with no catalogue row may carry — server-side handlers with no

@@ -400,6 +400,10 @@ Cookie-session writes require a same-site `Origin` or `Referer`. The server appl
 
 Cookie-session requests that dispatch work, persist state or force a refresh of server state (the guarded reads) are held to the same rule, whichever method they use. For those requests the browser's fetch metadata decides, and a `Sec-Fetch-Site` header that is present decides alone: `Origin` and `Referer` are not consulted. A request whose `Sec-Fetch-Site` header is `same-origin`, or `none` (a navigation the user started, such as a typed address or a bookmark), is admitted; any other value (`cross-site`, `same-site` or anything unrecognised) is refused `403` with reason `origin_mismatch`. Only a request without `Sec-Fetch-Site`, such as one from a script, `curl` or an old client, falls back to the `Origin` or `Referer` rule above, with the same trusted origins and the same scheme handling, and is refused with the same three reasons. A repeated `Sec-Fetch-Site` header is treated as a non-matching value and refused with `origin_mismatch`, even when a good `Origin` is also sent; to cure such a refusal send `Sec-Fetch-Site` once with value `same-origin` or `none`, or remove the header and send a same-site `Origin` or `Referer`. Page script cannot set `Sec-Fetch-Site`, and the dashboard's own requests send `same-origin`, so on HTTPS or loopback the dashboard needs no change. Browsers send `Sec-Fetch-*` headers only to potentially trustworthy origins (HTTPS and loopback), and Safari before 16.4 does not send them at all, so on a plain-HTTP listener at a non-loopback address these requests fall back to the `Origin` or `Referer` rule: a same-origin `GET` carries no `Origin`, so the dashboard then depends on the `Referer` the browser sends, which the server's default `Referrer-Policy` (`strict-origin-when-cross-origin`) supplies; a proxy or page policy of `no-referrer` would break those panels on such a deployment. A TLS-terminating proxy is unaffected, because the browser talks to the proxy over HTTPS. Requests authenticated only by a token are exempt, as above. The set of covered requests is an explicit, reviewed list kept as data next to the decision (`kFetchMetadataGuardedPaths` in `same_site_write_policy.hpp`), matched on the exact request path (the path, never a query flag, selects the gate); a best-effort source-text test is meant to fail when a handler that dispatches work or changes state is added without an entry (it is lexical and has stated blind spots), and the live-stack security test exercises one covered request. Refusals use the same `403` body, `csrf.denied` audit row (its `target_id` is `GET <path>` or `HEAD <path>`), counter and alerts as writes. Additional stated limits for these requests: fetch metadata does not tell a browser's own prefetch, prerender or link-preview of an address apart from a user action, so a request the same user's browser issues on its own initiative is admitted; a client that sends neither `Sec-Fetch-Site` nor `Origin`/`Referer` is refused; a request whose path is not on the list is not checked, and cookie-reachable `GET` requests outside the list remain there by decision. The audit `detail` text for a refusal of one of these requests still reads "browser write refused".
 
+## MFA step-up and the MCP tools
+
+A fresh MFA proof is asked only of a cookie session on the named high-risk REST routes (see [Authentication](authentication.md)). MCP tools apply no MFA step-up; the supervised tier and approval tickets are the control. The Guardian Baseline create and update tools (`create_guardian_baseline`, `update_guardian_baseline`) are an example: their REST routes ask a cookie session for a fresh proof, and the tools do not, although both write an `attempted` audit row first. A Baseline edit never changes what agents enforce, only a deploy does.
+
 ## HTTP Security Response Headers
 
 Yuzu sets six standard security response headers on every HTTP response from the server (dashboard, REST API, MCP, metrics, health probes, error pages). No configuration is required to enable them.
@@ -688,6 +692,54 @@ curl -s -X POST http://localhost:8080/api/v1/quarantine \
   -H "Content-Type: application/json" \
   -d '{"agent_id": "compromised-agent-id", "reason": "malware", "whitelist": "10.0.0.5"}'
 ```
+
+### Quarantining many devices at once
+
+The reconciler works through quarantine records one device at a time, so the time to contain a large
+group from records alone grows with its size and with the time of each database write. One
+`firewall.quarantine` command that names all the devices in `agent_ids` does not wait for it.
+
+Measured on 2026-12-17 with synthetic agents on one 16-core machine, while other commands were sent
+to the whole fleet:
+
+| How | Devices | Devices contained |
+|---|---|---|
+| One `firewall.quarantine` command | 1,000 | all in 0.2 s |
+| Quarantine records | 2,000 | half in 61 s, 90% in 119 s, all in 235 s |
+| Quarantine records, each database write delayed by 50 to 300 ms | 2,000 | 533 in 15 minutes |
+
+In an emergency, send the command first, then write a quarantine record for each device. The command
+needs an administrator or an approval. It calls its list **`exceptions`**, not `whitelist`, and takes
+two entries for each address, `<ip>/out` and `<ip>/in`. An unknown parameter such as `whitelist` is
+ignored without an error, and the devices are then contained without those addresses:
+
+```bash
+curl -s -X POST http://localhost:8080/api/command \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"plugin": "firewall", "action": "quarantine", "agent_ids": ["agent-1", "agent-2"],
+       "params": {"exceptions": "10.0.0.5/out,10.0.0.5/in"}}'
+```
+
+The record for each of these devices must then carry the matching whitelist, here `10.0.0.5`. If the two
+differ, the device keeps the exceptions of the command and the record is not confirmed. Try the
+command on one device before you send it to many. The record is still needed: without it the server does not contain the device again after
+it loses its containment, and does not block other commands to it. The answers to a large command are
+stored one after another, so check `firewall.quarantine_status` before you treat a device as not
+contained because its answer is missing. Until the server has stored the answers of the whole command, a
+further containment command to any device in it (a release, a changed exception, a status read) waits,
+for at most 225 s with 1,000 devices. These are synthetic agents that do not change a real
+firewall; on a real device, add the time of the firewall change itself.
+
+**Containment needs the database.** While the server cannot reach PostgreSQL it refuses a containment
+command, because it cannot check who may send it. In a test with the network to the database cut,
+`POST /api/command` answered after 21 s with `404` `destructive_no_visible_target` ("no reachable
+in-scope agent"). If you get that answer for devices that are connected, check the database first. Devices
+that are contained already are not released by an outage.
+
+A database that is frozen but still acknowledges network traffic is worse: the request gets no answer. In a
+test there was none after 60 s, and a server told to stop was still running after 180 s. The shipped systemd
+unit ends it after 210 s (`TimeoutStopSec`). Fail over or restart the database first.
 
 ### The whitelist (read this before quarantining a dual-stack host)
 
@@ -1230,7 +1282,7 @@ The alerts below belong to `--agent-reregistration-proof` (see [Upgrading: re-re
 
 ### YuzuAgentReregistrationWouldRefuse
 
-`audit` mode admitted a re-registration that `enforce` would refuse. For each `outcome` in `yuzu_register_reregistration_total{mode="audit"}`: `no_proof` (no certificate or token shown for a live-leaf id), `unattested_gateway` (a gateway that cannot witness certificates: set `witness_client_cert` on its agent listener; the gateway reads its configuration at boot), `revoked_identity`, `lookup_failed` (the CA store could not be read). Look at the `agent.reregistration_unproven` rows for the agent ids and addresses. Do not switch to `enforce` while real agents appear here.
+`audit` mode admitted a re-registration that `enforce` would refuse. For each `outcome` in `yuzu_register_reregistration_total{mode="audit"}`: `no_proof` (no certificate or token shown for a live-leaf id), `unattested_gateway` (a gateway that cannot witness certificates: set `witness_client_cert` on its agent listener; the gateway reads its configuration at boot), `revoked_identity`, `lookup_failed` (the CA store could not be read). Look at the `agent.reregistration_unproven` rows for the agent ids and addresses. Do not switch to `enforce` while real agents appear here. `certificate_resent` is not a refusal and does not block the switch: an agent lost its first answer and was sent its certificate again.
 
 ### YuzuAgentReregistrationUnattestedGateway
 

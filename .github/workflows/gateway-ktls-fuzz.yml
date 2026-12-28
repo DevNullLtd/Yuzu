@@ -1,0 +1,206 @@
+# Gateway kTLS handshake NIF — libFuzzer under ASan + UBSan (+ LSan).
+#
+# The agent listener's optional kernel-TLS path runs its TLS handshake in C
+# (gateway/apps/yuzu_gw/c_src/yuzu_gw_ktls_nif.c) on bytes from unauthenticated
+# peers. The harness in c_src/fuzz/ drives that core in two modes (raw records;
+# a real OpenSSL client with mutated records); scripts/ci/gateway-ktls-fuzz.sh
+# builds and runs both, and fails on any crash, leak, sanitizer report or
+# timeout, and on a hollow run (no runs, or a client run that never completed a
+# handshake).
+#
+# Why not ClusterFuzzLite (cflite-pr.yml / cflite-batch.yml): the NIF needs
+# OpenSSL 3 and a current <linux/tls.h>; the pinned OSS-Fuzz base-builder image
+# has neither (its build.sh notes "this container has no OpenSSL"). A plain
+# ubuntu-24.04 runner has both from apt.
+#
+# Triggers and budgets (seconds PER MODE; the two modes run concurrently):
+#   pull_request (dev, main) on the paths below ........ 240 s, regression net
+#   push to dev on the same paths ....................... 900 s
+#   schedule (nightly) .................................. 1800 s, ref dev
+#   workflow_dispatch ................................... input, default 900 s
+# `schedule` and `workflow_dispatch` only fire once THIS FILE is on the default
+# branch (main); until then the pull_request and push-to-dev legs are the only
+# live ones. The nightly leg checks out dev explicitly, not the default branch:
+# main lags dev and does not carry the NIF until a release.
+#
+# Corpus: kept between runs in the GHA cache (additive cache, a daily
+# time-bucket key, restore from the three named previous days only; see
+# .claude/skills/ci-cache/SKILL.md). Only non-PR runs save it, after the
+# script has merge-minimised it. A cold cache falls back to seedgen's seeds.
+#
+# This repository is public and the NIF parses unauthenticated bytes, so no
+# run publishes a reproducer or a crash location (SECURITY.md): nothing is
+# uploaded, the step log carries only each mode's statistics (no sanitizer
+# report), and the logs on the runner are redacted of input bytes. A failure
+# says only that fuzzing failed; reproduce locally with
+# scripts/ci/gateway-ktls-fuzz.sh (it prints the reports when run by hand).
+# That a failure exists (a red run, the issue below) stays public: accepted
+# risk, owner Nathan, 2026-12-06 (docs/ci-architecture.md).
+#
+# Not a required status check.
+
+name: Gateway kTLS fuzzing
+
+on:
+  pull_request:
+    branches: [dev, main]
+    # KEEP IN SYNC with the push paths below: everything the harness compiles
+    # (the NIF core is #included by ktls_fuzz.c), the script and this file.
+    paths:
+      - 'gateway/apps/yuzu_gw/c_src/yuzu_gw_ktls_nif.c'
+      - 'gateway/apps/yuzu_gw/c_src/fuzz/**'
+      - 'scripts/ci/gateway-ktls-fuzz.sh'
+      - '.github/workflows/gateway-ktls-fuzz.yml'
+  push:
+    branches: [dev]
+    paths:
+      - 'gateway/apps/yuzu_gw/c_src/yuzu_gw_ktls_nif.c'
+      - 'gateway/apps/yuzu_gw/c_src/fuzz/**'
+      - 'scripts/ci/gateway-ktls-fuzz.sh'
+      - '.github/workflows/gateway-ktls-fuzz.yml'
+  schedule:
+    - cron: '17 3 * * *'  # 03:17 UTC daily, clear of nightly.yml's 06:00
+  workflow_dispatch:
+    inputs:
+      seconds:
+        description: "Fuzzing seconds per mode (the two modes run concurrently)"
+        required: false
+        default: '900'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  fuzz:
+    name: Fuzz kTLS handshake NIF (ASan + UBSan)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # The nightly fuzzes dev (see the header); every other event its own ref.
+          ref: ${{ github.event_name == 'schedule' && 'dev' || '' }}
+
+      - name: Choose budget
+        id: budget
+        env:
+          EVENT: ${{ github.event_name }}
+          INPUT_SECONDS: ${{ inputs.seconds }}
+        run: |
+          set -euo pipefail
+          case "$EVENT" in
+            pull_request) s=240 ;;
+            schedule) s=1800 ;;
+            workflow_dispatch) s="${INPUT_SECONDS:-900}" ;;
+            *) s=900 ;;
+          esac
+          # The value reaches a script argument; accept 1..3000 only (job timeout is 60 min).
+          if ! [[ "$s" =~ ^[1-9][0-9]{0,3}$ ]] || [ "$s" -gt 3000 ]; then
+            echo "::error::seconds must be an integer 1..3000, got '$s'"
+            exit 1
+          fi
+          echo "seconds=$s" >> "$GITHUB_OUTPUT"
+          now=$(date -u +%s)
+          day=$(( now / 86400 ))
+          {
+            echo "day=$day"
+            echo "day1=$(( day - 1 ))"
+            echo "day2=$(( day - 2 ))"
+            echo "day3=$(( day - 3 ))"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Install toolchain
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends \
+            clang-18 llvm-18 libclang-rt-18-dev libssl-dev linux-libc-dev openssl pkg-config
+          clang-18 --version | head -n 1
+          openssl version
+
+      - name: Restore corpus
+        id: cache-corpus
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/ktls-fuzz/corpus
+          key: gateway-ktls-fuzz-corpus-v1-${{ steps.budget.outputs.day }}
+          # Named previous buckets only, never a bare prefix (ci-cache SKILL.md).
+          restore-keys: |
+            gateway-ktls-fuzz-corpus-v1-${{ steps.budget.outputs.day1 }}
+            gateway-ktls-fuzz-corpus-v1-${{ steps.budget.outputs.day2 }}
+            gateway-ktls-fuzz-corpus-v1-${{ steps.budget.outputs.day3 }}
+
+      - name: Fuzz
+        id: fuzz
+        env:
+          CC: clang-18
+          ASAN_SYMBOLIZER_PATH: /usr/lib/llvm-18/bin/llvm-symbolizer
+          SECONDS_PER_MODE: ${{ steps.budget.outputs.seconds }}
+          WORK: ${{ runner.temp }}/ktls-fuzz
+          # every run's logs are public: keep no reproducer in them (SECURITY.md)
+          KTLS_FUZZ_REDACT_INPUTS: '1'
+        run: scripts/ci/gateway-ktls-fuzz.sh "$SECONDS_PER_MODE" "$WORK"
+
+      - name: Save corpus
+        # Additive cache, minimised by the script only when the run passed, so
+        # save after a passing fuzz step only; PR runs never save (their entries
+        # would be PR-scoped and only crowd the quota). cache-hit skips a key
+        # that already exists (immutable).
+        if: >-
+          !cancelled() && steps.fuzz.outcome == 'success'
+          && github.event_name != 'pull_request'
+          && steps.cache-corpus.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/ktls-fuzz/corpus
+          key: ${{ steps.cache-corpus.outputs.cache-primary-key }}
+
+  # Nobody watches push and scheduled runs; a red one files (or comments on) a
+  # gateway-ktls-fuzz-broken issue. A human closes it after the fix.
+  alert:
+    name: "Open gateway-ktls-fuzz-broken on failure"
+    needs: [fuzz]
+    if: ${{ !cancelled() && failure() && github.event_name != 'pull_request' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      issues: write  # open or comment on the gateway-ktls-fuzz-broken issue
+    steps:
+      - name: Open or update gateway-ktls-fuzz-broken issue
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const label = 'gateway-ktls-fuzz-broken';
+            const runUrl = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
+            const body = [
+              `Gateway kTLS fuzzing (${context.eventName}) failed @ \`${context.sha.substring(0, 7)}\`.`,
+              ``,
+              `**Run:** ${runUrl}`,
+              ``,
+              `The run publishes no logs or inputs. Reproduce locally with scripts/ci/gateway-ktls-fuzz.sh;`,
+              `if it is a memory-safety finding, follow SECURITY.md, not this issue.`,
+              ``,
+              `(auto-posted by .github/workflows/gateway-ktls-fuzz.yml; close after the fix.)`,
+            ].join('\n');
+            const existing = await github.rest.issues.listForRepo({
+              owner: context.repo.owner, repo: context.repo.repo,
+              labels: label, state: 'open', per_page: 5,
+            });
+            if (existing.data.length > 0) {
+              await github.rest.issues.createComment({
+                owner: context.repo.owner, repo: context.repo.repo,
+                issue_number: existing.data[0].number, body,
+              });
+            } else {
+              await github.rest.issues.create({
+                owner: context.repo.owner, repo: context.repo.repo,
+                title: 'Gateway kTLS fuzzing failed', labels: [label], body,
+              });
+            }

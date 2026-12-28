@@ -119,6 +119,8 @@ inline constexpr McpStepUpPolicyEntry kMcpStepUpPolicy[] = {
     step_up_mcp_detail::pending("delete_guardian_rule",                 "DELETE", R"(/api/v1/guaranteed-state/rules/([A-Za-z0-9._\-]+))"),
     step_up_mcp_detail::pending("push_guardian_rules",                  "POST",   R"(/api/v1/guaranteed-state/push)"),
     step_up_mcp_detail::pending("create_guardian_rule",                 "POST",   R"(/api/v1/guaranteed-state/rules)"),
+    step_up_mcp_detail::pending("create_guardian_baseline",             "POST",   R"(/api/v1/guaranteed-state/baselines)"),
+    step_up_mcp_detail::pending("update_guardian_baseline",             "PUT",    R"(/api/v1/guaranteed-state/baselines/([^/]+))"),
     step_up_mcp_detail::pending("update_guardian_rule",                 "PUT",    R"(/api/v1/guaranteed-state/rules/([A-Za-z0-9._\-]+))"),
     // Infrastructure:Delete / Write
     step_up_mcp_detail::exempt ("delete_result_set",                    step_up_detail::kOperationalData,   "DELETE", R"(/api/v1/result-sets/(rs_[0-9a-f]+))"),
@@ -141,8 +143,8 @@ inline constexpr McpStepUpPolicyEntry kMcpStepUpPolicy[] = {
     step_up_mcp_detail::exempt ("save_definition_yaml",                 step_up_detail::kContentAuthoring,  "POST",   R"(/api/v1/instructions/yaml)"),
     step_up_mcp_detail::exempt ("update_definition",                    step_up_detail::kContentAuthoring,  "PUT",    R"(/api/v1/instructions/([^/]+))"),
     // InstructionSet:Delete / Write (#2146 batch C). delete_instruction_set is ticketed at the
-    // supervised tier; create_instruction_set is NOT (InstructionSet:Write is deliberately not
-    // gated, see mcp_policy.hpp).
+    // supervised tier, and so is create_instruction_set (every non-Read pair is, see
+    // mcp_policy.hpp); the step-up class here is a separate question from the ticket.
     step_up_mcp_detail::exempt ("create_instruction_set",               step_up_detail::kContentAuthoring,  "POST",   R"(/api/v1/instruction-sets)"),
     step_up_mcp_detail::exempt ("delete_instruction_set",               step_up_detail::kContentAuthoring,  "DELETE", R"(/api/v1/instruction-sets/([^/]+))"),
     // Inventory:Write
@@ -239,9 +241,10 @@ inline constexpr std::size_t kMcpPendingBaselineMax = 44;
 /// kRequired cannot be listed here and must be kExempt. Many baseline tools also have a kRequired
 /// twin; this list is not the only such group. The class of these entries needs a maintainer
 /// ruling once an MCP step-up consumer exists. Sorted, unique.
-inline constexpr std::array<std::string_view, 11> kMcpPendingBecauseRestTwinRequired = {
+inline constexpr std::array<std::string_view, 13> kMcpPendingBecauseRestTwinRequired = {
     "bump_device_removals_epoch",
     "cancel_outbound_request",
+    "create_guardian_baseline",
     "raise_guardian_policy_generation",
     "register_revocation_source",
     "remove_revocation_source",
@@ -250,6 +253,7 @@ inline constexpr std::array<std::string_view, 11> kMcpPendingBecauseRestTwinRequ
     "resolve_outbound_request",
     "set_runtime_config",
     "submit_outbound_request",
+    "update_guardian_baseline",
     "update_revocation_source",
 };
 

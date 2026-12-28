@@ -732,6 +732,7 @@ yuzu_server_core_lib = static_library(
     'src/agent_registry.cpp',
     'src/agent_service_impl.cpp',
     'src/gateway_service_impl.cpp',
+    'src/gateway_forward_executor.cpp', # batched, bounded, joined gateway command forwarding (one SendCommand per batch)
     'src/gateway_peer_cert.cpp', # gateway-upstream peer authorization: SPKI pin + EKU + validity facts
     'src/gateway_peer_pinset.cpp', # gateway-upstream peer authorization: boot-fixed pin set + loader
     'src/gateway_peer_guard.cpp', # gateway-upstream peer authorization: the guarded service wrapper
@@ -848,6 +849,8 @@ yuzu_server_core_lib = static_library(
     'src/management_group_store.cpp',
     'src/api_token_store.cpp',
     'src/token_issuance_gate.cpp', # pre-lock principal-state gate for API-token issuance
+    'src/service_minter_authority.cpp', # what a service-scoped token's minting account can do now
+    'src/exec_visible_facts.cpp', # the store reads behind a session's Execution:Execute visible set
     'src/engine_principal_store.cpp',
     'src/access_review_grant_owner.cpp',
     'src/collection_settings_orphan_owner.cpp', # #7274: ADR-0012 s3 owner reaping a deleted group's collection settings + history
@@ -881,6 +884,7 @@ yuzu_server_core_lib = static_library(
     'src/guardian_form_render.cpp',
     'src/guardian_model.cpp',
     'src/guardian_baseline_model.cpp', # pure shared Baseline read model (GuardianApi baseline reads)
+    'src/guardian_baseline_ops.cpp', # shared Baseline write sequences (create/update/deploy/delete); core only
     'src/guardian_api.cpp', # ADR-0031 WS-A4: the ninth per-family in-process API seam
     'src/dex_alert_router.cpp',
     'src/dex_blast_radius.cpp',
@@ -899,6 +903,7 @@ yuzu_server_core_lib = static_library(
     'src/mcp_tools_crypto.cpp',
     'src/mcp_tools_dex.cpp',
     'src/mcp_tools_outbound.cpp',
+    'src/mcp_tools_guardian_baseline.cpp',
     'src/mcp_transport.cpp',
     'src/compliance_model.cpp',
     'src/compliance_api.cpp', # ADR-0031 WS-A4: the third per-family in-process API seam

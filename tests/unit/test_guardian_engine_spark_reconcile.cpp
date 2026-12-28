@@ -22,6 +22,7 @@
 #include "guardian_health_heartbeat.hpp" // #5403: the pending-Disarm age / deadline-count emitters
 #include "guardian_detached_worker_role.hpp" // on_guardian_detached_worker_thread (#5766 E1: the send executor's role marker)
 #include "guardian_joined_thread_role.hpp" // GuardianJoinedThreadRole (death test below)
+#include "guardian_io_ceiling_heartbeat.hpp" // #10874: the dormancy check of its tags
 #include "guardian_io_executor.hpp" // GuardianIoExecutor::submit() (rung 9c R5.1 death test)
 #include "guardian_journal_heartbeat.hpp" // emit_guardian_journal_heartbeat_tags (aggregate inertness)
 #include "guardian_lifecycle_journal.hpp" // GuardianLifecycleJournal (for the _for_test fault seam)
@@ -6881,6 +6882,122 @@ TEST_CASE("#10432/#10476/#10475 valve spent by AGE through the engine: the push 
     yuzu::agent::collect_guardian_spark_health_tags(*r.f.engine, wire, std::chrono::steady_clock::now());
     REQUIRE(wire.count("yuzu.guardian_valve_forced_reapplies") == 1);
     CHECK(wire.at("yuzu.guardian_valve_forced_reapplies") == "1");
+}
+
+// #10476: the same age bound through the engine in the two other held states the ledger tests
+// name - a compensating wedge and a Recovered entry. (The retained hung wedge is the `[10475]`
+// test above.)
+TEST_CASE("#10476 valve spent by AGE through the engine while a compensating teardown is "
+          "outstanding: a push 300 s after the application opened (the server's capped cadence, "
+          "strictly past the bound) is a Reapply and an age force; the generation stays held",
+          "[spark][guardian][reconcile][5459][5459valve][10476]") {
+    using namespace std::chrono_literals;
+    using std::chrono::seconds;
+    // Declared BEFORE `r` so they outlive the engine's own threads, which read the clock.
+    std::chrono::steady_clock::time_point now{std::chrono::hours{1}};
+    std::mutex now_mu;
+    LateFailureRig5459 r;
+    r.f.engine->set_ack_clock_for_test([&] {
+        std::lock_guard lk(now_mu);
+        return now;
+    });
+    auto advance = [&](seconds d) {
+        std::lock_guard lk(now_mu);
+        now += d;
+    };
+    r.park_and_wedge();
+    r.suppressed_repushes(2); // nowhere near the count bound
+
+    // The late arm will SUCCEED but its adoption fails: the compensating disarm is parked.
+    r.runtime().set_drain_fault_point_for_test(12); // one-shot, self-clearing
+    r.f.mechanism->hang_next_unwatch_isolated();
+    r.f.mechanism->release_hang();
+    REQUIRE(r.f.mechanism->wait_entered_isolated_unwatch(30s));
+    REQUIRE(r.f.engine->oldest_outstanding_compensation_age_seconds().has_value());
+    r.require_generation_held();
+    CHECK(r.f.engine->valve_forced_reapplies() == 0);
+
+    advance(yuzu::agent::kWedgeSuppressMaxAge - seconds{1});
+    r.suppressed_repush(); // one second young: still a Suppress
+    CHECK(r.f.engine->valve_forced_reapplies() == 0);
+    const auto epoch_before = r.runtime().application_fence_for_test();
+
+    // STRICTLY past the bound (300 s is the server's capped push cadence): an age check narrowed
+    // to equality would Suppress here while still passing every exact-bound probe (#10476 review).
+    advance(seconds{31});
+    r.push(); // 300 s old: a forced Reapply
+    CHECK(r.runtime().application_fence_for_test().first == epoch_before.first + 1);
+    r.require_generation_held(); // forced, never acknowledged
+    CHECK(r.f.engine->valve_forced_reapplies() == 1);
+
+    r.f.mechanism->release_isolated_unwatch_hang(); // let the rig shut down cleanly
+}
+
+TEST_CASE("#10476 valve spent by AGE through the engine while a late success is Recovered "
+          "(adopted, no tick since): the push at and the push past the 270 s bound is a Reapply "
+          "and an age force (and acknowledges inline, #4415 skip, when the Service verdict is "
+          "known)",
+          "[spark][guardian][reconcile][5459][5459valve][10476]") {
+    using std::chrono::seconds;
+    // 0 s: the decisive push lands ON the bound. 30 s: strictly past it (300 s, the server's
+    // capped cadence). Each value re-runs the whole case with a fresh rig.
+    const auto over = GENERATE(seconds{0}, seconds{30});
+    std::chrono::steady_clock::time_point now{std::chrono::hours{1}};
+    std::mutex now_mu;
+    LateFailureRig5459 r;
+    r.f.engine->set_ack_clock_for_test([&] {
+        std::lock_guard lk(now_mu);
+        return now;
+    });
+    auto advance = [&](seconds d) {
+        std::lock_guard lk(now_mu);
+        now += d;
+    };
+    r.park_and_wedge();
+    r.suppressed_repushes(2); // the count budget is NOT spent: age is the binding bound
+
+    r.f.mechanism->release_hang();
+    r.await_late_result_landed();
+    REQUIRE(r.f.engine->spark_armed_rule_count() == 1);
+    r.require_generation_held();
+    CHECK(r.f.engine->valve_forced_reapplies() == 0);
+
+    advance(yuzu::agent::kWedgeSuppressMaxAge - seconds{1});
+    const auto epoch_before = r.runtime().application_fence_for_test();
+    // Recovered, one second young: still a Suppress. Not suppressed_repush(): that helper
+    // expects the hung claim and runs a tick, and a tick would record the recovery and ack.
+    r.push();
+    CHECK(r.runtime().application_fence_for_test() == epoch_before); // no new application
+    CHECK(r.f.engine->valve_forced_reapplies() == 0);
+    r.require_generation_held();
+
+    advance(seconds{1} + over);
+    // The age force itself does not depend on the host; only the inline acknowledgement does
+    // (#4415 skips a HEALTHY rule, and this Service rule reads Unknown on a host with no system
+    // bus, where it is rebuilt instead). So the host-independent assertions always run and the
+    // skip-dependent ones run only when the verdict is known. Never SKIP the whole case.
+    auto& rt = r.runtime();     // once, outside the poll
+    bool verdict_known = false; // read ONCE, from the status the poll accepted
+    REQUIRE(yuzu::test::spin_until(
+        [&] {
+            const auto st = rt.status_for_rule("r1");
+            if (!st.has_value() || !(st->last_compliant.has_value() || st->in_unknown))
+                return false;
+            verdict_known = !st->in_unknown;
+            return true;
+        },
+        std::chrono::seconds(30)));
+    r.push(); // at (or past) the bound: a forced Reapply, a fresh application
+    CHECK(r.runtime().application_fence_for_test().first == epoch_before.first + 1);
+    CHECK(r.f.engine->valve_forced_reapplies() == 1);
+    if (verdict_known) {
+        const auto s = r.f.engine->arm_stats();
+        REQUIRE(s.has_value());
+        CHECK(s->failed == 0);
+        CHECK(s->pending == 0);
+        CHECK(r.f.engine->policy_generation() == kHeldGeneration5459); // acknowledged on the push
+        r.check_live_correct_subscription(/*expected_watch_calls=*/1); // the ORIGINAL arm, kept
+    }
 }
 
 // FU-10 (AC-16, a flip precondition). The per-type mechanism lock is why a Service-type sibling
@@ -14025,4 +14142,27 @@ TEST_CASE("#5766 E1: the production journaled_send runs on the role-marked worke
 
     engine.stop();
     spark_engine.stop();
+}
+
+TEST_CASE("#10874 live (prefer_spark=false, spark wired): a legacy apply ships none of the "
+          "disarm or capacity-refusal tags",
+          "[spark][guardian][reconcile][claim][10874]") {
+    BootRig5513 r;
+    r.construct(/*prefer_spark=*/false, /*with_spark=*/true);
+    r.wire();
+    REQUIRE(r.engine->start_local().has_value());
+    r.push_ok({make_service_rule("r1")}, 1);
+    r.push_ok({make_service_rule("r2")}, 2); // a full_sync that drops r1 (a disarm, in legacy)
+    r.quiesce(); // a spark arm would be admitted, watched and committed by now
+    CHECK(r.mechanism->watch_call_count() == 0); // spark never claimed either rule
+    CHECK(r.engine->spark_armed_rule_count() == 0);
+    std::map<std::string, std::string> tags;
+    yuzu::agent::emit_guardian_health_heartbeat_tags(tags, r.engine->spark_claim_health_stats());
+    yuzu::agent::emit_guardian_io_ceiling_heartbeat_tags(
+        tags, r.engine->io_ceiling_rejections(), r.engine->io_arm_capacity_refusals(),
+        r.engine->io_disarm_capacity_refusals());
+    CHECK(tags.count("yuzu.guardian_disarms_retained") == 0);
+    CHECK(tags.count("yuzu.guardian_arms_expired_behind_retained_disarm") == 0);
+    for (const auto& [key, value] : tags)
+        CHECK(key.find("_rejected_capacity") == std::string::npos);
 }

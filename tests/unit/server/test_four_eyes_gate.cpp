@@ -12,7 +12,7 @@
  * provenances; the plain system caller is `system = true`. A refusal here means nothing is sent.
  *
  * The in-scope set is DERIVED from the rows (`requires_second_person`), and the test then checks
- * the derivation against the plan's figures (49 operator-reachable rows, 3 exempt system-reserved
+ * the derivation against the plan's figures (50 operator-reachable rows, 3 exempt system-reserved
  * rows), so a catalogue change shows up as a count change with the rows listed, never silently.
  */
 
@@ -113,7 +113,7 @@ TEST_CASE("four-eyes: the in-scope set derived from the catalogue matches the pl
         if (yuzu::protective::is_firewall_control_plugin(row.plugin, row.action))
             ++firewall_in_scope;
     }
-    CHECK(operator_reachable == 49);
+    CHECK(operator_reachable == 50);
     CHECK(exempt == 3);
     CHECK(firewall_in_scope == 3);
     CHECK(exempt_names ==
@@ -169,7 +169,7 @@ TEST_CASE("four-eyes: while enforcing every in-scope row is refused for every ca
             }
         }
     }
-    CHECK(checked == 2 * 49 * all_callers().size());
+    CHECK(checked == 2 * 50 * all_callers().size());
 }
 
 TEST_CASE("four-eyes: not enforcing, every row and caller gets exactly today's answer",
@@ -312,7 +312,7 @@ TEST_CASE("four-eyes: RBAC is judged first, so an operator without the grant get
             }
         }
     }
-    CHECK(checked == 2 * 49 * 2);
+    CHECK(checked == 2 * 50 * 2);
 }
 
 TEST_CASE("four-eyes: a gated read (file_search.search) answers as today, continuation included",

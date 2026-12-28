@@ -18,6 +18,7 @@
 #include <cstdint>
 #include <cstring>
 #include <functional>
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -44,6 +45,10 @@
 #include <string>
 
 #include <unistd.h>
+
+#include <proc_visibility.hpp> // ProcVisibility (agents/shared)
+
+#include "open_descriptor_proc_visibility.hpp" // detail::own_proc_visibility
 #endif
 
 namespace yuzu::agent {
@@ -173,9 +178,10 @@ sh::WinHandleFacts read_handle_facts(const std::uint32_t pid) {
     return facts;
 }
 
-sh::ProcessDetailList read_all(const std::function<bool()>& out_of_time) {
+sh::ProcessDetailList read_all(std::optional<std::uint32_t> only,
+                               const std::function<bool()>& out_of_time) {
     return sh::assemble_windows_list(sh::fetch_process_snapshot(), out_of_time,
-                                     read_handle_facts);
+                                     read_handle_facts, only);
 }
 
 #elif defined(__APPLE__)
@@ -297,14 +303,18 @@ sh::MacProcSource bind_libproc(std::vector<proc_fdinfo>& descriptors) {
     return source;
 }
 
-sh::ProcessDetailList read_all(const std::function<bool()>& out_of_time) {
-    // One call, no size probe: a full buffer is then exactly the row cap.
-    std::vector<int> pids(sh::kMaxProcessDetailRows + 1);
+sh::ProcessDetailList read_all(std::optional<std::uint32_t> only,
+                               const std::function<bool()>& out_of_time) {
+    // One call, no size probe: a full buffer is then exactly the row cap. A named pid is not looked
+    // up in the list: the row read answers for it (ESRCH is no row, EPERM a refused one).
+    std::vector<int> pids(only ? 0 : sh::kMaxProcessDetailRows + 1);
     errno = 0;
     const int returned =
-        ::proc_listallpids(pids.data(), static_cast<int>(pids.size() * sizeof(int)));
+        only ? 0
+             : ::proc_listallpids(pids.data(), static_cast<int>(pids.size() * sizeof(int)));
     const sh::PidEnumeration listed =
-        sh::settle_mac_pid_list(returned, errno, pids, sh::kMaxProcessDetailRows);
+        only ? sh::single_pid_enumeration(*only)
+             : sh::settle_mac_pid_list(returned, errno, pids, sh::kMaxProcessDetailRows);
 
     mach_timebase_info_data_t timebase{};
     ::mach_timebase_info(&timebase);
@@ -326,7 +336,8 @@ sh::ProcessDetailList read_all(const std::function<bool()>& out_of_time) {
 
 #else // Linux
 
-sh::ProcessDetailList read_all(const std::function<bool()>& out_of_time) {
+sh::ProcessDetailList read_all(std::optional<std::uint32_t> only,
+                               const std::function<bool()>& out_of_time) {
     const sh::DirOpen proc = sh::open_dir_no_follow("/proc");
     if (!proc.opened()) {
         sh::ProcessDetailList failed;
@@ -334,8 +345,9 @@ sh::ProcessDetailList read_all(const std::function<bool()>& out_of_time) {
         failed.list_error = proc.err;
         return failed;
     }
-    const sh::PidEnumeration listed =
-        sh::enumerate_proc_pids(proc.dir.get(), sh::kMaxProcessDetailRows);
+    const sh::PidEnumeration listed = only ? sh::single_pid_enumeration(*only)
+                                           : sh::enumerate_proc_pids(proc.dir.get(),
+                                                                     sh::kMaxProcessDetailRows);
 
     sh::LinuxHostFacts host;
     host.clk_tck = ::sysconf(_SC_CLK_TCK);
@@ -351,8 +363,14 @@ sh::ProcessDetailList read_all(const std::function<bool()>& out_of_time) {
             // Everything below is read through this one descriptor, so a recycled pid cannot mix in.
             const sh::DirOpen dir =
                 sh::open_dir_no_follow_at(proc.dir.fd(), std::to_string(pid).c_str());
-            if (!dir.opened())
-                return sh::settle_unidentified(pid, sh::linux_errno_cause(dir.err), row, tally);
+            if (!dir.opened()) {
+                const sh::FieldCause cause = sh::linux_errno_cause(dir.err);
+                // A pid that is gone is believed only where /proc hides nothing from this account.
+                const bool may_hide = only && cause == sh::FieldCause::exited &&
+                                      detail::own_proc_visibility(proc.dir.fd()) !=
+                                          sh::ProcVisibility::visible;
+                return sh::settle_named_pid_open(pid, cause, may_hide, row, tally);
+            }
             return sh::assemble_linux_row(pid, sh::bind_proc_dir(dir.dir.fd(), out_of_time), host,
                                           row, tally);
         });
@@ -380,12 +398,13 @@ ProcessDetailRead run(std::chrono::milliseconds deadline,
 
 } // namespace
 
-ProcessDetailRead read_process_details(std::chrono::milliseconds deadline) {
+ProcessDetailRead read_process_details(std::optional<std::uint32_t> pid,
+                                       std::chrono::milliseconds deadline) {
     // Read on the calling thread, so the wait for the slot counts against the budget as it does
-    // against the deadline. The worker captures both values: it can outlive this frame.
+    // against the deadline. The worker captures the values: it can outlive this frame.
     const auto started = std::chrono::steady_clock::now();
-    return run(deadline, [started, deadline] {
-        return read_all([started, deadline] {
+    return run(deadline, [pid, started, deadline] {
+        return read_all(pid, [started, deadline] {
             return sh::time_budget_spent(started, deadline, std::chrono::steady_clock::now());
         });
     });

@@ -94,6 +94,13 @@ bool corewlan_current_connection(WifiConnection& out) {
 
         if (out.associated) {
             out.rssi = static_cast<int>(iface.rssiValue);
+            // Optional: its own handler, so a throw leaves the association already read and
+            // renders the cell "-" instead of reaching the outer "Not connected" reset.
+            @try {
+                out.noise = static_cast<int>(iface.noiseMeasurement);
+            } @catch (NSException*) {
+                out.noise = 0;
+            }
             out.security = security_to_string(iface.security);
 
             // Treat the SSID as available only if we actually decoded a
