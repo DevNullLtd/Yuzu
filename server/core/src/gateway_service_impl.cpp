@@ -780,7 +780,7 @@ grpc::Status GatewayUpstreamServiceImpl::ProxyRegister(grpc::ServerContext* cont
                 .cert_proves_identity = cert_proves,
                 .token_presented = !request->enrollment_token().empty(),
                 .transport_can_prove = attests},
-            metrics_,
+            request->csr_pem(), metrics_,
             yuzu::server::make_reregistration_audit_sink(
                 audit_store_, "gateway_proxy", info.agent_id(), agent_source_ip,
                 [&](std::string& d) { append_origin_detail(d); /* #1064 */ },
@@ -823,6 +823,10 @@ grpc::Status GatewayUpstreamServiceImpl::ProxyRegister(grpc::ServerContext* cont
             const auto verdict = run_reregistration_gate();
             if (verdict.route == yuzu::server::ReregistrationVerdict::Route::Refuse)
                 return *verdict.refusal;
+            if (verdict.route == yuzu::server::ReregistrationVerdict::Route::Resend) {
+                yuzu::server::answer_with_recorded_leaf(*response, verdict);
+                return grpc::Status::OK;
+            }
             if (verdict.route == yuzu::server::ReregistrationVerdict::Route::TokenReenrol)
                 reenrol_via_token = true; // fall through to the token block
             else
@@ -834,6 +838,10 @@ grpc::Status GatewayUpstreamServiceImpl::ProxyRegister(grpc::ServerContext* cont
             const auto verdict = run_reregistration_gate();
             if (verdict.route == yuzu::server::ReregistrationVerdict::Route::Refuse)
                 return *verdict.refusal;
+            if (verdict.route == yuzu::server::ReregistrationVerdict::Route::Resend) {
+                yuzu::server::answer_with_recorded_leaf(*response, verdict);
+                return grpc::Status::OK;
+            }
             if (verdict.route == yuzu::server::ReregistrationVerdict::Route::TokenReenrol)
                 reenrol_via_token = true;
         }
