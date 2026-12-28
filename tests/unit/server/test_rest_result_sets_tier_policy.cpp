@@ -269,12 +269,9 @@ TEST_CASE("REST /api/v1/result-sets: a supervised-tier bearer DELETE-ing its "
     CHECK(row->has_value());
 }
 
-TEST_CASE("REST /api/v1/result-sets: a supervised-tier bearer's create/pin "
-          "SUCCEEDS end-to-end (Infrastructure:Write is on tier_allows()'s "
-          "supervised path and is never approval-gated) — the one tiered "
-          "case that legitimately passes through to the store; the fragment "
-          "twin (test_result_set_routes.cpp) already pins this, this file "
-          "did not (Gate 4 happy-path finding, #5047 governance fix round)",
+TEST_CASE("REST /api/v1/result-sets: a supervised-tier bearer's create/pin are approval-gated "
+          "on the REST transport (403 naming the MCP tools), and the store is never touched; the "
+          "fragment twin (test_result_set_routes.cpp) pins the same",
           "[pg][result_set][tier_policy][security]") {
     YUZU_REQUIRE_PG_DB_TPL(db, tier_policy_result_set_tpl);
     PgPool pool{{.conninfo = db.dsn(), .size = 2}};
@@ -283,17 +280,27 @@ TEST_CASE("REST /api/v1/result-sets: a supervised-tier bearer's create/pin "
     h.session_mcp_tier = "supervised";
     int status = 0;
     auto created = h.post("/api/v1/result-sets", R"({"name":"t"})", status);
-    REQUIRE(status == 201);
-    const std::string id = created["data"]["id"].get<std::string>();
+    CHECK(status == 403);
+    CHECK(created.dump().find("approval") != std::string::npos);
+    // (This harness's gate writes the refusal body; the remediation text that names the real
+    // tools is pinned in test_auth_routes.cpp against the production gate.)
 
+    // A set made by the owner's own untiered session: pin by the supervised bearer is refused too.
+    h.session_mcp_tier.clear();
+    int made_status = 0;
+    auto made = h.post("/api/v1/result-sets", R"({"name":"t"})", made_status);
+    REQUIRE(made_status == 201);
+    const std::string id = made["data"]["id"].get<std::string>();
+
+    h.session_mcp_tier = "supervised";
     int pin_status = 0;
     h.post_raw("/api/v1/result-sets/" + id + "/pin", "", pin_status);
-    CHECK(pin_status == 200);
+    CHECK(pin_status == 403);
 
     auto row = h.store->get(id);
     REQUIRE(row.has_value());
     REQUIRE(row->has_value());
-    CHECK((*row)->pinned);
+    CHECK_FALSE((*row)->pinned);
 }
 
 TEST_CASE("REST /api/v1/result-sets: an operator-tier bearer create/pin on "
@@ -424,4 +431,30 @@ TEST_CASE("REST /api/v1/result-sets: an unwired tier_policy_fn fails CLOSED "
     int status2 = 0;
     h2.post_raw("/api/v1/result-sets", R"({"name":"t"})", status2);
     CHECK(status2 == 201);
+}
+
+TEST_CASE("REST /api/v1/result-sets/from-inventory-query: every tiered token meets "
+          "Inventory:Write like the MCP twin, and an untiered caller's gate is unchanged",
+          "[pg][result_set][tier_policy][security]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, tier_policy_result_set_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 2}};
+    Harness h(pool);
+    int status = 0;
+    for (const char* tier : {"supervised", "operator", "readonly"}) {
+        INFO(tier);
+        h.session_mcp_tier = tier;
+        h.last_tier_securable.clear();
+        h.post_raw("/api/v1/result-sets/from-inventory-query", "{}", status);
+        CHECK(status == 403);
+        CHECK(h.last_tier_securable == "Inventory");
+        CHECK(h.last_tier_operation == "Write");
+    }
+
+    // An untiered caller never reaches the tier check: the route's own read gate answers (unwired
+    // here, so 503).
+    h.session_mcp_tier.clear();
+    h.tier_policy_fn_called = false;
+    h.post_raw("/api/v1/result-sets/from-inventory-query", "{}", status);
+    CHECK_FALSE(h.tier_policy_fn_called);
+    CHECK(status == 503);
 }
