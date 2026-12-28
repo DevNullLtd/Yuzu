@@ -686,6 +686,8 @@ inline void add_bounded_gap(std::vector<fsr::Gap>& gaps, std::size_t& dropped, s
 /// Runs one slice of the search `req` over `b`. Never throws and never blocks past the slice time plus
 /// grace (plus the measuring window when there is a load check, and the header read limit when the query
 /// carries a filter): a worker that does not return is abandoned and recorded.
+/// The mount read and the plan of step 4 run before the worker, on the calling thread, and are outside that bound:
+/// their limits are the mount read's own, the plan's kept-mount cap and overlay step limit, and the stop flag.
 [[nodiscard]] inline SliceResult run_slice(const Request& req, Boundaries& b) {
     using driver_detail::WorkInput;
     SliceResult out;
