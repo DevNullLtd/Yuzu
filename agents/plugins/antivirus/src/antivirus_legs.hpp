@@ -33,6 +33,7 @@
 #include <chrono>
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <optional>
 #include <span>
 #include <string>
@@ -85,6 +86,12 @@ inline constexpr const char* kMrtAppInfoPlist =
 inline constexpr std::string_view kTokenProductsTruncated = "antivirus:products_truncated";
 inline constexpr std::string_view kTokenBundleUnreadable = "xprotect:bundle_unreadable";
 inline constexpr const char* kTokenProbeFailed = "antivirus:probe_failed";
+inline constexpr const char* kTokenSecurityCenterUnavailable =
+    "antivirus:securitycenter2_unavailable";
+inline constexpr const char* kTokenSecurityCenterTruncated = "antivirus:securitycenter2_truncated";
+inline constexpr const char* kTokenDefenderUnavailable =
+    "antivirus:defender_namespace_unavailable";
+inline constexpr const char* kTokenNoStatusInstance = "defender:no_status_instance";
 
 namespace detail {
 
@@ -322,6 +329,46 @@ inline void probe_vendors(Tools& tools, std::span<const Probe> table,
             a.rows.push_back(std::string(key) + "|" + v);
     if (const auto failure = tools.failure())
         detail::constrain(a, *failure);
+    return a;
+}
+
+/// The rows of a WMI query, one map per instance.
+using WmiRows = std::vector<std::map<std::string, std::string>>;
+
+/// Windows `antivirus.products` from the Security Center query. A failed query is UNAVAILABLE (the
+/// namespace is absent on server SKUs), never a fabricated "0 products"; a truncated one is
+/// OK/PARTIAL with the rows it holds; otherwise one product per row.
+[[nodiscard]] inline Answer wsc_products_answer(bool query_failed, bool truncated,
+                                                const WmiRows& rows) {
+    std::optional<yuzu::agent::RunnerFailureStatus> failure;
+    if (query_failed)
+        failure = yuzu::agent::RunnerFailureStatus{YUZU_RESULT_STATUS_UNAVAILABLE,
+                                                   YUZU_RESULT_COMPLETENESS_PARTIAL,
+                                                   kTokenSecurityCenterUnavailable};
+    else if (truncated)
+        failure = yuzu::agent::RunnerFailureStatus{YUZU_RESULT_STATUS_OK,
+                                                   YUZU_RESULT_COMPLETENESS_PARTIAL,
+                                                   kTokenSecurityCenterTruncated};
+    return products_answer(wsc_products(rows), failure, {});
+}
+
+/// Windows `antivirus.status` from the Defender query. A failed query is UNAVAILABLE (the namespace
+/// is absent when Defender is not the active engine, and the helper does not tell that from a
+/// broken query); a namespace with no status instance is `constrained`; otherwise the schema row
+/// from the first instance, then its detail lines.
+[[nodiscard]] inline Answer defender_status_answer(bool query_failed, const WmiRows& rows) {
+    Answer a;
+    if (query_failed) {
+        detail::constrain(a, {YUZU_RESULT_STATUS_UNAVAILABLE, YUZU_RESULT_COMPLETENESS_PARTIAL,
+                              kTokenDefenderUnavailable});
+    } else if (rows.empty()) {
+        a.level = yuzu::shared::StatusLevel::constrained;
+        a.token = kTokenNoStatusInstance;
+    } else {
+        a.rows.push_back(defender_av_status_row(rows.front()));
+        for (auto& line : render_defender_status(rows.front()))
+            a.rows.push_back(std::move(line));
+    }
     return a;
 }
 
