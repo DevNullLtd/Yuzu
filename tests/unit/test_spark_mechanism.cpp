@@ -36159,7 +36159,11 @@ TEST_CASE("Registry chain (real mechanism): a fire-converted event verification 
 // the event verification strikes: it is counted as unverifiable, its chain is installed (it
 // attempted one), and the debt stays owed with no resync staged (the floor is 1.5 s so the case can
 // see it). The next event verification decides and settles, and it launches no sooner than one
-// floor after the struck one (the worker stamps).
+// floor after the struck one. That deciding verification is either by path (its worker stamps) or,
+// since #9604, a held check (the strike's install cleared the bar): a held check never calls the
+// probe hook, so it leaves no stamp, and it settles the debt whenever a chain node fired since the
+// install (for example a change under the shared HKCU\Software node). So the floor is asserted on
+// the clock on both paths; the stamps are asserted only when it went by path.
 // Mutation pinned: M5 (debt settled on a strike), and a strike that installs nothing.
 TEST_CASE("Registry chain (real mechanism): a struck event verification installs its chain and "
           "leaves the debt owed, one attempt per floor (#7877 R3 A-6b, W18)",
@@ -36180,6 +36184,8 @@ TEST_CASE("Registry chain (real mechanism): a struck event verification installs
     const auto c0 = h.counters();
     // Two blind held reads: the held check's, which falls through, and the by-path verification's.
     names.push(rig.path, /*held=*/true, nt_status(kNtUnsuccessful), 2);
+    // Before the change that starts the struck verification, so it is never later than that launch.
+    const auto signalled_at = std::chrono::steady_clock::now();
     REQUIRE(rig.add_sibling("Sib"));
     REQUIRE(eventually([&] { return h.counters().chain_verify_unverifiable >= 1; }, kDeafBound));
     REQUIRE(eventually([&] { return h.counters().verify_name_undecided >= 1; }, kDeafBound));
@@ -36192,12 +36198,22 @@ TEST_CASE("Registry chain (real mechanism): a struck event verification installs
         CHECK(c.chain_nodes_live == ChainRig::kNodes);
         CHECK(faulted_events(h) == 0); // one strike is not a fault
     }
+    const auto held_same0 = h.counters().chain_held_same;
     REQUIRE(eventually([&] { return h.counters().chain_debt_owed_now == 0; }, 20s));
+    const auto settled_at = std::chrono::steady_clock::now();
     CHECK(h.counters().chain_same_resync >= c0.chain_same_resync + 1);
-    // One attempt per floor: the stamps are [establishment, struck, deciding].
+    // One attempt per floor, whichever way the deciding verification ran: it launches no sooner
+    // than one floor (1.5 s) after the struck one, which launched after signalled_at.
+    CHECK(settled_at - signalled_at >= 1400ms);
     const auto starts = stamps.starts();
-    REQUIRE(starts.size() >= 3);
-    CHECK(starts[2] - starts[1] >= 1400ms);
+    if (h.counters().chain_held_same > held_same0) {
+        // The deciding verification was a held check (#9604): no stamp. Establishment and struck.
+        CHECK(starts.size() >= 2);
+    } else {
+        // By path: the stamps are [establishment, struck, deciding].
+        REQUIRE(starts.size() >= 3);
+        CHECK(starts[2] - starts[1] >= 1400ms);
+    }
     names.clear();
     h.engine.stop();
 }
