@@ -49,6 +49,7 @@ using namespace yuzu::server;
 using yuzu::server::pg::PgPool;
 using yuzu::server::detail::create_t_server_logger;
 using yuzu::server::detail::guardian_event_store_buckets;
+using yuzu::server::detail::GuardianIngestOutcome;
 using yuzu::server::detail::ingest_guardian_response;
 using yuzu::server::detail::kGuardianEventStoreDurationMetric;
 using yuzu::server::detail::set_t_server_construction_fault_for_test;
@@ -1264,4 +1265,108 @@ TEST_CASE("guardian census decision: the label set is the closed ten, NULL is le
         CHECK(text.find(std::string(yuzu::server::detail::kGuardianCensusPairDecisionsMetric) +
                         "{decision=\"" + label + "\"} 0\n") != std::string::npos);
     }
+}
+
+
+TEST_CASE("guardian ingest: the returned outcome, one case per class of frame",
+          "[pg][guardian][ingest][outcome]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, guardian_pg_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GuaranteedStateStore store(pool);
+    yuzu::MetricsRegistry metrics;
+    yuzu::server::detail::preseed_guardian_events_rejected_metric(metrics);
+    const auto rejected = [&](const char* reason) {
+        return metrics.counter(yuzu::server::detail::kGuardianEventsRejectedMetric,
+                               {{"reason", reason}})
+            .value();
+    };
+    const auto ingest = [&](const std::string& agent, const apb::CommandResponse& r) {
+        return ingest_guardian_response(store, agent, r, nullptr, nullptr, &metrics);
+    };
+
+    // Stored, then the same frame again (Redelivered), then another agent with the same event id
+    // and different fields (Conflict).
+    const auto obs = make_observation("__observation__-1", "svc.exe");
+    CHECK(ingest("agent-A", obs) == GuardianIngestOutcome::Stored);
+    CHECK(ingest("agent-A", obs) == GuardianIngestOutcome::Redelivered);
+    CHECK(ingest("agent-B", obs) == GuardianIngestOutcome::Conflict);
+    CHECK(store.events_dropped_total() == 1); // the collision counts once per call
+
+    // Refused: a permanent store failure (embedded NUL), counted on its own series and NOT on
+    // the ingest-error counter; an unparseable payload; an empty rule id.
+    CHECK(ingest("agent-A", make_error_event("evt-nul")) == GuardianIngestOutcome::Refused);
+    CHECK(rejected("permanent_store_error") == 1.0);
+    CHECK(store.events_ingest_errors_total() == 0);
+    apb::CommandResponse malformed;
+    malformed.set_action("event");
+    malformed.set_payload(std::string("\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff", 11));
+    CHECK(ingest("agent-A", malformed) == GuardianIngestOutcome::Refused);
+    CHECK(rejected("unparseable") == 1.0);
+    CHECK(ingest("agent-A", make_rule_event("e-empty", "")) == GuardianIngestOutcome::Refused);
+    CHECK(rejected("empty_rule_id") == 1.0);
+
+    // Ignored: an action other than "event".
+    apb::CommandResponse status_action;
+    status_action.set_action("status");
+    CHECK(ingest("agent-A", status_action) == GuardianIngestOutcome::Ignored);
+    CHECK(rejected("not_event_action") == 1.0);
+    CHECK(rejected("permanent_store_error") == 1.0); // unchanged by the others
+}
+
+TEST_CASE("guardian ingest: a store fault is StoreFault, counted per attempt, and the retry stores once",
+          "[pg][guardian][ingest][outcome][retry]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, guardian_pg_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GuaranteedStateStore store(pool);
+    yuzu::MetricsRegistry metrics;
+    yuzu::server::detail::warm_create_guardian_event_store_metric(metrics);
+    const auto resp = make_rule_event("e-fault", "rule-fault");
+
+    std::atomic<int> reached{0};
+    store.set_pre_commit_hook_for_test([&](void* conn) {
+        reached.fetch_add(1);
+        const yuzu::server::pg::PgResult aborted{PQexec(static_cast<PGconn*>(conn), "SELECT 1/0")};
+    });
+    CHECK(ingest_guardian_response(store, "agent-A", resp, nullptr, nullptr, &metrics) ==
+          GuardianIngestOutcome::StoreFault);
+    CHECK(ingest_guardian_response(store, "agent-A", resp, nullptr, nullptr, &metrics) ==
+          GuardianIngestOutcome::StoreFault);
+    REQUIRE(reached.load() == 2); // both attempts took the abort path
+    // Per ATTEMPT: two sends of one report, two errors, two samples on the error series.
+    CHECK(store.events_ingest_errors_total() == 2);
+    CHECK(metrics.histogram(kGuardianEventStoreDurationMetric, {{"status", "error"}})
+              .snapshot()
+              .count == 2);
+    CHECK(store.event_count() == 0);
+
+    // The cause is gone: the same frame stores once, and a further send is a redelivery.
+    store.set_pre_commit_hook_for_test(nullptr);
+    CHECK(ingest_guardian_response(store, "agent-A", resp, nullptr, nullptr, &metrics) ==
+          GuardianIngestOutcome::Stored);
+    CHECK(ingest_guardian_response(store, "agent-A", resp, nullptr, nullptr, &metrics) ==
+          GuardianIngestOutcome::Redelivered);
+    CHECK(store.event_count() == 1);
+    CHECK(store.events_written_total() == 1); // written exactly once across all four sends
+    CHECK(store.events_redelivered_total() == 1);
+}
+
+TEST_CASE("guardian ingest: a pool wait that times out is StoreFault",
+          "[pg][guardian][ingest][outcome][pool]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, guardian_pg_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 1}};
+    GuaranteedStateStore store(pool);
+    REQUIRE(store.is_open());
+    // The only connection is held, so the rule-store read waits its own lease (2000 ms, fail-soft)
+    // BEFORE the insert's 500 ms wait: about 2.5 s in all.
+    auto held = pool.acquire();
+    REQUIRE(held);
+    REQUIRE(pool.in_use() == 1); // the lease is held: the wait below is the pool's
+    const auto t0 = std::chrono::steady_clock::now();
+    const auto out = ingest_guardian_response(store, "agent-A",
+                                              make_rule_event("e-pool", "rule-pool"));
+    const auto waited = std::chrono::steady_clock::now() - t0;
+    CHECK(out == GuardianIngestOutcome::StoreFault);
+    CHECK(waited >= std::chrono::milliseconds(400));
+    CHECK(waited < std::chrono::seconds(10));
+    CHECK(store.events_ingest_errors_total() == 1);
 }

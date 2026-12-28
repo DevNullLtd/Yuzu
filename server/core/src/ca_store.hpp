@@ -54,6 +54,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace yuzu::server::pg {
@@ -427,6 +428,18 @@ public:
     /// post-issuance supersession sweep. Same read-failure contract as `agent_leaf_state`.
     [[nodiscard]] std::expected<std::vector<std::string>, std::string>
     live_agent_serials(const std::string& agent_id);
+
+    /// The certificates (PEM, newest first, at most 8) of the ACTIVE, unexpired agent leaves of
+    /// `agent_id`. For an agent that repeats a Register whose answer it never received. Same
+    /// read-failure contract as `agent_leaf_state`.
+    [[nodiscard]] std::expected<std::vector<std::string>, std::string>
+    live_agent_leaf_pems(const std::string& agent_id);
+
+    /// The (certificate, issuing chain) of the live leaf of `agent_id` whose private key signed
+    /// `csr_pem`; nullopt when there is none. The chain is the one the signer returns (root, then
+    /// its own chain). The error is a failed read: the caller must treat it as no match.
+    [[nodiscard]] std::expected<std::optional<std::pair<std::string, std::string>>, std::string>
+    recorded_leaf_for_csr(const std::string& csr_pem, const std::string& agent_id);
 
     /// WP01 (D4 / UP-1): in ONE transaction under a per-agent advisory lock, revoke (reason
     /// `kRevokeReasonReenrolled`) every ACTIVE, unexpired agent leaf of `agent_id` that is OLDER

@@ -45,6 +45,18 @@ constexpr const char* kStoreName = "response_store";
 constexpr std::chrono::milliseconds kReadTimeout{2000};
 constexpr std::chrono::milliseconds kWriteTimeout{4000};
 constexpr std::chrono::milliseconds kIngestTimeout{500};
+// A store or finalize that could not get a connection within kIngestTimeout tries again, up to
+// this many acquires in all (2026-12-12 load test: at --postgres-pool-size=16 a fleet-wide answer
+// lost 359 of 1,000 frames to `acquire timed out`). Retrying is safe ONLY because nothing was
+// sent: the retry is taken only when the transaction never began (`reached_txn` false, or no
+// lease), never after a statement ran. The response ingest gate (response_ingest_gate.hpp) is
+// the primary bound; this covers the residual contention from the pool's other users. Before
+// each retry the caller's ingest permit is given back (`ingest_retry_yield_`) and re-taken at the
+// tail of its queue, so no permit is held across the retry; a missed re-admission abandons the
+// write (ingest_dropped_total{reason=ingest_gate_timeout}). Worst case the acquires add
+// kIngestAcquireAttempts x kIngestTimeout (1.5 s) before the frame is counted dropped
+// (ingest_dropped_total{reason=pool_acquire_timeout}).
+constexpr int kIngestAcquireAttempts = 3;
 
 // Ingest bounds (#2691, Doomgoose finding #4): this store shares the same PG
 // pool the auth/RBAC substrate leases from — an enrolled agent streaming
@@ -73,6 +85,7 @@ constexpr const char* kReasonPoolTimeout = "pool_acquire_timeout";
 constexpr const char* kReasonQueryError = "query_error";
 constexpr const char* kReasonMalformedIdentity = "malformed_identity_field";
 constexpr const char* kReasonPerAgentCap = "per_agent_cap";
+constexpr const char* kReasonIngestGateTimeout = "ingest_gate_timeout";
 constexpr const char* kDegradeSource = "response_store";
 // Sample the per-site degrade WARN so a sustained PG outage cannot flood the
 // log — the counter is the continuous signal, the log a sampled breadcrumb.
@@ -298,6 +311,15 @@ void note_ingest_dropped(yuzu::MetricsRegistry* metrics, const char* reason) {
             .increment();
 }
 
+// One more connection attempt by an ingest write after its acquire timed out (see
+// kIngestAcquireAttempts). Rising alone means contention that was absorbed; with
+// ingest_dropped_total{reason=pool_acquire_timeout} rising too, the retries ran out.
+constexpr const char* kIngestAcquireRetryMetric = "yuzu_server_response_ingest_acquire_retry_total";
+void note_ingest_acquire_retry(yuzu::MetricsRegistry* metrics) {
+    if (metrics)
+        metrics->counter(kIngestAcquireRetryMetric).increment();
+}
+
 void note_facets_dropped(yuzu::MetricsRegistry* metrics, const char* reason, std::size_t n) {
     if (metrics && n > 0)
         metrics->counter(kResponseFacetsDroppedMetric, {{"reason", reason}})
@@ -500,6 +522,13 @@ void seed_response_facet_metrics(yuzu::MetricsRegistry& m) {
                "counter");
     for (const auto* reason : {kFacetDropValueTooLong, kFacetDropCap, kFacetDropBatchFailed})
         m.counter(kResponseFacetsDroppedMetric, {{"reason", reason}});
+    m.describe(kIngestAcquireRetryMetric,
+               "Response ingest writes (store or terminal finalize) that tried again for a "
+               "database connection after an acquire timed out; nothing had been written. A "
+               "write whose retries all time out is counted by "
+               "yuzu_server_response_ingest_dropped_total{reason=pool_acquire_timeout}",
+               "counter");
+    m.counter(kIngestAcquireRetryMetric);
 }
 
 // ── Ingest (fail-soft) ────────────────────────────────────────────────────────
@@ -576,7 +605,7 @@ StoreOutcome ResponseStore::store(const StoredResponse& resp) {
     std::size_t facets_too_long = 0;
     std::size_t facets_capped = 0;
     std::size_t facets_batch_failed = 0;
-    const bool ok = pool_.with_txn_for(kIngestTimeout, [&](PGconn* conn) -> bool {
+    const auto body = [&](PGconn* conn) -> bool {
         reached_txn = true;
         // Per-pair row cap (#561; the bound: response_cap_rules.hpp). One round trip, both
         // halves bounded by the pair's prefix on idx_resp_instr_agent_status (at most cap +
@@ -807,13 +836,35 @@ StoreOutcome ResponseStore::store(const StoredResponse& resp) {
             }
         }
         return true;
-    });
+    };
+    bool ok = false;
+    bool gate_lost = false;
+    for (int attempt = 1; attempt <= kIngestAcquireAttempts; ++attempt) {
+        if (attempt > 1) {
+            note_ingest_acquire_retry(metrics_);
+            // Give the ingest permit back across the retry (response_ingest_gate.hpp); a missed
+            // re-admission abandons it.
+            if (ingest_retry_yield_ && !ingest_retry_yield_()) {
+                gate_lost = true;
+                break;
+            }
+        }
+        ok = pool_.with_txn_for(kIngestTimeout, body);
+        // Retry only when the transaction never began (no connection, or BEGIN failed): the
+        // body has not run, so nothing was written and no captured state was touched.
+        if (ok || reached_txn)
+            break;
+    }
 
     if (!ok) {
         spdlog::warn("ResponseStore: store failed for instruction={} agent={}: {}",
                      ::yuzu::log_id_token(resp.instruction_id),
-                     ::yuzu::log_id_token(resp.agent_id), pool_.last_error());
-        note_ingest_dropped(metrics_, reached_txn ? kReasonQueryError : kReasonPoolTimeout);
+                     ::yuzu::log_id_token(resp.agent_id),
+                     gate_lost ? std::string("no ingest permit within the wait budget")
+                               : pool_.last_error());
+        note_ingest_dropped(metrics_, gate_lost     ? kReasonIngestGateTimeout
+                                      : reached_txn ? kReasonQueryError
+                                                    : kReasonPoolTimeout);
         return StoreOutcome::Failed;
     }
     if (capped) {
@@ -847,6 +898,17 @@ ResponseStore::FinalizeResult ResponseStore::finalize_terminal_status(
     if (!open_)
         return FinalizeResult::Error;
     auto lease = pool_.try_acquire_for(kIngestTimeout);
+    // Same bounded re-acquire as store(): nothing has been sent yet.
+    for (int attempt = 2; !lease && attempt <= kIngestAcquireAttempts; ++attempt) {
+        note_ingest_acquire_retry(metrics_);
+        if (ingest_retry_yield_ && !ingest_retry_yield_()) {
+            note_ingest_dropped(metrics_, kReasonIngestGateTimeout);
+            spdlog::error("ResponseStore::finalize_terminal_status: no ingest permit within the "
+                          "wait budget; terminal status not written");
+            return FinalizeResult::Error;
+        }
+        lease = pool_.try_acquire_for(kIngestTimeout);
+    }
     if (!lease) {
         spdlog::error("ResponseStore::finalize_terminal_status: no connection: {}",
                       pool_.last_error());
