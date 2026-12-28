@@ -28,14 +28,11 @@
  * status for the same run -- that combination is exactly the false-clean
  * read the fix exists to prevent.
  *
- * Linux/macOS execute paths (pgrep/plistbuddy/systemextensionsctl via the
- * bounded subprocess runner) are intentionally NOT covered here -- this
- * codebase's "OS interaction lives in a shell the unit suites never run"
- * convention (CLAUDE.md test-efficiency discipline) treats subprocess-driven
- * acquisition as integration surface, not unit surface, and no injectable
- * command-runner seam exists yet for those legs to unit-test against
- * fixtures. Windows-only; the plugin's WMI/registry code is a no-op
- * elsewhere.
+ * products and status answer in the protection row schema: exactly one
+ * leading `status|<action>|...` row, rc 0, a declared result status, and
+ * every other line a schema row or a detail line of a kept kind. The
+ * Linux/macOS legs are covered by test_antivirus_legs.cpp over an injected
+ * host. Windows-only; the plugin's WMI/registry code is a no-op elsewhere.
  */
 
 #include <catch2/catch_test_macros.hpp>
@@ -52,7 +49,9 @@
 
 #include <cstdlib>
 #include <filesystem>
+#include <initializer_list>
 #include <sstream>
+#include <string_view>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -96,6 +95,29 @@ std::vector<std::string> split_lines(const std::string& captured) {
     return lines;
 }
 
+// The one-status-row contract of products and status.
+void check_schema_answer(const yuzu::agent::LocalDispatcher::Result& result,
+                         const std::string& action, std::string_view row_kind,
+                         std::initializer_list<std::string_view> detail_kinds) {
+    CHECK(result.rc == 0);
+    CHECK(result.result_status != YUZU_RESULT_STATUS_UNDECLARED);
+    const auto lines = split_lines(result.captured);
+    REQUIRE_FALSE(lines.empty());
+    CHECK(lines[0].starts_with("status|" + action + "|"));
+    std::size_t status_rows = 0;
+    for (const auto& line : lines) {
+        if (line.starts_with("status|")) {
+            ++status_rows;
+            continue;
+        }
+        bool known = line.starts_with(std::string(row_kind) + "|");
+        for (const auto kind : detail_kinds)
+            known = known || line.starts_with(std::string(kind) + "|");
+        CHECK(known);
+    }
+    CHECK(status_rows == 1);
+}
+
 bool any_line_starts_with(const std::vector<std::string>& lines, std::string_view prefix) {
     for (const auto& l : lines) {
         if (l.starts_with(prefix))
@@ -122,21 +144,18 @@ TEST_CASE("antivirus plugin: products/status/av_exclusions execute via "
 
     yuzu::agent::LocalDispatcher dispatcher;
 
-    SECTION("products: real WMI SecurityCenter2 query, well-formed output regardless "
-            "of installed AV") {
-        auto result = dispatcher.run(descriptor, "products");
-        CHECK(result.rc == 0);
-        // Either at least one "av|<name>|<state>" row, or the plugin found
-        // nothing installed -- both are legitimate; what matters is the
-        // call actually reached WMI and returned without throwing/crashing
-        // (PluginHandle::load + LocalDispatcher::run would surface a crash
-        // as a test failure, not a captured line).
+    SECTION("products: real WMI SecurityCenter2 query, one status row then av_product "
+            "rows regardless of installed AV") {
+        // Zero products, some products or an absent namespace are all
+        // legitimate; what matters is the call reached WMI and answered in the
+        // schema without throwing/crashing.
+        check_schema_answer(dispatcher.run(descriptor, "products"), "products", "av_product", {});
     }
 
-    SECTION("status: real Defender status query, well-formed output regardless of "
-            "engine state") {
-        auto result = dispatcher.run(descriptor, "status");
-        CHECK(result.rc == 0);
+    SECTION("status: real Defender status query, one status row then an av_status row "
+            "regardless of engine state") {
+        check_schema_answer(dispatcher.run(descriptor, "status"), "status", "av_status",
+                            {"definition_version", "last_quick_scan"});
     }
 
     SECTION("av_exclusions: real registry enumeration, never a false-clean read") {
