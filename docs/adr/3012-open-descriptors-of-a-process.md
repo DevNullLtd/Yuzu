@@ -399,9 +399,11 @@ The hash (`hash_open_descriptor`) adds no grant on any OS and asks of another pr
   data right: that handle can neither read nor delay another holder of the file. The data right,
   `FILE_READ_DATA`, `FILE_READ_ATTRIBUTES` and `SYNCHRONIZE` with full sharing, is asked by a second `ReOpenFile` made from the agent's own
   attribute handle, in agent-core's held-file hash body, and the hash is made from that handle only. A request
-  that carries the file index the listing gave is compared with the file index of the agent's own attribute
-  handle (`GetFileInformationByHandle`) before the data reopen: another file is `descriptor_reused`, and a request that
-  carries 0 as the file index or as the volume serial is refused as `descriptor_reused`. That refusal is made on
+  carries the identity the listing gave: the file index and the volume serial on Windows, the inode and the device
+  on Linux and macOS. It is compared before the object's type is judged, so another object under the same number,
+  of whatever type, is `descriptor_reused`; on Linux and macOS a value that is 0 is not compared. On Windows the
+  compare is made on the agent's own handle (`GetFileInformationByHandle`) before the data reopen, and a request
+  that carries 0 as the file index or as the volume serial is refused as `descriptor_reused`. That refusal is made on
   the agent's own handle, so what the reopen answers comes first: ADR-3008 lists those exceptions with the
   refusals made before the first byte is read. Nothing is
   opened by id or by path: `OpenFileById` would open the main stream when the handle names a named one. A file
