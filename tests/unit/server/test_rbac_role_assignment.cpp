@@ -180,7 +180,9 @@ TEST_CASE("REST POST .../rbac/roles/{name}/assignments: target_provisioned is "
     RbacRoleHarness h;
     h.make_caller_admin(/*rbac_on=*/true); // RBAC-on: the admin gate never touches auth.users
 
-    // Break ONLY get_user()'s own SELECT column list (mirrors
+    // Break ONLY get_user()'s own SELECT column list (a column the authenticatable-administrator
+    // join does not read: that one reads `identity_source`, so dropping it would degrade the
+    // regime check too) (mirrors
     // test_auth_db_pg.cpp's break_load_mfa_row_only fault-injection idiom —
     // DROP a column that ONE specific statement selects, leaving every
     // other query against the same table, including the RBAC-on admin gate
@@ -190,7 +192,7 @@ TEST_CASE("REST POST .../rbac/roles/{name}/assignments: target_provisioned is "
         yuzu::server::pg::PgConn conn{PQconnectdb(h.auth_db.dsn().c_str())};
         REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
         yuzu::server::pg::PgResult alter{
-            PQexec(conn.get(), "ALTER TABLE auth.users DROP COLUMN identity_source")};
+            PQexec(conn.get(), "ALTER TABLE auth.users DROP COLUMN salt_hex")};
         REQUIRE(alter.ok());
     }
 
@@ -3358,6 +3360,53 @@ TEST_CASE("REST unassign: the last-Administrator guard counts a provisioned SSO 
     CHECK(holds_role(h, kOidcId2, "Administrator"));
 }
 
+TEST_CASE("a SAML sign-in row never makes a SAML Administrator grant a counted administrator or an "
+          "authorised regime caller",
+          "[pg][rest][rbac][a2][sso][saml]") {
+    RbacRoleHarness h;
+    h.use_real_sessions();
+    h.make_caller_admin(/*rbac_on=*/false);
+    // The row a SAML sign-in writes (identity_source = 'saml') plus an Administrator grant, and
+    // one provisioned OIDC administrator.
+    REQUIRE(h.seed_sso_row(kOidcId));
+    REQUIRE(h.rbac->assign_role({"user", kOidcId, "Administrator"}).has_value());
+    REQUIRE(h.seed_sso_row(kSamlId, "saml"));
+    REQUIRE(h.rbac->assign_role({"user", kSamlId, "Administrator"}).has_value());
+
+    // Removing the OIDC grant would leave only the SAML one, which is not a counted survivor:
+    // refused, as when the SAML grant had no row at all.
+    auto res = h.unassign_rest_by_query("Administrator", kOidcId);
+    REQUIRE(res);
+    CHECK(res->status == 409);
+    CHECK(res->body.find("zero administrators") != std::string::npos);
+    CHECK(holds_role(h, kOidcId, "Administrator"));
+
+    // Under the enforced regime the OIDC administrator is an authorised caller and the SAML
+    // one is not.
+    REQUIRE(h.rbac->set_rbac_enabled(true).has_value());
+    CHECK(h.rbac->check_caller_authorized_under_current_regime(kOidcId) ==
+          yuzu::server::RbacRegimeAuthority::kAuthorized);
+    CHECK(h.rbac->check_caller_authorized_under_current_regime(kSamlId) ==
+          yuzu::server::RbacRegimeAuthority::kNotAuthorized);
+}
+
+TEST_CASE("REST unassign: a SAML Administrator grant with an active sign-in row can always be "
+          "revoked, even with no other counted administrator",
+          "[pg][rest][rbac][a2][sso][saml]") {
+    RbacRoleHarness h;
+    h.use_real_sessions();
+    h.make_caller_admin(/*rbac_on=*/false);
+    REQUIRE(h.seed_sso_row(kSamlId, "saml"));
+    REQUIRE(h.rbac->assign_role({"user", kSamlId, "Administrator"}).has_value());
+
+    // The SAML grant was never a counted administrator, so removing it is not a
+    // last-Administrator event (the post-delete recheck reads the same predicate as the count).
+    auto res = h.unassign_rest_by_query("Administrator", kSamlId);
+    REQUIRE(res);
+    CHECK(res->status == 200);
+    CHECK_FALSE(holds_role(h, kSamlId, "Administrator"));
+}
+
 TEST_CASE("REST unassign by query: the same gates as the path form (non-admin, MCP-tier, "
           "service-scoped, step-up, cross-site, audit-fail-closed)",
           "[pg][rest][rbac][a2][sso]") {
@@ -4174,7 +4223,7 @@ TEST_CASE("last-Administrator guard, pinned residual: a provisioned ACTIVE SSO a
     CHECK(removed->removed);
     CHECK(holds_role(h, kOidcId, "Administrator"));
 
-    // Control: an SSO administrator grant with NO row (a SAML id never has one) is not counted, so
+    // Control: an SSO administrator grant with NO row (a SAML id that has not signed in, or whose id the store cannot hold) is not counted, so
     // the same removal is refused when it is the only other grant.
     REQUIRE(h.auth_db->upsert_user("guard_resid_local2", "hash", "salt", auth::Role::user).has_value());
     REQUIRE(h.rbac->assign_role({"user", "guard_resid_local2", "Administrator"}).has_value());

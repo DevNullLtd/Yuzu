@@ -376,6 +376,11 @@ public:
             "EXECUTE FUNCTION public.yuzu_test_fail_session_delete()$f$; END $do$");
     }
     static SessionDeleteFault FirstStatement(yuzu::server::pg::PgPool& pool) {
+        return NthStatement(pool, 1);
+    }
+    /// Fails exactly the `n`-th DELETE statement (1-based) and lets every other one through.
+    static SessionDeleteFault NthStatement(yuzu::server::pg::PgPool& pool, int n) {
+        REQUIRE(n >= 1);
         return SessionDeleteFault(
             pool,
             "DO $do$ BEGIN "
@@ -383,7 +388,7 @@ public:
             "CREATE SEQUENCE public.yuzu_test_session_delete_seq; "
             "EXECUTE $f$CREATE OR REPLACE FUNCTION public.yuzu_test_fail_session_delete() "
             "RETURNS trigger LANGUAGE plpgsql AS $b$ BEGIN "
-            "IF nextval('public.yuzu_test_session_delete_seq') = 1 THEN "
+            "IF nextval('public.yuzu_test_session_delete_seq') = " + std::to_string(n) + " THEN "
             "RAISE EXCEPTION 'yuzu_test_fail_session_delete'; END IF; "
             "RETURN NULL; END $b$$f$; "
             "EXECUTE $f$CREATE TRIGGER yuzu_test_fail_session_delete BEFORE DELETE ON "
@@ -408,6 +413,49 @@ public:
     explicit GrantReadFault(yuzu::server::pg::PgPool& pool)
         : SqlFault(pool, "ALTER TABLE rbac_store.principal_roles RENAME TO principal_roles_gone",
                    "ALTER TABLE rbac_store.principal_roles_gone RENAME TO principal_roles") {}
+};
+
+/// `auth.users.is_active` moved aside: `AuthManager::account_is_active` (and every other read
+/// that filters on the column) fails while the reads that do not filter on it (a tombstone's role
+/// and provenance) still answer.
+class IsActiveColumnFault : public SqlFault {
+public:
+    explicit IsActiveColumnFault(yuzu::server::pg::PgPool& pool)
+        : SqlFault(pool, "ALTER TABLE auth.users RENAME COLUMN is_active TO is_active_gone",
+                   "ALTER TABLE auth.users RENAME COLUMN is_active_gone TO is_active") {}
+};
+
+/// A DELAYED fault that models a credential minted in the window of an account deactivation: a
+/// deferred constraint trigger un-revokes every API token of `username` when the transaction that
+/// DEACTIVATES an account commits. The credentials-first revoke has already run by then, so only a
+/// sweep AFTER the deactivation leaves the token revoked. `username` is interpolated into the DDL,
+/// so it is restricted to [a-z0-9_].
+class TokenUnrevokeAfterDeactivation : public SqlFault {
+public:
+    TokenUnrevokeAfterDeactivation(yuzu::server::pg::PgPool& pool, const std::string& username)
+        : SqlFault(pool, apply_sql(username),
+                   "DO $do$ BEGIN "
+                   "DROP TRIGGER IF EXISTS yuzu_test_unrevoke_after_deactivation ON auth.users; "
+                   "DROP FUNCTION IF EXISTS public.yuzu_test_unrevoke_after_deactivation(); "
+                   "END $do$") {}
+
+private:
+    static std::string apply_sql(const std::string& username) {
+        REQUIRE(!username.empty());
+        for (char c : username)
+            REQUIRE(((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_'));
+        return "DO $do$ BEGIN "
+               "EXECUTE $f$CREATE OR REPLACE FUNCTION public.yuzu_test_unrevoke_after_deactivation() "
+               "RETURNS trigger LANGUAGE plpgsql AS $b$ BEGIN "
+               "UPDATE api_token_store.api_tokens SET revoked = FALSE WHERE principal_id = '" +
+               username +
+               "'; RETURN NULL; END $b$$f$; "
+               "EXECUTE $f$CREATE CONSTRAINT TRIGGER yuzu_test_unrevoke_after_deactivation AFTER "
+               "UPDATE ON auth.users DEFERRABLE INITIALLY DEFERRED FOR EACH ROW "
+               "WHEN (OLD.is_active AND NOT NEW.is_active) "
+               "EXECUTE FUNCTION public.yuzu_test_unrevoke_after_deactivation()$f$; "
+               "END $do$";
+    }
 };
 
 /// The `auth.users.role` column moved aside: a read of a user's role fails while the other
