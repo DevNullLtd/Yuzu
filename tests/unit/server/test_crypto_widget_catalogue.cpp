@@ -463,7 +463,8 @@ TEST_CASE("crypto widgets: widgets_json - availability per gate class, drill ava
         }
     }
     cw::AccessMemo none({});
-    for (const auto& w : cw::widgets_json(none)["widgets"])
+    auto range_src_466 = cw::widgets_json(none);
+    for (const auto& w : range_src_466["widgets"])
         CHECK(w["available"] == false);
 }
 

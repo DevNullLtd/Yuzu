@@ -72,7 +72,14 @@ RUN case "${TARGETARCH:-amd64}" in amd64) ;; *) \
            "it for a scaled or clustered gateway)."; \
       exit 1;; esac
 
-RUN apk add --no-cache git
+# build-base, openssl-dev and linux-headers build the agent listener's kTLS
+# handshake NIF (gateway/apps/yuzu_gw/c_src/build_ktls_nif.sh); builder stage
+# only, nothing of them reaches the runtime image, whose `openssl' package
+# below already provides the libssl.so.3 the NIF links (same Alpine release,
+# the abi-guard checks it). YUZU_GW_KTLS_NIF=required makes a missing header
+# fail the build instead of shipping an image without the NIF.
+RUN apk add --no-cache git build-base openssl-dev linux-headers
+ENV YUZU_GW_KTLS_NIF=required
 
 # rebar3: the hexpm image ships Erlang/OTP only. Pinned by version AND sha256:
 # BuildKit verifies --checksum before the file is used, and fails the build on

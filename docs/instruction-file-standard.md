@@ -19,7 +19,8 @@ Which routed-concerns file holds what (the four share CLAUDE.md's "Routed concer
 `routed-concerns.md` holds the platform, product, data and observability concerns;
 `routed-concerns-access-control.md` the auth, access-control and request-admission concerns;
 `routed-concerns-security-posture.md` the read-only security-posture plugin rows, the mutating registry row
-and the gateway rows (upstream peer authorization, origin trust); `routed-concerns-software-estate.md` the
+and the gateway rows (upstream peer authorization, origin trust, mgmt-plane peer authorization,
+agent-listener kernel TLS); `routed-concerns-software-estate.md` the
 Forensics and per-user-software-data concerns. A row is the catastrophic-if-violated invariant plus a doc
 pointer and nothing else: detail goes in the routed doc. This explanation used to be a header comment in
 `routed-concerns.md`, which cost that file 811 characters of its budget on every session.
