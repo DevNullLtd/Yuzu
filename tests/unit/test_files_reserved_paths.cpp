@@ -11,6 +11,7 @@
 #include "file_search_test_support.hpp"
 #include "files_dispatcher_test_support.hpp"
 #include "filesystem_reserved_paths.hpp"
+#include "filesystem_reserved_walk_cache.hpp"
 #include "filesystem_stdio_identity.hpp"
 #include "local_dispatcher.hpp"
 #include "test_helpers.hpp"
@@ -1102,9 +1103,49 @@ TEST_CASE("files plugin: a 70-link chain at a reserved name refuses every read",
 
 #ifndef _WIN32 // load_fs_plugin / make_runner and the hard-link fixtures are POSIX-only here
 
+namespace {
+// The plugin always reserves this host's default agent directories (`baseline_reserved` in
+// files_actions.cpp), whatever `agent.data_dir` a case injects. On a host with an agent installed and
+// the tests run as another user, one of them cannot be listed: no file with a second name can then be
+// told from a hard link to an agent secret, and the plugin refuses every such file. Returns the first
+// such directory, or "" when all can be scanned. It asks the OS itself, not the plugin.
+std::string unscannable_default_dir() {
+    std::vector<fs::path> dirs;
+    const auto from_env = [&](const char* var, const char* below) {
+        if (const char* v = yuzu::test::get_env(var); v && *v)
+            dirs.push_back(fs::path{v} / below);
+    };
+    from_env("XDG_DATA_HOME", "yuzu");
+#ifdef __APPLE__
+    from_env("HOME", "Library/Application Support/yuzu");
+    dirs.emplace_back("/Library/Application Support/Yuzu");
+#else
+    from_env("HOME", ".local/share/yuzu");
+    dirs.emplace_back("/var/lib/yuzu");
+#endif
+    std::size_t seen = 0; // the plugin's cap is over all its reserved directories together
+    for (const auto& d : dirs) {
+        std::error_code ec;
+        if (!fs::exists(d, ec) && !ec)
+            continue;
+        if (ec)
+            return d.string();
+        fs::recursive_directory_iterator it{d, fs::directory_options::none, ec};
+        for (; !ec && it != fs::recursive_directory_iterator{}; it.increment(ec))
+            if (++seen > rsv::kMaxLinkScanEntries)
+                return d.string();
+        if (ec)
+            return d.string();
+    }
+    return {};
+}
+} // namespace
+
 // #8731: a walk reuses its reserved-set resolution and hard-link scan across entries. The cache must
 // not change WHAT is refused: many ordinary multi-link files are still hashed and reported, and the one
-// hard link to a reserved file is a `reserved` gap, whatever order the walk meets them in.
+// hard link to a reserved file is a `reserved` gap, whatever order the walk meets them in. Where the
+// host's own agent directory cannot be scanned, every multi-link file must be a `reserved` gap instead,
+// and a file with one name is still reported.
 TEST_CASE("files plugin: find_by_hash with many multi-link files still refuses the reserved hard "
           "link (#8731)",
           "[agent][filesystem_plugin][reserved][hardlink]") {
@@ -1135,6 +1176,8 @@ TEST_CASE("files plugin: find_by_hash with many multi-link files still refuses t
         REQUIRE_FALSE(lec);
     }
 
+    { std::ofstream(open_dir / "single.txt") << "y"; }
+
     yuzu::agent::StandalonePluginContext ctx{"files", {{"agent.data_dir", data_dir.string()}}};
     REQUIRE(handle->descriptor()->init(ctx.get()) == 0);
     auto run = make_runner(*handle);
@@ -1143,9 +1186,19 @@ TEST_CASE("files plugin: find_by_hash with many multi-link files still refuses t
     const std::string base = open_dir.string() + "/";
     CHECK(r.captured.find("match|" + base + "zz-alias-of-key.txt|") == std::string::npos);
     CHECK(r.captured.find("gap|" + base + "zz-alias-of-key.txt|reserved") != std::string::npos);
-    CHECK(r.captured.find("match|" + base + "multi0.txt|") != std::string::npos);
-    CHECK(r.captured.find("match|" + base + "multi" + std::to_string(kLinked - 1) + ".link|") !=
-          std::string::npos);
+    CHECK(r.captured.find("match|" + base + "single.txt|") != std::string::npos);
+    const std::string blocked = unscannable_default_dir();
+    INFO("default agent directory that cannot be scanned: '" << blocked << "'");
+    for (int i = 0; i < kLinked; ++i) {
+        for (const char* ext : {".txt", ".link"}) {
+            const std::string path = base + "multi" + std::to_string(i) + ext;
+            const bool matched = r.captured.find("match|" + path + "|") != std::string::npos;
+            const bool refused = r.captured.find("gap|" + path + "|reserved") != std::string::npos;
+            CAPTURE(path);
+            CHECK(matched == blocked.empty());
+            CHECK(refused == !blocked.empty());
+        }
+    }
     handle->descriptor()->shutdown(ctx.get());
 }
 
