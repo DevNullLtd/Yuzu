@@ -68,11 +68,41 @@ TEST_CASE("luks_state_rows: the row cap holds at the schema's limit and constrai
 TEST_CASE("devices_refused: only EACCES or EPERM on an existing device is a refusal",
           "[agent][bitlocker_linux_parsers]") {
     const auto refused = [](std::vector<std::string> names, std::map<std::string, int> errnos) {
-        return devices_refused(names, [&](const std::string& n) { return errnos[n]; });
+        yuzu::shared::ConstraintAccumulator constraint;
+        return devices_refused(names, [&](const std::string& n) { return errnos[n]; }, constraint);
     };
     CHECK_FALSE(refused({"sda", "sda1"}, {}));                    // every device opened
     CHECK_FALSE(refused({}, {}));                                 // no devices
     CHECK(refused({"sda", "sda1"}, {{"sda1", EACCES}}));          // one of them refused
     CHECK(refused({"sda"}, {{"sda", EPERM}}));
     CHECK_FALSE(refused({"sda", "sr0", "ram0"}, {{"sda", ENOENT}, {"sr0", ENXIO}, {"ram0", EBUSY}}));
+}
+
+TEST_CASE("devices_refused: an open that fails any other way is a device not read, and constrains",
+          "[agent][bitlocker_linux_parsers]") {
+    const auto reason_of = [](std::vector<std::string> names, std::map<std::string, int> errnos) {
+        yuzu::shared::ConstraintAccumulator constraint;
+        CHECK_FALSE(
+            devices_refused(names, [&](const std::string& n) { return errnos[n]; }, constraint));
+        return constraint.reason();
+    };
+    CHECK(reason_of({"sda", "sda1"}, {}).empty());
+    CHECK(reason_of({"sda"}, {{"sda", ENOENT}}).empty()); // the node vanished: nothing to read
+    CHECK(reason_of({"sr0"}, {{"sr0", ENXIO}}) == "bitlocker:device_open_failed");
+    CHECK(reason_of({"sda", "sdb"}, {{"sda", EBUSY}, {"sdb", EIO}}) == "bitlocker:device_open_failed");
+}
+
+TEST_CASE("record_scan_failures: every read that did not complete is its own closed token",
+          "[agent][bitlocker_linux_parsers]") {
+    const auto reason_of = [](ScanFacts facts) {
+        yuzu::shared::ConstraintAccumulator constraint;
+        record_scan_failures(facts, constraint);
+        return constraint.reason();
+    };
+    CHECK(reason_of({}).empty());
+    CHECK(reason_of({.listing_failed = true}) == "bitlocker:block_listing_failed");
+    CHECK(reason_of({.probe_failed = true}) == "bitlocker:blkid_probe_failed");
+    CHECK(reason_of({.device_dropped = true}) == "bitlocker:luks_device_dropped");
+    CHECK(reason_of({true, true, true}) ==
+          "bitlocker:block_listing_failed,bitlocker:blkid_probe_failed,bitlocker:luks_device_dropped");
 }

@@ -165,8 +165,11 @@ void report_bitlocker_status(yuzu::CommandContext& ctx) {
 // /etc/blkid/blkid.tab cache file (the same thing the standalone `blkid`
 // CLI does when no cache exists), so this stays a genuine rung-1 read
 // rather than a cache hit that could go silently stale. Returns the device
-// basenames (`sda3`), or nullopt when libblkid cannot be set up at all.
-std::optional<std::vector<std::string>> enumerate_luks_devices() {
+// basenames (`sda3`), or nullopt when libblkid cannot be set up at all. A probe
+// that failed, or a listed device that could not be verified, goes into `facts`:
+// either means the list may be short.
+std::optional<std::vector<std::string>>
+enumerate_luks_devices(yuzu::bitlocker::linux_dm::ScanFacts& facts) {
     std::vector<std::string> devices;
 
     blkid_cache raw_cache = nullptr;
@@ -176,7 +179,7 @@ std::optional<std::vector<std::string>> enumerate_luks_devices() {
     // std::bad_alloc, and this is a long-lived daemon.
     std::unique_ptr<std::remove_pointer_t<blkid_cache>, decltype(&blkid_put_cache)> cache{
         raw_cache, &blkid_put_cache};
-    blkid_probe_all(cache.get());
+    facts.probe_failed = blkid_probe_all(cache.get()) != 0;
 
     blkid_dev_iterate raw_iter = blkid_dev_iterate_begin(cache.get());
     if (!raw_iter)
@@ -188,11 +191,11 @@ std::optional<std::vector<std::string>> enumerate_luks_devices() {
     blkid_dev dev = nullptr;
     while (blkid_dev_next(iter.get(), &dev) == 0) {
         dev = blkid_verify(cache.get(), dev);
-        if (!dev)
+        const char* devname = dev ? blkid_dev_devname(dev) : nullptr;
+        if (!devname) {
+            facts.device_dropped = true;
             continue;
-        const char* devname = blkid_dev_devname(dev);
-        if (!devname)
-            continue;
+        }
         std::string full{devname};
         auto slash = full.rfind('/');
         devices.push_back(slash == std::string::npos ? full : full.substr(slash + 1));
@@ -201,15 +204,15 @@ std::optional<std::vector<std::string>> enumerate_luks_devices() {
 }
 
 // The names of the block devices the kernel lists in /sys/class/block. The error-code form
-// throughout: an I/O or permission error mid-walk (hardened or sandboxed host) ends the walk
-// with what was collected, and no /sys/class/block at all (a container without sysfs) is an
-// empty list.
-std::vector<std::string> list_block_devices() {
+// throughout: an error opening or walking the directory (a missing one included) ends the walk
+// with what was collected and is recorded in `facts`, so the list is never taken for whole.
+std::vector<std::string> list_block_devices(yuzu::bitlocker::linux_dm::ScanFacts& facts) {
     std::vector<std::string> names;
     std::error_code ec;
     for (std::filesystem::directory_iterator it{"/sys/class/block", ec}, end; !ec && it != end;
          it.increment(ec))
         names.push_back(it->path().filename().string());
+    facts.listing_failed = static_cast<bool>(ec);
     return names;
 }
 
@@ -223,22 +226,26 @@ int open_block_device_errno(const std::string& name) {
 }
 
 void list_luks_volumes(yuzu::CommandContext& ctx) {
+    yuzu::bitlocker::linux_dm::ScanFacts facts;
+    yuzu::shared::ConstraintAccumulator constraint;
+
     // A host that refuses the caller the block devices cannot be probed: a probe that found no
     // LUKS device there has not shown there is none, so the answer is permission_denied.
     // sink: bitlocker/list_luks_volumes#1 -- rung 1, a read-only open of each /dev node.
-    if (yuzu::bitlocker::linux_dm::devices_refused(list_block_devices(), open_block_device_errno)) {
+    if (yuzu::bitlocker::linux_dm::devices_refused(list_block_devices(facts),
+                                                   open_block_device_errno, constraint)) {
         emit_unanswered(ctx, YUZU_RESULT_STATUS_PERMISSION_DENIED,
                         "bitlocker:block_devices_unreadable");
         return;
     }
 
     // sink: bitlocker/list_luks_volumes#2 -- rung 1, in-process libblkid enumeration.
-    const auto devices = enumerate_luks_devices();
+    const auto devices = enumerate_luks_devices(facts);
     if (!devices) {
         emit_unanswered(ctx, YUZU_RESULT_STATUS_CONSTRAINED, "bitlocker:blkid_unavailable");
         return;
     }
-    yuzu::shared::ConstraintAccumulator constraint;
+    yuzu::bitlocker::linux_dm::record_scan_failures(facts, constraint);
     const auto rows = yuzu::bitlocker::linux_dm::luks_state_rows(*devices, constraint);
     emit_state(ctx, rows, constraint);
 }

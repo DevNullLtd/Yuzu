@@ -7,7 +7,9 @@
  *
  * Everything past those reads lives here and is testable without root, a block device or a LUKS
  * volume: the AM-12 `encryption|<device>|encrypted|-` row (agents/shared/protection_row_schema.hpp),
- * the row cap, and the rule that a refused open is a permission_denied answer.
+ * the row cap, the rule that a refused open is a permission_denied answer, and the rule that any
+ * read that did not complete is a closed token on the answer, so a scan that missed devices is
+ * never a supported one that lists fewer.
  */
 #pragma once
 
@@ -54,18 +56,42 @@ luks_state_rows(const std::vector<std::string>& dev_names,
 
 /// Whether the OS refuses the caller a read of any of the block devices that exist.
 /// `open_errno(name)` is the errno of a read-only open of the device, or 0 when it opened:
-/// EACCES and EPERM are a refusal, any other failure (the node is absent, the device is busy or
-/// holds no medium) is not. A refused device cannot be probed, so a probe that found no LUKS
-/// device on such a host has not shown there is none.
+/// EACCES and EPERM are a refusal, ENOENT (the node is gone) is nothing, and any other failure
+/// (the device is busy or holds no medium) is a device that was not read, recorded on
+/// `constraint`. A refused device cannot be probed, so a probe that found no LUKS device on such a
+/// host has not shown there is none.
 template <typename OpenErrno>
 [[nodiscard]] inline bool devices_refused(const std::vector<std::string>& dev_names,
-                                          OpenErrno&& open_errno) {
+                                          OpenErrno&& open_errno,
+                                          yuzu::shared::ConstraintAccumulator& constraint) {
     for (const auto& name : dev_names) {
         const int err = open_errno(name);
         if (err == EACCES || err == EPERM)
             return true;
+        if (err != 0 && err != ENOENT)
+            constraint.add_failure("bitlocker:device_open_failed");
     }
     return false;
+}
+
+/// What the shell found out about its own reads. It only gathers these facts; the rule from each
+/// to a closed token is record_scan_failures.
+struct ScanFacts {
+    bool listing_failed = false; ///< /sys/class/block could not be opened or walked to its end
+    bool probe_failed = false;   ///< blkid_probe_all returned non-zero
+    bool device_dropped = false; ///< libblkid listed a LUKS device that then had no verified name
+};
+
+/// Records a token for every read that did not complete: each one means the device list may be
+/// short, which must never read as a supported answer with fewer rows.
+inline void record_scan_failures(const ScanFacts& facts,
+                                 yuzu::shared::ConstraintAccumulator& constraint) {
+    if (facts.listing_failed)
+        constraint.add_failure("bitlocker:block_listing_failed");
+    if (facts.probe_failed)
+        constraint.add_failure("bitlocker:blkid_probe_failed");
+    if (facts.device_dropped)
+        constraint.add_failure("bitlocker:luks_device_dropped");
 }
 
 } // namespace yuzu::bitlocker::linux_dm
