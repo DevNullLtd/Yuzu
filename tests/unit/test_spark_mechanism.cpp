@@ -39957,8 +39957,19 @@ TEST_CASE("Registry held check (real mechanism): an ancestor renamed while a hel
     REQUIRE(remade);
     REQUIRE(eventually([&] { return faulted_events(h) >= 1; }, kDeafBound));
     CHECK(first_fault_reason(h) == kRegReasonMoved);
-    CHECK(h.counters().chain_held_same == c0.chain_held_same);
-    CHECK(h.counters().chain_held_fallthrough > c0.chain_held_fallthrough);
+    // The parked check fell through, whichever signal launched it. A shared-node change (another
+    // job's write under HKCU\Software) can launch a second held check outside the park, before
+    // the rename, which rightly answers Same (CI, shard B): the exact count holds only when the
+    // shared-node canary saw no change since creation.
+    {
+        const auto c = h.counters();
+        if (chain_canary(c) == 0)
+            CHECK(c.chain_held_same == c0.chain_held_same);
+        else
+            chain_exact_counts_skipped("held mid-rename: a shared-node signal arrived, so another "
+                                       "held check may have answered Same before the rename");
+        CHECK(c.chain_held_fallthrough > c0.chain_held_fallthrough);
+    }
     REQUIRE(eventually([&] { return h.all_notification() && h.engine.stats().armed_faulted == 0; },
                        kDeafBound * 2));
     const auto fired1 = h.fired();
