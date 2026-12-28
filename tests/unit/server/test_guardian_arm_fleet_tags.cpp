@@ -122,7 +122,7 @@ TEST_CASE("guardian io ceiling: agent emit key binds exactly to the server table
 
 TEST_CASE("#10874: the retained-disarm and capacity-refusal gauge names are pinned",
           "[guardian][io][ceiling][fleet][10874]") {
-    // Literal names: docs and alerts use these, so a rename must fail here.
+    // Literal names: the docs use these, so a rename must fail here.
     std::set<std::string> gauges;
     for (const auto& m : detail::kGuardianIoCeilingMetrics)
         gauges.insert(m.gauge);

@@ -1,10 +1,11 @@
-%% The status_tags of the idle_memory case's heartbeats: every `yuzu.*' tag key
-%% the agent core names (agents/core/src, agents/core/include; harvested
+%% The status_tags of the idle_memory case's heartbeats: the `yuzu.*' tag keys
+%% the agent core named when harvested, plus the additions below; not a complete
+%% list today (agents/core/src, agents/core/include; harvested
 %% 2026-10-26 with grep for "yuzu.<key>" literals, less the protobuf package
 %% names and yuzu.plugins_failed, which is sent only when a plugin failed),
 %% with representative healthy-agent values. Not every agent sends every one
 %% (the Guardian, DEX, perf and network groups are gated on what is running),
-%% so this is the upper end of the core set; no per-plugin yuzu.plugin.* tags.
+%% so this is near the upper end of the core set; no per-plugin yuzu.plugin.* tags.
 %% Five Guardian keys were added for #7658 (the three Spark runtime catch counters and
 %% yuzu.guardian_rules_skipped / yuzu.guardian_rules_rebuilt_unhealthy), in sorted position.
 %% yuzu.guardian_fix_writes_stalled was added for #10159, in sorted position.

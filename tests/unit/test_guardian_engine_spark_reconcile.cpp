@@ -14151,9 +14151,11 @@ TEST_CASE("#10874 live (prefer_spark=false, spark wired): a legacy apply ships n
     r.construct(/*prefer_spark=*/false, /*with_spark=*/true);
     r.wire();
     REQUIRE(r.engine->start_local().has_value());
-    r.push_ok({make_file_rule("r1")}, 1);
-    r.push_ok({make_file_rule("r2")}, 2); // a full_sync that drops r1 (a disarm, in legacy)
-    CHECK(r.engine->spark_armed_rule_count() == 0); // spark never claimed either rule
+    r.push_ok({make_service_rule("r1")}, 1);
+    r.push_ok({make_service_rule("r2")}, 2); // a full_sync that drops r1 (a disarm, in legacy)
+    r.quiesce(); // a spark arm would be admitted, watched and committed by now
+    CHECK(r.mechanism->watch_call_count() == 0); // spark never claimed either rule
+    CHECK(r.engine->spark_armed_rule_count() == 0);
     std::map<std::string, std::string> tags;
     yuzu::agent::emit_guardian_health_heartbeat_tags(tags, r.engine->spark_claim_health_stats());
     yuzu::agent::emit_guardian_io_ceiling_heartbeat_tags(
