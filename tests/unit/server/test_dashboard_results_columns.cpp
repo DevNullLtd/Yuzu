@@ -30,6 +30,7 @@
 #include "dashboard_routes.hpp"
 #include "instruction_store.hpp"
 #include "pg/pg_pool.hpp"
+#include "pg/pg_raii.hpp"
 #include "response_store.hpp"
 #include "test_export_cap_guard.hpp"
 #include "test_forensics_tier_fixture.hpp"
@@ -392,6 +393,34 @@ TEST_CASE("/fragments/results: a windows_updates installed row shows one cell pe
         acc.render_filtered("cmd-installed", "windows_updates", {FacetFilter{1, "bash"}}, *id);
     CHECK(contains(one, "1 result across 1 agent"));
     CHECK_FALSE(contains(one, "no packages reported"));
+
+    // A declared column name is definition content: it is escaped in the control's name.
+    def.name = "Hostile Columns";
+    def.result_schema = R"({"columns":[{"name":"row_kind","type":"string","discriminator":true},)"
+                        R"({"name":"a\"><x","type":"string"}]})";
+    const auto hostile = is.create_definition(def);
+    REQUIRE(hostile.has_value());
+    const std::string escaped =
+        acc.render_filter_bar("cmd-installed", "windows_updates", {}, *hostile);
+    CHECK(contains(escaped, "name=\"f_a&quot;&gt;&lt;x\""));
+    CHECK_FALSE(contains(escaped, "\"><x"));
+
+    // A definition that cannot be read shows neither rows nor filters as if it had been.
+    {
+        auto lease = instr_pool.acquire();
+        REQUIRE(lease);
+        yuzu::server::pg::PgResult renamed{PQexec(
+            lease.get(), "ALTER TABLE instruction_store.instruction_definitions RENAME TO gone")};
+        REQUIRE(renamed.status() == PGRES_COMMAND_OK);
+    }
+    const std::string unread =
+        acc.render_filtered("cmd-installed", "windows_updates", {FacetFilter{1, "bash"}}, *id);
+    CHECK(contains(unread, "<b>Results unavailable.</b> The instruction definition"));
+    CHECK_FALSE(contains(unread, "class=\"result-row\""));
+    CHECK_FALSE(contains(unread, "No results match your filters"));
+    const std::string no_bar = acc.render_filter_bar("cmd-installed", "windows_updates", {}, *id);
+    CHECK(contains(no_bar, "Filters unavailable"));
+    CHECK_FALSE(contains(no_bar, "name=\"f_"));
 }
 
 TEST_CASE("/fragments/results: a View's filter on a files search definition selects rows by "

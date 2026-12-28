@@ -129,6 +129,18 @@ static std::string render_forensics_unknown_results() {
            "unavailable</span></div>";
 }
 
+/// The results fragment when the definition could not be read: its columns and filters are unknown,
+/// so nothing is shown rather than rows that look filtered, or none.
+static std::string render_definition_unreadable_results() {
+    return "<tbody id=\"results-tbody\"><tr><td colspan=\"99\" "
+           "class=\"empty-state result-degrade-banner\"><b>Results unavailable.</b> The "
+           "instruction definition could not be read. This is <b>not</b> \"no results\"; "
+           "retry shortly.</td></tr></tbody>"
+           "<div id=\"result-summary\" hx-swap-oob=\"true\">"
+           "<span class=\"result-degrade-banner\">definition unreadable; count "
+           "unavailable</span></div>";
+}
+
 /// `HX-Trigger` value for a refused group creation. The Create Group form is hx-swap="none", so a
 /// 4xx body and HX-Retarget are never displayed; the page's toast channel is the only signal the
 /// operator gets. @p message is always a static string, never request data. Built with the JSON
@@ -567,9 +579,10 @@ void DashboardRoutes::register_routes(HttpRouteSink& sink,
                     // results table still renders.
                 }
 
-                // A row-discriminator definition's filter params name its declared columns, so
-                // they are read after definition_id.
-                auto filters = parse_filters(req, filter_columns(plugin, definition_id));
+                // One read for the whole request: the filter names, the View defaults and the
+                // rendered columns cannot disagree. A failed read renders as unavailable below.
+                const DefinitionRead definition = read_definition(definition_id);
+                auto filters = parse_filters(req, filter_columns(plugin, definition));
                 bool filters_explicit = !filters.empty();
 
                 // Issue #254 (Phase 8.2) — response template resolution.
@@ -585,51 +598,49 @@ void DashboardRoutes::register_routes(HttpRouteSink& sink,
                     auto raw = req.get_param_value("template_id");
                     if (std::regex_match(raw, kTplIdRegex)) template_id = raw;
                 }
-                if (!template_id.empty() && !definition_id.empty() &&
-                    instruction_store_ && instruction_store_->is_open()) {
-                    // ADR-0058: a DB-error outer result skips this best-effort template
-                    // resolution, same as a not-found inner optional did pre-migration.
-                    auto def_result = instruction_store_->get_definition(definition_id);
-                    if (def_result && *def_result) {
-                        const auto& def = **def_result;
-                        ResponseTemplatesEngine engine;
-                        std::vector<ResponseTemplate> templates;
-                        if (auto parsed = engine.parse(def.response_templates_spec); parsed)
-                            templates = std::move(*parsed);
-                        auto resolved = engine.resolve(templates, template_id,
-                                                      def.result_schema, def.plugin);
-                        // Sort default — only when URL didn't supply one.
-                        if (!sort_explicit && !resolved.sort_column.empty()) {
-                            // The dashboard sort param uses lowercased,
-                            // space-as-underscore column keys (matches
-                            // the convention in render_results below).
-                            std::string key;
-                            for (char c : resolved.sort_column) {
-                                if (c == ' ' || c == '-') key += '_';
-                                else key += static_cast<char>(std::tolower(c));
-                            }
-                            sort_col = key;
-                            sort_dir = resolved.sort_dir.empty() ? "asc" : resolved.sort_dir;
+                if (!template_id.empty() && definition && *definition) {
+                    const auto& def = **definition;
+                    ResponseTemplatesEngine engine;
+                    std::vector<ResponseTemplate> templates;
+                    if (auto parsed = engine.parse(def.response_templates_spec); parsed)
+                        templates = std::move(*parsed);
+                    auto resolved =
+                        engine.resolve(templates, template_id, def.result_schema, def.plugin);
+                    // Sort default — only when URL didn't supply one.
+                    if (!sort_explicit && !resolved.sort_column.empty()) {
+                        // The dashboard sort param uses lowercased,
+                        // space-as-underscore column keys (matches
+                        // the convention in render_results below).
+                        std::string key;
+                        for (char c : resolved.sort_column) {
+                            if (c == ' ' || c == '-')
+                                key += '_';
+                            else
+                                key += static_cast<char>(std::tolower(c));
                         }
-                        // Filter defaults — only the equals-op filters
-                        // map onto FacetFilter's exact-match contract.
-                        // Other ops (contains/starts_with/...) are
-                        // honoured by REST consumers but not auto-applied
-                        // by the dashboard for now.
-                        if (!filters_explicit && !view_filters_off) {
-                            auto render_cols = resolve_render_columns(plugin, definition_id);
-                            for (const auto& tf : resolved.filters) {
-                                if (tf.op != "equals") continue;
-                                int col_idx = col_index_for_name(render_cols, tf.column);
-                                if (col_idx < 0) continue;
-                                FacetFilter f;
-                                f.col_idx = col_idx;
-                                f.value = tf.value;
-                                filters.push_back(std::move(f));
-                            }
-                        }
-                        visible_columns = resolved.columns;
+                        sort_col = key;
+                        sort_dir = resolved.sort_dir.empty() ? "asc" : resolved.sort_dir;
                     }
+                    // Filter defaults — only the equals-op filters
+                    // map onto FacetFilter's exact-match contract.
+                    // Other ops (contains/starts_with/...) are
+                    // honoured by REST consumers but not auto-applied
+                    // by the dashboard for now.
+                    if (!filters_explicit && !view_filters_off) {
+                        auto render_cols = columns_of(plugin, definition);
+                        for (const auto& tf : resolved.filters) {
+                            if (tf.op != "equals")
+                                continue;
+                            int col_idx = col_index_for_name(render_cols, tf.column);
+                            if (col_idx < 0)
+                                continue;
+                            FacetFilter f;
+                            f.col_idx = col_idx;
+                            f.value = tf.value;
+                            filters.push_back(std::move(f));
+                        }
+                    }
+                    visible_columns = resolved.columns;
                 }
 
                 // #4990: derived after the Response:Read gate (never writes a response); the
@@ -656,7 +667,7 @@ void DashboardRoutes::register_routes(HttpRouteSink& sink,
                 auto html = render_results(
                     command_id, tier, plugin, sort_col, sort_dir, page, per_page, filters,
                     text_query, definition_id, template_id, visible_columns, gate.scope,
-                    background_refresh ? nullptr : &served, background_refresh);
+                    background_refresh ? nullptr : &served, background_refresh, &definition);
                 // #5669: every operator-driven results response empties the Create Group slot --
                 // the form it holds was built for the previous filters. The background refresh
                 // carries the same live filters the table shows, so it leaves the form alone.
@@ -3112,36 +3123,43 @@ std::optional<std::vector<std::string>> DashboardRoutes::resolve_visible_scope(
 // resolve_render_columns
 // ---------------------------------------------------------------------------
 
-std::vector<std::string> DashboardRoutes::resolve_render_columns(
-    const std::string& plugin, const std::string& definition_id) const {
-    if (!definition_id.empty() && instruction_store_ && instruction_store_->is_open()) {
-        // ADR-0058: a DB-error outer result falls through to columns_for_plugin below,
-        // same as a not-found inner optional did pre-migration.
-        if (auto def_result = instruction_store_->get_definition(definition_id);
-            def_result && *def_result && !(*def_result)->result_schema.empty()) {
-            ResponseTemplatesEngine engine;
-            auto tmpl = engine.synthesise_default((*def_result)->result_schema, plugin);
-            if (!tmpl.columns.empty()) {
-                std::vector<std::string> cols{"Agent"};
-                cols.insert(cols.end(), tmpl.columns.begin(), tmpl.columns.end());
-                return cols;
-            }
+DashboardRoutes::DefinitionRead
+DashboardRoutes::read_definition(const std::string& definition_id) const {
+    if (definition_id.empty() || !instruction_store_ || !instruction_store_->is_open())
+        return std::optional<InstructionDefinition>{};
+    return instruction_store_->get_definition(definition_id);
+}
+
+std::vector<std::string> DashboardRoutes::columns_of(const std::string& plugin,
+                                                     const DefinitionRead& definition) {
+    // ADR-0058: a failed read falls through to columns_for_plugin, same as a not-found one.
+    if (definition && *definition && !(*definition)->result_schema.empty()) {
+        ResponseTemplatesEngine engine;
+        auto tmpl = engine.synthesise_default((*definition)->result_schema, plugin);
+        if (!tmpl.columns.empty()) {
+            std::vector<std::string> cols{"Agent"};
+            cols.insert(cols.end(), tmpl.columns.begin(), tmpl.columns.end());
+            return cols;
         }
     }
     return columns_for_plugin(plugin);
 }
 
-bool DashboardRoutes::has_row_discriminator(const std::string& definition_id) const {
-    if (definition_id.empty() || !instruction_store_ || !instruction_store_->is_open())
-        return false;
-    auto def = instruction_store_->get_definition(definition_id);
-    return def && *def && rs_matcher::result_schema_has_row_discriminator((*def)->result_schema);
+std::vector<std::string>
+DashboardRoutes::resolve_render_columns(const std::string& plugin,
+                                        const std::string& definition_id) const {
+    return columns_of(plugin, read_definition(definition_id));
+}
+
+bool DashboardRoutes::has_row_discriminator(const DefinitionRead& definition) {
+    return definition && *definition &&
+           rs_matcher::result_schema_has_row_discriminator((*definition)->result_schema);
 }
 
 std::vector<std::string> DashboardRoutes::filter_columns(const std::string& plugin,
-                                                         const std::string& definition_id) const {
-    return has_row_discriminator(definition_id) ? resolve_render_columns(plugin, definition_id)
-                                                : columns_for_plugin(plugin);
+                                                         const DefinitionRead& definition) {
+    return has_row_discriminator(definition) ? columns_of(plugin, definition)
+                                             : columns_for_plugin(plugin);
 }
 
 // ---------------------------------------------------------------------------
@@ -3271,14 +3289,19 @@ std::string DashboardRoutes::render_results(
     const std::vector<FacetFilter>& filters, const std::string& text_query,
     const std::string& definition_id, const std::string& template_id,
     const std::vector<std::string>& visible_columns, const authz::VisibleSet& scope,
-    ForensicsServed* served, bool rows_omitted) {
+    ForensicsServed* served, bool rows_omitted, const DefinitionRead* definition_read) {
 
     if (!response_store_) {
         return "<tbody id=\"results-tbody\"><tr><td class=\"empty-state\">"
                "Response store not available.</td></tr></tbody>";
     }
 
-    auto col_names = resolve_render_columns(plugin, definition_id);
+    const DefinitionRead own_read =
+        definition_read ? DefinitionRead{} : read_definition(definition_id);
+    const DefinitionRead& definition = definition_read ? *definition_read : own_read;
+    if (!definition)
+        return render_definition_unreadable_results();
+    auto col_names = columns_of(plugin, definition);
 
     // Issue #254 (Phase 8.2): when a template specified a visible-column
     // subset, build the set of plugin column indices to render. Index 0
@@ -3315,7 +3338,7 @@ std::string DashboardRoutes::render_results(
     // ponytail: the per-line match reads what an unfiltered read reads, so it sees at most the row
     // and byte cap and reports partial beyond it; an index split by the dispatched action lifts
     // that.
-    const bool row_discriminator = has_row_discriminator(definition_id);
+    const bool row_discriminator = has_row_discriminator(definition);
     const bool match_declared = row_discriminator && !filters.empty();
     const std::vector<FacetFilter> no_filters;
     const auto& index_filters = match_declared ? no_filters : filters;
@@ -3676,13 +3699,8 @@ std::string DashboardRoutes::render_results(
     // we still emit an empty <div> so any prior chart deck from a previous
     // command is cleared.
     int chart_count = 0;
-    if (!definition_id.empty() && instruction_store_ && instruction_store_->is_open()) {
-        // ADR-0058: a DB-error outer result leaves chart_count at 0 (empty deck
-        // below), same as a not-found inner optional did pre-migration.
-        auto def_result = instruction_store_->get_definition(definition_id);
-        if (def_result && *def_result)
-            chart_count = VisualizationEngine::count((*def_result)->visualization_spec);
-    }
+    if (*definition)
+        chart_count = VisualizationEngine::count((*definition)->visualization_spec);
     html += R"(<div id="chart-deck-host" hx-swap-oob="innerHTML">)";
     // command_id is request-supplied and becomes a path segment below: no chart
     // URL for an empty, `.` or `..` value (browsers collapse dot segments).
@@ -3713,11 +3731,12 @@ std::string DashboardRoutes::render_filter_bar(const std::string& command_id,
                                                 const std::string& template_id,
                                                 const std::string& username,
                                                 bool elevated) {
-    const auto cols = filter_columns(plugin, definition_id);
+    const DefinitionRead definition = read_definition(definition_id);
+    const auto cols = filter_columns(plugin, definition);
     // A two-cell plugin's facet index holds a key and the rest of the line, so past the first
     // declared column it has no values to offer.
     const bool two_cell_rows =
-        has_row_discriminator(definition_id) && columns_for_plugin(plugin).size() == 3;
+        has_row_discriminator(definition) && columns_for_plugin(plugin).size() == 3;
     // JIT-elevated sessions get the full-fleet view (nullopt), matching
     // auth_routes.cpp's is_elevated short-circuit: RBAC re-derivation from
     // username alone cannot see the session's in-memory elevated_until, so
@@ -3739,6 +3758,12 @@ std::string DashboardRoutes::render_filter_bar(const std::string& command_id,
                 html_escape(definition_id) + "\">";
     }
 
+    if (!definition) {
+        html += "<span class=\"result-degrade-banner\">Filters unavailable: the instruction "
+                "definition could not be read. Retry shortly.</span></form>";
+        return html;
+    }
+
     // Issue #254 (Phase 8.2) — response template selector.
     // Rendered as the first control in the filter bar so operators can
     // pick a saved view without scrolling. The synthesised default
@@ -3746,63 +3771,63 @@ std::string DashboardRoutes::render_filter_bar(const std::string& command_id,
     // are authored. Selecting an option triggers an HTMX swap of
     // /fragments/results with template_id=<chosen>; the route handler
     // resolves the template and applies sort/filter/columns defaults.
-    if (!definition_id.empty() && instruction_store_ && instruction_store_->is_open()) {
-        // ADR-0058: a DB-error outer result skips this best-effort template
-        // selector, same as a not-found inner optional did pre-migration.
-        auto def_result = instruction_store_->get_definition(definition_id);
-        if (def_result && *def_result) {
-            const auto& def = **def_result;
-            ResponseTemplatesEngine engine;
-            std::vector<ResponseTemplate> templates;
-            if (auto parsed = engine.parse(def.response_templates_spec); parsed)
-                templates = std::move(*parsed);
-            // The dropdown lists the synthesised default first when no
-            // operator template is marked default; otherwise it omits
-            // the synth default and uses the operator default instead.
-            bool operator_has_default = false;
-            for (const auto& t : templates) if (t.is_default) {
-                operator_has_default = true; break;
+    if (*definition) {
+        const auto& def = **definition;
+        ResponseTemplatesEngine engine;
+        std::vector<ResponseTemplate> templates;
+        if (auto parsed = engine.parse(def.response_templates_spec); parsed)
+            templates = std::move(*parsed);
+        // The dropdown lists the synthesised default first when no
+        // operator template is marked default; otherwise it omits
+        // the synth default and uses the operator default instead.
+        bool operator_has_default = false;
+        for (const auto& t : templates)
+            if (t.is_default) {
+                operator_has_default = true;
+                break;
             }
-            std::string current = template_id.empty()
-                                    ? std::string(ResponseTemplatesEngine::kDefaultId)
-                                    : template_id;
-            html += "<label>View</label>";
-            html += "<select name=\"template_id\""
+        std::string current =
+            template_id.empty() ? std::string(ResponseTemplatesEngine::kDefaultId) : template_id;
+        html += "<label>View</label>";
+        html += "<select name=\"template_id\""
+                " hx-get=\"/fragments/results\" hx-target=\"#results-tbody\""
+                " hx-include=\"#filter-bar\" hx-indicator=\"#results-loading\""
+                " hx-sync=\"" +
+                std::string{kResultsSyncScope} + "\">";
+        if (!operator_has_default) {
+            html += "<option value=\"" + html_escape(ResponseTemplatesEngine::kDefaultId) + "\"";
+            if (current == ResponseTemplatesEngine::kDefaultId)
+                html += " selected";
+            html += ">Default</option>";
+        }
+        for (const auto& t : templates) {
+            html += "<option value=\"" + html_escape(t.id) + "\"";
+            if (current == t.id)
+                html += " selected";
+            html += ">" + html_escape(t.name);
+            if (t.is_default)
+                html += " (default)";
+            html += "</option>";
+        }
+        html += "</select>";
+        // #5638: a View's authored equals filters are defaults, applied only while the
+        // operator sets none. This per-request switch (never persisted) shows the data
+        // without them; it never drops a filter the operator set.
+        const bool has_equals_default =
+            std::any_of(templates.begin(), templates.end(), [](const ResponseTemplate& t) {
+                return std::any_of(
+                    t.filters.begin(), t.filters.end(),
+                    [](const ResponseTemplateFilter& f) { return f.op == "equals"; });
+            });
+        if (has_equals_default) {
+            html += "<label class=\"view-filters-toggle\">"
+                    "<input type=\"checkbox\" name=\"view_filters\" value=\"off\""
                     " hx-get=\"/fragments/results\" hx-target=\"#results-tbody\""
                     " hx-include=\"#filter-bar\" hx-indicator=\"#results-loading\""
-                    " hx-sync=\"" + std::string{kResultsSyncScope} + "\">";
-            if (!operator_has_default) {
-                html += "<option value=\"" +
-                        html_escape(ResponseTemplatesEngine::kDefaultId) + "\"";
-                if (current == ResponseTemplatesEngine::kDefaultId) html += " selected";
-                html += ">Default</option>";
-            }
-            for (const auto& t : templates) {
-                html += "<option value=\"" + html_escape(t.id) + "\"";
-                if (current == t.id) html += " selected";
-                html += ">" + html_escape(t.name);
-                if (t.is_default) html += " (default)";
-                html += "</option>";
-            }
-            html += "</select>";
-            // #5638: a View's authored equals filters are defaults, applied only while the
-            // operator sets none. This per-request switch (never persisted) shows the data
-            // without them; it never drops a filter the operator set.
-            const bool has_equals_default = std::any_of(
-                templates.begin(), templates.end(), [](const ResponseTemplate& t) {
-                    return std::any_of(t.filters.begin(), t.filters.end(),
-                                       [](const ResponseTemplateFilter& f) {
-                                           return f.op == "equals";
-                                       });
-                });
-            if (has_equals_default) {
-                html += "<label class=\"view-filters-toggle\">"
-                        "<input type=\"checkbox\" name=\"view_filters\" value=\"off\""
-                        " hx-get=\"/fragments/results\" hx-target=\"#results-tbody\""
-                        " hx-include=\"#filter-bar\" hx-indicator=\"#results-loading\""
-                        " hx-sync=\"" + std::string{kResultsSyncScope} + "\">"
-                        " View without saved filters</label>";
-            }
+                    " hx-sync=\"" +
+                    std::string{kResultsSyncScope} +
+                    "\">"
+                    " View without saved filters</label>";
         }
     }
 
@@ -3813,6 +3838,8 @@ std::string DashboardRoutes::render_filter_bar(const std::string& command_id,
             if (c == ' ' || c == '-') param_name += '_';
             else param_name += static_cast<char>(std::tolower(c));
         }
+        // A declared column name is definition content, so escape it for the attribute.
+        param_name = html_escape(param_name);
 
         // Get distinct facet values for this column
         int col_idx = static_cast<int>(i - 1);
