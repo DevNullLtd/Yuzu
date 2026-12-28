@@ -2312,16 +2312,20 @@ std::string GuardianRoutes::render_baselines_fragment() const {
         }
 
     std::string html;
+    // A member read that fails is counted, and the render logs it once with the first error: a
+    // store fault that hits every read would otherwise write one line per Baseline.
+    std::size_t member_read_faults = 0;
+    std::string first_member_read_error;
     for (const auto& b : baselines) {
         const bool deployed = b.lifecycle == kBaselineDeployed;
         // ORDER BY rule_id. A member read that degraded shows no members and carries no
         // acknowledgement: an empty list from a failed read must not read as "no armable member".
         auto checked_members = baseline_store_->get_members_checked(b.baseline_id);
         const bool members_ok = checked_members.has_value();
-        if (!members_ok)
-            spdlog::warn("guardian baseline list: the members of a Baseline could not be read "
-                         "({}); its deploy button carries no acknowledgement",
-                         ::yuzu::log_key_token(checked_members.error()));
+        if (!members_ok) {
+            if (member_read_faults++ == 0)
+                first_member_read_error = ::yuzu::log_key_token(checked_members.error());
+        }
         const std::vector<std::string> live_members =
             members_ok ? std::move(*checked_members) : std::vector<std::string>{};
         const bool deploy_needs_ack =
@@ -2378,6 +2382,11 @@ std::string GuardianRoutes::render_baselines_fragment() const {
                 (deployed ? "Re-deploy" : "Deploy") + "</button></span>"
                 "</div></div>";
     }
+    if (member_read_faults > 0)
+        spdlog::warn("guardian baseline list: the members of {} of {} Baselines could not be read "
+                     "(first error: {}); their cards say so and their deploy buttons carry no "
+                     "acknowledgement",
+                     member_read_faults, baselines.size(), first_member_read_error);
     return html;
 }
 

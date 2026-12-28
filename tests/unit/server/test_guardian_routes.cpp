@@ -42,6 +42,7 @@
 #include "web_utils.hpp"
 
 #include "../test_helpers.hpp"
+#include "../test_log_capture.hpp"
 
 #include <yuzu/metrics.hpp>
 #include <yuzu/server/auth.hpp>
@@ -5099,6 +5100,29 @@ TEST_CASE("baseline list and page: a member read that degrades says the members 
     CHECK_FALSE(has(page->body, "No Guards in this Baseline"));
     CHECK_FALSE(has(page->body, "Member Guards changed since last deploy"));
     CHECK_FALSE(has(page->body, "acknowledge_empty_rule_set"));
+}
+
+TEST_CASE("baseline list: members that cannot be read are logged once per render",
+          "[pg][guardian_routes][baseline][fragment][degraded]") {
+    Harness h;
+    h.seed_guard("g1", "GuardOne");
+    h.seed_baseline("bl1", "BL1", {"g1"});
+    h.seed_baseline("bl2", "BL2", {"g1"});
+    h.seed_baseline("bl3", "BL3", {"g1"});
+    drop_member_table(h);
+
+    yuzu::test::LogCapture capture;
+    auto list = h.sink.Get(kBaselinesPath);
+    capture.stop();
+    REQUIRE(list != nullptr);
+    const std::string logged = capture.text();
+    const std::string needle = "guardian baseline list: the members";
+    std::size_t lines = 0;
+    for (auto at = logged.find(needle); at != std::string::npos; at = logged.find(needle, at + 1))
+        ++lines;
+    CHECK(lines == 1);
+    CHECK(logged.find("the members of 3 of 3 Baselines could not be read") != std::string::npos);
+    CHECK(logged.find("first error: ") != std::string::npos);
 }
 
 TEST_CASE("baseline buttons carry no acknowledgement when the Guard rows cannot be read",
