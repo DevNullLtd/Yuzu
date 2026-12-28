@@ -347,6 +347,16 @@ TEST_CASE("file index: the 8 returned bytes are the index, anything else is none
     CHECK(decode_file_index(zero) == 0);
 }
 
+TEST_CASE("volume serial: the 4 bytes after the creation time, from the returned bytes only",
+          "[open_descriptors][agent]") {
+    std::vector<unsigned char> buffer(64, 0);
+    put<std::uint32_t>(buffer, file_fs_volume_information::kSerial, 0xA1B2C3D4u);
+    CHECK(decode_volume_serial(std::span{buffer}.first(file_fs_volume_information::kFixedSize)) == std::optional<std::uint64_t>{0xA1B2C3D4u});
+    CHECK(decode_volume_serial(buffer) == std::optional<std::uint64_t>{0xA1B2C3D4u}); // a label after the fixed part
+    CHECK(!decode_volume_serial(std::span{buffer}.first(file_fs_volume_information::kFixedSize - 1)));
+    CHECK(!decode_volume_serial({}));
+}
+
 TEST_CASE("object name: a string that does not lie inside the answer is rejected",
           "[open_descriptors][agent]") {
     std::u16string out = u"kept";
@@ -407,7 +417,9 @@ TEST_CASE("link state is a file's or a directory's, and the object id is a disk 
     CHECK(settle(f).row.object_id == 0); // no index answered
 
     f.file_id = 0x0001000000001234ull;
+    f.volume_serial = 0xA1B2C3D4u;
     CHECK(settle(f).row.object_id == 0x0001000000001234ull);
+    CHECK(settle(f).row.object_dev == 0xA1B2C3D4u);
     // The index is a regular file's alone: a directory, a pipe, a socket and a device carry none even when facts
     // hold one.
     auto directory = facts_of(kWinDevDisk);
@@ -417,7 +429,9 @@ TEST_CASE("link state is a file's or a directory's, and the object id is a disk 
     auto device = facts_of(kWinDevDisk, kNtInvalidDeviceRequest);
     for (auto* other : {&directory, &pipe, &sock, &device}) {
         other->file_id = 0x0001000000001234ull;
+        other->volume_serial = 0xA1B2C3D4u;
         CHECK(settle(*other).row.object_id == 0);
+        CHECK(settle(*other).row.object_dev == 0);
     }
 }
 
@@ -623,17 +637,22 @@ TEST_CASE("endpoint tables: a missing, short, over-counted or over-cap table is 
 }
 
 TEST_CASE("endpoint tables: TCP state numbers", "[open_descriptors][agent]") {
-    CHECK(win_tcp_state_str(1) == "CLOSE");
-    CHECK(win_tcp_state_str(2) == "LISTEN");
-    CHECK(win_tcp_state_str(5) == "ESTABLISHED");
-    CHECK(win_tcp_state_str(11) == "TIME_WAIT");
-    for (const std::uint32_t unknown : {0u, 12u, 99u})
-        CHECK(win_tcp_state_str(unknown) == "UNKNOWN");
+    // The one table netstat and Echo emit (win_tcp_state.hpp): twelve states, any other number unknown.
+    constexpr std::array<std::string_view, 12> names{
+        "CLOSED",    "LISTEN",     "SYN_SENT", "SYN_RECV",   "ESTABLISHED", "FIN_WAIT1",
+        "FIN_WAIT2", "CLOSE_WAIT", "CLOSING",  "LAST_ACK",   "TIME_WAIT",   "DELETE_TCB"};
+    for (std::uint32_t state = 1; state <= names.size(); ++state)
+        CHECK(win_tcp_state_name(state) == names[state - 1]);
+    for (const std::uint32_t unknown : {0u, 13u, 99u})
+        CHECK(win_tcp_state_name(unknown) == "UNKNOWN");
+    CHECK(win_tcp_listening(2));
+    for (const std::uint32_t other : {0u, 1u, 3u, 5u, 12u})
+        CHECK_FALSE(win_tcp_listening(other));
 #if !defined(_WIN32)
-    // The names are the Linux leg's: the Linux number of each Windows state, in Windows order.
+    // Every state but the first reads as the Linux leg reads it (Linux has CLOSE, Windows CLOSED).
     constexpr std::array<int, 11> linux_number{7, 10, 2, 3, 1, 4, 5, 8, 11, 9, 6};
-    for (std::uint32_t state = 1; state <= linux_number.size(); ++state)
-        CHECK(win_tcp_state_str(state) == proc_net::tcp_state_str(linux_number[state - 1]));
+    for (std::uint32_t state = 2; state <= linux_number.size(); ++state)
+        CHECK(win_tcp_state_name(state) == proc_net::tcp_state_str(linux_number[state - 1]));
 #endif
 }
 
@@ -727,12 +746,14 @@ void check_ended(const ProcessDescriptors& p, const Fixture& fx, ProcessOutcome 
 
 /// Rows, the three counts and the outcome of a process that was read.
 void check_read(const ProcessDescriptors& p, ProcessOutcome outcome, std::size_t rows,
-                std::size_t vanished = 0, std::size_t refused = 0, std::size_t stalled = 0) {
+                std::size_t vanished = 0, std::size_t refused = 0, std::size_t stalled = 0,
+                std::size_t unlisted = 0) {
     CHECK(p.outcome == outcome);
     CHECK(p.rows.size() == rows);
     CHECK(p.vanished == vanished);
     CHECK(p.refused == refused);
     CHECK(p.stalled == stalled);
+    CHECK(p.unlisted == unlisted);
 }
 
 } // namespace
@@ -819,7 +840,8 @@ TEST_CASE("race W5, W6 and W7: a closed or reused value", "[open_descriptors][ag
     reused.device_status = kNtInvalidHandle; // the same Win32 code, another raw status
     fx.answers[16] = {0, false, reused};
     const auto p = fx.run();
-    check_read(p, ProcessOutcome::complete, 2, 2);
+    // The kept row of the invalid handle is an unread kind: the process is not complete.
+    check_read(p, ProcessOutcome::partial_enumeration_error, 2, 2);
     CHECK(p.rows[0].number == 12);
     CHECK((p.rows[0].name.value() == std::string{"\\Device\\HarddiskVolume3\\other"}));
     CHECK(p.rows[1].kind == DescriptorKind::other);
@@ -834,7 +856,7 @@ TEST_CASE("race W8: a refused duplicate gives no row, is counted and reaches the
         PidEnumeration{{kPid}, 0, false}, EndpointJoin{}, DescriptorBudget{},
         [&fx](std::uint32_t, DescriptorBudget&, EndpointJoin&) { return fx.run(); });
     REQUIRE(list.processes.size() == 1);
-    check_read(list.processes[0], ProcessOutcome::partial_enumeration_error, 1, 0, 1);
+    check_read(list.processes[0], ProcessOutcome::partial_enumeration_error, 1, 0, 1, 0, 1);
     CHECK(list.processes[0].error == 5);
     CHECK(list.refused == 1);
 }
@@ -845,7 +867,7 @@ TEST_CASE("one refused duplicate among three makes the process partial and keeps
     fx.entries = handle_entries(3);
     fx.answers[8] = {kWinAccessDenied, false, {}};
     const auto p = fx.run();
-    check_read(p, ProcessOutcome::partial_enumeration_error, 2, 0, 1);
+    check_read(p, ProcessOutcome::partial_enumeration_error, 2, 0, 1, 0, 1);
     CHECK(p.rows[0].number == 4);
     CHECK(p.rows[1].number == 12);
     CHECK(p.error == static_cast<int>(kWinAccessDenied));
@@ -896,6 +918,72 @@ TEST_CASE("a query refused on a duplicate keeps the row and counts one refusal",
     check_read(p, ProcessOutcome::complete, 3, 0, 3);
     CHECK(p.rows[0].name.error() == FieldCause::permission_denied);
     CHECK(p.rows[2].name.error() == FieldCause::permission_denied);
+}
+
+TEST_CASE("a type query that failed for another reason than a refusal makes the process partial",
+          "[open_descriptors][agent]") {
+    Fixture fx;
+    fx.entries = handle_entries(2);
+    WinFileFacts type;
+    type.device_status = 0xC0000185; // STATUS_IO_DEVICE_ERROR
+    type.device_win32 = 1117;        // ERROR_IO_DEVICE
+    fx.answers[8] = {0, false, type};
+    const auto p = fx.run();
+    check_read(p, ProcessOutcome::partial_enumeration_error, 2);
+    CHECK(p.rows[1].kind == DescriptorKind::other);
+}
+
+TEST_CASE("a disk file whose volume query did not answer makes the process partial and keeps the row",
+          "[open_descriptors][agent]") {
+    Fixture fx;
+    fx.entries = handle_entries(2);
+    auto file = facts_of(kWinDevDisk);
+    file.volume_unread = true;
+    fx.answers[8] = {0, false, file};
+    const auto p = fx.run();
+    check_read(p, ProcessOutcome::partial_enumeration_error, 2);
+    CHECK(p.rows[1].kind == DescriptorKind::file);
+    CHECK(p.rows[1].object_dev == 0);
+}
+
+TEST_CASE("a disk or pipe handle whose standard query failed unexpectedly makes the process partial",
+          "[open_descriptors][agent]") {
+    constexpr std::uint32_t kDisconnected = 0xC000020C; // STATUS_CONNECTION_DISCONNECTED
+    for (const std::uint32_t device : {kWinDevDisk, kWinDevNamedPipe}) {
+        Fixture fx;
+        fx.entries = handle_entries(2);
+        auto facts = facts_of(device, kDisconnected);
+        facts.standard_win32 = 1236; // ERROR_CONNECTION_ABORTED
+        fx.answers[8] = {0, false, facts};
+        const auto p = fx.run();
+        check_read(p, ProcessOutcome::partial_enumeration_error, 2);
+        CHECK(p.rows[1].kind == DescriptorKind::other);
+    }
+    // The designed answers stay complete: a socket, a volume or raw disk, a mailslot, a refusal.
+    Fixture fx;
+    fx.entries = handle_entries(5);
+    fx.answers[4] = {0, false, facts_of(kWinDevNamedPipe, kNtNotImplemented)};
+    fx.answers[8] = {0, false, facts_of(kWinDevDisk, kNtInvalidDeviceRequest)};
+    fx.answers[12] = {0, false, facts_of(kWinDevMailslot, kNtUnsuccessful)};
+    auto refused = facts_of(kWinDevDisk, kNtAccessDenied);
+    refused.standard_win32 = kWinAccessDenied;
+    fx.answers[16] = {0, false, refused};
+    check_read(fx.run(), ProcessOutcome::complete, 5, 0, 1);
+}
+
+TEST_CASE("a disk file whose file index query did not answer in full makes the process partial and keeps the row",
+          "[open_descriptors][agent]") {
+    Fixture fx;
+    fx.entries = handle_entries(2);
+    auto file = facts_of(kWinDevDisk);
+    file.volume_serial = 7;
+    file.file_index_unread = true;
+    fx.answers[8] = {0, false, file};
+    const auto p = fx.run();
+    check_read(p, ProcessOutcome::partial_enumeration_error, 2);
+    CHECK(p.rows[1].kind == DescriptorKind::file);
+    CHECK(p.rows[1].object_id == 0);
+    CHECK(p.rows[1].object_dev == 7);
 }
 
 TEST_CASE("caps: the process's, the list's rows and name bytes, and a long name",

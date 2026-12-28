@@ -12,7 +12,8 @@ namespace yuzu::server::mcp {
 
 namespace detail {
 
-enum class SchemaType { kString, kInteger, kNumber, kBoolean, kObject, kArray };
+// kScalar is the one union the compiler takes: ["string","integer","boolean"].
+enum class SchemaType { kString, kInteger, kNumber, kBoolean, kObject, kArray, kScalar };
 
 // One compiled subschema. Immutable after compile; validate() only reads.
 struct SchemaNode {
@@ -106,8 +107,11 @@ std::unique_ptr<const SchemaNode> compile_node(const nlohmann::json& s, const st
     bool type_known = false;
     if (!s.contains("type")) {
         err("schema at '" + path + "' has no 'type'");
+    } else if (s["type"] == nlohmann::json::array({"string", "integer", "boolean"})) {
+        node->type = SchemaType::kScalar;
+        type_known = true;
     } else if (!s["type"].is_string()) {
-        err("'type' at '" + path + "' must be a single string (unions are unsupported)");
+        err("'type' at '" + path + "' must be a single string (the only union supported is string, integer, boolean)");
     } else if (auto ty = parse_type(s["type"].get_ref<const std::string&>())) {
         node->type = *ty;
         type_known = true;
@@ -196,7 +200,8 @@ std::unique_ptr<const SchemaNode> compile_node(const nlohmann::json& s, const st
     for (const char* kw : {"minLength", "maxLength"}) {
         if (!s.contains(kw))
             continue;
-        require_type(kw, SchemaType::kString, "string");
+        if (!(type_is(SchemaType::kScalar) && std::string_view(kw) == "maxLength"))
+            require_type(kw, SchemaType::kString, "string");
         if (!s[kw].is_number_integer() || s[kw].get<std::int64_t>() < 0) {
             err(std::string("'") + kw + "' at '" + path + "' must be a non-negative integer");
             continue;
@@ -312,6 +317,10 @@ std::optional<SchemaViolation> validate_node(const SchemaNode& n, const nlohmann
     case SchemaType::kArray:
         if (!v.is_array())
             return SchemaViolation{path, "expected an array"};
+        break;
+    case SchemaType::kScalar:
+        if (!v.is_string() && !v.is_number_integer() && !v.is_boolean())
+            return SchemaViolation{path, "expected a string, an integer or a boolean"};
         break;
     case SchemaType::kString:
         if (!v.is_string())

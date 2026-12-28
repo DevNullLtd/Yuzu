@@ -60,8 +60,9 @@ enum class SparkType {
 /// design doc `guardian_convergence_scheduler.hpp`). Hoisted here, out of
 /// `ConvergenceScheduler::Config`'s struct defaults, so any OTHER site that needs to
 /// reason about a lane's sweep interval - `guardian_spark_bridge.hpp`'s per-type
-/// debounce default (#3388) is the first such site - single-sources them instead of
-/// risking a silently-drifted duplicate copy of the same tuning constants.
+/// debounce default (#3388) is the first such site. (File no longer derives its default
+/// from its cadence: ruling 118.) Single-sourcing them avoids a silently-drifted duplicate
+/// copy of the same tuning constants.
 inline constexpr std::uint64_t kGuardianServiceLaneCadenceMs = 60'000;
 inline constexpr std::uint64_t kGuardianRegistryLaneCadenceMs = 60'000;
 inline constexpr std::uint64_t kGuardianFileLaneCadenceMs = 600'000; ///< ~10 min (the 5-15 min band)
@@ -87,16 +88,19 @@ inline constexpr std::uint32_t kGuardianLaneJitterPct = 20;         ///< +/- thi
     return (cadence_ms * jitter_pct) / 100;
 }
 
-/// #3388's debounce default (lane cadence + one jitter span) must stay BELOW the
+/// #3388's debounce default for Registry and Service (lane cadence + one jitter span; File
+/// takes the Registry value instead, ruling 118, and is below its own sweep-gap floor on
+/// purpose) must stay BELOW the
 /// two-sweep minimum (`2 * cadence * (1 - jitter_pct/100)`) - not merely above a
 /// single sweep, which holds trivially for any positive jitter and proves
-/// nothing - so a compliant-edge-then-redrift round trip across one sweep is
-/// never silently swallowed by the first drift's debounce window, only delayed
-/// (Gate 2 security-guardian derivation, corrected at Gate 8 after the same
-/// wrong-inequality mistake showed up in this very comment: `1+j/100 < 2*(1-j/100)`
-/// solves to `j < 33.3%`, comfortably true at 20%). A future jitter_pct raise
-/// past that bound should fail loud here, not silently reintroduce
-/// flap-suppression.
+/// nothing - so an uninterrupted drift that is only read by sweeps is reported
+/// again by the second sweep after its previous report at the latest. (A drift
+/// after a reported compliant edge or a successful fix write is never folded at
+/// all: those clear the window, see guardian_emit_decider.hpp.) The bound is
+/// `1+j/100 < 2*(1-j/100)`, which solves to `j < 33.3%` and holds at 20% (derived
+/// at Gate 2, corrected at Gate 8 after the same wrong-inequality mistake showed
+/// up in this very comment). A future jitter_pct raise past that bound should
+/// fail loud here, not silently reintroduce flap-suppression.
 static_assert(kGuardianLaneJitterPct < 34,
              "raising jitter past ~1/3 needs re-deriving guardian_spark_bridge.hpp's "
              "debounce-vs-two-sweep-minimum margin (#3388), not just bumping this constant");

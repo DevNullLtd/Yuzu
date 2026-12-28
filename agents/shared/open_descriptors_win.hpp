@@ -11,6 +11,7 @@
 
 #include <open_descriptors.hpp>
 #include <process_detail_win.hpp> // detail::load_at, snapshot_capacity_for, win_cause
+#include <win_tcp_state.hpp>      // win_tcp_state_name, win_tcp_listening
 
 #include <algorithm>
 #include <array>
@@ -171,6 +172,23 @@ inline constexpr std::size_t kIndexNumber = 0, kSize = 8;
     return answer.size() == fi::kSize ? detail::load_at<std::uint64_t>(answer, fi::kIndexNumber) : 0;
 }
 
+/// FILE_FS_VOLUME_INFORMATION (FileFsVolumeInformation, class 1): the creation time (8 bytes), the 4-byte volume
+/// serial, the label's length (4 bytes) and the label. The 16 bytes through the label's length are the fixed
+/// part, and the serial ends at byte 12: that is the least the decoder needs. A longer label makes the call
+/// answer a buffer overflow with the fixed part filled.
+namespace file_fs_volume_information {
+inline constexpr std::size_t kSerial = 8, kFixedSize = 12;
+} // namespace file_fs_volume_information
+
+/// The volume serial in a FileFsVolumeInformation answer, decoded from the bytes the call RETURNED: no value for
+/// an answer that ends before the serial does (fewer than kFixedSize bytes), so the caller marks the volume unread.
+[[nodiscard]] inline std::optional<std::uint64_t> decode_volume_serial(std::span<const unsigned char> answer) noexcept {
+    namespace fv = file_fs_volume_information;
+    if (answer.size() < fv::kFixedSize)
+        return std::nullopt;
+    return detail::load_at<std::uint32_t>(answer, fv::kSerial);
+}
+
 /// What the queries on one duplicated handle answered: each query's raw NTSTATUS and its Win32
 /// code. The name is asked for only when the type query answered. A query not made reads as failed.
 struct WinFileFacts {
@@ -187,6 +205,9 @@ struct WinFileFacts {
     std::uint32_t name_win32{0};
     std::u16string name{}; ///< owned: it outlives the probe that read it
     std::uint64_t file_id{0}; ///< a disk file's file index (class 6); 0 when not asked, refused or short
+    std::uint64_t volume_serial{0}; ///< the volume's serial (class 1); 0 when not asked, refused or short
+    bool volume_unread{false};      ///< a disk file whose volume query was asked and did not answer
+    bool file_index_unread{false};  ///< a disk file whose file index query was asked and did not answer in full
 };
 
 /// The kind from numbers only, never from the name. A socket is the named-pipe device type whose
@@ -219,6 +240,14 @@ constexpr DescriptorKind win_kind_of(const WinFileFacts& facts) {
     default:
         return device;
     }
+}
+
+/// A handle whose standard query failed for a reason the kind table does not expect, so it settled as `other` with
+/// no cause. Designed answers (a socket, a volume or raw disk, a mailslot or unknown device, a refusal) are not this.
+constexpr bool win_standard_unread(const WinFileFacts& facts) {
+    return facts.device_status == 0 && facts.standard_status != 0 &&
+           facts.standard_win32 != kWinAccessDenied && facts.device_type != kWinDevMailslot &&
+           facts.device_type != kWinDevUnknown && win_kind_of(facts) == DescriptorKind::other;
 }
 
 /// x64 UNICODE_STRING, the head of an ObjectNameInformation answer: the byte length of the text at
@@ -268,8 +297,10 @@ inline OpenDescriptor settle_windows_row(std::uint64_t number, const WinFileFact
     if (row.kind == DescriptorKind::file || row.kind == DescriptorKind::directory)
         row.link_state =
             facts.delete_pending || facts.links == 0 ? LinkState::unlinked : LinkState::linked;
-    if (row.kind == DescriptorKind::file)
+    if (row.kind == DescriptorKind::file) {
         row.object_id = facts.file_id;
+        row.object_dev = facts.volume_serial;
+    }
 
     bool oversized = facts.name_status == kNtBufferOverflow ||
                      facts.name_status == kNtBufferTooSmall ||
@@ -295,14 +326,6 @@ inline OpenDescriptor settle_windows_row(std::uint64_t number, const WinFileFact
 
 /// Largest owner-pid table accepted.
 inline constexpr std::size_t kWinEndpointTableCap = std::size_t{8} << 20;
-
-/// A MIB_TCP_STATE number under the names the Linux leg uses; any other number is "UNKNOWN".
-constexpr std::string_view win_tcp_state_str(std::uint32_t state) {
-    constexpr std::array<std::string_view, 11> names{
-        "CLOSE",     "LISTEN",     "SYN_SENT", "SYN_RECV", "ESTABLISHED", "FIN_WAIT1",
-        "FIN_WAIT2", "CLOSE_WAIT", "CLOSING",  "LAST_ACK", "TIME_WAIT"};
-    return state >= 1 && state <= names.size() ? names[state - 1] : "UNKNOWN";
-}
 
 struct WinEndpoint {
     std::uint32_t pid{0};
@@ -386,10 +409,10 @@ parse_win_endpoint_tables(const std::array<std::span<const unsigned char>, 4>& t
             found.endpoint.local_port = port(at.local_port);
             // A UDP row leaves the remote empty: its table has none.
             if (at.tcp) {
-                found.endpoint.state =
-                    win_tcp_state_str(detail::load_at<std::uint32_t>(row, at.state));
+                const auto state = detail::load_at<std::uint32_t>(row, at.state);
+                found.endpoint.state = win_tcp_state_name(state);
                 // A listener has no peer, whatever its row holds: the zero address and port 0.
-                const bool listening = found.endpoint.state == "LISTEN";
+                const bool listening = win_tcp_listening(state);
                 static constexpr std::array<unsigned char, 16> kNoPeer{};
                 found.endpoint.remote_addr =
                     text(listening ? std::span<const unsigned char>{kNoPeer}.first(at.address_bytes)
@@ -554,6 +577,7 @@ assemble_windows_descriptors(std::uint32_t pid, std::optional<std::uint64_t> lis
         if (got.duplicate_err != 0) {
             errors.note(got.duplicate_err);
             note_cut(partial_enumeration_error);
+            ++out.unlisted;
             continue;
         }
         OpenDescriptor row;
@@ -567,10 +591,19 @@ assemble_windows_descriptors(std::uint32_t pid, std::optional<std::uint64_t> lis
             row = settle_windows_row(handle.value, got.facts, account);
             if (got.facts.device_status != 0) {
                 errors.note(got.facts.device_win32);
+                // The kind is unknown: a refusal is counted as one, any other failure is a gap.
+                if (win_cause(got.facts.device_win32) != FieldCause::permission_denied)
+                    note_cut(partial_enumeration_error);
             } else {
-                // The standard query fails by design on sockets and devices: only a refusal counts.
+                // A file whose volume or file index could not be read has no identity to compare: the process is partial.
+                if (got.facts.volume_unread || got.facts.file_index_unread)
+                    note_cut(partial_enumeration_error);
+                // The standard query fails by design on sockets and devices: a refusal is counted, and a failure
+                // that left the handle's kind unknown is a gap.
                 if (got.facts.standard_win32 == kWinAccessDenied)
                     errors.note(got.facts.standard_win32);
+                if (win_standard_unread(got.facts))
+                    note_cut(partial_enumeration_error);
                 if (!row.name && row.name.error() != FieldCause::oversized)
                     errors.note(got.facts.name_win32);
             }

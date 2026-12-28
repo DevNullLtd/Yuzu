@@ -617,6 +617,18 @@ inline constexpr BodyCapEntry kBodyCapTable[] = {
     {kBodyCapAnyMethod, "/api/v1/guaranteed-state/policy-generation", 1u * 1024, false,
      "guardian_policy_generation", kJsonValuesOff},
 
+    // /api/v1/guaranteed-state/baselines: the Guardian Baseline create (POST) and update
+    // (PUT .../{baseline_id}) routes (rest_api_v1.cpp). The largest legitimate body is a name of
+    // 200 bytes, a description of 2048 bytes and 500 member rule ids of 256 bytes each, about
+    // 131 KB in the plain form and under 150 KB with worst-case string escaping; 256 KiB leaves
+    // framing headroom, so a legitimate request is never refused here and a flood is held 16x
+    // under the 4 MiB catch-all. The handler's own bounds (parse_baseline_write) decide the rest.
+    // ANY method: GET (the detail read) shares the prefix and carries no body. Segment-boundary
+    // matching means the rule authoring rows above (a different literal prefix) are not
+    // inherited. requires_measurable stays OFF per the file-header default.
+    {kBodyCapAnyMethod, "/api/v1/guaranteed-state/baselines", 256u * 1024, false,
+     "guardian_baseline", kJsonValuesOff},
+
     // /api/v1/users — the local-account user-management REST v1 subtree
     // (#5342): POST /api/v1/users/me/password {current_password,
     // new_password}, POST /api/v1/users/{name}/password {new_password}
@@ -784,7 +796,7 @@ inline constexpr BodyCapEntry kBodyCapTable[] = {
     // legal
     // body holds about 40). A static_assert in the routes TU pins both. The gates run in the
     // handler after httplib buffered the body, so the body must be measurable. ANY method: the
-    // list and get GETs carry no body. The cancel and resolve POSTs under
+    // list and get GETs carry no body. The cancel, resolve and replay POSTs under
     // /api/v1/outbound/requests/{id}/ (outbound_resolution_routes.cpp) fall under this same row
     // (a row cannot name the id in the middle of a path); their own handlers refuse a body over
     // 4 KiB (outbound::kResolutionBodyMaxBytes) after the read.

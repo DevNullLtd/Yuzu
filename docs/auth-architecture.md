@@ -282,116 +282,156 @@ path (`POST /login`). OIDC delegates throttling to the IdP; the MFA
 code-verification path has its own per-token failure rate-limit — neither is in
 scope here.
 
-- **State** lives in three columns on `auth.users` (Postgres schema `auth` —
-  originally SQLite `auth.db` migration v3, carried unchanged into the
-  single-migration Postgres schema, ADR-0006): `failed_login_count`,
-  `last_failed_login_at`, `locked_until` (`NULL` = not locked). A non-existent
-  username has no row, so spraying random usernames neither locks a
-  non-existent account nor grows storage (anti-enumeration). All three
-  login-path accessors (`AuthDB::reserve_password_attempt` /
-  `refund_password_attempt`) are parameterised via `pg::exec_params` (the
-  reserve is one CTE statement, the refund one UPDATE); `lockout_status`,
-  `record_failed_login` and `clear_failed_logins` are test-only / admin seams
-  with no login-route caller (`clear_account_lockouts` is the operator unlock).
-  No `sqlite3_changes()` race (#1033) applies on Postgres.
+- **Two tiers (#10879).** Each attempt is counted twice:
+  - per **(account, source)**, in `auth.login_source_attempts` (auth migration
+    v6). The source is the resolved login client key (see "One login client
+    key": canonical IPv4, IPv6 /64, a declared proxy's `X-Forwarded-For` entry,
+    or `unattributed`). The source threshold locks that source out of the
+    account.
+  - per **account**, in `auth.users.failed_login_count` /
+    `last_failed_login_at` / `locked_until`. The account threshold refuses every
+    source the account does not recognise.
+
+  A non-existent username has no row in either, so spraying random usernames
+  neither locks a non-existent account nor grows storage (anti-enumeration).
+- **Recognised addresses.** A source that completed a password sign-in to the
+  account (the session mint, after MFA where MFA applies) is recognised for 30
+  days; up to 16 are kept per account. An account lock does not refuse a
+  recognised source, which is still bound by the source threshold.
+  `unattributed` is never recognised.
 - **Policy** is config, not schema, so operators retune without a migration:
   - `--auth-lockout-threshold` (`YUZU_AUTH_LOCKOUT_THRESHOLD`, default `5`,
-    `0` disables) — consecutive failures before lock.
+    `0` disables both tiers): failures from one source before it is locked.
+  - `--auth-lockout-account-threshold`
+    (`YUZU_AUTH_LOCKOUT_ACCOUNT_THRESHOLD`, default `100`): failures on one
+    account, from all sources, before unrecognised sources are refused. Boot
+    fails when it is below the source threshold while that is above 0.
   - `--auth-lockout-window-secs` (`YUZU_AUTH_LOCKOUT_WINDOW_SECS`, default
-    `900`) — lock duration. The lock **auto-expires** after the window; it is
-    never permanent, so it cannot be weaponised to permanently DoS a
-    legitimate principal. The posture is logged once at boot for CC6.3
-    evidence.
-- **Flow** in `auth_routes.cpp` `POST /login`:
-  - *Pre-check* (before PBKDF2): if the account is currently locked, reject
-    with the **same generic 401** as a bad password — no `Retry-After`, no
-    "locked" wording, so the response body is not a username-enumeration /
-    lock-state **content** oracle. `verify_password` is skipped entirely, so the
-    ~100 ms PBKDF2 is never burned on a locked account. Fail-open on a read error
-    (lockout protects against *wrong* passwords; `verify_password` is still the
-    real gate). *Accepted residue:* skipping PBKDF2 makes the locked path
-    measurably faster than a known-user wrong-password 401, so response **timing**
-    is a weak lock-*state* oracle (it reveals that an account is locked, never a
-    credential). This is an accepted trade-off — adding a constant-time floor to
-    the locked path would re-introduce the PBKDF2-cost DoS the skip exists to
-    avoid.
-- **Concurrency — the attempt is reserved in the database before it is verified
-  (#8215, PR A).** A *check-then-act* flow (read the lock, verify, record the
-  failure) would let a **synchronized burst** for one username all observe
-  `locked=false` and each verify a password before any sibling recorded its
-  failure, so the effective single-burst guess budget would be the in-flight
-  concurrency rather than `auth_lockout_threshold` (the per-IP `login_rate_limit`
-  does **not** bound a distributed botnet firing one request per IP). The
-  attempt is therefore **reserved first**: `AuthDB::reserve_password_attempt`
-  (`kReservePasswordAttemptSql`, the password twin of the MFA budget's
-  `kReserveMfaAttemptSql`) is ONE row-locked statement on `auth.users` that
-  reads the PRE-update lock state (`reserved = NOT was_locked`, never a
-  timestamp comparison), leaves a live lock untouched, otherwise counts the
-  attempt (restarting at 1 when a lock that was set has expired) and arms
-  `locked_until` at the threshold, every time from the database `now()`
-  (#3715). Correct across replicas: at most `threshold` attempts per account
-  reach the hash before the lock arms (for an account with no owner successes in
-  between; see below) (covered by a concurrent route test over
-  two connection pools). `verify_password_with_lockout` order is: sso-only gate,
-  PBKDF2 lane slot, reserve, verify, refund. A locked account answers the
-  uniform `401` with no hash and no strike; an unknown or inactive name returns
-  zero rows and takes the dummy-hash path; **a reserve error is fail CLOSED
-  (`503`, nothing verified)**, where the pre-reservation code failed open on a
-  lockout read error. The reserve's row-lock wait is bounded by a
-  transaction-scoped `lock_timeout` (150 ms, mapped to `RowLockTimeout`, whose 503 degrade label is `row_lock_timeout`, distinct from `pool_acquire_timeout`), because the
-  pool's own 10 s `lock_timeout` would pin a PBKDF2 slot and a worker. There is
-  no per-process lock, so nothing waits on another request for the same name.
-  **Refund:** a verified password subtracts the count the reserve returned
-  (never resets, so failures reserved afterwards stay counted), clamped at 0,
-  lifting the lock only when the result is under the threshold; a transient
-  verify failure refunds exactly 1 (also a store error returned AFTER the
-  hash matched: reachable only after a match, so accounting leniency). The guard
-  is resolved BEFORE the refund, so a refund that throws after its SQL committed
-  is never refunded a second time; a correct password retries a failed refund
-  once (StoreBusy / RowLockTimeout, no sleep). `auth.lockout.applied` (audit,
-  event, metric) is emitted after the verify of the attempt that armed the lock
-  has FAILED, or (marker `refund failed, lock stands`) when that attempt's
-  password was correct but its refund failed and the lock is therefore in force;
-  a correct password on the threshold-th attempt whose refund succeeds writes no
-  lock row; `auth.lockout.cleared` only when the returned count was above 1.
-  An exception between the reserve and the verdict refunds exactly 1 through a
-  scope guard (`ReservationGuard`); a verified wrong password keeps its strike.
-  **Residuals:** a failed refund (reason `lockout_refund_failed`), or a crash
-  between reserve and refund, leaves a correct-password attempt counted (and an
-  arming attempt whose refund fails on the success or the transient exit does
-  write its `applied` row with the marker `refund failed, lock stands`; a lock
-  with no `applied` row remains on three exits: (a) a crash or kill between the
-  arming reserve and the write, (b) an exception unwind through the guard
-  destructor whose refund fails (a noexcept destructor cannot emit), (c) a failed
-  audit write, logged at error), so a database brownout can lock an account
-  with no wrong password sent; a success racing the arming failure lifts the lock
-  its failure armed. Per-source lane budgets (`Pbkdf2Budget`) stay per process.
-  The "at most threshold attempts reach the hash" bound holds for an account with
-  no owner successes in between: an owner success refunds a count that includes
-  an attacker's earlier failures, so interleaving buys up to about threshold more
-  guesses per owner login (the exposure the old clear-on-success had).
-  Denial of an account from any address still works (the counter is per account;
-  the `(user, source)` tier is PR B of #8215). `login_rate_limit` remains the
-  companion control for the distributed vector.
-  - *On failure*: the reservation (above) already incremented the counter and
-    armed `locked_until` on the threshold-th attempt. A window that has **fully
-    expired** starts a fresh attempt budget (the waited-out user gets their
-    attempts back).
-  - *On success*: `refund_password_attempt` subtracts the count the reserve
-    returned (never a reset; clamped at 0; the lock lifts only if the result is
-    under the threshold), covering all three success exits — no-MFA mint, MFA
-    challenge, enforced enrollment.
-- **Admin unlock** — `POST /api/v1/users/<name>/unlock`, gated by
-  `UserManagement:Write` and the MFA step-up gate. Self-target is permitted
-  (recoverable, same reasoning as session self-revoke). The operability path
-  for an operator who can't wait out the window.
-- **Audit** — `auth.lockout.applied` (once, on the threshold crossing),
-  `auth.lockout.cleared` (success reset or admin unlock, actor recorded). A
-  blocked attempt while already locked is counted via the metric, **not**
-  audited per-attempt (flood-amplification, same rationale as the MFA pending
-  load-shed).
-- **Metrics** — `yuzu_auth_lockout_applied_total`,
-  `yuzu_auth_lockout_blocked_total`.
+    `900`): the lock duration of both tiers, the idle time after which a source
+    count restarts, and the length of the account window. A lock **auto-expires**; it is never permanent. The
+    posture is logged once at boot for CC6.3 evidence.
+- **Concurrency: the attempt is reserved in the database before it is verified
+  (#8215).** A *check-then-act* flow would let a synchronized burst for one
+  username all pass a stale check. `AuthDB::reserve_password_attempt` instead
+  runs one transaction: `SELECT ... FOR UPDATE` on the `auth.users` row, then
+  one CTE statement (`kReservePasswordAttemptSql`) that reads the source row,
+  decides, writes both tiers and evicts, all on the database `now()` (#3715).
+  A live source lock refuses. A live account lock refuses an unrecognised
+  source. Otherwise both counters go up, each arming its lock at its threshold
+  and each restarting at 1 when its lock expired. The source count also restarts
+  when its last attempt is older than the window. The account count restarts
+  when it is 0 or its first counted attempt is older than the window
+  (`auth.users.failed_login_window_started_at`), so the account threshold means
+  that many within one window. A live account lock is never extended.
+  `verify_password_with_lockout` order is: sso-only gate, PBKDF2 lane slot,
+  reserve, verify, refund. A refused attempt answers the uniform `401` with no
+  hash and no strike; an unknown or inactive name writes nothing and takes the
+  dummy-hash path; **a reserve error is fail CLOSED (`503`, nothing verified)**.
+  The row-lock wait is bounded by a transaction-scoped `lock_timeout` (150 ms,
+  mapped to `RowLockTimeout`, 503 degrade label `row_lock_timeout`). There is no
+  per-process lock.
+- **Refund.** A verified password subtracts the source count the reserve
+  returned from the source row, and what the source row lost from the account,
+  clamped at 0, lifting a lock only when its count is under its threshold. A
+  transient verify failure or an exception between reserve and verdict (the
+  `ReservationGuard`) refunds exactly 1 from both. A correct password retries a
+  failed refund once (StoreBusy / RowLockTimeout, no sleep).
+- **Skipped entirely** for the sso-only break-glass account (no read or write in
+  either tier) and when the source threshold is 0.
+
+### What bounds guessing, and what denial remains
+
+Defaults T = 5 (source), A = 100 (account), up to 16 recognised addresses.
+
+- A locked source adds nothing to the account counter, so one address
+  contributes at most T per window while no sign-in from it succeeds. A success
+  gives back that address's attempts, so a guesser sharing an address with a
+  user who keeps signing in gets up to T - 1 more after each sign-in.
+- Unrecognised sources together get at most A attempts, then the account refuses
+  them all for one window.
+- Each recognised source gets at most T per window, and becoming recognised
+  needs the password (and the second factor where MFA applies).
+- So one account sees about **A + 16 x T = 180 guesses per window**, whatever
+  the number of addresses. A one-tier lock at T allows 5; this design allows
+  about 20 times that (100 + 16 x 5 against 5), in exchange for moving the
+  denial off the account.
+  The account window is fixed from its first attempt, so a burst that straddles
+  two windows can reach about 2 x A from unrecognised sources in a shorter span.
+- A success gives back only its own source's strikes. Where the two counters
+  restarted at different times, the account can also lose up to T - 1 strikes
+  that other sources made, per success.
+- **Denial is moved, not removed.** Users behind one shared address (NAT, a VPN
+  egress, a proxy that is not declared) share one source, and 5 wrong passwords
+  from there lock that address out of the account. A source the account has not
+  recognised can be refused by 100 failures within 15 minutes of the first,
+  which takes at least 20 source keys (an IPv6 /64 is one key, so one larger allocation supplies many). A guesser can stay just under 100 in every
+  window and never lock the account. A password reset forgets every recognised address, so until the
+  owner signs in again they are one more unrecognised source.
+
+### Rows, retention and eviction
+
+- Rows are created only for existing active accounts, and only for an admitted
+  attempt or a completed sign-in.
+- Each admitted attempt keeps the newest A unrecognised rows of the account
+  (deleting at most 64 per attempt); a sign-in keeps the newest 16 recognised.
+  An account therefore holds at most A + 16 rows.
+- Every password attempt on an account, admitted or refused, deletes that
+  account's rows whose last attempt and recognition are both older than 30 days
+  and which hold no live lock. No background job deletes rows, so an account
+  nobody signs in to keeps its rows until a password reset or change, or
+  deactivation. With lockout off (`--auth-lockout-threshold=0`) no attempt is
+  recorded and none is deleted by age.
+- That age delete carries no `docs/clock-guarded-retention.md` guard, by
+  decision: it reaches one account's bounded set of throttle rows. A forward
+  database clock step ends locks early and makes an account forget its
+  recognised addresses.
+- A source is recognised only while the password its sign-in verified is still
+  the account's, so a reset that commits during a sign-in is not undone.
+- A self-service password change forgets every source except the one making the
+  change, which stays recognised. An administrative reset forgets every one.
+- A success can lift a live account lock: it gives back that source's own
+  attempts, and the count can then be under the threshold again.
+- Every replica must run the same `--auth-lockout-*` and trusted-proxy settings.
+- Evicting a locked source row is harmless: its next attempts still count
+  against the account threshold.
+
+### Standing invariants
+
+1. **Every write to `auth.login_source_attempts` happens under the account's
+   `auth.users` row lock** (reserve, refund, recognised-address trim, eviction,
+   every clear). Lock order: users row, then source rows. The SQL that writes
+   the table lives in `auth_db_sql_helpers.hpp`.
+2. The reserve is the lock statement followed by ONE statement. No client-side
+   branching decides anything under the lock.
+3. Recognition is set at the session mint, or by a self-service password change
+   for the address making it; never at the password step, and never for
+   `unattributed`.
+4. Every path that clears a lockout reaches the source rows: admin unlock
+   (counts and locks, recognition kept); password reset, reactivation and soft
+   delete (rows deleted); self-change (every row deleted but the one for the
+   address making it).
+
+### Evidence
+
+- **Admin unlock**: `POST /api/v1/users/<name>/unlock`, gated by
+  `UserManagement:Write` and the MFA step-up gate. Self-target is permitted.
+- **Audit**: `auth.lockout.applied` once per lock, detail
+  `threshold=<N> window_secs=<S> scope=source|account source=<key>`, written
+  after the arming attempt's password failed, or with `lock stands` /
+  `refund failed, lock stands` when it did not fail and the lock is still in
+  force. `auth.lockout.cleared` when a success gave back earlier failures
+  (detail ends `scope=source source=<key>`, also when that success lifted the
+  account lock), or on admin unlock and password reset. A refused attempt is counted in the metric, **not** audited
+  (flood amplification).
+- **Metrics**: `yuzu_auth_lockout_applied_total{scope}` and
+  `yuzu_auth_lockout_blocked_total{scope}`, `scope` = `source` or `account`.
+- **Residuals**: a failed refund (reason `lockout_refund_failed`) or a crash
+  between reserve and refund leaves a correct-password attempt counted. A lock
+  can exist with no `applied` row after (a) a crash between the arming reserve
+  and the write, (b) an exception unwind whose refund fails, (c) a failed audit
+  write, logged at error. The second-factor budget is separate and per account:
+  someone who holds the password can lock the second factor for one window from
+  any address.
 
 ## Local password change and reset (#5342, #5274)
 
@@ -432,14 +472,16 @@ non-local identity or provisioning source → `409 not_local`; the self route's
 verified hash (`VerifiedCredential::hash_hex`, from the lockout-accounted
 `verify_password` — no second PBKDF2) no longer the stored one → `409
 conflict`. Then one guarded `UPDATE auth.users` (new hash/salt, `updated_at`,
-the provisional TOTP secret wiped, and — admin reset only — the lockout
-columns cleared); `DELETE FROM session_store.sessions WHERE username=$1`
+the provisional TOTP secret wiped, and, on an admin reset, the account lockout
+columns cleared); the account's `auth.login_source_attempts` rows are deleted
+(a reset deletes all; a self-change keeps the one for the address making it); `DELETE FROM session_store.sessions WHERE username=$1`
 (`session_store_sql_helpers.hpp`, the ONE copy, shared with
 `SessionStore::invalidate_user` and `MfaDisableOwner`); the success audit row(s) via
 `AuditStore::log_in_txn` — `user.password_change` / `user.password_reset`
 (detail `sessions_revoked=N provisional_mfa_cleared=…`) and, for an admin reset
-of an account that had a lockout (`locked_until` set — even if the lock has
-since expired — or a non-zero failure count), `auth.lockout.cleared` (detail
+of an account that had a lockout, on the account or on any address
+(`locked_until` set — even if the lock has since expired — or a non-zero
+failure count), `auth.lockout.cleared` (detail
 `password_reset`); and LAST the `session_meta` write-generation bump (same
 helper file). An
 audit INSERT failure aborts everything → `503 audit_unavailable` +
@@ -789,15 +831,16 @@ Full design: `docs/auth-mfa-design.md`. Summary:
 - **Step-up on high-risk surfaces** — `cfg.mfa_step_up_window_secs` (300 s
   default) controls how long after a TOTP proof high-risk endpoints
   accept the session as "stepped up." PR 2 introduced the gate on 11
-  sites and the `/login/mfa/stepup` proof route; it now covers 56 mutating
-  routes (53 enforced by the chokepoint plus the 3 JIT-elevation routes) (user delete and role change, token, session, engine-principal,
+  sites and the `/login/mfa/stepup` proof route; it covers 59 mutating
+  routes (56 enforced by the chokepoint plus the 3 JIT-elevation routes) (user delete and role change, token, session, engine-principal,
   RBAC-assignment and enforcement-toggle lifecycle, password reset and
   unlock, Guardian rule write / push / policy-generation raise and guard update / delete,
+  Guardian Baseline create / update,
   removals-feed epoch bump, account-to-person mapping set and clear, outbound request submit,
   software-package write, software-deploy start, approval approve and reject
   (`POST /api/approvals/{id}/approve|reject`), MFA recovery-code
-  regeneration and MFA disable, JIT elevation). 53 are enforced by the
-  central chokepoint described under "MFA step-up chokepoint" below (51
+  regeneration and MFA disable, JIT elevation). 56 are enforced by the
+  central chokepoint described under "MFA step-up chokepoint" below (54
   `kRequired` rows and the 2 `kFactorCredential` rows, MFA recovery-code
   regeneration and MFA disable); the three JIT-elevation routes apply their
   own stricter gate in the handler.
@@ -836,11 +879,11 @@ by each handler.
 - **One table.** `step_up_policy.hpp`'s `kStepUpPolicy` classifies every
   mutating (`POST`/`PUT`/`PATCH`/`DELETE`) route by its exact `(method,
   registered pattern)`; there are no prefixes or wildcards. The classes are
-  `kRequired` (a fresh proof is needed; 51 rows), `kFactorCredential` (the two
+  `kRequired` (a fresh proof is needed; 54 rows), `kFactorCredential` (the two
   rows that issue or retire a second factor, recovery-code regeneration and MFA
   disable: a fresh proof bound to the current factor, a local interactive
   session only, and never the window-0 hatch; a `static_assert` closes the class
-  to those two rows, which together with the 51 are the 53 enforced routes),
+  to those two rows, which together with the 54 are the 56 enforced routes),
   `kOwnGate` (the three JIT-elevation routes,
   whose handler applies a stricter gate that the chokepoint leaves alone),
   `kExempt` (a recorded reason: pre-session, self-service, read-shaped,
@@ -848,7 +891,7 @@ by each handler.
   class (`kPendingRuling`) for routes whose classification is still being
   decided, which the chokepoint treats as exempt: 73 REST rows today, a count
   pinned in a `static_assert` (`kPendingRulingMax`) that can only shrink. The
-  table has 279 mutating REST rows: 51 `kRequired`, 2 `kFactorCredential`, 3 `kOwnGate`,
+  table has 282 mutating REST rows: 54 `kRequired`, 2 `kFactorCredential`, 3 `kOwnGate`,
   150 `kExempt` and 73 `kPendingRuling`. Policy fragment create and re-approve, the two routes
   that store a fragment's authorised-pair record, are exempt under their own class
   (`kPolicySnapshotApproval`, owner ruling 2026-12-02); the rest of the policy routes are
@@ -922,10 +965,10 @@ by each handler.
   (`result=denied`, detail `engine_session_denied`) and its older body text
   are no longer produced there, so SIEM rules keyed on them need updating.
   `--mfa-step-up-window-secs 0` (or less) disables the stale-proof requirement and
-  the binding check on the 51 `kRequired` rows, but neither the engine denial nor
+  the binding check on the 54 `kRequired` rows, but neither the engine denial nor
   the null-store check below. The escape hatch precedes the SAML denial and the
   store read in `decide_step_up`, so at a window of 0 or less SAML sessions pass
-  all 51 `kRequired` routes and the authentication store is not read; no stale
+  all 54 `kRequired` routes and the authentication store is not read; no stale
   proof is refused (so none is recorded), while engine denials and unwired-store
   refusals are still recorded. The two `kFactorCredential` rows ignore the hatch:
   they always use the approver window (`min(window, 300)`, and 300 when the
@@ -1019,7 +1062,7 @@ by each handler.
   calls may be deleted once handlers consume the centrally resolved session or the
   repeated resolves are removed (#6200); the pin stays until then. Until then
   the in-handler calls remain
-  as defence in depth (53 distinct labels: one per enforced row, 51 (49
+  as defence in depth (56 distinct labels: one per enforced row, 54 (52
   `kRequired` and 2 `kFactorCredential`), plus the two the elevation path uses).
 - **Audit.** Refusals written by the chokepoint go through
   `AuthRoutes::audit_log`, so the actor is the resolved session. Every row is
@@ -1109,25 +1152,25 @@ by each handler.
   server's route table is sealed: a later mutating registration through the
   route sink that has no row is not registered, is logged as critical and
   makes the sink throw. Adding a mutating route therefore means adding a row.
-- **Scope.** A fresh MFA proof is required on 53 named high-risk routes (plus
+- **Scope.** A fresh MFA proof is required on 56 named high-risk routes (plus
   the three JIT-elevation routes, whose handlers apply their own gate) for
   MFA-enrolled local accounts and OIDC sessions per `--mfa-enforcement`;
   un-enrolled accounts and API/MCP tokens pass (except on the two
   `kFactorCredential` rows, which refuse every non-local session); engine
   principals are denied.
-  "High-risk" names these 53 routes (51 ordinary rows and the 2 `kFactorCredential` rows); it is not a completeness claim. Other
+  "High-risk" names these 56 routes (54 ordinary rows and the 2 `kFactorCredential` rows); it is not a completeness claim. Other
   mutating routes and all MCP tools are not MFA-step-up gated in this release:
   73 REST rows are still `kPendingRuling` (among them CA revoke and
   issue-code-signing, and `PUT /api/config/*`), and MCP is governed by the MCP tier
   and approval ladder (`docs/mcp-server.md`). The MCP tools are classified in
-  a second table, `step_up_mcp_policy.hpp` (88 rows: 38 `kExempt`, 50
+  a second table, `step_up_mcp_policy.hpp` (100 rows: 41 `kExempt`, 59
   `kPendingRuling`, none `kRequired`), which is data only and changes no MCP
   behaviour. The exempt rows draw on a closed list of 11 reasons; the two newest
   (`kLifecycleRules`, `kReferenceDataReplace`) are the REST twins' own reasons,
   carried by the five software lifecycle-rule and curation writes (SAM-29), whose
   REST rows are exempt pending an owner ruling on MFA step-up: when it comes, the
   REST and MCP rows move together. The pending rows are a frozen baseline of 44 whose count only goes down,
-  plus a separate list of tools added after it (today six), legal only for a tool
+  plus a separate list of tools added after it (today thirteen), legal only for a tool
   whose REST twin is `kRequired`, which a compile-time check ties to the REST
   table. Every pending tool with a `kRequired` twin is pending because no MCP
   consumer enforces `kRequired` yet. PR 2 promotes pending rows; how it resolves the MCP rows
@@ -1148,12 +1191,11 @@ by each handler.
   "Admission: an MCP tier is required"). The table shape is unchanged:
   `kMcpStepUpPolicy` stays data. PR 2 of #6305 resolves each pending row
   whose REST twin is `kRequired` in one of two ways: (a) its
-  `(securable, operation)` pair is in `requires_approval`'s supervised list,
-  and the row is classified with a new MCP-only class (working name
+  `(securable, operation)` pair is ticketed by `requires_approval`'s supervised
+  rule (every non-read pair not on `kApprovalExemptPairs`), and the row is classified with a new MCP-only class (working name
   `kApprovalGated`) whose compile-time check proves the pair is
-  approval-gated; or (b) the pair is not approval-gated, which is a
-  per-tool security decision (add the pair to `requires_approval`, or record
-  a `kExempt` reason). `kRequired` never appears in the MCP table. The
+  approval-gated; or (b) the pair is on the exempt table, which is a
+  per-tool security decision (record a `kExempt` reason). `kRequired` never appears in the MCP table. The
   second-list and consistency-test criterion is already met by
   `step_up_mcp_policy.hpp` and its test. Engine principals are out of scope
   of this decision.
@@ -1195,7 +1237,7 @@ gate applied.
   starts at `0` ("never assigned") and the trigger assigns a value from the next enrolment change, so an enrolled account in a database an earlier build
   wrote (unsupported) reads generation `0`, is refused `503` (audit `reason=mfa_proof_unavailable`), and
   must have its factor cleared with `yuzu-server --mfa-reset <user>` (under `--mfa-enforcement=required`, or `admin-only` for an administrator, the user enrols again at next sign-in).
-- **Decisions are not re-checked under the row lock.** The approve and reject decision, the 51 ordinary
+- **Decisions are not re-checked under the row lock.** The approve and reject decision, the 54 ordinary
   step-up routes and the JIT elevation routes compare the generation once, at the gate read; only the
   factor-changing operations (Settings disable, recovery-code regeneration, the sign-in stamp) compare it
   again under the `auth.users` row lock. A clear that commits between the gate read and the decision lets
@@ -1461,7 +1503,7 @@ Consequences, each deliberate:
   in #6098).
 - **`--mfa-step-up-window-secs=0` no longer lowers approval assurance.** The approver window is 300
   seconds when the setting is `0`, so approvals keep their enrolled-factor and fresh-proof requirement
-  while the 51 `kRequired` step-up endpoints are switched off (the two `kFactorCredential` rows keep the same 300-second
+  while the 54 `kRequired` step-up endpoints are switched off (the two `kFactorCredential` rows keep the same 300-second
   window and their binding check). Decisions recorded before this control existed (including
   any made with the setting at `0`) gain no retroactive assurance; see
   `docs/user-manual/upgrading.md`.
@@ -2486,10 +2528,10 @@ saml:<entity_id>#<NameID>`, `is_valid_principal` accepts the `saml:`
 reserved prefix on the same wider SSO charset as `oidc:`) and SCIM
 deprovision-time session revocation for linked SAML identities (see
 `docs/user-manual/scim-provisioning.md` "SCIM ↔ SAML identity linkage").
-JIT elevation is **not** part of this fix — no `auth.db` `users` row is
-provisioned for a SAML principal, so `provision_sso_identity` is still not
-wired to SAML (`AuthManager::provision_sso_identity`'s docstring) and a
-SAML session still cannot elevate.
+JIT elevation is **not** part of this fix: a SAML session cannot elevate
+(a SAML sign-in writes an `auth.users` row through
+`AuthManager::provision_saml_identity`, but the elevation endpoint refuses
+every SAML session before any eligibility read).
 
 **Audit-detail-field injection defense (`sanitize_detail_value`).** Every
 IdP-supplied value that reaches an audit `detail` string or an
@@ -2647,14 +2689,13 @@ SAML still cannot elevate, though the reason has narrowed since ADR-2001
 PR4a (see "SAML was unaffected this slice; since resolved" above):
 `create_saml_session` now keys `username` on the reserved-prefix stable
 principal `saml:<entity_id>#<NameID>`, so `is_valid_principal` DOES
-recognise it as an SSO principal (unlocking force-logout, per that section)
-— but `provision_sso_identity` is still never called from the SAML ACS
-handler, so no `auth.db` `users` row is provisioned for a SAML principal.
-A SAML session therefore still cannot elevate — not because of a missing
-MFA proof specifically, and no longer because `is_valid_principal` rejects
-the identity shape, but because there is no durable identity row to hold
-`elevation_eligible` on in the first place. Wiring `provision_sso_identity`
-into the SAML ACS handler is a tracked follow-up, separate from PR4a.
+recognise it as an SSO principal (unlocking force-logout, per that section),
+and the SAML ACS handler writes an `auth.users` row for it
+(`AuthManager::provision_saml_identity`: source `saml`, role `user`, not
+elevation-eligible; a principal id the account store cannot hold gets no row).
+A SAML session still cannot elevate: `/api/v1/elevate` refuses every SAML
+session (`403`, audit detail `SAML sessions cannot elevate`) before any
+eligibility read, because SAML carries no second-factor proof of its own.
 
 **This is not a regression of a previously-supported flow.** Before #1837,
 `Session::username` for an OIDC session was the mutable display name
@@ -2738,7 +2779,7 @@ mapping below).
 | `--saml-group-attribute` *(optional)* | `YUZU_SAML_GROUP_ATTRIBUTE` | `<Attribute Name="...">` in the assertion's `<AttributeStatement>` whose `<AttributeValue>`s are group identifiers (e.g. Entra's `http://schemas.microsoft.com/ws/2008/06/identity/claims/groups`) |
 | `--saml-admin-group` *(optional)* | `YUZU_SAML_ADMIN_GROUP` | Group value (from `--saml-group-attribute`) that grants `role=admin` |
 | `--saml-name-attribute` *(optional)* | `YUZU_SAML_NAME_ATTRIBUTE` | `<Attribute Name="...">` whose first `<AttributeValue>` is the user's human display name (e.g. Entra's `http://schemas.microsoft.com/identity/claims/displayname`). Empty leaves the display as the raw NameID. See "Attribute-based display" below |
-| `--saml-email-attribute` *(optional)* | `YUZU_SAML_EMAIL_ATTRIBUTE` | `<Attribute Name="...">` whose first `<AttributeValue>` is the user's email (e.g. Entra's `http://schemas.xmlsoap.org/ws/2005/05/identity/claims/emailaddress`). Used only as a display fallback and logged |
+| `--saml-email-attribute` *(optional)* | `YUZU_SAML_EMAIL_ATTRIBUTE` | `<Attribute Name="...">` whose first `<AttributeValue>` is the user's email (e.g. Entra's `http://schemas.xmlsoap.org/ws/2005/05/identity/claims/emailaddress`). Used only as a display fallback (session display name for the life of that session) and logged; never written to the SAML account row |
 | `--saml-sp-key` *(optional)* | `YUZU_SAML_SP_KEY` | Filesystem path to an SP AuthnRequest signing private key (PEM, **RSA only**); when set, AuthnRequests are signed (see AuthnRequest signing below) |
 
 Example startup:
@@ -2807,9 +2848,9 @@ subject to `--session-inactivity-secs`. See `docs/auth-architecture.md` →
   IdP-attested groups (see Group→role mapping below) contain it, `role = user`
   otherwise — including every login when the two group→role flags are unset
   (the unconfigured default). JIT elevation is non-functional for SAML users
-  regardless of role: the elevation endpoint checks `is_elevation_eligible` and
-  `mfa_status` against the Postgres auth store, and SAML users have no row in
-  `auth.users` — both lookups fail-closed and the elevation is denied. A SAML admin
+  regardless of role: the elevation endpoint refuses every SAML session (`403`)
+  before any eligibility read, and the `auth.users` row a SAML sign-in writes is
+  never eligible. A SAML admin
   therefore gets `role=admin` permissions immediately at login, not via
   elevation.
 
@@ -2852,9 +2893,11 @@ a human name instead. The session display is derived exactly like OIDC's
   namespace-checked walk — a signature-wrapping attack cannot inject a display
   name or email the IdP didn't attest to. The first non-empty `<AttributeValue>`
   wins; empty values are skipped.
-- They are **session-enrichment only**. Email is used as a display fallback and
-  logged; it is **not** stored as a durable session field (mirroring OIDC,
-  which has no session email field either). Neither value is ever an identity,
+- They are **display enrichment only**. The name attribute is also kept as the
+  display name of the SAML account row (else the raw NameID). Email is used as a
+  display fallback and logged; it is never written to the account row and has no
+  session field of its own, so it persists only as the session's display name
+  for the life of that session. Neither value is ever an identity,
   authz, or SCIM-linkage input — the SAML identity key stays `NameID`-only
   (`saml_principal_id`), and admin is still granted **only** from the group
   attribute, never from the name/email attributes (the security note above
@@ -2911,18 +2954,18 @@ applies to these two flags).
 ### MFA enforcement with SAML
 
 **MFA step-up is not supported for SAML sessions in this release.** A SAML
-session hitting any step-up-gated route (the 53 listed in the REST API
+session hitting any step-up-gated route (the 56 listed in the REST API
 reference under "Step-up envelope on high-risk endpoints": token, session,
 engine-principal and RBAC lifecycle, Guardian rule and guard writes, software
 deploy, approval approve/reject, user delete/role change, MFA recovery-code regeneration and disable),
-or any of the three JIT-elevation routes (56 routes in all; the elevation routes apply the same check in their own handler),
+or any of the three JIT-elevation routes (59 routes in all; the elevation routes apply the same check in their own handler),
 receives a `403` with `"MFA step-up is not available for SAML sessions in this
 release"`, regardless of `--mfa-enforcement` mode (the one exception is a disabled window: with
-`--mfa-step-up-window-secs` at `0` or less, SAML sessions pass the 51 `kRequired` routes enforced by the
+`--mfa-step-up-window-secs` at `0` or less, SAML sessions pass the 54 `kRequired` routes enforced by the
 central check, but not the three JIT-elevation routes, which own their gate and substitute a
 300 s window, so those still deny SAML, and not the two `kFactorCredential` rows, which refuse every
 non-local session whatever the window, with their own `403` `managing an account's second factor
-requires a local interactive session`). Approval approve/reject are among the 51 `kRequired` central
+requires a local interactive session`). Approval approve/reject are among the 54 `kRequired` central
 routes, so with the window enabled the central check answers a SAML session first with this
 generic 403, and the handler never runs. They also carry their own, stricter approver gate
 (#6079), which refuses a SAML session in every configuration; the typed
@@ -2932,8 +2975,8 @@ generic `403` above answers first otherwise. The step-up decision
 (`decide_step_up` in `step_up_gate.cpp`, shared by the chokepoint and
 `require_mfa_step_up` in `mfa_step_up.cpp`) exits with an honest denial
 before reaching the local
-`mfa_status` lookup, which would fail anyway (SAML users have no local `users`
-row). This means:
+`mfa_status` lookup, which would fail anyway (the `auth.users` row a SAML sign-in
+writes holds no MFA enrollment). This means:
 
 - `--mfa-enforcement=required` — SAML users are denied at every step-up gate.
 - `--mfa-enforcement=admin-only` — the SAML-specific early exit fires on
@@ -3208,7 +3251,12 @@ the same audit behavior described below, not a silent no-op:
 - **`active:false` deprovisions** — soft-deletes the underlying auth account
   and **cascades session revocation** (an in-flight session for a
   just-terminated employee does not outlive the IdP's deprovisioning call).
-- **`active:true` reactivates** — restores the account and **clears any
+- **`active:true` reactivates** — first revokes the API tokens and sessions of
+  the account and its linked `oidc:`/`saml:` identities (the deprovision's own
+  `revoke_deprovision_credentials`; the `POST /Users` revive covers the
+  account's own), and leaves the account inactive if that cannot complete
+  (`500`, or `503` when the API token store is unavailable). It then restores
+  the account and **clears any
   stale lockout** (`failed_login_count`/`locked_until`), so a re-hire isn't
   stuck behind a lockout window from before their termination. **MFA is
   NOT restored** — a reactivated user re-enrolls TOTP from scratch on next
@@ -3449,14 +3497,14 @@ operator-facing matrix of every case, including what is not covered, is in
 | Action | Result | When |
 |---|---|---|
 | `scim.user.provisioned` | `success` | `POST /scim/v2/Users` succeeds (new account, or a revived reprovision) |
-| `scim.user.provisioned` | `denied` | `POST` rejected `409` — `userName` collision against a currently-active account |
+| `scim.user.provisioned` | `denied` | `POST` rejected `409`: `userName` collision against a currently-active account, an `externalId` held by another resource, or a revive that lost a `userName` race (`userName already exists (concurrent revive/create)`) |
 | `scim.user.provisioned` | `partial` | `POST /scim/v2/Users` with `active:false`: the credential revoke before the immediate deactivation did not persist its API tokens (`500`, detail `api_tokens_db_error=true`; the account was already created or revived and mapped, so the IdP's retry meets `409`). `target_id` is the new resource's SCIM id, where the rollback `failure` rows below use the userName. A `success` row for the same request can carry `sessions_db_error=true session_leg_backstopped=true` (the session delete did not persist and the account removal's own wipe covered it); a deactivation whose wipe also failed is `failure` with `account deactivated; durable session wipe failed` |
-| `scim.user.provisioned` | `failure` | `POST` rolls back after a `500` (e.g. the account-creation transaction fails). A revive whose reactivation could not remove the user's existing sessions first (the durable session wipe did not persist) is `failure` / `500` with no detail, and the account stays inactive. (#6836) A revive whose post-reactivation role re-check could not be read is `failure` / `503` with `detail` `store_unavailable: revive role check` (`target_id` is the userName; the reactivation was undone and the account stays down); if the undo did not complete it is `failure` / `500` with `detail` `store_unavailable: revive role check; undo did not complete; see scim.user.compensation_failed` |
+| `scim.user.provisioned` | `failure` | `POST` rolls back after a `500` (e.g. the account-creation transaction fails); a fresh create whose undo did not complete carries `detail` `undo did not complete; see scim.user.compensation_failed`. A revive whose mapping write fails for another reason leaves the account active: `failure` / `500`, `detail` `revived account left active; mapping not confirmed absent`. A revive refused for an `externalId` another resource holds, whose account is active with no mapping and whose undo did not complete, is `failure` / `500` with `detail` `externalId held by another resource; undo did not complete; see scim.user.compensation_failed`; one that loses the `externalId` race after its reactivation and cannot undo it carries `externalId collision; undo did not complete; see scim.user.compensation_failed`. A revive whose reactivation could not remove the user's existing sessions first (the durable session wipe did not persist) is `failure` / `500` with no detail, and the account stays inactive. (#6836) A revive whose post-reactivation role re-check could not be read is `failure` / `503` with `detail` `store_unavailable: revive role check` (`target_id` is the userName; the reactivation was undone and the account stays down); if the undo did not complete it is `failure` / `500` with `detail` `store_unavailable: revive role check; undo did not complete; see scim.user.compensation_failed` |
 | `scim.user.updated` | `success` / `failure` | `PUT /scim/v2/Users/{id}` succeeds / fails `500`; `failure` / `503` (#6836) with `detail` `store_unavailable: provenance check` or `store_unavailable: role check` when the provenance re-check, or the role re-check on an active resource (including straight after a reactivation), that a `PUT` (always) or a `PATCH` with `externalId` runs before its `externalId` write could not read the user store; when it follows an `active` change, that change was already applied and has its own `success` row |
 | `scim.user.deactivated` | `success` / `failure` / `partial` | `PATCH`/`PUT`/`DELETE` sets the account inactive; `failure` (set-and-proceed) if the audit write could not persist. (#4966) A guarded deactivation that hit a store failure is also `failure`, answered `503`, with `detail` starting `account_state=unknown credentials_revoked=true` (the linked credentials were revoked; the account may or may not be deactivated), and a failed durable session wipe after the deactivation is `failure` with `account deactivated; durable session wipe failed` (`500`). (#6836) A provenance or role re-check that the user store could not answer is `failure` / `503` with `detail` `store_unavailable: provenance check` or `store_unavailable: role check`, on the request's own action; it is not a `scim.user.provenance_denied` and is counted on `yuzu_scim_guard_store_unavailable_total{guard}`. (#4772) `partial` / `500`: the credential revoke did not persist (`api_tokens_db_error=true` and/or `sessions_db_error=true` in `detail`); the account stays active, the SCIM resource and links are untouched (credentials that did revoke stay revoked) and a retry completes. |
-| `scim.user.reactivated` | `success` / `failure` | `PATCH` or `PUT` sets `active:true`. `failure` causes (#4966): the tombstone's role could not be read (`500`, `tombstone role unreadable before reactivation`), the Administrator-grant read was unavailable (`503`, `administrator grant check unavailable`), or the durable session wipe before the reactivation did not persist (`500`; the account stays inactive), or the account or mirror write failed (`500`). An elevated tombstone or a name holding an Administrator grant is a `scim.user.provenance_denied` (`404`), not a `reactivated` row. (#6836) The provenance check inside the reactivation, when the user store could not answer it, is `failure` / `503` with `detail` `store_unavailable: provenance check`; it is not a `scim.user.provenance_denied` and is counted on `yuzu_scim_guard_store_unavailable_total{guard="provenance"}`. The role re-check that a `PUT`/`PATCH` carrying `externalId` runs straight after a reactivation is audited as `scim.user.updated`, not `scim.user.reactivated`. |
+| `scim.user.reactivated` | `success` / `failure` | `PATCH` or `PUT` sets `active:true`. The credentials are revoked first and the `success` detail counts them; a revoke that cannot complete is `failure` (`identity_link_resolution_failed`, `api_token_store_unavailable`, or the revoke summary with `api_tokens_db_error=true` / `sessions_db_error=true`). `failure` causes (#4966): the tombstone's role could not be read (`500`, `tombstone role unreadable before reactivation`), the Administrator-grant read was unavailable (`503`, `administrator grant check unavailable`), or the durable session wipe before the reactivation did not persist (`500`; the account stays inactive), or the account or mirror write failed (`500`). An elevated tombstone or a name holding an Administrator grant is a `scim.user.provenance_denied` (`404`), not a `reactivated` row. (#6836) The provenance check inside the reactivation, when the user store could not answer it, is `failure` / `503` with `detail` `store_unavailable: provenance check`; it is not a `scim.user.provenance_denied` and is counted on `yuzu_scim_guard_store_unavailable_total{guard="provenance"}`. The role re-check that a `PUT`/`PATCH` carrying `externalId` runs straight after a reactivation is audited as `scim.user.updated`, not `scim.user.reactivated`. |
 | `scim.user.deleted` | `success` / `failure` / `partial` | `DELETE /scim/v2/Users/{id}` succeeds / audit-write failure (set-and-proceed). (#4966) A guarded deactivation that hit a store failure is also `failure`, answered `503`, with `detail` starting `account_state=unknown credentials_revoked=true` (the linked credentials were revoked; the account may or may not be deactivated), and a failed durable session wipe after the deactivation is `failure` with `account deactivated; durable session wipe failed` (`500`). (#6836) A provenance or role re-check that the user store could not answer is `failure` / `503` with `detail` `store_unavailable: provenance check` or `store_unavailable: role check`, on the request's own action; it is not a `scim.user.provenance_denied` and is counted on `yuzu_scim_guard_store_unavailable_total{guard}`. (#4772) `partial` / `500`: the credential revoke did not persist (`api_tokens_db_error=true` and/or `sessions_db_error=true` in `detail`); the account stays active, the SCIM resource and links are untouched (credentials that did revoke stay revoked) and a retry completes. |
-| `scim.user.provenance_denied` | `denied` | A deactivate/reactivate/delete/update targets an account whose `provisioning_source != "scim"`, **or** whose current `role != "user"`; **or** (#4966) a `POST /Users` or an `active:true` reactivation names a username that already holds an `Administrator` grant or a deactivated record whose role is not `user`. Counted on `yuzu_scim_provenance_denied_total` for the same causes (including the group-recompute provenance skip, which writes no audit row; a FAILED provenance read in the recompute is not a provenance refusal and is recorded as an undetermined member instead). For a deactivate, delete, reactivate, update or a `POST` that revives a removed account, a store fault is not a denial (#6836): when the user store cannot answer the provenance or role read (a `POST` revive re-reads only the role), no `scim.user.provenance_denied` row is written, `yuzu_scim_provenance_denied_total` does not move and the linked-identity escalation does not fire; the request answers `503` and is audited as its own action with `store_unavailable`. The `POST` create reads (the provisioning-source read and the duplicate/race reads) are tracked in #6837; the tombstone-role `500` in the revive pre-check (`POST` revive and `PATCH`/`PUT` `active:true`; the grant-read fault in the same pre-check already answers `503`) and the `500` when the reactivation's own post-commit re-read fails (`failed to revive the underlying account`, no undo) are not covered by this change either (same defect class as #6837, which does not list them). |
+| `scim.user.provenance_denied` | `denied` | A deactivate/reactivate/delete/update targets an account whose `provisioning_source != "scim"`, **or** whose current `role != "user"`; **or** (#4966) a `POST /Users` or an `active:true` reactivation names a username that already holds an `Administrator` grant or a deactivated record whose role is not `user`. Counted on `yuzu_scim_provenance_denied_total` for the same causes (including the group-recompute provenance skip, which writes no audit row; a FAILED provenance read in the recompute is not a provenance refusal and is recorded as an undetermined member instead). For a deactivate, delete, reactivate, update or a `POST` that revives a removed account, a store fault is not a denial (#6836): when the user store cannot answer the provenance or role read (a `POST` revive re-reads only the role), no `scim.user.provenance_denied` row is written, `yuzu_scim_provenance_denied_total` does not move and the linked-identity escalation does not fire; the request answers `503` and is audited as its own action with `store_unavailable`. The `POST` create's provisioning-source read answers the `503` (counted on `guard="provenance"`); its duplicate/race reads are tracked in #6837; the tombstone-role `500` in the revive pre-check (`POST` revive and `PATCH`/`PUT` `active:true`; the grant-read fault in the same pre-check already answers `503`) and the `500` when the reactivation's own post-commit re-read fails (`failed to revive the underlying account`, no undo) are not covered by this change either (same defect class as #6837, which does not list them). |
 | `scim.user.last_administrator_refused` | `denied` / `partial` | (#4966) The last-Administrator guard refused a deactivation, delete, `POST` with `active:false` or group-derived demotion (`409` `mutability` on the Users routes; a refused group-derived demotion is not a `409`: the Group request keeps its `2xx` and the member keeps the role). `partial` for a LATE refusal (the linked credentials were revoked before the guard refused); `denied` for an early refusal and for a refused demotion. Every refusal also raises a critical analytics event. Counted on `yuzu_server_rbac_last_admin_guard_refused_total{transport="scim"}` |
 | `scim.user.compensation_failed` | `failure` | (#4966) The guarded undo of a half-finished create/revive was refused or failed (`outcome` = `guard_refused_last_administrator` / `deactivated_but_session_wipe_failed` / `store_failure`). Written with a critical analytics event and `yuzu_scim_compensation_failed_total{outcome}`; the account is left active only for the guard refusal |
 | `scim.auth.denied` | `denied` | Bearer-auth validation fails (missing/malformed/wrong token) on any `/scim/v2/*` route, including discovery. (#6835) NOT written when the token check could not read the store: that is a retryable `503` (no audit row, `guard="bearer"` counter, `ERROR` log), because an outage is not a credential-guess signal and the request has no verb or identity to audit |
@@ -3480,7 +3528,7 @@ Prometheus counters (all in the `yuzu_scim_*` namespace):
 | `yuzu_scim_auth_failures_total` | — | Bearer-auth failures (a missing, malformed or wrong token) on any `/scim/v2/*` route; pairs with `scim.auth.denied` audit rows. (#6835) A store fault while checking the token is a `503` and does not move it: the credential was not checked. |
 | `yuzu_scim_audit_write_failures_total` | — | An audit-log write itself failed. All lifecycle actions (provision, update, deactivate, reactivate, delete, group create/update/delete, role change) are set-and-proceed on this failure mode — the SCIM call still succeeded and the bump is the only record that the evidence row is missing; alert on this counter rather than expecting a `500` (see "All lifecycle audit writes are set-and-proceed" above). |
 | `yuzu_scim_provenance_denied_total` | — | Provenance- or role-guard refusals; pairs with `scim.user.provenance_denied` audit rows. Not moved by a store fault in a deactivate, delete, reactivate, update or a `POST` that revives a removed account (#6836); the `POST` create reads (the provisioning-source read and the duplicate/race reads) are tracked in #6837; the tombstone-role `500` in the revive pre-check (`POST` revive and `PATCH`/`PUT` `active:true`; the grant-read fault in the same pre-check already answers `503`) and the `500` when the reactivation's own post-commit re-read fails (`failed to revive the underlying account`, no undo) are not covered by this change either (same defect class as #6837, which does not list them). |
-| `yuzu_scim_guard_store_unavailable_total` | `guard` (`provenance`\|`role`\|`bearer`\|`resource`) | (#6836) The provenance or role re-check before a SCIM deactivate, delete, reactivate or update (and the role re-check after a `POST` revive's reactivation) could not be answered by the user store, so the request answered a retryable `503` instead of `404`. Pre-seeded at 0; the `YuzuScimGuardStoreUnavailable` alert fires on any increase over an hour. Distinct from `yuzu_scim_provenance_denied_total`, which counts only real refusals. (#6835) Two more guards use the same counter and the same retryable `503` + `Retry-After: 2`: `bearer` (the SCIM bearer-token check could not read the store; was a false `401`) and `resource` (a User or Group lookup, duplicate check or filter query could not read the store; was a false `404`/`409`/empty result). Both are pre-seeded at 0 and are also covered by the `YuzuScimGuardStoreUnavailable` alert. `bearer` and the `GET`/list-filter `resource` faults write no audit row; a mutating request's `resource` fault writes a best-effort `failure` row on its own verb (see the audit-policy paragraph above). The counter is in memory, so it moves during an outage, but the rule fires only when Prometheus manages to scrape `/metrics`: a scrape of the authenticated `/metrics` resolves its session or API token against Postgres and the handler reads Postgres, so it can fail during a full outage (`--metrics-no-auth`, a direct loopback scrape under `--metrics-trust-loopback`, or a still-cached token works). `YuzuServerPostgresUnreachable` (`yuzu_server_pg_reachable`) and `YuzuPgConnectFailing` need a working scrape too, so they are not an honest backstop for a total outage: the backstops are the `/readyz` probe and the shipped `YuzuServerMetricsScrapeDown` alert (`up == 0` on a job named `yuzu-server`). The SCIM alert then fires after recovery (from the increase over the gap) or at once for a partial fault. |
+| `yuzu_scim_guard_store_unavailable_total` | `guard` (`provenance`\|`role`\|`bearer`\|`resource`) | (#6836) The provenance or role re-check before a SCIM deactivate, delete, reactivate or update (and the role re-check after a `POST` revive's reactivation, and the account-state read of a `POST`'s elevated-tombstone and `externalId` refusals) could not be answered by the user store, so the request answered a retryable `503` instead of `404` or `409`. Pre-seeded at 0; the `YuzuScimGuardStoreUnavailable` alert fires on any increase over an hour. Distinct from `yuzu_scim_provenance_denied_total`, which counts only real refusals. (#6835) Two more guards use the same counter and the same retryable `503` + `Retry-After: 2`: `bearer` (the SCIM bearer-token check could not read the store; was a false `401`) and `resource` (a User or Group lookup, duplicate check or filter query could not read the store; was a false `404`/`409`/empty result). Both are pre-seeded at 0 and are also covered by the `YuzuScimGuardStoreUnavailable` alert. `bearer` and the `GET`/list-filter `resource` faults write no audit row; a mutating request's `resource` fault writes a best-effort `failure` row on its own verb (see the audit-policy paragraph above). The counter is in memory, so it moves during an outage, but the rule fires only when Prometheus manages to scrape `/metrics`: a scrape of the authenticated `/metrics` resolves its session or API token against Postgres and the handler reads Postgres, so it can fail during a full outage (`--metrics-no-auth`, a direct loopback scrape under `--metrics-trust-loopback`, or a still-cached token works). `YuzuServerPostgresUnreachable` (`yuzu_server_pg_reachable`) and `YuzuPgConnectFailing` need a working scrape too, so they are not an honest backstop for a total outage: the backstops are the `/readyz` probe and the shipped `YuzuServerMetricsScrapeDown` alert (`up == 0` on a job named `yuzu-server`). The SCIM alert then fires after recovery (from the increase over the gap) or at once for a partial fault. |
 | `yuzu_scim_role_changes_total` | — | A user's role was recomputed to a new value via Groups → role mapping; pairs with `scim.user.role_changed` audit rows (`success`). |
 | `yuzu_scim_group_recompute_skipped_total` | `cause` | (#4966) Group role-recompute members not applied in one request: `promotion` (skipped after the first failed guarded write; demotions are always attempted) or `undetermined` (a read the decision needed failed, so the role was left untouched); pairs with one `scim.group.recompute_incomplete` audit row per request. |
 | `yuzu_scim_role_change_failures_total` | - | `recompute_scim_user_role`'s `AuthManager::update_role_checked` call reported a genuine AuthDB write failure, a role change that was decided but did not complete: the guarded write failed (the role may not have changed), or the role did change but its durable session wipe failed; pairs with `scim.user.role_changed` audit rows (`failure`). A sustained non-zero rate means role changes are silently not taking effect, alert on it distinctly from `yuzu_scim_audit_write_failures_total` (that counter covers a lost *evidence row* for an otherwise-successful mutation; this one covers the mutation itself failing). |
@@ -3559,16 +3607,21 @@ of the design (single trusted-issuer join on IdP-asserted claims only, ADR
 constraint 3), not a configuration mistake, and it too is surfaced via D2
 rather than failing silently.
 
-**Link formation (login-time, fail-open).** On a successful OIDC login,
+**Link formation (login-time; the write is fail-open).** On a successful OIDC login,
 Yuzu compares the configured claim's value against `scim_resources
 .external_id`. A link is recorded (in `ScimStore`'s dedicated
 `identity_links` table, keyed `(iss, sub)` unique, secondary-indexed on
 `scim_id`) **only when exactly one active SCIM resource matches** —
 zero matches is normal (no link, nothing to do); more than one match is
 treated as **no link**, not an arbitrary pick (`ScimStore::
-find_unique_active_by_external_id`; the mis-link-prevention guard, ADR §2).
+find_unique_active_by_external_id_checked`; the mis-link-prevention guard, ADR §2).
 The link write itself is fail-open — a write failure never fails the login,
-because a missing link is caught by the D2 detector below. Independently of
+because a missing link is caught by the D2 detector below. A failed READ of
+what decides the write (that lookup, or the existing link's state) refuses the
+sign-in instead: the session just minted is deleted, no cookie is set, and
+`auth.oidc_login_failed` is written `denied` with
+`reason=identity_link_read_failed` (ADR-2001, 2026-12-14 update; counted in
+`yuzu_scim_oidc_link_write_failures_total`). Independently of
 whether a link formed, **every OIDC login also records a durable
 observation** of the claim value it presented (`ScimStore::
 record_login_observation`) — this is what makes D2 possible at all.
@@ -3839,6 +3892,20 @@ case into "no rows," which reads as "no link" and would let a
 fully-deprovisioned identity re-authenticate — exactly the bypass this join
 shape exists to close.
 
+**Revoke before an orphaned link is repointed.** When the primary check finds an
+orphaned link with an active re-provisioned resource, the OIDC or SAML login
+first revokes that principal's API tokens and sessions
+(`AuthRoutes::revoke_before_relink`, audit `auth.sso.relink_revoke`), before its
+own session is minted. The link writers repoint an orphaned or unreadable link
+only after a completed revoke (`orphan_relink_withheld`,
+`deprovision_revoke.hpp`). If the revoke cannot complete (it does not persist,
+or there is no usable API token store, or the link became orphaned after the revoke decision so no revoke ran) the sign-in is refused, the same way a
+deprovisioned login is: no session is minted, the link is not moved, the audit
+row is `auth.oidc_login_failed` or `auth.saml_login_failed` with
+`result=denied`, `detail=reason=relink_revoke_failed`, and the login counter
+moves (`yuzu_auth_oidc_login_total` or `yuzu_auth_saml_login_total`,
+`result="error"`). The next sign-in tries again.
+
 `oidc_login_denied_deprovisioned(scim_store, iss, sub)`
 (`oidc_scim_link.{hpp,cpp}`) is the single pure decision function both call
 sites in `/auth/callback` share:
@@ -4083,9 +4150,9 @@ NameID itself), so #3072's detector shape necessarily differs from OIDC's
 D2 — see that section for the honest scope of what it can and cannot
 attribute.
 
-**Link formation (login-time, fail-open).** On a successful SAML login with a
+**Link formation (login-time; the write is fail-open).** On a successful SAML login with a
 linkable NameID Format, Yuzu compares the NameID against
-`scim_resources.external_id` using the same `find_unique_active_by_external_id`
+`scim_resources.external_id` using the same `find_unique_active_by_external_id_checked`
 exactly-one-active-match rule the OIDC side uses (`ScimStore`) — zero matches
 is normal (no link), more than one match forms no link (never an arbitrary
 pick). A formed link is recorded in a **dedicated `saml_identity_links`
@@ -4094,7 +4161,10 @@ table** (`ScimStore` migration v4 — a separate table from OIDC's
 off the OIDC linkage schema surface), keyed `(entity_id, name_id)` unique
 with a secondary index on `scim_id`. The link write itself is fail-open — a
 write failure never fails the login, mirroring the OIDC side's posture
-exactly (`saml::link_saml_login_to_scim`, `saml_scim_link.{hpp,cpp}`).
+exactly (`saml::link_saml_login_to_scim`, `saml_scim_link.{hpp,cpp}`). A failed
+READ of what decides the write (the lookup, or the existing link's state)
+refuses the sign-in before any session is minted: `auth.saml_login_failed`
+`denied`, `reason=identity_link_read_failed` (ADR-2001, 2026-12-14 update).
 
 **Residual — rotating the pinned trust anchor orphans existing links.**
 Because a link row is keyed on the pinned IdP identifier (`entity_id` for
@@ -4227,7 +4297,8 @@ several candidate claims, and therefore a candidate to detect a mismatch
 against — SAML has exactly one join key (the NameID), so there was nothing
 to record a "should-have-matched" observation about. #3072 closes that gap
 with a SAML-shaped detector, not a copy of OIDC's: it splits the signal
-across **login time** (three new, always-on, observe-and-proceed signals)
+across **login time** (three new, always-on signals; a failed lookup also
+refuses the sign-in, ADR-2001 2026-12-14 update)
 and **deprovision time** (one D2-style tripwire), because the two catch
 genuinely different failure shapes on SAML — see "Honest scope" below.
 
@@ -4258,8 +4329,8 @@ seen/not-seen answer.
 
 **`find_unique_active_by_external_id_checked` — the store-error-aware
 lookup #3072 needed to build the login-time signals.**
-`ScimStore::find_unique_active_by_external_id` (used by both OIDC and SAML
-link formation) always collapsed "zero matches", "ambiguous (>1) matches",
+`ScimStore::find_unique_active_by_external_id` (at #3072 used by both OIDC and
+SAML link formation) always collapsed "zero matches", "ambiguous (>1) matches",
 and "the store could not answer" into the same `nullopt` — sufficient for
 link formation's fail-open posture, but not enough to drive a distinct
 audit verb per cause. The new `find_unique_active_by_external_id_checked`
@@ -4269,22 +4340,22 @@ underlying query and the identical ADR-2001 §2 mis-link guard (no `LIMIT 1`;
 more than one row is `ambiguous`, never an arbitrary pick). The plain
 `find_unique_active_by_external_id` is now a thin, byte-unchanged
 compatibility wrapper over it (`matched` → the resource, every other status
-→ `nullopt`) — every pre-existing caller (OIDC link formation, both
-providers' orphan/reprovision checks, SAML link formation, deny-at-login)
-keeps its exact prior behaviour.
+→ `nullopt`). Its production callers are both providers' orphan/reprovision
+checks in deny-at-login. OIDC and SAML link formation call the checked variant
+and refuse the sign-in on `store_error` (ADR-2001, 2026-12-14 update).
 
 **`link_saml_login_to_scim` now returns a typed `SamlScimLinkOutcome`**
 (`saml_scim_link.hpp`) instead of `void` — `not_linkable` / `linked` /
 `no_active_match` / `ambiguous_match` / `lookup_store_error` /
 `link_write_error` — so `POST /saml/acs` can drive per-outcome audit/metric
-signals without re-deriving the cause. Every value is still a **proceed**
-outcome for the login itself: login-time linking stays fail-open by
-contract, unchanged from before #3072 (the PR4b deny-at-login backstop
-above is the only SAML-side path that can refuse the login).
+signals without re-deriving the cause. `lookup_store_error` refuses the
+sign-in (ADR-2001, 2026-12-14 update); every other value is a **proceed**
+outcome. The other SAML-side refusals are the PR4b deny-at-login backstop
+above and the relink revoke.
 
-**Two new login-time audit verbs at `POST /saml/acs`, observe-and-proceed —
-these are NOT denies.** The SAML login still succeeds on every branch below;
-only the audit trail and a counter change:
+**Two new login-time audit verbs at `POST /saml/acs`.** The SAML login still
+succeeds on `link_unmatched`; `link_lookup_failed` is followed by a refusal
+(ADR-2001, 2026-12-14 update):
 
 - `auth.saml.link_unmatched` (`result=failure`) — fires on
   `SamlScimLinkOutcome::no_active_match` (`reason=
@@ -4298,10 +4369,10 @@ only the audit trail and a counter change:
   than ordinary IdP/SCIM drift, and stays separately countable in metrics
   even though the audit `detail` already distinguishes the two by `reason=`.
 - `auth.saml.link_lookup_failed` (`result=failure`,
-  `reason=scim_store_unavailable`) — fires on `::lookup_store_error`: the
-  `ScimStore` lookup itself could not answer. Distinct from
-  `link_unmatched` so a store outage is never misread as "the identity has
-  no matching SCIM user."
+  `reason=scim_store_unavailable`) — fires on `::lookup_store_error`: a
+  `ScimStore` read that decides the link write could not answer, and the
+  sign-in is refused. Distinct from `link_unmatched` so a store outage is
+  never misread as "the identity has no matching SCIM user."
 
 `::linked`, `::not_linkable`, and `::link_write_error` keep the pre-#3072
 behaviour — no new login-time audit row (`link_write_error` still bumps the
@@ -4621,7 +4692,7 @@ ADR-0041, currently at v3).
 
 ### Outbound requests
 
-`OutboundRequest` (`/api/v1/outbound/requests*`, the MCP tools `submit_outbound_request`, `list_outbound_requests` and `get_outbound_request`) is seeded to `Administrator` only. `Read` is in the authorization topology floor. The REST submit is a `kRequired` step-up row; the MCP submit is a `kPendingRuling` row (data only, not MFA enforcement) and is held for an approval ticket on the supervised tier, whose approver must hold `OutboundRequest:Execute`. A supervised tier token on the REST submit is refused with `403` `approval_required`; operator and readonly tier tokens are refused by the tier policy. A federated principal (an id containing a colon) cannot submit, on REST or MCP; the sender ends a queued request from one `dead` (`submitter_not_permitted`). At send time, with RBAC enforcement on, the sender asks the same RBAC check whether the stored submitter still holds `OutboundRequest:Execute` (a store error holds the request); with it off, it asks whether the account's local role is still admin, the role record submit admission reads. For a local user it also checks that the account is active. `OutboundRequest:Write` (PR 1.9) gates the cancel and resolve routes (`POST /api/v1/outbound/requests/{id}/cancel` and `.../resolve`, both `kRequired` step-up rows) and the MCP tools `cancel_outbound_request` and `resolve_outbound_request` (both `kPendingRuling` rows, held for an approval ticket on the supervised tier, whose approver must hold `OutboundRequest:Write`); a supervised or lower tier token on the REST routes is refused with `403`, and a federated principal holding the permission may act. API tokens are step-up exempt and need no approval: protect them like administrator credentials.
+`OutboundRequest` (`/api/v1/outbound/requests*`, the MCP tools `submit_outbound_request`, `list_outbound_requests` and `get_outbound_request`) is seeded to `Administrator` only. `Read` is in the authorization topology floor. The REST submit is a `kRequired` step-up row; the MCP submit is a `kPendingRuling` row (data only, not MFA enforcement) and is held for an approval ticket on the supervised tier, whose approver must hold `OutboundRequest:Execute`. A supervised tier token on the REST submit is refused with `403` `approval_required`; operator and readonly tier tokens are refused by the tier policy. A federated principal (an id containing a colon) cannot submit, on REST or MCP; the sender ends a queued request from one `dead` (`submitter_not_permitted`). At send time, with RBAC enforcement on, the sender asks the same RBAC check whether the stored submitter still holds `OutboundRequest:Execute` (a store error holds the request); with it off, it asks whether the account's local role is still admin, the role record submit admission reads. For a local user it also checks that the account is active. `OutboundRequest:Write` gates the cancel, resolve and replay routes (`POST /api/v1/outbound/requests/{id}/cancel`, `.../resolve` and `.../replay`, all `kRequired` step-up rows), the preview route (`GET /api/v1/outbound/requests/{id}/preview`, a read with no step-up that needs `Write` because it shows rendered values the read views never show) and the MCP tools `cancel_outbound_request`, `resolve_outbound_request` and `replay_outbound_request` (all `kPendingRuling` rows) and `preview_outbound_request` (step-up exempt, a read), each held for an approval ticket on the supervised tier, whose approver must hold `OutboundRequest:Write`; a supervised or lower tier token on the REST routes is refused with `403`, and a federated principal holding the permission may act. API tokens are step-up exempt and need no approval: protect them like administrator credentials.
 
 ## Enforcement-state read (#6033)
 
@@ -4666,7 +4737,7 @@ an advisory `administrator` verdict (`may`, `may_not`, `unconfirmed`); the MCP t
   Administrator grant (the assignment routes accept the `oidc:` id, `rbac_assignable_principal.hpp`)
   and has an active `auth.users` row; a principal id the store cannot hold has no account row
   (`provision_sso_identity` answers `kInvalidPrincipal` and the login proceeds)
-  and reads `may_not`, as does a SAML principal (no row at all, see #5182). An OpenID Connect
+  and reads `may_not`, as does a SAML principal (its sign-in row is excluded from the authenticatable-administrator population, see #5182). An OpenID Connect
   administrator's `may` under enforcement on does not mean it can switch enforcement off: disabling is refused at
   the destination check unless the caller is an active local `role=admin` account. A just-revoked Administrator
   reads `may_not` on a fresh read; what can lag on another replica is the cached `enabled` value,
@@ -5436,9 +5507,9 @@ on a genuine revoke failure (ADR-0012 §1): the registration is refused, not mer
 
 A **service-scoped API token** is bound to one IT service's agents (`session->token_scope_service` non-empty on the resolved session) — created so an integration's credential reaches only the devices tagged to its own service, not the whole fleet. A recurring gap closed across several earlier branches: a confinement check keyed on username, role, or resource ownership never actually consulted the token's *own* service-tag scope, so a service-scoped token could reach fleet-wide data or, on a few mutating surfaces, fleet-wide actions. Those earlier fixes (PR 1 role cap, PR 2 Phase 0 primitives, PR 2 gate renames) capped the blast radius and built the primitives; **this PR flips the underlying security posture from admit-by-default to deny-by-default**, closing the pattern structurally rather than instance-by-instance.
 
-**Two authority axes compose, never supersede.** Management-group visibility (`RbacStore::authorize_list_read`, ADR-0017) and service-scope visibility are independent — a session's effective reach is the **intersection**, via `authz::meet`, never one axis overriding the other. Service scope is never left unfiltered because "some other axis already checked."
+**Two authority axes compose, never supersede.** Management-group visibility (`RbacStore::authorize_list_read`, ADR-0017) and service-scope visibility are independent — a session's effective reach is the **intersection**, via `authz::meet`, never one axis overriding the other. Service scope is never left unfiltered because "some other axis already checked." The token is further bounded by the account that created it (clause (8) below).
 
-**The default-deny flip, `AuthRoutes::require_permission`'s service-scoped branch:** ITServiceOwner remains the **authority ceiling** — a service token can never exceed what that role grants — but is no longer the sole gate. A `(securable_type, operation)` pair must *also* clear the seeded-**empty** `kServiceScopeGlobalSafe` allow-list (`service_scope_policy.hpp`) to be exercised fleet-wide/unconfined; everything else `403`s by default now. The per-device live read (`POST /api/v1/dex/devices/{id}/live` and the MCP tool `get_device_live`) is a route a service-scoped token can use and that reaches the dispatch chokepoint. The chokepoint decides a kind's own pair on the minter's grant and never sees the token's scope, so the live read runs this same ceiling over every pair its kind dispatches (`live::kind_grant_pairs`, `decide_live_service_ceiling`, through `AuthRoutes::service_ceiling_pair`), on REST, on MCP and on the dashboard Get live info cards (which dispatch as the system, so the minter's grants never decided them), before the `requested` audit row and again at the re-decision (the cards decide once, with no `requested` row). On REST and MCP a service-scoped token's effective read is the intersection of the ceiling and its minter's grant on each pair; on the cards the minter's grant is not consulted and only the ceiling and the two scoped route gates apply (an accepted residual: a token whose minter lacks `Infrastructure:Read` but whose ceiling holds it reads connections, ARP, the DNS cache and Wi-Fi there). The ceiling is enforced for the per-device live read and for bundle steps: `POST /api/v1/bundles` and the MCP tool `execute_bundle` stamp `DispatchCaller::service_scoped`, `BundleOrchestrator::dispatch` threads it to every step, and the dispatch chokepoint's permission binder (`visibility::dispatch_permission_for_caller`) then requires the ceiling as well as the minter's grant, failing closed on an unreadable ceiling (#9162). MCP `execute_bundle` also checks the ceiling for `Execution:Execute` itself. A NEW surface that dispatches caller-chosen pairs for a service-scoped token must stamp the field. On the live read, under the seeded roles `users` is refused for a service-scoped token whatever its minter holds, and a ceiling that cannot be read is a retryable `503`. Branch order is fixed and load-bearing — `elevated → engine → mcp_tier → service → RBAC-enforced-legacy → legacy` — and **must not be reordered**: the elevated branch is guarded (`is_elevated && token_scope_service.empty()`) so an elevated service-scoped session can't bypass the flip; the engine branch gets its own belt-and-braces default-deny consult (mint already rejects a non-empty `scope_service` on an engine token — this guards a corrupted row only); and the `mcp_tier` branch never `return true`s on its own — it only denies or falls through into the service branch below it, so a token carrying *both* `mcp_tier` and `scope_service` still hits the same default-deny check (verified during PR 3 review — see the commit history on this file for the specific trace). A small testonly override seam (`AuthRoutes::set_service_scope_global_safe_override_for_test`) exists because the allow-list ships empty, which would otherwise leave the admit branch of both this check and MCP's mirror (below) untestable dead code.
+**The default-deny flip, `AuthRoutes::require_permission`'s service-scoped branch:** ITServiceOwner remains the **authority ceiling** — a service token can never exceed what that role grants — but is no longer the sole gate. A `(securable_type, operation)` pair must *also* clear the seeded-**empty** `kServiceScopeGlobalSafe` allow-list (`service_scope_policy.hpp`) to be exercised fleet-wide/unconfined; everything else `403`s by default now. The per-device live read (`POST /api/v1/dex/devices/{id}/live` and the MCP tool `get_device_live`) is a route a service-scoped token can use and that reaches the dispatch chokepoint. The chokepoint decides a kind's own pair on the minter's grant and never sees the token's scope, so the live read runs this same ceiling over every pair its kind dispatches (`live::kind_grant_pairs`, `decide_live_service_ceiling`, through `AuthRoutes::service_ceiling_pair`), on REST, on MCP and on the dashboard Get live info cards (which dispatch as the system, so no minter grant decides the kind's pairs there), before the `requested` audit row and again at the re-decision (the cards decide once, with no `requested` row). On REST and MCP a service-scoped token's effective read is the intersection of the ceiling and its minter's grant on each pair, and the two scoped gates also require the minting account to be active and to hold `GuaranteedState:Read` and `Execution:Execute` for the device (clause (8)). A service-scoped token cannot run a dashboard card: after the ceiling and the scoped gates the run step refuses it before anything is dispatched (#9163). The ceiling is enforced for the per-device live read and for bundle steps: `POST /api/v1/bundles` and the MCP tool `execute_bundle` stamp `DispatchCaller::service_scoped`, `BundleOrchestrator::dispatch` threads it to every step, and the dispatch chokepoint's permission binder (`visibility::dispatch_permission_for_caller`) then requires the ceiling as well as the minter's grant, failing closed on an unreadable ceiling (#9162). MCP `execute_bundle` also checks the ceiling for `Execution:Execute` itself. A NEW surface that dispatches caller-chosen pairs for a service-scoped token must stamp the field. On the live read, under the seeded roles `users` is refused for a service-scoped token whatever its minter holds, and a ceiling that cannot be read is a retryable `503`. Branch order is fixed and load-bearing — `elevated → engine → mcp_tier → service → RBAC-enforced-legacy → legacy` — and **must not be reordered**: the elevated branch is guarded (`is_elevated && token_scope_service.empty()`) so an elevated service-scoped session can't bypass the flip; the engine branch gets its own belt-and-braces default-deny consult (mint already rejects a non-empty `scope_service` on an engine token — this guards a corrupted row only); and the `mcp_tier` branch never `return true`s on its own — it only denies or falls through into the service branch below it, so a token carrying *both* `mcp_tier` and `scope_service` still hits the same default-deny check (verified during PR 3 review — see the commit history on this file for the specific trace). A small testonly override seam (`AuthRoutes::set_service_scope_global_safe_override_for_test`) exists because the allow-list ships empty, which would otherwise leave the admit branch of both this check and MCP's mirror (below) untestable dead code.
 
 `AuthRoutes::require_scoped_permission`'s service branch and `AuthRoutes::require_fleet_read` both apply the same standardized `rbac_enforcement_in_effect` predicate (not raw `is_rbac_enabled()`) and the same RBAC-off hard-`403` posture for a service-scoped session — **`require_fleet_read` deliberately does NOT narrow to a tag-scoped view when RBAC is off; it denies outright**, matching `require_permission`'s posture rather than diverging from it.
 
@@ -5507,6 +5578,14 @@ This migration also closed a **second, load-bearing gap it exposed**: `Enrollmen
 **The dispatch record's owner (#9163).** `command_execution.owner_key` is derived from the same key: `ServerImpl::derive_dispatch_caller` and `ServerImpl::derive_live_dispatch_caller` (the system-authorized caller of the DEX perf panels and the device live cards, owner only) stamp `DispatchCaller::record_owner` through the one helper `stamp_record_owner` (`execution_scope_rules.hpp`), which calls `record_owner_of(execution_owner_key(session))` (the fourth friend of `ExecutionOwnerKey`, a record-stamping adapter and not a general string extractor), so it is empty for a service-scoped session and for an empty username, and a record with an empty owner owns nothing (`ExecutionOwnerKey::owns(const CommandRecord&)`). It is read at one place, the record call in `build_classified_command` (`tests/test_record_owner_read_site_lexical.py`), and is never an authorization input: the owner bind is a display control on the Echo tree, Hardware Actions, DEX perf and process-perf and device live card result polls, applied with RBAC on or off, and the same rows stay readable by command id through the generic response readers (gated by `Response:Read`, agent visibility and audit, not by the owner). The Echo tree run arms (`/run`, `/device-net` and `/capture-sources/load` on their first call) refuse a service-scoped session before dispatching, and the cached `/process-tree/detail` refuses it with the same note a principal mismatch gets; the DEX perf and process-perf run arms and the device live run arm refuse it the same way before dispatching, with one `failure` audit row (`detail` `service_scoped_refused`). The tripwire's INERT inventory (`INERT_OWNER_KEY_HANDLERS`) carries one anonymous use in `server.cpp`, the one `execution_owner_key(sess).owns(rec)` owner-admits closure the result polls share, and one in `execution_scope_rules.hpp`, the `record_owner_of(execution_owner_key(` call inside `stamp_record_owner`, each frozen at one: a second of either is a reviewed act, like any change to the frozen sets.
 
 The adjacent surfaces were read and are gated before the owner key matters rather than leaking it: the REST bundle collation (`GET /api/v1/bundles/{id}`) and the schedules list sit behind `Response:Read` and `Schedule:Read` checks through `perm_fn` (`require_permission` in production), which default-denies a service-scoped session; the home page's failed-execution figure is withheld as limited under an engaged scope rather than read through the unfiltered list; and the MCP stream bridge's `subscribe` takes no owner key while `GET /mcp/v1/` refuses service-scoped callers.
+
+**Clause (8): the minting account bounds a service-scoped token.** A service-scoped token may do to a device only what the account that created it can do to that device at the time of the request, and never more than the `ITServiceOwner` ceiling. ONE decision, `service_minter_authority.{hpp,cpp}` (`minter_account_state`, `service_minter_check`): extend it, never add a second account-state or minter-grant rule at a route.
+1. **Active first, then the grant.** A local-style username is active when `AuthManager::get_user_role` finds an active account. An `oidc:` or `saml:` identity takes the issuance gate's own decision (`decide_issuance`, "Token issuance hardening" below): a linked SCIM record that is deactivated or hard-deleted refuses, an unreadable one is retryable, and an identity the server holds no SCIM record for (never linked, or SCIM not enabled) passes that check. An `oidc:` or `saml:` identity that passes it must also have an active account row (`auth.users`, written at sign-in): a deactivated or removed row refuses, an unreadable one is retryable. A SAML identity with no account row reads inactive until it signs in. An `oidc:` or `saml:` id the account store cannot hold (`is_valid_principal`: a SAML NameID with a space, `=`, `;`, a backslash, a quote or a backtick, or an id over 255 bytes) gets no row and is decided by its SCIM record alone (owner ruling 2026-12-22). A SAML row grants nothing else: `kAuthenticatableAdminGrantsFrom` excludes `identity_source = 'saml'`, so a SAML Administrator grant is never a counted administrator or an authorised regime caller, and `/api/v1/elevate` refuses a SAML session outright. The grant half is `RbacStore::check_scoped_permission_checked` on the minting account (fleet-wide, group-held, management-group and deny rules as for its own requests; a JIT elevation is not consulted).
+2. **Where.** `require_scoped_permission`, last, after the ceiling and the service tag: active AND holds the pair for the device. `require_fleet_read`, after the ceiling: active only, because `authorize_list_read` applies the grants. `require_permission`'s allow-list branch: both halves, fleet-wide form (unreachable while the allow-list is empty). Dispatch reach (`compose_exec_visible`, its facts read by `gather_exec_visible` in `exec_visible_facts.{hpp,cpp}`, to which `ServerImpl::derive_exec_visible` forwards): the service's tagged agents intersected with the minting account's `Execution:Execute` reach, empty when the account is not active or cannot be read, when the service tags cannot be read, or when RBAC enforcement is off; a failed grant read never widens it.
+3. **Fail closed, and say why.** Missing grant at the per-device gate: `403`, `reason=minter_grant_missing`, `.permission` named (ceiling, tag and account state have passed, so granting it admits unless an explicit deny applies). On a fleet-read route the grant is applied by `authorize_list_read`, whose ordinary refusal carries no `reason` and is not counted here. The allow-list form carries no `reason`. Account not active: `403`, `reason=minter_account_inactive`, no `.permission`. Any failed read at a gate: `503` with `retry_after_ms` 5000, no `.permission`. One responder, `AuthRoutes::refuse_service_minter`, which writes the audit row and counts `yuzu_auth_service_token_minter_refused_total{reason}` (`grant_missing`, `account_inactive`, `read_degraded`). It does not bump `yuzu_server_rbac_read_degrade_total`: the RBAC and management-group stores count their own failed reads.
+4. **Limits.** For an SSO identity that passes the SCIM check and whose account row is active, removal at the identity provider does not by itself stop the token: revoke it, or deactivate or delete the linked SCIM record (an SSO account cannot be deactivated through `deactivate_account`, which rejects `:` names; an identity with no SCIM record passes the SCIM check: an owner ruling, 2026-12-13, ADR 1006 "Update (2026-12-13)"; the account-row check was added on the owner's ruling of 2026-12-22). Group memberships taken from the identity provider are as of the account's last sign-in.
+5. **Open streams.** The three event streams are re-checked by `stream_revalidate` (the bound and the close reasons are in "SSE stream revalidation and lifetime" in `docs/executions-history-ladder.md`). The re-check re-runs `require_fleet_read`, so a service-scoped caller's stream also closes when the minting account stops being active. The MCP streamed `POST` of `execute_instruction` is never streamed for a service-scoped session (it answers with plain JSON); no service-scoped session reaches it today, because that tool's `Execution:Execute` gate refuses one.
+6. **Approval binding keys on the username.** `execute_instruction` passes `session->username` to `ApprovalManager::covers_continuation` and to `approval_binding`, and a service-scoped session's username is its creating account, so a ticket and a continuation cover would not tell that account's own session from its service-scoped tokens. The MCP approval block sits above the handler's `Execution:Execute` gate, so for this tool and for `create_result_set_from_echo_query` (the two whose handler's first check is that global gate) the block itself runs that gate first for a service-scoped session (the pre-mint check at the top of the approval flow in `mcp_server.cpp`): a refused session mints no ticket, spends none and reaches neither call, pinned by the `MCP execute_instruction: a service-scoped supervised session is refused before an approval ticket is minted` test. Tools whose handler gates per target (`execute_bundle`, `delete_tag`, `quarantine_device`) are not refused there, so a service-scoped session on a supervised token can mint tickets for them under the creating account's name. If the `Execution:Execute` pair is ever added to the global-safe set, or the approval block is reached by a service-scoped session in another way, key both calls on the credential (`api_token_id`) first.
 
 **ADR:** `docs/adr/1006-service-scope-default-deny.md` records the design-of-record — the two-axis composition, the branch-order rule and the two rejected hoists, the two enforcement shapes behind one composer, why `RbacStore` stays single-axis, and the four decisions above (RBAC-off hard-`403`, the two-gate split, explicit-deny for §3e, ADR-in-same-PR).
 
@@ -6057,13 +6136,13 @@ this section does not restate them.
   predecessor's tier and scope. That does not bound
   the lineage lifetime: for a token caller the bearer lifetime rule (see
   "Token issuance hardening" below) does. The tier check does not, on its own, make `rotate`/`confirm` net-neutral with
-  `revoke`/`delete`: `mcp_policy.hpp`'s `requires_approval()` has no
-  `ApiToken` rule at all, so at `supervised` tier a `Delete` call goes
-  through the approval workflow and a `Rotate`/`confirm` pair does not. A
-  caller can therefore rotate-then-confirm a same-principal sibling token of
-  equal tier and scope — destroying its predecessor and revealing a fresh
-  successor secret to themselves — with neither `ApiToken:Delete` nor a
-  supervised-tier approval. The successor keeps the sibling's own tier, scope and
+  `revoke`/`delete`: `mcp_policy.hpp`'s `requires_approval()` ticket both at the
+  `supervised` tier like every non-read pair, but `tier_allows()` admits
+  `ApiToken:Rotate` at the `operator` tier and `requires_approval()` asks that
+  tier for no ticket. An operator-tier caller can therefore rotate-then-confirm
+  a same-principal sibling token of equal tier and scope (destroying its
+  predecessor and revealing a fresh successor secret to themselves) with
+  neither `ApiToken:Delete` nor an approval. The successor keeps the sibling's own tier, scope and
   lineage lifetime, and a real residual remains:
   availability (the sibling's predecessor is destroyed) plus cross-consumer
   credential capture, within one principal's own tokens. **#2963 widens this
@@ -6078,8 +6157,8 @@ this section does not restate them.
   successor inherits the sibling's own tier/scope, never the attacker's — so
   this stays an availability/credential-capture residual, not an
   authorization one, and the disposition is unchanged: `ApiToken:Rotate`
-  remains deliberately not approval-gated (see above), and this is accepted,
-  not fixed, by this decision.
+  remains deliberately not approval-gated at the operator tier (the supervised tier
+  asks for a ticket, see above), and this is accepted, not fixed, by this decision.
 - **The guard's blocking of the DE-escalating direction was decided and
   fixed by #2963 — a single full-authority exception, not a tier lattice.**
   The guard was originally bare equality, not "no broader than": a cookie
@@ -6959,7 +7038,7 @@ correct side of this split — see ADR-0041 and
 
 The canonical full statement of these catastrophic-if-violated invariants. The always-loaded routed-concern table carries only a compressed trigger for them.
 
-**A2/A1 RBAC administration surface — `is_rbac_administrator()` (`rbac_admin_predicate.hpp`) + the closed assignable-role list (`rbac_assignable_roles.hpp`).** `POST/DELETE /api/v1/rbac/roles/{name}/assignments` + MCP twins `assign_rbac_role`/`unassign_rbac_role` mint or revoke a DURABLE Administrator (or one of 6 other built-in roles) fleet-wide; `PUT /api/v1/rbac/enforcement` + MCP `set_rbac_enforcement` (A1) switch enforcement on/off fleet-wide. These, the policy-generation raise (`POST .../policy-generation/raise` + MCP `raise_guardian_policy_generation`), the removals-feed epoch bump (`POST /api/v1/inventory/removals/epoch-bump` + MCP `bump_device_removals_epoch`, through `revocation_source::decide_admin`: an Administrator held only through a group does not pass) the REST-only #5342 reset `POST /api/v1/users/{name}/password` (+ regime check, `is_self_target`) and the four-eyes account-to-person mapping (`GET`/`PUT /api/v1/account-persons` + `POST /api/v1/account-persons/clear` + MCP `list_account_persons`/`set_account_person`/`clear_account_person`, through `revocation_source::decide_admin`, the list read included because the mapping is authorization topology) gate on it INSTEAD OF `perm_fn`/`require_permission` (EXTEND, never fork). CATASTROPHIC-IF-VIOLATED: (1) the last-Administrator guard (`RbacAdminAuthorityOwner::unassign_role`, `rbac_admin_authority_owner.cpp`, which `RbacStore::unassign_role` delegates to) is the ADR-0012 §3 query owner for cross-schema "authenticatable Administrator" SQL: that SQL lives ONLY there, never in a per-store class, and its JOIN fragment (`kAuthenticatableAdminGrantsFrom`) has ONE production copy, reused by `set_enforcement` and `regime_authority` (clause 9) — never a second copy in `rbac_store.cpp`; `provision_first_admin` alone skips it (two plain INSERTs, own banner); lock order is documented in the owner header's own banner (`rbac_meta('rbac_enabled')` → `principal_roles` FOR UPDATE OF pr → one `auth.users` row, taken by the unassign only when the removed grant was not already in the locked set → for a USER `Administrator` unassign, ALL of the target's `session_store.sessions` rows FOR UPDATE, ordered by `token_hash` → `rbac_meta('write_generation')` → for that unassign, only when it cleared at least one elevation, the `session_store.session_meta` row LAST; `deactivate_account`, which never bumps `rbac_meta`, instead takes `session_meta` last when a session store is wired) — a change inverting it can deadlock (#4966). The user `Administrator` unassign also ends the target's JIT elevation in that same transaction, but only when its DELETE removed a grant row (an unassign of a grant the user does not hold is an idempotent no-op that clears nothing): `set_txn_timeouts` (the 2000 ms lifecycle `lock_timeout` and the 15 s idle-in-transaction bound) is its FIRST statement, then the session-row lock and the elevation clear as two SEPARATE statements, then the RBAC bump, then at most one `session_meta` bump, and any failure aborts the transaction so the grant removal rolls back (fail closed). ALL of that session SQL lives in `session_store_sql_helpers.hpp` (`session_sql::lock_user_session_rows_in_txn`, `clear_user_elevations_in_txn`, `bump_generation_in_txn`), never in the owner or a `session_store.` literal there. The durable clear is the `RbacStore` DEFAULT (a missing `session_store` schema fails the statement and rolls the unassign back); the one opt-out, `RbacStore::use_no_session_store_for_test()`, is test-only and `server.cpp` never names `kNoSessionStore` (a production store without the clear would answer success while the elevation survives); the post-commit local-drop callback (`set_local_session_drop`) is set once, refuses a second set, is never cleared at teardown, and a throw from it is caught in `RbacStore` and counted (`local_session_drop_failures`) without changing the result, a defensive backstop that production cannot reach because the production callback `AuthManager::drop_local_sessions_of_user` is `noexcept` and swallows and logs its own errors (the count is a test and defence signal, not an exported metric); `server.cpp` already refuses to boot when the `SessionStore` fails to open (the SessionStore construction block), and the unassign wiring repeats that check as a backstop and also refuses to boot if the callback was already set. `tests/test_session_account_gate_wiring.py` pins this as rule (ix) (the unassign body: no `session_store.` literal, `set_txn_timeouts` before the first lock, then the session lock, the clear, the RBAC bump and exactly one `session_sql::bump_generation_in_txn` last, nothing after it) and rule (x) (no production call of `use_no_session_store_for_test(`, no `kNoSessionStore` in `server.cpp`), both lexical tripwires, not proofs. Two multi-row writers on one user's sessions (the unassign's row lock, `invalidate_user`, the reaper's DELETE, `delete_user_sessions_in_txn`, `SessionStore::clear_user_elevations`, which the eligibility revoke runs) can still deadlock on row order; Postgres aborts one victim, which can be the other writer (the session reaper, for example) and not the unassign, and an aborted unassign rolls back as a retryable store failure. No per-user cap exists on session rows, so the row lock and the clear touch every session row the user holds; that count is bounded only by the 8 h absolute session lifetime (`AuthManager::kSessionDuration`), the session reaper and the per-IP login rate limit, and was not measured. The full lock order is also recorded in the 2026-11-16 Update of ADR-0012. The guard is safe ONLY under the ADR-0006 assumption that `RbacStore` and `AuthDB` share ONE PgPool/database in production — a split onto separate connections fails the JOIN closed (SQL-error), never a silent bypass, but still needs this guard re-plumbed; (2) every audit-embedded caller-supplied field on this surface (`principal_id`, `principal_type`, and `unassign_rbac_role`'s `role`, any name within the clean-text rule `rbac_text_is_clean`: NUL, control and DEL bytes refused) MUST route through `audit_token`/`log_token` (CWE-117), and the id used as an audit row's `target_id` goes through `rbac_audit_target` (`rbac_assignable_principal.hpp`, the ONE copy: `log_token` of an id up to 256 bytes, else its first 256 bytes plus `...len=<byte length>`) because `target_id` sits under a btree index that refuses a key of about 2.7 KB and a bare `audit_token(principal_id)` there fails the audit write after the removal has committed — `role` has NO schema `enum` on MCP (by design, so it can clean up an out-of-band grant `assign_rbac_role` could never have created), so it is the one MCP-reachable raw-embed site; (3) `is_rbac_administrator` does NOT consult JIT elevation or a group-held Administrator row (`principal_type="user"` only) — widening either is a privilege-escalation decision; (4) `RbacEnforcementLabel`/`rbac_enforcement_label()` is READ-ONLY except for a consumer proving its use does not change the admission input set — `is_rbac_administrator`, `engine_grant_checked` and `schedule_arming_permitted` are the sanctioned non-export consumers; a NEW one needs the same proof. ONE EXCEPTION does not meet it: `AuthRoutes::read_stream_scope`, the scope half of the recheck of an already open SSE stream (#7815). While the view is stale a `Forbidden` becomes `Degraded` and a narrowed admit is marked; a marked admit equal to the attach-time scope confirms the stream and a different one is not acted on. So it changes what is acted on and can continue an open stream with its attach-time scope, never a wider one, until the grace runs out (about 40 s from the last good refresh); it adds no admit at attach, and it is not a precedent for another consumer (`docs/security-reviews/sse-stream-revalidation-injection-2026-12.md`); (5) `is_rbac_administrator`'s `RbacAdminSurface` parameter (`kRest`/`kMcp`) has NO default value, BY DESIGN (#520/PR #4985, CRITICAL: the predicate once ignored `session.mcp_tier`, letting an MCP token of ANY tier reach the REST pair with no MFA step-up or approval ticket) — a NEW caller passing `kMcp` from a REST route, or a default argument, reopens that gap; `kRest` structurally denies any non-empty `mcp_tier` (belt-and-suspenders with `deny_mcp_token_session`, called BEFORE the predicate at all FOUR REST routes for accurate audit wording), `kMcp` applies no tier rule (MCP's own tier/approval/#4309 ladder governs it) — never revert to a per-call-site helper; (6) `RbacStore::set_rbac_enforcement` is the ONLY route/MCP-callable toggle — `set_rbac_enabled` is the UNGUARDED seed/test primitive and must NEVER gain a production caller (own `with_txn_for`, NOT an owner wrapper); `set_rbac_enforcement` and `check_caller_authorized_under_current_regime` are the two thin wrappers over `RbacAdminAuthorityOwner::set_enforcement`/`regime_authority` respectively (clause 1); the caller-survives guard runs INSIDE the toggle transaction under the `rbac_meta` row lock, and ONLY the ENABLE direction's destination check additionally takes the FOR UPDATE OF pr lock (clause 1), with BOTH its admit decision and its `post_transition_administrators` count read from THAT SAME locked result, never a second query that could observe a different set — every OTHER check in the guard is lock-free; (7) the guard is caller-inclusive by design, stricter than a fleet-wide "at least one survives" count — relaxing it to fleet-wide-only is a lockout-surface decision; (8) `rbac_enabled_` is adopted ONLY from a `(generation, flag)` pair not behind its OWN `flag_generation_` (`publish_local_toggle` and the gated adopt in `maybe_refresh_generation`) — separate from the shared `cached_generation_` `perm_cache_` uses (an unrelated writer's bump could otherwise mask a toggle's own publish) — a regression onto the shared counter is a one-refresh-interval fail-OPEN window; (9) `set_enforcement` also runs a SOURCE-regime authority check before the destination-regime survival check on every real transition (lock-free `kAuthenticatableAdminGrantsFrom` read for the disable direction) — closing a cross-replica cache-staleness gap in the outer gate (removing it lets a stale-view caller flip enforcement) The SAME fix covers `assign_role`/`unassign_role` (no caller identity of their own) via `regime_authority` (`check_caller_authorized_under_current_regime`), called at all SIX handler sites (REST+MCP) right after `is_rbac_administrator` and before the mutation — a caller admitted under a stale read who mints/revokes a DURABLE grant persists indefinitely, unlike the toggle's transient window. (10) the `principal_id` of the assign and unassign surfaces (REST `POST`, the `DELETE` query form, and both MCP twins) is validated by ONE helper, `is_rbac_assignable_principal` (`rbac_assignable_principal.hpp`): a strict local username, or an exact lower-case `oidc:`/`saml:` id that is valid UTF-8 and passes `is_valid_principal`; `engine:`, `ad:` and upper- or mixed-case prefixes are refused (`is_valid_principal` alone accepts the first two and folds case, while `RbacStore::validate_assignment`'s engine check is case-sensitive, so a case variant would land as a shadow `user` row). EXTEND it, never fork it; the unassign path-form and query-form routes share ONE handler body (each form has its own MFA step-up row and label), and the `DELETE` path form is the one exception to the shared validator: its route pattern limits the id to `[A-Za-z0-9._-]` and it does not run `is_rbac_assignable_principal`, so it applies no length check and can remove a stored plain id over 64 bytes that the other four refuse; and a refused id is audited neutralised and bounded through `rbac_audit_target`. `RbacAdminAuthorityOwner::would_strand_last_administrator` accepts an SSO principal id and reuses `kAuthenticatableAdminGrantsFrom`; `deactivate_account` and `set_local_role` stay local-username-only. The grant floor counts an `auth.users` row that is active. No product path deactivates an SSO row (SCIM deprovisioning, `deprovision_revoke.cpp`, revokes tokens and sessions and denies login through `oidc_scim_link`, and leaves the row), so an SSO administrator who has left the identity provider stays counted as a survivor until the row is deactivated by other means; an active row says nothing about current membership of the identity provider's administrator group and does not show that the person has not been deprovisioned. The SAML arm never counts (no row) and a SAML session is refused by the regime check. Residuals, accepted and documented (`rbac.md`, `authentication.md`, the auth store recovery runbook): `principal_roles` rows are never removed by deprovision, soft-delete or re-login, so a recycled IdP subject or SAML NameID inherits a grant and a grant made before first sign-in goes live at it; an API token minted for an SSO administrator keeps its authority, on the A2 routes too with no step-up, until it expires or is revoked unless SCIM-linked deprovisioning revoked it (offboarding is unassign, then revoke tokens); with enforcement off an SSO grant is recorded but inert and only a local administrator can make it, and enabling later makes pre-staged grants live; with enforcement on and only SSO administrators, disabling is refused at the destination check (recovery is the break-glass account or direct SQL). The unassign answer carries `removed` so a no-op on a mistyped or fragment-truncated id is visible. The SSO arm of `would_strand_last_administrator` is an advisory twin of the unassign guard with no production SSO-id caller today; it is kept in lockstep with the guard's counted population.
+**A2/A1 RBAC administration surface — `is_rbac_administrator()` (`rbac_admin_predicate.hpp`) + the closed assignable-role list (`rbac_assignable_roles.hpp`).** `POST/DELETE /api/v1/rbac/roles/{name}/assignments` + MCP twins `assign_rbac_role`/`unassign_rbac_role` mint or revoke a DURABLE Administrator (or one of 6 other built-in roles) fleet-wide; `PUT /api/v1/rbac/enforcement` + MCP `set_rbac_enforcement` (A1) switch enforcement on/off fleet-wide. These, the policy-generation raise (`POST .../policy-generation/raise` + MCP `raise_guardian_policy_generation`), the removals-feed epoch bump (`POST /api/v1/inventory/removals/epoch-bump` + MCP `bump_device_removals_epoch`, through `revocation_source::decide_admin`: an Administrator held only through a group does not pass) the REST-only #5342 reset `POST /api/v1/users/{name}/password` (+ regime check, `is_self_target`) and the four-eyes account-to-person mapping (`GET`/`PUT /api/v1/account-persons` + `POST /api/v1/account-persons/clear` + MCP `list_account_persons`/`set_account_person`/`clear_account_person`, through `revocation_source::decide_admin`, the list read included because the mapping is authorization topology) gate on it INSTEAD OF `perm_fn`/`require_permission` (EXTEND, never fork). CATASTROPHIC-IF-VIOLATED: (1) the last-Administrator guard (`RbacAdminAuthorityOwner::unassign_role`, `rbac_admin_authority_owner.cpp`, which `RbacStore::unassign_role` delegates to) is the ADR-0012 §3 query owner for cross-schema "authenticatable Administrator" SQL: that SQL lives ONLY there, never in a per-store class, and its JOIN fragment (`kAuthenticatableAdminGrantsFrom`) has ONE production copy, reused by `set_enforcement` and `regime_authority` (clause 9) — never a second copy in `rbac_store.cpp`; `provision_first_admin` alone skips it (two plain INSERTs, own banner); lock order is documented in the owner header's own banner (`rbac_meta('rbac_enabled')` → `principal_roles` FOR UPDATE OF pr → one `auth.users` row, taken by the unassign only when the removed grant was not already in the locked set → for a USER `Administrator` unassign, ALL of the target's `session_store.sessions` rows FOR UPDATE, ordered by `token_hash` → `rbac_meta('write_generation')` → for that unassign, only when it cleared at least one elevation, the `session_store.session_meta` row LAST; `deactivate_account`, which never bumps `rbac_meta`, instead takes `session_meta` last when a session store is wired) — a change inverting it can deadlock (#4966). The user `Administrator` unassign also ends the target's JIT elevation in that same transaction, but only when its DELETE removed a grant row (an unassign of a grant the user does not hold is an idempotent no-op that clears nothing): `set_txn_timeouts` (the 2000 ms lifecycle `lock_timeout` and the 15 s idle-in-transaction bound) is its FIRST statement, then the session-row lock and the elevation clear as two SEPARATE statements, then the RBAC bump, then at most one `session_meta` bump, and any failure aborts the transaction so the grant removal rolls back (fail closed). ALL of that session SQL lives in `session_store_sql_helpers.hpp` (`session_sql::lock_user_session_rows_in_txn`, `clear_user_elevations_in_txn`, `bump_generation_in_txn`), never in the owner or a `session_store.` literal there. The durable clear is the `RbacStore` DEFAULT (a missing `session_store` schema fails the statement and rolls the unassign back); the one opt-out, `RbacStore::use_no_session_store_for_test()`, is test-only and `server.cpp` never names `kNoSessionStore` (a production store without the clear would answer success while the elevation survives); the post-commit local-drop callback (`set_local_session_drop`) is set once, refuses a second set, is never cleared at teardown, and a throw from it is caught in `RbacStore` and counted (`local_session_drop_failures`) without changing the result, a defensive backstop that production cannot reach because the production callback `AuthManager::drop_local_sessions_of_user` is `noexcept` and swallows and logs its own errors (the count is a test and defence signal, not an exported metric); `server.cpp` already refuses to boot when the `SessionStore` fails to open (the SessionStore construction block), and the unassign wiring repeats that check as a backstop and also refuses to boot if the callback was already set. `tests/test_session_account_gate_wiring.py` pins this as rule (ix) (the unassign body: no `session_store.` literal, `set_txn_timeouts` before the first lock, then the session lock, the clear, the RBAC bump and exactly one `session_sql::bump_generation_in_txn` last, nothing after it) and rule (x) (no production call of `use_no_session_store_for_test(`, no `kNoSessionStore` in `server.cpp`), both lexical tripwires, not proofs. Two multi-row writers on one user's sessions (the unassign's row lock, `invalidate_user`, the reaper's DELETE, `delete_user_sessions_in_txn`, `SessionStore::clear_user_elevations`, which the eligibility revoke runs) can still deadlock on row order; Postgres aborts one victim, which can be the other writer (the session reaper, for example) and not the unassign, and an aborted unassign rolls back as a retryable store failure. No per-user cap exists on session rows, so the row lock and the clear touch every session row the user holds; that count is bounded only by the 8 h absolute session lifetime (`AuthManager::kSessionDuration`), the session reaper and the per-IP login rate limit, and was not measured. The full lock order is also recorded in the 2026-11-16 Update of ADR-0012. The guard is safe ONLY under the ADR-0006 assumption that `RbacStore` and `AuthDB` share ONE PgPool/database in production — a split onto separate connections fails the JOIN closed (SQL-error), never a silent bypass, but still needs this guard re-plumbed; (2) every audit-embedded caller-supplied field on this surface (`principal_id`, `principal_type`, and `unassign_rbac_role`'s `role`, any name within the clean-text rule `rbac_text_is_clean`: NUL, control and DEL bytes refused) MUST route through `audit_token`/`log_token` (CWE-117), and the id used as an audit row's `target_id` goes through `rbac_audit_target` (`rbac_assignable_principal.hpp`, the ONE copy: `log_token` of an id up to 256 bytes, else its first 256 bytes plus `...len=<byte length>`) because `target_id` sits under a btree index that refuses a key of about 2.7 KB and a bare `audit_token(principal_id)` there fails the audit write after the removal has committed — `role` has NO schema `enum` on MCP (by design, so it can clean up an out-of-band grant `assign_rbac_role` could never have created), so it is the one MCP-reachable raw-embed site; (3) `is_rbac_administrator` does NOT consult JIT elevation or a group-held Administrator row (`principal_type="user"` only) — widening either is a privilege-escalation decision; (4) `RbacEnforcementLabel`/`rbac_enforcement_label()` is READ-ONLY except for a consumer proving its use does not change the admission input set — `is_rbac_administrator`, `engine_grant_checked` and `schedule_arming_permitted` are the sanctioned non-export consumers; a NEW one needs the same proof. ONE EXCEPTION does not meet it: `AuthRoutes::read_stream_scope`, the scope half of the recheck of an already open SSE stream (#7815). While the view is stale a `Forbidden` becomes `Degraded` and a narrowed admit is marked; a marked admit equal to the attach-time scope confirms the stream and a different one is not acted on. So it changes what is acted on and can continue an open stream with its attach-time scope, never a wider one, until the grace runs out (about 40 s from the last good refresh); it adds no admit at attach, and it is not a precedent for another consumer (`docs/security-reviews/sse-stream-revalidation-injection-2026-12.md`); (5) `is_rbac_administrator`'s `RbacAdminSurface` parameter (`kRest`/`kMcp`) has NO default value, BY DESIGN (#520/PR #4985, CRITICAL: the predicate once ignored `session.mcp_tier`, letting an MCP token of ANY tier reach the REST pair with no MFA step-up or approval ticket) — a NEW caller passing `kMcp` from a REST route, or a default argument, reopens that gap; `kRest` structurally denies any non-empty `mcp_tier` (belt-and-suspenders with `deny_mcp_token_session`, called BEFORE the predicate at all FOUR REST routes for accurate audit wording), `kMcp` applies no tier rule (MCP's own tier/approval/#4309 ladder governs it) — never revert to a per-call-site helper; (6) `RbacStore::set_rbac_enforcement` is the ONLY route/MCP-callable toggle — `set_rbac_enabled` is the UNGUARDED seed/test primitive and must NEVER gain a production caller (own `with_txn_for`, NOT an owner wrapper); `set_rbac_enforcement` and `check_caller_authorized_under_current_regime` are the two thin wrappers over `RbacAdminAuthorityOwner::set_enforcement`/`regime_authority` respectively (clause 1); the caller-survives guard runs INSIDE the toggle transaction under the `rbac_meta` row lock, and ONLY the ENABLE direction's destination check additionally takes the FOR UPDATE OF pr lock (clause 1), with BOTH its admit decision and its `post_transition_administrators` count read from THAT SAME locked result, never a second query that could observe a different set — every OTHER check in the guard is lock-free; (7) the guard is caller-inclusive by design, stricter than a fleet-wide "at least one survives" count — relaxing it to fleet-wide-only is a lockout-surface decision; (8) `rbac_enabled_` is adopted ONLY from a `(generation, flag)` pair not behind its OWN `flag_generation_` (`publish_local_toggle` and the gated adopt in `maybe_refresh_generation`) — separate from the shared `cached_generation_` `perm_cache_` uses (an unrelated writer's bump could otherwise mask a toggle's own publish) — a regression onto the shared counter is a one-refresh-interval fail-OPEN window; (9) `set_enforcement` also runs a SOURCE-regime authority check before the destination-regime survival check on every real transition (lock-free `kAuthenticatableAdminGrantsFrom` read for the disable direction) — closing a cross-replica cache-staleness gap in the outer gate (removing it lets a stale-view caller flip enforcement) The SAME fix covers `assign_role`/`unassign_role` (no caller identity of their own) via `regime_authority` (`check_caller_authorized_under_current_regime`), called at all SIX handler sites (REST+MCP) right after `is_rbac_administrator` and before the mutation — a caller admitted under a stale read who mints/revokes a DURABLE grant persists indefinitely, unlike the toggle's transient window. (10) the `principal_id` of the assign and unassign surfaces (REST `POST`, the `DELETE` query form, and both MCP twins) is validated by ONE helper, `is_rbac_assignable_principal` (`rbac_assignable_principal.hpp`): a strict local username, or an exact lower-case `oidc:`/`saml:` id that is valid UTF-8 and passes `is_valid_principal`; `engine:`, `ad:` and upper- or mixed-case prefixes are refused (`is_valid_principal` alone accepts the first two and folds case, while `RbacStore::validate_assignment`'s engine check is case-sensitive, so a case variant would land as a shadow `user` row). EXTEND it, never fork it; the unassign path-form and query-form routes share ONE handler body (each form has its own MFA step-up row and label), and the `DELETE` path form is the one exception to the shared validator: its route pattern limits the id to `[A-Za-z0-9._-]` and it does not run `is_rbac_assignable_principal`, so it applies no length check and can remove a stored plain id over 64 bytes that the other four refuse; and a refused id is audited neutralised and bounded through `rbac_audit_target`. `RbacAdminAuthorityOwner::would_strand_last_administrator` accepts an SSO principal id and reuses `kAuthenticatableAdminGrantsFrom`; `deactivate_account` and `set_local_role` stay local-username-only. The grant floor counts an `auth.users` row that is active. No product path deactivates an SSO row (SCIM deprovisioning, `deprovision_revoke.cpp`, revokes tokens and sessions and denies login through `oidc_scim_link`, and leaves the row), so an SSO administrator who has left the identity provider stays counted as a survivor until the row is deactivated by other means; an active row says nothing about current membership of the identity provider's administrator group and does not show that the person has not been deprovisioned. The SAML arm never counts (a SAML sign-in writes a row, but `kAuthenticatableAdminGrantsFrom` excludes `identity_source = 'saml'`) and a SAML session is refused by the regime check. Residuals, accepted and documented (`rbac.md`, `authentication.md`, the auth store recovery runbook): `principal_roles` rows are never removed by deprovision, soft-delete or re-login, so a recycled IdP subject or SAML NameID inherits a grant and a grant made before first sign-in goes live at it; an API token minted for an SSO administrator keeps its authority, on the A2 routes too with no step-up, until it expires or is revoked unless SCIM-linked deprovisioning revoked it (offboarding is unassign, then revoke tokens); with enforcement off an SSO grant is recorded but inert and only a local administrator can make it, and enabling later makes pre-staged grants live; with enforcement on and only SSO administrators, disabling is refused at the destination check (recovery is the break-glass account or direct SQL). The unassign answer carries `removed` so a no-op on a mistyped or fragment-truncated id is visible. The SSO arm of `would_strand_last_administrator` is an advisory twin of the unassign guard with no production SSO-id caller today; it is kept in lockstep with the guard's counted population.
 
 ## Authentication and RBAC chokepoint invariants
 
@@ -6976,6 +7055,8 @@ Applies to the human API-token issuance paths: `POST /api/v1/tokens`, the dashbo
 **Standing invariant.** Every production issuance goes through `ApiTokenStore::create_token_for` / `rotate_token_for` with an `IssuanceCaller` built by `IssuanceCaller::from_session_fields(session.auth_source, session.api_token_id)`: extend that constructor, never hand-construct an `IssuanceCaller` at a call site. The bearer recheck runs under the principal advisory lock in a transaction pinned to READ COMMITTED. The gate runs before the lock and holds no pool lease. An unwired gate admits, so the boot assertion at the serve point in `Server::run()` and the lexical tripwire are what guard its wiring. Every `INSERT INTO api_tokens` in the issuance paths sets `lifetime_origin_at`.
 
 **One caller-aware entry point.** `ApiTokenStore::create_token_for` and `rotate_token_for` take an `IssuanceCaller` (`token_issuance_caller.hpp`) built by `IssuanceCaller::from_session_fields(session.auth_source, session.api_token_id)`. `api_token`, `mcp_token` and `engine_token` sessions are bearers (the id comes from `auth::Session::api_token_id`, set in `synthesize_token_session`); `local`, `oidc` and `saml` are interactive; any other `auth_source` is refused. A bearer with an empty id is refused. `tests/test_token_issuance_tripwire.py` is a best-effort lexical pin of every production route to the `_for` forms and `from_session_fields` (an alias or a rename can slip past a lexical check); the unchecked `create_token` and `rotate_token` remain as thin interactive delegates for the engine arm and for tests.
+
+**Also read at use.** The same `decide_issuance` answers the minting-account check on service-scoped tokens at the permission gates ("Service-scoped token fleet-wide confinement" clause (8)).
 
 **Order of checks.** (1) The pre-transaction principal-state gate (`IssuanceGateFn`, `token_issuance_gate.cpp`), applied only while SCIM is enabled (with SCIM disabled the gate admits): an `oidc:` or `saml:` principal linked to a deactivated, hard-deleted (orphaned) or unreadable SCIM resource is refused or answered as unavailable; non-SSO principals and an unlinked identity are admitted. It holds no pool lease across another store (ADR-2001 section 3) and runs before any secret is generated. The dashboard create form is gated here only: a browser session has no token row to re-read. (2) Inside the issuance transaction, the first statement pins READ COMMITTED (a server, role or DSN default of a higher isolation level would otherwise take the snapshot before the lock wait) and the next is `pg_advisory_xact_lock(hashtextextended('api_token_store:principal:' || principal_id, 0))` (a 64-bit key: two unrelated principals do not share it, which a 32-bit `hashtext` key let them do), the same lock `revoke_for_principal`, `rotate_token`, `confirm` and the sweep take, each of them under the same READ COMMITTED pin through one helper, so the pin and the lock cannot be separated. (3) For a bearer, its own token row is re-read under that lock (live, not revoked, not expired, owned by the issuing principal, human kind). Under READ COMMITTED the read after taking the lock sees every committed revoke, and a `revoke_for_principal` that queues behind the issuance also runs at READ COMMITTED, so its statements see the committed mint and cover it whatever isolation level the database defaults to; so a token revoked on another replica cannot mint or rotate from this replica's 60 s validate cache. A single-token revoke (`revoke_token`) takes no principal lock and covers one token. (4) For a rotation, the bearer lifetime rule. (5) The INSERT. Engine credential mint takes the same lock and stamps `lifetime_origin_at`; it is not gated or rechecked.
 

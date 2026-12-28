@@ -591,6 +591,108 @@ tests:
         eval_time: 89m
         exp_samples: []
 
+  # ── YuzuServiceTokenMinterReadDegraded / YuzuSseStreamAuthUnavailable ────
+  #
+  # Both rules are `increase([10m]) > 0` held `for: 5m`: ONE increment fires about 5 minutes after
+  # it and resolves about 10 minutes after the last one. These cases pin that shape (the
+  # annotations say so), and that the quiet reasons stay quiet. Run with the pinned promtool (v3.13.1):
+  # pass, and mutation-checked.
+
+  # a request-side refusal bump fires, then clears
+  - interval: 1m
+    name: service token minter read degraded - a request-side bump fires then clears
+    input_series:
+      - series: 'yuzu_auth_service_token_minter_refused_total{job="yuzu",instance="s1",reason="read_degraded"}'
+        values: "0x5 3x300"
+      - series: 'yuzu_auth_service_token_minter_reach_refused_total{job="yuzu",instance="s1",reason="read_degraded"}'
+        values: "0x300"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuServiceTokenMinterReadDegraded", alertstate="firing"}'
+        eval_time: 4m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuServiceTokenMinterReadDegraded", alertstate="firing"}'
+        eval_time: 12m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuServiceTokenMinterReadDegraded", alertstate="firing", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuServiceTokenMinterReadDegraded", alertstate="firing"}'
+        eval_time: 20m
+        exp_samples: []
+
+  # a dispatch-reach bump alone fires
+  - interval: 1m
+    name: service token minter read degraded - a dispatch-reach bump alone fires
+    input_series:
+      - series: 'yuzu_auth_service_token_minter_refused_total{job="yuzu",instance="s1",reason="read_degraded"}'
+        values: "0x300"
+      - series: 'yuzu_auth_service_token_minter_reach_refused_total{job="yuzu",instance="s1",reason="read_degraded"}'
+        values: "0x5 2x300"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuServiceTokenMinterReadDegraded", alertstate="firing"}'
+        eval_time: 12m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuServiceTokenMinterReadDegraded", alertstate="firing", severity="warning"}'
+            value: 1
+
+  # one counter family absent (never seeded on this scrape) must not silence the other
+  - interval: 1m
+    name: service token minter read degraded - an unseeded reach family does not hide a request-side bump
+    input_series:
+      - series: 'yuzu_auth_service_token_minter_refused_total{job="yuzu",instance="s1",reason="read_degraded"}'
+        values: "0x5 3x300"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuServiceTokenMinterReadDegraded", alertstate="firing"}'
+        eval_time: 12m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuServiceTokenMinterReadDegraded", alertstate="firing", severity="warning"}'
+            value: 1
+
+  # an inactive-account refusal is a decision, not an outage: it must not page
+  - interval: 1m
+    name: service token minter read degraded - inactive-account refusals stay quiet
+    input_series:
+      - series: 'yuzu_auth_service_token_minter_refused_total{job="yuzu",instance="s1",reason="account_inactive"}'
+        values: "0x5 9x300"
+      - series: 'yuzu_auth_service_token_minter_refused_total{job="yuzu",instance="s1",reason="read_degraded"}'
+        values: "0x300"
+      - series: 'yuzu_auth_service_token_minter_reach_refused_total{job="yuzu",instance="s1",reason="read_degraded"}'
+        values: "0x300"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuServiceTokenMinterReadDegraded", alertstate="firing"}'
+        eval_time: 12m
+        exp_samples: []
+
+  # a close wave fires per surface, then clears; lifetime renewals do not count
+  - interval: 1m
+    name: sse stream auth unavailable - a close wave fires per surface then clears
+    input_series:
+      - series: 'yuzu_server_sse_stream_closes_total{job="yuzu",instance="s1",surface="api_events",reason="auth_unavailable"}'
+        values: "0x5 50x300"
+      - series: 'yuzu_server_sse_stream_closes_total{job="yuzu",instance="s1",surface="api_events",reason="lifetime_expired"}'
+        values: "0+1x300"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuSseStreamAuthUnavailable", alertstate="firing"}'
+        eval_time: 4m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuSseStreamAuthUnavailable", alertstate="firing"}'
+        eval_time: 12m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSseStreamAuthUnavailable", alertstate="firing", surface="api_events", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuSseStreamAuthUnavailable", alertstate="firing"}'
+        eval_time: 20m
+        exp_samples: []
+
+  - interval: 1m
+    name: sse stream auth unavailable - lifetime renewals alone stay quiet
+    input_series:
+      - series: 'yuzu_server_sse_stream_closes_total{job="yuzu",instance="s1",surface="api_events",reason="lifetime_expired"}'
+        values: "0+1x300"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuSseStreamAuthUnavailable", alertstate="firing"}'
+        eval_time: 60m
+        exp_samples: []
+
   # ── YuzuAuditRetentionNotRunning ──────────────────────────────────────────
   #
   # The rule must fire when the reaper completes no passes on a database that
@@ -15718,7 +15820,8 @@ tests:
         exp_samples: []
 
   # CASE - an owed audit row on the replica that leads, for 15 minutes, fires a
-  # warning. RED if the leader leg is dropped or `for:` shortens.
+  # warning. RED if `for:` shortens or lengthens past 18 minutes, or the alert stops firing
+  # on a leader's owed row (the leader leg dropped is caught by the next case).
   - interval: 1m
     name: outbound audit owed - owed on the leader for 15 minutes fires
     input_series:
@@ -15756,6 +15859,62 @@ tests:
         exp_samples: []
       - expr: 'ALERTS{alertname="YuzuOutboundAuditOwed", alertstate="firing"}'
         eval_time: 24m
+        exp_samples: []
+
+  # CASE - an oldest owed audit row older than 300 seconds on the replica that leads, for
+  # 5 minutes, fires a warning. RED if `for:` shortens or lengthens past 7 minutes, or the
+  # threshold rises to 400 or more. A dropped leader leg and a lowered threshold are caught by the next two cases.
+  - interval: 1m
+    name: outbound audit owed stale - older than 300 seconds on the leader for 5 minutes fires
+    input_series:
+      - series: 'yuzu_server_outbound_audit_owed_oldest_seconds{job="yuzu",instance="s1"}'
+        values: "400x20"
+      - series: 'yuzu_server_leader_is_leader{job="yuzu",instance="s1"}'
+        values: "1x20"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuOutboundAuditOwedStale", alertstate="firing"}'
+        eval_time: 4m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuOutboundAuditOwedStale", alertstate="firing"}'
+        eval_time: 7m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuOutboundAuditOwedStale", alertstate="firing", job="yuzu", severity="warning"}'
+            value: 1
+
+  # CASE - an age of exactly 300 seconds stays quiet (the comparison is strict). RED if the
+  # threshold lowers or the comparison turns non-strict.
+  - interval: 1m
+    name: outbound audit owed stale - exactly 300 seconds stays quiet
+    input_series:
+      - series: 'yuzu_server_outbound_audit_owed_oldest_seconds{job="yuzu",instance="s1"}'
+        values: "300x20"
+      - series: 'yuzu_server_leader_is_leader{job="yuzu",instance="s1"}'
+        values: "1x20"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuOutboundAuditOwedStale", alertstate="firing"}'
+        eval_time: 12m
+        exp_samples: []
+
+  # CASE - a former leader's gauge is frozen at its last value (400). Only the current
+  # leader's value counts, and the current leader has no owed row: quiet. RED if the leader
+  # leg is dropped (the frozen value would page).
+  - interval: 1m
+    name: outbound audit owed stale - a frozen gauge on a former leader stays quiet
+    input_series:
+      - series: 'yuzu_server_outbound_audit_owed_oldest_seconds{job="yuzu",instance="s1"}'
+        values: "400x20"
+      - series: 'yuzu_server_leader_is_leader{job="yuzu",instance="s1"}'
+        values: "0x20"
+      - series: 'yuzu_server_outbound_audit_owed_oldest_seconds{job="yuzu",instance="s2"}'
+        values: "0x20"
+      - series: 'yuzu_server_leader_is_leader{job="yuzu",instance="s2"}'
+        values: "1x20"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuOutboundAuditOwedStale", alertstate="firing"}'
+        eval_time: 8m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuOutboundAuditOwedStale", alertstate="firing"}'
+        eval_time: 15m
         exp_samples: []
 
   # CASE - a retry for a refused credential fires a warning and clears after the

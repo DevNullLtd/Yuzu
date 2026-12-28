@@ -348,8 +348,8 @@ TEST_CASE("link_saml_login_to_scim: a null ScimStore is a safe no-op", "[saml][s
     SUCCEED("did not throw");
 }
 
-TEST_CASE("link_saml_login_to_scim: a closed/unusable ScimStore is fail-OPEN — call returns "
-          "normally (lookup_store_error) and a SAML session minted independently stays valid",
+TEST_CASE("link_saml_login_to_scim: a closed/unusable ScimStore does not throw — call returns "
+          "lookup_store_error and touches no session",
           "[pg][saml][scim][2001][failopen]") {
     // A store whose pool cannot deliver a connection (invalid conninfo)
     // reports !is_open(), so every ScimStore accessor called through it
@@ -387,10 +387,9 @@ TEST_CASE("link_saml_login_to_scim: a closed/unusable ScimStore is fail-OPEN —
 // first, and link_saml_login_to_scim returns before ever calling
 // upsert_saml_link — see the fail-OPEN test above, which is a DIFFERENT
 // code path and does not exercise this counter). To force a write failure
-// while the READ still succeeds, drop ONLY the saml_identity_links table
-// (mirrors the mutation-check idiom used elsewhere in this PR) — the
-// scim_resources lookup still finds the resource, then the INSERT into the
-// now-missing table fails.
+// while the READS still succeed, a `CHECK (false) NOT VALID` constraint on
+// saml_identity_links refuses every new row: the resource lookup and the
+// link-state read before the write both answer, then the INSERT fails.
 //
 // The sibling OIDC counter (yuzu_scim_oidc_link_write_failures_total,
 // server.cpp) has no equivalent unit-level assertion today — pre-existing
@@ -407,11 +406,11 @@ TEST_CASE("link_saml_login_to_scim: yuzu_scim_saml_link_write_failures_total inc
     auto resource = store.create_resource("frank", "frank@example.com");
     REQUIRE(resource.has_value());
 
-    // Drop the write target. scim_resources (the read path) is untouched.
     PgConn conn{PQconnectdb(db.dsn().c_str())};
     REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
-    PgResult drop{PQexec(conn.get(), "DROP TABLE scim_store.saml_identity_links")};
-    REQUIRE(drop.ok());
+    PgResult refuse{PQexec(conn.get(), "ALTER TABLE scim_store.saml_identity_links "
+                                       "ADD CONSTRAINT no_write CHECK (false) NOT VALID")};
+    REQUIRE(refuse.ok());
 
     MetricsRegistry metrics;
     // Baseline: absent-but-pre-seeded semantics are server.cpp's job (the
@@ -425,17 +424,36 @@ TEST_CASE("link_saml_login_to_scim: yuzu_scim_saml_link_write_failures_total inc
                                            "frank@example.com", kPersistent, &metrics);
     CHECK(outcome == SamlScimLinkOutcome::link_write_error);
 
-    // The read succeeded (a real match existed) and the write failed (the
-    // table is gone) — confirms this test exercises the WRITE-failure path,
-    // not the store-closed path the fail-OPEN test above already covers.
+    // The reads answered (the link table is intact) and no row was written.
     auto links = store.saml_links_for_scim_id(resource->scim_id);
-    // saml_links_for_scim_id itself now queries the dropped table too, so
-    // it also fails — nullopt is the expected (and consistent) outcome
-    // here, not a second independent assertion of "no link formed".
-    CHECK_FALSE(links.has_value());
+    REQUIRE(links.has_value());
+    CHECK(links->empty());
 
     const double after = metrics.counter("yuzu_scim_saml_link_write_failures_total").value();
     CHECK(after == before + 1.0);
+}
+
+TEST_CASE("link_saml_login_to_scim: an unreadable link state writes nothing and is a lookup "
+          "error, not a write failure",
+          "[pg][saml][scim][2001][metrics]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, saml_scim_link_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    REQUIRE(pool.valid());
+    ScimStore store{pool};
+    REQUIRE(store.is_open());
+    REQUIRE(store.create_resource("heidi", "heidi@example.com").has_value());
+
+    PgConn conn{PQconnectdb(db.dsn().c_str())};
+    REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
+    PgResult drop{PQexec(conn.get(), "DROP TABLE scim_store.saml_identity_links")};
+    REQUIRE(drop.ok());
+
+    MetricsRegistry metrics;
+    CHECK(link_saml_login_to_scim(&store, "https://idp.example.com/saml/metadata",
+                                  "heidi@example.com", kPersistent,
+                                  &metrics) == SamlScimLinkOutcome::lookup_store_error);
+    // Only the observation write (the dropped table is the link table) can count here.
+    CHECK(metrics.counter("yuzu_scim_saml_link_write_failures_total").value() == 0.0);
 }
 
 TEST_CASE("link_saml_login_to_scim: a null metrics pointer is a safe no-op (no crash on a "
@@ -452,8 +470,9 @@ TEST_CASE("link_saml_login_to_scim: a null metrics pointer is a safe no-op (no c
 
     PgConn conn{PQconnectdb(db.dsn().c_str())};
     REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
-    PgResult drop{PQexec(conn.get(), "DROP TABLE scim_store.saml_identity_links")};
-    REQUIRE(drop.ok());
+    PgResult refuse{PQexec(conn.get(), "ALTER TABLE scim_store.saml_identity_links "
+                                       "ADD CONSTRAINT no_write CHECK (false) NOT VALID")};
+    REQUIRE(refuse.ok());
 
     // Default metrics=nullptr (test/CLI contexts, per the header doc).
     link_saml_login_to_scim(&store, "https://idp.example.com/saml/metadata", "grace@example.com",
@@ -606,6 +625,18 @@ TEST_CASE("saml_login_denied_deprovisioned: an orphaned link WITH an active repr
                                                      "ext-reprovision");
     CHECK_FALSE(decision.denied);
     CHECK_FALSE(decision.scim_id.has_value());
+    CHECK(decision.reprovisioned_orphan);
+
+    // Without a credential revoke the orphaned link is left as it is; with one it is repointed.
+    const auto link = [&](bool revoked) {
+        return link_saml_login_to_scim(
+            &store, "https://idp.example.com/saml/metadata", "ext-reprovision",
+            "urn:oasis:names:tc:SAML:2.0:nameid-format:persistent", nullptr, revoked);
+    };
+    CHECK(link(false) == SamlScimLinkOutcome::orphan_relink_withheld);
+    CHECK(store.saml_links_for_scim_id(r1->scim_id)->size() == 1);
+    CHECK(link(true) == SamlScimLinkOutcome::linked);
+    CHECK(store.saml_links_for_scim_id(r2->scim_id)->size() == 1);
 }
 
 TEST_CASE("saml_login_denied_deprovisioned: a reactivated identity proceeds again — no "

@@ -3,17 +3,24 @@
 
 from __future__ import annotations
 
+import ast
+import contextlib
 import datetime as dt
+import io
 import importlib.util
 import json
 import os
 import plistlib
 import re
+import select
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from unittest import mock
 from pathlib import Path
@@ -30,6 +37,274 @@ OTOOL_MINOS = ("#!/bin/sh\nprintf 'Load command 4\\n      cmd LC_BUILD_VERSION\\
 # GNU bash 3.2 on macOS; a newer bash first on PATH (Homebrew) hides 3.2-only
 # defects such as an empty "${array[@]}" tripping `set -u` (PR #4482 review).
 PKG_SHELL = "/bin/bash" if Path("/bin/bash").is_file() else "bash"
+
+# ── Bounded harness runs (#10962) ────────────────────────────────────────────
+# Every child this file starts goes through run_harness. A child that does not
+# return inside HARNESS_TIMEOUT fails its own case, naming the case, the command
+# and what the child had printed, instead of the whole file reaching the meson
+# timeout with nothing said. Every real call measured returns in under 3 s, so
+# 30 s only ever catches a hang.
+HARNESS_TIMEOUT = 30.0
+# How long the output drain waits after the kill, and then the reap.
+HARNESS_DRAIN = 5.0
+# After this many timeouts in one run, later calls fail at once, so the file
+# still reaches unittest's summary (which prints the tracebacks) inside the
+# meson limit: the timeout in tests/meson.build, multiplied on the sanitizer and
+# macOS legs. test_the_timeout_budget_fits_the_meson_limit holds the arithmetic.
+HARNESS_TIMEOUT_BUDGET = 3
+# A shell `-c` harness gets a no-op `sync` first. The installer scripts call the
+# real one (a whole-system flush) after removing a recovery pointer; no case can
+# observe that flush, and on a busy shared CI host each call can stall, so the
+# suite made 100 real sync() calls per run. A case that defines its own sync()
+# later in the script still overrides this one; the scripts only ever say a bare
+# `sync`, which the stub shadows (pinned by a self-test).
+HARNESS_SYNC_STUB = "sync() { :; }\n"
+
+
+class HarnessTimeout(AssertionError):
+    """A harness child did not return inside its timeout."""
+
+
+_harness_timeouts = 0
+# Children still running, so a SIGTERM or SIGHUP to this process (meson's timeout,
+# a cancelled job) takes their groups down too: each child leads its own group,
+# outside the one meson kills. A bare SIGKILL to this process cannot be caught,
+# so it leaves a running harness child behind; meson sends SIGTERM first.
+_live_harness_children: set[subprocess.Popen] = set()
+# Children that outlived their kill (uninterruptible sleep): held, not dropped, so
+# the record of them stays and nothing reports them as cleanly finished.
+_abandoned_harness_children: list[subprocess.Popen] = []
+# Cases with a timed-out call: their later calls fail at once.
+_timed_out_cases: set[str] = set()
+# A signal that lands while a child is being started (before it is in the set
+# above) is held until it is, then delivered again.
+_spawning = 0
+_pending_signal: int | None = None
+
+
+def _kill_group(process: subprocess.Popen) -> None:
+    """Kill the child and everything left in its process group (POSIX); on
+    Windows there is no group, so only the child itself."""
+    try:
+        if os.name == "nt":
+            process.kill()
+        else:
+            os.killpg(process.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError, OSError):
+        pass
+
+
+def _kill_live_groups_and_reraise(signum, _frame) -> None:
+    global _pending_signal
+    # Record first, then look: run_harness drops its count, then looks at the
+    # record, so whichever side looks second acts. (The two plain stores and
+    # loads are ordered under the GIL; a free-threaded build is not relied on.)
+    _pending_signal = signum
+    if _spawning:
+        return
+    try:
+        for process in list(_live_harness_children):
+            _kill_group(process)
+    finally:
+        signal.signal(signum, signal.SIG_DFL)
+        os.kill(os.getpid(), signum)
+
+
+if os.name != "nt":
+    for _signum in (signal.SIGTERM, signal.SIGHUP):
+        # Leave an inherited disposition (nohup's SIG_IGN, a caller's handler) alone.
+        if signal.getsignal(_signum) is signal.SIG_DFL:
+            signal.signal(_signum, _kill_live_groups_and_reraise)
+
+
+def _current_case() -> tuple[str, str]:
+    """The running unittest case: its label for the diagnostic (with the
+    subTest, if any) and the case's own id."""
+    frame = sys._getframe(1)
+    while frame is not None:
+        candidate = frame.f_locals.get("self")
+        if isinstance(candidate, unittest.TestCase):
+            subtest = getattr(candidate, "_subtest", None)
+            return (str(subtest) if subtest is not None else candidate.id()), candidate.id()
+        frame = frame.f_back
+    return "<no unittest case>", "<no unittest case>"
+
+
+def _text(data) -> str:
+    if data is None:
+        return ""
+    if isinstance(data, bytes):
+        return data.decode("utf-8", "replace")
+    return data
+
+
+def _is_shell_script(args) -> bool:
+    """`bash -c SCRIPT` / `sh -ceu SCRIPT` and the like: the script is args[2]."""
+    return (isinstance(args, (list, tuple)) and len(args) >= 3
+            and os.path.basename(str(args[0])) in ("bash", "sh")
+            and str(args[1]).startswith("-") and not str(args[1]).startswith("--") and "c" in str(args[1]))
+
+
+def _command_summary(args) -> str:
+    if _is_shell_script(args):
+        script = str(args[2])
+        tail = script if len(script) <= 400 else "..." + script[-400:]
+        return f"{args[0]} {args[1]} (script tail):\n{tail}"
+    return " ".join(str(part) for part in args) if isinstance(args, (list, tuple)) else str(args)
+
+
+def _process_state(pid: int) -> str:
+    """What a child that would not die is doing (Linux /proc only; read, never spawned)."""
+    try:
+        state = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0]
+        wchan = Path(f"/proc/{pid}/wchan").read_text().strip() or "-"
+        return f"state {state}, waiting in {wchan}"
+    except (OSError, IndexError):
+        return "state not readable"
+
+
+def _group_members(pgid: int) -> str:
+    """Every process in a process group, with its command, state and wait
+    channel: on Linux read from /proc, never by starting a process."""
+    proc = Path("/proc")
+    if not (proc / "self/stat").exists():
+        return "not readable on this OS"
+    members = []
+    for entry in proc.iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            stat = (entry / "stat").read_text()
+            fields = stat.rsplit(")", 1)[1].split()
+            if int(fields[2]) != pgid:
+                continue
+            comm = stat[stat.index("(") + 1:stat.rindex(")")]
+            wchan = (entry / "wchan").read_text().strip() or "-"
+            members.append(f"{entry.name} {comm} {fields[0]} {wchan}")
+        except (OSError, ValueError, IndexError):
+            continue  # gone, or not ours to read
+    return "; ".join(sorted(members)[:20]) or "none"
+
+
+def _syncs_the_stub_cannot_shadow(script: str) -> list[int]:
+    """Lines of a shell script that name `sync` in any form but a bare `sync`
+    (with at most a comment after it), which is all HARNESS_SYNC_STUB shadows.
+    A comment line is dropped before continued lines are joined, since bash
+    does not continue a comment."""
+    offenders, logical, start = [], "", 0
+    for number, line in enumerate(script.splitlines(), 1):
+        if not logical and line.lstrip().startswith("#"):
+            continue
+        if not logical:
+            start = number
+        if line.endswith("\\"):
+            logical += line[:-1] + " "
+            continue
+        logical += line
+        if re.search(r"\bsync\b", logical) and not re.fullmatch(r"\s*sync\s*(#.*)?", logical):
+            offenders.append(start)
+        logical = ""
+    return offenders
+
+
+def run_harness(args, *, input=None, check: bool = False, capture_output: bool = False,
+                timeout: float = HARNESS_TIMEOUT, drain: float = HARNESS_DRAIN,
+                **kwargs) -> subprocess.CompletedProcess:
+    """subprocess.run for this file's harnesses, with every wait bounded.
+
+    The subprocess.run contract for the arguments this file uses (input,
+    check, capture_output, text, env, stdin, stdout, stderr, pass_fds), with
+    three differences: stdin is /dev/null unless input or stdin is given; a
+    shell `-c` script runs with HARNESS_SYNC_STUB in front (the result still
+    carries the caller's args); and a call that outlives `timeout` raises
+    HarnessTimeout. On POSIX the child leads its own process group and the
+    whole group is killed at the timeout, so a stuck grandchild cannot hold
+    the pipes; if a process outside the group still does, the drain gives up
+    after `drain` seconds and closes them. On Windows only the child is
+    killed, and the drain still gives up after `drain` seconds but leaves the
+    pipes open.
+    """
+    global _harness_timeouts, _spawning, _pending_signal
+    case, case_id = _current_case()
+    if case_id in _timed_out_cases:
+        # One case's subTests must not spend the whole run's budget.
+        raise HarnessTimeout(f"{case}: not run, an earlier harness call in this case timed out "
+                             "(see the HARNESS TIMEOUT above)")
+    if _harness_timeouts >= HARNESS_TIMEOUT_BUDGET:
+        raise HarnessTimeout(f"{case}: not run, {_harness_timeouts} harness calls in this run already timed out "
+                             "(see the first HARNESS TIMEOUT above)")
+    command = [args[0], args[1], HARNESS_SYNC_STUB + args[2], *args[3:]] if _is_shell_script(args) else args
+    if capture_output:
+        kwargs["stdout"] = kwargs["stderr"] = subprocess.PIPE
+    if input is not None:
+        kwargs["stdin"] = subprocess.PIPE
+    else:
+        kwargs.setdefault("stdin", subprocess.DEVNULL)
+    _spawning += 1
+    try:
+        process = subprocess.Popen(command, start_new_session=True, **kwargs)
+        _live_harness_children.add(process)
+    finally:
+        _spawning -= 1
+        if not _spawning and _pending_signal is not None:
+            # Delivered again now the child is in the set: the handler kills it.
+            os.kill(os.getpid(), _pending_signal)
+    try:
+        try:
+            stdout, stderr = process.communicate(input, timeout=timeout)
+        except subprocess.TimeoutExpired as expired:
+            _harness_timeouts += 1
+            _timed_out_cases.add(case_id)
+            before = _group_members(process.pid) if os.name != "nt" else "-"
+            _kill_group(process)
+            stdout, stderr = expired.stdout, expired.stderr
+            pipe_held = False
+            try:
+                stdout, stderr = process.communicate(timeout=drain)
+            except subprocess.TimeoutExpired:
+                pipe_held = True
+                # Something outside the group still holds a pipe: give up on it. Not
+                # on Windows, where closing a pipe a reader thread holds would block
+                # (scripts/ci/bounded_git.py makes the same exception).
+                if os.name != "nt":
+                    for pipe in (process.stdin, process.stdout, process.stderr):
+                        if pipe is not None:
+                            pipe.close()
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    process.wait(timeout=drain)  # reap the killed child, but never wait on it unbounded
+            survived = process.poll() is None
+            if survived:
+                _abandoned_harness_children.append(process)
+                fate = f"could not be killed and is still running ({_process_state(process.pid)})"
+            else:
+                fate = "was killed"
+            if pipe_held and not survived:  # the child is gone, so something else holds the output
+                fate += (f"; its output was still held {drain:g} s after the kill, by a process outside"
+                         " its group or one the kill could not stop")
+            message = (f"{case}: harness call did not return within {timeout:g} s and {fate}\n"
+                       f"command: {_command_summary(command)}\n"
+                       f"its process group before the kill (pid command state wait-channel): {before}\n")
+            if (survived or pipe_held) and os.name != "nt":
+                # Only when something outlived the kill, so the group id is still in use.
+                message += f"still in its group after the kill: {_group_members(process.pid)}\n"
+            message += (f"stdout so far:\n{_text(stdout)[-2000:]}\n"
+                        f"stderr so far:\n{_text(stderr)[-2000:]}")
+            # unittest prints tracebacks only at the end of the run: say it now too,
+            # in case the run never gets there.
+            print("\nHARNESS TIMEOUT " + message, file=sys.stderr, flush=True)
+            raise HarnessTimeout(message) from None
+    finally:
+        # No child outlives its call: anything it left running in its group goes
+        # too, as it would have under meson's own group kill. By now the leader is
+        # usually reaped; a group that still has members keeps its id, and an
+        # empty one answers ESRCH. The one residual is the id being reused by a
+        # new group leader in between, which needs the pid space to wrap first.
+        _kill_group(process)
+        _live_harness_children.discard(process)
+    completed = subprocess.CompletedProcess(args, process.returncode, stdout, stderr)
+    if check:
+        completed.check_returncode()
+    return completed
 
 
 def script_function(source: str, name: str) -> str:
@@ -130,6 +405,362 @@ def profile(**changes: object) -> dict:
     return result
 
 
+class HarnessRunnerTests(unittest.TestCase):
+    """run_harness itself (#10962): a hang fails fast and leaves nothing running."""
+
+    def setUp(self) -> None:
+        global _harness_timeouts
+        self._saved_timeouts = _harness_timeouts
+        _harness_timeouts = 0  # these cases time out on purpose; they must not spend the run's budget
+        self._saved_timed_out_cases = set(_timed_out_cases)
+        temporary = tempfile.TemporaryDirectory(prefix="yuzu_test_harness_")
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+
+    def tearDown(self) -> None:
+        global _harness_timeouts
+        _harness_timeouts = self._saved_timeouts
+        _timed_out_cases.clear()
+        _timed_out_cases.update(self._saved_timed_out_cases)
+
+    def _reap_later(self, pidfile: Path) -> None:
+        """Kill a pid the case recorded if the case did not prove it gone first.
+
+        A case that proves the process exited removes the pidfile, so a passing
+        case never signals a pid number the system may already have reused."""
+        def reap() -> None:
+            try:
+                os.kill(int(pidfile.read_text().split()[0]), signal.SIGKILL)
+            except (OSError, ValueError, IndexError):
+                pass
+        self.addCleanup(reap)
+
+    def _require_the_handler(self) -> None:
+        if signal.getsignal(signal.SIGTERM) is not _kill_live_groups_and_reraise:
+            self.skipTest("SIGTERM was not at its default when this run started, so no handler was installed")
+
+    def _module_loader(self) -> str:
+        """Python text that loads this file as `module` in a child process."""
+        return ("import importlib.util, os, pathlib, signal, sys, threading, time\n"
+                "spec = importlib.util.spec_from_file_location("
+                f"'packaging_under_test', {str(Path(__file__).resolve())!r})\n"
+                "module = importlib.util.module_from_spec(spec); spec.loader.exec_module(module)\n")
+
+    def _assert_all_writers_gone(self, read_end: int, record: Path | None = None, within: float = 10.0) -> None:
+        """EOF on a pipe is the proof every holder of its write end has exited:
+        unlike a pid probe it cannot be fooled by a zombie or a reused pid."""
+        deadline = time.monotonic() + within
+        while True:
+            remaining = deadline - time.monotonic()
+            self.assertGreater(remaining, 0, "a process still holds the pipe's write end")
+            readable, _, _ = select.select([read_end], [], [], remaining)
+            if readable and os.read(read_end, 4096) == b"":
+                if record is not None:
+                    record.unlink(missing_ok=True)  # proved gone: nothing left for the cleanup to kill
+                return
+
+    def _pipe(self) -> tuple[int, int]:
+        read_end, write_end = os.pipe()
+        self.addCleanup(os.close, read_end)
+        return read_end, write_end
+
+    @posix_shell
+    def test_a_returning_call_keeps_the_run_contract(self) -> None:
+        result = run_harness(["bash", "-c", "echo out; echo err >&2"], capture_output=True, text=True)
+        self.assertIsInstance(result, subprocess.CompletedProcess)
+        self.assertEqual(result.args, ["bash", "-c", "echo out; echo err >&2"])  # the caller's, not the stubbed one
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "out\n", "err\n"))
+        self.assertEqual(run_harness(["bash", "-c", "cat"], input="fed", capture_output=True, text=True).stdout, "fed")
+        with self.assertRaises(subprocess.CalledProcessError) as raised:
+            run_harness(["bash", "-c", "exit 3"], check=True)
+        self.assertEqual(raised.exception.returncode, 3)
+        # No stdin is inherited: the child reads /dev/null even when this process's
+        # stdin is an open pipe (meson's own is /dev/null, which would prove nothing).
+        probe = '[ /dev/stdin -ef /dev/null ] && echo devnull || echo other'
+        held_read, held_write = os.pipe()
+        saved_stdin = os.dup(0)
+        try:
+            os.dup2(held_read, 0)
+            answer = run_harness(["bash", "-c", probe], capture_output=True, text=True).stdout
+        finally:
+            os.dup2(saved_stdin, 0)
+            for fd in (saved_stdin, held_read, held_write):
+                os.close(fd)
+        self.assertEqual(answer, "devnull\n")
+
+    @posix_shell
+    def test_a_shell_script_gets_a_no_op_sync_its_own_definition_overrides(self) -> None:
+        self.assertEqual(run_harness(["bash", "-c", "type -t sync"], capture_output=True, text=True).stdout,
+                         "function\n")
+        self.assertEqual(run_harness([PKG_SHELL, "-ceu", "sync; echo synced"], capture_output=True, text=True).stdout,
+                         "synced\n")
+        own = run_harness(["bash", "-c", "sync() { echo mine; }\nsync"], capture_output=True, text=True)
+        self.assertEqual(own.stdout, "mine\n")
+        # The stub shadows the name only: `/bin/sync`, `command sync` or `env sync`
+        # would reach the real one, so every installer script's `sync` must be bare.
+        for script in sorted((ROOT / "deploy/packaging/macos").iterdir()):
+            if script.is_file() and script.suffix in ("", ".sh"):
+                self.assertEqual(_syncs_the_stub_cannot_shadow(script.read_text(encoding="utf-8")), [], script.name)
+        # The rule itself, on the spellings it exists to catch.
+        self.assertEqual(_syncs_the_stub_cannot_shadow("a\n    sync\nsync  # flush\n# env sync\n"), [])
+        for bad in ("env sync\n", "nice -n 0 sync\n", "/bin/sync\n", "command sync\n", "env \\\nsync\n",
+                    "# a comment ending in a backslash \\\nenv sync\n"):
+            with self.subTest(spelling=bad):
+                self.assertNotEqual(_syncs_the_stub_cannot_shadow(bad), [])
+
+    @posix_shell
+    def test_a_hung_call_fails_its_case_naming_the_case_and_the_command(self) -> None:
+        started, printed = time.monotonic(), io.StringIO()
+        with self.assertRaises(HarnessTimeout) as raised, contextlib.redirect_stderr(printed):
+            run_harness(["bash", "-c", "echo partial; sleep 30"], capture_output=True, text=True, timeout=3)
+        # The group is killed at the timeout, so the output drain ends at once
+        # and never waits out its own 5 s bound.
+        self.assertLess(time.monotonic() - started, 7.5)
+        self.assertEqual(_harness_timeouts, 1)  # counted against the run's budget
+        message = str(raised.exception)
+        # Said at once as well as raised: unittest only prints tracebacks at the end of the run.
+        self.assertIn("HARNESS TIMEOUT " + message, printed.getvalue())
+        self.assertIn("did not return within 3 s", message)
+        self.assertIn("test_a_hung_call_fails_its_case_naming_the_case_and_the_command", message)
+        self.assertIn("sleep 30", message)
+        self.assertIn("partial", message)
+        self.assertNotIn("output was still held", message)  # a clean group kill closes it
+        if Path("/proc/self/stat").exists():
+            # What was in the group when it was killed, read from /proc.
+            self.assertRegex(message, r"process group before the kill [^\n]*: [^\n]* sleep ")
+            self.assertNotIn("still in its group after the kill", message)  # nothing outlived it
+
+    @posix_shell
+    def test_a_timeout_kills_the_grandchildren_too(self) -> None:
+        read_end, write_end = self._pipe()
+        pidfile = self.root / "sleeper.pid"
+        self._reap_later(pidfile)
+        try:
+            with self.assertRaises(HarnessTimeout), contextlib.redirect_stderr(io.StringIO()):
+                run_harness(["bash", "-c", f'sleep 30 & echo $! > "{pidfile}"; wait'],
+                            pass_fds=(write_end,), timeout=3)
+        finally:
+            os.close(write_end)
+        self._assert_all_writers_gone(read_end, pidfile)
+
+    @posix_shell
+    def test_a_returning_call_leaves_nothing_running_behind_it(self) -> None:
+        read_end, write_end = self._pipe()
+        pidfile = self.root / "sleeper.pid"
+        self._reap_later(pidfile)
+        try:
+            result = run_harness(["bash", "-c", f'sleep 30 & echo $! > "{pidfile}"'], pass_fds=(write_end,))
+        finally:
+            os.close(write_end)
+        self.assertEqual(result.returncode, 0)
+        self._assert_all_writers_gone(read_end, pidfile)
+
+    @posix_shell
+    def test_a_pipe_held_outside_the_group_does_not_hold_the_timeout(self) -> None:
+        # The child starts a holder in a session of its own that keeps the
+        # child's stdout, then hangs: the group kill cannot reach the holder, so
+        # the drain must give up on the pipe rather than wait for it. The holder
+        # is a `cat` reading a pipe this case keeps open, so it ends when the case
+        # closes that pipe: nothing is ever killed by pid number.
+        release_read, release_write = os.pipe()
+        alive_read, alive_write = self._pipe()
+        started_marker = self.root / "holder.started"
+        code = ("import pathlib, subprocess, sys, time\n"
+                f"subprocess.Popen(['cat'], stdin={release_read}, pass_fds=({alive_write},), start_new_session=True)\n"
+                f"pathlib.Path({str(started_marker)!r}).touch()\n"
+                "time.sleep(30)\n")
+        started = time.monotonic()
+        try:
+            with self.assertRaises(HarnessTimeout) as raised, contextlib.redirect_stderr(io.StringIO()):
+                run_harness([sys.executable, "-c", code], capture_output=True, text=True,
+                            pass_fds=(release_read, alive_write), timeout=4, drain=1)
+            self.assertLess(time.monotonic() - started, 12)
+            # Said, not passed off as a clean kill: a holder outside the group kept the output open.
+            self.assertIn("was killed; its output was still held 1 s after the kill", str(raised.exception))
+            self.assertTrue(started_marker.exists(), "the child was killed before it started the holder")
+        finally:
+            for fd in (release_read, alive_write, release_write):
+                os.close(fd)  # the last close ends the holder's input, and it exits
+        self._assert_all_writers_gone(alive_read, started_marker)
+
+    @posix_shell
+    def test_a_child_that_cannot_be_killed_is_reported_as_still_running(self) -> None:
+        # A child in uninterruptible sleep (a stalled sync(2), say) outlives
+        # SIGKILL until it returns. Stand in for one by making the kill a no-op;
+        # the child is a `cat` that ends when this case closes its input.
+        release_read, release_write = os.pipe()
+        started, printed = time.monotonic(), io.StringIO()
+        try:
+            with mock.patch.object(sys.modules[__name__], "_kill_group", lambda process: None), \
+                    self.assertRaises(HarnessTimeout) as raised, contextlib.redirect_stderr(printed):
+                run_harness(["cat"], stdin=release_read, timeout=1, drain=0.5)
+        finally:
+            os.close(release_read)
+            os.close(release_write)  # ends the child's input: it exits now
+        self.assertLess(time.monotonic() - started, 8)
+        self.assertTrue(_abandoned_harness_children, "the child that outlived its kill was not kept")
+        _abandoned_harness_children.pop().wait(timeout=10)
+        self.assertIn("did not return within 1 s and could not be killed and is still running (", str(raised.exception))
+
+    @posix_shell
+    def test_sigterm_to_the_test_process_takes_the_running_child_group_with_it(self) -> None:
+        # meson kills this process (SIGTERM, then SIGKILL) at its own timeout; the
+        # child leads a group meson's kill does not reach, so the handler must.
+        self._require_the_handler()
+        read_end, write_end = self._pipe()
+        pidfile, ready = self.root / "sleeper.pid", self.root / "ready"
+        self._reap_later(pidfile)
+        this_file = str(Path(__file__).resolve())
+        sleeper = f'sleep 30 & echo $! > "{pidfile}"; wait'
+        # The child says it is ready only once its harness child is registered,
+        # and keeps its main thread free to take the signal.
+        code = ("import importlib.util, os, pathlib, sys, threading, time\n"
+                f"spec = importlib.util.spec_from_file_location('packaging_under_test', {this_file!r})\n"
+                "module = importlib.util.module_from_spec(spec); spec.loader.exec_module(module)\n"
+                f"call = lambda: module.run_harness(['bash', '-c', {sleeper!r}], pass_fds=({write_end},))\n"
+                "worker = threading.Thread(target=call, daemon=True)\n"
+                "worker.start()\n"
+                "while not module._live_harness_children:\n"
+                "    time.sleep(0.01)\n"
+                f"pathlib.Path({str(ready)!r} + '.tmp').write_text(str(os.getpid()))\n"
+                f"os.replace({str(ready)!r} + '.tmp', {str(ready)!r})\n"
+                "while worker.is_alive():\n"
+                "    worker.join(0.1)\n")
+        # No pipe on the child's output: the sleeper would inherit it and hold
+        # this call open whether or not the handler ran. Only the pipe below
+        # tells the two apart, and it must close within 5 s of the signal, not
+        # when the sleeper's 30 s run out.
+        child_stderr = self.root / "child.stderr"
+        outcome: list = []
+        with child_stderr.open("w") as stderr_file:
+            runner = threading.Thread(daemon=True, target=lambda: outcome.append(
+                run_harness([sys.executable, "-c", code], pass_fds=(write_end,), stdout=subprocess.DEVNULL,
+                            stderr=stderr_file, timeout=40)))
+            runner.start()
+            try:
+                deadline = time.monotonic() + 20
+                while not (ready.exists() and pidfile.exists() and pidfile.read_text().strip()):
+                    self.assertLess(time.monotonic(), deadline, "the child never started its sleeper")
+                    time.sleep(0.05)
+                os.kill(int(ready.read_text()), signal.SIGTERM)
+            finally:
+                os.close(write_end)
+            self._assert_all_writers_gone(read_end, pidfile, within=5)
+            runner.join(10)
+        self.assertFalse(runner.is_alive())
+        self.assertTrue(outcome, child_stderr.read_text())
+        self.assertEqual(outcome[0].returncode, -signal.SIGTERM, child_stderr.read_text())
+
+    @posix_shell
+    def test_a_signal_between_the_spawn_and_the_registration_is_held_then_acted_on(self) -> None:
+        # The signal lands after the child exists but before run_harness has
+        # recorded it: acting at once would kill nothing and orphan the child, and
+        # dropping it would leave the child running. Held and delivered again, it
+        # takes the child down within the grace period.
+        self._require_the_handler()
+        read_end, write_end = self._pipe()
+        code = (self._module_loader()
+                + "real_popen = module.subprocess.Popen\n"
+                "class SignalledBeforeRegistration(real_popen):\n"
+                "    def __init__(self, *args, **kwargs):\n"
+                "        super().__init__(*args, **kwargs)\n"
+                "        os.kill(os.getpid(), signal.SIGTERM)\n"
+                "module.subprocess.Popen = SignalledBeforeRegistration\n"
+                f"module.run_harness(['bash', '-c', 'sleep 30'], pass_fds=({write_end},))\n")
+        child_stderr = self.root / "child.stderr"
+        started = time.monotonic()
+        try:
+            with child_stderr.open("w") as stderr_file:
+                result = run_harness([sys.executable, "-c", code], pass_fds=(write_end,),
+                                     stdout=subprocess.DEVNULL, stderr=stderr_file, timeout=40)
+        finally:
+            os.close(write_end)
+        self.assertLess(time.monotonic() - started, 10, "the signal was dropped, not delivered again")
+        self.assertEqual(result.returncode, -signal.SIGTERM, child_stderr.read_text())
+        self._assert_all_writers_gone(read_end, within=5)
+
+    @posix_shell
+    def test_an_inherited_ignored_signal_is_left_alone(self) -> None:
+        # Under `nohup` or a caller that ignores SIGTERM, importing this file must
+        # not start acting on the signal; a default disposition gets the handler.
+        if signal.getsignal(signal.SIGHUP) is not _kill_live_groups_and_reraise:
+            self.skipTest("SIGHUP was not at its default when this run started (nohup?)")
+        code = (self._module_loader()
+                + "print(signal.getsignal(signal.SIGTERM) is signal.SIG_IGN,"
+                " signal.getsignal(signal.SIGHUP) is module._kill_live_groups_and_reraise)\n")
+        result = run_harness(["bash", "-c", f"trap '' TERM; exec {shlex.quote(sys.executable)} -c {shlex.quote(code)}"],
+                             capture_output=True, text=True)
+        self.assertEqual(result.stdout, "True True\n", result.stderr)
+
+    def test_after_the_budget_of_timeouts_a_call_fails_at_once(self) -> None:
+        global _harness_timeouts
+        _harness_timeouts = HARNESS_TIMEOUT_BUDGET
+        started = time.monotonic()
+        with self.assertRaises(HarnessTimeout) as raised:
+            run_harness(["bash", "-c", "true"])
+        self.assertLess(time.monotonic() - started, 1)
+        self.assertIn("already timed out", str(raised.exception))
+
+    @posix_shell
+    def test_after_a_timeout_the_rest_of_its_case_fails_at_once(self) -> None:
+        with self.assertRaises(HarnessTimeout), contextlib.redirect_stderr(io.StringIO()):
+            run_harness(["bash", "-c", "sleep 30"], timeout=1, drain=1)
+        started = time.monotonic()
+        for shape in ("one", "two"):
+            with self.subTest(shape=shape), self.assertRaises(HarnessTimeout) as raised:
+                run_harness(["bash", "-c", "true"])
+            self.assertIn("an earlier harness call in this case timed out", str(raised.exception))
+        self.assertLess(time.monotonic() - started, 1)
+        self.assertEqual(_harness_timeouts, 1)  # the later calls spend nothing
+
+    def test_the_timeout_budget_fits_the_meson_limit(self) -> None:
+        # The worst a run can spend in timeouts before the breaker stops it: each
+        # timeout waits the timeout, then the drain, then the reap. It must leave
+        # at least half of this test's meson timeout for the cases themselves.
+        meson = (ROOT / "tests/meson.build").read_text(encoding="utf-8")
+        block = re.search(r"test\('macOS Endpoint Security app packaging',.*?\n\)", meson, re.S)
+        self.assertIsNotNone(block, "this test's entry in tests/meson.build")
+        limit = int(re.search(r"^\s*timeout:\s*(\d+)", block.group(0), re.M).group(1))
+        worst = HARNESS_TIMEOUT_BUDGET * (HARNESS_TIMEOUT + 2 * HARNESS_DRAIN)
+        self.assertLessEqual(worst, limit / 2, f"{worst:g} s of timeouts against a {limit} s meson limit")
+
+    def test_every_child_this_file_starts_goes_through_run_harness(self) -> None:
+        spawners = {("subprocess", name) for name in
+                    ("run", "Popen", "call", "check_call", "check_output", "getoutput", "getstatusoutput")}
+        spawners |= {("os", name) for name in ("system", "popen", "posix_spawn", "posix_spawnp", "fork",
+                                               "spawnv", "spawnve", "spawnvp", "spawnvpe", "spawnl", "spawnle",
+                                               "spawnlp", "spawnlpe", "execv", "execve", "execvp", "execvpe")}
+        spawners |= {("os", "forkpty"), ("pty", "spawn"), ("pty", "fork"),
+                     ("asyncio", "create_subprocess_exec"), ("asyncio", "create_subprocess_shell")}
+        spawning_modules = {module for module, _ in spawners} | {"multiprocessing"}
+        tree = ast.parse(Path(__file__).read_text(encoding="utf-8"))
+        allowed = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.FunctionDef) and node.name == "run_harness":
+                allowed = {id(inner) for inner in ast.walk(node)}
+        self.assertTrue(allowed, "run_harness not found")
+        offenders = [node.lineno for node in ast.walk(tree)
+                     if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                     and isinstance(node.func.value, ast.Name)
+                     and (node.func.value.id, node.func.attr) in spawners and id(node) not in allowed]
+        # The check reads `module.name(...)` calls, so a spawner must not be
+        # reachable under another name: no `from subprocess import run`, no
+        # `import subprocess as sp`, no multiprocessing. It reads this file only:
+        # build-app.py's own run() (loaded here as `bundle`) is unbounded, and
+        # every case that reaches it today mocks it.
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom) and node.module in spawning_modules - {"os"}:
+                offenders.append(node.lineno)
+            elif isinstance(node, ast.ImportFrom) and node.module == "os" and any(
+                    ("os", alias.name) in spawners for alias in node.names):
+                offenders.append(node.lineno)
+            elif isinstance(node, ast.Import) and any(
+                    alias.name.split(".")[0] in spawning_modules
+                    and (alias.asname is not None or alias.name == "multiprocessing") for alias in node.names):
+                offenders.append(node.lineno)
+        self.assertEqual(offenders, [], "start children through run_harness, which bounds them (#10962)")
+
+
 class ProfileValidationTests(unittest.TestCase):
     @unittest.skipIf(os.name == "nt", "POSIX Bash fixture; native Windows does not use these installers")
     def test_legacy_classifier_rejects_bad_signature_in_conditional(self) -> None:
@@ -165,7 +796,7 @@ shasum() { echo 'testdigest fixture'; }
                 harness += function + '\nif legacy_app_is_managed "$1"; then echo MANAGED; else echo REJECTED; fi\n'
                 for status, expected in ((0, "MANAGED"), (1, "REJECTED")):
                     with self.subTest(script=script, signature_status=status):
-                        result = subprocess.run(
+                        result = run_harness(
                             ["bash", "-c", harness, "legacy-contract", str(candidate)],
                             env={**os.environ, "VERIFY_STATUS": str(status)},
                             capture_output=True, text=True, check=True,
@@ -225,7 +856,7 @@ shasum() { echo 'testdigest fixture'; }
                     tool = tools / name
                     tool.write_text(body)
                     tool.chmod(0o755)
-                result = subprocess.run(
+                result = run_harness(
                     [PKG_SHELL, str(BUILD_PKG), "--bin-dir", str(binaries), "--version", "1.0", "--output", str(root / "dist")],
                     env={**os.environ, "PATH": f"{tools}:{os.environ['PATH']}", "CAPTURED_MANIFEST": str(captured)},
                     text=True, capture_output=True,
@@ -285,7 +916,7 @@ shasum() { echo 'testdigest fixture'; }
         }.items():
             (tools / name).write_text(body)
             (tools / name).chmod(0o755)
-        return subprocess.run(
+        return run_harness(
             [PKG_SHELL, str(BUILD_PKG), "--bin-dir", str(binaries), "--version", version, "--output", str(root / "dist")],
             env={**os.environ, "PATH": f"{tools}:{os.environ['PATH']}", "CAPTURED_HASHES": str(root / "hashes"),
                  "CAPTURED_SCRIPTS": str(root / "scripts"), "CAPTURED_PAYLOAD": str(root / "payload.txt")},
@@ -402,7 +1033,7 @@ shasum() { echo 'testdigest fixture'; }
         stubs = PREAMBLE + f"""chown() {{ echo "CHOWN $*" >> "{root}/chown.log"; }}
 PLUGIN_DIR="{root}/plugins"; MANIFEST="{root}/package-files.list"; HASHES="{root}/package-files.sha256"
 """
-        return subprocess.run([PKG_SHELL, "-c", stubs + program + "\n" + body], text=True, capture_output=True)
+        return run_harness([PKG_SHELL, "-c", stubs + program + "\n" + body], text=True, capture_output=True)
 
     @macos_userland
     def test_plugin_ownership_requires_the_recorded_hash(self) -> None:
@@ -467,9 +1098,9 @@ PLUGIN_DIR="{root}/plugins"; MANIFEST="{root}/package-files.list"; HASHES="{root
     esac
 }
 ''' + function + "\nadopt_receipted_plugins\n"
-                result = subprocess.run(["bash", "-c", harness], text=True, capture_output=True,
-                                        env={**os.environ, "YUZU_LIB": temporary, "RECEIPT": receipt,
-                                             "INFO_STATUS": str(info_status), "FILES_STATUS": str(files_status)})
+                result = run_harness(["bash", "-c", harness], text=True, capture_output=True,
+                                     env={**os.environ, "YUZU_LIB": temporary, "RECEIPT": receipt,
+                                          "INFO_STATUS": str(info_status), "FILES_STATUS": str(files_status)})
                 manifest = root / "package-files.list"
                 self.assertEqual(manifest.read_text() if manifest.exists() else None, expected)
                 self.assertEqual(result.returncode == 0, succeeds, result.stderr)
@@ -504,8 +1135,8 @@ PLUGIN_DIR="{root}/plugins"; MANIFEST="{root}/package-files.list"; HASHES="{root
             harness = (PREAMBLE + fake_stat + "require_trusted_directory() { return 0; }\nchown() { echo CHOWN; }\n"
                        + functions + "\n" + no_acls + call + "echo DONE\n")
             def invoke(**extra):
-                return subprocess.run([PKG_SHELL, "-c", harness], text=True, capture_output=True,
-                                      env={**os.environ, "DATA_DIR": str(data), **extra})
+                return run_harness([PKG_SHELL, "-c", harness], text=True, capture_output=True,
+                                   env={**os.environ, "DATA_DIR": str(data), **extra})
             if script == "postinstall":
                 result = invoke()
                 self.assertEqual(result.returncode, 0, result.stderr)
@@ -528,8 +1159,8 @@ PLUGIN_DIR="{root}/plugins"; MANIFEST="{root}/package-files.list"; HASHES="{root
             if script == "postinstall":
                 link = Path(temporary) / "link"
                 link.symlink_to(data, target_is_directory=True)
-                result = subprocess.run([PKG_SHELL, "-c", harness], text=True, capture_output=True,
-                                        env={**os.environ, "DATA_DIR": str(link)})
+                result = run_harness([PKG_SHELL, "-c", harness], text=True, capture_output=True,
+                                     env={**os.environ, "DATA_DIR": str(link)})
                 self.assertNotEqual(result.returncode, 0)
             # Group/world writable, or owned by any other account, the _yuzu service
             # account included (PR #4482 review, FortitudeEtc 2026-10-15): refused
@@ -540,7 +1171,7 @@ PLUGIN_DIR="{root}/plugins"; MANIFEST="{root}/package-files.list"; HASHES="{root
             for mode, uid, acl in cases:
                 data.chmod(mode)
                 if acl:
-                    subprocess.run(["/bin/chmod", "+a", "everyone allow add_subdirectory", str(data)], check=True)
+                    run_harness(["/bin/chmod", "+a", "everyone allow add_subdirectory", str(data)], check=True)
                 try:
                     before = data.stat()
                     result = invoke(FAKE_UID=uid)
@@ -554,7 +1185,7 @@ PLUGIN_DIR="{root}/plugins"; MANIFEST="{root}/package-files.list"; HASHES="{root
                     self.assertEqual(sentinel.read_bytes(), b"existing data")
                 finally:
                     if acl:
-                        subprocess.run(["/bin/chmod", "-N", str(data)], check=True)
+                        run_harness(["/bin/chmod", "-N", str(data)], check=True)
 
     def test_preinstall_refuses_an_untrusted_data_directory_before_staging(self) -> None:
         preinstall = (BUILD_PKG.parent / "preinstall").read_text()
@@ -700,7 +1331,7 @@ DEFAULT_CA="{root}/etc/default-ca.pem"; HELPER_LABEL="com.yuzu.session-helper"
                      'else mkdir -p "$(dirname "$2")"; cp "$1" "$2"; fi; }\n'
                    + f"plist_buddy() {{ {plist_buddy}; }}\n" + variables + stubs + program + "\n"
                    + no_acls + body)
-        return subprocess.run([PKG_SHELL, "-c", harness], text=True, capture_output=True)
+        return run_harness([PKG_SHELL, "-c", harness], text=True, capture_output=True)
 
     def _recovery_layout(self, root: Path, *, phase: str = "promoting", was_running: bool = True,
                          loose: bool = False) -> Path:
@@ -999,7 +1630,7 @@ DEFAULT_CA="{root}/etc/default-ca.pem"; HELPER_LABEL="com.yuzu.session-helper"
                 root = Path(temporary)
                 recovery = self._recovery_layout(root)
                 yuzu_lib = root / "ul/lib/yuzu"
-                subprocess.run(["chmod", "+a", "everyone allow add_file,write", str(yuzu_lib)], check=True)
+                run_harness(["chmod", "+a", "everyone allow add_file,write", str(yuzu_lib)], check=True)
                 try:
                     result = self._restore(root, script, recovery)
                     self.assertNotEqual(result.returncode, 0)
@@ -1007,7 +1638,7 @@ DEFAULT_CA="{root}/etc/default-ca.pem"; HELPER_LABEL="com.yuzu.session-helper"
                     self.assertEqual(self._launchctl_log(root), "")
                     self.assertFalse((root / "LaunchDaemons/com.yuzu.agent.plist").exists())
                 finally:
-                    subprocess.run(["chmod", "-N", str(yuzu_lib)], check=False)
+                    run_harness(["chmod", "-N", str(yuzu_lib)], check=False)
 
     @posix_shell
     def test_bundle_lane_recovery_leaves_a_symlinked_loose_directory_alone(self) -> None:
@@ -1346,8 +1977,8 @@ DEFAULT_CA="{root}/etc/default-ca.pem"; HELPER_LABEL="com.yuzu.session-helper"
                    + "INSTALL_COMPLETED=0\nPROMOTION_ARMED=0\ntrap on_exit EXIT\n" + body)
         with tempfile.TemporaryDirectory(prefix="yuzu_test_on_exit_") as temporary:
             log = Path(temporary) / "restore.log"
-            result = subprocess.run([PKG_SHELL, "-c", harness], text=True, capture_output=True,
-                                    env={**os.environ, "RESTORE_LOG": str(log)})
+            result = run_harness([PKG_SHELL, "-c", harness], text=True, capture_output=True,
+                                 env={**os.environ, "RESTORE_LOG": str(log)})
             text = log.read_text() if log.exists() else ""
             result.restores = text.count("RESTORE")  # type: ignore[attr-defined]
             result.missing = text.count("MISSING")  # type: ignore[attr-defined]
@@ -1537,14 +2168,14 @@ DEFAULT_CA="{root}/etc/default-ca.pem"; HELPER_LABEL="com.yuzu.session-helper"
                    + 'restore_previous() { echo "RESTORE-OUTPUT" >&2; }\n'
                    + 'restore_missing_live_files() { echo "MISSING-OUTPUT" >&2; }\n'
                    + "INSTALL_COMPLETED=0\nPROMOTION_ARMED=0\ntrap on_exit EXIT\nPROMOTION_ARMED=1\nfalse\n")
-        result = subprocess.run([PKG_SHELL, "-c", harness], text=True, capture_output=True)
+        result = run_harness([PKG_SHELL, "-c", harness], text=True, capture_output=True)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("installation failed; restoring the previous package state", result.stderr)
         announce = result.stderr.index("installation failed; restoring the previous package state")
         self.assertLess(announce, result.stderr.index("RESTORE-OUTPUT"))
         # A refusal before promotion restores nothing from the snapshot and says so not.
-        refusal = subprocess.run([PKG_SHELL, "-c", harness.replace("PROMOTION_ARMED=1\nfalse\n", "false\n")],
-                                 text=True, capture_output=True)
+        refusal = run_harness([PKG_SHELL, "-c", harness.replace("PROMOTION_ARMED=1\nfalse\n", "false\n")],
+                              text=True, capture_output=True)
         self.assertNotIn("restoring the previous package state", refusal.stderr)
         self.assertIn("MISSING-OUTPUT", refusal.stderr)
 
@@ -1814,11 +2445,11 @@ DEFAULT_CA="{root}/etc/default-ca.pem"; HELPER_LABEL="com.yuzu.session-helper"
                 if tampered:
                     plugin.write_bytes(b"changed after CMS signing")
                 output = root / ("tampered" if tampered else "valid")
-                result = subprocess.run([PKG_SHELL, str(BUILD_PKG), "--bundle-dir", str(root / "bundle"),
-                                         "--version", "1.0", "--output", str(output),
-                                         "--plugin-trust-bundle", str(trust)], text=True, capture_output=True,
-                                        env={**os.environ, "PATH": f"{tools}:{os.environ['PATH']}",
-                                             "CAPTURED_PLIST": str(captured)})
+                result = run_harness([PKG_SHELL, str(BUILD_PKG), "--bundle-dir", str(root / "bundle"),
+                                      "--version", "1.0", "--output", str(output),
+                                      "--plugin-trust-bundle", str(trust)], text=True, capture_output=True,
+                                     env={**os.environ, "PATH": f"{tools}:{os.environ['PATH']}",
+                                          "CAPTURED_PLIST": str(captured)})
                 if tampered:
                     self.assertNotEqual(result.returncode, 0)
                     self.assertFalse(output.exists())
@@ -1846,18 +2477,18 @@ DEFAULT_CA="{root}/etc/default-ca.pem"; HELPER_LABEL="com.yuzu.session-helper"
                 with self.subTest(prior=prior[:40]):
                     previous.write_bytes(prior)
                     destination.write_bytes(generated)
-                    result = subprocess.run(["/usr/bin/osascript", "-l", "JavaScript", str(MERGE_PLIST_HELPER),
-                                             "--previous", str(previous), "--destination", str(destination)],
-                                            text=True, capture_output=True)
+                    result = run_harness(["/usr/bin/osascript", "-l", "JavaScript", str(MERGE_PLIST_HELPER),
+                                          "--previous", str(previous), "--destination", str(destination)],
+                                         text=True, capture_output=True)
                     self.assertEqual(result.returncode, 0, result.stderr)
                     self.assertEqual(destination.read_bytes(), generated)
                     self.assertIn("cannot be read", result.stderr)
             previous.write_bytes(plistlib.dumps({"ProgramArguments": ["/old/agent"]}))
             broken = plistlib.dumps({"ProgramArguments": []})
             destination.write_bytes(broken)
-            result = subprocess.run(["/usr/bin/osascript", "-l", "JavaScript", str(MERGE_PLIST_HELPER),
-                                     "--previous", str(previous), "--destination", str(destination)],
-                                    text=True, capture_output=True)
+            result = run_harness(["/usr/bin/osascript", "-l", "JavaScript", str(MERGE_PLIST_HELPER),
+                                  "--previous", str(previous), "--destination", str(destination)],
+                                 text=True, capture_output=True)
             self.assertNotEqual(result.returncode, 0)
             self.assertEqual(destination.read_bytes(), broken)
 
@@ -2063,11 +2694,11 @@ DEFAULT_CA="{root}/etc/default-ca.pem"; HELPER_LABEL="com.yuzu.session-helper"
             codesign.write_text("#!/bin/sh\nexit 0\n")
             codesign.chmod(0o755)
             output = root / "dist"
-            result = subprocess.run([PKG_SHELL, str(BUILD_PKG), "--bundle-dir", str(root / "bundle"),
-                                     "--version", "1.0", "--output", str(output),
-                                     "--plugin-trust-bundle", str(trust)],
-                                    capture_output=True, text=True,
-                                    env=os.environ | {"PATH": f"{tools}:{os.environ['PATH']}"})
+            result = run_harness([PKG_SHELL, str(BUILD_PKG), "--bundle-dir", str(root / "bundle"),
+                                  "--version", "1.0", "--output", str(output),
+                                  "--plugin-trust-bundle", str(trust)],
+                                 capture_output=True, text=True,
+                                 env=os.environ | {"PATH": f"{tools}:{os.environ['PATH']}"})
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("all external plugins must have CMS sidecars", result.stderr)
             self.assertFalse(output.exists())
@@ -2085,9 +2716,9 @@ DEFAULT_CA="{root}/etc/default-ca.pem"; HELPER_LABEL="com.yuzu.session-helper"
             for path in (unsafe, root / "linked"):
                 if path.name == "linked":
                     path.symlink_to(unsafe, target_is_directory=True)
-                result = subprocess.run(["bash", "-ceu", guard + "\npreserve_or_create_directory \"$TARGET\" 755"],
-                                        env=os.environ | {"TARGET": str(path)},
-                                        capture_output=True, text=True)
+                result = run_harness(["bash", "-ceu", guard + "\npreserve_or_create_directory \"$TARGET\" 755"],
+                                     env=os.environ | {"TARGET": str(path)},
+                                     capture_output=True, text=True)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn("operational path", result.stderr) if path.is_symlink() else \
                     self.assertIn("operational directory must be root-owned", result.stderr)
@@ -2121,13 +2752,13 @@ DEFAULT_CA="{root}/etc/default-ca.pem"; HELPER_LABEL="com.yuzu.session-helper"
                 tool.write_text(body)
                 tool.chmod(0o755)
             output = root / "dist"
-            result = subprocess.run([PKG_SHELL, str(BUILD_PKG), "--bundle-dir", str(root / "bundle"),
-                                     "--version", "1.0", "--output", str(output)],
-                                    capture_output=True, text=True,
-                                    env=os.environ | {"PATH": f"{tools}:{os.environ['PATH']}",
-                                                      "RACE_SOURCE": str(source_plugin),
-                                                      "RACE_INFO": str(app.parent / "Info.plist"),
-                                                      "CAPTURED_PLUGIN": str(captured)})
+            result = run_harness([PKG_SHELL, str(BUILD_PKG), "--bundle-dir", str(root / "bundle"),
+                                  "--version", "1.0", "--output", str(output)],
+                                 capture_output=True, text=True,
+                                 env=os.environ | {"PATH": f"{tools}:{os.environ['PATH']}",
+                                                   "RACE_SOURCE": str(source_plugin),
+                                                   "RACE_INFO": str(app.parent / "Info.plist"),
+                                                   "CAPTURED_PLUGIN": str(captured)})
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(source_plugin.read_bytes(), b"mutated source bytes")
             self.assertEqual((app.parent / "Info.plist").read_bytes(), b"mutated source plist")
@@ -2167,9 +2798,9 @@ DEFAULT_CA="{root}/etc/default-ca.pem"; HELPER_LABEL="com.yuzu.session-helper"
         # EXIT trap turned the abort into exit 0 with no package written.
         with tempfile.TemporaryDirectory(prefix="yuzu_test_macos_nopolicy_") as temporary:
             output, env = self._bundle_fixture(Path(temporary), "#!/bin/sh\nfor last; do :; done\n: > \"$last\"\n")
-            result = subprocess.run([PKG_SHELL, str(BUILD_PKG), "--bundle-dir", str(Path(temporary) / "bundle"),
-                                     "--version", "1.0", "--output", str(output)],
-                                    capture_output=True, text=True, env=env)
+            result = run_harness([PKG_SHELL, str(BUILD_PKG), "--bundle-dir", str(Path(temporary) / "bundle"),
+                                  "--version", "1.0", "--output", str(output)],
+                                 capture_output=True, text=True, env=env)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertNotIn("unbound variable", result.stderr)
             self.assertTrue((output / "YuzuAgent-1.0-macos-arm64.pkg").is_file())
@@ -2187,11 +2818,11 @@ DEFAULT_CA="{root}/etc/default-ca.pem"; HELPER_LABEL="com.yuzu.session-helper"
                                 '(cd "$root" && find . -print) > "$CAPTURED_PAYLOAD"\n'
                                 'cp "$root/Library/LaunchAgents/.com.yuzu.session-helper.incoming.plist" "$CAPTURED_PLIST"\n'
                                 ': > "$last"\n')
-            result = subprocess.run([PKG_SHELL, str(BUILD_PKG), "--bundle-dir", str(root / "bundle"),
-                                     "--version", "1.0", "--output", str(output)],
-                                    capture_output=True, text=True,
-                                    env={**env, "CAPTURED_PAYLOAD": str(root / "payload.txt"),
-                                         "CAPTURED_PLIST": str(root / "helper.plist")})
+            result = run_harness([PKG_SHELL, str(BUILD_PKG), "--bundle-dir", str(root / "bundle"),
+                                  "--version", "1.0", "--output", str(output)],
+                                 capture_output=True, text=True,
+                                 env={**env, "CAPTURED_PAYLOAD": str(root / "payload.txt"),
+                                      "CAPTURED_PLIST": str(root / "helper.plist")})
             self.assertEqual(result.returncode, 0, result.stderr)
             payload = (root / "payload.txt").read_text()
             self.assertIn("./usr/local/lib/yuzu/.plugins.incoming/echo.dylib", payload)
@@ -2209,9 +2840,9 @@ DEFAULT_CA="{root}/etc/default-ca.pem"; HELPER_LABEL="com.yuzu.session-helper"
             root = Path(temporary)
             output, env = self._bundle_fixture(root, "#!/bin/sh\nfor last; do :; done\n: > \"$last\"\n")
             (root / "bundle/YuzuAgent.app/Contents/MacOS/yuzu-session-helper").unlink()
-            result = subprocess.run([PKG_SHELL, str(BUILD_PKG), "--bundle-dir", str(root / "bundle"),
-                                     "--version", "1.0", "--output", str(output)],
-                                    capture_output=True, text=True, env=env)
+            result = run_harness([PKG_SHELL, str(BUILD_PKG), "--bundle-dir", str(root / "bundle"),
+                                  "--version", "1.0", "--output", str(output)],
+                                 capture_output=True, text=True, env=env)
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("no executable yuzu-session-helper", result.stderr)
 
@@ -2227,10 +2858,10 @@ DEFAULT_CA="{root}/etc/default-ca.pem"; HELPER_LABEL="com.yuzu.session-helper"
                 'case "$*" in *\'identifier "com.yuzu.session-helper"\'*) exit "${HELPER_VERDICT:-0}" ;; esac; exit 9 ;; esac\nexit 0\n')
             for verdict, accepted in (("0", True), ("3", False)):
                 log = root / f"codesign-{verdict}.log"
-                result = subprocess.run([PKG_SHELL, str(BUILD_PKG), "--bundle-dir", str(root / "bundle"),
-                                         "--version", "1.0", "--output", str(root / f"dist{verdict}")],
-                                        capture_output=True, text=True,
-                                        env={**env, "CODESIGN_LOG": str(log), "HELPER_VERDICT": verdict})
+                result = run_harness([PKG_SHELL, str(BUILD_PKG), "--bundle-dir", str(root / "bundle"),
+                                      "--version", "1.0", "--output", str(root / f"dist{verdict}")],
+                                     capture_output=True, text=True,
+                                     env={**env, "CODESIGN_LOG": str(log), "HELPER_VERDICT": verdict})
                 self.assertEqual(result.returncode == 0, accepted, result.stderr)
                 self.assertIn("yuzu-session-helper", log.read_text())
 
@@ -2242,9 +2873,9 @@ DEFAULT_CA="{root}/etc/default-ca.pem"; HELPER_LABEL="com.yuzu.session-helper"
             output, env = self._bundle_fixture(Path(temporary), "#!/bin/sh\nexit 0\n")
             output.mkdir()
             (output / "YuzuAgent-1.0-macos-arm64.pkg").write_text("stale from an earlier run")
-            result = subprocess.run([PKG_SHELL, str(BUILD_PKG), "--bundle-dir", str(Path(temporary) / "bundle"),
-                                     "--version", "1.0", "--output", str(output)],
-                                    capture_output=True, text=True, env=env)
+            result = run_harness([PKG_SHELL, str(BUILD_PKG), "--bundle-dir", str(Path(temporary) / "bundle"),
+                                  "--version", "1.0", "--output", str(output)],
+                                 capture_output=True, text=True, env=env)
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("did not write", result.stderr)
 
@@ -2334,12 +2965,12 @@ DEFAULT_CA="{root}/etc/default-ca.pem"; HELPER_LABEL="com.yuzu.session-helper"
     def test_check_deployment_target_with_no_file_exits_2(self) -> None:
         # meson's should_fail accepts any non-zero exit, so only this case tells "nothing named" (2) from
         # "a file failed" (1).
-        result = subprocess.run([sys.executable, str(HELPER), "--check-deployment-target"],
-                                text=True, capture_output=True)
+        result = run_harness([sys.executable, str(HELPER), "--check-deployment-target"],
+                             text=True, capture_output=True)
         self.assertEqual(result.returncode, 2, result.stderr)
         self.assertIn("no binary named", result.stderr)
-        missing = subprocess.run([sys.executable, str(HELPER), "--check-deployment-target", "/nonexistent/yuzu"],
-                                 text=True, capture_output=True)
+        missing = run_harness([sys.executable, str(HELPER), "--check-deployment-target", "/nonexistent/yuzu"],
+                              text=True, capture_output=True)
         self.assertEqual(missing.returncode, 1, missing.stderr)
 
     def test_bundle_build_names_the_missing_helper(self) -> None:
@@ -2406,10 +3037,10 @@ DEFAULT_CA="{root}/etc/default-ca.pem"; HELPER_LABEL="com.yuzu.session-helper"
         with tempfile.TemporaryDirectory(prefix="yuzu_test_macos_bundle_") as temporary:
             root = Path(temporary)
             destination = root / "output with spaces.plist"
-            result = subprocess.run([sys.executable, str(PLIST_HELPER), "--source",
-                                     str(ROOT / "deploy/packaging/macos/com.yuzu.agent.plist"), "--output",
-                                     str(destination), "--bundle-executable", "/example/YuzuAgent.app/Contents/MacOS/yuzu-agent"],
-                                    check=True, capture_output=True, text=True)
+            result = run_harness([sys.executable, str(PLIST_HELPER), "--source",
+                                  str(ROOT / "deploy/packaging/macos/com.yuzu.agent.plist"), "--output",
+                                  str(destination), "--bundle-executable", "/example/YuzuAgent.app/Contents/MacOS/yuzu-agent"],
+                                 check=True, capture_output=True, text=True)
             self.assertEqual(result.returncode, 0)
             with destination.open("rb") as output:
                 plist = plistlib.load(output)
@@ -2426,10 +3057,10 @@ DEFAULT_CA="{root}/etc/default-ca.pem"; HELPER_LABEL="com.yuzu.session-helper"
             previous, destination = root / "previous.plist", root / "new.plist"
             with previous.open("wb") as output:
                 plistlib.dump({"ProgramArguments": ["/usr/local/bin/yuzu-agent", "--server",
-                                                       "server.example:50051", "--plugin-trust-bundle",
-                                                       "/etc/yuzu-agent/certs/plugins.pem",
-                                                       "--plugin-require-signature", "--plugin-dir",
-                                                       "/old/plugins"],
+                                                    "server.example:50051", "--plugin-trust-bundle",
+                                                    "/etc/yuzu-agent/certs/plugins.pem",
+                                                    "--plugin-require-signature", "--plugin-dir",
+                                                    "/old/plugins"],
                                 "EnvironmentVariables": {
                                     "YUZU_SERVER": "env-server.example:50051",
                                     "YUZU_TLS_SYSTEM_ROOTS": "1",
@@ -2437,11 +3068,11 @@ DEFAULT_CA="{root}/etc/default-ca.pem"; HELPER_LABEL="com.yuzu.session-helper"
                                     "YUZU_PLUGIN_TRUST_BUNDLE": "/etc/yuzu-agent/certs/env-plugins.pem",
                                     "YUZU_PLUGIN_REQUIRE_SIGNATURE": "1",
                                 }}, output)
-            subprocess.run([sys.executable, str(PLIST_HELPER), "--source",
-                            str(ROOT / "deploy/packaging/macos/com.yuzu.agent.plist"), "--output",
-                            str(destination), "--bundle-executable", "/bundle/yuzu-agent"], check=True)
-            subprocess.run(["/usr/bin/osascript", "-l", "JavaScript", str(MERGE_PLIST_HELPER), "--previous", str(previous),
-                            "--destination", str(destination)], check=True)
+            run_harness([sys.executable, str(PLIST_HELPER), "--source",
+                         str(ROOT / "deploy/packaging/macos/com.yuzu.agent.plist"), "--output",
+                         str(destination), "--bundle-executable", "/bundle/yuzu-agent"], check=True)
+            run_harness(["/usr/bin/osascript", "-l", "JavaScript", str(MERGE_PLIST_HELPER), "--previous", str(previous),
+                         "--destination", str(destination)], check=True)
             with destination.open("rb") as output:
                 merged = plistlib.load(output)["ProgramArguments"]
             self.assertEqual(merged[0], "/bundle/yuzu-agent")
@@ -2464,12 +3095,12 @@ DEFAULT_CA="{root}/etc/default-ca.pem"; HELPER_LABEL="com.yuzu.session-helper"
             policy = root / "plugin-policy.json"
             policy.write_text(json.dumps({"runtime_plugin_trust_bundle": "/etc/yuzu-agent/certs/new.pem"}))
             policy_destination = root / "policy.plist"
-            subprocess.run([sys.executable, str(PLIST_HELPER), "--source",
-                            str(ROOT / "deploy/packaging/macos/com.yuzu.agent.plist"), "--output",
-                            str(policy_destination), "--bundle-executable", "/bundle/yuzu-agent",
-                            "--plugin-signing-policy", str(policy)], check=True)
-            subprocess.run(["/usr/bin/osascript", "-l", "JavaScript", str(MERGE_PLIST_HELPER), "--previous", str(previous),
-                            "--destination", str(policy_destination)], check=True)
+            run_harness([sys.executable, str(PLIST_HELPER), "--source",
+                         str(ROOT / "deploy/packaging/macos/com.yuzu.agent.plist"), "--output",
+                         str(policy_destination), "--bundle-executable", "/bundle/yuzu-agent",
+                         "--plugin-signing-policy", str(policy)], check=True)
+            run_harness(["/usr/bin/osascript", "-l", "JavaScript", str(MERGE_PLIST_HELPER), "--previous", str(previous),
+                         "--destination", str(policy_destination)], check=True)
             with policy_destination.open("rb") as output:
                 policy_plist = plistlib.load(output)
             self.assertEqual(policy_plist["EnvironmentVariables"], {
@@ -2490,14 +3121,14 @@ DEFAULT_CA="{root}/etc/default-ca.pem"; HELPER_LABEL="com.yuzu.session-helper"
                 plistlib.dump({"ProgramArguments": ["/usr/local/bin/yuzu-agent", "--no-auto-update"]}, output)
             with destination.open("wb") as output:
                 plistlib.dump({"ProgramArguments": ["/usr/local/bin/yuzu-agent"]}, output)
-            subprocess.run(["/usr/bin/osascript", "-l", "JavaScript", str(MERGE_PLIST_HELPER), "--previous", str(previous),
-                            "--destination", str(destination)], check=True)
+            run_harness(["/usr/bin/osascript", "-l", "JavaScript", str(MERGE_PLIST_HELPER), "--previous", str(previous),
+                         "--destination", str(destination)], check=True)
             with destination.open("rb") as output:
                 self.assertIn("--no-auto-update", plistlib.load(output)["ProgramArguments"])
             with destination.open("wb") as output:
                 plistlib.dump({"ProgramArguments": ["/usr/local/bin/yuzu-agent"]}, output)
-            subprocess.run(["/usr/bin/osascript", "-l", "JavaScript", str(MERGE_PLIST_HELPER), "--previous", str(previous),
-                            "--destination", str(destination), "--force-no-auto-update"], check=True)
+            run_harness(["/usr/bin/osascript", "-l", "JavaScript", str(MERGE_PLIST_HELPER), "--previous", str(previous),
+                         "--destination", str(destination), "--force-no-auto-update"], check=True)
             with destination.open("rb") as output:
                 self.assertEqual(plistlib.load(output)["ProgramArguments"], ["/usr/local/bin/yuzu-agent"])
 
@@ -2542,17 +3173,17 @@ DEFAULT_CA="{root}/etc/default-ca.pem"; HELPER_LABEL="com.yuzu.session-helper"
                 tool.chmod(0o755)
             environment = os.environ | {"PATH": f"{tools}:{os.environ['PATH']}"}
             output = root / "dist"
-            result = subprocess.run([PKG_SHELL, str(BUILD_PKG), "--bundle-dir", str(root / "bundle"),
-                                     "--version", "1.0", "--output", str(output),
-                                     "--plugin-trust-bundle", str(trust)],
-                                    capture_output=True, text=True, env=environment)
+            result = run_harness([PKG_SHELL, str(BUILD_PKG), "--bundle-dir", str(root / "bundle"),
+                                  "--version", "1.0", "--output", str(output),
+                                  "--plugin-trust-bundle", str(trust)],
+                                 capture_output=True, text=True, env=environment)
             self.assertEqual(result.returncode, 42, result.stderr)
             self.assertFalse((output / "YuzuAgent-1.0-macos-arm64.pkg").exists())
 
     @unittest.skipIf(os.name == "nt", "POSIX Bash fixture")
     def test_builder_rejects_ambiguous_lanes_before_invoking_macos_tools(self) -> None:
-        result = subprocess.run([PKG_SHELL, str(BUILD_PKG), "--bin-dir", "x", "--bundle-dir", "y",
-                                 "--version", "1.0"], capture_output=True, text=True)
+        result = run_harness([PKG_SHELL, str(BUILD_PKG), "--bin-dir", "x", "--bundle-dir", "y",
+                              "--version", "1.0"], capture_output=True, text=True)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("exactly one", result.stderr)
 
@@ -2885,7 +3516,7 @@ DEFAULT_CA="{root}/etc/default-ca.pem"; HELPER_LABEL="com.yuzu.session-helper"
     @macos_userland
     def test_recovery_state_with_an_acl_is_refused_not_stripped(self) -> None:
         def has_acl(path: Path) -> bool:
-            listing = subprocess.run(["/bin/ls", "-lde", str(path)], text=True, capture_output=True).stdout
+            listing = run_harness(["/bin/ls", "-lde", str(path)], text=True, capture_output=True).stdout
             return any(line.strip()[:2].rstrip(":").isdigit() for line in listing.splitlines()[1:])
         for script in ("preinstall", "postinstall"):
             with self.subTest(script=script), tempfile.TemporaryDirectory(prefix="yuzu_test_state_acl_") as temporary:
@@ -2897,7 +3528,7 @@ DEFAULT_CA="{root}/etc/default-ca.pem"; HELPER_LABEL="com.yuzu.session-helper"
                     # The state root: refused, the ACL left for inspection.
                     for acl in (False, True):
                         if acl:
-                            subprocess.run(["/bin/chmod", "+a", "everyone allow list", str(state)], check=True)
+                            run_harness(["/bin/chmod", "+a", "everyone allow list", str(state)], check=True)
                         result = self._installer_harness(
                             root, script, ("ensure_state_dir", "carries_acl"), "ensure_state_dir\necho READY\n",
                             modes=modes, stubs="require_trusted_directory() { :; }\n")
@@ -2907,10 +3538,10 @@ DEFAULT_CA="{root}/etc/default-ca.pem"; HELPER_LABEL="com.yuzu.session-helper"
                             self.assertIn("has an access control list, which the installer never sets", result.stderr)
                             self.assertIn("sudo chmod -N", result.stderr)
                             self.assertTrue(has_acl(state))
-                    subprocess.run(["/bin/chmod", "-N", str(state)], check=True)
+                    run_harness(["/bin/chmod", "-N", str(state)], check=True)
                     # The pending snapshot: refused, with the pointer and snapshot kept,
                     # never dropped as an interrupted cleanup.
-                    subprocess.run(["/bin/chmod", "+a", "everyone allow list", str(recovery)], check=True)
+                    run_harness(["/bin/chmod", "+a", "everyone allow list", str(recovery)], check=True)
                     if script == "preinstall":
                         names = ("require_recovery_directory", "read_recovery_path", "carries_acl")
                         body = 'pending="$(read_recovery_path)" || { echo "REFUSED"; exit 1; }\necho "PENDING=$pending"\n'
@@ -2934,7 +3565,7 @@ DEFAULT_CA="{root}/etc/default-ca.pem"; HELPER_LABEL="com.yuzu.session-helper"
                         self.assertIn("REFUSED", result.stdout)
                         self.assertIn("has an access control list", result.stderr)
                 finally:
-                    subprocess.run(["/bin/chmod", "-RN", str(root)], capture_output=True)
+                    run_harness(["/bin/chmod", "-RN", str(root)], capture_output=True)
 
     @posix_shell
     def test_recovery_restart_requires_the_packages_own_definition_and_executable(self) -> None:
@@ -3061,7 +3692,7 @@ DEFAULT_CA="{root}/etc/default-ca.pem"; HELPER_LABEL="com.yuzu.session-helper"
                         (logs / "yuzu-agent.log").symlink_to(root / "elsewhere")
                         expected = logs / "yuzu-agent.log"
                     elif case == "write ACL":
-                        subprocess.run(["/bin/chmod", "+a", "everyone allow write", str(data / "agent.db")], check=True)
+                        run_harness(["/bin/chmod", "+a", "everyone allow write", str(data / "agent.db")], check=True)
                         expected = data / "agent.db"
                     try:
                         result = self._installer_harness(
@@ -3069,7 +3700,7 @@ DEFAULT_CA="{root}/etc/default-ca.pem"; HELPER_LABEL="com.yuzu.session-helper"
                             "reject_untrusted_operational_entries\necho ACCEPTED\n", stubs=stubs)
                     finally:
                         if case == "write ACL":
-                            subprocess.run(["/bin/chmod", "-N", str(data / "agent.db")], check=True)
+                            run_harness(["/bin/chmod", "-N", str(data / "agent.db")], check=True)
                     self.assertEqual("ACCEPTED" in result.stdout, expected is None, result.stderr)
                     if expected is not None:
                         self.assertNotEqual(result.returncode, 0)
@@ -3129,11 +3760,11 @@ DEFAULT_CA="{root}/etc/default-ca.pem"; HELPER_LABEL="com.yuzu.session-helper"
                 body = f'if root_file_trusted "{target}"; then echo TRUSTED; else echo REFUSED; fi\n'
                 names = ("acl_grants_write", "root_file_trusted")
                 self.assertIn("TRUSTED", self._installer_harness(Path(temporary), script, names, body).stdout)
-                subprocess.run(["/bin/chmod", "+a", "everyone allow write", str(target)], check=True)
+                run_harness(["/bin/chmod", "+a", "everyone allow write", str(target)], check=True)
                 try:
                     self.assertIn("REFUSED", self._installer_harness(Path(temporary), script, names, body).stdout)
                 finally:
-                    subprocess.run(["/bin/chmod", "-N", str(target)], check=True)
+                    run_harness(["/bin/chmod", "-N", str(target)], check=True)
 
     # ── Governance G8-S7: an access-control list is a write grant mode bits miss ─
     @macos_userland
@@ -3151,7 +3782,7 @@ DEFAULT_CA="{root}/etc/default-ca.pem"; HELPER_LABEL="com.yuzu.session-helper"
                 finally:
                     # A failed assertion must not leave a deny ACL that stops the
                     # temporary directory from being removed.
-                    subprocess.run(["chmod", "-RN", str(ul)], capture_output=True)
+                    run_harness(["chmod", "-RN", str(ul)], capture_output=True)
         # Hardening strips an ACL from promoted code (chmod go-w alone leaves it).
         with tempfile.TemporaryDirectory(prefix="yuzu_test_acl_harden_") as temporary:
             root = Path(temporary)
@@ -3160,7 +3791,7 @@ DEFAULT_CA="{root}/etc/default-ca.pem"; HELPER_LABEL="com.yuzu.session-helper"
             (plugins / "x.dylib").write_text("plugin")
             (plugins / "x.dylib.sig").write_text("sidecar")
             for name in ("x.dylib", "x.dylib.sig"):
-                subprocess.run(["chmod", "+a", "everyone allow write,append", str(plugins / name)], check=True)
+                run_harness(["chmod", "+a", "everyone allow write,append", str(plugins / name)], check=True)
             (root / "ul/lib/yuzu/package-files.list").write_text("plugins/x.dylib\n")
             result = self._installer_harness(root, "postinstall",
                                              ("plugin_hash_matches", "harden_managed_plugins"),
@@ -3168,7 +3799,7 @@ DEFAULT_CA="{root}/etc/default-ca.pem"; HELPER_LABEL="com.yuzu.session-helper"
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn("HARDENED", result.stdout)
             for name in ("x.dylib", "x.dylib.sig"):
-                listing = subprocess.run(["/bin/ls", "-le", str(plugins / name)], capture_output=True, text=True).stdout
+                listing = run_harness(["/bin/ls", "-le", str(plugins / name)], capture_output=True, text=True).stdout
                 self.assertNotRegex(listing, r"(?m)^ *\d+: ", name)
 
 
@@ -3184,16 +3815,16 @@ DEFAULT_CA="{root}/etc/default-ca.pem"; HELPER_LABEL="com.yuzu.session-helper"
         self.assertEqual((chain("bundle"), chain("loose")), ("TRUSTED", "TRUSTED"))
         for level in levels:
             in_both = level != ul / "bin"
-            subprocess.run(["chmod", "+a", "everyone allow add_file,add_subdirectory", str(level)], check=True)
+            run_harness(["chmod", "+a", "everyone allow add_file,add_subdirectory", str(level)], check=True)
             self.assertEqual((chain("bundle"), chain("loose")),
                              ("REFUSED" if in_both else "TRUSTED", "REFUSED"), f"allow ACL on {level}")
-            subprocess.run(["chmod", "-N", str(level)], check=True)
+            run_harness(["chmod", "-N", str(level)], check=True)
             # Deny entries name write permissions too; only an allow is a grant.
-            subprocess.run(["chmod", "+a", "everyone deny add_file,add_subdirectory,delete_child,writeattr",
-                            str(level)], check=True)
+            run_harness(["chmod", "+a", "everyone deny add_file,add_subdirectory,delete_child,writeattr",
+                         str(level)], check=True)
             self.assertEqual((chain("bundle"), chain("loose")), ("TRUSTED", "TRUSTED"),
                              f"deny-only ACL on {level}")
-            subprocess.run(["chmod", "-N", str(level)], check=True)
+            run_harness(["chmod", "-N", str(level)], check=True)
 
         # Entries: a /usr/local/bin entry the (stubbed) owner and mode checks
         # pass, the plugin directory itself (find's -mindepth 1 never lists it)
@@ -3206,9 +3837,9 @@ DEFAULT_CA="{root}/etc/default-ca.pem"; HELPER_LABEL="com.yuzu.session-helper"
         plugin = plugins / "acl.dylib"
         plugin.write_text("plugin")
         plugin.chmod(0o644)
-        subprocess.run(["chmod", "+a", "everyone allow write,append", str(agent)], check=True)
-        subprocess.run(["chmod", "+a", "everyone allow write", str(plugin)], check=True)
-        subprocess.run(["chmod", "+a", "everyone allow add_file", str(plugins)], check=True)
+        run_harness(["chmod", "+a", "everyone allow write,append", str(agent)], check=True)
+        run_harness(["chmod", "+a", "everyone allow write", str(plugin)], check=True)
+        run_harness(["chmod", "+a", "everyone allow add_file", str(plugins)], check=True)
         result = self._installer_harness(root, script, ("acl_grants_write", "reject_untrusted_code_entries"),
                                          "reject_untrusted_code_entries\necho ACCEPTED\n", real_modes=True)
         self.assertNotEqual(result.returncode, 0)
@@ -3467,9 +4098,9 @@ DEFAULT_CA="{root}/etc/default-ca.pem"; HELPER_LABEL="com.yuzu.session-helper"
                 "EnvironmentVariables": {**operator, "DYLD_INSERT_LIBRARIES": "/tmp/inject.dylib",
                                          "YUZU_DATA_DIR": "/tmp/elsewhere"}}))
             self._write_plist(destination)
-            result = subprocess.run(["/usr/bin/osascript", "-l", "JavaScript", str(MERGE_PLIST_HELPER),
-                                     "--previous", str(previous), "--destination", str(destination)],
-                                    text=True, capture_output=True)
+            result = run_harness(["/usr/bin/osascript", "-l", "JavaScript", str(MERGE_PLIST_HELPER),
+                                  "--previous", str(previous), "--destination", str(destination)],
+                                 text=True, capture_output=True)
             self.assertEqual(result.returncode, 0, result.stderr)
             merged = plistlib.loads(destination.read_bytes())
             self.assertEqual(merged["EnvironmentVariables"], operator)
@@ -3529,9 +4160,9 @@ DEFAULT_CA="{root}/etc/default-ca.pem"; HELPER_LABEL="com.yuzu.session-helper"
             previous.write_bytes(plistlib.dumps({
                 "ProgramArguments": ["/usr/local/bin/yuzu-agent", "--server", "s:50051"]}))
             self._write_plist(destination)
-            result = subprocess.run(["/usr/bin/osascript", "-l", "JavaScript", str(MERGE_PLIST_HELPER),
-                                     "--previous", str(previous), "--destination", str(destination)],
-                                    text=True, capture_output=True)
+            result = run_harness(["/usr/bin/osascript", "-l", "JavaScript", str(MERGE_PLIST_HELPER),
+                                  "--previous", str(previous), "--destination", str(destination)],
+                                 text=True, capture_output=True)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(plistlib.loads(destination.read_bytes())["MachServices"],
                              {self._rules_constant("kMacBridgeService"): True})
@@ -3669,8 +4300,8 @@ DEFAULT_CA="{root}/etc/default-ca.pem"; HELPER_LABEL="com.yuzu.session-helper"
 
     def _run_lock(self, script: str) -> subprocess.CompletedProcess:
         env = {key: value for key, value in os.environ.items() if key != "YUZU_PKG_TRANSITION_LOCKED"}
-        return subprocess.run([PKG_SHELL, "-c", PREAMBLE + "umask 022\n" + script],
-                              text=True, capture_output=True, env=env)
+        return run_harness([PKG_SHELL, "-c", PREAMBLE + "umask 022\n" + script],
+                           text=True, capture_output=True, env=env)
 
     @posix_shell
     def test_transition_lock_is_created_owner_only_and_never_followed(self) -> None:
@@ -3718,7 +4349,7 @@ DEFAULT_CA="{root}/etc/default-ca.pem"; HELPER_LABEL="com.yuzu.session-helper"
                 self.assertIn("LOCKED", result.stdout)
                 self.assertNotIn("WRAPPER", result.stdout)
                 self.assertIn("SECOND=75", result.stdout)
-                after = subprocess.run(["/usr/bin/lockf", "-s", "-t", "1", str(lock), "true"])
+                after = run_harness(["/usr/bin/lockf", "-s", "-t", "1", str(lock), "true"])
                 self.assertEqual(after.returncode, 0)
 
     @posix_shell
@@ -3788,7 +4419,7 @@ DEFAULT_CA="{root}/etc/default-ca.pem"; HELPER_LABEL="com.yuzu.session-helper"
                 self.assertIn("LOCKED", result.stdout)
                 self.assertNotIn("WRAPPER", result.stdout)
                 self.assertIn("SECOND=75", result.stdout)
-                after = subprocess.run(["/bin/sh", "-c", probe + shlex.quote(str(lock))])
+                after = run_harness(["/bin/sh", "-c", probe + shlex.quote(str(lock))])
                 self.assertEqual(after.returncode, 0)
 
     # ── Governance rd-n2: a pre-promotion refusal puts back missing live files ─
@@ -3854,9 +4485,9 @@ DEFAULT_CA="{root}/etc/default-ca.pem"; HELPER_LABEL="com.yuzu.session-helper"
                     (scripts / "package-info").write_text(info)
                 if listing:
                     (scripts / "package-files.list").write_text("# package-version 1.0\n")
-                result = subprocess.run([PKG_SHELL, "-c", PREAMBLE + f"SCRIPT_SRC={shlex.quote(str(scripts))}\n" + block
-                                         + 'echo "MODE=$PACKAGE_MODE UNSIGNED=$UNSIGNED_PLUGINS"\n'],
-                                        text=True, capture_output=True)
+                result = run_harness([PKG_SHELL, "-c", PREAMBLE + f"SCRIPT_SRC={shlex.quote(str(scripts))}\n" + block
+                                      + 'echo "MODE=$PACKAGE_MODE UNSIGNED=$UNSIGNED_PLUGINS"\n'],
+                                     text=True, capture_output=True)
                 self.assertEqual(result.returncode == 0, accepted, result.stderr)
                 if accepted:
                     mode = "loose" if "loose" in info else "bundle"
@@ -3984,7 +4615,7 @@ DEFAULT_CA="{root}/etc/default-ca.pem"; HELPER_LABEL="com.yuzu.session-helper"
                         (logs / "yuzu-agent.log").write_text("history")
                         owners = {logs: owner}
                         if acl:
-                            subprocess.run(["/bin/chmod", "+a", "everyone allow add_file", str(logs)], check=True)
+                            run_harness(["/bin/chmod", "+a", "everyone allow add_file", str(logs)], check=True)
                     try:
                         result = self._installer_harness(
                             root, script, names, "require_trusted_log_directory\necho ACCEPTED\n",
@@ -4008,7 +4639,7 @@ DEFAULT_CA="{root}/etc/default-ca.pem"; HELPER_LABEL="com.yuzu.session-helper"
                             self.assertNotIn("chown -hR", result.stderr)
                     finally:
                         if acl:
-                            subprocess.run(["/bin/chmod", "-N", str(logs)], check=True)
+                            run_harness(["/bin/chmod", "-N", str(logs)], check=True)
 
     # ── Governance ch-5: the delivered loose code must be the package's bytes ──
     @macos_userland
@@ -4441,19 +5072,19 @@ DEFAULT_CA="{root}/etc/default-ca.pem"; HELPER_LABEL="com.yuzu.session-helper"
                     result = check()
                     self.assertEqual(result.returncode, 0, result.stderr)
                     self.assertIn("TRUSTED", result.stdout)
-                    subprocess.run(["chmod", "+a", "everyone allow add_file,add_subdirectory", str(target)],
-                                   check=True)
+                    run_harness(["chmod", "+a", "everyone allow add_file,add_subdirectory", str(target)],
+                                check=True)
                     result = check()
                     self.assertNotEqual(result.returncode, 0)
                     self.assertNotIn("TRUSTED", result.stdout)
                     self.assertIn("access control list lets another account modify", result.stderr)
-                    subprocess.run(["chmod", "-N", str(target)], check=True)
-                    subprocess.run(["chmod", "+a", "everyone deny add_file,delete_child", str(target)], check=True)
+                    run_harness(["chmod", "-N", str(target)], check=True)
+                    run_harness(["chmod", "+a", "everyone deny add_file,delete_child", str(target)], check=True)
                     result = check()
                     self.assertEqual(result.returncode, 0, result.stderr)
                     self.assertIn("TRUSTED", result.stdout)
                 finally:
-                    subprocess.run(["chmod", "-RN", str(root)], capture_output=True)
+                    run_harness(["chmod", "-RN", str(root)], capture_output=True)
         # preinstall secures the package-owned roots it creates or adopts: an ACL
         # someone added to APP_ROOT (or YUZU_LIB) is stripped, not carried along.
         with tempfile.TemporaryDirectory(prefix="yuzu_test_acl_secure_") as temporary:
@@ -4462,17 +5093,17 @@ DEFAULT_CA="{root}/etc/default-ca.pem"; HELPER_LABEL="com.yuzu.session-helper"
             app_root = root / "app"
             app_root.mkdir(mode=0o755)
             try:
-                subprocess.run(["chmod", "+a", "everyone allow add_file,add_subdirectory", str(app_root)],
-                               check=True)
+                run_harness(["chmod", "+a", "everyone allow add_file,add_subdirectory", str(app_root)],
+                            check=True)
                 result = self._installer_harness(
                     root, "preinstall", ("acl_grants_write", "require_trusted_directory", "secure_payload_parent"),
                     'secure_payload_parent "$APP_ROOT" 755\necho SECURED\n', real_modes=True)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertIn("SECURED", result.stdout)
-                listing = subprocess.run(["/bin/ls", "-lde", str(app_root)], capture_output=True, text=True).stdout
+                listing = run_harness(["/bin/ls", "-lde", str(app_root)], capture_output=True, text=True).stdout
                 self.assertNotRegex(listing, r"(?m)^ *\d+: ", listing)
             finally:
-                subprocess.run(["chmod", "-RN", str(root)], capture_output=True)
+                run_harness(["chmod", "-RN", str(root)], capture_output=True)
 
     # ── Governance con8-2: the merge reports a lost definition to postinstall ──
     @unittest.skipUnless(sys.platform == "darwin", "native macOS plist integration")
@@ -4486,7 +5117,7 @@ DEFAULT_CA="{root}/etc/default-ca.pem"; HELPER_LABEL="com.yuzu.session-helper"
                 with self.subTest(previous=previous.name):
                     destination = root / f"new-{previous.name}"
                     destination.write_bytes((BUILD_PKG.parent / "com.yuzu.agent.plist").read_bytes())
-                    result = subprocess.run(
+                    result = run_harness(
                         ["/usr/bin/osascript", "-l", "JavaScript", str(MERGE_PLIST_HELPER),
                          "--previous", str(previous), "--destination", str(destination)],
                         capture_output=True, text=True)
@@ -4508,9 +5139,9 @@ DEFAULT_CA="{root}/etc/default-ca.pem"; HELPER_LABEL="com.yuzu.session-helper"
                                   ("normal merge", "merge_result=\n", 0),
                                   ("unreadable previous definition", "merge_result=prior-unreadable\n", 1)):
             with self.subTest(case=name):
-                result = subprocess.run([PKG_SHELL, "-c", PREAMBLE + setup + block +
-                                         'echo "LOST=$prior_definition_lost"\n'],
-                                        capture_output=True, text=True)
+                result = run_harness([PKG_SHELL, "-c", PREAMBLE + setup + block +
+                                      'echo "LOST=$prior_definition_lost"\n'],
+                                     capture_output=True, text=True)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertIn(f"LOST={lost}", result.stdout)
 
@@ -4563,9 +5194,9 @@ DEFAULT_CA="{root}/etc/default-ca.pem"; HELPER_LABEL="com.yuzu.session-helper"
                  "cannot read the Installer receipt database")):
             with self.subTest(case=case), tempfile.TemporaryDirectory(prefix="yuzu_test_forget_") as temporary:
                 root = Path(temporary)
-                result = subprocess.run([PKG_SHELL, "-c", PREAMBLE + self._pkgutil_stub(root, **options)
-                                         + self._uninstall_receipt_block() + forget + "echo DONE\n"],
-                                        capture_output=True, text=True)
+                result = run_harness([PKG_SHELL, "-c", PREAMBLE + self._pkgutil_stub(root, **options)
+                                      + self._uninstall_receipt_block() + forget + "echo DONE\n"],
+                                     capture_output=True, text=True)
                 log = (root / "pkgutil.log").read_text() if (root / "pkgutil.log").exists() else ""
                 self.assertEqual(result.returncode == 0, completes, result.stderr)
                 self.assertEqual("DONE" in result.stdout, completes)
@@ -4746,14 +5377,14 @@ DEFAULT_CA="{root}/etc/default-ca.pem"; HELPER_LABEL="com.yuzu.session-helper"
                     ".package-files.sha256.incoming", "rederived-manifest.visible")
             for name in leftovers + kept:
                 (lib / name).write_text(name)
-            result = subprocess.run([PKG_SHELL, "-c", PREAMBLE + f'YUZU_LIB="{lib}"\n' + sweep + "echo SWEPT\n"],
-                                    capture_output=True, text=True)
+            result = run_harness([PKG_SHELL, "-c", PREAMBLE + f'YUZU_LIB="{lib}"\n' + sweep + "echo SWEPT\n"],
+                                 capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn("SWEPT", result.stdout)
             self.assertEqual({path.name for path in lib.iterdir()}, set(kept) | {"plugins"})
             # With nothing to sweep the line is still a no-op, never an error.
-            result = subprocess.run([PKG_SHELL, "-c", PREAMBLE + f'YUZU_LIB="{lib}"\n' + sweep + "echo SWEPT\n"],
-                                    capture_output=True, text=True)
+            result = run_harness([PKG_SHELL, "-c", PREAMBLE + f'YUZU_LIB="{lib}"\n' + sweep + "echo SWEPT\n"],
+                                 capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stderr)
 
 if __name__ == "__main__":

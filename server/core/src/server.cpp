@@ -154,6 +154,7 @@
 #include "app_usage_store.hpp"
 #include "certificate_inventory_ingestion.hpp"
 #include "certificate_inventory_store.hpp"
+#include "protection_store.hpp"
 #include "app_usage_routes.hpp"
 #include "product_registry_store.hpp"
 #include "sle_routes.hpp"
@@ -170,6 +171,7 @@
 #include <sqlite3.h> // direct include per house IWYU convention (baseline_store.cpp, ca_store.cpp, etc.), not relied on transitively via sqlite_raii.hpp
 #include "guaranteed_state_store.hpp"
 #include "baseline_store.hpp"
+#include "guardian_baseline_ops.hpp"
 #include "guardian_online_agents.hpp" // #7553 the online list GuardianApi counts against
 #include "guardian_push_builder.hpp"
 #include "guardian_rule_scope_preflight.hpp"
@@ -203,6 +205,7 @@
 #include "dispatch_target_shape.hpp" // check_targeting_shape / targeting_supplied (#2500)
 #include "engine_aware_visibility.hpp" // #6204: engine-aware username-keyed resolvers (unit-tested)
 #include "authz_model.hpp" // #1788: per-arm visibility intersection (in_scope/filter_to_scope)
+#include "exec_visible_facts.hpp"     // the reads behind derive_exec_visible and its probe
 #include "dispatch_confined_arms.hpp" // the ONE per-arm intersection, shared with /api/command
 #include "dispatch_destructive_gate.hpp" // #3685: the Destructive-class targeting verdict
 #include "dispatch_route_fallback.hpp" // WS-4 4.2b Task C: GatewayRouteFallback (fallback-only directory consult)
@@ -361,7 +364,6 @@
 #include "schedule_engine.hpp"
 #include "scope_engine.hpp"
 #include "tag_store.hpp"
-#include "service_scope_policy.hpp" // authz::kServiceTagKey — #3289 single confinement-key definition
 #include "update_registry.hpp"
 #include "legacy_sqlite_probe.hpp"
 #include "delivery_pool_metrics.hpp"
@@ -374,7 +376,7 @@
 #include "outbound_request_routes.hpp" // /api/v1/outbound/requests (PR 1.8)
 #include "outbound_request_store.hpp"
 #include "outbound_resolution_routes.hpp" // /api/v1/outbound/requests/{id}/cancel, /resolve (PR 1.9)
-#include "outbound_resolution_service.hpp" // PR 1.9: operator cancel and resolve
+#include "outbound_resolution_service.hpp" // operator cancel, resolve, replay and preview
 #include "outbound_submitter_authority.hpp" // PR 1.8: the sender's OutboundRequest:Execute check
 #include "outbound_submitter_authority_reads.hpp" // the production reads behind that check
 #include "outbound_audit_reconciler.hpp" // PR 1.7: the audit_owed reconciler
@@ -1178,6 +1180,18 @@ public:
                           "clamped to the worker pool). Utilisation = responses / capacity",
                           "gauge");
         metrics_.describe("yuzu_http_worker_pool_size", "Shared HTTP worker pool size", "gauge");
+        metrics_.describe("yuzu_auth_lockout_applied_total",
+                          "Password lockouts armed (label scope: source = one source of one "
+                          "account; account = the account refuses unrecognised sources)",
+                          "counter");
+        metrics_.describe("yuzu_auth_lockout_blocked_total",
+                          "Password attempts refused without verification because a lockout was in "
+                          "force (label scope: source, account)",
+                          "counter");
+        for (const char* scope : {"source", "account"}) {
+            metrics_.counter("yuzu_auth_lockout_applied_total", {{"scope", scope}});
+            metrics_.counter("yuzu_auth_lockout_blocked_total", {{"scope", scope}});
+        }
         metrics_.describe("yuzu_auth_mfa_lockout_applied_total",
                           "Accounts whose second factor was locked by the per-account failure budget",
                           "counter");
@@ -1314,8 +1328,9 @@ public:
                           "(docs/ops-runbooks/mcp-tool-registration-recovery.md)",
                           "counter");
         metrics_.describe("yuzu_mcp_tool_args_invalid_total",
-                          "MCP tools/call denials where the arguments failed the tool's "
-                          "input schema before approval-ticket mint/consume (#2405); a "
+                          "MCP tools/call denials for refused arguments before "
+                          "approval-ticket mint/consume: input schema (#2405), an inventory "
+                          "condition or an empty result-set parent_id; a "
                           "spike on one tool means a supervised worker is submitting "
                           "malformed arguments or probing",
                           "counter");
@@ -2943,7 +2958,7 @@ public:
         metrics_.describe("yuzu_inventory_stale_agents",
                           "Agents whose installed-software inventory has not synced within the "
                           "staleness window (two missed daily cycles) - a freshness/liveness signal, "
-                          "by source (installed_software, app_usage)",
+                          "by source (installed_software, app_usage, protection)",
                           "gauge");
         metrics_.describe("yuzu_inventory_stale_count_unavailable_total",
                           "Times the stale-agents freshness count could not be computed (pool "
@@ -4834,7 +4849,8 @@ public:
                           "Total SCIM requests answered 503 (retryable) because a read of the "
                           "store they depend on FAILED (a lease timeout or query error), by "
                           "guard: provenance and role are the AuthDB reads of the deprovision "
-                          "and revive guards (role includes the POST-revive role re-check), "
+                          "and revive guards (role includes the POST-revive role re-check "
+                          "and the account-state read of a POST's pre-checks), "
                           "bearer is the SCIM token check (was a false 401), resource is a "
                           "user or group lookup (was a false 404/409). Distinct from "
                           "yuzu_scim_provenance_denied_total and "
@@ -4892,18 +4908,18 @@ public:
         // upsert_link/record_login_observation, leaving un-linked
         // identities invisible until the next login (or never, if the
         // write keeps failing). Bumped by link_oidc_login_to_scim on either
-        // failure.
+        // failure, and when a failed read refuses the sign-in.
         metrics_.describe("yuzu_scim_oidc_link_write_failures_total",
                           "Total ADR-2001 identity-link/login-observation writes that failed "
-                          "during OIDC login (ScimStore outage) - the login itself always "
-                          "succeeds (fail-OPEN by design), but a sustained non-zero rate means "
-                          "identity links and/or D2 login observations are silently not being "
-                          "recorded",
+                          "during OIDC login (ScimStore outage), and sign-ins refused because "
+                          "what decides the link write could not be read - a failed write does "
+                          "not fail the login, so a sustained non-zero rate means identity links "
+                          "and/or D2 login observations are not being recorded",
                           "counter");
         // ADR-2001 PR4a — the SAML analogue of the OIDC counter immediately
         // above. Bumped by link_saml_login_to_scim on an upsert_saml_link
-        // failure (saml_scim_link.cpp). Same fail-OPEN posture: the SAML
-        // login itself always succeeds; a sustained non-zero rate means
+        // failure (saml_scim_link.cpp). Same fail-OPEN posture for a write:
+        // it does not fail the SAML login; a sustained non-zero rate means
         // SAML identities are silently not being linked, and therefore
         // WON'T be revoked on a later deprovision (the exact CC6.8 gap
         // ADR-2001 exists to close) — same recurring pre-seed lesson as the
@@ -4912,10 +4928,10 @@ public:
         // alert rule to discover the series does not exist yet).
         metrics_.describe("yuzu_scim_saml_link_write_failures_total",
                           "Total ADR-2001 PR4a SAML identity-link/login-observation writes that "
-                          "failed during SAML login (ScimStore outage) - the login itself "
-                          "always succeeds (fail-OPEN by design), but a sustained non-zero rate "
-                          "means SAML identities are silently not being linked and won't be "
-                          "revoked on deprovision",
+                          "failed during SAML login (ScimStore outage) - a failed write does "
+                          "not fail the login, but a sustained non-zero rate means SAML "
+                          "identities are silently not being linked and won't be revoked on "
+                          "deprovision",
                           "counter");
         // ADR-2001 #3072 — SAML D2 observability, caller/signal layer. Four
         // new counters mirroring the OIDC D2 shape above, split per-protocol
@@ -4936,12 +4952,11 @@ public:
                           "yuzu_scim_saml_link_unmatched_total",
                           "counter");
         metrics_.describe("yuzu_scim_saml_link_lookup_failures_total",
-                          "Total SAML logins with a linkable NameID Format for which the "
-                          "ScimStore active-externalId lookup itself could not answer (store "
-                          "outage, lease timeout, or a failed statement) - distinct from "
-                          "yuzu_scim_saml_link_unmatched_total (a genuine zero-match answer); "
-                          "a sustained non-zero rate means SAML link formation cannot even be "
-                          "attempted, not just that it is failing to match",
+                          "Total SAML sign-ins refused because a read that decides the identity "
+                          "link write (the ScimStore active-externalId lookup or the existing "
+                          "link's state) could not answer (store outage, lease timeout, or a "
+                          "failed statement) - distinct from "
+                          "yuzu_scim_saml_link_unmatched_total (a genuine zero-match answer)",
                           "counter");
         metrics_.describe("yuzu_scim_deprovision_saml_unlinked_total",
                           "ADR-2001 #3072 SAML D2 tripwire: a deprovision resolved NO linked "
@@ -6853,8 +6868,7 @@ public:
         // stop() resets api_token_store_ BEFORE scim_store_, so no call outlives the store.
         if (api_token_store_ && api_token_store_->is_open() && !startup_failed_) {
             api_token_store_->set_issuance_gate([this](const std::string& principal_id) {
-                return decide_issuance(cfg_.scim_enable ? scim_store_.get() : nullptr,
-                                       principal_id);
+                return decide_issuance(scim_store_if_enabled(), principal_id);
             });
         }
 
@@ -9698,10 +9712,14 @@ public:
                 outbound_enqueue_service_->set_audit_ready_probe(
                     [this] { return audit_store_ && audit_store_->is_open(); });
 
-                // Operator cancel and resolve (PR 1.9). The same audit store, read at call time;
-                // stop() resets the service before the backend and the request store.
-                outbound_resolution_backend_ =
-                    std::make_unique<outbound::StoreResolutionBackend>(*outbound_request_store_);
+                // Operator cancel, resolve, replay and preview. The same audit store, read at call
+                // time. The backend borrows the request store, the connection store and the
+                // catalogue (the preview reads the connection and the definition); all three are
+                // declared before it and outlive it, and stop() resets the service before the
+                // backend and the stores.
+                outbound_resolution_backend_ = std::make_unique<outbound::StoreResolutionBackend>(
+                    *outbound_request_store_, outbound_connection_store_.get(),
+                    outbound_catalogue_.get());
                 outbound_resolution_service_ = std::make_unique<outbound::ResolutionService>(
                     *outbound_resolution_backend_, [this](const outbound::SubmitAuditRow& row) {
                         if (!audit_store_ || !audit_store_->is_open())
@@ -10082,6 +10100,26 @@ public:
                 if (gateway_service_)
                     gateway_service_->set_certificate_inventory_store(
                         certificate_inventory_store_.get());
+            }
+        }
+        // Typed endpoint protection and disk encryption state — born-on-Postgres (AM-12, ADR-0016
+        // §5, schema `protection_store`). Independent of the stores above (its own schema, its own
+        // fail-closed). Wires BOTH server entry points (direct ReportInventory + gateway
+        // ProxyInventory) to the protection ingest seam. A store that failed to open would make
+        // ingest acknowledge nothing, so the server refuses to start (ADR-0007/0008) and /readyz
+        // covers it.
+        if (pg_pool_ && !startup_failed_) {
+            protection_store_ = std::make_unique<ProtectionStore>(*pg_pool_);
+            if (!protection_store_->is_open()) {
+                spdlog::error("[PG] Refusing to start: protection store migration/open failed "
+                              "(database reachable but the protection_store schema could not be "
+                              "created/opened)");
+                startup_failed_ = true;
+            } else {
+                protection_store_->set_metrics(&metrics_);
+                agent_service_.set_protection_store(protection_store_.get());
+                if (gateway_service_)
+                    gateway_service_->set_protection_store(protection_store_.get());
             }
         }
 
@@ -11429,16 +11467,23 @@ public:
         // checked here) makes AuthRoutes::synthesize_token_session fail closed
         // for every engine-kind token rather than dereference a dangling store.
         auth_routes_->set_engine_principal_store(engine_principal_store_.get());
-        // ADR-2001 §2/D2 — link formation + login observation at the OIDC
-        // login site are fail-OPEN by design, so a null scim_store_ (no PG
-        // configured) is a safe no-op rather than a login-time failure.
+        // The remediation text of a supervised-tier refusal names the MCP tools that take the
+        // ticket; the catalogue is in this library, so it is handed to the auth layer.
+        auth_routes_->set_approval_gated_tools_fn(
+            [](std::string_view securable, std::string_view operation) {
+                return mcp::approval_gated_tools_for_pair(securable, operation);
+            });
+        // ADR-2001 §2/D2: at the OIDC login site a failed link or observation
+        // write does not fail the login, and a null scim_store_ is a safe
+        // no-op. A failed read of what decides the link write refuses the
+        // sign-in (ADR-2001, 2026-12-14 update).
         // Gated on cfg_.scim_enable (mirrors the /readyz scim_store exemption
         // above) — Postgres is the mandatory substrate so scim_store_ is
         // non-null on every deployment, and without this gate a server
         // running OIDC SSO with SCIM disabled would deny every OIDC login
         // during a transient Postgres blip (store-unavailable reads as
         // fail-closed deny-at-login) even though the feature is off.
-        auth_routes_->set_scim_store(cfg_.scim_enable ? scim_store_.get() : nullptr);
+        auth_routes_->set_scim_store(scim_store_if_enabled());
 
         // Serve-point assertion for the token issuance gate (wired in the constructor): an
         // unwired gate admits every principal, which no HTTP surface can distinguish from a
@@ -11933,6 +11978,21 @@ public:
                         kAppUsageStaleWindowSecs;
                     if (auto stale = app_usage_store_->count_stale_agents(cutoff))
                         metrics_.gauge("yuzu_inventory_stale_agents", {{"source", "app_usage"}})
+                            .set(static_cast<double>(*stale));
+                    else
+                        metrics_.counter("yuzu_inventory_stale_count_unavailable_total").increment();
+                }
+                // Protection freshness gauge (AM-12): same window and degrade posture as the
+                // blocks above.
+                if (protection_store_) {
+                    constexpr std::int64_t kProtectionStaleWindowSecs = 2 * 24 * 60 * 60;
+                    const std::int64_t cutoff =
+                        std::chrono::duration_cast<std::chrono::seconds>(
+                            std::chrono::system_clock::now().time_since_epoch())
+                            .count() -
+                        kProtectionStaleWindowSecs;
+                    if (auto stale = protection_store_->count_stale_agents(cutoff))
+                        metrics_.gauge("yuzu_inventory_stale_agents", {{"source", "protection"}})
                             .set(static_cast<double>(*stale));
                     else
                         metrics_.counter("yuzu_inventory_stale_count_unavailable_total").increment();
@@ -13048,6 +13108,7 @@ public:
             .offline_endpoint = offline_endpoint_store_.get(),
             .certificate_inventory = certificate_inventory_store_.get(),
             .guaranteed_state = guaranteed_state_store_.get(),
+            .protection = protection_store_.get(),
             .management_group_memberships = mgmt_group_store_.get(),
         }};
         return cascade.decommission(agent_id);
@@ -13873,6 +13934,11 @@ public:
         if (gateway_service_)
             gateway_service_->set_certificate_inventory_store(nullptr);
         certificate_inventory_store_.reset();
+        // Endpoint protection state (AM-12): same discipline.
+        agent_service_.set_protection_store(nullptr);
+        if (gateway_service_)
+            gateway_service_->set_protection_store(nullptr);
+        protection_store_.reset();
         // SLE ProductRegistryStore: the /api/v1/sle/* route closures capture `this`
         // and dereference this store only at request time; the gRPC + HTTP drains
         // above have quiesced every handler, so drop it BEFORE the pool (ADR-0012
@@ -13989,6 +14055,8 @@ public:
         // auth_db_ borrows auth_secret_codec_, which borrows
         // auth_key_provider_, so tear down inner-to-outer: stores → codec →
         // key provider → pool.
+        // Nothing reads `scim_store_if_enabled()` after this: the request paths are drained
+        // above, and a null there would read an SSO minter as active.
         scim_store_.reset();
         auth_db_.reset();
         // Clear the ADR-0010 audit hook before the codec dies. The hook
@@ -15672,98 +15740,42 @@ private:
     /// confinement. Composes with — never re-decides — the frozen #1715/INV-7
     /// lattice `RbacStore` already resolves; any store error narrows to "nothing
     /// visible", never "everything" (fail-closed).
-    /// Resolve the facts, then hand the DECISION to the one pure composer
-    /// (`authz::compose_exec_visible`, authz_model.hpp). This function does
-    /// lookups only — it must contain no ordering logic, because the ordering
-    /// IS the CDX-001 fix and it belongs somewhere a test can reach without an
-    /// RbacStore. It previously lived here, which forced its tests to
-    /// re-implement it; the two copies diverged and the precedence ended up
-    /// composed by neither.
+    /// The lookups live in `authz::gather_exec_visible` (exec_visible_facts.cpp) and the
+    /// DECISION in the one pure composer (`authz::compose_exec_visible`, authz_model.hpp),
+    /// so both are reachable by tests; this forwarder only supplies the stores.
     yuzu::server::authz::VisibleSet derive_exec_visible(const auth::Session& sess) {
-        yuzu::server::authz::ExecVisibleFacts facts;
-        facts.service_scoped = !sess.token_scope_service.empty();
-        if (facts.service_scoped) {
-            if (tag_store_) {
-                // B-2b: agents_with_tag distinguishes "genuinely no agents
-                // carry this tag" (present, possibly empty) from "the tag DB
-                // is degraded" (`unexpected(kDegraded)` on a missing
-                // connection or a failed query) — ADR-0050 made the typed
-                // shape the ONLY accessor (the old collapsing variant is
-                // gone). compose_exec_visible's own contract already treats
-                // both as deny-all (never unfiltered on a service-scoped
-                // token), so the DISPATCH outcome is unchanged; the
-                // distinction is what makes a degraded read observable
-                // instead of silently indistinguishable from "no agents".
-                if (auto svc = tag_store_->agents_with_tag(
-                        std::string(authz::kServiceTagKey), sess.token_scope_service)) {
-                    facts.service_tagged = std::unordered_set<std::string>(svc->begin(), svc->end());
-                } else {
-                    spdlog::error("derive_exec_visible: tag store degraded resolving service "
-                                 "scope '{}' — failing closed (deny-all), not open",
-                                 sess.token_scope_service);
-                    metrics_.counter("yuzu_server_tag_store_degraded_total",
-                                     {{"path", "derive_exec_visible"}})
-                        .increment();
-                    // service_tagged stays nullopt -> compose_exec_visible's
-                    // value_or({}) still denies all, same as a present-empty read.
-                }
-            }
-            // tag store absent -> service_tagged stays nullopt -> fail closed.
-            return yuzu::server::authz::compose_exec_visible(facts);
-        }
-        // Legacy-open is RBAC loaded-but-DISABLED. A null / load-failed store is
-        // NOT legacy-open (rbac_enforcement_in_effect returns true -> enforce),
-        // so a broken store stays fail-closed (BR-002).
-        facts.legacy_open = !rbac_enforcement_in_effect(rbac_store_.get());
-        facts.elevated = auth::is_elevated(sess);
-        facts.principal_is_engine = sess.is_engine();
-        facts.global_grant =
-            rbac_store_ && rbac_store_->check_permission(sess.username, "Execution", "Execute");
-        if (rbac_store_) {
-            if (auto v = rbac_store_->visible_agents_for_permission(
-                    sess.username, "Execution", "Execute", mgmt_group_store_.get()))
-                facts.scoped_visible = std::unordered_set<std::string>(v->begin(), v->end());
-            // else: store error -> scoped_visible stays nullopt -> fail closed.
-        }
-        return yuzu::server::authz::compose_exec_visible(facts);
+        return yuzu::server::authz::gather_exec_visible(sess, exec_visible_sources());
     }
 
-    /// WP06 F4: whether the RBAC reads `derive_exec_visible` depends on for `sess` can be
-    /// answered now. `derive_exec_visible` narrows a failed read to "nothing visible" (fail
-    /// closed); a caller that must tell an outage from a definite "none" asks this first. It
-    /// makes the same reads, not the decision: a service-scoped session's tag read, the
-    /// enforcement state (`rbac_enforcement_in_effect`), the global Execution:Execute grant and
-    /// the scoped visible set.
-    /// Residual: a read that degrades between this probe and `derive_exec_visible` still yields
-    /// an empty set, so the route then answers "outside your visible device scope".
+    /// The SCIM store as every consumer of it sees it: null when SCIM is not enabled, because with
+    /// no deprovisioning feed every SSO identity reads active. The ONE place that decision is
+    /// made: the token issuance gate, the AuthRoutes gates and the visible-set reads all take it
+    /// from here, so a null cannot be introduced at one of them alone.
+    ///
+    /// The one other null: `stop()` resets `scim_store_` AFTER the web listener and the other
+    /// request paths are drained, so this reads null only once no handler can call it. A null
+    /// reads an SSO minter as active (SCIM "not in use"), so a call after that reset is a defect,
+    /// never a state to serve. `AuthRoutes` keeps its own raw pointer and is not nulled at
+    /// teardown (see `auth_routes.hpp`).
+    [[nodiscard]] ScimStore* scim_store_if_enabled() const {
+        return cfg_.scim_enable ? scim_store_.get() : nullptr;
+    }
+
+    /// The stores the visible set is read from. The SCIM store is passed as the token issuance
+    /// gate gets it, null when SCIM is not enabled.
+    [[nodiscard]] yuzu::server::authz::ExecVisibleSources exec_visible_sources() {
+        return {.auth_mgr = auth_mgr_,
+                .scim = scim_store_if_enabled(),
+                .rbac = rbac_store_.get(),
+                .mgmt = mgmt_group_store_.get(),
+                .tags = tag_store_.get(),
+                .metrics = &metrics_};
+    }
+
+    /// WP06 F4: whether the reads `derive_exec_visible` depends on for `sess` can be
+    /// answered now (`authz::exec_visible_reads_available`).
     [[nodiscard]] bool exec_visible_reads_available(const auth::Session& sess) {
-        if (!sess.token_scope_service.empty()) {
-            if (!tag_store_)
-                return false;
-            return tag_store_
-                ->agents_with_tag(std::string(authz::kServiceTagKey), sess.token_scope_service)
-                .has_value();
-        }
-        // Routed A2/A1 clause 4: never the cached enforcement label; the same reads
-        // derive_exec_visible makes, through the one pure decision.
-        ExecVisibleReads r;
-        r.enforcement_in_effect = rbac_enforcement_in_effect(rbac_store_.get());
-        r.store_open = rbac_store_ && rbac_store_->is_open();
-        r.engine = sess.is_engine();
-        r.elevated = auth::is_elevated(sess);
-        r.global_grant = [&]() -> std::optional<bool> {
-            auto g = rbac_store_->check_permission_checked(sess.username, "Execution", "Execute");
-            if (!g)
-                return std::nullopt;
-            return *g;
-        };
-        r.scoped_read_ok = [&] {
-            return rbac_store_
-                ->visible_agents_for_permission(sess.username, "Execution", "Execute",
-                                                mgmt_group_store_.get())
-                .has_value();
-        };
-        return decide_exec_visible_reads_available(r);
+        return yuzu::server::authz::exec_visible_reads_available(sess, exec_visible_sources());
     }
 
     /// WP06 F4: whether a `forbidden` dispatch dry run for `principal` rests on an RBAC read that
@@ -16296,8 +16308,7 @@ private:
             env.dispatch = [this](const auth::Session& sess, const std::vector<std::string>& ids,
                                   std::int64_t delay_max_s, const std::string& execution_id,
                                   const software_sync::RunTargets& run) {
-                return push_sync_now_confined(sess, ids, std::string(software_sync::kSource),
-                                              delay_max_s, execution_id, &run);
+                return push_sync_now_confined(sess, ids, run.source, delay_max_s, execution_id, &run);
             };
             env.caller_unfiltered = [this](const auth::Session& sess) {
                 return !derive_exec_visible(sess).has_value();
@@ -16332,7 +16343,7 @@ private:
             };
             env.track.create = [this](const auth::Session& sess, const software_sync::Selector& sel,
                                       std::int64_t delay_max_s) -> std::string {
-                nlohmann::json params = {{"source", std::string(software_sync::kSource)}};
+                nlohmann::json params = {{"source", sel.source}};
                 if (delay_max_s > 0)
                     params["delay_max_s"] = delay_max_s;
                 // #2673: the agents report at an offset inside `delay_max_s`, so the
@@ -20454,6 +20465,7 @@ private:
                              .enablement_store = enablement_store_.get(),
                              .app_usage_store = app_usage_store_.get(),
                              .certificate_inventory_store = certificate_inventory_store_.get(),
+                             .protection_store = protection_store_.get(),
                              .product_registry_store = product_registry_store_.get(),
                              .software_collection_settings_store =
                                  software_collection_settings_store_.get(),
@@ -24695,6 +24707,21 @@ private:
                             outbound::ResolutionError::Unavailable, std::nullopt});
                     return outbound_resolution_service_->resolve(actor, command);
                 },
+                .replay_fn = [this](const outbound::Actor& actor,
+                                    const outbound::ReplayCommand& command)
+                    -> outbound::ResolutionService::Result<outbound::ResolutionResult> {
+                    if (!outbound_resolution_service_)
+                        return std::unexpected(outbound::ResolutionFailure{
+                            outbound::ResolutionError::Unavailable, std::nullopt});
+                    return outbound_resolution_service_->replay(actor, command);
+                },
+                .preview_fn = [this](const outbound::Actor& actor, std::string_view id)
+                    -> outbound::ResolutionService::Result<outbound::ReplayPreview> {
+                    if (!outbound_resolution_service_)
+                        return std::unexpected(outbound::ResolutionFailure{
+                            outbound::ResolutionError::Unavailable, std::nullopt});
+                    return outbound_resolution_service_->preview(actor, id);
+                },
                 .ready_fn =
                     [this] {
                         return outbound_resolution_service_ && outbound_request_store_ &&
@@ -28161,7 +28188,7 @@ private:
                     return std::nullopt;
                 return found->spec.slug;
             };
-            // cancel_outbound_request / resolve_outbound_request (PR 1.9): the SAME service the REST
+            // cancel, resolve, replay and preview of an outbound request: the SAME service the REST
             // routes use. Read at call time, so a store that did not open answers Unavailable.
             tool_deps.outbound_cancel_fn =
                 [this](const outbound::Actor& actor, std::string_view id,
@@ -28179,6 +28206,23 @@ private:
                     return std::unexpected(outbound::ResolutionFailure{
                         outbound::ResolutionError::Unavailable, std::nullopt});
                 return outbound_resolution_service_->resolve(actor, command);
+            };
+            // replay_outbound_request / preview_outbound_request: the same service again.
+            tool_deps.outbound_replay_fn = [this](const outbound::Actor& actor,
+                                                  const outbound::ReplayCommand& command)
+                -> outbound::ResolutionService::Result<outbound::ResolutionResult> {
+                if (!outbound_resolution_service_)
+                    return std::unexpected(outbound::ResolutionFailure{
+                        outbound::ResolutionError::Unavailable, std::nullopt});
+                return outbound_resolution_service_->replay(actor, command);
+            };
+            tool_deps.outbound_preview_fn = [this](const outbound::Actor& actor,
+                                                   std::string_view id)
+                -> outbound::ResolutionService::Result<outbound::ReplayPreview> {
+                if (!outbound_resolution_service_)
+                    return std::unexpected(outbound::ResolutionFailure{
+                        outbound::ResolutionError::Unavailable, std::nullopt});
+                return outbound_resolution_service_->preview(actor, id);
             };
             // /crypto widgets: list_crypto_widgets' availability, get_crypto_ca_stats' R2
             // withhold and list_issued_certs' filtered form use the SAME callback as the REST
@@ -28236,12 +28280,15 @@ private:
             // deps is released only after the listener threads join (see stop()). Empty when
             // the deployment has no runtime-config store; the tools then answer an internal
             // error.
+            // The write tools resolve the caller's session once and stamp every domain row
+            // from it, as the REST PUT/DELETE do (audit_as_session_fn, #6065 PR-Q). The pair is
+            // wired unconditionally, ahead of the score policy block below: the Guardian Baseline
+            // write tools use it too, and they exist whether or not the runtime-config store does.
+            // tests/test_dex_score_policy_key_writer_tripwire.py pins both placements.
+            tool_deps.session_fn = [this](const httplib::Request& req)
+                -> std::optional<auth::Session> { return auth_routes_->resolve_session(req); };
+            tool_deps.audit_as_session_fn = auth_routes_->audit_as_session_fn();
             if (dex_score_policy_deps) {
-                // The write tools resolve the caller's session once and stamp every domain row
-                // from it, as the REST PUT/DELETE do (audit_as_session_fn, #6065 PR-Q).
-                tool_deps.session_fn = [this](const httplib::Request& req)
-                    -> std::optional<auth::Session> { return auth_routes_->resolve_session(req); };
-                tool_deps.audit_as_session_fn = auth_routes_->audit_as_session_fn();
                 tool_deps.dex_score_policy_read_fn = dex_score_policy_deps->read_stored;
                 tool_deps.dex_score_policy_apply_fn =
                     [deps = *dex_score_policy_deps](
@@ -28251,6 +28298,41 @@ private:
                         d.audit = std::move(audit);
                         return apply_dex_score_policy(rq, d);
                     };
+            }
+            // create_guardian_baseline / update_guardian_baseline: pure forwards of the shared
+            // Baseline operations (guardian_baseline_ops.hpp) over the SAME stores the REST twin
+            // and the dashboard form use. The stores are read at call time, so a store that is
+            // not open answers StoreUnavailable. Empty when the deployment has no Baseline store.
+            if (baseline_store_) {
+                tool_deps.guardian_baseline_write_fn =
+                    [this](guardian::BaselineWriteMode mode, const std::string& baseline_id,
+                           const guardian::BaselineWriteInput& input, const std::string& actor,
+                           std::function<bool()> attempt) {
+                        // The attempted audit row is what lets a write proceed: a call that
+                        // carries no hook changes nothing (shape (ii), mcp_tool_deps.hpp).
+                        if (!attempt) {
+                            guardian::BaselineOpResult refused;
+                            refused.status = guardian::BaselineOpStatus::AuditRefused;
+                            refused.error = "attempt audit row not recorded";
+                            return refused;
+                        }
+                        guardian::BaselineOpsDeps ops;
+                        ops.baselines = baseline_store_.get();
+                        ops.guards = guaranteed_state_store_.get();
+                        ops.actor_fn = [&actor]() -> std::optional<std::string> { return actor; };
+                        ops.attempt_fn = std::move(attempt);
+                        // A call that replaces the members must carry if_match.
+                        ops.members_need_precondition = true;
+                        return mode == guardian::BaselineWriteMode::Create
+                                   ? guardian::create_baseline(ops, input)
+                                   : guardian::update_baseline(ops, baseline_id, input);
+                    };
+                tool_deps.guardian_baseline_read_fn = [this](const std::string& baseline_id) {
+                    guardian::BaselineOpsDeps ops;
+                    ops.baselines = baseline_store_.get();
+                    ops.guards = guaranteed_state_store_.get();
+                    return guardian::read_baseline_view(ops, baseline_id);
+                };
             }
             // The registry path carries no session, and the two dashboard-layout tools key the
             // caller's OWN layout on the session username: re-resolve it from the request, the
@@ -29961,6 +30043,9 @@ private:
     // after pg_pool_ so it destructs before the pool.
     std::unique_ptr<AppUsageStore> app_usage_store_;
     std::unique_ptr<CertificateInventoryStore> certificate_inventory_store_;
+    // Endpoint protection and disk encryption state (AM-12, ADR-0016 §5). Declared after pg_pool_
+    // so it destructs before the pool.
+    std::unique_ptr<ProtectionStore> protection_store_;
     // SLE canonical product registry (ADR-3018 Decision 4). Declared after pg_pool_
     // so it destructs before the pool; the /api/v1/sle/* routes read it (the UCE
     // module's evaluator writes it, out-of-server).

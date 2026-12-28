@@ -849,6 +849,8 @@ yuzu_server_core_lib = static_library(
     'src/management_group_store.cpp',
     'src/api_token_store.cpp',
     'src/token_issuance_gate.cpp', # pre-lock principal-state gate for API-token issuance
+    'src/service_minter_authority.cpp', # what a service-scoped token's minting account can do now
+    'src/exec_visible_facts.cpp', # the store reads behind a session's Execution:Execute visible set
     'src/engine_principal_store.cpp',
     'src/access_review_grant_owner.cpp',
     'src/collection_settings_orphan_owner.cpp', # #7274: ADR-0012 s3 owner reaping a deleted group's collection settings + history
@@ -882,6 +884,7 @@ yuzu_server_core_lib = static_library(
     'src/guardian_form_render.cpp',
     'src/guardian_model.cpp',
     'src/guardian_baseline_model.cpp', # pure shared Baseline read model (GuardianApi baseline reads)
+    'src/guardian_baseline_ops.cpp', # shared Baseline write sequences (create/update/deploy/delete); core only
     'src/guardian_api.cpp', # ADR-0031 WS-A4: the ninth per-family in-process API seam
     'src/dex_alert_router.cpp',
     'src/dex_blast_radius.cpp',
@@ -900,6 +903,7 @@ yuzu_server_core_lib = static_library(
     'src/mcp_tools_crypto.cpp',
     'src/mcp_tools_dex.cpp',
     'src/mcp_tools_outbound.cpp',
+    'src/mcp_tools_guardian_baseline.cpp',
     'src/mcp_transport.cpp',
     'src/compliance_model.cpp',
     'src/compliance_api.cpp', # ADR-0031 WS-A4: the third per-family in-process API seam
@@ -1005,9 +1009,11 @@ yuzu_server_core_lib = static_library(
     'src/software_licensing_store.cpp',
     'src/software_licensing_ingestion.cpp',
     'src/app_usage_store.cpp',           # Wave 7b PR7b.2
+    'src/protection_store.cpp',          # protection daily-sync source: Postgres store
     'src/certificate_inventory_store.cpp',      # slice-2 PR 2a-2a
     'src/certificate_inventory_ingestion.cpp',  # slice-2 PR 2a-2a
     'src/app_usage_ingestion.cpp',       # Wave 7b PR7b.2
+    'src/protection_ingestion.cpp',      # protection daily-sync source: trust-boundary parser
     'src/app_usage_read_model.cpp',      # Wave 7b PR7b.2 (Rule 1 shared builder)
     'src/device_ci_ingestion.cpp',
     'src/device_inventory_store.cpp',
@@ -1023,6 +1029,7 @@ yuzu_server_core_lib = static_library(
     'src/outbound_send_pacer.cpp', # outbound REST engine (PR 1.7): in-memory spacing of sends per connection
     'src/outbound_quota_groups.cpp', # outbound REST engine (PR 2.1): quota group holds and budgets learned from declared response headers (in memory; caller: the sender)
     'src/outbound_audit_reconciler.cpp', # outbound REST engine (PR 1.7): writes the outcome audit rows that are still owed
+    'src/outbound_replay_preview.cpp', # outbound REST engine (PR 2.4): the next send of a request, rendered without a credential or a send (pure; callers: the resolution service)
     'src/outbound_resolution_service.cpp', # outbound REST engine (PR 1.9): operator cancel and resolve (service over the request store)
     'src/outbound_enqueue_service.cpp', # outbound REST engine (PR 1.5): enqueue service (no production caller until PR 1.8)
     'src/outbound_connection_store.cpp', # outbound REST engine (PR 1.3): connection store (Postgres, SecretCodec)

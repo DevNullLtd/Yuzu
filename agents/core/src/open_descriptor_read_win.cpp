@@ -149,6 +149,7 @@ static_assert(sizeof(UNICODE_STRING) == sh::unicode_string::kSize);
 static_assert(offsetof(UNICODE_STRING, Length) == sh::unicode_string::kLength);
 static_assert(offsetof(UNICODE_STRING, Buffer) == sh::unicode_string::kBuffer);
 
+constexpr ULONG kFileFsVolumeInformation = 1; // FS_INFORMATION_CLASS
 constexpr ULONG kFileFsDeviceInformation = 4; // FS_INFORMATION_CLASS
 constexpr ULONG kFileStandardInformation = 5; // FILE_INFORMATION_CLASS
 constexpr ULONG kFileInternalInformation = 6; // FILE_INFORMATION_CLASS
@@ -434,14 +435,29 @@ struct WinProbeJob {
             out.name_status = sh::kNtUnsuccessful;
             out.name_win32 = sh::kWinInvalidData;
         }
-        // A regular disk file's index, from the same duplicate, after the name: it is the row's object id, which
+        // A regular disk file's index and volume, from the same duplicate, after the name: it is the row's object id, which
         // the hash compares with the file its own handle names. Only the bytes the call returned are decoded.
         if (!retired && sh::win_kind_of(out) == sh::DescriptorKind::file) {
             alignas(8) unsigned char index[sh::file_internal_information::kSize];
             IO_STATUS_BLOCK io{};
             const NTSTATUS status = nt.file(duplicate.get(), &io, index, sizeof index, kFileInternalInformation);
-            if (status == 0 && io.Information <= sizeof index)
+            if (status == 0 && io.Information == sizeof index)
                 out.file_id = sh::decode_file_index(std::span<const unsigned char>{index, io.Information});
+            else
+                out.file_index_unread = true;
+            // The volume's serial, on the same duplicate: a file index names a file on one volume only. A label
+            // longer than the buffer answers a buffer overflow with the fixed part filled, which is enough.
+            alignas(8) unsigned char volume[64];
+            IO_STATUS_BLOCK vio{};
+            const NTSTATUS vstatus = nt.volume(duplicate.get(), &vio, volume, sizeof volume, kFileFsVolumeInformation);
+            std::optional<std::uint64_t> serial;
+            if ((vstatus == 0 || static_cast<std::uint32_t>(vstatus) == sh::kNtBufferOverflow) &&
+                vio.Information <= sizeof volume)
+                serial = sh::decode_volume_serial(std::span<const unsigned char>{volume, vio.Information});
+            if (serial)
+                out.volume_serial = *serial;
+            else
+                out.volume_unread = true;
         }
         return out;
     }

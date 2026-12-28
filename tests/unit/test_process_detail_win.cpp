@@ -325,6 +325,36 @@ TEST_CASE("windows list: row cap is truncated, end of list is not, malformed has
     CHECK(bad.rows.empty());
 }
 
+TEST_CASE("windows list: a named pid past the row cap is found, and an absent one is one exited",
+          "[process_detail][agent]") {
+    std::vector<Entry> entries;
+    for (std::uint32_t pid = 1; pid <= 5; ++pid)
+        entries.push_back({.pid = pid});
+    const auto buf = snapshot(entries);
+    const auto facts = [](std::uint32_t) { return good_facts(); };
+    const auto only = [&](std::uint32_t pid, std::size_t max_rows) {
+        return yuzu::shared::assemble_windows_list(
+            yuzu::shared::parse_system_process_buffer(buf, kBase, max_rows, pid), never, facts, pid);
+    };
+
+    // The cap is 2 and the named pid is the fifth entry: the whole buffer is walked for it.
+    const auto last = only(5, 2);
+    CHECK(last.listed);
+    CHECK_FALSE(last.truncated);
+    REQUIRE(last.rows.size() == 1);
+    CHECK(last.rows[0].pid == 5u);
+    CHECK(last.exited == 0);
+
+    const auto absent = only(77, 2);
+    CHECK(absent.listed);
+    CHECK(absent.fault == ListFault::none);
+    CHECK(absent.rows.empty());
+    CHECK(absent.exited == 1);
+
+    // The unnamed walk of the same buffer still stops at the cap.
+    CHECK(walk(buf, 2).end == WalkEnd::row_cap);
+}
+
 TEST_CASE("snapshot_capacity_for: needed plus headroom up to the ceiling, nothing one byte past it",
           "[process_detail][agent]") {
     using namespace yuzu::shared;
