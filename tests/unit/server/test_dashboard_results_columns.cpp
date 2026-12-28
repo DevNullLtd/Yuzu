@@ -382,6 +382,16 @@ TEST_CASE("/fragments/results: a windows_updates installed row shows one cell pe
         CHECK(contains(body, std::string("<td title=\"") + cell + "\">" + cell + "</td>"));
     }
     CHECK_FALSE(contains(body, "bash|5.2-1")); // never the plugin's two-cell key and remainder
+
+    // The filter bar names the declared columns; past row_kind the index has no values to offer.
+    const std::string bar = acc.render_filter_bar("cmd-installed", "windows_updates", {}, *id);
+    CHECK(contains(bar, "<input type=\"text\" name=\"f_identifier\""));
+    CHECK(contains(bar, "<select name=\"f_row_kind\""));
+    CHECK_FALSE(contains(bar, "name=\"f_value\""));
+    const std::string one =
+        acc.render_filtered("cmd-installed", "windows_updates", {FacetFilter{1, "bash"}}, *id);
+    CHECK(contains(one, "1 result across 1 agent"));
+    CHECK_FALSE(contains(one, "no packages reported"));
 }
 
 TEST_CASE("/fragments/results: a View's filter on a files search definition selects rows by "
@@ -469,11 +479,15 @@ TEST_CASE("/fragments/results: a View's filter on a files search definition sele
     CHECK(contains(viewed, "<td title=\"/srv/a.pdf\">/srv/a.pdf</td>"));
     CHECK_FALSE(contains(viewed, "/srv/reports"));
     CHECK(contains(viewed, "1 result across 1 agent"));
-    // The group routes read the filter bar's Key and Value, so they could not apply this filter.
+    // The group routes read the plugin's columns and the facet index, so they could not apply it.
     CHECK_FALSE(contains(viewed, "btn-create-group"));
 
     CHECK(contains(get("&template_id=files-only&view_filters=off"), "2 results across 2 agents"));
-    CHECK(contains(get("&template_id=files-only&f_key=match"), "2 results across 2 agents"));
+    CHECK(contains(get("&template_id=files-only&f_row_kind=match"), "2 results across 2 agents"));
+    // A filter on a declared column past the first selects the row, not the plugin's remainder.
+    const auto by_column = get("&f_field_1=%2Fsrv%2Freports");
+    CHECK(contains(by_column, "1 result across 1 agent"));
+    CHECK_FALSE(contains(by_column, "/srv/a.pdf"));
 
     // Matched on the stored line, so the facet index's value bound does not apply.
     const auto too_long = get("&template_id=too-long");

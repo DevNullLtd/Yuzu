@@ -543,8 +543,6 @@ void DashboardRoutes::register_routes(HttpRouteSink& sink,
                 int page = clamp(*page_opt, 1, 100000);
                 int per_page = clamp(*per_page_opt, 10, 200);
 
-                auto filters = parse_filters(req, plugin);
-                bool filters_explicit = !filters.empty();
                 auto text_query = req.get_param_value("q");
                 // #5638: the operator's per-request opt-out of the View's authored equals
                 // defaults (the filter bar's "View without saved filters" checkbox). It never
@@ -568,6 +566,11 @@ void DashboardRoutes::register_routes(HttpRouteSink& sink,
                     // is an OOB enrichment, not a primary contract; the
                     // results table still renders.
                 }
+
+                // A row-discriminator definition's filter params name its declared columns, so
+                // they are read after definition_id.
+                auto filters = parse_filters(req, filter_columns(plugin, definition_id));
+                bool filters_explicit = !filters.empty();
 
                 // Issue #254 (Phase 8.2) — response template resolution.
                 // When the operator picks a template from the dropdown,
@@ -650,13 +653,10 @@ void DashboardRoutes::register_routes(HttpRouteSink& sink,
                 // leaves no response.forensics.read row. `refresh=1` is a plain query parameter any
                 // caller can send, which is why the rows are omitted server-side rather than just
                 // discarded by the page (swap none): nothing is read out unaudited.
-                auto html = render_results(command_id, tier, plugin, sort_col, sort_dir,
-                                           page, per_page, filters, text_query,
-                                           definition_id, template_id,
-                                           visible_columns, gate.scope,
-                                           background_refresh ? nullptr : &served,
-                                           background_refresh,
-                                           /*view_filters=*/!filters_explicit && !filters.empty());
+                auto html = render_results(
+                    command_id, tier, plugin, sort_col, sort_dir, page, per_page, filters,
+                    text_query, definition_id, template_id, visible_columns, gate.scope,
+                    background_refresh ? nullptr : &served, background_refresh);
                 // #5669: every operator-driven results response empties the Create Group slot --
                 // the form it holds was built for the previous filters. The background refresh
                 // carries the same live filters the table shows, so it leaves the form alone.
@@ -826,7 +826,7 @@ void DashboardRoutes::register_routes(HttpRouteSink& sink,
 
                 auto command_id = req.get_param_value("command_id");
                 auto plugin = req.get_param_value("plugin");
-                auto filters = parse_filters(req, plugin);
+                auto filters = parse_filters(req, columns_for_plugin(plugin));
                 // JIT-elevated: full-fleet view, not a username-derived RBAC
                 // re-check that can't see the session's live elevation (see
                 // render_filter_bar's identical comment).
@@ -929,7 +929,7 @@ void DashboardRoutes::register_routes(HttpRouteSink& sink,
                  }
 
                  // Reconstruct filters from form
-                 auto filters = parse_filters(req, plugin);
+                 auto filters = parse_filters(req, columns_for_plugin(plugin));
 
                  if (!response_store_ || !mgmt_group_store_) {
                      res.status = 500;
@@ -3064,9 +3064,8 @@ void DashboardRoutes::register_routes(HttpRouteSink& sink,
 // ---------------------------------------------------------------------------
 
 std::vector<FacetFilter> DashboardRoutes::parse_filters(const httplib::Request& req,
-                                                         const std::string& plugin) const {
+                                                        const std::vector<std::string>& cols) {
     std::vector<FacetFilter> filters;
-    auto& cols = columns_for_plugin(plugin);
     // cols[0] is "Agent" — skip it, field indices are 0-based after Agent
     for (size_t i = 1; i < cols.size(); ++i) {
         std::string param_name = "f_";
@@ -3130,6 +3129,19 @@ std::vector<std::string> DashboardRoutes::resolve_render_columns(
         }
     }
     return columns_for_plugin(plugin);
+}
+
+bool DashboardRoutes::has_row_discriminator(const std::string& definition_id) const {
+    if (definition_id.empty() || !instruction_store_ || !instruction_store_->is_open())
+        return false;
+    auto def = instruction_store_->get_definition(definition_id);
+    return def && *def && rs_matcher::result_schema_has_row_discriminator((*def)->result_schema);
+}
+
+std::vector<std::string> DashboardRoutes::filter_columns(const std::string& plugin,
+                                                         const std::string& definition_id) const {
+    return has_row_discriminator(definition_id) ? resolve_render_columns(plugin, definition_id)
+                                                : columns_for_plugin(plugin);
 }
 
 // ---------------------------------------------------------------------------
@@ -3255,17 +3267,11 @@ DashboardRoutes::agents_matching_text(const std::string& command_id, const Respo
 
 std::string DashboardRoutes::render_results(
     const std::string& command_id, const ResponseTierFilter& tier, const std::string& plugin,
-    const std::string& sort_col, const std::string& sort_dir,
-    int page, int per_page,
-    const std::vector<FacetFilter>& filters,
-    const std::string& text_query,
-    const std::string& definition_id,
-    const std::string& template_id,
-    const std::vector<std::string>& visible_columns,
-    const authz::VisibleSet& scope,
-    ForensicsServed* served,
-    bool rows_omitted,
-    bool view_filters) {
+    const std::string& sort_col, const std::string& sort_dir, int page, int per_page,
+    const std::vector<FacetFilter>& filters, const std::string& text_query,
+    const std::string& definition_id, const std::string& template_id,
+    const std::vector<std::string>& visible_columns, const authz::VisibleSet& scope,
+    ForensicsServed* served, bool rows_omitted) {
 
     if (!response_store_) {
         return "<tbody id=\"results-tbody\"><tr><td class=\"empty-state\">"
@@ -3302,19 +3308,15 @@ std::string DashboardRoutes::render_results(
         return false;
     };
 
-    // A definition that declares a row discriminator is shown by its declared columns, and a View's
-    // filter counts those columns. The facet index holds the plugin's split, so there the View's
-    // filters are matched on each stored line and the index is asked nothing (`index_filters`).
-    // The filter bar's filters and the Search term stay on the plugin's split.
+    // A definition that declares a row discriminator is shown and filtered by its declared
+    // columns. The facet index holds the plugin's split, so every column filter is matched on each
+    // stored line and the index is asked nothing (`index_filters`). The Search term stays on the
+    // plugin's split.
     // ponytail: the per-line match reads what an unfiltered read reads, so it sees at most the row
-    // and byte cap and reports partial beyond it; an index split by the dispatched action lifts that.
-    bool row_discriminator = false;
-    if (!definition_id.empty() && instruction_store_ && instruction_store_->is_open()) {
-        if (auto def = instruction_store_->get_definition(definition_id); def && *def)
-            row_discriminator =
-                rs_matcher::result_schema_has_row_discriminator((*def)->result_schema);
-    }
-    const bool match_declared = row_discriminator && view_filters && !filters.empty();
+    // and byte cap and reports partial beyond it; an index split by the dispatched action lifts
+    // that.
+    const bool row_discriminator = has_row_discriminator(definition_id);
+    const bool match_declared = row_discriminator && !filters.empty();
     const std::vector<FacetFilter> no_filters;
     const auto& index_filters = match_declared ? no_filters : filters;
 
@@ -3620,8 +3622,8 @@ std::string DashboardRoutes::render_results(
         // intersect their agent set with the caller's visible scope (ADR-0017 "Doc honesty"/#3489),
         // but when scope is engaged the button is withheld rather than offering an entry point
         // whose count is then scoped down by a route gated on another securable. It is withheld
-        // for a View filter matched per line too: both group routes read the filter bar's
-        // columns, so they would not apply it.
+        // for a filter matched per line too: both group routes read the plugin's columns and
+        // the facet index, so they would not apply it.
         if ((!filters.empty() || !text_query.empty()) && total_agent_count > 0 && !scope &&
             !match_declared) {
             // Build filter params for the create-group-form URL
@@ -3711,7 +3713,11 @@ std::string DashboardRoutes::render_filter_bar(const std::string& command_id,
                                                 const std::string& template_id,
                                                 const std::string& username,
                                                 bool elevated) {
-    auto& cols = columns_for_plugin(plugin);
+    const auto cols = filter_columns(plugin, definition_id);
+    // A two-cell plugin's facet index holds a key and the rest of the line, so past the first
+    // declared column it has no values to offer.
+    const bool two_cell_rows =
+        has_row_discriminator(definition_id) && columns_for_plugin(plugin).size() == 3;
     // JIT-elevated sessions get the full-fleet view (nullopt), matching
     // auth_routes.cpp's is_elevated short-circuit: RBAC re-derivation from
     // username alone cannot see the session's in-memory elevated_until, so
@@ -3812,7 +3818,8 @@ std::string DashboardRoutes::render_filter_bar(const std::string& command_id,
         int col_idx = static_cast<int>(i - 1);
         std::vector<FacetValue> facet_vals;
         bool facet_degraded = false;
-        if (response_store_) {
+        const bool unindexed = two_cell_rows && col_idx > 0;
+        if (response_store_ && !unindexed) {
             auto facet_opt = response_store_->facet_values(command_id, tier, col_idx, agent_scope);
             facet_degraded = !facet_opt.has_value();
             facet_vals = std::move(facet_opt).value_or(std::vector<FacetValue>{});
@@ -3829,7 +3836,7 @@ std::string DashboardRoutes::render_filter_bar(const std::string& command_id,
             html += "<select name=\"" + param_name + "\" disabled title=\"Filter values "
                     "unavailable — response store degraded\">"
                     "<option value=\"\">(unavailable)</option></select>";
-        } else if (facet_vals.size() <= 20) {
+        } else if (!unindexed && facet_vals.size() <= 20) {
             // Dropdown for small cardinality
             html += "<select name=\"" + param_name + "\""
                     " hx-get=\"/fragments/results\" hx-target=\"#results-tbody\""
@@ -3843,7 +3850,7 @@ std::string DashboardRoutes::render_filter_bar(const std::string& command_id,
             }
             html += "</select>";
         } else {
-            // Text input for high cardinality
+            // Text input for high cardinality or an unindexed column
             html += "<input type=\"text\" name=\"" + param_name + "\""
                     " placeholder=\"Filter " + html_escape(cols[i]) + "...\""
                     " hx-get=\"/fragments/results\" hx-target=\"#results-tbody\""
