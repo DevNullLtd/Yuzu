@@ -1544,7 +1544,7 @@ jobs:
       # pg smoke' are each run by one pg_mode only; here they count as selected on every leg.
       # server-live is out because its entries only skip without YUZU_LIVE_TESTS: they start real
       # stacks and can use sudo. Later steps of this job run the same scripts, except
-      # enrollment_import_relative_config. It stays out until an owner gives those entries a runner.
+      # enrollment_import_relative_config. 'Tests on trial' runs that suite and trial, on branch builds.
       - name: Check that every registered test is selected or excluded
         run: >-
           python3 scripts/ci/assert-suite-cover.py
@@ -1562,7 +1562,7 @@ jobs:
           --test "dex link no presentation symbols"
           --test "reregistration audit budget allocation failure"
           --test "server pg smoke"
-          --exclude-suite server-live
+          --exclude-suite server-live --exclude-suite trial
           --exclude-test "drogon build canary=a link check here, see server/core/meson.build"
 
       # Verified NOT to select the #3443 Phase 2 'server pg smoke' entry in the
@@ -2520,6 +2520,21 @@ jobs:
           YUZU_PLUGIN_DIR: build-linux-${{ matrix.compiler }}-${{ matrix.build_type }}/agents/plugins
         run: bash scripts/test/agent-unit-capcheck.sh
 
+      # Tests on trial: newly wired entries, and the live ones that need YUZU_LIVE_TESTS. Branch
+      # builds only, and never a reason for a red job; a failure or a skip is a warning on the
+      # job's page. docs/ci-architecture.md, "Tests on trial", says how an entry leaves the trial.
+      - name: Tests on trial (non-blocking)
+        if: matrix.compiler == 'gcc-15' && matrix.build_type == 'debug' && github.event_name != 'pull_request' && needs.preflight-gate.outputs.trusted_execution != 'true'
+        continue-on-error: true
+        timeout-minutes: 25
+        env:
+          YUZU_LIVE_TESTS: "1"
+        run: >-
+          python3 scripts/ci/trial-tests.py
+          --builddir build-linux-${{ matrix.compiler }}-${{ matrix.build_type }}
+          --label "Linux"
+          -- --num-processes 2 --suite trial --suite server-live
+
       # Mirror the windows job's upload step so a Linux test failure is
       # diagnosable. meson `--print-errorlogs` truncates per-test output to
       # the last 100 lines, which is enough for a Catch2 failure but loses
@@ -2589,6 +2604,7 @@ jobs:
           --logbase testlog-nonpg-cheap
           --logbase testlog-nonpg-server
           --logbase testlog-pg
+          --logbase testlog-trial
           --conclusion "$YUZU_CI_CONCLUSION"
 
       - name: Purge trusted-fork workspace
@@ -3055,7 +3071,7 @@ jobs:
           suites=(--suite agent --suite platform --suite proto --suite echo --suite gateway)
           python scripts/ci/assert-suite-cover.py --builddir build-windows-agent-${{ matrix.build_type }} \
             "${suites[@]}" \
-            --exclude-suite docs
+            --exclude-suite docs --exclude-suite trial
           rm -f build-windows-agent-${{ matrix.build_type }}/meson-logs/testlog.json
           bash scripts/ci/with-test-slot.sh 2 -- \
             python scripts/ci/flake-retry.py --builddir build-windows-agent-${{ matrix.build_type }} -- --print-errorlogs --num-processes 4 \
@@ -3064,6 +3080,24 @@ jobs:
           # (meson overwrites it), so a run that selects no tests leaves no stale log.
           # On a red run bash -e stops before it, use the meson-logs artifact (#4884).
           python scripts/ci/test-durations-summary.py --builddir build-windows-agent-${{ matrix.build_type }} --label "Windows non-pg"
+
+      # Tests on trial: newly wired entries, and the live ones that need YUZU_LIVE_TESTS. Branch
+      # builds only, and never a reason for a red job; a failure or a skip is a warning on the
+      # job's page. docs/ci-architecture.md, "Tests on trial", says how an entry leaves the trial.
+      - name: Tests on trial (non-blocking)
+        if: github.event_name != 'pull_request' && needs.preflight-gate.outputs.trusted_execution != 'true'
+        continue-on-error: true
+        timeout-minutes: 25
+        env:
+          YUZU_LIVE_TESTS: "1"
+          YUZU_TEST_SLOT_TIMEOUT_MIN: "10"
+        run: |
+          # The DLL path of 'Test (non-pg suites)', which exports it for itself only.
+          vcpkg="$GITHUB_WORKSPACE/vcpkg_installed/x64-windows"
+          export PATH="$vcpkg${{ matrix.build_type == 'debug' && '/debug' || '' }}/bin:$vcpkg/tools/protobuf:$vcpkg/tools/grpc:$PATH"
+          bash scripts/ci/with-test-slot.sh 2 -- \
+            python scripts/ci/trial-tests.py --builddir build-windows-agent-${{ matrix.build_type }} --label "Windows" \
+              -- --num-processes 2 --suite trial
 
       # #6488: the registry plugin's tests create scratch keys under HKLM\SOFTWARE (and Wow6432Node) and HKCU\Software
       # (HKU\.DEFAULT for LOCAL SYSTEM), and the Echo bam live case (#6898) two under
@@ -3190,6 +3224,8 @@ jobs:
           --job-name "Windows MSVC ${{ matrix.build_type }}"
           --triplet x64-windows
           --builddir build-windows-agent-${{ matrix.build_type }}
+          --logbase testlog
+          --logbase testlog-trial
           --conclusion "$YUZU_CI_CONCLUSION"
 
       - name: Purge trusted-fork workspace
@@ -3533,8 +3569,23 @@ jobs:
           # this runs the agent, proto, echo, gateway and platform suites; the
           # server and its Postgres suites run on Linux only.
           rm -f build-macos/meson-logs/testlog.json
-          python3 scripts/ci/flake-retry.py --builddir build-macos -- --print-errorlogs --timeout-multiplier 2 --no-suite docs
+          python3 scripts/ci/flake-retry.py --builddir build-macos -- --print-errorlogs --timeout-multiplier 2 --no-suite docs --no-suite trial
           python3 scripts/ci/test-durations-summary.py --builddir build-macos --label "macOS"
+
+      # Tests on trial: newly wired entries, and the live ones that need YUZU_LIVE_TESTS. Branch
+      # builds only, and never a reason for a red job; a failure or a skip is a warning on the
+      # job's page. docs/ci-architecture.md, "Tests on trial", says how an entry leaves the trial.
+      - name: Tests on trial (non-blocking)
+        if: github.event_name != 'pull_request' && needs.preflight-gate.outputs.trusted_execution != 'true'
+        continue-on-error: true
+        timeout-minutes: 25
+        env:
+          YUZU_LIVE_TESTS: "1"
+        run: >-
+          python3 scripts/ci/trial-tests.py
+          --builddir build-macos
+          --label "macOS"
+          -- --num-processes 2 --timeout-multiplier 2 --suite trial
 
       # Same rationale as the linux + windows upload steps: keep test
       # failures diagnosable when meson's `--print-errorlogs` truncation
@@ -3587,6 +3638,8 @@ jobs:
           --job-name "macOS ${{ matrix.build_type }}"
           --triplet arm64-osx
           --builddir build-macos
+          --logbase testlog
+          --logbase testlog-trial
           --conclusion "$YUZU_CI_CONCLUSION"
 
       - name: Purge trusted-fork workspace

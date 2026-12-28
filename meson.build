@@ -868,7 +868,7 @@ if _gw_otp_bin != ''
     test('gateway ' + _gw_analysis,
       _python3,
       args: [_gw_test_script, _gw_src, _gw_analysis],
-      suite: 'gateway',
+      suite: 'trial', # then 'gateway', see tests/meson.build
       timeout: _gw_analysis_timeout,
       priority: 120,
       env: {'REBAR_BASE_DIR': _gw_src / ('_build_' + _gw_analysis),

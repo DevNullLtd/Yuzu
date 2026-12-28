@@ -520,7 +520,7 @@ class WorkflowWiringTests(unittest.TestCase):
             if "python scripts/ci/assert-suite-cover.py" in step
         ]
         expected = (
-            ({"agent", "platform", "proto", "echo", "gateway"}, {"docs"}),
+            ({"agent", "platform", "proto", "echo", "gateway"}, {"docs", "trial"}),
         )
         self.assertEqual(len(expected), len(steps))
         for step, (selected, excluded) in zip(steps, expected):
@@ -854,7 +854,7 @@ class WorkflowWiringTests(unittest.TestCase):
         build dir. Every flake-retry invocation there must carry --no-rebuild
         (one serial meson-test-prereq build precedes them) and its own
         --logbase, each summary must read the logbase of the invocation it
-        follows, and the telemetry import must name exactly those logbases."""
+        follows, and the telemetry import must name exactly those logbases and the trial step's."""
         job = self.job("ci.yml", "linux")
         self.assertIn("meson-test-prereq", job)
         runs = re.findall(r"flake-retry\.py --builddir \S+ -- (.*)", job)
@@ -875,7 +875,7 @@ class WorkflowWiringTests(unittest.TestCase):
         )
         self.assertEqual(bases[:3], summary_bases)
         self.assertEqual(
-            sorted(set(bases)), sorted(re.findall(r"^\s*--logbase (\S+)\s*$", job, re.M))
+            sorted({*bases, "testlog-trial"}), sorted(re.findall(r"^\s*--logbase (\S+)\s*$", job, re.M))
         )
 
     def test_every_catch2_entry_carries_durations(self) -> None:

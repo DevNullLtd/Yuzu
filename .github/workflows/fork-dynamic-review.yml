@@ -107,7 +107,7 @@ jobs:
         run: meson compile -C build-linux
 
       - name: Test
-        run: meson test -C build-linux --print-errorlogs
+        run: meson test -C build-linux --no-suite trial --print-errorlogs
 
   # #4471 (adversarial-review round, CDX-4471-01/kimi P1): this workflow
   # executes UNREVIEWED fork code before a maintainer has approved the SHA,

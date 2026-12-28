@@ -263,7 +263,7 @@ jobs:
           set -o pipefail
           # --timeout-multiplier 2: same rationale as nightly.yml — the #2092
           # server shards carry 600s budgets sized for uninstrumented runs.
-          meson test -C build-linux-asan --timeout-multiplier 2 --print-errorlogs --no-stdsplit \
+          meson test -C build-linux-asan --no-suite trial --timeout-multiplier 2 --print-errorlogs --no-stdsplit \
               2>&1 | tee sanitizer-asan.log
 
       - name: ccache stats
@@ -436,7 +436,7 @@ jobs:
           set -o pipefail
           # --timeout-multiplier 2: same rationale as nightly.yml — the #2092
           # server shards carry 600s budgets sized for uninstrumented runs.
-          meson test -C build-linux-tsan --timeout-multiplier 2 --print-errorlogs --no-stdsplit \
+          meson test -C build-linux-tsan --no-suite trial --timeout-multiplier 2 --print-errorlogs --no-stdsplit \
               2>&1 | tee sanitizer-tsan.log
 
       - name: ccache stats

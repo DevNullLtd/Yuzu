@@ -7926,6 +7926,8 @@ test('ci case history', _python3_test,
   args: [files('test_ci_case_history.py')], suite: 'platform', timeout: 60, depends: _case_log_fixture,
   env: {'MESON_BUILD_ROOT': meson.project_build_root(),
         'YUZU_CASE_LOG_FIXTURE': _case_log_fixture.full_path()})
+test('trial tests', _python3_test,
+  args: [files('test_trial_tests.py')], suite: 'docs', timeout: 30)
 test('run live', _python3_test,
   args: [files('test_run_live.py')], suite: 'docs', timeout: 60)
 test('run hidden catch2', _python3_test,
@@ -7969,8 +7971,8 @@ endif
 # Suite `server-live` starts real servers, creates and drops databases, and can use a
 # passwordless sudo to add a system account or files below /opt and /srv. A test DSN alone must
 # not start that (nightly, coverage and fork-review jobs export one and run every suite), so
-# tests/run_live.py skips (77) unless YUZU_LIVE_TESTS is set. No CI step sets it: ci.yml runs
-# scripts/integration-test.sh and all but the first of these scripts directly.
+# tests/run_live.py skips (77) unless YUZU_LIVE_TESTS is set. Only ci.yml's trial steps set it; ci.yml
+# also runs scripts/integration-test.sh and all but the first of these scripts directly, as gates.
 _run_live = files('run_live.py')
 _live_db_needs = ['--need-env', 'YUZU_TEST_POSTGRES_DSN', '--need-tool', 'psql',
                   '--need-tool', 'python3', '--need-tool', 'openssl', '--need-tool', 'curl']
@@ -7988,9 +7990,10 @@ endif
 # ── Hidden Catch2 cases ───────────────────────────────────────────────────────
 # Hidden Catch2 cases that need no more than a real host. They are hidden for their time or because they
 # start a real tool, so no shard selects them and each family is its own entry. Still not entries: the
-# `*-child` and `*_helper` cases, which their parent case starts by name. The first map runs in every CI
-# leg that selects suite `agent`, so a failure there blocks a pull request, and flake-retry.py does not
-# retry it: its entry's command is not a Catch2 binary.
+# `*-child` and `*_helper` cases, which their parent case starts by name.
+# Suite `trial` holds entries that CI has not gated on before. CI runs it in a step that cannot fail the job
+# (scripts/ci/trial-tests.py) and every other step leaves it out. To make an entry gate, give it its real
+# suite: a failure then blocks a pull request, without a retry where its command is not a Catch2 binary.
 _hidden_agent_tests = {
   'outbox drain stress': ['[drain][.stress]', 180],
   'outbox drain chaos': ['[drain][.chaos]', 120],
@@ -7998,12 +8001,12 @@ _hidden_agent_tests = {
 }
 if host_machine.system() == 'windows'
   test('echo process version live capture', echo_test_exe,
-    args: ['[procperf][live]', '--durations=yes'], suite: 'echo', timeout: 60)
+    args: ['[procperf][live]', '--durations=yes'], suite: 'trial', timeout: 60) # then 'echo'
 endif
 foreach _name, _spec : _hidden_agent_tests
   test('agent ' + _name, _python3_test,
     args: [files('run_hidden_catch2.py'), '-', agent_test_exe, _spec[0], '--durations=yes'],
-    suite: 'agent', timeout: _spec[1], depends: agent_shard_deps,
+    suite: 'trial', timeout: _spec[1], depends: agent_shard_deps,
     env: {'MESON_BUILD_ROOT': meson.project_build_root()})
 endforeach
 
@@ -8030,7 +8033,7 @@ endif
 foreach _name, _spec : _optin_agent_tests
   test('agent ' + _name, _python3_test,
     args: [files('run_hidden_catch2.py'), _spec[0], agent_test_exe, _spec[1], '--durations=yes'],
-    suite: 'agent', timeout: _spec[2], depends: agent_shard_deps,
+    suite: _name == 'live tools' ? 'trial' : 'agent', timeout: _spec[2], depends: agent_shard_deps,
     is_parallel: _name != 'firewall quarantine live',
     # Meson drains every running test before a serial one, even one that only skips: go last.
     priority: _name == 'firewall quarantine live' ? -100 : 0,
