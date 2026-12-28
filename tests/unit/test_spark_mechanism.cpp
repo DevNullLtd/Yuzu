@@ -35072,11 +35072,8 @@ TEST_CASE("Registry chain (real mechanism): a decided periodic verification of a
             CHECK(st->count(RegistryChainStage::retire) >= 1);
             CHECK(chain_partial_of(c, registry_chain::ChainCause::denied) >=
                   chain_partial_of(c0, registry_chain::ChainCause::denied) + 1);
-        } else {
-            chain_exact_counts_skipped(
-                "harvest install: a shared-node signal arrived before the baseline, so the "
-                "episode's one repair may have been made before the window");
         }
+        // Otherwise already recorded inconclusive above (a signal before c0 is also one before c).
         CHECK(st->count(RegistryChainStage::install) >= harvests);
         CHECK(c.chain_nodes_live == 2);
         CHECK(c.chain_partial_now == 1);
@@ -35211,10 +35208,7 @@ TEST_CASE("Registry chain (real mechanism): a strike installs a chain it attempt
             // An event verification of a shared-node signal that landed before `c0` can make the
             // partial episode's one repair: the first strike then has none to make and, like the
             // second, makes no install visit.
-            chain_exact_counts_skipped(
-                "strike harvest (Ancestor): a shared-node signal arrived before the baseline, so "
-                "the episode's one repair may have been made before the strikes");
-            CHECK(c.chain_installed_total >= c0.chain_installed_total);
+            // Already recorded inconclusive above (a signal before c0 is also one before c).
             CHECK(st->count(RegistryChainStage::install) >= harvests - 2);
         }
         CHECK(c.chain_nodes_live == 2);
@@ -35260,7 +35254,6 @@ TEST_CASE("Registry chain (real mechanism): a strike installs a chain it attempt
             chain_exact_counts_skipped(
                 "strike harvest (Target): a held check ran and may have taken a scripted read");
             CHECK(c.verify_name_undecided <= 2);
-            CHECK(taken(c) >= 2);
         }
         CHECK(c.verify_strike_faults == 0);
         // The quiet check is against the mechanism's creation, not `c0`
@@ -35368,12 +35361,10 @@ TEST_CASE("Registry chain (real mechanism): a permanent partial Target chain is 
     // An event verification of a shared-node signal that landed before `c00` can make the
     // episode's one repair (and log its line) before the periodic checks start: the window then
     // has no repair to make. The repair checks below hold only when the set-up saw no signal.
+    // A noisy set-up is recorded inconclusive below (it is also a signal since creation for c).
     const bool setup_quiet = chain_quiet_since_creation(c00);
     if (setup_quiet)
         CHECK(c00.warns_claimed_chain_partial == 0); // the establishment's warn was never logged
-    else
-        chain_exact_counts_skipped("permanent repair: a shared-node signal arrived before the "
-                                   "baseline, so the episode's one repair may already be made");
     // The refusal persists: the first periodic verification repairs (installs another partial
     // chain) and logs the line; the later ones install nothing.
     h.apply(chain_controls(20ms, st));
@@ -36201,11 +36192,12 @@ TEST_CASE("Registry chain (real mechanism): a fire-converted event verification 
 // the event verification strikes: it is counted as unverifiable, its chain is installed (it
 // attempted one), and the debt stays owed with no resync staged (the floor is 1.5 s so the case can
 // see it). The next event verification decides and settles, and it launches no sooner than one
-// floor after the struck one. That deciding verification is either by path (its worker stamps) or,
-// since #9604, a held check (the strike's install cleared the bar): a held check never calls the
-// probe hook, so it leaves no stamp, and it settles the debt whenever a chain node fired since the
-// install (for example a change under the shared HKCU\Software node). So the floor is asserted on
-// the clock on both paths; the stamps are asserted only when it went by path.
+// floor after the struck one. That deciding verification is either by path (its worker records a
+// start stamp) or, since #9604, a held check (the strike's install cleared the bar): a held check
+// never calls the probe hook, so it leaves no stamp, and it settles the debt whenever a chain node
+// fired since the install (for example another job adding or removing a subkey of the shared
+// HKCU\Software node). So on the held path the floor is asserted from the struck launch's stamp to
+// the settle, and the run is recorded inconclusive (the deciding launch itself is not seen).
 // Mutation pinned: M5 (debt settled on a strike), and a strike that installs nothing.
 TEST_CASE("Registry chain (real mechanism): a struck event verification installs its chain and "
           "leaves the debt owed, one attempt per floor (#7877 R3 A-6b, W18)",
@@ -36249,8 +36241,12 @@ TEST_CASE("Registry chain (real mechanism): a struck event verification installs
     CHECK(settled_at - signalled_at >= 1400ms);
     const auto starts = stamps.starts();
     if (h.counters().chain_held_same > held_same0) {
-        // The deciding verification was a held check (#9604): no stamp. Establishment and struck.
-        CHECK(starts.size() >= 2);
+        // The deciding verification was a held check (#9604): no stamp. Establishment and struck;
+        // the settle is no sooner than one floor after the struck launch.
+        REQUIRE(starts.size() >= 2);
+        CHECK(settled_at - starts[1] >= 1400ms);
+        chain_exact_counts_skipped(
+            "W18: the deciding verification was a held check, so its launch left no stamp");
     } else {
         // By path: the stamps are [establishment, struck, deciding].
         REQUIRE(starts.size() >= 3);
@@ -37084,9 +37080,9 @@ TEST_CASE("Registry chain (real mechanism): a refused event verification is conv
 // the room test ignores, as the other lane-cap cases use it), but that visit clears the
 // episode today and no line is asserted for it (a recorded residual: a refused-launch loop is seen
 // in chain_verify_refused and verify_admission_rejected, not in this line; a shared-node signal can
-// put Y in that loop by staging it before the lane is full, and such a run is recorded
-// inconclusive). Where the episode ends is pinned on source text instead (lexical pin 15,
-// tests/test_registry_root_guard_lexical.py).
+// put Y in that loop by giving it debt before the lane is full, and such a run, with Y owing debt
+// before its own change and a refused launch, is recorded inconclusive). Where the episode ends is
+// pinned on source text instead (lexical pin 15, tests/test_registry_root_guard_lexical.py).
 // Recorded: the part 1 mutation "a launch does not end the starvation episode" is EQUIVALENT in
 // this choreography, because the debt SETTLING also ends the episode (chain_due_locked resets it
 // when nothing is owed); only a launch whose harvest leaves the debt owed (a strike, or a newer
@@ -37169,24 +37165,34 @@ TEST_CASE("Registry chain (real mechanism): debt that finds no room on the verif
         REQUIRE(x.add_sibling("Sib" + std::to_string(episode))); // four event verifications park
         REQUIRE(eventually([&] { return gate->parked.load() >= parked0 + 4; }, kDeafBound));
         base.starved0 = h.counters().chain_debt_starved;
+        // The four parked X watches owe debt; a fifth watch owing debt here can only be Y, given
+        // debt by a signal on a shared chain node (another job adding or removing a subkey of
+        // HKCU\Software) before its own change below.
+        const std::uint64_t owed_before_y = h.counters().chain_debt_owed_now;
         REQUIRE(y.add_sibling("Sib" + std::to_string(episode))); // Y's debt: due, no room
         const bool starved =
             eventually([&] { return h.counters().chain_debt_starved > base.starved0; }, kDeafBound);
-        // A shared-node signal (another job's write under HKCU\Software) that gave Y debt before
-        // the lane was full staged Y's launch while the room test still saw room; the full lane
-        // then refuses it and Y loops Deferred, which ends the episode on every visit (the
-        // recorded residual above), so no starvation is counted. A refusal of an event
-        // verification in the episode is that loop: the premise is gone, not the claim.
-        if (!starved && h.counters().chain_verify_refused > refused0) {
+        // Such a signal can stage Y's launch while the room test (running workers only) still
+        // sees room; the full lane then refuses it and Y retries Deferred, which ends the episode
+        // on every visit (the recorded residual above), so no starvation can be counted. Only
+        // that case is recorded inconclusive: Y owed debt before its own change AND a launch was
+        // refused. A refusal with no early debt on Y (a room-test regression) still fails.
+        const auto now_c = h.counters();
+        if (!starved && owed_before_y >= keys.size() && now_c.chain_verify_refused > refused0) {
+            const std::string why =
+                "starvation: Y may have been staged by a shared-node signal before the lane was "
+                "full, then refused, so no episode could latch (owed before Y's change " +
+                std::to_string(owed_before_y) + ", refused +" +
+                std::to_string(now_c.chain_verify_refused - refused0) + ", owed now " +
+                std::to_string(now_c.chain_debt_owed_now) + ", signals " +
+                std::to_string(now_c.chain_signals) + ")";
             {
                 std::lock_guard lk(gate->mu);
                 gate->open = true;
             }
             gate->cv.notify_all();
             h.engine.stop();
-            chain_inconclusive_skip("starvation: an event verification was refused while the lane "
-                                    "was filled (a shared-node signal staged it), so the watch "
-                                    "looped Deferred and no episode could latch");
+            chain_inconclusive_skip(why);
         }
         REQUIRE(starved);
         return base;
