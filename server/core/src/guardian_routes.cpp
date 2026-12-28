@@ -24,6 +24,7 @@
 #include "guardian_push_builder.hpp"  // guardian_guard_supported_on_platform / platform_display_name / os_target_matches
 #include "guardian_rule_spec.hpp"
 #include "mcp_jsonrpc.hpp" // mcp::json_exceeds_depth / kMcpMaxJsonDepth: shared #2437 depth guard
+#include "rest_admin_session_denials.hpp" // is_mcp_tier_session / mcp_token_denial_audit_detail
 #include "rest_audit.hpp" // detail::emit_behavioral_audit — audit-before-mutate, fail closed (ADR-0033 §9)
 #include "rest_a4_envelope_http.hpp" // detail::a4_denial — mints/reuses X-Correlation-Id so
                                      // header and body always agree
@@ -1686,23 +1687,41 @@ bool request_acknowledges_empty_rule_set(const httplib::Request& req) {
 // What a Baseline button adds to its confirmation text, and the query that carries the
 // acknowledgement, when the operation will need one. The text is appended to the button's usual
 // confirmation, which it leaves as it was (the Baseline buttons and the page quote it in an HTML
-// attribute and a single-quoted script string, so it holds no quote of either kind).
+// attribute and a single-quoted script string, so it holds no quote of either kind, no
+// apostrophe, no backslash and no line break; a unit test pins that on the rendered buttons).
 constexpr const char* kAckQuery = "?acknowledge_empty_rule_set=true";
 constexpr const char* kDeployAckConfirm =
-    " None of this Baseline's Guards can be armed by an agent (it has no members, they are all "
+    " No Guard in this Baseline can be armed by an agent (it has no members, they are all "
     "disabled, or they have no usable spec), so deploying it adds nothing and removes whatever "
     "it delivered before. Confirming acknowledges this.";
 constexpr const char* kDeleteAckConfirm =
     " This Baseline is deployed: confirming also acknowledges that every Guard only this "
     "Baseline delivers stops being enforced on all in-scope agents.";
 
+// Whether a Baseline's deploy button carries the acknowledgement: the Guard rows were read (a
+// read that failed leaves the button without it, and the operation decides and refuses with its
+// own message) and none of the Baseline's members is a Guard an agent can arm. A successful read of
+// an empty Guard store counts: it is a read, and the operation then needs the acknowledgement. The
+// Baseline list and the Baseline page both decide through this one function.
+bool baseline_deploy_needs_ack(
+    bool guard_rows_read, const std::vector<std::string>& members,
+    const std::unordered_map<std::string, GuaranteedStateRuleRow>& rule_by_id) {
+    if (!guard_rows_read)
+        return false;
+    for (const auto& m : members)
+        if (const auto it = rule_by_id.find(m);
+            it != rule_by_id.end() && guardian::baseline_member_is_armable(it->second))
+            return false;
+    return true;
+}
+
 // A deploy or a delete the shared operation refused for want of the acknowledgement (400), or
-// because the Baseline changed after the operation read it (409). The buttons that send the
-// request are htmx (a swap that drops the body) or a fetch that shows a failed request's short
-// body as a toast, so the answer is a short plain-text message with the same text as a toast
-// trigger. Nothing was changed.
-void refuse_lifecycle_unacknowledged(httplib::Response& res, const std::string& message,
-                                     int status = 400) {
+// because the Baseline changed after the operation read it (409), or for the dashboard's own
+// MCP-tier refusal (403). The buttons that send the request are htmx (a swap that drops the body)
+// or a fetch that shows a failed request's short body as a toast, so the answer is a short
+// plain-text message with the same text as a toast trigger. Nothing was changed.
+void refuse_missing_acknowledgement(httplib::Response& res, const std::string& message,
+                                    int status = 400) {
     res.status = status;
     nlohmann::json toast;
     toast["showToast"] = {{"message", message}, {"level", "warning"}};
@@ -1721,16 +1740,16 @@ bool GuardianRoutes::deny_mcp_tier_baseline_lifecycle_(const httplib::Request& r
     const auto session = auth_fn_(req, res);
     if (!session)
         return true; // auth_fn_ already wrote 401/redirect; caller returns.
-    if (session->mcp_tier.empty())
+    if (!detail::is_mcp_tier_session(*session))
         return false;
     // The `denied` row first (a lost row is carried by Sec-Audit-Failed; the refusal stands, it
     // commits no mutation), then the toast the dashboard's other refusals use. Nothing has been
     // read from the Baseline store and nothing is pushed.
     (void)detail::emit_behavioral_audit(audit_fn_, req, res, audit_action, "denied",
                                         "GuaranteedState", target_id,
-                                        "MCP token blocked from dashboard route (mcp_tier='" +
-                                            session->mcp_tier + "')");
-    refuse_lifecycle_unacknowledged(
+                                        detail::mcp_token_denial_audit_detail("dashboard",
+                                                                              session->mcp_tier));
+    refuse_missing_acknowledgement(
         res, std::string("MCP tokens cannot ") + verb + " a Guardian Baseline from the dashboard; "
                  "use the MCP tool " + mcp_tool + " instead",
         403);
@@ -1866,7 +1885,7 @@ void GuardianRoutes::deploy_baseline(const httplib::Request& req, httplib::Respo
             "empty rule set not acknowledged rules=" + std::to_string(op.rules_total) +
                 " members=" + std::to_string(op.member_count) +
                 " effective=" + std::to_string(op.effective_rules));
-        refuse_lifecycle_unacknowledged(
+        refuse_missing_acknowledgement(
             res, "Deploy refused: none of this Baseline's Guards can be armed by an agent. "
                  "Reload the page, then confirm the deploy again.");
         return;
@@ -1876,7 +1895,7 @@ void GuardianRoutes::deploy_baseline(const httplib::Request& req, httplib::Respo
         (void)detail::emit_behavioral_audit(audit_fn_, req, res, "guaranteed_state.baseline.deploy",
                                             "denied", "GuaranteedState", baseline_id,
                                             "baseline changed since it was read");
-        refuse_lifecycle_unacknowledged(
+        refuse_missing_acknowledgement(
             res, "Deploy refused: the Baseline changed while the deploy was being prepared. "
                  "Nothing was deployed. Reload the page, review the Baseline, then deploy again.",
             409);
@@ -2089,7 +2108,7 @@ void GuardianRoutes::delete_baseline_action(const httplib::Request& req, httplib
         (void)detail::emit_behavioral_audit(audit_fn_, req, res, "guaranteed_state.baseline.delete",
                                             "denied", "GuaranteedState", baseline_id,
                                             "deployed baseline delete not acknowledged");
-        refuse_lifecycle_unacknowledged(
+        refuse_missing_acknowledgement(
             res, "Delete refused: the Baseline is deployed. Reload the page, then confirm the "
                  "delete again.");
         return;
@@ -2097,7 +2116,7 @@ void GuardianRoutes::delete_baseline_action(const httplib::Request& req, httplib
         (void)detail::emit_behavioral_audit(audit_fn_, req, res, "guaranteed_state.baseline.delete",
                                             "denied", "GuaranteedState", baseline_id,
                                             "baseline changed since it was read");
-        refuse_lifecycle_unacknowledged(
+        refuse_missing_acknowledgement(
             res, "Delete refused: the Baseline changed while the delete was being prepared. "
                  "Nothing was deleted. Reload the page, review the Baseline, then delete again.",
             409);
@@ -2234,21 +2253,18 @@ std::string GuardianRoutes::render_baselines_fragment() const {
                 rule_rows.emplace(id, std::move(r));
             }
             rule_rows_ok = true;
+        } else {
+            spdlog::warn("guardian baseline list: the Guard rows could not be read ({}); the "
+                         "deploy buttons carry no acknowledgement",
+                         ::yuzu::log_key_token(listed.error()));
         }
 
     std::string html;
     for (const auto& b : baselines) {
         const bool deployed = b.lifecycle == kBaselineDeployed;
         const auto live_members = baseline_store_->get_members(b.baseline_id); // ORDER BY rule_id
-        bool deploy_needs_ack = false;
-        if (rule_rows_ok) {
-            std::size_t armable = 0;
-            for (const auto& m : live_members)
-                if (const auto it = rule_rows.find(m);
-                    it != rule_rows.end() && guardian::baseline_member_is_armable(it->second))
-                    ++armable;
-            deploy_needs_ack = armable == 0;
-        }
+        const bool deploy_needs_ack =
+            baseline_deploy_needs_ack(rule_rows_ok, live_members, rule_rows);
         const auto assign = baseline_store_->get_assignment(b.baseline_id);
         const auto summary = build_baseline_summary(
             baseline_record_from_store(b), live_members,
@@ -2365,14 +2381,22 @@ std::string GuardianRoutes::render_baseline_page_fragment(const std::string& bas
 
     // One list_rules() into a rid->row map (reused for enforcement_mode + os_target +
     // the member labels below) so the page does not issue a get_rule() per member.
-    // .value_or({}) (ADR-0038): a degrade renders this baseline page with unresolved
-    // member labels (falls back to rule_id below), never a hard failure of the page.
+    // A degraded read (ADR-0038) renders this baseline page with unresolved member labels
+    // (falls back to rule_id below), never a hard failure of the page, and is logged.
     std::unordered_map<std::string, GuaranteedStateRuleRow> rule_by_id;
-    if (store_ && store_->is_open())
-        for (auto& r : store_->list_rules().value_or(std::vector<GuaranteedStateRuleRow>{})) {
-            const std::string id = r.rule_id;
-            rule_by_id.emplace(id, std::move(r));
+    bool guard_rows_read = false;
+    if (store_ && store_->is_open()) {
+        if (auto listed = store_->list_rules()) {
+            for (auto& r : *listed) {
+                const std::string id = r.rule_id;
+                rule_by_id.emplace(id, std::move(r));
+            }
+            guard_rows_read = true;
+        } else {
+            spdlog::warn("guardian baseline page: the Guard rows could not be read ({})",
+                         ::yuzu::log_key_token(listed.error()));
         }
+    }
     // Rules delivered by at least one DEPLOYED Baseline — the not-implemented count is
     // gated on this (the same deployment gate as the fleet census), so a draft member
     // never inflates the chip and this page can never disagree with the By-Baseline row.
@@ -2442,17 +2466,10 @@ std::string GuardianRoutes::render_baseline_page_fragment(const std::string& bas
     // 'unsafe-eval' and htmx compiles hx-on handlers with new Function. A deploy of a Baseline
     // with no member an agent can arm, and the delete of a deployed Baseline, carry the
     // acknowledgement in the URL together with confirmation text that says what it acknowledges.
-    // `rule_by_id` is empty when the Guard rows could not be read, and then the deploy button
-    // carries no acknowledgement (the operation decides and refuses with its own message).
-    bool deploy_needs_ack = false;
-    if (store_ && store_->is_open() && !rule_by_id.empty()) {
-        std::size_t armable = 0;
-        for (const auto& mid : members)
-            if (const auto it = rule_by_id.find(mid);
-                it != rule_by_id.end() && guardian::baseline_member_is_armable(it->second))
-                ++armable;
-        deploy_needs_ack = armable == 0;
-    }
+    // The deploy button carries the acknowledgement by the same rule as the list's button
+    // (`baseline_deploy_needs_ack`): when the Guard rows could not be read it carries none, and the
+    // operation decides and refuses with its own message.
+    const bool deploy_needs_ack = baseline_deploy_needs_ack(guard_rows_read, members, rule_by_id);
     h += "</div></div><div class=\"gp-actions\">"
          "<button class=\"gp-btn accent\" onclick=\"gpAction('POST','/fragments/guardian/baseline/" + bid +
          "/deploy" + std::string(deploy_needs_ack ? kAckQuery : "") + "',{confirm:'" +

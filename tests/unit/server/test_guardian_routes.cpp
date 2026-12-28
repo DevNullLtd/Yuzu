@@ -4570,16 +4570,17 @@ TEST_CASE("baseline delete (fragment): a refused row delete is a failure row and
     CHECK(generation(h) == gen_before);
 }
 
-TEST_CASE("baseline delete (fragment): the caller is not resolved a second time",
+TEST_CASE("baseline delete (fragment): the caller is resolved for the MCP-tier check and no more",
           "[pg][guardian_routes][baseline][delete][characterization]") {
-    // As it stands: unlike create, update and deploy, delete reads no session in the handler, so a
-    // credential that stops resolving after the mutation guard does not stop it.
+    // As it stands: the delete handler reads no session of its own. The mutation guard resolves the
+    // caller once and the MCP-tier check once; a credential that stops resolving after those two
+    // does not stop the delete, and a third look-up never happens.
     Harness h;
     h.seed_baseline("bl1", "BL1", {});
-    h.auth_live_calls = 1;
+    h.auth_live_calls = 2;
     auto res = post_form(h, "/fragments/guardian/baseline/bl1/delete");
     REQUIRE(res != nullptr);
-    CHECK(h.auth_calls == 1);
+    CHECK(h.auth_calls == 2);
     CHECK(res->get_header_value("HX-Trigger") == kDeletedToast);
     CHECK_FALSE(h.baselines->get_baseline("bl1").has_value());
     CHECK(h.audit_log.size() == 1);
@@ -4812,7 +4813,7 @@ TEST_CASE("baseline buttons carry the acknowledgement only where the action will
         CHECK(tag.find("hx-confirm=\"Deploy this Baseline? This changes what every in-scope agent "
                        "enforces: the fleet enforces the union of all deployed Baselines.") !=
               std::string::npos);
-        CHECK(tag.find("None of this Baseline's Guards can be armed by an agent") !=
+        CHECK(tag.find("No Guard in this Baseline can be armed by an agent") !=
               std::string::npos);
         CHECK(tag.find("Confirming acknowledges this.") != std::string::npos);
     }
@@ -4847,6 +4848,109 @@ TEST_CASE("baseline buttons carry the acknowledgement only where the action will
           std::string::npos);
 }
 
+TEST_CASE("baseline confirmation texts carry no character that breaks the button that quotes them",
+          "[pg][guardian_routes][baseline][confirm][interlock]") {
+    // The list buttons quote the text in an HTML attribute (double quotes) and the page buttons in a
+    // single-quoted script string; a quote, backslash or line break in it breaks the button.
+    Harness h;
+    h.seed_baseline("emptybl", "EmptyBl", {});
+    REQUIRE(post_form(h, std::string("/fragments/guardian/baseline/emptybl/deploy") +
+                             kAckQueryForTest) != nullptr);
+    const auto forbidden = [](const std::string& t) {
+        return t.find_first_of("'\"\\\n\r") != std::string::npos;
+    };
+
+    // Re-deploying a deployed Baseline that arms nothing carries both the deploy and the delete text.
+    const auto list = h.sink.Get(kBaselinesPath);
+    REQUIRE(list != nullptr);
+    const auto at = list->body.find("hx-confirm=\"");
+    REQUIRE(at != std::string::npos);
+    const auto start = at + std::string("hx-confirm=\"").size();
+    const auto stop = list->body.find("\">", start);
+    REQUIRE(stop != std::string::npos);
+    const auto list_text = list->body.substr(start, stop - start);
+    CHECK(list_text.find("Confirming acknowledges this.") != std::string::npos);
+    CHECK_FALSE(forbidden(list_text));
+
+    auto page = h.sink.Get("/fragments/guardian/baseline/emptybl/page");
+    REQUIRE(page != nullptr);
+    std::size_t from = 0;
+    int seen = 0;
+    for (;;) {
+        const auto c = page->body.find("{confirm:'", from);
+        if (c == std::string::npos)
+            break;
+        const auto begin = c + std::string("{confirm:'").size();
+        // The script string ends at the first apostrophe: it must be the one the page wrote.
+        const auto end = page->body.find('\'', begin);
+        REQUIRE(end != std::string::npos);
+        const auto text = page->body.substr(begin, end - begin);
+        INFO(text);
+        CHECK_FALSE(forbidden(text));
+        const auto after = page->body.substr(end, 16);
+        CHECK((after.starts_with("'})") || after.starts_with("',go:'/guardian'")));
+        ++seen;
+        from = end;
+    }
+    CHECK(seen == 2);
+    CHECK(page->body.find("Confirming acknowledges this.") != std::string::npos);
+    CHECK(page->body.find("stops being enforced on all in-scope agents.'") != std::string::npos);
+}
+
+TEST_CASE("baseline page deploy button carries the acknowledgement when the Guard store holds no rule",
+          "[pg][guardian_routes][baseline][confirm][interlock]") {
+    // The list and the page decide from the same fact: the Guard rows were read. A successful read
+    // of an empty store is a read, so a Baseline with no armable member needs the acknowledgement.
+    Harness h;
+    h.seed_baseline("emptybl", "EmptyBl", {});
+
+    auto list = h.sink.Get(kBaselinesPath);
+    REQUIRE(list != nullptr);
+    CHECK(list->body.find("/deploy?acknowledge_empty_rule_set=true\" hx-swap=\"none\"") !=
+          std::string::npos);
+    auto page = h.sink.Get("/fragments/guardian/baseline/emptybl/page");
+    REQUIRE(page != nullptr);
+    CHECK(page->body.find("/deploy?acknowledge_empty_rule_set=true',{confirm:'Deploy this "
+                          "Baseline?") != std::string::npos);
+    CHECK(page->body.find("Confirming acknowledges this.") != std::string::npos);
+
+    // The request the page button sends is accepted.
+    auto sent = post_form(h, std::string("/fragments/guardian/baseline/emptybl/deploy") +
+                                 kAckQueryForTest);
+    REQUIRE(sent != nullptr);
+    CHECK(sent->status == 200);
+    CHECK(h.baselines->get_baseline("emptybl")->lifecycle == kBaselineDeployed);
+}
+
+TEST_CASE("baseline buttons carry no acknowledgement when the Guard rows cannot be read",
+          "[pg][guardian_routes][baseline][confirm][degraded]") {
+    // A degraded Guard read decides nothing: the list and the page both leave the button as it was
+    // and the operation answers with its own message.
+    Harness h;
+    h.seed_rule(armable_rule("live", "Live"));
+    h.seed_baseline("emptybl", "EmptyBl", {});
+    {
+        yuzu::server::pg::PgConn conn{PQconnectdb(h.gs_db_pg->dsn().c_str())};
+        REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
+        yuzu::server::pg::PgResult d{
+            PQexec(conn.get(), "DROP TABLE guaranteed_state_store.guaranteed_state_rules CASCADE")};
+        REQUIRE(d.ok());
+    }
+
+    auto list = h.sink.Get(kBaselinesPath);
+    REQUIRE(list != nullptr);
+    CHECK(list->body.find("/fragments/guardian/baseline/emptybl/deploy\" hx-swap=\"none\"") !=
+          std::string::npos);
+    CHECK(list->body.find("acknowledge_empty_rule_set") == std::string::npos);
+    CHECK(list->body.find("Confirming acknowledges") == std::string::npos);
+
+    auto page = h.sink.Get("/fragments/guardian/baseline/emptybl/page");
+    REQUIRE(page != nullptr);
+    CHECK(page->body.find("/deploy',{confirm:'Deploy this Baseline?") != std::string::npos);
+    CHECK(page->body.find("acknowledge_empty_rule_set") == std::string::npos);
+    CHECK(page->body.find("Confirming acknowledges") == std::string::npos);
+}
+
 TEST_CASE("baseline deploy (fragment): a Baseline that changes after the read is refused whole",
           "[pg][guardian_routes][baseline][deploy][precondition]") {
     // The dashboard sends no If-Match, and the write still compares the version token of the row the
@@ -4857,9 +4961,10 @@ TEST_CASE("baseline deploy (fragment): a Baseline that changes after the read is
     h.seed_rule(armable_rule("g2", "GuardTwo"));
     h.seed_baseline("bl1", "BL1", {"g1"});
     const auto gen_before = generation(h);
-    // The handler resolves the caller after its reads and before the write: change the Baseline there.
+    // The mutation guard and the MCP-tier check resolve the caller first; the handler resolves it a
+    // third time, after its reads and before the write: change the Baseline there.
     h.on_auth_call = [&](int n) {
-        if (n == 2)
+        if (n == 3)
             REQUIRE(h.baselines->set_members("bl1", {"g1", "g2"}).has_value());
     };
 
