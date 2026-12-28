@@ -114,68 +114,78 @@ using binary_header::load;
     return name;
 }
 
+/// Checks and decodes the record at `off` into `rec` (both versions), and returns its RecordLength.
+/// Refuses:
+///   a record running past the buffer                                truncated
+///   RecordLength under 8, not a multiple of 8, or under the header
+///     of its version; a name offset inside the header or a name
+///     running past RecordLength; an odd name length; a name over
+///     max_name_units                                                malformed
+///   a major version other than 2 or 3                               unsupported_version
+[[nodiscard]] inline std::expected<std::uint32_t, UsnParseError>
+decode_usn_record(std::string_view b, std::size_t off, const Limits& limits, UsnRecord& rec) {
+    constexpr auto le = std::endian::little;
+    const auto len = load<std::uint32_t>(b, off + kUsnLengthOffset, le);
+    if (!len)
+        return std::unexpected(UsnParseError::truncated);
+    if (*len < 8 || *len % 8 != 0)
+        return std::unexpected(UsnParseError::malformed);
+    if (*len > b.size() - off)
+        return std::unexpected(UsnParseError::truncated);
+    const auto major = *load<std::uint16_t>(b, off + kUsnMajorOffset, le); // len >= 8
+    if (major != 2 && major != 3)
+        return std::unexpected(UsnParseError::unsupported_version);
+    const bool v3 = major == 3;
+    const std::size_t header = v3 ? kUsnV3HeaderSize : kUsnV2HeaderSize;
+    if (*len < header)
+        return std::unexpected(UsnParseError::malformed);
+
+    // Within `len` bytes of the record from here on, so every load below is in range.
+    const std::size_t attr_at = v3 ? kUsnV3AttributesOffset : kUsnV2AttributesOffset;
+    const std::size_t name_len_at = v3 ? kUsnV3NameLengthOffset : kUsnV2NameLengthOffset;
+    const std::size_t name_off_at = v3 ? kUsnV3NameOffsetOffset : kUsnV2NameOffsetOffset;
+    const std::size_t name_bytes = *load<std::uint16_t>(b, off + name_len_at, le);
+    const std::size_t name_off = *load<std::uint16_t>(b, off + name_off_at, le);
+    if (name_bytes % 2 != 0 || name_bytes / 2 > limits.max_name_units || name_off < header ||
+        name_off + name_bytes > *len)
+        return std::unexpected(UsnParseError::malformed);
+
+    rec.major = major;
+    rec.attributes = *load<std::uint32_t>(b, off + attr_at, le);
+    if (v3) {
+        rec.frn_lo = *load<std::uint64_t>(b, off + kUsnV3FrnOffset, le);
+        rec.frn_hi = *load<std::uint64_t>(b, off + kUsnV3FrnOffset + kUsnIdHalf, le);
+        rec.parent_lo = *load<std::uint64_t>(b, off + kUsnV3ParentOffset, le);
+        rec.parent_hi = *load<std::uint64_t>(b, off + kUsnV3ParentOffset + kUsnIdHalf, le);
+    } else {
+        rec.frn_lo = *load<std::uint64_t>(b, off + kUsnV2FrnOffset, le);
+        rec.parent_lo = *load<std::uint64_t>(b, off + kUsnV2ParentOffset, le);
+    }
+    rec.name = load_name(b, off + name_off, name_bytes / 2);
+    return *len;
+}
+
 } // namespace detail
 
 /// Decodes the output of one FSCTL_ENUM_USN_DATA call. Refuses, with no records:
-///   buffer under 8 bytes, or a record running past the buffer     truncated
-///   RecordLength under 8, not a multiple of 8, or under the
-///     header of its version; a name offset inside the header or
-///     a name running past RecordLength; an odd name length; a
-///     name over max_name_units                                    malformed
-///   a major version other than 2 or 3                             unsupported_version
+///   buffer under 8 bytes                                          truncated
+///   any record `detail::decode_usn_record` refuses                its error
 ///   more than max_records records                                 limit_exceeded
 [[nodiscard]] inline std::expected<UsnPage, UsnParseError>
 parse_usn_enum_output(std::span<const std::byte> bytes, const Limits& limits = {}) {
-    using detail::load;
-    constexpr auto le = std::endian::little;
     const std::string_view b = detail::view_of(bytes);
-    const auto next = load<std::uint64_t>(b, 0, le);
+    const auto next = detail::load<std::uint64_t>(b, 0, std::endian::little);
     if (!next)
         return std::unexpected(UsnParseError::truncated);
     UsnPage page;
     page.next_frn = *next;
-    std::size_t off = 8;
-    while (off < b.size()) {
-        const auto len = load<std::uint32_t>(b, off + kUsnLengthOffset, le);
+    for (std::size_t off = 8; off < b.size();) {
+        UsnRecord rec;
+        const auto len = detail::decode_usn_record(b, off, limits, rec);
         if (!len)
-            return std::unexpected(UsnParseError::truncated);
-        if (*len < 8 || *len % 8 != 0)
-            return std::unexpected(UsnParseError::malformed);
-        if (*len > b.size() - off)
-            return std::unexpected(UsnParseError::truncated);
-        const auto major = *load<std::uint16_t>(b, off + kUsnMajorOffset, le); // len >= 8
-        if (major != 2 && major != 3)
-            return std::unexpected(UsnParseError::unsupported_version);
-        const bool v3 = major == 3;
-        const std::size_t header = v3 ? kUsnV3HeaderSize : kUsnV2HeaderSize;
-        if (*len < header)
-            return std::unexpected(UsnParseError::malformed);
+            return std::unexpected(len.error());
         if (page.records.size() >= limits.max_records)
             return std::unexpected(UsnParseError::limit_exceeded);
-
-        // Within `len` bytes of the record from here on, so every load below is in range.
-        const std::size_t attr_at = v3 ? kUsnV3AttributesOffset : kUsnV2AttributesOffset;
-        const std::size_t name_len_at = v3 ? kUsnV3NameLengthOffset : kUsnV2NameLengthOffset;
-        const std::size_t name_off_at = v3 ? kUsnV3NameOffsetOffset : kUsnV2NameOffsetOffset;
-        const std::size_t name_bytes = *load<std::uint16_t>(b, off + name_len_at, le);
-        const std::size_t name_off = *load<std::uint16_t>(b, off + name_off_at, le);
-        if (name_bytes % 2 != 0 || name_bytes / 2 > limits.max_name_units ||
-            name_off < header || name_off + name_bytes > *len)
-            return std::unexpected(UsnParseError::malformed);
-
-        UsnRecord rec;
-        rec.major = major;
-        rec.attributes = *load<std::uint32_t>(b, off + attr_at, le);
-        if (v3) {
-            rec.frn_lo = *load<std::uint64_t>(b, off + kUsnV3FrnOffset, le);
-            rec.frn_hi = *load<std::uint64_t>(b, off + kUsnV3FrnOffset + kUsnIdHalf, le);
-            rec.parent_lo = *load<std::uint64_t>(b, off + kUsnV3ParentOffset, le);
-            rec.parent_hi = *load<std::uint64_t>(b, off + kUsnV3ParentOffset + kUsnIdHalf, le);
-        } else {
-            rec.frn_lo = *load<std::uint64_t>(b, off + kUsnV2FrnOffset, le);
-            rec.parent_lo = *load<std::uint64_t>(b, off + kUsnV2ParentOffset, le);
-        }
-        rec.name = detail::load_name(b, off + name_off, name_bytes / 2);
         page.records.push_back(std::move(rec));
         off += *len;
     }
