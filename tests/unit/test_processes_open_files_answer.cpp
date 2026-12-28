@@ -746,3 +746,127 @@ TEST_CASE("open_files answer: rows stop at the byte cap, and no row after the fi
     REQUIRE(out.rows.size() == 1);
     CHECK(summary_of(out)[15] == "byte_budget");
 }
+
+// ── mapped rows ─────────────────────────────────────────────────────────────
+
+namespace {
+
+/// A mapped row. The number is only what the fixture's hash is keyed on: a listing has none.
+OpenDescriptor mapping(std::uint64_t key, std::string name) {
+    return other_kind(key, DescriptorKind::mapped, std::move(name));
+}
+
+OpenDescriptor unnamed_mapping(std::uint64_t key, FieldCause why) {
+    OpenDescriptor d = mapping(key, "");
+    d.name = std::unexpected(why);
+    return d;
+}
+
+} // namespace
+
+TEST_CASE("open_files answer: a mapped row has no descriptor number and its file is hashed",
+          "[processes][agent]") {
+    Hashes hashes;
+    hashes.by_number = {{2, "hash_unavailable:path_unavailable"}};
+    auto first = process(10, {mapping(1, "/usr/lib/a.so (deleted)"),
+                              unnamed_mapping(2, FieldCause::oversized)});
+    first.unlisted = 1;
+    const auto list = listing({first, process(11, {}, ProcessOutcome::refused)});
+
+    const auto out = answer(list, filters_of({{"kind", "mapped"}}), hashes);
+    REQUIRE(out.rows.size() == 3);
+    const auto row = fields_of(out.rows[0]);
+    REQUIRE(row.size() == pr::kOpenFilesColumns.size());
+    CHECK(row[0] == "descriptor");
+    CHECK(row[2].empty());
+    CHECK(row[3] == "mapped");
+    CHECK(row[4] == "/usr/lib/a.so (deleted)");
+    CHECK(row[6] == kDigest);
+    CHECK(hashes.asked == std::vector<std::uint64_t>{1, 2});
+    const auto summary = summary_of(out);
+    CHECK(summary[14] == "partial");
+    CHECK(summary[16] == "1"); // processes
+    CHECK(summary[17] == "1"); // processes_unread
+    CHECK(summary[18] == "2"); // descriptors
+    CHECK(summary[19] == "1"); // descriptors_unread
+    CHECK(summary[20] == "1"); // hash_unavailable
+}
+
+TEST_CASE("open_files answer: a path filter finds a mapped file by the text its row shows",
+          "[processes][agent]") {
+    const auto list = listing({process(4, {mapping(1, "/tmp/my lib\n.so (deleted)")})});
+    for (const char* wanted : {" (deleted)", "/tmp/my lib", "lib\n.so", "lib .so"}) {
+        Hashes hashes;
+        INFO(wanted);
+        CHECK(answer(list, filters_of({{"path", wanted}}), hashes).rows.size() == 2);
+    }
+    const auto windows = listing({process(4, {mapping(1, "\\Device\\HarddiskVolume9\\a.dll")})});
+    const auto out = pr::build_open_files_answer(
+        BoundedStatus::Completed, windows, filters_of({{"path", "C:\\a.dll"}}), true,
+        [](std::string_view) { return pr::DosPath{"C:\\a.dll", true}; },
+        [](const ProcessDescriptors&, const OpenDescriptor&) {
+            return pr::DescriptorHash{kDigest, false};
+        },
+        pr::kOpenFilesMaxBytes);
+    CHECK(out.rows.size() == 2);
+    // A row no path filter keeps is not hashed.
+    Hashes hashes;
+    CHECK(answer(list, filters_of({{"path", "/elsewhere"}}), hashes).rows.size() == 1);
+    CHECK(hashes.asked.empty());
+}
+
+TEST_CASE("open_files answer: what a mapped listing could not read is never a complete answer",
+          "[processes][agent]") {
+    auto failed_region = process(12, {mapping(1, "/usr/lib/a.so")}, ProcessOutcome::partial_enumeration_error);
+    const std::vector<OpenDescriptorList> lists{
+        listing({process(10, {unnamed_mapping(1, FieldCause::permission_denied)})}),
+        listing({process(11, {}, ProcessOutcome::refused)}), listing({failed_region})};
+    for (std::size_t i = 0; i < lists.size(); ++i) {
+        INFO(i);
+        Hashes hashes;
+        if (i == 0)
+            hashes.field = "hash_unavailable:path_unavailable";
+        CHECK(summary_of(answer(lists[i], filters_of({{"kind", "mapped"}}), hashes))[14] == "partial");
+        CHECK(summary_of(answer(lists[i], filters_of({{"kind", "mapped"}, {"sha256", kOther}}),
+                                hashes))[14] == "partial");
+    }
+}
+
+TEST_CASE("open_files answer: a mapped row with no digest is unevaluated under sha256, never a no",
+          "[processes][agent]") {
+    Hashes hashes;
+    hashes.field = "hash_unavailable:path_unavailable"; // what an identity of 0 answers
+    const auto list = listing({process(10, {mapping(1, "/usr/lib/a.so")})});
+    const auto out = answer(list, filters_of({{"sha256", kDigest}}), hashes);
+    REQUIRE(out.rows.size() == 1);
+    const auto summary = summary_of(out);
+    CHECK(summary[14] == "partial");
+    CHECK(summary[20] == "1"); // hash_unavailable
+    CHECK(summary[21] == "1"); // filter_unevaluated
+
+    Hashes matching;
+    CHECK(answer(list, filters_of({{"sha256", kDigest}}), matching).rows.size() == 2);
+    Hashes other;
+    const auto none = answer(list, filters_of({{"sha256", kOther}}), other);
+    CHECK(none.rows.size() == 1);
+    CHECK(summary_of(none)[14] == "complete");
+}
+
+TEST_CASE("open_files answer: a time budget with room hashes a mapped row", "[processes][agent]") {
+    yuzu::shared::HelperBudget budget{2};
+    const auto list = listing({process(10, {mapping(1, "/usr/lib/a.so")})});
+    auto left = 120000ms; // a clock the fixture moves
+    const auto run = [&] {
+        return pr::build_open_files_answer(
+            BoundedStatus::Completed, list, {}, true, as_is,
+            [&](const ProcessDescriptors&, const OpenDescriptor&) {
+                return pr::hash_descriptor_within(budget, left, [](std::uint64_t, std::chrono::milliseconds) {
+                    return digest(std::string(64, 'e'));
+                });
+            },
+            pr::kOpenFilesMaxBytes);
+    };
+    CHECK(fields_of(run().rows[0])[6] == std::string(64, 'e'));
+    left = 2000ms;
+    CHECK(fields_of(run().rows[0])[6] == "hash_unavailable:skipped");
+}

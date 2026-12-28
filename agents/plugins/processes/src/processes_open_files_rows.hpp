@@ -152,7 +152,10 @@ format_descriptor_row(std::uint32_t pid, const yuzu::shared::OpenDescriptor& des
     using namespace open_files_detail;
     std::string out{"descriptor"};
     cell(out, std::to_string(pid));
-    cell(out, std::to_string(descriptor.number));
+    // A mapped file has no descriptor number.
+    cell(out, descriptor.kind == yuzu::shared::DescriptorKind::mapped
+                  ? std::string{}
+                  : std::to_string(descriptor.number));
     cell(out, descriptor_kind_token(descriptor.kind));
     cell(out, name ? std::string_view{*name} : field_cause_token(name.error()));
     cell(out, link_state_token(descriptor.link_state));

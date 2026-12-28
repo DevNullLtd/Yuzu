@@ -37,8 +37,8 @@ inline constexpr std::array<std::string_view, 4> kDetailFilters{"pid", "name", "
 inline constexpr std::array<std::string_view, 4> kOpenFilesFilters{"pid", "path", "sha256", "kind"};
 
 /// The values of the `kind` filter: the kinds of an open descriptor, as its rows name them.
-inline constexpr std::array<std::string_view, 6> kKindValues{"file",   "directory", "pipe",
-                                                             "socket", "device",    "other"};
+inline constexpr std::array<std::string_view, 7> kKindValues{
+    "file", "directory", "pipe", "socket", "device", "other", "mapped"};
 
 [[nodiscard]] inline std::string ascii_lower(std::string_view text) {
     std::string out{text};

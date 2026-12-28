@@ -71,10 +71,10 @@ TEST_CASE("open_files rows: every kind, link state and endpoint state has its ow
           "[processes][agent]") {
     using K = DescriptorKind;
     std::vector<std::string_view> kinds;
-    for (const K kind : {K::file, K::directory, K::pipe, K::socket, K::device, K::other})
+    for (const K kind : {K::file, K::directory, K::pipe, K::socket, K::device, K::other, K::mapped})
         kinds.push_back(pr::descriptor_kind_token(kind));
     CHECK(kinds == std::vector<std::string_view>{"file", "directory", "pipe", "socket", "device",
-                                                 "other"});
+                                                 "other", "mapped"});
     // They are the vocabulary of the `kind` filter.
     for (const auto kind : kinds)
         CHECK(std::find(pr::kKindValues.begin(), pr::kKindValues.end(), kind) !=

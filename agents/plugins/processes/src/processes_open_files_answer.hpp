@@ -91,17 +91,22 @@ constexpr std::string_view kDeviceFormPrefix = "\\Device\\";
     return field.starts_with(yuzu::shared::kHashUnavailablePrefix);
 }
 
+/// The rows that name a file whose content a digest is of.
+[[nodiscard]] constexpr bool is_hashed_kind(yuzu::shared::DescriptorKind kind) {
+    return kind == yuzu::shared::DescriptorKind::file || kind == yuzu::shared::DescriptorKind::mapped;
+}
+
 } // namespace open_files_detail
 
 /// The answer of `open_files` from what the listing returned. `display(name)` answers the DosPath
 /// a name is shown as (the identity on a host that has no device paths); `hash(process,
-/// descriptor)` answers the DescriptorHash of a `file` row and is called only for a row that passed
+/// descriptor)` answers the DescriptorHash of a `file` or `mapped` row and is called only for a row that passed
 /// the `pid`, `kind` and `path` filters. `volume_map_complete` says whether a Windows path left in
 /// device form is a path no volume names.
 ///
-/// The `sha256` filter regards regular files only: a row that is not a `file`, a pid-only endpoint
-/// row, and a `file` row the hash answered `not_regular` or `memfd` for, are a definite no; a
-/// `file` row whose digest could not be obtained is unevaluated. A `path` filter on a name that was
+/// The `sha256` filter regards regular files only: a row that is neither `file` nor `mapped`, a
+/// pid-only endpoint row, and a row the hash answered `not_regular` or `memfd` for, are a definite
+/// no; a `file` or `mapped` row whose digest could not be obtained is unevaluated. A `path` filter on a name that was
 /// not read is unevaluated, and on a path left in device form under an incomplete volume map it is
 /// unevaluated unless the path holds the text.
 template <typename Display, typename Hash>
@@ -193,7 +198,7 @@ build_open_files_answer(yuzu::agent::BoundedStatus listing_status,
             // sha256 filter it is not hashed, so no hash budget is spent on it; with one, the digest can still
             // rule it out.
             const bool dropped_unhashed = verdict == FilterVerdict::unevaluated && !filters.sha256;
-            if (d.kind == yuzu::shared::DescriptorKind::file && !dropped_unhashed) {
+            if (open_files_detail::is_hashed_kind(d.kind) && !dropped_unhashed) {
                 const DescriptorHash hashed = hash(p, d);
                 sha256 = hashed.field;
                 if (open_files_detail::is_marker(sha256) && !open_files_detail::is_no_file(sha256)) {
@@ -204,8 +209,7 @@ build_open_files_answer(yuzu::agent::BoundedStatus listing_status,
             }
             if (filters.sha256) {
                 FilterVerdict one;
-                if (d.kind != yuzu::shared::DescriptorKind::file ||
-                    open_files_detail::is_no_file(sha256))
+                if (!open_files_detail::is_hashed_kind(d.kind) || open_files_detail::is_no_file(sha256))
                     one = FilterVerdict::no;
                 else if (open_files_detail::is_marker(sha256))
                     one = FilterVerdict::unevaluated;
