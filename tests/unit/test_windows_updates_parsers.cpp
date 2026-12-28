@@ -546,6 +546,7 @@ TEST_CASE("parse_install_history_json: a non-ISO date is `-`, an entry without a
     CHECK(got->lines[0] == "update|c||2026-07-18T00:41:38Z|install_history");
     CHECK(got->lines[1] == "update|a|1|-|install_history");
     CHECK(got->lines[2] == "update|b|2|-|install_history");
+    CHECK(got->unreadable == 3); // no name, a string, a number
 }
 
 TEST_CASE("parse_install_history_json: the row cap keeps the newest and says so", "[windows_updates]") {
@@ -582,6 +583,23 @@ TEST_CASE("installed_answer_macos: rows, a failed run, an unreadable document, a
     CHECK(cut.provenance == "windows_updates:system_profiler:unreadable_json");
     REQUIRE(cut.lines.size() == 1);
     CHECK(cut.lines[0].starts_with("update|none|install history unavailable: "));
+
+    // An entry that is not a row is named; the readable rows stay.
+    const auto partial = installed_answer_macos(
+        "", {R"({"SPInstallHistoryDataType":[{"_name":"a","install_version":"1"},{"install_version":"2"}]})"});
+    CHECK(partial.status == YUZU_RESULT_STATUS_CONSTRAINED);
+    CHECK(partial.completeness == YUZU_RESULT_COMPLETENESS_PARTIAL);
+    CHECK(partial.provenance == "windows_updates:install_history:unreadable_entry");
+    REQUIRE(partial.lines.size() == 1);
+    CHECK(partial.lines[0] == "update|a|1|-|install_history");
+
+    // With no readable entry it is a failed read, never "no update history".
+    const auto none = installed_answer_macos("", {R"({"SPInstallHistoryDataType":[{"_name":""},7]})"});
+    CHECK(none.status == YUZU_RESULT_STATUS_CONSTRAINED);
+    CHECK(none.provenance == "windows_updates:install_history:unreadable_entry");
+    REQUIRE(none.lines.size() == 1);
+    CHECK(none.lines[0] ==
+          "update|none|install history unavailable: windows_updates:install_history:unreadable_entry|-|-");
 
     const auto empty = installed_answer_macos("", {R"({"SPInstallHistoryDataType":[]})"});
     check_plain(empty);

@@ -522,10 +522,12 @@ struct AptListEntry {
 
 // ── installed (macOS: system_profiler SPInstallHistoryDataType -json) ───────
 
-/// What the macOS install-history document held: the rows, newest first, and whether the cap cut them.
+/// What the macOS install-history document held: the rows, newest first, whether the cap cut them,
+/// and how many entries could not be read as a row.
 struct InstallHistory {
     std::vector<std::string> lines;
     bool truncated{false};
+    std::size_t unreadable{0};
 };
 
 inline constexpr std::size_t kMaxInstallHistoryRows = 2000;
@@ -547,7 +549,8 @@ inline constexpr std::size_t kMaxInstallHistoryRows = 2000;
 /// `update|name|version|install_date|install_history` rows, newest first (an ISO date sorts as text),
 /// then by name, at most kMaxInstallHistoryRows. nullopt when the text is not that document (cut
 /// mid-object, another shape): a failed read is never zero rows. An empty array is a document with
-/// no entries. An entry without a string `_name` is not a row; a date that is not the ISO shape is `-`.
+/// no entries. An entry without a non-empty string `_name` is not a row and is counted in
+/// `unreadable`; a date that is not the ISO shape is `-`.
 [[nodiscard]] inline std::optional<InstallHistory> parse_install_history_json(std::string_view text) {
     const auto doc = nlohmann::json::parse(text, nullptr, /*allow_exceptions=*/false);
     if (doc.is_discarded() || !doc.is_object())
@@ -561,9 +564,12 @@ inline constexpr std::size_t kMaxInstallHistoryRows = 2000;
         return it != entry.end() && it->is_string() ? it->get<std::string>() : std::string{};
     };
     std::vector<InstalledRow> rows;
+    std::size_t unreadable = 0;
     for (const auto& entry : *list) {
-        if (!entry.is_object() || text_of(entry, "_name").empty())
+        if (!entry.is_object() || text_of(entry, "_name").empty()) {
+            ++unreadable;
             continue;
+        }
         auto date = text_of(entry, "install_date");
         rows.push_back({"update", text_of(entry, "_name"), text_of(entry, "install_version"),
                         is_iso_utc_shape(date) ? std::move(date) : "-", "install_history"});
@@ -574,6 +580,7 @@ inline constexpr std::size_t kMaxInstallHistoryRows = 2000;
                                                 : a.identifier < b.identifier;
     });
     InstallHistory out;
+    out.unreadable = unreadable;
     out.truncated = rows.size() > kMaxInstallHistoryRows;
     if (out.truncated)
         rows.resize(kMaxInstallHistoryRows);
@@ -586,7 +593,9 @@ inline constexpr std::size_t kMaxInstallHistoryRows = 2000;
 /// The macOS answer. `run_failure` is the provenance of a run that is not a complete document (the
 /// caller's judgement of the runner's outcome), empty when it is one. A failed run or a document of
 /// another shape is a sentinel row and CONSTRAINED/PARTIAL, never zero rows; an empty history is a
-/// sentinel row saying nothing was reported; a cut at the row cap is OK/PARTIAL.
+/// sentinel row saying nothing was reported; a cut at the row cap is OK/PARTIAL. An entry that could not
+/// be read makes the answer CONSTRAINED/PARTIAL: the readable rows are kept, and with none of them
+/// the answer is the failure's sentinel row.
 [[nodiscard]] inline InstalledAnswer installed_answer_macos(std::string_view run_failure,
                                                             const std::vector<std::string>& lines) {
     InstalledAnswer out;
@@ -610,7 +619,16 @@ inline constexpr std::size_t kMaxInstallHistoryRows = 2000;
         fail("windows_updates:system_profiler:unreadable_json");
         return out;
     }
-    if (parsed->truncated) {
+    constexpr std::string_view kUnreadable = "windows_updates:install_history:unreadable_entry";
+    if (parsed->unreadable != 0 && parsed->lines.empty()) {
+        fail(std::string(kUnreadable));
+        return out;
+    }
+    if (parsed->unreadable != 0) {
+        out.status = YUZU_RESULT_STATUS_CONSTRAINED;
+        out.completeness = YUZU_RESULT_COMPLETENESS_PARTIAL;
+        out.provenance = kUnreadable;
+    } else if (parsed->truncated) {
         out.completeness = YUZU_RESULT_COMPLETENESS_PARTIAL;
         out.provenance = "windows_updates:install_history:row_cap";
     }
