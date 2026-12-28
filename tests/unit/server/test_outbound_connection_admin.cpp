@@ -501,9 +501,10 @@ TEST_CASE("refusal_of: an unusable current credential is a fixed 409 that stages
     CHECK(r.message == "the current credential cannot be used for the destination this "
                        "connection names; nothing was staged");
     CHECK(r.remediation ==
-          "check the connection's host and token endpoint, then replace the connection with its "
-          "credential; if the encryption key was rotated on another server, restart this server "
-          "first");
+          "if the encryption key was rotated on another server, make sure this server's keys "
+          "directory holds the new key file, restart this server and stage again; otherwise check "
+          "the connection's host and token endpoint, then replace the connection with its "
+          "credential");
     CHECK_FALSE(r.caller_fault);
     CHECK_FALSE(r.retryable);
     CHECK(connection_error_name(ConnectionError::CurrentUnusable) == "current_unusable");

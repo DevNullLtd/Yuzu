@@ -505,14 +505,16 @@ Refusal refusal_of(ConnectionError error) noexcept {
                 "or discard it",
                 false, false};
     case E::CurrentUnusable:
+        // The key rotation comes first in the advice: a replace drops a healthy staged credential.
         // Stage only: the current credential is missing, does not open or was sealed for another
         // destination. One answer for the three causes, and not a caller fault.
         return {409,
                 "the current credential cannot be used for the destination this connection names; "
                 "nothing was staged",
+                "if the encryption key was rotated on another server, make sure this server's keys "
+                "directory holds the new key file, restart this server and stage again; otherwise "
                 "check the connection's host and token endpoint, then replace the connection with "
-                "its credential; if the encryption key was rotated on another server, restart this "
-                "server first",
+                "its credential",
                 false, false};
     case E::NotFound:
         return caller(404, "no such outbound connection");

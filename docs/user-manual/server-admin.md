@@ -5477,15 +5477,18 @@ retry. The same lock is taken, shared, by a write of an outbound connection cred
 credential, stage or promote): such a write is refused (`store_unavailable`) while a rotation or
 re-wrap runs, and a rotation or re-wrap asked for while one is being written gets the same `409`.
 **Outbound connection credentials after a rotation.** A server process loads its key versions when it
-starts. After a `/rotate`, restart every other server that shares the database before an administrator stages
-or promotes an outbound connection credential; a server that did not see the rotation cannot open a credential
-sealed under the new version, and seals under the old one ([outbound
+starts. After a `/rotate`, first make sure that the keys directory of every other server that shares the database
+holds the new `secrets-kek-v<N>.key` (a server that cannot find it does not start), then restart those servers, before an
+administrator creates a connection or replaces, stages or promotes an outbound connection credential. A server that
+did not see the rotation cannot open a credential sealed under the new version, and a create or a replace on it seals
+under the old one ([outbound
 connections](../outbound-connections.md#credential-rotation)).
 
 **A `/rewrap` that stops on an outbound connection.** A damaged value in a connection's `credential` or in its
 staged `next_credential` stops the re-wrap. The error names the store and table, not the column or the
 connection; the `secret.decrypt_failure` audit row for `outbound_connection_store` names the column and, in
-`row_pk_hex`, the connection id. List the connections with `has_next_credential` to find a staged value.
+`row_pk_hex`, the connection id. That row is written at most once per value every 5 minutes, so a send that failed
+on the same value can have taken it: look at the rows of the last 5 minutes, or call `/rewrap` again later. List the connections with `has_next_credential` to find a staged value.
 Discard a damaged staged credential with `POST /api/v1/outbound/connections/{id}/credential/discard`, which does
 not open it, and call `/rewrap` again. Replace a damaged current credential with a `PUT` that carries the
 credential.

@@ -1543,8 +1543,7 @@ bool finish_async(PGconn* conn, std::chrono::seconds limit) {
     }
     pg::PgResult res{PQgetResult(conn)};
     const bool ok = res.ok();
-    while (PGresult* more = PQgetResult(conn))
-        PQclear(more);
+    while (pg::PgResult more{PQgetResult(conn)}) {}
     return ok;
 }
 

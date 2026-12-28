@@ -792,7 +792,8 @@ namespace {
 
 /// Joins on scope exit. Declare it after every object its thread writes or reads (a result, a
 /// duration, a captured helper), so that they outlive the join, and before the connection that
-/// blocks the thread, so that a failing check releases the lock first and the join then ends.
+/// blocks the thread, so that a failing check releases the lock first and the join then ends; or
+/// the thread's own wait must be bounded.
 struct Joiner {
     std::thread thread;
     Joiner() = default;
@@ -2705,8 +2706,8 @@ TEST_CASE("connection store[pg]: a stage still works where the current credentia
     }
 }
 
-TEST_CASE("connection store[pg]: a store whose codec has not seen a key rotation refuses or "
-          "stages, and writes nothing when it refuses",
+TEST_CASE("connection store[pg]: a store whose codec has not seen a key rotation refuses a "
+          "stage, and a replace on it drops a healthy staged credential",
           "[pg][outbound_connection][security]") {
     Fixture f;
     const auto id = f.create(spec_for(AuthScheme::BearerStatic), "", "current");
@@ -2732,17 +2733,12 @@ TEST_CASE("connection store[pg]: a store whose codec has not seen a key rotation
     const auto current_hex = credential_hex(f, id);
     const auto answer = error_of(stale.stage(id, n.revision, n.next_revision, cred_of("", "next")));
     INFO(connection_error_name(answer));
-    // The stale codec either opens the new version or cannot. When it cannot, the stage is refused
-    // and nothing is written.
-    CHECK((answer == Err::kCount || answer == Err::CurrentUnusable));
+    // The stale codec has no entry for the new version, so it cannot open the current credential.
+    CHECK(answer == Err::CurrentUnusable);
     CHECK(credential_hex(f, id) == current_hex);
     CHECK(f.get(id).revision == n.revision);
-    if (answer == Err::CurrentUnusable) {
-        CHECK(f.get(id).next_revision == n.next_revision);
-        CHECK_FALSE(f.get(id).next_staged_at.has_value());
-    } else {
-        CHECK(f.get(id).next_revision == n.next_revision + 1);
-    }
+    CHECK(f.get(id).next_revision == n.next_revision);
+    CHECK_FALSE(f.get(id).next_staged_at.has_value());
 
     // A store opened after the rotation stages with no replace.
     FileKeyProvider fresh_provider(f.keys.path);
@@ -2758,6 +2754,34 @@ TEST_CASE("connection store[pg]: a store whose codec has not seen a key rotation
     CHECK(error_of(fresh.stage(id, again.revision, again.next_revision, cred_of("", "next-two"))) ==
           Err::kCount);
     CHECK(f.next_sealed(id)[6] == "next-two");
+
+    const auto staged = numbers_of(f, id);
+    SECTION("the staged credential is promoted by the store opened after the rotation") {
+        // The stale store refuses a stage again and changes nothing; no replace is needed.
+        CHECK(error_of(stale.stage(id, staged.revision, staged.next_revision,
+                                   cred_of("", "next-three"))) == Err::CurrentUnusable);
+        CHECK(error_of(fresh.promote(id, staged.revision, staged.next_revision)) == Err::kCount);
+        CHECK(f.sealed(id)[6] == "next-two");
+        CHECK(fresh.open_credential(f.get(id)).has_value());
+    }
+    SECTION("a replace on the stale store seals under the old version and drops the staged one") {
+        // The reason the advice for current_unusable names the key rotation before the replace.
+        const auto done = stale.update(id, staged.revision, spec_for(AuthScheme::BearerStatic),
+                                       cred_of("", "replaced"));
+        REQUIRE(done.has_value());
+        CHECK(done->staged_dropped);
+        CHECK_FALSE(f.get(id).next_staged_at.has_value());
+        CHECK(kek_version_of(f, id) == "00000001");
+        CHECK(fresh.open_credential(f.get(id)).has_value());
+        {
+            PgConn conn{PQconnectdb(f.dsn().c_str())};
+            REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
+            REQUIRE(f.codec->rewrap_all(conn.get()).has_value());
+        }
+        CHECK(kek_version_of(f, id) == "00000002");
+        CHECK(error_of(stale.open_credential(f.get(id))) == Err::CredentialUnavailable);
+        CHECK(fresh.open_credential(f.get(id)).has_value());
+    }
 }
 
 TEST_CASE("connection store[pg]: stage and discard clear a damaged staged credential without "

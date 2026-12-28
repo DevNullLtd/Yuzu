@@ -85,7 +85,7 @@ administrator, so it must not let the server be pointed at internal addresses.
     audit row carry those, never numbers read by a later statement. Staging and discarding do not move
     `revision`, so no send is held, no OAuth token dropped and no preview made stale; a promote
     and an update that drops a staged credential do. `next_revision` moves on every change of the
-    staged credential and never goes back. A promote overwrites the current credential in one
+    staged credential and no call moves it back (a restored database does). A promote overwrites the current credential in one
     statement; the old value is not kept. Any failure to open or accept the staged credential at
     promote is one answer, `next_unusable`, whatever the cause. A stage seals the new secret for the
     destination the row names and its body does not state one, so it first opens the current
@@ -114,9 +114,10 @@ administrator, so it must not let the server be pointed at internal addresses.
   one server, another server that was not restarted can answer a healthy staged credential as
   unusable (`next_unusable`) and a healthy current credential as `current_unusable`; a promote made
   on a server that knows the new version seals under it, which a server that has not seen the
-  rotation cannot open, so its sends are held; and a stage or promote made on a server that has not
-  seen the rotation seals under the old version after the re-wrap finished. The remedy is to restart
-  every other server before a stage or promote. The known gap is tracked in #10580.
+  rotation cannot open, so its sends are held; and a create, or a replace with a credential, made on a
+  server that has not seen the rotation seals under the old version after the re-wrap finished, while a
+  stage or promote there is normally refused. The remedy is to make sure every other server's keys
+  directory holds the new key file and to restart it before any of these writes. The known gap is tracked in #10580.
 - A `401` for the old secret that reaches a send already on the wire after a promote holds the
   connection for up to 15 minutes; the hold is not compared with the revision that was sent, and a
   promote releases no hold.

@@ -14797,7 +14797,9 @@ Errors: `400` (`invalid_request`), `401` (`principal_changed`), `403` (`Response
 ### Outbound Connections
 
 The HTTPS destinations the server may send to. Fields, permissions, the host check, errors and
-audit are in [Outbound connections](outbound-connections.md). Requests are submitted and read through
+audit are in [Outbound connections](outbound-connections.md). `error.reason` holds a closed token for the
+cause on every refusal that a connection route makes itself, reads included
+([Errors](outbound-connections.md#errors) lists the answers that have none). Requests are submitted and read through
 [Outbound Requests](#outbound-requests) below.
 
 | Method and path | MCP twin | Permission |
@@ -14894,16 +14896,19 @@ credential the scheme does not take or that fails its rules; this is judged befo
 compared), `404`, `409` (`changed`: a number is not the row's, even when the row is otherwise fine;
 `current_unusable`: "the current credential cannot be used for the destination this connection names; nothing
 was staged", the current credential is missing, does not open or was sealed for another destination, so
-check the host and token endpoint and replace the connection with its credential), `411` and `413` from the
+after a KEK rotation on another server restart this one with the new key file in its keys directory, and
+otherwise check the host and token endpoint and replace the connection with its credential), `411` and `413` from the
 pre-routing body cap, `503` (a KEK operation is running, the store or the audit log is unavailable; retry,
 after reading the connection if a store write failed). `error.reason` holds the token (`changed`,
 `current_unusable`, `bad_body`, `store_unavailable` and the others of the audit rows). Audited as
 `outbound.connection.credential.stage`; the success row adds `new_revision` and `new_next_revision`.
 Procedure and limits: [Outbound connections](outbound-connections.md#rotating-a-credential).
 
-Example (the body is in a file that only its owner can read, so the secret is not in the argument list):
+Example (the token and the body are in files that only their owner can read, so neither is in the argument list):
 
 ```bash
+hdr=$(mktemp); trap 'rm -f "$hdr"' EXIT
+printf 'Authorization: Bearer %s\n' "$YUZU_TOKEN" > "$hdr"
 curl -sS -X POST -H @"$hdr" -H 'Content-Type: application/json' \
   --data-binary @stage-body.json \
   "$YUZU_URL/api/v1/outbound/connections/1/credential/stage"

@@ -482,24 +482,27 @@ What to expect and what to do when it goes wrong:
 | The vendor already refused the old secret before the promote (no overlap) | requests that met the `401`, and those queued behind them, keep retry times up to 15 minutes out, and the leader holds the connection for as long; a promote releases neither | wait for the time to pass, or cancel a request that must not wait. A request still ends `expired` at its own expiry |
 | A send that was on the wire at the promote is refused `401` | the vendor can refuse the old secret on a send that left before the promote; the hold above follows, although the new credential works. A token call refused for the old client secret (`token_refused`) holds the same way | wait, or cancel what must not wait |
 | The wrong secret was promoted | the vendor's `401` holds the connection and its requests 15 minutes at a time | stage the right secret and promote it; requests held meanwhile follow the row above |
-| The secret leaked | the old secret is still valid at the vendor until you revoke it | stage the new one and promote at once, then revoke the old one at the vendor straight after the promote. Do not wait for the first sends. A send on the wire at that moment can meet a `401` and be held up to 15 minutes. If the leaked secret is the staged one, discard it, then stage a new one. Tokens already issued may stay valid. The old sealed value stays in dead row versions, the write-ahead log and backups |
+| The secret leaked | the old secret is still valid at the vendor until you revoke it | stage the new one and promote at once, then revoke the old one at the vendor straight after the promote. Do not wait for the first sends. For a vendor that allows one secret at a time, use the pause steps of the first row. A send on the wire at that moment can meet a `401` and be held up to 15 minutes. If the leaked secret is the staged one, discard it, then stage a new one. Tokens already issued may stay valid. The old sealed value stays in dead row versions, the write-ahead log and backups |
 | `409 next_unusable` on a promote | the staged credential is damaged, sealed for another destination, or fails the write rules | check the connection's host and token endpoint, then stage it again or discard it; the current credential is untouched |
-| `409 current_unusable` on a stage | the current credential is missing, does not open, or was sealed for another destination than the connection names; nothing was staged | check the host and token endpoint, then replace the connection with its credential (`PUT`). A stage or a promote does not repair a damaged current credential |
-| `409 next_unusable` or `current_unusable` for a healthy credential | another server did not see a KEK rotation (see below) | restart that server, then try again |
+| `409 current_unusable` on a stage | the current credential is missing, does not open, or was sealed for another destination than the connection names; nothing was staged | first rule out a KEK rotation this server did not see (next row): a replace drops a healthy staged credential. Then check the host and token endpoint, and replace the connection with its credential (`PUT`). A stage does not repair a damaged current credential; a promote of a credential staged earlier does |
+| `409 next_unusable` or `current_unusable` for a healthy credential | another server did not see a KEK rotation (see below) | make sure that server's keys directory holds the new `secrets-kek-v<N>.key`, restart that server, then try again |
 | `409 changed` | another call moved `revision` or `next_revision`, or a replace dropped the staged credential | read the connection and decide again. If your own promote's reply was lost and nothing else changed the connection, `has_next_credential` is `false` and `revision` is one higher than the one you sent: the promote was applied, do not repeat it |
 | `503` | a KEK rotation or re-wrap is running, or the store or the audit log is unavailable. A lost commit reply is also a `503` and an audit `failure` row for a change that may have been applied | read the connection first. The call was not applied if the number it moves (`next_revision`, and `revision` for a promote) is still the one you sent; then retry |
 | A request in `needs_resolution` | a promote does not send it again; `send_again` makes a new wire key and still asks for the duplicate-risk confirmation | resolve it as usual ([How to decide](#how-to-decide-delivered-or-not-delivered)) |
 
 The reply of a stage, promote or discard holds the numbers that call committed. When another call changed
-the connection first, it holds only `id`, `revision` and `next_revision`. The success row of the audit log
+the connection first, or it could not be read back, it holds only `id`, `revision` and `next_revision`. The success row of the audit log
 carries `new_revision` and `new_next_revision`, and a promote is linked to its stage by the stage's
 `new_next_revision`, which is the promote's `next_revision`.
 
-**After a KEK rotation,** restart every other server that shares the database before you stage or promote.
+**After a KEK rotation,** first make sure that the keys directory of every other server that shares the
+database holds the new `secrets-kek-v<N>.key` (a server that cannot find it does not start), then restart those
+servers, before you create a connection, replace a credential, stage or promote.
 A server loads its key versions when it starts. Until it is restarted: (a) a promote made on a server that knows
 the new version seals the current credential under it, and this server cannot open it, so its sends are held
-(`credential_unavailable`, tried again every minute); (b) a stage or promote made on this server seals under the
-old version after the re-wrap finished, which keeps that version in use; (c) a stage on one server and a promote
+(`credential_unavailable`, tried again every minute); (b) a create, or a replace with a credential, made on this
+server seals under the old version after the re-wrap finished, which keeps that version in use, while a stage or
+promote on it is normally refused; (c) a stage on one server and a promote
 on the other can answer `next_unusable` for a healthy credential, and a stage can answer `current_unusable`;
 staging again does not help until both agree. Its decrypt failure reads `kek_unresolvable`, as a missing key
 file does too, so check first whether that server was restarted after the rotation.
@@ -509,7 +512,8 @@ sends on the new one succeed: to go back, stage it and promote it. A discarded s
 dropped by a replace, are gone from the row the same way. Dead row versions, the write-ahead log and
 database backups hold the removed sealed value until they are removed and for as long as its key version
 exists. After you restore a backup, check each connection's current credential with the vendor: a restore
-to a point before a promote brings back the old secret, whose sends are refused `401`.
+to a point before a promote brings back the old secret, whose sends are refused `401`. Do not use a `revision`
+or `next_revision` read before the restore: read the connection again.
 Revoking a client secret at the vendor may not revoke the tokens the vendor already issued. No definition
 looks a record up today; a lookup made after a credential change would not prove that a request was not applied if
 an empty answer came back, because the new credential may belong to a vendor account that cannot see the first
@@ -783,7 +787,9 @@ when it began.
   column: `credential` is a send or a stage, `next_credential` a promote. Tell a send from a stage by the
   audit log: a stage that was refused has an `outbound.connection.credential.stage` `failure` row with
   `reason=current_unusable`, and a refused promote an `outbound.connection.credential.promote` `failure`
-  row with `reason=next_unusable`; a send has neither. A `secret.decrypt_failure` row for
+  row with `reason=next_unusable`; a send has neither. A stage row does not rule out sends: a send and a stage
+  share one mismatch row per column and connection every 5 minutes, so also read
+  `yuzu_server_outbound_authorization_refused_total`, which only sends move. A `secret.decrypt_failure` row for
   `outbound_connection_store` comes from a send, a stage (current credential), a promote (staged one) or a
   re-wrap, and its `column` says which credential.
 - **Do.** Correct the credential on the connection, or the destination it is bound to: replace the

@@ -139,7 +139,8 @@ struct Connection {
     /// none is staged. The next credential itself is never part of a connection.
     std::optional<std::int64_t> next_staged_at;
     /// Moves with every stage, discard and promote, and with every update that drops a staged
-    /// credential. It never goes back, so a caller acts only on the staged credential it read.
+    /// credential. No call moves it back, so a caller acts only on the staged credential it read; a
+    /// database restored from a backup does, so numbers read before a restore are not to be used.
     /// Staging does not move `revision`.
     std::int64_t next_revision = 0;
 
@@ -212,7 +213,8 @@ struct UpdateResult {
     bool staged_dropped = false;
 };
 
-/// Stable snake_case name of an error, for logs. "unknown" for kCount and beyond.
+/// Stable snake_case name of an error, for logs, audit rows and the public `error.reason` of the
+/// REST answers, so a name is not to be changed. "unknown" for kCount and beyond.
 [[nodiscard]] constexpr std::string_view connection_error_name(ConnectionError error) noexcept {
     using E = ConnectionError;
     switch (error) {

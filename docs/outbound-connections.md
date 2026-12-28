@@ -130,7 +130,8 @@ row it changes) gives up after 2 seconds with `store_unavailable`, so a waiting 
 rotation or re-wrap answered busy. A writer whose transaction goes idle is cut off after 15
 seconds, or after the connection's own idle-in-transaction setting when that is shorter; either
 releases the lock. This covers the server process that runs the rotation; another server process keeps its own view of the
-key versions, so restart every other server after a rotation before you stage or promote
+key versions, so after a rotation make sure every other server's keys directory holds the new key
+file and restart it before you stage or promote
 ([Key rotation](#credential-rotation)).
 
 A stored definition that a later server build no longer ships stays in the connection's list. The
@@ -158,8 +159,9 @@ tool for them and never handles a credential.
   (discard states only `next_revision`). A number that differs from the row's is refused `changed`
   (`409`), even when the row is otherwise as the caller expects. `next_revision` starts at 0 and
   moves on every stage, every discard, every promote and every update that clears a staged
-  credential. It never goes back, so a caller cannot act on a staged credential other than the one
-  it read: stage, discard and stage again gives a different number. Over REST a credential that the
+  credential. No call moves it back, so a caller cannot act on a staged credential other than the one
+  it read: stage, discard and stage again gives a different number. A database restored from a backup
+  goes back to earlier numbers (see the design limits below). Over REST a credential that the
   scheme does not take, or that fails its rules, answers `400` before the numbers are compared.
 - **The numbers in the reply are the ones the call committed.** The store reads them from the call's own
   `UPDATE` in the same transaction, so a later write by another call cannot change them. The reply is the
@@ -185,7 +187,9 @@ tool for them and never handles a credential.
   so the answer is no oracle on a damaged or edited row. The body of a stage does not state the destination,
   so this check is what keeps a stage from sealing a new secret for a destination the current credential was
   not sealed for. The recovery is a replace with its credential (`PUT`), which states the destination and the
-  credential together. A stage or a promote does not repair a damaged current credential. A binding
+  credential together; rule out a missed key rotation first (see Key rotation below), because a replace drops a
+  healthy staged credential. A stage does not repair a damaged current credential; a promote of a credential
+  staged earlier does, because it overwrites it. A binding
   mismatch is reported as for a send ([Credentials](#credentials)), a failure to decrypt writes the codec's
   own `secret.decrypt_failure` row, and the unavailable counter
   `yuzu_server_outbound_credential_unavailable_total` counts sends only, so a stage does not move it. A stage
@@ -278,11 +282,13 @@ The `secret.decrypt_failure` row also comes from a stage (the current credential
 staged one); its `column` says which.
 
 A server process loads its key versions when it starts and does not learn of a rotation made through
-another. After a rotation, restart every other server that shares the database before you stage or promote.
+another. After a rotation, first make sure that the keys directory of every other server that shares the
+database holds the new `secrets-kek-v<N>.key` (a server that cannot find it does not start), then restart those
+servers, before you create a connection, replace a credential, stage or promote.
 Until then: (a) a promote made on a server that knows the new version seals the current credential under
-it, and a server that has not seen the rotation cannot open it, so its sends are held; (b) a stage or
-promote made on a server that has not seen the rotation seals under the old version after the re-wrap
-finished, which keeps that version in use; (c) a stage made on one server and a promote made on the other
+it, and a server that has not seen the rotation cannot open it, so its sends are held; (b) a create, or a
+replace with a credential, made on a server that has not seen the rotation seals under the old version after
+the re-wrap finished, which keeps that version in use, while a stage or promote there is normally refused; (c) a stage made on one server and a promote made on the other
 can answer `next_unusable` for a healthy staged credential, and a stage can answer `current_unusable`, and
 staging again does not help until both servers agree. This is the known gap tracked in #10580; this
 document makes no claim that it is closed.
@@ -292,7 +298,8 @@ an audit `failure` row for a change that may have been applied. Read the connect
 the call would have moved with the one sent: `next_revision` for a stage, a promote and a discard, and
 `revision` for a promote. A number that has not moved means the call was not applied, and sending it
 again is safe. Where a credential was already staged `has_next_credential` is `true` either way, so only
-the number tells. Staging again is always safe. A promote that was applied and is sent again answers
+the number tells. Staging again changes no send, but it replaces whatever is staged, another
+administrator's credential included. A promote that was applied and is sent again answers
 `409` `changed`.
 
 Design limits: a staged credential is not tried against the vendor before the switch, and there
@@ -301,7 +308,10 @@ credential has the same backup and key-retention exposure as the current one (se
 [Credentials](#credentials)). A discarded staged credential, and one dropped by a replace, leave their
 sealed value in dead row versions, the write-ahead log and backups in the same way. After a restore, check
 each connection's current credential with the vendor: a restore to a point before a promote brings back the
-old secret.
+old secret. A restore also brings back earlier values of `revision` and `next_revision`: do not use numbers
+read before it, read the connection again. Stop every server before the restore, because each holds OAuth
+tokens in memory. The seal ties a credential to its destination, not to a point
+in time, so an earlier credential that comes back with its own destination opens as usual.
 
 ## OAuth 2.0 client credentials
 

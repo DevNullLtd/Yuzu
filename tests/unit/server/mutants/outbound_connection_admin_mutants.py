@@ -162,9 +162,9 @@ MUTANTS = [
          '"request body too large");\n            return std::nullopt;')]),
     # "refusal_of: an unusable current credential is a fixed 409 that stages nothing"
     ("40-unusable-current-credential-is-a-caller-fault", "outbound_connection_admin.cpp", [
-        ('"server first",\n                false, false};', '"server first",\n                false, true};')]),
+        ('"its credential",\n                false, false};', '"its credential",\n                false, true};')]),
     ("41-unusable-current-credential-is-retryable", "outbound_connection_admin.cpp", [
-        ('"server first",\n                false, false};', '"server first",\n                true, false};')]),
+        ('"its credential",\n                false, false};', '"its credential",\n                true, false};')]),
 ]
 
 

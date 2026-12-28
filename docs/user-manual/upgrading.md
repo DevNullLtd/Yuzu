@@ -156,17 +156,24 @@ This build is supported in a fresh deployment only, where every writer runs it (
 - **A replace can drop a staged credential.** A `PUT` that carries a credential, or that moves the connection to `none`, discards the staged credential, moves `next_revision` and writes
   `staged_credential=dropped` in its audit row; its reply does not say so. A `PUT` that keeps the stored credential keeps the staged one.
 - **A stage opens the current credential first.** It is refused `409` `current_unusable`, with nothing staged, when the
-  current credential is missing, does not open or was sealed for another destination than the connection names. Replace
-  the connection with its credential to recover; a stage or a promote does not repair a damaged current credential.
+  current credential is missing, does not open or was sealed for another destination than the connection names. Rule out a key rotation
+  that this server did not see, then replace the connection with its credential to recover; a stage does not repair a damaged current credential, and a promote of a credential staged
+  earlier does.
 - **The reply and the audit row carry the numbers the call committed.** A stage, promote or discard answers with the
-  connection, or with only `id`, `revision` and `next_revision` when another call changed it first. Each success row
-  adds `new_revision` and `new_next_revision`, and `error.reason` holds the token of a refusal.
-- **Restart every other server after a KEK rotation,** before a stage or promote. A server that did not see the rotation
-  cannot open a credential sealed under the new version and seals under the old one.
+  connection, or with only `id`, `revision` and `next_revision` when another call changed it first or it could not be read
+  back. Each success row adds `new_revision` and `new_next_revision`.
+- **`error.reason` on every outbound connection route.** A refusal that a connection route makes itself (create,
+  replace, delete, pause, resume and the reads as well as the three calls) holds a closed token for its cause. The
+  field is additive: a client that checks the fields of an error body should tolerate it.
+- **Restart every other server after a KEK rotation,** before a create, a replace with a credential, a stage or a
+  promote. First make sure its keys directory holds the new `secrets-kek-v<N>.key`: a server that cannot find it does not
+  start. A server that did not see the rotation cannot open a credential sealed under the new version, and a create or a
+  replace on it seals under the old one.
 - **A promote overwrites the old credential.** It is not kept in the row; dead row versions, the write-ahead log and
   backups still hold it, sealed, and a discarded staged credential or one dropped by a replace stays there in the same
   way. Keep the old secret in your own vault until the first sends on the new one have succeeded, and revoke it at the
-  vendor afterwards. After you restore a backup, check each connection's current credential with the vendor.
+  vendor afterwards. After you restore a backup, check each connection's current credential with the vendor, and do
+  not use a `revision` or `next_revision` read before the restore.
 - **A send that read the connection before a promote is held 60 seconds** and goes out on the new credential; it
   is not failed. A send already on the wire finishes on the credential it started with. When the vendor has
   already refused the old secret, the `401` holds the connection for up to 15 minutes, and a promote does not
