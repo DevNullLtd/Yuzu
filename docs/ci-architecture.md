@@ -4720,7 +4720,8 @@ on `main`; until then it runs when a push to dev changes it, its scripts, `tests
 inventory. While a pool is offline its job waits in the queue and so does the issue; the runner-inventory sentinel is
 what reports that. Nothing yet reports that this workflow itself stopped running.
 
-Whoever maintains CI acts within two working days. What each line asks for:
+The issue is assigned to the people who maintain CI: Tr3kkR, FortitudeEtc and fjarvis (`OWNERS` in the
+workflow). One of them acts within two working days. What each line asks for:
 
 | Line | Do |
 |---|---|

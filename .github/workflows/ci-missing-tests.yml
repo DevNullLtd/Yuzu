@@ -169,6 +169,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          OWNERS: "Tr3kkR FortitudeEtc fjarvis"  # who maintains CI; also in docs/ci-architecture.md
           RESULTS: "linux=${{ needs.linux.result }} windows=${{ needs.windows.result }} macos=${{ needs.macos.result }}"
         run: |
           set -euo pipefail
@@ -204,7 +205,7 @@ jobs:
             else
               echo "Tests that ran on dev/main before have stopped running, their results are no longer recorded, or a pool's check itself failed: $RUN_URL ($RESULTS). If a pool below says 'failure' here and lists nothing, read its job's log."
               echo
-              echo "Whoever maintains CI: act within two working days. For a job, entry or case: restore it, or record the rename or removal in \`tests/test-renames.json\`. A line in capitals is about a runner or its database, not about one test. \`docs/ci-architecture.md\`, \"Case history\", says what to do for each. A later report that differs is added as a comment; the newest one counts. Close this issue when every line is explained."
+              echo "The assignees maintain CI: act within two working days. For a job, entry or case: restore it, or record the rename or removal in \`tests/test-renames.json\`. A line in capitals is about a runner or its database, not about one test. \`docs/ci-architecture.md\`, \"Case history\", says what to do for each. A later report that differs is added as a comment; the newest one counts. Close this issue when every line is explained."
               cat sections.md
             fi
             printf '\n<!-- findings:%s -->\n' "$hash"
@@ -213,7 +214,13 @@ jobs:
           if [[ -z "$open" ]]; then
             gh label create "$label" -R "$REPO" --color ededed --force \
               --description "Tests that stopped running in CI (docs/ci-architecture.md, Case history)"
-            gh issue create -R "$REPO" --title "Tests stopped running in CI" --label "$label" --body-file body.md
+            gh issue create -R "$REPO" --title "Tests stopped running in CI" --label "$label" --body-file body.md > created.txt
+            cat created.txt
+            # One by one, after the issue exists: a login that can no longer be assigned must not lose the report.
+            for owner in $OWNERS; do
+              gh issue edit "$(tail -n 1 created.txt)" -R "$REPO" --add-assignee "$owner" \
+                || echo "::warning::The issue could not be assigned to $owner"
+            done
             exit 0
           fi
           last=$(gh issue view "$open" -R "$REPO" --json body,comments --jq \

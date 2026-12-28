@@ -286,7 +286,8 @@ case "$1 $2" in
   "issue list") [[ -f issue ]] && echo 7 || true ;;
   "issue view") while [[ "$1" != --jq ]]; do shift; done
     jq -n --rawfile b issue --slurpfile c <(cat comments 2>/dev/null) '{body: $b, comments: $c}' | jq -r "$2" ;;
-  "issue create") body "$@" > issue ;;
+  "issue create") body "$@" > issue; echo https://github.com/o/r/issues/7 ;;
+  "issue edit") [[ "$3" == https://github.com/o/r/issues/7 && "$6" == --add-assignee && "$7" != gone ]] && echo "$7" >> assigned ;;
   "issue comment") body "$@" | jq -Rs '{author: {login: "github-actions"}, body: .}' >> comments ;;
   "label create") ;;
   *) echo "unexpected: gh $*" >&2; exit 9 ;;
@@ -303,6 +304,7 @@ esac
         text = (ROOT / ".github/workflows/ci-missing-tests.yml").read_text(encoding="utf-8")
         block = text.split("- name: Write the issue\n", 1)[1].split("        run: |\n", 1)[1]
         self.script = "\n".join(line[10:] for line in block.splitlines())
+        self.owners = re.search(r'OWNERS: "([^"]+)"', text)[1]
 
     def report(self, results="failure success success", attempt=1, **found):
         """One run of the workflow. Returns (is there an issue, number of comments)."""
@@ -313,7 +315,7 @@ esac
         linux, windows, macos = results.split()
         subprocess.run(["bash", "-c", self.script], cwd=self.dir, check=True, stdout=subprocess.DEVNULL, env={
             **os.environ, "PATH": f"{self.dir / 'bin'}:{os.environ['PATH']}", "REPO": "o/r", "RUN_URL": f"u{time.time_ns()}",
-            "RESULTS": f"linux={linux} windows={windows} macos={macos}"})
+            "RESULTS": f"linux={linux} windows={windows} macos={macos}", "OWNERS": self.owners})
         comments = self.dir / "comments"
         self.comments = [json.loads(c)["body"] for c in re.split(r"(?m)^(?=\{)", comments.read_text())[1:]] \
             if comments.exists() else []
@@ -335,6 +337,18 @@ esac
         self.assertNotIn("```", self.comments[-1])
         self.assertEqual(self.report(self.OK, linux="ok, one retired case less"), (True, 2))
         self.assertEqual(self.report(linux="lost: a, b"), (True, 3))  # back again: news
+
+    def test_a_new_issue_is_assigned_to_every_owner(self):
+        self.report(linux="lost: a")
+        self.report(linux="lost: b")  # a comment: whoever a person assigned since then stays
+        self.assertEqual((self.dir / "assigned").read_text().split(), self.owners.split())
+        docs = (ROOT / "docs/ci-architecture.md").read_text(encoding="utf-8")
+        self.assertIn("{}, {} and {} (`OWNERS`".format(*self.owners.split()), docs)
+
+    def test_an_owner_who_left_does_not_cost_the_report(self):
+        self.owners = "gone b"
+        self.assertEqual(self.report(linux="lost: a"), (True, 0))
+        self.assertEqual((self.dir / "assigned").read_text(), "b\n")
 
     def test_a_pool_without_a_result_is_not_a_clean_one(self):
         self.assertEqual(self.report("success cancelled success", linux="ok", macos="ok"), (True, 0))
