@@ -333,6 +333,13 @@ SRC_REQUIRED: list[tuple[str, str, str, str]] = [
      "const WorkerEnvironment environment;\nif (!environment.ok())\n"
      "throw std::runtime_error(\"files: the worker read environment did not take\");\nbody();",
      "the walk does not run on a worker whose capability drop or dataless policy did not take"),
+    # What ok() answers from: the pin above holds the refusal, these two hold what it reads.
+    ("walk-cap-read-back", POSIX_CPP,
+     "cap_dropped_ = yuzu::shared::thread_caps::effective_lacks(yuzu::shared::thread_caps::kCapDacReadSearch);",
+     "on Linux the worker reads its capability set back after the drop and keeps that answer"),
+    ("walk-environment-ok", POSIX_CPP,
+     "#if defined(__APPLE__)\nreturn dataless_off_.ok();\n#else\nreturn cap_dropped_;\n#endif",
+     "the worker environment answers from what took: the dataless policy on macOS, the read-back capability on Linux"),
 ]
 
 # (id, a part of the real source, what replaces it): the form a required statement exists to rule out.
@@ -344,6 +351,11 @@ SRC_SWAPS: list[tuple[str, str, str]] = [
     ("firmlink-probe-question", "read_macos_firmlinks(std::move(*mounts),",
      "read_macos_firmlinks(yuzu::shared::file_search::firmlink_probe_mounts(table),"),
     ("walk-environment-check", "if (!environment.ok())\nthrow", "body();\nif (!environment.ok())\nthrow"),
+    ("walk-cap-read-back",
+     "cap_dropped_ = yuzu::shared::thread_caps::effective_lacks(yuzu::shared::thread_caps::kCapDacReadSearch);",
+     "cap_dropped_ = true;"),
+    ("walk-environment-ok", "return dataless_off_.ok();", "return true;"),
+    ("walk-environment-ok", "return cap_dropped_;", "return true;"),
 ]
 
 
@@ -667,7 +679,7 @@ def selftest() -> int:
     src, srv, agents, binding = load_sources(), load_server(), load_agents(), load_binding()
     base = problems(src, srv, agents, binding)
     expect(base == [], "the real tree must pass the gate: " + "; ".join(m for _, m in base))
-    expect(len(SRC_FORBIDDEN) >= 16 and len(SRC_REQUIRED) >= 19, "the rule lists must not shrink silently")
+    expect(len(SRC_FORBIDDEN) >= 16 and len(SRC_REQUIRED) >= 21, "the rule lists must not shrink silently")
 
     def src_ids(extra_path: str, spelling: str, replace: dict[str, str] | None = None) -> set[str]:
         texts = dict(src, **(replace or {}))
