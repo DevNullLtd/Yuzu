@@ -340,7 +340,8 @@ struct SoftwareHostRow {
 /// `after_agent_id` = the last row's agent_id ("" = head). `limit` <= 0 means 100 and is clamped
 /// to kFleetQueryRowCap. `skip` > 0 passes over that many rows after the anchor.
 /// `component_incomplete` keeps only devices WITHOUT a `components` facet row that reads
-/// `current` under kRowStatusCaseSql: a device that never sent the section, one whose collector
+/// `current` under kRowStatusCaseSql: a device that has stopped reporting, one that never sent
+/// the section, one whose collector
 /// is disabled, one whose last section was status-only (constrained, timeout, not_collected,
 /// oversize or the first-cycle `awaiting_settings`), and one flagged `=part` or `cut=`. With
 /// `component_kind` (java | native | python | node) a device whose current row's token carries
@@ -430,10 +431,21 @@ struct SoftwareSummary {
     SoftwareChangeCounts changes_7d;
 };
 
+/// TRUE when the device behind the facet state joined as `fs` has sent an installed-software
+/// report within software_list::kRowUnconfirmedAfterS (259200 s), on the database clock; no
+/// state row is FALSE. A macro so kRowStatusCaseSql and the row reads share one literal. Every
+/// accepted report, hash-only included, moves inventory_state.last_seen.
+#define YUZU_SW_DEVICE_FRESH_SQL                                                                   \
+    "EXISTS (SELECT 1 FROM software_inventory_store.inventory_state st "                           \
+    "WHERE st.source = 'installed_software' AND st.agent_id = fs.agent_id "                        \
+    "AND st.last_seen >= (EXTRACT(EPOCH FROM now()))::bigint - 259200)"
+
 /// The row-status rule, ONE SQL fragment shared by every read and the rollup. Needs the facet
 /// state joined as `fs` (LEFT JOIN: a missing row is unconfirmed). Its C++ twin is
 /// software_list_model.hpp derive_status (derive_component_status for the component facet); a
-/// [pg] case materialises every (status, enabled, token) triple.
+/// [pg] case runs one case table through both.
+/// A device that has not reported within the window is never `current` (its rows are the last
+/// ones it sent); `disabled` wins over that.
 /// A components section whose token carries a partial marker (`=part`: a kind's walk
 /// stopped at a bound; `cut=`: the section was cut by rows or bytes) is never `current`. The two
 /// literals are mirrored in software_list_model.cpp derive_component_status; `=off`, `=na` and
@@ -443,6 +455,7 @@ inline constexpr std::string_view kRowStatusCaseSql =
     "WHEN fs.status IN ('full', 'delta') "
     "AND NOT (fs.facet = 'components' "
     "AND (position('=part' in fs.token) > 0 OR position('cut=' in fs.token) > 0)) "
+    "AND " YUZU_SW_DEVICE_FRESH_SQL " "
     "THEN 'current' ELSE 'unconfirmed' END";
 
 /// The cadence of the background catalogue refresh (server.cpp constructs SoftwareCatalogRollup
