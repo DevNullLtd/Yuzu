@@ -18,6 +18,7 @@
  */
 
 #include <nlohmann/json.hpp>
+#include <wire_utf8.hpp>      // yuzu::shared::utf8_prefix_len (agents/shared)
 #include <yuzu/plugin.h>          // YuzuResultStatus / YuzuResultCompleteness (portable, C ABI)
 #include <yuzu/string_utils.hpp>  // yuzu::util::safe_output_field (BR-07)
 #include <yuzu/agent/pkgdb_changes_read.hpp> // the package-changes read model (types only; portable)
@@ -207,12 +208,10 @@ inline constexpr std::size_t kMaxCellBytes = 4096;
 /// A cell of an `installed` row: cut at kMaxCellBytes on a UTF-8 boundary and then marked `...`; a
 /// NUL becomes a space, because the output is read as a C string and would end at it.
 [[nodiscard]] inline std::string installed_cell(std::string_view text) {
-    std::string cell(text.substr(0, kMaxCellBytes));
-    if (text.size() > kMaxCellBytes) {
-        while (!cell.empty() && (static_cast<unsigned char>(text[cell.size()]) & 0xC0) == 0x80)
-            cell.pop_back();
+    const auto length = yuzu::shared::utf8_prefix_len(text, kMaxCellBytes);
+    std::string cell(text.substr(0, length));
+    if (length < text.size())
         cell += "...";
-    }
     std::ranges::replace(cell, '\0', ' ');
     return safe_output_field(cell);
 }
@@ -361,18 +360,12 @@ struct InstalledAnswer {
         out.status = YUZU_RESULT_STATUS_CONSTRAINED;
         out.completeness = YUZU_RESULT_COMPLETENESS_PARTIAL;
         out.provenance = history_failed ? history_error : qfe_error;
-    } else if (history.short_collection) {
+    } else if (history.short_collection || history.truncated || qfe.truncated) {
         out.status = YUZU_RESULT_STATUS_CONSTRAINED;
         out.completeness = YUZU_RESULT_COMPLETENESS_PARTIAL;
-        out.provenance = "windows_updates:wua_history:short_collection";
-    } else if (history.truncated) {
-        out.status = YUZU_RESULT_STATUS_CONSTRAINED;
-        out.completeness = YUZU_RESULT_COMPLETENESS_PARTIAL;
-        out.provenance = "windows_updates:wua_history:row_cap";
-    } else if (qfe.truncated) {
-        out.status = YUZU_RESULT_STATUS_CONSTRAINED;
-        out.completeness = YUZU_RESULT_COMPLETENESS_PARTIAL;
-        out.provenance = "wmi_bounded:row_cap_truncated";
+        out.provenance = history.short_collection ? "windows_updates:wua_history:short_collection"
+                         : history.truncated      ? "windows_updates:wua_history:row_cap"
+                                                  : "wmi_bounded:row_cap_truncated";
     }
 
     if (rows.empty())
@@ -657,14 +650,11 @@ inline constexpr std::size_t kMaxInstallHistoryRows = 2000;
         fail(std::string(kUnreadable));
         return out;
     }
-    if (parsed->unreadable != 0) {
+    if (parsed->unreadable != 0 || parsed->truncated) {
         out.status = YUZU_RESULT_STATUS_CONSTRAINED;
         out.completeness = YUZU_RESULT_COMPLETENESS_PARTIAL;
-        out.provenance = kUnreadable;
-    } else if (parsed->truncated) {
-        out.status = YUZU_RESULT_STATUS_CONSTRAINED;
-        out.completeness = YUZU_RESULT_COMPLETENESS_PARTIAL;
-        out.provenance = "windows_updates:install_history:row_cap";
+        out.provenance = parsed->unreadable != 0 ? std::string(kUnreadable)
+                                                 : "windows_updates:install_history:row_cap";
     }
     out.lines = std::move(parsed->lines);
     if (out.lines.empty())
