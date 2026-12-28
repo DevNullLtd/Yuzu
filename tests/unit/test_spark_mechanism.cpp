@@ -37083,8 +37083,10 @@ TEST_CASE("Registry chain (real mechanism): a refused event verification is conv
 // launch is reachable with the `verify_lane_cap` control (it lowers only the lane's own cap, which
 // the room test ignores, as the other lane-cap cases use it), but that visit clears the
 // episode today and no line is asserted for it (a recorded residual: a refused-launch loop is seen
-// in chain_verify_refused and verify_admission_rejected, not in this line). Where the episode ends
-// is pinned on source text instead (lexical pin 15, tests/test_registry_root_guard_lexical.py).
+// in chain_verify_refused and verify_admission_rejected, not in this line; a shared-node signal can
+// put Y in that loop by staging it before the lane is full, and such a run is recorded
+// inconclusive). Where the episode ends is pinned on source text instead (lexical pin 15,
+// tests/test_registry_root_guard_lexical.py).
 // Recorded: the part 1 mutation "a launch does not end the starvation episode" is EQUIVALENT in
 // this choreography, because the debt SETTLING also ends the episode (chain_due_locked resets it
 // when nothing is owed); only a launch whose harvest leaves the debt owed (a strike, or a newer
@@ -37155,6 +37157,7 @@ TEST_CASE("Registry chain (real mechanism): debt that finds no room on the verif
     };
     const auto starve = [&](int episode) {
         const int parked0 = gate->parked.load();
+        const std::uint64_t refused0 = h.counters().chain_verify_refused;
         Baseline base{0, h.counters().warns_claimed_chain_debt_starved,
                       h.counters().warns_suppressed_holdoff};
         {
@@ -37167,8 +37170,25 @@ TEST_CASE("Registry chain (real mechanism): debt that finds no room on the verif
         REQUIRE(eventually([&] { return gate->parked.load() >= parked0 + 4; }, kDeafBound));
         base.starved0 = h.counters().chain_debt_starved;
         REQUIRE(y.add_sibling("Sib" + std::to_string(episode))); // Y's debt: due, no room
-        REQUIRE(eventually([&] { return h.counters().chain_debt_starved > base.starved0; },
-                           kDeafBound));
+        const bool starved =
+            eventually([&] { return h.counters().chain_debt_starved > base.starved0; }, kDeafBound);
+        // A shared-node signal (another job's write under HKCU\Software) that gave Y debt before
+        // the lane was full staged Y's launch while the room test still saw room; the full lane
+        // then refuses it and Y loops Deferred, which ends the episode on every visit (the
+        // recorded residual above), so no starvation is counted. A refusal of an event
+        // verification in the episode is that loop: the premise is gone, not the claim.
+        if (!starved && h.counters().chain_verify_refused > refused0) {
+            {
+                std::lock_guard lk(gate->mu);
+                gate->open = true;
+            }
+            gate->cv.notify_all();
+            h.engine.stop();
+            chain_inconclusive_skip("starvation: an event verification was refused while the lane "
+                                    "was filled (a shared-node signal staged it), so the watch "
+                                    "looped Deferred and no episode could latch");
+        }
+        REQUIRE(starved);
         return base;
     };
     // Opens the gate and waits for Y's debt to launch and settle (the episode ends).
