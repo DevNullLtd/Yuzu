@@ -145,11 +145,32 @@ TEST_CASE("linux products: every install path probe yields installed and runs on
 
 TEST_CASE("linux products: a running process beats a path for the same product", "[antivirus][legs]") {
     Rig rig;
-    rig.running("-f sophos");
+    rig.running("-x sophos_watchdog");
     rig.present.insert("/opt/sophos-av");
     const auto a = linux_products(rig.host());
     REQUIRE(a.rows.size() == 1);
     CHECK(a.rows[0] == "av_product|Sophos|active");
+}
+
+TEST_CASE("process probes name the exact process: no command-line match on either OS",
+          "[antivirus][legs]") {
+    Rig linux_rig;
+    CHECK(linux_products(linux_rig.host()).level == StatusLevel::supported);
+    Rig mac_rig;
+    CHECK(macos_products(mac_rig.host()).level == StatusLevel::supported);
+
+    CHECK(std::count(linux_rig.calls.begin(), linux_rig.calls.end(),
+                     std::string(kPgrep) + " -x sophos_watchdog") == 1);
+    for (const auto* rig : {&linux_rig, &mac_rig})
+        for (const auto& c : rig->calls) {
+            CAPTURE(c);
+            CHECK(c.find(" -f") == std::string::npos);
+        }
+    // macOS reads Sophos from its install path alone: no process name is established there.
+    for (const auto& c : mac_rig.calls) {
+        CAPTURE(c);
+        CHECK(c.find("sophos") == std::string::npos);
+    }
 }
 
 TEST_CASE("runner failures: the worst one is forwarded once, whatever order they happen in",
@@ -157,7 +178,8 @@ TEST_CASE("runner failures: the worst one is forwarded once, whatever order they
     Rig rig;
     rig.runs(std::string(kPgrep) + " -x clamd", Rig::ended(TerminationReason::spawn_error));
     rig.runs(std::string(kPgrep) + " -x falcon-sensor", Rig::ended(TerminationReason::deadline));
-    rig.runs(std::string(kPgrep) + " -f sophos", Rig::ended(TerminationReason::line_limit));
+    rig.runs(std::string(kPgrep) + " -x sophos_watchdog",
+             Rig::ended(TerminationReason::line_limit));
     const auto a = linux_products(rig.host());
     CHECK(a.level == StatusLevel::constrained);
     CHECK(a.token == "subprocess_runner:deadline");
@@ -248,11 +270,9 @@ TEST_CASE("macos products: endpoint-security extensions, their detail lines and 
                         "edr|com.crowdstrike.falcon.Agent|7.16.0/507.16.0",
                         "edr|com.sophos.endpoint.scanextension|10.7.8/1",
                     });
-    // Falcon and Sophos are named by the registry, so neither is probed again.
-    for (const auto& c : rig.calls) {
+    // Falcon is named by the registry, so it is not probed again.
+    for (const auto& c : rig.calls)
         CHECK(c != std::string(kPgrep) + " -x falcond");
-        CHECK(c != std::string(kPgrep) + " -f sophos");
-    }
     CHECK(read_back(a, "av_product", "products").level == "ok");
 }
 

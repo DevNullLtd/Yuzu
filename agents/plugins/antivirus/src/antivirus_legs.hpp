@@ -122,24 +122,23 @@ private:
 
 struct Probe {
     std::string_view name;
-    std::string_view process; ///< pgrep pattern; empty when the product has no process probe
-    bool full_cmdline;        ///< pgrep -f rather than -x
+    std::string_view process; ///< exact process name for `pgrep -x`; empty when there is no probe
     std::array<std::string_view, 2> paths; ///< install paths; empty entries are unused
     std::string_view registry_key; ///< macOS: skipped when the extension registry names this
 };
 
 inline constexpr std::array<Probe, 5> kLinuxProbes = {{
-    {"ClamAV", "clamd", false, {}, {}},
-    {"CrowdStrike Falcon", "falcon-sensor", false, {"/opt/CrowdStrike"}, {}},
-    {"Sophos", "sophos", true, {"/opt/sophos-av", "/opt/sophos-spl/bin/wdctl"}, {}},
-    {"SentinelOne", {}, false, {"/opt/sentinelone/bin/sentinelctl"}, {}},
-    {"ESET", {}, false, {"/opt/eset/efs/sbin/lic"}, {}},
+    {"ClamAV", "clamd", {}, {}},
+    {"CrowdStrike Falcon", "falcon-sensor", {"/opt/CrowdStrike"}, {}},
+    {"Sophos", "sophos_watchdog", {"/opt/sophos-av", "/opt/sophos-spl/bin/wdctl"}, {}},
+    {"SentinelOne", {}, {"/opt/sentinelone/bin/sentinelctl"}, {}},
+    {"ESET", {}, {"/opt/eset/efs/sbin/lic"}, {}},
 }};
 
 inline constexpr std::array<Probe, 3> kMacosProbes = {{
-    {"CrowdStrike Falcon", "falcond", false, {"/Applications/Falcon.app"}, "falcon"},
-    {"Sophos", "sophos", true, {"/Library/Sophos Anti-Virus"}, "sophos"},
-    {"SentinelOne", {}, false, {"/Library/Sentinel/sentinelctl"}, "sentinel"},
+    {"CrowdStrike Falcon", "falcond", {"/Applications/Falcon.app"}, "falcon"},
+    {"Sophos", {}, {"/Library/Sophos Anti-Virus"}, "sophos"},
+    {"SentinelOne", {}, {"/Library/Sentinel/sentinelctl"}, "sentinel"},
 }};
 
 inline void probe_vendors(const Host& h, Tools& tools, std::span<const Probe> table,
@@ -148,7 +147,7 @@ inline void probe_vendors(const Host& h, Tools& tools, std::span<const Probe> ta
         if (!p.registry_key.empty() && contains_insensitive(registry_names, p.registry_key))
             continue;
         if (!p.process.empty()) {
-            const auto res = tools.run({h.pgrep, p.full_cmdline ? "-f" : "-x", std::string(p.process)});
+            const auto res = tools.run({h.pgrep, "-x", std::string(p.process)});
             if (!res.lines.empty()) {
                 found.push_back({std::string(p.name), "active"});
                 continue;
