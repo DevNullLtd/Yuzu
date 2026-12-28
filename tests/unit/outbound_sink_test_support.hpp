@@ -53,7 +53,8 @@ inline bool plugin_present(const std::string& name) { return !find_plugin(name).
 
 /// A plugin init()'d under a config map; shut down in the destructor. The DSO is pinned, so it
 /// stays mapped after the handle closes (#7872: discovery's hostname lookup runs on a bounded
-/// helper that can still be in plugin code when the test case ends).
+/// helper that can still be in plugin code when the test case ends). Plugin statics therefore
+/// persist across LoadedSink instances: each plugin's init() must set whatever state it reads.
 class LoadedSink {
   public:
     LoadedSink(const std::string& name, bool allow_loopback)
