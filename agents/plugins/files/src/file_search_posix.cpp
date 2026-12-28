@@ -17,6 +17,8 @@
  *          (linux_thread_caps.hpp; docs/agent-privilege-model.md).
  *   macOS  dataless materialisation off for the whole walk (a dataless file or directory then fails its open
  *          instead of downloading inside a call the deadline cannot interrupt), and the throttled disk class.
+ * The walk does not run when the drop (Linux) or the dataless policy (macOS) did not take: the worker's result
+ * is a throw.
  *
  * A MATCHED FILE IS READ ONLY WHEN A FILTER ASKS. It is opened (O_RDONLY | O_NONBLOCK | O_NOFOLLOW) for its
  * size, time and extents and not read. With a `version` filter, one bounded agent-core call
@@ -42,12 +44,14 @@
 #include <posix_secure_read.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <cstddef>
 #include <expected>
 #include <functional>
 #include <memory>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -341,6 +345,8 @@ bool os_draw_cursor_key(CursorKey& key) noexcept {
 
 namespace {
 
+std::atomic<bool> g_worker_environment_failure{false}; // the test seam of WorkerEnvironment::ok()
+
 /// What the worker thread sets up before the walk. Linux settings die with the thread; the macOS dataless
 /// guard is restored by its destructor, so it is held across the WHOLE walk by living in this object.
 class WorkerEnvironment {
@@ -348,6 +354,8 @@ public:
     WorkerEnvironment() noexcept {
 #if defined(__linux__)
         (void)yuzu::shared::thread_caps::drop_effective(yuzu::shared::thread_caps::kCapDacReadSearch);
+        // read back, not drop_effective's answer, which is false both for "nothing to drop" and for a failure
+        cap_dropped_ = yuzu::shared::thread_caps::effective_lacks(yuzu::shared::thread_caps::kCapDacReadSearch);
         // IOPRIO_WHO_PROCESS with who 0 is the calling thread; class IDLE (3) in the class bits.
         (void)::syscall(SYS_ioprio_set, 1, 0, 3 << 13);
 #elif defined(__APPLE__)
@@ -355,16 +363,36 @@ public:
 #endif
     }
 
+    /// false when what the walk depends on did not take: on Linux the capability is still effective, or the
+    /// thread's set could not be read; on macOS dataless materialisation is still on.
+    [[nodiscard]] bool ok() const noexcept {
+        if (g_worker_environment_failure.load())
+            return false;
+#if defined(__APPLE__)
+        return dataless_off_.ok();
+#else
+        return cap_dropped_;
+#endif
+    }
+
 private:
 #if defined(__APPLE__)
     yuzu::shared::DatalessMaterializationOff dataless_off_;
+#else
+    bool cap_dropped_{false};
 #endif
 };
 
 } // namespace
 
+void set_worker_environment_failure_for_test(bool fail) {
+    g_worker_environment_failure.store(fail);
+}
+
 void os_in_worker_environment(const std::function<void()>& body) {
     const WorkerEnvironment environment;
+    if (!environment.ok())
+        throw std::runtime_error("files: the worker read environment did not take");
     body();
 }
 

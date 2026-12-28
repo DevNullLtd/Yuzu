@@ -323,6 +323,10 @@ SRC_REQUIRED: list[tuple[str, str, str, str]] = [
      "return std::nullopt;\nauto answer = yuzu::agent::read_macos_firmlinks(std::move(*mounts),",
      "the macOS firmlink read takes its mount paths from the probe question, and there is no read when the question "
      "answers none"),
+    ("walk-environment-check", POSIX_CPP,
+     "const WorkerEnvironment environment;\nif (!environment.ok())\n"
+     "throw std::runtime_error(\"files: the worker read environment did not take\");\nbody();",
+     "the walk does not run on a worker whose capability drop or dataless policy did not take"),
 ]
 
 # (id, a part of the real source, what replaces it): the form a required statement exists to rule out.
@@ -333,6 +337,7 @@ SRC_SWAPS: list[tuple[str, str, str]] = [
      "spdlog::warn(\"files: {} {} slice failed: {}\", action, r.query, r.reason);"),
     ("firmlink-probe-question", "read_macos_firmlinks(std::move(*mounts),",
      "read_macos_firmlinks(yuzu::shared::file_search::firmlink_probe_mounts(table),"),
+    ("walk-environment-check", "if (!environment.ok())\nthrow", "body();\nif (!environment.ok())\nthrow"),
 ]
 
 
@@ -618,7 +623,7 @@ def selftest() -> int:
     src, srv, agents, binding = load_sources(), load_server(), load_agents(), load_binding()
     base = problems(src, srv, agents, binding)
     expect(base == [], "the real tree must pass the gate: " + "; ".join(m for _, m in base))
-    expect(len(SRC_FORBIDDEN) >= 16 and len(SRC_REQUIRED) >= 18, "the rule lists must not shrink silently")
+    expect(len(SRC_FORBIDDEN) >= 16 and len(SRC_REQUIRED) >= 19, "the rule lists must not shrink silently")
 
     def src_ids(extra_path: str, spelling: str, replace: dict[str, str] | None = None) -> set[str]:
         texts = dict(src, **(replace or {}))

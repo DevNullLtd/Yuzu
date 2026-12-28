@@ -195,6 +195,10 @@ void clear_stop() noexcept;
 /// the shell test runs the hook the plugin runs.
 [[nodiscard]] fsw::AroundLookup around_lookup_hook();
 
+/// Test seam: while true, every worker reads its environment as one that did not take, so run_on_worker answers
+/// a throw and the work does not run.
+void set_worker_environment_failure_for_test(bool fail);
+
 #if defined(__APPLE__)
 /// The canonical form macOS names are compared in: ASCII folded inline; any other well-formed UTF-8
 /// normalised to NFC and case folded; invalid UTF-8 left as the bytes it is.

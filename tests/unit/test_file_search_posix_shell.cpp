@@ -304,6 +304,31 @@ std::uint64_t listed_length(const FileExtents& x) {
 
 } // namespace
 
+// ---- an environment that did not take ----
+
+TEST_CASE("file_search worker environment: the work does not run when the read environment did not take",
+          "[file_search][file_search_shell]") {
+    const auto ran = std::make_shared<std::atomic<int>>(0); // co-owned: a worker that timed out would outlive this frame
+    const auto work = [ran]() -> WorkResult {
+        ran->fetch_add(1);
+        return WorkResult{};
+    };
+    {
+        set_worker_environment_failure_for_test(true);
+        const yuzu::test::ScopeExit restore{[] { set_worker_environment_failure_for_test(false); }};
+        const auto refused = run_on_worker(std::chrono::seconds{60}, work);
+        REQUIRE(refused.status == RunStatus::completed);
+        REQUIRE(refused.value.has_value());
+        CHECK(refused.value->threw);
+        CHECK(ran->load() == 0);
+    }
+    const auto taken = run_on_worker(std::chrono::seconds{60}, work);
+    REQUIRE(taken.status == RunStatus::completed);
+    REQUIRE(taken.value.has_value());
+    CHECK_FALSE(taken.value->threw);
+    CHECK(ran->load() == 1);
+}
+
 // ---- the worker's I/O class ----
 
 TEST_CASE("file_search worker environment: the work function runs at the background I/O class",
