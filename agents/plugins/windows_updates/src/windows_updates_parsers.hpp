@@ -196,11 +196,27 @@ struct InstalledRow {
     std::string source;
 };
 
-/// Every cell is endpoint-derived text, so every cell goes through safe_output_field (BR-07).
+// ponytail: one cap for every cell; an update title or a version is far below it.
+inline constexpr std::size_t kMaxCellBytes = 4096;
+
+/// A cell of an `installed` row: at most kMaxCellBytes, cut on a UTF-8 boundary and marked `...`; a
+/// NUL becomes a space, because the output is read as a C string and would end at it.
+[[nodiscard]] inline std::string installed_cell(std::string_view text) {
+    std::string cell(text.substr(0, kMaxCellBytes));
+    if (text.size() > kMaxCellBytes) {
+        while (!cell.empty() && (static_cast<unsigned char>(text[cell.size()]) & 0xC0) == 0x80)
+            cell.pop_back();
+        cell += "...";
+    }
+    std::ranges::replace(cell, '\0', ' ');
+    return safe_output_field(cell);
+}
+
+/// Every cell is endpoint-derived text, so every cell goes through installed_cell (BR-07).
 [[nodiscard]] inline std::string format_installed_row(const InstalledRow& r) {
-    return std::format("{}|{}|{}|{}|{}", safe_output_field(r.kind), safe_output_field(r.identifier),
-                       safe_output_field(r.description), safe_output_field(r.install_date),
-                       safe_output_field(r.source));
+    return std::format("{}|{}|{}|{}|{}", installed_cell(r.kind), installed_cell(r.identifier),
+                       installed_cell(r.description), installed_cell(r.install_date),
+                       installed_cell(r.source));
 }
 
 /// The one row a failed or empty read writes in place of data.

@@ -408,6 +408,19 @@ TEST_CASE("format_installed_row: a pipe in any cell is escaped", "[windows_updat
     CHECK(row == "update|KB1|a\\|b|-|qfe");
 }
 
+TEST_CASE("format_installed_row: a NUL becomes a space and a long cell is cut on a character",
+          "[windows_updates]") {
+    using namespace std::string_literals;
+    CHECK(format_installed_row({"update", "KB1", "a\0b"s, "-", "qfe"}) == "update|KB1|a b|-|qfe");
+
+    // At the cap the cell is whole; one byte over, the two-byte character it splits goes with the cut.
+    const std::string at_cap(kMaxCellBytes, 'x');
+    CHECK(installed_cell(at_cap) == at_cap);
+    const std::string split = std::string(kMaxCellBytes - 1, 'x') + "\xc3\xa9";
+    CHECK(installed_cell(split) == std::string(kMaxCellBytes - 1, 'x') + "...");
+    CHECK(installed_cell(at_cap + "y") == at_cap + "...");
+}
+
 // ── installed rows, Linux ───────────────────────────────────────────────────
 
 namespace {
