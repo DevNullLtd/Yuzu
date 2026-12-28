@@ -2760,6 +2760,12 @@ TEST_CASE("connection store[pg]: a store whose codec has not seen a key rotation
         // The stale store refuses a stage again and changes nothing; no replace is needed.
         CHECK(error_of(stale.stage(id, staged.revision, staged.next_revision,
                                    cred_of("", "next-three"))) == Err::CurrentUnusable);
+        // A promote there cannot open the healthy staged value: it is refused and nothing is
+        // dropped, the reason the advice for next_unusable names the key rotation before the
+        // discard.
+        CHECK(error_of(stale.promote(id, staged.revision, staged.next_revision)) ==
+              Err::NextUnusable);
+        CHECK(f.next_sealed(id)[6] == "next-two");
         CHECK(error_of(fresh.promote(id, staged.revision, staged.next_revision)) == Err::kCount);
         CHECK(f.sealed(id)[6] == "next-two");
         CHECK(fresh.open_credential(f.get(id)).has_value());

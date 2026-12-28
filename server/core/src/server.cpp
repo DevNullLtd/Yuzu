@@ -9583,8 +9583,8 @@ public:
                         // A credential sealed for another destination than the row's is the
                         // sign of an edited row. The row carries the connection id and the
                         // column (`credential` or `next_credential`), and at most one is written
-                        // per connection and column every 5 minutes (the counter is not
-                        // throttled).
+                        // per connection and column every 5 minutes on each server process (the
+                        // counter is not throttled).
                         outbound_connection_store_->set_binding_mismatch_sink(
                             [this](std::int64_t id, std::string_view column) {
                                 if (!audit_store_ || !audit_store_->is_open())
@@ -9609,7 +9609,8 @@ public:
                         // hook above. The lambda reads `audit_store_` at call time; stop()
                         // clears the hook before destroying the codec. A queue behind one
                         // broken credential would otherwise write a row per request, so a
-                        // failure row repeats at most once per distinct detail every 5 minutes.
+                        // failure row repeats at most once per distinct detail every 5 minutes in
+                        // this process.
                         outbound_secret_codec_->set_audit_hook(
                             [this](std::string_view verb, const std::string& detail_json) {
                                 if (!audit_store_ || !audit_store_->is_open())
@@ -29891,8 +29892,8 @@ private:
     std::unique_ptr<outbound::StoreReconcilerBackend> outbound_reconciler_backend_;
     std::unique_ptr<outbound::OutboundAuditReconciler> outbound_reconciler_;
     std::thread outbound_reconcile_thread_; // joined beside the sender thread
-    /// One audit row per connection and failure per 5 minutes for credential-open trouble; the
-    /// counters beside the rows are never throttled.
+    /// One audit row per distinct failure per 5 minutes in this process for credential-open
+    /// trouble; the counters beside the rows are never throttled.
     outbound::AuditThrottle outbound_credential_audit_throttle_{std::chrono::minutes{5}};
 
     // Phase 7: Inventory Store (Issue 7.17)

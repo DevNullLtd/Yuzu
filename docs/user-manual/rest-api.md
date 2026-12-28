@@ -14798,7 +14798,7 @@ Errors: `400` (`invalid_request`), `401` (`principal_changed`), `403` (`Response
 
 The HTTPS destinations the server may send to. Fields, permissions, the host check, errors and
 audit are in [Outbound connections](outbound-connections.md). `error.reason` holds a closed token for the
-cause on every refusal that a connection route makes itself, reads included
+cause on the refusals that a connection route makes itself, reads included, except two `503` answers
 ([Errors](outbound-connections.md#errors) lists the answers that have none). Requests are submitted and read through
 [Outbound Requests](#outbound-requests) below.
 
@@ -14926,8 +14926,8 @@ write rules, sealed again as the current credential and the staged one is cleare
 **Permission:** `OutboundConnection:Write`, MFA step-up. Works on a paused connection. Body: `revision` and
 `next_revision`. `data` is the connection as read after the call, or `{id, revision, next_revision}` with the
 numbers this call committed. Errors: `400`, `404`, `409` (`changed`; `next_missing`, "no staged credential";
-`next_unusable`, "the staged credential cannot be used; stage it again", one answer for every cause: check the
-host and token endpoint, then stage it again or discard it), `503` (as for stage). `error.reason` holds the
+`next_unusable`, "the staged credential cannot be used; stage it again", one answer for every cause: rule
+out a key rotation this server did not see, then check the host and token endpoint and stage it again or discard it), `503` (as for stage). `error.reason` holds the
 token. Audited as `outbound.connection.credential.promote`; the success row adds `new_revision` and
 `new_next_revision`, and the `next_revision` of a promote equals the `new_next_revision` of the stage it
 promotes.

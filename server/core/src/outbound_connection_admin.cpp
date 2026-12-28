@@ -499,10 +499,13 @@ Refusal refusal_of(ConnectionError error) noexcept {
                       "read the connection to see whether a credential is staged");
     case E::NextUnusable:
         // One answer for every cause, so a caller learns nothing about why. Not a caller fault:
-        // the stored value is what failed, so the audit result is "failure".
+        // the stored value is what failed, so the audit result is "failure". The key rotation
+        // comes first in the advice: a discard drops a healthy staged credential.
         return {409, "the staged credential cannot be used; stage it again",
-                "check the connection's host and token endpoint, then stage the credential again "
-                "or discard it",
+                "if the encryption key was rotated on another server, make sure this server's keys "
+                "directory holds the new key file, restart this server and promote again; "
+                "otherwise check the connection's host and token endpoint, then stage the "
+                "credential again or discard it",
                 false, false};
     case E::CurrentUnusable:
         // The key rotation comes first in the advice: a replace drops a healthy staged credential.

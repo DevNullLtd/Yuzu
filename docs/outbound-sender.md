@@ -602,7 +602,7 @@ What the sender and its wiring borrow, and what is cleared or joined before the 
   request of that pack `dead` (a changed digest or a definition change is a denial), and the caller
   key of a dead request stays bound.
 - **Key trouble**: a credential that cannot be decrypted holds its requests (they are retried every
-  minute until they expire) and writes one audit row per connection every 5 minutes. A vendor that
+  minute until they expire) and writes one audit row per distinct failure every 5 minutes on each server process. A vendor that
   refuses the credential (401) holds the connection for 15 minutes. A stored key
   that no longer matches its connection (tamper) ends the request `dead`.
 - **OAuth token endpoint trouble**: requests wait with the holds `token_unavailable` or

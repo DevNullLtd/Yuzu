@@ -118,7 +118,8 @@ MUTANTS = [
     ("25-next-revision-not-in-view", "outbound_connection_admin.cpp", [
         ('              {"next_revision", c.next_revision},\n', "")]),
     ("26-unusable-staged-credential-is-a-caller-fault", "outbound_connection_admin.cpp", [
-        ('"or discard it",\n                false, false};', '"or discard it",\n                false, true};')]),
+        ('"credential again or discard it",\n                false, false};',
+         '"credential again or discard it",\n                false, true};')]),
     ("27-discard-body-takes-a-revision", "outbound_connection_admin.cpp", [
         ('!(has_revision && key == "revision")', '!(key == "revision")')]),
     ("28-negative-next-revision-accepted", "outbound_connection_admin.cpp", [

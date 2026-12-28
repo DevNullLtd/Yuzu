@@ -120,7 +120,10 @@ administrator, so it must not let the server be pointed at internal addresses.
   directory holds the new key file and to restart it before any of these writes. The known gap is tracked in #10580.
 - A `401` for the old secret that reaches a send already on the wire after a promote holds the
   connection for up to 15 minutes; the hold is not compared with the revision that was sent, and a
-  promote releases no hold.
+  promote releases no hold. Tracked in #10711.
+- A staged credential has no expiry and no metric or alert; its time is shown over REST only
+  (`next_staged_at`). Tracked in #10945. Stage, promote and discard are open to an API token with
+  `OutboundConnection:Write`, which is not asked for MFA; this is accepted.
 - A network-specific NAT64 prefix inside `2000::/3` is not seen by the guard (accepted for now).
 - Nothing is enforced at send time by this change. The sender, when it arrives, must check the
   allowed list and the pause flag, compare the sealed destination with the row (auditing a

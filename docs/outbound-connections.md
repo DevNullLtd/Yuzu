@@ -189,7 +189,7 @@ tool for them and never handles a credential.
   not sealed for. The recovery is a replace with its credential (`PUT`), which states the destination and the
   credential together; rule out a missed key rotation first (see Key rotation below), because a replace drops a
   healthy staged credential. A stage does not repair a damaged current credential; a promote of a credential
-  staged earlier does, because it overwrites it. A binding
+  staged earlier does when the current one is missing or does not open, because it overwrites it. A binding
   mismatch is reported as for a send ([Credentials](#credentials)), a failure to decrypt writes the codec's
   own `secret.decrypt_failure` row, and the unavailable counter
   `yuzu_server_outbound_credential_unavailable_total` counts sends only, so a stage does not move it. A stage
@@ -198,7 +198,7 @@ tool for them and never handles a credential.
 - **Promote.** It reads the connection, opens the staged credential, checks that it is still sealed
   for the connection's destination at that revision and checks it against the write rules again. Any
   failure is one answer, `next_unusable` (`409`, "the staged credential cannot be used; stage it
-  again"), whatever the cause, so the answer is no oracle on a damaged or edited row; the current
+  again"), whatever the cause (rule out a missed key rotation before a discard), so the answer is no oracle on a damaged or edited row; the current
   credential is untouched. A promote does not open the current credential: a staged value is bound to the
   destination it was sealed for, so a row edited after the stage is refused here, and a current credential
   damaged after the stage must not block the promote that overwrites it. The codec's own signals still fire: a staged blob that fails its tag check

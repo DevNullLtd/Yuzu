@@ -158,13 +158,13 @@ This build is supported in a fresh deployment only, where every writer runs it (
 - **A stage opens the current credential first.** It is refused `409` `current_unusable`, with nothing staged, when the
   current credential is missing, does not open or was sealed for another destination than the connection names. Rule out a key rotation
   that this server did not see, then replace the connection with its credential to recover; a stage does not repair a damaged current credential, and a promote of a credential staged
-  earlier does.
+  earlier does when the current one is missing or does not open.
 - **The reply and the audit row carry the numbers the call committed.** A stage, promote or discard answers with the
   connection, or with only `id`, `revision` and `next_revision` when another call changed it first or it could not be read
   back. Each success row adds `new_revision` and `new_next_revision`.
 - **`error.reason` on every outbound connection route.** A refusal that a connection route makes itself (create,
-  replace, delete, pause, resume and the reads as well as the three calls) holds a closed token for its cause. The
-  field is additive: a client that checks the fields of an error body should tolerate it.
+  replace, delete, pause, resume and the reads as well as the three calls) holds a closed token for its cause, except the `503` for an unavailable audit log and the
+  `503` of a server whose connection routes are not set up. The field is additive: a client that checks the fields of an error body should tolerate it.
 - **Restart every other server after a KEK rotation,** before a create, a replace with a credential, a stage or a
   promote. First make sure its keys directory holds the new `secrets-kek-v<N>.key`: a server that cannot find it does not
   start. A server that did not see the rotation cannot open a credential sealed under the new version, and a create or a

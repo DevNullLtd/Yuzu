@@ -490,6 +490,8 @@ TEST_CASE("refusal_of: a missing or unusable staged credential is a fixed 409",
     // One answer for every cause: the message names no cause.
     CHECK(unusable.message != missing.message);
     CHECK(unusable.remediation ==
+          "if the encryption key was rotated on another server, make sure this server's keys "
+          "directory holds the new key file, restart this server and promote again; otherwise "
           "check the connection's host and token endpoint, then stage the credential again or "
           "discard it");
 }
