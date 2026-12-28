@@ -33991,15 +33991,14 @@ void chain_await_resync(Harness& h, std::uint64_t resync0, std::uint64_t own_sig
 } // namespace
 
 /// qe-F4 (#9604 governance): at the end of a test run that ran at least one Registry chain case
-/// ([r3chain], or a real-mechanism held-check case tagged [9604] and [mechanism], which run in
-/// shard B) or recorded an inconclusive run, prints `r3chain report: cases=<M>
-/// inconclusive=<N>` (M chain cases started in this process, N inconclusive records: every SKIP and
-/// every skipped exact-count WARN the tally counted), and, when YUZU_R3CHAIN_REPORT_DIR is set,
-/// writes the same `cases=<M> inconclusive=<N>` line to `r3chain-inconclusive.<pid>.txt` there. The
-/// Windows CI job reads those files into its summary ("Surface the r3chain inconclusive rate",
-/// docs/ci-architecture.md); nothing gates on them. A process that ran no chain case and recorded
-/// nothing reports nothing. N counts records, so a case with sections can add more than one: N can
-/// exceed M.
+/// ([r3chain], or a "Registry held check (real mechanism)" case; those run in shard B) or recorded
+/// an inconclusive run, prints `r3chain report: cases=<M> inconclusive=<N>` (M chain cases started
+/// in this process, N inconclusive records: every SKIP and every skipped exact-count WARN the tally
+/// counted), and, when YUZU_R3CHAIN_REPORT_DIR is set, writes the same `cases=<M> inconclusive=<N>`
+/// line to `r3chain-inconclusive.<pid>.txt` there. The Windows CI job reads those files into its
+/// summary ("Surface the r3chain inconclusive rate", docs/ci-architecture.md); nothing gates on
+/// them. A process that ran no chain case and recorded nothing reports nothing. N counts records,
+/// so a case with sections can add more than one: N can exceed M.
 namespace {
 class R3ChainReportListener final : public Catch::EventListenerBase {
 public:
@@ -34011,14 +34010,10 @@ public:
                 return;
             }
         }
-        // The real-mechanism held-check cases ([9604] with [mechanism]) record into the same
-        // tally, so they count as chain cases too; a pure [9604] unit case records nothing.
-        bool held = false, mechanism = false;
-        for (const auto& tag : info.tags) {
-            held = held || tag == Catch::Tag(Catch::StringRef("9604"));
-            mechanism = mechanism || tag == Catch::Tag(Catch::StringRef("mechanism"));
-        }
-        if (held && mechanism)
+        // The real-mechanism held-check cases run in shard B with no [r3chain] tag and record into
+        // the same tally, so they count as chain cases too. Matched by name, not by [9604], which
+        // other Registry cases also carry.
+        if (std::string_view(info.name).starts_with("Registry held check (real mechanism):"))
             ++cases_;
     }
     void testRunEnded(const Catch::TestRunStats&) override {
@@ -39616,7 +39611,6 @@ namespace {
     return c;
 }
 
-/// The one way a ProbeGate declared before a harness is opened again however the case ends.
 /// The exact "no new held Same" pin of the rename cases. A shared-node change (another job's write
 /// under HKCU\Software) can launch a held check outside the case's own choreography, which
 /// rightly answers Same on the unmoved tree (CI, shard B), so the exact count is checked only when
@@ -39624,12 +39618,14 @@ namespace {
 /// counts (a failure under YUZU_R3_REQUIRE_QUIET). Not chain_exact_if_quiet: the case's own rename
 /// signals the chain.
 inline void check_held_same_unchanged(const ChainSnap& c, std::uint64_t base, const char* what) {
+    INFO(what); // names the calling case when the CHECK fails
     if (chain_canary(c) == 0)
         CHECK(c.chain_held_same == base);
     else
         chain_exact_counts_skipped(what);
 }
 
+/// The one way a ProbeGate declared before a harness is opened again however the case ends.
 struct HeldGateOpener {
     ProbeGate& gate;
     ~HeldGateOpener() { gate.release(); }
