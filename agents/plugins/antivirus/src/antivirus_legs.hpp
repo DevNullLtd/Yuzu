@@ -13,9 +13,12 @@
  *
  * A runner that did not finish (deadline, cancelled, signaled, spawn_error, line_limit) makes the
  * answer `constrained`; the worst one is forwarded, once, whatever order the tools failed in. So
- * does a path that could not be examined (a stat error other than not-found): it is a failed
- * read, `antivirus:probe_failed`, never an absent file, because an `ok` answer with fewer rows
- * clears the stored rows.
+ * does a read that did not answer, `antivirus:probe_failed`: a path that could not be examined (a
+ * stat error other than not-found), pgrep exiting with anything but 0 (running) or 1 (not running),
+ * and `systemextensionsctl list` exiting non-zero (its output is then not parsed). Such a read is
+ * never "nothing installed", because an `ok` answer with fewer rows clears the stored rows, and a
+ * product is `active` only when pgrep exited 0. PlistBuddy's exit is not read: its non-zero exit
+ * is the answer for an unreadable bundle, which leaves the version off.
  */
 
 #include "antivirus_parsers.hpp"
@@ -122,6 +125,23 @@ public:
         return res;
     }
 
+    /// True when a process named exactly `name` runs. pgrep exits 0 when one does and 1 when none
+    /// does; any other outcome did not answer: the read failed and the product is not reported.
+    bool running(std::string_view name) {
+        const auto code = exit_code(run({h_.pgrep, "-x", std::string(name)}));
+        if (!code || *code > 1)
+            failed_ = true;
+        return code == 0;
+    }
+
+    /// The tool's output when it exited 0; any other outcome is a failed read, so none is used.
+    std::string_view output_if_ok(const yuzu::agent::SubprocessResult& res) {
+        if (exit_code(res) == 0)
+            return res.output;
+        failed_ = true;
+        return {};
+    }
+
     /// A path's presence and file time. A path that could not be examined is a failed read.
     FileStat file(const std::string& path) {
         const auto f = h_.probe_file(path);
@@ -149,6 +169,13 @@ public:
     }
 
 private:
+    /// The exit code of a run that exited; a run the runner cut short has none.
+    static std::optional<int> exit_code(const yuzu::agent::SubprocessResult& res) {
+        if (res.termination_reason == yuzu::agent::TerminationReason::exited && res.exit_code >= 0)
+            return res.exit_code;
+        return std::nullopt;
+    }
+
     const Host& h_;
     int worst_rank_{0};
     bool failed_{false};
@@ -183,17 +210,14 @@ inline constexpr std::array<Probe, 3> kMacosProbes = {{
     {"SentinelOne", {}, {"/Library/Sentinel/sentinelctl"}, "sentinel"},
 }};
 
-inline void probe_vendors(const Host& h, Tools& tools, std::span<const Probe> table,
+inline void probe_vendors(Tools& tools, std::span<const Probe> table,
                           std::string_view registry_names, std::vector<AvProduct>& found) {
     for (const auto& p : table) {
         if (!p.registry_key.empty() && contains_insensitive(registry_names, p.registry_key))
             continue;
-        if (!p.process.empty()) {
-            const auto res = tools.run({h.pgrep, "-x", std::string(p.process)});
-            if (!res.lines.empty()) {
-                found.push_back({std::string(p.name), "active"});
-                continue;
-            }
+        if (!p.process.empty() && tools.running(p.process)) {
+            found.push_back({std::string(p.name), "active"});
+            continue;
         }
         for (const auto path : p.paths)
             if (!path.empty() && tools.file(std::string(path)).presence == Presence::present) {
@@ -230,7 +254,7 @@ inline void probe_vendors(const Host& h, Tools& tools, std::span<const Probe> ta
 [[nodiscard]] inline Answer linux_products(const Host& h) {
     detail::Tools tools(h);
     std::vector<AvProduct> found;
-    detail::probe_vendors(h, tools, detail::kLinuxProbes, {}, found);
+    detail::probe_vendors(tools, detail::kLinuxProbes, {}, found);
     return products_answer(found, tools.failure(), {});
 }
 
@@ -248,14 +272,14 @@ inline void probe_vendors(const Host& h, Tools& tools, std::span<const Probe> ta
 
     std::string registry_names;
     const auto res = tools.run({"/usr/bin/systemextensionsctl", "list"});
-    for (const auto& ext : parse_sysext_list(res.output)) {
+    for (const auto& ext : parse_sysext_list(tools.output_if_ok(res))) {
         if (!is_endpoint_security(ext))
             continue;
         found.push_back({ext.name, std::string(sysext_av_state(ext))});
         detail_rows.push_back("edr|" + sanitize_field(ext.bundle_id) + "|" + sanitize_field(ext.version));
         registry_names += ext.name + '|' + ext.bundle_id + '\n';
     }
-    detail::probe_vendors(h, tools, detail::kMacosProbes, registry_names, found);
+    detail::probe_vendors(tools, detail::kMacosProbes, registry_names, found);
     return products_answer(found, tools.failure(), std::move(detail_rows));
 }
 

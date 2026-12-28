@@ -22,6 +22,7 @@ using yuzu::shared::StatusLevel;
 namespace {
 
 constexpr const char* kPgrep = "/usr/bin/pgrep";
+constexpr const char* kSysextCtl = "/usr/bin/systemextensionsctl";
 
 struct Rig {
     std::map<std::string, yuzu::agent::SubprocessResult> answers; // joined argv -> answer
@@ -40,7 +41,9 @@ struct Rig {
             calls.push_back(key);
             if (const auto it = answers.find(key); it != answers.end())
                 return it->second;
-            return exited("", 1); // pgrep finds nothing; a tool with no scripted answer printed nothing
+            // An unscripted pgrep finds nothing and an unscripted PlistBuddy cannot read a bundle
+            // (both exit 1); an unscripted systemextensionsctl lists nothing (exit 0).
+            return exited("", argv[0] == kSysextCtl ? 0 : 1);
         };
         h.probe_file = [this](const std::string& p) {
             FileStat f;
@@ -156,6 +159,49 @@ TEST_CASE("macos products: an install path that cannot be examined is a failed r
           "[antivirus][legs]") {
     Rig rig;
     rig.unreadable.insert("/Library/Sentinel/sentinelctl");
+    check_failed_read(macos_products(rig.host()), "av_product", "products");
+}
+
+TEST_CASE("linux products: pgrep answers 0 or 1, any other exit is a failed read",
+          "[antivirus][legs]") {
+    for (const int code : {2, 3, 127, -1}) {
+        CAPTURE(code);
+        Rig rig;
+        rig.runs(std::string(kPgrep) + " -x clamd", Rig::exited("", code));
+        const auto a = linux_products(rig.host());
+        check_failed_read(a, "av_product", "products");
+        CHECK(a.rows.empty());
+    }
+}
+
+TEST_CASE("linux products: a pgrep cut short is not a product running, whatever it printed",
+          "[antivirus][legs]") {
+    Rig rig;
+    auto cut = Rig::ended(TerminationReason::deadline);
+    cut.output = "4242\n";
+    cut.lines = {"4242"};
+    rig.runs(std::string(kPgrep) + " -x clamd", cut);
+    const auto a = linux_products(rig.host());
+    CHECK(a.rows.empty());
+    CHECK(a.level == StatusLevel::constrained);
+    CHECK(a.token == "subprocess_runner:deadline");
+    const auto read = read_back(a, "av_product", "products");
+    CHECK(read.level == "constrained");
+    CHECK(read.rows.empty());
+}
+
+TEST_CASE("macos products: a systemextensionsctl that exits non-zero is a failed read, unparsed",
+          "[antivirus][legs]") {
+    Rig rig;
+    rig.runs(std::string(kSysextCtl) + " list", Rig::exited(kEdrSysextList, 1));
+    const auto a = macos_products(rig.host());
+    check_failed_read(a, "av_product", "products");
+    CHECK(a.rows == std::vector<std::string>{"av_product|XProtect|unknown"});
+}
+
+TEST_CASE("macos products: a pgrep exit that is not an answer is a failed read", "[antivirus][legs]") {
+    Rig rig;
+    rig.runs(std::string(kPgrep) + " -x falcond", Rig::exited("", 2));
     check_failed_read(macos_products(rig.host()), "av_product", "products");
 }
 
@@ -321,7 +367,7 @@ TEST_CASE("macos products: endpoint-security extensions, their detail lines and 
           "[antivirus][legs]") {
     Rig rig;
     rig.runs(kPlistBuddy + kXProtectPlist, Rig::exited("5351\n"));
-    rig.runs("/usr/bin/systemextensionsctl list", Rig::exited(kEdrSysextList));
+    rig.runs(std::string(kSysextCtl) + " list", Rig::exited(kEdrSysextList));
     rig.present.insert("/Library/Sentinel/sentinelctl");
     rig.present.insert("/Applications/Falcon.app"); // already named by the extension registry
     const auto a = macos_products(rig.host());
@@ -354,7 +400,7 @@ TEST_CASE("macos products: a vendor the registry does not name is probed by proc
 TEST_CASE("macos products: a deadline in the registry read is the forwarded failure",
           "[antivirus][legs]") {
     Rig rig;
-    rig.runs("/usr/bin/systemextensionsctl list", Rig::ended(TerminationReason::deadline));
+    rig.runs(std::string(kSysextCtl) + " list", Rig::ended(TerminationReason::deadline));
     const auto a = macos_products(rig.host());
     CHECK(a.level == StatusLevel::constrained);
     CHECK(a.token == "subprocess_runner:deadline");
@@ -388,7 +434,7 @@ TEST_CASE("every state a leg can emit is in the schema vocabulary", "[antivirus]
     Rig rig;
     rig.running("-x clamd");
     rig.present.insert("/opt/CrowdStrike");
-    rig.runs("/usr/bin/systemextensionsctl list", Rig::exited(kEdrSysextList));
+    rig.runs(std::string(kSysextCtl) + " list", Rig::exited(kEdrSysextList));
     rig.runs(kPlistBuddy + kXProtectPlist, Rig::exited("5351\n"));
     rig.present.insert("/Library/Sentinel/sentinelctl");
     for (const auto& a : {linux_products(rig.host()), macos_products(rig.host())})
