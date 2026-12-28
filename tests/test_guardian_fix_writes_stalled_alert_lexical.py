@@ -204,6 +204,19 @@ class Gate(unittest.TestCase):
                 return s[:j] + new + s[j + len(old):]
             self.assertTrue(any("is not exactly" in x for x in self.mutated("alerts", mut)), old)
 
+    def test_self_check_expr_prefix_and_block_scalars(self):
+        def with_expr(first):
+            def mut(s):
+                i = s.index("- alert: " + ALERT)
+                j = s.index("expr: |", i)
+                k = s.index("sum by (job)", j)
+                return s[:j] + "expr: " + first + s[k:]
+            return mut
+        for bad in ("-", "+", "\"-", "'"):
+            self.assertTrue(any("is not exactly" in x for x in self.mutated("alerts", with_expr(bad))), bad)
+        for good in ("|-\n          ", ">\n          ", "|+\n          "):
+            self.assertEqual(self.mutated("alerts", with_expr(good)), [], good)
+
     def test_self_check_alert_moved_to_other_group(self):
         def move(s):
             i = s.index("- alert: " + ALERT)
