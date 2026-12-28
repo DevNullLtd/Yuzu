@@ -21555,6 +21555,13 @@ void RestApiV1::register_routes(
                                                     "guaranteed_state_baseline_update"))
                      return;
                  if (!id_ok) {
+                     // The path bytes never reach an audit row (CWE-117): a fixed placeholder
+                     // stands in for the target id, as on the deploy and delete routes.
+                     (void)detail::emit_behavioral_audit(audit_fn, req, res,
+                                                         "guaranteed_state.baseline.update",
+                                                         "denied", "GuaranteedState",
+                                                         kInvalidBaselineIdPlaceholder,
+                                                         "baseline_id malformed");
                      res.status = 400;
                      res.set_content(detail::a4_error(res, "baseline_id must be 12 lowercase hex "
                                                            "characters"),

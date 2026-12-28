@@ -769,7 +769,8 @@ TEST_CASE("baseline REST update: it needs at least one field and refuses unknown
     CHECK(h.mutations == 0);
 }
 
-TEST_CASE("baseline REST update: unknown id is a 404, a malformed id a 400 with no audit row",
+TEST_CASE("baseline REST update: unknown id is a 404, a malformed id a 400 with a denied row naming a "
+          "fixed placeholder",
           "[guardian][baseline_write][rest][pg]") {
     Harness h;
     auto missing = h.update("ffffffffffff", json{{"name", "x"}});
@@ -787,7 +788,15 @@ TEST_CASE("baseline REST update: unknown id is a 404, a malformed id a 400 with 
         CHECK(r.status == 400);
         CHECK(message_of(r.body) == "baseline_id must be 12 lowercase hex characters");
     }
-    CHECK(h.audit.empty());
+    // One denied row per refusal, as on the deploy and delete routes; the path bytes never reach
+    // it, a fixed placeholder does.
+    REQUIRE(h.audit.size() == 4);
+    for (const auto& a : h.audit) {
+        CHECK(a.action == kUpdateAction);
+        CHECK(a.result == "denied");
+        CHECK(a.target_id == "invalid-id");
+        CHECK(a.detail == "baseline_id malformed");
+    }
 }
 
 TEST_CASE("baseline REST update: unknown rule ids and a taken name change nothing",
