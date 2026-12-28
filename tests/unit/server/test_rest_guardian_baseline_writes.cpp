@@ -120,6 +120,9 @@ struct Harness {
     /// Runs right after a row with result `attempted` is stored: the window in which a session
     /// can end, a grant can be withdrawn or another editor can change the Baseline.
     std::function<void()> after_attempt;
+    /// Runs right after a row with any other result is stored: the window between a closing row
+    /// and the read-back that follows it.
+    std::function<void()> after_closing;
     bool session_gone{false}; // auth_fn answers nothing (and writes no status of its own)
     int mutations{0};
     int push_calls{0};
@@ -184,6 +187,8 @@ struct Harness {
             audit.push_back({action, result, target_type, target_id, detail, session_user});
             if (result == "attempted" && after_attempt)
                 after_attempt();
+            else if (result != "attempted" && after_closing)
+                after_closing();
             return true;
         };
         // The session-bound writer the routes use in production: the row names the session it
@@ -201,6 +206,8 @@ struct Harness {
                         {action, result, target_type, target_id, detail, session.username});
                     if (result == "attempted" && after_attempt)
                         after_attempt();
+                    else if (result != "attempted" && after_closing)
+                        after_closing();
                     return true;
                 });
         StepUpFn step_up = [this](const httplib::Request&, httplib::Response& res,
@@ -2122,6 +2129,72 @@ TEST_CASE("baseline REST deploy: a closed or unwired Baseline store is a 503",
         REQUIRE(h.audit.size() == 1);
         CHECK(h.audit[0].action == kDeleteAction);
         CHECK(h.audit[0].result == "failure");
+    }
+}
+
+TEST_CASE("baseline REST deploy: a deploy that cannot be read back is a 503 that says to read first",
+          "[guardian][baseline_lifecycle][rest][pg]") {
+    Harness h;
+    h.seed_armable_guard("g.a");
+    const auto id = h.seed_baseline("B", {"g.a"});
+    // The members are dropped after the closing row, so the deploy itself completes and only the
+    // read-back that follows it faults.
+    h.after_closing = [&] {
+        h.bl_exec("DROP TABLE baseline_store.baseline_rules");
+        h.after_closing = nullptr;
+    };
+    auto r = h.deploy(id);
+    CHECK(r.status == 503);
+    CHECK(message_of(r.body) ==
+          "the Baseline was deployed (baseline_id " + id + ") but could not be read back");
+    CHECK(r.body["error"]["retry_after_ms"].is_null());
+    const auto remediation = r.body["error"]["remediation"].get<std::string>();
+    CHECK(remediation.find("read the Baseline with GET /api/v1/guaranteed-state/baselines/" + id +
+                           " before changing it again") != std::string::npos);
+    CHECK(remediation.find("a repeat of the deploy after that read is safe") != std::string::npos);
+    CHECK(remediation.find("policy generation") != std::string::npos);
+    CHECK(r.text.find("nothing was changed") == std::string::npos);
+    // The deploy stands and is recorded as made.
+    REQUIRE(h.audit.size() == 2);
+    CHECK(h.audit[0].result == "attempted");
+    CHECK(h.audit[1].result == "success");
+    CHECK(h.baselines->get_baseline(id)->lifecycle == "deployed");
+}
+
+TEST_CASE("baseline REST deploy and delete: a read that faults before any write is a retryable 503",
+          "[guardian][baseline_lifecycle][rest][pg]") {
+    Harness h;
+    h.seed_armable_guard("g.a");
+    const auto id = h.seed_baseline("B", {"g.a"});
+    const auto generation_before = h.generation();
+
+    const auto check_retryable = [&](const Harness::Resp& r, const char* action) {
+        CAPTURE(action);
+        CHECK(r.status == 503);
+        CHECK(message_of(r.body) == "Guardian Baseline store unavailable; nothing was changed");
+        CHECK(r.body["error"]["retry_after_ms"] == 5000);
+        CHECK(r.body["error"]["remediation"] == "retry shortly");
+        // A refusal decided before the first write writes one failure row and no attempted row.
+        REQUIRE(h.audit.size() == 1);
+        CHECK(h.audit[0].action == action);
+        CHECK(h.audit[0].result == "failure");
+        CHECK(h.audit[0].detail == "store unavailable");
+        CHECK(h.push_calls == 0);
+        CHECK(h.generation() == generation_before);
+    };
+
+    SECTION("a deploy whose member read faults") {
+        h.bl_exec("DROP TABLE baseline_store.baseline_rules");
+        check_retryable(h.deploy(id), kDeployAction);
+        CHECK(h.baselines->get_baseline(id)->lifecycle == "draft");
+    }
+    SECTION("a deploy whose Baseline read faults") {
+        h.bl_exec("ALTER TABLE baseline_store.baselines RENAME TO yuzu_test_gone");
+        check_retryable(h.deploy(id), kDeployAction);
+    }
+    SECTION("a delete whose Baseline read faults") {
+        h.bl_exec("ALTER TABLE baseline_store.baselines RENAME TO yuzu_test_gone");
+        check_retryable(h.del(id), kDeleteAction);
     }
 }
 

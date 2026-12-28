@@ -1800,17 +1800,22 @@ TEST_CASE("deploy_guardian_baseline: a pending ticket and a rejected ticket neve
         t.call("deploy_guardian_baseline", deploy_args(id, {{"approval_id", approval_id}}));
     REQUIRE(pending.contains("error"));
     CHECK(pending["error"]["code"] == mcp::kApprovalRequired);
+    CHECK(pending["error"]["data"]["approval_id"] == approval_id);
+    CHECK(pending["error"]["data"]["remediation"].get<std::string>().find(
+              "approval is still pending") != std::string::npos);
     CHECK(t.baselines->get_baseline(id)->lifecycle == "draft");
     CHECK(t.ticket_of(approval_id)->consumed_at == 0);
     CHECK(t.lifecycle_calls == 0);
     CHECK(t.pushes.empty());
 
-    // Rejected: the answer is an error, nothing is deployed and the ticket is not consumed.
+    // Rejected: the answer is a permission refusal that names the status, nothing is deployed and
+    // the ticket is not consumed.
     REQUIRE((*t.appr)->reject(approval_id, "reviewer-bob", "no"));
     const json rejected =
         t.call("deploy_guardian_baseline", deploy_args(id, {{"approval_id", approval_id}}));
     REQUIRE(rejected.contains("error"));
-    CHECK(rejected["error"]["code"] != mcp::kApprovalRequired);
+    CHECK(rejected["error"]["code"] == mcp::kPermissionDenied);
+    CHECK(rejected["error"]["message"] == "approval was rejected");
     CHECK(t.baselines->get_baseline(id)->lifecycle == "draft");
     CHECK(t.ticket_of(approval_id)->consumed_at == 0);
     CHECK(t.lifecycle_calls == 0);
@@ -2241,6 +2246,8 @@ TEST_CASE("delete_guardian_baseline: a ticket for another tool, another Baseline
     with_rejected["approval_id"] = delete_b;
     const json rejected = t.call("delete_guardian_baseline", with_rejected);
     REQUIRE(rejected.contains("error"));
+    CHECK(rejected["error"]["code"] == mcp::kPermissionDenied);
+    CHECK(rejected["error"]["message"] == "approval was rejected");
     CHECK(t.baselines->get_baseline(b).has_value());
     CHECK(t.ticket_of(delete_b)->consumed_at == 0);
 
@@ -2823,7 +2830,7 @@ TEST_CASE("deploy_guardian_baseline and delete_guardian_baseline: every operatio
     }
 }
 
-TEST_CASE("deploy_guardian_baseline and delete_guardian_baseline: a precheck that cannot read the "
+TEST_CASE("deploy_guardian_baseline: a precheck that cannot read the "
           "members answers a retryable store fault, writes a failure row and mints no ticket",
           "[mcp][guardian_baseline_mcp][baseline_lifecycle][approval]") {
     Twin t(Opts{.approvals = true});

@@ -5099,7 +5099,8 @@ TEST_CASE("baseline list and page: a member read that degrades says the members 
     CHECK(has(page->body, "<b>Members unreadable</b>"));
     CHECK_FALSE(has(page->body, "No Guards in this Baseline"));
     CHECK_FALSE(has(page->body, "Member Guards changed since last deploy"));
-    CHECK_FALSE(has(page->body, "acknowledge_empty_rule_set"));
+    // The deploy button carries no acknowledgement (the delete of a deployed Baseline does).
+    CHECK_FALSE(has(page->body, "/deploy?acknowledge_empty_rule_set"));
 }
 
 TEST_CASE("baseline list: members that cannot be read are logged once per render",

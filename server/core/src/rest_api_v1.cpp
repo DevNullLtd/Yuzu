@@ -672,8 +672,9 @@ void guardian_baseline_write(const guardian::BaselineWriteMode mode, const std::
 //
 // A write whose connection is lost after the statement was sent is an unconfirmed outcome (the
 // store may have committed it): the route answers 503 with no retry hint and tells the caller to
-// read the Baseline first, because a repeated deploy deploys the members again and a repeated
-// DELETE of a Baseline that did go answers 404.
+// read the Baseline first, so that it knows whether the change stands before it repeats: a
+// repeated deploy stores the same members again and raises the policy generation again, and a
+// repeated DELETE of a Baseline that did go answers 404.
 constexpr std::size_t kBaselineLifecycleBodyMaxBytes = 1024;
 constexpr const char* kBaselineAckField = "acknowledge_empty_rule_set";
 /// Written as the audit `target_id` when the path segment is not a well-formed Baseline id

@@ -2058,14 +2058,14 @@ TEST_CASE("baseline_lifecycle_failure classifies every status for both transport
                                                           result_of(row.status, row.error));
                 REQUIRE(f.has_value());
                 CHECK(f->kind == row.kind);
+                // Only a read that faulted before any write carries retry advice (the table's
+                // `retryable`): a refused or unconfirmed write may have taken effect, and a
+                // ticketed call has spent its approval, so the caller reads the Baseline first.
                 CHECK(f->retryable == row.retryable);
                 CHECK(f->audit_result == row.audit_result);
                 CHECK(f->audit_target == "0123456789ab");
                 CHECK_FALSE(f->message.empty());
                 CHECK_FALSE(f->audit_detail.empty());
-                // Only a read that faulted before any write carries retry advice (the table's
-                // `retryable`): a refused or unconfirmed write may have taken effect, and a
-                // ticketed call has spent its approval, so the caller reads the Baseline first.
                 // A store's own text never reaches the caller of a fault.
                 if (f->kind == BaselineFailureKind::StoreFault) {
                     CHECK(f->message.find("boom") == std::string::npos);
