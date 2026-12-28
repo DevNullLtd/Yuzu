@@ -910,19 +910,23 @@ private:
 #endif
     }
 
-    int do_list_tree(yuzu::CommandContext& ctx, yuzu::Params params) {
+    // The one loop of list_tree and list_hashed: each process judged, its image hashed, and the
+    // row `format` makes of a match written. False when the action was refused; the caller reports
+    // the gaps `tally` and `unevaluated` hold.
+    template <typename Format>
+    bool write_image_rows(yuzu::CommandContext& ctx, yuzu::Params params,
+                          yuzu::shared::ProcAccessTally& tally, std::size_t& unevaluated,
+                          const Format& format) {
         const auto filters = filters_or_refuse(ctx, params, yuzu::processes::kHashedFilters);
         if (!filters)
-            return 1;
+            return false;
         const auto procs = listing_or_refuse(ctx);
         if (!procs)
-            return 1;
+            return false;
         auto hash_cache = make_action_cache(); // one action only
         const ImageGuard guard;
-        yuzu::shared::ProcAccessTally tally; // WP13 UP14
         const auto action_deadline = std::chrono::steady_clock::now() + kActionBudget;
         yuzu::shared::HelperBudget budget{kMaxStuckHelpers};
-        std::size_t unevaluated = 0;
         for (const auto& p : *procs) {
             std::string uncut;
             std::optional<std::string> image; // read once: the name and the row use it
@@ -941,9 +945,19 @@ private:
             if (row.verdict == yuzu::processes::FilterVerdict::unevaluated)
                 ++unevaluated;
             else if (row.verdict == yuzu::processes::FilterVerdict::yes)
-                ctx.write_output(
-                    yuzu::processes::format_tree_row(p.pid, p.ppid, p.name, row.hash, row.path));
+                ctx.write_output(format(p, row));
         }
+        return true;
+    }
+
+    int do_list_tree(yuzu::CommandContext& ctx, yuzu::Params params) {
+        yuzu::shared::ProcAccessTally tally; // WP13 UP14
+        std::size_t unevaluated = 0;
+        const auto row_of = [](const ProcessInfo& p, const auto& row) {
+            return yuzu::processes::format_tree_row(p.pid, p.ppid, p.name, row.hash, row.path);
+        };
+        if (!write_image_rows(ctx, params, tally, unevaluated, row_of))
+            return 1;
         report_exe_gaps(ctx, tally);
         report_unevaluated(ctx, tally, unevaluated);
         return 0;
@@ -956,39 +970,13 @@ private:
     // threads, access-denied) or the file is gone; an image over the cap reads
     // `hash_unavailable:too_large` on Linux, Windows and macOS.
     int do_list_hashed(yuzu::CommandContext& ctx, yuzu::Params params) {
-        const auto filters = filters_or_refuse(ctx, params, yuzu::processes::kHashedFilters);
-        if (!filters)
-            return 1;
-        const auto procs = listing_or_refuse(ctx);
-        if (!procs)
-            return 1;
-        auto hash_cache = make_action_cache(); // one action only
-        const ImageGuard guard;
         yuzu::shared::ProcAccessTally tally; // WP13 UP14
-        const auto action_deadline = std::chrono::steady_clock::now() + kActionBudget;
-        yuzu::shared::HelperBudget budget{kMaxStuckHelpers};
         std::size_t unevaluated = 0;
-        for (const auto& p : *procs) {
-            std::string uncut;
-            std::optional<std::string> image; // read once: the name and the row use it
-            const auto image_of = [&]() -> const std::string& {
-                if (!image)
-                    image = resolve_exe_path(p.pid, tally);
-                return *image;
-            };
-            const auto row = yuzu::processes::judge_hashed_row(
-                *filters, listed_subject(p, *filters, image_of, uncut), [&] { return image_of(); },
-                [&](const std::string& path) {
-                    return hash_process_image(p.pid, path, hash_cache, guard, action_deadline,
-                                              budget);
-                },
-                [&p](std::string& path, std::string& hash) { settle_row(p, path, hash); });
-            if (row.verdict == yuzu::processes::FilterVerdict::unevaluated)
-                ++unevaluated;
-            else if (row.verdict == yuzu::processes::FilterVerdict::yes)
-                ctx.write_output(
-                    yuzu::processes::format_hashed_row(p.pid, p.name, row.hash, row.path));
-        }
+        const auto row_of = [](const ProcessInfo& p, const auto& row) {
+            return yuzu::processes::format_hashed_row(p.pid, p.name, row.hash, row.path);
+        };
+        if (!write_image_rows(ctx, params, tally, unevaluated, row_of))
+            return 1;
         report_exe_gaps(ctx, tally);
         report_unevaluated(ctx, tally, unevaluated);
         return 0;
