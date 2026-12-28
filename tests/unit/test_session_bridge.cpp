@@ -11,6 +11,7 @@
 #include "local_dispatcher.hpp"
 #include "session_bridge.hpp"
 #include "session_helper.hpp"
+#include "session_standing_state.hpp"
 #include "session_stream_state.hpp"
 #include "test_helpers.hpp"
 #include "test_getenv.hpp"
@@ -46,6 +47,7 @@
 using namespace yuzu::agent;
 using namespace std::chrono_literals;
 namespace wire = yuzu::shared::session_wire;
+namespace standing = yuzu::agent::standing;
 
 namespace {
 
@@ -64,7 +66,10 @@ SteadyTime test_now() {
 }
 void advance(std::chrono::steady_clock::duration by) { g_clock_offset += by.count(); }
 // The wall clock moves with it: one test clock, two views.
-std::int64_t test_wall() { return 1'800'000'000 + g_clock_offset.load() / 1'000'000'000; }
+std::atomic<std::int64_t> g_wall_back{0}; // seconds the wall clock was stepped back, alone
+std::int64_t test_wall() {
+    return 1'800'000'000 + g_clock_offset.load() / 1'000'000'000 - g_wall_back.load();
+}
 std::atomic<std::uint64_t> g_random{0};
 /// Stream ids that count: 0000...0001, 0000...0002, ...
 void test_random(std::uint8_t* out, std::size_t n) {
@@ -309,13 +314,16 @@ SessionListing console_and_background() {
 }
 
 // A plugin with a survey: the action `ask` may take an answer window, and `ask_collector` serves it.
-const char* const kSurveyActions[] = {"ask", "local", "ask_result", "ask_cancel", nullptr};
+const char* const kSurveyActions[] = {"ask",         "local",       "ask_result",
+                                      "ask_cancel",  "tick_result", "tick_switch", nullptr};
 const YuzuSessionAction kSurveyActionTable[] = {{"ask", kHostSessionOs, 30, "ask_collector"}};
 int unused_collect(YuzuPluginContext*, YuzuStreamContext*, const YuzuParam*, size_t) {
     return YUZU_COLLECT_DONE; // only a helper ever runs it
 }
+// `tick` is a standing collector: no session action names it, and its cancel action is its switch.
 const YuzuSessionCollector kSurveyCollectors[] = {
-    {"ask_collector", kHostSessionOs, unused_collect, "ask_result", "ask_cancel"}};
+    {"ask_collector", kHostSessionOs, unused_collect, "ask_result", "ask_cancel"},
+    {"tick", kHostSessionOs, unused_collect, "tick_result", "tick_switch"}};
 
 const YuzuPluginDescriptor* survey_plugin() {
     static const YuzuPluginDescriptor descriptor = [] {
@@ -327,7 +335,7 @@ const YuzuPluginDescriptor* survey_plugin() {
         d.session_actions = kSurveyActionTable;
         d.session_action_count = 1;
         d.session_collectors = kSurveyCollectors;
-        d.session_collector_count = 1;
+        d.session_collector_count = 2;
         d.session_storage_keys = kStorageKeys;
         return d;
     }();
@@ -422,6 +430,19 @@ struct Harness {
     RouteReply cancel(std::vector<YuzuParam> selector) {
         return bridge->route({RouteKind::stream_cancel, survey_plugin(), "ask_cancel", selector, "cmd-c"});
     }
+    // ── Standing collector `tick` of the survey plugin ──
+    RouteReply tick_switch(std::vector<YuzuParam> params) {
+        return bridge->route({RouteKind::stream_cancel, survey_plugin(), "tick_switch", params, "cmd-t"});
+    }
+    RouteReply tick_on() { return tick_switch({{"state", "on"}}); }
+    RouteReply tick_off() { return tick_switch({{"state", "off"}}); }
+    RouteReply tick_result(std::vector<YuzuParam> params = {}) {
+        return bridge->route({RouteKind::stream_result, survey_plugin(), "tick_result", params, "cmd-tr"});
+    }
+    std::optional<std::string> stored(const std::string& key) {
+        const auto body = store.get_entry(kBridgeKvNamespace, key);
+        return body ? *body : std::optional<std::string>{};
+    }
     RouteReply result_of(const std::string& id) { return result({{"stream_id", id.c_str()}}); }
     RouteReply cancel_of(const std::string& id) { return cancel({{"stream_id", id.c_str()}}); }
 
@@ -447,6 +468,34 @@ struct Gate {
     std::shared_future<void> future{promise.get_future().share()};
     void open() { promise.set_value(); }
     bool wait() { return future.wait_for(kHang) == std::future_status::ready; }
+};
+
+/// Counts the bridge thread's listings of the sessions (each pass makes one when poked) and holds one
+/// of them before the pass has done anything else: what a read sees then is exactly what the pass
+/// before it left. Declare it before the Harness (the bridge thread calls it until the Harness is
+/// gone) and attach it before the collector is switched on.
+struct ListGate {
+    std::atomic<int> lists{0};
+    std::atomic<int> hold_at{0}; ///< the listing, by count, to hold; 0 holds none
+    Gate gate;
+    void attach(Harness& h) {
+        h.backend->on_list = [this] {
+            if (++lists == hold_at.load())
+                (void)gate.wait();
+        };
+    }
+    /// The clock moves on by `by`, a poke starts one whole pass, and a second poke starts the next,
+    /// which is held at its listing. Returns with the first pass over and the second not begun.
+    void run_one_pass_then_hold(Harness& h, std::chrono::steady_clock::duration by) {
+        const int first = lists;
+        hold_at = first + 2;
+        advance(by);
+        h.bridge->poke();
+        REQUIRE(yuzu::test::spin_until([&] { return lists > first; }, kHang));
+        h.bridge->poke(); // the thread takes it only when the first pass has ended
+        REQUIRE(yuzu::test::spin_until([&] { return lists == first + 2; }, kHang));
+    }
+    void release() { gate.open(); }
 };
 
 } // namespace
@@ -2950,4 +2999,1322 @@ TEST_CASE("session bridge: the daemon never runs a session action itself",
     CHECK(g_executed == 1);
     h.bridge.reset(); // the router never outlives its bridge
     CHECK(session_router() == nullptr);
+}
+
+
+// ── Standing collectors: the switch ──────────────────────────────────────────
+
+namespace {
+constexpr const char* kTickKey = "standing/survey_plugin.tick";
+} // namespace
+
+TEST_CASE("standing: switch on writes the key; on twice is unchanged", "[session_bridge][standing]") {
+    Harness h;
+    CHECK_FALSE(h.stored(kTickKey));
+    const auto first = h.tick_on();
+    CHECK(first.rc == 0);
+    CHECK(first.status == YUZU_RESULT_STATUS_OK);
+    CHECK(first.lines == std::vector<std::string>{"state|on|1800000000", "status|changed"});
+    const auto stored = h.stored(kTickKey);
+    REQUIRE(stored);
+    CHECK(standing::wanted_from_json(*stored)->since == 1'800'000'000);
+    advance(60s);
+    const auto again = h.tick_on();
+    CHECK(again.lines == std::vector<std::string>{"state|on|1800000000", "status|unchanged"});
+    CHECK(h.stored(kTickKey) == stored);
+}
+
+TEST_CASE("standing: the switch is stored before the first helper is asked for", "[session_bridge][standing]") {
+    Harness h;
+    std::atomic<int> keyed{-1}; // 1: the key was in the store when the first helper was asked for
+    h.backend->on_start = [&](const SessionTarget&) {
+        int first = -1;
+        keyed.compare_exchange_strong(first, h.stored(kTickKey).has_value() ? 1 : 0);
+    };
+    REQUIRE(h.tick_on().rc == 0);
+    REQUIRE(wait_stream_starts(h.backend->pipe(0), 1));
+    CHECK(keyed == 1);
+}
+
+TEST_CASE("standing: switch off deletes the key; off twice is unchanged", "[session_bridge][standing]") {
+    Harness h;
+    const auto never = h.tick_off();
+    CHECK(never.lines == std::vector<std::string>{"state|off|0", "status|unchanged"});
+    REQUIRE(h.tick_on().rc == 0);
+    const auto off = h.tick_off();
+    CHECK(off.rc == 0);
+    CHECK(off.lines == std::vector<std::string>{"state|off|0", "status|changed"});
+    CHECK_FALSE(h.stored(kTickKey));
+    CHECK(h.tick_off().lines == std::vector<std::string>{"state|off|0", "status|unchanged"});
+}
+
+TEST_CASE("standing: a bad state parameter is error|bad_param|state and changes nothing",
+          "[session_bridge][standing]") {
+    Harness h;
+    for (auto params : {std::vector<YuzuParam>{}, std::vector<YuzuParam>{{"state", "maybe"}},
+                        std::vector<YuzuParam>{{"state", "on"}, {"x", "1"}}}) {
+        const auto reply = h.tick_switch(params);
+        CHECK(reply.rc == 1);
+        CHECK(reply.lines == std::vector<std::string>{"error|bad_param|state"});
+        CHECK(reply.status == YUZU_RESULT_STATUS_CONSTRAINED);
+        CHECK_FALSE(h.stored(kTickKey));
+    }
+}
+
+TEST_CASE("standing: a fifth standing collector is refused", "[session_bridge][standing]") {
+    Harness h{one_user(), {}, [](yuzu::test::FakeJournalStore& store) {
+                  for (const char* name : {"a.one", "a.two", "a.three", "a.four"})
+                      REQUIRE(store.set(std::string{kBridgeKvNamespace},
+                                        std::string{"standing/"} + name,
+                                        standing::wanted_to_json({1'700'000'000})));
+              }};
+    const auto refused = h.tick_on();
+    CHECK(refused.status == YUZU_RESULT_STATUS_CONSTRAINED);
+    CHECK(refused.rc == 1);
+    CHECK(h.events("admission_refused") == 1);
+    CHECK_FALSE(h.stored(kTickKey));
+}
+
+TEST_CASE("standing: a store failure on the switch changes nothing", "[session_bridge][standing]") {
+    Harness h;
+    h.store.on_set = [](std::string_view, std::string_view key) -> std::optional<bool> {
+        return key == kTickKey ? std::optional<bool>{false} : std::nullopt;
+    };
+    const auto failed = h.tick_on();
+    CHECK(failed.rc == 1);
+    CHECK(failed.status == YUZU_RESULT_STATUS_UNAVAILABLE);
+    CHECK_FALSE(h.stored(kTickKey));
+    CHECK(h.events("store_failed") >= 1);
+    h.store.on_set = nullptr;
+    CHECK(h.tick_on().lines.back() == "status|changed"); // the failure left no half-state
+
+    // A delete the store refuses leaves the switch on.
+    h.store.on_del_keys = [](std::string_view) -> std::optional<int> { return 0; };
+    const auto stuck = h.tick_off();
+    CHECK(stuck.status == YUZU_RESULT_STATUS_UNAVAILABLE);
+    CHECK(h.stored(kTickKey));
+    h.store.on_del_keys = nullptr;
+    CHECK(h.tick_off().lines.back() == "status|changed");
+}
+
+TEST_CASE("standing: a restart of the bridge on the same store resumes the switch",
+          "[session_bridge][standing]") {
+    Harness h;
+    REQUIRE(h.tick_on().rc == 0);
+    h.restart();
+    const auto again = h.tick_on();
+    CHECK(again.lines == std::vector<std::string>{"state|on|1800000000", "status|unchanged"});
+    h.restart();
+    REQUIRE(h.tick_off().lines.back() == "status|changed");
+    h.restart();
+    CHECK(h.tick_off().lines.back() == "status|unchanged");
+}
+
+TEST_CASE("standing: an unreadable stored switch is kept and counted, and the collector is off",
+          "[session_bridge][standing]") {
+    Harness h{one_user(), {}, [](yuzu::test::FakeJournalStore& store) {
+                  REQUIRE(store.set(std::string{kBridgeKvNamespace}, kTickKey, "garbage"));
+              }};
+    CHECK(h.events("store_failed") >= 1);
+    CHECK(h.stored(kTickKey) == std::optional<std::string>{"garbage"});
+    CHECK(h.tick_off().lines.back() == "status|unchanged"); // off, and left as it was
+    CHECK(h.tick_on().lines.back() == "status|changed");    // a fresh switch replaces it
+}
+
+TEST_CASE("standing: a survey collector's cancel action is not the switch", "[session_bridge][standing]") {
+    Harness h;
+    const auto reply = h.cancel({{"state", "on"}});
+    CHECK(reply.rc == 1);
+    CHECK(reply.lines == std::vector<std::string>{"status|error|give stream_id or survey_command_id"});
+    CHECK_FALSE(h.stored(kTickKey));
+}
+
+// ── Standing collectors: looking at the sessions with no survey open ─────────
+
+TEST_CASE("standing: switching on lists the sessions at once, although a listing already happened",
+          "[session_bridge][standing]") {
+    Harness h;
+    std::atomic<int> lists{0};
+    h.backend->on_list = [&] { ++lists; };
+    h.bridge->poke(); // nothing is on: nothing is looked at
+    CHECK(h.tick_on().rc == 0);
+    REQUIRE(yuzu::test::spin_until([&] { return lists >= 1; }, kHang));
+    const int first = lists;
+    // Off, then on again with the clock hardly moved: the switch asks for a new look.
+    REQUIRE(h.tick_off().rc == 0);
+    advance(10s);
+    REQUIRE(h.tick_on().rc == 0);
+    REQUIRE(yuzu::test::spin_until([&] { return lists > first; }, kHang));
+}
+
+TEST_CASE("standing: enabled before anybody signs in, then a poke looks again",
+          "[session_bridge][standing]") {
+    Harness h{SessionListing{ListingState::usable, {}}};
+    std::atomic<int> lists{0};
+    h.backend->on_list = [&] { ++lists; };
+    REQUIRE(h.tick_on().rc == 0);
+    REQUIRE(yuzu::test::spin_until([&] { return lists >= 1; }, kHang));
+    const int before = lists;
+    h.bridge->poke(); // a session change: the macOS console watch, the Windows session notification
+    REQUIRE(yuzu::test::spin_until([&] { return lists > before; }, kHang));
+}
+
+TEST_CASE("standing: a listing that fails is tried again at the next poke", "[session_bridge][standing]") {
+    Harness h{SessionListing{ListingState::unavailable, {}}};
+    std::atomic<int> lists{0};
+    h.backend->on_list = [&] { ++lists; };
+    REQUIRE(h.tick_on().rc == 0);
+    REQUIRE(yuzu::test::spin_until([&] { return lists >= 1; }, kHang));
+    h.backend->listing = {ListingState::usable, {{1, "CORP\\jsmith", kSidA}}};
+    const int failed = lists;
+    h.bridge->poke();
+    REQUIRE(yuzu::test::spin_until([&] { return lists > failed; }, kHang));
+}
+
+// ── Standing collectors: starting a slice ────────────────────────────────────
+
+namespace {
+
+std::size_t stream_starts_sent(FakeBackend& backend) {
+    const std::lock_guard lock(backend.mu);
+    std::size_t n = 0;
+    for (const auto& pipe : backend.pipes)
+        n += count_sent(pipe, [](const auto& f) { return std::holds_alternative<wire::StreamStart>(f.body); });
+    return n;
+}
+
+bool is_usage_write(std::string_view plugin, std::string_view key) {
+    return plugin == "__bridge__" && key.starts_with("usage/");
+}
+
+std::string tick_day_key(const char* user_key, const char* day = "20270115") {
+    return standing::usage_key("survey_plugin.tick", day, user_key);
+}
+
+std::optional<standing::DayRecord> stored_day(Harness& h, const std::string& key) {
+    const auto text = h.stored(key);
+    return text ? standing::day_record_from_json(*text) : std::nullopt;
+}
+
+} // namespace
+
+TEST_CASE("standing: a slice is marked in its day record before it is sent, one per session",
+          "[session_bridge][standing]") {
+    struct Seen {
+        std::mutex mu;
+        FakeBackend* backend{nullptr};
+        std::vector<std::size_t> sent_at_marker; // StreamStart frames out when each marker landed
+    } seen;
+    Harness h{two_users(), {}, [&](yuzu::test::FakeJournalStore& store) {
+                  store.on_set = [&](std::string_view plugin, std::string_view key) -> std::optional<bool> {
+                      if (is_usage_write(plugin, key) && seen.backend != nullptr) {
+                          const std::size_t sent = stream_starts_sent(*seen.backend);
+                          const std::lock_guard lock(seen.mu);
+                          seen.sent_at_marker.push_back(sent);
+                      }
+                      return std::nullopt;
+                  };
+              }};
+    seen.backend = h.backend;
+    REQUIRE(h.tick_on().rc == 0);
+    for (std::size_t i = 0; i < 2; ++i)
+        REQUIRE(wait_stream_starts(h.backend->pipe(i), 1));
+
+    {
+        const std::lock_guard lock(seen.mu);
+        CHECK(seen.sent_at_marker == std::vector<std::size_t>{0, 1}); // each marker before its own start
+    }
+    for (std::size_t i = 0; i < 2; ++i) {
+        const auto starts = h.backend->pipe(i)->sent_of<wire::StreamStart>();
+        REQUIRE(starts.size() == 1);
+        CHECK(starts[0].second.plugin == "survey_plugin");
+        CHECK(starts[0].second.collector == "tick");
+        CHECK(starts[0].second.expires_at == 1'800'000'300); // the slice's own length
+    }
+    const auto a = stored_day(h, tick_day_key(kSidA));
+    const auto b = stored_day(h, tick_day_key(kSidB));
+    REQUIRE(a);
+    REQUIRE(b);
+    CHECK(a->open == std::map<std::uint32_t, std::int64_t>{{1, 1'800'000'000}});
+    CHECK(b->open == std::map<std::uint32_t, std::int64_t>{{2, 1'800'000'000}});
+    CHECK(a->gaps.empty()); // a session seen for the first time owes nothing before it
+}
+
+TEST_CASE("standing: a marker the store refuses sends nothing; the start is tried again on the backoff",
+          "[session_bridge][standing]") {
+    std::atomic<bool> refuse{true};
+    Harness h{one_user(), {}, [&](yuzu::test::FakeJournalStore& store) {
+                  store.on_set = [&](std::string_view plugin, std::string_view key) -> std::optional<bool> {
+                      return is_usage_write(plugin, key) && refuse ? std::optional<bool>{false}
+                                                                   : std::nullopt;
+                  };
+              }};
+    REQUIRE(h.tick_on().rc == 0);
+    REQUIRE(yuzu::test::spin_until([&] { return h.events("store_failed") >= 1; }, kHang));
+    CHECK(h.backend->starts() == 0); // no helper, no frame
+    CHECK_FALSE(h.stored(tick_day_key(kSidA)));
+
+    refuse = false;
+    advance(5s);
+    h.bridge->poke();
+    REQUIRE(wait_stream_starts(h.backend->pipe(0), 1));
+    const auto rec = stored_day(h, tick_day_key(kSidA));
+    REQUIRE(rec);
+    CHECK(rec->open.size() == 1);
+    CHECK(rec->gaps.at("not_collected") == 5000); // the wait is a gap, not a hole
+}
+
+TEST_CASE("standing: a start that fails five times and then works records the whole wait as not_collected",
+          "[session_bridge][standing]") {
+    Harness h;
+    h.backend->start_error = "no helper";
+    const std::string key = tick_day_key(kSidA);
+    REQUIRE(h.tick_on().rc == 0);
+    // The failures wait 5, 15, 45, 135 and 300 s; the gap grows by each wait as the next start begins.
+    const std::int64_t waits[] = {5, 15, 45, 135};
+    std::uint64_t gap_ms = 0;
+    const auto settled = [&](std::uint64_t expect_ms) {
+        return h.watch.until([&] {
+            const auto rec = stored_day(h, key);
+            return rec && rec->open.empty() &&
+                   (expect_ms == 0 ? rec->gaps.empty() : rec->gaps.contains("not_collected") &&
+                                                             rec->gaps.at("not_collected") == expect_ms);
+        });
+    };
+    REQUIRE(settled(0)); // the first failure: the marker is taken back and nothing is owed yet
+    for (const std::int64_t wait : waits) {
+        gap_ms += static_cast<std::uint64_t>(wait) * 1000;
+        advance(std::chrono::seconds{wait});
+        h.bridge->poke();
+        REQUIRE(settled(gap_ms));
+    }
+    CHECK(h.backend->starts() == 5);
+    CHECK(stream_starts_sent(*h.backend) == 0); // never reached a helper
+
+    h.backend->start_error.reset();
+    advance(300s);
+    h.bridge->poke();
+    REQUIRE(wait_stream_starts(h.backend->pipe(0), 1));
+    const auto rec = stored_day(h, key);
+    REQUIRE(rec);
+    CHECK(rec->gaps.at("not_collected") == 500'000); // 5 + 15 + 45 + 135 + 300 s
+    CHECK(rec->open == std::map<std::uint32_t, std::int64_t>{{1, 1'800'000'500}});
+}
+
+TEST_CASE("standing: the 33rd user of a day is refused and the other 32 are untouched",
+          "[session_bridge][standing]") {
+    std::vector<std::pair<std::string, std::string>> others;
+    for (int i = 0; i < 32; ++i)
+        others.emplace_back(tick_day_key(("S-1-5-21-9-9-9-" + std::to_string(2000 + i)).c_str()),
+                            standing::day_record_to_json({{{"x|y", 7}}, {}, {}}));
+    Harness h{one_user(), {}, [&](yuzu::test::FakeJournalStore& store) {
+                  for (const auto& [key, body] : others)
+                      REQUIRE(store.set(std::string{kBridgeKvNamespace}, key, body));
+              }};
+    REQUIRE(h.tick_on().rc == 0);
+    REQUIRE(yuzu::test::spin_until([&] { return h.events("admission_refused") >= 1; }, kHang));
+    CHECK(h.backend->starts() == 0);
+    CHECK_FALSE(h.stored(tick_day_key(kSidA)));
+    for (const auto& [key, body] : others)
+        CHECK(h.stored(key) == std::optional<std::string>{body});
+    // The next day is a new count: the user is admitted there.
+    advance(std::chrono::hours{16});
+    h.bridge->poke();
+    REQUIRE(wait_stream_starts(h.backend->pipe(0), 1));
+    CHECK(h.stored(tick_day_key(kSidA, "20270116")));
+}
+
+// ── Standing collectors: rows and the fold at DONE ───────────────────────────
+
+namespace {
+
+/// The run id of the n-th StreamStart a pipe was sent (0-based), once it has been.
+std::uint32_t run_of(const std::shared_ptr<Pipe>& pipe, std::size_t n) {
+    REQUIRE(wait_stream_starts(pipe, n + 1));
+    return pipe->sent_of<wire::StreamStart>()[n].first;
+}
+
+/// A helper's slice: its row frames and then its end.
+void send_slice(const std::shared_ptr<Pipe>& pipe, std::uint32_t run, const std::vector<std::string>& rows,
+                std::int32_t rc = YUZU_COLLECT_DONE) {
+    for (const auto& row : rows)
+        pipe->push(run, wire::Row{row});
+    pipe->push(run, wire::StreamEnd{rc});
+}
+
+bool wait_cancel(const std::shared_ptr<Pipe>& pipe, std::uint32_t run) {
+    return pipe->wait([run](Pipe& p) {
+        return std::ranges::any_of(p.sent, [run](const auto& f) {
+            return f.id == run && std::holds_alternative<wire::Cancel>(f.body);
+        });
+    });
+}
+
+} // namespace
+
+TEST_CASE("standing: a slice folds at DONE, its marker goes, and the next slice starts at once",
+          "[session_bridge][standing]") {
+    Harness h;
+    const std::string key = tick_day_key(kSidA);
+    REQUIRE(h.tick_on().rc == 0);
+    const auto pipe = h.backend->pipe(0);
+    const auto first = run_of(pipe, 0);
+    advance(300s); // the collector covers its slice, then returns
+    send_slice(pipe, first, {"foreground|notepad.exe|250000", "foreground|calc.exe|50000"});
+    const auto second = run_of(pipe, 1);
+    CHECK(second != first);
+    // The rows are in, the first marker is gone and the second slice is marked: one write each.
+    REQUIRE(h.watch.until([&] {
+        const auto rec = stored_day(h, key);
+        return rec && rec->open == std::map<std::uint32_t, std::int64_t>{{1, 1'800'000'300}};
+    }));
+    const auto rec = stored_day(h, key);
+    REQUIRE(rec);
+    CHECK(rec->ms == std::map<std::string, std::uint64_t>{{"foreground|calc.exe", 50000},
+                                                          {"foreground|notepad.exe", 250000}});
+    CHECK(rec->gaps.empty());
+
+    // The second slice adds to the first's rows.
+    advance(300s);
+    send_slice(pipe, second, {"foreground|notepad.exe|300000"});
+    REQUIRE(h.watch.until([&] {
+        const auto again = stored_day(h, key);
+        return again && again->ms.contains("foreground|notepad.exe") &&
+               again->ms.at("foreground|notepad.exe") == 550000 &&
+               again->open == std::map<std::uint32_t, std::int64_t>{{1, 1'800'000'600}};
+    }));
+    CHECK(stored_day(h, key)->gaps.empty()); // slices that follow each other leave no gap
+}
+
+TEST_CASE("standing: the sessions are listed again every kRelistSeconds while on, with every run live",
+          "[session_bridge][standing]") {
+    ListGate listing; // before the harness: the bridge thread calls it until the harness is gone
+    Harness h;
+    listing.attach(h);
+    REQUIRE(h.tick_on().rc == 0);
+    const auto pipe = h.backend->pipe(0);
+    const auto first = run_of(pipe, 0);
+    const int listed = listing.lists;
+    // A slice's end wakes the thread without asking for a new look (a poke asks for one). Its next
+    // slice starts in the pass that decides about the listing, so that start is the barrier.
+    advance(299s);
+    send_slice(pipe, first, {"foreground|notepad.exe|299000"});
+    const auto second = run_of(pipe, 1);
+    CHECK(listing.lists == listed); // the last listing is 299 s old
+    advance(300s);
+    send_slice(pipe, second, {"foreground|notepad.exe|1000"});
+    (void)run_of(pipe, 2);
+    CHECK(listing.lists == listed + 1); // the last listing is 599 s old: one look, then the next slice
+}
+
+TEST_CASE("standing: a listing that fails keeps the live run and the session it is on",
+          "[session_bridge][standing]") {
+    ListGate listing;
+    Harness h;
+    listing.attach(h);
+    REQUIRE(h.tick_on().rc == 0);
+    const auto pipe = h.backend->pipe(0);
+    (void)run_of(pipe, 0);
+    h.backend->listing = {ListingState::unavailable, {}};
+    listing.run_one_pass_then_hold(h, 5s); // the first pass lists and fails; the second is held
+    const auto reply = h.tick_result();
+    CHECK(has_line(reply, "listing|unavailable"));
+    CHECK(has_line(reply, "session|1|collecting"));
+    CHECK(count_sent(pipe, [](const auto& f) { return std::holds_alternative<wire::Cancel>(f.body); }) == 0);
+    CHECK(stream_starts_sent(*h.backend) == 1);
+    h.backend->listing = one_user(); // the held listing answers with this one
+    listing.release();
+}
+
+TEST_CASE("standing: switching off ends the listing of the sessions, however long since the last",
+          "[session_bridge][standing]") {
+    ListGate listing;
+    Harness h;
+    listing.attach(h);
+    REQUIRE(h.tick_on().rc == 0);
+    const auto pipe = h.backend->pipe(0);
+    const auto run = run_of(pipe, 0);
+    const int listed = listing.lists;
+    advance(std::chrono::seconds{stream::kRelistSeconds + 1}); // a listing is due
+    REQUIRE(h.tick_off().rc == 0);
+    REQUIRE(wait_cancel(pipe, run)); // sent in the pass after it has decided about the listing
+    CHECK(listing.lists == listed);
+}
+
+TEST_CASE("standing: two sessions fold under their own user keys and never cross",
+          "[session_bridge][standing]") {
+    Harness h{two_users()};
+    REQUIRE(h.tick_on().rc == 0);
+    const auto a = h.backend->pipe(0);
+    const auto b = h.backend->pipe(1);
+    const auto run_a = run_of(a, 0);
+    const auto run_b = run_of(b, 0);
+    advance(300s);
+    send_slice(a, run_a, {"foreground|a.exe|1000"});
+    send_slice(b, run_b, {"foreground|b.exe|2000"});
+    REQUIRE(h.watch.until([&] {
+        const auto ra = stored_day(h, tick_day_key(kSidA));
+        const auto rb = stored_day(h, tick_day_key(kSidB));
+        return ra && rb && !ra->ms.empty() && !rb->ms.empty();
+    }));
+    CHECK(stored_day(h, tick_day_key(kSidA))->ms ==
+          std::map<std::string, std::uint64_t>{{"foreground|a.exe", 1000}});
+    CHECK(stored_day(h, tick_day_key(kSidB))->ms ==
+          std::map<std::string, std::uint64_t>{{"foreground|b.exe", 2000}});
+}
+
+TEST_CASE("standing: a slice with a bad row is refused whole and its time becomes gap slice_refused",
+          "[session_bridge][standing]") {
+    Harness h;
+    const std::string key = tick_day_key(kSidA);
+    std::vector<std::string> bad;
+    SECTION("a forged reserved key") {
+        bad = {"foreground|good.exe|1000", "state|x|1"};
+    }
+    SECTION("an embedded newline, although the rows around it are valid") {
+        bad = {"foreground|a.exe|100", "foreground|b.exe|100\nforeground|c.exe|100",
+               "foreground|d.exe|100"};
+    }
+    SECTION("a total over the slice's ceiling") {
+        bad = {"foreground|a.exe|200000", "foreground|b.exe|200000"};
+    }
+    SECTION("a row the grammar does not take") {
+        bad = {"foreground|a.exe|many"};
+    }
+    REQUIRE(h.tick_on().rc == 0);
+    const auto pipe = h.backend->pipe(0);
+    const auto run = run_of(pipe, 0);
+    advance(300s);
+    send_slice(pipe, run, bad);
+    REQUIRE(h.watch.until([&] {
+        const auto rec = stored_day(h, key);
+        return rec && rec->gaps.contains("slice_refused");
+    }));
+    const auto rec = stored_day(h, key);
+    CHECK(rec->ms.empty()); // not one row of a refused slice is kept
+    CHECK(rec->gaps.at("slice_refused") == 300'000);
+    CHECK(h.events("row_dropped") >= 1);
+}
+
+TEST_CASE("standing: a slice that starts a second before midnight folds into its own day",
+          "[session_bridge][standing]") {
+    Harness h;
+    std::atomic<int> lists{0};
+    h.backend->on_list = [&] { ++lists; };
+    advance(std::chrono::seconds{57599}); // 23:59:59 UTC
+    REQUIRE(h.tick_on().rc == 0);
+    const auto pipe = h.backend->pipe(0);
+    const auto first = run_of(pipe, 0);
+    CHECK(pipe->sent_of<wire::StreamStart>()[0].second.expires_at == 1'800'057'600); // a one-second slice
+    const int listed = lists;
+    advance(1s);
+    send_slice(pipe, first, {"foreground|late.exe|1000"});
+    const auto second = run_of(pipe, 1);
+    CHECK(second != first);
+    CHECK(lists == listed); // the next slice came from the kept targets: no listing in between
+    REQUIRE(h.watch.until([&] {
+        const auto next_day = stored_day(h, tick_day_key(kSidA, "20270116"));
+        return next_day && next_day->open.size() == 1;
+    }));
+    const auto old_day = stored_day(h, tick_day_key(kSidA, "20270115"));
+    REQUIRE(old_day);
+    CHECK(old_day->ms == std::map<std::string, std::uint64_t>{{"foreground|late.exe", 1000}});
+    CHECK(old_day->open.empty());
+    CHECK(stored_day(h, tick_day_key(kSidA, "20270116"))->ms.empty());
+}
+
+TEST_CASE("standing: at the 16 MiB edge the slice that does not fit is refused, nothing is evicted",
+          "[session_bridge][standing]") {
+    // 62 rows with the longest subjects the slice grammar takes: a fold that grows its record a lot.
+    std::vector<std::string> rows;
+    standing::DayRecord full;
+    for (int i = 0; i < 62; ++i) {
+        std::string subject(120, 'a');
+        subject += std::to_string(1000 + i);
+        rows.push_back("foreground|" + subject + "|1000");
+        full.ms["foreground|" + subject] = 1000;
+    }
+    const std::uint64_t marker =
+        standing::day_record_to_json({{}, {}, {{1, 1'800'000'000}}}).size();
+    const std::uint64_t growth = standing::day_record_to_json(full).size() - marker;
+    // Room for the two markers and one and a half folds, not two.
+    const std::uint64_t seeded =
+        standing::kMaxUsageBytes - 2 * marker - growth - growth / 2;
+    std::vector<std::pair<std::string, std::string>> seed;
+    for (std::uint64_t left = seeded, i = 0; left != 0; ++i) {
+        const std::uint64_t size = (std::min)(left, std::uint64_t{90'000});
+        seed.emplace_back(tick_day_key(("S-1-5-21-9-9-9-" + std::to_string(3000 + i)).c_str(),
+                                       i % 2 == 0 ? "20270101" : "20270102"),
+                          std::string(static_cast<std::size_t>(size), 'x'));
+        left -= size;
+    }
+    Harness h{two_users(), {}, [&](yuzu::test::FakeJournalStore& store) {
+                  for (const auto& [key, body] : seed)
+                      REQUIRE(store.set(std::string{kBridgeKvNamespace}, key, body));
+              }};
+    REQUIRE(h.tick_on().rc == 0);
+    const auto a = h.backend->pipe(0);
+    const auto b = h.backend->pipe(1);
+    const auto run_a = run_of(a, 0);
+    const auto run_b = run_of(b, 0);
+    advance(300s);
+    send_slice(a, run_a, rows);
+    REQUIRE(h.watch.until([&] {
+        const auto rec = stored_day(h, tick_day_key(kSidA));
+        return rec && rec->ms.size() == 62 && rec->open.size() == 1; // folded, and the next marked
+    }));
+    send_slice(b, run_b, rows);
+    REQUIRE(yuzu::test::spin_until([&] { return h.events("admission_refused") >= 1; }, kHang));
+
+    const auto refused = stored_day(h, tick_day_key(kSidB));
+    REQUIRE(refused);
+    CHECK(refused->ms.empty());                                   // the fold was not admitted
+    CHECK(refused->open == std::map<std::uint32_t, std::int64_t>{{2, 1'800'000'000}}); // marker kept
+    std::uint64_t total = 0;
+    const auto keys = h.store.list_keys_sized("__bridge__", "usage/");
+    REQUIRE(keys);
+    for (const auto& k : *keys)
+        total += k.bytes;
+    CHECK(total <= standing::kMaxUsageBytes);
+    for (const auto& [key, body] : seed)
+        CHECK(h.stored(key) == std::optional<std::string>{body}); // nothing was evicted
+}
+
+// ── Standing collectors: a fold the store did not take ───────────────────────
+
+namespace {
+/// Refuses the day-record writes a test says to: the next `failures`, or all of them.
+struct UsageWrites {
+    std::atomic<int> failures{0};
+    std::atomic<bool> always{false};
+    std::atomic<int> failed{0};
+    void attach(yuzu::test::FakeJournalStore& store) {
+        store.on_set = [this](std::string_view plugin, std::string_view key) -> std::optional<bool> {
+            if (!is_usage_write(plugin, key))
+                return std::nullopt;
+            if (always || failures.load() > 0) {
+                if (!always)
+                    --failures;
+                ++failed;
+                return false;
+            }
+            return std::nullopt;
+        };
+    }
+};
+} // namespace
+
+TEST_CASE("standing: a fold the store refuses is held, tried again on the backoff, and stored once",
+          "[session_bridge][standing]") {
+    UsageWrites writes;
+    Harness h{one_user(), {}, [&](yuzu::test::FakeJournalStore& store) { writes.attach(store); }};
+    const std::string key = tick_day_key(kSidA);
+    REQUIRE(h.tick_on().rc == 0);
+    const auto pipe = h.backend->pipe(0);
+    const auto first = run_of(pipe, 0);
+    writes.failures = 2;
+    advance(300s);
+    send_slice(pipe, first, {"foreground|notepad.exe|300000"});
+    REQUIRE(yuzu::test::spin_until([&] { return writes.failed >= 1; }, kHang));
+    advance(5s); // the first retry: refused again
+    h.bridge->poke();
+    REQUIRE(yuzu::test::spin_until([&] { return writes.failed >= 2; }, kHang));
+    CHECK(stream_starts_sent(*h.backend) == 1); // no second slice while the first is held
+    CHECK(stored_day(h, key)->ms.empty());
+
+    advance(15s); // the second retry lands
+    h.bridge->poke();
+    REQUIRE(wait_stream_starts(pipe, 2));
+    REQUIRE(h.watch.until([&] {
+        const auto rec = stored_day(h, key);
+        return rec && rec->ms.size() == 1 && rec->open.size() == 1;
+    }));
+    const auto rec = stored_day(h, key);
+    CHECK(rec->ms == std::map<std::string, std::uint64_t>{{"foreground|notepad.exe", 300000}}); // once
+    CHECK(rec->gaps.at("not_collected") == 20'000); // from the slice's end to the next start
+}
+
+TEST_CASE("standing: stop() tries a held fold once more", "[session_bridge][standing]") {
+    UsageWrites writes;
+    Harness h{one_user(), {}, [&](yuzu::test::FakeJournalStore& store) { writes.attach(store); }};
+    const std::string key = tick_day_key(kSidA);
+    REQUIRE(h.tick_on().rc == 0);
+    const auto pipe = h.backend->pipe(0);
+    const auto first = run_of(pipe, 0);
+    writes.always = true;
+    advance(300s);
+    send_slice(pipe, first, {"foreground|notepad.exe|250000"});
+    REQUIRE(yuzu::test::spin_until([&] { return writes.failed >= 1; }, kHang));
+    writes.always = false; // the store is back by the time the bridge stops
+    h.bridge.reset();
+    const auto rec = stored_day(h, key);
+    REQUIRE(rec);
+    CHECK(rec->ms == std::map<std::string, std::uint64_t>{{"foreground|notepad.exe", 250000}});
+    CHECK(rec->open.empty());
+}
+
+TEST_CASE("standing: a fold still held when the bridge goes leaves its marker, read as lost by the next bridge",
+          "[session_bridge][standing]") {
+    UsageWrites writes;
+    Harness h{one_user(), {}, [&](yuzu::test::FakeJournalStore& store) { writes.attach(store); }};
+    const std::string key = tick_day_key(kSidA);
+    REQUIRE(h.tick_on().rc == 0);
+    const auto pipe = h.backend->pipe(0);
+    const auto first = run_of(pipe, 0);
+    writes.always = true;
+    advance(300s);
+    send_slice(pipe, first, {"foreground|notepad.exe|250000"});
+    REQUIRE(yuzu::test::spin_until([&] { return writes.failed >= 1; }, kHang));
+    h.bridge.reset(); // the stop's last try fails too
+    const auto left = stored_day(h, key);
+    REQUIRE(left);
+    CHECK(left->ms.empty());
+    CHECK(left->open == std::map<std::uint32_t, std::int64_t>{{1, 1'800'000'000}});
+
+    writes.always = false;
+    h.restart();
+    REQUIRE(wait_stream_starts(h.backend->pipe(0), 1));
+    const auto next = stored_day(h, key);
+    REQUIRE(next);
+    CHECK(next->gaps.at("slice_lost") == 300'000); // the slice nobody settled, in full
+    CHECK(next->open == std::map<std::uint32_t, std::int64_t>{{1, 1'800'000'300}});
+}
+
+// ── Standing collectors: stopping a slice ────────────────────────────────────
+
+TEST_CASE("standing: off before the start is sent takes the marker back and sends nothing",
+          "[session_bridge][standing]") {
+    Harness h;
+    const std::string key = tick_day_key(kSidA);
+    std::atomic<bool> switched{false};
+    h.backend->on_start = [&](const SessionTarget&) { // between the marker and the registration
+        if (!switched.exchange(true))
+            REQUIRE(h.tick_off().rc == 0);
+    };
+    REQUIRE(h.tick_on().rc == 0);
+    REQUIRE(h.watch.until([&] {
+        const auto rec = stored_day(h, key);
+        return switched && rec && rec->open.empty();
+    }));
+    CHECK(stream_starts_sent(*h.backend) == 0);
+}
+
+TEST_CASE("standing: off while the start is being sent cancels the run it started",
+          "[session_bridge][standing]") {
+    Harness h;
+    std::atomic<bool> switched{false};
+    h.backend->setup = [&](Pipe& p, std::size_t) {
+        p.helper = [&](Pipe& pipe, const wire::Frame& frame) {
+            answer_ok(pipe, frame);
+            if (std::holds_alternative<wire::StreamStart>(frame.body) && !switched.exchange(true))
+                REQUIRE(h.tick_off().rc == 0); // after the registration, while the frame is out
+        };
+    };
+    REQUIRE(h.tick_on().rc == 0);
+    const auto pipe = h.backend->pipe(0);
+    CHECK(wait_cancel(pipe, run_of(pipe, 0)));
+}
+
+TEST_CASE("standing: a slice that does not return is told to stop although the wall clock stepped back",
+          "[session_bridge][standing]") {
+    g_wall_back = 0;
+    Harness h;
+    REQUIRE(h.tick_on().rc == 0);
+    const auto pipe = h.backend->pipe(0);
+    const auto run = run_of(pipe, 0);
+    g_wall_back = 100'000; // a backward step: the wall deadline is far ahead
+    advance(1000s);        // the monotonic clock is past the slice and its grace
+    h.bridge->poke();
+    CHECK(wait_cancel(pipe, run));
+    g_wall_back = 0;
+}
+
+TEST_CASE("standing: off mid-slice cancels it; its time becomes gap slice_lost and no later gap follows",
+          "[session_bridge][standing]") {
+    Harness h;
+    const std::string key = tick_day_key(kSidA);
+    REQUIRE(h.tick_on().rc == 0);
+    const auto pipe = h.backend->pipe(0);
+    const auto run = run_of(pipe, 0);
+    advance(100s);
+    REQUIRE(h.tick_off().rc == 0);
+    REQUIRE(wait_cancel(pipe, run));
+    // The collector answers the cancel with what it has: a stopped slice is a gap, never rows.
+    send_slice(pipe, run, {"foreground|notepad.exe|90000"});
+    REQUIRE(h.watch.until([&] {
+        const auto rec = stored_day(h, key);
+        return rec && rec->open.empty() && rec->gaps.contains("slice_lost");
+    }));
+    const auto rec = stored_day(h, key);
+    CHECK(rec->gaps.at("slice_lost") == 100'000);
+    CHECK(rec->ms.empty());
+
+    // An hour with the collector off is not a gap when it is switched on again.
+    advance(1h);
+    REQUIRE(h.tick_on().rc == 0);
+    REQUIRE(wait_stream_starts(pipe, 2));
+    REQUIRE(h.watch.until([&] {
+        const auto again = stored_day(h, key);
+        return again && !again->open.empty();
+    }));
+    CHECK_FALSE(stored_day(h, key)->gaps.contains("not_collected"));
+}
+
+TEST_CASE("standing: a slice that ends after the switch-off was answered is a gap, whatever the timer is doing",
+          "[session_bridge][standing]") {
+    ListGate listing;
+    Harness h;
+    listing.attach(h);
+    const std::string key = tick_day_key(kSidA);
+    REQUIRE(h.tick_on().rc == 0);
+    const auto pipe = h.backend->pipe(0);
+    const auto run = run_of(pipe, 0);
+    advance(100s);
+    // The timer thread is held inside a listing: the next pass, which would mark the slice told to
+    // stop, has not begun when the switch-off is answered.
+    listing.hold_at = listing.lists + 1;
+    h.bridge->poke();
+    REQUIRE(yuzu::test::spin_until([&] { return listing.lists == listing.hold_at; }, kHang));
+    REQUIRE(h.tick_off().rc == 0);
+    send_slice(pipe, run, {"foreground|notepad.exe|90000"});
+    REQUIRE(h.watch.until([&] {
+        const auto rec = stored_day(h, key);
+        return rec && rec->open.empty();
+    }));
+    const auto rec = stored_day(h, key);
+    CHECK(rec->ms.empty());
+    CHECK(rec->gaps.at("slice_lost") == 100'000);
+    listing.release();
+}
+
+TEST_CASE("standing: the switch is deleted before the collector's run is cancelled", "[session_bridge][standing]") {
+    Harness h;
+    std::atomic<int> keyed{-1}; // 0: the key was gone when the cancel went out
+    h.backend->setup = [&](Pipe& p, std::size_t) {
+        p.send_outcome = [&](const wire::Frame& f) {
+            if (std::holds_alternative<wire::Cancel>(f.body)) {
+                int first = -1;
+                keyed.compare_exchange_strong(first, h.stored(kTickKey).has_value() ? 1 : 0);
+            }
+            return ChannelStatus::ok;
+        };
+    };
+    REQUIRE(h.tick_on().rc == 0);
+    const auto pipe = h.backend->pipe(0);
+    const auto run = run_of(pipe, 0);
+    REQUIRE(h.stored(kTickKey));
+    REQUIRE(h.tick_off().rc == 0);
+    REQUIRE(wait_cancel(pipe, run));
+    // The frame is recorded before the pipe's hook runs, so the hook's answer is awaited by itself.
+    REQUIRE(yuzu::test::spin_until([&] { return keyed.load() != -1; }, kHang));
+    CHECK(keyed == 0);
+}
+
+TEST_CASE("standing: a session that goes away is stopped, and no gap covers the time until it returns",
+          "[session_bridge][standing]") {
+    Harness h;
+    const std::string key = tick_day_key(kSidA);
+    REQUIRE(h.tick_on().rc == 0);
+    const auto pipe = h.backend->pipe(0);
+    const auto run = run_of(pipe, 0);
+    h.backend->listing = {ListingState::usable, {}}; // signed out
+    advance(100s);
+    h.bridge->poke();
+    REQUIRE(wait_cancel(pipe, run));
+    send_slice(pipe, run, {});
+    REQUIRE(h.watch.until([&] {
+        const auto rec = stored_day(h, key);
+        return rec && rec->open.empty() && rec->gaps.contains("slice_lost");
+    }));
+    h.backend->listing = one_user(); // signed back in an hour later
+    advance(1h);
+    h.bridge->poke();
+    REQUIRE(h.watch.until([&] {
+        const auto rec = stored_day(h, key);
+        return rec && !rec->open.empty();
+    }));
+    CHECK_FALSE(stored_day(h, key)->gaps.contains("not_collected"));
+    CHECK(stored_day(h, key)->gaps.at("slice_lost") == 100'000);
+}
+
+TEST_CASE("standing: a helper that crashes mid-slice is a gap, then restarts after the backoff",
+          "[session_bridge][standing]") {
+    Harness h;
+    const std::string key = tick_day_key(kSidA);
+    REQUIRE(h.tick_on().rc == 0);
+    const auto first = h.backend->pipe(0);
+    (void)run_of(first, 0);
+    advance(100s);
+    first->hang_up(); // the helper is gone
+    REQUIRE(h.watch.until([&] {
+        const auto rec = stored_day(h, key);
+        return rec && rec->open.empty() && rec->gaps.contains("slice_lost");
+    }));
+    advance(5s); // the first backoff
+    h.bridge->poke();
+    const auto second = h.backend->pipe(1); // a new helper
+    REQUIRE(wait_stream_starts(second, 1));
+    const auto rec = stored_day(h, key);
+    REQUIRE(rec);
+    CHECK(rec->gaps.at("slice_lost") == 100'000);
+    CHECK(rec->gaps.at("not_collected") == 5'000);
+    CHECK(rec->open == std::map<std::uint32_t, std::int64_t>{{1, 1'800'000'105}});
+}
+
+TEST_CASE("standing: a slice that returns early still folds, and the next one waits out the backoff",
+          "[session_bridge][standing]") {
+    Harness h;
+    const std::string key = tick_day_key(kSidA);
+    REQUIRE(h.tick_on().rc == 0);
+    const auto pipe = h.backend->pipe(0);
+    const auto first = run_of(pipe, 0);
+    advance(10s); // 290 s early
+    send_slice(pipe, first, {"foreground|notepad.exe|10000"});
+    REQUIRE(h.watch.until([&] {
+        const auto rec = stored_day(h, key);
+        return rec && rec->open.empty() && !rec->ms.empty();
+    }));
+    advance(5s);
+    h.bridge->poke();
+    REQUIRE(wait_stream_starts(pipe, 2));
+    const auto rec = stored_day(h, key);
+    REQUIRE(rec);
+    // Started when the backoff ended, not when the slice did.
+    CHECK(rec->open == std::map<std::uint32_t, std::int64_t>{{1, 1'800'000'015}});
+    // Only the 5 s wait for its next start: the 290 s it did not run is covered by that next slice.
+    CHECK(rec->gaps.at("not_collected") == 5'000);
+}
+
+TEST_CASE("standing: a slice that does not return is cancelled after its end, then its channel is closed",
+          "[session_bridge][standing]") {
+    Harness h;
+    const std::string key = tick_day_key(kSidA);
+    REQUIRE(h.tick_on().rc == 0);
+    const auto pipe = h.backend->pipe(0);
+    const auto run = run_of(pipe, 0);
+    advance(310s); // the slice's end plus the grace
+    h.bridge->poke();
+    REQUIRE(wait_cancel(pipe, run));
+    advance(10s); // the grace to stop, with the collector still silent
+    h.bridge->poke();
+    REQUIRE(pipe->wait_closed());
+    REQUIRE(h.watch.until([&] {
+        const auto rec = stored_day(h, key);
+        return rec && rec->gaps.contains("slice_lost");
+    }));
+    CHECK(stored_day(h, key)->gaps.at("slice_lost") == 300'000); // at most the slice's own length
+    CHECK(h.events("stop_ignored") == 1);
+}
+
+TEST_CASE("standing: stop() ends a live slice as a gap", "[session_bridge][standing]") {
+    Harness h;
+    const std::string key = tick_day_key(kSidA);
+    REQUIRE(h.tick_on().rc == 0);
+    const auto pipe = h.backend->pipe(0);
+    (void)run_of(pipe, 0);
+    advance(100s);
+    h.bridge.reset();
+    const auto rec = stored_day(h, key);
+    REQUIRE(rec);
+    CHECK(rec->open.empty());
+    CHECK(rec->gaps.at("slice_lost") == 100'000);
+}
+
+TEST_CASE("standing: a bridge that goes mid-slice with the store refusing writes leaves a marker the next bridge reads as lost",
+          "[session_bridge][standing]") {
+    UsageWrites writes;
+    Harness h{one_user(), {}, [&](yuzu::test::FakeJournalStore& store) { writes.attach(store); }};
+    const std::string key = tick_day_key(kSidA);
+    REQUIRE(h.tick_on().rc == 0);
+    (void)run_of(h.backend->pipe(0), 0);
+    writes.always = true;
+    h.bridge.reset(); // the settle cannot be written: the stand-in for an agent that was killed
+    CHECK(stored_day(h, key)->open.size() == 1);
+
+    writes.always = false;
+    h.restart();
+    REQUIRE(wait_stream_starts(h.backend->pipe(0), 1));
+    const auto rec = stored_day(h, key);
+    REQUIRE(rec);
+    CHECK(rec->gaps.at("slice_lost") == 300'000);
+    CHECK(rec->open.size() == 1); // only the new bridge's own slice
+}
+
+// ── Standing collectors: the result action ───────────────────────────────────
+
+namespace {
+
+standing::DayRecord day_with(std::initializer_list<std::pair<const std::string, std::uint64_t>> ms) {
+    standing::DayRecord rec;
+    rec.ms = ms;
+    return rec;
+}
+
+void seed_day(yuzu::test::FakeJournalStore& store, const std::string& key, const std::string& body) {
+    REQUIRE(store.set(std::string{kBridgeKvNamespace}, key, body));
+}
+
+/// The result once its lines satisfy `ready`: the bridge thread's pass is asynchronous.
+template <class Pred> RouteReply tick_result_when(Harness& h, Pred ready, std::vector<YuzuParam> params = {}) {
+    RouteReply reply;
+    REQUIRE(yuzu::test::spin_until([&] { reply = h.tick_result(params); return ready(reply); }, kHang));
+    return reply;
+}
+
+} // namespace
+
+TEST_CASE("standing result: off and empty is a complete answer", "[session_bridge][standing]") {
+    Harness h;
+    const auto reply = h.tick_result();
+    CHECK(reply.rc == 0);
+    CHECK(reply.lines == std::vector<std::string>{"state|off|0"});
+    CHECK(reply.status == YUZU_RESULT_STATUS_OK);
+    CHECK(reply.completeness == YUZU_RESULT_COMPLETENESS_FULL);
+}
+
+TEST_CASE("standing result: after a store reset an answer with no switch and no day is not the whole story",
+          "[session_bridge][standing]") {
+    SECTION("nothing held: off and empty says so") {
+        Harness h;
+        h.store_reset = true;
+        h.restart();
+        const auto reply = h.tick_result();
+        CHECK(reply.rc == 0);
+        CHECK(reply.lines == std::vector<std::string>{"state|off|0", "constrained|store_reset"});
+        CHECK(reply.status == YUZU_RESULT_STATUS_CONSTRAINED);
+        CHECK(reply.completeness == YUZU_RESULT_COMPLETENESS_PARTIAL);
+        CHECK(reply.provenance == "bridge:store_reset");
+    }
+    SECTION("a switch the reset store holds reads as itself") {
+        Harness h;
+        h.store_reset = true;
+        h.restart();
+        REQUIRE(h.tick_on().rc == 0);
+        const auto reply = tick_result_when(h, [](const RouteReply& r) { return has_line(r, "session|1|collecting"); });
+        CHECK(reply.status == YUZU_RESULT_STATUS_OK);
+        CHECK(reply.provenance.empty());
+    }
+    SECTION("a day the reset store holds reads as itself") {
+        Harness h{one_user(), {}, [](yuzu::test::FakeJournalStore& store) {
+                      seed_day(store, tick_day_key(kSidA),
+                               standing::day_record_to_json(day_with({{"foreground|a.exe", 2000}})));
+                  }};
+        h.store_reset = true;
+        h.restart();
+        const auto reply = h.tick_result();
+        CHECK(has_line(reply, "foreground|2027-01-15|" + std::string{kSidA} + "|a.exe|2"));
+        CHECK(reply.status == YUZU_RESULT_STATUS_OK);
+        CHECK(reply.provenance.empty());
+    }
+}
+
+TEST_CASE("standing result: on, one session collecting, rows after a slice", "[session_bridge][standing]") {
+    Harness h;
+    REQUIRE(h.tick_on().rc == 0);
+    const auto collecting = tick_result_when(h, [](const RouteReply& r) { return has_line(r, "session|1|collecting"); });
+    CHECK(collecting.lines == std::vector<std::string>{"state|on|1800000000", "session|1|collecting"});
+    CHECK(collecting.status == YUZU_RESULT_STATUS_OK);
+
+    const auto pipe = h.backend->pipe(0);
+    advance(300s);
+    send_slice(pipe, run_of(pipe, 0), {"foreground|notepad.exe|295000", "unobserved|secure_desktop|5000"});
+    const auto rows = tick_result_when(h, [](const RouteReply& r) {
+        return has_line(r, std::string{"foreground|2027-01-15|"} + kSidA + "|notepad.exe|295");
+    });
+    CHECK(has_line(rows, std::string{"unobserved|2027-01-15|"} + kSidA + "|secure_desktop|5"));
+    CHECK(rows.status == YUZU_RESULT_STATUS_OK); // a slice running behind it is not a gap
+}
+
+TEST_CASE("standing result: a session whose helper could not be started reads not_reachable",
+          "[session_bridge][standing]") {
+    Harness h;
+    h.backend->setup = [](Pipe& p, std::size_t) {
+        p.send_outcome = [](const wire::Frame&) { return ChannelStatus::closed; };
+    };
+    REQUIRE(h.tick_on().rc == 0);
+    const auto rows = tick_result_when(h, [](const RouteReply& r) { return has_line(r, "session|1|not_reachable"); });
+    CHECK(rows.status == YUZU_RESULT_STATUS_CONSTRAINED); // never OK/FULL while a session is not collected
+}
+
+TEST_CASE("standing result: a slice being started is not a lost slice",
+          "[session_bridge][standing]") {
+    Gate greeting;
+    std::atomic<bool> parked{false};
+    Harness h;
+    h.backend->setup = [&](Pipe& p, std::size_t) {
+        p.helper = [&](Pipe& pipe, const wire::Frame& frame) {
+            if (std::holds_alternative<wire::Hello>(frame.body)) {
+                parked = true;
+                (void)greeting.wait(); // the marker is stored, the slice is not yet registered
+            }
+            answer_ok(pipe, frame);
+        };
+    };
+    REQUIRE(h.tick_on().rc == 0);
+    REQUIRE(yuzu::test::spin_until([&] { return parked.load(); }, kHang));
+    const auto rows = h.tick_result();
+    const bool lost = std::ranges::any_of(rows.lines, [](const std::string& l) {
+        return l.find("|slice_lost|") != std::string::npos;
+    });
+    greeting.open();
+    CHECK_FALSE(lost);
+}
+
+TEST_CASE("standing result: the days window and its bounds", "[session_bridge][standing]") {
+    Harness h{one_user(), {}, [](yuzu::test::FakeJournalStore& store) {
+                  for (const char* day : {"20270115", "20270114", "20270113", "20270112"})
+                      seed_day(store, tick_day_key(kSidA, day),
+                               standing::day_record_to_json(day_with({{"foreground|a.exe", 2000}})));
+              }};
+    const auto count_days = [&](std::vector<YuzuParam> params) {
+        const auto reply = h.tick_result(params);
+        return std::ranges::count_if(reply.lines, [](const std::string& l) { return l.starts_with("foreground|"); });
+    };
+    CHECK(count_days({}) == 1); // today
+    CHECK(count_days({{"days", "3"}}) == 3);
+    CHECK(count_days({{"days", "31"}}) == 4);
+    for (const char* bad : {"0", "32", "-1", "+3", "x", "", "1.5"}) {
+        const auto reply = h.tick_result({{"days", bad}});
+        CHECK(reply.rc == 1);
+        CHECK(reply.lines == std::vector<std::string>{"error|bad_param|days"});
+        CHECK(reply.status == YUZU_RESULT_STATUS_CONSTRAINED);
+    }
+    CHECK(h.tick_result({{"days", "2"}, {"days", "3"}}).rc == 1); // a repeated parameter
+    CHECK(h.tick_result({{"day", "2"}}).rc == 1);                 // another parameter
+}
+
+TEST_CASE("standing result: an unreadable record, a marker nobody settled and a store failure",
+          "[session_bridge][standing]") {
+    Harness h{one_user(), {}, [](yuzu::test::FakeJournalStore& store) {
+                  seed_day(store, tick_day_key(kSidA, "20270114"), "not json");
+                  standing::DayRecord marked;
+                  marked.open[1] = 1'800'000'000 - 3600;
+                  seed_day(store, tick_day_key(kSidB, "20270115"), standing::day_record_to_json(marked));
+              }};
+    const auto reply = h.tick_result({{"days", "2"}});
+    CHECK(reply.status == YUZU_RESULT_STATUS_CONSTRAINED);
+    CHECK(reply.completeness == YUZU_RESULT_COMPLETENESS_PARTIAL);
+    CHECK(has_line(reply, std::string{"gap|2027-01-14|"} + kSidA + "|unreadable|0"));
+    CHECK(has_line(reply, std::string{"gap|2027-01-15|"} + kSidB + "|slice_lost|300")); // no run: lost
+
+    h.store.on_get_entry = [](std::string_view plugin, std::string_view key)
+        -> std::optional<yuzu::test::FakeJournalStore::ReadResult> {
+        if (plugin == "__bridge__" && key.starts_with("usage/"))
+            return std::unexpected(yuzu::agent::KvStoreError{"disk"});
+        return std::nullopt;
+    };
+    const auto failed = h.tick_result({{"days", "2"}});
+    CHECK(failed.rc == 1);
+    CHECK(failed.status == YUZU_RESULT_STATUS_UNAVAILABLE);
+    CHECK(failed.provenance == "bridge:store_unavailable");
+    h.store.on_get_entry = nullptr;
+}
+
+TEST_CASE("standing result: a capped answer says so", "[session_bridge][standing]") {
+    standing::DayRecord big;
+    for (int i = 0; i < 256; ++i)
+        big.ms["foreground|app" + std::to_string(1000 + i)] = 1000;
+    Harness h{one_user(), {}, [&](yuzu::test::FakeJournalStore& store) {
+                  for (const char* day : {"20270115", "20270114", "20270113", "20270112", "20270111",
+                                          "20270110", "20270109", "20270108", "20270107", "20270106",
+                                          "20270105", "20270104", "20270103", "20270102", "20270101",
+                                          "20261231", "20261230"})
+                      seed_day(store, tick_day_key(kSidA, day), standing::day_record_to_json(big));
+              }};
+    const auto reply = h.tick_result({{"days", "17"}});
+    CHECK(reply.lines.size() == standing::kMaxResultRows);
+    CHECK(reply.status == YUZU_RESULT_STATUS_CONSTRAINED);
+    CHECK(reply.provenance == "bridge:result_capped");
+    CHECK(reply.lines.back() == "constrained|result_capped");
+}
+
+TEST_CASE("standing result: a failed listing and a refused user are shown", "[session_bridge][standing]") {
+    SECTION("listing") {
+        Harness h{SessionListing{ListingState::unavailable, {}}};
+        REQUIRE(h.tick_on().rc == 0);
+        const auto reply = tick_result_when(h, [](const RouteReply& r) { return has_line(r, "listing|unavailable"); });
+        CHECK(reply.status == YUZU_RESULT_STATUS_CONSTRAINED);
+        CHECK(reply.provenance == "bridge:sessions_unavailable");
+    }
+    SECTION("the 33rd user of a day") {
+        ListGate listing; // before the harness: the bridge thread calls it until the harness is gone
+        Harness h{one_user(), {}, [](yuzu::test::FakeJournalStore& store) {
+                      for (int i = 0; i < 32; ++i)
+                          seed_day(store, tick_day_key(("S-1-5-21-9-9-9-" + std::to_string(2000 + i)).c_str()),
+                                   standing::day_record_to_json({}));
+                  }};
+        listing.attach(h);
+        REQUIRE(h.tick_on().rc == 0);
+        const auto reply = tick_result_when(h, [](const RouteReply& r) { return has_line(r, "session|1|user_cap"); });
+        CHECK(reply.status == YUZU_RESULT_STATUS_CONSTRAINED);
+        CHECK(reply.provenance == "bridge:rows_limited");
+        // The backoff ends and the start is refused again: the session is never read as collecting.
+        listing.run_one_pass_then_hold(h, 5s);
+        const auto again = h.tick_result();
+        CHECK(has_line(again, "session|1|user_cap"));
+        CHECK_FALSE(has_line(again, "session|1|collecting"));
+        listing.release();
+    }
+}
+
+TEST_CASE("standing result: a session whose store write failed reads store_failed, then collecting again",
+          "[session_bridge][standing]") {
+    UsageWrites writes;
+    ListGate listing; // before the harness: the bridge thread calls it until the harness is gone
+    Harness h{one_user(), {}, [&](yuzu::test::FakeJournalStore& store) { writes.attach(store); }};
+    listing.attach(h);
+    writes.always = true;
+    REQUIRE(h.tick_on().rc == 0);
+    const auto reply = tick_result_when(h, [](const RouteReply& r) { return has_line(r, "session|1|store_failed"); });
+    CHECK(reply.status == YUZU_RESULT_STATUS_CONSTRAINED);
+    // The backoff ends and the start fails again: the session is never read as collecting.
+    const int failed = writes.failed;
+    listing.run_one_pass_then_hold(h, 5s);
+    CHECK(writes.failed > failed); // the start was tried again
+    const auto again = h.tick_result();
+    CHECK(has_line(again, "session|1|store_failed"));
+    CHECK_FALSE(has_line(again, "session|1|collecting"));
+    listing.release();
+    writes.always = false;
+    advance(15s); // the second failure doubled the wait
+    h.bridge->poke();
+    tick_result_when(h, [](const RouteReply& r) { return has_line(r, "session|1|collecting"); });
+}
+
+TEST_CASE("standing result: a survey's result action still answers by selector", "[session_bridge][standing]") {
+    Harness h;
+    const auto reply = h.result({{"stream_id", "00000000000000000000000000000001"}});
+    CHECK(reply.lines.front() == "stream_id|00000000000000000000000000000001");
+    CHECK(has_line(reply, "state|not_found"));
+    CHECK(h.result({}).rc == 1); // no selector: the survey's own bad request
+}
+
+// ── Standing collectors: retention ───────────────────────────────────────────
+
+namespace {
+
+std::string day_back(int n) { return standing::day_of(1'800'000'000 - static_cast<std::int64_t>(n) * 86400); }
+
+std::string seeded_key(const std::string& day, int user = 0) {
+    return tick_day_key(user == 0 ? kSidA : ("S-1-5-21-8-8-8-" + std::to_string(user)).c_str(), day.c_str());
+}
+
+void seed_anchor(yuzu::test::FakeJournalStore& store, std::int64_t anchor_s,
+                 const char* key = "standing_retention") {
+    stream::RetentionMeta meta;
+    meta.present = true;
+    meta.anchor_s = anchor_s;
+    seed_day(store, key, stream::meta_to_json(meta));
+}
+
+std::size_t usage_keys(Harness& h) {
+    const auto keys = h.store.list_keys_sized("__bridge__", "usage/");
+    return keys ? keys->size() : 0;
+}
+
+} // namespace
+
+TEST_CASE("standing purge: day 30 is kept and day 31 goes, with no survey ever stored",
+          "[session_bridge][standing][purge]") {
+    const std::string empty = standing::day_record_to_json({});
+    Harness h{one_user(), {}, [&](yuzu::test::FakeJournalStore& store) {
+                  seed_day(store, seeded_key(day_back(31)), empty);
+                  seed_day(store, seeded_key(day_back(30)), empty);
+                  seed_anchor(store, 1'800'000'000 - 100);
+              }};
+    REQUIRE(h.watch.until([&] { return !h.stored(seeded_key(day_back(31))); }));
+    CHECK(h.stored(seeded_key(day_back(30))));
+    CHECK(stream::meta_from_json(*h.stored("standing_retention")).anchor_s == 1'800'000'000);
+    CHECK_FALSE(h.stored("retention")); // the survey anchor is a survey's: not written here
+
+    // After a restart with only standing records, with the collector off, the pass still runs.
+    h.store.set("__bridge__", seeded_key(day_back(33)), empty);
+    h.restart();
+    REQUIRE(h.watch.until([&] { return !h.stored(seeded_key(day_back(33))); }));
+    CHECK(h.stored(seeded_key(day_back(30))));
+}
+
+TEST_CASE("standing purge: a clock that stepped ahead is declined, then goes ahead on the identical repeat",
+          "[session_bridge][standing][purge]") {
+    const std::string empty = standing::day_record_to_json({});
+    Harness h{one_user(), {}, [&](yuzu::test::FakeJournalStore& store) {
+                  seed_day(store, seeded_key(day_back(10)), empty);
+                  seed_anchor(store, 1'800'000'000 - 100);
+              }};
+    REQUIRE(h.watch.until([&] {
+        return h.stored("standing_retention") &&
+               stream::meta_from_json(*h.stored("standing_retention")).anchor_s == 1'800'000'000;
+    }));
+    advance(std::chrono::hours{21 * 24}); // a step of 21 days takes the record past retention
+    h.bridge->poke();
+    REQUIRE(yuzu::test::spin_until([&] { return h.events("purge_declined") >= 1; }, kHang));
+    CHECK(h.stored(seeded_key(day_back(10))));
+    advance(1h);
+    h.bridge->poke();
+    REQUIRE(h.watch.until([&] { return !h.stored(seeded_key(day_back(10))); }));
+}
+
+TEST_CASE("standing purge: a missing anchor declines once", "[session_bridge][standing][purge]") {
+    const std::string empty = standing::day_record_to_json({});
+    Harness h{one_user(), {}, [&](yuzu::test::FakeJournalStore& store) {
+                  seed_day(store, seeded_key(day_back(31)), empty);
+                  seed_day(store, seeded_key(day_back(5)), empty);
+              }};
+    REQUIRE(yuzu::test::spin_until([&] { return h.events("purge_declined") >= 1; }, kHang));
+    CHECK(h.stored(seeded_key(day_back(31))));
+    advance(1h);
+    h.bridge->poke();
+    REQUIRE(h.watch.until([&] { return !h.stored(seeded_key(day_back(31))); }));
+    CHECK(h.stored(seeded_key(day_back(5))));
+}
+
+TEST_CASE("standing purge: at most 16 records a pass", "[session_bridge][standing][purge]") {
+    const std::string empty = standing::day_record_to_json({});
+    Harness h{one_user(), {}, [&](yuzu::test::FakeJournalStore& store) {
+                  for (int user = 1; user <= 20; ++user)
+                      seed_day(store, seeded_key(day_back(31), user), empty);
+                  seed_day(store, seeded_key(day_back(5)), empty);
+                  seed_anchor(store, 1'800'000'000 - 100);
+              }};
+    REQUIRE(h.watch.until([&] { return usage_keys(h) == 5; })); // 20 + 1 - 16
+    advance(1h);
+    h.bridge->poke();
+    REQUIRE(h.watch.until([&] { return usage_keys(h) == 1; }));
+    CHECK(h.stored(seeded_key(day_back(5))));
+}
+
+TEST_CASE("standing purge: surveys and day records each keep to their own anchor and records",
+          "[session_bridge][standing][purge]") {
+    const std::string empty = standing::day_record_to_json({});
+    const std::int64_t now = 1'800'000'000;
+    const auto put_survey = [&](yuzu::test::FakeJournalStore& store, const std::string& id,
+                                std::int64_t expires_at) {
+        auto rec = stream::make_record(id, "", "survey_plugin", "ask", "ask_collector", {},
+                                       {{.account = "CORP\\jsmith", .user_key = kSidA}}, expires_at - 600, 10);
+        rec.members[0].state = stream::MemberState::answered;
+        store.set("__bridge__", "stream/" + id, stream::record_to_json(rec));
+    };
+    SECTION("both kinds present") {
+        Harness h{one_user(), {}, [&](yuzu::test::FakeJournalStore& store) {
+                      put_survey(store, std::string(31, '1') + "a", now - 31 * 86400);
+                      put_survey(store, std::string(31, '2') + "b", now - 5 * 86400);
+                      seed_day(store, seeded_key(day_back(31)), empty);
+                      seed_day(store, seeded_key(day_back(5)), empty);
+                      seed_anchor(store, now - 100, "retention");
+                      seed_anchor(store, now - 100);
+                  }};
+        REQUIRE(h.watch.until([&] { return stored_streams(h.store) == 1 && usage_keys(h) == 1; }));
+        CHECK(h.stored(seeded_key(day_back(5))));
+        CHECK(stream::meta_from_json(*h.stored("retention")).anchor_s == now);
+        CHECK(stream::meta_from_json(*h.stored("standing_retention")).anchor_s == now);
+    }
+    SECTION("surveys alone leave the standing anchor unwritten") {
+        Harness h{one_user(), {}, [&](yuzu::test::FakeJournalStore& store) {
+                      put_survey(store, std::string(31, '1') + "a", now - 31 * 86400);
+                      put_survey(store, std::string(31, '2') + "b", now - 5 * 86400);
+                      seed_anchor(store, now - 100, "retention");
+                  }};
+        REQUIRE(h.watch.until([&] { return stored_streams(h.store) == 1; }));
+        CHECK_FALSE(h.stored("standing_retention"));
+    }
 }

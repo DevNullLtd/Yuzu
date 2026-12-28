@@ -23,6 +23,7 @@
 #include "../test_helpers.hpp"
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include <libpq-fe.h>
 #include <nlohmann/json.hpp>
@@ -34,6 +35,7 @@
 #include <future>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <unordered_set>
 #include <vector>
 
@@ -1488,6 +1490,88 @@ TEST_CASE("ResultSetStore: GC sweep caps a large expired batch at kGcSweepCapPer
     CHECK(store.gc_sweep() == 5000); // capped exactly at kGcSweepCapPerPass
     CHECK(store.gc_sweep() == 1);    // second pass drains the single remainder
     CHECK(get_ok(store, pinned->id).has_value());
+    CHECK(get_ok(store, live->id).has_value());
+}
+
+// gc_sweep re-tests its condition on the row it deletes. A set that was pinned or used after the
+// pass chose it, while the pass's DELETE waited for the row's lock, is kept. Each case holds one
+// set's lock in an open writer transaction, waits (bounded) until the sweep is blocked on it, and
+// then commits. The first two writers' UPDATEs have the shape pin() and touch() use; the third sets
+// `pinned` alone. touch() changes only the `ttl_at` half of the condition and the third case only
+// the `pinned` half, so each half is tested by a case that changes just that half.
+TEST_CASE("ResultSetStore: GC sweep keeps a set that was pinned or used while the sweep waited "
+          "for its row lock",
+          "[pg][result_set][gc]") {
+    const std::string kind = GENERATE(as<std::string>{}, "pin", "touch", "pinned alone");
+    INFO("writer's UPDATE: " << kind);
+    YUZU_REQUIRE_PG_DB_TPL(db, result_set_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    REQUIRE(pool.valid());
+    ResultSetStore store(pool);
+    REQUIRE(store.is_open());
+
+    // `live` stays an hour out, so the pass is not a would-wipe decline.
+    auto live = store.create_materialized(req("alice", "fresh-recheck"), {"l"});
+    auto changed = store.create_materialized(req("alice", "changed-recheck"), {"a", "b"});
+    auto control = store.create_materialized(req("alice", "control-recheck"), {"c"});
+    REQUIRE(live.has_value());
+    REQUIRE(changed.has_value());
+    REQUIRE(control.has_value());
+    exec_sql(db.dsn(), "UPDATE result_set_store.result_sets SET created_at = 1, ttl_at = 2 WHERE "
+                       "id IN ('" +
+                           changed->id + "', '" + control->id + "');");
+
+    const std::string where = " WHERE id = '" + changed->id + "'";
+    const std::string writer_sql =
+        kind == "pin" ? "UPDATE result_set_store.result_sets SET pinned = true, "
+                        "ttl_at = 9223372036854775807" +
+                            where
+        : kind == "touch" ? "UPDATE result_set_store.result_sets "
+                            "SET last_used_at = extract(epoch FROM now())::bigint, "
+                            "ttl_at = GREATEST(ttl_at, extract(epoch FROM now())::bigint + 3600)" +
+                                where
+                          : "UPDATE result_set_store.result_sets SET pinned = true" + where;
+
+    PgConn writer{PQconnectdb(db.dsn().c_str())};
+    REQUIRE(PQstatus(writer.get()) == CONNECTION_OK);
+    const auto run_on_writer = [&](const char* sql) {
+        PgResult r{PQexec(writer.get(), sql)};
+        INFO(PQresultErrorMessage(r.get()));
+        REQUIRE(r.ok());
+    };
+    run_on_writer("BEGIN");
+    run_on_writer(writer_sql.c_str());
+
+    int swept = -1;
+    std::thread sweeper([&] { swept = store.gc_sweep(); });
+    // A failed REQUIRE below throws while the sweeper is joinable (and blocked on the writer's row
+    // lock): destroying a joinable std::thread calls std::terminate and would abort the whole test
+    // binary. Release the lock and join on every exit path instead.
+    yuzu::test::ScopeExit sweeper_cleanup{[&] {
+        if (sweeper.joinable()) {
+            PgResult rb{PQexec(writer.get(), "ROLLBACK")};
+            sweeper.join();
+        }
+    }};
+
+    bool blocked = false;
+    for (int i = 0; i < 200 && !blocked; ++i) {
+        blocked =
+            query_scalar(db.dsn(), "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = "
+                                   "'Lock' AND datname = current_database()") != "0";
+        if (!blocked)
+            std::this_thread::sleep_for(std::chrono::milliseconds(25));
+    }
+    REQUIRE(blocked);
+    run_on_writer("COMMIT");
+    sweeper.join();
+
+    CHECK(swept == 1); // the control only
+    CHECK(get_ok(store, changed->id).has_value());
+    CHECK(contains_ok(store, changed->id, "a"));
+    CHECK(contains_ok(store, changed->id, "b"));
+    CHECK_FALSE(get_ok(store, control->id).has_value());
+    CHECK_FALSE(contains_ok(store, control->id, "c"));
     CHECK(get_ok(store, live->id).has_value());
 }
 

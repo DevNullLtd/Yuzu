@@ -4,6 +4,7 @@
 #include "pg/pg_migration_runner.hpp"
 #include "pg/pg_pool.hpp"
 #include "pg/pg_raii.hpp"
+#include "pg/pg_session_advisory_lock.hpp"
 #include "secure_random.hpp" // random_hex — CSPRNG-backed scim_id generation
 
 #include <yuzu/server/auth.hpp> // AuthManager::sha256_hex — reuses the shared hashing helper
@@ -13,10 +14,16 @@
 #include <libpq-fe.h>
 #include <spdlog/spdlog.h>
 
+#include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
+#include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
+#include <thread>
+#include <utility>
 #include <vector>
 
 namespace yuzu::server {
@@ -467,21 +474,33 @@ ScimStore::get_by_username_checked(const std::string& username) const {
     return std::optional<ScimResource>{read_resource(res.get(), 0)};
 }
 
-std::optional<ScimResource> ScimStore::find_by_external_id(const std::string& external_id) const {
-    if (!open_ || external_id.empty())
-        return std::nullopt;
+std::optional<std::optional<ScimResource>>
+ScimStore::find_by_external_id_checked(const std::string& external_id) const {
+    if (external_id.empty())
+        return std::optional<ScimResource>{}; // nothing asked for: a definitive non-match
+    if (!open_)
+        return std::nullopt; // a closed store cannot answer
 
     auto lease = pool_.try_acquire_for(kReadTimeout);
     if (!lease)
-        return std::nullopt;
+        return std::nullopt; // lease timeout: store error, not "no holder"
 
     std::string sql = std::string("SELECT ") + kResourceCols +
                       " FROM scim_store.scim_resources WHERE external_id = $1 LIMIT 1";
     pg::PgResult res =
         pg::exec_params(lease.get(), sql.c_str(), std::vector<std::string>{external_id});
-    if (res.status() != PGRES_TUPLES_OK || PQntuples(res.get()) == 0)
+    if (res.status() != PGRES_TUPLES_OK)
+        return std::nullopt; // query failed: store error, not "no holder"
+    if (PQntuples(res.get()) == 0)
+        return std::optional<ScimResource>{}; // store answered: no resource holds it
+    return std::optional<ScimResource>{read_resource(res.get(), 0)};
+}
+
+std::optional<ScimResource> ScimStore::find_by_external_id(const std::string& external_id) const {
+    if (external_id.empty())
         return std::nullopt;
-    return read_resource(res.get(), 0);
+    auto checked = find_by_external_id_checked(external_id);
+    return checked.has_value() ? std::move(*checked) : std::nullopt;
 }
 
 std::optional<ScimResource>
@@ -1360,6 +1379,226 @@ std::optional<bool> ScimStore::saml_observation_matches(const std::string& name_
     if (res.status() != PGRES_TUPLES_OK)
         return std::nullopt; // query failed — store error, caller MUST skip
     return PQntuples(res.get()) > 0;
+}
+
+// ── Cross-replica turn for one userName (POST /Users) ───────────────────
+
+/// What a held turn owns: the budget slot, the pinned connection and the lock on it. The
+/// destructor body fixes the order: the lock is released BEFORE the connection returns to the pool
+/// (a session lock outlives the statement that took it), and the slot is returned last. `store`
+/// is set when the slot is reserved, so a State that never reserved one returns none.
+struct ScimStore::UserNameTurn::State {
+    ScimStore* store{nullptr};
+    pg::PgPool::Lease lease;
+    std::optional<pg::PgSessionAdvisoryLockGuard> guard;
+
+    /// Return the slot this State reserved, if any. Idempotent and allocation-free.
+    void release_slot() noexcept {
+        if (!store)
+            return;
+        ScimStore* const s = std::exchange(store, nullptr);
+        {
+            const std::lock_guard<std::mutex> lk(s->turn_mu_);
+            --s->turns_held_;
+        }
+        // notify_all: a waiter that is timing out can absorb a single wakeup, leaving a free
+        // slot with a live waiter asleep.
+        s->turn_cv_.notify_all();
+    }
+
+    ~State() {
+        guard.reset();
+        lease.reset();
+        release_slot();
+    }
+};
+
+ScimStore::UserNameTurn::UserNameTurn() noexcept = default;
+ScimStore::UserNameTurn::UserNameTurn(UserNameTurn&&) noexcept = default;
+ScimStore::UserNameTurn& ScimStore::UserNameTurn::operator=(UserNameTurn&&) noexcept = default;
+ScimStore::UserNameTurn::~UserNameTurn() = default;
+
+namespace {
+
+/// The key embeds the userName in SQL text (`pg::PgAdvisoryLockKey` takes an expression), so the
+/// text is limited to the characters a Yuzu username may hold: nothing here can close the literal.
+bool turn_username_ok(const std::string& u) {
+    if (u.empty() || u.size() > 64)
+        return false;
+    return std::all_of(u.begin(), u.end(), [](unsigned char c) {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+               c == '.' || c == '_' || c == '-';
+    });
+}
+
+/// Owns "this session may hold the turn's advisory lock" from the moment the try-lock statement is
+/// sent until a `State` owns it. Armed on construction: the destructor unlocks, and ends the
+/// session when the unlock statement fails, so a granted lock cannot go back to the pool with its
+/// connection (a session lock outlives the statement that took it). noexcept and allocation-free
+/// on every path but one: the unlock text is built by the caller beforehand and the guard borrows
+/// it. The one exception is the log, written only when the unlock fails on a live connection and
+/// the end of the session is then neither answered nor seen to close the connection (a bare
+/// literal inside a catch-all; a similar failure to the one the shared `PgSessionAdvisoryLockGuard`
+/// logs, at `error` rather than `critical`, and without its rollback and retried unlock, which a
+/// connection that only ever runs the try-lock statement does not need). An answered end is
+/// followed by one probe statement, so libpq reads the close and the pool discards the connection.
+/// A temporary cannot be passed as the unlock text. Declare it AFTER the lease so it runs first.
+/// `dismiss()` is for the two cases where no lock is held, or where `PgSessionAdvisoryLockGuard`
+/// has taken over.
+class TurnLockRelease {
+public:
+    TurnLockRelease(PGconn* conn, const std::string& unlock_sql) noexcept
+        : conn_(conn), unlock_sql_(unlock_sql) {}
+    TurnLockRelease(PGconn*, std::string&&) = delete;
+    TurnLockRelease(const TurnLockRelease&) = delete;
+    TurnLockRelease& operator=(const TurnLockRelease&) = delete;
+    ~TurnLockRelease() {
+        if (!armed_)
+            return;
+        pg::PgResult unlocked{PQexec(conn_, unlock_sql_.c_str())};
+        if (unlocked.ok())
+            return;
+        // A connection this process sees dead usually took its session, and the lock, with it;
+        // after a network partition the server can keep that session, and the lock, until it
+        // notices (TCP keepalive, or idle_session_timeout), which this process cannot hasten.
+        // Otherwise end the session. An answered end, or a connection that closed under it, means
+        // the backend is exiting: libpq may still read the status as OK for a moment after the
+        // answer, so the answer, not the status, decides whether to log.
+        if (PQstatus(conn_) != CONNECTION_OK)
+            return;
+        pg::PgResult ended{PQexec(conn_, "SELECT pg_terminate_backend(pg_backend_pid())")};
+        if (ended.ok()) {
+            // The backend is exiting, but libpq reads the close only on its next read: a probe
+            // lets it mark the connection bad, so the pool discards the connection instead of
+            // handing it to the next lessee, whose first statement would fail.
+            pg::PgResult probe{PQexec(conn_, "SELECT 1")};
+            return;
+        }
+        if (PQstatus(conn_) != CONNECTION_OK)
+            return;
+        try {
+            spdlog::error("ScimStore: the username turn lock could not be released or its session "
+                          "ended; the connection may return to the pool holding it");
+        } catch (...) {}
+    }
+    void dismiss() noexcept { armed_ = false; }
+
+private:
+    PGconn* conn_;
+    const std::string& unlock_sql_;
+    bool armed_{true};
+};
+
+} // namespace
+
+ScimStore::UserNameTurnResult
+ScimStore::take_username_turn(const std::string& username,
+                              std::chrono::steady_clock::time_point deadline) {
+    using Clock = std::chrono::steady_clock;
+    UserNameTurnResult out;
+    if (!open_ || !turn_username_ok(username))
+        return out; // Unavailable
+    const std::size_t size = pool_.size();
+    if (size <= 2) {
+        // The cross-replica turn is off for this pool size, and nothing else says so: log it
+        // once per process (a line per create would flood).
+        static std::once_flag skipped_logged;
+        std::call_once(skipped_logged, [size] {
+            spdlog::warn("ScimStore: the Postgres pool has {} connection(s); the cross-replica "
+                         "userName turn needs at least 3, so creates serialise within this "
+                         "process only",
+                         size);
+        });
+        out.outcome = UserNameTurnOutcome::Skipped;
+        return out;
+    }
+    const std::size_t cap = (size - 1) / 2;
+
+    // The key and both SQL texts are built BEFORE any lock is taken.
+    static constexpr std::chrono::milliseconds kPoll{50};
+    const auto key = pg::PgAdvisoryLockKey::single(
+        "hashtextextended('scim_store:create:" + username + "', 0)");
+    const std::string try_sql = key.try_lock_sql();
+    const std::string unlock_sql = key.unlock_sql();
+
+    enum class Poll { Granted, NotGranted, Busy, Unavailable };
+
+    // ONE poll, in its own scope. Everything a poll acquires belongs to a local that releases it
+    // on every path out: the `State` (its slot, then its lease, then its lock guard, in the
+    // order its destructor fixes) and `TurnLockRelease` (the lock itself, until the owning
+    // guard has it). Only a granted poll hands its `State` out, and the caller then holds the
+    // slot, the connection and the lock. Constructing the owning guard allocates and can throw:
+    // `TurnLockRelease` is armed until it returns, so that throw releases the lock.
+    //
+    // A slot is reserved BEFORE a connection is leased, so the pinned connections never exceed
+    // `cap` (not even for the instant between a grant and a count) and a request that cannot get
+    // a slot leases nothing. A poll holds its slot for its connection wait (at most
+    // `kReadTimeout`, or a connect when the pool has to open one) and one try-lock probe, and
+    // frees it when it returns, so a burst for a slow name elsewhere cannot fill the budget with
+    // sleepers.
+    const auto poll_once = [&](std::unique_ptr<UserNameTurn::State>& held) -> Poll {
+        auto state = std::make_unique<UserNameTurn::State>();
+        {
+            std::unique_lock<std::mutex> lk(turn_mu_);
+            if (!turn_cv_.wait_until(lk, deadline, [&] { return turns_held_ < cap; }))
+                return Poll::Busy;
+            ++turns_held_;
+            state->store = this;
+        }
+        const auto now = Clock::now();
+        if (now >= deadline)
+            return Poll::Busy; // ~State returns the slot
+        const auto remaining =
+            std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now);
+        // Round a sub-millisecond remainder up, so the last poll is not a zero-length wait that
+        // reports the pool as unavailable.
+        const auto wait = std::min<std::chrono::milliseconds>(
+            kReadTimeout,
+            std::max<std::chrono::milliseconds>(remaining, std::chrono::milliseconds{1}));
+        auto lease = pool_.try_acquire_for(wait);
+        if (!lease)
+            return Poll::Unavailable; // ~State returns the slot
+        // Armed before the statement is sent: if the answer is unreadable, or anything below
+        // throws, the lock may be held on this session and the destructor releases it.
+        TurnLockRelease release{lease.get(), unlock_sql};
+        pg::PgResult probe =
+            pg::exec_params(lease.get(), try_sql.c_str(), std::vector<std::string>{});
+        if (probe.status() != PGRES_TUPLES_OK || PQntuples(probe.get()) != 1 ||
+            PQgetisnull(probe.get(), 0, 0)) {
+            return Poll::Unavailable; // `release` unlocks; ~State returns the slot
+        }
+        if (!to_bool(PQgetvalue(probe.get(), 0, 0))) {
+            release.dismiss();       // not granted: nothing is held
+            return Poll::NotGranted; // the lease returns, then ~State returns the slot
+        }
+        // Granted. `release` stays armed until the guard owns the lock.
+        state->guard.emplace(lease.get(), key, "ScimStore username turn");
+        release.dismiss();
+        state->lease = std::move(lease);
+        held = std::move(state);
+        return Poll::Granted;
+    };
+
+    for (;;) {
+        std::unique_ptr<UserNameTurn::State> held;
+        switch (poll_once(held)) {
+        case Poll::Granted:
+            out.turn.state_ = std::move(held);
+            out.outcome = UserNameTurnOutcome::Held;
+            return out;
+        case Poll::Busy:
+            out.outcome = UserNameTurnOutcome::Busy;
+            return out;
+        case Poll::Unavailable:
+            return out; // Unavailable
+        case Poll::NotGranted:
+            break;
+        }
+        const auto left = deadline - Clock::now();
+        if (left <= Clock::duration::zero())
+            continue;
+        std::this_thread::sleep_for(std::min<Clock::duration>(kPoll, left));
+    }
 }
 
 } // namespace yuzu::server

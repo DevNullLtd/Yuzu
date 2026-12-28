@@ -50,7 +50,11 @@
  * Still no HTTP/REST route, JSON codec, or role-application logic here.
  */
 
+#include <chrono>
+#include <condition_variable>
 #include <cstdint>
+#include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <vector>
@@ -234,8 +238,16 @@ public:
     get_by_username_checked(const std::string& username) const;
 
     /// Empty `external_id` always returns `nullopt` (an empty externalId is
-    /// not a meaningful lookup key).
+    /// not a meaningful lookup key). Collapses a store fault into `nullopt` too: a caller whose
+    /// answer would be wrong on a fault uses `find_by_external_id_checked`.
     std::optional<ScimResource> find_by_external_id(const std::string& external_id) const;
+
+    /// Tri-state variant of `find_by_external_id`, mirroring `get_by_username_checked`: outer
+    /// `nullopt` = the store could not answer (closed, no connection in time, a failed
+    /// statement); present-empty = the store answered and no resource holds the externalId (an
+    /// empty `external_id` is that answer too); present-value = the holder (active or not).
+    std::optional<std::optional<ScimResource>>
+    find_by_external_id_checked(const std::string& external_id) const;
 
     /// ADR-2001 §2 mis-link guard (codex-sol plan-review BLOCK): forms a
     /// result ONLY when exactly one ACTIVE resource matches `external_id`.
@@ -252,11 +264,11 @@ public:
     /// Thin COMPATIBILITY WRAPPER over `find_unique_active_by_external_id_checked`
     /// (ADR-2001 #3072 store-layer task): returns the resource for `matched`,
     /// `nullopt` for every other status (`no_match`, `ambiguous`,
-    /// `store_error`). Byte-unchanged signature/behaviour — every existing
-    /// caller (OIDC link formation, OIDC + SAML orphan/reprovision checks,
-    /// SAML link formation, deny-at-login) keeps collapsing store-error and
-    /// no-match/ambiguous into the same `nullopt`, exactly as before this
-    /// checked variant was added.
+    /// `store_error`). Its production callers, the OIDC and SAML
+    /// orphan/reprovision checks in deny-at-login, collapse store-error and
+    /// no-match/ambiguous into the same `nullopt`. OIDC and SAML link
+    /// formation call the checked variant, so a store error can refuse the
+    /// sign-in.
     std::optional<ScimResource> find_unique_active_by_external_id(const std::string& external_id) const;
 
     /// CHECKED variant of `find_unique_active_by_external_id` that
@@ -647,9 +659,72 @@ public:
     ///    observation for this `name_id`.
     std::optional<bool> saml_observation_matches(const std::string& name_id) const;
 
+    // ── Cross-replica turn for one userName (POST /Users) ────────────────
+
+    /// A held turn for one userName. Destroying it releases the turn. Move-only; a default
+    /// constructed one holds nothing. The turn is a Postgres SESSION advisory lock on one
+    /// pinned pool connection, so it excludes a create for the same userName on EVERY server
+    /// replica that shares the database, for as long as the object lives. LIFETIME: a held turn
+    /// refers to the `ScimStore` that issued it (it returns its slot there) and to that store's
+    /// pool, so it must be destroyed BEFORE the store. Keep it a local of the request that took it.
+    class UserNameTurn {
+    public:
+        UserNameTurn() noexcept;
+        UserNameTurn(UserNameTurn&&) noexcept;
+        UserNameTurn& operator=(UserNameTurn&&) noexcept;
+        UserNameTurn(const UserNameTurn&) = delete;
+        UserNameTurn& operator=(const UserNameTurn&) = delete;
+        ~UserNameTurn();
+
+        /// True while this object holds the database lock.
+        [[nodiscard]] bool held() const noexcept { return state_ != nullptr; }
+
+    private:
+        friend class ScimStore;
+        struct State;
+        std::unique_ptr<State> state_;
+    };
+
+    enum class UserNameTurnOutcome {
+        Unavailable, ///< The store could not answer (closed, no connection in time, a failed
+                     ///< statement, or an unusable userName). Nothing is held.
+        Held,        ///< The turn is held: the caller owns the userName until it drops the turn.
+        Busy,        ///< Another holder kept the turn until `deadline`, or no turn slot came free
+                     ///< before it (the per-replica cap). Nothing is held.
+        Skipped,     ///< The pool is too small to pin a connection for a turn and still leave
+                     ///< the handler its own (size 2 or less). Nothing is held: the caller falls
+                     ///< back to its in-process serialisation only (logged once per process). The
+                     ///< default pool is 16 (`--postgres-pool-size`).
+    };
+    struct UserNameTurnResult {
+        UserNameTurnOutcome outcome{UserNameTurnOutcome::Unavailable};
+        UserNameTurn turn;
+    };
+
+    /// Take the cross-replica turn for `username` (1-64 chars of `[A-Za-z0-9._-]`; anything else
+    /// is `Unavailable`), polling until `deadline`. A poll reserves a turn slot, leases a
+    /// connection, tries the lock without blocking (`pg_try_advisory_lock`) and returns both. Only
+    /// a granted turn keeps its connection and its slot. The number of turns HELD (pinned) at
+    /// once is capped at `(pool size - 1) / 2`: the slot is reserved before the connection is
+    /// leased, so the cap is never exceeded, and a request that finds none free leases nothing.
+    /// A request that cannot get a slot, or the lock, by `deadline` reports `Busy`. A lost session
+    /// (a replica that dies, a failover) releases the turn with it. The `deadline` bounds the
+    /// acquisition: a statement or connect already in flight can run past it by the pool's own
+    /// timeouts. The turn is a bounded exception to the rule against holding a pool lease across
+    /// a request (ADR-0012, "Update (2026-12-26)").
+    [[nodiscard]] UserNameTurnResult
+    take_username_turn(const std::string& username,
+                       std::chrono::steady_clock::time_point deadline);
+
 private:
     pg::PgPool& pool_;
     bool open_{false};
+
+    // Turn-slot budget for `take_username_turn`: how many slots are reserved at this moment: the
+    // held (pinned) turns plus the polls that are leasing or probing.
+    std::mutex turn_mu_;
+    std::condition_variable turn_cv_;
+    std::size_t turns_held_{0};
 };
 
 } // namespace yuzu::server
