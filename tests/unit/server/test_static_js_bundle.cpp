@@ -1608,10 +1608,15 @@ TEST_CASE("static_js_bundle: kYuzuVizHostJs tells an unrecorded-access 503 from 
     REQUIRE(status_503 != std::string::npos);
     const auto header = js.find("Sec-Audit-Failed", status_503);
     REQUIRE(header != std::string::npos);
-    CHECK_THAT(js, ContainsSubstring("auditFailed"));
-    CHECK_THAT(js, ContainsSubstring("could not be recorded"));
-    CHECK_THAT(js, ContainsSubstring("disabled by the operator"));
-    CHECK_THAT(js, ContainsSubstring("Retry shortly"));
+    // The shown text branches on `auditFailed` first, then on the status alone.
+    const auto flag = js.find("err.status === 503 && err.auditFailed", header);
+    REQUIRE(flag != std::string::npos);
+    const auto recorded = js.find("Your access could not be recorded", flag);
+    REQUIRE(recorded != std::string::npos);
+    const auto disabled = js.find("disabled by the operator", flag);
+    REQUIRE(disabled != std::string::npos);
+    CHECK(recorded < disabled);
+    CHECK(js.find("Retry shortly", recorded) < disabled);
 }
 
 TEST_CASE("static_js_bundle: kYuzuVizHostJs builds bipartite process + socket nodes",

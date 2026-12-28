@@ -90,8 +90,6 @@ VIZ_CPP = "viz_routes.cpp"
 # The test cases the mutants are expected to be killed by.
 T_NOT_SAVED = ("REST viz: a success row that is not saved gives 503 and no topology on all four "
                "routes")
-T_SAVED = ("REST viz: a success row that is not saved gives 503 and no topology on all four "
-               "routes")
 T_THROWS = ("REST viz: an audit callback that throws gives 503 and no topology on all four "
             "routes")
 T_SAVED = ("REST viz: a saved success row serves the topology with no failure header on all four "

@@ -101,7 +101,9 @@ fleet-summary and by-definition aggregates are unconfined by design).
   records a cache flush, not a disclosure. The `denied` and `failure` rows on
   the refusal arms (kill switch, store unavailable, bad parameter, oversize,
   fetch failure, host not found) belong to replies that carry no topology.
-  Those rows are written and their result is not read.
+  Whether such a row is saved never changes the refusal. REST and the fragments
+  do not read the result; the MCP tools report an unsaved one as
+  `audit_persisted:false` in `error.data`.
 - **A new surface that returns this data** writes its `success` row first and
   refuses the same way; it does not set a body before the row is saved.
 - **Latency histogram.** `yuzu_viz_topology_request_seconds` observes served

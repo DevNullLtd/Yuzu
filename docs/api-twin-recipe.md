@@ -534,8 +534,10 @@ explicitly:
 > blank the operator's lens; the header carries the signal), REST JSON integrations FAIL CLOSED
 > (503) so a downstream CMDB never records evidence-less PII as audited. A fragment that carries a
 > REST route's whole JSON document in a script tag, rather than rendered HTML, takes the REST
-> posture. MCP wraps the kernel itself (JSON-RPC has no response-header channel) and surfaces the
-> gap through its own body field."
+> posture: the two viz topology fragments FAIL CLOSED (503, the same envelope as their REST
+> routes). MCP wraps the kernel itself (JSON-RPC has no response-header channel) and surfaces the
+> gap through its own body field, or, for a tool whose REST route fails closed (the viz topology
+> tools among them), answers a retryable error with no data."
 
 | Surface | On audit-persist failure | Mechanism |
 |---|---|---|
@@ -557,7 +559,7 @@ rule for every tool. A twin whose data is behavioural PII (ADR-0016: serial, sys
 and whose REST route already fails closed may do the same: it withholds the data when either audit
 row drops and answers a retryable `kInternalError`, with no `audit_persisted` key.
 `get_agent_app_usage`, `get_fleet_topology` and `get_host_topology` (the per-host process, user and connection data), the hardware CI twins (`list_hardware_ci`, `get_hardware_ci`, `list_hardware_ci_records`), `list_device_removals` (the removals feed; device identifiers tied to a decommission event) and `get_device_live` take this
-posture; `get_device_live`, `get_dex_device_perf_live` and `get_dex_device_procperf_live` take a narrower form of it (only the `requested` row is fail-closed, so no probe is sent without durable evidence, while their generic row stays set-and-proceed and no audit row withholds an answer), and a twin that dispatches a command to a device and stores the result is labelled not read-only and not idempotent (through the closed `kDispatchProbeTools` override) even when its security row is a read. `get_execution_targets` takes the full posture by owner ruling: its page names the
+posture (for the two topology tools the gating row is the success row; the cache-invalidate row of `fresh:true` does not gate); `get_device_live`, `get_dex_device_perf_live` and `get_dex_device_procperf_live` take a narrower form of it (only the `requested` row is fail-closed, so no probe is sent without durable evidence, while their generic row stays set-and-proceed and no audit row withholds an answer), and a twin that dispatches a command to a device and stores the result is labelled not read-only and not idempotent (through the closed `kDispatchProbeTools` override) even when its security row is a read. `get_execution_targets` takes the full posture by owner ruling: its page names the
 devices an execution targeted, and its REST route fails closed on the same audit row. State the
 choice explicitly in the PR, and do not copy it onto a tool whose data is not behavioural PII without
 such a ruling.

@@ -936,8 +936,8 @@ TEST_CASE("REST viz: with no audit callback registered the topology is served on
     }
 }
 
-// The refusal arms that already carry no topology keep their rows and statuses whether or not the
-// row is saved: only the data-carrying reply is withheld.
+// The refusal arms that carry no topology answer the same status whether or not their row is
+// saved: only the data-carrying reply is withheld.
 TEST_CASE("REST viz: refusals that carry no topology keep their status when their row is not saved",
           "[viz][routes][audit][viz_topology_audit]") {
     VizHarness h({mk_rich_agent("a1")}, true, false, {}, AuditOutcome::NotSaved);
