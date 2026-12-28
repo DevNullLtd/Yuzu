@@ -1,13 +1,12 @@
-captured: linux Debian GNU/Linux 13 (trixie) aarch64 · container · 2026-09-06 · euid 0 · leg-hash a4abf06e398d
+captured: linux Ubuntu 26.04.1 LTS aarch64 · container · 2026-12-28 · euid 0 · leg-hash ec6dfbddbc01
 == action=products
-av_count|0
-[result_status] UNDECLARED / UNKNOWN / 
+status|products|supported|-
+[result_status] OK / FULL / 
 
 == action=status
-av|ClamAV|not_running
-av|CrowdStrike Falcon|not_detected
-av|Sophos|not_detected
-[result_status] UNDECLARED / UNKNOWN / 
+status|status|supported|-
+av_status|unknown|-
+[result_status] OK / FULL / 
 
 == action=av_exclusions
 unsupported|av_exclusions is Windows-only
