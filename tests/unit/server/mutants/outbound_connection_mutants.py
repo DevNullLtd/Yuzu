@@ -510,7 +510,7 @@ MUTANTS = [
          "        return std::unexpected(Error::NextUnusable);\n\n"
          "    // The staged blob with the numbers it was read at")]),
     # A staged credential is judged by the flag `next_staged_at`, never by the column: each
-    # mutant below returns one place to the column.
+    # mutant below undoes one place of that rule or of its audit.
     # "a credential is staged when next_staged_at is set, whatever the next_credential column
     # holds" (promote: the emptied column is NextMissing, not NextUnusable)
     ("119-promote-judges-the-staged-value-by-its-column", "outbound_connection_store.cpp", [
