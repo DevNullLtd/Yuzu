@@ -21,6 +21,7 @@
 
 #include <yuzu/plugin.h>
 
+#include <array>
 #include <atomic>
 #include <cassert>
 #include <chrono>
@@ -329,6 +330,11 @@ public:
     /// when prefer_spark is off / no runtime, matching
     /// outbox_backpressure_drops()'s own shape.
     [[nodiscard]] std::uint64_t io_ceiling_rejections() const;
+    /// #10874: the arm/disarm executor's capacity refusals (attempts) by I/O class,
+    /// indexed File, Registry, Service; all zero when no runtime is wired. Surfaced as
+    /// the yuzu.guardian_io_<class>_{arm,disarm}_rejected_capacity tags.
+    [[nodiscard]] std::array<std::uint64_t, 3> io_arm_capacity_refusals() const;
+    [[nodiscard]] std::array<std::uint64_t, 3> io_disarm_capacity_refusals() const;
 
     /// #4045: cumulative-since-boot count of the channels by which a Spark baseline capture
     /// failed to reach (or may not reach) the #4021 KV record: failed persist passes (one per

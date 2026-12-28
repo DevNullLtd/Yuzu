@@ -103,7 +103,9 @@ principal is looked up byte for byte as a `user` principal id. The decision is i
 
 One table for every guarantee class. The MVP pack is class D (the effect cannot be looked up), and a
 class A (receiver dedup) request is handled the same way: there is no automatic re-send and no probe
-in this release.
+in this release. A class C (`probe_reconcile`) definition can be declared, but the sender does not
+know the class: it sends no check request, and a class C mutation with an unclear outcome goes to
+`needs_resolution` for an operator like any other.
 
 | Result | New state | Reason | Next attempt |
 |---|---|---|---|
@@ -466,7 +468,8 @@ settled to `retry_wait` is sent again once its row is stored) and `audit_owed` s
   No metric or alert names a blocked key in this release.
 - **No re-send of a request that may have taken effect.** An ambiguous answer always waits for an
   operator, whatever the guarantee class: the class A re-send inside the vendor's dedup window and
-  the probes that class B and C need are not built, because the one pack in this release is class D.
+  the check that class C declares is not sent (the sender does not run a check request), and the lookup
+class B needs is not built, because the one pack in this release is class D.
   Resending after a lost reply on 404, 410 or 412 (a vendor that answers a repeat with those) is part
   of that later work. An operator resolves a `needs_resolution` request ([operator runbook](outbound-runbook.md)).
 - **A throttle holds a whole quota group for up to 72 hours.** The wait is the larger of the backoff and the
