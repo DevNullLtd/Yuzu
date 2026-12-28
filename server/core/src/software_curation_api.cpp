@@ -26,6 +26,19 @@ Reply bad_request(std::string message) {
     return Reply{.kind = Kind::BadRequest, .message = std::move(message)};
 }
 
+json product_json(const ProductRow& p) {
+    return {{"product_id", p.product_id},
+            {"norm_key", p.norm_key},
+            {"vendor", p.vendor},
+            {"title", p.title},
+            {"edition", p.edition},
+            {"platform", p.platform},
+            {"category", p.category},
+            {"origin", p.origin},
+            {"governance_status", p.governance_status},
+            {"managed", p.managed}};
+}
+
 Reply unavailable(std::string message) {
     return Reply{.kind = Kind::Unavailable,
                  .message = std::move(message),
@@ -115,6 +128,31 @@ Reply queue(ProductRegistryStore* registry, const std::optional<std::string_view
                  .body = {{"items", std::move(items)},
                           {"count", page->rows.size()},
                           {"next_cursor", std::move(next)}}};
+}
+
+Reply list_products(ProductRegistryStore* registry,
+                    const std::optional<std::string_view>& limit_text) {
+    std::int64_t limit = kProductListMaxLimit;
+    if (limit_text) {
+        const auto v = keyset::parse_int(*limit_text, 1, kProductListMaxLimit);
+        if (!v)
+            return bad_request("limit must be an integer from 1 to " +
+                               std::to_string(kProductListMaxLimit));
+        limit = *v;
+    }
+    auto rows = registry->list_products(static_cast<int>(limit) + 1);
+    if (!rows)
+        return unavailable("product list read degraded");
+    const bool truncated = rows->size() > static_cast<std::size_t>(limit);
+    if (truncated)
+        rows->pop_back();
+    json items = json::array();
+    for (const auto& r : *rows)
+        items.push_back(product_json(r));
+    return Reply{.kind = Kind::Ok,
+                 .body = {{"items", std::move(items)},
+                          {"count", rows->size()},
+                          {"truncated", truncated}}};
 }
 
 Reply curate_alias(ProductRegistryStore* registry, const json& body, const AuditSink& audit) {

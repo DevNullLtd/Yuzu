@@ -232,6 +232,22 @@ void SoftwareCurationRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
         respond(res, api::queue(deps.registry, status, limit, cursor_text));
     });
 
+    // -- GET products ---------------------------------------------------------------------
+    sink.Get("/api/v1/inventory/software/normalization/products",
+             [deps, admit](const httplib::Request& req, httplib::Response& res) {
+                 if (!admit(req, res, "Read", api::kVerbProducts))
+                     return;
+                 if (req.get_param_value_count("limit") > 1) {
+                     fail(res, 400, "repeated query parameter: limit");
+                     return;
+                 }
+                 const std::string limit_text = req.get_param_value("limit");
+                 std::optional<std::string_view> limit;
+                 if (req.has_param("limit"))
+                     limit = limit_text;
+                 respond(res, api::list_products(deps.registry, limit));
+             });
+
     // -- POST aliases (curate a title) ----------------------------------------------------
     sink.Post("/api/v1/inventory/software/normalization/aliases",
               [deps, admit](const httplib::Request& req, httplib::Response& res) {

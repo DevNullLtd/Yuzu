@@ -216,6 +216,7 @@ TEST_CASE("every curation route refuses an unauthenticated caller, a service-sco
     const std::vector<std::pair<std::string, std::string>> routes = {
         {"GET", kBase + "/status"},
         {"GET", kBase + "/queue"},
+        {"GET", kBase + "/products"},
         {"POST", kBase + "/aliases"},
         {"POST", kBase + "/queue/" + key + "/reject"},
         {"POST", kBase + "/pack"}};
@@ -244,8 +245,8 @@ TEST_CASE("every curation route refuses an unauthenticated caller, a service-sco
         // only here), on the fleet target, and never a `requested` row.
         const std::vector<std::string> verbs = {
             "inventory.software.curation.status", "inventory.software.curation.queue",
-            "inventory.software.curation.alias", "inventory.software.curation.reject",
-            "inventory.software.curation.pack"};
+            "inventory.software.curation.products", "inventory.software.curation.alias",
+            "inventory.software.curation.reject", "inventory.software.curation.pack"};
         REQUIRE(h.audits.size() == verbs.size());
         for (std::size_t i = 0; i < verbs.size(); ++i) {
             INFO(verbs[i]);
@@ -272,9 +273,11 @@ TEST_CASE("reads ask Inventory:Read and writes ask Inventory:Write, globally",
     Harness h{&cs.store};
     (void)h.sink.Get(kBase + "/status");
     (void)h.sink.Post(kBase + "/aliases", alias_body());
-    REQUIRE(h.perms.size() == 2);
+    (void)h.sink.Get(kBase + "/products");
+    REQUIRE(h.perms.size() == 3);
     CHECK(h.perms[0] == "Inventory:Read");
     CHECK(h.perms[1] == "Inventory:Write");
+    CHECK(h.perms[2] == "Inventory:Read");
 }
 
 TEST_CASE("a null registry is a 503 with the A4 envelope", "[software_curation][rest]") {
@@ -293,7 +296,7 @@ TEST_CASE("a store that cannot answer is a 503 with retry_after_ms, never an emp
           "[software_curation][rest]") {
     ClosedStore cs;
     Harness h{&cs.store};
-    for (const auto& path : {kBase + "/status", kBase + "/queue"}) {
+    for (const auto& path : {kBase + "/status", kBase + "/queue", kBase + "/products"}) {
         INFO(path);
         const auto res = h.sink.Get(path);
         REQUIRE(res->status == 503);
@@ -318,6 +321,17 @@ TEST_CASE("queue query parameters: bad status, limit, cursor and repeats are 400
     }
     const auto tok = *curation_keys::encode_cursor({true, 3, "n", "", "rpm"});
     CHECK(h.sink.Get(kBase + "/queue?cursor=" + tok)->status == 503);
+}
+
+TEST_CASE("product list limit: a value outside 1..10000 or a repeat is a 400",
+          "[software_curation][rest][governance]") {
+    ClosedStore cs;
+    Harness h{&cs.store};
+    for (const auto& q : {"?limit=0", "?limit=10001", "?limit=abc", "?limit=", "?limit=1&limit=2"}) {
+        INFO(q);
+        REQUIRE(h.sink.Get(kBase + "/products" + q)->status == 400);
+    }
+    CHECK(h.sink.Get(kBase + "/products?limit=10000")->status == 503); // past validation
 }
 
 // ── aliases ───────────────────────────────────────────────────────────────────────────────
@@ -634,4 +648,33 @@ TEST_CASE("an audit failure leaves a live store untouched, and an omitted catego
     REQUIRE(h.sink.Post(kBase + "/aliases", second.dump())->status == 201);
     CHECK(count("SELECT category FROM product_registry_store.products WHERE "
                 "norm_key = 'contoso:studio:standard'") == "database");
+}
+
+TEST_CASE("GET products lists both governance tags and says when the list is cut",
+          "[pg][software_curation][rest][governance]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, curation_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    REQUIRE(pool.valid());
+    ProductRegistryStore store{pool};
+    REQUIRE(store.is_open());
+    Harness h{&store};
+    REQUIRE(store.upsert_product("acme:alpha", "acme", "alpha", "", "").has_value());
+    REQUIRE(store.upsert_product("acme:beta", "acme", "beta", "", "").has_value());
+    REQUIRE(store.set_governance("acme:beta", "evaluation", true).has_value());
+
+    const auto all = json::parse(h.sink.Get(kBase + "/products")->body)["data"];
+    REQUIRE(all["items"].size() == 2);
+    CHECK(all["count"] == 2);
+    CHECK(all["truncated"] == false);
+    CHECK(all["items"][0]["norm_key"] == "acme:alpha");
+    CHECK(all["items"][0]["governance_status"] == "none");
+    CHECK(all["items"][0]["managed"] == false);
+    CHECK(all["items"][1]["norm_key"] == "acme:beta");
+    CHECK(all["items"][1]["governance_status"] == "evaluation");
+    CHECK(all["items"][1]["managed"] == true);
+
+    const auto one = json::parse(h.sink.Get(kBase + "/products?limit=1")->body)["data"];
+    REQUIRE(one["items"].size() == 1);
+    CHECK(one["truncated"] == true);
+    CHECK(h.audits.empty()); // admitted reads are never audited
 }
