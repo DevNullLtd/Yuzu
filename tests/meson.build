@@ -464,6 +464,7 @@ agent_test_exe = executable(
     'unit/test_enrollment_token_file.cpp', # --enrollment-token-file: shared token shape + text parser (common/include/yuzu/enrollment_token_shape.hpp), the no-follow reader and source precedence (agents/core/include/yuzu/agent/enrollment_token_file.hpp)
     'unit/test_protective_actions.cpp', # shared protective-action predicate (common/include/yuzu/protective_actions.hpp), pure
     'unit/test_status_tag_digest.cpp', # ADR-0073 D1/D3: shared tag classes, caps and v1 state digest (common/include/yuzu/status_tag_{classes,digest}.hpp), pure; ALSO compiled into yuzu_server_tests so both suites read the same golden vectors (tests/unit/fixtures/status-tags/)
+    'unit/test_status_tag_cost.cpp', # ADR-0073 U2: would-be tag cost per wire policy (agents/core/src/status_tag_cost.hpp), proto3 size arithmetic checked against the generated encoder
     'unit/test_cert_discovery.cpp',
     'unit/test_env_util.cpp',
     'unit/test_inventory_sync.cpp',
@@ -492,6 +493,7 @@ agent_test_exe = executable(
     'unit/test_wifi_corewlan.cpp',
     'unit/test_wifi_parsers.cpp',           # PKG-WIFI: pure nmcli/iw/iwlist/iwconfig/airport/
                                               # system_profiler text parsers + NM D-Bus AP-tuple helpers
+    'unit/test_wifi_win.cpp',               # PR14.6: pure Windows list_networks / connected decisions over an injected WLAN read
     'unit/test_wifi_local_dispatcher.cpp',  # PKG-WIFI remediation: real wifi.dylib/.so driven
                                               # end to end via LocalDispatcher (POSIX-only; a no-op
                                               # TU on Windows via the file's own #ifndef _WIN32 guard),
@@ -714,6 +716,8 @@ agent_test_exe = executable(
     'unit/test_processes_filters.cpp',         # processes plugin: listing filters, parse and match, and the hashed row's read order (processes_filters.hpp), portable; [processes][agent]
     'unit/test_processes_detail_rows.cpp',     # processes plugin: detail row text, one schema for both row kinds (processes_detail_rows.hpp), portable; [processes][agent]
     'unit/test_processes_detail_answer.cpp',   # processes plugin: the detail answer from a listing and a name read, causes and verdict (processes_detail_answer.hpp), portable; [processes][agent]
+    'unit/test_processes_open_files_rows.cpp', # processes plugin: open_files row text, one schema for both row kinds (processes_open_files_rows.hpp), portable; [processes][agent]
+    'unit/test_processes_open_files_answer.cpp', # processes plugin: the open_files answer, hash budget, verdict and causes (processes_open_files_answer.hpp), portable; [processes][agent]
     'unit/test_open_descriptors_linux.cpp',    # open descriptors: one Linux process over an injected /proc source, the socket endpoint join, the list (agents/shared/open_descriptors_linux.hpp, open_descriptors.hpp), portable; [open_descriptors][agent]
     'unit/test_open_descriptors_macos.cpp',    # open descriptors: one macOS process over plain mirrors of the libproc answers, the two rusage samples, socket endpoints (agents/shared/open_descriptors_macos.hpp), portable; [open_descriptors][agent]
     'unit/test_open_descriptor_read.cpp',      # open descriptors: the bounded call (agents/core open_descriptor_read.hpp), a stalled reader through the test seam, and one real listing of this process, a held-unreaped child and a pid that cannot exist; [open_descriptors][bounded_os_call][agent]
@@ -745,6 +749,7 @@ agent_test_exe = executable(
     'unit/test_win_directory_read.cpp',         # agent-core bounded computer-DN and directory-site reads (injected readers, own test slots)
     'unit/test_device_identity_win.cpp',        # device_identity Windows decisions
     'unit/test_win_adapter_list.cpp',           # agent-core bounded network adapter list
+    'unit/test_win_wlan.cpp',                   # agent-core bounded WLAN network and connection reads
     'unit/test_win_etw_sessions.cpp',           # agent-core bounded ETW session read
     'unit/test_win_physical_drives.cpp',        # agent-core bounded physical-drive bus and seek-penalty read
     'unit/test_win_file_hash.cpp',              # agent-core bounded, cancellable SHA-256 of a held file handle
@@ -1764,6 +1769,36 @@ if host_machine.system() == 'windows'
     args: ['[components_host_walk]', '--durations=yes'],
     suite: 'agent',
     timeout: 300,
+    depends: agent_shard_deps,
+  )
+endif
+
+# The process-detail handle-count case (#10690), hidden from every shard by its [.] tag. It opens
+# eight descriptors and reads this process's count before, during and after, and asserts the exact
+# figures; another test thread of the same process opening or closing one between those reads would
+# move the count, so the case runs alone in its own process. Not on Windows: the case does not exist
+# there. No --allow-running-no-tests, so a renamed tag fails loudly.
+if host_machine.system() != 'windows'
+  test(
+    'process detail handle count',
+    agent_test_exe,
+    args: ['[process_detail_fd]', '--durations=yes'],
+    suite: 'agent',
+    timeout: 60,
+    depends: agent_shard_deps,
+  )
+endif
+
+# The open_files descriptor-count case, hidden by its [.] tag for the same reason: it counts this
+# process's descriptors around a second open_files call and asserts them equal, which only holds
+# while no other test thread opens or closes one. Not on Windows. No --allow-running-no-tests.
+if host_machine.system() != 'windows'
+  test(
+    'processes open_files descriptor count',
+    agent_test_exe,
+    args: ['[open_files_fd]', '--durations=yes'],
+    suite: 'agent',
+    timeout: 60,
     depends: agent_shard_deps,
   )
 endif
@@ -4968,6 +5003,15 @@ test('components definition columns',
 test('middleware definition columns',
   _python3_test,
   args: [files('test_middleware_definition.py')],
+  suite: 'docs',
+  timeout: 30,
+)
+
+# device.wifi.connected (content/definitions/wifi.yaml): row_kind first with the discriminator, then the seven cells
+# format_connected_row writes.
+test('wifi definition columns',
+  _python3_test,
+  args: [files('test_wifi_definition.py')],
   suite: 'docs',
   timeout: 30,
 )

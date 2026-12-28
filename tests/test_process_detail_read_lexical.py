@@ -19,7 +19,9 @@ The reader looks at EVERY process on the host, so what it may do is pinned in so
     arguments and test seams out;
   * neither agent core nor the shared headers include a plugin header;
   * one plugin file names the reader: the shell of processes.detail. Another plugin that reads every
-    process on the host is a new action with its own review.
+    process on the host is a new action with its own review;
+  * the macOS image path behind a detail row is agent-core's read_process_image_path, never a
+    proc_pidpath call in plugin text.
 
 Best-effort: a name built by a macro or through a function pointer is not seen. Every check has a
 planted mutant in self_check(), so a check that stops matching fails the gate.
@@ -122,9 +124,9 @@ LINUX_LITERALS = re.compile(r'"(?:[^"\n]*/)?(exe|cmdline|environ|maps|mem)"')
 OWN_WALK = re.compile(r"\b(readdir|fdopendir|closedir)\b")
 INCLUDE = re.compile(r"#\s*(?:include|import)\s*[<\"]([^>\"\n]+)[>\"]")
 HEADER_BANS = re.compile(r"\b(std\s*::\s*function|\w+_for_test)\b")
-DEFAULT_ARGUMENT = re.compile(r"\bread_process_details\s*\([^;{]*=")
+DEFAULT_ARGUMENT = re.compile(r"\bread_process_(?:details|image_path)\s*\([^;{]*=")
 NEEDED = ("OpenProcess", "proc_pidinfo", "proc_listallpids", "run_bounded_read")
-PUBLIC_INCLUDES = {"chrono", "process_detail.hpp", "yuzu/agent/bounded_status.hpp", "yuzu/plugin.h"}
+PUBLIC_INCLUDES = {"chrono", "cstdint", "optional", "process_detail.hpp", "yuzu/agent/bounded_status.hpp", "yuzu/plugin.h"}
 BOUNDED_READ = re.compile(r"\brun_bounded_read\s*<")
 BOUNDED_READ_CALL = re.compile(r"\brun_bounded_read\s*<\s*ProcessDetailRead\s*>\s*\(\s*"
                                r"g_process_detail_slot\s*,\s*deadline\s*,")
@@ -133,11 +135,13 @@ SLOT_DEFINITION = re.compile(r"\bSingleFlightSlot\s*&\s*g_process_detail_slot\s*
 TIME_BUDGET_CALL = re.compile(r"\btime_budget_spent\s*\(\s*started\s*,\s*deadline\s*,")
 BUDGET_STARTED_AT_CALL = re.compile(
     r"const\s+auto\s+started\s*=\s*std::chrono::steady_clock::now\s*\(\s*\)\s*;\s*"
-    r"return\s+run\s*\(\s*deadline\s*,\s*\[\s*started\s*,\s*deadline\s*\]")
+    r"return\s+run\s*\(\s*deadline\s*,\s*\[\s*pid\s*,\s*started\s*,\s*deadline\s*\]")
 PLUGINS = "agents/plugins"
 PLUGIN_SUFFIXES = {".cpp", ".hpp", ".h", ".cc", ".mm", ".m"}
-READER = re.compile(r"\bread_process_details\b|\bprocess_detail_read\.hpp\b")
+READER = re.compile(r"\bread_process_(?:details|image_path)\b|\bprocess_detail_read\.hpp\b")
 READER_ALLOWED = "agents/plugins/processes/src/processes_plugin.cpp"
+APPLE_IMAGE = re.compile(r"\bImageFact\s+detail_row_image\b.*?#\s*elif\s+defined\s*\(\s*__APPLE__\s*\)"
+                         r"(.*?)#\s*else\b", re.S)
 
 
 def plugin_findings(plugins: dict[str, str]) -> list[str]:
@@ -158,9 +162,19 @@ def plugin_texts() -> dict[str, str]:
         if path.suffix not in PLUGIN_SUFFIXES or not path.is_file():
             continue
         text = path.read_text(encoding="utf-8", errors="replace")
-        if "process_detail" in text:
+        if "process_detail" in text or "process_image_path" in text:
             found[path.relative_to(ROOT).as_posix()] = text
     return found
+
+
+def image_findings(shell: str) -> list[str]:
+    """The macOS branch of the shell's detail_row_image reads the image path through agent core."""
+    branch = APPLE_IMAGE.search(lexh.lex(shell))
+    if not branch or not re.search(r"\bread_process_image_path\s*\(", branch.group(1)):
+        return [f"{READER_ALLOWED}: detail_row_image does not read the macOS image path through agent core"]
+    if re.search(r"\b(resolve_exe_path|proc_pidpath)\b", branch.group(1)):
+        return [f"{READER_ALLOWED}: detail_row_image calls proc_pidpath in plugin text on macOS"]
+    return []
 
 
 def findings(tu: str, public: str, shared: dict[str, str]) -> list[str]:
@@ -289,6 +303,14 @@ def self_check(tu: str, public: str, shared: dict[str, str]) -> list[str]:
             return [f"self-check: did not flag the plugin mutant: {name}"]
     if plugin_findings({**shell, second: "// read_process_details is agent-core's\nint f();\n"}):
         return ["self-check: flagged a comment that names the reader"]
+    real = (ROOT / READER_ALLOWED).read_text(encoding="utf-8", errors="replace")
+    for name, old, new, expected in (
+            ("no core read of the macOS image path", "agent::read_process_image_path(",
+             "agent::other_read(", "through agent core"),
+            ("proc_pidpath beside the core read", "return std::move(read.path);",
+             "return resolve_exe_path(pid, tally);", "in plugin text")):
+        if old not in real or not any(expected in f for f in image_findings(real.replace(old, new))):
+            return [f"self-check: did not flag the plugin mutant: {name}"]
     win = SHARED[2]
     detail = SHARED[1]
 
@@ -406,11 +428,11 @@ def self_check(tu: str, public: str, shared: dict[str, str]) -> list[str]:
          "asked exactly once"),
         ("the budget started inside the worker",
          swap("const auto started = std::chrono::steady_clock::now();\n    return run(deadline, "
-              "[started, deadline] {",
-              "return run(deadline, [deadline] {\n        const auto started = "
+              "[pid, started, deadline] {",
+              "return run(deadline, [pid, deadline] {\n        const auto started = "
               "std::chrono::steady_clock::now();"), "not counted from the call"),
         ("a halved deadline for the driver",
-         swap("return run(deadline, [started", "return run(deadline / 2, [started"),
+         swap("return run(deadline, [pid, started", "return run(deadline / 2, [pid, started"),
          "not counted from the call"),
     ]
     tu_mutants += [(f"core TU names {n}", add(f"{n}(x);"), f"names {n}") for n in (
@@ -442,8 +464,8 @@ def self_check(tu: str, public: str, shared: dict[str, str]) -> list[str]:
              "not exactly"),
             ("std::function", add("std::function<void()> hook;"), "std::function"),
             ("default argument",
-             swap("(std::chrono::milliseconds deadline);",
-                  "(std::chrono::milliseconds deadline = kProcessDetailDeadline);"),
+             swap("std::chrono::milliseconds deadline);",
+                  "std::chrono::milliseconds deadline = kProcessDetailDeadline);"),
              "default argument"),
             ("test seam", add("void read_process_details_for_test();"), "_for_test")):
         if not any(expected in f for f in findings(tu, mutate(public), shared)):
@@ -484,6 +506,7 @@ def main() -> int:
     tu, public = read(TU), read(PUBLIC)
     shared = {p: read(p) for p in SHARED}
     errs = findings(tu, public, shared) + plugin_findings(plugin_texts())
+    errs += image_findings(read(READER_ALLOWED))
     errs = errs or self_check(tu, public, shared)
     for e in errs:
         print("FAIL:", e)
