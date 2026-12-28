@@ -726,7 +726,8 @@ inline void add_bounded_gap(std::vector<fsr::Gap>& gaps, std::size_t& dropped, s
 
     // 4. the mount table, the plan, the cursor against the plan
     const auto table = b.read_mounts ? b.read_mounts(req.query.root) : std::nullopt;
-    if (!table && b.stop_requested && b.stop_requested()) // the reader ended on the stop flag: not a read fault
+    // The stop flag is set: the slice ends cancelled, whether or not the read also failed.
+    if (b.stop_requested && b.stop_requested())
         return conclude(seed_envelope(inner, VolumePlan{}), {}, Status::failed,
                         fsr::to_token(fsr::Reason::cancelled), {}, 0);
     if (!table || table->malformed > 0)

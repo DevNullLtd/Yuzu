@@ -1684,7 +1684,9 @@ TEST_CASE("file_search driver: a stop request ends the slice cancelled, carrying
           "[file_search][file_search_driver]") {
     Rig rig;
     rig.fs.add_file("/r/yuzu-fs-control-1.bin", "");
-    rig.b.stop_requested = [] { return true; };
+    bool stopping = false; // set after the mount read, as the worker starts
+    rig.during_run = [&stopping] { stopping = true; };
+    rig.b.stop_requested = [&stopping] { return stopping; };
     const SliceResult r = checked_slice(make_request(kCtl), rig.b);
     CHECK(r.status == Status::failed);
     CHECK(r.reason == "cancelled");
@@ -2204,6 +2206,18 @@ TEST_CASE("file_search driver: no mount table while the agent stops answers canc
     stopping = false;
     const SliceResult unread = checked_slice(make_request(kCtl), rig.b);
     CHECK(unread.reason == "mount_table_unreadable");
+    CHECK_FALSE(rig.slot.load());
+
+    // a stop set during a read that still answers a table ends the slice too: nothing is planned or walked
+    rig.b.read_mounts = [&](const std::string&) {
+        stopping = true;
+        return std::optional<yuzu::shared::MountTable>(rig.mounts.table());
+    };
+    const SliceResult read = checked_slice(make_request(kCtl), rig.b);
+    CHECK(read.status == Status::failed);
+    CHECK(read.reason == "cancelled");
+    CHECK(starts(row_of(read, "search|"), "search|failed|cancelled|"));
+    CHECK(rig.runner_calls == 0);
     CHECK_FALSE(rig.slot.load());
 }
 
@@ -3960,7 +3974,9 @@ TEST_CASE("file_search driver: a cancelled slice prints what its worker checked"
     rig.fs.add_file("/r/yuzu-fs-control-1.bin", "");
     Load load{[](int) { return load_at(0); }};
     load.attach(rig);
-    rig.b.stop_requested = [] { return true; };
+    bool stopping = false; // set after the mount read, as the worker starts
+    rig.during_run = [&stopping] { stopping = true; };
+    rig.b.stop_requested = [&stopping] { return stopping; };
     const SliceResult r = checked_slice(make_request(kCtl), rig.b);
     CHECK(r.reason == "cancelled");
     CHECK(coverage_says(r, "|load_busy=none|load_unchecked=none"));
