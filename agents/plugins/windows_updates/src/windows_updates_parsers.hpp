@@ -137,12 +137,14 @@ namespace detail {
                        static_cast<unsigned>(ymd.month()), static_cast<unsigned>(ymd.day()));
 }
 
-/// The first `KB<digits>` in an update title, in either letter case, as `KB<digits>`
+/// The first `KB<digits>` in an update title that does not continue a word, in either letter case, as `KB<digits>`
 /// (`KB5034441`), or empty when it has none. The QFE merge compares upper-case ids.
 [[nodiscard]] inline std::string kb_from_title(std::string_view title) {
     for (std::size_t at = 0; at + 2 < title.size(); ++at) {
         if ((title[at] != 'K' && title[at] != 'k') || (title[at + 1] != 'B' && title[at + 1] != 'b'))
             continue;
+        if (at > 0 && std::isalnum(static_cast<unsigned char>(title[at - 1])))
+            continue; // `SDKB2019` names no KB
         auto end = at + 2;
         while (end < title.size() && title[end] >= '0' && title[end] <= '9')
             ++end;

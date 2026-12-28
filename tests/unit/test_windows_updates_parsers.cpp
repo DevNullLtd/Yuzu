@@ -226,6 +226,8 @@ TEST_CASE("kb_from_title: present, absent, at the end of the text, KB without di
     CHECK(kb_from_title("Update KB123") == "KB123");
     CHECK(kb_from_title("Update kb123") == "KB123"); // the form the QFE ids are compared in
     CHECK(kb_from_title("KB then KB777 and KB888") == "KB777");
+    CHECK(kb_from_title("Tools SDKB2019 update").empty()); // inside a word
+    CHECK(kb_from_title("SDKB2019 servicing (KB7)") == "KB7");
     CHECK(kb_from_title("") == "");
 }
 
