@@ -54,4 +54,151 @@ namespace yuzu::shared {
     return binary_header::utf16_to_utf8(units);
 }
 
+/// One VirtualQueryEx answer.
+struct WinRegion {
+    enum class Status : std::uint8_t { ok, end_of_space, failed };
+    Status status{Status::failed};
+    std::uint64_t base{0};
+    std::uint64_t size{0};
+    bool image{false}; ///< MEM_IMAGE
+    std::uint64_t allocation_base{0};
+    std::uint32_t error{0}; ///< the Win32 code of a failed query
+};
+
+struct WinFileIdentity {
+    std::uint64_t file_index{0};
+    std::uint64_t volume_serial{0};
+};
+
+struct WinMappedSource {
+    std::function<std::uint32_t(std::uint32_t pid)> open; ///< 0, or the Win32 code
+    std::function<WinLife()> life;
+    std::function<WinRegion(std::uint64_t address)> region;
+    /// The kernel's name of the mapping at `allocation_base`, nothing when it was not read in full.
+    std::function<std::optional<std::string>(std::uint64_t allocation_base)> name;
+    /// The identity of the file at an NT name on a local disk, nothing when it was not read.
+    std::function<std::optional<WinFileIdentity>(const std::string& nt_name)> identity;
+};
+
+/// One process: the walk of its address space between two creation-time reads. `listed_created` is
+/// the process snapshot's creation time, nothing when the snapshot does not hold the pid.
+inline ProcessDescriptors
+assemble_windows_mapped(std::uint32_t pid, std::optional<std::uint64_t> listed_created,
+                        const WinMappedSource& source, DescriptorBudget& budget) {
+    using enum ProcessOutcome;
+    ProcessDescriptors out;
+    out.pid = pid;
+    WinErrorLog errors;
+    MappedAccount account{budget};
+    const auto finish = [&](ProcessOutcome outcome) {
+        out.outcome = outcome;
+        out.error = static_cast<int>(errors.first);
+        out.refused = outcome_has_rows(outcome) || outcome == refused ? errors.refused : 0;
+        if (!outcome_has_rows(outcome)) {
+            account.give_back();
+            out.rows.clear();
+        }
+        return std::move(out); // `out` is a by-reference capture: a plain return would copy the rows
+    };
+    const auto after_failure = [&](std::uint32_t err) {
+        errors.note(err);
+        // OpenProcess answers "invalid parameter" for a pid that no process has.
+        return finish(err == kWinInvalidParameter ? exited
+                                                  : detail::outcome_after_open(win_cause(err)));
+    };
+
+    if (!listed_created)
+        return finish(exited);
+    out.start_token = *listed_created;
+    if (const std::uint32_t err = source.open(pid); err != 0)
+        return after_failure(err);
+    const WinLife first = source.life();
+    if (first.err != 0)
+        return after_failure(first.err);
+    if (first.created != *listed_created || first.exited != 0)
+        return finish(exited);
+
+    ProcessOutcome cut = complete;
+    const auto note_cut = [&cut, &budget](ProcessOutcome outcome) {
+        if (cut == complete)
+            cut = outcome;
+        detail::note_list_stop(budget, outcome);
+    };
+    const auto note_unlisted = [&](std::uint32_t err) {
+        errors.note(err);
+        note_cut(partial_enumeration_error);
+        ++out.unlisted;
+    };
+    std::uint64_t address = 0;
+    std::optional<std::uint64_t> last_base; // consecutive regions of one mapping ask its name once
+    for (std::size_t step = 0;; ++step) {
+        if (step % 64 == 0 && time_spent(budget)) {
+            note_cut(partial_time_budget);
+            break;
+        }
+        if (step == kMaxRegionSteps) {
+            note_cut(partial_descriptor_cap);
+            break;
+        }
+        const WinRegion region = source.region(address);
+        if (region.status == WinRegion::Status::end_of_space)
+            break;
+        // A failed query ends the walk; the closing creation-time read below says whether the
+        // process was still the same one.
+        if (region.status == WinRegion::Status::failed) {
+            note_unlisted(region.error);
+            break;
+        }
+        const std::uint64_t next = region.base + region.size;
+        // A zero size, a wrapped sum, or a region that ends at or before the address asked for.
+        if (next <= region.base || next <= address) {
+            note_unlisted(kWinGenFailure);
+            break;
+        }
+        address = next;
+        if (!region.image || last_base == region.allocation_base)
+            continue;
+        last_base = region.allocation_base;
+
+        std::optional<std::string> name = source.name(region.allocation_base);
+        if (!name) {
+            note_unlisted(kWinGenFailure);
+            continue;
+        }
+        std::optional<WinFileIdentity> identity;
+        if (nt_name_on_local_disk(*name)) {
+            if (time_spent(budget)) {
+                note_cut(partial_time_budget);
+                break;
+            }
+            identity = source.identity(*name);
+            if (identity && source.name(region.allocation_base) != name)
+                identity.reset(); // the name moved under the open: it names no file for certain
+        }
+        MappedFile file{.path = std::move(*name)};
+        if (identity) {
+            file.dev = identity->volume_serial;
+            file.ino = identity->file_index;
+        }
+        if (file.path->size() >= kDescriptorNameCap)
+            file.path = std::unexpected(FieldCause::oversized);
+        const auto added = account.add(std::move(file), out.rows);
+        if (added == MappedAccount::Added::process_cap) {
+            note_cut(partial_descriptor_cap);
+            break;
+        }
+        if (added == MappedAccount::Added::list_cap) {
+            note_cut(partial_list_cap);
+            break;
+        }
+    }
+
+    const WinLife last = source.life();
+    if (last.err != 0)
+        return after_failure(last.err);
+    if (last.created != first.created || last.exited != 0)
+        return finish(changed_during_read);
+    return finish(cut != complete ? cut : account.name_cap() ? partial_name_cap : complete);
+}
+
 } // namespace yuzu::shared
