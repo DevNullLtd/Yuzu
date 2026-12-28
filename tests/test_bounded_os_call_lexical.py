@@ -927,6 +927,37 @@ def problems(srcs, table, seam_names):
     return found
 
 
+D5_ADR = ROOT / "docs" / "adr" / "3008-bounded-os-calls-in-agent-core.md"
+AGENT_HEADERS = ROOT / "agents" / "core" / "include" / "yuzu" / "agent"
+AGENT_INCLUDE = re.compile(r'[ \t]*[<"]yuzu/agent/(\w+\.hpp)[>"]')
+# Headers that cite ADR-3008 and that another decision adds, so D5's list is not theirs.
+OTHER_DECISIONS = {
+    "keychain_read.hpp",         # ADR-3010, the certificates `discover` reads
+    "open_descriptor_hash.hpp",  # ADR-3012, the hash of what a descriptor names
+    "pkgdb_read.hpp",            # the shared package database readers; ADR-3008 freezes one site of them
+}
+
+
+def d5_headers(adr):
+    """The headers D5 lets a plugin include; `win_*.hpp` is a clause of the same sentence."""
+    section = adr.split("### D5. The plugin boundary", 1)[1]
+    sentence = section.split("- Of the headers this decision adds", 1)[1].split("It does not include", 1)[0]
+    return set(re.findall(r"`(\w+\.hpp)`", sentence))
+
+
+def include_list_problems(srcs, listed, headers=AGENT_HEADERS):
+    found = []
+    for name, raw in srcs.items():
+        for m in INCLUDE.finditer(blank(raw)):
+            inc = AGENT_INCLUDE.match(raw, m.end())
+            if not inc or inc[1].startswith("win_") or inc[1] in listed | OTHER_DECISIONS:
+                continue
+            header = headers / inc[1]
+            if header.is_file() and "ADR-3008" in header.read_text(encoding="utf-8", errors="replace"):
+                found.append(f"{name}: includes {inc[1]}, which ADR-3008 D5 does not list")
+    return found
+
+
 class BoundedOsCall(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -972,6 +1003,15 @@ class BoundedOsCall(unittest.TestCase):
         self.assertEqual(core_problems(self.core), [])
         self.assertEqual(walk_tag_problems(self.core, self.outside), [])
         self.assertEqual(mac_tag_problems(self.agents), [])
+
+    def test_plugins_include_only_the_headers_d5_lists(self):
+        listed = d5_headers(D5_ADR.read_text(encoding="utf-8"))
+        self.assertIn("pkgdb_changes_read.hpp", listed)  # else the parse found nothing
+        self.assertEqual(include_list_problems(self.srcs, listed), [])
+        planted = {"shares/src/planted.cpp": "#include <yuzu/agent/pkgdb_changes_read.hpp>\n"}
+        got = include_list_problems(planted, listed - {"pkgdb_changes_read.hpp"})
+        self.assertEqual(len(got), 1, got)
+        self.assertIn("does not list", got[0])
 
     def test_selftest_planted_violations_are_caught(self):
         new = "shares/src/planted.cpp"
