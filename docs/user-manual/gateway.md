@@ -3183,7 +3183,10 @@ written by the VM, and whether it contains the held frames has not been checked.
   reports drained in 32.7 s with one of two replicas faulty and in 1.1 s with both healthy, and at a
   steady 5 reports a second none was lost but the oldest waited up to 26.8 s. The window grows by 1 per
   delivery and never with time, so after the fault was removed it took about 10 s at 5 reports a
-  second to return to 50, and a fleet that sends few reports recovers slowly. Watch `yuzu_gw_guardian_forward_window`,
+  second to return to 50, and a fleet that sends few reports recovers slowly. A faulty replica is not
+  the only way to shrink the window: when many agents report at once and the server's database pool
+  is exhausted, a report that waits more than 500 ms for a connection is also answered `false`, so
+  load alone can slow delivery the same way until it eases. Watch `yuzu_gw_guardian_forward_window`,
   `yuzu_gw_guardian_forward_oldest_age_seconds` and `yuzu_gw_guardian_forward_retried_total{reason="unacknowledged"}`.
   Nothing server-side can fix this without a wire change; a gateway follow-up is tracked on #10849
   and #10802.

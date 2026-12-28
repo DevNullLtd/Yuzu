@@ -229,7 +229,11 @@ struct EventInsertResult {
 /// deadlock), `53xxx` (resources), `57xxx` (shutdown, cancel), `08xxx` (connection), `25P02` (an
 /// aborted transaction), `XX000` and class 42 (a server or schema fault). An empty, short, long or
 /// non-alphanumeric string (libpq gave no SQLSTATE: a client-made error) is retryable too: an
-/// unknown cause must never read as permanent. Pure; the one place this rule is written.
+/// unknown cause must never read as permanent. The class-22 rule is safe only because the events
+/// table has no trigger, generated column or check expression of its own: a server-side object on
+/// it that raised a class-22 code would read as a device fault, and the report would be
+/// acknowledged and dropped. Re-derive this list before adding one. Pure; the one place this rule
+/// is written.
 [[nodiscard]] bool is_permanent_insert_sqlstate(std::string_view sqlstate) noexcept;
 
 // GuaranteedStateReadError (the type-distinguishable single-object read
