@@ -11,6 +11,18 @@
  * what an OS leg exists to answer. No process is spawned and no host-wide listing is taken.
  */
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+
+#include "guard_win_handle.hpp" // agents/core/src
+#endif
+
 #include <catch2/catch_test_macros.hpp>
 
 #include <yuzu/agent/mapped_file_read.hpp>
@@ -29,6 +41,9 @@
 #include <optional>
 #include <string>
 #include <utility>
+#ifdef _WIN32
+#include <filesystem>
+#endif
 
 #if defined(__linux__)
 #include <posix_secure_read.hpp> // read_file_no_follow
@@ -142,6 +157,104 @@ TEST_CASE("a mapped-file listing of a pid that cannot exist is exited",
 #endif
         CHECK(read.list.processes[0].outcome == expected);
     }
+}
+
+#endif
+
+#ifdef _WIN32
+
+namespace {
+
+using Handle = yuzu::agent::detail::ScopedWinHandle<&yuzu::agent::detail::close_handle_>;
+
+struct FileId {
+    std::uint64_t index{0};
+    std::uint64_t serial{0};
+};
+
+FileId id_of(HANDLE file) {
+    BY_HANDLE_FILE_INFORMATION info{};
+    REQUIRE(::GetFileInformationByHandle(file, &info));
+    return {(std::uint64_t{info.nFileIndexHigh} << 32) | info.nFileIndexLow, info.dwVolumeSerialNumber};
+}
+
+Handle open_shared(const std::filesystem::path& path, DWORD access) {
+    Handle file{::CreateFileW(path.c_str(), access,
+                              FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                              OPEN_EXISTING, 0, nullptr)};
+    REQUIRE(file);
+    return file;
+}
+
+bool named(const sh::OpenDescriptor& row, std::string_view leaf) {
+    return row.name && row.name->ends_with(std::string{"\\"} + std::string{leaf});
+}
+
+} // namespace
+
+TEST_CASE("a real Windows mapped-file listing of this process holds its own executable",
+          "[mapped_files][bounded_os_call][agent]") {
+    wchar_t path[MAX_PATH] = {};
+    REQUIRE(::GetModuleFileNameW(nullptr, path, MAX_PATH) != 0);
+    const std::filesystem::path exe{path};
+    const FileId id = id_of(open_shared(exe, FILE_READ_ATTRIBUTES).get());
+
+    const auto read = read_mapped_files(::GetCurrentProcessId(), yuzu::agent::kMappedFilesDeadline);
+    REQUIRE(read.status == BoundedStatus::Completed);
+    REQUIRE(read.list.processes.size() == 1);
+    const auto& process = read.list.processes[0];
+    CHECK(process.outcome == sh::ProcessOutcome::complete); // the walk ran to its end
+    const auto row = std::find_if(process.rows.begin(), process.rows.end(), [&](const auto& r) {
+        return r.object_id == id.index && r.object_dev == id.serial;
+    });
+    REQUIRE(row != process.rows.end());
+    CHECK(named(*row, exe.filename().string()));
+}
+
+// The premise of a Windows mapping's identity: the kernel's name of a mapped image follows a rename
+// of its file. A failure here means a name says nothing about which file is mapped.
+TEST_CASE("a mapped image renamed and replaced is listed under its new name with its own identity",
+          "[mapped_files][bounded_os_call][agent]") {
+    const auto dir = yuzu::test::unique_temp_path("yuzu_test_mapped_");
+    REQUIRE(std::filesystem::create_directory(dir));
+    yuzu::test::ScopeExit remove{[&] {
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+    }};
+    wchar_t system[MAX_PATH] = {};
+    REQUIRE(::GetSystemDirectoryW(system, MAX_PATH) != 0);
+    const auto original = dir / "mapped.dll";
+    const auto moved = dir / "moved.dll";
+    REQUIRE(std::filesystem::copy_file(std::filesystem::path{system} / "version.dll", original));
+
+    const Handle file = open_shared(original, GENERIC_READ);
+    const Handle section{
+        ::CreateFileMappingW(file.get(), nullptr, PAGE_READONLY | SEC_IMAGE, 0, 0, nullptr)};
+    REQUIRE(section);
+    const std::unique_ptr<void, decltype(&::UnmapViewOfFile)> view{
+        ::MapViewOfFile(section.get(), FILE_MAP_READ, 0, 0, 0), &::UnmapViewOfFile};
+    REQUIRE(view);
+    const FileId first = id_of(file.get());
+
+    REQUIRE(::MoveFileExW(original.c_str(), moved.c_str(), 0));
+    REQUIRE(std::filesystem::copy_file(std::filesystem::path{system} / "winmm.dll", original));
+    const FileId second = id_of(open_shared(original, FILE_READ_ATTRIBUTES).get());
+    REQUIRE(second.index != first.index);
+
+    const auto read = read_mapped_files(::GetCurrentProcessId(), yuzu::agent::kMappedFilesDeadline);
+    REQUIRE(read.status == BoundedStatus::Completed);
+    REQUIRE(read.list.processes.size() == 1);
+    bool found = false;
+    for (const auto& row : read.list.processes[0].rows) {
+        CHECK_FALSE((row.object_id == second.index && row.object_dev == second.serial));
+        CHECK_FALSE(named(row, "mapped.dll"));
+        if (named(row, "moved.dll")) {
+            found = true;
+            CHECK(row.object_id == first.index);
+            CHECK(row.object_dev == first.serial);
+        }
+    }
+    CHECK(found);
 }
 
 #endif

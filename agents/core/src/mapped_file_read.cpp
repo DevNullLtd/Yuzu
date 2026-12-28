@@ -18,7 +18,9 @@
 #include <optional>
 #include <utility>
 
-#if defined(__linux__)
+#if defined(_WIN32)
+#include "mapped_file_read_win.hpp"
+#elif defined(__linux__)
 #include "open_descriptor_proc_visibility.hpp" // detail::own_proc_visibility
 
 #include <bounded_wait.hpp> // time_budget_spent (agents/shared)
@@ -47,7 +49,15 @@ SingleFlightSlot& g_mapped_files_slot = bounded_run::new_slot();
 
 namespace sh = yuzu::shared;
 
-#if defined(__linux__)
+#if defined(_WIN32)
+
+sh::OpenDescriptorList read_all(std::optional<std::uint32_t> only,
+                                std::chrono::steady_clock::time_point started,
+                                std::chrono::milliseconds deadline) {
+    return detail::read_windows_mapped(only, started, deadline);
+}
+
+#elif defined(__linux__)
 
 sh::OpenDescriptorList read_all(std::optional<std::uint32_t> only,
                                 std::chrono::steady_clock::time_point started,
