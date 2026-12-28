@@ -21,10 +21,13 @@
 #pragma once
 
 #include <cctype>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <string_view>
 #include <vector>
+
+#include <protection_row_schema.hpp>
 
 namespace yuzu::bitlocker::macos {
 
@@ -187,6 +190,22 @@ inline std::vector<ApfsVolumeStatus> parse_diskutil_apfs_list(const std::string&
             vol.encrypted_state = "unknown";
     }
     return volumes;
+}
+
+/// Preboot, Recovery and VM volumes hold no user data and read `FileVault: No` on an encrypted
+/// Mac, so reporting them would show the device as partly unencrypted. Compared without case.
+[[nodiscard]] inline bool is_support_volume(const ApfsVolumeStatus& vol) {
+    const std::string role = detail::to_lower(vol.role);
+    return role == "preboot" || role == "recovery" || role == "vm";
+}
+
+/// The AM-12 row of one APFS volume, keyed by its disk id (`disk3s5`); the schema has no slot for
+/// an APFS volume's method, so it is `-`. nullopt when the disk id is not a volume id the schema
+/// accepts.
+[[nodiscard]] inline std::optional<std::string> format_state_row(const ApfsVolumeStatus& vol) {
+    if (!yuzu::shared::protection_volume_id_ok(vol.disk_id))
+        return std::nullopt;
+    return "encryption|" + vol.disk_id + "|" + vol.encrypted_state + "|-";
 }
 
 /// Best human-facing label for a volume: prefer its Name, then its mount

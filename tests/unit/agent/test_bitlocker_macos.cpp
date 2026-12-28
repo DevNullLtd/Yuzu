@@ -16,6 +16,7 @@
 #include <bitlocker_macos_apfs.hpp>
 
 #include <string>
+#include <vector>
 
 using namespace yuzu::bitlocker::macos;
 
@@ -186,4 +187,114 @@ TEST_CASE("classify_fdesetup_status: an error, no output or an unknown line is u
         CAPTURE(text);
         CHECK(classify_fdesetup_status(text) == FdesetupStatus::unreadable);
     }
+}
+
+// ── APFS rows in the protection schema ────────────────────────────────────────────────────────
+
+namespace {
+
+// The shape of `diskutil apfs list` on a Mac: a header per container, then per volume a
+// `+-> Volume <disk id> <UUID>` header, `APFS Volume Disk (Role):`, and a `FileVault:` line.
+// Identifiers are synthetic. The System volume reads `FileVault: Yes` and `Encrypted: No`.
+const char* kApfsShape = R"(APFS Containers (2 found)
+|
++-- Container disk3 00000000-0000-0000-0000-000000000003
+    ====================================================
+    APFS Container Reference:     disk3
+    |
+    +-< Physical Store disk0s2 00000000-0000-0000-0000-0000000000f2
+    |   -----------------------------------------------------------
+    |   APFS Physical Store Disk:   disk0s2
+    |
+    +-> Volume disk3s1 00000000-0000-0000-0000-000000000031
+    |   ---------------------------------------------------
+    |   APFS Volume Disk (Role):   disk3s1 (System)
+    |   Name:                      Macintosh HD (Case-insensitive)
+    |   Mount Point:               Not Mounted
+    |   Sealed:                    Yes
+    |   FileVault:                 Yes (Unlocked)
+    |   Encrypted:                 No
+    |
+    +-> Volume disk3s2 00000000-0000-0000-0000-000000000032
+    |   ---------------------------------------------------
+    |   APFS Volume Disk (Role):   disk3s2 (Preboot)
+    |   Name:                      Preboot (Case-insensitive)
+    |   FileVault:                 No
+    |
+    +-> Volume disk3s3 00000000-0000-0000-0000-000000000033
+    |   ---------------------------------------------------
+    |   APFS Volume Disk (Role):   disk3s3 (Recovery)
+    |   Name:                      Recovery (Case-insensitive)
+    |   FileVault:                 No
+    |
+    +-> Volume disk3s5 00000000-0000-0000-0000-000000000035
+    |   ---------------------------------------------------
+    |   APFS Volume Disk (Role):   disk3s5 (Data)
+    |   Name:                      Data (Case-insensitive)
+    |   Mount Point:               /System/Volumes/Data
+    |   FileVault:                 Yes (Unlocked)
+    |
+    +-> Volume disk3s6 00000000-0000-0000-0000-000000000036
+        ---------------------------------------------------
+        APFS Volume Disk (Role):   disk3s6 (VM)
+        Name:                      VM (Case-insensitive)
+        FileVault:                 No
+
++-- Container disk5 00000000-0000-0000-0000-000000000005
+    ====================================================
+    +-> Volume disk5s1 00000000-0000-0000-0000-000000000051
+    |   APFS Volume Disk (Role):   disk5s1 (No specific role)
+    |   Name:                      Backup
+    |   FileVault:                 No
+    |
+    +-> Volume disk5s2 00000000-0000-0000-0000-000000000052
+        APFS Volume Disk (Role):   disk5s2 (No specific role)
+        Name:                      Scratch
+)";
+
+std::vector<std::string> state_rows_of(const char* transcript) {
+    std::vector<std::string> rows;
+    for (const auto& vol : parse_diskutil_apfs_list(transcript))
+        if (!is_support_volume(vol))
+            if (const auto row = format_state_row(vol))
+                rows.push_back(*row);
+    return rows;
+}
+
+} // namespace
+
+TEST_CASE("APFS rows: FileVault Yes is encrypted, No is not_encrypted, neither key is unknown",
+          "[bitlocker][macos][apfs]") {
+    CHECK(state_rows_of(kApfsShape) ==
+          std::vector<std::string>{"encryption|disk3s1|encrypted|-", "encryption|disk3s5|encrypted|-",
+                                   "encryption|disk5s1|not_encrypted|-",
+                                   "encryption|disk5s2|unknown|-"});
+}
+
+TEST_CASE("APFS rows: the Preboot, Recovery and VM volumes are support volumes in any case",
+          "[bitlocker][macos][apfs]") {
+    for (const char* role : {"Preboot", "Recovery", "VM", "preboot", "RECOVERY", "vm"}) {
+        ApfsVolumeStatus v;
+        v.role = role;
+        CAPTURE(role);
+        CHECK(is_support_volume(v));
+    }
+    for (const char* role : {"Data", "System", "No specific role", "", "Update"}) {
+        ApfsVolumeStatus v;
+        v.role = role;
+        CAPTURE(role);
+        CHECK_FALSE(is_support_volume(v));
+    }
+}
+
+TEST_CASE("APFS rows: a disk id the schema refuses gets no row", "[bitlocker][macos][apfs]") {
+    ApfsVolumeStatus v;
+    v.encrypted_state = "encrypted";
+    for (const char* id : {"", "/dev/disk3s1", "disk3 s1", "a|b"}) {
+        v.disk_id = id;
+        CAPTURE(id);
+        CHECK_FALSE(format_state_row(v).has_value());
+    }
+    v.disk_id = "disk3s1";
+    CHECK(format_state_row(v) == "encryption|disk3s1|encrypted|-");
 }
