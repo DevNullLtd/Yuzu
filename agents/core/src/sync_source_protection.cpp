@@ -73,6 +73,13 @@ std::vector<std::string_view> split_pipe(std::string_view line, std::size_t max_
     return tok;
 }
 
+// The runner provenance of a plugin tool that was cut short with its read unfinished (the tokens
+// forward_runner_failure writes): the cycle is skipped and retried. `spawn_error` (the tool is
+// missing) and `line_limit` (a deliberate bounded stop) are states of the host, so they are not
+// listed: the section is sent with the plugin's own status.
+constexpr std::array<std::string_view, 3> kSkipRunnerProvenance = {
+    "subprocess_runner:deadline", "subprocess_runner:cancelled", "subprocess_runner:signaled"};
+
 constexpr std::size_t kMaxTokens = 6; // a row is at most four fields; a longer line is refused
 
 ProtectionSection status_only(std::string_view level, std::string reason) {
@@ -317,10 +324,11 @@ SyncSource make_protection_source(ProtectionPlugins plugins,
                     outcome = "not_loaded";
                     break;
                 case CollectorCall::Outcome::completed:
-                    // A plugin's own subprocess that hit its deadline reads as "bounded" too:
-                    // forward_runner_failure writes exactly this token.
+                    // A plugin's own subprocess cut short reads as "bounded" too.
                     if (carries_bounded_cause(call.result.result_provenance) ||
-                        call.result.result_provenance == "subprocess_runner:deadline")
+                        std::ranges::find(kSkipRunnerProvenance,
+                                          std::string_view{call.result.result_provenance}) !=
+                            kSkipRunnerProvenance.end())
                         outcome = "bounded";
                     break;
                 }

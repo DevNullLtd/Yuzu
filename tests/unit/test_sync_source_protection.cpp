@@ -848,19 +848,49 @@ TEST_CASE("protection collect: a plugin read that did not complete skips the cyc
     CHECK(src.skip_reason() == "bitlocker.state:bounded");
 }
 
-TEST_CASE("protection collect: a plugin subprocess that hit its deadline skips the cycle",
+TEST_CASE("protection collect: a runner failure token skips the cycle or sends, by class",
           "[sync][protection][skip]") {
+    struct Case {
+        const char* provenance;
+        YuzuResultStatus status;
+        YuzuResultCompleteness completeness;
+        bool skipped;
+        const char* section_level; // when sent
+    };
+    const Case cases[] = {
+        {"subprocess_runner:deadline", YUZU_RESULT_STATUS_CONSTRAINED, YUZU_RESULT_COMPLETENESS_PARTIAL,
+         true, ""},
+        {"subprocess_runner:cancelled", YUZU_RESULT_STATUS_CONSTRAINED, YUZU_RESULT_COMPLETENESS_PARTIAL,
+         true, ""},
+        {"subprocess_runner:signaled", YUZU_RESULT_STATUS_CONSTRAINED, YUZU_RESULT_COMPLETENESS_PARTIAL,
+         true, ""},
+        {"subprocess_runner:spawn_error", YUZU_RESULT_STATUS_UNAVAILABLE,
+         YUZU_RESULT_COMPLETENESS_PARTIAL, false, "unavailable"},
+        {"subprocess_runner:line_limit", YUZU_RESULT_STATUS_OK, YUZU_RESULT_COMPLETENESS_PARTIAL, false,
+         "constrained"},
+    };
     for (const int plugin : {0, 1}) {
-        reset_protection_fakes();
-        const char* action = plugin == 0 ? "products" : "state";
-        g_pa[plugin][action].provenance = "subprocess_runner:deadline";
-        g_pa[plugin][action].status = YUZU_RESULT_STATUS_CONSTRAINED;
-        g_pa[plugin][action].completeness = YUZU_RESULT_COMPLETENESS_PARTIAL;
-        Rig rig;
-        auto src = rig.source();
-        CHECK_FALSE(src.collect().has_value());
-        CHECK(src.skip_reason() ==
-              std::string(plugin == 0 ? "antivirus.products" : "bitlocker.state") + ":bounded");
+        for (const auto& c : cases) {
+            CAPTURE(plugin, c.provenance);
+            reset_protection_fakes();
+            const char* action = plugin == 0 ? "products" : "state";
+            g_pa[plugin][action].provenance = c.provenance;
+            g_pa[plugin][action].status = c.status;
+            g_pa[plugin][action].completeness = c.completeness;
+            Rig rig;
+            auto src = rig.source();
+            const auto got = src.collect();
+            if (c.skipped) {
+                CHECK_FALSE(got.has_value());
+                CHECK(src.skip_reason() == std::string(plugin == 0 ? "antivirus.products" : "bitlocker.state") +
+                                               ":bounded");
+            } else {
+                REQUIRE(got.has_value());
+                const std::string section = plugin == 0 ? "av_product" : "encryption";
+                CHECK(got->first.find("st\x1f" + section + "\x1f" + c.section_level + "\x1f" +
+                                      c.provenance + "\x1e") != std::string::npos);
+            }
+        }
     }
 }
 
