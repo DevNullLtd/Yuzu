@@ -12,7 +12,10 @@
  * `active` when its process runs, `installed` when only its files exist.
  *
  * A runner that did not finish (deadline, cancelled, signaled, spawn_error, line_limit) makes the
- * answer `constrained`; the worst one is forwarded, once, whatever order the tools failed in.
+ * answer `constrained`; the worst one is forwarded, once, whatever order the tools failed in. So
+ * does a path that could not be examined (a stat error other than not-found): it is a failed
+ * read, `antivirus:probe_failed`, never an absent file, because an `ok` answer with fewer rows
+ * clears the stored rows.
  */
 
 #include "antivirus_parsers.hpp"
@@ -23,6 +26,7 @@
 #include <inventory_status_row.hpp>
 
 #include <array>
+#include <cerrno>
 #include <chrono>
 #include <cstdint>
 #include <functional>
@@ -45,12 +49,25 @@ struct Answer {
 using RunFn = std::function<yuzu::agent::SubprocessResult(const std::vector<std::string>& argv,
                                                           const yuzu::agent::SubprocessOptions&)>;
 
+enum class Presence { absent, present, unreadable };
+
+/// What one stat() of a path found; `mtime` (epoch seconds) is set when it is present.
+struct FileStat {
+    Presence presence{Presence::absent};
+    std::int64_t mtime{0};
+};
+
+/// stat()'s errno as a presence: a path that is not there is absent; any other error means the
+/// path could not be examined, which is not the same as absent.
+[[nodiscard]] constexpr Presence presence_from_errno(int err) noexcept {
+    return (err == ENOENT || err == ENOTDIR) ? Presence::absent : Presence::unreadable;
+}
+
 /// Every OS read a leg makes. `run` takes the tool's absolute path as argv[0].
 struct Host {
     RunFn run;
-    std::function<bool(const std::string& path)> exists;
-    std::function<std::optional<std::int64_t>(const std::string& path)> mtime; ///< epoch seconds
-    std::string pgrep;                                                          ///< pgrep's path
+    std::function<FileStat(const std::string& path)> probe_file;
+    std::string pgrep; ///< pgrep's path
 };
 
 inline constexpr std::chrono::seconds kToolDeadline{5};
@@ -64,6 +81,7 @@ inline constexpr const char* kMrtAppInfoPlist =
 
 inline constexpr std::string_view kTokenProductsTruncated = "antivirus:products_truncated";
 inline constexpr std::string_view kTokenBundleUnreadable = "xprotect:bundle_unreadable";
+inline constexpr const char* kTokenProbeFailed = "antivirus:probe_failed";
 
 namespace detail {
 
@@ -87,7 +105,8 @@ namespace detail {
     return 0;
 }
 
-/// Runs the host's tools and keeps the worst failure seen.
+/// Runs the host's tools and reads its files, keeping the worst runner failure seen and whether
+/// any read did not answer.
 class Tools {
 public:
     explicit Tools(const Host& h) : h_(h) {}
@@ -103,6 +122,14 @@ public:
         return res;
     }
 
+    /// A path's presence and file time. A path that could not be examined is a failed read.
+    FileStat file(const std::string& path) {
+        const auto f = h_.probe_file(path);
+        if (f.presence == Presence::unreadable)
+            failed_ = true;
+        return f;
+    }
+
     /// The version token of a bundle's Info.plist, empty when unreadable.
     std::string plist_version(const char* plist) {
         const auto res =
@@ -110,15 +137,30 @@ public:
         return std::string(parse_plist_version(res.output));
     }
 
-    [[nodiscard]] const std::optional<yuzu::agent::RunnerFailureStatus>& worst() const noexcept {
-        return worst_;
+    /// What constrains the answer: the worst runner failure, else a failed read, else nothing.
+    [[nodiscard]] std::optional<yuzu::agent::RunnerFailureStatus> failure() const {
+        if (worst_)
+            return worst_;
+        if (failed_)
+            return yuzu::agent::RunnerFailureStatus{YUZU_RESULT_STATUS_CONSTRAINED,
+                                                    YUZU_RESULT_COMPLETENESS_PARTIAL,
+                                                    kTokenProbeFailed};
+        return std::nullopt;
     }
 
 private:
     const Host& h_;
     int worst_rank_{0};
+    bool failed_{false};
     std::optional<yuzu::agent::RunnerFailureStatus> worst_;
 };
+
+/// The answer is `constrained` and reported with the failure's own typed status.
+inline void constrain(Answer& a, const yuzu::agent::RunnerFailureStatus& failure) {
+    a.level = yuzu::shared::StatusLevel::constrained;
+    a.token = failure.provenance;
+    a.typed = failure;
+}
 
 struct Probe {
     std::string_view name;
@@ -154,7 +196,7 @@ inline void probe_vendors(const Host& h, Tools& tools, std::span<const Probe> ta
             }
         }
         for (const auto path : p.paths)
-            if (!path.empty() && h.exists(std::string(path))) {
+            if (!path.empty() && tools.file(std::string(path)).presence == Presence::present) {
                 found.push_back({std::string(p.name), "installed"});
                 break;
             }
@@ -176,9 +218,7 @@ inline void probe_vendors(const Host& h, Tools& tools, std::span<const Probe> ta
     for (auto& d : detail)
         a.rows.push_back(std::move(d));
     if (failure) {
-        a.level = yuzu::shared::StatusLevel::constrained;
-        a.token = failure->provenance;
-        a.typed = failure;
+        detail::constrain(a, *failure);
     } else if (merged.truncated) {
         a.level = yuzu::shared::StatusLevel::constrained;
         a.token = std::string(kTokenProductsTruncated);
@@ -191,7 +231,7 @@ inline void probe_vendors(const Host& h, Tools& tools, std::span<const Probe> ta
     detail::Tools tools(h);
     std::vector<AvProduct> found;
     detail::probe_vendors(h, tools, detail::kLinuxProbes, {}, found);
-    return products_answer(found, tools.worst(), {});
+    return products_answer(found, tools.failure(), {});
 }
 
 /// macOS `antivirus.products`: the XProtect bundle, the endpoint-security extension registry,
@@ -216,17 +256,24 @@ inline void probe_vendors(const Host& h, Tools& tools, std::span<const Probe> ta
         registry_names += ext.name + '|' + ext.bundle_id + '\n';
     }
     detail::probe_vendors(h, tools, detail::kMacosProbes, registry_names, found);
-    return products_answer(found, tools.worst(), std::move(detail_rows));
+    return products_answer(found, tools.failure(), std::move(detail_rows));
 }
 
 /// Linux `antivirus.status`: realtime is not readable, the definitions date is the newer of
-/// ClamAV's two database files. No process is spawned.
+/// ClamAV's two database files, `-` when neither is there. A file that could not be examined makes
+/// the answer `constrained`. No process is spawned.
 [[nodiscard]] inline Answer linux_status(const Host& h) {
+    detail::Tools tools(h);
     std::optional<std::int64_t> newest;
     for (const char* path : {"/var/lib/clamav/daily.cvd", "/var/lib/clamav/daily.cld"})
-        if (const auto t = h.mtime(path); t && (!newest || *t > *newest))
-            newest = t;
+        if (const auto f = tools.file(path);
+            f.presence == Presence::present && (!newest || f.mtime > *newest))
+            newest = f.mtime;
     Answer a;
+    if (const auto failure = tools.failure()) {
+        detail::constrain(a, *failure);
+        return a;
+    }
     a.rows.push_back(format_av_status_row("unknown", newest ? utc_date_from_epoch(*newest) : "-"));
     return a;
 }
@@ -234,26 +281,23 @@ inline void probe_vendors(const Host& h, Tools& tools, std::span<const Probe> ta
 /// macOS `antivirus.status`: realtime is not readable, the definitions date is the XProtect
 /// bundle's file time. An unreadable bundle is `constrained` and spawns nothing.
 [[nodiscard]] inline Answer macos_status(const Host& h) {
+    detail::Tools tools(h);
     Answer a;
-    const auto stamp = h.mtime(kXProtectInfoPlist);
-    if (!stamp) {
+    const auto bundle = tools.file(kXProtectInfoPlist);
+    if (bundle.presence != Presence::present) {
         a.level = yuzu::shared::StatusLevel::constrained;
         a.token = std::string(kTokenBundleUnreadable);
         return a;
     }
-    detail::Tools tools(h);
-    a.rows.push_back(format_av_status_row("unknown", utc_date_from_epoch(*stamp)));
+    a.rows.push_back(format_av_status_row("unknown", utc_date_from_epoch(bundle.mtime)));
     for (const auto& [key, plist] :
          {std::pair<std::string_view, const char*>{"definition_version", kXProtectInfoPlist},
           {"remediator_version", kXProtectAppInfoPlist},
           {"mrt_version", kMrtAppInfoPlist}})
         if (const auto v = tools.plist_version(plist); !v.empty())
             a.rows.push_back(std::string(key) + "|" + v);
-    if (tools.worst()) {
-        a.level = yuzu::shared::StatusLevel::constrained;
-        a.token = tools.worst()->provenance;
-        a.typed = tools.worst();
-    }
+    if (const auto failure = tools.failure())
+        detail::constrain(a, *failure);
     return a;
 }
 

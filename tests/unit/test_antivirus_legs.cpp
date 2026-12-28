@@ -1,6 +1,6 @@
 /**
  * test_antivirus_legs.cpp -- the antivirus plugin's POSIX decisions (antivirus_legs.hpp) over an
- * injected host: process probes, install-path probes, runner failures, file times. Portable: no
+ * injected host: process probes, install-path probes, runner failures, file probes. Portable: no
  * disk, no process, no clock. The sysext table is format-faithful and constructed.
  */
 #include <catch2/catch_test_macros.hpp>
@@ -9,6 +9,7 @@
 #include "sync_source_protection.hpp"
 
 #include <algorithm>
+#include <cerrno>
 #include <map>
 #include <set>
 #include <string>
@@ -25,6 +26,7 @@ constexpr const char* kPgrep = "/usr/bin/pgrep";
 struct Rig {
     std::map<std::string, yuzu::agent::SubprocessResult> answers; // joined argv -> answer
     std::set<std::string> present;                                // existing paths
+    std::set<std::string> unreadable;                             // paths a stat could not examine
     std::map<std::string, std::int64_t> times;                    // path -> epoch seconds
     std::vector<std::string> calls;                               // every joined argv, in order
 
@@ -40,12 +42,15 @@ struct Rig {
                 return it->second;
             return exited("", 1); // pgrep finds nothing; a tool with no scripted answer printed nothing
         };
-        h.exists = [this](const std::string& p) { return present.count(p) > 0; };
-        h.mtime = [this](const std::string& p) -> std::optional<std::int64_t> {
-            const auto it = times.find(p);
-            if (it == times.end())
-                return std::nullopt;
-            return it->second;
+        h.probe_file = [this](const std::string& p) {
+            FileStat f;
+            if (unreadable.count(p) > 0)
+                f.presence = Presence::unreadable;
+            else if (const auto it = times.find(p); it != times.end())
+                f = {Presence::present, it->second};
+            else if (present.count(p) > 0)
+                f.presence = Presence::present;
+            return f;
         };
         return h;
     }
@@ -103,7 +108,67 @@ yuzu::agent::ProtectionSection read_back(const Answer& a, const char* section, c
     return yuzu::agent::parse_protection_rows(section, action, text);
 }
 
+// A failed read constrains the answer with its one closed token, and the sync reader keeps the
+// section status-only.
+void check_failed_read(const Answer& a, const char* section, const char* action) {
+    CHECK(a.level == StatusLevel::constrained);
+    CHECK(a.token == "antivirus:probe_failed");
+    REQUIRE(a.typed.has_value());
+    CHECK(a.typed->status == YUZU_RESULT_STATUS_CONSTRAINED);
+    CHECK(a.typed->completeness == YUZU_RESULT_COMPLETENESS_PARTIAL);
+    const auto read = read_back(a, section, action);
+    CHECK(read.level == "constrained");
+    CHECK(read.reason == "antivirus:probe_failed");
+    CHECK(read.rows.empty());
+}
+
 } // namespace
+
+TEST_CASE("a stat error is absent only for not-found and not-a-directory", "[antivirus][legs]") {
+    CHECK(presence_from_errno(ENOENT) == Presence::absent);
+    CHECK(presence_from_errno(ENOTDIR) == Presence::absent);
+    for (const int err : {EACCES, ELOOP, EIO, ENAMETOOLONG}) {
+        CAPTURE(err);
+        CHECK(presence_from_errno(err) == Presence::unreadable);
+    }
+}
+
+TEST_CASE("linux products: an install path that cannot be examined is a failed read",
+          "[antivirus][legs]") {
+    Rig rig;
+    rig.running("-x clamd");
+    rig.unreadable.insert("/opt/CrowdStrike");
+    check_failed_read(linux_products(rig.host()), "av_product", "products");
+}
+
+TEST_CASE("linux status: a ClamAV file that cannot be examined is a failed read, not a dash",
+          "[antivirus][legs]") {
+    Rig rig;
+    rig.times["/var/lib/clamav/daily.cvd"] = 1788656400;
+    rig.unreadable.insert("/var/lib/clamav/daily.cld");
+    const auto a = linux_status(rig.host());
+    check_failed_read(a, "av_status", "status");
+    CHECK(a.rows.empty());
+    CHECK(rig.calls.empty());
+}
+
+TEST_CASE("macos products: an install path that cannot be examined is a failed read",
+          "[antivirus][legs]") {
+    Rig rig;
+    rig.unreadable.insert("/Library/Sentinel/sentinelctl");
+    check_failed_read(macos_products(rig.host()), "av_product", "products");
+}
+
+TEST_CASE("macos status: a bundle that cannot be examined keeps the bundle token",
+          "[antivirus][legs]") {
+    Rig rig;
+    rig.unreadable.insert(kXProtectPlist);
+    const auto a = macos_status(rig.host());
+    CHECK(a.level == StatusLevel::constrained);
+    CHECK(a.token == "xprotect:bundle_unreadable");
+    CHECK_FALSE(a.typed.has_value());
+    CHECK(a.rows.empty());
+}
 
 TEST_CASE("linux products: a running daemon is active, an install path alone is installed",
           "[antivirus][legs]") {

@@ -40,8 +40,8 @@
 #include <string_view>
 
 #ifndef _WIN32
-#include <filesystem>
-#include <sys/stat.h> // ::stat() (rung 1) — ClamAV database / XProtect bundle file time
+#include <cerrno>
+#include <sys/stat.h> // ::stat() (rung 1) — install paths, ClamAV database / XProtect bundle file time
 #endif
 
 #ifdef _WIN32
@@ -250,16 +250,17 @@ yuzu::antivirus::Host posix_host() {
     h.run = [](const std::vector<std::string>& argv, const yuzu::agent::SubprocessOptions& opts) {
         return yuzu::agent::run_bounded_subprocess(argv, opts);
     };
-    h.exists = [](const std::string& path) {
-        std::error_code ec;
-        return std::filesystem::exists(path, ec);
-    };
     // sink: no manifest row — in-process stat() (rung 1), not a spawn.
-    h.mtime = [](const std::string& path) -> std::optional<std::int64_t> {
+    h.probe_file = [](const std::string& path) {
+        yuzu::antivirus::FileStat f;
         struct stat st{};
-        if (::stat(path.c_str(), &st) != 0)
-            return std::nullopt;
-        return static_cast<std::int64_t>(st.st_mtime);
+        if (::stat(path.c_str(), &st) == 0) {
+            f.presence = yuzu::antivirus::Presence::present;
+            f.mtime = static_cast<std::int64_t>(st.st_mtime);
+        } else {
+            f.presence = yuzu::antivirus::presence_from_errno(errno);
+        }
+        return f;
     };
 #if defined(__linux__)
     h.pgrep = yuzu::agent::probe_tool_path({"/usr/bin/pgrep", "/bin/pgrep"});
