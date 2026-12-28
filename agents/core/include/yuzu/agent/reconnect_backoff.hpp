@@ -38,6 +38,12 @@
  *   - When previous_delay * 3 exceeds the cap, a draw above the cap becomes the cap
  *     itself, so the cap carries extra probability mass (this is the formula as decided).
  *
+ * A refusal can say when to come back (#10067): a gateway that sheds load answers Register
+ * UNAVAILABLE with the trailer kRetryAfterTrailer, in ms. The wait is then the longer of the
+ * agent's own delay and that time plus a random part (hinted_delay), never above the cap. The
+ * hint is not fed back into previous(): the agent's own delay keeps growing by its own
+ * draws, so one long hint does not make the waits after it long too.
+ *
  * NOT covered here, deliberately: the heartbeat-driven forced re-registration cooldown
  * (`forced_rereg_streak_`, #1894). It is a separate damper keyed on NOT_FOUND /
  * UNAUTHENTICATED heartbeats and is unchanged.
@@ -45,7 +51,11 @@
 
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <cstdint>
+#include <optional>
+#include <string_view>
+#include <system_error>
 
 namespace yuzu::agent {
 
@@ -96,6 +106,40 @@ public:
 private:
     int previous_ = kReconnectBaseSecs;
 };
+
+/// The trailer of a refused Register that says how long to stay away, in decimal ms. The
+/// gateway's name for it (yuzu_gw_retry_hint.erl).
+inline constexpr std::string_view kRetryAfterTrailer = "x-yuzu-retry-after-ms";
+
+/// The value of kRetryAfterTrailer in whole seconds, rounded up and at most the cap. Nothing for
+/// a value that is not a positive decimal number: the agent then waits as if no hint came.
+inline std::optional<int> parse_retry_after_secs(std::string_view value) noexcept {
+    std::uint64_t ms = 0;
+    const char* const end = value.data() + value.size();
+    const auto [ptr, ec] = std::from_chars(value.data(), end, ms);
+    if (ptr == end && ec == std::errc::result_out_of_range)
+        return kMaxReconnectDelaySecs;
+    if (ptr != end || ec != std::errc{} || ms == 0)
+        return std::nullopt;
+    constexpr std::uint64_t kCapMs = std::uint64_t{kMaxReconnectDelaySecs} * 1000;
+    return static_cast<int>((std::min(ms, kCapMs) + 999) / 1000);
+}
+
+/// The least spread of hinted_delay(): a gateway can give one hint to thousands of agents within a
+/// second, and the first own delay (1..3 s) spreads no less.
+inline constexpr int kMinHintSpreadSecs = 3;
+
+/// The wait after a refusal that asked for `hint_secs`: never shorter than the agent's own
+/// `own_delay` or than the hint, with a spread of up to a tenth (at least kMinHintSpreadSecs)
+/// above the hint so that agents given the same hint do not return together. Never above the cap,
+/// so a hint at the cap has no spread.
+/// `uniform_in` is as for ReconnectBackoff::next().
+template <class UniformIn>
+int hinted_delay(int own_delay, int hint_secs, UniformIn&& uniform_in) {
+    const int spread = std::max(kMinHintSpreadSecs, hint_secs / 10);
+    const int extra = std::clamp(static_cast<int>(uniform_in(0, spread)), 0, spread);
+    return std::min(std::max(own_delay, hint_secs + extra), kMaxReconnectDelaySecs);
+}
 
 /// Words that seed the agent's reconnect random engine, and whether they are the degraded
 /// kind.

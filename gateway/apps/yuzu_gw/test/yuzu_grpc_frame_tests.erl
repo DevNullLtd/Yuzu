@@ -241,3 +241,68 @@ trailers_test() ->
     ?assertEqual(#{<<"grpc-status">> => <<"0">>}, yuzu_grpc_frame:trailers(0, <<>>)),
     ?assertEqual(#{<<"grpc-status">> => <<"5">>, <<"grpc-message">> => <<"no%25">>},
                  yuzu_grpc_frame:trailers(5, <<"no%">>)).
+
+%% Extra fields go with an error status, never with OK, and never replace the
+%% status or its message.
+trailers_with_extra_fields_test() ->
+    Hint = #{<<"x-yuzu-retry-after-ms">> => <<"5000">>},
+    ?assertEqual(#{<<"grpc-status">> => <<"14">>, <<"grpc-message">> => <<"busy">>,
+                   <<"x-yuzu-retry-after-ms">> => <<"5000">>},
+                 yuzu_grpc_frame:trailers(14, <<"busy">>, Hint)),
+    ?assertEqual(#{<<"grpc-status">> => <<"14">>, <<"x-yuzu-retry-after-ms">> => <<"5000">>},
+                 yuzu_grpc_frame:trailers(14, <<>>, Hint)),
+    ?assertEqual(yuzu_grpc_frame:trailers(0, <<>>), yuzu_grpc_frame:trailers(0, <<>>, Hint)),
+    ?assertEqual(yuzu_grpc_frame:trailers(5, <<"x">>), yuzu_grpc_frame:trailers(5, <<"x">>, #{})),
+    %% trailers/3 is given what normalize_extra_trailers/1 returned, which
+    %% holds neither of these; if it ever did, the status still wins.
+    ?assertEqual(#{<<"grpc-status">> => <<"14">>, <<"grpc-message">> => <<"busy">>},
+                 yuzu_grpc_frame:trailers(14, <<"busy">>, #{<<"grpc-status">> => <<"0">>,
+                                                           <<"grpc-message">> => <<"fine">>})).
+
+normalize_extra_trailers_test_() ->
+    N = fun yuzu_grpc_frame:normalize_extra_trailers/1,
+    Kept = #{<<"x-yuzu-retry-after-ms">> => <<"5000">>, <<"x-a">> => <<>>,
+             <<"x-_1.b-c">> => <<"a ~">>},
+    Dropped = [{<<"grpc-status">>, <<"0">>}, {<<"grpc-message">>, <<"m">>},
+               {<<"grpc-encoding">>, <<"gzip">>}, {<<"grpc-previous-rpc-attempts">>, <<"1">>},
+               {<<"grpc-status-details-bin">>, <<"AA==">>}, {<<"x-thing-bin">>, <<"AA==">>},
+               %% No `grpc-' field at all, the retry design's pushback field
+               %% included: a gRPC client acts on that one itself.
+               {<<"grpc-retry-pushback-ms">>, <<"5000">>},
+               {<<"content-type">>, <<"text/plain">>}, {<<"content-length">>, <<"0">>},
+               {<<"te">>, <<"trailers">>}, {<<"connection">>, <<"close">>},
+               {<<"transfer-encoding">>, <<"chunked">>},
+               %% Fields the HTTP/2 library or a peer's parser gives a meaning
+               %% to: a binary set-cookie value is iterated as a list by the
+               %% library's serializer, the proxy fields fail a peer's parser.
+               {<<"set-cookie">>, <<"a=b">>}, {<<"cookie">>, <<"a=b">>},
+               {<<"proxy-authenticate">>, <<"x">>}, {<<"proxy-authorization">>, <<"x">>},
+               {<<"authorization">>, <<"x">>}, {<<"www-authenticate">>, <<"x">>},
+               {<<"location">>, <<"/">>}, {<<"retry-after">>, <<"5">>},
+               %% Not the handler's own prefix.
+               {<<"a">>, <<"v">>}, {<<"x">>, <<"v">>}, {<<"x_1">>, <<"v">>}, {<<"yuzu-x">>, <<"v">>},
+               %% A value must not start or end with a space.
+               {<<"x-lead">>, <<" v">>}, {<<"x-trail">>, <<"v ">>}, {<<"x-only">>, <<" ">>},
+               {<<":status">>, <<"500">>}, {<<"-x">>, <<"v">>}, {<<"">>, <<"v">>},
+               {<<"X-Upper">>, <<"v">>}, {<<"x space">>, <<"v">>}, {<<"x\r\ny">>, <<"v">>},
+               {<<"x-crlf">>, <<"a\r\nb">>}, {<<"x-nul">>, <<0>>}, {<<"x-high">>, <<200>>},
+               {<<"x-tab">>, <<"a\tb">>},
+               {<<"x-", (binary:copy(<<"n">>, 63))/binary>>, <<"v">>},
+               {<<"x-long">>, binary:copy(<<"v">>, 257)},
+               {x_atom, <<"v">>}, {<<"x-not-binary">>, 5}, {"x-list", <<"v">>}],
+    [?_assertEqual(Kept, N(Kept)),
+     ?_assertEqual(#{}, N(#{})),
+     ?_assertEqual(#{<<"x-n">> => binary:copy(<<"v">>, 256)},
+                   N(#{<<"x-n">> => binary:copy(<<"v">>, 256)})),
+     ?_assertEqual(#{<<"x-", (binary:copy(<<"n">>, 62))/binary>> => <<"v">>},
+                   N(#{<<"x-", (binary:copy(<<"n">>, 62))/binary>> => <<"v">>})),
+     %% Not a map, or more fields than the limit: none, whatever they are.
+     ?_assertEqual(#{}, N([{<<"x-a">>, <<"1">>}])),
+     ?_assertEqual(#{}, N(undefined)),
+     ?_assertEqual(8, map_size(N(maps:from_list([{<<"x-", (integer_to_binary(I))/binary>>, <<"v">>}
+                                                 || I <- lists:seq(1, 8)])))),
+     ?_assertEqual(#{}, N(maps:from_list([{<<"x-", (integer_to_binary(I))/binary>>, <<"v">>}
+                                          || I <- lists:seq(1, 9)])))
+     | [{lists:flatten(io_lib:format("~0p is left out", [K])),
+         ?_assertEqual(#{<<"x-ok">> => <<"1">>}, N(#{K => V, <<"x-ok">> => <<"1">>}))}
+        || {K, V} <- Dropped]].

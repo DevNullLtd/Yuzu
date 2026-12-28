@@ -747,6 +747,7 @@ CROSS = {
 
 
 @unittest.skipIf(os.name == "nt" or shutil.which("bash") is None, "needs a POSIX bash")
+@unittest.skipUnless(tivg.have_gnu_stat(), tivg.NO_GNU_STAT)
 class CrossAttempt(unittest.TestCase):
     def test_every_attempt_reaches_the_release_and_the_published_one_is_the_registrys(self):
         for label, (attempts, want_rc, want_pub) in CROSS.items():
@@ -809,6 +810,7 @@ def skip_bundle_tag(text, key="if: steps.gate.outcome == 'failure'"):
 
 
 @unittest.skipIf(os.name == "nt" or shutil.which("bash") is None, "needs a POSIX bash")
+@unittest.skipUnless(tivg.have_gnu_stat(), tivg.NO_GNU_STAT)
 class GreenBundleWithoutATag(unittest.TestCase):
     """#9727: the bundle job goes green but its latest attempt never moved the
     tag (a skipped Tag step here). The attach job must attach the record and
@@ -1431,4 +1433,7 @@ class JournalReader(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    sys.exit(0 if unittest.main(exit=False).result.wasSuccessful() else 1)
+    result = unittest.main(exit=False).result
+    for case, reason in result.skipped:  # name every skip, so an environment gap is never silent
+        print(f"SKIPPED {case.id()}: {reason}", file=sys.stderr)
+    sys.exit(0 if result.wasSuccessful() else 1)

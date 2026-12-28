@@ -1229,7 +1229,8 @@ namespace {
 // Agent ids of the rows an /agents response served, in served order.
 std::vector<std::string> served_agent_ids(const httplib::Response& res) {
     std::vector<std::string> ids;
-    for (const auto& row : nlohmann::json::parse(res.body)["data"])
+    auto range_src_1232 = nlohmann::json::parse(res.body);
+    for (const auto& row : range_src_1232["data"])
         ids.push_back(row["agent_id"].get<std::string>());
     return ids;
 }
