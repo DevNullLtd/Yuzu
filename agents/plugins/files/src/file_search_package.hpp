@@ -453,6 +453,8 @@ struct Work {
     counters.slices = 1;
 
     const auto table = b.read_mounts ? b.read_mounts("/") : std::nullopt;
+    if (!table && b.stop_requested && b.stop_requested()) // the reader ended on the stop flag: not a read fault
+        return conclude(Status::failed, fsr::to_token(fsr::Reason::cancelled));
     if (!table || table->malformed > 0)
         return conclude(Status::failed, fsr::to_token(fsr::Reason::mount_table_unreadable));
     const VolumePlan plan = build_plan(*table, "/", b.os);

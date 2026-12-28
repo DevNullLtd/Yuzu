@@ -791,7 +791,8 @@ if _gw_otp_bin != ''
   # EUnit runs as SHARDS (`gateway eunit shard A`, `... B`, `... C`), each a
   # deterministic share of the top-level apps/yuzu_gw/test modules
   # (`test_gateway.py ... eunit --shard K/N`; partition, and why the shards
-  # together run exactly what `rebar3 eunit --dir apps/yuzu_gw/test` does,
+  # together run the tests `rebar3 eunit --dir apps/yuzu_gw/test` runs, plus
+  # one prelude test per shard (#10979),
   # in scripts/gateway_eunit_shards.py, pinned by
   # tests/test_gateway_eunit_shards.py). One whole-suite run took 461s on
   # the Windows MSVC leg at 56f3e0df6 (85% of the wrapper's 540s deadline)

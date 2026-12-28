@@ -6,12 +6,17 @@
 // verdict rule, and per-rule oversize projection off a shared file snapshot.
 
 #include "guardian_rule_eval.hpp"
+#include "guardian_spark_bridge.hpp"
+#include "guaranteed_state.pb.h"
 
 #include <catch2/catch_test_macros.hpp>
 
 #include <chrono>
+#include <cstdint>
+#include <initializer_list>
 #include <limits>
 #include <string>
+#include <utility>
 
 using namespace yuzu::agent;
 
@@ -423,6 +428,108 @@ TEST_CASE("eval_service: stopped, running, stopped inside the window reports the
     REQUIRE(eval_service(a, read_known(ServiceRunState::Running), s, at_ms(10000)).status ==
             EvalStatus::Emit); // compliant edge
     const auto out = eval_service(a, read_known(ServiceRunState::Stopped), s, at_ms(20000));
+    REQUIRE(out.status == EvalStatus::Emit);
+    CHECK_FALSE(out.drift.compliant);
+}
+
+// ── Ruling 118: File default drift debounce == Registry default (72 s) ─────────────────────
+// The assertion comes from rule_assertion_from_rule on a rule with NO debounce param, so the
+// window is the production default, never a literal in this file.
+namespace {
+RuleAssertion default_assertion(const char* spark_type, const char* atype,
+                                std::initializer_list<std::pair<const char*, const char*>> params) {
+    yuzu::guardian::v1::GuaranteedStateRule r;
+    r.set_rule_id("r");
+    r.mutable_spark()->set_type(spark_type);
+    r.mutable_assertion()->set_type(atype);
+    for (const auto& [k, v] : params)
+        (*r.mutable_assertion()->mutable_params())[k] = v;
+    auto a = rule_assertion_from_rule(r);
+    REQUIRE(a.has_value());
+    return *a;
+}
+} // namespace
+
+TEST_CASE("File default debounce: a persistently drifted rule reports on EVERY sweep gap in "
+          "[480 s, 720 s], collapsed 0 (ruling 118)",
+          "[spark][eval][debounce]") {
+    const auto a = default_assertion("file-change", "file-exists", {});
+    const FileSnapshot gone{.exists = false};
+    for (const std::uint64_t gap_ms : {480'000ULL, 600'000ULL, 720'000ULL}) {
+        RuleEvalState s;
+        std::uint64_t t = 0;
+        for (int sweep = 0; sweep < 10; ++sweep, t += gap_ms) {
+            const auto out = eval_file(a, read_known(gone), s, at_ms(t));
+            INFO("gap_ms=" << gap_ms << " sweep=" << sweep);
+            REQUIRE(out.status == EvalStatus::Emit);
+            CHECK_FALSE(out.drift.compliant);
+            CHECK(out.drift.collapsed_count == 0);
+        }
+    }
+}
+
+TEST_CASE("Control: Registry default at its 48 s gap floor folds every second sweep, so the File "
+          "loop above can fold and does not pass vacuously (ruling 118)",
+          "[spark][eval][debounce]") {
+    const auto a = default_assertion("registry-change", "registry-value-equals",
+                                     {{"hive", "HKLM"}, {"key", "Software\\Yuzu"}});
+    REQUIRE(a.debounce_ms == 72'000);
+    RuleEvalState s;
+    const auto bad = read_known(RegistrySnapshot{.present = true, .value = "bad"});
+    constexpr std::uint64_t gap_ms = 48'000;
+    std::uint64_t t = 0;
+    for (int sweep = 0; sweep < 10; ++sweep, t += gap_ms) {
+        const auto out = eval_registry(a, bad, s, 0, at_ms(t));
+        INFO("sweep=" << sweep);
+        if (sweep % 2 == 0) {
+            REQUIRE(out.status == EvalStatus::Emit);
+            CHECK(out.drift.collapsed_count == (sweep == 0 ? 0u : 1u));
+        } else {
+            REQUIRE(out.status == EvalStatus::Silent);
+        }
+    }
+}
+
+TEST_CASE("File default debounce on the Event path: a second drift 30 s after an emit folds, "
+          "one at 73 s emits (ruling 118)",
+          "[spark][eval][debounce]") {
+    const auto a = default_assertion("file-change", "file-exists", {});
+    REQUIRE(a.debounce_ms == 72'000);
+    const FileSnapshot gone{.exists = false};
+    {
+        RuleEvalState s;
+        REQUIRE(eval_file(a, read_known(gone), s, at_ms(0)).status == EvalStatus::Emit);
+        REQUIRE(eval_file(a, read_known(gone), s, at_ms(30'000)).status == EvalStatus::Silent);
+    }
+    {
+        // The window is strict: 71'999 ms folds, exactly 72'000 ms emits.
+        RuleEvalState s;
+        REQUIRE(eval_file(a, read_known(gone), s, at_ms(0)).status == EvalStatus::Emit);
+        REQUIRE(eval_file(a, read_known(gone), s, at_ms(71'999)).status == EvalStatus::Silent);
+        const auto out = eval_file(a, read_known(gone), s, at_ms(72'000));
+        REQUIRE(out.status == EvalStatus::Emit);
+        CHECK(out.drift.collapsed_count == 1);
+    }
+    {
+        RuleEvalState s;
+        REQUIRE(eval_file(a, read_known(gone), s, at_ms(0)).status == EvalStatus::Emit);
+        const auto out = eval_file(a, read_known(gone), s, at_ms(73'000));
+        REQUIRE(out.status == EvalStatus::Emit);
+        CHECK_FALSE(out.drift.compliant);
+    }
+}
+
+TEST_CASE("File default debounce: drift, compliant edge 10 s later, drift 20 s later still emits "
+          "(#10545 unchanged)",
+          "[spark][eval][debounce]") {
+    const auto a = default_assertion("file-change", "file-exists", {});
+    RuleEvalState s;
+    REQUIRE(eval_file(a, read_known(FileSnapshot{.exists = false}), s, at_ms(0)).status ==
+            EvalStatus::Emit);
+    const auto edge = eval_file(a, read_known(FileSnapshot{.exists = true}), s, at_ms(10'000));
+    REQUIRE(edge.status == EvalStatus::Emit);
+    CHECK(edge.drift.compliant);
+    const auto out = eval_file(a, read_known(FileSnapshot{.exists = false}), s, at_ms(20'000));
     REQUIRE(out.status == EvalStatus::Emit);
     CHECK_FALSE(out.drift.compliant);
 }

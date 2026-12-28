@@ -303,6 +303,10 @@ inline constexpr TwinRow kExpectedTwins[] = {
     {"set_runtime_config", "Infrastructure", "Write", false},
     // DEX score policy (#6087): twins of GET/PUT/DELETE /api/v1/dex/score-policy. reset is the
     // distinct operation Infrastructure:Delete so the supervised tier's approval rule applies.
+    // Guardian Baseline create / update: twins of POST /api/v1/guaranteed-state/baselines and PUT
+    // /api/v1/guaranteed-state/baselines/{baseline_id}, both gated GuaranteedState:Write.
+    {"create_guardian_baseline", "GuaranteedState", "Write", false},
+    {"update_guardian_baseline", "GuaranteedState", "Write", false},
     {"get_dex_score_policy", "GuaranteedState", "Read", true},
     {"set_dex_score_policy", "Infrastructure", "Write", false},
     {"reset_dex_score_policy", "Infrastructure", "Delete", false},

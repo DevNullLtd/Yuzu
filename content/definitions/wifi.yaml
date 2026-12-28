@@ -14,7 +14,7 @@ kind: InstructionDefinition
 metadata:
   id: device.wifi.list_networks
   displayName: List WiFi Networks
-  version: 1.1.0
+  version: 1.2.0
   description: >
     Scans for visible WiFi networks and reports each network's SSID,
     signal (0-100 quality/percent on Windows and Linux; RSSI in dBm on
@@ -41,11 +41,15 @@ spec:
     properties: {}
 
   result:
+    # Read by the server (docs/yaml-dsl-spec.md, spec.result): a device whose answer is partial and
+    # satisfies no result-set column matcher on a declared column is counted in the set's
+    # agents_failed. A read that did not complete is not a clean non-match.
+    partialWhenConstrained: true
     columns:
       - name: ssid
         type: string
         description: >-
-          The network's SSID, or a sentinel discriminator (info/error/ scan_output) when the row is a status line rather than an access point. Values: SSID text, <hidden> (empty SSID), <hex:...> (Linux D-Bus non-UTF-8 SSID), or info/error/scan_output.
+          The network's SSID, or a sentinel discriminator (info/error/ scan_output) when the row is a status line rather than an access point. Values: SSID text, <hidden> (empty SSID), <hex:...> (Windows and Linux D-Bus, an SSID that is not printable UTF-8), or info/error/scan_output.
         example: "info"
         platforms: [windows, linux, darwin]
       - name: signal
@@ -98,13 +102,15 @@ kind: InstructionDefinition
 metadata:
   id: device.wifi.connected
   displayName: Current WiFi Connection
-  version: 1.1.0
+  version: 1.2.0
   description: >
     Reports information about the currently connected WiFi network,
     including SSID, signal (same per-OS units as list_networks:
     0-100 quality/percent on Windows and Linux, RSSI in dBm on
-    macOS), security type, BSSID, and the wireless interface name
-    (Linux/Windows) or channel number (macOS). On Windows uses
+    macOS), security type, BSSID, the wireless interface name
+    (Linux/Windows) or channel number (macOS), the 802.11 channel
+    number (all three platforms; "-" when the read gave none) and the
+    noise floor in dBm (macOS only; "-" elsewhere). On Windows uses
     WlanQueryInterface, on Linux reads NetworkManager over D-Bus and
     falls back to nmcli then iwconfig, on macOS uses CoreWLAN (macOS
     14+ withholds SSID/BSSID behind Location Services, reported as
@@ -126,11 +132,22 @@ spec:
     properties: {}
 
   result:
+    # Read by the server (docs/yaml-dsl-spec.md, spec.result): a device whose answer is partial and
+    # satisfies no result-set column matcher on a declared column is counted in the set's
+    # agents_failed. A read that did not complete is not a clean non-match.
+    partialWhenConstrained: true
     columns:
+      - name: row_kind
+        type: string
+        discriminator: true
+        values: [connected]
+        description: 'Field 0 of every row: the literal connected.'
+        example: "connected"
+        platforms: [windows, linux, darwin]
       - name: ssid
         type: string
         description: >-
-          The connected network's SSID; sentinel none/unknown when disconnected or undetermined; <ssid-withheld> on macOS when Location Services blocks the read on an otherwise-live association; <hex:...> on the Linux D-Bus leg for a non-UTF-8 SSID. Values: SSID text, none, unknown, <ssid-withheld>, or <hex:...>.
+          The connected network's SSID; sentinel none/unknown when disconnected or undetermined; <ssid-withheld> on macOS when Location Services blocks the read on an otherwise-live association; <hex:...> on Windows and the Linux D-Bus leg for an SSID that is not printable UTF-8. Values: SSID text, none, unknown, <hidden> (empty SSID), <ssid-withheld>, or <hex:...>.
         example: "none"
         platforms: [windows, linux, darwin]
       - name: signal
@@ -157,6 +174,18 @@ spec:
           Wireless interface name on Linux/Windows (e.g. wlan0, an adapter description); 802.11 channel number on macOS; none when undetermined. Values: interface name string, channel number, or none.
         example: "none"
         platforms: [windows, linux, darwin]
+      - name: channel
+        type: string
+        description: >-
+          The 802.11 channel number of the connected access point: from WlanQueryInterface on Windows, from the access point frequency on the Linux D-Bus leg and the nmcli CHAN field on the nmcli leg, and from CoreWLAN on macOS; - when the read gave none (the iwconfig leg never carries one, and a failed or zero Windows channel read is -). Values: channel number, or -.
+        example: "36"
+        platforms: [windows, linux, darwin]
+      - name: noise_dbm
+        type: string
+        description: >-
+          Noise floor in dBm from CoreWLAN on macOS, shown only when negative; - on Windows and Linux, which read none, and on macOS when the read gave none. Values: negative integer, or -.
+        example: "-92"
+        platforms: [darwin]
 
   readablePayload: "Get current WiFi connection info"
 
