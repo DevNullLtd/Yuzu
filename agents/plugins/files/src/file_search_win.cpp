@@ -260,8 +260,8 @@ BlockedQueries g_blocked_queries;
 
 } // namespace
 
-/// The mount table of a Windows search. A named root: the ONE entry of the volume that holds it; a timeout or a
-/// refused worker reads as an unreadable table. The all-volumes root: an entry per volume of the host, from one
+/// The mount table of a Windows search. A named root: the ONE entry of the volume that holds it; a timeout, a
+/// refused worker and a set stop flag read as an unreadable table (win_rules::named_root_mount_table). The all-volumes root: an entry per volume of the host, from one
 /// bounded listing and one bounded query per volume, all inside kVolumeDiscoveryDeadline (win_rules).
 std::optional<yuzu::shared::MountTable> os_read_mounts(const std::string& root, const std::function<bool()>& stop,
                                                        bool depth_limited) {
@@ -277,16 +277,12 @@ std::optional<yuzu::shared::MountTable> os_read_mounts(const std::string& root, 
             },
             kVolumeQueryDeadline, &wr::Clock::now, until, stop);
     }
-    const auto label = wr::split_label(root);
-    if (!label)
-        return std::nullopt;
-    const wr::Asked asked =
-        ask_volume(label->volume, kVolumeQueryDeadline, label->components.empty(), depth_limited);
-    if (asked.status != wr::AskStatus::answered)
-        return std::nullopt;
-    yuzu::shared::MountTable table;
-    table.entries.push_back(wr::mount_entry_of(label->volume, asked.facts));
-    return table;
+    return wr::named_root_mount_table(
+        root,
+        [depth_limited](const wr::Label& label) {
+            return ask_volume(label.volume, kVolumeQueryDeadline, label.components.empty(), depth_limited);
+        },
+        stop);
 }
 
 // ---- the leg of one unit ----

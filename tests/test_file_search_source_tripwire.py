@@ -306,11 +306,16 @@ SRC_REQUIRED: list[tuple[str, str, str, str]] = [
     ("posix-mount-read-stop", POSIX_CPP,
      "auto table = fsw::read_mount_table(keep_for(root), fsw::kMaxKeptMounts, stop);",
      "the Linux mount read is given the stop flag, which it asks before every read of the table"),
+    ("win-named-root-stop", WIN_CPP,
+     "return wr::named_root_mount_table(root, [depth_limited](const wr::Label& label) {\n"
+     "return ask_volume(label.volume, kVolumeQueryDeadline, label.components.empty(), depth_limited);\n}, stop);",
+     "the Windows named-root mount read is the rule that asks the stop flag before and after the volume query"),
 ]
 
 # (id, a part of the real source, what replaces it): the form a required statement exists to rule out.
 SRC_SWAPS: list[tuple[str, str, str]] = [
     ("posix-mount-read-stop", "fsw::kMaxKeptMounts, stop);", "fsw::kMaxKeptMounts);"),
+    ("win-named-root-stop", "depth_limited);\n}, stop);", "depth_limited);\n}, [] { return false; });"),
 ]
 
 
@@ -596,7 +601,7 @@ def selftest() -> int:
     src, srv, agents, binding = load_sources(), load_server(), load_agents(), load_binding()
     base = problems(src, srv, agents, binding)
     expect(base == [], "the real tree must pass the gate: " + "; ".join(m for _, m in base))
-    expect(len(SRC_FORBIDDEN) >= 16 and len(SRC_REQUIRED) >= 14, "the rule lists must not shrink silently")
+    expect(len(SRC_FORBIDDEN) >= 16 and len(SRC_REQUIRED) >= 15, "the rule lists must not shrink silently")
 
     def src_ids(extra_path: str, spelling: str, replace: dict[str, str] | None = None) -> set[str]:
         texts = dict(src, **(replace or {}))
