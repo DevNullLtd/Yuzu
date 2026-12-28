@@ -2622,7 +2622,7 @@ TEST_CASE("hardware_ci_scalars_json: derived cells leave every section verdict u
 
 TEST_CASE("hardware_row_json: a list row carries none of the derived keys",
           "[hardware][model][json][derived]") {
-    const auto j = hardware_row_json(make_row("a1"));
+    const auto j = hardware_row_json(make_row("a1"), 0);
     for (const char* k : kDerivedKeys) {
         INFO(k);
         CHECK_FALSE(j.contains(k));

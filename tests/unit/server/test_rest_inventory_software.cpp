@@ -405,7 +405,7 @@ TEST_CASE("REST hardware: the 200/202 bodies are typed in the OpenAPI spec and m
     };
 
     // List row.
-    const auto row = keys_of(hardware_row_json(InventoryDeviceRow{}));
+    const auto row = keys_of(hardware_row_json(InventoryDeviceRow{}, 0));
     REQUIRE(schemas.contains("HardwareListRow"));
     CHECK(keys_of(schemas["HardwareListRow"]["properties"]) == row);
     CHECK(required_of(schemas["HardwareListRow"]) == row);
