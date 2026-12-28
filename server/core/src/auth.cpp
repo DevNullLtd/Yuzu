@@ -3266,8 +3266,11 @@ std::string AuthManager::create_oidc_session(const std::string& display_name,
                                              const std::string& iss,
                                              const std::vector<std::string>& groups,
                                              const std::string& admin_group_id,
-                                             std::chrono::system_clock::time_point mfa_verified_at) {
+                                             std::chrono::system_clock::time_point mfa_verified_at,
+                                             std::string* resolved_admin_group) {
     Role role = resolve_role_from_groups(groups, admin_group_id);
+    if (resolved_admin_group)
+        *resolved_admin_group = role == Role::admin ? admin_group_id : std::string{};
 
     // #1837 — the STABLE authorization principal is `iss` + `sub`, never a
     // display name. `sub` is only guaranteed unique per-issuer (RFC 7519),
@@ -3314,7 +3317,8 @@ SsoProvisionOutcome AuthManager::provision_sso_identity(const std::string& princ
                                                         const std::string& iss,
                                                         const std::string& sub,
                                                         const std::string& display_name,
-                                                        const std::string& idp_admin_group) {
+                                                        const std::string& idp_admin_group,
+                                                        SsoAdminFactChange* fact_change) {
     if (!auth_db_) {
         // Legacy config-file-only deployment: no durable store to provision into. Not an
         // error: elevation is unreachable for this deployment mode regardless (POST
@@ -3341,6 +3345,8 @@ SsoProvisionOutcome AuthManager::provision_sso_identity(const std::string& princ
         return SsoProvisionOutcome::kWriteFailed;
     }
     count_fact(idp_admin_group.empty() ? "cleared" : "asserted");
+    if (fact_change)
+        *fact_change = std::move(*result);
     // governance round (sec-LOW/UP-5) — observable IdP-provisioning volume.
     // Every successful login re-runs this upsert (it is also the re-login
     // refresh path, not just first-provision), so a sustained spike is a

@@ -2456,6 +2456,7 @@ if build_server
       'unit/server/test_service_minter_authority.cpp', # a service-scoped token's minting account: active and holding the pair (pure + [pg][authz])
       'unit/server/test_exec_visible_facts.cpp', # the reads behind a session's Execution:Execute visible set ([pg][authz])
       'unit/server/test_token_lifetime_policy.cpp', # pure lineage-lifetime decision code
+      'unit/server/test_token_admin_eligibility.cpp', # pure: which tokens may carry SSO administrator authority
       'unit/server/test_rotation_sweep_naming.cpp', # P2 #11: sweep-driver metric/audit family discrimination by principal_kind
       'unit/server/test_rotation_warn_dedup.cpp', # P2 #11: successor-unused log/count/audit cadence (audit is once per state, never per tick)
       'unit/server/test_engine_principal_store.cpp',
@@ -2478,6 +2479,8 @@ if build_server
       'unit/server/test_access_review_model.cpp',
       'unit/server/test_access_review_store.cpp',
       'unit/server/test_access_review_grant_owner.cpp',
+      'unit/server/test_rbac_admin_authority_owner_read.cpp', # SSO principal admin authority owner read ([pg][auth_db])
+      'unit/server/test_token_admin_authority.cpp', # synthesis: an SSO administrator's token is admin ([pg])
       'unit/server/test_session_store.cpp',
       'unit/server/test_session_dbclock.cpp',
       'unit/server/test_auth_session_store.cpp',
@@ -2646,6 +2649,7 @@ if build_server
       'unit/server/test_guardian_reconcile_budget.cpp', # #5513: reconcile admission budget (leaky bucket)
       'unit/server/test_guardian_reconcile_gate.cpp', # #5513: reconcile claim map + admit-before-claim ordering
       'unit/server/test_server_guardian_reconcile_options.cpp', # #5513: reconcile budget flags: names, defaults, env, validation
+      'unit/server/test_server_token_authority_options.cpp', # --sso-admin-token-max-lifetime-days: name, default, env, range
       'unit/server/test_guardian_generation_cache.cpp', # #5513: TTL-cached policy-generation read
       'unit/server/test_guardian_rule_bundle.cpp', # #5513: per-generation rule-bundle memo
       'unit/server/test_guardian_reconcile_flow.cpp', # #5513: the heartbeat reconcile control flow (GuardianReconcileFlow::run)
@@ -7553,6 +7557,22 @@ test('token issuance tripwire selftest',
   # One scan of the tree plus a re-scan of just the pinned files per mutation: about 25 seconds on
   # an idle machine. It keeps the same generous bound as the owner-key selftest for a loaded runner.
   timeout: 300,
+)
+
+# SSO administrator token authority (#5182): one call site for each of the two added reads, one
+# eligibility predicate, one setting wired and asserted. Best-effort lexical tripwire with an
+# in-memory mutation selftest (--selftest).
+test('token admin authority tripwire',
+  _python3_test,
+  args: [files('test_token_admin_authority_tripwire.py')],
+  suite: 'docs',
+  timeout: 60,
+)
+test('token admin authority tripwire selftest',
+  _python3_test,
+  args: [files('test_token_admin_authority_tripwire.py'), '--selftest'],
+  suite: 'docs',
+  timeout: 120,
 )
 
 # yuzu_fleet_plugin_init_failed label catalogue: the one production set_known_plugins(...) line must

@@ -10291,6 +10291,39 @@ groups:
             unchecked. Check /readyz and the SCIM schema, then pool exhaustion on this server.
             Callers retry; rotation and bearer-only automation resume once the check can decide.
           runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/metrics.md#api-token-issuance-hardening-metrics"
+  - name: yuzu-token-admin-authority
+    # An API token of a single sign-on user acts as administrator only when two reads answer: the
+    # owner's grant and group record, then the token's own row. When either cannot be answered
+    # the request is served with role user (so an admin-only call answers 403, not 503) and
+    # yuzu_auth_token_admin_authority_total is incremented with result unavailable or
+    # token_unavailable. Integrations that depend on the token then fail on a fault that does not
+    # otherwise name itself.
+    #
+    # The rule has the shape of YuzuTokenIssuanceGateUnavailable: the 5 minute increase must stay
+    # above zero for 10 minutes, so one failed read or a short burst never pages.
+    #
+    # Known blind spots: nothing is counted while no such token is in use, nor when the earlier
+    # account role read fails (the two reads are then skipped); a stream recheck is not counted;
+    # the count is per replica.
+    rules:
+      - alert: YuzuTokenAdminAuthorityUnavailable
+        expr: |
+          sum by (instance) (
+            increase(yuzu_auth_token_admin_authority_total{result=~"unavailable|token_unavailable"}[5m])
+          ) > 0
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "SSO administrators' API tokens are being treated as ordinary users"
+          description: >-
+            yuzu_auth_token_admin_authority_total{result="unavailable" or "token_unavailable"}
+            has been increasing on {{ $labels.instance }} for 10 minutes: a database read needed
+            to give an SSO administrator's API token its authority could not be answered, so the
+            token acts as a user and admin-only calls answer 403. Nothing was granted
+            unchecked. Check the auth database, the RBAC and API token schemas and pool
+            exhaustion on this server. The next request after recovery is decided normally.
+          runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/ops-runbooks/auth-db-recovery.md#sso-administrator-api-tokens-answered-403"
   - name: yuzu-metrics-scrape
     # /metrics requires authentication from every peer unless the server runs with
     # --metrics-no-auth or the opt-in --metrics-trust-loopback. A scrape job that sends no

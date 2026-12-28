@@ -2412,8 +2412,9 @@ left alone) and no cookie is set.
    sections above. One principal refused every time while others sign in points to that principal's own row
    rather than an outage; keep the audit rows for that principal and its
    `auth.users` row as they are and escalate with them. A refusal can also be a lock wait: the write waits at
-   most 2 seconds for the principal's `auth.users` row, so a long transaction holding that row (a deactivation or
-   role change in progress) refuses that principal's sign-in until it ends. To tell the two apart, read the server
+   most 2 seconds for each of two locks, one that serialises the principal's sign-ins and then the principal's
+   `auth.users` row, so a long transaction holding that row (a deactivation or role change in progress) refuses that
+   principal's sign-in until it ends. To tell the two apart, read the server
    log line `upsert_sso_identity failed for '<principal>' (sqlstate <code|none>)`. `55P03` means the 2 second row
    wait expired (the Postgres server log then says `canceling statement due to lock timeout`): another transaction
    holds that principal's `auth.users` row, so find the holder in `pg_stat_activity` and `pg_locks`; the refusal
@@ -2424,6 +2425,28 @@ left alone) and no cookie is set.
 only needs to sign in again. The alert clears once no refusal has occurred for 10 minutes.
 
 **SAML sign-ins.** A SAML sign-in writes the principal's `auth.users` row before the session is minted, and the same failure refuses it: no session is created, and the browser lands on `/login?error=saml`. The server log carries `SAML callback refused before a session was minted: the identity row for '<principal>' could not be written`. The audit row is `auth.saml_login_failed` with `detail=reason=identity_fact_write_failed`, and the metric is `yuzu_auth_saml_login_total{result="error"}`. `YuzuOidcSignInAuthStoreWriteFailed` watches only the OIDC counter `yuzu_auth_sso_admin_fact_write_total` and does not fire for SAML, so watch the SAML counter or the audit row. Triage and recovery are as above. A principal id the account store cannot hold (a NameID with a space, `=`, `;`, a backslash, a quote or a backtick, or a principal over 255 bytes) is not refused: it gets no row and signs in.
+
+## SSO administrator API tokens answered 403
+
+**Symptom.** Automation using an API token owned by a single sign-on administrator gets `403` on admin-only calls,
+while the same person's dashboard session works. The alert `YuzuTokenAdminAuthorityUnavailable` may be firing.
+
+**What it is.** Such a token acts as administrator only when the server can read the owner's `Administrator` grant
+and recorded administrator group, and then the token's own row, at the time of the request. A read that cannot be
+answered serves the request with role `user`, which admin-only routes refuse with `403` rather than `503`. Nothing
+is cached, so the next request after the database recovers is decided normally.
+
+**Where to look.** `yuzu_auth_token_admin_authority_total` in `/metrics`, by `result`:
+
+- `unavailable` or `token_unavailable` rising: a database fault. The server log carries `SSO administrator token
+  authority: the grant read could not be answered` or `... the token row read ...` (at most one line a minute for
+  each). Check that the database is reachable and the connection pool is not exhausted (see
+  [Postgres substrate unreachable](#postgres-substrate-unreachable)).
+- Any other value rising: a definitive answer, not a fault. The meaning of each is in
+  [the metrics reference](../user-manual/metrics.md). `no_group_fact` clears when the owner signs in again through
+  OIDC with the configured administrator group.
+
+**Recovery.** There is no data to repair. Do not edit `auth.users` to restore a token's authority.
 
 ## The last-Administrator guard counts a departed SSO administrator
 

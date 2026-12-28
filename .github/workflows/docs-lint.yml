@@ -408,6 +408,14 @@ jobs:
       - name: OIDC administrator-group fact write seam (#5182)
         run: python3 -I tests/test_idp_admin_fact_write_seam.py
 
+      # #5182: one call site for each read that gives an SSO administrator's API token its
+      # authority, one eligibility predicate, one setting wired and boot-asserted. Best-effort
+      # lexical, with a mutation self-test. Also registered in tests/meson.build.
+      - name: SSO administrator token authority tripwire (#5182)
+        run: |
+          python3 -I tests/test_token_admin_authority_tripwire.py
+          python3 -I tests/test_token_admin_authority_tripwire.py --selftest
+
       # #7223: the durable-session account gate keeps its wiring shape (one soft-delete literal,
       # the owner's session generation bump, the mode ternary, the gate position, the cache
       # epoch guard and increment). Also registered in tests/meson.build for local

@@ -476,6 +476,9 @@ describe itself; the MCP twin `get_me` refuses service-scoped tokens (a document
 }
 ```
 
+An eligible API token of an OpenID Connect administrator reads `role` `admin` (see
+[Tokens minted by an SSO administrator](authentication.md#tokens-minted-by-an-sso-administrator)).
+
 While a just-in-time elevation is active, `effective_role` is `admin`, `elevated` is `true`,
 `elevated_until` (ISO-8601 UTC) is added and `can_access_settings` is `true` for a local session.
 
@@ -1664,6 +1667,7 @@ The `expires_at` above is a placeholder epoch: with `mcp_tier` set it must be in
 | `expires_at` is not a JSON integer (`"7"`, `5.5`, `1e3`, `true`, `null`, `18446744073709551615`) | `400`: `expires_at must be a JSON integer (unix epoch seconds)` |
 | `expires_at` is negative, or a positive epoch that is not in the future | `400`: `expires_at must be 0 (never expires) or a unix epoch second in the future` |
 | Issuance refused: the calling token has been revoked or has expired, the calling token is not the caller's own, the session type is not recognised, or the caller is an SSO account whose SCIM resource is deactivated or no longer exists | `403`: `token issuance refused; if this persists, ask your administrator to confirm your account and the calling token are active` (one message for every cause); audited as `api_token.create` with outcome `denied` and `detail=issuance_refused` |
+| The calling token may not carry SSO administrator authority (tiered, scoped, or longer-lived than `--sso-admin-token-max-lifetime-days`) and the requested token could | `403`: `token issuance refused: this API token cannot create a token that can carry administrator authority; create it from a signed-in dashboard session`; audited `denied` with `detail=bearer_not_admin_eligible`. See [Tokens minted by an SSO administrator](authentication.md#tokens-minted-by-an-sso-administrator) |
 | The issuance check or the store write could not complete (database, lock or SCIM read failure) | `503` with `Retry-After: 2`, `retry_after_ms: 2000` in the body and a fixed message (no database detail): retry; audited as `api_token.create` with outcome `failure` and `detail=store_unavailable` |
 | The database rejected the insert with a permanent SQLSTATE (class 22, 23 or 42: a data, integrity or schema fault) | `500` with a fixed message (`token store rejected the request`), no `Retry-After` and no `retry_after_ms`: do not retry, an operator must repair the store; audited as `api_token.create` with outcome `failure` and `detail=store_rejected` |
 | A store-side validation error the checks above did not catch | `400` with the store's message; not audited |

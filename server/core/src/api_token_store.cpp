@@ -874,6 +874,11 @@ void ApiTokenStore::set_issuance_gate(IssuanceGateFn fn) {
     issuance_gate_ = std::move(fn);
 }
 
+void ApiTokenStore::set_sso_admin_token_policy(TokenAdminPolicy policy) {
+    sso_admin_token_policy_ = policy;
+    sso_admin_token_policy_wired_ = true;
+}
+
 std::optional<std::string> ApiTokenStore::run_issuance_gate(const std::string& principal_id) {
     if (!issuance_gate_)
         return std::nullopt; // unwired = admit; server.cpp asserts the wiring at boot
@@ -1045,6 +1050,21 @@ ApiTokenStore::create_token_impl(const IssuanceCaller& caller, const std::string
         std::optional<ApiToken> caller_row;
         if (auto refusal = recheck_bearer_caller(conn, caller, principal_id, now, caller_row)) {
             error_msg = *refusal;
+            return false;
+        }
+        // A bearer may not create a token of a higher class than its own: one that may carry
+        // administrator authority needs a caller that may too. Judged on the caller's row as
+        // just read under the lock, so no further read is made here.
+        if (caller_row &&
+            token_admin_eligibility(principal_kind, principal_id, scope_service, mcp_tier, now,
+                                    expires_at,
+                                    sso_admin_token_policy_) == TokenAdminEligibility::kEligible &&
+            token_admin_eligibility(caller_row->principal_kind, caller_row->principal_id,
+                                    caller_row->scope_service, caller_row->mcp_tier,
+                                    caller_row->lifetime_origin(), caller_row->expires_at,
+                                    sso_admin_token_policy_) != TokenAdminEligibility::kEligible) {
+            issuance_bearer_admin_ineligible_.fetch_add(1, std::memory_order_relaxed);
+            error_msg = kIssuanceBearerIneligibleMsg;
             return false;
         }
         pg::PgResult res = pg::exec_params(
@@ -1274,6 +1294,27 @@ ApiTokenStore::CheckedToken ApiTokenStore::validate_token_checked(const std::str
         }
     }
     return {TokenCheck::kValid, std::move(t)};
+}
+
+ApiTokenStore::AuthoritativeRow
+ApiTokenStore::token_row_authoritative(const std::string& token_id) {
+    using State = AuthoritativeRow::State;
+    if (token_id.empty())
+        return {State::kNotLive, std::nullopt};
+    if (!open_)
+        return {State::kUnavailable, std::nullopt};
+
+    auto lease = pool_.try_acquire_for(kReadTimeout);
+    if (!lease)
+        return {State::kUnavailable, std::nullopt};
+
+    auto lookup = read_token_by_id_on_conn(lease.get(), token_id);
+    if (!lookup.ok)
+        return {State::kUnavailable, std::nullopt};
+    if (!lookup.token || lookup.token->revoked ||
+        (lookup.token->expires_at > 0 && now_epoch() > lookup.token->expires_at))
+        return {State::kNotLive, std::nullopt};
+    return {State::kLive, std::move(lookup.token)};
 }
 
 void ApiTokenStore::invalidate_cache(const std::string& token_hash) {
@@ -2539,6 +2580,9 @@ ApiTokenStore::rotate_token_impl(const IssuanceCaller& caller,
         // bearer a credential that reads as short-lived. Tiered / service-scoped successors are
         // exempt (their authority is capped by the tier). Placed ahead of the arm split so the
         // re-serve arm is covered. Folded into the no-such-token wording (no oracle).
+        // It is also why rotation needs no administrator-eligibility check of its own, unlike
+        // create: with the tier guard above, a bearer cannot obtain an eligible successor it
+        // could not have held itself.
         if (caller_row && caller_row->token_id != predecessor.token_id &&
             predecessor.mcp_tier.empty() && predecessor.scope_service.empty()) {
             const auto caller_life = token_lifetime::lineage_lifetime(caller_row->lifetime_origin(),

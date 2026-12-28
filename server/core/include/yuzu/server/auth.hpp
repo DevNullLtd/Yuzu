@@ -804,6 +804,14 @@ enum class SsoProvisionOutcome : std::uint8_t {
     kWriteFailed,      ///< any other store failure (pool, SQL, embedded NUL)
 };
 
+/// What one SSO sign-in's write did to the account's administrator-group record (#5182): the
+/// recorded group before and after, empty when nothing is recorded. Equal values are not a
+/// transition (a re-assertion of the same group only refreshes the time).
+struct SsoAdminFactChange {
+    std::string previous_group;
+    std::string stored_group;
+};
+
 /// Outcome of `AuthManager::update_role_checked` (#4966), the demotion twin of `RemoveUserOutcome`.
 enum class UpdateRoleOutcome : std::uint8_t {
     Updated,                  ///< the role now equals the requested one (written, or already so)
@@ -1602,11 +1610,14 @@ public:
     /// specific SSO audit row's `display=`/`email=` detail field instead (see
     /// /auth/callback's `audit_log_for_principal` calls). A durable directory
     /// is tracked in #1852.
+    /// `resolved_admin_group`, when non-null, receives the group this session was minted
+    /// `admin` through, or empty for `user`: the one admin decision of the sign-in (#5182).
     std::string create_oidc_session(const std::string& display_name, const std::string& email,
                                     const std::string& oidc_sub, const std::string& iss,
                                     const std::vector<std::string>& groups = {},
                                     const std::string& admin_group_id = {},
-                                    std::chrono::system_clock::time_point mfa_verified_at = {});
+                                    std::chrono::system_clock::time_point mfa_verified_at = {},
+                                    std::string* resolved_admin_group = nullptr);
 
     /// Create an ephemeral session for a verified SAML assertion's NameID.
     /// Role: admin if `groups` contains `admin_group` (exact match), user
@@ -1658,9 +1669,12 @@ public:
     ///
     /// `idp_admin_group` is the administrator group the sign-in resolved admin
     /// through, or empty when it resolved `user` for any reason. The caller
-    /// derives it from the SAME decision the session was minted with, never a
-    /// second one. A non-empty value is recorded with the database clock, an
-    /// empty one clears the record (see `AuthDB::upsert_sso_identity`).
+    /// passes what `create_oidc_session` reported in `resolved_admin_group`,
+    /// never a second derivation. A non-empty value is recorded with the
+    /// database clock, an empty one clears the record; an inactive row, or one
+    /// written by a newer sign-in, does not take an assertion (see
+    /// `AuthDB::upsert_sso_identity`). `fact_change`, when non-null, is filled on
+    /// a successful durable write, for the caller's transition audit row.
     ///
     /// Outcome: `kOk` (written, or no durable store), `kInvalidPrincipal` (the
     /// store refused the id shape: no row can exist, the sign-in proceeds) or
@@ -1669,11 +1683,11 @@ public:
     /// sign-in whose write failed would leave an earlier administrator record
     /// in place). This method is OIDC only; a SAML sign-in writes its row through
     /// `provision_saml_identity` below.
-    [[nodiscard]] SsoProvisionOutcome provision_sso_identity(const std::string& principal,
-                                                             const std::string& iss,
-                                                             const std::string& sub,
-                                                             const std::string& display_name,
-                                                             const std::string& idp_admin_group);
+    [[nodiscard]] SsoProvisionOutcome
+    provision_sso_identity(const std::string& principal, const std::string& iss,
+                           const std::string& sub, const std::string& display_name,
+                           const std::string& idp_admin_group,
+                           SsoAdminFactChange* fact_change = nullptr);
 
     /// The SAML twin: write (or refresh) the durable `users` row of a SAML-authenticated
     /// principal, so the row an account's state is read from exists for every SSO identity (the

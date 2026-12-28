@@ -6417,6 +6417,7 @@ void SettingsRoutes::register_routes(
             const bool refused = cls == detail::EngineStoreErrorClass::IssuanceRefused;
             const bool retryable = cls == detail::EngineStoreErrorClass::Transient;
             const bool rejected = cls == detail::EngineStoreErrorClass::PermanentStoreFault;
+            const bool ineligible = result.error() == kIssuanceBearerIneligibleMsg;
             bool audit_emitted = true;
             if (audit_store_ && (refused || retryable || rejected)) { // 400s are not audited
                 try {
@@ -6426,7 +6427,8 @@ void SettingsRoutes::register_routes(
                          .action = "api_token.create",
                          .target_type = "ApiToken",
                          .target_id = name,
-                         .detail = refused    ? "issuance_refused"
+                         .detail = ineligible ? kAuditDetailBearerNotAdminEligible
+                                   : refused  ? "issuance_refused"
                                    : rejected ? "store_rejected"
                                               : "store_unavailable",
                          .source_ip = req.remote_addr,
@@ -6444,13 +6446,13 @@ void SettingsRoutes::register_routes(
                 res.set_header("Retry-After", "2");
             if (!audit_emitted)
                 res.set_header("Sec-Audit-Failed", "true");
-            res.set_content(
-                std::string("<span class=\"feedback-error\">") +
-                    (refused     ? html_escape(kIssuanceRefusedMsg)
-                     : retryable ? "Token store unavailable, please retry."
-                                 : html_escape(result.error())) +
-                    "</span>",
-                "text/html; charset=utf-8");
+            res.set_content(std::string("<span class=\"feedback-error\">") +
+                                (ineligible  ? html_escape(kIssuanceBearerIneligibleMsg)
+                                 : refused   ? html_escape(kIssuanceRefusedMsg)
+                                 : retryable ? "Token store unavailable, please retry."
+                                             : html_escape(result.error())) +
+                                "</span>",
+                            "text/html; charset=utf-8");
             return;
         }
         if (!result) {

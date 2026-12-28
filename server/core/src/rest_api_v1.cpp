@@ -7516,11 +7516,15 @@ void RestApiV1::register_routes(
                 return false;
             };
             if (status == 403) {
-                const bool audit_ok = audit_refusal("denied", "issuance_refused");
+                const bool ineligible = result.error() == kIssuanceBearerIneligibleMsg;
+                const bool audit_ok = audit_refusal(
+                    "denied", ineligible ? kAuditDetailBearerNotAdminEligible : "issuance_refused");
                 res.status = 403;
                 if (!audit_ok)
                     res.set_header("Sec-Audit-Failed", "true");
-                res.set_content(detail::a4_error(res, kIssuanceRefusedMsg), "application/json");
+                res.set_content(detail::a4_error(res, ineligible ? kIssuanceBearerIneligibleMsg
+                                                                 : kIssuanceRefusedMsg),
+                                "application/json");
                 return;
             }
             if (status == 503) {

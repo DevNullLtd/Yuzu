@@ -2597,7 +2597,9 @@ fixed:
   `role` defaults `'user'` on first insert only. The `ON CONFLICT` refresh
   arm updates **only** `display_name`/`last_seen_at` and the
   two administrator-group columns (`idp_admin_group`, `idp_admin_asserted_at`,
-  set from this sign-in's group decision, both cleared when it resolved user);
+  set from this sign-in's group decision, both cleared when it resolved user;
+  `last_seen_at` never moves back, and the two exceptions for an asserting
+  sign-in are in "SSO administrator token authority");
   it deliberately never touches `role` or `elevation_eligible`, so a standing
   admin grant and elevation eligibility survive every re-login. **A failed
   write refuses the sign-in:** `provision_sso_identity` answers `kWriteFailed`,
@@ -7065,9 +7067,44 @@ Applies to the human API-token issuance paths: `POST /api/v1/tokens`, the dashbo
 - Engine credential rotation (`rotate_engine_credential`) is not hardened here: it is not gated or rechecked. Engine credential mint takes the principal lock and stamps `lifetime_origin_at` but is not gated or rechecked either.
 - An IdP offboarding without a SCIM deprovision is invisible to the gate.
 - Lineage origin backfill: schema v5 stamps only a rotation successor that is still linked to its predecessor (`supersedes_token_id` set, so the pair is unconfirmed), taking its direct predecessor's `created_at` (a single hop). Every other row, including a successor whose link was cleared by a confirm or the sweep and one whose predecessor row has been deleted, stays unstamped and reads as its own `created_at`, so such a lineage reads as shorter than it was granted: an under-read, accepted.
-- A bearer creating a fresh token with `POST /api/v1/tokens` is not bounded: the new token's lifetime is not capped by its creator's.
+- A bearer creating a fresh token with `POST /api/v1/tokens` is not bounded in lifetime by its creator's. It is bounded in class: see "Bearer class rule" below.
+
+**Bearer class rule.** Under the principal lock, after the caller row is re-read and before the INSERT: if the new token would be `kEligible` (`token_admin_eligibility`, "SSO administrator token authority") and the calling row is not, the create is refused with `kIssuanceBearerIneligibleMsg` (classified as `IssuanceRefused`; audit detail `bearer_not_admin_eligible`; counter `yuzu_server_token_issuance_bearer_admin_ineligible_total`). It reads no grant and no group record, and adds no read under the lock. Interactive callers are not subject to it. Rotation needs no equivalent: the tier guard and the lineage lifetime rule already stop a bearer obtaining an eligible successor it could not have held.
 
 Counters (per replica, not fleet-aggregated): `yuzu_server_token_issuance_caller_invalid_total`, `..._gate_refused_total`, `..._gate_unavailable_total`, `..._bearer_lifetime_refused_total` and `..._store_unavailable_total`.
+
+## SSO administrator token authority
+
+An API token of an `oidc:` principal is resolved to `admin` by `AuthRoutes::synthesize_token_session`, the only production site. It runs in the human, non-service-scoped branch after the account role read, only when that read succeeded and answered `user`. It only raises the role.
+
+**Invariants.**
+
+- **Four durable facts, all read at use time.** (1) The token is eligible (`token_admin_eligibility.hpp`, pure: human, exact lower-case `oidc:` prefix, no scope, no MCP tier, lineage lifetime within `--sso-admin-token-max-lifetime-days`; an untrustworthy lineage is ineligible under every setting). (2) and (3) One statement on `RbacAdminAuthorityOwner::sso_principal_admin_authority`, reusing `kAuthenticatableAdminGrantsFrom`: a user-type `Administrator` grant, an active `identity_source = 'oidc'` row, and a sign-in record asserted within the freshness window on the database clock, under the configured issuer, naming the configured group by the same exact-byte rule as `resolve_role_from_groups` (compared in C++). The window is the lifetime option, or 90 days when it is `0`. (4) `ApiTokenStore::token_row_authoritative`, a primary-key read of this session's own token row; the fresh row must still be eligible and name the same principal.
+- **Fail to `user`; a dead token is `401`.** An unanswered or negative read leaves `user`. A revoked, expired or missing token row gives no session.
+- **Two sequential leases, never nested, no lock, no cache, no request-local reuse.** A reused yes would keep authority after it was withdrawn.
+- **The record has two writers.** The OIDC sign-in upsert writes it and `soft_delete_user_in_txn` clears it (`tests/test_idp_admin_fact_write_seam.py`). A sign-in that resolves `user` always clears. An asserting sign-in does not write to an inactive row, and keeps a newer record when its transaction began before the last write. The write is serialised per principal by an advisory lock.
+- **One policy, one setting.** `server.cpp` gives the token store the same Config value the synthesis reads, and `run()` refuses to serve if it is unwired. `tests/test_token_admin_authority_tripwire.py` is a best-effort lexical pin of the call sites.
+
+**Held-open streams.** The execution event streams (`GET /api/v1/events`, the dashboard execution stream, `GET /events`) resolve the session again at each authority recheck, so no role captured at open authorizes anything on them; an administrator token costs the two reads per recheck there. The role captured at open only names the actor on the stream's close audit row. The MCP `GET` stream rechecks that the credential is live and takes no role decision after attach. A workflow run already started keeps the authority it was admitted with: its step boundary check is credential liveness only, and the run is bounded to 60 seconds.
+
+**Cost.** Added reads measured per request with an administrator token (`test_token_admin_authority.cpp`): 6 for `GET /api/v1/tokens`, 8 for an admin-only mutating route, 10 for `POST /api/v1/tokens`. A request resolves its session several times and each audit row resolves it again. Each read takes its own short lease from the shared pool. The cost is accepted; there is no cache. An eligible token with no grant or no fresh record costs one read per resolution, and other tokens cost none.
+
+**Signals.** `yuzu_auth_token_admin_authority_total{result}` (closed label set, not counted on a stream recheck) and the alert `YuzuTokenAdminAuthorityUnavailable`. The alert is blind to a total database outage: the earlier account role read fails first, so neither added read runs or counts.
+
+**Residuals, stated plainly.**
+
+- Replicas can disagree on the configured admin group or issuer after a Settings save, until they restart. The grant and freshness conditions still apply on each.
+- The stale-ordering guard orders sign-ins by the start of their database transaction, not by the identity provider's sign-in time, so an older identity-provider sign-in whose transaction starts later can restore a record. A database clock that steps back makes administrator sign-ins not replace the record until the clock passes the stored time; non-administrator sign-ins still clear it.
+- Group removal at the identity provider is seen at the next sign-in or when the record ages out. A person who never signs in again keeps the authority until then, subject to the grant, expiry and revocation.
+- SCIM deprovisioning revokes tokens (seen at once for these tokens) but leaves the grant, the active `oidc:` row and the record. A deprovision whose token sweep did not converge is not caught here: the recheck does not read the SCIM link.
+- A sign-in refused after its write, or whose commit acknowledgement was lost, can leave a fresh record with no session.
+- An identity provider that reuses a subject passes the grant to the new holder; their first sign-in rewrites the record.
+- An older binary neither writes nor clears the record. Mixed versions and rollback are outside the deployment contract.
+- A revoke or grant removal that commits while a request is in flight does not stop work that request has already admitted. Audit rows keep the actor; `principal_role` is the role at the time the row is written.
+- A request with both an `Authorization: Bearer` and an `X-Yuzu-Token` header is answered by the Bearer token once it validates: a dead administrator row gives `401` without trying the other header, although the stream recheck tries both.
+- With RBAC enforcement off, an administrator token passes the topology-floor reads (`Forensics:Read`, `AuditLog:Read`, app-usage).
+- Raising the lifetime option, or setting `0`, makes already-issued tokens eligible after restart. A rotated lineage with no recorded origin reads as shorter than it was granted.
+- Tokens that do not resolve as administrator keep the 60 second validate cache.
 
 ## Periodic access review invariants (full statement)
 

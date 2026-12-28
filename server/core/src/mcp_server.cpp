@@ -37961,16 +37961,20 @@ McpServer::HandlerFn McpServer::build_handler(
                     const bool permanent =
                         yuzu::server::detail::classify_engine_store_error(result.error()) ==
                         yuzu::server::detail::EngineStoreErrorClass::PermanentStoreFault;
+                    const bool ineligible = result.error() == kIssuanceBearerIneligibleMsg;
                     bool audit_ok = true;
                     if (refused || retryable || permanent)
-                        audit_ok = audit_fn(
-                            req, "api_token.create", refused ? "denied" : "failure", "ApiToken",
-                            name,
-                            refused     ? "issuance_refused"
-                            : permanent ? "store_rejected"
-                                        : "store_unavailable");
+                        audit_ok = audit_fn(req, "api_token.create", refused ? "denied" : "failure",
+                                            "ApiToken", name,
+                                            ineligible  ? kAuditDetailBearerNotAdminEligible
+                                            : refused   ? "issuance_refused"
+                                            : permanent ? "store_rejected"
+                                                        : "store_unavailable");
                     res.set_content(
-                        a4_error(code, refused ? std::string(kIssuanceRefusedMsg) : result.error(),
+                        a4_error(code,
+                                 ineligible ? std::string(kIssuanceBearerIneligibleMsg)
+                                 : refused  ? std::string(kIssuanceRefusedMsg)
+                                            : result.error(),
                                  retryable ? "retry the request" : std::string_view{},
                                  /*retry_after_ms=*/retryable ? mcp::kMcpStoreFaultRetryMs : -1, {},
                                  audit_ok),

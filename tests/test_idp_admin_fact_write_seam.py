@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Tripwire: only `auth_db.cpp` may WRITE the OIDC administrator-group fact (#5182).
+"""Tripwire: who may WRITE the OIDC administrator-group fact (#5182).
 
 `auth.users.idp_admin_group` / `idp_admin_asserted_at` record whether an OIDC sign-in
 resolved the user administrator by group (and when, on the database clock). The fact is meaningful
@@ -7,9 +7,11 @@ only because ONE statement writes it: the `upsert_sso_identity` upsert in
 `server/core/src/auth_db.cpp`, run on every OIDC sign-in, in both the insert arm and the
 `ON CONFLICT ... DO UPDATE` arm. A second writer (an admin route, a SCIM handler, a fixture
 helper shipped in production code, a second upsert in another store) could assert the fact
-without a sign-in, so this test fails when any of three halves regresses:
+without a sign-in. The one other allowed write is the CLEAR on deactivation: the soft delete
+`soft_delete_user_in_txn` in `server/core/src/auth_db_sql_helpers.hpp` sets both columns to NULL.
+This test fails when any of four parts regresses:
 
-  1. A string literal under server/ other than `server/core/src/auth_db.cpp` writes either
+  1. A string literal under server/ other than those two files writes either
      column: an `UPDATE [auth.]users ... SET` whose SET list names it, an
      `INSERT INTO [auth.]users (...)` whose column list names it, the SET list of an
      `INSERT ... ON CONFLICT ... DO UPDATE SET`, or a MERGE / ALTER TABLE / COPY of the users
@@ -18,7 +20,9 @@ without a sign-in, so this test fails when any of three halves regresses:
   2. `auth_db.cpp` no longer writes the fact in both arms (an INSERT column list AND an
      `ON CONFLICT ... DO UPDATE SET` list, each naming both columns). A tripwire that scans
      nothing is a green light for a deleted write.
-  3. `AuthDB::upsert_sso_identity` has other than exactly TWO non-test production calls under
+  3. `auth_db_sql_helpers.hpp` writes the fact anywhere but inside `soft_delete_user_in_txn`,
+     writes anything but NULL there, or no longer clears both columns there.
+  4. `AuthDB::upsert_sso_identity` has other than exactly TWO non-test production calls under
      server/, both in `server/core/src/auth.cpp` (the definition in auth_db.cpp and the
      declaration in auth_db.hpp excluded), or either call passes other than all six arguments.
      The two are `AuthManager::provision_sso_identity` (OIDC, passing the resolved group) and
@@ -51,6 +55,8 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / "scripts" / "ci"))
 import bounded_git  # noqa: E402  (bounded git listing, #9637)
 WRITER = "server/core/src/auth_db.cpp"
+CLEARER = "server/core/src/auth_db_sql_helpers.hpp"
+CLEARER_FUNCTION = "std::optional<bool> soft_delete_user_in_txn("
 SOURCE_SUFFIXES = (".cpp", ".hpp", ".h", ".cc", ".cxx", ".ipp", ".inl", ".mm")
 UPSERT_CALLER = "server/core/src/auth.cpp"
 UPSERT_ARGC = 6  # principal, iss, sub, display_name, source, idp_admin_group
@@ -237,7 +243,33 @@ def _selfcheck() -> None:
     )
     if writer_problem(file_writes(one_arm)) is None:
         raise SystemExit("selfcheck: a writer with only the insert arm was accepted")
+    _selfcheck_clearer()
     _selfcheck_callers()
+
+
+def _selfcheck_clearer() -> None:
+    def helper(set_list: str, outside: str = "") -> str:
+        return (
+            "inline std::optional<bool> soft_delete_user_in_txn(PGconn* c) {\n"
+            f'    q("UPDATE auth.users SET is_active = FALSE, " "{set_list} " "WHERE username = $1");\n'
+            "    return true;\n}\n" + outside
+        )
+
+    cleared = "idp_admin_group = NULL, idp_admin_asserted_at = NULL"
+    if clearer_problem(helper(cleared)) is not None:
+        raise SystemExit("selfcheck: the clear in the soft delete was refused")
+    stray = 'const char* x = "UPDATE auth.users SET idp_admin_group = NULL";\n'
+    refused = {
+        "one column only": helper("idp_admin_group = NULL"),
+        "no clear": helper("updated_at = now()"),
+        "an asserted group": helper("idp_admin_group = $2, idp_admin_asserted_at = NULL"),
+        "an asserted time": helper("idp_admin_group = NULL, idp_admin_asserted_at = now()"),
+        "a write outside the function": helper(cleared, stray),
+        "no function": stray,
+    }
+    for name, text in refused.items():
+        if clearer_problem(text) is None:
+            raise SystemExit(f"selfcheck: the clear scan accepted {name}")
 
 
 def _selfcheck_callers() -> None:
@@ -292,6 +324,29 @@ def _selfcheck_callers() -> None:
             raise SystemExit(f"selfcheck: the caller scan accepted {name}")
 
 
+def clearer_problem(text: str):
+    """Why the helper header's writes are not exactly the clear inside the soft delete; None when
+    they are."""
+    start = text.find(CLEARER_FUNCTION)
+    end = text.find("\n}\n", start) if start >= 0 else -1
+    if end < 0:
+        return f"{CLEARER_FUNCTION}...) not found"
+    body, rest = text[start:end], text[:start] + text[end:]
+    if file_writes(rest):
+        return "writes the fact outside soft_delete_user_in_txn"
+    writes = file_writes(body)
+    if writes != {"update_set": set(COLUMNS)}:
+        return f"soft_delete_user_in_txn must clear {sorted(COLUMNS)!r} and nothing else; {writes!r}"
+    for lit in seam.literals(body):
+        if not fact_writes(lit):
+            continue
+        for col in COLUMNS:
+            values = re.findall(r"\b" + col + r"\s*=\s*([^,]*?)\s*(?=,|\bWHERE\b|$)", lit)
+            if values != ["NULL"]:
+                return f"soft_delete_user_in_txn must set {col} to NULL; found {values!r}"
+    return None
+
+
 def writer_problem(writes: dict):
     """Why `auth_db.cpp`'s own writes are not the two-arm, two-column upsert; None when they are."""
     for kind, label in (("insert_columns", "INSERT column list"),
@@ -328,18 +383,26 @@ def main() -> int:
                     f"{rel}: the OIDC sign-in upsert must write the administrator-group fact in "
                     f"both arms; {problem}"
                 )
+        elif rel == CLEARER:
+            problem = clearer_problem(text)
+            if problem:
+                failures.append(f"{rel}: {problem}")
         elif writes:
             failures.append(
                 f"{rel}: writes the OIDC administrator-group fact "
                 f"({sorted(k for k in writes)!r}, columns "
-                f"{sorted(set().union(*writes.values()))!r}); only {WRITER} may (#5182)"
+                f"{sorted(set().union(*writes.values()))!r}); only {WRITER} (and the clear in "
+                f"{CLEARER}) may (#5182)"
             )
+    if CLEARER not in sources:
+        failures.append(f"{CLEARER} is not tracked; the clear on deactivation is unchecked")
     failures.extend(caller_problems(sources))
     if failures:
         print("FAIL: the OIDC administrator-group fact write seam regressed (#5182):")
         print("\n".join("  " + f for f in failures))
         return 1
-    print(f"OK: only {WRITER} writes {', '.join(COLUMNS)} ({scanned} source file(s) scanned)")
+    print(f"OK: only {WRITER} writes {', '.join(COLUMNS)} and only the soft delete in {CLEARER} "
+          f"clears them ({scanned} source file(s) scanned)")
     return 0
 
 
