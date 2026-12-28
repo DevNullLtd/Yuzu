@@ -3156,8 +3156,10 @@ jobs:
             fi
           done
           echo "- total: cases=$tm inconclusive=$tn" >> "$GITHUB_STEP_SUMMARY"
+          # Summary only, no annotation, until the rate is calibrated against dev history: light
+          # churn on the rig already gives about 35%, so a warning would fire on most runs.
           if [ "$tm" -gt 0 ] && [ $(( 4 * tn )) -gt "$tm" ]; then
-            echo "::warning::r3chain: $tn inconclusive records over $tm chain cases (above 25%): many Registry chain proofs were inconclusive on this runner"
+            echo "- above 25% (uncalibrated): many Registry chain proofs were inconclusive on this runner" >> "$GITHUB_STEP_SUMMARY"
           fi
 
       - name: ccache stats + build observability

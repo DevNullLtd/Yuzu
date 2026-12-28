@@ -33991,14 +33991,15 @@ void chain_await_resync(Harness& h, std::uint64_t resync0, std::uint64_t own_sig
 } // namespace
 
 /// qe-F4 (#9604 governance): at the end of a test run that ran at least one Registry chain case
-/// ([r3chain]), prints `r3chain report: cases=<M> inconclusive=<N>` (M chain cases started in this
-/// process, N inconclusive records: every SKIP and every skipped exact-count WARN the tally
-/// counted), and, when YUZU_R3CHAIN_REPORT_DIR is set, writes the same `cases=<M>
-/// inconclusive=<N>` line to `r3chain-inconclusive.<pid>.txt` there. The Windows CI job reads
-/// those files into its summary ("Surface the r3chain inconclusive rate", docs/ci-architecture.md);
-/// nothing gates on them. A process that ran no chain case reports nothing. N counts records, so a
-/// case with sections can add more than one, and the two [9604] held-check cases record into the
-/// same tally without the [r3chain] tag: N can exceed M.
+/// ([r3chain]) or recorded an inconclusive run (the [9604] held-check cases run in shard B, with no
+/// [r3chain] case, so that process reports cases=0), prints `r3chain report: cases=<M>
+/// inconclusive=<N>` (M chain cases started in this process, N inconclusive records: every SKIP and
+/// every skipped exact-count WARN the tally counted), and, when YUZU_R3CHAIN_REPORT_DIR is set,
+/// writes the same `cases=<M> inconclusive=<N>` line to `r3chain-inconclusive.<pid>.txt` there. The
+/// Windows CI job reads those files into its summary ("Surface the r3chain inconclusive rate",
+/// docs/ci-architecture.md); nothing gates on them. A process that ran no chain case and recorded
+/// nothing reports nothing. N counts records, so a case with sections can add more than one, and
+/// the [9604] held-check cases record into the tally without the [r3chain] tag: N can exceed M.
 namespace {
 class R3ChainReportListener final : public Catch::EventListenerBase {
 public:
@@ -34012,10 +34013,10 @@ public:
         }
     }
     void testRunEnded(const Catch::TestRunStats&) override {
-        if (cases_ == 0)
+        const int inconclusive = g_chain_inconclusive.load(std::memory_order_relaxed);
+        if (cases_ == 0 && inconclusive == 0)
             return;
-        const std::string line = std::format("cases={} inconclusive={}", cases_,
-                                             g_chain_inconclusive.load(std::memory_order_relaxed));
+        const std::string line = std::format("cases={} inconclusive={}", cases_, inconclusive);
         std::printf("r3chain report: %s\n", line.c_str());
         std::fflush(stdout);
         const char* dir = yuzu::test::get_env("YUZU_R3CHAIN_REPORT_DIR");
@@ -35447,12 +35448,20 @@ TEST_CASE("Registry chain (real mechanism): a strike installs a chain it attempt
         REQUIRE(quiesced(h));
         const auto c = h.counters();
         const std::uint64_t harvests = c.verify_launched;
+        // A held check runs only for a chain signal, and this section makes none of its own, so a
+        // held check is noise only when the shared-node canary saw a change (Fable review, UP-6
+        // class): with a quiet canary it is a failure, never a WARN.
         if (c.chain_held_launched == c0.chain_held_launched) {
             CHECK(c.verify_name_undecided == 2);
-        } else {
+        } else if (chain_canary(c) != 0) {
             chain_exact_counts_skipped(
                 "strike harvest (Target): a held check ran and may have taken a scripted read");
             CHECK(c.verify_name_undecided <= 2);
+        } else {
+            FAIL_CHECK("strike harvest (Target): "
+                       << c.chain_held_launched - c0.chain_held_launched
+                       << " held check(s) ran and the shared-node canary "
+                          "saw no change");
         }
         CHECK(c.verify_strike_faults == 0);
         // The quiet check is against the mechanism's creation, not `c0`
@@ -36458,7 +36467,13 @@ TEST_CASE("Registry chain (real mechanism): a struck event verification installs
         // the settle is no sooner than one floor after the struck launch.
         REQUIRE(starts.size() >= 2);
         CHECK(settled_at - starts[1] >= 1400ms);
-        if (!w18_recorded)
+        // On a quiet box the deciding verification runs by path (the struck chain is not one a
+        // held check answers): every quiet rig run took the other branch. A held check here is
+        // noise only when the shared-node canary saw a change (Fable review, UP-6 class).
+        if (chain_canary(h.counters()) == 0)
+            FAIL_CHECK("W18: the deciding verification was a held check and the shared-node "
+                       "canary saw no change");
+        else if (!w18_recorded)
             chain_exact_counts_skipped(
                 "W18: the deciding verification was a held check, so its launch left no stamp");
     } else {
@@ -39684,8 +39699,22 @@ TEST_CASE("Registry held check (real mechanism): a periodic check due with an ev
         REQUIRE(eventually([&] { return h.counters().verify_launched > launched0; }, kDeafBound));
         const auto c0 = h.counters();
         REQUIRE(rig.make("A\\B\\sib" + std::to_string(i)));
-        REQUIRE(
-            eventually([&] { return h.counters().chain_signals > c0.chain_signals; }, kDeafBound));
+        // The chain wait is one-shot and is armed again only after a verification: with the
+        // periodic check parked, a shared-node change (another job's write under HKCU\Software)
+        // can take the wait first, and this case's own signal is then never counted (CI, shard B).
+        // That is noise only when the shared-node canary saw a change; with a quiet canary it is
+        // a failure.
+        if (!eventually([&] { return h.counters().chain_signals > c0.chain_signals; },
+                        kDeafBound)) {
+            const bool noisy = chain_canary(h.counters()) != 0;
+            gate.release();
+            h.engine.stop();
+            if (noisy)
+                chain_inconclusive_skip("held due: a shared-node change took the one-shot chain "
+                                        "wait while the periodic check was parked");
+            FAIL("held due: the sibling change was never counted as a chain signal, and the "
+                 "shared-node canary saw no change");
+        }
         // The periodic check is parked in its by-path open: the event check stays owed and no held
         // check launches while it is in flight.
         CHECK_FALSE(eventually(
