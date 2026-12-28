@@ -162,9 +162,13 @@ inline void probe_vendors(const Host& h, Tools& tools, std::span<const Probe> ta
     }
 }
 
-/// The products answer: schema rows from the merged products, then the detail lines.
-[[nodiscard]] inline Answer products_answer(const std::vector<AvProduct>& found, const Tools& tools,
-                                            std::vector<std::string> detail) {
+} // namespace detail
+
+/// The products answer: schema rows from the merged products, then the detail lines. A failure
+/// makes it `constrained` with the failure's own typed status.
+[[nodiscard]] inline Answer products_answer(
+    const std::vector<AvProduct>& found,
+    const std::optional<yuzu::agent::RunnerFailureStatus>& failure, std::vector<std::string> detail) {
     Answer a;
     const auto merged = merge_products(found);
     for (const auto& p : merged.products)
@@ -172,10 +176,10 @@ inline void probe_vendors(const Host& h, Tools& tools, std::span<const Probe> ta
             a.rows.push_back(*row);
     for (auto& d : detail)
         a.rows.push_back(std::move(d));
-    if (tools.worst()) {
+    if (failure) {
         a.level = yuzu::shared::StatusLevel::constrained;
-        a.token = tools.worst()->provenance;
-        a.typed = tools.worst();
+        a.token = failure->provenance;
+        a.typed = failure;
     } else if (merged.truncated) {
         a.level = yuzu::shared::StatusLevel::constrained;
         a.token = std::string(kTokenProductsTruncated);
@@ -183,14 +187,12 @@ inline void probe_vendors(const Host& h, Tools& tools, std::span<const Probe> ta
     return a;
 }
 
-} // namespace detail
-
 /// Linux `antivirus.products`: process and install-path probes.
 [[nodiscard]] inline Answer linux_products(const Host& h) {
     detail::Tools tools(h);
     std::vector<AvProduct> found;
     detail::probe_vendors(h, tools, detail::kLinuxProbes, {}, found);
-    return detail::products_answer(found, tools, {});
+    return products_answer(found, tools.worst(), {});
 }
 
 /// macOS `antivirus.products`: the XProtect bundle, the endpoint-security extension registry,
@@ -215,7 +217,7 @@ inline void probe_vendors(const Host& h, Tools& tools, std::span<const Probe> ta
         registry_names += ext.name + '|' + ext.bundle_id + '\n';
     }
     detail::probe_vendors(h, tools, detail::kMacosProbes, registry_names, found);
-    return detail::products_answer(found, tools, std::move(detail_rows));
+    return products_answer(found, tools.worst(), std::move(detail_rows));
 }
 
 /// Linux `antivirus.status`: realtime is not readable, the definitions date is the newer of
