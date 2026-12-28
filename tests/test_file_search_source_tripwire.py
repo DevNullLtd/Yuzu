@@ -109,6 +109,11 @@ exactly once in server.cpp (the argument build_classified_command hands the chok
 occurs exactly once in file_search_plugin.cpp (the only read of the parameter); `run_search_call(` occurs
 exactly once in file_search_shell.cpp (the wrapper around the live slice). A missing or a second one is named.
 
+PART 5, the frames of one slice. The agent sends a slice's rows in frames of `kOutputFlushThreshold` bytes, and the
+server stores one row per frame up to a per-agent cap, so `kSliceRowBytes // kOutputFlushThreshold + 1` must fit
+both the store's default and the server setting (rule id `frame-count`). The four numbers are read from their
+source lines as products of integer literals; one that cannot be read that way is named.
+
 GREP LIMIT: lexical, and the forbidden list is exact spellings, not the whole class: a write, sync or read
 call spelled any other way is not seen. The match open is `PosixFs::match_facts` in agents/shared/fs_walk_posix.hpp,
 which opens the leaf through `shared::open_file_no_follow_at` (`kFileFlags` in posix_secure_read.hpp); that
@@ -128,6 +133,7 @@ Usage: python3 -I tests/test_file_search_source_tripwire.py [--selftest]
 from __future__ import annotations
 
 import importlib.util
+import math
 import os
 import re
 import sys
@@ -604,6 +610,44 @@ def binding_problems(texts: dict[str, str]) -> list[tuple[str, str]]:
         if have != 1:
             found.append(("binding-wiring", f"{path} holds {have} of {what}; it must hold exactly one{BINDING_HINT}"))
     return found
+
+
+# ---- part 5 ----
+
+# name -> (file, a pattern whose group is the value, a product of integer literals)
+FRAME_SIZES = {
+    "kSliceRowBytes": (os.path.join(PLUGIN_SRC, "file_search_rows.hpp"), r"\bkSliceRowBytes\s*=\s*([^;]+);"),
+    "kOutputFlushThreshold": (os.path.join("agents", "core", "src", "agent.cpp"),
+                              r"\bkOutputFlushThreshold\s*=\s*([^;]+);"),
+    "kDefaultResponseMaxRowsPerAgent": (os.path.join(SERVER_SRC, "response_store.hpp"),
+                                        r"\bkDefaultResponseMaxRowsPerAgent\s*=\s*([^;]+);"),
+    "response_max_rows_per_agent": (os.path.join(SERVER_INCLUDE, "yuzu", "server", "server.hpp"),
+                                    r"\bint\s+response_max_rows_per_agent\s*\{([^}]+)\}"),
+}
+FRAME_HINT = (" (this gate pins that one files search slice, sent in frames of kOutputFlushThreshold bytes, fits the "
+              "server's stored rows per agent: change the byte budget, the frame size or both row caps together)")
+
+
+def load_frames(root: str = REPO_ROOT) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for path, _pattern in FRAME_SIZES.values():
+        with open(os.path.join(root, path), encoding="utf-8", errors="replace") as fh:
+            out[path] = canonical(fh.read())
+    return out
+
+
+def frame_problems(texts: dict[str, str]) -> list[tuple[str, str]]:
+    value: dict[str, int] = {}
+    for name, (path, pattern) in FRAME_SIZES.items():
+        found = re.search(pattern, texts.get(path, ""))
+        literals = [re.fullmatch(r"\s*(\d+)(?:ull|ul|u|l)?\s*", factor, re.IGNORECASE)
+                    for factor in (found.group(1).split("*") if found else [""])]
+        if not all(literals):
+            return [("frame-count", f"{name}: {path} gives no product of integer literals{FRAME_HINT}")]
+        value[name] = math.prod(int(m.group(1)) for m in literals)
+    frames = value["kSliceRowBytes"] // value["kOutputFlushThreshold"] + 1
+    return [("frame-count", f"one slice is {frames} frames, over {cap} = {value[cap]}{FRAME_HINT}")
+            for cap in ("kDefaultResponseMaxRowsPerAgent", "response_max_rows_per_agent") if frames > value[cap]]
 
 
 def problems(src: dict[str, str], srv: dict[str, str], agents: dict[str, str],
@@ -1134,6 +1178,19 @@ def selftest() -> int:
         "if (caller.continuation_binding == b) {}")})),
            "binding-wiring: a comparison must not count as an assignment")
 
+    frames = load_frames()
+    expect(frame_problems(frames) == [], "frame-count: the real tree must pass")
+    for name, (path, pattern) in FRAME_SIZES.items():
+        line = re.search(pattern, frames[path])
+        if not line:
+            expect(False, f"frame-count: {name} has no line to mutate (stale gate)")
+            continue
+        for bad, what in ((line.group(1) + "*2*2" if name == "kSliceRowBytes" else "kElsewhere", "a mutated value"),
+                          ("", "a missing value")):
+            text = frames[path].replace(line.group(0), line.group(0).replace(line.group(1), bad), 1)
+            expect([r for r, _ in frame_problems(dict(frames, **{path: text}))] != [],
+                   f"frame-count: {what} of {name} was NOT detected")
+
     print(f"selftest: {len(failures)} failure(s)")
     return 1 if failures else 0
 
@@ -1141,7 +1198,7 @@ def selftest() -> int:
 def main() -> int:
     if "--selftest" in sys.argv[1:]:
         return selftest()
-    found = problems(load_sources(), load_server(), load_agents(), load_binding())
+    found = problems(load_sources(), load_server(), load_agents(), load_binding()) + frame_problems(load_frames())
     for rid, msg in found:
         print(f"FAIL [{rid}]: {msg}", file=sys.stderr)
     if found:
