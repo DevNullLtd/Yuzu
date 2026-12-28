@@ -1272,8 +1272,11 @@ succeeds is charged, and ends as `returned{attempts}` after 8 tries (or `returne
 agents' reports were delivered meanwhile); both are returned, the agent is owed a replay, and with no
 agent custody that is a loss. A lone report is recovered only if the store is back within about 23 s to
 45 s of its first failure: seven waits of 0.5, 1, 2, 4, 8, 15 and 15 s, each cut by up to half by
-jitter, plus up to 5 s of call time per try (read from the gateway code, not measured on a rig). The
-fix recovers an outage shorter than that for a lone report, and shorter than the TTL when several
+jitter, plus up to 5 s of call time per try. One rig run (plain-text hop, synthetic reports) returned a
+lone report 29.5 to 40.4 s after the send in 6 of 6 runs with the database stopped or the events table
+faulted, 49.0 s in the one run with the database paused, and held 2 of 3 lone reports past 130 s when
+nothing else was answering upstream (the 30000 ms condition above); the measured figures are in
+`gateway.md`. The fix recovers an outage shorter than that for a lone report, and shorter than the TTL when several
 agents are failing; a longer outage still ends counted-lost. A blackholed database can read at the
 gateway as a deadline, not as `false` (a refused or stopped database answers `false` quickly after a
 failed connect), so the server's `unacknowledged_store_fault` can under-read the gateway's

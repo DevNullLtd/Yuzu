@@ -3147,11 +3147,20 @@ written by the VM, and whether it contains the held frames has not been checked.
   `returned{poison}` when other agents' reports were delivered meanwhile. Both are returned and the
   agent is owed a replay. Treat both as lost until your agents keep a copy. A lone report is recovered
   only if the store is back within about 23 s to 45 s of its first failure. That is seven waits of 0.5,
-  1, 2, 4, 8, 15 and 15 s, each cut by up to half by jitter, plus up to 5 s of call time per try. These
-  figures are read from the gateway code, not measured on a rig. The fix recovers a store outage
-  shorter than that for a lone report, and shorter than the TTL when several agents are failing; a
-  longer outage still ends as counted-lost or returned. Sparse reports make the lone case the usual
-  one. A blackholed database can read at the gateway as a deadline, not as `false` (a refused or
+  1, 2, 4, 8, 15 and 15 s, each cut by up to half by jitter, plus up to 5 s of call time per try. The
+  fix recovers a store outage shorter than that for a lone report, and shorter than the TTL when
+  several agents are failing; a longer outage still ends as counted-lost or returned. Sparse reports
+  make the lone case the usual one. One rig run measured this (plain-text hop, synthetic reports,
+  no real agents, one gateway, one server): with the database stopped, or a fault on the Guardian
+  events table, and heartbeats still being answered, a lone report was returned 29.5 to 40.4 s after
+  it was sent in 6 of 6 runs, after 8 tries, and each of the seven waits fell between 0.5 and 1.0
+  times its nominal step. With the database paused (a blackhole) the one run took 49.0 s, above the
+  45 s figure, because the tries that timed out each waited out the 5 s call deadline, and that report was stored
+  once the database returned, so a returned report can also be stored. With nothing else answering
+  upstream, 2 of 3 runs were still held after 130 s and were delivered when the database returned (the
+  30 s condition above). After a stop that ended 8 s after the send, the report was delivered 13.9 to
+  25.9 s after the send in 3 of 3 runs and stored once, because the next retry waits out its backoff
+  step and the server's pool kept answering `false` for 2 to 3 s after the database was back. A blackholed database can read at the gateway as a deadline, not as `false` (a refused or
   stopped database answers `false` quickly after a failed connect), so the server's
   `unacknowledged_store_fault` answers can under-read the gateway's `retried{unacknowledged}` during
   an outage. After a long outage, resync the census as in "Reports lost to a server store fault" in the
@@ -3168,9 +3177,13 @@ written by the VM, and whether it contains the held frames has not been checked.
   "What can still be lost"); do that only when `yuzu_gw_guardian_forward_held` is 0, and prefer
   stopping the replica. The gateway never avoids a replica that answers `false`, and the server's
   `/readyz` does not steer the gateway. While it keeps answering, the gateway's shared Guardian window shrinks to about 2(N-1) slots for one faulty
-  replica of N (2 slots with two replicas, 4 with three; capped at the window maximum; derived from the
-  code, not measured), so every agent behind that gateway delivers Guardian reports more slowly under
-  load. A quiet fleet may see nothing. Watch `yuzu_gw_guardian_forward_window`,
+  replica of N (2 slots with two replicas, 4 with three; capped at the window maximum; measured with
+  two replicas only: median 2, minimum 1; three replicas are derived from the code), so every agent
+  behind that gateway delivers Guardian reports more slowly under load. On the rig a burst of 400
+  reports drained in 32.7 s with one of two replicas faulty and in 1.1 s with both healthy, and at a
+  steady 5 reports a second none was lost but the oldest waited up to 26.8 s. The window grows by 1 per
+  delivery and never with time, so after the fault was removed it took about 10 s at 5 reports a
+  second to return to 50, and a fleet that sends few reports recovers slowly. Watch `yuzu_gw_guardian_forward_window`,
   `yuzu_gw_guardian_forward_oldest_age_seconds` and `yuzu_gw_guardian_forward_retried_total{reason="unacknowledged"}`.
   Nothing server-side can fix this without a wire change; a gateway follow-up is tracked on #10849
   and #10802.
