@@ -218,4 +218,42 @@ inline void probe_vendors(const Host& h, Tools& tools, std::span<const Probe> ta
     return detail::products_answer(found, tools, std::move(detail_rows));
 }
 
+/// Linux `antivirus.status`: realtime is not readable, the definitions date is the newer of
+/// ClamAV's two database files. No process is spawned.
+[[nodiscard]] inline Answer linux_status(const Host& h) {
+    std::optional<std::int64_t> newest;
+    for (const char* path : {"/var/lib/clamav/daily.cvd", "/var/lib/clamav/daily.cld"})
+        if (const auto t = h.mtime(path); t && (!newest || *t > *newest))
+            newest = t;
+    Answer a;
+    a.rows.push_back(format_av_status_row("unknown", newest ? utc_date_from_epoch(*newest) : "-"));
+    return a;
+}
+
+/// macOS `antivirus.status`: realtime is not readable, the definitions date is the XProtect
+/// bundle's file time. An unreadable bundle is `constrained` and spawns nothing.
+[[nodiscard]] inline Answer macos_status(const Host& h) {
+    Answer a;
+    const auto stamp = h.mtime(kXProtectInfoPlist);
+    if (!stamp) {
+        a.level = yuzu::shared::StatusLevel::constrained;
+        a.token = std::string(kTokenBundleUnreadable);
+        return a;
+    }
+    detail::Tools tools(h);
+    a.rows.push_back(format_av_status_row("unknown", utc_date_from_epoch(*stamp)));
+    for (const auto& [key, plist] :
+         {std::pair<std::string_view, const char*>{"definition_version", kXProtectInfoPlist},
+          {"remediator_version", kXProtectAppInfoPlist},
+          {"mrt_version", kMrtAppInfoPlist}})
+        if (const auto v = tools.plist_version(plist); !v.empty())
+            a.rows.push_back(std::string(key) + "|" + v);
+    if (tools.worst()) {
+        a.level = yuzu::shared::StatusLevel::constrained;
+        a.token = tools.worst()->provenance;
+        a.typed = tools.worst();
+    }
+    return a;
+}
+
 } // namespace yuzu::antivirus

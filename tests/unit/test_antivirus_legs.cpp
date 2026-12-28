@@ -196,6 +196,27 @@ TEST_CASE("runner failures: a failed read still reads back as a status-only sect
     CHECK(section.rows.empty());
 }
 
+TEST_CASE("linux status: the newer ClamAV database file gives the date and nothing is spawned",
+          "[antivirus][legs]") {
+    Rig rig;
+    rig.times["/var/lib/clamav/daily.cvd"] = 86400;
+    rig.times["/var/lib/clamav/daily.cld"] = 1788656400; // 2026-09-06
+    const auto a = linux_status(rig.host());
+    CHECK(a.level == StatusLevel::supported);
+    REQUIRE(a.rows.size() == 1);
+    CHECK(a.rows[0] == "av_status|unknown|2026-09-06");
+    CHECK(rig.calls.empty());
+    CHECK(read_back(a, "av_status", "status").level == "ok");
+}
+
+TEST_CASE("linux status: no database file is a dash", "[antivirus][legs]") {
+    Rig rig;
+    const auto a = linux_status(rig.host());
+    REQUIRE(a.rows.size() == 1);
+    CHECK(a.rows[0] == "av_status|unknown|-");
+    CHECK(rig.calls.empty());
+}
+
 TEST_CASE("macos products: XProtect version readable is active, unreadable is unknown",
           "[antivirus][legs]") {
     Rig rig;
@@ -252,6 +273,30 @@ TEST_CASE("macos products: a deadline in the registry read is the forwarded fail
     const auto a = macos_products(rig.host());
     CHECK(a.level == StatusLevel::constrained);
     CHECK(a.token == "subprocess_runner:deadline");
+}
+
+TEST_CASE("macos status: the bundle's file time gives the date, detail versions follow",
+          "[antivirus][legs]") {
+    Rig rig;
+    rig.times[kXProtectPlist] = 1788656400;
+    rig.runs(kPlistBuddy + kXProtectPlist, Rig::exited("5351\n"));
+    const auto a = macos_status(rig.host());
+    CHECK(a.level == StatusLevel::supported);
+    CHECK(a.rows == std::vector<std::string>{"av_status|unknown|2026-09-06", "definition_version|5351"});
+    CHECK(read_back(a, "av_status", "status").level == "ok");
+}
+
+TEST_CASE("macos status: an unreadable bundle is constrained and spawns nothing", "[antivirus][legs]") {
+    Rig rig;
+    const auto a = macos_status(rig.host());
+    CHECK(a.level == StatusLevel::constrained);
+    CHECK(a.token == "xprotect:bundle_unreadable");
+    CHECK(a.rows.empty());
+    CHECK(rig.calls.empty());
+    CHECK_FALSE(a.typed.has_value());
+    const auto section = read_back(a, "av_status", "status");
+    CHECK(section.level == "constrained");
+    CHECK(section.reason == "xprotect:bundle_unreadable");
 }
 
 TEST_CASE("every state a leg can emit is in the schema vocabulary", "[antivirus][legs]") {
