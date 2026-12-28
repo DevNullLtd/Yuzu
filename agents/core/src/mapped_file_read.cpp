@@ -26,6 +26,16 @@
 #include <posix_secure_read.hpp>
 
 #include <string>
+#elif defined(__APPLE__)
+#include <bounded_wait.hpp> // time_budget_spent (agents/shared)
+#include <mapped_files_macos.hpp>
+
+#include <libproc.h>
+#include <sys/proc_info.h>
+#include <sys/resource.h>
+
+#include <cstring>
+#include <vector>
 #endif
 
 namespace yuzu::agent {
@@ -70,6 +80,76 @@ sh::OpenDescriptorList read_all(std::optional<std::uint32_t> only,
                                                               : sh::ProcVisibility::visible);
             }
             return sh::assemble_linux_mapped(pid, {sh::bind_proc_dir(dir.dir.fd()).read}, left);
+        });
+}
+
+#elif defined(__APPLE__)
+
+/// The libproc reads. `info` is one buffer reused for every region of every pid. Every call clears
+/// errno first and takes it straight after. No task port is asked for.
+sh::MacRegionSource bind_libproc(proc_regionwithpathinfo& info) {
+    sh::MacRegionSource source;
+    source.rusage = [](std::uint32_t pid) {
+        sh::MacLife out;
+        rusage_info_v2 usage{};
+        errno = 0;
+        if (::proc_pid_rusage(static_cast<int>(pid), RUSAGE_INFO_V2,
+                              reinterpret_cast<rusage_info_t*>(&usage)) != 0) {
+            out.err = bounded_run::failed_errno();
+            return out;
+        }
+        out.start_abstime = usage.ri_proc_start_abstime;
+        out.exit_abstime = usage.ri_proc_exit_abstime;
+        return out;
+    };
+    source.region = [&info](std::uint32_t pid, std::uint64_t address) {
+        sh::MacRegion out;
+        errno = 0;
+        if (::proc_pidinfo(static_cast<int>(pid), PROC_PIDREGIONPATHINFO, address, &info,
+                           sizeof info) < static_cast<int>(sizeof info)) {
+            out.err = bounded_run::failed_errno();
+            return out;
+        }
+        const auto& stat = info.prp_vip.vip_vi.vi_stat;
+        out.address = info.prp_prinfo.pri_address;
+        out.size = info.prp_prinfo.pri_size;
+        out.protection = info.prp_prinfo.pri_protection;
+        out.dev = stat.vst_dev;
+        out.ino = stat.vst_ino;
+        out.nlink = stat.vst_nlink;
+        const std::size_t length = ::strnlen(info.prp_vip.vip_path, sizeof info.prp_vip.vip_path);
+        // A path that leaves no room for its terminator may have been cut.
+        out.path_full = length + 1 >= sizeof info.prp_vip.vip_path;
+        out.path.assign(info.prp_vip.vip_path, length);
+        return out;
+    };
+    return source;
+}
+
+sh::OpenDescriptorList read_all(std::optional<std::uint32_t> only,
+                                std::chrono::steady_clock::time_point started,
+                                std::chrono::milliseconds deadline) {
+    sh::PidEnumeration listed;
+    if (only) {
+        listed.pids = {*only};
+    } else {
+        // One call, no size probe: a full buffer is then exactly the row cap.
+        std::vector<int> pids(sh::kMaxProcessDetailRows + 1);
+        errno = 0;
+        const int returned =
+            ::proc_listallpids(pids.data(), static_cast<int>(pids.size() * sizeof(int)));
+        listed = sh::settle_mac_pid_list(returned, errno, pids, sh::kMaxProcessDetailRows);
+    }
+    sh::DescriptorBudget budget;
+    budget.out_of_time = [started, deadline] {
+        return sh::time_budget_spent(started, deadline, std::chrono::steady_clock::now());
+    };
+    proc_regionwithpathinfo info{};
+    const sh::MacRegionSource source = bind_libproc(info);
+    return sh::assemble_descriptor_list(
+        listed, {}, std::move(budget),
+        [&](std::uint32_t pid, sh::DescriptorBudget& left, sh::EndpointJoin&) {
+            return sh::assemble_macos_mapped(pid, source, left);
         });
 }
 
