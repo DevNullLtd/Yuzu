@@ -49,11 +49,18 @@ struct MacFdListing {
     std::vector<MacFdEntry> entries;
 };
 
+/// A device number as fstat reports it: macOS dev_t is a signed 32-bit value, widened with its sign.
+/// The listing and the hash both name a device through this, so one object reads as one object.
+[[nodiscard]] constexpr std::uint64_t mac_device_identity(std::uint32_t raw) noexcept {
+    return static_cast<std::uint64_t>(static_cast<std::int64_t>(static_cast<std::int32_t>(raw)));
+}
+
 struct MacVnodeFd {
     int err{0};
     std::uint32_t mode{0};
     std::uint32_t nlink{0};
     std::uint64_t ino{0};
+    std::uint64_t dev{0};
     bool path_full{false}; ///< the path buffer filled
     std::string path;
 };
@@ -178,6 +185,7 @@ inline ProcessDescriptors assemble_macos_descriptors(std::uint32_t pid, const Ma
                 break;
             row.kind = kind_of_mode(v.mode);
             row.object_id = v.ino;
+            row.object_dev = v.dev;
             row.link_state = v.nlink == 0 ? LinkState::unlinked : LinkState::linked;
             if (v.path_full) {
                 row.name = std::unexpected(FieldCause::oversized);
@@ -231,6 +239,10 @@ inline ProcessDescriptors assemble_macos_descriptors(std::uint32_t pid, const Ma
             // Any other cause is that one name's: the row is kept, with the cause as its name.
             errors.note(err);
             row.name = std::unexpected(cause);
+            // A refusal is counted as one; any other failed read leaves the descriptor unread, so the
+            // process is not complete (a kind or digest filter cannot rule the row out).
+            if (cause != FieldCause::permission_denied)
+                note_cut(partial_enumeration_error);
             if (row.kind == DescriptorKind::socket)
                 row.endpoint_state = EndpointState::unavailable;
         }

@@ -2798,7 +2798,9 @@ leader-sync; its HA is an engine-tier concern (see *Deployment topology and repl
   each a **dedicated, never-recycled, lifetime-owned connection with connection-loss fencing** —
   **not** an ordinary recycling pool lease (`pg_pool` is checkout-per-operation, `pg_pool.hpp:156`;
   a recycled connection would drop the lock). Where a deployment adds a pooler for the request path,
-  it must not front these connections.
+  it must not front these connections. *(Update 2026-12-26: `ScimStore::take_username_turn` is one
+  bounded session-lock holder that is an ordinary recycling pool lease, a deliberate exception recorded
+  with its conditions in ADR-0012, "Update (2026-12-26)".)*
 - **Reads: primary-only by default.** Read-replica routing explicitly deferred.
 
 ### 11. Delivery — shipped HA profiles + selectable durability (Q10/Q11)

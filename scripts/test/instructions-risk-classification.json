@@ -119,6 +119,7 @@
 
     "crossplatform.app_usage.summary":           "forensic",
     "crossplatform.app_usage.foreground":        "forensic",
+    "crossplatform.app_usage.foreground_switch": "forensic",
     "crossplatform.app_usage.last_used":         "forensic",
     "crossplatform.browser_inventory.browsers":  "forensic",
     "crossplatform.browser_inventory.profiles":  "forensic",
