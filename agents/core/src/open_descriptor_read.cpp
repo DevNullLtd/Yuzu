@@ -93,6 +93,10 @@ sh::MacFdSource bind_libproc(std::vector<proc_fdinfo>& descriptors) {
     sh::MacFdSource source;
     source.rusage = [](std::uint32_t pid) {
         sh::MacLife out;
+        if (!sh::mac_pid_in_range(pid)) { // the first read of a process: no call takes the number
+            out.err = ESRCH;
+            return out;
+        }
         rusage_info_v2 info{};
         errno = 0;
         if (::proc_pid_rusage(static_cast<int>(pid), RUSAGE_INFO_V2,

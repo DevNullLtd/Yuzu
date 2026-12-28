@@ -35,6 +35,12 @@ struct MacLife {
     std::uint64_t exit_abstime{0};
 };
 
+/// Whether a number is one libproc can be asked about: its calls take a signed `int` pid, so a larger
+/// number names no process and is never passed to them.
+[[nodiscard]] constexpr bool mac_pid_in_range(std::uint32_t pid) noexcept {
+    return pid <= 0x7fffffffu;
+}
+
 inline constexpr std::uint32_t kMacFdVnode = 1, kMacFdSocket = 2, kMacFdPipe = 6;
 
 struct MacFdEntry {
