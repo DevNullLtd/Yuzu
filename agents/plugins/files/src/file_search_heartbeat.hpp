@@ -5,7 +5,7 @@
  *
  * THE PROTOCOL. publish() holds the mutex for its whole call. For each non-zero count it adds to the total, then
  * ADMITS the store call by reading the stopping flag clear under the mutex, and makes the call. quiesce() sets the
- * flag first and then waits for the mutex no longer than `give_up`:
+ * flag first and then waits for the mutex until `give_up` at the latest:
  *   owned      the store is dropped and the answer is true: no store call is running and none starts until the next
  *              start();
  *   not owned  the answer is false and the store stays in place: the publish() that holds the mutex makes AT MOST ONE
@@ -65,7 +65,7 @@ public:
         }
     }
 
-    /// Stops the storing, waiting for a publish() in progress no later than `give_up`. See THE PROTOCOL.
+    /// Stops the storing, waiting for a publish() in progress until `give_up` at the latest. See THE PROTOCOL.
     [[nodiscard]] bool quiesce(std::chrono::steady_clock::time_point give_up) {
         stopping_.store(true);
         const std::unique_lock lock(mutex_, give_up);
