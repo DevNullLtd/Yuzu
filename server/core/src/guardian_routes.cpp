@@ -2298,7 +2298,7 @@ std::string GuardianRoutes::render_baselines_fragment() const {
     // button without it (the operation then decides, and refuses with its own message).
     std::unordered_map<std::string, GuaranteedStateRuleRow> rule_rows;
     bool rule_rows_ok = false;
-    if (store_ && store_->is_open())
+    if (store_ && store_->is_open()) {
         if (auto listed = store_->list_rules()) {
             for (auto& r : *listed) {
                 const std::string id = r.rule_id;
@@ -2310,6 +2310,7 @@ std::string GuardianRoutes::render_baselines_fragment() const {
                          "deploy buttons carry no acknowledgement",
                          ::yuzu::log_key_token(listed.error()));
         }
+    }
 
     std::string html;
     // A member read that fails is counted, and the render logs it once with the first error: a
