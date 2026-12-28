@@ -793,10 +793,11 @@ nlohmann::ordered_json fan_out_json(guardian_ops::BaselineLifecycleAction action
 
 constexpr std::string_view kLifecycleReadBackRemediation =
     "read the Baseline with get_guardian_baseline; the deploy is applied, and a repeat after that "
-    "read is safe (it deploys the current members again). The fault that blocked the read may "
-    "also have stopped the policy generation being raised: until it is raised, agents that were "
-    "offline are not told. See When a deploy or delete does not finish in the Guaranteed State "
-    "manual.";
+    "read is safe (it deploys the current members again), but a repeat that needs an approval "
+    "needs a new one first, because any approval this call carried is spent. The fault that "
+    "blocked the read may also have stopped the policy generation being raised: until it is "
+    "raised, agents that were offline are not told. See When a deploy or delete does not finish "
+    "in the Guaranteed State manual.";
 
 // ── deploy_guardian_baseline ──────────────────────────────────────────────────────────────
 void handle_deploy_guardian_baseline(const ToolCallContext& ctx) {
@@ -1040,8 +1041,10 @@ constexpr ToolRecord kToolRecords[] = {
      "or a dropped previous member changed, the repeated call no longer matches the ticket (the "
      "ticket is untouched: call without approval_id for a new one), and a deploy that finds the "
      "members changed between the check and the snapshot is refused -32602 and the ticket stays "
-     "spent. A call refused for a missing acknowledgement, a stale if_match, no such "
-     "Baseline or a degraded read mints and spends no ticket. The answer is the Baseline as stored "
+     "spent. A call the approval gate refuses for a missing acknowledgement, a stale if_match, "
+     "no such Baseline or a degraded read mints and spends no ticket; a call that carried an "
+     "approval_id and whose read in the operation then faults may have spent it, so its retry "
+     "needs a new approval. The answer is the Baseline as stored "
      "after the deploy (baseline_id, name, description, lifecycle, updated_at, member_rule_ids, "
      "members_changed_since_deploy, redeploy_required) plus deploy: was_deployed (true for a "
      "redeploy), member_count, fan_out, the fleet push outcome, and generation_bump (applied or "
@@ -1104,8 +1107,9 @@ constexpr ToolRecord kToolRecords[] = {
      "as read when it was requested: its id, name, lifecycle (draft or deployed), updated_at and a "
      "digest of its deployed snapshot, so an approval given for a draft does not delete the "
      "Baseline once it is deployed or edited (call without approval_id for a new one). A call "
-     "refused for a missing acknowledgement, a stale if_match or no such Baseline mints and "
-     "spends no ticket. The "
+     "refused by the approval gate for a missing acknowledgement, a stale if_match or no such "
+     "Baseline mints and spends no ticket; a call that carried an approval_id and whose read in "
+     "the operation then faults may have spent it, so its retry needs a new approval. The "
      "answer is baseline_id, name, was_deployed and fan_out, the fleet push outcome after a delete "
      "of a deployed Baseline: dispatched (agents = how many agents it reached), not_dispatched (no "
      "push ran or it failed, or the policy generation was not raised; the Baseline is deleted, and "
