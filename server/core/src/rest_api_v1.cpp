@@ -21569,9 +21569,10 @@ void RestApiV1::register_routes(
 
     // Guardian Baseline deploy and delete. Same gates as the writes above, in the same order, with
     // two differences: the MCP-tier refusal runs right after authentication (an MCP-tier bearer
-    // acts through the MCP tools, where a deploy needs an approval ticket unless every enabled
-    // member is audit-only; a REST call would skip that ticket, and bearers are exempt from
-    // step-up), and the permission is the dashboard's own: `GuaranteedState:Push` for a deploy,
+    // acts through the MCP tools, where a deploy needs an approval ticket unless it is waivable:
+    // every member Guard is in audit mode, enabled or not, and on a redeploy so is every
+    // previously deployed member the deploy drops; a REST call would skip that ticket, and
+    // bearers are exempt from step-up), and the permission is the dashboard's own: `GuaranteedState:Push` for a deploy,
     // which replaces what the whole fleet enforces, and `GuaranteedState:Delete` for a delete.
     // The sequence after the gates is guardian_baseline_lifecycle above.
     const std::function<int(const std::string&, bool)> baseline_push_fn =

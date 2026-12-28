@@ -29,8 +29,8 @@ inline void register_baseline_lifecycle_metric(yuzu::MetricsRegistry& metrics) {
         kBaselineLifecycleMetric,
         "Guardian Baseline deploy and delete attempts that reached the shared operation, by "
         "action (deploy/delete), surface (rest/mcp/dashboard) and result "
-        "(applied/refused/failed/unconfirmed/bump_failed). applied: the write committed and the "
-        "policy generation was raised. bump_failed: the write committed but the generation raise "
+        "(applied/refused/failed/unconfirmed/bump_failed). applied: the write committed and no "
+        "generation raise failed (deleting a draft raises none). bump_failed: the write committed but the generation raise "
         "did not land, so an agent that was offline is not told until it is raised. unconfirmed: "
         "the write ended without the store reporting completion, so it may or may not have taken "
         "effect; read the Baseline before repeating. refused: the operation stopped before the "
