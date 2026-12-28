@@ -209,4 +209,73 @@ inline std::string volume_type(const ApfsVolumeStatus& vol) {
     return detail::to_lower(vol.role);
 }
 
+/// What `fdesetup status` says, judged over the whole output and its exact lines.
+enum class FdesetupStatus {
+    settled_on,  ///< `FileVault is On.` and nothing else
+    settled_off, ///< `FileVault is Off.`, optionally followed by a deferred-enablement line
+    changing,    ///< a restart is pending, or an encryption or decryption is in progress
+    unreadable,  ///< anything else: an error, no output, a line this build does not know
+};
+
+namespace detail {
+
+[[nodiscard]] inline bool starts_with(std::string_view s, std::string_view prefix) {
+    return s.substr(0, prefix.size()) == prefix;
+}
+
+[[nodiscard]] inline bool fdesetup_in_progress(std::string_view line) {
+    return starts_with(line, "Encryption in progress:") || starts_with(line, "Decryption in progress:");
+}
+
+/// `Deferred enablement appears to be active.` or the same with ` for user '<name>'`. The user
+/// name is matched, never kept.
+[[nodiscard]] inline bool fdesetup_deferred(std::string_view line) {
+    constexpr std::string_view kBase = "Deferred enablement appears to be active";
+    if (!starts_with(line, kBase))
+        return false;
+    line.remove_prefix(kBase.size());
+    return line == "." || (starts_with(line, " for user '") && line.size() > 13 &&
+                           line.substr(line.size() - 2) == "'.");
+}
+
+} // namespace detail
+
+/// Classify the whole output of `fdesetup status` by its exact lines. A line that merely contains
+/// `On` or `Off` settles nothing, and an `Error:` line, an empty output or any line this function
+/// does not list is `unreadable`: a global on/off read is never guessed from a substring.
+[[nodiscard]] inline FdesetupStatus classify_fdesetup_status(std::string_view output) {
+    std::vector<std::string_view> lines;
+    while (!output.empty()) {
+        const auto eol = output.find('\n');
+        std::string_view line = output.substr(0, eol);
+        output.remove_prefix(eol == std::string_view::npos ? output.size() : eol + 1);
+        while (!line.empty() && line.back() == '\r')
+            line.remove_suffix(1);
+        if (!line.empty())
+            lines.push_back(line);
+    }
+    if (lines.empty())
+        return FdesetupStatus::unreadable;
+
+    const std::string_view head = lines.front();
+    if (head == "FileVault is Off, but will be enabled after the next restart." ||
+        head == "FileVault is On, but needs to be restarted to finish." ||
+        head == "FileVault is Off, but needs to be restarted to finish.")
+        return FdesetupStatus::changing;
+    const bool on = head == "FileVault is On.";
+    if (!on && head != "FileVault is Off.")
+        return FdesetupStatus::unreadable;
+
+    bool changing = false;
+    for (std::size_t i = 1; i < lines.size(); ++i) {
+        if (detail::fdesetup_in_progress(lines[i]))
+            changing = true;
+        else if (on || !detail::fdesetup_deferred(lines[i]))
+            return FdesetupStatus::unreadable;
+    }
+    if (changing)
+        return FdesetupStatus::changing;
+    return on ? FdesetupStatus::settled_on : FdesetupStatus::settled_off;
+}
+
 } // namespace yuzu::bitlocker::macos

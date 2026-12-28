@@ -132,3 +132,58 @@ TEST_CASE("volume_type lowercases the raw role, or reports unknown", "[bitlocker
     v.role.clear();
     CHECK(volume_type(v) == "unknown");
 }
+
+// ── classify_fdesetup_status (#8314): the whole output, exact lines ─────────────────────────────
+
+TEST_CASE("classify_fdesetup_status settles only on the exact FileVault lines",
+          "[bitlocker][macos][fdesetup]") {
+    CHECK(classify_fdesetup_status("FileVault is On.\n") == FdesetupStatus::settled_on);
+    CHECK(classify_fdesetup_status("FileVault is On.") == FdesetupStatus::settled_on);
+    CHECK(classify_fdesetup_status("FileVault is On.\r\n") == FdesetupStatus::settled_on);
+    CHECK(classify_fdesetup_status("FileVault is Off.\n") == FdesetupStatus::settled_off);
+}
+
+TEST_CASE("classify_fdesetup_status: a deferred-enablement line after Off still settles Off",
+          "[bitlocker][macos][fdesetup]") {
+    CHECK(classify_fdesetup_status("FileVault is Off.\nDeferred enablement appears to be active "
+                                   "for user 'alice'.\n") == FdesetupStatus::settled_off);
+    CHECK(classify_fdesetup_status("FileVault is Off.\nDeferred enablement appears to be active.\n") ==
+          FdesetupStatus::settled_off);
+    // Only after Off, and only the exact shapes.
+    CHECK(classify_fdesetup_status("FileVault is On.\nDeferred enablement appears to be active.\n") ==
+          FdesetupStatus::unreadable);
+    CHECK(classify_fdesetup_status("FileVault is Off.\nDeferred enablement appears to be active for "
+                                   "user ''.\n") == FdesetupStatus::unreadable);
+    CHECK(classify_fdesetup_status("FileVault is Off.\nDeferred enablement appears to be active "
+                                   "for user 'a' and more\n") == FdesetupStatus::unreadable);
+}
+
+TEST_CASE("classify_fdesetup_status: a pending restart or a conversion in progress is changing",
+          "[bitlocker][macos][fdesetup]") {
+    for (const char* text : {"FileVault is Off, but will be enabled after the next restart.\n",
+                             "FileVault is On, but needs to be restarted to finish.\n",
+                             "FileVault is Off, but needs to be restarted to finish.\n",
+                             "FileVault is On.\nEncryption in progress: Percent completed = 12\n",
+                             "FileVault is On.\nDecryption in progress: Percent completed = 7\n",
+                             "FileVault is On.\nEncryption in progress: Pending\n",
+                             "FileVault is On.\nDecryption in progress: Pending\n"}) {
+        CAPTURE(text);
+        CHECK(classify_fdesetup_status(text) == FdesetupStatus::changing);
+    }
+}
+
+TEST_CASE("classify_fdesetup_status: an error, no output or an unknown line is unreadable",
+          "[bitlocker][macos][fdesetup]") {
+    for (const char* text :
+         {"", "\n", "Error: Unable to initialize internal structures.\n",
+          "FileVault is On\n",                      // no period
+          "filevault is on.\n",                     // other case
+          "FileVault is On. \n",                    // trailing space
+          "The disk is On and FileVault is Off.\n", // contains On and Off, is neither line
+          "FileVault is On.\nsomething else\n",     // an unknown extra line
+          "FileVault is Off.\nsomething else\n",
+          "FileVault is Maybe.\n"}) {
+        CAPTURE(text);
+        CHECK(classify_fdesetup_status(text) == FdesetupStatus::unreadable);
+    }
+}
