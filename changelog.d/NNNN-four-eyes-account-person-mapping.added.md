@@ -31,4 +31,5 @@
   existing name comparison on existing approval requests. An account hand-set to a SCIM person and
   an SSO identity that was never hand-set read as two people after the identity provider moves
   that identity to another SCIM user; `link_change_history` records the move, and setting both
-  accounts to one person closes it.
+  accounts by hand to one person closes it for those two names (an identity signed in under a new
+  name must be mapped again unless its SCIM link gives it the same id).

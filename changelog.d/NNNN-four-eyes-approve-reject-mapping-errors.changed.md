@@ -7,8 +7,8 @@
   request should be rejected (when only the reviewer's own account is
   undecidable and the request is otherwise approvable, the answer says another reviewer may
   approve); reject goes ahead and its audit detail records
-  `person_mapping_undecidable=<cause>`. An MCP redemption in the same state answers
-  `mapping_undecidable` with no retry hint and does not consume the ticket (a file search
+  `person_mapping_undecidable=<cause>`. An MCP redemption in the same state is refused
+  `-32003` with no retry hint (audit reason `mapping_undecidable`) and does not consume the ticket (a file search
   job's redemption, over REST or `create_file_search_job`, answers its uniform `approval_refused`). The `409` and MCP
   remediation texts differ by side (the reviewer, or the submitter or an excluded reviewer) and by
   cause (an ambiguous link, or an account name that cannot be resolved). The Approvals page
