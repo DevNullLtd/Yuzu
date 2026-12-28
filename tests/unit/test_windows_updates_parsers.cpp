@@ -224,6 +224,7 @@ TEST_CASE("kb_from_title: present, absent, at the end of the text, KB without di
     CHECK(kb_from_title("2026-09 Cumulative Update for Windows 11 (KB5043080)") == "KB5043080");
     CHECK(kb_from_title("Definition Update") == "");
     CHECK(kb_from_title("Update KB123") == "KB123");
+    CHECK(kb_from_title("Update kb123") == "KB123"); // the form the QFE ids are compared in
     CHECK(kb_from_title("KB then KB777 and KB888") == "KB777");
     CHECK(kb_from_title("") == "");
 }
