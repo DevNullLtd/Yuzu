@@ -669,7 +669,7 @@ can impose cross-class back-pressure. Two disarms behave differently under a ref
 the caller-driven R5.2 disarm claim (`submit_disarm_off_lock`) is RETAINED at the head
 of its key entry and re-driven by a freed slot of its class (see the #10874 amendment
 below), the next same-key event or the retained-disarm sweep, never dropped by a
-capacity refusal; the drain's
+capacity refusal while the runtime is running; the drain's
 own compensating disarm (a subscription nobody adopted) runs as a bounded `run()` on
 the worker and, on a non-timeout refusal at admission, falls back to a direct
 `backend_->disarm` call on that worker: alive-counted for F3, outside the class
@@ -721,8 +721,8 @@ wedged key (held and suppressed, never acknowledged), not a mechanism-wide fault
 
 **Amended for #10874 - a retained disarm takes a freed slot of its class.** Dormant for
 the same reason as the #5168 amendment below. A disarm refused with `CapacityExhausted` or
-`CeilingExhausted` joins a per-class queue, and a slot release of that class submits the
-oldest one; a claim refused again after it was queued returns to the front. Other refusals
+`CeilingExhausted` joins a per-class queue, and an announced slot release of that class submits
+the oldest one; a claim refused again after it was queued returns to the front. Other refusals
 (launch failure, key already running, worker threw, a throw while building the
 submission) are left to a same-key event or `redrive_retained_disarms()`. A release serves
 a retained disarm BEFORE a parked arm (a same-class refill arm keeps the slot), and a

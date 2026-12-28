@@ -465,8 +465,7 @@ void GuardianSparkRuntime::drive_dispatching_disarm_off_lock(
     // below may throw.
     const std::string& key = claim->key;
     // rung 9c PR-2 Unit 3 (Astra opine review Blocker 4): genuinely non-blocking now -
-    // submit(), not run(). submit_disarm_off_lock()'s callers (detach_rule(),
-    // detach_all() and attach_core()'s off-lock prior-disarm/retained-head drives) return
+    // submit(), not run(). Every caller returns
     // as soon as this call is ADMITTED, not once the backend call physically
     // finishes; on_disarm_complete() below is the completion callback, invoked by
     // the detached worker whenever the real backend_->disarm() call actually

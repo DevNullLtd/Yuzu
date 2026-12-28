@@ -3682,10 +3682,11 @@ public:
                                 // zero, mirroring the journal age-gauge pair above.
                                 emit_guardian_arm_heartbeat_tags(tags, guardian_->arm_stats());
                                 // rung 9c PR-3 (Decision 3, Option B): R5.1's physical-
-                                // ceiling refusal count and the #10874 per-class capacity
-                                // refusals, sparse monitor-only counters (0 omits a tag) - not gated on prefer_spark_,
-                                // a zero count is equally truthful whether spark is
-                                // dormant or has simply never hit the ceiling.
+                                // ceiling refusal count and the #10874 per-class
+                                // capacity refusals, sparse monitor-only (0 omits a
+                                // tag) - not gated on prefer_spark_, a zero count is
+                                // equally truthful whether spark is dormant or has
+                                // simply never hit the ceiling.
                                 emit_guardian_io_ceiling_heartbeat_tags(
                                     tags, guardian_->io_ceiling_rejections(),
                                     guardian_->io_arm_capacity_refusals(),
