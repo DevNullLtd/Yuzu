@@ -443,21 +443,27 @@ class Missing:
         self.cases: list[tuple] = []       # (job, entry, binary, name, last)
         self.retired: list[tuple] = []     # the same, of a retired entry: shown, not a failure
         self.empty: list[int] = []         # positions of databases without one dev/main result
+        self.newest: dict[int, int] = {}   # position of each other database -> its newest such result
+        self.silent: list[int] = []        # of those, the ones far behind the newest of all
 
     def __bool__(self):
-        return bool(self.empty or self.jobs or self.recording or self.entries or self.cases)
+        return bool(self.empty or self.silent or self.jobs or self.recording or self.entries or self.cases)
 
 
-def find_missing(conns, renames: Renames, window: int, horizon: int) -> Missing:
+def find_missing(conns, renames: Renames, window: int, horizon: int,
+                 silent_after: int = 7 * 86400) -> Missing:
     """What last ran on dev/main over `window` seconds, and at most `horizon` seconds, before the
     data's own newest run: an idle weekend reports nothing. A job is measured against the newest
     job, an entry or case against its own job, and a job's case recording against its entries. So
     a pool that is off while another works IS reported: nothing of it is being tested. What only
-    skips has stopped: an entry or case that lost a tool it needs still starts in every job."""
+    skips has stopped: an entry or case that lost a tool it needs still starts in every job.
+    A database more than `silent_after` behind the newest is named, however old: its runner is gone
+    or no longer records, and what only it ran would otherwise age out of the report unseen."""
     entry_last: dict[tuple, int] = {}
     entry_newest: dict[str, int] = {}
     case_last: dict[tuple, tuple[int, str]] = {}
     case_newest: dict[str, int] = {}
+    db_newest: dict[int, int] = {}
     empty = []
     for i, conn in enumerate(conns):
         empty.append(i)
@@ -469,6 +475,7 @@ def find_missing(conns, renames: Renames, window: int, horizon: int) -> Missing:
                  GROUP BY 1, 2""", BASE_BRANCHES):
             if empty and empty[-1] == i:
                 empty.pop()
+            db_newest[i] = max(db_newest.get(i, 0), last)
             job = renames.job(job)
             key = (job, renames.entry(name))
             entry_last[key] = max(entry_last.get(key, 0), last)
@@ -490,7 +497,9 @@ def find_missing(conns, renames: Renames, window: int, horizon: int) -> Missing:
 
     out = Missing()
     out.empty = empty
+    out.newest = db_newest
     newest = max(entry_newest.values(), default=0)
+    out.silent = [i for i, last in db_newest.items() if newest - last > silent_after]
     out.jobs = sorted((j, t) for j, t in entry_newest.items() if stopped(t, newest))
     # Per job, and only of jobs that still run. One that never recorded has no cases to miss, so it
     # is listed here.
@@ -525,10 +534,20 @@ def _databases(args) -> str:
 
 def cmd_missing(args) -> int:
     got = find_missing(_open(args.db), load_renames(), test_db._parse_window(args.since),
-                       test_db._parse_window(args.horizon))
-    print(_databases(args))
+                       test_db._parse_window(args.horizon), test_db._parse_window(args.silent_after))
+    paths = args.db or [test_db.db_path()]
+    print("Read, with the date of the newest dev/main result:")
+    for i, path in enumerate(paths):
+        print(f"  {_day(got.newest[i]) if i in got.newest else 'none':<10}  {path}")
     for i in got.empty:
-        print(f"NOTHING TO COMPARE: no dev/main test result in {(args.db or [test_db.db_path()])[i]}")
+        print(f"NOTHING TO COMPARE: no dev/main test result in {paths[i]}")
+    for i in got.silent:
+        print(f"SILENT RUNNER: nothing from dev/main since {_day(got.newest[i])} in {paths[i]}")
+    # The lists below compare with the newest result, so if everything stopped they would be empty.
+    stale = bool(args.max_age and got.newest and
+                 time.time() - max(got.newest.values()) > test_db._parse_window(args.max_age))
+    if stale:
+        print(f"NOTHING IS BEING RECORDED: no dev/main result in any database for {args.max_age}")
     print(f"CI jobs that stopped running on dev/main: {len(got.jobs)}")
     for job, last in got.jobs:
         print(f"  {_day(last)}  {_show(job)}")
@@ -549,7 +568,7 @@ def cmd_missing(args) -> int:
     if got:
         print("Renamed job, entry, binary or case, or removed entry? Record it in "
               f"tests/{RENAMES.name}. A removed case drops off after --horizon ({args.horizon}).")
-    return 1 if got and args.fail else 0
+    return 1 if (got or stale) and args.fail else 0
 
 
 def cmd_failures(args) -> int:
@@ -613,6 +632,9 @@ def main(argv=None) -> int:
                    help="ignore what stopped longer ago than this (default 30d)")
     p.add_argument("--db", action="append",
                    help="database to read (repeatable: one per runner); default YUZU_TEST_DB")
+    p.add_argument("--silent-after", default="7d",
+                   help="name a database this far behind the newest one (default 7d)")
+    p.add_argument("--max-age", help="also report when the newest result of all is older than this")
     p.add_argument("--fail", action="store_true", help="exit 1 if anything is missing or not recorded, or a database is empty")
     p.set_defaults(func=cmd_missing)
     p = sub.add_parser("failures")

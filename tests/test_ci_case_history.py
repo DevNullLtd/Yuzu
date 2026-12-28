@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Tests for scripts/test/ci_case_history.py: the per-case CI history."""
 import contextlib
+import importlib.util
 import io
 import json
 import os
@@ -322,6 +323,48 @@ class Commands(Database):
         rc, text = self.run_command("missing", "--fail", "--db", str(self.dir / "test-runs.db"), "--db", str(other))
         self.assertEqual((rc, text.count("NOTHING TO COMPARE")), (1, 1))
         self.assertIn(f"no dev/main test result in {other}", text)
+
+    def test_a_silent_runner_is_named_however_old_and_every_database_is_dated(self):
+        other = self.new_db("other.db")
+        self.job(T0, [("A", "lost with its runner", "success")], entries=["A"], db=other)
+        self.job(T0 + 35 * DAY, [("A", "a", "success")], entries=["A"])
+        paths = [str(self.dir / "test-runs.db"), str(self.dir / "other.db")]
+        rc, text = self.run_command("missing", "--fail", "--db", paths[0], "--db", paths[1])
+        self.assertEqual(rc, 1)
+        self.assertIn(f"SILENT RUNNER: nothing from dev/main since {cch._day(T0)} in {paths[1]}", text)
+        for path, day in zip(paths, (T0 + 35 * DAY, T0)):
+            self.assertIn(f"{cch._day(day)}  {path}", text)
+        self.assertEqual(self.run_command("missing", "--fail", "--silent-after", "36d",
+                                          "--db", paths[0], "--db", paths[1])[0], 0)
+
+    def test_recording_that_stopped_everywhere_is_reported_only_with_max_age(self):
+        self.job(int(time.time()) - 8 * DAY, [("A", "a", "success")], entries=["A"])
+        self.assertEqual(self.run_command("missing", "--fail")[0], 0)
+        rc, text = self.run_command("missing", "--fail", "--max-age", "7d")
+        self.assertEqual(rc, 1)
+        self.assertIn("NOTHING IS BEING RECORDED", text)
+
+    def pool_report(self, *names):
+        spec = importlib.util.spec_from_file_location("pool", ROOT / "scripts/ci/ci-missing-report.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        inventory = self.dir / "inventory.json"
+        inventory.write_text(json.dumps({"expected_runners": [{"name": n, "labels": ["pool"]} for n in names]}))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = module.main(["--label", "pool", "--glob", str(self.dir / "*/test-runs.db")], inventory)
+        return rc, out.getvalue()
+
+    def test_a_pool_report_needs_a_database_from_every_runner(self):
+        now = int(time.time())
+        for name in ("r-0", "r-1"):
+            (self.dir / name).mkdir()
+            self.job(now, [("A", "a", "success")], entries=["A"], db=self.new_db(f"{name}/test-runs.db"))
+        self.assertEqual(self.pool_report("r-0", "r-1")[0], 0)
+        rc, text = self.pool_report("r-0", "r-1", "r-2")
+        self.assertEqual(rc, 1)
+        self.assertIn("for runner r-2", text)
+        self.assertEqual(self.pool_report()[0], 1)
 
     def test_failures_follow_renames(self):
         now = int(time.time())

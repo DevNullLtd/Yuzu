@@ -1,0 +1,158 @@
+name: CI missing tests
+
+# Once a day, asks every self-hosted pool which tests ran on dev/main before and no longer do
+# (scripts/test/ci_case_history.py; docs/ci-architecture.md "Case history"). The databases are local
+# to the runners, so each pool reads its own and a hosted job writes the one issue.
+#
+# `schedule:` and `workflow_dispatch:` start only once this file is on main. Until then the push
+# trigger below, on dev, is the only one.
+
+on:
+  schedule:
+    - cron: '45 6 * * *'
+  workflow_dispatch: {}
+  push:
+    branches: [dev]
+    paths:
+      - '.github/workflows/ci-missing-tests.yml'
+      - 'scripts/ci/ci-missing-report.py'
+      - 'scripts/test/ci_case_history.py'
+      - 'tests/test-renames.json'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-missing-tests
+  cancel-in-progress: false
+
+jobs:
+  linux:
+    name: "Missing tests (Linux)"
+    runs-on: [self-hosted, Linux, X64, yuzu-bigtam-linux]
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: dev  # its tests/test-renames.json is the current one, also when main starts this
+          persist-credentials: false
+          clean: false  # one workspace with ci.yml's jobs: keep their warm build directories
+      - name: Report
+        run: |
+          # Four runners, each with its own work directory: /srv/ci/work-N/_tool.
+          python3 scripts/ci/ci-missing-report.py --label yuzu-bigtam-linux \
+            --glob "${RUNNER_TOOL_CACHE%/work-*}/work-*/_tool/yuzu-test-runs/*/test-runs.db" > "$RUNNER_TEMP/report.txt" 2>&1 \
+            && rc=0 || rc=$?
+          cat "$RUNNER_TEMP/report.txt"
+          exit "$rc"
+      - name: Upload the report
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: missing-tests-${{ github.job }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/report.txt
+          if-no-files-found: error
+          retention-days: 14
+
+  windows:
+    name: "Missing tests (Windows)"
+    runs-on: [self-hosted, Windows, X64, yuzu-weetam-windows]
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: 'C:\msys64\usr\bin\bash.exe --noprofile --norc -eo pipefail {0}'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: dev  # its tests/test-renames.json is the current one, also when main starts this
+          persist-credentials: false
+          clean: false  # one workspace with ci.yml's jobs: keep their warm build directories
+      - name: Report
+        run: |
+          python scripts/ci/ci-missing-report.py --label yuzu-weetam-windows \
+            --glob 'D:\ci\test-runs\*\test-runs.db' > "$RUNNER_TEMP/report.txt" 2>&1 && rc=0 || rc=$?
+          while IFS= read -r line; do printf '%s\n' "$line"; done < "$RUNNER_TEMP/report.txt"
+          exit "$rc"
+      - name: Upload the report
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: missing-tests-${{ github.job }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/report.txt
+          if-no-files-found: error
+          retention-days: 14
+
+  macos:
+    name: "Missing tests (macOS)"
+    runs-on: [self-hosted, macOS, ARM64, yuzu-bigmags-macos]
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: dev  # its tests/test-renames.json is the current one, also when main starts this
+          persist-credentials: false
+          clean: false  # one workspace with ci.yml's jobs: keep their warm build directories
+      - name: Report
+        run: |
+          python3 scripts/ci/ci-missing-report.py --label yuzu-bigmags-macos \
+            --glob "$RUNNER_TOOL_CACHE/yuzu-test-runs/*/test-runs.db" > "$RUNNER_TEMP/report.txt" 2>&1 && rc=0 || rc=$?
+          cat "$RUNNER_TEMP/report.txt"
+          exit "$rc"
+      - name: Upload the report
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: missing-tests-${{ github.job }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/report.txt
+          if-no-files-found: error
+          retention-days: 14
+
+  # One open issue, whose text is always the latest report. A person closes it: a loss drops off the
+  # report by itself after 30 days, and closing it then would hide a test that is still not running.
+  issue:
+    name: "Open or update the ci-missing-tests issue"
+    needs: [linux, windows, macos]
+    if: ${{ !cancelled() && contains(needs.*.result, 'failure') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    steps:
+      - name: Download the reports
+        continue-on-error: true  # a pool that failed before its report has none; say so below
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: missing-tests-*-${{ github.run_attempt }}
+          path: reports
+      - name: Write the issue
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          ATTEMPT: ${{ github.run_attempt }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          RESULTS: "linux=${{ needs.linux.result }} windows=${{ needs.windows.result }} macos=${{ needs.macos.result }}"
+        run: |
+          set -euo pipefail
+          label=ci-missing-tests
+          {
+            echo "Tests that ran on dev/main before have stopped running, or their results are no longer recorded. Latest report: $RUN_URL ($RESULTS)"
+            echo
+            echo "For each line: restore the test, or record the rename or removal in \`tests/test-renames.json\`. See \`docs/ci-architecture.md\`, \"Case history\". Close this issue when every line is explained; a lost test drops off the report after 30 days whether or not it was restored."
+            for pool in linux windows macos; do
+              report="reports/missing-tests-$pool-$ATTEMPT/report.txt"
+              printf '\n### %s\n\n' "$pool"
+              if [[ ! -s "$report" ]]; then echo "No report: read the job's log."; continue; fi
+              # Test names are free text: a long tilde fence keeps them from being read as Markdown.
+              echo '~~~~~~~~text'; head -c 18000 "$report"; echo; echo '~~~~~~~~'
+              if (( $(wc -c < "$report") > 18000 )); then echo "Cut short: the artifact has the rest."; fi
+            done
+          } > body.md
+          open=$(gh issue list -R "$REPO" --label "$label" --state open --author "app/github-actions" \
+                   --json number --jq '.[0].number // empty')
+          if [[ -n "$open" ]]; then
+            gh issue edit "$open" -R "$REPO" --body-file body.md
+          else
+            gh label create "$label" -R "$REPO" --color ededed --force \
+              --description "Tests that stopped running in CI (docs/ci-architecture.md, Case history)"
+            gh issue create -R "$REPO" --title "Tests stopped running in CI" --label "$label" --body-file body.md
+          fi

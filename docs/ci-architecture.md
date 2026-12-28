@@ -4692,7 +4692,7 @@ additive and do not raise the schema version: jobs from older branches share the
 refuse a newer one.
 
 The job's page shows a warning when an entry that records its cases ran and left none, when a case log was
-damaged, or when a name listed as renamed or retired ran. `gateway real server ct` is not a Meson entry in CI, so only a failed write of its cases warns. To stop the recording without a merge, set the repository variable
+damaged, or when a name listed as renamed or retired ran. The step `Gateway real-wire test` records under the name `gateway real server ct` without being that Meson entry, so only a failed write of its cases warns. To stop the recording without a merge, set the repository variable
 `YUZU_CASE_HISTORY` to `off`. `ci-case-failures` counts failures in pull requests and in
 cancelled jobs apart from the rest: a superseded push stops healthy cases, but GitHub also calls
 a job that hit its time limit cancelled.
@@ -4708,7 +4708,21 @@ history` test fails if a registered entry has one.
 says so when a job's cases are not being recorded or a database holds no dev/main result. An entry or
 case that ran before and now only skips counts as stopped. `--fail` turns any of these into exit code 1. The cases of
 a retired entry are listed apart and do not fail: check that each one moved or was meant to go.
-No CI step runs it. Pass `--db` once per runner database, because each runner sees only its own
+Every database is listed with the date of its newest dev/main result. One that is more than
+`--silent-after` (7 days) behind the newest is named as a silent runner, however old it is, because
+what only that runner ran drops off the lists after 30 days. The lists compare with the newest result,
+so they are empty if everything stopped: `--max-age` reports that.
+
+`ci-missing-tests.yml` runs it every day at 06:45 UTC, once per pool, through
+`scripts/ci/ci-missing-report.py`, which also reports a runner of `.github/runner-inventory.json` that has
+no database. A finding fails that pool's job and goes into one open issue labelled `ci-missing-tests`,
+whose text is always the latest report. Nothing closes it automatically: a lost test drops off the report
+by itself after 30 days. The schedule starts only once the workflow is on `main`; until then it runs when
+a push to dev changes it, its scripts or `tests/test-renames.json`. While a pool is offline its job waits
+in the queue, and the runner-inventory sentinel is what reports that. Until a pool's first dev run
+with case recording, its report says that cases are not being recorded.
+
+By hand, pass `--db` once per runner database, because each runner sees only its own
 jobs. Take a copy with `sqlite3 X.db ".backup Y.db"`: a file copy of a live database loses recent
 rows without an error. A rebuilt or renamed runner starts with an empty database.
 
@@ -4886,9 +4900,25 @@ agent-only (the `server` option is off for a non-Linux target), so a `build_serv
 | `capability matrix gate shell tests (#2204 F10)` | picks `.so`/`.dylib`/`.dll` and loads the real fixture plugins through `capmatrix-gen` on each leg |
 | `healthcheck CLI contract (#5906)` | a bash test that drives the real native `yuzu-server` binary (`.exe` probe, `MSYS2_ARG_CONV_EXCL`, `cygpath`); labelled `['server', 'platform']` (Linux only since ADR-0035 step 1; not registered when `build_server=false`) |
 
+**Tests on trial.** Suite `trial` holds entries that CI has not gated on before: `gateway xref`, `gateway
+dialyzer`, `agent outbox drain stress`, `agent outbox drain chaos`, `agent fs walk big directory`, `agent live tools`
+(Linux, macOS) and `echo process version live capture` (Windows). The step "Tests on trial
+(non-blocking)" runs it on every leg that tests, and with it suite `server-live` on the Linux gcc-15 debug leg. It
+sets `YUZU_LIVE_TESTS=1`, runs only for branch builds and dispatches, never for a pull request or a trusted fork
+run, and only after the gating tests passed. `continue-on-error` keeps it from failing the job. Because a trial that
+ran nothing would then look like a pass, `scripts/ci/trial-tests.py` turns every failed, skipped or absent entry
+into a warning on the job's page and lists all of them, with times, in the job summary. The results go into the
+runner's history like any other (`ci-suite-stats`, `ci-case-failures`). Nightly, sanitizer, coverage and fork-review
+runs leave the suite out with `--no-suite trial`; a plain local `meson test` includes it.
+
+The trial is meant to last two weeks from its first dev run. An entry leaves it one at a time: when it has passed on
+every run and its slowest time is well below its timeout, give it its real suite (`gateway`, `agent`, `echo`) and
+add it to the lists the Linux selection check needs, if any. Only then remove the older workflow step that ran the
+same test, for `server-live` the script steps and `Gateway real-wire test`. That is a decision for the owner, per group.
+
 Linux selects `--suite docs … --suite platform`; Windows selects `--suite agent
---suite platform --suite proto --suite echo --suite gateway` (not `docs`) with `--exclude-suite docs` on its coverage guard; macOS runs
-everything but `--no-suite docs`. The six dual-labelled node tests
+--suite platform --suite proto --suite echo --suite gateway` (not `docs`) with `--exclude-suite docs --exclude-suite trial` on its coverage guard; macOS runs
+everything but `--no-suite docs --no-suite trial`. The six dual-labelled node tests
 (`shell bell script behaviour`, `tokens page rotate behaviour`,
 `echo timeline script behaviour`, `mcp http adapter behaviour`,
 `swagger page behaviour` and `executions drawer script behaviour`; `['server', 'docs']`)
@@ -5604,10 +5634,9 @@ direct-child change of the node every chain shares (the exception is the first c
 notes on shard F above record that sibling writers under `HKCU\Software` have broken exact-count checks, so this is not
 a new class of exposure, but the entry has not been run concurrently with the other shards.
 
-The other hidden `[.]` cases have entries at the end of `tests/meson.build`. Suite `agent`, so every CI leg that
-selects it runs them, and a failure blocks the pull request without a flake retry: `agent outbox drain stress`,
-`agent outbox drain chaos`, `agent fs walk big directory`. `echo process version live capture` (Windows) is in suite
-`echo`.
+The other hidden `[.]` cases have entries at the end of `tests/meson.build`, in suite `trial` ("Tests on trial" above):
+`agent outbox drain stress`, `agent outbox drain chaos`, `agent fs walk big directory` and `echo process version live
+capture` (Windows).
 
 Opt-in, reported as SKIP until the named variable is set:
 
@@ -5616,9 +5645,9 @@ Opt-in, reported as SKIP until the named variable is set:
   need `YUZU_TEST_POSTGRES_DSN`, `psql` and other tools, and a skip names the missing one. They
   start real servers, create and drop databases and, with a passwordless sudo, add a system account and files below
   `/opt` and `/srv`. Jobs that run every suite (nightly, coverage, fork review) do not set it, so they skip these.
-  `ci.yml`'s Linux job does not select the suite either: it runs `scripts/integration-test.sh --gateway-ct`
+  Only the trial steps of `ci.yml` set it. As gates, `ci.yml`'s Linux job runs `scripts/integration-test.sh --gateway-ct`
   (gcc-15 debug leg only), and so both real-server Common Test suites, and five of the six scripts as steps of their
-  own. `outbound transport faults` and `test_enrollment_import_relative_config.sh` run in no workflow.
+  own. `outbound transport faults` and `test_enrollment_import_relative_config.sh` run on trial only.
 - `YUZU_MESON_FIREWALL_LIVE=1`, `YUZU_FIREWALL_QUARANTINE_LIVE=1`, `YUZU_FQ_SERVER_ADDRESS` (another host) and
   `YUZU_FQ_PROBE_TARGET`, as root/Administrator or the agent account: `agent firewall quarantine live`. It quarantines
   the host and drops your SSH session unless `YUZU_FQ_OPERATOR_EXCEPTION` names your source; read the header of
