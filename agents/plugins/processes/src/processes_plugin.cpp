@@ -220,8 +220,9 @@ Listing enumerate_processes() {
                 break; // PPid follows Name in /proc/<pid>/status — both captured
         }
         const auto ticks_after = read_start_ticks(pi.pid);
-        if (ticks_before && ticks_after && *ticks_before != *ticks_after)
-            continue; // recycled while its name was read: the row would carry two processes' fields
+        // No name (the process left as it was read), or a recycled pid: no row.
+        if (!yuzu::processes::keep_listed_row(have_name, ticks_before, ticks_after))
+            continue;
         pi.start_ticks = ticks_before;
         pi.no_image = stat_before.kernel_thread;
         procs.push_back(std::move(pi));

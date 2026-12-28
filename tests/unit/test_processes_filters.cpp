@@ -8,6 +8,7 @@
 #include <proc_status_parsers.hpp>
 #include <processes_detail_rows.hpp>
 #include <processes_filters.hpp>
+#include <processes_rows.hpp> // keep_listed_row
 #ifdef _WIN32
 #include <processes_name_equal_win.hpp>
 #endif
@@ -688,4 +689,15 @@ TEST_CASE("matches: a subject with no image is ruled out by a path or sha256 fil
     CHECK(pf::matches(filters({{"path", "/"}}), s) == V::no);
     CHECK(pf::matches(filters({{"sha256", kDigest}}), s) == V::no);
     CHECK(pf::matches(filters({{"name", "kthreadd"}}), s) == V::yes);
+}
+
+TEST_CASE("processes rows: a row with no name or a recycled pid is not listed",
+          "[processes][agent]") {
+    using yuzu::processes::keep_listed_row;
+    CHECK_FALSE(keep_listed_row(false, 7, 7));
+    CHECK_FALSE(keep_listed_row(false, std::nullopt, std::nullopt));
+    CHECK_FALSE(keep_listed_row(true, 7, 8));
+    CHECK(keep_listed_row(true, 7, 7));
+    CHECK(keep_listed_row(true, std::nullopt, 8));
+    CHECK(keep_listed_row(true, 7, std::nullopt));
 }
