@@ -302,6 +302,9 @@ jobs:
       - name: Policy dispatch wiring gate self-test (G01)
         run: python3 -I tests/test_policy_dispatch_wiring_lexical_selftest.py
 
+      - name: Re-enrolment token script
+        run: python3 -I tests/test_mint_reenrolment_tokens.py
+
       # Four-eyes P2: server.cpp keeps handing the five automations their four-eyes refusal seam
       # (an automation built without one loses its early, typed refusal and is refused only at
       # send, and no unit test builds ServerImpl).
