@@ -1614,6 +1614,7 @@ TEST_CASE("outbound connection routes[pg]: the credential routes refuse an unaut
     const std::string stage_action = "outbound.connection.credential.stage";
 
     SECTION("unauthenticated") {
+        const auto rows_before = h.audit.size();
         h.authenticated = false;
         for (const char* operation : {"stage", "promote", "discard"}) {
             INFO(operation);
@@ -1623,7 +1624,7 @@ TEST_CASE("outbound connection routes[pg]: the credential routes refuse an unaut
                                                 : discard_body(h.stored(id));
             CHECK(h.call("POST", credential_path_of(id, operation), body.dump())->status == 401);
         }
-        CHECK(h.audit.empty());
+        CHECK(h.audit.size() == rows_before); // no row for a caller nobody knows
         check_unchanged(h, id);
     }
 

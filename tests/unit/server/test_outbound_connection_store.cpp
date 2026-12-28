@@ -2662,8 +2662,12 @@ TEST_CASE("connection store[pg]: a stage still works where the current credentia
         const auto id = f.create(spec_for(AuthScheme::BearerStatic), "", "current");
         PgConn conn{PQconnectdb(f.dsn().c_str())};
         REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
+        // A rotation wraps every stored value again, so the value of the older version is put back.
+        const std::string older = credential_hex(f, id);
         REQUIRE(f.codec->rotate_kek(conn.get()).has_value());
-        CHECK(kek_version_of(f, id) == "00000001");
+        f.sql("UPDATE outbound_connection_store.connection SET credential = decode('" + older +
+              "', 'hex')");
+        REQUIRE(kek_version_of(f, id) == "00000001");
         stage_now(f, id, "next");
         CHECK(next_kek_version_of(f, id) == "00000002");
         REQUIRE(promote_as_read(f, id) == Err::kCount);

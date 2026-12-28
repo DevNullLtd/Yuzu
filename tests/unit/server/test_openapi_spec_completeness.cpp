@@ -4337,10 +4337,14 @@ TEST_CASE("openapi_spec_json(): the outbound credential routes name their 409 an
     // A delete takes a staged credential with it.
     CHECK(has(operation("", "delete")["description"], "staged next credential"));
 
-    // The guide lists the three credential writes under Write and their audit verbs.
+    // The guide lists the three credential writes under Write and their audit verbs. Only the
+    // document with guides carries it.
+    const json guided = json::parse(yuzu::server::openapi_spec_with_guides_json(), nullptr,
+                                    /*allow_exceptions=*/false);
+    REQUIRE_FALSE(guided.is_discarded());
     const json* guide = nullptr;
-    for (const auto& tag : spec["tags"]) {
-        if (tag.value("name", "") == "Outbound Connections")
+    for (const auto& tag : guided["tags"]) {
+        if (tag.value("name", "") == "Outbound Connections" && tag.contains("x-yuzu-guide"))
             guide = &tag["x-yuzu-guide"];
     }
     REQUIRE(guide != nullptr);
