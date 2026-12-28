@@ -88,4 +88,115 @@ parse_maps_line(std::string_view line) {
                       .link = link};
 }
 
+/// The reads of one /proc/<pid>.
+struct LinuxMapsSource {
+    std::function<RawRead(const char* name, std::size_t cap)> read;
+};
+
+/// One process's mapped files, read between two stat reads: rows are returned only when the closing
+/// read shows the same live process.
+inline ProcessDescriptors assemble_linux_mapped(std::uint32_t pid, const LinuxMapsSource& source,
+                                                DescriptorBudget& budget) {
+    using enum ProcessOutcome;
+    ProcessDescriptors out;
+    out.pid = pid;
+    detail::ErrorLog errors;
+    MappedAccount account{budget};
+    const auto finish = [&](ProcessOutcome outcome) {
+        out.outcome = outcome;
+        out.error = errors.first;
+        out.refused = errors.tally.refused;
+        if (!outcome_has_rows(outcome)) {
+            account.give_back();
+            out.rows.clear();
+        }
+        return std::move(out); // `out` is a by-reference capture: a plain return would copy the rows
+    };
+
+    const RawRead first = source.read("stat", kStatCap);
+    if (first.error != RawRead::Err::none) {
+        errors.note(detail::errno_of(first));
+        const FieldCause cause = cause_of(first);
+        return finish(cause == FieldCause::exited              ? exited
+                      : cause == FieldCause::permission_denied ? refused
+                                                               : unreadable);
+    }
+    const auto opening = proc_perf::parse_linux_pid_stat_fields(first.data);
+    const auto started = parse_stat_start_ticks(first.data);
+    if (!opening || !started) {
+        errors.note(EIO);
+        return finish(unreadable);
+    }
+    out.start_token = *started;
+    if (detail::leaving(*opening))
+        return finish(opening->num_threads.value_or(0) > 1 ? leader_exited : exited);
+
+    ProcessOutcome cut = complete; // the first of a cap, the budget or an error
+    const auto note_cut = [&cut, &budget](ProcessOutcome outcome) {
+        if (cut == complete)
+            cut = outcome;
+        detail::note_list_stop(budget, outcome);
+    };
+    // ponytail: the whole file under a cap. A line reader if a prefix of a longer file must be kept.
+    const RawRead maps = source.read("maps", kMapsReadCap);
+    if (maps.error == RawRead::Err::oversized) {
+        note_cut(partial_descriptor_cap);
+    } else if (maps.error != RawRead::Err::none) {
+        errors.note(detail::errno_of(maps));
+        return finish(detail::outcome_after_open(cause_of(maps)));
+    } else {
+        std::string_view text = maps.data;
+        for (std::size_t i = 0; !text.empty(); ++i) {
+            if (i != 0 && i % 64 == 0 && time_spent(budget)) {
+                note_cut(partial_time_budget);
+                break;
+            }
+            const auto newline = text.find('\n');
+            const auto parsed = parse_maps_line(text.substr(0, newline));
+            // A last line with no newline may be cut: it is never read as a whole one.
+            if (!parsed || newline == std::string_view::npos) {
+                errors.note(EIO);
+                note_cut(partial_enumeration_error);
+                ++out.unlisted;
+                if (newline == std::string_view::npos)
+                    break;
+                text.remove_prefix(newline + 1);
+                continue;
+            }
+            text.remove_prefix(newline + 1);
+            if (!*parsed)
+                continue;
+            MappedFile file = **parsed;
+            if (file.path && file.path->size() >= kDescriptorNameCap)
+                file.path = std::unexpected(FieldCause::oversized);
+            const auto added = account.add(std::move(file), out.rows);
+            if (added == MappedAccount::Added::process_cap) {
+                note_cut(partial_descriptor_cap);
+                break;
+            }
+            if (added == MappedAccount::Added::list_cap) {
+                note_cut(partial_list_cap);
+                break;
+            }
+        }
+    }
+
+    const RawRead last = source.read("stat", kStatCap);
+    if (last.error != RawRead::Err::none) {
+        errors.note(detail::errno_of(last));
+        return finish(detail::outcome_after_open(cause_of(last)));
+    }
+    const auto closing = proc_perf::parse_linux_pid_stat_fields(last.data);
+    const auto ended = parse_stat_start_ticks(last.data);
+    if (!closing || !ended) {
+        errors.note(EIO);
+        return finish(unreadable);
+    }
+    if (!same_process(started, ended))
+        return finish(changed_during_read);
+    if (detail::leaving(*closing))
+        return finish(closing->num_threads.value_or(0) > 1 ? leader_exited : changed_during_read);
+    return finish(cut != complete ? cut : account.name_cap() ? partial_name_cap : complete);
+}
+
 } // namespace yuzu::shared
