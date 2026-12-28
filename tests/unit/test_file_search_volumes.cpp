@@ -990,18 +990,20 @@ TEST_CASE("file_search volumes: a cut budget never admits a mount below a networ
     using yuzu::shared::OverlayJudgeBudget;
     Mounts m = overlay_at_o("/mnt/net/lower");
     m.add("/o/disk", "ext4", "8:2");
-    OverlayJudgeBudget spare;
-    const VolumePlan whole = build_plan(m.table(), "/", Os::linux_os, spare);
-    REQUIRE(whole.valid);
-    CHECK(reason_at(whole, "/o/disk") == fsr::Reason::behind_network_mount); // positive control
-    const std::uint64_t used = yuzu::shared::kMaxOverlayJudgeSteps - spare.steps_left;
-    REQUIRE(used > 0);
-    for (std::uint64_t steps = 0; steps < used; ++steps) {
-        CAPTURE(steps);
-        OverlayJudgeBudget budget{.steps_left = steps};
-        const VolumePlan p = build_plan(m.table(), "/", Os::linux_os, budget);
-        CHECK_FALSE(p.valid);
-        CHECK(p.units.empty());
+    for (const auto& table : tables_of(m, "/", Os::linux_os)) {
+        OverlayJudgeBudget spare;
+        const VolumePlan whole = build_plan(table, "/", Os::linux_os, spare);
+        REQUIRE(whole.valid);
+        CHECK(reason_at(whole, "/o/disk") == fsr::Reason::behind_network_mount); // positive control
+        const std::uint64_t used = yuzu::shared::kMaxOverlayJudgeSteps - spare.steps_left;
+        REQUIRE(used > 0);
+        for (std::uint64_t steps = 0; steps < used; ++steps) {
+            CAPTURE(steps);
+            OverlayJudgeBudget budget{.steps_left = steps};
+            const VolumePlan p = build_plan(table, "/", Os::linux_os, budget);
+            CHECK_FALSE(p.valid);
+            CHECK(p.units.empty());
+        }
     }
 }
 
