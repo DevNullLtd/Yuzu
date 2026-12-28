@@ -111,35 +111,6 @@ TEST_CASE("parse_diskutil_apfs_list drops a volume header with no extractable di
     CHECK(parse_diskutil_apfs_list(transcript).empty());
 }
 
-TEST_CASE("volume_label prefers name, then mount point, then disk id", "[bitlocker][macos]") {
-    ApfsVolumeStatus v;
-    v.disk_id = "disk3s1";
-    CHECK(volume_label(v) == "disk3s1"); // nothing else set
-
-    v.mount_point = "/Volumes/Data";
-    CHECK(volume_label(v) == "/Volumes/Data"); // mount point beats disk id
-
-    v.mount_point = "Not Mounted";
-    CHECK(volume_label(v) == "disk3s1"); // "Not Mounted" is not a usable label
-
-    v.name = "My Data Volume";
-    CHECK(volume_label(v) == "My Data Volume"); // name wins over everything
-}
-
-TEST_CASE("volume_label on a completely empty record is an honest unknown",
-          "[bitlocker][macos]") {
-    CHECK(volume_label(ApfsVolumeStatus{}) == "unknown");
-}
-
-TEST_CASE("volume_type lowercases the raw role, or reports unknown", "[bitlocker][macos]") {
-    ApfsVolumeStatus v;
-    v.role = "Data";
-    CHECK(volume_type(v) == "data");
-
-    v.role.clear();
-    CHECK(volume_type(v) == "unknown");
-}
-
 // ── classify_fdesetup_status (#8314): the whole output, exact lines ─────────────────────────────
 
 TEST_CASE("classify_fdesetup_status settles only on the exact FileVault lines",

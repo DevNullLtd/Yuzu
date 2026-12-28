@@ -208,26 +208,6 @@ inline std::vector<ApfsVolumeStatus> parse_diskutil_apfs_list(const std::string&
     return "encryption|" + vol.disk_id + "|" + vol.encrypted_state + "|-";
 }
 
-/// Best human-facing label for a volume: prefer its Name, then its mount
-/// point (if actually mounted), then fall back to the disk id.
-inline std::string volume_label(const ApfsVolumeStatus& vol) {
-    if (!vol.name.empty())
-        return vol.name;
-    if (!vol.mount_point.empty() && vol.mount_point != "Not Mounted")
-        return vol.mount_point;
-    if (!vol.disk_id.empty())
-        return vol.disk_id;
-    return "unknown";
-}
-
-/// Lowercased role (e.g. "data", "system", "preboot"), or "unknown" if
-/// diskutil didn't report one — never fabricated.
-inline std::string volume_type(const ApfsVolumeStatus& vol) {
-    if (vol.role.empty())
-        return "unknown";
-    return detail::to_lower(vol.role);
-}
-
 /// What `fdesetup status` says, judged over the whole output and its exact lines.
 enum class FdesetupStatus {
     settled_on,  ///< `FileVault is On.` and nothing else

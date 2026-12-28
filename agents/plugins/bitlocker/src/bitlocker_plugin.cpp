@@ -1,26 +1,25 @@
 /**
- * bitlocker_plugin.cpp — Disk encryption status plugin for Yuzu
+ * bitlocker_plugin.cpp -- disk encryption state for Yuzu.
  *
  * Actions:
- *   "state" — BitLocker / LUKS / FileVault status per volume.
+ *   "state" -- one `encryption|<volume>|<state>|<method>` row per volume.
  *
- * Output is pipe-delimited via write_output().
+ * The answer is the AM-12 row schema of the protection daily-sync source
+ * (agents/shared/protection_row_schema.hpp): `status|state|<level>|<tokens>` first, then the
+ * schema rows. A degraded read is constrained or typed, never supported with fewer rows, and the
+ * command returns 0 for every answered read.
  *
- * Acquisition, per OS (Wave-3 native/argv migration — this plugin's raw
- * `manage-bde -status` popen was the last raw spawn site in the file):
- *   - windows: Win32_EncryptableVolume WMI query + a per-volume
- *     GetConversionStatus() method call, both in-process (rung 1). No
- *     subprocess at all.
- *   - linux: libblkid TYPE=="crypto_LUKS" enumeration + plain
- *     /sys/class/block/dm-N/dm/uuid reads for open-mapping state (rung 1).
- *     No subprocess at all.
- *   - macos: fdesetup/diskutil stay on the governed bounded-subprocess
- *     runner, now as direct argv (rung 2) instead of a `/bin/sh -c` shell
- *     wrapper (rung 3) — no acquisition-logic change, mechanical only.
+ * Acquisition, per OS:
+ *   - windows: Win32_EncryptableVolume WMI query + per-volume GetConversionStatus() and
+ *     GetEncryptionMethod() calls, in-process (rung 1). No subprocess.
+ *   - linux: libblkid TYPE=="crypto_LUKS" enumeration, plus a read-only open of each block
+ *     device to tell a host that refuses the caller from one that has no LUKS device (rung 1).
+ *     No subprocess.
+ *   - macos: `fdesetup status` and `diskutil apfs list` through the bounded subprocess runner as
+ *     direct argv (rung 2), driven by bitlocker_macos_leg.hpp.
  */
 
 #include <yuzu/plugin.hpp>
-#include <yuzu/string_utils.hpp> // yuzu::util::safe_output_field (plg-L1)
 
 #include <constraint_accumulator.hpp>
 #include <inventory_status_row.hpp> // format_status_row
@@ -58,10 +57,7 @@
 #elif defined(__APPLE__)
 #include <chrono>
 
-#include <yuzu/agent/runner_status.hpp>    // yuzu::agent::forward_runner_failure (ABI4 result seam)
-#include <yuzu/agent/subprocess_runner.hpp> // yuzu::agent::run_bounded_subprocess (K-7/CDX-07)
-
-#include "bitlocker_macos_apfs.hpp"
+#include "bitlocker_macos_leg.hpp"
 #endif
 
 namespace {
@@ -87,45 +83,20 @@ void emit_state(yuzu::CommandContext& ctx, const std::vector<std::string>& rows,
         ctx.set_result_status(YUZU_RESULT_STATUS_OK, YUZU_RESULT_COMPLETENESS_FULL, "");
 }
 
+#if defined(_WIN32) || defined(__linux__)
 // A read that produced no answer: the status row and the typed status both carry the one token.
 void emit_unanswered(yuzu::CommandContext& ctx, YuzuResultStatus status, std::string_view token) {
     ctx.write_output(
         yuzu::shared::format_status_row("state", yuzu::shared::StatusLevel::constrained, token));
     ctx.set_result_status(status, YUZU_RESULT_COMPLETENESS_PARTIAL, token);
 }
+#endif
 
 #ifdef __APPLE__
 // A generous per-call wall-clock bound for the local disk-encryption tools
 // (fdesetup/diskutil). Long enough never to fire in practice, short enough
 // that a wedged tool cannot pin the instruction worker forever.
 constexpr std::chrono::seconds kBitlockerCmdDeadline{20};
-
-// Runs one macOS disk-encryption tool through the bounded, fork-lock-covered
-// runner as a direct argv (no shell — rung 2). The `2>/dev/null` redirect
-// the old shell-wrapped form relied on is equivalent to merge_stderr=false,
-// the runner's default, so stderr is dropped the same way with no shell
-// needed to do it.
-std::string run_macos_tool(yuzu::CommandContext& ctx, const std::vector<std::string>& argv,
-                           std::string_view operation, bool& hit_deadline) {
-    auto res = yuzu::agent::run_bounded_subprocess(
-        argv, yuzu::agent::SubprocessOptions{.deadline = kBitlockerCmdDeadline});
-    // A deadline-killed or exec-failed tool returns empty/partial output that
-    // would otherwise parse as a legitimate "FileVault absent / no volumes" —
-    // a silent false-negative. Warn so an operator can tell a cut-short scan
-    // from a genuinely empty result (sre-M1; mirrors the event_logs pattern).
-    if (res.timed_out || !res.tool_ran || res.output_truncated) {
-        spdlog::warn("bitlocker: degraded {} (timed_out={}, tool_ran={}, truncated={})", operation,
-                     res.timed_out, res.tool_ran, res.output_truncated);
-    }
-    // A deadline-killed tool also says so on the result seam, so a caller that needs a complete
-    // answer (the daily sync) can tell it from a genuinely empty one.
-    yuzu::agent::forward_runner_failure(ctx, res);
-    hit_deadline = res.timed_out;
-    std::string result = res.output;
-    while (!result.empty() && (result.back() == '\n' || result.back() == '\r'))
-        result.pop_back();
-    return result;
-}
 #endif
 
 #ifdef _WIN32
@@ -274,73 +245,34 @@ void list_luks_volumes(yuzu::CommandContext& ctx) {
 
 #elif defined(__APPLE__)
 
-// Emits the honest per-volume FileVault/encryption status. Two signals:
-//  - `fdesetup status` — a global on/off read, retained unconditionally as a
-//    corroborating signal AND as the fallback when diskutil parsing below
-//    yields no volumes (e.g. diskutil unavailable, unexpected output shape).
-//  - `diskutil apfs list` — enumerated per APFS volume, parsed by the pure
-//    header so it stays fixture-testable. Encryption is binary
-//    (encrypted/not_encrypted/unknown) — APFS has no meaningful
-//    percentage-encrypted to report, unlike BitLocker's conversion-in-
-//    progress state, so none is fabricated here.
+// `fdesetup status` then `diskutil apfs list` (rows: bitlocker_macos_leg.hpp). A tool cut short
+// ends the read and is also reported on the typed result seam, so the daily sync can tell a
+// cut-short read from an empty one.
 void report_filevault_status(yuzu::CommandContext& ctx) {
-    // sink: bitlocker/report_filevault_status#1 — rung 2, clean argv
-    // through the bounded runner (no shell).
-    bool hit_deadline = false;
-    auto fdesetup_output =
-        run_macos_tool(ctx, {"/usr/bin/fdesetup", "status"}, "fdesetup status", hit_deadline);
-    if (fdesetup_output.find("On") != std::string::npos ||
-        fdesetup_output.find("FileVault is On") != std::string::npos) {
-        ctx.write_output("filevault|enabled");
-    } else if (fdesetup_output.find("Off") != std::string::npos ||
-               fdesetup_output.find("FileVault is Off") != std::string::npos) {
-        ctx.write_output("filevault|disabled");
-    } else {
-        // Route the raw fdesetup text through safe_output_field (plg-L1): even
-        // though bitlocker is a key|value plugin (a literal '|' stays in the
-        // value), a multi-line fdesetup diagnostic would otherwise inject a row
-        // past write_output's newline framing.
-        ctx.write_output(
-            std::format("filevault|unknown|{}", yuzu::util::safe_output_field(fdesetup_output)));
-    }
-
-    // A tool that hit its deadline ends the read: a later tool's own failure would replace the
-    // deadline status on the result seam, and the daily sync would send a cut-short report.
-    if (hit_deadline)
-        return;
-
-    // sink: bitlocker/report_filevault_status#2 — rung 2, clean argv
-    // through the bounded runner (no shell).
-    auto diskutil_output = run_macos_tool(ctx, {"/usr/bin/diskutil", "apfs", "list"}, "diskutil apfs list", hit_deadline);
-    auto volumes = yuzu::bitlocker::macos::parse_diskutil_apfs_list(diskutil_output);
-    for (const auto& vol : volumes) {
-        // plg-L1 (round-4 review): escape every dynamic field before the positional
-        // `volume|...` protocol — an APFS volume label/type/state with a '|' or
-        // newline would otherwise shift columns or inject a row (same fix already
-        // applied to the fdesetup diagnostic row above).
-        ctx.write_output(
-            std::format("volume|{}|{}|{}", yuzu::util::safe_output_field(yuzu::bitlocker::macos::volume_label(vol)),
-                        yuzu::util::safe_output_field(yuzu::bitlocker::macos::volume_type(vol)),
-                        yuzu::util::safe_output_field(vol.encrypted_state)));
-    }
-    // If diskutil yielded nothing parseable, the fdesetup row above already
-    // served as the fallback signal — no synthetic "no volumes" row needed.
+    // sink: bitlocker/report_filevault_status#1 and #2 -- rung 2, clean argv through the bounded
+    // runner (no shell): /usr/bin/fdesetup status, then /usr/sbin/diskutil apfs list.
+    const auto leg = yuzu::bitlocker::macos::run_state_leg([](const std::vector<std::string>& argv) {
+        auto res = yuzu::agent::run_bounded_subprocess(
+            argv, yuzu::agent::SubprocessOptions{.deadline = kBitlockerCmdDeadline});
+        if (res.timed_out || !res.tool_ran || res.output_truncated)
+            spdlog::warn("bitlocker: degraded {} (timed_out={}, tool_ran={}, truncated={})",
+                         argv.front(), res.timed_out, res.tool_ran, res.output_truncated);
+        return res;
+    });
+    emit_state(ctx, leg.rows, leg.constraint);
+    if (leg.failure)
+        ctx.set_result_status(leg.failure->status, leg.failure->completeness,
+                              leg.failure->provenance);
 }
 
 #endif
 
 // ── ABI4 capability declarations (#2204) ────────────────────────────────────
 //
-// windows: Win32_EncryptableVolume WMI query + per-volume
-//   GetConversionStatus() method call, both in-process -- rung 1. Zero
-//   subprocess (Wave-3 migration; was manage-bde via raw _popen at rung 3).
-// linux: libblkid TYPE=="crypto_LUKS" enumeration + /sys/class/block/dm-*
-//   uuid reads, both in-process -- rung 1. Zero subprocess (was
-//   lsblk+cryptsetup via run_bounded_subprocess shell-c at rung 3).
-// macos: fdesetup status + diskutil apfs list via the bounded runner, now
-//   direct argv -- rung 2 (was the same two tools via a `/bin/sh -c`
-//   shell wrapper at rung 3). Ships via bitlocker_macos_apfs.hpp's pure
-//   parser, unchanged by this migration.
+// windows: Win32_EncryptableVolume WMI query + per-volume GetConversionStatus() and
+//   GetEncryptionMethod() calls, in-process -- rung 1, no subprocess.
+// linux: libblkid TYPE=="crypto_LUKS" enumeration, in-process -- rung 1, no subprocess.
+// macos: fdesetup status + diskutil apfs list via the bounded runner, direct argv -- rung 2.
 const YuzuActionDescriptor kActionDescriptors[] = {
     {"state",
      /* linux   = */ {YUZU_SUPPORT_SUPPORTED, 1, "libblkid", nullptr},
@@ -353,7 +285,7 @@ const YuzuActionDescriptor kActionDescriptors[] = {
 class BitlockerPlugin final : public yuzu::Plugin {
 public:
     std::string_view name() const noexcept override { return "bitlocker"; }
-    std::string_view version() const noexcept override { return "0.2.0"; }
+    std::string_view version() const noexcept override { return "0.3.0"; }
     std::string_view description() const noexcept override {
         return "Disk encryption status — BitLocker, LUKS, FileVault";
     }
