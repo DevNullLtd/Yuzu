@@ -10,6 +10,8 @@
 #include "purl_compose.hpp"
 #include "software_list_model.hpp"
 
+#include "row_status_cases.hpp"
+
 #include <algorithm>
 #include <array>
 #include <set>
@@ -385,16 +387,16 @@ TEST_CASE("totals_decision: a purl filter turns the totals off", "[server][softw
 }
 
 TEST_CASE("derive_status truth table", "[server][software_list_model]") {
-    CHECK(derive_status("full", true) == "current");
-    CHECK(derive_status("delta", true) == "current");
-    CHECK(derive_status("constrained", true) == "unconfirmed");
-    CHECK(derive_status("timeout", true) == "unconfirmed");
-    CHECK(derive_status("not_collected", true) == "unconfirmed");
-    CHECK(derive_status("oversize", true) == "unconfirmed");
-    CHECK(derive_status("disabled", false) == "disabled");
-    CHECK(derive_status("disabled", true) == "disabled");
-    CHECK(derive_status("full", false) == "disabled");  // a switched-off facet wins over a stale full
-    CHECK(derive_status("", true) == "unconfirmed");    // no state row
+    CHECK(derive_status("full", true, false) == "current");
+    CHECK(derive_status("delta", true, false) == "current");
+    CHECK(derive_status("constrained", true, false) == "unconfirmed");
+    CHECK(derive_status("timeout", true, false) == "unconfirmed");
+    CHECK(derive_status("not_collected", true, false) == "unconfirmed");
+    CHECK(derive_status("oversize", true, false) == "unconfirmed");
+    CHECK(derive_status("disabled", false, false) == "disabled");
+    CHECK(derive_status("disabled", true, false) == "disabled");
+    CHECK(derive_status("full", false, false) == "disabled");  // a switched-off facet wins
+    CHECK(derive_status("", true, false) == "unconfirmed");    // no state row
 }
 
 TEST_CASE("derive_component_status equals derive_status except a partial token on `current`",
@@ -411,15 +413,40 @@ TEST_CASE("derive_component_status equals derive_status except a partial token o
         for (const bool enabled : {true, false})
             for (const auto& [token, partial] : tokens) {
                 CAPTURE(st, enabled, token);
-                const auto base = derive_status(st, enabled);
-                const auto got = derive_component_status(st, enabled, token);
+                const auto base = derive_status(st, enabled, false);
+                const auto got = derive_component_status(st, enabled, token, false);
                 if (base == "current" && partial)
                     CHECK(got == "unconfirmed");
                 else
                     CHECK(got == base);
             }
     // The first-cycle hold: not_collected + awaiting_settings reads unconfirmed.
-    CHECK(derive_component_status("not_collected", true, "awaiting_settings") == "unconfirmed");
+    CHECK(derive_component_status("not_collected", true, "awaiting_settings", false) ==
+          "unconfirmed");
+}
+
+TEST_CASE("the shared row-status table holds through derive_status and derive_component_status",
+          "[server][software_list_model]") {
+    for (const auto& c : yuzu::test::kRowStatusCases) {
+        CAPTURE(c.facet, c.status, c.enabled, c.token, c.silent_s.value_or(-1));
+        const bool stale = !c.silent_s || *c.silent_s > kRowUnconfirmedAfterS;
+        const auto got = c.facet == "components"
+                             ? derive_component_status(c.status, c.enabled, c.token, stale)
+                             : derive_status(c.status, c.enabled, stale);
+        CHECK(got == c.expected);
+    }
+}
+
+TEST_CASE("a stale device beats full and delta; disabled beats stale",
+          "[server][software_list_model]") {
+    for (const char* status : {"full", "delta"}) {
+        CAPTURE(status);
+        CHECK(derive_status(status, true, true) == "unconfirmed");
+        CHECK(derive_component_status(status, true, "", true) == "unconfirmed");
+    }
+    CHECK(derive_status("disabled", true, true) == "disabled");
+    CHECK(derive_status("full", false, true) == "disabled");
+    CHECK(derive_component_status("full", false, "", true) == "disabled");
 }
 
 TEST_CASE("list_row_json carries the lookup keys and leaves device_row_json untouched",

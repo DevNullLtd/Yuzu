@@ -285,7 +285,8 @@ TEST_CASE("host_row_json: row_status equals derive_status for every combination"
             auto r = host_row("a");
             r.facets.push_back({.facet = "x", .status = status, .enabled = enabled});
             const auto j = host_row_json(r, {});
-            CHECK(j["facets"][0]["row_status"] == software_list::derive_status(status, enabled));
+            CHECK(j["facets"][0]["row_status"] ==
+                  software_list::derive_status(status, enabled, false));
             CHECK(j["facets"][0]["enabled"] == enabled);
         }
 }

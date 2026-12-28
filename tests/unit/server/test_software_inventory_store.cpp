@@ -7885,7 +7885,8 @@ TEST_CASE("query_software: selects the install_* columns and facet state; the st
     for (const auto& r : *rows) {
         CAPTURE(r.agent_id, r.facet_status, r.facet_enabled);
         // The C++ twin agrees with the SQL on every pair.
-        CHECK(std::string(yuzu::server::software_list::derive_status(r.facet_status, r.facet_enabled)) ==
+        CHECK(std::string(yuzu::server::software_list::derive_status(r.facet_status,
+                                                                     r.facet_enabled, false)) ==
               sql_status.at(r.agent_id));
         if (r.agent_id != "t-nostate") {
             CHECK(r.entry.install_type == "package_manager");
@@ -7988,7 +7989,8 @@ TEST_CASE("kRowStatusCaseSql: the component facet reads its token; an installed 
     for (const auto& r : *rows) {
         CAPTURE(r.agent_id, r.facet_status, r.facet_enabled, r.facet_token);
         CHECK(std::string(swl::derive_component_status(r.facet_status, r.facet_enabled,
-                                                       r.facet_token)) == sql_status.at(r.agent_id));
+                                                       r.facet_token, false)) ==
+              sql_status.at(r.agent_id));
     }
     // The installed facet: the SQL and derive_status agree, and the token is not read.
     const auto inst = sql_rows(pool, "SELECT " + std::string(kRowStatusCaseSql) +
@@ -7998,7 +8000,7 @@ TEST_CASE("kRowStatusCaseSql: the component facet reads its token; an installed 
                                          "WHERE i.agent_id = 'inst'");
     REQUIRE(inst.size() == 1);
     CHECK(inst[0][0] == "current");
-    CHECK(swl::derive_status("full", true) == "current");
+    CHECK(swl::derive_status("full", true, false) == "current");
 }
 
 TEST_CASE("query_components: the status filter, rollup and totals read a partial token as unconfirmed",
@@ -8103,7 +8105,8 @@ TEST_CASE("query_hosts: component_incomplete lists the devices without a current
             return f.facet == "components";
         });
         if (it == r.facets.end() ||
-            swl::derive_component_status(it->status, it->enabled, it->token) != "current")
+            swl::derive_component_status(it->status, it->enabled, it->token, false) !=
+            "current")
             expect.push_back(r.agent_id);
     }
     q.component_kind.clear();
