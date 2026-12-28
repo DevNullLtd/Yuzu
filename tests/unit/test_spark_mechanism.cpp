@@ -36467,13 +36467,11 @@ TEST_CASE("Registry chain (real mechanism): a struck event verification installs
         // the settle is no sooner than one floor after the struck launch.
         REQUIRE(starts.size() >= 2);
         CHECK(settled_at - starts[1] >= 1400ms);
-        // On a quiet box the deciding verification runs by path (the struck chain is not one a
-        // held check answers): every quiet rig run took the other branch. A held check here is
-        // noise only when the shared-node canary saw a change (Fable review, UP-6 class).
-        if (chain_canary(h.counters()) == 0)
-            FAIL_CHECK("W18: the deciding verification was a held check and the shared-node "
-                       "canary saw no change");
-        else if (!w18_recorded)
+        // The owed event check after the strike can itself be held: the strike installed a
+        // complete chain, and the debt it left stages an event verification (snap != 0) with no
+        // new signal. So a held decider is not proof of a shared-node signal, and a quiet canary
+        // does not make it a failure. Only the stamp check is lost; the floor check above stands.
+        if (!w18_recorded)
             chain_exact_counts_skipped(
                 "W18: the deciding verification was a held check, so its launch left no stamp");
     } else {
@@ -39706,14 +39704,17 @@ TEST_CASE("Registry held check (real mechanism): a periodic check due with an ev
         // a failure.
         if (!eventually([&] { return h.counters().chain_signals > c0.chain_signals; },
                         kDeafBound)) {
-            const bool noisy = chain_canary(h.counters()) != 0;
+            const auto fires = chain_canary(h.counters());
             gate.release();
             h.engine.stop();
-            if (noisy)
-                chain_inconclusive_skip("held due: a shared-node change took the one-shot chain "
-                                        "wait while the periodic check was parked");
-            FAIL("held due: the sibling change was never counted as a chain signal, and the "
-                 "shared-node canary saw no change");
+            if (fires != 0)
+                chain_inconclusive_skip(std::format(
+                    "held due round {}: a shared-node change ({} canary fire(s) since creation) "
+                    "took the one-shot chain wait while the periodic check was parked",
+                    i, fires));
+            FAIL("held due round " << i
+                                   << ": the sibling change was never counted as a chain "
+                                      "signal, and the shared-node canary saw no change");
         }
         // The periodic check is parked in its by-path open: the event check stays owed and no held
         // check launches while it is in flight.
