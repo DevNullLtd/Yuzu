@@ -489,12 +489,21 @@ TEST_CASE("account person MCP twins: a non-administrator is refused every tool b
         INFO(set.dump());
         REQUIRE(set.contains("error"));
         CHECK(set["error"]["code"] == mcp::kPermissionDenied);
+        REQUIRE(set["error"].contains("data"));
+        REQUIRE(set["error"]["data"].contains("remediation"));
+        REQUIRE(set["error"]["data"].contains("correlation_id"));
         CHECK(set["error"]["data"]["remediation"].get<std::string>().find(
                   "no approval ticket was created or consumed") != std::string::npos);
         const auto clear =
             mcp_body(fx.h.mcp_call_tool("clear_account_person", json{{"principal", "alice"}}));
+        INFO(clear.dump());
         REQUIRE(clear.contains("error"));
         CHECK(clear["error"]["code"] == mcp::kPermissionDenied);
+        REQUIRE(clear["error"].contains("data"));
+        REQUIRE(clear["error"]["data"].contains("remediation"));
+        REQUIRE(clear["error"]["data"].contains("correlation_id"));
+        CHECK(clear["error"]["data"]["remediation"].get<std::string>().find(
+                  "no approval ticket was created or consumed") != std::string::npos);
         CHECK(fx.h.appr->pending_count() == 0);
         CHECK(fx.root("alice").person_id == "p-alice");
         for (const auto* action :
@@ -508,15 +517,16 @@ TEST_CASE("account person MCP twins: a non-administrator is refused every tool b
             CHECK(denied_row);
         }
         // The refusal's correlation id is the one in its audit row (A4), and a persisted row
-        // adds no audit_persisted key (adversarial review CODEX-R2-01).
+        // adds no audit_persisted key (adversarial review CODEX-R2-01). The id ends the row's
+        // detail, so the match is on the whole suffix: an id that extends another cannot match.
         const std::string cid = set["error"]["data"]["correlation_id"].get<std::string>();
         REQUIRE_FALSE(cid.empty());
         CHECK_FALSE(set["error"]["data"].contains("audit_persisted"));
         bool cid_row = false;
         for (const auto& row : fx.h.audit_log)
-            cid_row = cid_row || (row.action == AccountPersonStore::kSetAction &&
-                                  row.result == "denied" &&
-                                  row.detail.find("correlation_id=" + cid) != std::string::npos);
+            cid_row = cid_row ||
+                      (row.action == AccountPersonStore::kSetAction && row.result == "denied" &&
+                       row.detail.ends_with("(before the approval ticket) correlation_id=" + cid));
         CHECK(cid_row);
         // The clear refusal carries its own id, tied to its own audit row.
         const std::string clear_cid = clear["error"]["data"]["correlation_id"].get<std::string>();
@@ -528,8 +538,8 @@ TEST_CASE("account person MCP twins: a non-administrator is refused every tool b
             clear_cid_row =
                 clear_cid_row || (row.action == AccountPersonStore::kClearAction &&
                                   row.result == "denied" &&
-                                  row.detail.find("(before the approval ticket) correlation_id=" +
-                                                  clear_cid) != std::string::npos);
+                                  row.detail.ends_with(
+                                      "(before the approval ticket) correlation_id=" + clear_cid));
         CHECK(clear_cid_row);
         // A denied row that does not persist is reported on the refusal.
         fx.h.audit_fail_result = "denied";
