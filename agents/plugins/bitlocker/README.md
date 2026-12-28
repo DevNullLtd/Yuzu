@@ -80,15 +80,20 @@ The schema carries no percentage encrypted, recovery protector, TPM or LUKS deta
 |---|---|---|---|
 | `OK` | `FULL` | none | the read completed and every volume is reported (zero volumes included) |
 | `CONSTRAINED` | `PARTIAL` | `bitlocker:volume_enumeration_truncated` | Windows: the shared bounded-WMI-query row cap truncated the encryptable-volume list |
-| `CONSTRAINED` | `PARTIAL` | `bitlocker:volume_id_unreadable` | a volume has an identifier the schema refuses, so it has no row |
+| `CONSTRAINED` | `PARTIAL` | `bitlocker:volume_id_unreadable` | a volume has no identifier, or one the schema refuses, so it has no row |
 | `CONSTRAINED` | `PARTIAL` | `bitlocker:volume_rows_capped` | more volumes than the schema's 64-row cap; the rest are not reported |
 | `PERMISSION_DENIED` | `PARTIAL` | `bitlocker:access_denied` | Windows: the WMI namespace refused the caller |
 | `UNAVAILABLE` | `PARTIAL` | `bitlocker:wmi_query_failed` | Windows: the volume query failed for another reason |
 | `PERMISSION_DENIED` | `PARTIAL` | `bitlocker:block_devices_unreadable` | Linux: the OS refused a read-only open of a block device |
 | `CONSTRAINED` | `PARTIAL` | `bitlocker:blkid_unavailable` | Linux: libblkid could not be set up |
+| `CONSTRAINED` | `PARTIAL` | `bitlocker:block_listing_failed` | Linux: opening or walking `/sys/class/block` failed (a missing directory included), so the device list may be short |
+| `CONSTRAINED` | `PARTIAL` | `bitlocker:device_open_failed` | Linux: a read-only open of a listed block device failed with an error other than `EACCES`, `EPERM` or `ENOENT`, so that device was not read |
+| `CONSTRAINED` | `PARTIAL` | `bitlocker:blkid_probe_failed` | Linux: libblkid's scan of the block devices reported an error |
+| `CONSTRAINED` | `PARTIAL` | `bitlocker:luks_device_dropped` | Linux: libblkid listed a LUKS device that then could not be verified or had no name, so it has no row |
 | `CONSTRAINED` | `PARTIAL` | `filevault:change_in_progress` | macOS: `fdesetup status` reports a pending restart or an encryption or decryption in progress; the volumes are still read |
 | `CONSTRAINED` | `PARTIAL` | `filevault:status_unreadable` | macOS: `fdesetup status` printed an error or a line this plugin does not know; the volumes are still read |
-| `CONSTRAINED` | `PARTIAL` | `diskutil:no_volumes_parsed` or `diskutil:output_truncated` | macOS: the `diskutil` listing held no volume, or was cut off |
+| `CONSTRAINED` | `PARTIAL` | `diskutil:no_volumes_parsed`, `diskutil:output_truncated` or `diskutil:exit_nonzero` | macOS: the `diskutil` listing held no volume, was cut off, or `diskutil` exited with a non-zero code; the volumes it did print are still reported |
+| `CONSTRAINED` | `PARTIAL` | `fdesetup:output_truncated` | macOS: the `fdesetup status` output was cut off; the volumes are still read. Its exit code is not checked: it is part of the verdict (`FileVault is Off.` exits 1) |
 | `UNAVAILABLE` | `PARTIAL` | `subprocess_runner:spawn_error` | macOS: a tool could not be spawned at all |
 | `CONSTRAINED` | `PARTIAL` | `subprocess_runner:deadline` | macOS: the 20-second deadline elapsed and the still-running tool was killed |
 | `CONSTRAINED` | `PARTIAL` | `subprocess_runner:cancelled` | macOS: the run was cancelled before it finished |
