@@ -4951,6 +4951,49 @@ TEST_CASE("baseline buttons carry no acknowledgement when the Guard rows cannot 
     CHECK(page->body.find("Confirming acknowledges") == std::string::npos);
 }
 
+TEST_CASE("baseline deploy and delete (fragment) count one lifecycle result per attempt",
+          "[pg][guardian_routes][baseline][deploy][delete][metrics]") {
+    Harness h;
+    const auto count = [&](const char* action, const char* result) {
+        return static_cast<std::uint64_t>(
+            h.metrics
+                .counter("yuzu_server_guardian_baseline_lifecycle_total",
+                         {{"action", action}, {"surface", "dashboard"}, {"result", result}})
+                .value());
+    };
+    h.seed_baseline("emptybl", "EmptyBl", {});
+
+    // No acknowledgement for a Baseline that arms nothing: refused, counted once.
+    auto refused = post_form(h, "/fragments/guardian/baseline/emptybl/deploy");
+    REQUIRE(refused != nullptr);
+    CHECK(refused->status == 400);
+    CHECK(count("deploy", "refused") == 1);
+    CHECK(count("deploy", "applied") == 0);
+
+    auto ok = post_form(h, std::string("/fragments/guardian/baseline/emptybl/deploy") +
+                               kAckQueryForTest);
+    REQUIRE(ok != nullptr);
+    CHECK(count("deploy", "applied") == 1);
+    CHECK(count("deploy", "refused") == 1);
+
+    auto del_refused = post_form(h, "/fragments/guardian/baseline/emptybl/delete");
+    REQUIRE(del_refused != nullptr);
+    CHECK(count("delete", "refused") == 1);
+    auto del_ok = post_form(h, std::string("/fragments/guardian/baseline/emptybl/delete") +
+                                   kAckQueryForTest);
+    REQUIRE(del_ok != nullptr);
+    CHECK(count("delete", "applied") == 1);
+
+    // The request an MCP-tier session sends never reaches the operation and is not counted.
+    h.seed_baseline("other", "Other", {});
+    h.session_mcp_tier = "tier1";
+    auto blocked = post_form(h, "/fragments/guardian/baseline/other/deploy");
+    REQUIRE(blocked != nullptr);
+    CHECK(blocked->status == 403);
+    CHECK(count("deploy", "refused") == 1);
+    CHECK(count("deploy", "applied") == 1);
+}
+
 TEST_CASE("baseline deploy (fragment): a Baseline that changes after the read is refused whole",
           "[pg][guardian_routes][baseline][deploy][precondition]") {
     // The dashboard sends no If-Match, and the write still compares the version token of the row the

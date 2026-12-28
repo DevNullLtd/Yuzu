@@ -13,6 +13,7 @@
 #include "baseline_store.hpp"
 #include "http_route_sink.hpp"
 #include "guardian_baseline_model.hpp" // shared drift rule + list summary
+#include "guardian_baseline_lifecycle_metric.hpp" // the lifecycle counter hook
 #include "guardian_baseline_ops.hpp"   // the Baseline write sequences shared with the twins
 #include "guardian_baseline_store_map.hpp"
 #include "guardian_form_render.hpp"
@@ -1669,11 +1670,14 @@ resolve_posted_guard_names(const httplib::Request& req, GuaranteedStateStore* st
 // The shared Baseline operations' dependencies for a dashboard action. The dashboard has no
 // attempt hook: its audit rows are written after the action, as they always were.
 guardian::BaselineOpsDeps dashboard_baseline_ops(BaselineStore* baselines, GuaranteedStateStore* guards,
-                                                 const GuardianRoutes::PushFn& push_fn) {
+                                                 const GuardianRoutes::PushFn& push_fn,
+                                                 yuzu::MetricsRegistry* metrics) {
     guardian::BaselineOpsDeps deps;
     deps.baselines = baselines;
     deps.guards = guards;
     deps.push_fn = push_fn;
+    deps.lifecycle_result_fn =
+        guardian::baseline_lifecycle_counter_hook(metrics, guardian::BaselineOpSurface::Dashboard);
     return deps;
 }
 
@@ -1778,7 +1782,7 @@ void GuardianRoutes::create_baseline_from_form(const httplib::Request& req,
     };
     // The order of the checks is the shared operation's: store, name, member names, then the
     // acting session, then the writes.
-    auto deps = dashboard_baseline_ops(baseline_store_, store_, push_fn_);
+    auto deps = dashboard_baseline_ops(baseline_store_, store_, push_fn_, metrics_);
     deps.resolve_members = [&] { return resolve_posted_guard_names(req, store_, false); };
     // The session is resolved lazily, once the reads and checks are done; a gone credential means
     // nothing is created (the gate has written its 401).
@@ -1860,7 +1864,7 @@ void GuardianRoutes::deploy_baseline(const httplib::Request& req, httplib::Respo
                msg + "</div></div><div class=\"gs-modal-footer\"><button type=\"button\" "
                "class=\"btn btn-secondary\" onclick=\"guardianCloseModal()\">Close</button></div></div>";
     };
-    auto deps = dashboard_baseline_ops(baseline_store_, store_, push_fn_);
+    auto deps = dashboard_baseline_ops(baseline_store_, store_, push_fn_, metrics_);
     // The acting session is resolved after the reads and before the write; a gone credential
     // means nothing is deployed (the gate has written its 401).
     deps.actor_fn = [&]() -> std::optional<std::string> {
@@ -2016,7 +2020,7 @@ void GuardianRoutes::update_baseline_from_form(const httplib::Request& req, http
     // the updater: lifecycle, the deploy stamps and the snapshot stay as they are, and the
     // description is left alone because the form has no description field) and replaces the
     // members (a form with no `guards` field clears them).
-    auto deps = dashboard_baseline_ops(baseline_store_, store_, push_fn_);
+    auto deps = dashboard_baseline_ops(baseline_store_, store_, push_fn_, metrics_);
     deps.resolve_members = [&] { return resolve_posted_guard_names(req, store_, true); };
     deps.actor_fn = [&]() -> std::optional<std::string> {
         const auto session = auth_fn_(req, res);
@@ -2099,7 +2103,7 @@ void GuardianRoutes::delete_baseline_action(const httplib::Request& req, httplib
     // together with the confirmation text that says what it acknowledges.
     guardian::BaselineLifecycleInput input;
     input.acknowledge_empty_rule_set = request_acknowledges_empty_rule_set(req);
-    const auto op = guardian::delete_baseline(dashboard_baseline_ops(baseline_store_, store_, push_fn_),
+    const auto op = guardian::delete_baseline(dashboard_baseline_ops(baseline_store_, store_, push_fn_, metrics_),
                                               baseline_id, input);
     switch (op.status) {
     case guardian::BaselineOpStatus::Ok:

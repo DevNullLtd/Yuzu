@@ -26,6 +26,9 @@
 
 #include "../test_helpers.hpp"
 
+#include "guardian_baseline_lifecycle_metric.hpp"
+#include <yuzu/metrics.hpp>
+
 #include <catch2/catch_test_macros.hpp>
 #include <libpq-fe.h>
 #include <nlohmann/json.hpp>
@@ -124,6 +127,7 @@ struct Harness {
     int push_return{0};
     std::vector<std::pair<std::string, bool>> push_args;
 
+    yuzu::MetricsRegistry metrics; // outlives the routes that count into it
     RestApiV1 api;
     yuzu::server::test::TestRouteSink sink; // declared AFTER the route owner it registers
 
@@ -220,7 +224,7 @@ struct Harness {
             /*audit_store=*/nullptr, /*tag_push_fn=*/{}, /*inventory_store=*/nullptr,
             /*product_pack_store=*/nullptr, /*sw_deploy_store=*/nullptr,
             /*device_token_store=*/nullptr, /*license_store=*/nullptr, gs.get(),
-            /*metrics_registry=*/nullptr, /*session_revoke_fn=*/{},
+            /*metrics_registry=*/&metrics, /*session_revoke_fn=*/{},
             /*execution_event_bus=*/nullptr, /*result_set_store=*/nullptr,
             /*command_dispatch_fn=*/{}, step_up,
             /*guardian_push_fn=*/
@@ -2579,4 +2583,56 @@ TEST_CASE(
           std::vector<std::string>{"attempted", "success", "attempted", "success"});
     for (const auto& row : h.audit)
         CHECK(row.actor == "alice");
+}
+
+// ── the lifecycle counter: one count per deploy or delete that reached the operation ────────────
+
+namespace {
+
+std::uint64_t lifecycle_count(Harness& h, const char* action, const char* result) {
+    return static_cast<std::uint64_t>(
+        h.metrics
+            .counter(guardian::kBaselineLifecycleMetric,
+                     {{"action", action}, {"surface", "rest"}, {"result", result}})
+            .value());
+}
+
+} // namespace
+
+TEST_CASE("baseline REST deploy and delete count one lifecycle result per attempt",
+          "[guardian][baseline_lifecycle][rest][metrics][pg]") {
+    Harness h;
+    const auto id = h.baselines->create_baseline([] {
+        Baseline b;
+        b.name = "Counted";
+        b.created_by = "seeder";
+        b.updated_by = "seeder";
+        return b;
+    }());
+    REQUIRE(id.has_value());
+
+    // A request that never reaches the operation is not counted (a malformed body here).
+    CHECK(h.deploy(*id, "not json").status == 400);
+    CHECK(lifecycle_count(h, "deploy", "refused") == 0);
+
+    // A Baseline that arms nothing, sent without the acknowledgement.
+    CHECK(h.deploy(*id).status == 400);
+    CHECK(lifecycle_count(h, "deploy", "refused") == 1);
+    CHECK(lifecycle_count(h, "deploy", "applied") == 0);
+
+    CHECK(h.deploy(*id, json{{"acknowledge_empty_rule_set", true}}).status == 200);
+    CHECK(lifecycle_count(h, "deploy", "applied") == 1);
+    CHECK(lifecycle_count(h, "deploy", "refused") == 1);
+
+    // A deployed Baseline's delete without the acknowledgement, then with it.
+    CHECK(h.del(*id).status == 400);
+    CHECK(lifecycle_count(h, "delete", "refused") == 1);
+    CHECK(h.del(*id, "acknowledge_empty_rule_set=true").status == 200);
+    CHECK(lifecycle_count(h, "delete", "applied") == 1);
+
+    // The other surfaces' series are untouched.
+    CHECK(h.metrics
+              .counter(guardian::kBaselineLifecycleMetric,
+                       {{"action", "deploy"}, {"surface", "mcp"}, {"result", "applied"}})
+              .value() == 0);
 }

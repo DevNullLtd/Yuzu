@@ -3135,3 +3135,135 @@ TEST_CASE("deploy_baseline: the empty-set refusal of a redeploy that drops membe
     REQUIRE(f.has_value());
     CHECK(f->message.find("rules=2, members=0, effective=0") != std::string::npos);
 }
+
+// -- the lifecycle counting hook: ONE call per deploy or delete attempt ------------------------
+
+namespace {
+
+using LifecycleCall = std::pair<BaselineLifecycleAction, BaselineLifecycleResult>;
+
+// The deps of the harness with a hook that records every call it receives.
+BaselineOpsDeps counted_deps(OpsHarness& h, std::vector<LifecycleCall>& calls) {
+    auto d = h.deps();
+    d.lifecycle_result_fn = [&calls](BaselineLifecycleAction a, BaselineLifecycleResult r) {
+        calls.emplace_back(a, r);
+    };
+    return d;
+}
+
+} // namespace
+
+TEST_CASE("lifecycle hook: a refused deploy and a refused delete are each counted once",
+          "[pg][guardian_baseline_ops][deploy][delete][lifecycle_result]") {
+    OpsHarness h;
+    std::vector<LifecycleCall> calls;
+    const auto empty = h.seed_baseline("Empty");
+    // No acknowledgement for a deploy that arms nothing.
+    CHECK(deploy_baseline(counted_deps(h, calls), empty).status ==
+          Status::EmptyRuleSetNotAcknowledged);
+    REQUIRE(calls.size() == 1);
+    CHECK(calls[0] == LifecycleCall{BaselineLifecycleAction::Deploy, BaselineLifecycleResult::Refused});
+
+    // A missing Baseline is a refusal too.
+    CHECK(deploy_baseline(counted_deps(h, calls), "000000000000", acked()).status ==
+          Status::NotFound);
+    REQUIRE(calls.size() == 2);
+    CHECK(calls[1].second == BaselineLifecycleResult::Refused);
+
+    // The delete of a deployed Baseline without the acknowledgement.
+    const auto live = h.seed_baseline("Live");
+    REQUIRE(h.baselines->mark_deployed(live, "[]", "bob").has_value());
+    calls.clear();
+    CHECK(delete_baseline(counted_deps(h, calls), live).status ==
+          Status::EmptyRuleSetNotAcknowledged);
+    REQUIRE(calls.size() == 1);
+    CHECK(calls[0] == LifecycleCall{BaselineLifecycleAction::Delete, BaselineLifecycleResult::Refused});
+    CHECK(h.baselines->get_baseline(live).has_value());
+}
+
+TEST_CASE("lifecycle hook: an applied deploy and an applied delete are each counted once",
+          "[pg][guardian_baseline_ops][deploy][delete][lifecycle_result]") {
+    OpsHarness h;
+    std::vector<LifecycleCall> calls;
+    const auto id = h.seed_baseline("Core");
+    REQUIRE(deploy_baseline(counted_deps(h, calls), id, acked()).status == Status::Ok);
+    REQUIRE(calls.size() == 1);
+    CHECK(calls[0] == LifecycleCall{BaselineLifecycleAction::Deploy, BaselineLifecycleResult::Applied});
+
+    REQUIRE(delete_baseline(counted_deps(h, calls), id, acked()).status == Status::Ok);
+    REQUIRE(calls.size() == 2);
+    CHECK(calls[1] == LifecycleCall{BaselineLifecycleAction::Delete, BaselineLifecycleResult::Applied});
+
+    // A draft's delete changes nothing the fleet enforces and is applied as well.
+    const auto draft = h.seed_baseline("Draft");
+    REQUIRE(delete_baseline(counted_deps(h, calls), draft).status == Status::Ok);
+    REQUIRE(calls.size() == 3);
+    CHECK(calls[2].second == BaselineLifecycleResult::Applied);
+}
+
+TEST_CASE("lifecycle hook: a deploy whose generation cannot be raised is counted as bump_failed",
+          "[pg][guardian_baseline_ops][deploy][lifecycle_result][generation_bump]") {
+    OpsHarness h;
+    std::vector<LifecycleCall> calls;
+    const auto id = h.seed_baseline("Core");
+    h.gs_exec("DELETE FROM guaranteed_state_store.guardian_meta WHERE key = 'policy_generation'");
+    const auto r = deploy_baseline(counted_deps(h, calls), id, acked());
+    REQUIRE(r.status == Status::Ok);
+    CHECK(r.generation_bump_failed);
+    REQUIRE(calls.size() == 1);
+    CHECK(calls[0] ==
+          LifecycleCall{BaselineLifecycleAction::Deploy, BaselineLifecycleResult::BumpFailed});
+}
+
+TEST_CASE("lifecycle hook: a deploy whose commit is not confirmed is counted as unconfirmed",
+          "[pg][guardian_baseline_ops][deploy][lifecycle_result][unconfirmed]") {
+    OpsHarness h;
+    std::vector<LifecycleCall> calls;
+    h.seed_guard("g1");
+    const auto id = h.seed_baseline("Core", {"g1"});
+    yuzu::test::install_baseline_connection_drop(h.bl_db->dsn(), "UPDATE");
+    CHECK(deploy_baseline(counted_deps(h, calls), id, acked()).status ==
+          Status::OutcomeUnconfirmed);
+    REQUIRE(calls.size() == 1);
+    CHECK(calls[0] ==
+          LifecycleCall{BaselineLifecycleAction::Deploy, BaselineLifecycleResult::Unconfirmed});
+}
+
+TEST_CASE("lifecycle hook: a store that is not open is counted as failed, and no hook is a no-op",
+          "[pg][guardian_baseline_ops][deploy][lifecycle_result]") {
+    OpsHarness h;
+    std::vector<LifecycleCall> calls;
+    auto d = counted_deps(h, calls);
+    d.baselines = nullptr;
+    CHECK(deploy_baseline(d, "000000000000", acked()).status == Status::StoreUnavailable);
+    REQUIRE(calls.size() == 1);
+    CHECK(calls[0] == LifecycleCall{BaselineLifecycleAction::Deploy, BaselineLifecycleResult::Failed});
+
+    // No hook installed: the operation behaves as it always did.
+    const auto id = h.seed_baseline("Core");
+    CHECK(deploy_baseline(h.deps(), id, acked()).status == Status::Ok);
+    // A hook that throws never changes the answer.
+    auto throwing = h.deps();
+    throwing.lifecycle_result_fn = [](BaselineLifecycleAction, BaselineLifecycleResult) {
+        throw std::runtime_error("hook failed");
+    };
+    CHECK(delete_baseline(throwing, id, acked()).status == Status::Ok);
+}
+
+TEST_CASE("lifecycle result classification maps every status to one result",
+          "[guardian_baseline_ops][lifecycle_result]") {
+    using R = BaselineLifecycleResult;
+    CHECK(classify_baseline_lifecycle_result(Status::Ok, false) == R::Applied);
+    CHECK(classify_baseline_lifecycle_result(Status::Ok, true) == R::BumpFailed);
+    CHECK(classify_baseline_lifecycle_result(Status::OutcomeUnconfirmed, false) == R::Unconfirmed);
+    for (const auto s : {Status::StoreUnavailable, Status::ReadDegraded, Status::MemberReadDegraded,
+                         Status::StoreFailure, Status::AuditRefused})
+        CHECK(classify_baseline_lifecycle_result(s, false) == R::Failed);
+    for (const auto s : {Status::NotFound, Status::Invalid, Status::Conflict,
+                         Status::ActorUnavailable, Status::PreconditionFailed,
+                         Status::PreconditionRequired, Status::EmptyRuleSetNotAcknowledged,
+                         Status::MemberSetChanged, Status::ApprovalNowRequired})
+        CHECK(classify_baseline_lifecycle_result(s, false) == R::Refused);
+    // A bump failure only matters on an applied write.
+    CHECK(classify_baseline_lifecycle_result(Status::NotFound, true) == R::Refused);
+}

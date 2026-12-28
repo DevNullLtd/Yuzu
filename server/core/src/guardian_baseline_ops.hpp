@@ -65,6 +65,12 @@ struct BaselineOpsDeps {
     /// The dashboard leaves it false: its form carries the token itself when it has one. Ignored
     /// by a create.
     bool members_need_precondition{false};
+    /// Told, once per `deploy_baseline` or `delete_baseline` call, the one result that attempt is
+    /// counted under (`classify_baseline_lifecycle_result`). The caller binds the surface it serves
+    /// into the closure; empty means no counting. It runs after the call has its answer and never
+    /// changes it: an exception it throws is swallowed. A create, an update and the read-only
+    /// probes never call it.
+    std::function<void(BaselineLifecycleAction, BaselineLifecycleResult)> lifecycle_result_fn;
 };
 
 /// Create a draft Baseline. The name is required; it is trimmed and checked by

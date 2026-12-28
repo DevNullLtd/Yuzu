@@ -102,6 +102,7 @@
 #include "rest_admin_session_denials.hpp" // the ONE copy of the service-scoped / engine / MCP-tier denials
 #include "rest_audit.hpp"            // detail::emit_behavioral_audit (Sec-Audit-Failed, #1647)
 #include "audited_write.hpp"        // detail::audit_attempted (the `attempted` row written before a mutation)
+#include "guardian_baseline_lifecycle_metric.hpp" // the lifecycle counter hook
 #include "guardian_baseline_ops.hpp" // the shared Baseline write operations (REST + MCP + dashboard)
 #include "guardian_generation_raise.hpp" // parse_raise_request / raise_result_json / kRaiseAuditAction
 #include "guardian_push_builder.hpp" // kPushEmitVerdictsNote (the flagged-push 202 note)
@@ -685,7 +686,8 @@ void guardian_baseline_lifecycle(const guardian::BaselineLifecycleAction act,
                                  const RestApiV1::AuthFn& auth_fn, const RestApiV1::PermFn& perm_fn,
                                  const RestApiV1::AuditFn& audit, GuaranteedStateStore* guards,
                                  BaselineStore* baselines,
-                                 const std::function<int(const std::string&, bool)>& push_fn) {
+                                 const std::function<int(const std::string&, bool)>& push_fn,
+                                 yuzu::MetricsRegistry* metrics) {
     const bool deploy = act == guardian::BaselineLifecycleAction::Deploy;
     const std::string action =
         deploy ? "guaranteed_state.baseline.deploy" : "guaranteed_state.baseline.delete";
@@ -806,6 +808,8 @@ void guardian_baseline_lifecycle(const guardian::BaselineLifecycleAction act,
     deps.baselines = baselines;
     deps.guards = guards;
     deps.push_fn = push_fn;
+    deps.lifecycle_result_fn =
+        guardian::baseline_lifecycle_counter_hook(metrics, guardian::BaselineOpSurface::Rest);
     deps.actor_fn = [&session]() -> std::optional<std::string> {
         return session.username;
     };
@@ -21571,7 +21575,7 @@ void RestApiV1::register_routes(
                          : std::function<int(const std::string&, bool)>{};
     sink.Post(R"(/api/v1/guaranteed-state/baselines/([^/]+)/deploy)",
               [auth_fn, perm_fn, audit_fn, step_up_fn, guaranteed_state_store, baseline_store,
-               baseline_push_fn, deny_fleet_wide_service_scoped,
+               baseline_push_fn, metrics_registry, deny_fleet_wide_service_scoped,
                audit_as_session = audit_as_session_fn_, trusted_origins = csrf_trusted_origins_](
                   const httplib::Request& req, httplib::Response& res) {
                   const auto baseline_id = req.matches[1].str();
@@ -21620,14 +21624,14 @@ void RestApiV1::register_routes(
                   guardian_baseline_lifecycle(guardian::BaselineLifecycleAction::Deploy,
                                               baseline_id, *session, req, res, auth_fn, perm_fn,
                                               bound_audit, guaranteed_state_store, baseline_store,
-                                              baseline_push_fn);
+                                              baseline_push_fn, metrics_registry);
               });
 
     sink.Delete(
         R"(/api/v1/guaranteed-state/baselines/([^/]+))",
         [auth_fn, perm_fn, audit_fn, step_up_fn, guaranteed_state_store, baseline_store,
-         baseline_push_fn, deny_fleet_wide_service_scoped, audit_as_session = audit_as_session_fn_,
-         trusted_origins = csrf_trusted_origins_](const httplib::Request& req,
+         baseline_push_fn, metrics_registry, deny_fleet_wide_service_scoped,
+         audit_as_session = audit_as_session_fn_, trusted_origins = csrf_trusted_origins_](const httplib::Request& req,
                                                   httplib::Response& res) {
             const auto baseline_id = req.matches[1].str();
             const bool id_ok = guardian::baseline_id_is_wellformed(baseline_id);
@@ -21672,7 +21676,8 @@ void RestApiV1::register_routes(
                 audit_as_session ? audit_as(audit_as_session, *session) : audit_fn;
             guardian_baseline_lifecycle(guardian::BaselineLifecycleAction::Delete, baseline_id,
                                         *session, req, res, auth_fn, perm_fn, bound_audit,
-                                        guaranteed_state_store, baseline_store, baseline_push_fn);
+                                        guaranteed_state_store, baseline_store, baseline_push_fn,
+                                        metrics_registry);
         });
 
     sink.Put(R"(/api/v1/guaranteed-state/rules/([A-Za-z0-9._\-]+))",

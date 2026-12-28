@@ -177,6 +177,7 @@
 #include "guardian_rule_scope_preflight.hpp"
 #include "guardian_directory_route.hpp" // HA WS-5 (#5685) the route-directory decision for the reconcile send
 #include "guardian_reconcile_flow.hpp" // #5513 the heartbeat reconcile control flow (unit tested)
+#include "guardian_baseline_lifecycle_metric.hpp" // yuzu_server_guardian_baseline_lifecycle_total
 #include "guardian_generation_cache.hpp" // #5513 short-TTL generation read
 #include "guardian_reconcile_gate.hpp" // #5513 claim map + admission budget
 #include "guardian_rule_bundle.hpp" // #5513 per-generation rule bundle
@@ -2748,6 +2749,9 @@ public:
             for (const auto result : {"applied", "unchanged", "refused", "failed"})
                 metrics_.counter("yuzu_server_guardian_policy_generation_raise_total",
                                  {{"transport", transport}, {"result", result}});
+        // Guardian Baseline deploy and delete attempts (REST, MCP and dashboard): described and all
+        // 30 series zero-seeded by the one registration function the unit test also runs.
+        guardian::register_baseline_lifecycle_metric(metrics_);
         metrics_.describe("yuzu_inventory_read_degrade_total",
                           "Authoritative inventory reads that returned a degrade (no data) rather "
                           "than a result, by reason "
@@ -28291,6 +28295,8 @@ private:
                     guardian::BaselineOpsDeps ops;
                     ops.baselines = baseline_store_.get();
                     ops.guards = guaranteed_state_store_.get();
+                    ops.lifecycle_result_fn = guardian::baseline_lifecycle_counter_hook(
+                        &metrics_, guardian::BaselineOpSurface::Mcp);
                     ops.push_fn = [this](const std::string& push_scope, bool push_full_sync) -> int {
                         return guardian_push_fn_ ? guardian_push_fn_(push_scope, push_full_sync, false, {})
                                                  : -1;

@@ -574,8 +574,9 @@ precheck_baseline_lifecycle(const BaselineOpsDeps& d, BaselineLifecycleAction ac
     return out;
 }
 
-BaselineOpResult deploy_baseline(const BaselineOpsDeps& d, const std::string& baseline_id,
-                                 const BaselineLifecycleInput& in) {
+static BaselineOpResult run_deploy_baseline(const BaselineOpsDeps& d,
+                                            const std::string& baseline_id,
+                                            const BaselineLifecycleInput& in) {
     if (!baseline_store_ready(d))
         return store_unavailable();
     auto b = read_baseline(d, baseline_id);
@@ -630,8 +631,9 @@ BaselineOpResult deploy_baseline(const BaselineOpsDeps& d, const std::string& ba
     return r;
 }
 
-BaselineOpResult delete_baseline(const BaselineOpsDeps& d, const std::string& baseline_id,
-                                 const BaselineLifecycleInput& in) {
+static BaselineOpResult run_delete_baseline(const BaselineOpsDeps& d,
+                                            const std::string& baseline_id,
+                                            const BaselineLifecycleInput& in) {
     if (!baseline_store_ready(d))
         return store_unavailable();
     auto b = read_baseline(d, baseline_id);
@@ -672,6 +674,49 @@ BaselineOpResult delete_baseline(const BaselineOpsDeps& d, const std::string& ba
         r.generation_bump_failed = fleet.generation_bump_failed;
     }
     return r;
+}
+
+namespace {
+
+// Tell the counting hook, once, how a deploy or a delete attempt ended. Counting never changes the
+// answer: whatever the hook throws is dropped.
+void report_lifecycle_result(const BaselineOpsDeps& d, BaselineLifecycleAction action,
+                             BaselineLifecycleResult result) noexcept {
+    if (!d.lifecycle_result_fn)
+        return;
+    try {
+        d.lifecycle_result_fn(action, result);
+    } catch (...) { // NOLINT(bugprone-empty-catch)
+    }
+}
+
+// Run one lifecycle action and count it exactly once, whether it returns or throws.
+template <class Run>
+BaselineOpResult run_and_count(const BaselineOpsDeps& d, BaselineLifecycleAction action, Run&& run) {
+    BaselineOpResult r;
+    try {
+        r = run();
+    } catch (...) {
+        report_lifecycle_result(d, action, BaselineLifecycleResult::Failed);
+        throw;
+    }
+    report_lifecycle_result(d, action,
+                            classify_baseline_lifecycle_result(r.status, r.generation_bump_failed));
+    return r;
+}
+
+} // namespace
+
+BaselineOpResult deploy_baseline(const BaselineOpsDeps& d, const std::string& baseline_id,
+                                 const BaselineLifecycleInput& in) {
+    return run_and_count(d, BaselineLifecycleAction::Deploy,
+                         [&] { return run_deploy_baseline(d, baseline_id, in); });
+}
+
+BaselineOpResult delete_baseline(const BaselineOpsDeps& d, const std::string& baseline_id,
+                                 const BaselineLifecycleInput& in) {
+    return run_and_count(d, BaselineLifecycleAction::Delete,
+                         [&] { return run_delete_baseline(d, baseline_id, in); });
 }
 
 std::expected<std::optional<BaselineView>, std::string>

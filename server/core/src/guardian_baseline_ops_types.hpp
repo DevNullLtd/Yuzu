@@ -262,6 +262,80 @@ struct BaselineView {
     bool redeploy_required{false};
 };
 
+/// The surface a Baseline lifecycle request arrived through. Closed: a fourth surface is a new
+/// value here and a new label value in `yuzu_server_guardian_baseline_lifecycle_total`.
+enum class BaselineOpSurface { Rest, Mcp, Dashboard };
+
+/// The one outcome a deploy or a delete attempt is counted under (`BaselineOpsDeps::
+/// lifecycle_result_fn`). Applied: the write committed and the policy generation was raised.
+/// BumpFailed: the write committed but the generation raise did not land. Unconfirmed: the write
+/// ended without the store reporting completion, so it may or may not have taken effect. Refused:
+/// the operation stopped before the write for a reason about the request or the Baseline (the
+/// acknowledgement, the version token, the approval conditions, a missing Baseline, a gone
+/// caller). Failed: a store or audit-row fault stopped it, or the write itself failed.
+enum class BaselineLifecycleResult { Applied, Refused, Failed, Unconfirmed, BumpFailed };
+
+constexpr std::string_view baseline_lifecycle_action_name(BaselineLifecycleAction a) noexcept {
+    return a == BaselineLifecycleAction::Deploy ? "deploy" : "delete";
+}
+
+constexpr std::string_view baseline_op_surface_name(BaselineOpSurface s) noexcept {
+    switch (s) {
+    case BaselineOpSurface::Rest:
+        return "rest";
+    case BaselineOpSurface::Mcp:
+        return "mcp";
+    case BaselineOpSurface::Dashboard:
+        return "dashboard";
+    }
+    return "unknown";
+}
+
+constexpr std::string_view baseline_lifecycle_result_name(BaselineLifecycleResult r) noexcept {
+    switch (r) {
+    case BaselineLifecycleResult::Applied:
+        return "applied";
+    case BaselineLifecycleResult::Refused:
+        return "refused";
+    case BaselineLifecycleResult::Failed:
+        return "failed";
+    case BaselineLifecycleResult::Unconfirmed:
+        return "unconfirmed";
+    case BaselineLifecycleResult::BumpFailed:
+        return "bump_failed";
+    }
+    return "unknown";
+}
+
+/// The ONE mapping from what a deploy or a delete returned to the result it is counted under.
+constexpr BaselineLifecycleResult classify_baseline_lifecycle_result(BaselineOpStatus status,
+                                                                     bool generation_bump_failed) noexcept {
+    switch (status) {
+    case BaselineOpStatus::Ok:
+        return generation_bump_failed ? BaselineLifecycleResult::BumpFailed
+                                      : BaselineLifecycleResult::Applied;
+    case BaselineOpStatus::OutcomeUnconfirmed:
+        return BaselineLifecycleResult::Unconfirmed;
+    case BaselineOpStatus::StoreUnavailable:
+    case BaselineOpStatus::ReadDegraded:
+    case BaselineOpStatus::MemberReadDegraded:
+    case BaselineOpStatus::StoreFailure:
+    case BaselineOpStatus::AuditRefused:
+        return BaselineLifecycleResult::Failed;
+    case BaselineOpStatus::NotFound:
+    case BaselineOpStatus::Invalid:
+    case BaselineOpStatus::Conflict:
+    case BaselineOpStatus::ActorUnavailable:
+    case BaselineOpStatus::PreconditionFailed:
+    case BaselineOpStatus::PreconditionRequired:
+    case BaselineOpStatus::EmptyRuleSetNotAcknowledged:
+    case BaselineOpStatus::MemberSetChanged:
+    case BaselineOpStatus::ApprovalNowRequired:
+        return BaselineLifecycleResult::Refused;
+    }
+    return BaselineLifecycleResult::Failed;
+}
+
 /// A stable lower-case token for a status, for logs and audit detail.
 constexpr std::string_view baseline_op_status_name(BaselineOpStatus s) noexcept {
     switch (s) {
