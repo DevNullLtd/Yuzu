@@ -692,11 +692,11 @@
       "completeness": "PARTIAL",
       "provenance": "`windows_updates:<reader token>`, for example `dpkg_updates:locked`, `dpkg_status:changed_during_read`, `dpkg_list:not_regular`, `rpm_sqlite:locked`, `pkgdb:timeout`",
       "status": "`CONSTRAINED`",
-      "when": "`installed`/Linux — the read completed and failed with the reader's own token (a dpkg run in progress or between the status read and the list files, an `info` directory or database that cannot be read, a lapsed clock); a sentinel row"
+      "when": "`installed`/Linux — the read completed and failed with the reader's own token (a dpkg run in progress or between the status read and the list files, an `info` directory or database that cannot be read, a lapsed clock); a sentinel row. A failure of either database withholds both lists: a host with dpkg packages and an unreadable rpm database lists none"
     },
     {
       "completeness": "PARTIAL",
-      "provenance": "`windows_updates:dpkg_list:unreadable`, `windows_updates:dpkg_status:corrupt` (comma-joined when both)",
+      "provenance": "`windows_updates:dpkg_list:unreadable`, `windows_updates:dpkg_status:corrupt`; both at once are one prefix and a comma-joined tail, `windows_updates:dpkg_list:unreadable,dpkg_status:corrupt`",
       "status": "`CONSTRAINED`",
       "when": "`installed`/Linux — every package is listed but the rows are short: there is no dpkg `info` directory (dpkg rows are undated), or an installed stanza has no Version"
     },
