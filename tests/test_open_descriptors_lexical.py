@@ -1763,7 +1763,13 @@ def self_check(tu: str, public: str, shared: dict[str, str], plugins: dict[str, 
              "sets action_token from `7`"),
             ("a token taken in the hash lambda", "request.action_token = action_token;",
              "request.action_token = yuzu::agent::new_descriptor_hash_action_token();",
-             "calls new_descriptor_hash_action_token 2 times")) if real else ():
+             "calls new_descriptor_hash_action_token 2 times"),
+            ("a token taken in a nested block",
+             "const std::uint64_t action_token = yuzu::agent::new_descriptor_hash_action_token();",
+             "{ const std::uint64_t action_token = yuzu::agent::new_descriptor_hash_action_token(); }",
+             "takes the action token inside a nested block"),
+            ("a token declared another way", "const std::uint64_t action_token =", "auto action_token =",
+             "does not declare `const std::uint64_t action_token`")) if real else ():
         if old not in real:
             errs.append(f"self-check anchor {old!r} not found in the processes plugin")
         elif not any(expected in f for f in findings(
