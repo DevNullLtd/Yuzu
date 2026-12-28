@@ -1,4 +1,4 @@
-captured: linux Ubuntu 26.04.1 LTS x86_64 · vm · 2026-12-24 · euid 0 · leg-hash 835e60a1a3c0
+captured: linux Ubuntu 26.04.1 LTS x86_64 · vm · 2026-12-24 · euid 0 · leg-hash ad14061e6587
 == action=installed
 package|liberror-perl|0.17030-1ubuntu0.26.04.1|2026-12-24T06:12:13Z|dpkg
 package|krb5-locales|1.22.1-2ubuntu4.4|2026-12-22T06:04:40Z|dpkg

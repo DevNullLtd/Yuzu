@@ -129,14 +129,15 @@ multiplexes three distinct row shapes (DNS, TCP, summary) as `tag|value` pairs a
 placeholder.
 
 <!-- BEGIN GENERATED: plugin-doc-gen outputs -->
-**`device.windows_updates.installed` — `identifier|description|install_date|source`**
+**`device.windows_updates.installed` — `row_kind|identifier|description|install_date|source`**
 
 | Field | Type | Values | Available | Example | Description |
 |---|---|---|---|---|---|
+| `row_kind` | string | `update` `package` | Windows, Linux, macOS | `update` | Which kind of item the row is: update on Windows and macOS, package on Linux. Values: update, package. |
 | `identifier` | string | - | Windows, Linux, macOS | `KB5122385` | The updated item's identifier: the KB number on Windows (the update's id when its title names none, or - when it has neither), the package name on Linux, the update or app name on macOS. Values: free text. |
 | `description` | string | - | Windows, Linux, macOS | `2026-09 Cumulative Update for Windows 11 (KB5122385)` | What the item is: the update title on Windows, the package version on Linux (rpm: epoch:version-release), the installed version on macOS. Values: free text or empty. |
 | `install_date` | string | - | Windows, Linux, macOS | `2026-09-01T10:22:31Z` | When the item was installed or last changed, as ISO 8601 UTC (YYYY-MM-DDTHH:MM:SSZ), a bare date (YYYY-MM-DD) where the source holds only a date, or - when the source gives none. Windows: the update history's date, or the QFE InstalledOn date. Linux: rpm's install time, or the modification time of dpkg's package list file (which may differ from the time of the install or upgrade; a restored or imaged system carries the image's times). macOS: the install history's date. Removals are not rows. |
-| `source` | string | - | Windows, Linux, macOS | `wua_history` | Where the row came from. Windows: wua_history or qfe. Linux: dpkg or rpm. macOS: install_history. A row whose identifier is none is the one row a failed or empty read writes in place of data. Values: wua_history, qfe, dpkg, rpm, install_history. |
+| `source` | string | - | Windows, Linux, macOS | `wua_history` | Where the row came from. Windows: wua_history or qfe. Linux: dpkg or rpm. macOS: install_history. A row whose identifier is none is the one row a failed or empty read writes in place of data, and its source is -. Values: wua_history, qfe, dpkg, rpm, install_history, -. |
 
 **`device.windows_updates.missing` — `title|severity`**
 
@@ -235,7 +236,7 @@ every installed package) — a
 ## Sample output
 
 <!-- BEGIN GENERATED: plugin-doc-gen samples -->
-**Windows** — captured: windows Windows 10.0.26300 x86_64 · bare-metal · 2026-12-24 · SYSTEM · leg-hash 835e60a1a3c0
+**Windows** — captured: windows Windows 10.0.26300 x86_64 · bare-metal · 2026-12-24 · SYSTEM · leg-hash ad14061e6587
 
 ```
 == action=installed
@@ -278,7 +279,7 @@ summary|targets_tested|3|targets_reachable|3|targets_failed|0
 [result_status] UNDECLARED / UNKNOWN
 ```
 
-**macOS** — captured: macos macOS 27.3.1 arm64 · bare-metal · 2026-12-24 · euid 501 · leg-hash 835e60a1a3c0
+**macOS** — captured: macos macOS 27.3.1 arm64 · bare-metal · 2026-12-24 · euid 501 · leg-hash ad14061e6587
 
 ```
 == action=installed
@@ -314,7 +315,7 @@ summary|targets_tested|2|targets_reachable|2|targets_failed|0
 [result_status] UNDECLARED / UNKNOWN
 ```
 
-**Linux** — captured: linux Ubuntu 26.04.1 LTS x86_64 · vm · 2026-12-24 · euid 0 · leg-hash 835e60a1a3c0
+**Linux** — captured: linux Ubuntu 26.04.1 LTS x86_64 · vm · 2026-12-24 · euid 0 · leg-hash ad14061e6587
 
 ```
 == action=installed
@@ -397,6 +398,6 @@ summary|targets_tested|2|targets_reachable|2|targets_failed|0
 - Plugin: `agents/plugins/windows_updates/src/windows_updates_parsers.hpp` · `agents/plugins/windows_updates/src/windows_updates_plugin.cpp`
 - Definitions: `content/definitions/t2_capabilities.yaml` · `content/definitions/t2_chaining_examples.yaml` · `content/definitions/windows_updates.yaml`
 - Capability rows: `server/core/src/capability_decls/plugin_action_catalogue_d.hpp`
-- Tests: `tests/unit/test_windows_updates_parsers.cpp` · `tests/unit/test_windows_updates_posix_actions.cpp` · `tests/unit/test_windows_updates_win_actions.cpp`
+- Tests: `tests/test_windows_updates_definition.py` · `tests/unit/test_windows_updates_parsers.cpp` · `tests/unit/test_windows_updates_posix_actions.cpp` · `tests/unit/test_windows_updates_win_actions.cpp`
 - Privilege row: `docs/agent-privilege-model.md` (no row yet)
 <!-- END GENERATED -->

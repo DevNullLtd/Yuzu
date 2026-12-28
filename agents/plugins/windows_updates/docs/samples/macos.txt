@@ -1,4 +1,4 @@
-captured: macos macOS 27.3.1 arm64 · bare-metal · 2026-12-24 · euid 501 · leg-hash 835e60a1a3c0
+captured: macos macOS 27.3.1 arm64 · bare-metal · 2026-12-24 · euid 501 · leg-hash ad14061e6587
 == action=installed
 update|RosettaUpdateAuto||2026-12-22T13:09:54Z|install_history
 update|macOS 27.3.1|27.3.1|2026-12-22T13:09:46Z|install_history
