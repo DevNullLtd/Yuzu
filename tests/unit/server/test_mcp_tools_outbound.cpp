@@ -275,8 +275,8 @@ TEST_CASE("outbound tools: every tier reads the projection, matching the served 
         h.tier = tier;
         const auto list = h.call("list_outbound_connections", json::object());
         const auto listed = structured_of(*list);
-        CHECK(listed["total"] == 2);
-        CHECK(listed["connections"][0] == ob::connection_projection(h.connections[0]));
+        CHECK(listed.at("total") == 2);
+        CHECK(listed.at("connections").at(0) == ob::connection_projection(h.connections[0]));
         CHECK(yuzu::test::schema_violation(
                   h.served_tool("list_outbound_connections")["outputSchema"], listed) == "");
         CHECK(h.audit_rows_of("list_outbound_connections") == std::vector<std::string>{"success"});
@@ -298,11 +298,11 @@ TEST_CASE("outbound tools: an oauth connection shows the scheme name and no toke
     Harness h;
     h.connections.push_back(make_oauth_connection(3, "tokens"));
     const auto listed = structured_of(*h.call(kList, json::object()));
-    REQUIRE(listed["total"] == 3);
+    REQUIRE(listed.at("total") == 3);
     const auto got = structured_of(*h.call(kGet, {{"id", 3}}));
-    CHECK(got["auth_scheme"] == "oauth2_client_credentials");
+    CHECK(got.at("auth_scheme") == "oauth2_client_credentials");
     CHECK(got == ob::connection_projection(h.connections[2]));
-    CHECK(listed["connections"][2] == got);
+    CHECK(listed.at("connections").at(2) == got);
     // Both answers satisfy the served output schemas, so the schemas list the new scheme name.
     CHECK(yuzu::test::schema_violation(h.served_tool(kList)["outputSchema"], listed) == "");
     CHECK(yuzu::test::schema_violation(h.served_tool(kGet)["outputSchema"], got) == "");
@@ -322,23 +322,24 @@ TEST_CASE("outbound tools: the quota group is read through both twins and named 
     h.connections[1].spec.quota_group.clear();
 
     const auto listed = structured_of(*h.call(kList, json::object()));
-    CHECK(listed["connections"][0]["quota_group"] == "vendor_a");
-    CHECK(listed["connections"][1]["quota_group"] == "");
+    CHECK(listed.at("connections").at(0).at("quota_group") == "vendor_a");
+    CHECK(listed.at("connections").at(1).at("quota_group") == "");
     CHECK(yuzu::test::schema_violation(h.served_tool(kList)["outputSchema"], listed) == "");
 
     const auto got = structured_of(*h.call(kGet, {{"id", 1}}));
-    CHECK(got["quota_group"] == "vendor_a");
+    CHECK(got.at("quota_group") == "vendor_a");
     CHECK(yuzu::test::schema_violation(h.served_tool(kGet)["outputSchema"], got) == "");
 
     // The field is a required property of both schemas, and the schemas stay closed.
     for (const char* tool : {kList, kGet}) {
         INFO(tool);
         const auto schema = h.served_tool(tool)["outputSchema"];
-        const auto& item =
-            std::string{tool} == kList ? schema["properties"]["connections"]["items"] : schema;
-        CHECK(item["properties"]["quota_group"]["type"] == "string");
-        CHECK(std::find(item["required"].begin(), item["required"].end(), "quota_group") !=
-              item["required"].end());
+        const auto& item = std::string{tool} == kList
+                               ? schema.at("properties").at("connections").at("items")
+                               : schema;
+        CHECK(item.at("properties").at("quota_group").at("type") == "string");
+        CHECK(std::find(item.at("required").begin(), item.at("required").end(), "quota_group") !=
+              item.at("required").end());
         CHECK(item["additionalProperties"] == false);
     }
 }

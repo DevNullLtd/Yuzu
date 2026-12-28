@@ -356,15 +356,15 @@ TEST_CASE("connection_view: a staged credential shows its time and counter, neve
     c.next_staged_at = 1234;
     c.next_revision = 5;
     const auto view = connection_view(c, catalogue());
-    CHECK(view["has_next_credential"] == true);
-    CHECK(view["next_staged_at"] == 1234);
-    CHECK(view["next_revision"] == 5);
+    CHECK(view.at("has_next_credential") == true);
+    CHECK(view.at("next_staged_at") == 1234);
+    CHECK(view.at("next_revision") == 5);
     // After a discard or a promote the counter stays and the time is gone.
     c.next_staged_at.reset();
     const auto cleared = connection_view(c, catalogue());
-    CHECK(cleared["has_next_credential"] == false);
-    CHECK(cleared["next_staged_at"].is_null());
-    CHECK(cleared["next_revision"] == 5);
+    CHECK(cleared.at("has_next_credential") == false);
+    CHECK(cleared.at("next_staged_at").is_null());
+    CHECK(cleared.at("next_revision") == 5);
     // The MCP projection does not carry the staged state.
     const auto projection = connection_projection(c);
     CHECK_FALSE(projection.contains("has_next_credential"));
@@ -852,8 +852,8 @@ TEST_CASE("connection_view: an oauth connection shows its token endpoint and nev
     auto c = stored();
     c.spec = oauth_spec();
     const auto view = connection_view(c, catalogue());
-    CHECK(view["auth_scheme"] == "oauth2_client_credentials");
-    CHECK(view["has_credential"] == true);
+    CHECK(view.at("auth_scheme") == "oauth2_client_credentials");
+    CHECK(view.at("has_credential") == true);
     const nlohmann::json expected = {
         {"token_host", "auth.example.com"},
         {"token_port", 8443},
@@ -863,7 +863,7 @@ TEST_CASE("connection_view: an oauth connection shows its token endpoint and nev
         {"extra_fields",
          nlohmann::json::array({{{"name", "audience"}, {"value", "extra-value-marker"}},
                                 {{"name", "resource"}, {"value", "r 2"}}})}};
-    CHECK(view["oauth"] == expected);
+    CHECK(view.at("oauth") == expected);
     for (const auto* key : {"user", "client_id", "secret", "client_secret", "token"})
         CHECK_FALSE(view.contains(key));
     c.spec.oauth.client_auth = OAuthClientAuth::Basic;
@@ -878,8 +878,8 @@ TEST_CASE("connection_projection: an oauth connection shows the scheme name and 
     auto c = stored();
     c.spec = oauth_spec();
     const auto p = connection_projection(c);
-    CHECK(p["auth_scheme"] == "oauth2_client_credentials");
-    CHECK(p["origin"] == "https://records.example.com:443");
+    CHECK(p.at("auth_scheme") == "oauth2_client_credentials");
+    CHECK(p.at("origin") == "https://records.example.com:443");
     CHECK(p.size() == 7); // id, slug, paused, auth_scheme, origin, quota_group, allowed_definitions
     const auto text = p.dump();
     // The slug of oauth_spec() is "tokens", which is shown on purpose; a bare "token" needle would

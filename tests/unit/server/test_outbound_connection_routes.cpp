@@ -462,16 +462,16 @@ TEST_CASE("outbound connection routes[pg]: create, read, replace, pause, resume 
     CHECK(made->get_header_value("Vary") == "Authorization, Cookie, X-Yuzu-Token");
     CHECK_FALSE(made->get_header_value("X-Correlation-Id").empty());
     const auto body = json::parse(made->body);
-    CHECK(body["meta"]["api_version"] == "v1");
-    const auto id = body["data"]["id"].get<std::int64_t>();
+    CHECK(body.at("meta").at("api_version") == "v1");
+    const auto id = body.at("data").at("id").get<std::int64_t>();
     CHECK(made->get_header_value("Location") == path_of(id));
-    CHECK(body["data"]["slug"] == "records");
-    CHECK(body["data"]["port"] == 443);
-    CHECK(body["data"]["has_credential"] == true);
-    CHECK(body["data"]["revision"] == 1);
-    CHECK(body["data"]["paused"] == false);
-    CHECK(body["data"]["allowed_definitions"][0]["available"] == true);
-    CHECK_FALSE(body["data"].contains("audit_persisted"));
+    CHECK(body.at("data").at("slug") == "records");
+    CHECK(body.at("data").at("port") == 443);
+    CHECK(body.at("data").at("has_credential") == true);
+    CHECK(body.at("data").at("revision") == 1);
+    CHECK(body.at("data").at("paused") == false);
+    CHECK(body.at("data").at("allowed_definitions").at(0).at("available") == true);
+    CHECK_FALSE(body.at("data").contains("audit_persisted"));
     CHECK(h.results("outbound.connection.create") ==
           std::vector<std::string>{"attempted", "success"});
     REQUIRE(h.audit.size() >= 2);
@@ -483,13 +483,13 @@ TEST_CASE("outbound connection routes[pg]: create, read, replace, pause, resume 
     const auto rows_before_reads = h.audit.size();
     const auto one = h.get("/" + std::to_string(id));
     CHECK(one->status == 200);
-    CHECK(json::parse(one->body)["data"] == body["data"]);
+    CHECK(json::parse(one->body)["data"] == body.at("data"));
     CHECK(one->get_header_value("Cache-Control") == "no-store, private");
     const auto all = h.get();
     CHECK(all->status == 200);
     const auto listed = json::parse(all->body)["data"];
-    CHECK(listed["total"] == 1);
-    CHECK(listed["connections"][0] == body["data"]);
+    CHECK(listed.at("total") == 1);
+    CHECK(listed.at("connections").at(0) == body.at("data"));
     CHECK(h.audit.size() == rows_before_reads); // reads write no row
 
     auto replace = replace_body(h.stored(id));
@@ -1119,9 +1119,9 @@ TEST_CASE("outbound connection routes[pg]: a credential is staged, replaced, pro
     CHECK(current_secret(h, id) == "tok-123456");
     {
         const auto view = json::parse(h.get("/" + std::to_string(id))->body)["data"];
-        CHECK(view["has_next_credential"] == false);
-        CHECK(view["next_staged_at"].is_null());
-        CHECK(view["next_revision"] == 0);
+        CHECK(view.at("has_next_credential") == false);
+        CHECK(view.at("next_staged_at").is_null());
+        CHECK(view.at("next_revision") == 0);
     }
     h.audit.clear();
 
@@ -1132,12 +1132,12 @@ TEST_CASE("outbound connection routes[pg]: a credential is staged, replaced, pro
     REQUIRE(staged->status == 200);
     CHECK(staged->get_header_value("Cache-Control") == "no-store, private");
     const auto view = json::parse(staged->body)["data"];
-    CHECK(view["has_next_credential"] == true);
-    CHECK(view["next_staged_at"].is_number_integer());
-    CHECK(view["next_staged_at"].get<std::int64_t>() > 0);
-    CHECK(view["next_revision"] == 1);
-    CHECK(view["revision"] == 1);
-    CHECK(view["has_credential"] == true);
+    CHECK(view.at("has_next_credential") == true);
+    CHECK(view.at("next_staged_at").is_number_integer());
+    CHECK(view.at("next_staged_at").get<std::int64_t>() > 0);
+    CHECK(view.at("next_revision") == 1);
+    CHECK(view.at("revision") == 1);
+    CHECK(view.at("has_credential") == true);
     CHECK(json::parse(h.get("/" + std::to_string(id))->body)["data"] == view);
     CHECK(h.stored(id).revision == 1);
     CHECK(current_secret(h, id) == "tok-123456");
@@ -1170,10 +1170,10 @@ TEST_CASE("outbound connection routes[pg]: a credential is staged, replaced, pro
     INFO(promoted->body);
     REQUIRE(promoted->status == 200);
     const auto after = json::parse(promoted->body)["data"];
-    CHECK(after["has_next_credential"] == false);
-    CHECK(after["next_staged_at"].is_null());
-    CHECK(after["next_revision"] == 3);
-    CHECK(after["revision"] == 2);
+    CHECK(after.at("has_next_credential") == false);
+    CHECK(after.at("next_staged_at").is_null());
+    CHECK(after.at("next_revision") == 3);
+    CHECK(after.at("revision") == 2);
     CHECK(current_secret(h, id) == "next-tok-2");
     CHECK(h.results("outbound.connection.credential.promote") ==
           std::vector<std::string>{"attempted", "success"});
@@ -1192,9 +1192,9 @@ TEST_CASE("outbound connection routes[pg]: a credential is staged, replaced, pro
     INFO(dropped->body);
     REQUIRE(dropped->status == 200);
     const auto gone = json::parse(dropped->body)["data"];
-    CHECK(gone["has_next_credential"] == false);
-    CHECK(gone["next_revision"] == 5);
-    CHECK(gone["revision"] == 2);
+    CHECK(gone.at("has_next_credential") == false);
+    CHECK(gone.at("next_revision") == 5);
+    CHECK(gone.at("revision") == 2);
     CHECK(current_secret(h, id) == "next-tok-2");
     CHECK(h.results("outbound.connection.credential.discard") ==
           std::vector<std::string>{"attempted", "success"});
@@ -1461,9 +1461,9 @@ TEST_CASE("outbound connection routes[pg]: a replace says on its success row whe
     const auto dropped = h.call("PUT", path_of(id), replace.dump());
     REQUIRE(dropped->status == 200);
     const auto view = json::parse(dropped->body)["data"];
-    CHECK(view["has_next_credential"] == false);
-    CHECK(view["next_staged_at"].is_null());
-    CHECK(view["next_revision"] == 2);
+    CHECK(view.at("has_next_credential") == false);
+    CHECK(view.at("next_staged_at").is_null());
+    CHECK(view.at("next_revision") == 2);
     REQUIRE(h.audit.size() == 2);
     CHECK(h.audit[0].result == "attempted");
     CHECK(h.audit[0].detail.find("staged_credential") == std::string::npos);
@@ -1581,8 +1581,10 @@ TEST_CASE("outbound connection routes[pg]: a stage on a connection whose current
     CHECK(reason_of(*res) == "current_unusable");
     const auto error = json::parse(res->body)["error"];
     CHECK(error.value("retry_after_ms", json{}).is_null());
-    CHECK(error["remediation"].get<std::string>().find("replace the connection with its "
-                                                       "credential") != std::string::npos);
+    CHECK(error.at("remediation")
+              .get<std::string>()
+              .find("replace the connection with its "
+                    "credential") != std::string::npos);
     CHECK(h.results("outbound.connection.credential.stage") ==
           std::vector<std::string>{"attempted", "failure"});
     CHECK(h.audit.back().detail.find("reason=current_unusable") != std::string::npos);
@@ -1807,9 +1809,10 @@ TEST_CASE("outbound connection routes[pg]: a stage answers with the numbers it c
     CHECK(h.audit.back().detail.ends_with(" new_revision=1 new_next_revision=3"));
 
     // A promote with the numbers of the reply.
-    const auto promote = h.call(
-        "POST", credential_path_of(id, "promote"),
-        json{{"revision", data["revision"]}, {"next_revision", data["next_revision"]}}.dump());
+    const auto promote =
+        h.call("POST", credential_path_of(id, "promote"),
+               json{{"revision", data.at("revision")}, {"next_revision", data.at("next_revision")}}
+                   .dump());
     INFO(promote->body);
     if (read_fails) {
         // Nothing else was written, so the numbers are still current and the secret of this stage
@@ -2019,14 +2022,14 @@ TEST_CASE("outbound connection health route: both reads, in order, then the clos
     CHECK(res->get_header_value("Cache-Control") == "no-store, private");
     CHECK(h.audit.empty()); // a read writes no audit row
     const auto body = json::parse(res->body);
-    CHECK(body["meta"]["api_version"] == "v1");
+    CHECK(body.at("meta").at("api_version") == "v1");
     // The REST body is the shared view, so the REST route, the MCP tool and the panel cannot
     // disagree.
-    CHECK(body["data"] == health_json(h.report));
-    REQUIRE(body["data"]["connections"].is_array());
-    CHECK(body["data"]["connections"].size() == 2);
-    CHECK(body["data"]["connections"][0]["auth_scheme"] == "basic");
-    CHECK(body["data"]["connections"][1]["auth_scheme"] == "none");
+    CHECK(body.at("data") == health_json(h.report));
+    REQUIRE(body.at("data").at("connections").is_array());
+    CHECK(body.at("data").at("connections").size() == 2);
+    CHECK(body.at("data").at("connections").at(0).at("auth_scheme") == "basic");
+    CHECK(body.at("data").at("connections").at(1).at("auth_scheme") == "none");
 }
 
 TEST_CASE("outbound connection health route: a refusal at either gate reads nothing",
@@ -2130,9 +2133,9 @@ TEST_CASE("outbound connection routes[pg]: an oauth connection is created, read 
     INFO(made->body);
     REQUIRE(made->status == 201);
     const auto data = json::parse(made->body)["data"];
-    const auto id = data["id"].get<std::int64_t>();
-    CHECK(data["auth_scheme"] == "oauth2_client_credentials");
-    CHECK(data["has_credential"] == true);
+    const auto id = data.at("id").get<std::int64_t>();
+    CHECK(data.at("auth_scheme") == "oauth2_client_credentials");
+    CHECK(data.at("has_credential") == true);
     const json expected_oauth = {
         {"token_host", "auth.example.com"},
         {"token_port", 443},
@@ -2140,7 +2143,7 @@ TEST_CASE("outbound connection routes[pg]: an oauth connection is created, read 
         {"client_auth", "basic"},
         {"scope", "read write"},
         {"extra_fields", json::array({{{"name", "audience"}, {"value", "records"}}})}};
-    CHECK(data["oauth"] == expected_oauth);
+    CHECK(data.at("oauth") == expected_oauth);
     for (const auto* key : {"user", "client_id", "secret", "client_secret", "token"})
         CHECK_FALSE(data.contains(key));
     CHECK(h.stored(id).spec.oauth.token_host == "auth.example.com");
@@ -2163,7 +2166,7 @@ TEST_CASE("outbound connection routes[pg]: an oauth connection is created, read 
     const auto one = h.get("/" + std::to_string(id));
     CHECK(json::parse(one->body)["data"] == data);
     const auto all = json::parse(h.get()->body)["data"];
-    CHECK(all["connections"][0]["oauth"] == expected_oauth);
+    CHECK(all.at("connections").at(0).at("oauth") == expected_oauth);
 
     // A replace that repeats the settings keeps the client and looks nothing up.
     h.looked_up.clear();
