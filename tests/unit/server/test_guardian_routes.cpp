@@ -192,6 +192,8 @@ struct Harness {
     // never the token's own service-tag scope). Default empty preserves every
     // other test's ordinary-operator session.
     std::string session_token_scope_service;
+    // A non-empty value models a session an MCP token authenticated.
+    std::string session_mcp_tier;
 
     // "Securable:Operation" entries the perm_fn should DENY (default: grant all).
     std::set<std::string> denied;
@@ -270,6 +272,7 @@ struct Harness {
             s.username = session_user;
             s.role = session_role;
             s.token_scope_service = session_token_scope_service;
+            s.mcp_tier = session_mcp_tier;
             return s;
         };
         auto perm_fn = [this](const httplib::Request&, httplib::Response& res,
@@ -728,6 +731,78 @@ bool has(const std::string& hay, const std::string& needle) {
 }
 
 } // namespace
+
+TEST_CASE("the dashboard Baseline deploy and delete routes refuse an MCP-token session",
+          "[pg][guardian_routes][baseline][deploy][delete][mcp_tier]") {
+    Harness h;
+    h.seed_guard("g1", "GuardOne");
+    h.seed_baseline("bl1", "BL1", {"g1"});
+    h.seed_baseline("bl2", "BL2", {"g1"});
+    const int perm_before = h.perm_calls;
+    const int mutations_before = h.baseline_mutations;
+
+    h.session_mcp_tier = "supervised";
+
+    SECTION("deploy: 403, a toast naming the MCP tool, a denied row, nothing stored or pushed") {
+        auto res = h.sink.dispatch("POST", "/fragments/guardian/baseline/bl1/deploy", "",
+                                   "application/x-www-form-urlencoded");
+        REQUIRE(res != nullptr);
+        CHECK(res->status == 403);
+        CHECK(res->body.find("deploy_guardian_baseline") != std::string::npos);
+        CHECK(res->get_header_value("HX-Trigger").find("deploy_guardian_baseline") !=
+              std::string::npos);
+        CHECK(h.audit_count("guaranteed_state.baseline.deploy", "denied") == 1);
+        CHECK(h.audit_count("guaranteed_state.baseline.deploy", "success") == 0);
+        const auto* row = last_audit(h, "guaranteed_state.baseline.deploy");
+        REQUIRE(row != nullptr);
+        CHECK(row->target_id == "bl1");
+        CHECK(row->detail.find("mcp_tier='supervised'") != std::string::npos);
+        CHECK(h.pushes.empty());
+        CHECK(h.baseline_mutations == mutations_before);
+        CHECK(h.perm_calls == perm_before); // refused before the permission gate
+        auto bl = h.baselines->get_baseline("bl1");
+        REQUIRE(bl.has_value());
+        CHECK(bl->lifecycle != kBaselineDeployed);
+        CHECK(bl->deployed_snapshot.empty());
+    }
+
+    SECTION("delete: 403, a toast naming the MCP tool, a denied row, the Baseline kept") {
+        auto res = h.sink.dispatch("POST", "/fragments/guardian/baseline/bl2/delete", "",
+                                   "application/x-www-form-urlencoded");
+        REQUIRE(res != nullptr);
+        CHECK(res->status == 403);
+        CHECK(res->body.find("delete_guardian_baseline") != std::string::npos);
+        CHECK(res->get_header_value("HX-Trigger").find("delete_guardian_baseline") !=
+              std::string::npos);
+        CHECK(h.audit_count("guaranteed_state.baseline.delete", "denied") == 1);
+        CHECK(h.audit_count("guaranteed_state.baseline.delete", "success") == 0);
+        const auto* row = last_audit(h, "guaranteed_state.baseline.delete");
+        REQUIRE(row != nullptr);
+        CHECK(row->target_id == "bl2");
+        CHECK(row->detail.find("mcp_tier='supervised'") != std::string::npos);
+        CHECK(h.pushes.empty());
+        CHECK(h.baseline_mutations == mutations_before);
+        CHECK(h.perm_calls == perm_before);
+        CHECK(h.baselines->get_baseline("bl2").has_value());
+    }
+
+    SECTION("a plain cookie session (no mcp_tier) still deploys and deletes") {
+        h.session_mcp_tier.clear();
+        auto dep = h.sink.dispatch("POST",
+                                   "/fragments/guardian/baseline/bl1/deploy?acknowledge_empty_rule_set=true",
+                                   "", "application/x-www-form-urlencoded");
+        REQUIRE(dep != nullptr);
+        CHECK(dep->status == 200);
+        CHECK(h.audit_count("guaranteed_state.baseline.deploy", "success") == 1);
+        CHECK(h.pushes.size() == 1);
+        auto del = h.sink.dispatch("POST", "/fragments/guardian/baseline/bl2/delete", "",
+                                   "application/x-www-form-urlencoded");
+        REQUIRE(del != nullptr);
+        CHECK(del->status == 200);
+        CHECK(h.audit_count("guaranteed_state.baseline.delete", "success") == 1);
+        CHECK_FALSE(h.baselines->get_baseline("bl2").has_value());
+    }
+}
 
 TEST_CASE("deploy_baseline: a push that reports a degraded store read audits degraded and warns",
           "[pg][guardian_routes][baseline][deploy][degraded]") {

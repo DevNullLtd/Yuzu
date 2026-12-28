@@ -1712,6 +1712,31 @@ void refuse_lifecycle_unacknowledged(httplib::Response& res, const std::string& 
 
 } // namespace
 
+bool GuardianRoutes::deny_mcp_tier_baseline_lifecycle_(const httplib::Request& req,
+                                                        httplib::Response& res,
+                                                        const std::string& audit_action,
+                                                        const std::string& target_id,
+                                                        const char* verb,
+                                                        const char* mcp_tool) const {
+    const auto session = auth_fn_(req, res);
+    if (!session)
+        return true; // auth_fn_ already wrote 401/redirect; caller returns.
+    if (session->mcp_tier.empty())
+        return false;
+    // The `denied` row first (a lost row is carried by Sec-Audit-Failed; the refusal stands, it
+    // commits no mutation), then the toast the dashboard's other refusals use. Nothing has been
+    // read from the Baseline store and nothing is pushed.
+    (void)detail::emit_behavioral_audit(audit_fn_, req, res, audit_action, "denied",
+                                        "GuaranteedState", target_id,
+                                        "MCP token blocked from dashboard route (mcp_tier='" +
+                                            session->mcp_tier + "')");
+    refuse_lifecycle_unacknowledged(
+        res, std::string("MCP tokens cannot ") + verb + " a Guardian Baseline from the dashboard; "
+                 "use the MCP tool " + mcp_tool + " instead",
+        403);
+    return true;
+}
+
 void GuardianRoutes::create_baseline_from_form(const httplib::Request& req,
                                                httplib::Response& res) {
     // Errors return 200 + the form re-rendered with an inline banner (htmx's
@@ -3405,6 +3430,11 @@ void GuardianRoutes::register_routes(HttpRouteSink& sink,
                                                    "guaranteed_state.baseline.deploy", id))
                      return;
                  if (deny_cross_origin_(req, res, "guaranteed_state.baseline.deploy", id)) return;
+                 // A session an MCP token authenticated deploys through the MCP tool, whose
+                 // approval ticket and waiver check this route does not carry.
+                 if (deny_mcp_tier_baseline_lifecycle_(req, res, "guaranteed_state.baseline.deploy",
+                                                       id, "deploy", "deploy_guardian_baseline"))
+                     return;
                  if (!perm_fn_(req, res, "GuaranteedState", "Push")) return;
                  deploy_baseline(req, res, id);
              });
@@ -3419,6 +3449,9 @@ void GuardianRoutes::register_routes(HttpRouteSink& sink,
                                                    "guaranteed_state.baseline.delete", id))
                      return;
                  if (deny_cross_origin_(req, res, "guaranteed_state.baseline.delete", id)) return;
+                 if (deny_mcp_tier_baseline_lifecycle_(req, res, "guaranteed_state.baseline.delete",
+                                                       id, "delete", "delete_guardian_baseline"))
+                     return;
                  if (!perm_fn_(req, res, "GuaranteedState", "Delete")) return;
                  delete_baseline_action(req, res, id);
              });
