@@ -1499,12 +1499,14 @@ ApprovalManager::consume_core(PGconn* held, const std::string& id, const std::st
             const bool reviewer_side =
                 fault->mapping_side == UndecidableSide::kReviewer ||
                 fault->mapping_side == UndecidableSide::kReviewerBlocked;
-            // An approved ticket cannot be rejected, so the reviewer-side message does not offer it.
+            // An approved ticket cannot be rejected, so neither message offers a reject (the
+            // review-time kPersonMappingUndecidableMessage does).
             ConsumeError refusal{
                 ConsumeFailure::kMappingUndecidable,
                 reviewer_side ? "the approving reviewer's account cannot be resolved to a person, "
                                 "so this approval cannot be redeemed; request a new approval"
-                              : kPersonMappingUndecidableMessage};
+                              : "the person mapping behind this approval can never be decided, so "
+                                "this approval cannot be redeemed; leave it to lapse"};
             refusal.mapping_cause = fault->mapping_cause;
             refusal.mapping_side = fault->mapping_side;
             return refusal;

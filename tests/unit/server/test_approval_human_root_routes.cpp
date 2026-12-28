@@ -547,6 +547,10 @@ TEST_CASE("human root routes: redemption refuses a ticket whose mapping became p
     CHECK(pooled.error().kind == ConsumeFailure::kMappingUndecidable);
     CHECK(std::string(consume_denial_reason(pooled.error().kind)) == "mapping_undecidable");
     CHECK_FALSE(pooled.error().binding_check_unevaluated);
+    // The submitter side: an approved ticket cannot be rejected, so the text does not offer it.
+    CHECK(pooled.error().message ==
+          "the person mapping behind this approval can never be decided, so this approval "
+          "cannot be redeemed; leave it to lapse");
     auto reviewed = fx.mgr->consume_ticket(by_reviewer, "leo9", ApprovalOrigin::kInstruction, {});
     REQUIRE_FALSE(reviewed.has_value());
     CHECK(reviewed.error().kind == ConsumeFailure::kMappingUndecidable);
