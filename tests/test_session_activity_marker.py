@@ -193,7 +193,7 @@ const window_ = { addEventListener: (t, f) => (L[t] = L[t] || []).push(f),
 globalThis.window = window_;
 (0, eval)(js);
 const fails = []; const ok = (c, m) => { if (!c) fails.push(m); };
-const fire = (t, trusted) => (L[t] || []).forEach(f => f({ type: t, isTrusted: trusted }));
+const fire = (t, trusted, detail) => (L[t] || []).forEach(f => f({ type: t, isTrusted: trusted, detail }));
 const xhr = (url = '/fragments/x', method = 'GET') => { const x = new XHR(); x.open(method, url); x.send(); return 'X-Yuzu-Automatic' in x.headers; };
 const fetched = async (url = '/api/x', init) => { await window_.fetch(url, init); const i = sent[sent.length - 1].init;
   return !!(i && i.headers && new Headers(i.headers).has('X-Yuzu-Automatic')); };
@@ -238,6 +238,18 @@ const fetched = async (url = '/api/x', init) => { await window_.fetch(url, init)
   await new Promise(r => setImmediate(r));
   ok(sent.length === before + 1 && sent[before].input === '/api/me', 'stream error asks /api/me');
   ok(assigned.length === 1, 'and goes to sign-in');
+  // A stream the server ended with its own sse-close frame asks too; a close the page
+  // caused (a swapped or removed element) does not; an operator's recent input defers it.
+  now += 60000; let n = sent.length; fire('htmx:sseClose', false, { type: 'nodeReplaced' });
+  fire('htmx:sseClose', false, { type: 'nodeMissing' }); fire('htmx:sseClose', false);
+  await new Promise(r => setImmediate(r));
+  ok(sent.length === n, 'a page-caused stream close asks nothing');
+  fire('click', true); fire('htmx:sseClose', false, { type: 'message' });
+  await new Promise(r => setImmediate(r));
+  ok(sent.length === n, 'a server stream close right after operator input asks nothing');
+  now += 60000; fire('htmx:sseClose', false, { type: 'message' });
+  await new Promise(r => setImmediate(r));
+  ok(sent.length === n + 1 && sent[n].input === '/api/me', 'a server-ended stream asks /api/me');
   await fetched(); xhr(); await fetched();
   ok(assigned.length === 1 && assigned[0] === '/login', 'one trip to sign-in, got ' + assigned);
   if (fails.length) { console.error(fails.join('\n')); process.exit(1); }

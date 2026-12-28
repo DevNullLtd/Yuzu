@@ -506,8 +506,13 @@ constexpr std::string_view kActivityScript = R"JS(<script>
     }
     return send.apply(x,arguments);
   };
-  window.addEventListener('htmx:sseError',function(){
-    if(automatic())window.fetch(PROBE).catch(function(){});
+  // A refused stream (htmx:sseError) and a stream the server ended with its own
+  // sse-close frame (htmx:sseClose, type 'message') both ask /api/me; a close the
+  // page itself caused (a swapped or removed element) does not.
+  function streamEnded(){if(automatic())window.fetch(PROBE).catch(function(){});}
+  window.addEventListener('htmx:sseError',streamEnded);
+  window.addEventListener('htmx:sseClose',function(e){
+    if(e.detail&&e.detail.type==='message')streamEnded();
   });
   var nativeFetch=window.fetch;
   window.fetch=function(input,init){
