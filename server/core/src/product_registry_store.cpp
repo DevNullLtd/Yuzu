@@ -661,6 +661,39 @@ std::optional<std::vector<ProductRow>> ProductRegistryStore::list_products(int l
     return out;
 }
 
+std::expected<std::optional<ProductRow>, RegistryReadError>
+ProductRegistryStore::set_governance(std::string_view norm_key, std::string_view status,
+                                     bool managed) {
+    if (!open_)
+        return std::unexpected(RegistryReadError::kDegraded);
+    if (norm_key.empty())
+        return std::optional<ProductRow>{};
+    auto lease = pool_.try_acquire_for(kAcquireTimeout);
+    if (!lease) {
+        spdlog::warn("ProductRegistryStore: set_governance failed — no connection ({})",
+                     pool_.last_error());
+        return std::unexpected(RegistryReadError::kDegraded);
+    }
+    const std::string sql = std::string("UPDATE product_registry_store.products "
+                                        "SET governance_status = $2, managed = $3::boolean, "
+                                        "updated_at = $4::bigint WHERE norm_key = $1 RETURNING ") +
+                            kProductCols;
+    pg::PgResult res = pg::exec_params(
+        lease.get(), sql.c_str(),
+        std::vector<std::string>{std::string(norm_key), std::string(status),
+                                 managed ? "true" : "false", std::to_string(now_secs())});
+    if (res.status() != PGRES_TUPLES_OK) {
+        spdlog::warn("ProductRegistryStore: set_governance failed: {}",
+                     PQerrorMessage(lease.get()));
+        return std::unexpected(RegistryReadError::kDegraded);
+    }
+    if (PQntuples(res.get()) == 0)
+        return std::optional<ProductRow>{};
+    ProductRow out;
+    fill_product(res, 0, out);
+    return std::optional<ProductRow>{std::move(out)};
+}
+
 std::optional<std::vector<ProductAliasRow>>
 ProductRegistryStore::list_aliases(std::int64_t product_id) {
     if (!open_) {

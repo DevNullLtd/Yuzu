@@ -301,6 +301,13 @@ public:
     /// (NEVER a silent empty); an empty value = a genuinely empty registry.
     [[nodiscard]] std::optional<std::vector<ProductRow>> list_products(int limit);
 
+    /// Set one product's governance tags. `status` is one of the four `governance_status` words
+    /// (the column CHECK refuses any other). A value holding the updated row; a value holding
+    /// `std::nullopt` when no product has that `norm_key`; `std::unexpected(kDegraded)` on a
+    /// store/pool/query failure. No normalisation lock and no dimension sentinel (see above).
+    [[nodiscard]] std::expected<std::optional<ProductRow>, RegistryReadError>
+    set_governance(std::string_view norm_key, std::string_view status, bool managed);
+
     /// All match links for one product, (source, raw_name)-sorted, capped.
     /// AUTHORITATIVE read: `std::nullopt` on a degrade. A `product_id <= 0` is
     /// a precondition miss → empty value (not a degrade).

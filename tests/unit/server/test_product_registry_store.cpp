@@ -349,6 +349,7 @@ TEST_CASE("ProductRegistryStore store_not_open: constructor failure degrades rea
     CHECK_FALSE(store.upsert_product("k", "v", "t", "", "").has_value());
     CHECK_FALSE(store.upsert_alias("s", "n", "p", 1, "m", 1.0));
     CHECK_FALSE(store.count_products().has_value());
+    CHECK_FALSE(store.set_governance("x", "none", false).has_value());
 }
 
 // ── SAM.4 (schema v2): normalisation pack, title dimension, curation queue ───────────
@@ -951,4 +952,64 @@ TEST_CASE("replace_pack leaves curated aliases active and a curated product's ca
                                 "norm_key = '" + kept.norm_key + "'") == want);
     CHECK(curation_scalar(pool, "SELECT origin FROM product_registry_store.products WHERE "
                                 "norm_key = '" + kept.norm_key + "'") == "curated");
+}
+
+TEST_CASE("set_governance writes both tags, leaves the dimension alone, and a pack replace or a "
+          "re-upsert keeps them",
+          "[pg][product_registry][governance]") {
+    PROD_SHARED(store, pool);
+    const auto pack = seed_pack();
+    REQUIRE(store.load_pack_if_empty(pack, "seed").has_value());
+    const std::string key = pack.rows.front().norm_key;
+    curation_exec(pool, "INSERT INTO product_registry_store.title_dimension (raw_name, "
+                        "raw_publisher, ecosystem, norm_status, pack_version, first_seen_at, "
+                        "updated_at) VALUES ('q', '', 'rpm', 'unnormalized', '" +
+                            pack.pack_version + "', 1, 1)");
+
+    const auto set = store.set_governance(key, "prohibited", true);
+    REQUIRE(set.has_value());
+    REQUIRE(set->has_value());
+    CHECK((*set)->norm_key == key);
+    CHECK((*set)->governance_status == "prohibited");
+    CHECK((*set)->managed);
+    CHECK(curation_scalar(pool, "SELECT pack_version FROM "
+                                "product_registry_store.title_dimension") == pack.pack_version);
+
+    const auto kept = [&] {
+        const auto row = store.get_product(key);
+        REQUIRE(row.has_value());
+        REQUIRE(row->has_value());
+        CHECK((*row)->governance_status == "prohibited");
+        CHECK((*row)->managed);
+    };
+    kept();
+    const auto replaced = store.replace_pack(next_pack("2099.12.1"), "tester");
+    REQUIRE(replaced.has_value());
+    CHECK(*replaced == yuzu::server::PackReplaceOutcome::replaced);
+    kept();
+    REQUIRE(store.upsert_product(key, "v", "t", "", "linux").has_value());
+    kept();
+
+    const auto all = store.list_products(0);
+    REQUIRE(all.has_value());
+    const auto tagged = std::count_if(all->begin(), all->end(), [](const auto& r) {
+        return r.governance_status == "prohibited" && r.managed;
+    });
+    CHECK(tagged == 1);
+}
+
+TEST_CASE("set_governance: an unknown norm_key is absent, a word outside the four is refused",
+          "[pg][product_registry][governance]") {
+    PROD_SHARED(store, pool);
+    REQUIRE(store.upsert_product("acme:widget", "acme", "widget", "", "").has_value());
+    const auto unknown = store.set_governance("acme:nothing", "approved", false);
+    REQUIRE(unknown.has_value());
+    CHECK_FALSE(unknown->has_value());
+    const auto refused = store.set_governance("acme:widget", "banned", false);
+    REQUIRE_FALSE(refused.has_value());
+    CHECK(refused.error() == RegistryReadError::kDegraded);
+    const auto row = store.get_product("acme:widget");
+    REQUIRE(row.has_value());
+    REQUIRE(row->has_value());
+    CHECK((*row)->governance_status == "none");
 }
