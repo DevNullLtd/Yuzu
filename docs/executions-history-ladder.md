@@ -1054,7 +1054,10 @@ the response routes.
   an `execution.detail.view` row; it counts as session activity only when operator input caused it. A stream that never opened is not retried.
 - The legacy `/events` markup carries `sse-close="stream-closed"` (the dashboard console, the groups page
   and the Settings pending-agents section), so it stops on that frame, whatever its reason, and otherwise
-  reconnects, with the htmx extension's own backoff if refused. On the dashboard console's element
+  reconnects, with the htmx extension's own backoff if refused. When it stops on that frame the shell's
+  activity script also asks `/api/me`, marked automatic so it does not slide the window: a `401` sends
+  the page to sign-in, any other answer leaves it where it is, and the stream stays stopped (the
+  console, below, is the exception). On the dashboard console's element
   `sse-connect` must stay the last attribute: its 10 s heartbeat watchdog removes and re-adds it, and any
   other order makes htmx open a second stream. The console is also the exception to stopping: the
   watchdog re-attaches, and the refused connection carries no frame to stop on. A live browser run saw it

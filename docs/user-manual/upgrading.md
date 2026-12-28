@@ -2243,7 +2243,7 @@ A `GET` or streamed `POST` stream on `/mcp/v1/` ends with `credential_revoked` w
 
 This applies only when `--session-inactivity-secs` (`YUZU_SESSION_INACTIVITY_SECS`) is above `0`; the default is `0`. Only requests that follow the operator's input reset the idle window. The dashboard's own timer refreshes, result polls and live-update streams do not (see [Session lifetime](authentication.md#session-lifetime)).
 
-- A tab left open, including a read-only view or a wall display, is signed out once the window passes. Its next refresh goes to the sign-in page.
+- A tab left open, including a read-only view or a wall display, is invalidated at the server once the window passes. Its next refresh, or the end of its live-update stream, goes to the sign-in page.
 - Typing into a form, reading and scrolling send no request, so they do not by themselves extend the session. If the session idles out first, unsent input is lost.
 - Work that a page's own polling drives stops at the sign-out. An `/auto` Deploy run advances only while its page polls it: after signing in again, open the deploy panel for the same pre-flight run and click **Deploy go-cohort**, which re-attaches to the run in progress (see [Pre-flight](preflight.md)).
 - A dashboard session that this server was itself told to sign out or revoke gets no unreadable-store grace on its open event streams: they close at the next check even though the store cannot be read. A sign-out or revoke made on another replica while this server cannot read the session store cannot be seen, so that stream gets the grace.
