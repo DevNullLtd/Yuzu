@@ -353,3 +353,24 @@ TEST_CASE("open_files rows: a volume map is complete only when nothing in it was
     nameless.volumes[0].device_name.clear();
     CHECK_FALSE(pr::volume_map_complete(nameless));
 }
+
+TEST_CASE("open_files rows: a mapped row has every column and no descriptor number",
+          "[processes][agent]") {
+    const OpenDescriptor d = descriptor(0, DescriptorKind::mapped, "/usr/lib/a.so");
+    const auto row = fields_of(pr::format_descriptor_row(7, d, d.name, "", nullptr));
+    REQUIRE(row.size() == pr::kOpenFilesColumns.size());
+    CHECK(row[0] == "descriptor");
+    CHECK(row[2].empty());
+    CHECK(row[3] == "mapped");
+}
+
+TEST_CASE("open_files rows: the server spelling of a name on the network redirector",
+          "[processes][agent]") {
+    CHECK(pr::unc_spelling("\\Device\\Mup\\server\\share\\a.dll") == "\\\\server\\share\\a.dll");
+    CHECK(pr::unc_spelling("\\device\\MUP\\server\\share") == "\\\\server\\share");
+    for (const char* none : {"\\Device\\Mup\\;LanmanRedirector\\;Z:0\\server\\share", "\\Device\\Mup\\",
+                             "\\Device\\HarddiskVolume3\\a.dll", "C:\\a.dll", "/tmp/a"}) {
+        INFO(none);
+        CHECK_FALSE(pr::unc_spelling(none).has_value());
+    }
+}

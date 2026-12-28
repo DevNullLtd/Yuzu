@@ -108,7 +108,8 @@ constexpr std::string_view kDeviceFormPrefix = "\\Device\\";
 /// pid-only endpoint row, and a row the hash answered `not_regular` or `memfd` for, are a definite
 /// no; a `file` or `mapped` row whose digest could not be obtained is unevaluated. A `path` filter on a name that was
 /// not read is unevaluated, and on a path left in device form under an incomplete volume map it is
-/// unevaluated unless the path holds the text.
+/// unevaluated unless the path holds the text. A name on the network redirector is also judged in
+/// its `\\server\share` spelling, and one with no such spelling is never a no.
 template <typename Display, typename Hash>
 [[nodiscard]] OpenFilesAnswer
 build_open_files_answer(yuzu::agent::BoundedStatus listing_status,
@@ -177,16 +178,26 @@ build_open_files_answer(yuzu::agent::BoundedStatus listing_status,
             if (filters.path) {
                 if (!d.name) {
                     verdict = FilterVerdict::unevaluated;
-                } else if (detail::contains(std::string_view{shown.text}, *filters.path) == FilterVerdict::yes ||
-                           detail::contains(std::string_view{yuzu::shared::row_field_text(shown.text)}, *filters.path) ==
-                               FilterVerdict::yes) {
-                    verdict = FilterVerdict::yes;
-                } else if (!shown.mapped && !volume_map_complete &&
-                           starts_with_ascii_nocase(shown.text, open_files_detail::kDeviceFormPrefix)) {
-                    verdict = FilterVerdict::unevaluated;
-                    by_map = true;
                 } else {
-                    verdict = FilterVerdict::no;
+                    const auto holds = [&](std::string_view text) {
+                        return detail::contains(text, *filters.path) == FilterVerdict::yes ||
+                               detail::contains(std::string_view{yuzu::shared::row_field_text(text)},
+                                                *filters.path) == FilterVerdict::yes;
+                    };
+                    // A file on a share also answers to its `\\server\share` spelling.
+                    const auto unc = unc_spelling(shown.text);
+                    if (holds(shown.text) || (unc && holds(*unc))) {
+                        verdict = FilterVerdict::yes;
+                    } else if (!shown.mapped && !volume_map_complete &&
+                               starts_with_ascii_nocase(shown.text,
+                                                        open_files_detail::kDeviceFormPrefix)) {
+                        verdict = FilterVerdict::unevaluated;
+                        by_map = true;
+                    } else if (!unc && starts_with_ascii_nocase(shown.text, kMupPrefix)) {
+                        verdict = FilterVerdict::unevaluated; // no server spelling to judge
+                    } else {
+                        verdict = FilterVerdict::no;
+                    }
                 }
             }
             if (verdict == FilterVerdict::no)

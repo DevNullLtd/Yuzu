@@ -18,6 +18,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -199,6 +200,20 @@ struct DosPath {
         if (lower(text[i]) != lower(prefix[i]))
             return false;
     return true;
+}
+
+/// The network redirector's device: a file on a share is named under it.
+inline constexpr std::string_view kMupPrefix = "\\Device\\Mup\\";
+
+/// The `\\server\share` spelling of a name under the redirector, or nothing: for another name, and
+/// where the next component starts with `;` (a redirector's own form, which names no server).
+[[nodiscard]] inline std::optional<std::string> unc_spelling(std::string_view shown) {
+    if (!starts_with_ascii_nocase(shown, kMupPrefix))
+        return std::nullopt;
+    const std::string_view rest = shown.substr(kMupPrefix.size());
+    if (rest.empty() || rest.front() == ';' || rest.front() == '\\')
+        return std::nullopt;
+    return "\\\\" + std::string{rest};
 }
 
 /// `nt_path` (`\Device\HarddiskVolume3\Windows\x.dll`) under the mount point of the volume whose

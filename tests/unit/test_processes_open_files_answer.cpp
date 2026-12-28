@@ -770,6 +770,30 @@ TEST_CASE("open_files answer: a row the path cannot judge is counted after the b
     CHECK(summary[15] == "byte_budget,filter_unevaluated,volume_names");
 }
 
+TEST_CASE("open_files answer: a path filter in server form matches a file on a share",
+          "[processes][agent]") {
+    const auto list = listing({process(4, {file(8, "\\Device\\Mup\\server\\share\\a.txt")})});
+    for (const char* wanted : {"\\\\server\\share", "\\Device\\Mup", "share\\a.txt"}) {
+        Hashes hashes;
+        INFO(wanted);
+        CHECK(answer(list, filters_of({{"path", wanted}}), hashes).rows.size() == 2);
+    }
+    // A redirector's own form names no server: a miss is not a no.
+    const auto own = listing(
+        {process(4, {file(8, "\\Device\\Mup\\;LanmanRedirector\\;Z:0\\server\\share\\a.txt")})});
+    Hashes hashes;
+    const auto out = answer(own, filters_of({{"path", "\\\\server\\share"}}), hashes);
+    REQUIRE(out.rows.size() == 1);
+    CHECK(summary_of(out)[14] == "partial");
+    CHECK(summary_of(out)[21] == "1");
+    CHECK(hashes.asked.empty());
+    // A name on a local disk is judged as it reads.
+    const auto local = listing({process(4, {file(8, "\\Device\\HarddiskVolume3\\a.txt")})});
+    const auto missed = answer(local, filters_of({{"path", "\\\\server\\share"}}), hashes);
+    CHECK(missed.rows.size() == 1);
+    CHECK(summary_of(missed)[14] == "complete");
+}
+
 // ── mapped rows ─────────────────────────────────────────────────────────────
 
 namespace {
