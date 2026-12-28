@@ -97,14 +97,16 @@ TEST_CASE("parse_diskutil_apfs_list on empty/garbled input yields an empty vecto
     CHECK(parse_diskutil_apfs_list("this is not diskutil output\nrandom garbage\n").empty());
 }
 
-TEST_CASE("parse_diskutil_apfs_list drops a volume header with no extractable disk id",
+TEST_CASE("parse_diskutil_apfs_list keeps a volume header with no extractable disk id",
           "[bitlocker][macos]") {
-    // A "Volume" header line with no diskNsM token in it -- have_current is
-    // set but disk_id stays empty, so flush() must not emit a bogus record.
+    // A "Volume" header line with no diskNsM token in it: the record is kept with an empty
+    // disk_id so the leg can report it as unreadable.
     const char* transcript = "+-> Volume with no disk token at all\n"
                               "|   Name: Whatever\n";
 
-    CHECK(parse_diskutil_apfs_list(transcript).empty());
+    const auto volumes = parse_diskutil_apfs_list(transcript);
+    REQUIRE(volumes.size() == 1);
+    CHECK(volumes[0].disk_id.empty());
 }
 
 // ── classify_fdesetup_status (#8314): the whole output, exact lines ─────────────────────────────
@@ -433,6 +435,17 @@ TEST_CASE("macOS leg: fdesetup's exit code is part of its verdict and constrains
     CHECK_FALSE(leg.constraint.any_failure());
     CHECK(leg.rows.size() == 4);
     CHECK_FALSE(leg.failure.has_value());
+}
+
+TEST_CASE("macOS leg: a volume header with no disk id gets no row and constrains the answer",
+          "[bitlocker][macos][leg]") {
+    const std::string listing = "+-> Volume with no disk token at all\n"
+                                "|   FileVault:                 Yes (Unlocked)\n" +
+                                std::string(kApfsShape);
+    ScriptedRunner run{{exited("FileVault is On.\n"), exited(listing)}, {}};
+    const auto leg = run_state_leg(std::ref(run));
+    CHECK(leg.constraint.reason() == "bitlocker:volume_id_unreadable");
+    CHECK(leg.rows.size() == 4);
 }
 
 TEST_CASE("macOS leg: the row cap holds at the schema's limit and constrains past it",

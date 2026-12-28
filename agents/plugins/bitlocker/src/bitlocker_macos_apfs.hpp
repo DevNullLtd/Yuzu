@@ -123,16 +123,17 @@ inline std::string classify_yes_no(const std::string& value) {
 /// Pure text parsing only — no subprocess execution, no filesystem access.
 /// Unrecognized/garbled input yields an empty vector (never fabricated
 /// records); a volume whose encryption state can't be determined from the
-/// text is honestly reported as "unknown", never guessed.
+/// text is honestly reported as "unknown", never guessed. A volume header with
+/// no disk id is still a record (empty `disk_id`), so the caller reports it as
+/// unreadable instead of the listing silently lacking it.
 inline std::vector<ApfsVolumeStatus> parse_diskutil_apfs_list(const std::string& output) {
     std::vector<ApfsVolumeStatus> volumes;
     ApfsVolumeStatus current;
     bool have_current = false;
 
     auto flush = [&]() {
-        if (have_current && !current.disk_id.empty()) {
-            volumes.push_back(current);
-        }
+        if (have_current)
+            volumes.push_back(current); // an empty disk_id is kept: format_state_row refuses it
         current = ApfsVolumeStatus{};
         have_current = false;
     };
