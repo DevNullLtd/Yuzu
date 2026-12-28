@@ -702,6 +702,12 @@
     },
     {
       "completeness": "PARTIAL",
+      "provenance": "`windows_updates:pkgdb:empty`",
+      "status": "`CONSTRAINED`",
+      "when": "`installed`/Linux — a package database was found and lists no package; one sentinel row"
+    },
+    {
+      "completeness": "PARTIAL",
       "provenance": "`windows_updates:pkgdb:no_database`",
       "status": "`UNAVAILABLE`",
       "when": "`installed`/Linux — neither a dpkg nor an rpm database was found"

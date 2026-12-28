@@ -225,6 +225,15 @@ TEST_CASE("package changes: an empty dpkg database is found, and the rpm databas
     CHECK(all_from(got, Eco::rpm));
 }
 
+TEST_CASE("package changes: a status.d directory with no entry is a dpkg database", "[pkgdb][changes]") {
+    Root root;
+    fs::create_directories(root.at("var/lib/dpkg/status.d"));
+    const auto got = pkgdb::read_package_changes(root.str(), pkgdb::Limits{}, {});
+    REQUIRE(got.failure.empty());
+    CHECK(got.database_found);
+    CHECK(got.packages.empty());
+}
+
 TEST_CASE("package changes: read_host_packages failures pass through verbatim with no packages",
           "[pkgdb][changes]") {
     Root root;

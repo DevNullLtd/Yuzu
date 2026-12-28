@@ -1413,7 +1413,8 @@ inline constexpr std::size_t kChangesPollEvery = 256;
     auto dpkg = detail::read_dpkg(root, lim, expired);
     if (!dpkg.failure.empty())
         return failed(std::move(dpkg.failure));
-    out.database_found = before->status.present || !before->status_d.empty();
+    // A status.d directory is a dpkg database even with no entry in it.
+    out.database_found = before->status.present || before->status_d_dir != detail::Stamp{};
 
     if (detail::any_installed(dpkg.packages)) {
         // dpkg rewrites a package's info/<leaf>.list on every install and upgrade, so that file's

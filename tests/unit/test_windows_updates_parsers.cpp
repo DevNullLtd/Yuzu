@@ -508,9 +508,12 @@ TEST_CASE("installed_answer_linux: rows, a failed read, no database", "[windows_
     REQUIRE(short_rows.lines.size() == 1);
     CHECK(short_rows.lines[0] == "package|bash|5.2-1|-|dpkg");
 
-    // A completed read that lists no package is a sentinel row, never zero rows.
+    // A completed read that lists no package is a sentinel row, never zero rows, and never a
+    // definite answer about the device.
     const auto empty = installed_answer_linux(packages_of({}));
-    check_plain(empty);
+    CHECK(empty.status == YUZU_RESULT_STATUS_CONSTRAINED);
+    CHECK(empty.completeness == YUZU_RESULT_COMPLETENESS_PARTIAL);
+    CHECK(empty.provenance == "windows_updates:pkgdb:empty");
     REQUIRE(empty.lines.size() == 1);
     CHECK(empty.lines[0] == "package|none|no packages reported");
 
