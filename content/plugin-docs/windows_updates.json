@@ -338,7 +338,7 @@
           "values": null
         },
         {
-          "description": "Where the row came from. Windows: wua_history or qfe. Linux: dpkg or rpm. macOS: install_history. A failed or empty read writes no such row: it writes the three-cell row <kind>|none|<reason> instead, which no column matcher reads. Values: wua_history, qfe, dpkg, rpm, install_history.",
+          "description": "Where the row came from. Windows: wua_history or qfe. Linux: dpkg or rpm. macOS: install_history. A failed or empty read writes no such row: it writes the three-cell row `<kind>|none|<reason>` instead, which no column matcher reads. Values: wua_history, qfe, dpkg, rpm, install_history.",
           "example": "wua_history",
           "name": "source",
           "platforms": [
@@ -624,7 +624,7 @@
   "privileges": [
     {
       "grant": "None documented in this plugin's code: the update-history read, the WMI query and the WUA COM search are daemon-mediated broker calls, and the three registry reads are presence-only `RegOpenKeyExA(..., KEY_READ)` calls against HKLM.",
-      "if_refused": "`installed`: when one source failed, the other source's rows plus `CONSTRAINED`; when both failed, a sentinel row (`update|none|<reason>|-|-`) plus `UNAVAILABLE` if neither came up (the history read completed with a stage failure or no API, and the WMI connection itself failed), else `CONSTRAINED`; `missing`: `Failed to ... (0x...)` rows plus `UNAVAILABLE`/`CONSTRAINED`; `pending_reboot`: the affected check's row reads `false` (key not found reads the same as key inaccessible — no distinct refusal shape)",
+      "if_refused": "`installed`: when one source failed, the other source's rows plus `CONSTRAINED`; when both failed, a sentinel row (`update|none|<reason>`) plus `UNAVAILABLE` if neither came up (the history read completed with a stage failure or no API, and the WMI connection itself failed), else `CONSTRAINED`; `missing`: `Failed to ... (0x...)` rows plus `UNAVAILABLE`/`CONSTRAINED`; `pending_reboot`: the affected check's row reads `false` (key not found reads the same as key inaccessible — no distinct refusal shape)",
       "measured": "2026-12-24, bare-metal, `SYSTEM`",
       "os": "Windows",
       "runs_as": "agent service account (LocalSystem today, #1442)"
