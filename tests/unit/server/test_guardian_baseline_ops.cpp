@@ -1468,8 +1468,8 @@ TEST_CASE("probe_baseline_deploy: the digest binds a member Guard's content, not
     CHECK(deploy_baseline(h.deps(), id, approved).status == Status::Ok);
 }
 
-TEST_CASE("probe_baseline_deploy: the digest moves on a member added or removed, and each digest line "
-          "is length-prefixed",
+TEST_CASE("probe_baseline_deploy: the digest moves on a member added, removed or replaced by an id that "
+          "extends it",
           "[pg][guardian_baseline_ops][deploy][probe][digest_members]") {
     OpsHarness h;
     h.seed_armable_guard("a.audit", "audit");
@@ -1486,7 +1486,7 @@ TEST_CASE("probe_baseline_deploy: the digest moves on a member added or removed,
     // The same member set digests the same whichever Baseline holds it.
     const auto again = h.seed_baseline("One again", {"a.audit"});
     CHECK(mixed_digest_of(h, again) == d_one);
-    // A member id that merely extends another is a different member, never a shifted field.
+    // A member id that merely extends another is a different member, so the digest differs.
     h.seed_armable_guard("a.audit.x", "audit");
     const auto longer = h.seed_baseline("Longer", {"a.audit.x"});
     CHECK(mixed_digest_of(h, longer) != d_one);
@@ -3296,6 +3296,24 @@ TEST_CASE("lifecycle hook: a store that is not open is counted as failed, and no
         throw std::runtime_error("hook failed");
     };
     CHECK(delete_baseline(throwing, id, acked()).status == Status::Ok);
+}
+
+TEST_CASE("lifecycle hook: an operation that throws is counted as failed once and the exception stands",
+          "[pg][guardian_baseline_ops][deploy][delete][lifecycle_result]") {
+    OpsHarness h;
+    std::vector<LifecycleCall> calls;
+    const auto id = h.seed_baseline("Core");
+    auto d = counted_deps(h, calls);
+    // The attempt hook runs before the first write: a throw there escapes the operation.
+    d.attempt_fn = []() -> bool { throw std::runtime_error("attempt boom"); };
+    CHECK_THROWS_AS(deploy_baseline(d, id, acked()), std::runtime_error);
+    REQUIRE(calls.size() == 1);
+    CHECK(calls[0] == LifecycleCall{BaselineLifecycleAction::Deploy, BaselineLifecycleResult::Failed});
+    CHECK_THROWS_AS(delete_baseline(d, id), std::runtime_error);
+    REQUIRE(calls.size() == 2);
+    CHECK(calls[1] == LifecycleCall{BaselineLifecycleAction::Delete, BaselineLifecycleResult::Failed});
+    // Nothing was written.
+    CHECK(h.baselines->get_baseline(id)->lifecycle == kBaselineDraft);
 }
 
 TEST_CASE("lifecycle result classification maps every status to one result",

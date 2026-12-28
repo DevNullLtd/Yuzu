@@ -1978,6 +1978,59 @@ TEST_CASE("baseline REST deploy: a change that lands after the read is caught by
     CHECK(h.audit[1].detail == "precondition failed");
 }
 
+TEST_CASE("baseline REST deploy: a lost connection after the write is a 503 with no retry advice",
+          "[guardian][baseline_lifecycle][rest][unconfirmed][pg]") {
+    Harness h;
+    h.seed_armable_guard("g.a");
+    const auto id = h.seed_baseline("B", {"g.a"});
+    const auto generation_before = h.generation();
+    h.audit_fail_results.clear();
+    yuzu::test::install_baseline_connection_drop(h.bl_db->dsn(), "UPDATE");
+    auto r = h.deploy(id);
+    CHECK(r.status == 503);
+    CHECK(message_of(r.body) == "the outcome is not confirmed; read the Baseline before repeating");
+    CHECK(r.body["error"]["retry_after_ms"].is_null());
+    CHECK(r.body["error"]["remediation"] ==
+          "the outcome is not confirmed; read the Baseline before repeating.");
+    CHECK(r.text.find("nothing was changed") == std::string::npos);
+    // Nothing converged: no hook, no push, no generation raise.
+    CHECK(h.push_calls == 0);
+    CHECK(h.mutations == 0);
+    CHECK(h.generation() == generation_before);
+    // The closing row keeps the name and the member set read before the write.
+    REQUIRE(h.audit.size() == 2);
+    CHECK(h.audit[0].result == "attempted");
+    CHECK(h.audit[1].result == "failure");
+    CHECK(h.audit[1].detail.starts_with("outcome unconfirmed name=B members=1 members_sha256="));
+}
+
+TEST_CASE("baseline REST delete: a lost connection after the write is a 503 with no retry advice",
+          "[guardian][baseline_lifecycle][rest][unconfirmed][pg]") {
+    Harness h;
+    h.seed_armable_guard("g.a");
+    const auto id = h.seed_baseline("B", {"g.a"});
+    REQUIRE(h.deploy(id).status == 200);
+    h.audit.clear();
+    h.push_calls = 0;
+    h.mutations = 0;
+    const auto generation_before = h.generation();
+    h.audit_fail_results.clear();
+    yuzu::test::install_baseline_connection_drop(h.bl_db->dsn(), "DELETE");
+    auto r = h.del(id, "acknowledge_empty_rule_set=true");
+    CHECK(r.status == 503);
+    CHECK(message_of(r.body) == "the outcome is not confirmed; read the Baseline before repeating");
+    CHECK(r.body["error"]["retry_after_ms"].is_null());
+    CHECK(r.text.find("nothing was changed") == std::string::npos);
+    CHECK(h.push_calls == 0);
+    CHECK(h.mutations == 0);
+    CHECK(h.generation() == generation_before);
+    // The withdrawn snapshot's count and digest survive the lost reply.
+    REQUIRE(h.audit.size() == 2);
+    CHECK(h.audit[0].result == "attempted");
+    CHECK(h.audit[1].result == "failure");
+    CHECK(h.audit[1].detail.starts_with("outcome unconfirmed name=B members=1 members_sha256="));
+}
+
 TEST_CASE("baseline REST deploy: an attempted row that cannot be stored changes nothing",
           "[guardian][baseline_lifecycle][rest][audit][pg]") {
     Harness h;

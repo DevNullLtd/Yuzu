@@ -7767,6 +7767,14 @@ test('baseline write precondition wiring lexical gate',
   timeout: 30,
 )
 
+# Every surface that runs a Baseline deploy or delete counts its attempts (the lifecycle counter).
+test('baseline lifecycle counter wiring lexical gate',
+  _python3_test,
+  args: [files('test_baseline_lifecycle_counter_wiring_lexical.py')],
+  suite: 'docs',
+  timeout: 30,
+)
+
 # Runner-local CI telemetry contract: schema upgrades preserve history,
 # GitHub reruns remain distinct, and Meson suite durations/timeouts plus known
 # flake recoveries land in the persistent per-runner test-runs.db.

@@ -3,10 +3,11 @@
 
 `BaselineStore::mark_deployed`, `BaselineStore::delete_baseline` and
 `BaselineStore::update_baseline_atomic` compare the caller's `updated_at` inside the write
-statement. The parameter is not optional in the store, but a caller can pass any number; the
-shared operations (`guardian_baseline_ops.cpp`) pass the token the caller sent or, when none was
-sent, the version of the row the operation itself read, so a Baseline that changes after that read
-is refused.
+statement. The store's parameter defaults to `std::nullopt` (a write that sends none compares
+nothing), so it is this gate, not the signature, that requires the token of every production
+caller, and a caller can still pass any number. The shared operations
+(`guardian_baseline_ops.cpp`) pass the token the caller sent or, when none was sent, the version of
+the row the operation itself read, so a Baseline that changes after that read is refused.
 
 The gate requires, in non-test source under `server/core/src`:
   1. the only calls to the three store writes are in `guardian_baseline_ops.cpp` (a new caller is a

@@ -1787,6 +1787,36 @@ TEST_CASE("deploy_guardian_baseline: a member that enforces needs a ticket bound
     CHECK(t.pushes.empty());
 }
 
+TEST_CASE("deploy_guardian_baseline: a pending ticket and a rejected ticket never deploy",
+          "[mcp][guardian_baseline_mcp][baseline_lifecycle][approval]") {
+    Twin t(Opts{.approvals = true});
+    t.seed_armable_guard("g1"); // an enforcing member: the deploy needs an approval
+    const auto id = t.seed_baseline("Core", {"g1"});
+    const std::string approval_id = mint_ticket(t, "deploy_guardian_baseline", deploy_args(id));
+    REQUIRE_FALSE(approval_id.empty());
+
+    // Pending: the call is handed the same ticket back and nothing is deployed.
+    const json pending =
+        t.call("deploy_guardian_baseline", deploy_args(id, {{"approval_id", approval_id}}));
+    REQUIRE(pending.contains("error"));
+    CHECK(pending["error"]["code"] == mcp::kApprovalRequired);
+    CHECK(t.baselines->get_baseline(id)->lifecycle == "draft");
+    CHECK(t.ticket_of(approval_id)->consumed_at == 0);
+    CHECK(t.lifecycle_calls == 0);
+    CHECK(t.pushes.empty());
+
+    // Rejected: the answer is an error, nothing is deployed and the ticket is not consumed.
+    REQUIRE((*t.appr)->reject(approval_id, "reviewer-bob", "no"));
+    const json rejected =
+        t.call("deploy_guardian_baseline", deploy_args(id, {{"approval_id", approval_id}}));
+    REQUIRE(rejected.contains("error"));
+    CHECK(rejected["error"]["code"] != mcp::kApprovalRequired);
+    CHECK(t.baselines->get_baseline(id)->lifecycle == "draft");
+    CHECK(t.ticket_of(approval_id)->consumed_at == 0);
+    CHECK(t.lifecycle_calls == 0);
+    CHECK(t.pushes.empty());
+}
+
 TEST_CASE("deploy_guardian_baseline: a member state that changed after the approval no longer matches "
           "the ticket, and the ticket stays unspent",
           "[mcp][guardian_baseline_mcp][baseline_lifecycle][approval]") {
