@@ -403,23 +403,23 @@
   },
   "privileges": [
     {
-      "grant": "None observed. In-process WMI queries against SecurityCenter2/Defender and the Defender exclusion registry keys all succeeded under this identity.",
+      "grant": "None observed. In-process WMI queries against SecurityCenter2/Defender and the Defender exclusion registry keys all succeeded under the elevated identity.",
       "if_refused": "`products`/`status`: a `constrained` status row with the token `antivirus:securitycenter2_unavailable` or `antivirus:defender_namespace_unavailable`, and an `UNAVAILABLE`/`PARTIAL` result. `av_exclusions`: a per-subkey `ERROR_ACCESS_DENIED` open renders `permission_denied|exclusions <kind> access denied` and the action's status becomes `PERMISSION_DENIED`/`PARTIAL`.",
-      "measured": "2026-09-07, bare-metal host, `SYSTEM`",
+      "measured": "2026-12-28, bare-metal host, interactive user (elevated)",
       "os": "Windows",
-      "runs_as": "agent service account, captured as `SYSTEM` (LocalSystem today, #1442)"
+      "runs_as": "agent service account (LocalSystem today, #1442; the sample was captured as an interactive elevated user)"
     },
     {
       "grant": "None — `PlistBuddy`, `systemextensionsctl list`, and `pgrep` are all unprivileged reads.",
       "if_refused": "An unreadable XProtect bundle answers a `constrained` status row with a token (`xprotect:bundle_unreadable` for `status`) — never assumed active/healthy. A `systemextensionsctl` exit other than 0 (its listing is not parsed), a `pgrep` exit other than 0 or 1, or an install path that cannot be examined answers `constrained` with `antivirus:probe_failed`, never a shorter product list.",
-      "measured": "2026-09-07, bare-metal, euid 501 (jsmith)",
+      "measured": "2026-12-28, bare-metal, euid 501 (interactive user)",
       "os": "macOS",
       "runs_as": "agent daemon (docs describe default/unprivileged; sample was captured as an interactive user, euid 501, not the daemon identity)"
     },
     {
       "grant": "None — `pgrep` and the `/opt/*` existence checks need no capability.",
       "if_refused": "A failed `pgrep` or `PlistBuddy` invocation is classified once and forwarded as the action's typed result with the worst runner failure kept; the answer is `constrained` with the runner's token, never a fabricated product list. A `pgrep` exit other than 0 or 1, or an install path or ClamAV database file that cannot be examined (any stat error but not-found), answers `constrained` with `antivirus:probe_failed`, never an empty `supported` list or a `-` date.",
-      "measured": "2026-09-06, container, euid 0",
+      "measured": "2026-12-28, container, euid 0",
       "os": "Linux",
       "runs_as": "agent daemon (docs describe default/unprivileged; sample was captured as root in a container)"
     }
