@@ -33,7 +33,6 @@ using yuzu::agent::ProtectionSection;
 using yuzu::agent::protection_section_of;
 using yuzu::agent::LocalDispatcher;
 using yuzu::agent::render_protection_blob;
-using yuzu::agent::kProtectionMaxBlobBytes;
 using yuzu::agent::kProtectionWorstCaseBlobBytes;
 using yuzu::agent::CollectorCallResult;
 using yuzu::agent::SyncScheduler;

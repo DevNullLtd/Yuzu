@@ -38,10 +38,10 @@ struct ProtectionSection {
     std::vector<std::vector<std::string>> rows;
 };
 
-/// The server's cap on one report (protection_ingestion.cpp restates it and must stay equal). The
+/// The server's cap on one report (the shared schema header names it). The
 /// blob is a `cfg` record, then per section a `st` status record and, at level `ok`, one record per
 /// row: unit separator (0x1F) between fields, record separator (0x1E) after each record.
-inline constexpr std::size_t kProtectionMaxBlobBytes = 16u * 1024;
+inline constexpr std::size_t kProtectionMaxBlobBytes = yuzu::shared::kProtectionMaxBlobBytes;
 
 /// The largest blob the schema's own caps allow: `cfg|schema|1`, three status records with a full
 /// section name, level and reason, 16 products and 64 volumes at their widest, one av_status row.
