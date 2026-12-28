@@ -40,6 +40,7 @@
 #include <vector>
 
 using namespace yuzu::server::outbound;
+using yuzu::server::LeaderElector;
 using yuzu::server::pg::PgConn;
 using yuzu::server::pg::PgPool;
 using yuzu::server::pg::PgResult;

@@ -2888,9 +2888,14 @@ public:
             inner_.on_claim();
         return std::optional<RequestRecord>{std::move(record)};
     }
-    RequestResult<bool> record_send_intent(std::string_view id, std::string_view token,
-                                           const LeaderFence& f) override {
-        return inner_.record_send_intent(id, token, f);
+    RequestResult<bool>
+    record_send_intent(std::string_view id, std::string_view token, const LeaderFence& f,
+                       std::optional<std::chrono::seconds> probe_delay) override {
+        return inner_.record_send_intent(id, token, f, probe_delay);
+    }
+    RequestResult<std::size_t> end_overdue_probes(std::size_t limit,
+                                                  const LeaderFence& f) override {
+        return inner_.end_overdue_probes(limit, f);
     }
     RequestResult<bool> settle(std::string_view id, std::string_view token, const SettleSpec& spec,
                                const LeaderFence& f) override {
