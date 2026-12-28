@@ -1315,6 +1315,16 @@ Measured with that block, all three calls answered `EPERM` with `Seccomp` 2. A d
    ExecStartPre=-/bin/rm -rf /var/lib/yuzu-agent/dmi /var/lib/yuzu-agent/dmi.tmp
    ```
 
+## New: an alert for stalled Spark fix writes, dormant until the Spark fix path is on (#10620)
+
+This describes the build in a fresh deployment (see "Deployment contract (hard cutover)" in the Forensics section of this page): every writer runs this build, and this page is not a procedure for a rolling or mixed-version upgrade.
+
+**What changed.** Additive: the group `yuzu-fleet-spark-rung1` in `docs/prometheus/yuzu-alerts.yml` gains `YuzuGuardianFixWritesStalled`, severity warning, with no hold. It reads `yuzu_fleet_guardian_fix_writes_stalled`. No metric, agent or server behaviour changes.
+
+**What to do.** Nothing, unless you load `docs/prometheus/yuzu-alerts.yml` into Prometheus (no compose file the project ships loads it). If you do, route `severity=warning` in Alertmanager as for the other rules in the file.
+
+**What you may see.** Nothing today: the gauge exists only for a Windows agent running `prefer_spark`, which no released agent does, so the alert cannot fire on a released fleet. When it can, it fires on any observed nonzero (there is no hold) and stays up about 5 minutes after the last one. A quiet alert does not show that fix writes are being measured, because the series is absent both when nothing is stalled and when no agent runs the fix path. See [Guaranteed State](guaranteed-state.md#a-fix-write-that-does-not-finish) and [Metrics](metrics.md).
+
 ## New: two alerts for the Spark Service mechanism on Windows and Linux; the Linux one fires while containerised agents report (#8988)
 
 This describes the build in a fresh deployment (see "Deployment contract (hard cutover)" in the Forensics section of this page): every writer runs this build, and this page is not a procedure for a rolling or mixed-version upgrade.
