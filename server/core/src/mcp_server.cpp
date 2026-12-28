@@ -5791,7 +5791,7 @@ static const ToolDef kTools[] = {
      "lapses without an account_person.* audit row when the identity provider re-provisions the "
      "user under a new SCIM id, so set the same person_id (the identity's scim:<scim_id> serves) "
      "on both accounts. A hand-set person belongs to one principal name: an identity the provider "
-     "signs in under a new name (a new OIDC subject, a changed SAML NameID or issuer) must be "
+     "signs in under a new name (a new OIDC subject or issuer, or a new SAML NameID or entity ID) must be "
      "mapped again unless its SCIM link gives it that id). principal: a local username (1..64 characters "
      "of letters, digits and . _ -) or the exact lower-case oidc: or saml: principal id, at most 255 "
      "bytes (a signed-in user sees their own in get_me); engine:, ad: and upper-case prefixes are "
