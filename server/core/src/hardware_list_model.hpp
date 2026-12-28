@@ -180,7 +180,7 @@ struct HardwareListPage {
 
 /// One CI row. String `ci_*` sentinels ("" or "unknown") normalise to JSON `null` —
 /// the JSON reader has no `ci_disp()`, so "not yet synced" must be explicit.
-[[nodiscard]] nlohmann::json hardware_row_json(const InventoryDeviceRow& row);
+[[nodiscard]] nlohmann::json hardware_row_json(const InventoryDeviceRow& row, std::int64_t now_ms);
 
 [[nodiscard]] nlohmann::json hardware_list_json(const HardwareListPage& page, bool ci_degraded,
                                                 std::size_t devices_omitted, bool tags_degraded = false);
@@ -391,6 +391,13 @@ inline constexpr std::array<int, 3> kSyncNowMinAgentVersion{0, 13, 1};
 /// agree, or a listed device's record reads "not found".
 inline constexpr std::chrono::hours kHardwareRosterWindow{24 * 30};
 inline constexpr std::int64_t kHardwareStaleAfterMs = 2LL * 24 * 60 * 60 * 1000;
+
+/// The device record's and list row's `status`: "current" when the device was heard from
+/// (`InventoryDeviceRow::last_seen_ms`) within software_list::kRowUnconfirmedAfterS, the window
+/// the software rows use, else "unconfirmed" (also for an unknown time, <= 0). Separate from the
+/// 48 h `stale` flag above.
+[[nodiscard]] std::string_view derive_device_status(std::int64_t last_seen_ms,
+                                                    std::int64_t now_ms) noexcept;
 
 // ── #5531: the store-to-bit mappings, pure so a revert is visible to a unit test ──
 
