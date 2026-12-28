@@ -5449,9 +5449,9 @@ E under four overlapping test phases is an ESTIMATE, about 139 s (58% of 240 s),
 the agent shards degrade like the server suite, not a measurement.
 Shard F (#7877 R3 PR-A) is the dedicated `[r3chain]` shard for the Registry ancestor-chain
 cases, carved after E and before D. A new Registry chain case MUST carry `[r3chain]` (a case that
-does not runs in shard D, which has almost no headroom). F holds the 69 Windows chain cases of
+does not runs in shard D, which has almost no headroom). F holds the 71 Windows chain cases of
 `test_spark_mechanism.cpp` and the 56 cross-platform pure model cases of
-`test_spark_registry_chain.cpp`, 125 cases in all, so it is non-empty on Linux and macOS (56
+`test_spark_registry_chain.cpp`, 127 cases in all, so it is non-empty on Linux and macOS (56
 cases) and the checker's `matched ZERO cases` guard holds there. The chain cases keep `[7877]`
 and every other tag; shards A, B, C and D carry `~[r3chain]`, so a `[r3chain]` case runs in F
 only, and F carries `~[f2sentinel]`, so E stays first. Shard D measured 118 s standalone on the
