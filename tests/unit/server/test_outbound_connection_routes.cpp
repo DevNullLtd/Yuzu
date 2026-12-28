@@ -1305,6 +1305,11 @@ TEST_CASE("outbound connection routes[pg]: nothing staged, an unusable staged va
               std::vector<std::string>{"denied"});
         CHECK_FALSE(h.stored(none_id).next_staged_at.has_value());
 
+        // The credential is judged before the numbers: with both wrong the answer is 400, not 409.
+        auto both = stage_body(h.stored(none_id), "next-tok-1");
+        both["revision"] = h.stored(none_id).revision + 1;
+        CHECK(h.call("POST", credential_path_of(none_id, "stage"), both.dump())->status == 400);
+
         // A secret the scheme does not accept, on an oauth connection with basic client auth.
         const auto oauth_id = h.create(oauth_create_body());
         const auto bad = h.call("POST", credential_path_of(oauth_id, "stage"),

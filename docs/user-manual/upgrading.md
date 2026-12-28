@@ -144,13 +144,13 @@ This build is supported in a fresh deployment only, where every writer runs it (
   `next_credential` with the secret codec. KEK rotation and re-wrap cover both columns, and a database
   backup holds both sealed; restore a dump together with the matching KEK files, as for every secret
   column.
-- **Nothing changes until an operator calls a route.** Stage, promote and discard need
+- **Nothing is staged until an operator calls a route.** Stage, promote and discard need
   `OutboundConnection:Write` (no new securable, role or setting) and MFA step-up on a browser session. **An API
   token is not asked for MFA**, so an administrator's API token can stage and promote a credential with no
   second factor. There is no MCP tool and no second approver.
 - **Three step-up rows.** The step-up table classifies the three routes `kRequired`, so the central check gates 57
   routes (55 ordinary rows and the 2 factor-credential rows).
-- **The connection view gains three fields.** `has_next_credential`, `next_staged_at` (`null` when nothing is
+- **The connection view has three fields for it.** `has_next_credential`, `next_staged_at` (`null` when nothing is
   staged) and `next_revision`. A client that checks these fields should tolerate fields it does not know. The MCP
   reads do not change.
 - **A replace can drop a staged credential.** A `PUT` that carries a credential, or that moves the connection to `none`, discards the staged credential, moves `next_revision` and writes

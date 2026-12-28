@@ -1,16 +1,16 @@
 /**
- * test_outbound_credential_rotation.cpp -- PR 3.5 (outbound REST engine): rotating a connection's
+ * test_outbound_credential_rotation.cpp -- outbound REST engine: rotating a connection's
  * credential by stage then promote while requests are being sent. The sender runs for real
  * (several worker threads where the case says so) over a fake request queue, a fake audit sink and
  * a fake vendor; the connection side is either an in-memory model of the connection row or, in the
  * [pg] cases, the real OutboundConnectionStore, so the same scenario is run against both.
  *
- * What is pinned here (the exit criterion): while a credential is rotated, no request ends failed
+ * What is pinned here: while a credential is rotated, no request ends failed
  * because of the rotation; each send carries either the whole old or the whole new credential
  * (a Basic user name and its secret, or an OAuth client's access token, never a mix); a send whose
  * connection snapshot is taken after the switch carries the new one; and staging or discarding a
- * next credential changes no send and drops no cached token. The interleavings are those of the
- * race table of the design: a promote while a send is on the wire, between the snapshot and the
+ * next credential changes no send and drops no cached token. The interleavings
+ * are: a promote while a send is on the wire, between the snapshot and the
  * open, an update that replaces the credential, a stage or discard between the snapshot and the
  * open, a wrong secret promoted and then replaced.
  *
@@ -1244,7 +1244,7 @@ constexpr std::size_t kRequestsB = 12;
 constexpr std::size_t kGateAt = 8;
 constexpr std::size_t kTotalRequests = kRequestsA + kRequestsB;
 
-/// The exit criterion: three workers send for two connections while A's credential is promoted.
+/// Three workers send for two connections while A's credential is promoted.
 /// `gated`: A's eighth send waits on the wire until the promote has committed, so the order is
 /// exact. Not gated: the promote lands wherever the threads put it and only the invariants are
 /// asserted.

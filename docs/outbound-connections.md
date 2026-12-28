@@ -216,7 +216,7 @@ reused for the next send, which asks the token endpoint with the new client secr
   minutes at a time. A held request still ends `expired` at its own expiry. Stage and promote the
   right secret.
 - A request whose outcome is unknown (`needs_resolution`) is not sent again by a promote. `send_again`
-  makes a new wire key as before and still asks for the duplicate-risk confirmation.
+  makes a new wire key and asks for the duplicate-risk confirmation.
 - Revoking a client secret at the vendor may not revoke tokens that vendor already issued; they
   can stay valid until they expire.
 - No definition looks a record up today. When a lookup is made with a changed credential, it may be
