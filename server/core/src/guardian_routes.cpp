@@ -2152,9 +2152,17 @@ void GuardianRoutes::delete_baseline_action(const httplib::Request& req, httplib
                                             "baseline store unavailable");
         res.set_content(panel("Baseline store unavailable."), "text/html; charset=utf-8");
         return;
-    case guardian::BaselineOpStatus::NotFound:
     case guardian::BaselineOpStatus::ReadDegraded:
-        // The dashboard does not tell a store fault from a missing Baseline here.
+        // A transient store fault is not a missing Baseline: it is answered and audited as the
+        // deploy action above answers it, and nothing was deleted.
+        (void)detail::emit_behavioral_audit(audit_fn_, req, res, "guaranteed_state.baseline.delete",
+                                            "degraded", "GuaranteedState", baseline_id,
+                                            "baseline read degraded");
+        res.set_content(
+            panel("Delete failed: baseline store degraded, could not read the baseline. Retry."),
+            "text/html; charset=utf-8");
+        return;
+    case guardian::BaselineOpStatus::NotFound:
         (void)detail::emit_behavioral_audit(audit_fn_, req, res, "guaranteed_state.baseline.delete",
                                             "denied", "GuaranteedState", baseline_id,
                                             "no such baseline");

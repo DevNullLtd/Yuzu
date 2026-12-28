@@ -4655,20 +4655,24 @@ TEST_CASE("baseline delete (fragment): with no Baseline store wired it is a pane
     CHECK(h.baselines->get_baseline("bl1").has_value());
 }
 
-TEST_CASE("baseline delete (fragment): a store degraded after open reads as not found",
+TEST_CASE("baseline delete (fragment): a baseline read that degrades is its own panel and degraded row",
           "[pg][guardian_routes][baseline][delete][degraded][characterization]") {
-    // As it stands: unlike deploy, delete does not tell a store fault from an absent Baseline, and
-    // writes the same `denied` row.
+    // A store fault is not a missing Baseline: the panel says to retry and the row is `degraded`,
+    // as the deploy action answers the same status.
     Harness h;
     h.seed_baseline("bl1", "BL1", {});
     h.bl_db_pg->drop_now();
     auto res = post_form(h, "/fragments/guardian/baseline/bl1/delete");
     REQUIRE(res != nullptr);
     CHECK(res->status == 200);
-    CHECK(res->body == modal_panel("Baseline not found."));
+    CHECK(res->body ==
+          modal_panel("Delete failed: baseline store degraded, could not read the baseline. Retry."));
+    CHECK(res->get_header_value("HX-Trigger").empty());
     REQUIRE(h.audit_log.size() == 1);
-    CHECK(h.audit_log[0].result == "denied");
-    CHECK(h.audit_log[0].detail == "no such baseline");
+    CHECK(h.audit_log[0].action == kDeleteVerb);
+    CHECK(h.audit_log[0].result == "degraded");
+    CHECK(h.audit_log[0].target_id == "bl1");
+    CHECK(h.audit_log[0].detail == "baseline read degraded");
     CHECK(h.pushes.empty());
 }
 
