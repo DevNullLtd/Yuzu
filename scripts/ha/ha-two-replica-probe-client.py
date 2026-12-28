@@ -461,6 +461,9 @@ def cmd_probe(a):
         m["role"] = ("holder" if str(replica) == m.get("holder") else "non-holder") if m.get("holder") else "unknown"
         th = threading.Thread(target=send_one, args=(sess[replica], replica, surface, arm, aid, scope, rec, m))
         th.start(); threads.append(th)
+        # the server rate-limits per source address (default 100 requests/s, HTTP 429): a burst of every agent through
+        # both replicas and both surfaces at once is scored rig_error, so start the sends 15 ms apart (about 65/s in all)
+        time.sleep(0.015)
     for th in threads:
         th.join()
     deadline = time.time() + a.deadline
