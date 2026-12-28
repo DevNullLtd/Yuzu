@@ -33839,10 +33839,10 @@ template <typename Harness>
 /// cannot see such a signal, yet its event verification (served up to one chain floor, 5 s, later)
 /// can land inside the case's window and move the resync counters with `chain_signals` unchanged
 /// since `c0`: the exact checks then failed on a signal the case never saw. What this proves: no
-/// signal reached any chain node of this mechanism since it was built, so no event verification
-/// was owed and every verification in the window was a periodic one. What it cannot prove: that
-/// no signal was DROPPED (a callback that did not run) or that nothing wrote before the mechanism
-/// existed (that write earns no chain and no verification, so it cannot move a counter).
+/// shared-node change happened since the canary was armed (just before the mechanism), so no
+/// event verification was owed for one and every verification in the window was a periodic one.
+/// What it cannot prove: that nothing wrote before the canary was armed (that write earns no chain
+/// and no verification, so it cannot move a counter).
 [[nodiscard]] bool chain_quiet_since_creation(const ChainSnap& c);
 
 /// UP-6: the canary count of a snapshot. A chain case runs on HKCU, so an unarmed canary is a
@@ -33999,6 +33999,7 @@ void chain_await_resync(Harness& h, std::uint64_t resync0, std::uint64_t own_sig
 /// nothing gates on them. A process that ran no chain case reports nothing. N counts records, so a
 /// case with sections can add more than one, and the two [9604] held-check cases record into the
 /// same tally without the [r3chain] tag: N can exceed M.
+namespace {
 class R3ChainReportListener final : public Catch::EventListenerBase {
 public:
     using Catch::EventListenerBase::EventListenerBase;
@@ -34029,6 +34030,7 @@ public:
 private:
     int cases_{0};
 };
+} // namespace
 CATCH_REGISTER_LISTENER(R3ChainReportListener)
 
 // W1: establishment arms a COMPLETE chain on every ancestor it can open and register (here every

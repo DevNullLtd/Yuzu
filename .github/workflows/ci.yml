@@ -3142,16 +3142,23 @@ jobs:
             exit 0
           fi
           echo "### Registry chain cases ([r3chain]): inconclusive runs" >> "$GITHUB_STEP_SUMMARY"
+          # Summed over every file before the 25% test: a flake-retry rerun of one case is
+          # its own process and file (cases=1), which alone would read as 100%.
+          tm=0; tn=0
           for f in "${files[@]}"; do
             line="$(head -1 "$f")"
             echo "- $(basename "$f"): $line" >> "$GITHUB_STEP_SUMMARY"
             # The line is "cases=<M> inconclusive=<N>" (the listener writes nothing else).
             m="$(sed -n 's/.*cases=\([0-9]*\).*/\1/p' <<<"$line")"
             n="$(sed -n 's/.*inconclusive=\([0-9]*\).*/\1/p' <<<"$line")"
-            if [ -n "$m" ] && [ -n "$n" ] && [ "$m" -gt 0 ] && [ $(( 4 * n )) -gt "$m" ]; then
-              echo "::warning::r3chain: $n inconclusive records over $m chain cases in one process (above 25%): many Registry chain proofs were inconclusive on this runner"
+            if [ -n "$m" ] && [ -n "$n" ]; then
+              tm=$(( tm + m )); tn=$(( tn + n ))
             fi
           done
+          echo "- total: cases=$tm inconclusive=$tn" >> "$GITHUB_STEP_SUMMARY"
+          if [ "$tm" -gt 0 ] && [ $(( 4 * tn )) -gt "$tm" ]; then
+            echo "::warning::r3chain: $tn inconclusive records over $tm chain cases (above 25%): many Registry chain proofs were inconclusive on this runner"
+          fi
 
       - name: ccache stats + build observability
         if: always()
