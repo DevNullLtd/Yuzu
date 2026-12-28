@@ -1653,4 +1653,12 @@ private:
 // to 0 so absent() alerts stay meaningful).
 std::vector<std::string> approval_gated_tool_names();
 
+// The served tools mapped to exactly this (securable, operation) pair that take an approval
+// ticket at the supervised tier, derived from the same merged catalogue the boot validator reads
+// (legacy rows plus the registry files), never a hand list. Sorted; empty when no served tool
+// maps to the pair. The REST mirror's remediation text names these so it never points a caller at
+// a ticket flow that does not exist for the pair.
+std::vector<std::string> approval_gated_tools_for_pair(std::string_view securable_type,
+                                                       std::string_view operation);
+
 } // namespace yuzu::server::mcp
