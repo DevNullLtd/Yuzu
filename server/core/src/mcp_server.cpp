@@ -11419,6 +11419,7 @@ McpServer::HandlerFn McpServer::build_handler(
             BaselineGateVerdict baseline_gate;
             std::string baseline_effect_digest;
             bool baseline_ticket_consumed = false;
+            std::optional<std::int64_t> baseline_approved_updated_at;
 
             // ── C8: Generic tier + approval checks via catalogue().security ──
             // Look up the tool's (securable_type, operation) pair and run
@@ -13451,6 +13452,7 @@ McpServer::HandlerFn McpServer::build_handler(
                         if (baseline_gate.kind == BaselineGateVerdict::Kind::Bind) {
                             baseline_ticket_consumed = true;
                             baseline_effect_digest = baseline_gate.digest;
+                            baseline_approved_updated_at = baseline_gate.updated_at;
                         }
                     }
                     // Ticket consumed → fall through to the tool handler below.
@@ -13524,7 +13526,8 @@ McpServer::HandlerFn McpServer::build_handler(
                                           &tool_deps_,
                                           submit_remaining_ttl,
                                           baseline_effect_digest,
-                                          baseline_ticket_consumed};
+                                          baseline_ticket_consumed,
+                                          baseline_approved_updated_at};
                 dispatch_registry_handler(registry_handler, tool_name, ctx);
                 return;
             }

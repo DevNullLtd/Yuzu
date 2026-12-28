@@ -209,6 +209,9 @@ struct ToolCallContext {
     // only after the gate consumed an approved ticket for this call.
     std::string approval_effect_digest{};
     bool approval_ticket_consumed{false};
+    // The Baseline's version token (`updated_at`) the gate read when it bound the ticket. Set only
+    // with `approval_ticket_consumed`; the handler holds the call to it.
+    std::optional<std::int64_t> approval_baseline_updated_at{};
 };
 
 /// One registry-resident tool. A literal type, so a domain file can hold its

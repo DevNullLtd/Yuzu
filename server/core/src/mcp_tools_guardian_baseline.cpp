@@ -658,6 +658,23 @@ Run run_baseline_lifecycle(const ToolCallContext& ctx, guardian_ops::BaselineLif
     }
 
     auto input = la.input;
+    if (ctx.approval_ticket_consumed) {
+        // A ticketed call is held to the version of the Baseline the gate read, so a Baseline
+        // changed after approval is refused as stale. A caller-sent if_match was checked against
+        // that same read by the gate and is kept as sent.
+        if (!ctx.approval_baseline_updated_at) {
+            spdlog::error("{}: no approved Baseline version reached the handler - failing closed, "
+                          "nothing changed",
+                          tool);
+            const bool row_ok = rows.write("failure", la.baseline_id, "approved version missing");
+            const bool audited =
+                ctx.audit("failure", "approved version missing; nothing changed") && row_ok;
+            answer(ctx, ctx.a4_error(kInternalError, "service unavailable", {}, -1, {}, audited)); // retry-hint-exempt: a call that bypassed the approval gate; resending as sent fails identically
+            return run;
+        }
+        if (!input.expected_updated_at)
+            input.expected_updated_at = *ctx.approval_baseline_updated_at;
+    }
     if (deploy) {
         if (ctx.approval_effect_digest.empty()) {
             // Only a call that bypassed the approval gate reaches here with no digest: fail closed
@@ -1165,6 +1182,7 @@ BaselineGateVerdict evaluate_baseline_lifecycle_gate(std::string_view tool, cons
     }
 
     v.kind = Verdict::Kind::Bind;
+    v.updated_at = pre->updated_at;
     if (!deploy) {
         // A delete is ticketed by the generic Delete rule and carries no member digest, but its
         // ticket is bound to the Baseline it was approved for: the id, name, lifecycle, version

@@ -1757,6 +1757,7 @@ TEST_CASE("deploy_guardian_baseline: a member that enforces needs a ticket bound
     CHECK(t.pending_tickets() == 1);
 
     REQUIRE((*t.appr)->approve(approval_id, "reviewer-bob", "ok"));
+    const std::string approved_token = t.token_of(id);
     t.clear_audit();
     const json ok = t.call("deploy_guardian_baseline", deploy_args(id, {{"approval_id", approval_id}}));
     REQUIRE_FALSE(ok.contains("error"));
@@ -1764,7 +1765,7 @@ TEST_CASE("deploy_guardian_baseline: a member that enforces needs a ticket bound
     CHECK(t.baselines->get_baseline(id)->lifecycle == "deployed");
     CHECK(t.ticket_of(approval_id)->consumed_at != 0);
     REQUIRE_FALSE(t.domain.empty());
-    CHECK(t.domain[0].detail == "no preconditions approval=ticket");
+    CHECK(t.domain[0].detail == "if_match=" + approved_token + " approval=ticket");
     CHECK(count_rows(t.generic_rows, "mcp.deploy_guardian_baseline|success") == 1);
 
     // The ticket is spent: the same call again is refused and deploys nothing more.
@@ -2240,6 +2241,7 @@ TEST_CASE("delete_guardian_baseline: a draft is removed with a ticket and no ack
     CHECK(t.baselines->get_baseline(id).has_value());
 
     REQUIRE((*t.appr)->approve(approval_id, "reviewer-bob", "ok"));
+    const std::string approved_token = t.token_of(id);
     t.clear_audit();
     const json ok = t.call("delete_guardian_baseline", deploy_args(id, {{"approval_id", approval_id}}));
     REQUIRE_FALSE(ok.contains("error"));
@@ -2254,7 +2256,7 @@ TEST_CASE("delete_guardian_baseline: a draft is removed with a ticket and no ack
     CHECK(t.pushes.empty());
     REQUIRE(t.domain.size() == 2);
     CHECK(t.domain[0].line() == std::string(kDeleteAction) + "|attempted|GuaranteedState|" + id);
-    CHECK(t.domain[0].detail == "no preconditions");
+    CHECK(t.domain[0].detail == "if_match=" + approved_token);
     CHECK(t.domain[1].line() == std::string(kDeleteAction) + "|success|GuaranteedState|" + id);
     CHECK(t.domain[1].detail == "Drafty (draft)");
     t.check_rows_stamped_as_session();
@@ -2369,6 +2371,7 @@ TEST_CASE("delete_guardian_baseline: a deployed Baseline needs the acknowledgeme
     const std::string approval_id = mint_ticket(t, "delete_guardian_baseline", args);
     REQUIRE_FALSE(approval_id.empty());
     REQUIRE((*t.appr)->approve(approval_id, "reviewer-bob", "ok"));
+    const std::string approved_token = t.token_of(id);
     t.clear_audit();
     json recall = args;
     recall["approval_id"] = approval_id;
@@ -2382,7 +2385,7 @@ TEST_CASE("delete_guardian_baseline: a deployed Baseline needs the acknowledgeme
     CHECK_FALSE(t.baselines->get_baseline(id).has_value());
     REQUIRE(t.pushes.size() == 1);
     CHECK(t.pushes[0].second); // a full sync
-    CHECK(t.domain[0].detail == "ack_empty_rule_set=true");
+    CHECK(t.domain[0].detail == "if_match=" + approved_token + " ack_empty_rule_set=true");
     CHECK(t.domain[1].detail.starts_with("Live (was deployed; reconciled agents=3)"));
 }
 
@@ -2411,6 +2414,43 @@ TEST_CASE("delete_guardian_baseline: a stale if_match and an unknown Baseline ar
     const json r = t.call("delete_guardian_baseline", deploy_args(id, {{"approval_id", approval_id}}));
     check_a4_refusal(r, "changed since it was read");
     CHECK(t.baselines->get_baseline(id).has_value());
+}
+
+TEST_CASE("a ticketed deploy or delete is held to the Baseline version the gate read",
+          "[mcp][guardian_baseline_mcp][baseline_lifecycle][approval][gate_version]") {
+    const char* tools[] = {"deploy_guardian_baseline", "delete_guardian_baseline"};
+    for (const char* tool : tools) {
+        SECTION(std::string(tool) + ": a Baseline changed between the gate read and the call, no if_match") {
+            Twin t(Opts{.approvals = true});
+            t.seed_armable_guard("g1");
+            const auto id = t.seed_baseline("Core", {"g1"});
+            const std::string approval_id = mint_ticket(t, tool, deploy_args(id));
+            REQUIRE_FALSE(approval_id.empty());
+            REQUIRE((*t.appr)->approve(approval_id, "reviewer-bob", "ok"));
+            // The Baseline row changes after the gate read it; the members do not.
+            t.before_lifecycle = [&] {
+                REQUIRE(t.baselines->update_baseline_atomic(id, std::nullopt, "changed after approval",
+                                                            "tester", std::nullopt));
+            };
+            t.clear_audit();
+            const json r = t.call(tool, deploy_args(id, {{"approval_id", approval_id}}));
+            check_a4_refusal(r, "changed since it was read");
+            CHECK(t.baselines->get_baseline(id)->lifecycle == "draft");
+            CHECK(t.baselines->get_baseline(id).has_value());
+            CHECK(t.pushes.empty());
+        }
+        SECTION(std::string(tool) + ": an unchanged Baseline goes through with the same ticket") {
+            Twin t(Opts{.approvals = true});
+            t.seed_armable_guard("g1");
+            const auto id = t.seed_baseline("Core", {"g1"});
+            const std::string approval_id = mint_ticket(t, tool, deploy_args(id));
+            REQUIRE_FALSE(approval_id.empty());
+            REQUIRE((*t.appr)->approve(approval_id, "reviewer-bob", "ok"));
+            t.clear_audit();
+            const json r = t.call(tool, deploy_args(id, {{"approval_id", approval_id}}));
+            CHECK_FALSE(r.contains("error"));
+        }
+    }
 }
 
 TEST_CASE("delete_guardian_baseline: the attempted row and a refused closing row follow the write "

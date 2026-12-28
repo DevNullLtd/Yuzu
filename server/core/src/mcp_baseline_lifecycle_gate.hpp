@@ -27,6 +27,8 @@
 
 #include <nlohmann/json.hpp>
 
+#include <cstdint>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -57,6 +59,10 @@ struct BaselineGateVerdict {
     // line prefixed to the ticket's subject.
     std::string digest;
     std::string canon_prefix;
+    /// Bind: the Baseline's version token (`updated_at`) as the gate read it. The handler holds a
+    /// ticketed call to it, so a Baseline that changed after the gate read is refused as stale
+    /// even when the caller sent no `if_match`.
+    std::optional<std::int64_t> updated_at;
 };
 
 /// True for the two tools this gate treats specially.
