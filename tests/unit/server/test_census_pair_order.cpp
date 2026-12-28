@@ -2780,7 +2780,7 @@ TEST_CASE("census pair order, Gate 3 QE-3: a Repair whose backend ends mid-Repai
         yuzu::test::LogCapture cap(spdlog::level::err);
         const EventInsertResult res = store.insert_event_classified(e1);
         cap.stop();
-        CHECK(res.outcome == EventInsertOutcome::Error);
+        CHECK(res.outcome == EventInsertOutcome::Redelivered); // N2: stored already, never an Error
         CHECK(res.error.find("census savepoint failed") != std::string::npos);
         CHECK(cap.text().find("census write abandoned") != std::string::npos);
         CHECK(store.events_ingest_errors_total() == errors_before + 1);
@@ -2811,7 +2811,7 @@ TEST_CASE("census pair order, Gate 3 QE-3: a Repair whose backend ends mid-Repai
                                kSchema + ".yuzu_test_commit_fail()");
         const auto errors_before = store.events_ingest_errors_total();
         const EventInsertResult res = store.insert_event_classified(e1);
-        CHECK(res.outcome == EventInsertOutcome::Error);
+        CHECK(res.outcome == EventInsertOutcome::Redelivered); // N2: stored already, never an Error
         CHECK(res.error.find("commit failed") != std::string::npos);
         CHECK(store.events_ingest_errors_total() == errors_before + 1);
         CHECK(verdict(db.dsn(), "a", "r1") == "absent"); // nothing of the Repair persisted

@@ -80,6 +80,28 @@ TEST_CASE("reregistration gate: a live leaf needs the current leaf or a token",
     CHECK(decide(kLiveAndRevoked, true, false) == ReregistrationOutcome::ProvenByLeaf);
 }
 
+TEST_CASE("reregistration gate: a repeated CSR made with the live leaf's key gets that leaf again, and spends no token",
+          "[reregistration_gate][wp01]") {
+    const auto with_csr = [](const AgentLeafState& s, bool cert, bool token, bool can_prove) {
+        return decide_reregistration(std::expected<AgentLeafState, std::string>{s},
+                                     ReregistrationEvidence{.cert_proves_identity = cert,
+                                                            .token_presented = token,
+                                                            .transport_can_prove = can_prove,
+                                                            .csr_matches_live_leaf = true});
+    };
+    CHECK(with_csr(kLive, false, false, true) == ReregistrationOutcome::ResendCertificate);
+    CHECK(with_csr(kLive, false, true, true) == ReregistrationOutcome::ResendCertificate);
+    CHECK(with_csr(kLive, true, false, true) == ReregistrationOutcome::ProvenByLeaf);
+    // Never on a listener that cannot witness (the agent could not prove itself with the leaf
+    // either), never for a withdrawn identity, and never where there is no leaf to match.
+    CHECK(with_csr(kLive, false, false, false) == ReregistrationOutcome::RefuseUnattested);
+    CHECK(with_csr(kLiveAndRevoked, false, false, true) == ReregistrationOutcome::RefuseRevokedIdentity);
+    CHECK(with_csr(kRevoked, false, false, true) == ReregistrationOutcome::RefuseRevokedIdentity);
+    CHECK(with_csr(kNone, false, false, true) == ReregistrationOutcome::NoLeafOnRecord);
+    CHECK_FALSE(is_refusal(ReregistrationOutcome::ResendCertificate));
+    CHECK(to_string(ReregistrationOutcome::ResendCertificate) == std::string("certificate_resent"));
+}
+
 TEST_CASE("reregistration gate: a revoked identity with nothing live is refused, token or not",
           "[reregistration_gate][wp01]") {
     for (bool token : {false, true})
@@ -223,7 +245,7 @@ TEST_CASE("reregistration audit sink path: the aggregate row is a system row wit
     const ReregistrationEvidence ev{};
     auto audit_attempt = [&](const std::string& id, const std::string& src) {
         (void)apply_reregistration_gate(ReregistrationProofMode::Audit, &hooks, "direct", id, id, ev,
-                                        &metrics, sink, src);
+                                        std::string{}, &metrics, sink, src);
     };
     detail::reregistration_audit_clock_skew_ms() += 1'000'000;
     audit_attempt("window-reset", "x");
@@ -253,11 +275,44 @@ TEST_CASE("reregistration audit sink path: the aggregate row is a system row wit
     // enforce: a flood on ONE id is bounded to the refusal budget, still refused each time.
     for (int i = 0; i < 100; ++i) {
         const auto v = apply_reregistration_gate(ReregistrationProofMode::Enforce, &hooks, "direct",
-                                                 "flood-id", "flood-id", ev, &metrics, sink);
+                                                 "flood-id", "flood-id", ev, std::string{},
+                                                 &metrics, sink);
         CHECK(v.route == ReregistrationVerdict::Route::Refuse);
     }
     CHECK(refusal_rows > 0);
     CHECK(refusal_rows <= static_cast<int>(kDefaultAuditMaxRows));
+}
+
+TEST_CASE("apply: sending a recorded certificate again leaves a bounded audit row in both modes",
+          "[wp01][reregistration]") {
+    for (const auto mode : {ReregistrationProofMode::Audit, ReregistrationProofMode::Enforce}) {
+        AgentIdentityHooks hooks;
+        hooks.leaf_state = [](const std::string&) {
+            return std::expected<AgentLeafState, std::string>(AgentLeafState{.has_live = true});
+        };
+        hooks.recorded_leaf_for_csr = [](const std::string&, const std::string&)
+            -> std::expected<std::optional<std::pair<std::string, std::string>>, std::string> {
+            return std::make_pair(std::string("LEAF"), std::string("CHAIN"));
+        };
+        int rows = 0;
+        const ReregistrationAuditSink sink = [&](std::string_view action, std::string_view result,
+                                                 std::string_view outcome, std::string_view,
+                                                 std::string_view) {
+            CHECK(action == "agent.reregistration_certificate_resent");
+            CHECK(result == "success");
+            CHECK(outcome == "certificate_resent");
+            ++rows;
+        };
+        yuzu::MetricsRegistry metrics;
+        const std::string id = "resent-" + std::string(to_string(mode));
+        for (int i = 0; i < 100; ++i) {
+            const auto v = apply_reregistration_gate(mode, &hooks, "direct", id, id, {}, "CSR", &metrics,
+                                                     sink, "9.9.9.9");
+            CHECK(v.route == ReregistrationVerdict::Route::Resend);
+        }
+        CHECK(rows > 0);
+        CHECK(rows <= static_cast<int>(kDefaultAuditMaxRows));
+    }
 }
 
 // ---- WP01 Gate 8 pass 4 (N3): every dropped id stays on record, in chunked rows --------------

@@ -1211,8 +1211,12 @@ TEST_CASE("census ordering: a transaction aborted before commit is refused and s
 
         store.set_pre_commit_hook_for_test(abort_txn);
         const auto r = store.insert_event_classified(e1);
-        CHECK(r.outcome == EventInsertOutcome::Error);
+        // N2: the event is ALREADY stored, so the answer is Redelivered (the ingest acknowledges
+        // it; the fault is still counted and the error text kept for the log).
+        CHECK(r.outcome == EventInsertOutcome::Redelivered);
+        CHECK_FALSE(r.permanent);
         CHECK(r.error.find("transaction aborted before the repair commit") != std::string::npos);
+        CHECK(store.events_ingest_errors_total() == 1);
         store.set_pre_commit_hook_for_test(nullptr);
         CHECK(pending_count(db.dsn()) == "1"); // nothing was retired by the refused repair
         CHECK(census(db.dsn(), "a", "r1").empty());
