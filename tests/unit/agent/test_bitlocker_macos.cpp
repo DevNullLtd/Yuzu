@@ -401,6 +401,40 @@ TEST_CASE("macOS leg: no parsed volume, or a cut-off listing, constrains the ans
     CHECK(run_state_leg(std::ref(truncated)).constraint.reason() == "diskutil:output_truncated");
 }
 
+TEST_CASE("macOS leg: a diskutil run that exited non-zero constrains the answer, the rows it printed "
+          "are still returned",
+          "[bitlocker][macos][leg]") {
+    auto failed = exited(kApfsShape);
+    failed.exit_code = 1;
+    ScriptedRunner run{{exited("FileVault is Off.\n"), failed}, {}};
+    const auto leg = run_state_leg(std::ref(run));
+    CHECK(leg.constraint.reason() == "diskutil:exit_nonzero");
+    CHECK(leg.rows.size() == 4);
+    CHECK_FALSE(leg.failure.has_value());
+}
+
+TEST_CASE("macOS leg: a cut-off fdesetup output constrains the answer",
+          "[bitlocker][macos][leg]") {
+    auto cut = exited("FileVault is On.\n");
+    cut.output_truncated = true;
+    ScriptedRunner run{{cut, exited(kApfsShape)}, {}};
+    const auto leg = run_state_leg(std::ref(run));
+    CHECK(leg.constraint.reason() == "fdesetup:output_truncated");
+    CHECK(leg.rows.size() == 4);
+    CHECK_FALSE(leg.failure.has_value());
+}
+
+TEST_CASE("macOS leg: fdesetup's exit code is part of its verdict and constrains nothing",
+          "[bitlocker][macos][leg]") {
+    auto off = exited("FileVault is Off.\n");
+    off.exit_code = 1;
+    ScriptedRunner run{{off, exited(kApfsShape)}, {}};
+    const auto leg = run_state_leg(std::ref(run));
+    CHECK_FALSE(leg.constraint.any_failure());
+    CHECK(leg.rows.size() == 4);
+    CHECK_FALSE(leg.failure.has_value());
+}
+
 TEST_CASE("macOS leg: the row cap holds at the schema's limit and constrains past it",
           "[bitlocker][macos][leg]") {
     ScriptedRunner at_cap{{exited("FileVault is On.\n"),

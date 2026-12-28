@@ -51,6 +51,10 @@ template <typename Runner>
     const auto fdesetup = run(std::vector<std::string>{"/usr/bin/fdesetup", "status"});
     if (cut_short(fdesetup))
         return out;
+    // fdesetup's exit code is part of its answer (`FileVault is Off.` exits 1), so only its output
+    // is judged; a cut-off output is not a whole answer.
+    if (fdesetup.output_truncated)
+        out.constraint.add_failure("fdesetup:output_truncated");
     switch (classify_fdesetup_status(fdesetup.output)) {
     case FdesetupStatus::changing:
         out.constraint.add_failure("filevault:change_in_progress");
@@ -66,6 +70,8 @@ template <typename Runner>
     const auto diskutil = run(std::vector<std::string>{"/usr/sbin/diskutil", "apfs", "list"});
     if (cut_short(diskutil))
         return out;
+    if (diskutil.exit_code != 0)
+        out.constraint.add_failure("diskutil:exit_nonzero");
     if (diskutil.output_truncated)
         out.constraint.add_failure("diskutil:output_truncated");
     const auto volumes = parse_diskutil_apfs_list(diskutil.output);

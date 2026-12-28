@@ -438,6 +438,7 @@ TEST_CASE("protection parse: each OS leg's bitlocker rows parse to the expected 
     const auto leg = yuzu::bitlocker::macos::run_state_leg([](const std::vector<std::string>& argv) {
         yuzu::agent::SubprocessResult r;
         r.tool_ran = true;
+        r.exit_code = 0;
         r.termination_reason = yuzu::agent::TerminationReason::exited;
         r.output = argv.front() == "/usr/bin/fdesetup"
                        ? "FileVault is On.\n"
