@@ -962,6 +962,20 @@ failure, and the `resolved_failed != failed_receipts.size()` check below answere
 every later push (one per heartbeat at first, one per 300 s once backed off, #5612) for as long as the hang lasted. `[5459fu10]`
 now pins the skip, not the old cascade.
 
+**Agent-side retry of a congestion expiry (#10874).** `journal_maintenance_tick()`, after the
+drain and before the `can_advance()` check, re-arms through `reconcile_rule_locked()` the rules
+whose arm ended `CongestionExpired` (`retry_scope_admits()`, the one statement of the scope).
+The ledger holds the per-rule retry state in the application: five attempts at +1, +2, +4, +8
+and +16 ticks from the observing tick, a 10 s floor, at most 32 rules per tick. A commit
+removes the counted failure; a retried arm that wedges moves from `failed_ids` to the retained
+wedges without being counted again; a refusal on a wedged key (seen as a move of
+`wedged_refusals()` across the call) consumes an attempt and keeps the state; any other
+synchronous or drained non-expiry outcome ends retrying and leaves the failure counted. A delta
+carries the state of a carried failure, a full application starts with none, and nothing is
+retried while the boot application is open. The tick takes no baseline persist pass and holds
+no `ApplyScope`, so a retry of a baseline-on-arm file rule can wait on the persist fence for one
+in-flight write. Scope is `CongestionExpired` only.
+
 **Update 2026-11-24 (#5718): a flagged push (`emit_verdicts`, the census resync) is never
 Suppressed.** The paragraphs above describe `decide_retry()` suppressing an identical re-push
 while a wedge is outstanding. `GuardianEngine::apply_rules` now skips that check for a push
