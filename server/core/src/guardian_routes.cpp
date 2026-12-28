@@ -1702,15 +1702,16 @@ constexpr const char* kDeleteAckConfirm =
     " This Baseline is deployed: confirming also acknowledges that every Guard only this "
     "Baseline delivers stops being enforced on all in-scope agents.";
 
-// Whether a Baseline's deploy button carries the acknowledgement: the Guard rows were read (a
-// read that failed leaves the button without it, and the operation decides and refuses with its
-// own message) and none of the Baseline's members is a Guard an agent can arm. A successful read of
-// an empty Guard store counts: it is a read, and the operation then needs the acknowledgement. The
-// Baseline list and the Baseline page both decide through this one function.
+// Whether a Baseline's deploy button carries the acknowledgement: the Guard rows and the
+// Baseline's members were both read (a read that failed leaves the button without it, and the
+// operation decides and refuses with its own message) and none of the Baseline's members is a
+// Guard an agent can arm. A successful read of an empty Guard store counts: it is a read, and the
+// operation then needs the acknowledgement. The Baseline list and the Baseline page both decide
+// through this one function.
 bool baseline_deploy_needs_ack(
-    bool guard_rows_read, const std::vector<std::string>& members,
+    bool guard_rows_read, bool members_read, const std::vector<std::string>& members,
     const std::unordered_map<std::string, GuaranteedStateRuleRow>& rule_by_id) {
-    if (!guard_rows_read)
+    if (!guard_rows_read || !members_read)
         return false;
     for (const auto& m : members)
         if (const auto it = rule_by_id.find(m);
@@ -2305,9 +2306,18 @@ std::string GuardianRoutes::render_baselines_fragment() const {
     std::string html;
     for (const auto& b : baselines) {
         const bool deployed = b.lifecycle == kBaselineDeployed;
-        const auto live_members = baseline_store_->get_members(b.baseline_id); // ORDER BY rule_id
+        // ORDER BY rule_id. A member read that degraded shows no members and carries no
+        // acknowledgement: an empty list from a failed read must not read as "no armable member".
+        auto checked_members = baseline_store_->get_members_checked(b.baseline_id);
+        const bool members_ok = checked_members.has_value();
+        if (!members_ok)
+            spdlog::warn("guardian baseline list: the members of a Baseline could not be read "
+                         "({}); its deploy button carries no acknowledgement",
+                         ::yuzu::log_key_token(checked_members.error()));
+        const std::vector<std::string> live_members =
+            members_ok ? std::move(*checked_members) : std::vector<std::string>{};
         const bool deploy_needs_ack =
-            baseline_deploy_needs_ack(rule_rows_ok, live_members, rule_rows);
+            baseline_deploy_needs_ack(rule_rows_ok, members_ok, live_members, rule_rows);
         const auto assign = baseline_store_->get_assignment(b.baseline_id);
         const auto summary = build_baseline_summary(
             baseline_record_from_store(b), live_members,
@@ -2378,7 +2388,15 @@ std::string GuardianRoutes::render_baseline_page_fragment(const std::string& bas
         return stub("Baseline not found");
 
     const bool deployed = b->lifecycle == kBaselineDeployed;
-    const auto members = baseline_store_->get_members(baseline_id);
+    // A member read that degraded shows no members and carries no deploy acknowledgement.
+    auto checked_members = baseline_store_->get_members_checked(baseline_id);
+    const bool members_read = checked_members.has_value();
+    if (!members_read)
+        spdlog::warn("guardian baseline page: the members could not be read ({}); the deploy "
+                     "button carries no acknowledgement",
+                     ::yuzu::log_key_token(checked_members.error()));
+    const std::vector<std::string> members =
+        members_read ? std::move(*checked_members) : std::vector<std::string>{};
     const auto assign = baseline_store_->get_assignment(baseline_id);
     const std::string bid = html_escape(b->baseline_id);
 
@@ -2512,7 +2530,7 @@ std::string GuardianRoutes::render_baseline_page_fragment(const std::string& bas
     // The deploy button carries the acknowledgement by the same rule as the list's button
     // (`baseline_deploy_needs_ack`): when the Guard rows could not be read it carries none, and the
     // operation decides and refuses with its own message.
-    const bool deploy_needs_ack = baseline_deploy_needs_ack(guard_rows_read, members, rule_by_id);
+    const bool deploy_needs_ack = baseline_deploy_needs_ack(guard_rows_read, members_read, members, rule_by_id);
     h += "</div></div><div class=\"gp-actions\">"
          "<button class=\"gp-btn accent\" onclick=\"gpAction('POST','/fragments/guardian/baseline/" + bid +
          "/deploy" + std::string(deploy_needs_ack ? kAckQuery : "") + "',{confirm:'" +

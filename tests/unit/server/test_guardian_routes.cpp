@@ -5050,6 +5050,25 @@ TEST_CASE("baseline page deploy button carries the acknowledgement when the Guar
     CHECK(h.baselines->get_baseline("emptybl")->lifecycle == kBaselineDeployed);
 }
 
+TEST_CASE("baseline buttons carry no acknowledgement when the member read degrades",
+          "[pg][guardian_routes][baseline][confirm][degraded]") {
+    // A member read that failed is not "no armable member": the list and the page leave the deploy
+    // button without the acknowledgement, and the operation decides and refuses with its own message.
+    Harness h;
+    h.seed_rule(armable_rule("live", "Live"));
+    h.seed_baseline("bl1", "BL1", {"live"});
+    drop_member_table(h);
+
+    auto list = h.sink.Get(kBaselinesPath);
+    REQUIRE(list != nullptr);
+    CHECK(list->body.find("/deploy?acknowledge_empty_rule_set=true") == std::string::npos);
+    CHECK(list->body.find("/fragments/guardian/baseline/bl1/deploy") != std::string::npos);
+    auto page = h.sink.Get("/fragments/guardian/baseline/bl1/page");
+    REQUIRE(page != nullptr);
+    CHECK(page->body.find("/deploy?acknowledge_empty_rule_set=true") == std::string::npos);
+    CHECK(page->body.find("/fragments/guardian/baseline/bl1/deploy") != std::string::npos);
+}
+
 TEST_CASE("baseline buttons carry no acknowledgement when the Guard rows cannot be read",
           "[pg][guardian_routes][baseline][confirm][degraded]") {
     // A degraded Guard read decides nothing: the list and the page both leave the button as it was
