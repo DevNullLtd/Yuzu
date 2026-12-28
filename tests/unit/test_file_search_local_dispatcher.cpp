@@ -1232,6 +1232,13 @@ TEST_CASE("file_search plugin: the heartbeat totals count from this process's st
     CHECK(std::ranges::all_of(*slices, [](unsigned char c) { return c >= '0' && c <= '9'; }));
     CHECK(*slices == "1");
     CHECK_FALSE(kv->get("files", "heartbeat.stalled").has_value()); // a counter that never fired stays absent
+
+    // after shutdown() a call is a slice like any other, and it writes no heartbeat key
+    plugin->descriptor->shutdown(pctx.get());
+    const auto after = Call{fx.root.string(), "yuzu-fs-control-" + salt + "-*.bin", "", ""}.run(plugin->descriptor);
+    REQUIRE_FALSE(captured_rows(after.captured).empty());
+    CHECK(kv->get("files", "heartbeat.slices") == std::optional<std::string>{"1"});
+    CHECK_FALSE(kv->get("files", "heartbeat.failed").has_value());
 }
 
 #endif // !_WIN32
