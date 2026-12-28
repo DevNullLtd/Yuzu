@@ -30,8 +30,9 @@ namespace yuzu::server {
 /// Build the writer's request from `tools/call` arguments. Strict: an unknown key, a
 /// non-object `document`, a non-string `if_match` (or one longer than the writer's cap) and a
 /// non-boolean `dry_run` are refused with a message naming the argument and never echoing a
-/// value. `approval_id` is accepted on a reset only (the generic approval gate consumes it
-/// before the handler runs); `dry_run` and `document` exist on a put only. An absent `if_match`
+/// value. `approval_id` is accepted on both operations (the generic approval gate consumes the
+/// ticket before the handler runs, and the recall carries the id); `dry_run` and `document` exist
+/// on a put only. An absent `if_match`
 /// stays nullopt so apply answers its own 428-class refusal and writes its own denied row. The
 /// request's `actor` is left empty: the handler sets it from the resolved caller.
 [[nodiscard]] inline std::expected<DexScorePolicyWriteRequest, std::string>
@@ -44,8 +45,8 @@ dex_score_policy_mcp_request(DexScorePolicyWriteRequest::Op op, const nlohmann::
     const bool put = op == Op::Put;
     for (const auto& [key, value] : args.items()) {
         (void)value;
-        const bool known = key == "if_match" || (put ? key == "document" || key == "dry_run"
-                                                     : key == "approval_id");
+        const bool known = key == "if_match" || key == "approval_id" ||
+                           (put && (key == "document" || key == "dry_run"));
         if (!known) {
             // Cap first, neutralise second: log_token turns a multibyte sequence the cap cut
             // into '_' (one per stray byte), so the message stays valid UTF-8; the other way
