@@ -149,11 +149,30 @@ const char* probe_pack_json() {
 })json";
 }
 
+/// The probe pack under another name, with a budget kept per definition.
+std::string probe_budget_pack_json() {
+    std::string text = probe_pack_json();
+    const auto swap = [&text](std::string_view from, std::string_view to) {
+        const auto at = text.find(from);
+        if (at == std::string::npos)
+            throw std::runtime_error("the probe pack fixture lost an anchor");
+        text.replace(at, from.size(), to);
+    };
+    swap("\"probe_api\"", "\"probe_def_api\"");
+    swap("\"definitions\": [",
+         R"json("throttle": {"limit": "X-RateLimit-Limit", "remaining": "X-RateLimit-Remaining",
+               "reset": {"header": "X-RateLimit-Reset", "form": "epoch_seconds"},
+               "scope": "definition"},
+  "definitions": [)json");
+    return text;
+}
+
 DefinitionCatalogue make_catalogue() {
     std::vector<Pack> packs;
     for (const std::string& text :
          {std::string{sender_pack_json()}, budget_pack_json("budget_api", "group"),
-          budget_pack_json("budget_def_api", "definition"), std::string{probe_pack_json()}}) {
+          budget_pack_json("budget_def_api", "definition"), std::string{probe_pack_json()},
+          probe_budget_pack_json()}) {
         auto pack = parse_pack(text);
         if (!pack)
             throw std::runtime_error("fixture pack refused at " + pack.error().where);
@@ -404,9 +423,10 @@ struct Rig {
         c.spec.allowed = {{"example_api", "create_record"},    {"example_api", "ping"},
                           {"budget_api", "create_record"},     {"budget_api", "create_other"},
                           {"budget_def_api", "create_record"}, {"budget_def_api", "create_other"},
-                          {"probe_api", "create_record"},      {"probe_api", "find_record"},
-                          {"probe_api", "create_ref"},         {"probe_api", "find_ref"},
-                          {"probe_api", "create_strict"},      {"probe_api", "find_strict"}};
+                          {"probe_def_api", "create_record"},  {"probe_api", "create_record"},
+                          {"probe_api", "find_record"},        {"probe_api", "create_ref"},
+                          {"probe_api", "find_ref"},           {"probe_api", "create_strict"},
+                          {"probe_api", "find_strict"}};
         backend.conn = c;
         backend.queue.push_back(record());
         SenderDeps deps{backend,
@@ -3650,6 +3670,52 @@ TEST_CASE("sender: a check's backoff counts the checks made, and a 401, a 429 an
     }
 }
 
+TEST_CASE("sender: a vendor's wait is read against the check's deadline, not the request's expiry",
+          "[outbound_sender][outbound_probe]") {
+    Rig rig;
+    auto record = check_of(rig);
+    record.expires_at_ms = kYear2100Ms;
+    record.probe_deadline_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                   (std::chrono::system_clock::now() + 600s).time_since_epoch())
+                                   .count();
+    rig.backend.queue = {record};
+    rig.transport.result = definite(503, "{}");
+    rig.transport.result.core.response_headers = {{"Retry-After", "7200"}};
+    rig.tick();
+    REQUIRE(rig.backend.settles.size() == 1);
+    CHECK(rig.backend.settles[0].to == S::NeedsResolution);
+    CHECK(rig.backend.settles[0].probe == ProbeStep::Again);
+    CHECK(rig.backend.settles[0].probe_delay <= 600s);
+}
+
+TEST_CASE("sender: a budget kept per definition counts a check under its own definition",
+          "[outbound_sender][quota][outbound_probe]") {
+    const auto check = [](const Rig& rig) {
+        RequestRecord r = rig.pack_record("probe_def_api", "create_record");
+        r.claim_is_probe = true;
+        r.probe_deadline_ms = kYear2100Ms;
+        return r;
+    };
+    Rig rig;
+    // The mutation's budget is spent.
+    rig.backend.queue = {rig.pack_record("probe_def_api", "create_record")};
+    rig.transport.result = budget_answer(201, "0", 600s);
+    rig.tick();
+    REQUIRE(rig.transport.sends == 1);
+    // Its check has a budget of its own, and this answer spends it.
+    rig.backend.queue.push_back(check(rig));
+    rig.transport.result = budget_answer(503, "0", 600s);
+    rig.tick();
+    REQUIRE(rig.transport.sends == 2);
+    // The next check waits, with its check still open.
+    rig.backend.queue.push_back(check(rig));
+    rig.tick();
+    CHECK(rig.transport.sends == 2);
+    REQUIRE_FALSE(rig.backend.releases.empty());
+    CHECK(rig.backend.releases.back().to == S::NeedsResolution);
+    CHECK_FALSE(rig.backend.releases.back().probe_end);
+}
+
 TEST_CASE("map_probe_result: the table, with no row that ends in retry_wait, dead or pending",
           "[outbound_sender][outbound_probe]") {
     using F = ProbeFinding;
@@ -3743,6 +3809,11 @@ TEST_CASE("map_probe_result: the table, with no row that ends in retry_wait, dea
     auto beyond = input_of(C::Throttled, std::nullopt);
     beyond.retry_after = stated(400000s, true);
     const auto beyond_out = map_probe_result(beyond, kCeiling);
+    // A throttle with no Retry-After waits by the count of checks made, and so does the group.
+    auto counted = input_of(C::Throttled, std::nullopt);
+    counted.checks_before = 3;
+    CHECK(map_probe_result(counted, kCeiling).spec.probe_delay == kBackoffBase * 8);
+    CHECK(map_probe_result(counted, kCeiling).group_hold == kBackoffBase * 8);
     CHECK(beyond_out.spec.to == S::NeedsResolution);
     CHECK(beyond_out.spec.probe == ProbeStep::Again);
     // Never longer than the store takes, or the settle would be refused.
