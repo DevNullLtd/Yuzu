@@ -1605,6 +1605,31 @@ TEST_CASE("REAL AgentHealthStore: a rogue agent cannot poison the guardian io-ce
     CHECK(unlabelled_series(out, "yuzu_fleet_guardian_io_ceiling_reporting") == 1.0);
 }
 
+TEST_CASE("REAL AgentHealthStore: a capacity-refusal tag alone rolls up, and a forged "
+          "value is rejected",
+          "[guardian][io][ceiling][rollup][real]") {
+    yuzu::server::detail::AgentHealthStore store;
+    yuzu::MetricsRegistry metrics;
+
+    google::protobuf::Map<std::string, std::string> honest;
+    honest["yuzu.os"] = "linux";
+    honest["yuzu.guardian_io_file_disarm_rejected_capacity"] = "4";
+    store.upsert("honest", honest);
+
+    google::protobuf::Map<std::string, std::string> rogue;
+    rogue["yuzu.os"] = "linux";
+    rogue["yuzu.guardian_io_file_disarm_rejected_capacity"] = "99999999999999999999";
+    store.upsert("rogue", rogue);
+
+    store.recompute_metrics(metrics, std::chrono::seconds{300});
+    const std::string out = metrics.serialize();
+    CHECK(unlabelled_series(out, "yuzu_fleet_guardian_io_file_disarm_rejected_capacity") == 4.0);
+    CHECK(unlabelled_series(out, "yuzu_fleet_guardian_io_ceiling_reporting") == 1.0);
+    CHECK(unlabelled_series(out, "yuzu_fleet_guardian_io_ceiling_tag_rejected") == 1.0);
+    CHECK_FALSE(
+        has_unlabelled_series(out, "yuzu_fleet_guardian_io_arm_disarm_rejected_ceiling"));
+}
+
 TEST_CASE("REAL AgentHealthStore: a torn arm-gauge pair (one key present, its "
           "partner missing) reads each gauge independently - absent stays absent, "
           "present stays present, the reporting count still fires",

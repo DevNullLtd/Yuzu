@@ -22,6 +22,7 @@
 #include "guardian_health_heartbeat.hpp" // #5403: the pending-Disarm age / deadline-count emitters
 #include "guardian_detached_worker_role.hpp" // on_guardian_detached_worker_thread (#5766 E1: the send executor's role marker)
 #include "guardian_joined_thread_role.hpp" // GuardianJoinedThreadRole (death test below)
+#include "guardian_io_ceiling_heartbeat.hpp" // #10874: the dormancy check of its tags
 #include "guardian_io_executor.hpp" // GuardianIoExecutor::submit() (rung 9c R5.1 death test)
 #include "guardian_journal_heartbeat.hpp" // emit_guardian_journal_heartbeat_tags (aggregate inertness)
 #include "guardian_lifecycle_journal.hpp" // GuardianLifecycleJournal (for the _for_test fault seam)
@@ -14141,4 +14142,27 @@ TEST_CASE("#5766 E1: the production journaled_send runs on the role-marked worke
 
     engine.stop();
     spark_engine.stop();
+}
+
+TEST_CASE("#10874 live (prefer_spark=false, spark wired): a legacy apply ships none of the "
+          "disarm or capacity-refusal tags",
+          "[spark][guardian][reconcile][claim][10874]") {
+    BootRig5513 r;
+    r.construct(/*prefer_spark=*/false, /*with_spark=*/true);
+    r.wire();
+    REQUIRE(r.engine->start_local().has_value());
+    r.push_ok({make_service_rule("r1")}, 1);
+    r.push_ok({make_service_rule("r2")}, 2); // a full_sync that drops r1 (a disarm, in legacy)
+    r.quiesce(); // a spark arm would be admitted, watched and committed by now
+    CHECK(r.mechanism->watch_call_count() == 0); // spark never claimed either rule
+    CHECK(r.engine->spark_armed_rule_count() == 0);
+    std::map<std::string, std::string> tags;
+    yuzu::agent::emit_guardian_health_heartbeat_tags(tags, r.engine->spark_claim_health_stats());
+    yuzu::agent::emit_guardian_io_ceiling_heartbeat_tags(
+        tags, r.engine->io_ceiling_rejections(), r.engine->io_arm_capacity_refusals(),
+        r.engine->io_disarm_capacity_refusals());
+    CHECK(tags.count("yuzu.guardian_disarms_retained") == 0);
+    CHECK(tags.count("yuzu.guardian_arms_expired_behind_retained_disarm") == 0);
+    for (const auto& [key, value] : tags)
+        CHECK(key.find("_rejected_capacity") == std::string::npos);
 }
