@@ -1939,6 +1939,16 @@ void GuardianRoutes::deploy_baseline(const httplib::Request& req, httplib::Respo
         return;
     case guardian::BaselineOpStatus::ActorUnavailable:
         return; // 401 written: the gate's credential is gone, so nothing is deployed
+    case guardian::BaselineOpStatus::OutcomeUnconfirmed:
+        // The connection was lost after the write was sent, so the Baseline may or may not be
+        // deployed. The row says so with the same detail the REST and MCP twins write.
+        (void)detail::emit_behavioral_audit(audit_fn_, req, res, "guaranteed_state.baseline.deploy",
+                                            "failure", "GuaranteedState", baseline_id,
+                                            "outcome unconfirmed");
+        res.set_content(panel("The outcome of the deploy is not confirmed: the connection was lost "
+                              "after the change was sent. Read the Baseline before repeating."),
+                        "text/html; charset=utf-8");
+        return;
     // The dashboard attaches no attempt hook, sends no version token and has no input to refuse or
     // collide, so the statuses after StoreFailure cannot occur here; they are named so a new status is a
     // compile error rather than a silent fall-through.
@@ -1949,7 +1959,6 @@ void GuardianRoutes::deploy_baseline(const httplib::Request& req, httplib::Respo
     case guardian::BaselineOpStatus::PreconditionRequired:
     case guardian::BaselineOpStatus::MemberSetChanged:
     case guardian::BaselineOpStatus::ApprovalNowRequired:
-    case guardian::BaselineOpStatus::OutcomeUnconfirmed:
         (void)detail::emit_behavioral_audit(audit_fn_, req, res, "guaranteed_state.baseline.deploy",
                                             "failure", "GuaranteedState", baseline_id,
                                             "update failed: " + op.error);
@@ -1959,18 +1968,24 @@ void GuardianRoutes::deploy_baseline(const httplib::Request& req, httplib::Respo
     const int pushed = op.push_result;
 
     // Gate 2 LOW2: -2 is "a store read degraded" (a rule, deployed-set, tag, property or
-    // group-membership read; distinct from -1 "not wired / other push failure"). The
-    // Baseline IS persisted and the generation bumped, so reconcile converges once the
-    // store heals, but the operator/SIEM must not be told "deployed" when the fan-out
-    // was refused. Branch the audit result + toast on the degraded case. The row's text is the
-    // shared helper's, so every surface words a deploy the same way.
+    // group-membership read; distinct from -1 "not wired / other push failure"). The Baseline IS
+    // persisted, and reconcile converges once the store heals only when the policy generation was
+    // raised: when the raise failed (`generation_bump_failed`) an agent that was offline is not
+    // told until it is, so that case is answered first, whatever the push did. The operator/SIEM
+    // must not be told "deployed" when the fan-out was refused. Branch the audit result + toast
+    // on those cases. The row's text is the shared helper's, so every surface words a deploy the
+    // same way.
     const bool degraded = (pushed == -2);
     const auto closing = guardian::baseline_deploy_audit(op);
     (void)detail::emit_behavioral_audit(audit_fn_, req, res, "guaranteed_state.baseline.deploy",
                                         closing.result, "GuaranteedState", baseline_id,
                                         closing.detail);
 
-    if (degraded)
+    if (op.generation_bump_failed)
+        res.set_header(
+            "HX-Trigger",
+            R"json({"showToast":{"message":"Baseline deployed, but the policy generation was not raised: agents that were offline are not told until it is raised. See When a deploy or delete does not finish in the Guaranteed State manual.","level":"warning"}})json");
+    else if (degraded)
         res.set_header(
             "HX-Trigger",
             R"json({"showToast":{"message":"Baseline saved; fleet fan-out deferred - a store read degraded, reconcile will converge","level":"warning"}})json");
@@ -2139,6 +2154,16 @@ void GuardianRoutes::delete_baseline_action(const httplib::Request& req, httplib
                                             "no such baseline");
         res.set_content(panel("Baseline not found."), "text/html; charset=utf-8");
         return;
+    case guardian::BaselineOpStatus::OutcomeUnconfirmed:
+        // The connection was lost after the delete was sent, so the Baseline may or may not be
+        // gone. The row says so with the same detail the REST and MCP twins write.
+        (void)detail::emit_behavioral_audit(audit_fn_, req, res, "guaranteed_state.baseline.delete",
+                                            "failure", "GuaranteedState", baseline_id,
+                                            "outcome unconfirmed");
+        res.set_content(panel("The outcome of the delete is not confirmed: the connection was lost "
+                              "after the change was sent. Read the Baseline before repeating."),
+                        "text/html; charset=utf-8");
+        return;
     // A delete reads one row and takes no input, no attempt hook and no actor: the statuses after
     // StoreFailure cannot occur here; they are named so a new status is a compile error.
     case guardian::BaselineOpStatus::StoreFailure:
@@ -2150,7 +2175,6 @@ void GuardianRoutes::delete_baseline_action(const httplib::Request& req, httplib
     case guardian::BaselineOpStatus::PreconditionRequired:
     case guardian::BaselineOpStatus::MemberSetChanged:
     case guardian::BaselineOpStatus::ApprovalNowRequired:
-    case guardian::BaselineOpStatus::OutcomeUnconfirmed:
         (void)detail::emit_behavioral_audit(audit_fn_, req, res, "guaranteed_state.baseline.delete",
                                             "failure", "GuaranteedState", baseline_id,
                                             "delete failed: " + op.error);
@@ -2159,9 +2183,10 @@ void GuardianRoutes::delete_baseline_action(const httplib::Request& req, httplib
     }
     const bool was_deployed = op.was_deployed;
     const int pushed = op.push_result;
-    // -2 is "a store read degraded": the Baseline IS deleted and the generation bumped,
-    // so reconcile converges once the store heals, but the audit row must not claim a
-    // reconciled fleet (mirrors the deploy action above). -1 (push not wired or failed)
+    // -2 is "a store read degraded": the Baseline IS deleted, and reconcile converges once the
+    // store heals only when the policy generation was raised (`generation_bump_failed` is
+    // answered first, below), but the audit row must not claim a reconciled fleet (mirrors the
+    // deploy action above). -1 (push not wired or failed)
     // is a different outcome: the Baseline is deleted either way, so the audit result
     // stays "success", but the detail and toast say the fleet was not re-converged. The row's
     // text is the shared helper's, so every surface words a delete the same way.
@@ -2175,7 +2200,11 @@ void GuardianRoutes::delete_baseline_action(const httplib::Request& req, httplib
     // Close the modal (its subject is gone) and refresh both lists out-of-band.
     // No main-target content → htmx clears #guardian-modal-content; guardianModalClose
     // then hides the overlay.
-    if (degraded)
+    if (op.generation_bump_failed)
+        res.set_header(
+            "HX-Trigger",
+            R"json({"guardianModalClose":true,"showToast":{"message":"Baseline deleted, but the policy generation was not raised: agents that were offline are not told until it is raised. See When a deploy or delete does not finish in the Guaranteed State manual.","level":"warning"}})json");
+    else if (degraded)
         res.set_header(
             "HX-Trigger",
             R"json({"guardianModalClose":true,"showToast":{"message":"Baseline deleted; fleet fan-out deferred - a store read degraded, reconcile will converge","level":"warning"}})json");

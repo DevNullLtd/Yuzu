@@ -4498,6 +4498,128 @@ TEST_CASE("baseline delete (fragment): the deployed push outcomes carry their fu
     CHECK_FALSE(h.baselines->get_baseline("bl1").has_value());
 }
 
+namespace {
+
+constexpr const char* kDeployBumpFailedToast =
+    R"json({"showToast":{"message":"Baseline deployed, but the policy generation was not raised: agents that were offline are not told until it is raised. See When a deploy or delete does not finish in the Guaranteed State manual.","level":"warning"}})json";
+constexpr const char* kDeleteBumpFailedToast =
+    R"json({"guardianModalClose":true,"showToast":{"message":"Baseline deleted, but the policy generation was not raised: agents that were offline are not told until it is raised. See When a deploy or delete does not finish in the Guaranteed State manual.","level":"warning"}})json";
+
+// The generation row is gone, so the raise a deploy or a delete makes matches nothing.
+void remove_generation_row(Harness& h) {
+    yuzu::server::pg::PgConn conn{PQconnectdb(h.gs_db_pg->dsn().c_str())};
+    REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
+    yuzu::server::pg::PgResult r{PQexec(
+        conn.get(),
+        "DELETE FROM guaranteed_state_store.guardian_meta WHERE key = 'policy_generation'")};
+    REQUIRE(r.ok());
+}
+
+} // namespace
+
+TEST_CASE("baseline deploy (fragment): a failed generation raise is its own warning, whatever the push did",
+          "[pg][guardian_routes][baseline][deploy][generation_bump]") {
+    Harness h;
+    h.seed_guard("g1", "GuardOne");
+    h.seed_baseline("bl1", "BL1", {"g1"});
+    remove_generation_row(h);
+
+    // A push that reached agents and a push that degraded both get the same answer: the raise is
+    // what tells an agent that was offline, so the "reconcile will converge" wording is never used.
+    for (const int pushed : {3, -2, -1}) {
+        INFO("push_result " << pushed);
+        h.push_result = pushed;
+        h.audit_log.clear();
+        auto res = post_form(h, "/fragments/guardian/baseline/bl1/deploy?acknowledge_empty_rule_set=true");
+        REQUIRE(res != nullptr);
+        CHECK(res->status == 200);
+        CHECK(res->get_header_value("HX-Trigger") == kDeployBumpFailedToast);
+        CHECK(res->get_header_value("HX-Trigger").find("reconcile will converge") ==
+              std::string::npos);
+        REQUIRE(h.audit_log.size() == 1);
+        CHECK(h.audit_log[0].result == "degraded");
+        CHECK(h.audit_log[0].detail.find(" generation_bump=failed") != std::string::npos);
+        CHECK(h.baselines->get_baseline("bl1")->lifecycle == kBaselineDeployed);
+    }
+}
+
+TEST_CASE("baseline delete (fragment): a failed generation raise is its own warning, whatever the push did",
+          "[pg][guardian_routes][baseline][delete][generation_bump]") {
+    for (const int pushed : {3, -2, -1}) {
+        INFO("push_result " << pushed);
+        Harness h;
+        h.seed_guard("g1", "GuardOne");
+        h.seed_baseline("bl1", "BL1", {"g1"});
+        REQUIRE(post_form(h, "/fragments/guardian/baseline/bl1/deploy?acknowledge_empty_rule_set=true") !=
+                nullptr);
+        remove_generation_row(h);
+        h.audit_log.clear();
+        h.push_result = pushed;
+        auto res = post_form(h, "/fragments/guardian/baseline/bl1/delete?acknowledge_empty_rule_set=true");
+        REQUIRE(res != nullptr);
+        CHECK(res->status == 200);
+        CHECK(res->get_header_value("HX-Trigger") == kDeleteBumpFailedToast);
+        CHECK(res->get_header_value("HX-Trigger").find("reconcile will converge") ==
+              std::string::npos);
+        REQUIRE(h.audit_log.size() == 1);
+        CHECK(h.audit_log[0].result == "degraded");
+        CHECK(h.audit_log[0].detail.find(" generation_bump=failed") != std::string::npos);
+        CHECK_FALSE(h.baselines->get_baseline("bl1").has_value());
+    }
+}
+
+TEST_CASE("baseline deploy (fragment): a lost connection after the write says the outcome is not confirmed",
+          "[pg][guardian_routes][baseline][deploy][unconfirmed]") {
+    Harness h;
+    h.seed_guard("g1", "GuardOne");
+    h.seed_baseline("bl1", "BL1", {"g1"});
+    yuzu::test::install_baseline_connection_drop(h.bl_db_pg->dsn(), "UPDATE");
+    const auto gen_before = generation(h);
+
+    auto res = post_form(h, "/fragments/guardian/baseline/bl1/deploy?acknowledge_empty_rule_set=true");
+    REQUIRE(res != nullptr);
+    CHECK(res->status == 200);
+    CHECK(res->body ==
+          modal_panel("The outcome of the deploy is not confirmed: the connection was lost after "
+                      "the change was sent. Read the Baseline before repeating."));
+    CHECK(res->get_header_value("HX-Trigger").empty());
+    REQUIRE(h.audit_log.size() == 1);
+    CHECK(h.audit_log[0].action == kDeployVerb);
+    CHECK(h.audit_log[0].result == "failure");
+    CHECK(h.audit_log[0].target_id == "bl1");
+    CHECK(h.audit_log[0].detail == "outcome unconfirmed");
+    CHECK(h.pushes.empty());
+    CHECK(generation(h) == gen_before);
+}
+
+TEST_CASE("baseline delete (fragment): a lost connection after the write says the outcome is not confirmed",
+          "[pg][guardian_routes][baseline][delete][unconfirmed]") {
+    Harness h;
+    h.seed_guard("g1", "GuardOne");
+    h.seed_baseline("bl1", "BL1", {"g1"});
+    REQUIRE(post_form(h, "/fragments/guardian/baseline/bl1/deploy?acknowledge_empty_rule_set=true") !=
+            nullptr);
+    h.audit_log.clear();
+    h.pushes.clear();
+    yuzu::test::install_baseline_connection_drop(h.bl_db_pg->dsn(), "DELETE");
+    const auto gen_before = generation(h);
+
+    auto res = post_form(h, "/fragments/guardian/baseline/bl1/delete?acknowledge_empty_rule_set=true");
+    REQUIRE(res != nullptr);
+    CHECK(res->status == 200);
+    CHECK(res->body ==
+          modal_panel("The outcome of the delete is not confirmed: the connection was lost after "
+                      "the change was sent. Read the Baseline before repeating."));
+    CHECK(res->get_header_value("HX-Trigger").empty());
+    REQUIRE(h.audit_log.size() == 1);
+    CHECK(h.audit_log[0].action == kDeleteVerb);
+    CHECK(h.audit_log[0].result == "failure");
+    CHECK(h.audit_log[0].target_id == "bl1");
+    CHECK(h.audit_log[0].detail == "outcome unconfirmed");
+    CHECK(h.pushes.empty());
+    CHECK(generation(h) == gen_before);
+}
+
 TEST_CASE("baseline delete (fragment): an unknown id is a modal panel and a denied audit row",
           "[pg][guardian_routes][baseline][delete][characterization]") {
     Harness h;
