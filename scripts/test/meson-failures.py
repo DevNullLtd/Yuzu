@@ -13,6 +13,7 @@ Exit: 0 nothing failed; 1 something failed; 2 no readable log.
 import argparse
 import json
 import re
+import shlex
 import sys
 from pathlib import Path
 
@@ -71,7 +72,7 @@ def main(argv):
     doc += [f"  {t['result']:<8} {t['duration']:7.1f}s  {t['name']}" for t in bad]
     for t in bad:
         doc += ["", "=" * 78, f"{t['result']}  {t['name']}  (exit {t['returncode']}, {t['duration']:.1f}s)",
-                "rerun: " + " ".join(t["command"])]
+                f"rerun: meson test -C {shlex.quote(args.builddir)} {shlex.quote(t['name'].split(' - ', 1)[-1])}"]
         for stream in ("stdout", "stderr"):
             if (t.get(stream) or "").strip():
                 doc += [f"--- {stream} ---", *excerpt(t[stream])]

@@ -5,8 +5,8 @@
 
 Meson knows one skip code, 77. Catch2 exits 4 when every selected case skipped, which
 Meson would call a failure, and some cases must not start at all unless asked for (they
-change the host's firewall). So: ENV_VAR unset or empty is a skip that names it (`-`: nothing is needed), Catch2's 4
-is a skip, and every other exit code is passed on unchanged.
+change the host's firewall). So: ENV_VAR unset, empty or 0 is a skip that names it (`-`:
+nothing is needed), Catch2's 4 is a skip, and every other exit code is passed on unchanged.
 """
 import os
 import subprocess
@@ -21,8 +21,8 @@ def main(argv):
         print(__doc__, file=sys.stderr)
         return 2
     need, *cmd = argv
-    if need != "-" and not os.environ.get(need):
-        print(f"SKIP: {need} is not set")
+    if need != "-" and os.environ.get(need, "0") in ("", "0"):
+        print(f"SKIP: {need} is not set, or is 0")
         return MESON_SKIP
     rc = subprocess.run(cmd).returncode
     if rc == CATCH2_ALL_SKIPPED:

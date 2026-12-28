@@ -772,6 +772,24 @@ def main() -> int:
         check(flakes == [("PG Flake",)],
               f"logbase import read the wrong flake report: {flakes}", failures)
 
+    # Recording can be switched off, and an unusable RUNNER_TEMP loses only the cases: the
+    # job-start row must still be written.
+    for off in (True, False):
+        with tempfile.TemporaryDirectory(prefix="yuzu-ci-telemetry-off-") as temp:
+            env = fake_env(Path(temp))
+            if off:
+                env["YUZU_CASE_HISTORY"] = "off"
+            else:
+                env["RUNNER_TEMP"] = str(Path(temp) / "file")
+                Path(env["RUNNER_TEMP"]).touch()
+            env["RUNNER_OS"] = "Linux"
+            args = argparse.Namespace(job_name="Linux gcc-15 debug", triplet="x64-linux")
+            check(telemetry.start(args, env) == 0, f"start failed (off={off})", failures)
+            check("YUZU_TEST_CASE_LOG_DIR" not in env, f"cases still recorded (off={off})", failures)
+            with closing(sqlite3.connect(telemetry.telemetry_db_path(env))) as conn:
+                check(conn.execute("SELECT COUNT(*) FROM ci_runs").fetchone() == (1,),
+                      f"job-start row lost (off={off})", failures)
+
     if failures:
         for failure in failures:
             print(f"FAIL: {failure}")

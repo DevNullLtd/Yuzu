@@ -22,7 +22,7 @@ namespace yuzu::test {
         const bool last = comma == std::string_view::npos;
         std::string_view token = column.substr(0, comma);
         if (token == sc::kMoreReasons)
-            return last;
+            return last && named == sc::CoverageTally::kMaxTallyReasons + 1; // only when the list is full
         if (const auto star = token.find('*'); star != std::string_view::npos) {
             const auto count = token.substr(star + 1);
             // a count is written only from 2 up

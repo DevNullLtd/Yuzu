@@ -126,15 +126,23 @@ TEST_CASE("cert coverage: merging two tallies keeps first-met order and adds cou
     CHECK(c.state() == CoverageState::inaccessible);
 }
 
-TEST_CASE("cert coverage: the reasons column checker accepts what a tally writes and nothing else", "[cert][coverage]") {
+TEST_CASE("cert coverage: the reasons column checker accepts what a tally writes and no other shape", "[cert][coverage]") {
     using yuzu::test::is_reasons_column;
     CoverageTally tally;
     CHECK(is_reasons_column(tally.reasons()));
-    for (const char* ok : {"-", "absent", "link_not_followed*2", "profile_hive_not_loaded*3,absent", "absent,more_reasons"}) {
+    // One reason after another, past the point where the list is cut.
+    for (std::size_t i = 0; i < CoverageTally::kMaxTallyReasons + 2; ++i) {
+        tally.add(CoverageState::partial, *yuzu::shared::cert::reason_from(yuzu::shared::cert::kReasons[i]),
+                  static_cast<std::uint32_t>(1 + i % 2));
+        INFO(tally.reasons());
+        CHECK(is_reasons_column(tally.reasons()));
+    }
+    CHECK(tally.reasons().ends_with(yuzu::shared::cert::kMoreReasons));
+    for (const char* ok : {"-", "absent", "link_not_followed*2", "profile_hive_not_loaded*3,absent"}) {
         INFO(ok);
         CHECK(is_reasons_column(ok));
     }
-    for (const char* bad : {"", "because", "more_reasons,absent", "absent,", ",absent", "absent*", "absent*1", "absent*02",
+    for (const char* bad : {"", "because", "more_reasons", "absent,more_reasons", "more_reasons,absent", "absent,", ",absent", "absent*", "absent*1", "absent*02",
                             "absent*2x", "absent*2*2", "absent -", "-,absent",
                             "absent,absent,absent,absent,absent,absent,absent,absent,absent"}) {
         INFO(bad);

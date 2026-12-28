@@ -76,7 +76,7 @@ WEIGHT_HINTS: per-module wall time in seconds, as a shard runs it (cover
   shards drift apart: run the shards, or every unit in one run with
   `python3 scripts/test_gateway.py gateway eunit --shard 1/1` (cover off,
   one report per module; a plain `rebar3 eunit` runs WITH cover and would
-  give skewed weights), read `_build/test/eunit/TEST-*.xml` (skip each
+  give skewed weights), read `TEST-*.xml` in the "native reports" directory it prints (skip each
   shard's `TEST-gateway_eunit_prelude_before_*.xml`: that is the prelude,
   not a module), and list the
   modules over 2s (the wrapper prints each shard's module list and weight

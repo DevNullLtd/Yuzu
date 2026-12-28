@@ -898,6 +898,7 @@ Each runner agent owns a durable database outside its checkout:
 
 - Big Tam: `/srv/ci/work-N/_tool/yuzu-test-runs/yuzu-bigtam-linux-N/test-runs.db`
 - Wee Tam: `D:\ci\test-runs\yuzu-weetam-windows-N\test-runs.db`
+- BigMags: `/opt/ci/tool_cache/yuzu-test-runs/yuzu-bigmags-macos-N/test-runs.db`
 
 `ci.yml` initializes and finalizes the current runner's row automatically.
 Schema v4 keeps GitHub rerun attempts distinct and records the job result and
@@ -912,6 +913,9 @@ YUZU_TEST_DB=/path/to/runner/test-runs.db \
   bash scripts/test/test-db-query.sh ci-suite-stats --since 30d
 YUZU_TEST_DB=/path/to/runner/test-runs.db \
   bash scripts/test/test-db-query.sh ci-flakes --since 30d
+# One --db per runner database: jobs, entries and cases that stopped running, and failed cases.
+bash scripts/test/test-db-query.sh ci-missing --db A.db --db B.db
+bash scripts/test/test-db-query.sh ci-case-failures --since 7d --db A.db --db B.db
 ```
 
 Provision or repair all runner DBs with

@@ -1085,6 +1085,23 @@ remove_ks_secrets() {
 }
 
 # ── Cleanup on exit ──────────────────────────────────────────────────
+# The generated keys go from the Common Test reports, which outlive the work directory.
+drop_ct_keys() {
+    [[ -n "${CT_LOG_DIR:-}" && -d "$CT_LOG_DIR" ]] || return 0
+    python3 -I -c 'import runpy, sys; runpy.run_path(sys.argv[1])["drop_private_keys"](sys.argv[2])' \
+        "$SCRIPT_DIR/gateway_test_artifacts.py" "$CT_LOG_DIR" || true
+}
+
+# Common Test's cases, for CI's case history. $1: True when the run was stopped half way.
+CT_CASES_DUE=no
+write_ct_cases() {
+    [[ "$CT_CASES_DUE" == "yes" ]] || return 0
+    CT_CASES_DUE=no
+    python3 -I -c 'import runpy, sys; runpy.run_path(sys.argv[1])["write_case_log"](sys.argv[2], "ct", "gateway real server ct", sys.argv[3] == "True")' \
+        "$SCRIPT_DIR/gateway_test_artifacts.py" "$CT_LOG_DIR" "$1" \
+        || echo "::warning::case history: the cases of 'gateway real server ct' were not recorded"
+}
+
 cleanup() {
     local rc=$?
     # Only the script's own shell tears down. A child forked for a launch (`( ... exec cmd ) &`)
@@ -1099,6 +1116,8 @@ cleanup() {
     # A second signal must not cut the teardown short (it would skip the KILL stage and the
     # DROP DATABASE): ignore them from here, the exit is already under way (#7538 G8-N20).
     trap '' TERM INT HUP
+    write_ct_cases True
+    drop_ct_keys
     log "Tearing down..."
     if $REUSE_STACK; then
         log "  Reuse mode — leaving Phase 4 server/gateway/agent processes running."
@@ -2474,6 +2493,7 @@ if $RUN_GATEWAY_CT; then
         )
     fi
     TESTS=$((TESTS + 1))
+    CT_CASES_DUE=yes
     if (cd "$GATEWAY_DIR" && env "${CT_ENV[@]}" rebar3 as test ct \
             --dir apps/yuzu_gw/integration_test \
             --suite "$CT_SUITES" \
@@ -2488,6 +2508,7 @@ if $RUN_GATEWAY_CT; then
         python3 -I -c 'import runpy, sys; print(runpy.run_path(sys.argv[1])["ct_failure_details"](sys.argv[2]))' \
             "$SCRIPT_DIR/gateway_test_artifacts.py" "$CT_LOG_DIR" || true
     fi
+    write_ct_cases False  # cleanup() takes the generated keys out of the reports
 fi
 
 # ══════════════════════════════════════════════════════════════════════

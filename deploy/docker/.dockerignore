@@ -7,6 +7,7 @@ docs/
 tests/
 vcpkg_installed/
 gateway/_build/
+gateway/_build_*/
 gateway/erl_crash.dump
 *.exe
 *.dll

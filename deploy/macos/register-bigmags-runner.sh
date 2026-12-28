@@ -61,8 +61,7 @@ echo "Downloading ${tarball}…"
 sudo -u "$CI_USER" bash -c "cd '$rdir' && curl -fSL --retry 10 --retry-all-errors -o '$tarball' '$url' && tar xzf '$tarball' && rm -f '$tarball'"
 
 # --- per-agent env / path (read by the runner at job start) ------------------
-# RUNNER_TOOL_CACHE: shared vcpkg binary-cache root (also the telemetry root once
-#   Phase 4 wires ci-telemetry into the macos job — not yet live).
+# RUNNER_TOOL_CACHE: shared vcpkg binary-cache root and telemetry-DB root.
 # YUZU_BUILD_JOBS: per-agent build parallelism — tune against 24 GiB pressure;
 #   drop to 4 if two concurrent cold builds swap.
 # HOMEBREW_NO_AUTO_UPDATE: the "Install dependencies" step runs `brew` as yuzuci;

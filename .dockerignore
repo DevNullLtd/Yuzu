@@ -37,6 +37,7 @@ node_modules/
 
 # Gateway build artifacts
 gateway/_build/
+gateway/_build_*/
 gateway/.deps_cache/
 gateway/ebin/
 gateway/erl_crash.dump

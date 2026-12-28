@@ -1,6 +1,6 @@
 """Native reports of a Meson gateway test run, and the text Common Test hides.
 
-Used by scripts/test_gateway.py. Three jobs:
+Used by scripts/test_gateway.py and scripts/integration-test.sh. Four jobs:
 
   * `fresh_report_dir`: one directory per Meson entry under meson-logs/, so the
     Common Test HTML tree and the EUnit surefire XML of a run are kept locally
@@ -10,6 +10,9 @@ Used by scripts/test_gateway.py. Three jobs:
     failed case this returns that page as plain text.
   * `write_case_log`: every EUnit and Common Test case, in the format CI's case
     history imports (scripts/test/ci_case_history.py).
+  * `drop_private_keys`: suites write generated private keys into Common Test's
+    priv_dir, which lies inside the report tree that is kept. The scale suite
+    keeps its results and node logs there too, so only key files go.
 
 Diagnostics only: nothing here may change a run's verdict.
 """
@@ -17,6 +20,7 @@ import html
 import os
 import re
 import shutil
+import sys
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
@@ -32,6 +36,18 @@ def fresh_report_dir(log_dir, label):
     shutil.rmtree(path, ignore_errors=True)
     path.mkdir(parents=True, exist_ok=True)
     return path.resolve()
+
+
+def drop_private_keys(report_dir):
+    """Delete each PEM private key in a Common Test priv_dir (always named log_private)."""
+    for private in Path(report_dir).rglob("log_private"):
+        for path in sorted(private.rglob("*")):
+            try:
+                if (path.is_file() and not path.is_symlink() and path.stat().st_size < 1 << 20
+                        and b"PRIVATE KEY-----" in path.read_bytes()):
+                    path.unlink()
+            except OSError as exc:
+                print(f"[gateway_test_artifacts] private key check failed: {path}: {exc}", file=sys.stderr)
 
 
 def _failed_cases(suite_log):
@@ -88,37 +104,52 @@ def _eunit_cases(report_dir):
         try:
             root = ET.parse(path).getroot()
         except ET.ParseError:
+            yield f"(unreadable report {path.name})", "incomplete", 0.0
             continue
         for case in root.iter("testcase"):
             # "mod:53 -limits_test_/0-fun-18- (text)": the line and the fun's number change
             # with unrelated edits, so neither is part of the name.
             name = re.sub(r"^(\w+):\d+ ", r"\1 ", " ".join(case.get("name", "").split()))
             name = re.sub(r"-(\w+)/(\d+)-fun-\d+-", r"\1", name)
+            # EUnit has no skip of its own: surefire's <skipped> is a cancelled test (it timed
+            # out, or its setup failed), and such a run fails.
             status = ("failure" if case.find("failure") is not None or case.find("error") is not None
-                      else "skipped" if case.find("skipped") is not None else "success")
+                      else "incomplete" if case.find("skipped") is not None else "success")
             yield name, status, float(case.get("time") or 0)
 
 
 def _ct_cases(report_dir):
     for path in sorted(Path(report_dir).glob("ct_run.*/*.logs/run.*/suite.log")):
-        name = result = None
-        for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        name = result = value_was = None
+        # The extra "=case" flushes the last case.
+        for line in [*path.read_text(encoding="utf-8", errors="replace").splitlines(), "=case"]:
             key, _, value = line.partition(" ")
             value = value.strip()
             if key == "=case":
+                # No "=elapsed": it was cut off, lacks what its suite requires, or never ran because its group's or suite's init or
+                # an earlier case of its sequence failed, and that has a failed row of its own.
+                if name:
+                    yield name, result or "incomplete", 0.0
                 name, result = value, None
             elif key == "=result":
-                result = ("success" if value.startswith("ok") else "skipped" if "skipped" in value[:12]
-                          else "failure")
+                value_was = value
+                result = ("success" if value.startswith("ok") else "failure"
+                          if value.startswith(("failed", "auto_skipped: {require_failed")) else "skipped")
             elif key == "=elapsed" and name and result:
+                secs = float(value.rstrip("s") or 0)
+                if value_was.startswith("auto_skipped"):
+                    result = "failure"  # it did start: its init_per_testcase crashed or timed out
+                elif value_was.startswith("failed: timeout"):
+                    secs /= 1000  # Common Test prints a timetrap's milliseconds as seconds
                 # init_per_suite and friends are not cases, unless one is what went wrong.
                 if result != "success" or not re.search(r":(init|end)_per_\w+$", name):
-                    yield name, result, float(value.rstrip("s") or 0)
+                    yield name, result, secs
                 name = None
 
 
-def write_case_log(report_dir, suite, entry):
-    """Write this run's cases into $YUZU_TEST_CASE_LOG_DIR; a no-op when it is unset."""
+def write_case_log(report_dir, suite, entry, cut_short=False):
+    """Write this run's cases into $YUZU_TEST_CASE_LOG_DIR; a no-op when it is unset. `cut_short`:
+    the run was killed or EUnit cancelled tests, some of which no report names."""
     out_dir = os.environ.get("YUZU_TEST_CASE_LOG_DIR")
     if not out_dir or suite not in ("eunit", "ct"):
         return
@@ -127,5 +158,7 @@ def write_case_log(report_dir, suite, entry):
     lines = [f"#yuzu-cases\t1\tgateway_{suite}\t\t{esc(entry)}"]
     for name, status, secs in (_eunit_cases if suite == "eunit" else _ct_cases)(report_dir):
         lines.append(f"E\t{status}\t{round(secs * 1000)}\t{esc(name)}")
+    if cut_short:
+        lines.append("E\tincomplete\t0\t(run cut short: some tests have no result)")
     slug = re.sub(r"[^a-zA-Z0-9_-]+", "_", entry)
     (Path(out_dir) / f"{slug}-{os.getpid()}.tsv").write_text("\n".join(lines) + "\n", encoding="utf-8")

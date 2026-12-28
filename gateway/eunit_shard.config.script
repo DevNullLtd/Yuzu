@@ -47,8 +47,9 @@ Shared = case file:consult(filename:join(filename:dirname(SCRIPT), "rebar.config
 %% Meson) instead of the one _build/test/eunit every shard would share.
 Base = case os:getenv("YUZU_GW_EUNIT_REPORT_DIR", "") of
            "" -> Shared;
-           Dir -> lists:keystore(eunit_opts, 1, Shared,
-                                 {eunit_opts, [verbose, {report, {eunit_surefire, [{dir, Dir}]}}]})
+           Dir -> Opts = lists:keystore(report, 1, proplists:get_value(eunit_opts, Shared, []),
+                                        {report, {eunit_surefire, [{dir, Dir}]}}),
+                  lists:keystore(eunit_opts, 1, Shared, {eunit_opts, Opts})
        end,
 Mods = [list_to_atom(M)
         || M <- string:lexemes(os:getenv("YUZU_GW_EUNIT_SHARD_MODULES", ""), ",")],

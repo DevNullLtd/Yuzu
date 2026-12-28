@@ -1199,6 +1199,7 @@ jobs:
         continue-on-error: true
         env:
           YUZU_TEST_DB: ${{ needs.preflight-gate.outputs.trusted_execution == 'true' && format('{0}/yuzu-trusted-fork-test-runs-{1}.db', runner.temp, github.run_id) || format('{0}/yuzu-test-runs/{1}/test-runs.db', runner.tool_cache, runner.name) }}
+          YUZU_CASE_HISTORY: ${{ vars.YUZU_CASE_HISTORY }}  # "off" stops the per-case recording
         run: >-
           python3 scripts/ci/ci-telemetry.py start
           --job-name "Linux ${{ matrix.compiler }} ${{ matrix.build_type }}"
@@ -1536,17 +1537,14 @@ jobs:
           echo "PGCONNECT_TIMEOUT=30" >> "$GITHUB_ENV"
           echo "PGCONNECT_TIMEOUT=30 appended to GITHUB_ENV for the later steps"
 
-      # Verified NOT to select the #3443 Phase 2 'server pg smoke' entry in the
-      # NON-PG half: its --suite list omits server-pg-smoke, and the by-name
-      # line matches none of its six names against it — meson's positional
-      # test-name matching is an EXACT match (fnmatch with no glob characters
-      # in a literal name, mtest.py's tests_from_args), not a substring one.
-      # The pg half (below, in the same step) selects it by name on smoke legs.
       # Every registered entry must be selected below or excluded here with a reason: the
       # next step picks its server entries by name, so a new one in no selected suite would
       # otherwise never run and nothing would say so. The lists repeat that step's selection;
       # scripts/ci/test_runner_health_check.py fails if the two differ. server-pg and 'server
       # pg smoke' are each run by one pg_mode only; here they count as selected on every leg.
+      # server-live is out because its entries only skip without YUZU_LIVE_TESTS: they start real
+      # stacks and can use sudo. Later steps of this job run the same scripts, except
+      # enrollment_import_relative_config. It stays out until an owner gives those entries a runner.
       - name: Check that every registered test is selected or excluded
         run: >-
           python3 scripts/ci/assert-suite-cover.py
@@ -1567,6 +1565,12 @@ jobs:
           --exclude-suite server-live
           --exclude-test "drogon build canary=a link check here, see server/core/meson.build"
 
+      # Verified NOT to select the #3443 Phase 2 'server pg smoke' entry in the
+      # NON-PG half: its --suite list omits server-pg-smoke, and the by-name
+      # line matches none of its names against it — meson's positional
+      # test-name matching is an EXACT match (fnmatch with no glob characters
+      # in a literal name, mtest.py's tests_from_args), not a substring one.
+      # The pg half (below, in the same step) selects it by name on smoke legs.
       - name: Test (non-pg + pg halves, concurrent)
         # ═══ CONCURRENCY (this step's shape) ═══
         # Until this change the Linux leg ran three steps back to back:
@@ -1651,8 +1655,8 @@ jobs:
         # ═══ NON-PG half: history (carried over from 'Test (non-pg suites)') ═══
         # Split into 2 invocations, cheap-first (fail-fast — bash -e aborts
         # the remaining lines on the first non-zero exit): the cheap suites
-        # (agent/docs/proto/echo/gateway/platform) run first, then the 6
-        # non-pg server entries by name (4 shards — #3443 Windows
+        # (agent/docs/proto/echo/gateway/platform) run first, then the
+        # non-pg server entries by name (at first 4 shards — #3443 Windows
         # restructuring added shard C, a later measured-by-time follow-up
         # added shard D, carved from B's [body_cap] tests — + the mcp bridge
         # teardown budget test + the pg shard partition invariant, #3443
@@ -2739,6 +2743,7 @@ jobs:
           # Keep the workflow path identical to Start-PinnedRunner.ps1 even
           # before the next safe runner restart propagates its process env.
           YUZU_TEST_DB: ${{ needs.preflight-gate.outputs.trusted_execution == 'true' && format('{0}/yuzu-trusted-fork-test-runs-{1}.db', runner.temp, github.run_id) || format('D:\\ci\\test-runs\\{0}\\test-runs.db', runner.name) }}
+          YUZU_CASE_HISTORY: ${{ vars.YUZU_CASE_HISTORY }}  # "off" stops the per-case recording
         run: >-
           python scripts/ci/ci-telemetry.py start
           --job-name "Windows MSVC ${{ matrix.build_type }}"
@@ -3268,6 +3273,7 @@ jobs:
         continue-on-error: true
         env:
           YUZU_TEST_DB: ${{ needs.preflight-gate.outputs.trusted_execution == 'true' && format('{0}/yuzu-trusted-fork-test-runs-{1}.db', runner.temp, github.run_id) || format('{0}/yuzu-test-runs/{1}/test-runs.db', runner.tool_cache, runner.name) }}
+          YUZU_CASE_HISTORY: ${{ vars.YUZU_CASE_HISTORY }}  # "off" stops the per-case recording
         run: >-
           python3 scripts/ci/ci-telemetry.py start
           --job-name "macOS ${{ matrix.build_type }}"

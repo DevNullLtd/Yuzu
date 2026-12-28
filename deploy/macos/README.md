@@ -99,6 +99,9 @@ brew install ninja ccache pipx autoconf automake libtool pkg-config
 # the yuzuci runner user (a staff member) inherits access to the warm binary cache.
 sudo mkdir -p /opt/ci && sudo chown "$(whoami):staff" /opt/ci && chmod 2775 /opt/ci
 mkdir -p /opt/ci/{tool_cache,ccache,src} /opt/ci/tool_cache/yuzu-vcpkg-binary-cache-macos
+# mkdir drops the group write bit; without it the runner cannot create its telemetry database.
+chmod 2775 /opt/ci/tool_cache /opt/ci/tool_cache/yuzu-vcpkg-binary-cache-macos
+sudo -u yuzuci test -w /opt/ci/tool_cache || echo "yuzuci cannot write /opt/ci/tool_cache"   # once yuzuci exists
 
 # Commit-tracked bootstrapping fetcher (see below) — install it for cache warming.
 install -m 755 "$(git -C /opt/ci/src/Yuzu rev-parse --show-toplevel)/deploy/macos/vcpkg-fetch.sh" /opt/ci/vcpkg-fetch.sh

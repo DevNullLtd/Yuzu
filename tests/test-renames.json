@@ -1,5 +1,5 @@
 {
-  "_comment": "Test names that changed, so CI history follows them (scripts/test/ci_case_history.py). entries: old Meson entry name -> new. cases: binary -> {old case name -> new}. retired_entries: name -> why it no longer runs. Moving a case to another shard needs no line here.",
+  "_comment": "Test names that changed, so CI history follows them (scripts/test/ci_case_history.py). entries: old Meson entry name -> new. jobs, binaries: the same for CI job names and test programs. cases: binary -> {old case name -> new}. retired_entries: name -> why it no longer runs. Moving a case to another shard needs no line here.",
   "entries": {
     "component_inventory definition columns": "components definition columns",
     "component_inventory windows host walk": "components windows host walk",

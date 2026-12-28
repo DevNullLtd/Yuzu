@@ -127,7 +127,9 @@ def compute_coverage(tests, selected_suites, excluded_suites,
                          f"--suite {sorted(selected_suites)!r} nor "
                          f"--exclude-suite {sorted(excluded_suites)!r} "
                          f"(nor by --test/--exclude-test): "
-                         f"{sample!r}" + (" ..." if len(missing) > 5 else ""))
+                         f"{sample!r}" + (" ..." if len(missing) > 5 else "")
+                         + ". Add each to this workflow's test step and repeat it here with "
+                         "--test, or add --exclude-test NAME=REASON")
 
     stats = {"selected": len(selected_names), "excluded": len(excluded_names),
               "total": len(tests)}

@@ -111,13 +111,18 @@ def export_windows_temp(env: dict[str, str]) -> None:
 
 def export_case_log_dir(env: dict[str, str]) -> None:
     """Have this job's tests log each case (tests/unit/test_case_log_listener.cpp). Below
-    RUNNER_TEMP, which the runner empties per job, so no earlier job's files are imported."""
+    RUNNER_TEMP, which the runner empties per job, so no earlier job's files are imported.
+    The repository variable YUZU_CASE_HISTORY=off (ci.yml passes it) stops the recording."""
     runner_temp = env.get("RUNNER_TEMP")
-    if not runner_temp:
+    if not runner_temp or env.get("YUZU_CASE_HISTORY", "").lower() == "off":
         return
     path = Path(runner_temp) / (
         f"yuzu-test-cases-{env.get('GITHUB_RUN_ID', '0')}-{env.get('GITHUB_RUN_ATTEMPT', '1')}")
-    path.mkdir(parents=True, exist_ok=True)
+    try:
+        path.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        warning(f"test cases will not be recorded: {exc}")
+        return
     env["YUZU_TEST_CASE_LOG_DIR"] = str(path)
     append_github_env(env, "YUZU_TEST_CASE_LOG_DIR", str(path))
 

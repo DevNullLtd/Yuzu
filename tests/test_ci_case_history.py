@@ -1,12 +1,17 @@
 #!/usr/bin/env python3
 """Tests for scripts/test/ci_case_history.py: the per-case CI history."""
+import contextlib
+import io
 import json
 import os
+import signal
 import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
+import unittest.mock
 from contextlib import closing
 from pathlib import Path
 
@@ -41,18 +46,22 @@ class Database(unittest.TestCase):
         conn = sqlite3.connect(self.dir / name, isolation_level=None)
         self.addCleanup(conn.close)
         conn.executescript(
-            "CREATE TABLE ci_runs (workflow_id, run_id, run_attempt, job_name, branch, event_name, started_at);"
-            "CREATE TABLE ci_test_suites (workflow_id, run_id, run_attempt, job_name, suite_name);")
+            "CREATE TABLE ci_runs (workflow_id, run_id, run_attempt, job_name, branch, event_name, started_at,"
+            " conclusion);"
+            "CREATE TABLE schema_meta (store TEXT PRIMARY KEY, version, upgraded_at);"
+            "CREATE TABLE ci_test_suites (workflow_id, run_id, run_attempt, job_name, suite_name, status);")
         return conn
 
-    def job(self, when, cases, entries=(), branch="dev", event="push", db=None, name=JOB):
+    def job(self, when, cases, entries=(), branch="dev", event="push", db=None, name=JOB, conclusion="success",
+            record=True):
         db = db or self.db
         self.run_id += 1
         key = ("ci.yml", self.run_id, 1, name)
-        db.execute("INSERT INTO ci_runs VALUES (?,?,?,?,?,?,?)", (*key, branch, event, when))
-        db.executemany("INSERT INTO ci_test_suites VALUES (?,?,?,?,?)", [(*key, e) for e in entries])
+        db.execute("INSERT INTO ci_runs VALUES (?,?,?,?,?,?,?,?)", (*key, branch, event, when, conclusion))
+        db.executemany("INSERT INTO ci_test_suites VALUES (?,?,?,?,?,?)", [(*key, e, "success") for e in entries])
         rows = {(entry, "bin", case): [status, 5, 1] for entry, case, status in cases}
-        self.assertTrue(cch.record(db, key, rows, when))
+        if record:
+            self.assertTrue(cch.record(db, key, rows, when))
         return key, rows
 
     def missing(self, renames=None, dbs=None):
@@ -63,20 +72,32 @@ class Parsing(unittest.TestCase):
     def test_results_escapes_and_exe_suffix(self):
         got = cch.parse_log(log("S\ta\\tb\\\\n", "E\tsuccess\t12\ta\\tb\\\\n", binary="yuzu_agent_tests.exe",
                                 filters=("[b]", "~[c]")))
-        self.assertEqual(got, ("yuzu_agent_tests", ("[b]", "~[c]"), None, [("a\tb\\n", "success", 12)]))
+        self.assertEqual(got, ("yuzu_agent_tests", ("[b]", "~[c]"), None, [("a\tb\\n", "success", 12)], 0))
 
     def test_a_start_without_an_end_names_the_case_that_was_running(self):
-        *_, cases = cch.parse_log(log("S\tone", "E\tsuccess\t1\tone", "S\thung"))
+        *_, cases, _ = cch.parse_log(log("S\tone", "E\tsuccess\t1\tone", "S\thung"))
         self.assertEqual(cases, [("one", "success", 1), ("hung", cch.INCOMPLETE, 0)])
 
     def test_a_line_cut_short_by_a_kill_is_dropped(self):
-        *_, cases = cch.parse_log(log("S\tone") + "E\tsucc")
+        *_, cases, _ = cch.parse_log(log("S\tone") + "E\tsucc")
         self.assertEqual(cases, [("one", cch.INCOMPLETE, 0)])
 
     def test_other_files_are_refused(self):
-        for text in ("", "hello\n", log("Z\t1"), log("E\tmaybe\t1\tx")):
+        for text in ("", "hello\n", "#yuzu-cases\t2\tb\t\n"):
             with self.subTest(text=text), self.assertRaises(ValueError):
                 cch.parse_log(text)
+
+    def test_a_damaged_line_loses_only_itself(self):
+        for bad in ("Z\t1", "E\tmaybe\t1\tx", "E\tsuccess\t-1\tx", "E\tsuccess\t9999999999999\tx",
+                    "E\tsuccess\t1", "S", "\0\0\0",
+                    "S\tfooE\tsuccess\t5\tfoo", "E\tsuccess\t5\tfooS\tbar"):   # two lines joined
+            with self.subTest(bad=bad):
+                *_, cases, damaged = cch.parse_log(log("S\ta", "E\tsuccess\t1\ta", bad, "S\tb", "E\tfailure\t2\tb"))
+                self.assertEqual((cases, damaged), ([("a", "success", 1), ("b", "failure", 2)], 1))
+
+    def test_a_case_whose_end_was_damaged_is_not_called_killed(self):
+        *_, cases, damaged = cch.parse_log(log("S\ta", "E\tsucce\t1\ta", "S\tb", "E\tsuccess\t1\tb"))
+        self.assertEqual((cases, damaged), ([("b", "success", 1)], 1))
 
     def test_entry_is_found_from_binary_and_filters(self):
         self.assertEqual(cch.entry_index(TESTS), {
@@ -92,10 +113,74 @@ class Parsing(unittest.TestCase):
             (d / "2.tsv").write_text(log("S\tx", "E\tsuccess\t20\tx"))  # flake-retry's second run
             (d / "3.tsv").write_text(log("E\tfailure\t1\tx", filters=("just this case",)))
             (d / "4.tsv").write_text("junk")
-            warned = []
-            rows, unmatched = cch.collect(d, cch.entry_index(TESTS), warned.append)
-        self.assertEqual(rows, {("agent shard B", "yuzu_agent_tests", "x"): ["failure", 30, 2]})
-        self.assertEqual((unmatched, len(warned)), (1, 1))
+            (d / "5.tsv").write_text(log("S\ty", "E\tsuccess\t1\ty", "junk"))
+            (d / "6.tsv").mkdir()
+            got = cch.collect(d, cch.entry_index(TESTS))
+        self.assertEqual(got.rows, {("agent shard B", "yuzu_agent_tests", "x"): ["failure", 30, 2],
+                                    ("agent shard B", "yuzu_agent_tests", "y"): ["success", 1, 1]})
+        self.assertEqual((got.unmatched, got.entries, len(got.problems)), (1, {"agent shard B"}, 3))
+
+    def test_the_worst_result_wins_in_either_order(self):
+        # A name that both ran and skipped (two EUnit cases can share one) did run.
+        for order, want in ((("success", "failure"), "failure"), (("failure", "success"), "failure"),
+                            (("success", "skipped"), "success"), (("skipped", "success"), "success"),
+                            (("skipped", "failure"), "failure")):
+            with tempfile.TemporaryDirectory(prefix="yuzu_test_") as d:
+                for i, status in enumerate(order):
+                    Path(d, f"{i}.tsv").write_text(log("S\tx", f"E\t{status}\t1\tx"))
+                (row,) = cch.collect(Path(d), cch.entry_index(TESTS)).rows.values()
+            self.assertEqual(row[0], want)
+
+
+FIXTURE = os.environ.get("YUZU_CASE_LOG_FIXTURE")
+
+
+@unittest.skipUnless(FIXTURE, "Meson passes the fixture program")
+class RealListener(unittest.TestCase):
+    """The parser against what tests/unit/test_case_log_listener.cpp really writes."""
+
+    def run_fixture(self, *filters, **env):
+        with tempfile.TemporaryDirectory(prefix="yuzu_test_") as d:
+            rc = subprocess.run([FIXTURE, *filters, "--order", "decl"], capture_output=True,
+                                env={**os.environ, "YUZU_TEST_CASE_LOG_DIR": d, **env}).returncode
+            (made,) = Path(d).iterdir()
+            return rc, cch.parse_log(made.read_text(encoding="utf-8"))
+
+    def test_results_names_and_filters(self):
+        _, (binary, filters, entry, cases, damaged) = self.run_fixture("[plain],[odd]", "~[none]")
+        self.assertEqual((binary, filters, entry, damaged),
+                         ("yuzu_case_log_fixture", ("[plain],[odd]", "~[none]"), None, 0))
+        self.assertEqual([c[:2] for c in cases], [
+            ("passes", "success"), ("fails", "failure"), ("skips", "skipped"), ("tab\there \\n \\", "success")])
+
+    def test_skipped_means_that_no_part_of_the_case_ran(self):
+        _, (*_, cases, _) = self.run_fixture("[parts]")
+        self.assertEqual([c[:2] for c in cases], [
+            ("first section skips", "success"), ("last section skips", "success"), ("one value skips", "success"),
+            ("one section fails, one skips", "failure"), ("set-up, then skips", "skipped"),
+            ("set-up, then every section skips", "skipped")])
+
+    @unittest.skipIf(os.name == "nt", "POSIX")
+    def test_a_killed_process_names_its_case(self):
+        rc, (*_, cases, damaged) = self.run_fixture("[killed]")
+        self.assertEqual((rc, cases, damaged), (-signal.SIGKILL, [("is killed", cch.INCOMPLETE, 0)], 0))
+
+    @unittest.skipIf(os.name == "nt", "POSIX")
+    def test_a_terminated_process_reports_a_failure(self):
+        # Catch2's own handler allocates, which TSan would report and stop at.
+        tsan = os.environ.get("TSAN_OPTIONS", "") + ":report_signal_unsafe=0"
+        _, (*_, cases, _) = self.run_fixture("[terminated]", TSAN_OPTIONS=tsan)
+        self.assertEqual([c[:2] for c in cases], [("is terminated", "failure")])
+
+    @unittest.skipIf(os.name == "nt", "POSIX")
+    def test_programs_a_test_starts_do_not_hold_the_log(self):
+        _, (*_, cases, _) = self.run_fixture("[inherit]")
+        self.assertEqual([c[:2] for c in cases], [("starts a program", "success")])
+
+    @unittest.skipIf(os.name == "nt", "POSIX")
+    def test_a_forked_child_records_nothing(self):
+        _, (*_, cases, damaged) = self.run_fixture("[forks]")
+        self.assertEqual(([c[:2] for c in cases], damaged), ([("forks", "success")], 0))
 
 
 class Recording(Database):
@@ -124,44 +209,232 @@ class Missing(Database):
     def test_a_case_that_stops_is_reported_but_a_move_is_not(self):
         self.job(T0, [("A", "gone", "success"), ("A", "moved", "success")])
         self.job(T0 + 5 * DAY, [("B", "moved", "success")])
-        self.assertEqual(self.missing()[1], [(JOB, "A", "bin", "gone", T0)])
+        self.assertEqual(self.missing().cases, [(JOB, "A", "bin", "gone", T0)])
 
     def test_renames_and_retirements_are_not_missing(self):
         self.job(T0, [("A", "old", "success")], entries=["e0", "dead", "lost"])
         self.job(T0 + 5 * DAY, [("A", "new", "success")], entries=["e2"])
-        entries, cases = self.missing({"entries": {"e0": "e1", "e1": "e2"}, "cases": {"bin": {"old": "new"}},
-                                       "retired_entries": {"dead": "why"}})
-        self.assertEqual((entries, cases), ([(JOB, "lost", T0)], []))
+        got = self.missing({"entries": {"e0": "e1", "e1": "e2"}, "cases": {"bin": {"old": "new"}},
+                            "retired_entries": {"dead": "why"}})
+        self.assertEqual((got.entries, got.cases), ([(JOB, "lost", T0)], []))
+
+    def test_a_retired_entry_takes_its_cases_along(self):
+        self.job(T0, [("dead", "c", "success")], entries=["dead"])
+        self.job(T0 + 5 * DAY, [("A", "x", "success")], entries=["A"])
+        self.assertTrue(self.missing().cases)
+        got = self.missing({"retired_entries": {"dead": "why"}})
+        self.assertFalse(got)
+        self.assertEqual([c[3] for c in got.retired], ["c"])  # still shown
+
+    def test_what_only_skips_has_stopped(self):
+        self.job(T0, [("A", "c", "success"), ("A", "never", "skipped")], entries=["A", "B"])
+        key, _ = self.job(T0 + 5 * DAY, [("A", "c", "skipped"), ("A", "x", "success"), ("A", "never", "skipped")],
+                          entries=["A"])
+        self.db.execute("INSERT INTO ci_test_suites VALUES (?,?,?,?,'B','skipped')", key)
+        got = self.missing()
+        self.assertEqual((got.entries, [c[3] for c in got.cases]), ([(JOB, "B", T0)], ["c"]))
+
+    def test_a_renamed_binary_keeps_its_cases(self):
+        self.job(T0, [("A", "c", "success")], entries=["A"])
+        self.job(T0 + 5 * DAY, [], entries=["A"], record=False)
+        cch.record(self.db, ("ci.yml", self.run_id, 1, JOB), {("A", "bin2", "c"): ["success", 1, 1]}, T0 + 5 * DAY)
+        self.assertTrue(self.missing().cases)
+        self.assertFalse(self.missing({"binaries": {"bin": "bin2"}}))
+
+    def test_a_job_that_stopped_is_reported_and_a_renamed_one_is_not(self):
+        self.job(T0, [("A", "a", "success"), ("A", "b", "success")], entries=["A"], name="Linux gcc-15")
+        self.job(T0 + 5 * DAY, [("A", "a", "success")], entries=["A"], name="Linux gcc-16")
+        self.assertEqual(self.missing().jobs, [("Linux gcc-15", T0)])
+        got = self.missing({"jobs": {"Linux gcc-15": "Linux gcc-16"}})
+        self.assertEqual((got.jobs, [c[3] for c in got.cases]), ([], ["b"]))
+
+    def test_recording_that_stopped_is_not_silence(self):
+        self.job(T0, [("A", "a", "success")], entries=["A"])
+        self.job(T0 + 2 * DAY, [], entries=["A"], record=False)
+        self.assertFalse(self.missing())
+        self.job(T0 + 60 * DAY, [], entries=["A"], record=False)
+        self.assertEqual(self.missing().recording, [(JOB, T0)])
+
+    def test_recording_that_never_started_is_not_silence(self):
+        self.job(T0, [], entries=["A"], record=False)
+        self.assertEqual(self.missing().recording, [(JOB, None)])
+        # Another job that records must not hide it, and one long gone is no news.
+        self.job(T0, [("A", "a", "success")], entries=["A"], name="Windows")
+        self.job(T0 - 60 * DAY, [], entries=["A"], name="old", record=False)
+        self.assertEqual(self.missing().recording, [(JOB, None)])
+
+    def test_a_pull_request_to_dev_is_no_baseline_either(self):
+        self.job(T0, [("A", "pr only", "success")], entries=["pr only"], event="pull_request")
+        self.job(T0 + 5 * DAY, [("A", "x", "success")], entries=["A"])
+        self.assertFalse(self.missing())
 
     def test_pull_requests_neither_set_nor_satisfy_the_baseline(self):
         self.job(T0, [("A", "dev only", "success")])
         self.job(T0, [("A", "pr only", "success")], branch="feature", event="pull_request")
         self.job(T0 + 5 * DAY, [("A", "x", "success")])
         self.job(T0 + 5 * DAY, [("A", "dev only", "success")], branch="feature", event="pull_request")
-        self.assertEqual([c[3] for c in self.missing()[1]], ["dev only"])
+        self.assertEqual([c[3] for c in self.missing().cases], ["dev only"])
 
     def test_an_idle_pool_reports_nothing_and_old_losses_age_out(self):
         self.job(T0, [("A", "a", "success")], entries=["e"])
-        self.assertEqual(self.missing(), ([], []))
+        self.assertFalse(self.missing())
         self.job(T0 + 40 * DAY, [("A", "b", "success")], entries=["f"])
-        self.assertEqual(self.missing(), ([], []))
+        self.assertFalse(self.missing())
 
     def test_runners_are_read_together(self):
         other = self.new_db("other.db")
         self.job(T0, [("A", "a", "success")], entries=["e"])
         self.job(T0 + 5 * DAY, [("A", "a", "success")], entries=["e"], db=other)
         self.job(T0 + 5 * DAY, [("A", "b", "success")], entries=["f"])
-        self.assertEqual(self.missing(dbs=[self.db, other]), ([], []))
-        self.assertNotEqual(self.missing(), ([], []))
+        self.assertFalse(self.missing(dbs=[self.db, other]))
+        self.assertTrue(self.missing())
+
+
+class Commands(Database):
+    def run_command(self, *argv, **env):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out), \
+                unittest.mock.patch.dict(os.environ, {"YUZU_TEST_DB": str(self.dir / "test-runs.db"), **env}):
+            rc = cch.main(list(argv))
+        return rc, out.getvalue()
+
+    def test_missing_fails_only_when_asked_and_names_its_database(self):
+        self.job(T0, [("A", "gone", "success")], entries=["A"])
+        self.assertEqual(self.run_command("missing", "--fail")[0], 0)
+        self.job(T0 + 5 * DAY, [("A", "x", "success")], entries=["A"])
+        rc, text = self.run_command("missing")
+        self.assertEqual(rc, 0)
+        self.assertIn("gone", text)
+        self.assertIn("test-runs.db", text)
+        self.assertEqual(self.run_command("missing", "--fail")[0], 1)
+
+    def test_missing_fails_when_cases_are_not_recorded(self):
+        self.job(T0, [], entries=["A"], record=False)
+        rc, text = self.run_command("missing", "--fail")
+        self.assertEqual(rc, 1)
+        self.assertIn("NOT BEING RECORDED", text)
+
+    def test_a_database_without_runs_is_not_a_clean_result(self):
+        other = self.dir / "other.db"
+        self.new_db("other.db").commit()
+        self.job(T0, [("A", "a", "success")], entries=["A"])
+        self.db.commit()
+        rc, text = self.run_command("missing", "--fail", "--db", str(self.dir / "test-runs.db"), "--db", str(other))
+        self.assertEqual((rc, text.count("NOTHING TO COMPARE")), (1, 1))
+        self.assertIn(f"no dev/main test result in {other}", text)
+
+    def test_failures_follow_renames(self):
+        now = int(time.time())
+        self.job(now, [("A", "old", "failure")], name="j1")
+        self.job(now, [("B", "new", "failure")], name="j2")
+        renames = cch.Renames({"jobs": {"j1": "j2"}, "entries": {"A": "B"}, "cases": {"bin": {"old": "new"}}})
+        with unittest.mock.patch.object(cch, "load_renames", lambda *_: renames):
+            _, text = self.run_command("failures")
+        self.assertRegex(text, r"(?m)^ +2 .* j2 / B / new$")
+        self.assertNotIn(" old", text)
+
+    def test_failures_keep_pull_requests_and_cancelled_jobs_apart(self):
+        now = int(time.time())
+        bad = [("A", "bad\x1b[2J", "failure")]
+        self.job(now, bad)
+        self.job(now, bad, branch="f", event="pull_request")
+        self.job(now, bad, branch="f", event="pull_request", conclusion="cancelled")
+        self.job(now, bad, conclusion="cancelled")
+        self.job(now, [("A", "hung", cch.INCOMPLETE), ("A", "fine", "success")])
+        rc, text = self.run_command("failures")
+        self.assertEqual(rc, 0)
+        lines = {line.split(" / ")[-1]: line.split()[:4] for line in text.splitlines() if " / A / " in line}
+        self.assertEqual(lines, {"bad\\x1b[2J": ["1", "0", "1", "2"], "hung": ["0", "1", "0", "0"]})
+
+    def import_job(self, logs, entries):
+        """Import, for a job whose Meson record says `entries` ran, the given {file: text}."""
+        build, log_dir = self.dir / "build", self.dir / "logs"
+        (build / "meson-info").mkdir(parents=True)
+        (build / "meson-info" / "intro-tests.json").write_text(json.dumps(TESTS))
+        log_dir.mkdir()
+        for name, text in logs.items():
+            (log_dir / name).write_text(text)
+        self.job(T0, [], entries=entries, record=False)
+        self.db.execute("INSERT INTO ci_test_suites VALUES ('ci.yml',?,1,?,'hidden','skipped')", (self.run_id, JOB))
+        return self.run_command("import", "--workflow", "ci.yml", "--run-id", str(self.run_id), "--job-name", JOB,
+                                "--builddir", str(build), "--log-dir", str(log_dir),
+                                GITHUB_STEP_SUMMARY=str(self.dir / "summary"))
+
+    def test_a_job_whose_tests_ran_unrecorded_warns(self):
+        rc, text = self.import_job({}, ["agent shard A", "script"])
+        self.assertEqual(rc, 0)
+        self.assertRegex(text, "::warning::.*1 entr.*agent shard A")
+        self.assertNotIn("ended before tests", text)
+
+    def test_a_gateway_entry_that_recorded_nothing_warns(self):
+        run = ["python3", "/w/scripts/test_gateway.py", "/w/gateway"]
+        tests = [{"name": n, "cmd": run + [n]} for n in ("eunit", "ct", "xref")]
+        with unittest.mock.patch.dict(globals(), TESTS=tests):
+            _, text = self.import_job({}, ["eunit", "ct", "xref"])
+        self.assertRegex(text, "::warning::.*2 entr.*ct")
+
+    def test_a_log_without_cases_is_not_a_recording(self):
+        _, text = self.import_job({"1.tsv": log("S\tx", "E\tsuccess\t1\tx"),
+                                   "2.tsv": "#yuzu-cases\t1\tgateway_eunit\t\tagent shard A\n"},
+                                  ["agent shard A", "agent shard B"])
+        self.assertRegex(text, "::warning::.*1 entr.*agent shard A")
+        self.assertIn("1 case(s) from 1 entr", text)
+
+    def test_an_unwritable_summary_does_not_fail_the_import(self):
+        (self.dir / "summary").mkdir()
+        rc, _ = self.import_job({"1.tsv": log("S\tx", "E\tsuccess\t1\tx")}, ["agent shard B"])
+        self.assertEqual(rc, 0)
+
+    def test_a_job_that_ended_before_its_tests_does_not_warn(self):
+        rc, text = self.import_job({}, [])
+        self.assertEqual((rc, "::warning::" in text, "ended before tests" in text), (0, False, True))
+
+    def test_damage_is_reported_and_the_rest_kept(self):
+        rc, text = self.import_job({"1.tsv": log("S\tx", "E\tsuccess\t1\tx", "junk")}, ["agent shard B"])
+        self.assertEqual(rc, 0)
+        self.assertRegex(text, "::warning::.*1 damaged line")
+        self.assertIn("1 case(s)", (self.dir / "summary").read_text())
+
+    def test_a_clean_import_does_not_warn(self):
+        _, text = self.import_job({"1.tsv": log("S\tx", "E\tsuccess\t1\tx")}, ["agent shard B"])
+        self.assertNotIn("::warning::", text)
+
+    def test_a_name_called_gone_that_runs_warns(self):
+        renames = cch.Renames({"entries": {"agent shard B": "z"}, "cases": {"yuzu_agent_tests": {"x": "y"}},
+                               "jobs": {JOB: "j"}, "binaries": {"yuzu_agent_tests": "b"}})
+        with unittest.mock.patch.object(cch, "load_renames", lambda *_: renames):
+            _, text = self.import_job({"1.tsv": log("S\tx", "E\tsuccess\t1\tx")}, ["agent shard B"])
+        self.assertEqual(text.count("as renamed or retired, but it ran"), 4)
 
 
 class RenameFile(unittest.TestCase):
     def test_the_committed_file_is_valid(self):
         cch.load_renames()
 
+    @unittest.skipUnless(os.environ.get("MESON_BUILD_ROOT"), "needs a configured build")
+    def test_no_registered_entry_is_called_gone(self):
+        """Such a name would never be reported missing again."""
+        intro = Path(os.environ["MESON_BUILD_ROOT"], "meson-info", "intro-tests.json")
+        names = {t["name"] for t in json.loads(intro.read_text(encoding="utf-8"))}
+        self.assertEqual(cch.load_renames().reused(names, ()), [])
+
+    def test_reused_names_are_found(self):
+        renames = cch.Renames({"entries": {"a": "b"}, "retired_entries": {"c": "why"}, "cases": {"bin": {"x": "y"}}})
+        self.assertEqual(renames.reused({"a", "b", "c"}, {("bin", "x"), ("bin", "y"), ("other", "x")}),
+                         ["entry 'a'", "entry 'c'", "case 'x' of bin"])
+
+    def test_a_name_given_twice_is_refused(self):
+        with tempfile.TemporaryDirectory(prefix="yuzu_test_") as d:
+            path = Path(d, "r.json")
+            path.write_text('{"entries": {"a": "b"}, "entries": {"c": "d"}}')
+            with self.assertRaises(ValueError):
+                cch.load_renames(path)
+            with contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(cch.load_renames_or_none(path).entry("a"), "a")
+
     def test_bad_maps_are_refused(self):
         for data in ({"entries": {"a": "b", "b": "a"}}, {"entries": {"a": "a"}}, {"entries": {"a": ""}},
-                     {"retired_entries": {"a": " "}}, {"entries": {"a": "b"}, "retired_entries": {"a": "x"}}):
+                     {"retired_entries": {"a": " "}}, {"job": {"a": "b"}}, {"entries": {"a": "b"}, "retired_entries": {"a": "x"}}):
             with self.subTest(data=data), self.assertRaises(ValueError):
                 cch.Renames(data)
 
@@ -177,6 +450,7 @@ class SchemaVersion(unittest.TestCase):
             (build / "meson-info" / "intro-tests.json").write_text(json.dumps(TESTS))
             (logs / "1.tsv").write_text(log("S\tx", "E\tsuccess\t1\tx"))
             env = {**os.environ, "YUZU_TEST_DB": str(db)}
+            env.pop("GITHUB_STEP_SUMMARY", None)  # not this job's cases
             job = ["--workflow", "ci.yml", "--run-id", "1", "--job-name", JOB]
 
             def run(script, *args):
@@ -195,7 +469,8 @@ class SchemaVersion(unittest.TestCase):
             self.assertIn("already imported", run("ci_case_history.py", "import", *job, "--builddir", str(build),
                                                   "--log-dir", str(logs)))
             with closing(sqlite3.connect(db)) as conn:
-                self.assertEqual(conn.execute("SELECT store, version FROM schema_meta").fetchall(), before)
+                self.assertEqual(set(conn.execute("SELECT store, version FROM schema_meta")),
+                                 {*before, (cch.SCHEMA_STORE, cch.SCHEMA_VERSION)})
             self.assertIn("stopped running on dev/main: 0", run("ci_case_history.py", "missing"))
 
 

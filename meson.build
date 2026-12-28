@@ -834,6 +834,7 @@ if _gw_otp_bin != ''
       priority: 120,
       env: {'REBAR_BASE_DIR': _gw_src / ('_build_eunit_' + _gw_shard_spec.split('/')[0]),
             'YUZU_GATEWAY_TEST_LOG_DIR': meson.project_build_root() / 'meson-logs',
+            'YUZU_GATEWAY_TEST_ENTRY': 'gateway eunit shard ' + _gw_shard_name,
             'YUZU_OTP_BIN': _gw_otp_bin, 'YUZU_OTP_VERSION': _gw_otp_pin},
     )
   endforeach
@@ -858,6 +859,7 @@ if _gw_otp_bin != ''
     priority: 120,
     env: {'REBAR_BASE_DIR': _gw_src / '_build_ct',
           'YUZU_GATEWAY_TEST_LOG_DIR': meson.project_build_root() / 'meson-logs',
+          'YUZU_GATEWAY_TEST_ENTRY': 'gateway ct',
           'YUZU_OTP_BIN': _gw_otp_bin, 'YUZU_OTP_VERSION': _gw_otp_pin},
   )
   # Static analysis, default profile. Timeouts stay ABOVE test_gateway.py's own
@@ -868,26 +870,30 @@ if _gw_otp_bin != ''
       args: [_gw_test_script, _gw_src, _gw_analysis],
       suite: 'gateway',
       timeout: _gw_analysis_timeout,
+      priority: 120,
       env: {'REBAR_BASE_DIR': _gw_src / ('_build_' + _gw_analysis),
+            'YUZU_GATEWAY_TEST_LOG_DIR': meson.project_build_root() / 'meson-logs',
             'YUZU_OTP_BIN': _gw_otp_bin, 'YUZU_OTP_VERSION': _gw_otp_pin},
     )
   endforeach
 
   # The two suites of gateway/apps/yuzu_gw/integration_test need a real server, gateway and
-  # agent. scripts/integration-test.sh starts them (as CI does) and runs the suites; it has no
-  # skip of its own, so a missing test DSN is turned into one here. It builds the gateway release
-  # in gateway/_build, which no other test entry uses.
+  # agent. scripts/integration-test.sh starts them (as CI does) and runs the suites. Opt in with
+  # YUZU_LIVE_TESTS=1 (tests/run_live.py; the live section of tests/meson.build says why). It
+  # builds the gateway release in gateway/_build, which no other test entry uses. The deadline
+  # leaves it time to stop the stack and drop its database before Meson's own kill. Its work
+  # directory holds the stack's private keys, so it stays in the temporary directory, not here.
   _gw_bash = find_program('bash', required: false)
   if _gw_bash.found() and build_server and build_agent and meson.can_run_host_binaries()
     test('gateway real server ct',
-      _gw_bash,
-      args: ['-c', '[ -n "${YUZU_TEST_POSTGRES_DSN:-}" ] || { echo "SKIP: YUZU_TEST_POSTGRES_DSN unset"; exit 77; }; mkdir -p "$YUZU_IT_TMPDIR" && exec bash "$0" --tls --free-ports --gateway-ct',
-             files('scripts/integration-test.sh')],
+      _python3,
+      args: [files('tests/run_live.py'), '--need-env', 'YUZU_TEST_POSTGRES_DSN', '--need-tool', 'psql',
+             '--need-tool', 'openssl', '--deadline', '780', '--',
+             _gw_bash, files('scripts/integration-test.sh'), '--tls', '--free-ports', '--gateway-ct'],
       suite: 'server-live',
       timeout: 900,
       depends: [yuzu_server_exe, yuzu_agent_exe] + yuzu_plugin_libs,
       env: {'YUZU_BUILDDIR': meson.project_build_root(),
-            'YUZU_IT_TMPDIR': meson.project_build_root() / 'meson-logs' / 'gateway-real-server',
             'YUZU_GATEWAY_TEST_LOG_DIR': meson.project_build_root() / 'meson-logs',
             'YUZU_OTP_BIN': _gw_otp_bin, 'YUZU_OTP_VERSION': _gw_otp_pin},
     )

@@ -797,6 +797,7 @@ class WorkflowWiringTests(unittest.TestCase):
                 "'start-UAT.sh kill_stale scoping (#5333)'",
                 "'capability matrix gate shell tests (#2204 F10)'",
                 "'healthcheck CLI contract (#5906)'",
+                "'ci case history'",
             },
             platform,
         )

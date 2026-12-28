@@ -116,7 +116,8 @@ from gateway_eunit_shards import (  # noqa: E402
 # through it (also pinned there); a non-zero code passes through unchanged,
 # which is how the usage errors below exit 2.
 from gateway_test_summary import require_tests_executed as _require_tests_executed  # noqa: E402
-from gateway_test_artifacts import ct_failure_details, fresh_report_dir, write_case_log  # noqa: E402
+from gateway_test_artifacts import (  # noqa: E402
+    ct_failure_details, drop_private_keys, fresh_report_dir, write_case_log)
 
 gateway_dir = sys.argv[1]
 suite = sys.argv[2]  # "eunit", "ct", "xref" or "dialyzer"
@@ -159,9 +160,15 @@ if app_ebin.exists():
 # the captured output: meson-logs/ under Meson, the rebar build root otherwise.
 _log_dir = Path(os.environ.get("YUZU_GATEWAY_TEST_LOG_DIR") or Path(_base) / "test-logs")
 _report_dir = None if suite in ANALYSES else fresh_report_dir(_log_dir, label)
+_started_at = time.time() - 2  # file times can be coarser than the clock
 
 # The analyses run in the default profile: the code and dependencies that ship.
 cmd = rebar3_prefix() + ([suite] if suite in ANALYSES else ["as", "test", suite])
+if suite == "dialyzer":
+    # rebar3 keeps the base PLT in ~/.cache/rebar3 and writes it in place, so two runs that
+    # share it (parallel jobs of one user, two worktrees) fail now and then. Building one
+    # beside this entry's own output costs a cold run 13 s of 68 (Rocky 9, 2026-12-28).
+    cmd += ["--base-plt-location", str(Path(_base) / "base-plt")]
 if suite == "ct":
     # Every CT suite lives in apps/yuzu_gw/test/ct/. `rebar3 ct` with no
     # `--dir` (or with `--dir apps/yuzu_gw/test`, which ct does NOT recurse)
@@ -211,10 +218,10 @@ if suite == "eunit":
     # filename, so file:open fails with enoent on every Windows run. It
     # does NOT affect the exit code: eunit's result comes from the
     # eunit_tty listener, and eunit:test waits for listeners to terminate
-    # with ANY exit reason (see lib/eunit/src/eunit.erl). The surefire XML
-    # is not consumed by CI, so the broken report is moot. (A `--shard`
+    # with ANY exit reason (see lib/eunit/src/eunit.erl). (A `--shard`
     # run has no `directory` group; its per-module groups give ordinary
-    # file names. Concurrent shards share this dir, but never a module.) The actual
+    # file names, and its XML goes to the shard's own report directory,
+    # from which CI's case history is read.) The actual
     # intermittent #1403 failure was an unrelated test-isolation ETS race
     # (yuzu_gw_test_registry now serialises registry start across modules)
     # — its crash cancelled tests, which DID fail the build, and happened
@@ -520,7 +527,7 @@ if shard is not None:
 # so it was removed. OTP 28 is the only supported toolchain
 # (scripts/erlang_toolchain.py, CI), and on any other OTP the wrapper now
 # fails closed on rebar3's own exit code.)
-# Both Meson registrations explicitly select its uploaded meson-logs directory.
+# Every Meson registration explicitly selects its uploaded meson-logs directory.
 # Direct invocations retain the same diagnostics in their rebar build root.
 if suite == "ct" and returncode != 0:
     try:
@@ -532,9 +539,21 @@ if suite == "ct" and returncode != 0:
               + _details, flush=True)
 if _report_dir is not None:
     try:
-        write_case_log(_report_dir, suite, f"gateway {label}")
+        if suite == "eunit" and shard is None:
+            for _xml in surefire_dir.glob("TEST-*.xml"):  # a whole-suite run writes there, see above
+                if _xml.stat().st_mtime >= _started_at:
+                    shutil.copy(_xml, _report_dir)
+        # Only as a Meson entry, under its name: the wrapper's own self-tests run in the same CI
+        # job, and their pretend results are nobody's.
+        if os.environ.get("YUZU_GATEWAY_TEST_ENTRY"):
+            write_case_log(_report_dir, suite, os.environ["YUZU_GATEWAY_TEST_ENTRY"],
+                           cut_short=result.returncode == -1 or "One or more tests were cancelled" in output)
     except Exception as exc:  # noqa: BLE001 - history never replaces the verdict
         print(f"[test_gateway.py] {label}: case results not recorded: {exc}", file=sys.stderr)
+    try:
+        drop_private_keys(_report_dir)
+    except OSError as exc:
+        print(f"[test_gateway.py] {label}: private keys may be left in the reports: {exc}", file=sys.stderr)
     print(f"[test_gateway.py] {label}: native reports: {_report_dir}", flush=True)
 sys.exit(_require_tests_executed(output, label, returncode, log_dir=_log_dir,
                                  harness_tests=SHARD_HARNESS_TESTS if shard else 0))

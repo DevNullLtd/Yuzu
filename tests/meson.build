@@ -3186,17 +3186,19 @@ if build_server
   #     selected structurally via `--suite server-pg` — adding/splitting/
   #     rebalancing a shard needs only the right suite: kwarg here, ci.yml
   #     is untouched, and the partition invariant below proves the property.
-  #     ci.yml DOES still hardcode BY NAME: the 3 non-pg server test names
-  #     (A/B/C), 'mcp bridge teardown allocation budget', 'guardian cache
+  #     ci.yml DOES still hardcode BY NAME: the 4 non-pg server shards
+  #     (A-D), 'mcp bridge teardown allocation budget', 'guardian cache
   #     allocation-failure sweep', 'outbound credential injection freed blocks',
-  #     'server pg shard
-  #     partition invariant', and (Phase 2) 'server pg smoke' — renaming any
-  #     of those, or adding a new top-level `suite:`
+  #     'server pg shard partition invariant', 'dex link no presentation
+  #     symbols', 'reregistration audit budget allocation failure', and (Phase
+  #     2) 'server pg smoke' — renaming any of those, adding a server entry
+  #     outside the suites it selects, or adding a new top-level `suite:`
   #     anywhere in the build (tests/meson.build or the root meson.build —
   #     see the 'gateway' suite, registered there, not here), still needs a
-  #     matching ci.yml update, and by-name selection fails LOUD on a
-  #     mismatch (meson errors on an unmatched positional test name) rather
-  #     than silently dropping coverage — verify with meson test --list
+  #     matching ci.yml update in two places: the test step and the selection
+  #     check before it. A renamed entry fails LOUD (meson errors on an
+  #     unmatched positional test name), and the check fails on a new entry
+  #     that nothing selects — verify with meson test --list
   #     against each ci.yml invocation before trusting a change to either side.
   # If a quiet leg pushes a shard past the #2093 80%-of-budget warning, the first
   # move is the concurrency gate / per-op cost (Defender TEMP exclusion, RAM disk),
@@ -3505,8 +3507,9 @@ if build_server
   # F 234s, G 200s, D 194s, O 194s, L 170s, N 168s, H 165s, M 148s, I 136s,
   # J 133s, K 115s, B 113s; P 100s in the final run). Merged priorities
   # (all distinct): A 260, F 250, I 245, E 240, D 230, G 220, O 210, H 200,
-  # L 190, B 186, M 185, N 180, C 170, K 215 (160 until the 2026-12-25 move from F); the old values 150 (J), 140 (I),
-  # 130 (P) and 110 (M) are gone (B moved from 120 to 186 on 2026-10-22, see below). Sparse scale, above the non-pg shards'
+  # L 190, B 186, M 185, N 180, C 170, K 215 (160 until the 2026-12-25 move
+  # from F); the old values 150 (J), 140 (I), 130 (P) and 110 (M) are gone (B moved
+  # from 120 to 186 on 2026-10-22, see below). Sparse scale, above the non-pg shards'
   # 20-50. Re-rank from fresh measurements of the merged layout when a shard
   # is rebalanced; priority only orders starts, it moves no case.
   test('server pg unit tests shard A', server_test_exe,
@@ -3819,9 +3822,10 @@ if build_server
   # so F is now [mcp]~[dex] and no longer admits every [dex] case; the
   # "(dex+mcp)" and "every [dex]/[mcp] case" wording above is the 2026-09-28
   # state, kept as history.
-  # 2026-12-25: F took 606 s alone and passed 700 s with four shards running (Rocky 9, 16 threads), so its
-  # [integration] cases moved to shard K (103 s, the lightest). Both clauses are F's old clause with that one tag
-  # required or excluded, so no other shard changes and the count stays at 14.
+  # 2026-12-25: F took 606 s alone and passed 700 s with four shards running
+  # (Rocky 9, 16 threads), so its [integration] cases moved to shard K (103 s,
+  # the lightest). Both clauses are F's old clause with that one tag required or
+  # excluded, so no other shard changes and the count stays at 14.
   test('server pg unit tests shard F', server_test_exe,
        args: ['[pg][mcp]~[dex]~[routes]~[store]~[token]~[audit_store]~[rbac_store]~[guaranteed_state_store]~[response_store]~[operator_surface]~[guardian_routes]~[workflow]~[deployment_store]~[license_store]~[software_deployment]~[golden]~[catalogue]~[integration]',
               '--allow-running-no-tests', '--durations=yes'],
@@ -7914,8 +7918,16 @@ endif
 # ── Script tests that only a workflow step, or nothing, used to run ───────────
 test('gateway test artifacts', _python3_test,
   args: [files('test_gateway_test_artifacts.py')], suite: 'docs', timeout: 30)
+# Known results for the case-result listener; some fail on purpose, so it is not an entry itself.
+# Suite platform: how the listener opens its file differs per OS.
+_case_log_fixture = executable('yuzu_case_log_fixture', 'unit/case_log_fixture.cpp',
+  dependencies: catch2_dep, install: false)
 test('ci case history', _python3_test,
-  args: [files('test_ci_case_history.py')], suite: 'docs', timeout: 60)
+  args: [files('test_ci_case_history.py')], suite: 'platform', timeout: 60, depends: _case_log_fixture,
+  env: {'MESON_BUILD_ROOT': meson.project_build_root(),
+        'YUZU_CASE_LOG_FIXTURE': _case_log_fixture.full_path()})
+test('run live', _python3_test,
+  args: [files('test_run_live.py')], suite: 'docs', timeout: 60)
 test('run hidden catch2', _python3_test,
   args: [files('test_run_hidden_catch2.py')], suite: 'docs', timeout: 30)
 _script_tests = {
@@ -7953,32 +7965,38 @@ if _bash_test.found() and host_machine.system() != 'windows'
   endforeach
 endif
 
-# The six contract scripts that drive the real yuzu-server against Postgres. Without a
-# test DSN they are skipped (77), not passed: each prints SKIP but exits 0 by itself.
+# ── Live entries: opt in with YUZU_LIVE_TESTS=1 ───────────────────────────────
+# Suite `server-live` starts real servers, creates and drops databases, and can use a
+# passwordless sudo to add a system account or files below /opt and /srv. A test DSN alone must
+# not start that (nightly, coverage and fork-review jobs export one and run every suite), so
+# tests/run_live.py skips (77) unless YUZU_LIVE_TESTS is set. No CI step sets it: ci.yml runs
+# scripts/integration-test.sh and all but the first of these scripts directly.
+_run_live = files('run_live.py')
+_live_db_needs = ['--need-env', 'YUZU_TEST_POSTGRES_DSN', '--need-tool', 'psql',
+                  '--need-tool', 'python3', '--need-tool', 'openssl', '--need-tool', 'curl']
 if _bash_test.found() and meson.can_run_host_binaries() and build_server
   foreach _name : ['enrollment_import_relative_config', 'first_admin_bootstrap_refusal',
                    'gateway_peer_boot_refusal', 'generate_tokens', 'metrics_preauth_live',
                    'mfa_reset']
-    test('live ' + _name.replace('_', ' '), _bash_test,
-      args: ['-c', '[ -n "${YUZU_TEST_POSTGRES_DSN:-}" ] || { echo "SKIP: YUZU_TEST_POSTGRES_DSN unset"; exit 77; }; exec bash "$0"',
-             files('shell/test_' + _name + '.sh')],
+    test('live ' + _name.replace('_', ' '), _python3_test,
+      args: [_run_live, _live_db_needs, '--deadline', '500', '--', _bash_test, files('shell/test_' + _name + '.sh')],
       env: ['YUZU_SERVER_BIN=' + yuzu_server_exe.full_path()],
-      depends: [yuzu_server_exe], suite: 'server-live', timeout: 300)
+      depends: [yuzu_server_exe], suite: 'server-live', timeout: 600)  # above the deadline plus run_live.py's 90 s for clean-up
   endforeach
 endif
 
 # ── Hidden Catch2 cases ───────────────────────────────────────────────────────
 # Hidden Catch2 cases that need no more than a real host. They are hidden for their time or because they
 # start a real tool, so no shard selects them and each family is its own entry. Still not entries: the
-# `*-child` and `*_helper` cases, which their parent case starts by name.
+# `*-child` and `*_helper` cases, which their parent case starts by name. The first map runs in every CI
+# leg that selects suite `agent`, so a failure there blocks a pull request, and flake-retry.py does not
+# retry it: its entry's command is not a Catch2 binary.
 _hidden_agent_tests = {
   'outbox drain stress': ['[drain][.stress]', 180],
   'outbox drain chaos': ['[drain][.chaos]', 120],
   'fs walk big directory': ['[.fs_walk_bigdir]', 180],
 }
-if host_machine.system() != 'windows'
-  _hidden_agent_tests += {'live tools': ['[.live_tools]', 180]}
-else
+if host_machine.system() == 'windows'
   test('echo process version live capture', echo_test_exe,
     args: ['[procperf][live]', '--durations=yes'], suite: 'echo', timeout: 60)
 endif
@@ -7991,9 +8009,15 @@ endforeach
 
 # Hidden cases that run only when the named variable is set: they need a file or volume of the host, are
 # quarantined, or (firewall) change the machine's own firewall. Unset is a skip (77), never a pass.
+# The firewall entry has a variable of its own on top of the one its cases check: a shell where
+# YUZU_FIREWALL_QUARANTINE_LIVE is still exported must not turn a plain `meson test` into a firewall change.
 _optin_agent_tests = {
-  'firewall quarantine live': ['YUZU_FIREWALL_QUARANTINE_LIVE', '[firewall_quarantine_live]', 1800],
+  'firewall quarantine live': ['YUZU_MESON_FIREWALL_LIVE', '[firewall_quarantine_live]', 1800],
 }
+if host_machine.system() != 'windows'
+  # #10244 hid these from CI on purpose: they run the host's real tools.
+  _optin_agent_tests += {'live tools': ['YUZU_LIVE_TESTS', '[.live_tools]', 180]}
+endif
 if host_machine.system() == 'darwin'
   _optin_agent_tests += {'keychain probe': ['YUZU_KEYCHAIN_PROBE_PATH', '[keychain-probe]', 60]}
 elif host_machine.system() == 'windows'
@@ -8008,6 +8032,8 @@ foreach _name, _spec : _optin_agent_tests
     args: [files('run_hidden_catch2.py'), _spec[0], agent_test_exe, _spec[1], '--durations=yes'],
     suite: 'agent', timeout: _spec[2], depends: agent_shard_deps,
     is_parallel: _name != 'firewall quarantine live',
+    # Meson drains every running test before a serial one, even one that only skips: go last.
+    priority: _name == 'firewall quarantine live' ? -100 : 0,
     env: {'MESON_BUILD_ROOT': meson.project_build_root()})
 endforeach
 
@@ -8023,11 +8049,15 @@ endif
 # Hidden server cases (see the agent ones above). The fault cases run once per row, the first pass their file
 # header asks for; raise YUZU_TEST_OUTBOUND_PARTB_N by hand for the full one. One malloc arena, because they
 # bound VmSize growth and a second glibc arena reserves 64 MiB whenever two threads contend.
-if build_server
-  test('outbound transport faults', server_test_exe,
-    args: ['[outbound_transport_partb]', '--durations=yes'],
-    suite: ['server', 'server-live'], timeout: 180,
+# The cases compile out under ThreadSanitizer and their memory bounds do not hold under any sanitizer.
+if build_server and get_option('b_sanitize') == 'none'
+  test('outbound transport faults', _python3_test,
+    args: [files('run_hidden_catch2.py'), 'YUZU_LIVE_TESTS', server_test_exe, '[outbound_transport_partb]',
+           '--durations=yes'],
+    suite: 'server-live', timeout: 180, depends: [server_test_exe],
     env: {'YUZU_TEST_OUTBOUND_PARTB_N': '1', 'MALLOC_ARENA_MAX': '1'})
+endif
+if build_server
   benchmark('mfa arm refusal timing', _python3_test,
     args: [files('run_hidden_catch2.py'), 'YUZU_TEST_POSTGRES_DSN', server_test_exe, '[mfa-arm-timing-measure]'],
     depends: [server_test_exe], suite: 'server', timeout: 120)
