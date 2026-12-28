@@ -292,13 +292,16 @@ TEST_CASE("rule_assertion_from_rule: absent event_debounce_ms defaults per-lane,
     // No event_debounce_ms set on any of these - forces the fallback path. Legacy's
     // 1000ms default (still used by every guard_*.cpp call site, unaffected by this
     // change) expires before every convergence sweep (60s/600s), so a persistently-
-    // drifted rule re-emitted on every single sweep. The lane-aware default is each
-    // lane's own cadence + the scheduler's jitter margin (spark.hpp), so debounce
-    // reliably survives at least one full sweep even at the jitter-shortened extreme.
-    SECTION("file lane: 600s cadence + 20% jitter margin = 720s") {
+    // drifted rule re-emitted on every single sweep. Registry and Service default to
+    // their own lane cadence + the scheduler's jitter margin (spark.hpp). File does NOT:
+    // owner ruling 118 (2026-12-23) gives File the Registry default (72s), deliberately
+    // below the 480s File sweep-gap floor, so a persistently drifted File rule reports on
+    // every 10 minute sweep. This does not move the sweep (that is the scheduler's File
+    // cadence, pinned in test_guardian_convergence_scheduler.cpp).
+    SECTION("file lane: ruling 118 gives File the Registry default, 72s, not 720s") {
         const auto a = rule_assertion_from_rule(make_rule("r", "file-change", "file-exists", {}));
         REQUIRE(a.has_value());
-        CHECK(a->debounce_ms == 720'000);
+        CHECK(a->debounce_ms == 72'000);
     }
     SECTION("registry lane: 60s cadence + 20% jitter margin = 72s") {
         const auto a = rule_assertion_from_rule(
@@ -321,6 +324,40 @@ TEST_CASE("rule_assertion_from_rule: absent event_debounce_ms defaults per-lane,
         REQUIRE(a.has_value());
         CHECK(a->debounce_ms == 5000); // author's explicit value, not the 72s lane default
     }
+}
+
+TEST_CASE("rule_assertion_from_rule: File default debounce equals Registry and Service, and is "
+          "below the File sweep-gap floor (ruling 118)",
+          "[spark][bridge][assertion]") {
+    const auto f = rule_assertion_from_rule(make_rule("r", "file-change", "file-exists", {}));
+    const auto g = rule_assertion_from_rule(
+        make_rule("r", "registry-change", "registry-value-equals",
+                  {{"hive", "HKLM"}, {"key", "Software\\Yuzu"}}));
+    const auto v = rule_assertion_from_rule(
+        make_rule("r", "service-status-change", "service-running", {{"service_name", "sshd"}}));
+    REQUIRE(f.has_value());
+    REQUIRE(g.has_value());
+    REQUIRE(v.has_value());
+    CHECK(f->debounce_ms == g->debounce_ms);
+    CHECK(f->debounce_ms == v->debounce_ms);
+    // The shortest possible gap between two File sweeps (cadence - one jitter span). A window
+    // below it means every sweep of a persistently drifted File rule reports: deliberate.
+    constexpr std::uint64_t file_gap_floor =
+        yuzu::agent::kGuardianFileLaneCadenceMs -
+        yuzu::agent::guardian_jitter_span_ms(yuzu::agent::kGuardianFileLaneCadenceMs,
+                                             yuzu::agent::kGuardianLaneJitterPct);
+    static_assert(file_gap_floor == 480'000);
+    CHECK(f->debounce_ms < file_gap_floor);
+}
+
+TEST_CASE("rule_assertion_from_rule: an explicit event_debounce_ms still overrides the File "
+          "default (ruling 118)",
+          "[spark][bridge][assertion]") {
+    Rule r = make_rule("r", "file-change", "file-exists", {});
+    set_remediation_param(r, "event_debounce_ms", "720000");
+    const auto a = rule_assertion_from_rule(r);
+    REQUIRE(a.has_value());
+    CHECK(a->debounce_ms == 720'000);
 }
 
 TEST_CASE("rule_assertion_from_rule: an unrecognized spark type is an error",
