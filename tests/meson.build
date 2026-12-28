@@ -1809,6 +1809,18 @@ if host_machine.system() != 'windows'
   )
 endif
 
+# Its Windows twin, over the handle count: the same reason to run alone. Windows only.
+if host_machine.system() == 'windows'
+  test(
+    'processes open_files handle count',
+    agent_test_exe,
+    args: ['[open_files_handles]', '--durations=yes'],
+    suite: 'agent',
+    timeout: 60,
+    depends: agent_shard_deps,
+  )
+endif
+
 # The Registry sweeper scale cases (#10013), four hidden cases. They arm 257, 256 and 500 real
 # registry watches and watch the sweeper's pass counter, which costs seconds per case, and agent
 # shards B and D have almost no headroom (see the shard budget notes above), so the cases are hidden

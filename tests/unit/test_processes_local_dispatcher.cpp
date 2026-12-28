@@ -946,3 +946,31 @@ TEST_CASE("processes plugin: open_files leaves this process's descriptor count a
     CHECK(count() == before);
 }
 #endif
+
+#ifdef _WIN32
+// The Windows twin of the descriptor-count case: hidden by its [.] tag and run alone, since another
+// thread of this process opening or closing a handle between the two counts would move them.
+TEST_CASE("processes plugin: open_files leaves this process's handle count as it found it",
+          "[.][open_files_handles]") {
+    auto plugin = load_plugin();
+    REQUIRE(plugin);
+    const OwnDescriptors held;
+    const auto call = [&] {
+        const auto result = run(*plugin, "open_files", {{"pid", own_pid()}, {"kind", "file"}});
+        REQUIRE(result.rc == 0);
+        const auto rows = descriptor_rows(captured_rows(result.captured));
+        const auto* file = row_for(rows, held.file_number());
+        REQUIRE(file != nullptr);
+        CHECK(held.digest_expected((*file)[kColSha256]));
+    };
+    const auto handles = [] {
+        DWORD count = 0;
+        REQUIRE(::GetProcessHandleCount(::GetCurrentProcess(), &count));
+        return count;
+    };
+    call(); // warm-up: what a first call opens once and keeps
+    const DWORD before = handles();
+    call();
+    CHECK(handles() == before);
+}
+#endif
