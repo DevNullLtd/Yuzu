@@ -356,4 +356,3 @@ TEST_CASE("read_process_image_path answers this process's own executable",
     CHECK(read.path.empty());
 #endif
 }
-
