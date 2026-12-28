@@ -36,9 +36,9 @@
 ///     the REST posture: the two viz topology fragments FAIL CLOSED (503, the
 ///     same envelope as their REST routes).
 ///   * MCP wraps the kernel itself (JSON-RPC has no response-header channel)
-///     and surfaces the gap through its own body field, or, for a tool whose
-///     REST route fails closed (the viz topology tools among them), answers a
-///     retryable error with no data.
+///     and surfaces the gap through its own body field, or, for the tools that
+///     take the fail-closed posture (the viz topology tools among them),
+///     answers a retryable error with no data.
 ///
 /// A null / empty `audit_fn` means the deployment runs audit-off; that is NOT
 /// a persistence failure, so the kernel returns `true` and sets no header —

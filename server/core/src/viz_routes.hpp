@@ -19,7 +19,7 @@
  * a 503 A4 envelope with `retry_after_ms` and `Sec-Audit-Failed: true`, and the body holds no
  * topology. An empty callback is audit-off and the data is served. Rows on the refusal arms
  * (kill switch, store null, bad parameter, oversize, fetch failure, not found) carry no
- * topology and keep their set-and-proceed posture.
+ * topology; their persist result is not read and sets no header.
  *
  * Kill switch: the constructor takes a `kill_switch` flag (`yuzu_viz_disabled`
  * runtime config + `--no-viz` server flag). When set, both routes return 503

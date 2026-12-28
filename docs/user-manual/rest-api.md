@@ -53,6 +53,7 @@ Routes that serve per-person behavioural / compliance PII (the `dex.device.view`
 - **REST JSON endpoints fail closed:** they return `503` + `Sec-Audit-Failed: true` and serve **no** data, so a machine integration (CMDB / ServiceNow / agentic worker) never records evidence-less PII as audited. Distinguish this transient, retryable `503` from a non-transient misconfiguration `503` by the presence of the `Sec-Audit-Failed` header.
 - **Dashboard HTMX fragments set-and-proceed:** they set `Sec-Audit-Failed: true` but **still render**, so a transient audit hiccup never blanks a human operator's lens.
 - **MCP tools set-and-proceed** with an `audit_persisted: false` field in the result (absent on success) — JSON-RPC has no response-header channel.
+- **Exceptions that fail closed:** the two viz topology fragments carry the REST route's whole JSON document, so they answer `503` + `Sec-Audit-Failed: true` with no topology, like their REST routes. Some MCP tools answer a retryable internal error with no data and no `audit_persisted` field; `get_fleet_topology` and `get_host_topology` are among them.
 
 This is intentional cross-surface behaviour: during an audit-store blip a browsing operator sees data while a wired REST integration receives `503`. Alert on `Sec-Audit-Failed: true` (or `audit_persisted: false`) from any surface as a SOC 2 CC7.2 evidence-gap signal. (Mutating routes such as token/session revoke use the related `audit_emitted` body field — see those endpoints.)
 
@@ -12583,7 +12584,8 @@ To suppress process-level visibility for specific agents (privacy-sensitive host
 | `401` | "Session expired. Please reload the page." |
 | `403` | "Access denied. Your role no longer permits viewing the fleet topology." |
 | `413` | "Fleet exceeds the configured `machines_max` cap. Ask an administrator to raise `--viz-machines-max` or scope the request via a management group." |
-| `503` | "Fleet visualization is currently disabled by an administrator." |
+| `503` with `Sec-Audit-Failed: true` | "Your access could not be recorded, so no topology is shown. Retry shortly." |
+| Any other `503` | "Fleet visualization is currently disabled by an administrator." |
 | Other 4xx/5xx | "Failed to fetch fleet topology (HTTP <status>). Try reloading." |
 | Network failure | "Cannot reach server: <message>" |
 | Truncated JSON / malformed body | "Malformed JSON from server (truncated response or proxy issue): <message>" |
@@ -12656,7 +12658,7 @@ Returns the full topology as JSON.
 
 `schema_minor` is bumped (not `schema`) on additive evolution; renderers MUST ignore unknown keys.
 
-Optional top-level key `offline_roster_degraded: true` is present only when the durable offline-host read failed; `machines` is then live-only. It is a request-time, envelope-level annotation like the MCP twin's `audit_persisted` (set per request, outside the cached snapshot document), not a `schema_minor` change. `offline_roster_truncated: true` is the same kind of annotation: present only when more offline hosts existed than the durable read returns (the newest 100,000 are merged), and reachable as a `200` only with `machines_max=100000` and every live host already inside the roster (a `413` otherwise, #7550).
+Optional top-level key `offline_roster_degraded: true` is present only when the durable offline-host read failed; `machines` is then live-only. It is a request-time, envelope-level annotation (set per request, outside the cached snapshot document), not a `schema_minor` change. `offline_roster_truncated: true` is the same kind of annotation: present only when more offline hosts existed than the durable read returns (the newest 100,000 are merged), and reachable as a `200` only with `machines_max=100000` and every live host already inside the roster (a `413` otherwise, #7550).
 
 **`schema_minor` history:**
 

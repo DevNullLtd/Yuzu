@@ -101,8 +101,9 @@ fleet-summary and by-definition aggregates are unconfined by design).
   records a cache flush, not a disclosure. The `denied` and `failure` rows on
   the refusal arms (kill switch, store unavailable, bad parameter, oversize,
   fetch failure, host not found) belong to replies that carry no topology.
-  Whether such a row is saved never changes the refusal. REST and the fragments
-  do not read the result; the MCP tools report an unsaved one as
+  A save that reports failure never changes the reply. REST and the fragments
+  do not read the result, and a callback that throws on one of these rows ends
+  the request with a 500 that carries no topology; the MCP tools report an unsaved one as
   `audit_persisted:false` in `error.data`, except on the host-not-found answer,
   which does not report it.
 - **A new surface that returns this data** writes its `success` row first and

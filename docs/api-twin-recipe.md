@@ -536,8 +536,8 @@ explicitly:
 > REST route's whole JSON document in a script tag, rather than rendered HTML, takes the REST
 > posture: the two viz topology fragments FAIL CLOSED (503, the same envelope as their REST
 > routes). MCP wraps the kernel itself (JSON-RPC has no response-header channel) and surfaces the
-> gap through its own body field, or, for a tool whose REST route fails closed (the viz topology
-> tools among them), answers a retryable error with no data."
+> gap through its own body field, or, for the tools that take the fail-closed posture (the viz
+> topology tools among them), answers a retryable error with no data."
 
 | Surface | On audit-persist failure | Mechanism |
 |---|---|---|
