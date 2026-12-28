@@ -65,15 +65,17 @@ premature before observed contention. Three hard rules make a shared pool safe:
   probe has already proved reachability.
 - **(b) Never hold a lease (or a `with_txn`) across network, disk, or other external work.** A
   lease is checked out, used for SQL, and returned; nothing slow happens while it is held.
-  The sole documented exception is a fail-closed, pre-serving, one-time legacy backfill whose
-  atomic insert-plus-completion stamp requires one transaction while it streams a bounded row
-  from the legacy store. The per-store ADR must justify that exception, cap per-row memory, and
-  make retry behavior explicit; ordinary runtime methods, including erasure, remain subject to
-  this rule without exception.
+  The documented exceptions are two. (1) A fail-closed, pre-serving, one-time legacy backfill
+  whose atomic insert-plus-completion stamp requires one transaction while it streams a bounded
+  row from the legacy store; the per-store ADR must justify it, cap per-row memory, and make retry
+  behavior explicit. (2) The bounded cross-replica turn of `ScimStore::take_username_turn`, stated
+  with its conditions in the 2026-12-26 Update at the end of this ADR. Ordinary runtime methods,
+  including erasure, remain subject to this rule.
 - **(c) One logical operation holds at most one lease at a time.** A store method must not call
   another store, or re-enter the pool, while holding a lease — that is the pool-exhaustion
   deadlock (the holder waits for a connection that only frees when holders return theirs).
-  Cross-store work uses rule 3 instead.
+  Cross-store work uses rule 3 instead. The one exception is the turn above: its pinned connection
+  is not used for the handler's own SQL, and the handler leases others while it is held.
 
 ### 3. Cross-store reads/joins/atomic writes are a first-class query-owner seam
 
@@ -714,3 +716,58 @@ setting; it is a guard against an
 accidental edit, not tamper-proof (ADR-1009, "What P1 records as residual"). There is one refresh thread
 (`four_eyes_state.refresh`, a `ReplicaSafe` row in `background_jobs.hpp`), started in `run()` and joined in
 `stop()`.
+
+## Update (2026-12-26) -- `ScimStore::take_username_turn`: a bounded exception to rules 2(b) and 2(c)
+
+`POST /scim/v2/Users` serialises creates and revives of one `userName` across replicas that share a
+database (#6946, ledger g12-1). The only mechanism that spans the handler's several store calls is a
+PostgreSQL SESSION advisory lock held on one pooled connection from before the first mapping read
+until the handler returns. That breaks rule 2(b) (a lease held across work that is not SQL on that
+lease: the handler calls the auth, token, audit and analytics stores meanwhile) and rule 2(c) (the
+handler leases further connections while the pinned one is held). It also departs from ADR-2002 §10,
+which wants a session-lock holder to be a dedicated, never-recycled connection with connection-loss
+fencing; this holder is an ordinary recycling lease. ADR-2002 §10 carries a dated pointer here.
+
+The exception is allowed because every one of these holds, and a change that removes one removes the
+exception:
+
+- **Bounded count.** At most `(pool size - 1) / 2` turns are held per replica; a pool of 2 or fewer
+  takes no turn and the in-process lock serialises alone. A slot is reserved before a connection is
+  leased, so the pinned connections never exceed the cap and a request that cannot get a slot leases
+  nothing. A poll holds its slot while it waits for a connection (up to the SCIM store's 1.5 second read
+  timeout, `kReadTimeout` in `scim_store.cpp`, or a connect) and for one try-lock statement, and returns it before it sleeps, so sleeping
+  waiters do not occupy the budget. The pinned connection is never used by the handler's own SQL, so
+  the handler's work needs the connections the cap leaves free.
+- **Bounded time.** One deadline (5 seconds, from the lock's construction) covers the in-process
+  stripe, the slot wait and the lock acquisition. A request past it answers 503 `Retry-After: 2` with
+  nothing changed. The bound covers ACQUISITION only: it does not bound a statement already in flight
+  (the pool's `statement_timeout`, 30 seconds by default) or a connect (its `connect_timeout`, 10 seconds by default), so one acquisition can
+  overrun the deadline by that much; and once the turn is held, the time the handler keeps it is bounded
+  by the handler, not by this deadline.
+- **The rest of the pool is protected by bounded acquires, not by the cap.** The cap leaves at least
+  one connection per held turn free, but the handler's other stores and every other route lease from
+  the same pool under rule 2(a) (a bounded `try_acquire_for`). A pool exhausted by other traffic
+  therefore degrades a request to a 503, never to a wait with no end.
+- **Fail closed.** The lock statement is sent only behind a noexcept scope guard that unlocks the
+  session, or ends it when the unlock fails, if anything between the grant and the owning guard throws
+  or the answer cannot be read. Constructing the owning guard allocates and can throw; the scope guard
+  stays armed until that construction returns, so the throw releases the lock. Ending the session is
+  best-effort: when the unlock fails on a live connection and the end is neither answered nor seen to
+  close the connection, the failure is logged and the connection can return to the pool holding the
+  lock. A connection this process sees dead does not prove the server has dropped its session: after a
+  network partition the server keeps the session, and the lock, until it notices the lost client (TCP
+  keepalive on the server), and creates for that `userName` answer 503 on every replica until then.
+- **Released before the lease returns.** `PgSessionAdvisoryLockGuard` releases the lock, then the
+  lease returns, then the slot is freed.
+- **A lost session loses the exclusion, and that is stated.** A failover or a killed backend releases
+  the lock with the session, so a create in flight at that moment is serialised by the unique constraint
+  on the mapping and the guarded undo alone. No fencing token detects it.
+- **A transaction-mode pooler in front of the pool breaks it.** The turn depends on backend affinity,
+  as ADR-2002 §10 states for every session-scoped lock. Behind such a pooler the lock and its unlock can
+  land on different backends, so the turn does not exclude and a lock can outlive the request. The
+  deployment rule in ADR-2002 §10 (no pooler in front of these connections) applies to this lock too.
+
+This is not a template: a store that wants a request-wide cross-replica turn needs its own entry here.
+The held-nothing alternative (a claim row under a database-clock lease, or one `pg_advisory_xact_lock`
+transaction through a cross-store query owner, rule 3) removes the exception. It is tracked in
+#11041.

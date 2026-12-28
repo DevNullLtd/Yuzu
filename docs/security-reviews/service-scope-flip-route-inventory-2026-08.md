@@ -186,3 +186,9 @@ This file is a point-in-time review dated 2026-08-18, and its history above is l
 Asymmetry with the REST sibling, recorded on purpose. `GET /api/v1/events` is not denied to a service-scoped token: it is gated by `require_fleet_read` (`Execution:Read`), which serves a service-scoped token through its management-group and service-scope confinement (with RBAC enforcement in effect and the `ITServiceOwner` ceiling holding the pair), and it requires an `execution_id`; the update already recorded above for that route (#5557: the minter's own executions are no longer shown outside the service scope) applies to it. MCP `GET` is stricter than its REST sibling because it is a session-wide channel with no per-execution parameter and no per-frame confinement. A service-scoped integration that needs an event stream uses `GET /api/v1/events`. `POST /mcp/v1/` is unchanged (confined per tool by C8) and `DELETE` is not service-scope denied (it is governed by the session's principal and credential-class binding).
 
 Pre-fix window: before this change a service-scoped token could open `GET /mcp/v1/` with a session id it held and receive that session's replayed frames. The window ran until the release carrying #4754; it was not measured whether any fleet issued service-scoped tokens that used the channel, and no production fleet exists to measure it on.
+
+## Update (2026-12-13): the minting account bounds a service-scoped token
+
+The history above is left as written. `require_fleet_read` also refuses a service-scoped token
+whose creating account is not active (`403`) or cannot be read (`503`). See the
+`docs/adr/1006-service-scope-default-deny.md` Update of the same date.
