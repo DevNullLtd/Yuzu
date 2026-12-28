@@ -33991,15 +33991,15 @@ void chain_await_resync(Harness& h, std::uint64_t resync0, std::uint64_t own_sig
 } // namespace
 
 /// qe-F4 (#9604 governance): at the end of a test run that ran at least one Registry chain case
-/// ([r3chain]) or recorded an inconclusive run (the [9604] held-check cases run in shard B, with no
-/// [r3chain] case, so that process reports cases=0), prints `r3chain report: cases=<M>
+/// ([r3chain], or a real-mechanism held-check case tagged [9604] and [mechanism], which run in
+/// shard B) or recorded an inconclusive run, prints `r3chain report: cases=<M>
 /// inconclusive=<N>` (M chain cases started in this process, N inconclusive records: every SKIP and
 /// every skipped exact-count WARN the tally counted), and, when YUZU_R3CHAIN_REPORT_DIR is set,
 /// writes the same `cases=<M> inconclusive=<N>` line to `r3chain-inconclusive.<pid>.txt` there. The
 /// Windows CI job reads those files into its summary ("Surface the r3chain inconclusive rate",
 /// docs/ci-architecture.md); nothing gates on them. A process that ran no chain case and recorded
-/// nothing reports nothing. N counts records, so a case with sections can add more than one, and
-/// the [9604] held-check cases record into the tally without the [r3chain] tag: N can exceed M.
+/// nothing reports nothing. N counts records, so a case with sections can add more than one: N can
+/// exceed M.
 namespace {
 class R3ChainReportListener final : public Catch::EventListenerBase {
 public:
@@ -34011,6 +34011,15 @@ public:
                 return;
             }
         }
+        // The real-mechanism held-check cases ([9604] with [mechanism]) record into the same
+        // tally, so they count as chain cases too; a pure [9604] unit case records nothing.
+        bool held = false, mechanism = false;
+        for (const auto& tag : info.tags) {
+            held = held || tag == Catch::Tag(Catch::StringRef("9604"));
+            mechanism = mechanism || tag == Catch::Tag(Catch::StringRef("mechanism"));
+        }
+        if (held && mechanism)
+            ++cases_;
     }
     void testRunEnded(const Catch::TestRunStats&) override {
         const int inconclusive = g_chain_inconclusive.load(std::memory_order_relaxed);
@@ -39608,6 +39617,19 @@ namespace {
 }
 
 /// The one way a ProbeGate declared before a harness is opened again however the case ends.
+/// The exact "no new held Same" pin of the rename cases. A shared-node change (another job's write
+/// under HKCU\Software) can launch a held check outside the case's own choreography, which
+/// rightly answers Same on the unmoved tree (CI, shard B), so the exact count is checked only when
+/// the shared-node canary saw no change since creation; otherwise the run records skipped exact
+/// counts (a failure under YUZU_R3_REQUIRE_QUIET). Not chain_exact_if_quiet: the case's own rename
+/// signals the chain.
+inline void check_held_same_unchanged(const ChainSnap& c, std::uint64_t base, const char* what) {
+    if (chain_canary(c) == 0)
+        CHECK(c.chain_held_same == base);
+    else
+        chain_exact_counts_skipped(what);
+}
+
 struct HeldGateOpener {
     ProbeGate& gate;
     ~HeldGateOpener() { gate.release(); }
@@ -39850,7 +39872,9 @@ TEST_CASE("Registry held check (real mechanism): a renamed ancestor falls throug
     CHECK(first_fault_reason(h) == kRegReasonMoved);
     CHECK(h.counters().chain_held_fallthrough > c0.chain_held_fallthrough);
     // A renamed ancestor with the path re-created is never a held Same (#9604).
-    CHECK(h.counters().chain_held_same == c0.chain_held_same);
+    check_held_same_unchanged(h.counters(), c0.chain_held_same,
+                              "held moved: a shared-node signal arrived, so a held check outside "
+                              "the rename may have answered Same");
     CHECK(h.counters().verify_name_lost >= 1);
     REQUIRE(eventually([&] { return h.all_notification() && h.engine.stats().armed_faulted == 0; },
                        kDeafBound * 2));
@@ -39912,7 +39936,9 @@ TEST_CASE("Registry held check (real mechanism): a rename in the confirmation wi
                    h.counters().chain_held_fallthrough > c1.chain_held_fallthrough;
         },
         kDeafBound));
-    CHECK(h.counters().chain_held_same == c1.chain_held_same);
+    check_held_same_unchanged(h.counters(), c1.chain_held_same,
+                              "held stale name: a shared-node signal arrived, so a held check "
+                              "outside the rename may have answered Same");
     h.engine.stop();
 }
 
@@ -39957,17 +39983,13 @@ TEST_CASE("Registry held check (real mechanism): an ancestor renamed while a hel
     REQUIRE(remade);
     REQUIRE(eventually([&] { return faulted_events(h) >= 1; }, kDeafBound));
     CHECK(first_fault_reason(h) == kRegReasonMoved);
-    // The parked check fell through, whichever signal launched it. A shared-node change (another
-    // job's write under HKCU\Software) can launch a second held check outside the park, before
-    // the rename, which rightly answers Same (CI, shard B): the exact count holds only when the
-    // shared-node canary saw no change since creation.
+    // The parked check fell through, whichever signal launched it. A held check outside the park
+    // (a shared-node change) can rightly answer Same (CI, shard B).
     {
         const auto c = h.counters();
-        if (chain_canary(c) == 0)
-            CHECK(c.chain_held_same == c0.chain_held_same);
-        else
-            chain_exact_counts_skipped("held mid-rename: a shared-node signal arrived, so another "
-                                       "held check may have answered Same before the rename");
+        check_held_same_unchanged(c, c0.chain_held_same,
+                                  "held mid-rename: a shared-node signal arrived, so a held check "
+                                  "outside the park may have answered Same");
         CHECK(c.chain_held_fallthrough > c0.chain_held_fallthrough);
     }
     REQUIRE(eventually([&] { return h.all_notification() && h.engine.stats().armed_faulted == 0; },
