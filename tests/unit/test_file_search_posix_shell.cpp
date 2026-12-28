@@ -329,13 +329,11 @@ TEST_CASE("file_search worker environment: the work does not run when the read e
     CHECK(ran->load() == 1);
 }
 
-#if !defined(_WIN32)
 TEST_CASE("file_search shell: the search leg opens no file for a reader", "[file_search][file_search_shell]") {
     Fixture fx{"yuzu_test_fs_noopen_"};
     std::ofstream(fx.root / "real.bin") << "x";
     CHECK_FALSE(os_make_leg(Unit{}).ops.open_file((fx.root / "real.bin").string()).has_value());
 }
-#endif
 
 #if defined(__APPLE__)
 TEST_CASE("file_search worker environment: dataless materialisation is off for the work and left as it was for the caller",
@@ -585,7 +583,6 @@ TEST_CASE("file_search package probe: only Linux has a leg",
     CHECK(static_cast<bool>(os_make_package_probe()) == kLinuxHost);
 }
 
-#if !defined(_WIN32)
 TEST_CASE("file_search package probe: a file whose identity cannot be read is unreadable, with no facts",
           "[file_search][file_search_shell][file_search_package_probe]") {
     Fixture fx{"yuzu_test_fs_pkgstat_"};
@@ -668,7 +665,6 @@ TEST_CASE("file_search package probe: a directory whose identity cannot be read 
     CHECK(read.kind == ProbeKind::file);
     CHECK(read.file.facts.size == 4096);
 }
-#endif
 
 TEST_CASE("file_search package probe: a file, a directory, a link, a missing name and a FIFO each answer what they are",
           "[file_search][file_search_shell][file_search_package_probe]") {
