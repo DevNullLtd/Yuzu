@@ -237,9 +237,10 @@ the old one at the vendor straight after ([runbook](../outbound-runbook.md#a-ven
 | `400` | a body that does not parse, an unknown key, a `next_revision` that is not an integer from 0, a credential the scheme does not take or fails its rules |
 | `503` | a KEK rotation or re-wrap is running (stage and promote only: a discard seals nothing), the store is unavailable or the audit log is unavailable: retry |
 
-`error.reason` of each refusal holds its token (`changed`, `next_missing`, `next_unusable`,
+`error.reason` of each `400`, `404` and `409` refusal in this list, and of a `503` for the store or a KEK operation, holds its token (`changed`, `next_missing`, `next_unusable`,
 `current_unusable`, `bad_body`, `store_unavailable` and the others of the audit rows), so a client need not
-read the text.
+read the text. The `503` for an unavailable audit log, and the answers of the sign-in, permission, MFA and
+body-size checks that run first, have no such token.
 
 What an operator should know:
 
@@ -278,8 +279,8 @@ What an operator should know:
   was restarted after the rotation. The wider gap is tracked in #10580.
 - **The old secret in backups.** After a promote the old sealed value is not in the row, and a discarded
   staged credential, or one dropped by a replace, is gone from it too. Dead row versions, the write-ahead
-  log and database backups hold the removed value, still sealed, while the key version that sealed it
-  exists. After you restore a backup, check each connection's current credential with the vendor: a
+  log and database backups hold the removed value, still sealed, until they are removed and for as long as
+  the key version that sealed it exists. After you restore a backup, check each connection's current credential with the vendor: a
   restore to a point before a promote brings back a secret the vendor may have revoked, and its sends are
   refused `401`.
 - **No MCP tool.** MCP never stages, promotes or discards.
@@ -308,7 +309,7 @@ later; a sender must judge every address again when it sends.
 | `403` | missing permission, service-scoped or MCP-tier token, cross-site cookie write |
 | `404` | no such connection |
 | `409` | slug taken, connection limit reached, a stale `revision` or `next_revision` (`changed`), no staged credential to promote or discard (`next_missing`), a staged credential that cannot be used (`next_unusable`), or, on a stage, a current credential that cannot be used (`current_unusable`) |
-| `411` / `413` | no declared body length / body over 96 KiB (`error.reason` `body_too_large` on the `413`) |
+| `411` / `413` | no declared body length / body over 96 KiB |
 | `503` | store unavailable or failed, a KEK operation running during a credential write (create, replace with a credential, stage or promote), the audit log unavailable, or too many host lookups in progress; retry. After a failed store write, read the connection to see whether it was applied |
 
 ### Health

@@ -3005,7 +3005,7 @@ The binding rules above are prospective. Pre-existing surfaces that do not compl
      /api/v1/outbound/connections/{id}/credential/stage`, `.../credential/promote` and
      `.../credential/discard` have no MCP twin: MCP never stages, promotes or discards a credential
      and never handles one, as for the five connection writes above. Ledgered as three v1-keyed
-     `exception:#9381 revisit:2027-03-31` rows in `scripts/ci/api-parity/other.json`. Recorded on
+     `exception:#9381 revisit:2027-03-31` rows in `scripts/ci/api-parity/other.json`. Tracked as
      #9381, to be revisited by 2027-03-31. Approved by the owner of the outbound REST engine work.
 
 ## Interim rules (until the named follow-ups ship)

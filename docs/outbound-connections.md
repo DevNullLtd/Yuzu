@@ -208,8 +208,8 @@ tool for them and never handles a credential.
   the staged credential is held in a wiping buffer and wiped on every path.
 - **The old credential is not kept.** The promote overwrites it in the same statement. To go back,
   stage the old secret and promote it. After a promote the sealed old value is not in the row, but dead row
-  versions, the write-ahead log and database backups still hold it, sealed, for as long as the key
-  version that sealed it exists; revoking it at the vendor is what ends its use. Keep the old secret
+  versions, the write-ahead log and database backups still hold it, sealed, until they are
+  removed and for as long as the key version that sealed it exists; revoking it at the vendor is what ends its use. Keep the old secret
   in your own vault until the first sends on the new one have succeeded.
 - **Paused connections.** Stage, promote and discard work on a paused connection, as a replace does.
 - **No expiry.** A staged credential waits until it is promoted, discarded or dropped by an update;
