@@ -56,6 +56,7 @@
 #include <yuzu/plugin.hpp>
 
 #include "file_search_execute.hpp"
+#include "file_search_heartbeat.hpp"
 #include "file_search_package.hpp"
 #include "files_actions.hpp"
 
@@ -252,13 +253,6 @@ constexpr std::chrono::milliseconds kShutdownQuiesce{3'000};
 
 // ---- the heartbeat counters and the log line ----
 
-// The plugin's own KV namespace, read by the agent on every heartbeat (docs/observability-conventions.md,
-// "Plugin heartbeat-tag bridge"): at most eight keys, each a bounded counter of what slices did since the
-// agent started.
-constexpr std::array<const char*, 8> kHeartbeatKeys = {
-    "heartbeat.slices",    "heartbeat.budget_stops", "heartbeat.stalled", "heartbeat.unstable",
-    "heartbeat.timed_out", "heartbeat.rejected",     "heartbeat.failed",  "heartbeat.gaps"};
-
 std::mutex g_heartbeat_mutex;              // guards the totals and the context pointer
 std::array<std::uint64_t, 8> g_totals{};   // under g_heartbeat_mutex
 YuzuPluginContext* g_plugin_ctx = nullptr; // under g_heartbeat_mutex; null before init and after shutdown
@@ -273,7 +267,7 @@ void publish_heartbeat(const fs_plugin::SliceCounters& c) {
         g_totals[i] += delta[i];
         if (g_plugin_ctx != nullptr) {
             yuzu::PluginContext pctx{g_plugin_ctx};
-            (void)pctx.storage_set(kHeartbeatKeys[i], std::to_string(g_totals[i]));
+            (void)pctx.storage_set(fs_plugin::kHeartbeatKeys[i], std::to_string(g_totals[i]));
         }
     }
 }
@@ -395,7 +389,7 @@ public:
         // zero). Through the C entry: init must not throw, and PluginContext::storage_delete builds a
         // std::string.
         g_totals.fill(0);
-        for (const char* key : kHeartbeatKeys)
+        for (const char* key : fs_plugin::kHeartbeatKeys)
             (void)yuzu_ctx_storage_delete(g_plugin_ctx, key);
         return {};
     }

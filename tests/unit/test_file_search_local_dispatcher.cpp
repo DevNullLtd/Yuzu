@@ -60,6 +60,7 @@
 
 #include "binary_header_test_util.hpp"
 #include "file_search_execute.hpp"
+#include "file_search_heartbeat.hpp"
 #include "file_search_rows.hpp"
 #include "file_search_test_support.hpp"
 #include "file_search_win_rules.hpp"
@@ -73,13 +74,19 @@
 #include <sha256.hpp>
 
 #include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
 #include <cstdlib>
+#include <exception>
 #include <filesystem>
 #include <fstream>
+#include <latch>
 #include <optional>
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -1228,6 +1235,99 @@ TEST_CASE("file_search plugin: the heartbeat totals count from this process's st
 }
 
 #endif // !_WIN32
+
+// ---- the heartbeat publisher, over an injected store: no plugin, no KV file and no timed wait ----
+
+namespace {
+
+using Stored = std::vector<std::pair<std::string, std::string>>;
+using Delta = std::array<std::uint64_t, 8>;
+
+yuzu::file_search::HeartbeatPublisher::Store storing_into(Stored& out) {
+    return [&out](std::string_view key, const std::string& value) { out.emplace_back(std::string{key}, value); };
+}
+
+/// A give-up time that has passed when it is read: a quiesce takes the lock only if it is free.
+std::chrono::steady_clock::time_point passed() { return std::chrono::steady_clock::now(); }
+
+constexpr Delta kTwoKeys{1, 1, 0, 0, 0, 0, 0, 0};
+
+} // namespace
+
+TEST_CASE("file_search heartbeat: a store blocked in its call does not hold a quiesce, and nothing follows that call",
+          "[file_search][file_search_dispatcher][file_search_heartbeat]") {
+    yuzu::file_search::HeartbeatPublisher publisher;
+    std::latch entered{1};
+    std::latch release{1};
+    std::atomic<int> calls{0};
+    publisher.start([&](std::string_view, const std::string&) {
+        if (calls.fetch_add(1) == 0) {
+            entered.count_down();
+            release.wait();
+        }
+    });
+    std::thread publishing([&] { publisher.publish(kTwoKeys); });
+    entered.wait();
+    CHECK_FALSE(publisher.quiesce(passed())); // CHECK, so that the thread is always released and joined
+    release.count_down();
+    publishing.join();
+    CHECK(calls.load() == 1); // two keys were due
+    publisher.publish(kTwoKeys);
+    CHECK(calls.load() == 1);
+}
+
+TEST_CASE("file_search heartbeat: a store call admitted before the quiesce is made once, through a store still in place",
+          "[file_search][file_search_dispatcher][file_search_heartbeat]") {
+    yuzu::file_search::HeartbeatPublisher publisher;
+    Stored stored;
+    std::latch held{1};
+    std::latch release{1};
+    std::atomic<int> admitted{0};
+    publisher.start(storing_into(stored), [&] {
+        if (admitted.fetch_add(1) == 0) {
+            held.count_down();
+            release.wait();
+        }
+    });
+    std::exception_ptr error;
+    std::thread publishing([&] {
+        try {
+            publisher.publish(kTwoKeys);
+        } catch (...) {
+            error = std::current_exception();
+        }
+    });
+    held.wait();
+    CHECK(stored.empty()); // admitted, not yet made
+    CHECK_FALSE(publisher.quiesce(passed()));
+    release.count_down();
+    publishing.join();
+    CHECK_FALSE(error);
+    CHECK(stored == Stored{{"heartbeat.slices", "1"}});
+    publisher.publish(kTwoKeys);
+    CHECK(stored.size() == 1);
+    CHECK(publisher.quiesce(passed()));
+}
+
+TEST_CASE("file_search heartbeat: totals add up, only a count that moved is stored, and a start counts from zero",
+          "[file_search][file_search_dispatcher][file_search_heartbeat]") {
+    yuzu::file_search::HeartbeatPublisher publisher;
+    Stored stored;
+    publisher.publish(kTwoKeys); // before the first start: nothing to store through
+    publisher.start(storing_into(stored));
+    publisher.publish({2, 0, 0, 0, 0, 0, 0, 3});
+    publisher.publish({1, 0, 0, 0, 0, 0, 0, 0});
+    CHECK(stored == Stored{{"heartbeat.slices", "2"}, {"heartbeat.gaps", "3"}, {"heartbeat.slices", "3"}});
+
+    CHECK(publisher.quiesce(passed()));
+    publisher.publish(kTwoKeys);
+    CHECK(stored.size() == 3);
+
+    stored.clear();
+    publisher.start(storing_into(stored));
+    publisher.publish(kTwoKeys);
+    CHECK(stored == Stored{{"heartbeat.slices", "1"}, {"heartbeat.budget_stops", "1"}});
+}
 
 // The shell's own reader factory, as this test binary compiles it; no plugin is loaded and nothing is dispatched.
 TEST_CASE("file_search shell: the load reader keeps one rate baseline for all its readings",
