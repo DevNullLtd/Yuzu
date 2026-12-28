@@ -17,7 +17,7 @@
 `installed` reports one row shape on every OS, `<kind>|identifier|description|install_date|source`,
 read from a different source per OS. Windows merges the Windows Update Agent history
 (`IUpdateSearcher::QueryHistory`, read by a bounded agent-core function) with the bounded
-`Win32_QuickFixEngineering` WMI query; Linux reads the dpkg or rpm package database in-process (a
+`Win32_QuickFixEngineering` WMI query; Linux reads the dpkg and rpm package databases in-process (a
 bounded agent-core read, no subprocess); macOS runs `system_profiler SPInstallHistoryDataType -json`.
 `missing` has no shared schema and uses a different mechanism per OS (WUA COM search, `apt`/`yum`, `softwareupdate -l`). On Windows this is not a
 single blocking call: `do_missing` calls `IUpdateSearcher::BeginSearch` (async) then polls
@@ -34,18 +34,20 @@ one whose mechanism is identical on every OS.
 This plugin is deliberately never a mutator: it has no install/patch-apply action anywhere in it (that
 lives in other plugins, e.g. `sccm`, `software_actions`). It is also deliberately not an exhaustive
 log of everything that ever happened to the endpoint: `installed` is bounded (2000 history entries and
-512 QFE rows on Windows, 2000 rows on macOS, the whole package database on Linux), and a read cut at a
+512 QFE rows on Windows, 2000 rows on macOS, the whole of both package databases on Linux), and a read cut at a
 cap says so in its result status.
 
 What is a row: on Windows, a successful installation in the update history (a removal, or a failed,
 aborted or unfinished attempt, is not a row) and each QFE hotfix whose KB the history does not carry;
-on macOS, each entry of the install history; on Linux, each installed package. What is not a row:
-anything the source does not hold. Date rules: `install_date` is ISO 8601 UTC
+on macOS, each entry of the install history; on Linux, each installed package of the dpkg and of the
+rpm database. What is not a row: anything the source does not hold. A cell is at most 4096 bytes (a
+cut one ends in `...`), and a NUL byte is written as a space. Date rules: `install_date` is ISO 8601 UTC
 (`YYYY-MM-DDTHH:MM:SSZ`), `YYYY-MM-DD` where the source holds only a date (a QFE hotfix), or `-` where
 the source holds none or holds one this plugin cannot read as a date. On Linux the rpm date is the
 package header's install time; the dpkg database holds no install time, so the date is the modification
 time of the package's `info/<name>.list` file, which may differ from the time of the install or upgrade
-(a missing, non-regular or symlinked list file gives `-`, and the row is kept). Windows history rows come first,
+(a missing, non-regular or symlinked list file gives `-`, and the row is kept; with no `info`
+directory at all every dpkg row is `-` and the result status says so). Windows history rows come first,
 newest first; macOS and Linux rows are newest first, undated rows last.
 Measured on one bare-metal Windows 11 host (2026-12-24): 2 KBs were listed by both the QFE list and the update
 history; the history date equalled the QFE date for one and fell one day earlier for the other. A KB the history
@@ -117,8 +119,8 @@ Siblings below.
 ### Outputs
 
 Pipe-delimited rows, one `write_output()` call per line. `installed` is one five-cell shape on every
-OS (`<kind>|identifier|description|install_date|source`, kind `update` on Windows and macOS and
-`package` on Linux; a failed or empty read is `<kind>|none|<reason>|-|-`; a `|` inside a cell is
+OS (`<kind>|identifier|description|install_date|source`; the kind is the `row_kind` column, `update`
+on Windows and macOS and `package` on Linux; a failed or empty read is `<kind>|none|<reason>|-|-`; a `|` inside a cell is
 written `\|`). `missing` is **not** a single stable schema: the field count and the meaning of each
 field vary by OS, and on Linux by which tool ran (`apt` vs its `yum` fallback). `pending_reboot`
 is a stable 3-field `source|pending|detail` shape for every row including the summary. `patch_connectivity`
@@ -188,13 +190,16 @@ placeholder.
 | `UNAVAILABLE` | PARTIAL | `windows_updates:wua_history:<cause>,wmi_bounded:<token>` | `installed`/Windows — neither source came up: the history read completed with a stage failure or no API, and the WMI connection itself failed (`com_init_failed`, `wbem_locator_failed`, `wmi_connect_failed_<hr>`); one sentinel row |
 | `CONSTRAINED` | PARTIAL | `windows_updates:wua_history:<cause>,wmi_bounded:<token>` | `installed`/Windows — both sources failed and one of them did not come up whole: the history read timed out, was busy, was abandoned or was rejected, or the WMI connection worked and the query failed; one sentinel row |
 | `CONSTRAINED` | PARTIAL | `windows_updates:wua_history:row_cap` | `installed`/Windows — the 2000-entry history cap was hit; the newest 2000 entries are kept |
-| `OK` | PARTIAL | `wmi_bounded:row_cap_truncated` | `installed`/Windows — the 512-row QFE cap was hit and the history was not cut |
+| `CONSTRAINED` | PARTIAL | `windows_updates:wua_history:short_collection` | `installed`/Windows — the history collection held fewer entries than the service's count; the entries it held are kept |
+| `CONSTRAINED` | PARTIAL | `wmi_bounded:row_cap_truncated` | `installed`/Windows — the 512-row QFE cap was hit and the history was not cut |
 | `CONSTRAINED` | PARTIAL | `windows_updates:pkgdb:<bounded cause>` (`deadline_exceeded`, `call_in_progress`, `abandoned_call_pending`) | `installed`/Linux — the package database read did not complete: its deadline passed, another read held the slot, an earlier read is still blocked, or the call was refused; a sentinel row, never a shortened list |
-| `CONSTRAINED` | PARTIAL | `windows_updates:<reader token>`, for example `dpkg_updates:locked`, `dpkg_status:changed_during_read`, `dpkg_list:unreadable`, `rpm_sqlite:locked`, `pkgdb:timeout` | `installed`/Linux — the read completed and failed with the reader's own token (a dpkg run in progress or between the status read and the list files, an unreadable list or database, a lapsed clock); a sentinel row |
+| `CONSTRAINED` | PARTIAL | `windows_updates:<reader token>`, for example `dpkg_updates:locked`, `dpkg_status:changed_during_read`, `dpkg_list:not_regular`, `rpm_sqlite:locked`, `pkgdb:timeout` | `installed`/Linux — the read completed and failed with the reader's own token (a dpkg run in progress or between the status read and the list files, an `info` directory or database that cannot be read, a lapsed clock); a sentinel row |
+| `CONSTRAINED` | PARTIAL | `windows_updates:dpkg_list:unreadable`, `windows_updates:dpkg_status:corrupt` (comma-joined when both) | `installed`/Linux — every package is listed but the rows are short: there is no dpkg `info` directory (dpkg rows are undated), or an installed stanza has no Version |
 | `UNAVAILABLE` | PARTIAL | `windows_updates:pkgdb:no_database` | `installed`/Linux — neither a dpkg nor an rpm database was found |
 | `CONSTRAINED` | PARTIAL | `windows_updates:system_profiler:exit_nonzero` / `output_cap` / `unreadable_json` / a runner outcome | `installed`/macOS — `system_profiler` did not finish or its output was not the install-history document; a sentinel row |
 | `OK` | PARTIAL | (forwarded runner outcome, e.g. `subprocess_runner:line_limit`) | `missing`/Linux — `apt list --upgradable` output hit the runner's line cap |
-| `OK` | PARTIAL | `windows_updates:install_history:row_cap` | `installed`/macOS — the 2000-row cap was hit |
+| `CONSTRAINED` | PARTIAL | `windows_updates:install_history:row_cap` | `installed`/macOS — the 2000-row cap was hit |
+| `CONSTRAINED` | PARTIAL | `windows_updates:install_history:unreadable_entry` | `installed`/macOS — an entry of the document has no readable name; the readable rows are kept, or one sentinel row when there is none |
 | `UNAVAILABLE` | PARTIAL | `windows_updates:com_init_failed` / `windows_updates:cocreate_updatesession_failed` / `windows_updates:create_searcher_failed` / `windows_updates:begin_search_failed` / `windows_updates:end_search_failed` / `windows_updates:get_updates_failed` | `missing`/Windows — a WUA COM stage failed outright: COM init, update-session creation, searcher creation, `BeginSearch`, `EndSearch`, or enumerating the result's updates collection |
 | `CONSTRAINED` | PARTIAL | `windows_updates:search_deadline_exceeded` / `windows_updates:get_result_code_failed` / `windows_updates:search_result_failed` / `windows_updates:get_update_count_failed` | `missing`/Windows — the 120s search deadline elapsed before completion, or a result/count accessor itself failed, leaving the outcome unknown rather than confirmed-zero |
 | `OK` | PARTIAL | `windows_updates:search_result_partial` | `missing`/Windows — the search partially succeeded (`orcSucceededWithErrors` or a per-item read failure) |
