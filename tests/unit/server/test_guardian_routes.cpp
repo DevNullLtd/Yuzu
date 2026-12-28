@@ -5073,6 +5073,34 @@ TEST_CASE("baseline buttons carry no acknowledgement when the member read degrad
     CHECK(page->body.find("/fragments/guardian/baseline/bl1/deploy") != std::string::npos);
 }
 
+TEST_CASE("baseline list and page: a member read that degrades says the members are unreadable",
+          "[pg][guardian_routes][baseline][fragment][degraded]") {
+    // The empty list a failed read leaves behind is not "0 Guards" and says nothing about drift: a
+    // deployed Baseline must not show the changes-pending marker from it.
+    Harness h;
+    h.seed_guard("g1", "GuardOne");
+    h.seed_baseline("bl1", "BL1", {"g1"});
+    deploy_with_snapshot(h, "bl1", R"(["g1"])");
+    drop_member_table(h);
+
+    auto list = h.sink.Get(kBaselinesPath);
+    REQUIRE(list != nullptr);
+    CHECK(has(list->body, "lifecycle-deployed"));
+    CHECK(has(list->body, "members unreadable"));
+    CHECK_FALSE(has(list->body, "0 Guards"));
+    CHECK_FALSE(has(list->body, "changes pending"));
+    CHECK_FALSE(has(list->body, "acknowledge_empty_rule_set"));
+
+    auto page = h.sink.Get("/fragments/guardian/baseline/bl1/page");
+    REQUIRE(page != nullptr);
+    CHECK(has(page->body, "The members of this Baseline could not be read. Reload the page to try again."));
+    CHECK(has(page->body, "Member guards (unreadable)"));
+    CHECK(has(page->body, "<b>Members unreadable</b>"));
+    CHECK_FALSE(has(page->body, "No Guards in this Baseline"));
+    CHECK_FALSE(has(page->body, "Member Guards changed since last deploy"));
+    CHECK_FALSE(has(page->body, "acknowledge_empty_rule_set"));
+}
+
 TEST_CASE("baseline buttons carry no acknowledgement when the Guard rows cannot be read",
           "[pg][guardian_routes][baseline][confirm][degraded]") {
     // A degraded Guard read decides nothing: the list and the page both leave the button as it was

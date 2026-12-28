@@ -2330,7 +2330,9 @@ std::string GuardianRoutes::render_baselines_fragment() const {
         const auto summary = build_baseline_summary(
             baseline_record_from_store(b), live_members,
             baseline_split_assignment(baseline_group_refs_from_store(assign)));
-        const bool drifted = summary.drifted;
+        // A member list that could not be read says nothing about drift: the empty list stands in
+        // for it, so the marker and the member count are withheld and the card says so.
+        const bool drifted = members_ok && summary.drifted;
         const std::size_t members = summary.member_count;
         const std::size_t inc = summary.include_group_count;
         const std::size_t exc = summary.exclude_group_count;
@@ -2355,7 +2357,10 @@ std::string GuardianRoutes::render_baselines_fragment() const {
                 "</div>"
                 "<div class=\"baseline-scope\">" + target + "</div>"
                 "<div class=\"guard-meta\">"
-                "<span>" + std::to_string(members) + " Guards</span>"
+                + std::string(members_ok ? "<span>" + std::to_string(members) + " Guards</span>"
+                                         : "<span class=\"baseline-members-unreadable\" "
+                                           "title=\"The members could not be read. Reload to "
+                                           "try again.\">members unreadable</span>") +
                 "<span class=\"gs-push gs-row-acts\">"
                 // Edit opens the authoring form (a modal); Deploy posts and lets the
                 // handler's out-of-band response refresh both lists in place (hx-swap
@@ -2552,7 +2557,10 @@ std::string GuardianRoutes::render_baseline_page_fragment(const std::string& bas
          "agents on the next reconcile." + std::string(deployed ? kDeleteAckConfirm : "") +
          "',go:'/guardian'})\">Delete</button></div></div>";
 
-    if (baseline_members_drifted(b->lifecycle, b->deployed_snapshot, members))
+    if (!members_read)
+        h += "<div class=\"gp-banner\">The members of this Baseline could not be read. Reload the "
+             "page to try again.</div>";
+    else if (baseline_members_drifted(b->lifecycle, b->deployed_snapshot, members))
         h += "<div class=\"gp-banner\">Member Guards changed since last deploy &mdash; "
              "<b>Re-deploy</b> to apply to agents.</div>";
 
@@ -2598,8 +2606,11 @@ std::string GuardianRoutes::render_baseline_page_fragment(const std::string& bas
                (sx.empty() ? "" : "<div class=\"sx\">" + sx + "</div>") + "</div>";
     };
     h += "<div class=\"gp-tiles\">";
-    h += tile(std::to_string(members.size()), "info", "Member guards",
-              std::to_string(guards_drifting) + " drifting &middot; " + std::to_string(guards_ok) + " clean");
+    h += tile(members_read ? std::to_string(members.size()) : std::string("unreadable"), "info",
+              "Member guards",
+              members_read ? std::to_string(guards_drifting) + " drifting &middot; " +
+                                 std::to_string(guards_ok) + " clean"
+                           : std::string());
     h += tile(std::to_string(agents), "", "Agents", "reporting now");
     h += tile(std::to_string(guards_drifting), guards_drifting ? "warn" : "good", "Guards drifting", "");
     h += tile(std::to_string(det), det ? "warn" : "mute", "Drift detected", "7d");
@@ -2615,8 +2626,12 @@ std::string GuardianRoutes::render_baseline_page_fragment(const std::string& bas
              "enforcement-success tiles. Add an Enforce-mode Guard and a remediation block appears here.</div>";
 
     // Member guards — filterable table.
-    h += "<div class=\"gp-sech\">Member guards (" + std::to_string(members.size()) + ")</div>";
-    if (members.empty()) {
+    h += "<div class=\"gp-sech\">Member guards (" +
+         (members_read ? std::to_string(members.size()) : std::string("unreadable")) + ")</div>";
+    if (!members_read) {
+        h += "<div class=\"gp-placeholder\"><b>Members unreadable</b>"
+             "The members of this Baseline could not be read. Reload the page to try again.</div>";
+    } else if (members.empty()) {
         h += "<div class=\"gp-placeholder\"><b>No Guards in this Baseline</b>"
              "Add Guards from the Baselines list on the Guardian page.</div>";
     } else {
