@@ -19,7 +19,7 @@ Running `dev` between releases? Some entries below describe changes on `dev` tha
 - **MCP.** `get_fleet_topology` and `get_host_topology` answer the same condition with a retryable internal error (`-32603`, `retry_after_ms: 5000`) and no topology. Their output schemas list no `audit_persisted` key and no topology result carries one: the retryable error is the signal that no topology was returned.
 - **Dashboard.** The `/viz/fleet` and `/viz/host/<id>` pages read `Sec-Audit-Failed` on a `503` and show that the access could not be recorded, so nothing is shown, and to retry shortly. The kill-switch text is shown for any other `503`.
 - **Affected.** REST and MCP clients that read the topology, clients of the two fragments, and monitoring rules that look for `audit_persisted: false` on the two MCP tools.
-- **To do.** Treat a `503` with `Sec-Audit-Failed: true` as retry after `retry_after_ms`, never as an empty fleet. A rule that looks for `audit_persisted: false` never matches a topology result from these two tools: alert on the MCP error message `audit subsystem unavailable, request not served`, or on the server alert `YuzuAuditPersistFailures`.
+- **To do.** Treat a `503` with `Sec-Audit-Failed: true` as retry after `retry_after_ms`, never as an empty fleet. A rule that looks for `audit_persisted: false` never matches a topology result from these two tools: alert on the MCP error message `audit subsystem unavailable, request not served`, or on the server alert `YuzuAuditPersistFailures`, which counts the saves that the audit store reports as failed.
 
 No config or data migration is required.
 

@@ -544,7 +544,7 @@ explicitly:
 | **REST JSON** | Fails closed: `503` + `Sec-Audit-Failed: true` header, body never sent | `emit_behavioral_audit` return value checked; caller returns before reading the store |
 | **HTML dashboard fragment** (renders a lens) | Proceeds anyway, renders the data | `emit_behavioral_audit` return value explicitly discarded with `(void)` |
 | **Fragment that carries the REST route's whole JSON document** (the two viz topology fragments) | Fails closed like the REST route: `503` + `Sec-Audit-Failed: true`, JSON envelope, no data | `emit_behavioral_audit` return value checked before any body is set (see the exception paragraph below) |
-| **MCP** | Proceeds anyway, flags the gap in the body (a behavioural-PII twin fails closed: see the footnote) | `try_persist_audit` (the lower-level, header-free kernel) return value captured and surfaced as `"audit_persisted": false` in the JSON-RPC result payload |
+| **MCP** | Proceeds anyway, flags the gap in the body (a behavioural-PII twin may fail closed: see the footnote) | `try_persist_audit` (the lower-level, header-free kernel) return value captured and surfaced as `"audit_persisted": false` in the JSON-RPC result payload |
 
 **A twin PR must implement the posture of each of its own surfaces — never pick one and apply it to
 the others.** Concretely: a REST route must check the bool and fail closed; the same data's MCP
@@ -882,8 +882,8 @@ see §5 for which chokepoints apply.
 7. **Audit verb.** Pick (or reuse, if a REST/fragment twin already has one) a `noun.verb` action
    string per `docs/observability-conventions.md`'s audit envelope shape. Apply the correct posture
    per surface (§4) — fail-closed REST, set-and-proceed fragment (fail-closed when the fragment carries the
-   REST route's whole JSON document), `audit_persisted:false` MCP (fail-closed for a
-   behavioural-PII twin), with the read-vs-mutate distinction from §4's closing note.
+   REST route's whole JSON document), `audit_persisted:false` MCP (a behavioural-PII
+   twin may fail closed), with the read-vs-mutate distinction from §4's closing note.
 8. **`kExpectedTwins[]` test row.** Add one row per new tool (legacy or registry) to the shared table in
    `tests/unit/server/test_expected_twins.hpp` (§6); the twin-completeness test fails a registry tool
    that has no row or no ledger `mcp_twin`.

@@ -103,9 +103,9 @@ fleet-summary and by-definition aggregates are unconfined by design).
   fetch failure, host not found) belong to replies that carry no topology.
   A save that reports failure never changes the reply. REST and the fragments
   do not read the result, and a callback that throws on one of these rows ends
-  the request with a 500 that carries no topology; the MCP tools report an unsaved one as
-  `audit_persisted:false` in `error.data`, except on the host-not-found answer,
-  which does not report it.
+  the request with a 500 that carries no topology. The MCP tools report an
+  unsaved refusal row as `audit_persisted:false` in `error.data`, except on the
+  host-not-found answer; they do not report an unsaved invalidate row.
 - **A new surface that returns this data** writes its `success` row first and
   refuses the same way; it does not set a body before the row is saved.
 - **Latency histogram.** `yuzu_viz_topology_request_seconds` observes served
