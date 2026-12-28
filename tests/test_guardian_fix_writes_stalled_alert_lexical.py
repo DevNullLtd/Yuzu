@@ -16,7 +16,9 @@ cannot see the alert, the runbook anchor or the docs. This gate does, by source 
      shorter than the [5m] window holds nothing and a longer one drops short stalls), severity
      warning, and a `runbook_url` whose anchor is `a-fix-write-that-does-not-finish`.
   4. The runbook heading that anchor names still exists in docs/user-manual/guaranteed-state.md.
-  5. docs/user-manual/metrics.md names the alert, and tests/prometheus/yuzu-alerts.test.yml has at
+  5. No other kGuardianHealthMetrics gauge is named by any rule or annotation (the alert is the one row of
+     the family that has one).
+  6. docs/user-manual/metrics.md names the alert, and tests/prometheus/yuzu-alerts.test.yml has at
      least MIN_CASES cases named `fix writes stalled - ...` (what each catches is recorded in that
      file's comments).
 
@@ -55,7 +57,25 @@ def load() -> dict:
 
 
 def strip_cpp_line_comments(src: str) -> str:
+    """C++ source with block and line comments removed (a tag inside a comment is not a tag)."""
+    src = re.sub(r"/\*.*?\*/", "", src, flags=re.S)
     return "\n".join(re.sub(r"//.*$", "", ln) for ln in src.splitlines())
+
+
+def case_is_real(chunk: str) -> bool:
+    """A promtool case that names this alert: a `fix writes stalled - ` name line, at least one
+    series under input_series, and an assertion block, all outside comments."""
+    live = "\n".join(ln for ln in chunk.splitlines() if not ln.lstrip().startswith("#"))
+    return bool(
+        re.search(r"(?m)^    name: fix writes stalled - ", live)
+        and re.search(r"(?m)^    input_series:\s*\n\s+- series:", live)
+        and re.search(r"(?m)^    (?:alert_rule_test|promql_expr_test):", live)
+    )
+
+
+def other_health_gauges(table: str, gauge) -> list:
+    rows = re.findall(r'\{\s*"yuzu\.[a-z0-9_.]+"\s*,\s*"(yuzu_fleet_[a-z0-9_]+)"', strip_cpp_line_comments(table))
+    return sorted({g for g in rows if g != gauge})
 
 
 def alert_blocks(yml: str) -> list:
@@ -118,12 +138,15 @@ def problems(f: dict) -> list:
         r = re.search(r'runbook_url:\s*"([^"]+)"', block)
         if not r or not r.group(1).endswith("#" + ANCHOR):
             out.append(f"alert {ALERT} runbook_url does not end in #{ANCHOR}")
-    if HEADING not in f["runbook"]:
+    live_alerts = "\n".join(ln for ln in f["alerts"].splitlines() if not ln.lstrip().startswith("#"))
+    for other in other_health_gauges(f["table"], gauge):
+        if re.search(r"(?<![A-Za-z0-9_])" + re.escape(other) + r"(?![A-Za-z0-9_])", live_alerts):
+            out.append(f"{FILES['alerts']}: a rule or annotation names {other}; ALERT is the one row of the health family with an alert (Ruling 139), another needs its own ruling and a change here")
+    if HEADING not in re.sub(r"<!--.*?-->", "", f["runbook"], flags=re.S):
         out.append(f"{FILES['runbook']}: heading '{HEADING}' (the runbook anchor) is gone")
     if ALERT not in f["metrics"]:
         out.append(f"{FILES['metrics']}: does not name {ALERT}")
-    cases = [c for c in re.split(r"(?m)^(?=  - interval:)", f["promtool"])
-             if re.search(r"(?m)^    name: fix writes stalled - ", c) and "input_series" in c]
+    cases = [c for c in re.split(r"(?m)^(?=  - interval:)", f["promtool"]) if case_is_real(c)]
     if len(cases) < MIN_CASES:
         out.append(f"{FILES['promtool']}: {len(cases)} cases named 'fix writes stalled - ...', need at least {MIN_CASES}")
     return out
@@ -216,6 +239,34 @@ class Gate(unittest.TestCase):
             self.assertTrue(any("is not exactly" in x for x in self.mutated("alerts", with_expr(bad))), bad)
         for good in ("|-\n          ", ">\n          ", "|+\n          "):
             self.assertEqual(self.mutated("alerts", with_expr(good)), [], good)
+
+    def test_self_check_heading_in_html_comment(self):
+        self.assertTrue(any("anchor" in x for x in self.mutated("runbook", lambda s: s.replace(HEADING, "<!-- " + HEADING + " -->"))))
+
+    def test_self_check_tag_in_block_comment(self):
+        self.assertTrue(any("heartbeat tag literal" in x for x in self.mutated("heartbeat", lambda s: s.replace('"' + TAG + '"', '/* "' + TAG + '" */'))))
+
+    def test_self_check_vacuous_and_commented_cases(self):
+        marker = "name: fix writes stalled - a sustained stall fires at once"
+
+        def vacuous(s):
+            i = s.index(marker)
+            j = s.index("    input_series:\n", i)
+            k = s.index("    promql_expr_test:", j)
+            return s[:j] + "    input_series: []\n" + s[k:]
+
+        def commented(s):
+            i = s.index(marker)
+            j = s.index("    input_series:", i)
+            return s[:j] + "    # input_series:" + s[j + len("    input_series:"):]
+
+        self.assertTrue(any("cases named" in x for x in self.mutated("promtool", vacuous)))
+        self.assertTrue(any("cases named" in x for x in self.mutated("promtool", commented)))
+
+    def test_self_check_other_health_gauge_gains_an_alert(self):
+        def add(s):
+            return s.replace("      - alert: " + ALERT, "      - alert: Other\n        expr: yuzu_fleet_guardian_unhealthy_suppressed > 0\n      - alert: " + ALERT, 1)
+        self.assertTrue(any("one row of the health family" in x for x in self.mutated("alerts", add)))
 
     def test_self_check_alert_moved_to_other_group(self):
         def move(s):

@@ -8465,7 +8465,7 @@ groups:
             default). It can also clear while the cause remains. An agent that stalls and then
             restarts, or that stalls and goes silent for 90 seconds, drops its series: read
             YuzuAgentDisconnected alongside, which may not cover a short silence. A server sweep
-            that throws does the same: watch
+            that throws, or wedges between clearing and publishing its gauges, does the same: watch
             yuzu_fleet_health_sweep_last_success_timestamp_seconds and
             yuzu_server_health_sweep_failures_total. The series exists only on an agent running
             prefer_spark (no released agent does), and an absent series is the healthy state, so a
