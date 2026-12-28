@@ -178,7 +178,25 @@ VolumeFacts read_volume_raw(const std::string& name) {
     return f;
 }
 
-/// The names-only reader of one volume: its mount points and nothing else. No volume is opened.
+/// The NT device name of one volume, or the error that stopped the read, into `f`. QueryDosDeviceW asks
+/// the object manager for what a DOS device name points at; the volume's GUID name without its `\\?\`
+/// prefix and trailing backslash is one. No volume is opened. A multi-string answer holds the device first.
+void read_device_name(const std::wstring& vol, VolumeFacts& f) {
+    constexpr std::size_t kDeviceNameChars = 1024;
+    constexpr std::wstring_view kPrefix = L"\\\\?\\";
+    std::wstring dos = vol;
+    if (dos.starts_with(kPrefix))
+        dos.erase(0, kPrefix.size());
+    while (!dos.empty() && dos.back() == L'\\')
+        dos.pop_back();
+    std::vector<wchar_t> buf(kDeviceNameChars, L'\0');
+    if (::QueryDosDeviceW(dos.c_str(), buf.data(), static_cast<DWORD>(buf.size())) == 0)
+        f.device_error = ::GetLastError();
+    else
+        f.device_name = yuzu::win::from_wide(buf.data());
+}
+
+/// The names-only reader of one volume: its mount points and device name, nothing else. No volume is opened.
 VolumeFacts read_volume_names_raw(const std::string& name) {
     const yuzu::win::ThreadErrorModeGuard errors(SEM_FAILCRITICALERRORS);
     VolumeFacts f;
@@ -189,6 +207,7 @@ VolumeFacts read_volume_names_raw(const std::string& name) {
         return f;
     }
     read_mount_points(vol, f);
+    read_device_name(vol, f);
     return f;
 }
 

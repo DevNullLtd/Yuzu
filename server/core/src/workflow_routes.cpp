@@ -3,6 +3,7 @@
 
 #include "command_capability.hpp"        // CommandCapability / ClassificationError / CommandCapabilityRegistry
 #include "compliance_eval.hpp"
+#include "stream_attach.hpp" // budget_principal: a service token is its own stream principal
 #include "query_int_parse.hpp" // strict_stoi/strict_stoll (#4644)
 #include "stream_authority_api.hpp" // #7815: the stream authority seam of GET /sse/executions/{id}
 #include "dispatch_denial_text.hpp" // describe_dispatch_denial: the shared wording of a build-time denial (ADR-3011)
@@ -101,8 +102,7 @@ void fragment_note(httplib::Response& res, const char* attr, std::string_view te
 // call, no row. A hint only; the action routes keep their own gate.
 [[nodiscard]] bool approval_gated_hint(const std::optional<auth::Session>& session,
                                        std::string_view securable_type, std::string_view operation) {
-    return session && !session->mcp_tier.empty() &&
-           mcp::requires_approval(session->mcp_tier, securable_type, operation);
+    return session && mcp::approval_gated_hint(session->mcp_tier, securable_type, operation);
 }
 
 // Operate Executions page (`detail?view=page`): the collapsed responses list of the devices
@@ -1655,9 +1655,12 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                  // memory leak introduced BY the control that exists to bound resources.
                  auto lease = std::make_shared<detail::StreamBudget::Lease>();
                  if (stream_budget != nullptr) {
-                     auto admitted = stream_budget->try_acquire(detail::SseSurface::kDashboardExec,
-                                                                session->username,
-                                                                detail::kPerPrincipalDashboard);
+                     const auto budget_who = stream_attach::budget_principal(*session);
+                     auto admitted = stream_budget->try_acquire(
+                         detail::SseSurface::kDashboardExec, budget_who.key,
+                         detail::kPerPrincipalDashboard,
+                         detail::StreamBudget::Admission::kEnforceCaps, 0, budget_who.ceiling,
+                         detail::kCreatorCeilingDashboard);
                      if (!admitted.lease) {
                          res.status = 429;
                          res.set_header("Retry-After", "5");

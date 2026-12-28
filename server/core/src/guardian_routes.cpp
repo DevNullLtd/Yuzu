@@ -3,6 +3,7 @@
 /// for the coordination/mock contract.
 
 #include "guardian_routes.hpp"
+#include "mcp_policy.hpp" // mcp::approval_gated_hint (render probes write no denial row)
 
 #include "guardian_rule_body_shape.hpp" // the ONE rule type table and value sets (SG-5)
 #include "guardian_rule_error.hpp"      // guardian_rule_error_is_store_fault: shared with REST and MCP
@@ -3396,10 +3397,24 @@ void GuardianRoutes::register_routes(HttpRouteSink& sink,
                                   "per-guard fleet-wide agent status drilldown via dashboard fragment");
                     // Render-only capability probe, once per page load: a scratch response
                     // absorbs perm_fn_'s 403 so a denial never touches the real one.
+                    // A supervised-tier token is ticketed on both pairs on this
+                    // transport (a render has no ticket flow); the hint
+                    // answers from the session so the probe writes no auth.approval_required
+                    // row (mcp::approval_gated_hint).
+                    std::string tier;
+                    {
+                        httplib::Response scratch; // list_read_fn_ already authenticated
+                        if (const auto session = auth_fn_(req, scratch))
+                            tier = session->mcp_tier;
+                    }
                     httplib::Response probe;
-                    const bool can_write = perm_fn_(req, probe, "GuaranteedState", "Write");
+                    const bool can_write =
+                        !mcp::approval_gated_hint(tier, "GuaranteedState", "Write") &&
+                        perm_fn_(req, probe, "GuaranteedState", "Write");
                     probe = httplib::Response{};
-                    const bool can_delete = perm_fn_(req, probe, "GuaranteedState", "Delete");
+                    const bool can_delete =
+                        !mcp::approval_gated_hint(tier, "GuaranteedState", "Delete") &&
+                        perm_fn_(req, probe, "GuaranteedState", "Delete");
                     res.set_content(render_guard_page_fragment(guard_id, can_write, can_delete),
                                     "text/html; charset=utf-8");
                     return;
