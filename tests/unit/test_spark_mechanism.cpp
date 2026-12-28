@@ -36405,9 +36405,9 @@ TEST_CASE("Registry chain (real mechanism): a fire-converted event verification 
 // floor after the struck one. That deciding verification is either by path (its worker records a
 // start stamp) or, since #9604, a held check (the strike's install cleared the bar): a held check
 // never calls the probe hook, so it leaves no stamp, and it settles the debt whenever a chain node
-// fired since the install (for example another job adding or removing a subkey of the shared
-// HKCU\Software node). So on the held path the floor is asserted from the struck launch's stamp to
-// the settle, and the run is recorded inconclusive (the deciding launch itself is not seen).
+// fired since the install, and the only node another job can fire is the shared HKCU\Software
+// one. So on the held path the floor is asserted from the struck launch's stamp to the settle; the
+// run is recorded inconclusive when the shared-node canary saw a change, and fails when it did not.
 // Mutation pinned: M5 (debt settled on a strike), and a strike that installs nothing.
 TEST_CASE("Registry chain (real mechanism): a struck event verification installs its chain and "
           "leaves the debt owed, one attempt per floor (#7877 R3 A-6b, W18)",
@@ -36470,8 +36470,9 @@ TEST_CASE("Registry chain (real mechanism): a struck event verification installs
         // A held check answers Same only when a chain node fired since the install (NoFiredNode
         // falls through to a by-path check). The case writes nothing after the strike and every
         // node but HKCU\Software is its own salted key, so a held decider means the shared
-        // node fired: with a quiet canary (read again after 250 ms, as chain_quiet_with_own does)
-        // it is a failure. Under YUZU_R3_REQUIRE_QUIET the WARN below is a failure too.
+        // node fired, and a quiet canary contradicts that, so it fails (the canary is read once
+        // more after 250 ms, the settle window chain_quiet_with_own allows). Under
+        // YUZU_R3_REQUIRE_QUIET the chain_exact_counts_skipped WARN below fails too.
         bool canary_fired = chain_canary(h.counters()) != 0;
         if (!canary_fired) {
             std::this_thread::sleep_for(250ms);
