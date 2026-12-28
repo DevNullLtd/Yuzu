@@ -2974,7 +2974,7 @@ GatewayUpstreamServiceImpl::ForwardGuardianMessage(grpc::ServerContext* context,
     // device could keep the gateway retrying it. No gRPC error status is ever returned for the
     // frame, INVALID_ARGUMENT included (docs/yuzu-guardian-design-v1.1.md 7.4).
     bool acknowledged = true;
-    const char* answer = "acknowledged";
+    const char* answer = kGuardianAnswerAcknowledged;
     if (resp.plugin() != "__guard__" || !resp.command_id().empty()) {
         // Defence-in-depth: the gateway only forwards UNSOLICITED "__guard__" events
         // (no command_id) here; a mislabelled frame, or a SOLICITED reply that should
@@ -2985,7 +2985,7 @@ GatewayUpstreamServiceImpl::ForwardGuardianMessage(grpc::ServerContext* context,
                      "(plugin='{}', command_id='{}') from agent {} — dropping",
                      ::yuzu::log_id_token(resp.plugin()), ::yuzu::log_id_token(resp.command_id()),
                      ::yuzu::log_id_token(agent_id));
-        answer = "acknowledged_refused";
+        answer = kGuardianAnswerAcknowledgedRefused;
     } else if (guaranteed_state_store_) {
         // Shared one-true-path ingest (same fn the direct Subscribe loop uses).
         // No `default:` on purpose, so -Wswitch flags a new GuardianIngestOutcome enumerator here.
@@ -2999,11 +2999,11 @@ GatewayUpstreamServiceImpl::ForwardGuardianMessage(grpc::ServerContext* context,
         case GuardianIngestOutcome::Conflict:
         case GuardianIngestOutcome::Refused:
         case GuardianIngestOutcome::Ignored:
-            answer = "acknowledged_refused";
+            answer = kGuardianAnswerAcknowledgedRefused;
             break;
         case GuardianIngestOutcome::StoreFault:
             acknowledged = false;
-            answer = "unacknowledged_store_fault";
+            answer = kGuardianAnswerStoreFault;
             break;
         }
     } else {
@@ -3011,7 +3011,7 @@ GatewayUpstreamServiceImpl::ForwardGuardianMessage(grpc::ServerContext* context,
                      "not acknowledging the event from agent {}",
                      ::yuzu::log_id_token(agent_id));
         acknowledged = false;
-        answer = "unacknowledged_no_store";
+        answer = kGuardianAnswerNoStore;
     }
 
     if (metrics_) {

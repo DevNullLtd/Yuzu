@@ -384,7 +384,7 @@ GuardianIngestOutcome ingest_guardian_response(GuaranteedStateStore& store,
                          log_id_token(agent_id));
             // A malformed frame never reaches the store - not a timed ingest. It parses the same
             // way on every re-send, so it is refused (acknowledged, never retried) and counted.
-            count_rejected(metrics, "unparseable");
+            count_rejected(metrics, kGuardianRejectUnparseable);
             return GuardianIngestOutcome::Refused;
         }
         // A guard event without a rule id is unprojectable and unmatchable (ruleless
@@ -394,7 +394,7 @@ GuardianIngestOutcome ingest_guardian_response(GuaranteedStateStore& store,
         if (ev.rule_id().empty()) {
             spdlog::warn("Guardian: dropping event with an empty rule_id from agent {} event {}",
                          log_id_token(agent_id), log_id_token(ev.event_id()));
-            count_rejected(metrics, "empty_rule_id");
+            count_rejected(metrics, kGuardianRejectEmptyRuleId);
             return GuardianIngestOutcome::Refused;
         }
         // #4606 criterion-10 T_server waypoint: server receipt, captured before
@@ -547,7 +547,7 @@ GuardianIngestOutcome ingest_guardian_response(GuaranteedStateStore& store,
             // device can cause it). Anything else is a store fault no device causes: the caller
             // answers `acknowledged=false` so the gateway holds the report and sends it again.
             if (res.permanent) {
-                count_rejected(metrics, "permanent_store_error");
+                count_rejected(metrics, kGuardianRejectPermanentStoreError);
                 return GuardianIngestOutcome::Refused;
             }
             return GuardianIngestOutcome::StoreFault;
@@ -645,7 +645,7 @@ GuardianIngestOutcome ingest_guardian_response(GuaranteedStateStore& store,
     spdlog::debug("Guardian: ignoring __guard__ action '{}' from agent {} (only 'event' ingested "
                   "in A1)",
                   log_id_token(resp.action()), log_id_token(agent_id));
-    count_rejected(metrics, "not_event_action");
+    count_rejected(metrics, kGuardianRejectNotEventAction);
     return GuardianIngestOutcome::Ignored;
 }
 

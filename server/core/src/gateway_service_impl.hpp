@@ -75,9 +75,15 @@ namespace pb = ::yuzu::agent::v1;
 ///   unacknowledged_no_store      `acknowledged=false`: no guaranteed-state store is wired.
 inline constexpr char kGuardianForwardAnswersMetric[] =
     "yuzu_server_guardian_forward_answers_total";
+/// The closed set of `result` values, one named constant each: the handler counts through these
+/// and the array below pre-seeds from them, so a typo cannot leave a counted series unseeded.
+inline constexpr char kGuardianAnswerAcknowledged[] = "acknowledged";
+inline constexpr char kGuardianAnswerAcknowledgedRefused[] = "acknowledged_refused";
+inline constexpr char kGuardianAnswerStoreFault[] = "unacknowledged_store_fault";
+inline constexpr char kGuardianAnswerNoStore[] = "unacknowledged_no_store";
 inline constexpr const char* kGuardianForwardAnswers[] = {
-    "acknowledged", "acknowledged_refused", "unacknowledged_store_fault",
-    "unacknowledged_no_store"};
+    kGuardianAnswerAcknowledged, kGuardianAnswerAcknowledgedRefused, kGuardianAnswerStoreFault,
+    kGuardianAnswerNoStore};
 void preseed_guardian_forward_answers_metric(yuzu::MetricsRegistry& metrics);
 
 // HA WS-4 4.3: `StreamStatusNotification.cluster_id` is gateway-asserted,

@@ -121,8 +121,15 @@ GuardianIngestOutcome ingest_guardian_response(GuaranteedStateStore& store,
 /// `preseed_guardian_events_rejected_metric` (server.cpp) so the series read 0, not absent.
 inline constexpr char kGuardianEventsRejectedMetric[] =
     "yuzu_server_guardian_events_rejected_total";
+/// One named constant per reason: the ingest counts through these and the array below pre-seeds
+/// from them, so a typo cannot leave a counted series unseeded.
+inline constexpr char kGuardianRejectEmptyRuleId[] = "empty_rule_id";
+inline constexpr char kGuardianRejectUnparseable[] = "unparseable";
+inline constexpr char kGuardianRejectPermanentStoreError[] = "permanent_store_error";
+inline constexpr char kGuardianRejectNotEventAction[] = "not_event_action";
 inline constexpr const char* kGuardianRejectReasons[] = {
-    "empty_rule_id", "unparseable", "permanent_store_error", "not_event_action"};
+    kGuardianRejectEmptyRuleId, kGuardianRejectUnparseable, kGuardianRejectPermanentStoreError,
+    kGuardianRejectNotEventAction};
 void preseed_guardian_events_rejected_metric(yuzu::MetricsRegistry& metrics);
 
 /// The limits on a wire pair (`kPairValueLimit`, `kEmitSeqCeiling`, `kEpochSkewSeconds`) are

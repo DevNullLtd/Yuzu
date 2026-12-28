@@ -59,11 +59,12 @@ yuzu::test::PgTestTemplate forward_tpl{"guardianstate", [](const std::string& ds
 
 gw::ForwardGuardianRequest make_request(const std::string& agent, const std::string& event_id,
                                         const std::string& detected = "stopped",
-                                        const std::string& rule_id = "rule-fwd") {
+                                        const std::string& rule_id = "rule-fwd",
+                                        const std::string& event_type = "service.stopped") {
     gpb::GuaranteedStateEvent ev;
     ev.set_event_id(event_id);
     ev.set_rule_id(rule_id);
-    ev.set_event_type("service.stopped");
+    ev.set_event_type(event_type);
     ev.set_severity("high");
     ev.set_detected_value(detected);
     ev.set_expected_value("running");
@@ -75,6 +76,32 @@ gw::ForwardGuardianRequest make_request(const std::string& agent, const std::str
     r->set_action("event");
     r->set_payload(ev.SerializeAsString());
     return req;
+}
+
+void exec_sql(const std::string& dsn, const std::string& sql) {
+    pg::PgConn conn{PQconnectdb(dsn.c_str())};
+    REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
+    pg::PgResult r{PQexec(conn.get(), sql.c_str())};
+    INFO(PQresultErrorMessage(r.get()));
+    REQUIRE(r.ok());
+}
+
+GuaranteedStateRuleRow make_rule(const std::string& rule_id) {
+    GuaranteedStateRuleRow r;
+    r.rule_id = rule_id;
+    r.name = "guard-" + rule_id;
+    r.yaml_source = "apiVersion: yuzu.io/v1alpha1\nkind: GuaranteedStateRule\n";
+    r.version = 1;
+    r.enabled = true;
+    r.enforcement_mode = "enforce";
+    r.severity = "high";
+    r.os_target = "windows";
+    r.scope_expr = "tag:workstations";
+    r.created_at = "2026-04-19T12:00:00Z";
+    r.updated_at = "2026-04-19T12:00:00Z";
+    r.created_by = "alice";
+    r.updated_by = "alice";
+    return r;
 }
 
 struct Harness {
@@ -276,5 +303,122 @@ TEST_CASE("ForwardGuardianMessage: a store fault is acknowledged=false and a ret
     for (const char* r : yuzu::server::detail::kGuardianRejectReasons) {
         INFO(r);
         CHECK(h.rejected(r) == 0.0);
+    }
+}
+
+TEST_CASE("ForwardGuardianMessage: a pool wait that times out is acknowledged=false",
+          "[pg][guardian][gateway][forward][answers][retry]") {
+    // Pool exhaustion (the store waits kIngestTimeout, 500 ms, for a connection) is a fault no
+    // single device causes: the gateway keeps one send in flight per agent, so it answers false.
+    YUZU_REQUIRE_PG_DB_TPL(db, forward_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 1}};
+    GuaranteedStateStore store(pool);
+    REQUIRE(store.is_open());
+    Harness h;
+    h.svc.set_guaranteed_state_store(&store);
+    const auto req = make_request("agent-A", "e-pool");
+    {
+        auto held = pool.acquire(); // the only connection
+        REQUIRE(held);
+        REQUIRE(pool.in_use() == 1);
+        const auto [ok, acked] = h.forward(req);
+        CHECK(ok);
+        CHECK_FALSE(acked);
+    }
+    CHECK(h.answers("unacknowledged_store_fault") == 1.0);
+    CHECK(h.answers("acknowledged") == 0.0);
+    CHECK(store.events_ingest_errors_total() == 1);
+    CHECK(store.event_count() == 0);
+
+    // The connection is back: the gateway's re-send of the same frame is stored.
+    const auto [ok2, acked2] = h.forward(req);
+    CHECK(ok2);
+    CHECK(acked2);
+    CHECK(store.event_count() == 1);
+}
+
+TEST_CASE("ForwardGuardianMessage: a fault in the repair of a stored event is acknowledged (N2)",
+          "[pg][guardian][gateway][forward][answers][repair]") {
+    // Owner decision N2: a Repair-branch fault leaves the event STORED, so the answer is
+    // acknowledged (a re-send could do no better), while the fault still counts as an ingest error.
+    YUZU_REQUIRE_PG_DB_TPL(db, forward_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GuaranteedStateStore store(pool);
+    REQUIRE(store.is_open());
+    REQUIRE(store.create_rule(make_rule("rule-fwd")));
+    Harness h;
+    h.svc.set_guaranteed_state_store(&store);
+    const auto req = make_request("agent-A", "e-repair", "stopped", "rule-fwd", "drift.detected");
+
+    // First delivery: the census write fails, so the event is stored with pending evidence.
+    exec_sql(db.dsn(), "CREATE FUNCTION guaranteed_state_store.yuzu_test_fwd_fail() RETURNS trigger "
+                       "LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'forced census failure' "
+                       "USING ERRCODE = 'XX000'; END $$");
+    exec_sql(db.dsn(), "CREATE TRIGGER yuzu_test_fwd_fail BEFORE INSERT OR UPDATE ON "
+                       "guaranteed_state_store.guardian_agent_rule_status FOR EACH ROW EXECUTE "
+                       "FUNCTION guaranteed_state_store.yuzu_test_fwd_fail()");
+    REQUIRE(h.forward(req).second);
+    REQUIRE(store.event_count() == 1);
+    exec_sql(db.dsn(), "DROP TRIGGER yuzu_test_fwd_fail ON "
+                       "guaranteed_state_store.guardian_agent_rule_status");
+
+    // The re-send reaches the Repair branch, whose commit is aborted.
+    std::atomic<int> reached{0};
+    store.set_pre_commit_hook_for_test([&](void* conn) {
+        reached.fetch_add(1);
+        const pg::PgResult aborted{PQexec(static_cast<PGconn*>(conn), "SELECT 1/0")};
+    });
+    const auto [ok, acked] = h.forward(req);
+    store.set_pre_commit_hook_for_test(nullptr);
+    REQUIRE(reached.load() == 1); // the Repair abort path was taken
+    CHECK(ok);
+    CHECK(acked);
+    CHECK(h.answers("unacknowledged_store_fault") == 0.0);
+    CHECK(h.answers("acknowledged") == 2.0);
+    CHECK(store.events_ingest_errors_total() == 1); // still a real store fault, counted
+    CHECK(store.event_count() == 1);
+}
+
+TEST_CASE("ForwardGuardianMessage: without a metrics registry the answer is unchanged",
+          "[pg][guardian][gateway][forward][answers]") {
+    // `metrics_` is null when the server wires none: the answer and status must not depend on it.
+    YUZU_REQUIRE_PG_DB_TPL(db, forward_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 2}};
+    GuaranteedStateStore store(pool);
+    REQUIRE(store.is_open());
+    yuzu::MetricsRegistry unused;
+    EventBus bus;
+    AgentRegistry registry{bus, unused};
+    yuzu::server::auth::AuthManager auth_mgr;
+    yuzu::server::auth::AutoApproveEngine auto_approve;
+    GatewayUpstreamServiceImpl svc{registry, bus, auth_mgr, auto_approve, nullptr};
+    const auto call = [&](const gw::ForwardGuardianRequest& req) {
+        gw::ForwardGuardianAck ack;
+        const grpc::Status s = svc.ForwardGuardianMessage(nullptr, &req, &ack);
+        return std::pair{s.ok(), ack.acknowledged()};
+    };
+
+    SECTION("no store wired") {
+        const auto [ok, acked] = call(make_request("agent-A", "e1"));
+        CHECK(ok);
+        CHECK_FALSE(acked);
+    }
+    SECTION("a stored report, a refused report and a store fault") {
+        svc.set_guaranteed_state_store(&store);
+        const auto stored = call(make_request("agent-A", "e1"));
+        CHECK(stored.first);
+        CHECK(stored.second);
+        auto refused = make_request("agent-A", "e2");
+        refused.mutable_response()->set_action("status");
+        const auto r = call(refused);
+        CHECK(r.first);
+        CHECK(r.second);
+        store.set_pre_commit_hook_for_test([](void* conn) {
+            const pg::PgResult aborted{PQexec(static_cast<PGconn*>(conn), "SELECT 1/0")};
+        });
+        const auto f = call(make_request("agent-A", "e3"));
+        store.set_pre_commit_hook_for_test(nullptr);
+        CHECK(f.first);
+        CHECK_FALSE(f.second);
     }
 }
