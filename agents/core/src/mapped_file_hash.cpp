@@ -104,7 +104,7 @@ namespace sh = yuzu::shared;
 /// The hash on the worker. A listing with no identity and a name off the local disks are refused
 /// with nothing opened; then the name is opened for attributes only, with no reparse point followed,
 /// and that handle goes through the descriptor hash's own-handle tail. A file of another identity
-/// there means the path no longer names the listed file.
+/// there means the path does not name the listed file.
 [[nodiscard]] DescriptorHashRead hash_mapped_os(const MappedFileHashRequest& request,
                                                 std::uint64_t max_bytes,
                                                 std::chrono::steady_clock::time_point stop_at) {
