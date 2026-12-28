@@ -357,6 +357,8 @@ The TCP state names are per OS: Linux spells the closed state `CLOSE`, macOS and
 
 **What a host-wide call costs.** With no `pid` the listing covers every process the account may read, and each file row of every one is hashed. The time budget cannot cover every open file of a busy host, so a host-wide `open_files` usually ends `partial` with the cause `hash_budget`, and the files past the budget read `hash_unavailable:skipped`. That is the stated cost of the host-wide reverse lookups by `path` and `sha256`; name a `pid`, a `path` or a `kind` to cut it.
 
+**How long the server waits.** The 120 s budget is the agent's. The server's response window for a run is at least 660 s and a gateway's command call ends at 300 s by default, so neither ends before the budget, and every row the filters keep is hashed by default. A hash reads through the operating system's page cache, so a host-wide call can push other cached data out.
+
 **Limits.** The listing holds at most 16,384 processes and 262,144 descriptor rows (ADR-3012 D6). An `open_files` answer is at most 8 MiB per agent, so scope a fleet-wide dispatch with a filter; the summary row is always written.
 
 ### Result status

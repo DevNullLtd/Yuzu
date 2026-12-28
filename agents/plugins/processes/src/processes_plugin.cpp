@@ -352,7 +352,9 @@ constexpr std::size_t kMaxImageHashBytes = 512ull * 1024 * 1024; // 512 MiB cap
 using HashCache = std::unordered_map<std::string, std::string>;
 
 constexpr auto kPerImageBudget = std::chrono::seconds(30);
-constexpr auto kActionBudget = std::chrono::seconds(120); // all images together
+// All images together. The budget is the agent's own: the server's response window is at least
+// 660 s and a gateway's command call ends at 300 s by default, so neither ends before it.
+constexpr auto kActionBudget = std::chrono::seconds(120);
 // Helpers left behind per action, at most. The image hashes of list_hashed and list_tree wait at most
 // kPerImageBudget each, so 2 x 30 s fits inside the 120 s budget; open_files gives each hash the
 // time left in the action budget, so its bound is that time.
