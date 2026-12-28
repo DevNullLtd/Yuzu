@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
 """Mutation suite for outbound connection administration (PR 1.4).
 
+It also covers the credential routes (stage, promote, discard): the numbers each reply and each
+success row carry, the `error.reason` token of every refusal, and the fixed refusal for a current
+credential that cannot be used.
+
 Each mutant is one text patch applied to a COPY of the server sources in a fresh temporary
 directory. The sources under test and the administration, REST, MCP, step-up, topology floor test
 files are compiled with the compile commands of an existing build directory, the runner's own
@@ -114,13 +118,53 @@ MUTANTS = [
     ("25-next-revision-not-in-view", "outbound_connection_admin.cpp", [
         ('              {"next_revision", c.next_revision},\n', "")]),
     ("26-unusable-staged-credential-is-a-caller-fault", "outbound_connection_admin.cpp", [
-        ('stage it again", {}, false, false};', 'stage it again", {}, false, true};')]),
+        ('"or discard it",\n                false, false};', '"or discard it",\n                false, true};')]),
     ("27-discard-body-takes-a-revision", "outbound_connection_admin.cpp", [
         ('!(has_revision && key == "revision")', '!(key == "revision")')]),
     ("28-negative-next-revision-accepted", "outbound_connection_admin.cpp", [
         ("    if (v < 0)\n", "    if (v < -1)\n")]),
     ("29-stage-credential-key-refused", "outbound_connection_admin.cpp", [
         ('!(stage && key == "credential")', "false")]),
+    # The reply and the rows of a stage, promote and discard, and the token of every refusal.
+    # "a stage answers with the numbers it committed, whatever another write does before the
+    # connection is read back" (the case that holds a competing write between commit and read)
+    ("30-reply-ignores-a-moved-revision", "outbound_connection_routes.cpp", [
+        ("now->revision == numbers.revision && ", "")]),
+    # same case (another caller stages)
+    ("31-reply-ignores-a-moved-next-revision", "outbound_connection_routes.cpp", [
+        (" && now->next_revision == numbers.next_revision", "")]),
+    # same case (the read back fails: the two numbers in the reply are the committed ones)
+    ("32-minimal-reply-swaps-the-numbers", "outbound_connection_routes.cpp", [
+        ('{"revision", numbers.revision}, {"next_revision", numbers.next_revision}}',
+         '{"revision", numbers.next_revision}, {"next_revision", numbers.revision}}')]),
+    # "a credential is staged, replaced, promoted and discarded" (the success rows end with the
+    # numbers) and the admin case of the same detail
+    ("33-success-row-without-the-numbers", "outbound_connection_routes.cpp", [
+        ("ob::credential_success_detail(detail_text, *done)", "detail_text")]),
+    ("34-success-detail-swaps-the-numbers", "outbound_connection_admin.cpp", [
+        ('" new_next_revision=" + std::to_string(numbers.next_revision)',
+         '" new_next_revision=" + std::to_string(numbers.revision)')]),
+    # "a stage is judged against the stored scheme": 400 and one denied row, with stale numbers too
+    ("35-stage-credential-not-judged-by-the-route", "outbound_connection_routes.cpp", [
+        ("if (const auto fault = ob::validate_credential(current->spec, credential)) {",
+         "if (const std::optional<ob::ConnectionError> fault = std::nullopt) {")]),
+    # error.reason on every refusal (the cases that read it)
+    ("36-error-reason-not-set", "outbound_connection_routes.cpp", [
+        ("    opts.reason = reason;\n", "")]),
+    ("37-refusal-does-not-pass-its-token", "outbound_connection_routes.cpp", [
+        ("rest_error(res, status, message, retryable, remediation, reason);",
+         "rest_error(res, status, message, retryable, remediation);")]),
+    ("38-credential-body-413-without-reason", "outbound_connection_routes.cpp", [
+        ('"request body too large", false, {}, "body_too_large");\n            return;\n',
+         '"request body too large");\n            return;\n')]),
+    ("39-connection-body-413-without-reason", "outbound_connection_routes.cpp", [
+        ('"request body too large", false, {}, "body_too_large");\n            return std::nullopt;',
+         '"request body too large");\n            return std::nullopt;')]),
+    # "refusal_of: an unusable current credential is a fixed 409 that stages nothing"
+    ("40-unusable-current-credential-is-a-caller-fault", "outbound_connection_admin.cpp", [
+        ('"server first",\n                false, false};', '"server first",\n                false, true};')]),
+    ("41-unusable-current-credential-is-retryable", "outbound_connection_admin.cpp", [
+        ('"server first",\n                false, false};', '"server first",\n                true, false};')]),
 ]
 
 

@@ -28,7 +28,14 @@
 /// staged credential ends with ` staged_credential=dropped`. A stage, promote or discard row names
 /// the connection, the scheme and the numbers of the body (revision and next_revision, for a
 /// discard next_revision only), never a user name or secret; those numbers are the ones the store
-/// compares.
+/// compares. The success row of those three ends with ` new_revision=<n> new_next_revision=<n>`,
+/// the numbers the call committed.
+///
+/// REPLY of a stage, promote or discard: the connection as read back after the commit when that
+/// read succeeded and holds both committed numbers; otherwise `id`, `revision` and `next_revision`
+/// alone, with the committed numbers. A reply never carries the numbers of another call's write.
+/// Every error carries `error.reason`, the closed token that names its cause, except the unwired
+/// 503.
 ///
 /// Every response is `Cache-Control: no-store, private`. Errors are the A4 envelope.
 

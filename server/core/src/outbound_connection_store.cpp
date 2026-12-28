@@ -178,6 +178,22 @@ bool statement_failed(const pg::PgResult& res, const char* step, std::int64_t id
     return false;
 }
 
+/// The numbers of `UPDATE ... RETURNING revision, next_revision`, read from the one row it must
+/// return. Returns false (logged) when the statement failed or did not return exactly one row, so
+/// the transaction is rolled back; `fault` is as statement_failed leaves it, DbError otherwise.
+bool returned_numbers(const pg::PgResult& res, const char* step, std::int64_t id, Error& fault,
+                      CredentialNumbers& numbers) {
+    if (res.status() != PGRES_TUPLES_OK)
+        return statement_failed(res, step, id, fault);
+    if (PQntuples(res.get()) != 1 || PQnfields(res.get()) != 2) {
+        spdlog::error("outbound_connection_store: connection {}: {} returned {} rows", id, step,
+                      PQntuples(res.get()));
+        return false;
+    }
+    numbers = CredentialNumbers{int_at(res, 0, 0), int_at(res, 0, 1)};
+    return true;
+}
+
 /// One LIMIT 0 SELECT of every column the runtime statements use, per table: the migration runner
 /// skips a version at or below the stored one, so a stamped database that lost a table or a
 /// column would otherwise open and fail on its first request.
@@ -926,15 +942,15 @@ OutboundConnectionStore::Result<void> OutboundConnectionStore::remove(std::int64
     return done;
 }
 
-void OutboundConnectionStore::report_binding_mismatch(const Connection& snapshot) const {
-    spdlog::warn("outbound_connection_store: connection {}: credential not sealed for this "
-                 "destination",
-                 snapshot.id);
+void OutboundConnectionStore::report_binding_mismatch(const Connection& snapshot,
+                                                      std::string_view column) const {
+    spdlog::warn("outbound_connection_store: connection {}: {} not sealed for this destination",
+                 snapshot.id, column);
     if (metrics_)
         metrics_->counter(kMismatchMetric).increment();
     if (on_binding_mismatch_) {
         try {
-            on_binding_mismatch_(snapshot.id);
+            on_binding_mismatch_(snapshot.id, column);
         } catch (...) {
             spdlog::error("outbound_connection_store: connection {}: the audit sink threw",
                           snapshot.id);
@@ -942,7 +958,7 @@ void OutboundConnectionStore::report_binding_mismatch(const Connection& snapshot
     }
 }
 
-OutboundConnectionStore::Result<void>
+OutboundConnectionStore::Result<CredentialNumbers>
 OutboundConnectionStore::stage(std::int64_t id, std::int64_t revision, std::int64_t next_revision,
                                const CredentialInput& credential) {
     if (!open_)
@@ -957,6 +973,25 @@ OutboundConnectionStore::stage(std::int64_t id, std::int64_t revision, std::int6
     if (const auto fault = validate_credential(stored->spec, credential))
         return std::unexpected(*fault);
 
+    // The new value is sealed for the destination the row names now. The current credential is
+    // the proof that this destination is the one an administrator stored it for: it must open and
+    // be sealed for it. A row whose destination was changed outside the API fails here, so a stage
+    // never binds a credential to a destination nobody checked. The opened value is wiped when this
+    // statement ends, and no database connection is held while the codec works. The row may still
+    // change between this check and the row lock below; the stage then commits, and a promote
+    // checks the staged value against the row it finds.
+    if (const auto opened = open_sealed_credential(*stored, false); !opened) {
+        switch (opened.error()) {
+        case Error::CredentialMissing:
+        case Error::CredentialUnavailable:
+        case Error::CredentialMismatch:
+            return std::unexpected(Error::CurrentUnusable);
+        default:
+            return std::unexpected(opened.error());
+        }
+    }
+
+    CredentialNumbers numbers;
     const auto done = in_transaction(pool_, [&](PGconn* conn, Error& fault) {
         // Sealed before the row lock is taken, under the KEK operation lock.
         auto sealed =
@@ -985,20 +1020,20 @@ OutboundConnectionStore::stage(std::int64_t id, std::int64_t revision, std::int6
             conn,
             "UPDATE outbound_connection_store.connection SET next_credential = decode($2, 'hex'), "
             "next_staged_at = (EXTRACT(EPOCH FROM now()))::bigint, "
-            "next_revision = next_revision + 1 WHERE id = $1::bigint",
+            "next_revision = next_revision + 1 WHERE id = $1::bigint "
+            "RETURNING revision, next_revision",
             std::vector<std::string>{std::to_string(id), *sealed});
-        if (staged.status() != PGRES_COMMAND_OK)
-            return statement_failed(staged, "stage failed", id, fault);
-        return true;
+        return returned_numbers(staged, "stage failed", id, fault, numbers);
     });
-    if (done)
-        spdlog::info("outbound_connection_store: connection {}: a next credential was staged", id);
-    return done;
+    if (!done)
+        return std::unexpected(done.error());
+    spdlog::info("outbound_connection_store: connection {}: a next credential was staged", id);
+    return numbers;
 }
 
-OutboundConnectionStore::Result<void> OutboundConnectionStore::promote(std::int64_t id,
-                                                                       std::int64_t revision,
-                                                                       std::int64_t next_revision) {
+OutboundConnectionStore::Result<CredentialNumbers>
+OutboundConnectionStore::promote(std::int64_t id, std::int64_t revision,
+                                 std::int64_t next_revision) {
     if (!open_)
         return std::unexpected(Error::StoreUnavailable);
     const auto stored = get(id);
@@ -1058,7 +1093,7 @@ OutboundConnectionStore::Result<void> OutboundConnectionStore::promote(std::int6
     const Bytes opened = plain->span();
     const auto parts = parse_sealed(opened, stored->spec);
     if (!parts) {
-        report_binding_mismatch(*stored);
+        report_binding_mismatch(*stored, kNextSecretColumn);
         return std::unexpected(Error::NextUnusable);
     }
     const CredentialInput staged{opened.subspan(parts->user_at, parts->user_size),
@@ -1067,7 +1102,11 @@ OutboundConnectionStore::Result<void> OutboundConnectionStore::promote(std::int6
         return unusable("not valid for the connection");
 
     // The same bytes, sealed again for the `credential` column: the plaintext is the one that was
-    // opened (the same destination, the same layout), held in the one wiping buffer.
+    // opened (the same destination, the same layout), held in the one wiping buffer. The current
+    // credential is not opened: the staged value is bound to the destination it was sealed for, so
+    // a row edited since the stage is refused above, and a current credential damaged after the
+    // stage must not block the promote that replaces it.
+    CredentialNumbers numbers;
     const auto done = in_transaction(pool_, [&](PGconn* conn, Error& fault) {
         if (const auto locked = take_kek_lock(conn, id); !locked) {
             fault = locked.error();
@@ -1107,24 +1146,23 @@ OutboundConnectionStore::Result<void> OutboundConnectionStore::promote(std::int6
             "UPDATE outbound_connection_store.connection SET credential = decode($2, 'hex'), "
             "next_credential = NULL, next_staged_at = NULL, next_revision = next_revision + 1, "
             "revision = revision + 1, updated_at = (EXTRACT(EPOCH FROM now()))::bigint "
-            "WHERE id = $1::bigint",
+            "WHERE id = $1::bigint RETURNING revision, next_revision",
             std::vector<std::string>{std::to_string(id), to_hex(*sealed)});
-        if (promoted.status() != PGRES_COMMAND_OK)
-            return statement_failed(promoted, "promote failed", id, fault);
-        return true;
+        return returned_numbers(promoted, "promote failed", id, fault, numbers);
     });
-    if (done)
-        spdlog::info("outbound_connection_store: connection {}: the next credential was promoted",
-                     id);
-    return done;
+    if (!done)
+        return std::unexpected(done.error());
+    spdlog::info("outbound_connection_store: connection {}: the next credential was promoted", id);
+    return numbers;
 }
 
-OutboundConnectionStore::Result<void> OutboundConnectionStore::discard(std::int64_t id,
-                                                                       std::int64_t next_revision) {
+OutboundConnectionStore::Result<CredentialNumbers>
+OutboundConnectionStore::discard(std::int64_t id, std::int64_t next_revision) {
     if (!open_)
         return std::unexpected(Error::StoreUnavailable);
     // Nothing is opened or sealed, so the KEK operation lock is not taken: a discard is also how a
     // damaged staged value is cleared while a re-wrap is stopped by it.
+    CredentialNumbers numbers;
     const auto done = in_transaction(pool_, [&](PGconn* conn, Error& fault) {
         const pg::PgResult row = pg::exec_params(
             conn,
@@ -1148,17 +1186,16 @@ OutboundConnectionStore::Result<void> OutboundConnectionStore::discard(std::int6
         const pg::PgResult dropped = pg::exec_params(
             conn,
             "UPDATE outbound_connection_store.connection SET next_credential = NULL, "
-            "next_staged_at = NULL, next_revision = next_revision + 1 WHERE id = $1::bigint",
+            "next_staged_at = NULL, next_revision = next_revision + 1 WHERE id = $1::bigint "
+            "RETURNING revision, next_revision",
             std::vector<std::string>{std::to_string(id)});
-        if (dropped.status() != PGRES_COMMAND_OK)
-            return statement_failed(dropped, "discard failed", id, fault);
-        return true;
+        return returned_numbers(dropped, "discard failed", id, fault, numbers);
     });
-    if (done)
-        spdlog::info("outbound_connection_store: connection {}: the staged credential was "
-                     "discarded",
-                     id);
-    return done;
+    if (!done)
+        return std::unexpected(done.error());
+    spdlog::info("outbound_connection_store: connection {}: the staged credential was discarded",
+                 id);
+    return numbers;
 }
 
 OutboundConnectionStore::Result<OpenedCredential>
@@ -1177,11 +1214,16 @@ OutboundConnectionStore::open_credential(const Connection& snapshot) const {
     // A scheme none connection has no credential, and the codec is not asked: nothing to audit.
     if (stored.spec.auth == AuthScheme::None)
         return std::unexpected(Error::CredentialMissing);
+    return open_sealed_credential(stored, true);
+}
 
+OutboundConnectionStore::Result<OpenedCredential>
+OutboundConnectionStore::open_sealed_credential(const Connection& stored,
+                                                bool count_unavailable) const {
     const auto unavailable = [&](Error error, const char* what) {
         spdlog::warn("outbound_connection_store: connection {}: credential unavailable ({})",
-                     snapshot.id, what);
-        if (metrics_)
+                     stored.id, what);
+        if (count_unavailable && metrics_)
             metrics_->counter(kUnavailableMetric).increment();
         return std::unexpected(error);
     };
@@ -1200,7 +1242,7 @@ OutboundConnectionStore::open_credential(const Connection& snapshot) const {
             lease.get(),
             "SELECT encode(credential, 'hex'), (credential IS NULL)::int, revision FROM "
             "outbound_connection_store.connection WHERE id = $1::bigint",
-            std::vector<std::string>{std::to_string(snapshot.id)});
+            std::vector<std::string>{std::to_string(stored.id)});
         if (res.status() != PGRES_TUPLES_OK) {
             spdlog::error("outbound_connection_store: {}", failure(res, "credential read failed"));
             count_degrade(metrics_, kReasonQueryError);
@@ -1208,13 +1250,13 @@ OutboundConnectionStore::open_credential(const Connection& snapshot) const {
         }
         if (PQntuples(res.get()) == 0)
             return std::unexpected(Error::NotFound);
-        if (int_at(res, 0, 2) != snapshot.revision)
+        if (int_at(res, 0, 2) != stored.revision)
             return std::unexpected(Error::Changed);
         if (!flag_is_one(res, 0, 1)) {
             blob = from_hex(text_at(res, 0, 0));
             if (!blob) {
                 spdlog::error("outbound_connection_store: connection {} has an unreadable blob",
-                              snapshot.id);
+                              stored.id);
                 count_degrade(metrics_, kReasonQueryError);
                 return std::unexpected(Error::DbError);
             }
@@ -1224,17 +1266,17 @@ OutboundConnectionStore::open_credential(const Connection& snapshot) const {
         // SG-2 (ADR-0010): a missing sealed value on a scheme that needs one is a decrypt failure
         // like any other, so the codec is asked with an empty blob and its audit row and counter
         // fire. It fails closed whatever it answers.
-        (void)codec_.decrypt(secret_id(snapshot.id), Bytes{});
+        (void)codec_.decrypt(secret_id(stored.id), Bytes{});
         return unavailable(Error::CredentialMissing, "no sealed value");
     }
-    auto plain = codec_.decrypt(secret_id(snapshot.id), *blob);
+    auto plain = codec_.decrypt(secret_id(stored.id), *blob);
     // The codec has audited and counted the failure; the caller gets one value for all of them.
     if (!plain)
         return unavailable(Error::CredentialUnavailable, "could not be opened");
     auto opened = unseal(std::move(*plain), stored.spec);
     if (!opened) {
         // The codec accepted the blob, so it audited nothing: this is the tamper signal.
-        report_binding_mismatch(snapshot);
+        report_binding_mismatch(stored, kSecretColumn);
         return std::unexpected(Error::CredentialMismatch);
     }
     return std::move(*opened);

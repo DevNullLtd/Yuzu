@@ -29,8 +29,9 @@
 /// destination binding as `credential` and is registered with the codec as its own column, so a KEK
 /// re-wrap and the retire guard cover it. Its envelope names its own column, so promote opens it
 /// and seals it again for `credential`. stage, promote and discard compare the numbers the caller
-/// read (`revision`, `next_revision`) against the row, never numbers read inside the call. Staging
-/// does not move `revision`, so no send is disturbed by it.
+/// read (`revision`, `next_revision`) against the row, never numbers read inside the call, and
+/// return the numbers they committed. A stage first opens the current credential (the destination
+/// check, see stage). Staging does not move `revision`, so no send is disturbed by it.
 ///
 /// Logs name ids, slugs and fault names; never a host, a header, a user name or a secret.
 
@@ -40,6 +41,7 @@
 #include <functional>
 #include <optional>
 #include <span>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -112,10 +114,12 @@ public:
     /// Wire the read-degrade counter and the two credential counters. Call before any read.
     void set_metrics(yuzu::MetricsRegistry* metrics);
 
-    /// Called by open_credential, with the connection id and nothing else, when a credential
-    /// decrypts but is not sealed for the connection's destination (server.cpp writes the audit
-    /// row). An exception from it is caught and logged. Call before any open_credential.
-    using BindingMismatchFn = std::function<void(std::int64_t connection_id)>;
+    /// Called by open_credential, stage and promote, with the connection id and the column
+    /// (`credential` or `next_credential`), when a credential decrypts but is not sealed for the
+    /// connection's destination (server.cpp writes the audit row). An exception from it is caught
+    /// and logged. Call before any open_credential, stage or promote.
+    using BindingMismatchFn =
+        std::function<void(std::int64_t connection_id, std::string_view column)>;
     void set_binding_mismatch_sink(BindingMismatchFn fn) { on_binding_mismatch_ = std::move(fn); }
 
     /// A new connection, unpaused. Returns its id.
@@ -148,12 +152,23 @@ public:
     /// the row names. `revision` and `next_revision` are the numbers the caller read: `Changed`
     /// when either differs from the row, even when the row is otherwise as the caller expects. A
     /// staged credential already there is replaced. The credential is checked for the row's scheme
-    /// (the faults of validate_credential, `CredentialNotWanted` for scheme none). Seals under the
-    /// KEK operation lock, like create and update: `StoreUnavailable` while a KEK operation runs.
-    /// Moves `next_revision`; `revision` and the current credential stay. Works on a paused
-    /// connection. `NotFound` when the row is gone.
-    [[nodiscard]] Result<void> stage(std::int64_t id, std::int64_t revision,
-                                     std::int64_t next_revision, const CredentialInput& credential);
+    /// (the faults of validate_credential, `CredentialNotWanted` for scheme none).
+    ///
+    /// The current credential is opened first, by the same sequence open_credential uses, and
+    /// dropped at once: no database connection is held while the codec works. `CurrentUnusable`
+    /// when it is missing, does not open or was sealed for another destination than the row names
+    /// (one answer for the three causes; nothing is staged). A binding mismatch calls the sink and
+    /// is counted as in open_credential; the unavailable counter counts sends only, so a stage does
+    /// not move it (the codec's own audit row and counter still fire). `Changed`, `NotFound`,
+    /// `StoreUnavailable` and `DbError` of that read are returned as they are.
+    ///
+    /// Seals under the KEK operation lock, like create and update: `StoreUnavailable` while a KEK
+    /// operation runs. Moves `next_revision`; `revision` and the current credential stay. Works on
+    /// a paused connection. `NotFound` when the row is gone. On success the result holds the
+    /// numbers this call committed.
+    [[nodiscard]] Result<CredentialNumbers> stage(std::int64_t id, std::int64_t revision,
+                                                  std::int64_t next_revision,
+                                                  const CredentialInput& credential);
 
     /// Make the staged credential the current one: it is opened (no database connection is held
     /// while it is), checked against the row's destination and scheme, sealed again for the
@@ -163,14 +178,20 @@ public:
     /// staged value does not decrypt, was sealed for another destination or is not valid for the
     /// row (one answer for every cause; the codec audits a decrypt failure and a binding mismatch
     /// calls the sink, as for open_credential). `StoreUnavailable` while a KEK operation runs. The
-    /// old credential is overwritten. Works on a paused connection.
-    [[nodiscard]] Result<void> promote(std::int64_t id, std::int64_t revision,
-                                       std::int64_t next_revision);
+    /// old credential is overwritten. Works on a paused connection. On success the result holds the
+    /// numbers this call committed.
+    ///
+    /// The current credential is not opened: a staged value is bound to the destination it was
+    /// sealed for, so a row edited since the stage is refused by the check above, and a current
+    /// credential damaged after the stage must not block the promote that replaces it.
+    [[nodiscard]] Result<CredentialNumbers> promote(std::int64_t id, std::int64_t revision,
+                                                    std::int64_t next_revision);
 
     /// Drop the staged credential without opening it, so it also clears a damaged one. `Changed`
     /// when `next_revision` differs from the row, `NextMissing` when nothing is staged. Moves
-    /// `next_revision`. Seals nothing, so it does not wait for a KEK operation.
-    [[nodiscard]] Result<void> discard(std::int64_t id, std::int64_t next_revision);
+    /// `next_revision`. Seals nothing, so it does not wait for a KEK operation. On success the
+    /// result holds the numbers this call committed.
+    [[nodiscard]] Result<CredentialNumbers> discard(std::int64_t id, std::int64_t next_revision);
 
     /// Open the credential of the connection the caller holds, for one send. The row is read again
     /// and must equal `snapshot` (the specification, the pause flag and the revision), else
@@ -185,9 +206,20 @@ public:
     [[nodiscard]] Result<OpenedCredential> open_credential(const Connection& snapshot) const;
 
 private:
-    /// The counter, the log line and the sink call of a credential that decrypted but was sealed
-    /// for another destination than the row of `snapshot` names.
-    void report_binding_mismatch(const Connection& snapshot) const;
+    /// The counter, the log line and the sink call of a credential of `column` that decrypted but
+    /// was sealed for another destination than the row of `snapshot` names.
+    void report_binding_mismatch(const Connection& snapshot, std::string_view column) const;
+
+    /// The sealed `credential` of the row `stored` names, opened: the blob is read by its own
+    /// statement together with the revision (an update between the two reads is `Changed`, not a
+    /// credential judged against another destination), the lease goes back before the codec works,
+    /// the codec decrypts it and the destination binding is checked against `stored.spec`. The one
+    /// sequence of open_credential and stage. Errors: `StoreUnavailable`, `DbError`, `NotFound`,
+    /// `Changed`, `CredentialMissing`, `CredentialUnavailable` and `CredentialMismatch`.
+    /// `count_unavailable` moves the unavailable counter for a missing or unopenable credential: a
+    /// send counts, a stage does not.
+    [[nodiscard]] Result<OpenedCredential> open_sealed_credential(const Connection& stored,
+                                                                  bool count_unavailable) const;
 
     pg::PgPool& pool_;
     pg::SecretCodec& codec_;

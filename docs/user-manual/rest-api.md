@@ -14883,31 +14883,62 @@ MFA step-up.
 
 Seal a next credential beside the current one, without changing any send. **Permission:**
 `OutboundConnection:Write`, MFA step-up. Works on a paused connection. Body (strict JSON, at most 96 KiB, an
-unknown or repeated key refused): `revision` (a positive integer) and `next_revision` (an integer from 0), the numbers the caller read from the
-connection and `credential` (`{secret, user?}`, the rules of a create). A staged
-credential that is already there is overwritten. Staging does not move `revision`; it moves `next_revision`.
-`data` is the connection. Errors: `400` (a body that does not parse, a credential the scheme does not take or
-that fails its rules), `404`, `409` (`changed`: a number is not the row's, even when the row is otherwise
-fine), `411` and `413` from the pre-routing body cap, `503` (a KEK operation is running, the store or the audit log is unavailable; retry). Audited as
-`outbound.connection.credential.stage`. Procedure and limits:
-[Outbound connections](outbound-connections.md#rotating-a-credential).
+unknown or repeated key refused): `revision` (a positive integer) and `next_revision` (an integer from 0), the
+numbers the caller read from the connection, and `credential` (`{secret, user?}`, the rules of a create). A
+body that does not parse is refused `400` before the id is looked up. A staged credential that is already
+there is overwritten. Staging does not move `revision`; it moves `next_revision`. The current credential must
+open and be sealed for the destination the connection names, or nothing is staged (`current_unusable`).
+`data` is the connection as read after the call, or `{id, revision, next_revision}` (the numbers this call
+committed) when that read failed or does not show them. Errors: `400` (a body that does not parse, a
+credential the scheme does not take or that fails its rules; this is judged before the numbers are
+compared), `404`, `409` (`changed`: a number is not the row's, even when the row is otherwise fine;
+`current_unusable`: "the current credential cannot be used for the destination this connection names; nothing
+was staged", the current credential is missing, does not open or was sealed for another destination, so
+check the host and token endpoint and replace the connection with its credential), `411` and `413` from the
+pre-routing body cap, `503` (a KEK operation is running, the store or the audit log is unavailable; retry,
+after reading the connection if a store write failed). `error.reason` holds the token (`changed`,
+`current_unusable`, `bad_body`, `store_unavailable` and the others of the audit rows). Audited as
+`outbound.connection.credential.stage`; the success row adds `new_revision` and `new_next_revision`.
+Procedure and limits: [Outbound connections](outbound-connections.md#rotating-a-credential).
+
+Example (the body is in a file that only its owner can read, so the secret is not in the argument list):
+
+```bash
+curl -sS -X POST -H @"$hdr" -H 'Content-Type: application/json' \
+  --data-binary @stage-body.json \
+  "$YUZU_URL/api/v1/outbound/connections/1/credential/stage"
+```
+
+with `stage-body.json` holding `{"revision": 3, "next_revision": 0, "credential": {"secret": "<new secret>"}}`.
+The reply is `200` with `data` holding the connection, with `has_next_credential: true` and
+`next_revision: 1`. A promote then sends `{"revision": 3, "next_revision": 1}` to `.../credential/promote`.
 
 #### `POST /api/v1/outbound/connections/{id}/credential/promote`
 
 Make the staged credential the current one: it is opened, checked against the connection's destination and the
 write rules, sealed again as the current credential and the staged one is cleared, in one statement that moves
-`revision` and `next_revision`. The old credential is overwritten. **Permission:** `OutboundConnection:Write`, MFA
-step-up. Works on a paused connection. Body: `revision` and `next_revision`. `data` is the connection. Errors:
-`400`, `404`, `409` (`changed`; `next_missing`, "no staged credential"; `next_unusable`, "the staged credential
-cannot be used; stage it again", one answer for every cause), `503` (as for stage). Audited as
-`outbound.connection.credential.promote`.
+`revision` and `next_revision`. The old credential is overwritten. The current credential is not opened.
+**Permission:** `OutboundConnection:Write`, MFA step-up. Works on a paused connection. Body: `revision` and
+`next_revision`. `data` is the connection as read after the call, or `{id, revision, next_revision}` with the
+numbers this call committed. Errors: `400`, `404`, `409` (`changed`; `next_missing`, "no staged credential";
+`next_unusable`, "the staged credential cannot be used; stage it again", one answer for every cause: check the
+host and token endpoint, then stage it again or discard it), `503` (as for stage). `error.reason` holds the
+token. Audited as `outbound.connection.credential.promote`; the success row adds `new_revision` and
+`new_next_revision`, and the `next_revision` of a promote equals the `new_next_revision` of the stage it
+promotes.
 
 #### `POST /api/v1/outbound/connections/{id}/credential/discard`
 
 Remove the staged credential. **Permission:** `OutboundConnection:Write`, MFA step-up. Works on a paused
-connection. Body: `next_revision`. `data` is the connection. Errors: `400`, `404`, `409` (`changed`;
-`next_missing`), `503`. Audited as `outbound.connection.credential.discard`. It does not open the staged
-credential, so it clears a damaged one.
+connection. Body: `next_revision`. `data` is the connection as read after the call, or
+`{id, revision, next_revision}` with the numbers this call committed. Errors: `400`, `404`, `409` (`changed`;
+`next_missing`), `503`. `error.reason` holds the token. Audited as `outbound.connection.credential.discard`; the
+success row adds `new_revision` and `new_next_revision`. It does not open the staged credential, so it clears
+a damaged one.
+
+A reply that did not arrive: read the connection. If `next_revision` (and `revision`, for a promote) is still the
+number you sent, the call was not applied and sending it again is safe. A commit whose reply was lost answers
+`503` and leaves a `failure` audit row for a change that was applied.
 
 **Response:**
 

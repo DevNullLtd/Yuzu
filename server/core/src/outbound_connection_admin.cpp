@@ -500,7 +500,20 @@ Refusal refusal_of(ConnectionError error) noexcept {
     case E::NextUnusable:
         // One answer for every cause, so a caller learns nothing about why. Not a caller fault:
         // the stored value is what failed, so the audit result is "failure".
-        return {409, "the staged credential cannot be used; stage it again", {}, false, false};
+        return {409, "the staged credential cannot be used; stage it again",
+                "check the connection's host and token endpoint, then stage the credential again "
+                "or discard it",
+                false, false};
+    case E::CurrentUnusable:
+        // Stage only: the current credential is missing, does not open or was sealed for another
+        // destination. One answer for the three causes, and not a caller fault.
+        return {409,
+                "the current credential cannot be used for the destination this connection names; "
+                "nothing was staged",
+                "check the connection's host and token endpoint, then replace the connection with "
+                "its credential; if the encryption key was rotated on another server, restart this "
+                "server first",
+                false, false};
     case E::NotFound:
         return caller(404, "no such outbound connection");
     case E::StoreUnavailable:
@@ -624,6 +637,12 @@ std::string credential_audit_detail(std::string_view cid, const ConnectionSpec& 
         out += " revision=" + std::to_string(*revision);
     out += " next_revision=" + std::to_string(next_revision);
     return out;
+}
+
+std::string credential_success_detail(std::string_view attempted,
+                                      const CredentialNumbers& numbers) {
+    return std::string{attempted} + " new_revision=" + std::to_string(numbers.revision) +
+           " new_next_revision=" + std::to_string(numbers.next_revision);
 }
 
 std::string refusal_audit_detail(std::string_view cid, std::string_view reason,

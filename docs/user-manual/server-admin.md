@@ -5473,9 +5473,23 @@ advisory lock (`secrets_kek_op`), non-blocking. A second concurrent attempt
 gets `409` on REST ("another KEK operation is in progress") or a retryable
 MCP error with an honest `retry_after_ms` — that is expected behaviour under
 contention, not a fault. Wait for the in-flight operation to finish and
-retry. The same lock is taken, shared, by a write of an outbound connection credential (create or
-update with a credential): such a write is refused (`store_unavailable`) while a rotation or
+retry. The same lock is taken, shared, by a write of an outbound connection credential (create, replace with a
+credential, stage or promote): such a write is refused (`store_unavailable`) while a rotation or
 re-wrap runs, and a rotation or re-wrap asked for while one is being written gets the same `409`.
+**Outbound connection credentials after a rotation.** A server process loads its key versions when it
+starts. After a `/rotate`, restart every other server that shares the database before an administrator stages
+or promotes an outbound connection credential; a server that did not see the rotation cannot open a credential
+sealed under the new version, and seals under the old one ([outbound
+connections](../outbound-connections.md#credential-rotation)).
+
+**A `/rewrap` that stops on an outbound connection.** A damaged value in a connection's `credential` or in its
+staged `next_credential` stops the re-wrap. The error names the store and table, not the column or the
+connection; the `secret.decrypt_failure` audit row for `outbound_connection_store` names the column and, in
+`row_pk_hex`, the connection id. List the connections with `has_next_credential` to find a staged value.
+Discard a damaged staged credential with `POST /api/v1/outbound/connections/{id}/credential/discard`, which does
+not open it, and call `/rewrap` again. Replace a damaged current credential with a `PUT` that carries the
+credential.
+
 **`GET /status` deliberately never takes this lock** — a status poll
 during a long-running rotation would otherwise itself be blocked, which is
 the opposite of what a diagnostic endpoint is for; see "Diagnosing a stuck

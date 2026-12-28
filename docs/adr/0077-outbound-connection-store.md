@@ -80,15 +80,24 @@ administrator, so it must not let the server be pointed at internal addresses.
     so a blob cannot be moved between the columns: a promote opens it, checks the binding against
     the row, validates it again and seals it as `credential`. `stage`, `promote` and `discard`
     take the numbers the caller read (`revision`, `next_revision`) and compare those, not the
-    numbers of a fresh read; a stale number is `changed`. Staging and discarding do not move
+    numbers of a fresh read; a stale number is `changed`. Each returns the two numbers its own
+    `UPDATE` committed, read with `RETURNING` in the same transaction, and the reply and the success
+    audit row carry those, never numbers read by a later statement. Staging and discarding do not move
     `revision`, so no send is held, no OAuth token dropped and no preview made stale; a promote
     and an update that drops a staged credential do. `next_revision` moves on every change of the
     staged credential and never goes back. A promote overwrites the current credential in one
     statement; the old value is not kept. Any failure to open or accept the staged credential at
-    promote is one answer, `next_unusable`, whatever the cause. A re-wrap skips a staged blob that is
-    malformed and stops on any other damage to it, as it does for `credential`; `stage` and `discard`
-    never open the blob, so either clears the damage. The three operations take the KEK operation
-    lock as decision 10 describes (discard seals nothing and does not). An update that keeps the
+    promote is one answer, `next_unusable`, whatever the cause. A stage seals the new secret for the
+    destination the row names and its body does not state one, so it first opens the current
+    credential by the sequence a send uses and requires it to be sealed for that destination; a
+    missing credential, one that does not open and one sealed elsewhere are one answer,
+    `current_unusable`, and nothing is staged. The recovery is a replace, which states the
+    destination and the credential together. A promote opens no current credential: a staged value
+    is bound to the destination it was sealed for, so an edited row is refused there, and a current
+    credential damaged after the stage must not block the promote that overwrites it. A re-wrap skips a
+    staged blob that is malformed and stops on any other damage to it, as it does for `credential`;
+    `stage` and `discard` never open that blob, so either clears the damage. Stage and promote take
+    the KEK operation lock as decision 10 describes; discard seals nothing and does not. An update that keeps the
     stored credential keeps the staged one, and an update that carries a credential, or moves the
     connection to `none`, drops it and says so in its audit row. Stage, promote and discard are REST only, under
     `OutboundConnection:Write` and MFA step-up, with no second approver and no expiry.
@@ -101,8 +110,16 @@ administrator, so it must not let the server be pointed at internal addresses.
 - The sealed old credential stays in dead row versions, the write-ahead log and database backups,
   still sealed, until they are removed and for as long as its key version exists. Revoking it at
   the vendor ends its use.
-- A server replica that has not seen a KEK rotation made through another can answer a staged
-  credential as unusable (the known gap tracked in #10580).
+- A server process loads its key versions when it starts. After a KEK rotation made through
+  one server, another server that was not restarted can answer a healthy staged credential as
+  unusable (`next_unusable`) and a healthy current credential as `current_unusable`; a promote made
+  on a server that knows the new version seals under it, which a server that has not seen the
+  rotation cannot open, so its sends are held; and a stage or promote made on a server that has not
+  seen the rotation seals under the old version after the re-wrap finished. The remedy is to restart
+  every other server before a stage or promote. The known gap is tracked in #10580.
+- A `401` for the old secret that reaches a send already on the wire after a promote holds the
+  connection for up to 15 minutes; the hold is not compared with the revision that was sent, and a
+  promote releases no hold.
 - A network-specific NAT64 prefix inside `2000::/3` is not seen by the guard (accepted for now).
 - Nothing is enforced at send time by this change. The sender, when it arrives, must check the
   allowed list and the pause flag, compare the sealed destination with the row (auditing a

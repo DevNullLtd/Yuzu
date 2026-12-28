@@ -239,6 +239,7 @@ TEST_CASE("refusal_of: every store error has a status, fixed text and an audit c
             status = 409;
             break;
         case E::NextUnusable:
+        case E::CurrentUnusable:
             status = 409;
             caller = false; // the stored value failed, not the caller: audited as a failure
             break;
@@ -488,6 +489,36 @@ TEST_CASE("refusal_of: a missing or unusable staged credential is a fixed 409",
     CHECK_FALSE(unusable.retryable);
     // One answer for every cause: the message names no cause.
     CHECK(unusable.message != missing.message);
+    CHECK(unusable.remediation ==
+          "check the connection's host and token endpoint, then stage the credential again or "
+          "discard it");
+}
+
+TEST_CASE("refusal_of: an unusable current credential is a fixed 409 that stages nothing",
+          "[outbound_connection_admin]") {
+    const auto r = refusal_of(ConnectionError::CurrentUnusable);
+    CHECK(r.status == 409);
+    CHECK(r.message == "the current credential cannot be used for the destination this "
+                       "connection names; nothing was staged");
+    CHECK(r.remediation ==
+          "check the connection's host and token endpoint, then replace the connection with its "
+          "credential; if the encryption key was rotated on another server, restart this server "
+          "first");
+    CHECK_FALSE(r.caller_fault);
+    CHECK_FALSE(r.retryable);
+    CHECK(connection_error_name(ConnectionError::CurrentUnusable) == "current_unusable");
+    // One answer for the three causes: the message names none of them, and it is not the answer
+    // for the staged credential.
+    CHECK(r.message != refusal_of(ConnectionError::NextUnusable).message);
+    // The three codes of the credential read never leave a write as they are: each stays a
+    // retryable 503 here, and the store turns them into CurrentUnusable before a write answers.
+    for (const auto error :
+         {ConnectionError::CredentialUnavailable, ConnectionError::CredentialMismatch,
+          ConnectionError::CredentialMissing}) {
+        INFO(connection_error_name(error));
+        CHECK(refusal_of(error).status == 503);
+        CHECK(refusal_of(error).retryable);
+    }
 }
 
 TEST_CASE("audit detail: a credential row names the connection and the numbers, never a value",
@@ -501,6 +532,17 @@ TEST_CASE("audit detail: a credential row names the connection and the numbers, 
     const auto hostile = credential_audit_detail("cid-1", spec, 1, 1);
     CHECK(hostile.find("slug=a b=c") == std::string::npos);
     CHECK(std::string{kStagedDroppedNote} == " staged_credential=dropped");
+}
+
+TEST_CASE("audit detail: a success row is the attempted row plus the numbers the call committed",
+          "[outbound_connection_admin]") {
+    const auto spec = spec_for(AuthScheme::Basic, "records");
+    const auto attempted = credential_audit_detail("cid-1", spec, 3, 2);
+    CHECK(credential_success_detail(attempted, CredentialNumbers{3, 3}) ==
+          attempted + " new_revision=3 new_next_revision=3");
+    // The two numbers differ, so a swap shows.
+    CHECK(credential_success_detail(attempted, CredentialNumbers{4, 9}) ==
+          attempted + " new_revision=4 new_next_revision=9");
 }
 
 TEST_CASE("connection_projection: no path, header name or has_credential",

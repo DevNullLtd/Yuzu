@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
 """Mutation suite for the outbound connection store and its rules (PR 1.3).
 
+It also covers the next credential (stage, promote, discard): the numbers the store compares and
+returns, the check that the current credential opens for the row's destination before a stage, and
+the column the binding mismatch names.
+
 Each mutant is one text patch applied to a COPY of the server sources in a fresh temporary
 directory. The sources under test and the connection, store, destination guard, definition,
 renderer and injection test files are compiled with the compile commands of an existing build
@@ -267,8 +271,8 @@ MUTANTS = [
     # "stage, promote and discard act only on the numbers the caller read" (next_revision == 3
     # after the discard)
     ("68-discard-does-not-move-next-revision", "outbound_connection_store.cpp", [
-        ('"next_staged_at = NULL, next_revision = next_revision + 1 WHERE id = $1::bigint",',
-         '"next_staged_at = NULL WHERE id = $1::bigint",')]),
+        ('"next_staged_at = NULL, next_revision = next_revision + 1 WHERE id = $1::bigint "',
+         '"next_staged_at = NULL WHERE id = $1::bigint "')]),
     # "stage and promote are refused during a KEK operation, discard is not"
     ("69-discard-takes-the-kek-lock", "outbound_connection_store.cpp", [
         ("        const pg::PgResult row = pg::exec_params(\n            conn,\n"
@@ -322,12 +326,14 @@ MUTANTS = [
          "return std::unexpected(Error::CredentialUnavailable);")]),
     # same case (sections: an edited host, port, path prefix, scheme and the four plaintexts)
     ("77-promote-binding-mismatch-not-reported", "outbound_connection_store.cpp", [
-        ("    if (!parts) {\n        report_binding_mismatch(*stored);",
+        ("    if (!parts) {\n        report_binding_mismatch(*stored, kNextSecretColumn);",
          "    if (!parts) {\n        static_cast<void>(stored);")]),
     # same case (answer)
     ("78-promote-binding-mismatch-answered-as-mismatch", "outbound_connection_store.cpp", [
-        ("        report_binding_mismatch(*stored);\n        return std::unexpected(Error::NextUnusable);",
-         "        report_binding_mismatch(*stored);\n        return std::unexpected(Error::CredentialMismatch);")]),
+        ("        report_binding_mismatch(*stored, kNextSecretColumn);\n"
+         "        return std::unexpected(Error::NextUnusable);",
+         "        report_binding_mismatch(*stored, kNextSecretColumn);\n"
+         "        return std::unexpected(Error::CredentialMismatch);")]),
     # "a staged credential the row would refuse is NextUnusable"
     ("79-promote-does-not-revalidate-the-credential", "outbound_connection_store.cpp", [
         ('if (validate_credential(stored->spec, staged))\n        return unusable("not valid for the connection");',
@@ -450,6 +456,59 @@ MUTANTS = [
          '    if (false)\n        return std::unexpected(Error::Changed);\n\n    // The staged blob with the numbers it was read at'),
         ('if (int_at(res, 0, 2) != revision || int_at(res, 0, 3) != next_revision)',
          'if (static_cast<void>(revision), int_at(res, 0, 3) != next_revision)')]),
+    # --- the current credential must open for the row's destination before a stage (fix round).
+    # "a stage is refused when the current credential is not sealed for the row's destination"
+    ("109-stage-without-the-current-credential-check", "outbound_connection_store.cpp", [
+        ("    if (const auto opened = open_sealed_credential(*stored, false); !opened) {\n"
+         "        switch (opened.error()) {",
+         "    if (const std::expected<OpenedCredential, Error> opened{std::unexpected(Error::kCount)};\n"
+         "        false) {\n        switch (opened.error()) {")]),
+    # same case (every section of it)
+    ("110-stage-treats-a-binding-mismatch-as-success", "outbound_connection_store.cpp", [
+        ("    if (const auto opened = open_sealed_credential(*stored, false); !opened) {\n"
+         "        switch (opened.error()) {",
+         "    if (const auto opened = open_sealed_credential(*stored, false);\n"
+         "        !opened && opened.error() != Error::CredentialMismatch) {\n"
+         "        switch (opened.error()) {")]),
+    # "a stage still works where the current credential is bound to the row" (the first section
+    # of each kind: the current blob is opened with the id of the next column)
+    ("111-current-credential-opened-with-the-next-column", "outbound_connection_store.cpp", [
+        ("    auto plain = codec_.decrypt(secret_id(stored.id), *blob);",
+         "    auto plain = codec_.decrypt(secret_id(stored.id, kNextSecretColumn), *blob);")]),
+    # "a stage is refused when the current credential is damaged or missing" (counter stays 0)
+    ("112-stage-moves-the-unavailable-counter", "outbound_connection_store.cpp", [
+        ("if (count_unavailable && metrics_)", "if (metrics_)")]),
+    # "stage, promote and discard return the numbers they committed"
+    ("113-returned-numbers-swapped", "outbound_connection_store.cpp", [
+        ("numbers = CredentialNumbers{int_at(res, 0, 0), int_at(res, 0, 1)};",
+         "numbers = CredentialNumbers{int_at(res, 0, 1), int_at(res, 0, 0)};")]),
+    # "a staged credential that cannot be used is NextUnusable and changes nothing": the column
+    # of a promote's mismatch is `next_credential`
+    ("114-sink-column-fixed-to-the-current-credential", "outbound_connection_store.cpp", [
+        ("on_binding_mismatch_(snapshot.id, column);",
+         "on_binding_mismatch_(snapshot.id, kSecretColumn);")]),
+    # "a credential sealed for another destination is reported once, with the connection id, and
+    # counted" and the first case of this block: the column of the current credential
+    ("115-current-credential-mismatch-reported-for-the-next-column", "outbound_connection_store.cpp", [
+        ("report_binding_mismatch(stored, kSecretColumn);",
+         "report_binding_mismatch(stored, kNextSecretColumn);")]),
+    # "a stage is refused when the current credential is not sealed for the row's destination"
+    ("116-current-unusable-answered-as-unavailable", "outbound_connection_store.cpp", [
+        ("        case Error::CredentialMismatch:\n            return std::unexpected(Error::CurrentUnusable);",
+         "        case Error::CredentialMismatch:\n            return std::unexpected(Error::CredentialUnavailable);")]),
+    # "a stage passes a database fault of its read of the current credential on"
+    ("117-stage-check-faults-collapsed-into-current-unusable", "outbound_connection_store.cpp", [
+        ("        default:\n            return std::unexpected(opened.error());",
+         "        default:\n            return std::unexpected(Error::CurrentUnusable);")]),
+    # "a stage still works where the current credential is bound to the row" (a current credential
+    # damaged after the stage does not stop the promote)
+    ("118-promote-opens-the-current-credential", "outbound_connection_store.cpp", [
+        ("    if (stored->revision != revision)\n        return std::unexpected(Error::Changed);\n\n"
+         "    // The staged blob with the numbers it was read at",
+         "    if (stored->revision != revision)\n        return std::unexpected(Error::Changed);\n"
+         "    if (const auto current = open_sealed_credential(*stored, false); !current)\n"
+         "        return std::unexpected(Error::NextUnusable);\n\n"
+         "    // The staged blob with the numbers it was read at")]),
 ]
 WIRING_MUTANTS = [
     ("11-codec-enrolment-removed", "out.push_back(outbound_secret_codec_.get());", ""),

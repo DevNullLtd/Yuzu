@@ -481,7 +481,9 @@ settled to `retry_wait` is sent again once its row is stored) and `audit_owed` s
 - **A refused credential holds the connection for 15 minutes.** A request that gets a 401 waits in
   `retry_wait` (its own expiry still bounds it) and the whole connection is held for the same time,
   so a wrong or rotated credential delays every request queued behind it until an operator fixes it
-  or the hold ends; see "Spacing".
+  or the hold ends; see "Spacing". The hold does not compare the revision the send used, so a `401` for the old
+  secret on a send that was on the wire at a promote holds the connection too, and a promote releases no hold
+  ([credential rotation](outbound-connections.md#credential-rotation)).
 - **A token is cached per process and per connection.** After a restart or a change of leader the
   first request of each OAuth connection makes one token call; a former leader's tokens stay in its
   memory until its cache drops or evicts them or it stops. Two connections with the same client credentials fetch

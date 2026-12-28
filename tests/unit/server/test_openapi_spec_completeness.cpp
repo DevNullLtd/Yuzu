@@ -4286,3 +4286,71 @@ TEST_CASE("openapi_spec_json(): HardwareCiPageRow states the derived cells are o
     CHECK(row["changed_at"]["description"].get<std::string>().find("every row of a full walk") !=
           std::string::npos);
 }
+
+// The outbound credential routes state their answers where a consumer reads them: the 409 tokens
+// of each route, the rule that a credential the scheme refuses is 400 before the numbers are
+// compared, and the numbers a reply holds. `next_staged_at` is a nullable integer.
+TEST_CASE("openapi_spec_json(): the outbound credential routes name their 409 answers and the "
+          "numbers of a reply",
+          "[openapi][outbound]") {
+    const json spec = json::parse(openapi_spec_json(), nullptr, /*allow_exceptions=*/false);
+    REQUIRE_FALSE(spec.is_discarded());
+    const json& staged_at =
+        spec["components"]["schemas"]["OutboundConnection"]["properties"]["next_staged_at"];
+    CHECK(staged_at["type"] == "integer");
+    CHECK(staged_at["nullable"] == true);
+
+    const auto operation = [&](const std::string& path, const char* method) -> const json& {
+        const std::string key = "/outbound/connections/{id}" + path;
+        REQUIRE(spec["paths"].contains(key));
+        REQUIRE(spec["paths"][key].contains(method));
+        return spec["paths"][key][method];
+    };
+    const auto has = [](const json& text, std::string_view needle) {
+        return text.get<std::string>().find(needle) != std::string::npos;
+    };
+    const json& stage = operation("/credential/stage", "post");
+    const json& promote = operation("/credential/promote", "post");
+    const json& discard = operation("/credential/discard", "post");
+    const auto answer_409 = [](const json& op) -> const json& {
+        return op["responses"]["409"]["description"];
+    };
+
+    // Stage: 400 before the numbers are compared, then both 409 tokens.
+    CHECK(has(stage["description"], "answered before the numbers are compared"));
+    CHECK(has(stage["description"], "current_unusable"));
+    CHECK(has(answer_409(stage), "changed"));
+    CHECK(has(answer_409(stage), "current_unusable"));
+    CHECK(has(answer_409(stage), "error.reason"));
+    // Promote and discard name theirs.
+    for (const char* token : {"changed", "next_missing", "next_unusable"})
+        CHECK(has(answer_409(promote), token));
+    for (const char* token : {"changed", "next_missing"})
+        CHECK(has(answer_409(discard), token));
+    CHECK(has(answer_409(promote), "error.reason"));
+    CHECK(has(answer_409(discard), "error.reason"));
+    // Every reply holds the numbers the call committed.
+    for (const json* op : {&stage, &promote, &discard}) {
+        CHECK(has((*op)["responses"]["200"]["description"], "{id, revision, next_revision}"));
+        CHECK(has((*op)["description"], "new_next_revision"));
+    }
+    // A delete takes a staged credential with it.
+    CHECK(has(operation("", "delete")["description"], "staged next credential"));
+
+    // The guide lists the three credential writes under Write and their audit verbs.
+    const json* guide = nullptr;
+    for (const auto& tag : spec["tags"]) {
+        if (tag.value("name", "") == "Outbound Connections")
+            guide = &tag["x-yuzu-guide"];
+    }
+    REQUIRE(guide != nullptr);
+    const std::string permissions = (*guide)["access"]["permissions"].dump();
+    CHECK(permissions.find("stage, promote and discard") != std::string::npos);
+    const std::string audit = (*guide)["access"]["audit"].dump();
+    for (const char* verb :
+         {"outbound.connection.credential.stage", "outbound.connection.credential.promote",
+          "outbound.connection.credential.discard"})
+        CHECK(audit.find(verb) != std::string::npos);
+    const std::string notes = (*guide)["access"]["notes"].dump();
+    CHECK(notes.find("outbound.connection.credential.*") != std::string::npos);
+}

@@ -1,7 +1,8 @@
 /**
  * test_outbound_connection_store.cpp -- PR 1.3 (outbound REST engine): the Postgres connection
  * store (outbound_connection_store.hpp): schema, writes, what is sealed (read back with the codec
- * itself), the send-time credential open, the next credential (stage, promote, discard), failure
+ * itself), the send-time credential open, the next credential (stage, promote, discard, with the
+ * check that the current credential opens for the row's destination before a stage), failure
  * posture and a scan for leaked credential bytes.
  *
  * The [pg] cases skip when YUZU_TEST_POSTGRES_DSN is unset and fail when it is set but broken
@@ -20,6 +21,7 @@
 #include "../test_helpers.hpp"
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include <libpq-fe.h>
 #include <spdlog/sinks/ostream_sink.h>
@@ -788,8 +790,9 @@ TEST_CASE("connection store[pg]: a KEK rotation rewraps the credential",
 
 namespace {
 
-/// Joins on scope exit. Declare before the connection that blocks the thread, so that a failing
-/// check releases the lock first.
+/// Joins on scope exit. Declare it after every object its thread writes or reads (a result, a
+/// duration, a captured helper), so that they outlive the join, and before the connection that
+/// blocks the thread, so that a failing check releases the lock first and the join then ends.
 struct Joiner {
     std::thread thread;
     Joiner() = default;
@@ -1067,9 +1070,9 @@ TEST_CASE("connection store[pg]: a lock wait that expires on any statement of a 
     // operation lock from its first statement, so its wait is the 2 s bound set for it, not the
     // pool's 10 s; the 9 s check proves the wait ended well before the pool's setting.
     const auto expires = [&](auto write) {
-        Joiner writer;
         std::optional<Err> answer;
         std::chrono::steady_clock::duration took{};
+        Joiner writer;
         writer.thread = std::thread([&] {
             const auto started = std::chrono::steady_clock::now();
             answer = write();
@@ -1427,8 +1430,10 @@ TEST_CASE("connection store[pg]: a credential sealed for another destination is 
           "with the connection id, and counted",
           "[pg][outbound_connection][security]") {
     Fixture f;
-    std::vector<std::int64_t> reported;
-    f.store->set_binding_mismatch_sink([&](std::int64_t id) { reported.push_back(id); });
+    std::vector<std::pair<std::int64_t, std::string>> reported;
+    f.store->set_binding_mismatch_sink([&](std::int64_t id, std::string_view column) {
+        reported.emplace_back(id, std::string{column});
+    });
     const auto id = f.create(spec_for(AuthScheme::BearerStatic), "", "bound-token");
     const std::string where = " WHERE id = " + std::to_string(id);
     const std::string table = "UPDATE outbound_connection_store.connection SET ";
@@ -1450,12 +1455,13 @@ TEST_CASE("connection store[pg]: a credential sealed for another destination is 
 
     f.sql(table + "host = 'other.example.com'" + where);
     CHECK(f.open_error(id) == Err::CredentialMismatch);
-    CHECK(reported == std::vector<std::int64_t>{id});
+    CHECK(reported == std::vector<std::pair<std::int64_t, std::string>>{{id, "credential"}});
     CHECK(f.metrics.counter("yuzu_server_outbound_credential_binding_mismatch_total").value() ==
           1.0);
 
     // A sink that throws does not change the answer.
-    f.store->set_binding_mismatch_sink([](std::int64_t) { throw std::runtime_error("sink"); });
+    f.store->set_binding_mismatch_sink(
+        [](std::int64_t, std::string_view) { throw std::runtime_error("sink"); });
     CHECK(f.open_error(id) == Err::CredentialMismatch);
 }
 
@@ -2276,8 +2282,10 @@ TEST_CASE("connection store[pg]: a staged credential that cannot be used is Next
     std::vector<std::string> verbs;
     f.codec->set_audit_hook(
         [&](std::string_view verb, const std::string&) { verbs.emplace_back(verb); });
-    std::vector<std::int64_t> reported;
-    f.store->set_binding_mismatch_sink([&](std::int64_t id) { reported.push_back(id); });
+    std::vector<std::pair<std::int64_t, std::string>> reported;
+    f.store->set_binding_mismatch_sink([&](std::int64_t id, std::string_view column) {
+        reported.emplace_back(id, std::string{column});
+    });
     const auto id = f.create(spec_for(AuthScheme::BearerStatic), "", "current");
     stage_now(f, id, "staged-token");
     const auto before = f.get(id);
@@ -2294,6 +2302,9 @@ TEST_CASE("connection store[pg]: a staged credential that cannot be used is Next
     // reported to the sink instead.
     bool decrypt_failure = false;
     bool mismatch = false;
+    // The row's destination was edited after the credentials were sealed: the current credential
+    // is not bound to it either, so a new stage is refused too.
+    bool destination_edited = false;
     const auto seal_next = [&](const std::string& plain) {
         const auto sealed = f.codec->encrypt(
             SecretCodec::SecretId{"outbound_connection_store", "connection", "next_credential",
@@ -2327,18 +2338,22 @@ TEST_CASE("connection store[pg]: a staged credential that cannot be used is Next
     SECTION("an edited host") {
         f.sql(table + "host = 'other.example.com'" + where);
         mismatch = true;
+        destination_edited = true;
     }
     SECTION("an edited port") {
         f.sql(table + "port = 444" + where);
         mismatch = true;
+        destination_edited = true;
     }
     SECTION("an edited path prefix") {
         f.sql(table + "path_prefix = '/a'" + where);
         mismatch = true;
+        destination_edited = true;
     }
     SECTION("an edited scheme") {
         f.sql(table + "auth_scheme = 'basic'" + where);
         mismatch = true;
+        destination_edited = true;
     }
     SECTION("a plaintext of the other layout") {
         seal_next('\x02' + body);
@@ -2364,7 +2379,9 @@ TEST_CASE("connection store[pg]: a staged credential that cannot be used is Next
     CHECK(error_of(f.store->promote(id, n.revision, n.next_revision)) == Err::NextUnusable);
     // One answer for every cause; what differs is only what is audited, server side.
     CHECK((std::ranges::find(verbs, "secret.decrypt_failure") != verbs.end()) == decrypt_failure);
-    CHECK(reported == (mismatch ? std::vector<std::int64_t>{id} : std::vector<std::int64_t>{}));
+    CHECK(reported ==
+          (mismatch ? std::vector<std::pair<std::int64_t, std::string>>{{id, "next_credential"}}
+                    : std::vector<std::pair<std::int64_t, std::string>>{}));
     CHECK(f.metrics.counter("yuzu_server_outbound_credential_binding_mismatch_total").value() ==
           (mismatch ? 1.0 : 0.0));
     // A promote is not a send: the sender's counter is not its.
@@ -2376,10 +2393,31 @@ TEST_CASE("connection store[pg]: a staged credential that cannot be used is Next
     CHECK(after.next_staged_at == before.next_staged_at);
     CHECK(credential_hex(f, id) == current_hex);
 
-    // Discarding opens nothing, so it clears the staged value, and a fresh stage then promotes.
+    // Discarding opens nothing, so it clears the staged value.
     verbs.clear();
     REQUIRE(f.store->discard(id, n.next_revision).has_value());
     CHECK_FALSE(f.get(id).next_staged_at.has_value());
+    if (destination_edited) {
+        // The current credential is not sealed for the edited row, so a fresh stage is refused and
+        // writes nothing. A replace with a credential seals it for the row; a stage and a promote
+        // then work.
+        reported.clear();
+        const auto refused = numbers_of(f, id);
+        CHECK(stage_as_read(f, id, "fresh-token") == Err::CurrentUnusable);
+        CHECK(reported == std::vector<std::pair<std::int64_t, std::string>>{{id, "credential"}});
+        CHECK(f.metrics.counter("yuzu_server_outbound_credential_binding_mismatch_total").value() ==
+              2.0);
+        CHECK(f.metrics.counter("yuzu_server_outbound_credential_unavailable_total").value() ==
+              0.0);
+        const auto still = f.get(id);
+        CHECK(still.revision == refused.revision);
+        CHECK(still.next_revision == refused.next_revision);
+        CHECK_FALSE(still.next_staged_at.has_value());
+        CHECK(credential_hex(f, id) == current_hex);
+        const auto replaced = f.update(id, still.spec, cred_of("", "recovered-token"));
+        REQUIRE(replaced.has_value());
+        CHECK(f.store->open_credential(f.get(id)).has_value());
+    }
     stage_now(f, id, "fresh-token");
     REQUIRE(promote_as_read(f, id) == Err::kCount);
     const auto opened = f.store->open_credential(f.get(id));
@@ -2392,8 +2430,10 @@ TEST_CASE("connection store[pg]: a staged credential that cannot be used is Next
 TEST_CASE("connection store[pg]: a staged credential the row would refuse is NextUnusable",
           "[pg][outbound_connection][security]") {
     Fixture f;
-    std::vector<std::int64_t> reported;
-    f.store->set_binding_mismatch_sink([&](std::int64_t id) { reported.push_back(id); });
+    std::vector<std::pair<std::int64_t, std::string>> reported;
+    f.store->set_binding_mismatch_sink([&](std::int64_t id, std::string_view column) {
+        reported.emplace_back(id, std::string{column});
+    });
     const auto id = f.create(oauth_form_spec("oauth_edit"), "client-1", "form-secret");
     // Client authentication `form` takes characters that `basic` does not.
     stage_now(f, id, "a+b=c", "client-2");
@@ -2406,6 +2446,314 @@ TEST_CASE("connection store[pg]: a staged credential the row would refuse is Nex
     CHECK(f.get(id).next_staged_at.has_value());
     CHECK(f.get(id).revision == n.revision);
     CHECK(f.sealed(id, 2, 10)[9] == "form-secret");
+}
+
+TEST_CASE("connection store[pg]: a stage is refused when the current credential is not sealed for "
+          "the row's destination",
+          "[pg][outbound_connection][security]") {
+    // With nothing staged, and with a credential already staged: its bytes stay.
+    const bool staged_first = GENERATE(false, true);
+    INFO("a credential already staged: " << staged_first);
+    Fixture f;
+    std::vector<std::pair<std::int64_t, std::string>> reported;
+    f.store->set_binding_mismatch_sink([&](std::int64_t id, std::string_view column) {
+        reported.emplace_back(id, std::string{column});
+    });
+    const std::string connection_table = std::string{"UPDATE "} + kConnection + " SET ";
+    const std::string oauth_table = std::string{"UPDATE "} + kOAuthTable + " SET ";
+    // Each section names a row, a raw edit of one field the credential is sealed for, and a
+    // credential that is valid for the row as edited.
+    ConnectionSpec spec = spec_for(AuthScheme::BearerStatic);
+    std::string create_user;
+    std::string stage_user;
+    std::string edit;
+    SECTION("host") {
+        edit = connection_table + "host = 'other.example.com'";
+    }
+    SECTION("port") {
+        edit = connection_table + "port = 444";
+    }
+    SECTION("path prefix") {
+        edit = connection_table + "path_prefix = '/a'";
+    }
+    SECTION("auth scheme") {
+        edit = connection_table + "auth_scheme = 'basic'";
+        stage_user = "next-user";
+    }
+    SECTION("api key header") {
+        spec = spec_for(AuthScheme::ApiKeyHeader);
+        edit = connection_table + "api_key_header = 'X-Other'";
+    }
+    SECTION("token host") {
+        spec = oauth_form_spec();
+        create_user = "client-1";
+        stage_user = "client-2";
+        edit = oauth_table + "token_host = 'other.example.net'";
+    }
+    SECTION("token port") {
+        spec = oauth_form_spec();
+        create_user = "client-1";
+        stage_user = "client-2";
+        edit = oauth_table + "token_port = 444";
+    }
+    SECTION("token path") {
+        spec = oauth_form_spec();
+        create_user = "client-1";
+        stage_user = "client-2";
+        edit = oauth_table + "token_path = '/other/token'";
+    }
+    REQUIRE_FALSE(edit.empty());
+    const auto id = f.create(spec, create_user, "current-secret");
+    if (staged_first)
+        stage_now(f, id, "already-staged", create_user);
+    const std::string where =
+        spec.auth == AuthScheme::OAuth2ClientCredentials ? oauth_where(id) : where_id(id);
+    f.sql(edit + where);
+
+    const auto before = f.get(id);
+    const auto current_hex = credential_hex(f, id);
+    const auto staged_hex = next_hex(f, id);
+    reported.clear();
+    const auto answer = error_of(f.store->stage(id, before.revision, before.next_revision,
+                                                cred_of(stage_user, "next-secret")));
+    INFO(connection_error_name(answer));
+    CHECK(answer == Err::CurrentUnusable);
+
+    const auto after = f.get(id);
+    CHECK(after.revision == before.revision);
+    CHECK(after.next_revision == before.next_revision);
+    CHECK(after.next_staged_at == before.next_staged_at);
+    CHECK(credential_hex(f, id) == current_hex);
+    CHECK(next_hex(f, id) == staged_hex);
+    CHECK(staged_hex.empty() == !staged_first);
+    CHECK(reported == std::vector<std::pair<std::int64_t, std::string>>{{id, "credential"}});
+    CHECK(f.metrics.counter("yuzu_server_outbound_credential_binding_mismatch_total").value() ==
+          1.0);
+    // The unavailable counter counts sends: a stage does not move it.
+    CHECK(f.metrics.counter("yuzu_server_outbound_credential_unavailable_total").value() == 0.0);
+}
+
+TEST_CASE("connection store[pg]: a stage is refused when the current credential is damaged or "
+          "missing, and a replace recovers it",
+          "[pg][outbound_connection][security]") {
+    // One connection in the pool: the codec's audit hook leases one while the stage is still
+    // reading, so a stage that kept its own lease through the check would starve the hook.
+    Fixture f{true, 1};
+    bool ran = false;
+    bool leased = false;
+    f.codec->set_audit_hook([&](std::string_view verb, const std::string&) {
+        if (verb != "secret.decrypt_failure")
+            return;
+        auto lease = f.pool->try_acquire_for(std::chrono::seconds(2));
+        ran = true;
+        leased = static_cast<bool>(lease);
+    });
+    const auto id = f.create(spec_for(AuthScheme::BearerStatic), "", "current");
+    const std::string table = std::string{"UPDATE "} + kConnection + " SET ";
+    SECTION("a damaged blob") {
+        f.sql(table +
+              "credential = set_byte(credential, length(credential) - 1, "
+              "get_byte(credential, length(credential) - 1) # 1)" +
+              where_id(id));
+    }
+    SECTION("a missing blob on a scheme that needs one") {
+        f.sql("DO $$ DECLARE c text; BEGIN FOR c IN SELECT conname FROM pg_constraint WHERE "
+              "conrelid = 'outbound_connection_store.connection'::regclass AND contype = 'c' LOOP "
+              "EXECUTE 'ALTER TABLE outbound_connection_store.connection DROP CONSTRAINT ' || "
+              "quote_ident(c); END LOOP; END $$");
+        f.sql(table + "credential = NULL" + where_id(id));
+    }
+    const auto before = f.get(id);
+    const auto current_hex = credential_hex(f, id);
+    CHECK(stage_as_read(f, id, "next") == Err::CurrentUnusable);
+    // The codec audited the failure from the stage, with no connection of the pool held.
+    CHECK(ran);
+    CHECK(leased);
+    CHECK(f.metrics.counter("yuzu_server_outbound_credential_unavailable_total").value() == 0.0);
+    CHECK(f.metrics.counter("yuzu_server_outbound_credential_binding_mismatch_total").value() ==
+          0.0);
+    const auto after = f.get(id);
+    CHECK(after.revision == before.revision);
+    CHECK(after.next_revision == before.next_revision);
+    CHECK_FALSE(after.next_staged_at.has_value());
+    CHECK(credential_hex(f, id) == current_hex);
+
+    // A replace with a credential seals it anew, and stage and promote then work.
+    REQUIRE(f.update(id, before.spec, cred_of("", "recovered")).has_value());
+    CHECK(f.sealed(id)[6] == "recovered");
+    stage_now(f, id, "next");
+    REQUIRE(promote_as_read(f, id) == Err::kCount);
+    CHECK(f.sealed(id)[6] == "next");
+    f.codec->set_audit_hook({});
+}
+
+TEST_CASE("connection store[pg]: a row edited after the stage's check and before its row lock "
+          "stages, and the promote refuses it",
+          "[pg][outbound_connection][security]") {
+    Fixture f;
+    const auto id = f.create(spec_for(AuthScheme::BearerStatic), "", "current");
+    const auto n = numbers_of(f, id);
+    const auto current_hex = credential_hex(f, id);
+    // The stage has read the row, opened the current credential and sealed the new one, and waits
+    // for the row, which another session holds. That session edits the host without moving the
+    // revision, then lets go.
+    std::optional<Err> answer;
+    Joiner stager;
+    PgConn holder{PQconnectdb(f.dsn().c_str())};
+    REQUIRE(PQstatus(holder.get()) == CONNECTION_OK);
+    REQUIRE(PgResult{PQexec(holder.get(), "BEGIN")}.ok());
+    const std::string lock_row =
+        "SELECT 1 FROM " + std::string{kConnection} + where_id(id) + " FOR UPDATE";
+    REQUIRE(PgResult{PQexec(holder.get(), lock_row.c_str())}.ok());
+    stager.thread = std::thread([&] {
+        answer = error_of(f.store->stage(id, n.revision, n.next_revision, cred_of("", "late")));
+    });
+    wait_for_lock_waiters(f, 1);
+    const std::string edit =
+        std::string{"UPDATE "} + kConnection + " SET host = 'other.example.com'" + where_id(id);
+    REQUIRE(PgResult{PQexec(holder.get(), edit.c_str())}.ok());
+    REQUIRE(PgResult{PQexec(holder.get(), "COMMIT")}.ok());
+    stager.join();
+
+    // The numbers are as the caller read them, so the stage lands. What it sealed is bound to the
+    // destination it saw, so the promote refuses it and the current credential stays.
+    CHECK(answer == Err::kCount);
+    CHECK(f.get(id).next_revision == n.next_revision + 1);
+    CHECK(f.get(id).revision == n.revision);
+    CHECK(promote_as_read(f, id) == Err::NextUnusable);
+    CHECK(credential_hex(f, id) == current_hex);
+    CHECK(f.get(id).next_staged_at.has_value());
+}
+
+TEST_CASE("connection store[pg]: a stage passes a database fault of its read of the current "
+          "credential on",
+          "[pg][outbound_connection]") {
+    Fixture f;
+    const auto id = f.create(spec_for(AuthScheme::BearerStatic), "", "current");
+    const auto n = numbers_of(f, id);
+    // The read of the row succeeds and the read of the blob does not: the answer is the database
+    // fault of that read, counted as one, and not a verdict on the credential. A change or a
+    // removal of the row between the two reads, and a pool with no connection for the second, are
+    // not driven here: no deterministic way sits between two statements of one call.
+    f.sql(std::string{"ALTER TABLE "} + kConnection + " RENAME COLUMN credential TO credential_x");
+    const double before = f.degrades("query_error");
+    CHECK(error_of(f.store->stage(id, n.revision, n.next_revision, cred_of("", "next"))) ==
+          Err::DbError);
+    CHECK(f.degrades("query_error") == before + 1);
+    CHECK_FALSE(f.get(id).next_staged_at.has_value());
+    CHECK(f.get(id).next_revision == n.next_revision);
+}
+
+TEST_CASE("connection store[pg]: a stage still works where the current credential is bound to the "
+          "row",
+          "[pg][outbound_connection]") {
+    Fixture f;
+    SECTION("after a replace that moved the host and sent the credential") {
+        const auto id = f.create(spec_for(AuthScheme::BearerStatic), "", "current");
+        auto moved = f.get(id).spec;
+        moved.host = "other.example.com";
+        REQUIRE(f.update(id, moved, cred_of("", "moved-current")).has_value());
+        stage_now(f, id, "next");
+        REQUIRE(promote_as_read(f, id) == Err::kCount);
+        CHECK(f.sealed(id)[0] == "other.example.com");
+        CHECK(f.sealed(id)[6] == "next");
+    }
+    SECTION("with the current blob on an older KEK version") {
+        const auto id = f.create(spec_for(AuthScheme::BearerStatic), "", "current");
+        PgConn conn{PQconnectdb(f.dsn().c_str())};
+        REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
+        REQUIRE(f.codec->rotate_kek(conn.get()).has_value());
+        CHECK(kek_version_of(f, id) == "00000001");
+        stage_now(f, id, "next");
+        CHECK(next_kek_version_of(f, id) == "00000002");
+        REQUIRE(promote_as_read(f, id) == Err::kCount);
+        CHECK(f.sealed(id)[6] == "next");
+    }
+    SECTION("after a move of the client authentication from basic to form") {
+        const auto spec = spec_for(AuthScheme::OAuth2ClientCredentials, "oauth_move");
+        const auto id = f.create(spec, "client-1", "basic-secret");
+        auto next = spec;
+        next.oauth.client_auth = OAuthClientAuth::Form;
+        REQUIRE(f.update(id, next, std::nullopt).has_value());
+        // A secret that `form` takes and `basic` does not.
+        stage_now(f, id, "a+b=c", "client-2");
+        REQUIRE(promote_as_read(f, id) == Err::kCount);
+        CHECK(f.sealed(id, 2, 10)[9] == "a+b=c");
+    }
+    SECTION("on a paused connection") {
+        const auto id = f.create(spec_for(AuthScheme::BearerStatic), "", "current");
+        REQUIRE(f.store->set_paused(id, true).has_value());
+        stage_now(f, id, "next");
+        REQUIRE(promote_as_read(f, id) == Err::kCount);
+        CHECK(f.get(id).paused);
+    }
+    SECTION("a current credential damaged after the stage does not stop the promote") {
+        const auto id = f.create(spec_for(AuthScheme::BearerStatic), "", "current");
+        stage_now(f, id, "next");
+        f.sql(std::string{"UPDATE "} + kConnection +
+              " SET credential = set_byte(credential, length(credential) - 1, "
+              "get_byte(credential, length(credential) - 1) # 1)" +
+              where_id(id));
+        CHECK(f.open_error(id) == Err::CredentialUnavailable);
+        REQUIRE(promote_as_read(f, id) == Err::kCount);
+        CHECK(f.sealed(id)[6] == "next");
+        CHECK(f.store->open_credential(f.get(id)).has_value());
+    }
+}
+
+TEST_CASE("connection store[pg]: a store whose codec has not seen a key rotation refuses or "
+          "stages, and writes nothing when it refuses",
+          "[pg][outbound_connection][security]") {
+    Fixture f;
+    const auto id = f.create(spec_for(AuthScheme::BearerStatic), "", "current");
+    // A second codec and store on the same database and key directory, opened before the rotation.
+    FileKeyProvider stale_provider(f.keys.path);
+    SecretCodec stale_codec(stale_provider);
+    OutboundConnectionStore stale{*f.pool, stale_codec, catalogue()};
+    REQUIRE(stale.is_open());
+    {
+        PgConn conn{PQconnectdb(f.dsn().c_str())};
+        REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
+        REQUIRE(stale_codec.init(conn.get()).has_value());
+    }
+    {
+        PgConn conn{PQconnectdb(f.dsn().c_str())};
+        REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
+        REQUIRE(f.codec->rotate_kek(conn.get()).has_value());
+        REQUIRE(f.codec->rewrap_all(conn.get()).has_value());
+    }
+    CHECK(kek_version_of(f, id) == "00000002");
+
+    const auto n = numbers_of(f, id);
+    const auto current_hex = credential_hex(f, id);
+    const auto answer = error_of(stale.stage(id, n.revision, n.next_revision, cred_of("", "next")));
+    INFO(connection_error_name(answer));
+    // The stale codec either opens the new version or cannot. When it cannot, the stage is refused
+    // and nothing is written.
+    CHECK((answer == Err::kCount || answer == Err::CurrentUnusable));
+    CHECK(credential_hex(f, id) == current_hex);
+    CHECK(f.get(id).revision == n.revision);
+    if (answer == Err::CurrentUnusable) {
+        CHECK(f.get(id).next_revision == n.next_revision);
+        CHECK_FALSE(f.get(id).next_staged_at.has_value());
+    } else {
+        CHECK(f.get(id).next_revision == n.next_revision + 1);
+    }
+
+    // A store opened after the rotation stages with no replace.
+    FileKeyProvider fresh_provider(f.keys.path);
+    SecretCodec fresh_codec(fresh_provider);
+    OutboundConnectionStore fresh{*f.pool, fresh_codec, catalogue()};
+    REQUIRE(fresh.is_open());
+    {
+        PgConn conn{PQconnectdb(f.dsn().c_str())};
+        REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
+        REQUIRE(fresh_codec.init(conn.get()).has_value());
+    }
+    const auto again = numbers_of(f, id);
+    CHECK(error_of(fresh.stage(id, again.revision, again.next_revision, cred_of("", "next-two"))) ==
+          Err::kCount);
+    CHECK(f.next_sealed(id)[6] == "next-two");
 }
 
 TEST_CASE("connection store[pg]: stage and discard clear a damaged staged credential without "
@@ -2425,7 +2773,7 @@ TEST_CASE("connection store[pg]: stage and discard clear a damaged staged creden
     const auto n = numbers_of(f, id);
     REQUIRE(f.store->discard(id, n.next_revision).has_value());
     CHECK_FALSE(f.get(id).next_staged_at.has_value());
-    CHECK(verbs.empty()); // neither call asked the codec to open anything
+    CHECK(verbs.empty()); // the damaged staged value was never opened; nothing failed to open
     stage_now(f, id, "fresh-two");
     REQUIRE(promote_as_read(f, id) == Err::kCount);
     CHECK(f.sealed(id)[6] == "fresh-two");
@@ -2717,6 +3065,7 @@ TEST_CASE("connection store[pg]: a KEK operation is answered busy while a creden
     stage_now(f, id, "staged");
     // The write seals, takes the lock on the row and waits for another session that holds it.
     const auto answered_busy = [&](auto write) {
+        std::optional<bool> wrote;
         Joiner writer;
         PgConn holder{PQconnectdb(f.dsn().c_str())};
         REQUIRE(PQstatus(holder.get()) == CONNECTION_OK);
@@ -2724,7 +3073,6 @@ TEST_CASE("connection store[pg]: a KEK operation is answered busy while a creden
         const std::string lock_row =
             "SELECT 1 FROM " + std::string{kConnection} + where_id(id) + " FOR UPDATE";
         REQUIRE(PgResult{PQexec(holder.get(), lock_row.c_str())}.ok());
-        std::optional<bool> wrote;
         writer.thread = std::thread([&] { wrote = write(); });
         wait_for_lock_waiters(f, 1);
         KekOp operation{f};
@@ -2757,6 +3105,7 @@ TEST_CASE("connection store[pg]: a promote loses to a write that commits while i
     // The promote has opened and sealed the staged value and waits for the row, which another
     // session holds and changes before it lets go.
     const auto loses = [&](const std::string& change) {
+        std::optional<Err> answer;
         Joiner promoter;
         PgConn holder{PQconnectdb(f.dsn().c_str())};
         REQUIRE(PQstatus(holder.get()) == CONNECTION_OK);
@@ -2764,7 +3113,6 @@ TEST_CASE("connection store[pg]: a promote loses to a write that commits while i
         const std::string lock_row =
             "SELECT 1 FROM " + std::string{kConnection} + where_id(id) + " FOR UPDATE";
         REQUIRE(PgResult{PQexec(holder.get(), lock_row.c_str())}.ok());
-        std::optional<Err> answer;
         promoter.thread = std::thread(
             [&] { answer = error_of(f.store->promote(id, n.revision, n.next_revision)); });
         wait_for_lock_waiters(f, 1);
@@ -2803,6 +3151,7 @@ TEST_CASE("connection store[pg]: a stage loses to a write that commits while it 
     // The stage has sealed the new value and waits for the row, which another session holds and
     // changes before it lets go.
     const auto loses = [&](const std::string& change) {
+        std::optional<Err> answer;
         Joiner stager;
         PgConn holder{PQconnectdb(f.dsn().c_str())};
         REQUIRE(PQstatus(holder.get()) == CONNECTION_OK);
@@ -2810,7 +3159,6 @@ TEST_CASE("connection store[pg]: a stage loses to a write that commits while it 
         const std::string lock_row =
             "SELECT 1 FROM " + std::string{kConnection} + where_id(id) + " FOR UPDATE";
         REQUIRE(PgResult{PQexec(holder.get(), lock_row.c_str())}.ok());
-        std::optional<Err> answer;
         stager.thread = std::thread([&] {
             answer = error_of(f.store->stage(id, n.revision, n.next_revision, cred_of("", "late")));
         });
@@ -2850,6 +3198,7 @@ TEST_CASE("connection store[pg]: a discard loses to a write that commits while i
     const auto staged_hex = next_hex(f, id);
     const std::string table = std::string{"UPDATE "} + kConnection + " SET ";
     const auto loses = [&](const std::string& change) {
+        std::optional<Err> answer;
         Joiner discarder;
         PgConn holder{PQconnectdb(f.dsn().c_str())};
         REQUIRE(PQstatus(holder.get()) == CONNECTION_OK);
@@ -2857,7 +3206,6 @@ TEST_CASE("connection store[pg]: a discard loses to a write that commits while i
         const std::string lock_row =
             "SELECT 1 FROM " + std::string{kConnection} + where_id(id) + " FOR UPDATE";
         REQUIRE(PgResult{PQexec(holder.get(), lock_row.c_str())}.ok());
-        std::optional<Err> answer;
         discarder.thread =
             std::thread([&] { answer = error_of(f.store->discard(id, n.next_revision)); });
         wait_for_lock_waiters(f, 1);
@@ -2882,6 +3230,37 @@ TEST_CASE("connection store[pg]: a discard loses to a write that commits while i
         CHECK(f.get(id).next_revision == n.next_revision + 1);
         CHECK_FALSE(f.get(id).next_staged_at.has_value());
     }
+}
+
+TEST_CASE("connection store[pg]: stage, promote and discard return the numbers they committed",
+          "[pg][outbound_connection]") {
+    Fixture f;
+    const auto id = f.create(spec_for(AuthScheme::BearerStatic), "", "current");
+    // The two numbers differ at every step, so a swapped pair cannot pass.
+    const auto first = f.store->stage(id, 1, 0, cred_of("", "next-one"));
+    REQUIRE(first.has_value());
+    CHECK(first->revision == 1);
+    CHECK(first->next_revision == 1);
+    const auto second = f.store->stage(id, 1, 1, cred_of("", "next-two"));
+    REQUIRE(second.has_value());
+    CHECK(second->revision == 1);
+    CHECK(second->next_revision == 2);
+    const auto promoted = f.store->promote(id, 1, 2);
+    REQUIRE(promoted.has_value());
+    CHECK(promoted->revision == 2);
+    CHECK(promoted->next_revision == 3);
+    const auto third = f.store->stage(id, 2, 3, cred_of("", "next-three"));
+    REQUIRE(third.has_value());
+    CHECK(third->revision == 2);
+    CHECK(third->next_revision == 4);
+    const auto discarded = f.store->discard(id, 4);
+    REQUIRE(discarded.has_value());
+    CHECK(discarded->revision == 2);
+    CHECK(discarded->next_revision == 5);
+    // Each result is what the row holds at that moment, and the row ends where the last one says.
+    const auto row = f.get(id);
+    CHECK(row.revision == discarded->revision);
+    CHECK(row.next_revision == discarded->next_revision);
 }
 
 TEST_CASE("connection store[pg]: a stage with stale numbers is Changed whatever else is wrong",

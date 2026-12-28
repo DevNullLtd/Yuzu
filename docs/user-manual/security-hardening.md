@@ -592,6 +592,12 @@ Five classes that used to appear on this list no longer belong on it:
   configured target's credential without the matching keys directory — the
   target survives, but its credential must be re-entered.
 
+Outbound connection credentials (`outbound_connection_store.connection.credential` and the staged
+`connection.next_credential`, ADR-0077) are `SecretCodec`-encrypted and follow the same
+pairing rule: restore the database dump together with the matching keys directory. After a restore, check
+each connection's current credential with the vendor, because a backup taken before a promote holds the old
+secret ([outbound connections](../outbound-connections.md#credential-rotation)).
+
 ## Plugin Allowlist
 
 In production, verify plugin binaries against a SHA-256 allowlist to prevent loading of tampered or unauthorized code:

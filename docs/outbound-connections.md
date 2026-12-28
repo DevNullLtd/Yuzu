@@ -108,7 +108,9 @@ authentication and key header (and, for `oauth2_client_credentials`, the token h
 token path), so that a sender can refuse a row that was changed directly in the
 database. The sender opens the credential for one send (`open_credential`) and refuses when the sealed
 destination is not the row's: that is audited as `outbound_connection.credential.binding_mismatch`
-(the connection id only) and counted, and the request ends `dead`. So that the sealed destination
+(the connection id and the column, `credential` or `next_credential`) and counted, and the request ends
+`dead`. A stage opens the current credential and a promote the staged one by the same check, and report
+a mismatch the same way. So that the sealed destination
 is the row's own, **a change to any of those five, or to the token host, port or path of an
 OAuth connection, needs the credential again** (a change to `none` drops the credential). A change
 to the allowed list alone keeps the stored one, and so does a change to an OAuth connection's
@@ -128,7 +130,8 @@ row it changes) gives up after 2 seconds with `store_unavailable`, so a waiting 
 rotation or re-wrap answered busy. A writer whose transaction goes idle is cut off after 15
 seconds, or after the connection's own idle-in-transaction setting when that is shorter; either
 releases the lock. This covers the server process that runs the rotation; another server process keeps its own view of the
-key versions.
+key versions, so restart every other server after a rotation before you stage or promote
+([Key rotation](#credential-rotation)).
 
 A stored definition that a later server build no longer ships stays in the connection's list. The
 catalogue does not find it (a sender must refuse it), and an update of the connection is refused
@@ -140,7 +143,8 @@ from starting.
 A connection holds one current credential and may hold one staged credential beside it. Staging
 loads the next secret while the current one keeps serving; promoting makes the staged one current in
 one step. The operator stages the new secret, has the vendor accept both, promotes, and only then
-revokes the old secret at the vendor. Stage, promote and discard are REST calls under the
+revokes the old secret at the vendor. A vendor that does not accept both has its own procedure
+([user manual](user-manual/outbound-connections.md#rotating-a-credential)). Stage, promote and discard are REST calls under the
 connection's path ([user manual](user-manual/outbound-connections.md#rotating-a-credential)); MCP has no
 tool for them and never handles a credential.
 
@@ -155,26 +159,50 @@ tool for them and never handles a credential.
   (`409`), even when the row is otherwise as the caller expects. `next_revision` starts at 0 and
   moves on every stage, every discard, every promote and every update that clears a staged
   credential. It never goes back, so a caller cannot act on a staged credential other than the one
-  it read: stage, discard and stage again gives a different number.
+  it read: stage, discard and stage again gives a different number. Over REST a credential that the
+  scheme does not take, or that fails its rules, answers `400` before the numbers are compared.
+- **The numbers in the reply are the ones the call committed.** The store reads them from the call's own
+  `UPDATE` in the same transaction, so a later write by another call cannot change them. The reply is the
+  connection as read afterwards when that read succeeded and still carries both numbers; otherwise it holds
+  only `id`, `revision` and `next_revision`. Each success audit row adds `new_revision` and
+  `new_next_revision`; a promote is linked to its stage by the stage's `new_next_revision`, which is the
+  promote's `next_revision`. `error.reason` carries the closed token that the audit row carries.
 - **Staging changes no send.** It does not move `revision`, so no request is held, no cached OAuth
   token is dropped and no replay preview goes stale. `open_credential` compares the specification,
   the pause flag and `revision` only.
 - **What is staged.** The same rules as a create apply to the credential (the user name and secret
   limits of the [table above](#credentials), and for `oauth2_client_credentials` the client id and the
   `basic` character rule). A connection with the scheme `none` takes no credential and is refused.
-  The staged credential is sealed with the same destination as the current one (the host, port, path
+  The staged credential is sealed for the destination the row names (the host, port, path
   prefix, scheme, key header and, for OAuth, the token endpoint), under the name of its own column, so a
   blob cannot be moved from one column to the other: a promote opens it and seals it again as the
   current credential.
+- **A stage checks the current credential first.** After the numbers and the credential rules, and before
+  anything is written, the stage opens the current credential by the sequence a send uses and drops it at
+  once. It is refused `current_unusable` (`409`, "the current credential cannot be used for the destination
+  this connection names; nothing was staged", an audit `failure` row) when the current credential is missing,
+  does not open or was sealed for another destination than the row names: one answer for the three causes,
+  so the answer is no oracle on a damaged or edited row. The body of a stage does not state the destination,
+  so this check is what keeps a stage from sealing a new secret for a destination the current credential was
+  not sealed for. The recovery is a replace with its credential (`PUT`), which states the destination and the
+  credential together. A stage or a promote does not repair a damaged current credential. A binding
+  mismatch is reported as for a send ([Credentials](#credentials)), a failure to decrypt writes the codec's
+  own `secret.decrypt_failure` row, and the unavailable counter
+  `yuzu_server_outbound_credential_unavailable_total` counts sends only, so a stage does not move it. A stage
+  on a server that has not seen a KEK rotation made through another can be refused the same way (see Key
+  rotation below).
 - **Promote.** It reads the connection, opens the staged credential, checks that it is still sealed
   for the connection's destination at that revision and checks it against the write rules again. Any
   failure is one answer, `next_unusable` (`409`, "the staged credential cannot be used; stage it
   again"), whatever the cause, so the answer is no oracle on a damaged or edited row; the current
-  credential is untouched. The codec's own signals still fire: a staged blob that fails its tag check
+  credential is untouched. A promote does not open the current credential: a staged value is bound to the
+  destination it was sealed for, so a row edited after the stage is refused here, and a current credential
+  damaged after the stage must not block the promote that overwrites it. The codec's own signals still fire: a staged blob that fails its tag check
   writes the throttled `secret.decrypt_failure` audit row and counts
   `yuzu_server_secret_decrypt_failures_total{store="outbound_connection_store"}`, and a binding mismatch
-  writes `outbound_connection.credential.binding_mismatch` and is counted as one. A promote does not
-  count `yuzu_server_outbound_credential_unavailable_total`, whose help text is about sends. A promote that passes writes the new current credential, clears the staged
+  writes `outbound_connection.credential.binding_mismatch` (with the column, `next_credential`) and is
+  counted as one. A promote does not count `yuzu_server_outbound_credential_unavailable_total`, whose help
+  text is about sends. A promote that passes writes the new current credential, clears the staged
   one and moves `revision` and `next_revision` in one `UPDATE`, so a connection is never half promoted.
   With nothing staged the answer is `next_missing` (`409`, "no staged credential"). The plaintext of
   the staged credential is held in a wiping buffer and wiped on every path.
@@ -188,7 +216,9 @@ tool for them and never handles a credential.
   `next_staged_at` shows when it was staged.
 - **A replace.** A replace that keeps the stored credential keeps the staged one. A replace that
   carries a credential, or that moves the connection to `none`, discards the staged credential,
-  moves `next_revision` and says so in its success audit row (`staged_credential=dropped`). A change
+  moves `next_revision` and says so in its success audit row (`staged_credential=dropped`). Its reply does
+  not say so, and a stage does not move `revision`, so a replace made from an earlier read can drop a
+  credential another administrator has staged since. A change
   of host, port, path prefix, scheme, key header or token endpoint, or of `client_auth` to `basic`,
   needs the credential again ([Credentials](#credentials)), so it takes the discarding form. A change
   to the allowed list, the quota group, an OAuth scope or extra fields, or a move of `client_auth` to
@@ -215,6 +245,16 @@ reused for the next send, which asks the token endpoint with the new client secr
 - Promote of a wrong secret: the vendor's `401` holds the connection and its requests for 15
   minutes at a time. A held request still ends `expired` at its own expiry. Stage and promote the
   right secret.
+- A send that was on the wire with the old secret when the promote committed can be refused by the vendor
+  after it. The hold of a `401` is placed without comparing the revision that was sent, so the connection
+  is held for up to 15 minutes although the new credential works. The same holds for a token call that was
+  in flight: a refusal of the old client secret (`token_refused`) holds the connection 15 minutes. The
+  hold is in the leader's memory and each held request keeps a stored retry time; a promote releases
+  neither.
+- A vendor that allows one secret at a time refuses every send between its own change and the promote. Pause
+  the connection first, so nothing is sent in that time: a paused connection's requests are given back
+  unsent and tried again every 60 seconds with no attempt row, and a hold already in place is not released
+  by the pause ([user manual](user-manual/outbound-connections.md#rotating-a-credential)).
 - A request whose outcome is unknown (`needs_resolution`) is not sent again by a promote. `send_again`
   makes a new wire key and asks for the duplicate-risk confirmation.
 - Revoking a client secret at the vendor may not revoke tokens that vendor already issued; they
@@ -231,14 +271,37 @@ both columns holding a mix of key versions, each of which opens under its own ve
 second re-wrap resumes. A staged blob that is malformed (too short, or an unknown format byte) is
 skipped and counted by the re-wrap; any other damage to it (a failed tag check, a key version that
 cannot be resolved) stops the re-wrap with an error, as it does for the current credential, until
-the staged credential is discarded or staged again (neither opens it). A server replica that has not
-seen a KEK rotation made through another replica can answer `next_unusable` for a healthy staged
-credential. That is the known gap tracked in #10580; this document makes no claim that it is closed.
+the staged credential is discarded or staged again (neither opens it). To find the staged credential
+that stops a re-wrap, read the connections for `has_next_credential`, or take the column and the
+connection id (as hex) from the `secret.decrypt_failure` audit row for `outbound_connection_store`.
+The `secret.decrypt_failure` row also comes from a stage (the current credential) and from a promote (the
+staged one); its `column` says which.
+
+A server process loads its key versions when it starts and does not learn of a rotation made through
+another. After a rotation, restart every other server that shares the database before you stage or promote.
+Until then: (a) a promote made on a server that knows the new version seals the current credential under
+it, and a server that has not seen the rotation cannot open it, so its sends are held; (b) a stage or
+promote made on a server that has not seen the rotation seals under the old version after the re-wrap
+finished, which keeps that version in use; (c) a stage made on one server and a promote made on the other
+can answer `next_unusable` for a healthy staged credential, and a stage can answer `current_unusable`, and
+staging again does not help until both servers agree. This is the known gap tracked in #10580; this
+document makes no claim that it is closed.
+
+**A reply that did not arrive.** A commit whose reply was lost leaves the store error `db_error` (`503`) and
+an audit `failure` row for a change that may have been applied. Read the connection and compare the number
+the call would have moved with the one sent: `next_revision` for a stage, a promote and a discard, and
+`revision` for a promote. A number that has not moved means the call was not applied, and sending it
+again is safe. Where a credential was already staged `has_next_credential` is `true` either way, so only
+the number tells. Staging again is always safe. A promote that was applied and is sent again answers
+`409` `changed`.
 
 Design limits: a staged credential is not tried against the vendor before the switch, and there
 is no automatic promotion, expiry or fallback between the two credentials. The sealed staged
 credential has the same backup and key-retention exposure as the current one (see
-[Credentials](#credentials)).
+[Credentials](#credentials)). A discarded staged credential, and one dropped by a replace, leave their
+sealed value in dead row versions, the write-ahead log and backups in the same way. After a restore, check
+each connection's current credential with the vendor: a restore to a point before a promote brings back the
+old secret.
 
 ## OAuth 2.0 client credentials
 

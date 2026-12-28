@@ -190,7 +190,19 @@ enum class ConnectionError : std::uint8_t {
     NextMissing,           ///< promote or discard, and no next credential is staged
     NextUnusable, ///< promote, and the staged credential does not open, is not sealed for the row's
                   ///< destination, or is not valid for the row: one answer for every cause
+    CurrentUnusable, ///< stage, and the current credential is missing, does not open, or was sealed
+                     ///< for another destination than the row names: one answer for the three
+                     ///< causes
     kCount,
+};
+
+/// The two numbers a stage, promote or discard committed: the row's `revision` and `next_revision`
+/// as that call's own UPDATE left them (read with RETURNING in the same transaction). They are
+/// never read by a later statement, so another call's write cannot change them.
+struct CredentialNumbers {
+    std::int64_t revision = 0;
+    std::int64_t next_revision = 0;
+    bool operator==(const CredentialNumbers&) const = default;
 };
 
 /// What a successful update did besides replacing the specification.
@@ -258,6 +270,8 @@ struct UpdateResult {
         return "next_missing";
     case E::NextUnusable:
         return "next_unusable";
+    case E::CurrentUnusable:
+        return "current_unusable";
     case E::kCount:
         break;
     }

@@ -27,7 +27,8 @@
 
 namespace yuzu::server::outbound {
 
-/// Largest create or replace body, in bytes. body_cap_policy.hpp carries the same figure.
+/// Largest body of any connection write (create, replace, stage, promote or discard), in bytes.
+/// body_cap_policy.hpp carries the same figure.
 inline constexpr std::size_t kConnectionBodyMaxBytes = 96u * 1024;
 /// The audit target type of every connection row.
 inline constexpr std::string_view kConnectionTargetType = "OutboundConnection";
@@ -134,6 +135,13 @@ enum class HostVerdict : std::uint8_t {
 
 /// Appended to the success row of a replace that dropped a staged credential.
 inline constexpr std::string_view kStagedDroppedNote = " staged_credential=dropped";
+
+/// The detail of the success row of a stage, promote or discard: `attempted` (the detail of the
+/// attempted row) plus ` new_revision=<n> new_next_revision=<n>`, the numbers that call committed.
+/// A promote row links to its stage row: the stage's `new_next_revision` is the promote's
+/// `next_revision`.
+[[nodiscard]] std::string credential_success_detail(std::string_view attempted,
+                                                    const CredentialNumbers& numbers);
 
 /// What a write did to the credential.
 enum class CredentialChange : std::uint8_t { Set, Kept, None };

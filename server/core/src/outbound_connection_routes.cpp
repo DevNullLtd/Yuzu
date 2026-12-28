@@ -73,19 +73,24 @@ std::string prepare(httplib::Response& res) {
     return detail::ensure_correlation_id(res);
 }
 
+/// An A4 error. `reason` is the closed machine token that names the cause (`error.reason`); empty
+/// for an answer that has none.
 void rest_error(httplib::Response& res, int status, std::string_view message,
-                bool retryable = false, std::string_view remediation = {}) {
+                bool retryable = false, std::string_view remediation = {},
+                std::string_view reason = {}) {
     res.status = status;
     detail::A4ErrorOpts opts;
     if (retryable)
         opts.retry_after_ms = kRetryAfterMs;
     opts.remediation = remediation;
+    opts.reason = reason;
     res.set_content(detail::a4_error(res, message, opts), "application/json");
 }
 
 void store_error(httplib::Response& res, ob::ConnectionError error) {
     const auto r = ob::refusal_of(error);
-    rest_error(res, r.status, r.message, r.retryable, r.remediation);
+    rest_error(res, r.status, r.message, r.retryable, r.remediation,
+               ob::connection_error_name(error));
 }
 
 /// The id a path names, or nullopt for digits that do not fit.
@@ -180,7 +185,7 @@ void OutboundConnectionRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
         (void)detail::emit_behavioral_audit(
             deps_.audit_fn, req, res, action.verb, caller_fault ? "denied" : "failure", kTargetType,
             target, ob::refusal_audit_detail(detail::ensure_correlation_id(res), reason, slug));
-        rest_error(res, status, message, retryable, remediation);
+        rest_error(res, status, message, retryable, remediation, reason);
     };
     const auto refuse_error = [refuse](const httplib::Request& req, httplib::Response& res,
                                        const Action& action, const std::string& target,
@@ -196,7 +201,7 @@ void OutboundConnectionRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                                      const Action& action, const std::string& target,
                                      ob::BodyMode mode) -> std::optional<ob::ConnectionRequest> {
         if (req.body.size() > ob::kConnectionBodyMaxBytes) {
-            rest_error(res, 413, "request body too large");
+            rest_error(res, 413, "request body too large", false, {}, "body_too_large");
             return std::nullopt;
         }
         // Known residual: `req.body` is the HTTP library's buffer and holds the plaintext
@@ -290,6 +295,18 @@ void OutboundConnectionRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
     const auto reread = [this](std::int64_t id) {
         const auto now = deps_.store->get(id);
         return now ? ob::connection_view(*now, *deps_.catalogue) : json{{"id", id}};
+    };
+
+    // The reply of a stage, promote or discard. The numbers are the ones that call committed. The
+    // view is read back after the commit, so it is the reply only when it holds both of them:
+    // another call may have written the row first, and its numbers are never reported as this
+    // call's. Otherwise the reply is the id and the committed numbers, which a caller can act on.
+    const auto reply_of = [this](std::int64_t id, const ob::CredentialNumbers& numbers) {
+        const auto now = deps_.store->get(id);
+        if (now && now->revision == numbers.revision && now->next_revision == numbers.next_revision)
+            return ob::connection_view(*now, *deps_.catalogue);
+        return json{
+            {"id", id}, {"revision", numbers.revision}, {"next_revision", numbers.next_revision}};
     };
 
     // The connection a mutation names, or nullopt when it was answered.
@@ -531,12 +548,12 @@ void OutboundConnectionRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
     // connection in the audit row and judges a staged credential against the stored scheme, and
     // the store compares the caller's numbers against the row it locks.
     const auto credential_op = [this, target_of, refuse, refuse_error, succeed,
-                                reread](const httplib::Request& req, httplib::Response& res,
-                                        const Action& action, ob::CredentialOp op) {
+                                reply_of](const httplib::Request& req, httplib::Response& res,
+                                          const Action& action, ob::CredentialOp op) {
         const std::string raw = req.matches[1].str();
         const std::string target = audit_target(raw);
         if (req.body.size() > ob::kConnectionBodyMaxBytes) {
-            rest_error(res, 413, "request body too large");
+            rest_error(res, 413, "request body too large", false, {}, "body_too_large");
             return;
         }
         // Known residual, as for a create: `req.body` is the HTTP library's buffer and holds the
@@ -572,7 +589,7 @@ void OutboundConnectionRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
             case ob::CredentialOp::Stage:
                 // parse_credential_body always reads a credential for a stage.
                 if (!credential)
-                    return ob::OutboundConnectionStore::Result<void>{
+                    return ob::OutboundConnectionStore::Result<ob::CredentialNumbers>{
                         std::unexpected(ob::ConnectionError::CredentialRequired)};
                 return deps_.store->stage(current->id, parsed->revision, parsed->next_revision,
                                           *credential);
@@ -587,7 +604,9 @@ void OutboundConnectionRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
             refuse_error(req, res, action, target, done.error(), current->spec.slug);
             return;
         }
-        succeed(req, res, action, target, detail_text, 200, reread(current->id));
+        // The success row and the reply carry the numbers this call committed.
+        succeed(req, res, action, target, ob::credential_success_detail(detail_text, *done), 200,
+                reply_of(current->id, *done));
     };
 
     sink.Post(R"(/api/v1/outbound/connections/([0-9]+)/pause)",

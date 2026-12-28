@@ -12,7 +12,8 @@
  * next credential changes no send and drops no cached token. The interleavings
  * are: a promote while a send is on the wire, between the snapshot and the
  * open, an update that replaces the credential, a stage or discard between the snapshot and the
- * open, a wrong secret promoted and then replaced.
+ * open, a wrong secret promoted and then replaced, and a refusal of the old credential that arrives
+ * after the promote.
  *
  * Time is simulated: the sender's clock is an injected counter that a case advances, and a request
  * held by a changed connection comes back 60 s later on that clock. Every request expires in the
@@ -359,16 +360,25 @@ public:
     }
     [[nodiscard]] Status stage(std::int64_t id, std::int64_t revision, std::int64_t next_revision,
                                const Cred& credential) override {
-        return store_.stage(
-            id, revision, next_revision,
-            CredentialInput{as_bytes(credential.user), as_bytes(credential.secret)});
+        const auto done =
+            store_.stage(id, revision, next_revision,
+                         CredentialInput{as_bytes(credential.user), as_bytes(credential.secret)});
+        if (!done)
+            return std::unexpected(done.error());
+        return {};
     }
     [[nodiscard]] Status promote(std::int64_t id, std::int64_t revision,
                                  std::int64_t next_revision) override {
-        return store_.promote(id, revision, next_revision);
+        const auto done = store_.promote(id, revision, next_revision);
+        if (!done)
+            return std::unexpected(done.error());
+        return {};
     }
     [[nodiscard]] Status discard(std::int64_t id, std::int64_t next_revision) override {
-        return store_.discard(id, next_revision);
+        const auto done = store_.discard(id, next_revision);
+        if (!done)
+            return std::unexpected(done.error());
+        return {};
     }
     [[nodiscard]] std::expected<bool, ConnectionError>
     replace(std::int64_t id, std::int64_t revision, const Cred& credential) override {
@@ -558,7 +568,7 @@ private:
         }
         if (gate) {
             gate_reached = true;
-            (void)wait_for([this] { return gate_released.load(); }, 10s);
+            (void)wait_for([this] { return gate_released.load(); });
         }
         if (hook)
             hook();
@@ -945,7 +955,10 @@ WorkerRun run_workers(Rig& rig, std::size_t threads) {
     std::atomic<bool> timed_out{false};
     std::atomic<int> exceptions{0};
     const auto end = std::chrono::steady_clock::now() + 30s;
-    std::vector<std::thread> pool;
+    // Declared after everything the workers capture: it joins them first when this function
+    // unwinds, whatever the reason.
+    std::vector<std::jthread> pool;
+    pool.reserve(threads);
     for (std::size_t i = 0; i < threads; ++i) {
         pool.emplace_back([&] {
             for (;;) {
@@ -968,8 +981,7 @@ WorkerRun run_workers(Rig& rig, std::size_t threads) {
             }
         });
     }
-    for (auto& t : pool)
-        t.join();
+    pool.clear(); // joins every worker
     return WorkerRun{timed_out.load(), exceptions.load()};
 }
 
@@ -1239,6 +1251,44 @@ void scenario_wrong_secret_then_recovery(ConnectionSide& side) {
     CHECK(rig.vendor.refused() == 1);
 }
 
+/// The vendor refuses the old credential of a send that was on the wire while the promote
+/// committed. The refusal holds the connection for 15 minutes although the new credential is
+/// current and the vendor accepts it. This pins that behaviour for a static scheme: the hold is
+/// judged on the answer, not on the revision the send was made with.
+void scenario_late_refusal_of_the_old_credential(ConnectionSide& side) {
+    Rig rig(side, false);
+    rig.vendor.accepted = {"new", "ctl"};
+    REQUIRE(stage_now(side, rig.a, kNew).has_value());
+    rig.submit(rig.a, 2);
+    rig.vendor.on_send = [&] {
+        REQUIRE(promote_now(side, rig.a).has_value());
+    };
+
+    CHECK(rig.tick() >= 1);
+    CHECK(rig.vendor.labels('A') == repeat("old", 1));
+    CHECK(rig.vendor.refused() == 1);
+    CHECK(rig.backend.count(S::Delivered) == 0);
+    CHECK(rig.backend.count(S::Dead) == 0);
+    CHECK(rig.backend.count(S::NeedsResolution) == 0);
+    const auto settles = rig.backend.settles();
+    REQUIRE(settles.size() == 1);
+    CHECK(settles[0].to == S::RetryWait);
+    CHECK(settles[0].reason == std::string{reason::kAuthFailed});
+    CHECK(settles[0].delay == kAuthHold);
+    CHECK_FALSE(fetch(side, rig.a).next_staged_at.has_value()); // the promote did commit
+
+    rig.advance(899s);
+    CHECK(rig.tick() == 0);
+    CHECK(rig.vendor.sends() == 1);
+    rig.advance(2s);
+    for (int i = 0; i < 5 && rig.backend.count(S::Delivered) < 2; ++i)
+        (void)rig.tick();
+
+    CHECK(rig.backend.count(S::Delivered) == 2);
+    CHECK(rig.vendor.labels('A') == concat(repeat("old", 1), repeat("new", 2)));
+    CHECK(rig.vendor.refused() == 1);
+}
+
 constexpr std::size_t kRequestsA = 24;
 constexpr std::size_t kRequestsB = 12;
 constexpr std::size_t kGateAt = 8;
@@ -1258,13 +1308,21 @@ void scenario_rotation_under_load(ConnectionSide& side, bool oauth, bool gated) 
     constexpr std::size_t kTotal = kTotalRequests;
 
     std::atomic<bool> promote_ok{false};
-    std::thread promoter([&] {
-        const bool reached = gated
-                                 ? wait_for([&] { return rig.vendor.gate_reached.load(); })
-                                 : wait_for([&] { return rig.vendor.a_started.load() >= kGateAt; });
-        if (reached)
-            promote_ok = promote_now(side, rig.a).has_value();
-        rig.vendor.gate_released = true; // never leaves a send waiting
+    std::atomic<bool> promoter_threw{false};
+    // After everything it captures, so that it is joined before any of it goes away. It catches,
+    // records the failure for the main thread and always releases the gate: a send never waits on
+    // a promoter that is gone.
+    std::jthread promoter([&] {
+        try {
+            const bool reached =
+                gated ? wait_for([&] { return rig.vendor.gate_reached.load(); })
+                      : wait_for([&] { return rig.vendor.a_started.load() >= kGateAt; });
+            if (reached)
+                promote_ok = promote_now(side, rig.a).has_value();
+        } catch (...) {
+            promoter_threw = true;
+        }
+        rig.vendor.gate_released = true;
     });
 
     int exceptions = 0;
@@ -1278,6 +1336,7 @@ void scenario_rotation_under_load(ConnectionSide& side, bool oauth, bool gated) 
     }
     promoter.join();
 
+    REQUIRE_FALSE(promoter_threw.load());
     REQUIRE_FALSE(timed_out);
     REQUIRE(exceptions == 0);
     REQUIRE(promote_ok.load());
@@ -1407,6 +1466,13 @@ TEST_CASE("credential rotation: a wrong secret promoted holds requests 15 minute
     scenario_wrong_secret_then_recovery(side);
 }
 
+TEST_CASE("credential rotation: a refusal of the old credential that arrives after the promote "
+          "holds the connection 15 minutes",
+          "[outbound_sender][outbound_credential_rotation]") {
+    ModelSide side;
+    scenario_late_refusal_of_the_old_credential(side);
+}
+
 TEST_CASE("credential rotation: under load, with the promote committing while a send is on the "
           "wire, no request fails and every send carries one whole credential",
           "[outbound_sender][outbound_credential_rotation]") {
@@ -1503,6 +1569,14 @@ TEST_CASE("credential rotation[pg]: a wrong secret promoted holds requests 15 mi
     yuzu::test::AdminStoreFixture fx;
     StoreSide side(*fx.store);
     scenario_wrong_secret_then_recovery(side);
+}
+
+TEST_CASE("credential rotation[pg]: a refusal of the old credential that arrives after the "
+          "promote holds the connection 15 minutes",
+          "[pg][outbound_credential_rotation]") {
+    yuzu::test::AdminStoreFixture fx;
+    StoreSide side(*fx.store);
+    scenario_late_refusal_of_the_old_credential(side);
 }
 
 TEST_CASE("credential rotation[pg]: under load, with the promote committing while a send is on "
