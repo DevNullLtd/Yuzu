@@ -47,11 +47,15 @@
 #include "bitlocker_windows_wmi.hpp"
 #elif defined(__linux__)
 #include <blkid/blkid.h>
+#include <fcntl.h>
 
+#include <cerrno>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <system_error>
+
+#include <yuzu/agent/scoped_fd.hpp> // yuzu::agent::ScopedFd
 
 #include "bitlocker_linux_parsers.hpp"
 #elif defined(__APPLE__)
@@ -187,33 +191,28 @@ void report_bitlocker_status(yuzu::CommandContext& ctx) {
 
 #elif defined(__linux__)
 
-// Enumerate raw LUKS-formatted block devices via libblkid — a system
+// Enumerate raw LUKS-formatted block devices via libblkid -- a system
 // pkg-config library (util-linux), not vcpkg. `blkid_probe_all` forces a
 // live device scan rather than trusting a possibly-stale/missing
 // /etc/blkid/blkid.tab cache file (the same thing the standalone `blkid`
 // CLI does when no cache exists), so this stays a genuine rung-1 read
-// rather than a cache hit that could go silently stale.
-std::vector<yuzu::bitlocker::linux_dm::LuksBlockDevice> enumerate_luks_devices() {
-    std::vector<yuzu::bitlocker::linux_dm::LuksBlockDevice> devices;
+// rather than a cache hit that could go silently stale. Returns the device
+// basenames (`sda3`), or nullopt when libblkid cannot be set up at all.
+std::optional<std::vector<std::string>> enumerate_luks_devices() {
+    std::vector<std::string> devices;
 
     blkid_cache raw_cache = nullptr;
     if (blkid_get_cache(&raw_cache, nullptr) != 0 || !raw_cache)
-        return devices;
-    // RAII from the moment of acquisition -- mirrors the `uuid` unique_ptr
-    // below (adversarial-review gate 2 finding: this cache/iterator pair
-    // was released only via ordinary fall-through to the manual
-    // blkid_put_cache()/blkid_dev_iterate_end() calls at the bottom of the
-    // function, reached only after intervening std::string construction
-    // and vector::push_back calls per iteration -- either can throw
-    // std::bad_alloc and leak both handles; the RAII-wrapped `uuid` three
-    // lines below is proof the pattern was known and applied selectively).
+        return std::nullopt;
+    // RAII from the moment of acquisition: the push_back below can throw
+    // std::bad_alloc, and this is a long-lived daemon.
     std::unique_ptr<std::remove_pointer_t<blkid_cache>, decltype(&blkid_put_cache)> cache{
         raw_cache, &blkid_put_cache};
     blkid_probe_all(cache.get());
 
     blkid_dev_iterate raw_iter = blkid_dev_iterate_begin(cache.get());
     if (!raw_iter)
-        return devices;
+        return std::nullopt;
     std::unique_ptr<std::remove_pointer_t<blkid_dev_iterate>, decltype(&blkid_dev_iterate_end)>
         iter{raw_iter, &blkid_dev_iterate_end};
 
@@ -226,22 +225,33 @@ std::vector<yuzu::bitlocker::linux_dm::LuksBlockDevice> enumerate_luks_devices()
         const char* devname = blkid_dev_devname(dev);
         if (!devname)
             continue;
-        // blkid_get_tag_value returns a heap-allocated string the caller
-        // owns (util-linux convention — same as g_strdup) — adopt it
-        // into a unique_ptr immediately so every path (including the
-        // loop's next iteration) frees it; this is a long-lived agent
-        // daemon process, so a per-call leak here is cumulative.
-        std::unique_ptr<char, decltype(&std::free)> uuid{
-            blkid_get_tag_value(cache.get(), "UUID", devname), &std::free};
-        if (!uuid)
-            continue;
-
         std::string full{devname};
         auto slash = full.rfind('/');
-        std::string base = (slash == std::string::npos) ? full : full.substr(slash + 1);
-        devices.push_back({std::move(base), std::string(uuid.get())});
+        devices.push_back(slash == std::string::npos ? full : full.substr(slash + 1));
     }
     return devices;
+}
+
+// The names of the block devices the kernel lists in /sys/class/block. The error-code form
+// throughout: an I/O or permission error mid-walk (hardened or sandboxed host) ends the walk
+// with what was collected, and no /sys/class/block at all (a container without sysfs) is an
+// empty list.
+std::vector<std::string> list_block_devices() {
+    std::vector<std::string> names;
+    std::error_code ec;
+    for (std::filesystem::directory_iterator it{"/sys/class/block", ec}, end; !ec && it != end;
+         it.increment(ec))
+        names.push_back(it->path().filename().string());
+    return names;
+}
+
+// errno of a read-only open of /dev/<name>, or 0 when it opened. The descriptor is closed by its
+// guard; nothing is read.
+int open_block_device_errno(const std::string& name) {
+    const int fd = ::open(("/dev/" + name).c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    const int err = fd < 0 ? errno : 0;
+    const yuzu::agent::ScopedFd guard{fd};
+    return err;
 }
 
 // Enumerate currently-open (mapped) dm-crypt devices via plain
@@ -277,22 +287,24 @@ std::vector<yuzu::bitlocker::linux_dm::DmCryptMapping> enumerate_dm_mappings() {
 }
 
 void list_luks_volumes(yuzu::CommandContext& ctx) {
-    // sink: bitlocker/list_luks_volumes#1 — rung 1, in-process libblkid
-    // enumeration replacing the `lsblk` subprocess; open-state comes from a
-    // plain /sys read (sink#2 below), replacing `cryptsetup status`.
-    auto devices = enumerate_luks_devices();
-    if (devices.empty()) {
-        ctx.write_output("volume|none|no_encrypted_volumes");
+    // A host that refuses the caller the block devices cannot be probed: a probe that found no
+    // LUKS device there has not shown there is none, so the answer is permission_denied.
+    // sink: bitlocker/list_luks_volumes#1 -- rung 1, a read-only open of each /dev node.
+    if (yuzu::bitlocker::linux_dm::devices_refused(list_block_devices(), open_block_device_errno)) {
+        emit_unanswered(ctx, YUZU_RESULT_STATUS_PERMISSION_DENIED,
+                        "bitlocker:block_devices_unreadable");
         return;
     }
 
-    // sink: bitlocker/list_luks_volumes#2 — rung 1, plain /sys file reads,
-    // no subprocess.
-    auto mappings = enumerate_dm_mappings();
-    for (const auto& dev : devices) {
-        bool active = yuzu::bitlocker::linux_dm::has_open_mapping(dev, mappings);
-        ctx.write_output(yuzu::bitlocker::linux_dm::format_volume_row(dev.dev_name, active));
+    // sink: bitlocker/list_luks_volumes#2 -- rung 1, in-process libblkid enumeration.
+    const auto devices = enumerate_luks_devices();
+    if (!devices) {
+        emit_unanswered(ctx, YUZU_RESULT_STATUS_CONSTRAINED, "bitlocker:blkid_unavailable");
+        return;
     }
+    yuzu::shared::ConstraintAccumulator constraint;
+    const auto rows = yuzu::bitlocker::linux_dm::luks_state_rows(*devices, constraint);
+    emit_state(ctx, rows, constraint);
 }
 
 #elif defined(__APPLE__)
@@ -366,7 +378,7 @@ void report_filevault_status(yuzu::CommandContext& ctx) {
 //   parser, unchanged by this migration.
 const YuzuActionDescriptor kActionDescriptors[] = {
     {"state",
-     /* linux   = */ {YUZU_SUPPORT_SUPPORTED, 1, "libblkid+sysfs", nullptr},
+     /* linux   = */ {YUZU_SUPPORT_SUPPORTED, 1, "libblkid", nullptr},
      /* macos   = */ {YUZU_SUPPORT_SUPPORTED, 2, "fdesetup+diskutil", nullptr},
      /* windows = */ {YUZU_SUPPORT_SUPPORTED, 1, "wmi_encryptable_volume", nullptr}},
 };
