@@ -216,7 +216,7 @@ UnitLeg os_make_leg(const Unit& unit) {
 namespace {
 
 /// The package_files probe of one slice. Directory hops are no-follow opens kept as a stack, so paths under
-/// one directory open it once; the leaf is looked at without following it, and only a regular file is
+/// one directory open it once; a held directory is reused only while its name still leads to it. The leaf is looked at without following it, and only a regular file is
 /// opened, for its size, time and extents, and never read. No link is followed anywhere. Every lookup runs
 /// inside around_lookup_hook(); the extent request does not (the search leg's rule). Only the Linux factory
 /// below makes one for the plugin; the class is plain POSIX and compiles on macOS too.
@@ -259,6 +259,14 @@ private:
     /// Runs `call` inside around_lookup_hook(), which is empty on macOS.
     void under_hook(const std::function<void()>& call) { around_ ? around_(call) : call(); }
 
+    /// A directory below "/" kept open, with the identity its descriptor gave when it was opened.
+    struct Held {
+        std::string name;
+        yuzu::shared::ScopedDir dir;
+        dev_t dev;
+        ino_t ino;
+    };
+
     [[nodiscard]] bool open_root() {
         if (!root_.opened())
             root_ = yuzu::shared::open_dir_no_follow("/");
@@ -284,11 +292,14 @@ private:
             return {.kind = ProbeKind::unreadable};
         const std::size_t hops = components.size() - 1;
         std::size_t held = 0;
-        while (held < hops && held < stack_.size() && stack_[held].first == components[held])
-            ++held;
-        stack_.erase(stack_.begin() + static_cast<std::ptrdiff_t>(held), stack_.end());
-        int parent = stack_.empty() ? root_.dir.fd() : stack_.back().second.fd();
+        int parent = root_.dir.fd();
         struct stat st {};
+        // A rename or a replacement since the open drops that directory and every hop below it.
+        while (held < hops && held < stack_.size() && stack_[held].name == components[held] &&
+               look_at(parent, components[held], st) == 0 && st.st_dev == stack_[held].dev &&
+               st.st_ino == stack_[held].ino)
+            parent = stack_[held++].dir.fd();
+        stack_.erase(stack_.begin() + static_cast<std::ptrdiff_t>(held), stack_.end());
         for (std::size_t i = held; i < hops; ++i) {
             sh::DirOpen next = sh::open_dir_no_follow_at(parent, components[i].c_str());
             if (!next.opened()) {
@@ -298,8 +309,11 @@ private:
                     return {.kind = ProbeKind::link, .first_hop_link = i == 0};
                 return failed(next.err);
             }
-            stack_.emplace_back(components[i], std::move(next.dir));
-            parent = stack_.back().second.fd();
+            struct stat opened {};
+            if (descriptor_stat_(next.dir.fd(), opened) != 0)
+                return {.kind = ProbeKind::unreadable}; // nothing is held that could not be told apart later
+            stack_.push_back({components[i], std::move(next.dir), opened.st_dev, opened.st_ino});
+            parent = stack_.back().dir.fd();
         }
         if (const int err = look_at(parent, components.back(), st); err != 0)
             return failed(err);
@@ -323,7 +337,7 @@ private:
     fsw::AroundLookup around_ = around_lookup_hook();
     DescriptorStat descriptor_stat_;
     yuzu::shared::DirOpen root_;
-    std::vector<std::pair<std::string, yuzu::shared::ScopedDir>> stack_; // the open hops below "/"
+    std::vector<Held> stack_; // the open hops below "/"
 };
 
 } // namespace

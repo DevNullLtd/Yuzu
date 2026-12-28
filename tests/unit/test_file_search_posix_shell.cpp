@@ -532,13 +532,15 @@ TEST_CASE("file_search package probe: a file whose identity cannot be read is un
     Fixture fx{"yuzu_test_fs_pkgstat_"};
     write_file(fx.root / "a.bin", 4096);
 
-    int asked = 0;
-    const PackageProbe failing = make_posix_package_probe([&asked](int, struct stat&) {
-        ++asked;
+    int files_asked = 0;
+    const PackageProbe failing = make_posix_package_probe([&files_asked](int fd, struct stat& st) {
+        if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode))
+            return ::fstat(fd, &st);
+        ++files_asked;
         return -1;
     });
     const ProbeResult refused = look_at_path(failing, fx.root / "a.bin");
-    CHECK(asked > 0);
+    CHECK(files_asked == 1);
     CHECK(refused.kind == ProbeKind::unreadable);
     CHECK_FALSE(refused.file.facts.opened);
     CHECK(refused.file.facts.size == 0);
@@ -550,6 +552,62 @@ TEST_CASE("file_search package probe: a file whose identity cannot be read is un
     CHECK(read.file.facts.opened);
     CHECK(read.file.facts.size == 4096);
     CHECK(read.id.file_id != 0);
+}
+
+TEST_CASE("file_search package probe: a held directory is reused only while its name still leads to it",
+          "[file_search][file_search_shell][file_search_package_probe]") {
+    Fixture fx{"yuzu_test_fs_pkgheld_"};
+    fs::create_directory(fx.root / "d");
+    write_file(fx.root / "d" / "f.bin", 4096);
+    const auto inode_of = [](const fs::path& p) {
+        struct stat st {};
+        REQUIRE(::stat(p.c_str(), &st) == 0);
+        return static_cast<std::uint64_t>(st.st_ino);
+    };
+
+    int stats = 0; // one per directory opened, and one per file looked at
+    const PackageProbe probe = make_posix_package_probe([&stats](int fd, struct stat& st) {
+        ++stats;
+        return ::fstat(fd, &st);
+    });
+    const ProbeResult first = look_at_path(probe, fx.root / "d" / "f.bin");
+    REQUIRE(first.kind == ProbeKind::file);
+    REQUIRE(first.id.file_id == inode_of(fx.root / "d" / "f.bin"));
+
+    stats = 0;
+    CHECK(look_at_path(probe, fx.root / "d" / "f.bin").id.file_id == first.id.file_id);
+    CHECK(stats == 1); // every directory was held: only the file is statted
+
+    fs::rename(fx.root / "d", fx.root / "old");
+    fs::create_directory(fx.root / "d");
+    write_file(fx.root / "d" / "f.bin", 8192);
+    stats = 0;
+    const ProbeResult replaced = look_at_path(probe, fx.root / "d" / "f.bin");
+    REQUIRE(replaced.kind == ProbeKind::file);
+    CHECK(replaced.id.file_id == inode_of(fx.root / "d" / "f.bin"));
+    CHECK(replaced.id.file_id != first.id.file_id);
+    CHECK(replaced.file.facts.size == 8192);
+    CHECK(stats == 2); // the new directory and its file
+}
+
+TEST_CASE("file_search package probe: a directory whose identity cannot be read is unreadable",
+          "[file_search][file_search_shell][file_search_package_probe]") {
+    Fixture fx{"yuzu_test_fs_pkgdirstat_"};
+    write_file(fx.root / "a.bin", 4096);
+    bool fail_directories = true;
+    const PackageProbe probe = make_posix_package_probe([&fail_directories](int fd, struct stat& st) {
+        if (::fstat(fd, &st) != 0)
+            return -1;
+        return fail_directories && S_ISDIR(st.st_mode) ? -1 : 0;
+    });
+    const ProbeResult refused = look_at_path(probe, fx.root / "a.bin");
+    CHECK(refused.kind == ProbeKind::unreadable);
+    CHECK_FALSE(refused.file.facts.opened);
+
+    fail_directories = false;
+    const ProbeResult read = look_at_path(probe, fx.root / "a.bin");
+    CHECK(read.kind == ProbeKind::file);
+    CHECK(read.file.facts.size == 4096);
 }
 #endif
 
