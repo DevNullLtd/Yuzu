@@ -5321,7 +5321,7 @@ TEST_CASE("guard detail page: a supervised-tier token's render probes no tickete
 TEST_CASE("deploy_baseline keeps a rename saved while the deploy was running",
           "[pg][guardian_routes][baseline][deploy]") {
     Harness h;
-    h.seed_rule(armable_rule("a1", "AuditOne"));
+    h.seed_rule(armable_rule("a1", "RuleOne"));
     h.seed_baseline("bl1", "Before", {"a1"});
     // The deploy looks the session up after it has read the Baseline and before it writes.
     // The first look-up is the route's own, before the read; the second is the deploy's.
