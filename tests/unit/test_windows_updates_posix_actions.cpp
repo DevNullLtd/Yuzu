@@ -146,8 +146,8 @@ bool iso_or_dash(const std::string& d) {
     return std::regex_match(d, shape);
 }
 
-/// Every output line is a 5-cell row of `kind` whose date cell is ISO or `-`; returns the data rows
-/// (a sentinel row has identifier `none`).
+/// Every output line is a row of `kind`: a 5-cell data row whose date cell is ISO or `-`, or the
+/// 3-cell sentinel (identifier `none`); returns the rows.
 std::vector<std::vector<std::string>> data_rows(const std::string& captured, const std::string& kind) {
     std::vector<std::vector<std::string>> rows;
     std::istringstream in(captured);
