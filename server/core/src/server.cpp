@@ -5139,8 +5139,14 @@ public:
                           "insert/commit, or a redelivery compare that could not run). A sustained "
                           "rate means conflicts are going UNCLASSIFIED, so a genuine collision can "
                           "escape ..._events_dropped_total - this is itself alertable (sec-M2). "
-                          "Excludes malformed embedded-NUL input (attacker-drivable). Resets on "
-                          "server restart.",
+                          "Also counts a store fault met while repairing an already stored "
+                          "event, which is acknowledged. Excludes a PERMANENT store failure of "
+                          "one report (an embedded NUL byte, an indexed field too large, an "
+                          "invalid byte sequence: attacker-drivable; see "
+                          "yuzu_server_guardian_events_rejected_total{reason=\"permanent_store_"
+                          "error\"}). On the gateway path it counts per ATTEMPT: the gateway "
+                          "re-sends a report the server did not acknowledge. Resets on server "
+                          "restart.",
                           "counter");
         metrics_.describe(
             yuzu::server::detail::kGuardianEventStoreDurationMetric,
@@ -5150,7 +5156,11 @@ public:
             "projection+commit. A validation signal for the off-write-path compare work (#2298) - "
             "NOT the go/no-go (an aggregate histogram can't attribute compare-CPU vs lock-wait; "
             "that needs a concurrent benchmark). Covers the direct-Subscribe and gateway-proxied "
-            "paths. Buckets 0.1ms-10s.",
+            "paths. Buckets 0.1ms-10s. One sample per ATTEMPT: on the gateway path a report the "
+            "server did not acknowledge is sent again, so error counts each attempt. error "
+            "includes a permanent failure of one report; redelivered includes a repair of an "
+            "already stored event that met a store fault (counted on "
+            "yuzu_server_guardian_events_ingest_errors_total).",
             "histogram");
         // Birth the four status series with the custom ladder ONCE (boundaries fix at first
         // creation) so the hot observe path is a cheap name+label lookup and the series are on
@@ -5234,10 +5244,15 @@ public:
                           "counter");
         detail::preseed_guardian_repairs_shed_metric(metrics_);
         metrics_.describe(detail::kGuardianEventsRejectedMetric,
-                          "Guardian events refused at the ingest boundary before reaching the "
-                          "store, by reason. empty_rule_id: the event carried no rule id, so it "
-                          "could not be projected or matched, and it is not stored. Resets on "
-                          "server restart.",
+                          "Guardian frames the ingest does not store, by reason, one count per "
+                          "report. empty_rule_id: the event carried no rule id, so it could not "
+                          "be projected or matched. unparseable: the payload is not a Guardian "
+                          "event. permanent_store_error: the store failed in a way a re-send can "
+                          "never fix (an embedded NUL byte, an indexed field too large, an "
+                          "invalid byte sequence); a device can cause it, so it does NOT count on "
+                          "yuzu_server_guardian_events_ingest_errors_total. not_event_action: an "
+                          "action other than event. Every one is acknowledged to the gateway and "
+                          "never re-sent. Resets on server restart.",
                           "counter");
         for (const char* source : {"first_delivery", "repair", "batch"})
             for (const char* outcome : {"applied", "refused_flagged", "refused_noop",
@@ -5271,7 +5286,28 @@ public:
             "still counts. Resets on server restart.",
             "counter");
         detail::preseed_census_pair_decision_metric(metrics_);
-        metrics_.counter(detail::kGuardianEventsRejectedMetric, {{"reason", "empty_rule_id"}});
+        detail::preseed_guardian_events_rejected_metric(metrics_);
+        metrics_.describe(detail::kGuardianForwardAnswersMetric,
+                          "What this server answered to a gateway-forwarded Guardian report, per "
+                          "call (the gateway path only), per replica, by result. A call refused "
+                          "before the handler body (a peer-guard denial, an on-behalf rejection) "
+                          "is not counted here. acknowledged: stored or already stored. "
+                          "acknowledged_refused: acknowledged without being stored and never to "
+                          "be: a mislabelled frame (counted only here, with a warning in the "
+                          "log), or an unparseable report, an empty rule id, a permanently "
+                          "unstorable report or a non-event action (each counted on "
+                          "yuzu_server_guardian_events_rejected_total under its reason), or an "
+                          "event-id collision (counted on "
+                          "yuzu_server_guardian_events_dropped_total). "
+                          "unacknowledged_store_fault: acknowledged=false because of a store or "
+                          "pool fault no device can cause, so a gateway that carries the "
+                          "Guardian hold holds the report and sends it again; it under-reads the "
+                          "gateway's retried{unacknowledged} in a database outage, because a "
+                          "blackholed database can read at the gateway as a deadline, not as "
+                          "this answer. unacknowledged_no_store: acknowledged=false because no "
+                          "guaranteed-state store is wired. Resets on server restart.",
+                          "counter");
+        detail::preseed_guardian_forward_answers_metric(metrics_);
         metrics_.describe(detail::kGuardianPairRejectedMetric,
                           "Guardian events whose emit-order pair (boot_epoch, emit_seq) was "
                           "withheld at ingest, by reason. half_set: exactly one of the two was "
