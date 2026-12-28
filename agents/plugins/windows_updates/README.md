@@ -40,8 +40,8 @@ cap says so in its result status.
 What is a row: on Windows, a successful installation in the update history (a removal, or a failed,
 aborted or unfinished attempt, is not a row) and each QFE hotfix whose KB the history does not carry;
 on macOS, each entry of the install history; on Linux, each installed package of the dpkg and of the
-rpm database. What is not a row: anything the source does not hold. A cell is at most 4096 bytes (a
-cut one ends in `...`), and a NUL byte is written as a space. Date rules: `install_date` is ISO 8601 UTC
+rpm database. What is not a row: anything the source does not hold. A cell is cut at 4096 bytes and
+then ends in `...`, and a NUL byte is written as a space. Date rules: `install_date` is ISO 8601 UTC
 (`YYYY-MM-DDTHH:MM:SSZ`), `YYYY-MM-DD` where the source holds only a date (a QFE hotfix), or `-` where
 the source holds none or holds one this plugin cannot read as a date. On Linux the rpm date is the
 package header's install time; the dpkg database holds no install time, so the date is the modification

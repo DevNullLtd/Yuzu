@@ -202,7 +202,7 @@ struct InstalledRow {
 // ponytail: one cap for every cell; an update title or a version is far below it.
 inline constexpr std::size_t kMaxCellBytes = 4096;
 
-/// A cell of an `installed` row: at most kMaxCellBytes, cut on a UTF-8 boundary and marked `...`; a
+/// A cell of an `installed` row: cut at kMaxCellBytes on a UTF-8 boundary and then marked `...`; a
 /// NUL becomes a space, because the output is read as a C string and would end at it.
 [[nodiscard]] inline std::string installed_cell(std::string_view text) {
     std::string cell(text.substr(0, kMaxCellBytes));
