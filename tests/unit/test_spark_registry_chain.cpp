@@ -2586,6 +2586,15 @@ TEST_CASE("Registry chain L12: whole tokens earned before a retry delay survive 
     CHECK(take_move(two, t0 + seconds{95}, refill));
     CHECK(take_move(two, t0 + seconds{95}, refill));
     CHECK_FALSE(take_move(two, t0 + seconds{95}, refill));
+
+    // A take DURING a delay still sees the tokens earned before it.
+    MoveBudget during;
+    for (int i = 0; i < kRegMoveBurst; ++i)
+        REQUIRE(take_move(during, t0, refill));
+    hold_moves(during, t0 + seconds{65}, t0 + seconds{600}, refill);
+    CHECK(take_move(during, t0 + seconds{70}, refill));
+    CHECK(take_move(during, t0 + seconds{70}, refill));
+    CHECK_FALSE(take_move(during, t0 + seconds{70}, refill));
 }
 
 TEST_CASE("Registry chain L12: a part period earned before a retry delay resumes after it (#10167)",

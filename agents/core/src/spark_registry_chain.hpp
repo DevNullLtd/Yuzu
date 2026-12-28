@@ -744,7 +744,7 @@ constexpr void refill_moves(MoveBudget& b, ChainTime now,
     if (b.spent >= kRegMoveBurst)
         return false;
     if (b.spent == 0)
-        b.since = std::max(now, b.held_until);
+        b.since = (std::max)(now, b.held_until);
     ++b.spent;
     return true;
 }
@@ -756,7 +756,7 @@ constexpr void refill_moves(MoveBudget& b, ChainTime now,
 constexpr void hold_moves(MoveBudget& b, ChainTime now, ChainTime until,
                           std::chrono::milliseconds refill) noexcept {
     refill_moves(b, now, refill);
-    const ChainTime from = std::max(now, b.held_until);
+    const ChainTime from = (std::max)(now, b.held_until);
     if (until <= from)
         return;
     if (b.spent != 0)

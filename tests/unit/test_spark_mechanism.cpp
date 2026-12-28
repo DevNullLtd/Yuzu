@@ -27000,7 +27000,8 @@ TEST_CASE("Registry chain (real mechanism): no at-once re-arm is earned while th
     CHECK(eventually([&] { return h.counters().probe_backend_failed > failed_before_fifth; },
                      kDeafBound));
     // Premise of the fifth: under two periods since the first spend. The retry delay held one of
-    // them, and the part period earned before the delay still counts.
+    // them, so less than one period has accrued (the part period before the delay counts towards
+    // it) and no token is free.
     CHECK(std::chrono::steady_clock::now() - first_move < 2 * kBase);
     h.engine.stop();
 }
