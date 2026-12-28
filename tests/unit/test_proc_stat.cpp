@@ -14,7 +14,9 @@ static_assert(std::string_view{yuzu::shared::kHashUnavailableSkipped} == "hash_u
 #include <sstream>
 #include <catch2/catch_test_macros.hpp>
 
+#include <streambuf>
 #include <string>
+#include <utility>
 #if defined(__linux__)
 #include <fstream>
 #include <unistd.h>
@@ -60,6 +62,37 @@ TEST_CASE("read_stat_start_ticks: reads past a newline in the command name",
     CHECK(read_stat_start_ticks(two_newlines) == 5u);
     std::istringstream empty("");
     CHECK_FALSE(read_stat_start_ticks(empty).has_value());
+}
+
+namespace {
+
+/// Gives `head`, then fails as a /proc file does when its process exits mid-read: the underflow
+/// throws.
+class FailingStreambuf : public std::streambuf {
+public:
+    explicit FailingStreambuf(std::string head) : head_(std::move(head)) {
+        setg(head_.data(), head_.data(), head_.data() + head_.size());
+    }
+
+protected:
+    int_type underflow() override { throw std::ios_base::failure("No such process"); }
+
+private:
+    std::string head_;
+};
+
+} // namespace
+
+TEST_CASE("read_stat_start_ticks: a read that fails is no start time and does not throw",
+          "[proc_stat][processes]") {
+    // Nothing read, and a whole stat line read before the failure: neither is an answer.
+    for (const char* head : {"", "9 (a b) S 1 9 9 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 31337 1 1\n"}) {
+        FailingStreambuf buf{head};
+        std::istream in{&buf};
+        std::optional<std::uint64_t> ticks{1};
+        REQUIRE_NOTHROW(ticks = read_stat_start_ticks(in));
+        CHECK_FALSE(ticks.has_value());
+    }
 }
 
 TEST_CASE("same_process: only an equal, known start time keeps a row", "[proc_stat][processes]") {

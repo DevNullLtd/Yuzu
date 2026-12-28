@@ -16,11 +16,11 @@ using yuzu::wifi::WifiConnection;
 TEST_CASE("wifi connected: not associated → honest Not connected", "[wifi]") {
     // Default-constructed (no Wi-Fi interface, radio off, or unassociated) all
     // collapse to the same honest line — never a partial/garbage record.
-    CHECK(format_connected_record(WifiConnection{}) == "connected|none|Not connected|0|none|none");
+    CHECK(format_connected_record(WifiConnection{}) == "connected|none|Not connected|0|none|none|-|-");
 
     WifiConnection powered_but_idle;
     powered_but_idle.power_on = true; // radio on, not joined to a network
-    CHECK(format_connected_record(powered_but_idle) == "connected|none|Not connected|0|none|none");
+    CHECK(format_connected_record(powered_but_idle) == "connected|none|Not connected|0|none|none|-|-");
 }
 
 TEST_CASE("wifi connected: associated with SSID withheld by Location Services", "[wifi]") {
@@ -32,7 +32,7 @@ TEST_CASE("wifi connected: associated with SSID withheld by Location Services", 
     c.channel = 6;
     c.security = "WPA2-Personal";
     // bssid also withheld → "-"
-    CHECK(format_connected_record(c) == "connected|<ssid-withheld>|-44|WPA2-Personal|-|6");
+    CHECK(format_connected_record(c) == "connected|<ssid-withheld>|-44|WPA2-Personal|-|6|6|-");
 }
 
 TEST_CASE("wifi connected: associated with SSID/BSSID visible", "[wifi]") {
@@ -45,7 +45,7 @@ TEST_CASE("wifi connected: associated with SSID/BSSID visible", "[wifi]") {
     c.rssi = -50;
     c.channel = 11;
     c.security = "WPA3-Personal";
-    CHECK(format_connected_record(c) == "connected|MyNet|-50|WPA3-Personal|aa:bb:cc:dd:ee:ff|11");
+    CHECK(format_connected_record(c) == "connected|MyNet|-50|WPA3-Personal|aa:bb:cc:dd:ee:ff|11|11|-");
 }
 
 TEST_CASE("wifi connected: a pipe/newline in the SSID cannot shift columns or inject a row (plg-H1)",
@@ -65,9 +65,9 @@ TEST_CASE("wifi connected: a pipe/newline in the SSID cannot shift columns or in
     c.channel = 11;
     c.security = "WPA2|x";
     const std::string row = format_connected_record(c);
-    // Exactly six fields once the escaped pipe is accounted for -- the SSID's
+    // Exactly eight fields once the escaped pipe is accounted for -- the SSID's
     // literal '|' is now "\|" (not a delimiter) and the newline is a space.
-    CHECK(row == "connected|Corp\\|Net Evil|-50|WPA2\\|x|aa:bb:cc:dd:ee:ff|11");
+    CHECK(row == "connected|Corp\\|Net Evil|-50|WPA2\\|x|aa:bb:cc:dd:ee:ff|11|11|-");
     CHECK(row.find('\n') == std::string::npos); // no injected row
 }
 
@@ -82,7 +82,7 @@ TEST_CASE("wifi connected: rssi 0 while associated is a real connection, not Not
     c.rssi = 0;
     c.channel = 6;
     c.security = "WPA2-Personal";
-    CHECK(format_connected_record(c) == "connected|MyNet|0|WPA2-Personal|-|6");
+    CHECK(format_connected_record(c) == "connected|MyNet|0|WPA2-Personal|-|6|6|-");
 }
 
 TEST_CASE("wifi connected: unknown security falls back to Unknown", "[wifi]") {
@@ -93,5 +93,46 @@ TEST_CASE("wifi connected: unknown security falls back to Unknown", "[wifi]") {
     c.rssi = -60;
     c.channel = 1;
     c.security = ""; // kCWSecurityUnknown / newer-than-SDK maps to empty
-    CHECK(format_connected_record(c) == "connected|Cafe|-60|Unknown|-|1");
+    CHECK(format_connected_record(c) == "connected|Cafe|-60|Unknown|-|1|1|-");
+}
+
+TEST_CASE("wifi connected: an associated record carries the channel in cell 6 and a negative noise "
+          "in cell 7",
+          "[wifi]") {
+    WifiConnection c;
+    c.associated = true;
+    c.ssid_available = true;
+    c.ssid = "MyNet";
+    c.bssid = "aa:bb:cc:dd:ee:ff";
+    c.rssi = -50;
+    c.noise = -92;
+    c.channel = 36;
+    c.security = "WPA2-Personal";
+    CHECK(format_connected_record(c) == "connected|MyNet|-50|WPA2-Personal|aa:bb:cc:dd:ee:ff|36|36|-92");
+}
+
+TEST_CASE("wifi connected: a noise of zero or above reads '-'", "[wifi]") {
+    WifiConnection c;
+    c.associated = true;
+    c.ssid_available = true;
+    c.ssid = "MyNet";
+    c.rssi = -50;
+    c.channel = 6;
+    c.security = "WPA2-Personal";
+    for (const int noise : {0, 1, 40}) {
+        c.noise = noise;
+        CHECK(format_connected_record(c) == "connected|MyNet|-50|WPA2-Personal|-|6|6|-");
+    }
+}
+
+TEST_CASE("wifi connected: an associated record with no channel reads '-' in cell 6", "[wifi]") {
+    WifiConnection c;
+    c.associated = true;
+    c.ssid_available = true;
+    c.ssid = "MyNet";
+    c.rssi = -50;
+    c.channel = 0;
+    c.noise = -90;
+    c.security = "WPA2-Personal";
+    CHECK(format_connected_record(c) == "connected|MyNet|-50|WPA2-Personal|-|0|-|-90");
 }

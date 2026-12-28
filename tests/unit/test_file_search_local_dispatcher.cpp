@@ -1317,7 +1317,7 @@ TEST_CASE("file_search plugin: shutdown ends the next search cancelled and the n
     yuzu::test::ScopeExit shutdown_on_exit{[&] { plugin->descriptor->shutdown(pctx.get()); }};
     const Search running = search_all(plugin->descriptor, call);
 
-    // The cancelled end is reached only by a walk, so a fixture the plan refuses cannot show it.
+    // A fixture the plan refuses cannot show the cancelled end on every platform.
     const bool searched = fixture_was_searched(running);
     require_searched_when_searchable(fx.root, running, searched);
     if (!searched) {
@@ -1327,7 +1327,15 @@ TEST_CASE("file_search plugin: shutdown ends the next search cancelled and the n
     const auto stopped_rows = captured_rows(stopped.captured);
     REQUIRE_FALSE(stopped_rows.empty());
     CHECK(starts(stopped_rows.back(), "search|failed|cancelled|"));
+#if defined(_WIN32)
+    // a named root's volume query takes no stop flag, so the walk's worker reads the load
     check_quiet_coverage(stopped_rows);
+#else
+    // the mount read ends on the stop flag before any worker runs: no load check is made
+    CHECK(std::ranges::any_of(stopped_rows, [](const std::string& r) {
+        return starts(r, "coverage|") && r.ends_with("|load_busy=none|load_unchecked=all");
+    }));
+#endif
     check_quiet_coverage(running.rows);
     CHECK(std::ranges::none_of(stopped_rows, [](const std::string& r) { return starts(r, "cursor|"); }));
 

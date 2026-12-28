@@ -175,7 +175,17 @@ typedef struct {
 } YuzuSessionAction;
 
 /** One collector, with the actions that read and cancel what it collected. Names are unique, and on
- *  any one OS no action is a result or cancel action of two collectors. */
+ *  any one OS no action is a result or cancel action of two collectors.
+ *
+ *  A collector that no session action names as its deferred_collector is a standing collector. It
+ *  is not started by a command: its cancel_action (required) is its switch and takes the parameter
+ *  state=on or state=off, and its result_action reads the stored rows. While it is switched on the
+ *  host runs it in every active session, one slice at a time. A slice is one run: it accumulates
+ *  until the host's expires_at (at most 300 seconds, never past UTC midnight), emits at most 62
+ *  rows of the form `<key>|<subject>|<milliseconds>` (one line each, three fields, no key the host
+ *  reserves, a value of at most 302,000 and a slice total of at most 302,000) and returns
+ *  YUZU_COLLECT_DONE. A slice that breaks any of these is refused whole. No field or layout
+ *  changes: the kind follows from the tables. */
 typedef struct {
     const char* name;
     uint32_t os_mask;

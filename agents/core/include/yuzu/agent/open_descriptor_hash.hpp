@@ -25,7 +25,7 @@
  * regular file, names another stream or fork of its file, lives on a filesystem whose stamp does not move with
  * every write, is over the request's limit, or was swapped for another object since the listing is a refusal
  * before any byte is read; the object the listing saw is its object_id (an inode, or on Windows a file index),
- * and a request that carries none (0) is not checked for a swap. A file that changes while it is read is `changed` and has no digest: the stamp is
+ * and a Windows request that carries none (0) is refused as `descriptor_reused`; on the other systems it is not checked for a swap. A file that changes while it is read is `changed` and has no digest: the stamp is
  * taken before and after the read and the bytes read must be the size it had.
  *
  * RESIDUALS. The stamp is the file's device, id, size, modification and change time: a same-size rewrite inside
@@ -77,12 +77,50 @@ static_assert(kDescriptorHashDeadlineCeiling.count() >=
     return total < kDescriptorHashDeadlineCeiling ? total : kDescriptorHashDeadlineCeiling;
 }
 
+/// The largest file a caller with `remaining` time can ask a hash for and still pass the deadline the rule
+/// above gives that file: descriptor_hash_deadline(descriptor_hash_bytes_within(d)) <= d. 0 when `remaining` is
+/// at or under the base deadline (nothing starts), else the bytes the time past the base covers at the floor
+/// rate, at most kDescriptorHashByteCeiling. The inverse of descriptor_hash_deadline, so a caller that has only
+/// the time left passes the byte limit this answers and the deadline the rule gives that limit, and every call
+/// keeps the margin the core's constants carry (ADR-3008 D6).
+[[nodiscard]] constexpr std::uint64_t descriptor_hash_bytes_within(std::chrono::milliseconds remaining) noexcept {
+    if (remaining > kDescriptorHashDeadlineCeiling)
+        remaining = kDescriptorHashDeadlineCeiling;
+    if (remaining <= kDescriptorHashBaseDeadline)
+        return 0;
+    const auto past_base = static_cast<std::uint64_t>((remaining - kDescriptorHashBaseDeadline).count());
+    const std::uint64_t bytes = past_base * kDescriptorHashFloorBytesPerSecond / 1000;
+    return bytes < kDescriptorHashByteCeiling ? bytes : kDescriptorHashByteCeiling;
+}
+
+static_assert(descriptor_hash_bytes_within(kDescriptorHashBaseDeadline) == 0, "at the base nothing starts");
+static_assert(descriptor_hash_bytes_within(std::chrono::milliseconds{0}) == 0, "no time covers no byte");
+static_assert(descriptor_hash_bytes_within(std::chrono::milliseconds{-5}) == 0, "negative time covers no byte");
+static_assert(descriptor_hash_bytes_within(kDescriptorHashDeadlineCeiling) == kDescriptorHashByteCeiling,
+              "the longest deadline covers the byte ceiling");
+static_assert(descriptor_hash_bytes_within(std::chrono::milliseconds::max()) == kDescriptorHashByteCeiling,
+              "a time past the longest deadline covers the ceiling and does not overflow");
+static_assert(descriptor_hash_deadline(descriptor_hash_bytes_within(kDescriptorHashBaseDeadline +
+                                                                      std::chrono::milliseconds{1})) <=
+                  kDescriptorHashBaseDeadline + std::chrono::milliseconds{1},
+              "one millisecond over the base is within the time");
+static_assert(descriptor_hash_deadline(descriptor_hash_bytes_within(std::chrono::milliseconds{30000})) <=
+                  std::chrono::milliseconds{30000},
+              "30 s");
+static_assert(descriptor_hash_deadline(descriptor_hash_bytes_within(std::chrono::milliseconds{120000})) <=
+                  std::chrono::milliseconds{120000},
+              "120 s");
+static_assert(descriptor_hash_deadline(descriptor_hash_bytes_within(kDescriptorHashDeadlineCeiling)) <=
+                  kDescriptorHashDeadlineCeiling,
+              "the ceiling");
+
 /// The descriptor to hash, as the listing named it.
 struct DescriptorHashRequest {
     std::uint32_t pid = 0;
     std::uint64_t start_token = 0;        ///< the listing's ProcessDescriptors::start_token: a different one is pid_reused
     std::uint64_t descriptor = 0;         ///< the descriptor number (Windows: the handle value)
-    std::uint64_t expected_object_id = 0; ///< the listing's object_id (the inode, on Windows the file index); 0 = not checked
+    std::uint64_t expected_object_id = 0; ///< the listing's object_id (the inode, on Windows the file index); 0 = not checked on macOS and Linux, refused as `descriptor_reused` on Windows
+    std::uint64_t expected_object_dev = 0; ///< the listing's object_dev (the device, on Windows the volume serial); 0 = not checked on macOS and Linux, refused as `descriptor_reused` on Windows
     std::uint64_t max_bytes = kDescriptorHashByteCeiling; ///< clamped to kDescriptorHashByteCeiling
     std::uint64_t action_token = 0; ///< scopes the digest cache to one action; 0 = no cache
 };
@@ -97,6 +135,12 @@ struct DescriptorHashRead {
     yuzu::shared::fs_read::FileStamp identity; ///< the file as it was hashed, when a stamp was taken
     bool from_cache = false;
 };
+
+/// A token for ONE action's digest cache (DescriptorHashRequest::action_token): never 0, and never one this
+/// process has answered before, so the cache that outlives an action is emptied by the next action's first call.
+/// A caller takes its token here, once for each action, and never makes one up: a constant or a reused token would
+/// serve one action's digests to the next. No argument.
+[[nodiscard]] YUZU_EXPORT std::uint64_t new_descriptor_hash_action_token();
 
 /// The SHA-256 of the file behind `request`'s descriptor, waiting at most `deadline` (clamped as above). No
 /// default argument and no callable parameter: a plugin never supplies code the worker runs.

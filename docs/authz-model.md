@@ -126,7 +126,7 @@ live consequence and one forward-wired one**, which the fix below deliberately c
 
 - **Live (the exploit #1788 actually closes):** a **service-scoped token** reaches this route because
   `require_permission` admits it via the `ITServiceOwner` role's `Execution:Execute` grant —
-  independent of the minting principal's own grants (`auth_routes.cpp`
+  independent, at that time, of the minting principal's own grants (`auth_routes.cpp`
   `RbacStore::role_permission_allowed_checked("ITServiceOwner", …)` via `authz::service_ceiling_check`). So before this fix the token dispatched to the
   whole fleet through any arm, most directly by naming a foreign-service device in `agent_ids`,
   ignoring the very confinement `require_scoped_permission` enforces per-target on the non-generic
@@ -145,14 +145,19 @@ live consequence and one forward-wired one**, which the fix below deliberately c
 
 `server.cpp` derives **one** permission-specific visible set — `yuzu::server::authz::VisibleSet`,
 `std::nullopt` meaning "unfiltered" — right after the existing destructive-action block and before
-any dispatch arm runs:
+any dispatch arm runs (the store reads behind it are `authz::gather_exec_visible`,
+`exec_visible_facts.{hpp,cpp}`, and the decision is `compose_exec_visible`):
 
 - A **service-scoped token** (`Session::token_scope_service` non-empty) is resolved **first** and is
-  **never unfiltered**: it attenuates to exactly its own service's agents
+  **never unfiltered**: it attenuates to its own service's agents
   (`TagStore::agents_with_tag("service", …)`), and that confinement takes precedence over any global
   `Execution:Execute` grant the minting username holds (an administrator minting a service-A token
   must still be confined to service A, not reach the whole fleet — CDX-001). The tag store being
-  unavailable fails closed to the empty set.
+  unavailable fails closed to the empty set. Within those agents the token reaches
+  only the ones the minting account can `Execution:Execute` on (all of them with a fleet-wide grant),
+  and nothing when that account is not active or cannot be read, or when RBAC enforcement is off; a
+  failed grant read never widens the set (`docs/auth-architecture.md`,
+  "Service-scoped token fleet-wide confinement" clause (8)).
 - An **engine principal** (`ExecVisibleFacts::principal_is_engine`) is resolved next, RBAC-only:
   with RBAC off the set is present-EMPTY (deny-all, never `nullopt`); with a global grant it is
   unfiltered; otherwise its ADR-0017 scoped set. JIT elevation does not apply to it.
@@ -214,7 +219,7 @@ not pre-intersect their own target list — for the Scope and Broadcast arms the
 since the candidate set lives in the `AgentRegistry`, not the route.
 
 Each surface supplies the caller's set via an `ExecVisibleFn`, derived per request by
-`derive_exec_visible`. **An unwired `ExecVisibleFn` substitutes a PRESENT-EMPTY set, never
+`derive_exec_visible` (a forwarder to `authz::gather_exec_visible`). **An unwired `ExecVisibleFn` substitutes a PRESENT-EMPTY set, never
 `nullopt`** — deny-all rather than unfiltered. That asymmetry is the whole fail-closed contract: the
 two states are not interchangeable, and treating a missing derivation as "no filter" is precisely
 the failure mode being guarded. A harness that wants genuinely unfiltered dispatch wires a callback
@@ -344,7 +349,7 @@ mirror (`kRbacSecurables`):
 
 | Securable | Purpose | Consumed operations | Roles |
 |---|---|---|---|
-| `Forensics` | Read-only forensic artefact reads (ShimCache/AmCache/Prefetch, application usage (per device, and the fleet aggregate `GET /api/v1/dex/apps/usage` and the MCP tool `get_dex_apps_usage`, which also need `GuaranteedState:Read`), per-app privacy-permission grants, per-account SSH authorized-key fingerprints and sshd settings). Every catalogue row on it is `ExecuteGate::AdminOrApproval` AND single-target (below) — Administrator by default. The stored rows of a dispatched read are served only to a caller who also holds `Forensics:Read` (global only: there is no management-group scoped read tier; the resolver in "Reading the stored rows" below) on top of `Response:Read`: the response store's reads take a required `ResponseTierFilter`, derived from the capability catalogue's `Forensics` plugins (plus the `~unverified` provenance sentinel, below), and pushed into the SQL so caps, counts and aggregates cover only the permitted rows. This replaces the earlier rule that the stored rows follow `Response:Read`. Only the `plugin` is stored with a row, so the filter is per plugin; a plugin that mixed Forensics and ordinary actions would be excluded wholesale until `action` is stored too. The tier is a rule about these plugins' stored rows, not about a kind of data: other plugins (file, registry, WMI and event-log reads, for example) can return comparable information under their own securables, and their stored rows stay under `Response:Read`. | `Read`, plus the unused CRUD-loop ops (harmless, keeps the loop uniform) | Administrator (CRUD via the loop); the read-only `ForensicsAnalyst` role (`Forensics:Read` with `Response:Read`, `Execution:Read` and `Inventory:Read`, fleet-wide assignable only, no Execute and no write); deliberately ABSENT from the Viewer read-list — dispatching a forensic read is never a Viewer-tier operation, and neither is reading its stored results (Viewer holds `Response:Read` but not `Forensics:Read`, so those rows are absent for it) |
+| `Forensics` | Read-only forensic artefact reads (ShimCache/AmCache/Prefetch, application usage (per device, and the fleet aggregate `GET /api/v1/dex/apps/usage` and the MCP tool `get_dex_apps_usage`, which also need `GuaranteedState:Read`; and, on Windows, foreground application time per signed-in user, whose on/off switch `app_usage.foreground_switch` is the one `Write` row), per-app privacy-permission grants, per-account SSH authorized-key fingerprints and sshd settings). Every catalogue row on it is `ExecuteGate::AdminOrApproval` AND single-target (below) — Administrator by default. The stored rows of a dispatched read are served only to a caller who also holds `Forensics:Read` (global only: there is no management-group scoped read tier; the resolver in "Reading the stored rows" below) on top of `Response:Read`: the response store's reads take a required `ResponseTierFilter`, derived from the capability catalogue's `Forensics` plugins (plus the `~unverified` provenance sentinel, below), and pushed into the SQL so caps, counts and aggregates cover only the permitted rows. This replaces the earlier rule that the stored rows follow `Response:Read`. Only the `plugin` is stored with a row, so the filter is per plugin; a plugin that mixed Forensics and ordinary actions would be excluded wholesale until `action` is stored too. The tier is a rule about these plugins' stored rows, not about a kind of data: other plugins (file, registry, WMI and event-log reads, for example) can return comparable information under their own securables, and their stored rows stay under `Response:Read`. | `Read`, and `Write` for the one switch row `app_usage.foreground_switch`, plus the unused CRUD-loop ops (harmless, keeps the loop uniform) | Administrator (CRUD via the loop); the read-only `ForensicsAnalyst` role (`Forensics:Read` with `Response:Read`, `Execution:Read` and `Inventory:Read`, fleet-wide assignable only, no Execute and no write); deliberately ABSENT from the Viewer read-list — dispatching a forensic read is never a Viewer-tier operation, and neither is reading its stored results (Viewer holds `Response:Read` but not `Forensics:Read`, so those rows are absent for it) |
 | `Decommission` | The whole-device erasure cascade (`DELETE /api/v1/sle/agents/{id}`). Replaces the three-way `SoftwareLicensing`∧`Inventory`∧`GuaranteedState:Delete` conjunction ADR-3018 Decision 9 originally rejected promoting a dedicated securable for. | `Delete` is the ONLY consumed operation — `Read`/`Write`/`Execute`/`Approve` are meaningless on this securable and are never widened onto it | Administrator (CRUD via the loop, PowerManagement/PluginConfig precedent); ITServiceOwner gets a TARGETED `Decommission:Delete` grant only (preserves the population that could decommission under the old conjunction — ITServiceOwner held CRUD on all three of its members). `Decommission:Delete` is also the authority to remove the device's membership rows in every management group, including groups the caller could not otherwise write (owner ruling, Dave Rae, 2026-11-17; ADR-3018 Decision 9 update note): a service-scoped token admitted for a device in its service cannot use the member-removal routes, yet its decommission removes the device from every group, and group-targeted compliance policy, Guardian and collection-settings coverage of the device ends. The groups the device left are recorded in the `sle.agent.decommission` outcome audit row. |
 
 ### Reading the stored rows (#4990)
@@ -390,11 +395,14 @@ DIFFERENT dispatch path from the three route handlers `requires_explicit_targets
 scheduled fire never reaches `evaluate_destructive_targeting` at all, so this rule neither narrows
 that path nor widens what any of those three route handlers themselves accept. An approved
 scheduled forensics read remains permitted by the schedule-approval posture alone (four-eyes at
-schedule-creation time), never by a broadcast exemption carved into this targeting gate. No other
+schedule-creation time), never by a broadcast exemption carved into this targeting gate. The
+exception is for reads only: a `Forensics` row that writes (`app_usage.foreground_switch`) names
+exactly one device, and a schedule or a queued occurrence dispatches by scope, so
+`schedule_arming_permitted` refuses it at the fire and at the delivery of every occurrence. No other
 surface may cite this exception; every other caller of a Forensics-classified row stays
 single-target, no exceptions.
 
-**The Forensics plugins.** The capability catalogue holds 11 `Forensics` rows over 6 plugins (`app_usage`, `browser_inventory`, `execution_artifacts`, `privacy_permissions`, `process_introspect`, `remote_access_audit`); `test_capability_catalogue.cpp` pins the plugin set and the row count. `execution_artifacts`, `browser_inventory`, `privacy_permissions`, `remote_access_audit` and `process_introspect` are default-off behind a plugin-config kill switch seeded at server start (`PluginConfigStore::seed_kill_switch_default_off`, `server.cpp`); `app_usage` also has a dedicated read surface (below).
+**The Forensics plugins.** The capability catalogue holds 12 `Forensics` rows over 6 plugins (`app_usage`, `browser_inventory`, `execution_artifacts`, `privacy_permissions`, `process_introspect`, `remote_access_audit`); `test_capability_catalogue.cpp` pins the plugin set and the row count. `execution_artifacts`, `browser_inventory`, `privacy_permissions`, `remote_access_audit` and `process_introspect` are default-off behind a plugin-config kill switch seeded at server start (`PluginConfigStore::seed_kill_switch_default_off`, `server.cpp`); `app_usage` also has a dedicated read surface (below). Its four rows are `summary`, `last_used` and `foreground` (reads) and `foreground_switch` (`Mutating`, `Reversible`, `Forensics:Write`, `AdminOrApproval`, one explicit device; a policy cannot dispatch it because it is gated).
 
 **A plugin whose stored rows are Forensics-tier without a `Forensics` row: `interaction`, `certificates` and `imprint`.** The set is the plugins with a row on the `Forensics` securable plus every plugin whose catalogue row sets `stored_rows = StoredRowTier::ForensicsRead` (`command_capability.hpp`), derived together by `derive_forensics_plugin_set`. Every `interaction` action and every `certificates` row are the flagged rows (a paragraph each for `interaction` and `certificates` follows). The `files` rows are not flagged: what `files.search`, `files.package_files` and every other `files` action store is ordinary result data, read at `Response:Read`. `forensics_catalogue_defect` refuses boot for a flagged plugin whose name contains `-` or that also has an ordinary row, because the tier is per plugin. `tests/test_stored_row_tier_tripwire.py` pins that no `files` row carries the flag, its derivation and the flag on the `interaction` fragment.
 
@@ -414,8 +422,16 @@ unreachable through the generic `echo.sql` endpoint (`Infrastructure:Read`,
 allowlist in `echo_schema_registry.cpp`, so the read-only connection's SQLite authorizer denies every
 access path to them — direct name, `$Usage_*` placeholder, alias, JOIN, or subquery — with the same
 no-existence-oracle posture `tar_events` already gets (#760 UP-8). #4260 tracked this gap; closed by
-this exclusion. #2744 (the app_usage measurand ADR) is superseded by the machine-scope decision
-above and closes without a code change.
+this exclusion.
+
+**Per-session foreground time (ADR-3020).** On Windows, `app_usage.foreground` answers foreground seconds
+per application per signed-in user per UTC day. The figures are kept on the device, in the user-session
+bridge's store under the account's security identifier (never the account name), and leave it only through
+this single-target read, which is `Forensics:Read` and `AdminOrApproval` like every row on the securable.
+Collection is off until `app_usage.foreground_switch` with `state=on` is dispatched to one explicit device.
+The switch is a `Forensics:Write` row, so an Administrator or an approval is needed to turn it on or off.
+The plugin kill switch does not stop a device that is already switched on until the server half of #8935
+is built. `summary`, `last_used` and the daily-sync source stay machine-scope and carry no per-user row.
 
 **Residual read path, closed (ADR-0070 D12):** `app_usage` is also a typed daily-sync source
 (`typed_inventory_sources.hpp`). The gateway's generic *write* path skips it, and a boot-time purge
@@ -485,7 +501,7 @@ including the explicit "Operator holds nothing on `PluginSecret`" negative asser
 
 The canonical full statement of these catastrophic-if-violated invariants. The always-loaded routed-concern table carries only a compressed trigger for them.
 
-Per-device dispatch visibility (#1788) + the registry-independent authz model (ADR-0033 §2). CATASTROPHIC: (1) **one intersection, not per-caller** - `dispatch_confined_arms` (`server/core/src/dispatch_confined_arms.hpp`) decides WHO IS REACHED for every operator dispatch surface; `ServerImpl::dispatch_confined` and `command_routes.cpp`'s handler both route through it; a second copy is the drift it removes. Callers own only target RESOLUTION and error shaping. Hardware sync (REST+MCP) sends via `dispatch_system_reserved_ids`. (2) **`nullopt` and present-EMPTY are not interchangeable** - `nullopt` = unfiltered, present-empty = deny-all (ADR-0033 §1); an unwired `ExecVisibleFn` MUST NEVER resolve to `nullopt`, or a missing derivation reads as "no filter". What it resolves to INSTEAD is by route class (`docs/authz-model.md`, "by route class"): behind a per-target `scoped_perm_fn` gate (REST bundles, Echo retention purge, DEX live query) it MUST substitute present-empty; where it is the route's ONLY per-device authorization (the three async result-set producers) it MUST refuse with an AUDITED 500 and substitute nothing, because a silent deny-all reads as an empty fleet and hides the broken gate. The wrong choice in either direction violates this clause. A caller wanting genuinely unfiltered dispatch wires a callback that RETURNS `nullopt`; leaving the callback empty is never a synonym for it. (3) A management group / scope expression / `__all__` is a TARGETING mechanism, never an authz exemption. (4) Service-scoped-token confinement takes precedence over the minter's own global grant. (5) Confinement tests MUST assert the exact send set - route mocks that only observe the `VisibleSet` being handed over stay green while the intersection is deleted (the false-green closure evidence that shipped once already); `tests/unit/server/test_dispatch_confined_arms.cpp` is the binding layer.
+Per-device dispatch visibility (#1788) + the registry-independent authz model (ADR-0033 §2). CATASTROPHIC: (1) **one intersection, not per-caller** - `dispatch_confined_arms` (`server/core/src/dispatch_confined_arms.hpp`) decides WHO IS REACHED for every operator dispatch surface; `ServerImpl::dispatch_confined` and `command_routes.cpp`'s handler both route through it; a second copy is the drift it removes. Callers own only target RESOLUTION and error shaping. Hardware sync (REST+MCP) sends via `dispatch_system_reserved_ids`. (2) **`nullopt` and present-EMPTY are not interchangeable** - `nullopt` = unfiltered, present-empty = deny-all (ADR-0033 §1); an unwired `ExecVisibleFn` MUST NEVER resolve to `nullopt`, or a missing derivation reads as "no filter". What it resolves to INSTEAD is by route class (`docs/authz-model.md`, "by route class"): behind a per-target `scoped_perm_fn` gate (REST bundles, Echo retention purge, DEX live query) it MUST substitute present-empty; where it is the route's ONLY per-device authorization (the three async result-set producers) it MUST refuse with an AUDITED 500 and substitute nothing, because a silent deny-all reads as an empty fleet and hides the broken gate. The wrong choice in either direction violates this clause. A caller wanting genuinely unfiltered dispatch wires a callback that RETURNS `nullopt`; leaving the callback empty is never a synonym for it. (3) A management group / scope expression / `__all__` is a TARGETING mechanism, never an authz exemption. (4) Service-scoped-token confinement takes precedence over the minter's own global grant: the set never leaves the service's tagged agents, and within them it is intersected with the minting account's `Execution:Execute` reach (`docs/auth-architecture.md`, "Service-scoped token fleet-wide confinement" clause (8)). (5) Confinement tests MUST assert the exact send set - route mocks that only observe the `VisibleSet` being handed over stay green while the intersection is deleted (the false-green closure evidence that shipped once already); `tests/unit/server/test_dispatch_confined_arms.cpp` is the binding layer.
 
 ## Routed-concern invariants
 
