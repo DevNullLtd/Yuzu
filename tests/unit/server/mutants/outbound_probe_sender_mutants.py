@@ -89,7 +89,8 @@ SUITES = {
     "reconciler": ("test_outbound_audit_reconciler", "[outbound_reconciler][outbound_probe]"),
     "resolution": ("test_outbound_resolution_service", "[outbound_resolution][outbound_probe]"),
 }
-TESTS = ("tests/unit/test_runner_main.cpp",) + tuple(
+TESTS = ("tests/unit/test_runner_main.cpp",
+         "tests/unit/server/fake_vendor/fake_vendor.cpp") + tuple(
     f"tests/unit/server/{SUITES[k][0]}.cpp"
     for k in ("store", "sender", "prepare", "reconciler", "resolution"))
 
