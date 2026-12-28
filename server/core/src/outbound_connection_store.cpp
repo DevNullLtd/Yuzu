@@ -815,7 +815,7 @@ OutboundConnectionStore::update(std::int64_t id, std::int64_t revision, const Co
         const pg::PgResult old = pg::exec_params(
             conn,
             "SELECT slug, host, port, path_prefix, auth_scheme, api_key_header, "
-            "credential IS NOT NULL, revision, next_credential IS NOT NULL "
+            "credential IS NOT NULL, revision, next_staged_at IS NOT NULL "
             "FROM outbound_connection_store.connection WHERE id = $1::bigint FOR UPDATE",
             std::vector<std::string>{std::to_string(id)});
         if (old.status() != PGRES_TUPLES_OK)
@@ -875,7 +875,7 @@ OutboundConnectionStore::update(std::int64_t id, std::int64_t revision, const Co
             "next_credential = CASE WHEN $7::boolean THEN next_credential ELSE NULL END, "
             "next_staged_at = CASE WHEN $7::boolean THEN next_staged_at ELSE NULL END, "
             "next_revision = next_revision + "
-            "CASE WHEN $7::boolean OR next_credential IS NULL THEN 0 ELSE 1 END, "
+            "CASE WHEN $7::boolean OR next_staged_at IS NULL THEN 0 ELSE 1 END, "
             "revision = revision + 1, updated_at = (EXTRACT(EPOCH FROM now()))::bigint "
             "WHERE id = $1::bigint",
             std::vector<std::optional<std::string>>{
@@ -1057,7 +1057,8 @@ OutboundConnectionStore::promote(std::int64_t id, std::int64_t revision,
         const pg::PgResult res = pg::exec_params(
             lease.get(),
             "SELECT encode(next_credential, 'hex'), (next_credential IS NULL)::int, revision, "
-            "next_revision FROM outbound_connection_store.connection WHERE id = $1::bigint",
+            "next_revision, (next_staged_at IS NOT NULL)::int "
+            "FROM outbound_connection_store.connection WHERE id = $1::bigint",
             std::vector<std::string>{std::to_string(id)});
         if (res.status() != PGRES_TUPLES_OK) {
             spdlog::error("outbound_connection_store: {}",
@@ -1069,14 +1070,21 @@ OutboundConnectionStore::promote(std::int64_t id, std::int64_t revision,
             return std::unexpected(Error::NotFound);
         if (int_at(res, 0, 2) != revision || int_at(res, 0, 3) != next_revision)
             return std::unexpected(Error::Changed);
-        if (flag_is_one(res, 0, 1))
+        // Whether a credential is staged is the flag `next_staged_at`, not the column: a staged
+        // credential whose column is NULL is a decrypt failure like any other (ADR-0010), so the
+        // codec is asked with an empty blob below and audits and counts it.
+        if (!flag_is_one(res, 0, 4))
             return std::unexpected(Error::NextMissing);
-        blob = from_hex(text_at(res, 0, 0));
-        if (!blob) {
-            spdlog::error("outbound_connection_store: connection {} has an unreadable next blob",
-                          id);
-            count_degrade(metrics_, kReasonQueryError);
-            return std::unexpected(Error::DbError);
+        if (flag_is_one(res, 0, 1)) {
+            blob.emplace();
+        } else {
+            blob = from_hex(text_at(res, 0, 0));
+            if (!blob) {
+                spdlog::error(
+                    "outbound_connection_store: connection {} has an unreadable next blob", id);
+                count_degrade(metrics_, kReasonQueryError);
+                return std::unexpected(Error::DbError);
+            }
         }
     }
 
@@ -1124,7 +1132,7 @@ OutboundConnectionStore::promote(std::int64_t id, std::int64_t revision,
         }
         const pg::PgResult row = pg::exec_params(
             conn,
-            "SELECT revision, next_revision, next_credential IS NOT NULL "
+            "SELECT revision, next_revision, next_staged_at IS NOT NULL "
             "FROM outbound_connection_store.connection WHERE id = $1::bigint FOR UPDATE",
             std::vector<std::string>{std::to_string(id)});
         if (row.status() != PGRES_TUPLES_OK)
@@ -1168,7 +1176,7 @@ OutboundConnectionStore::discard(std::int64_t id, std::int64_t next_revision) {
     const auto done = in_transaction(pool_, [&](PGconn* conn, Error& fault) {
         const pg::PgResult row = pg::exec_params(
             conn,
-            "SELECT next_revision, next_credential IS NOT NULL "
+            "SELECT next_revision, next_staged_at IS NOT NULL "
             "FROM outbound_connection_store.connection WHERE id = $1::bigint FOR UPDATE",
             std::vector<std::string>{std::to_string(id)});
         if (row.status() != PGRES_TUPLES_OK)

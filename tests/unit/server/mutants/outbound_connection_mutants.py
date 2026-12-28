@@ -254,9 +254,9 @@ MUTANTS = [
     # The row lock of promote: without it the write waits but the numbers were read before.
     # "a promote loses to a write that commits while it waits for the row"
     ("65-promote-row-not-locked", "outbound_connection_store.cpp", [
-        ('"SELECT revision, next_revision, next_credential IS NOT NULL "\n'
+        ('"SELECT revision, next_revision, next_staged_at IS NOT NULL "\n'
          '            "FROM outbound_connection_store.connection WHERE id = $1::bigint FOR UPDATE",',
-         '"SELECT revision, next_revision, next_credential IS NOT NULL "\n'
+         '"SELECT revision, next_revision, next_staged_at IS NOT NULL "\n'
          '            "FROM outbound_connection_store.connection WHERE id = $1::bigint",')]),
     # Discard: the number it compares, the nothing-staged answer, the number it moves.
     # "stage, promote and discard act only on the numbers the caller read": discard(id, 1) with
@@ -276,11 +276,11 @@ MUTANTS = [
     # "stage and promote are refused during a KEK operation, discard is not"
     ("69-discard-takes-the-kek-lock", "outbound_connection_store.cpp", [
         ("        const pg::PgResult row = pg::exec_params(\n            conn,\n"
-         '            "SELECT next_revision, next_credential IS NOT NULL "',
+         '            "SELECT next_revision, next_staged_at IS NOT NULL "',
          "        if (const auto locked = take_kek_lock(conn, id); !locked) {\n"
          "            fault = locked.error();\n            return false;\n        }\n"
          "        const pg::PgResult row = pg::exec_params(\n            conn,\n"
-         '            "SELECT next_revision, next_credential IS NOT NULL "')]),
+         '            "SELECT next_revision, next_staged_at IS NOT NULL "')]),
     # Stage: the credential check, the KEK lock, what the write moves.
     # "a missing connection, nothing staged and a connection without authentication"
     ("70-stage-credential-not-validated", "outbound_connection_store.cpp", [
@@ -318,7 +318,7 @@ MUTANTS = [
     # Promote: the checks on the staged value.
     # "promote ... NextMissing": a connection with nothing staged
     ("75-promote-of-nothing-staged-reaches-the-codec", "outbound_connection_store.cpp", [
-        ("if (flag_is_one(res, 0, 1))\n            return std::unexpected(Error::NextMissing);",
+        ("if (!flag_is_one(res, 0, 4))\n            return std::unexpected(Error::NextMissing);",
          "if (false)\n            return std::unexpected(Error::NextMissing);")]),
     # "a staged credential that cannot be used is NextUnusable and changes nothing" (answer)
     ("76-promote-decrypt-failure-answered-as-unavailable", "outbound_connection_store.cpp", [
@@ -384,14 +384,14 @@ MUTANTS = [
          '"next_staged_at = NULL, "')]),
     # same case (next_revision == read + 1 after a drop)
     ("87-update-drop-does-not-move-next-revision", "outbound_connection_store.cpp", [
-        ('CASE WHEN $7::boolean OR next_credential IS NULL THEN 0 ELSE 1 END, "', '0, "')]),
+        ('CASE WHEN $7::boolean OR next_staged_at IS NULL THEN 0 ELSE 1 END, "', '0, "')]),
     # same case (next_revision unchanged by a keeping update)
     ("88-update-keep-moves-next-revision", "outbound_connection_store.cpp", [
-        ('CASE WHEN $7::boolean OR next_credential IS NULL THEN 0 ELSE 1 END, "',
-         'CASE WHEN next_credential IS NULL THEN 0 ELSE 1 END, "')]),
+        ('CASE WHEN $7::boolean OR next_staged_at IS NULL THEN 0 ELSE 1 END, "',
+         'CASE WHEN next_staged_at IS NULL THEN 0 ELSE 1 END, "')]),
     # same case (the last block: an update with nothing staged moves no next_revision)
     ("89-update-moves-next-revision-with-nothing-staged", "outbound_connection_store.cpp", [
-        ('CASE WHEN $7::boolean OR next_credential IS NULL THEN 0 ELSE 1 END, "',
+        ('CASE WHEN $7::boolean OR next_staged_at IS NULL THEN 0 ELSE 1 END, "',
          'CASE WHEN $7::boolean THEN 0 ELSE 1 END, "')]),
     # same case (an update with nothing staged reports no drop)
     ("90-staged-dropped-reported-for-nothing-staged", "outbound_connection_store.cpp", [
@@ -446,8 +446,8 @@ MUTANTS = [
         ('"SELECT revision, next_revision FROM outbound_connection_store.connection "\n            "WHERE id = $1::bigint FOR UPDATE",',
          '"SELECT revision, next_revision FROM outbound_connection_store.connection "\n            "WHERE id = $1::bigint",')]),
     ('106-discard-row-not-locked', 'outbound_connection_store.cpp', [
-        ('"SELECT next_revision, next_credential IS NOT NULL "\n            "FROM outbound_connection_store.connection WHERE id = $1::bigint FOR UPDATE",',
-         '"SELECT next_revision, next_credential IS NOT NULL "\n            "FROM outbound_connection_store.connection WHERE id = $1::bigint",')]),
+        ('"SELECT next_revision, next_staged_at IS NOT NULL "\n            "FROM outbound_connection_store.connection WHERE id = $1::bigint FOR UPDATE",',
+         '"SELECT next_revision, next_staged_at IS NOT NULL "\n            "FROM outbound_connection_store.connection WHERE id = $1::bigint",')]),
     ('107-stage-numbers-not-compared-before-sealing', 'outbound_connection_store.cpp', [
         ('if (stored->revision != revision || stored->next_revision != next_revision)\n        return std::unexpected(Error::Changed);\n    if (const auto fault = validate_credential(stored->spec, credential))',
          'if (false)\n        return std::unexpected(Error::Changed);\n    if (const auto fault = validate_credential(stored->spec, credential))')]),
@@ -509,6 +509,29 @@ MUTANTS = [
          "    if (const auto current = open_sealed_credential(*stored, false); !current)\n"
          "        return std::unexpected(Error::NextUnusable);\n\n"
          "    // The staged blob with the numbers it was read at")]),
+    # A staged credential is judged by the flag `next_staged_at`, never by the column: each
+    # mutant below returns one place to the column.
+    # "a credential is staged when next_staged_at is set, whatever the next_credential column
+    # holds" (promote: the emptied column is NextMissing, not NextUnusable)
+    ("119-promote-judges-the-staged-value-by-its-column", "outbound_connection_store.cpp", [
+        ("if (!flag_is_one(res, 0, 4))\n            return std::unexpected(Error::NextMissing);",
+         "if (flag_is_one(res, 0, 1))\n            return std::unexpected(Error::NextMissing);")]),
+    # same case (promote: exactly one decrypt-failure event for the staged column)
+    ("120-promote-of-an-emptied-column-skips-the-codec", "outbound_connection_store.cpp", [
+        ("        if (flag_is_one(res, 0, 1)) {\n            blob.emplace();",
+         "        if (flag_is_one(res, 0, 1)) {\n            return std::unexpected(Error::NextUnusable);")]),
+    # same case (discard: an emptied column is cleared, not NextMissing)
+    ("121-discard-judges-the-staged-value-by-its-column", "outbound_connection_store.cpp", [
+        ('"SELECT next_revision, next_staged_at IS NOT NULL "',
+         '"SELECT next_revision, next_credential IS NOT NULL "')]),
+    # same case (update: a credential sent anew reports the drop)
+    ("122-update-reads-the-staged-value-from-its-column", "outbound_connection_store.cpp", [
+        ('"credential IS NOT NULL, revision, next_staged_at IS NOT NULL "',
+         '"credential IS NOT NULL, revision, next_credential IS NOT NULL "')]),
+    # same case (update: next_revision moves with the drop)
+    ("123-update-moves-next-revision-by-the-column", "outbound_connection_store.cpp", [
+        ('CASE WHEN $7::boolean OR next_staged_at IS NULL THEN 0 ELSE 1 END, "',
+         'CASE WHEN $7::boolean OR next_credential IS NULL THEN 0 ELSE 1 END, "')]),
 ]
 WIRING_MUTANTS = [
     ("11-codec-enrolment-removed", "out.push_back(outbound_secret_codec_.get());", ""),

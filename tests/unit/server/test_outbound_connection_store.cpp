@@ -2449,6 +2449,64 @@ TEST_CASE("connection store[pg]: a staged credential the row would refuse is Nex
     CHECK(f.sealed(id, 2, 10)[9] == "form-secret");
 }
 
+TEST_CASE("connection store[pg]: a credential is staged when next_staged_at is set, whatever the "
+          "next_credential column holds",
+          "[pg][outbound_connection][security]") {
+    Fixture f;
+    std::vector<std::string> failures;
+    f.codec->set_audit_hook([&](std::string_view verb, const std::string& detail) {
+        if (verb == "secret.decrypt_failure")
+            failures.push_back(detail);
+    });
+    const auto id = f.create(spec_for(AuthScheme::BearerStatic), "", "current");
+    stage_now(f, id, "staged-token");
+    // A write that bypasses the store's own statements: the CHECKs that tie the column to the flag
+    // are gone, and the column is emptied while the flag stays set.
+    f.sql("DO $$ DECLARE c text; BEGIN FOR c IN SELECT conname FROM pg_constraint WHERE "
+          "conrelid = 'outbound_connection_store.connection'::regclass AND contype = 'c' LOOP "
+          "EXECUTE 'ALTER TABLE outbound_connection_store.connection DROP CONSTRAINT ' || "
+          "quote_ident(c); END LOOP; END $$");
+    f.sql(std::string{"UPDATE "} + kConnection + " SET next_credential = NULL" + where_id(id));
+    const auto before = f.get(id);
+    const auto current_hex = credential_hex(f, id);
+    REQUIRE(before.next_staged_at.has_value());
+    failures.clear();
+
+    SECTION("a promote is NextUnusable, audited once for the staged column, and changes nothing") {
+        CHECK(error_of(f.store->promote(id, before.revision, before.next_revision)) ==
+              Err::NextUnusable);
+        REQUIRE(failures.size() == 1);
+        CHECK(failures.front().find("\"column\":\"next_credential\"") != std::string::npos);
+        const auto after = f.get(id);
+        CHECK(after.revision == before.revision);
+        CHECK(after.next_revision == before.next_revision);
+        CHECK(after.next_staged_at == before.next_staged_at);
+        CHECK(credential_hex(f, id) == current_hex);
+    }
+    SECTION("a discard clears the flag and moves next_revision by one") {
+        const auto done = f.store->discard(id, before.next_revision);
+        INFO(connection_error_name(done ? Err::kCount : done.error()));
+        REQUIRE(done.has_value());
+        const auto after = f.get(id);
+        CHECK_FALSE(after.next_staged_at.has_value());
+        CHECK(after.next_revision == before.next_revision + 1);
+        CHECK(after.revision == before.revision);
+        CHECK(failures.empty());
+    }
+    SECTION("an update that sends the credential anew drops the staged one") {
+        const auto done =
+            f.store->update(id, before.revision, before.spec, cred_of("", "replacement"));
+        INFO(connection_error_name(done ? Err::kCount : done.error()));
+        REQUIRE(done.has_value());
+        CHECK(done->staged_dropped);
+        const auto after = f.get(id);
+        CHECK_FALSE(after.next_staged_at.has_value());
+        CHECK(after.next_revision == before.next_revision + 1);
+        CHECK(after.revision == before.revision + 1);
+    }
+    f.codec->set_audit_hook({});
+}
+
 TEST_CASE("connection store[pg]: a stage is refused when the current credential is not sealed for "
           "the row's destination",
           "[pg][outbound_connection][security]") {

@@ -25,7 +25,10 @@
 ///
 /// Next credential: column `connection.next_credential` holds a second SecretCodec envelope, the
 /// credential staged to replace the current one, or NULL when none is staged (a CHECK ties it to
-/// `next_staged_at`, and another to a scheme other than none). It has the same plaintext layout and
+/// `next_staged_at`, and another to a scheme other than none). Whether a credential is staged is
+/// the flag `next_staged_at`, never the column: a flag that is set over an empty column is a staged
+/// credential that cannot be opened (promote answers NextUnusable and the codec audits it), and
+/// discard and an update that drops it clear it. It has the same plaintext layout and
 /// destination binding as `credential` and is registered with the codec as its own column, so a KEK
 /// re-wrap and the retire guard cover it. Its envelope names its own column, so promote opens it
 /// and seals it again for `credential`. stage, promote and discard compare the numbers the caller
@@ -174,12 +177,12 @@ public:
     /// while it is), checked against the row's destination and scheme, sealed again for the
     /// `credential` column and written in one transaction that moves both numbers and drops the
     /// staged value. `Changed` when `revision` or `next_revision` differs from the row (compared
-    /// again inside the transaction); `NextMissing` when nothing is staged; `NextUnusable` when the
-    /// staged value does not decrypt, was sealed for another destination or is not valid for the
-    /// row (one answer for every cause; the codec audits a decrypt failure and a binding mismatch
-    /// calls the sink, as for open_credential). `StoreUnavailable` while a KEK operation runs. The
-    /// old credential is overwritten. Works on a paused connection. On success the result holds the
-    /// numbers this call committed.
+    /// again inside the transaction); `NextMissing` when `next_staged_at` is unset; `NextUnusable`
+    /// when the staged value is missing or does not decrypt, was sealed for another destination or
+    /// is not valid for the row (one answer for every cause; the codec audits a decrypt failure and
+    /// a binding mismatch calls the sink, as for open_credential). `StoreUnavailable` while a KEK
+    /// operation runs. The old credential is overwritten. Works on a paused connection. On success
+    /// the result holds the numbers this call committed.
     ///
     /// The current credential is not opened: a staged value is bound to the destination it was
     /// sealed for, so a row edited since the stage is refused by the check above, and a current
@@ -188,9 +191,9 @@ public:
                                                     std::int64_t next_revision);
 
     /// Drop the staged credential without opening it, so it also clears a damaged one. `Changed`
-    /// when `next_revision` differs from the row, `NextMissing` when nothing is staged. Moves
-    /// `next_revision`. Seals nothing, so it does not wait for a KEK operation. On success the
-    /// result holds the numbers this call committed.
+    /// when `next_revision` differs from the row, `NextMissing` when `next_staged_at` is unset.
+    /// Moves `next_revision`. Seals nothing, so it does not wait for a KEK operation. On success
+    /// the result holds the numbers this call committed.
     [[nodiscard]] Result<CredentialNumbers> discard(std::int64_t id, std::int64_t next_revision);
 
     /// Open the credential of the connection the caller holds, for one send. The row is read again

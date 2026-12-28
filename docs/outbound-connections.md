@@ -208,7 +208,9 @@ tool for them and never handles a credential.
   counted as one. A promote does not count `yuzu_server_outbound_credential_unavailable_total`, whose help
   text is about sends. A promote that passes writes the new current credential, clears the staged
   one and moves `revision` and `next_revision` in one `UPDATE`, so a connection is never half promoted.
-  With nothing staged the answer is `next_missing` (`409`, "no staged credential"). The plaintext of
+  With nothing staged the answer is `next_missing` (`409`, "no staged credential"); a staged credential
+  is the one that `next_staged_at` shows, so one whose sealed value is missing from its column is
+  `next_unusable`, audited like any other decrypt failure. The plaintext of
   the staged credential is held in a wiping buffer and wiped on every path.
 - **The old credential is not kept.** The promote overwrites it in the same statement. To go back,
   stage the old secret and promote it. After a promote the sealed old value is not in the row, but dead row
