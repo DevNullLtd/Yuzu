@@ -1946,9 +1946,9 @@ void GuardianRoutes::deploy_baseline(const httplib::Request& req, httplib::Respo
         (void)detail::emit_behavioral_audit(
             audit_fn_, req, res, "guaranteed_state.baseline.deploy", "failure", "GuaranteedState",
             baseline_id,
-            guardian::baseline_lifecycle_failure(guardian::BaselineSurface::Rest,
-                                                 guardian::BaselineLifecycleAction::Deploy, baseline_id,
-                                                 op)
+            guardian::baseline_lifecycle_failure(
+                guardian::BaselineSurface::Rest, guardian::BaselineLifecycleAction::Deploy,
+                baseline_id, op)
                 .value_or(guardian::BaselineFailure{})
                 .audit_detail);
         res.set_content(panel("The outcome of the deploy is not confirmed: the connection was lost "
@@ -1956,8 +1956,8 @@ void GuardianRoutes::deploy_baseline(const httplib::Request& req, httplib::Respo
                         "text/html; charset=utf-8");
         return;
     // The dashboard attaches no attempt hook, sends no version token and has no input to refuse or
-    // collide, so the statuses after StoreFailure cannot occur here; they are named so a new status is a
-    // compile error rather than a silent fall-through.
+    // collide, so the statuses after StoreFailure cannot occur here; they are named so a new
+    // status is a compile error rather than a silent fall-through.
     case guardian::BaselineOpStatus::StoreFailure:
     case guardian::BaselineOpStatus::Invalid:
     case guardian::BaselineOpStatus::Conflict:
@@ -2124,8 +2124,8 @@ void GuardianRoutes::delete_baseline_action(const httplib::Request& req, httplib
     // together with the confirmation text that says what it acknowledges.
     guardian::BaselineLifecycleInput input;
     input.acknowledge_empty_rule_set = request_acknowledges_empty_rule_set(req);
-    const auto op = guardian::delete_baseline(dashboard_baseline_ops(baseline_store_, store_, push_fn_, metrics_),
-                                              baseline_id, input);
+    const auto op = guardian::delete_baseline(
+        dashboard_baseline_ops(baseline_store_, store_, push_fn_, metrics_), baseline_id, input);
     switch (op.status) {
     case guardian::BaselineOpStatus::Ok:
         break;
@@ -2174,9 +2174,9 @@ void GuardianRoutes::delete_baseline_action(const httplib::Request& req, httplib
         (void)detail::emit_behavioral_audit(
             audit_fn_, req, res, "guaranteed_state.baseline.delete", "failure", "GuaranteedState",
             baseline_id,
-            guardian::baseline_lifecycle_failure(guardian::BaselineSurface::Rest,
-                                                 guardian::BaselineLifecycleAction::Delete, baseline_id,
-                                                 op)
+            guardian::baseline_lifecycle_failure(
+                guardian::BaselineSurface::Rest, guardian::BaselineLifecycleAction::Delete,
+                baseline_id, op)
                 .value_or(guardian::BaselineFailure{})
                 .audit_detail);
         res.set_content(panel("The outcome of the delete is not confirmed: the connection was lost "
@@ -2552,14 +2552,16 @@ std::string GuardianRoutes::render_baseline_page_fragment(const std::string& bas
     // The deploy button carries the acknowledgement by the same rule as the list's button
     // (`baseline_deploy_needs_ack`): when the Guard rows could not be read it carries none, and the
     // operation decides and refuses with its own message.
-    const bool deploy_needs_ack = baseline_deploy_needs_ack(guard_rows_read, members_read, members, rule_by_id);
+    const bool deploy_needs_ack =
+        baseline_deploy_needs_ack(guard_rows_read, members_read, members, rule_by_id);
     h += "</div></div><div class=\"gp-actions\">"
          "<button class=\"gp-btn accent\" onclick=\"gpAction('POST','/fragments/guardian/baseline/" + bid +
          "/deploy" + std::string(deploy_needs_ack ? kAckQuery : "") + "',{confirm:'" +
          std::string(deployed ? "Re-deploy" : "Deploy") +
          " this Baseline? This changes what every in-scope agent enforces: the fleet enforces the "
-         "union of all deployed Baselines." + std::string(deploy_needs_ack ? kDeployAckConfirm : "") +
-         "'})\">" + std::string(deployed ? "Re-deploy" : "Deploy") +
+         "union of all deployed Baselines." +
+         std::string(deploy_needs_ack ? kDeployAckConfirm : "") + "'})\">" +
+         std::string(deployed ? "Re-deploy" : "Deploy") +
          "</button><button class=\"gp-btn danger\" onclick=\"gpAction('POST','/fragments/guardian/baseline/" +
          bid + "/delete" + std::string(deployed ? kAckQuery : "") +
          "',{confirm:'Delete this baseline? Guards it uniquely delivers will be removed from "

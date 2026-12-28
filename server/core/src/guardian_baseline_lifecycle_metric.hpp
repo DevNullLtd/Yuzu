@@ -20,7 +20,8 @@
 
 namespace yuzu::server::guardian {
 
-inline constexpr const char* kBaselineLifecycleMetric = "yuzu_server_guardian_baseline_lifecycle_total";
+inline constexpr const char* kBaselineLifecycleMetric =
+    "yuzu_server_guardian_baseline_lifecycle_total";
 
 /// Describe the counter and create all 2 x 3 x 5 series at zero, so an idle server carries every
 /// dimension from boot.
@@ -30,8 +31,9 @@ inline void register_baseline_lifecycle_metric(yuzu::MetricsRegistry& metrics) {
         "Guardian Baseline deploy and delete attempts that reached the shared operation, by "
         "action (deploy/delete), surface (rest/mcp/dashboard) and result "
         "(applied/refused/failed/unconfirmed/bump_failed). applied: the write committed and no "
-        "generation raise failed (deleting a draft raises none). bump_failed: the write committed but the generation raise "
-        "did not land, so an agent that was offline is not told until it is raised. unconfirmed: "
+        "generation raise failed (deleting a draft raises none). bump_failed: the write committed "
+        "but the generation raise did not land, so an agent that was offline is not told until it "
+        "is raised. unconfirmed: "
         "the write ended without the store reporting completion, so it may or may not have taken "
         "effect; read the Baseline before repeating. refused: the operation stopped before the "
         "write because of the request or the Baseline (no acknowledgement, a stale version token, "

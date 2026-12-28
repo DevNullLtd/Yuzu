@@ -102,8 +102,8 @@ constexpr const char* kOutputSchema =
     R"j("audit_persisted":{"type":"boolean","description":"Present and false only when an audit row failed to persist; the change stands"})j"
     R"j(},"required":["baseline_id","name","description","lifecycle","updated_at","member_rule_ids","members_changed_since_deploy","redeploy_required"]})j";
 
-// deploy_guardian_baseline: the Baseline as stored after the deploy (the same keys as above) plus the
-// `deploy` block the REST twin answers with.
+// deploy_guardian_baseline: the Baseline as stored after the deploy (the same keys as above) plus
+// the `deploy` block the REST twin answers with.
 constexpr const char* kDeployOutputSchema =
     R"j({"type":"object","properties":{)j"
     R"j("baseline_id":{"type":"string","description":"The 12 lower-case hex characters that name the Baseline"},)j"
@@ -220,8 +220,8 @@ private:
 };
 
 /// The check that follows the `attempted` row, which can wait on the audit pool: the tier, the
-/// caller's session (the same account) and GuaranteedState:<operation> are looked at again, so a token
-/// revoked or a grant withdrawn in that window changes nothing. False = the request is over: one
+/// caller's session (the same account) and GuaranteedState:<operation> are looked at again, so a
+/// token revoked or a grant withdrawn in that window changes nothing. False = the request is over: one
 /// closing `denied` row and the generic row are written and the answer is written (by perm_fn
 /// for a missing permission).
 bool authority_still_held(const ToolCallContext& ctx, DomainRows& rows, const std::string& target,
@@ -637,7 +637,9 @@ Run run_baseline_lifecycle(const ToolCallContext& ctx, guardian_ops::BaselineLif
                       "changed",
                       tool);
         const bool audited = ctx.audit("failure", "caller identity unresolved; nothing changed");
-        answer(ctx, ctx.a4_error(kInternalError, "service unavailable", {}, -1, {}, audited)); // retry-hint-exempt: the caller's credential no longer resolves; resending as sent fails identically
+        // retry-hint-exempt: the caller's credential no longer resolves; resending as sent fails
+        // identically
+        answer(ctx, ctx.a4_error(kInternalError, "service unavailable", {}, -1, {}, audited));
         return run;
     }
     DomainRows rows(ctx, std::move(*session), lifecycle_domain_action(action));
@@ -671,7 +673,9 @@ Run run_baseline_lifecycle(const ToolCallContext& ctx, guardian_ops::BaselineLif
             const bool row_ok = rows.write("failure", la.baseline_id, "approved version missing");
             const bool audited =
                 ctx.audit("failure", "approved version missing; nothing changed") && row_ok;
-            answer(ctx, ctx.a4_error(kInternalError, "service unavailable", {}, -1, {}, audited)); // retry-hint-exempt: a call that bypassed the approval gate; resending as sent fails identically
+            // retry-hint-exempt: a call that bypassed the approval gate; resending as sent fails
+            // identically
+            answer(ctx, ctx.a4_error(kInternalError, "service unavailable", {}, -1, {}, audited));
             return run;
         }
         if (!input.expected_updated_at)
@@ -686,7 +690,9 @@ Run run_baseline_lifecycle(const ToolCallContext& ctx, guardian_ops::BaselineLif
                       tool);
         const bool row_ok = rows.write("failure", la.baseline_id, "approval missing");
         const bool audited = ctx.audit("failure", "approval missing; nothing changed") && row_ok;
-        answer(ctx, ctx.a4_error(kInternalError, "service unavailable", {}, -1, {}, audited)); // retry-hint-exempt: a call that bypassed the approval gate; resending as sent fails identically
+        // retry-hint-exempt: a call that bypassed the approval gate; resending as sent fails
+        // identically
+        answer(ctx, ctx.a4_error(kInternalError, "service unavailable", {}, -1, {}, audited));
         return run;
     }
     if (deploy) {
@@ -698,7 +704,9 @@ Run run_baseline_lifecycle(const ToolCallContext& ctx, guardian_ops::BaselineLif
                           tool);
             const bool row_ok = rows.write("failure", la.baseline_id, "member digest missing");
             const bool audited = ctx.audit("failure", "member digest missing; nothing changed") && row_ok;
-            answer(ctx, ctx.a4_error(kInternalError, "service unavailable", {}, -1, {}, audited)); // retry-hint-exempt: a call that bypassed the approval gate; resending as sent fails identically
+            // retry-hint-exempt: a call that bypassed the approval gate; resending as sent fails
+            // identically
+            answer(ctx, ctx.a4_error(kInternalError, "service unavailable", {}, -1, {}, audited));
             return run;
         }
         // A ticket covers exactly the members it was approved for; a waived call has no approval to
@@ -814,10 +822,11 @@ void handle_deploy_guardian_baseline(const ToolCallContext& ctx) {
                                  run.audited));
         return;
     case Phase::ReadBackFailed:
+        // retry-hint-exempt: the deploy is applied, so the caller reads the Baseline first
         answer(ctx, ctx.a4_error(kInternalError,
                                  "the Baseline was deployed (baseline_id " + run.baseline_id +
                                      ") but could not be read back",
-                                 std::string(kLifecycleReadBackRemediation), -1, {}, run.audited)); // retry-hint-exempt: the deploy is applied, so the caller reads the Baseline first
+                                 std::string(kLifecycleReadBackRemediation), -1, {}, run.audited));
         return;
     case Phase::Failed: {
         const auto& f = *run.failure;
@@ -826,12 +835,16 @@ void handle_deploy_guardian_baseline(const ToolCallContext& ctx) {
                                      /*retry_after_ms=*/static_cast<long>(kMcpStoreFaultRetryMs),
                                      {}, run.audited));
         } else if (lifecycle_failure_code(f) == kInternalError) {
-            answer(ctx, ctx.a4_error(kInternalError, f.message, f.remediation, -1, {}, run.audited)); // retry-hint-exempt: the acting principal no longer resolves, a refused write or an unconfirmed outcome (the write may have committed and a ticket is spent, so the caller reads the Baseline first)
+            // retry-hint-exempt: the acting principal no longer resolves, a refused write or an
+            // unconfirmed outcome (the write may have committed and a ticket is spent, so the
+            // caller reads the Baseline first)
+            answer(ctx, ctx.a4_error(kInternalError, f.message, f.remediation,
+                                     -1, {}, run.audited));
         } else {
+            // retry-hint-exempt: no such Baseline, a missing acknowledgement, a stale if_match, or
+            // members that changed since the approval; resending fails identically
             answer(ctx, ctx.a4_error(kInvalidParams, f.message, f.remediation, -1, {},
-                                     run.audited)); // retry-hint-exempt: no such Baseline, a missing
-                                                    // acknowledgement, a stale if_match, or members that
-                                                    // changed since the approval; resending fails identically
+                                     run.audited));
         }
         return;
     }
@@ -865,7 +878,8 @@ void handle_delete_guardian_baseline(const ToolCallContext& ctx) {
                                  run.audited));
         return;
     case Phase::ReadBackFailed: // a delete reads nothing back
-        answer(ctx, ctx.a4_error(kInternalError, "service unavailable", {}, -1, {}, run.audited)); // retry-hint-exempt: unreachable for a delete
+        // retry-hint-exempt: unreachable for a delete
+        answer(ctx, ctx.a4_error(kInternalError, "service unavailable", {}, -1, {}, run.audited));
         return;
     case Phase::Failed: {
         const auto& f = *run.failure;
@@ -874,12 +888,16 @@ void handle_delete_guardian_baseline(const ToolCallContext& ctx) {
                                      /*retry_after_ms=*/static_cast<long>(kMcpStoreFaultRetryMs),
                                      {}, run.audited));
         } else if (lifecycle_failure_code(f) == kInternalError) {
-            answer(ctx, ctx.a4_error(kInternalError, f.message, f.remediation, -1, {}, run.audited)); // retry-hint-exempt: the acting principal no longer resolves, a refused write or an unconfirmed outcome (the write may have committed and a ticket is spent, so the caller reads the Baseline first)
+            // retry-hint-exempt: the acting principal no longer resolves, a refused write or an
+            // unconfirmed outcome (the write may have committed and a ticket is spent, so the
+            // caller reads the Baseline first)
+            answer(ctx, ctx.a4_error(kInternalError, f.message, f.remediation,
+                                     -1, {}, run.audited));
         } else {
+            // retry-hint-exempt: no such Baseline, a missing acknowledgement or a stale if_match;
+            // resending fails identically
             answer(ctx, ctx.a4_error(kInvalidParams, f.message, f.remediation, -1, {},
-                                     run.audited)); // retry-hint-exempt: no such Baseline, a missing
-                                                    // acknowledgement or a stale if_match; resending
-                                                    // fails identically
+                                     run.audited));
         }
         return;
     }
