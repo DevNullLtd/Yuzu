@@ -83,31 +83,21 @@ void list_av_products_win(yuzu::CommandContext& ctx) {
     auto result = yuzu::shared::wmi::run_bounded_wmi_query(
         L"root\\SecurityCenter2", L"SELECT displayName, productState FROM AntiVirusProduct");
 
+    std::optional<yuzu::agent::RunnerFailureStatus> failure;
     if (result.error) {
-        // Most commonly root\SecurityCenter2 being entirely absent (Windows
-        // Server SKUs don't ship Security Center at all), but *result.error
-        // carries whatever the helper actually observed rather than
-        // asserting that one cause unconditionally — a typed unavailable
-        // result with real provenance, never a crash or a fabricated
-        // "0 products".
-        ctx.write_output(std::format("not_available|SecurityCenter2 query failed: {}",
-                                     yuzu::antivirus::sanitize_field(*result.error)));
-        ctx.set_result_status(YUZU_RESULT_STATUS_UNAVAILABLE, YUZU_RESULT_COMPLETENESS_PARTIAL,
-                              "antivirus:securitycenter2_unavailable");
-        return;
+        // Most commonly root\SecurityCenter2 being entirely absent (Windows Server SKUs don't
+        // ship Security Center at all): a typed unavailable result, never a crash or a fabricated
+        // "0 products". The helper's own text is not written out (free text is not a token).
+        failure = yuzu::agent::RunnerFailureStatus{YUZU_RESULT_STATUS_UNAVAILABLE,
+                                                   YUZU_RESULT_COMPLETENESS_PARTIAL,
+                                                   "antivirus:securitycenter2_unavailable"};
+    } else if (result.truncated) {
+        failure = yuzu::agent::RunnerFailureStatus{YUZU_RESULT_STATUS_OK,
+                                                   YUZU_RESULT_COMPLETENESS_PARTIAL,
+                                                   "antivirus:securitycenter2_truncated"};
     }
-
-    auto lines = yuzu::antivirus::render_wsc_products(result.rows);
-    if (lines.empty()) {
-        ctx.write_output("av_count|0");
-    } else {
-        for (const auto& line : lines)
-            ctx.write_output(line);
-    }
-    if (result.truncated) {
-        ctx.set_result_status(YUZU_RESULT_STATUS_OK, YUZU_RESULT_COMPLETENESS_PARTIAL,
-                              "antivirus:securitycenter2_truncated");
-    }
+    emit(ctx, "products",
+         yuzu::antivirus::products_answer(yuzu::antivirus::wsc_products(result.rows), failure, {}));
 }
 
 void defender_status_win(yuzu::CommandContext& ctx) {
@@ -117,24 +107,24 @@ void defender_status_win(yuzu::CommandContext& ctx) {
         L"SELECT RealTimeProtectionEnabled, AntivirusSignatureVersion, "
         L"AntivirusSignatureLastUpdated, QuickScanEndTime FROM MSFT_MpComputerStatus");
 
+    yuzu::antivirus::Answer a;
     if (result.error) {
-        // This namespace is absent when Defender isn't the active AV or is
-        // uninstalled -- a different, non-error condition from "Defender is
-        // installed but the query broke" that the helper doesn't distinguish
-        // today, so both are reported the same honest way rather than
-        // guessing which applies.
-        ctx.write_output(std::format("not_available|Defender status query failed: {}",
-                                     yuzu::antivirus::sanitize_field(*result.error)));
-        ctx.set_result_status(YUZU_RESULT_STATUS_UNAVAILABLE, YUZU_RESULT_COMPLETENESS_PARTIAL,
-                              "antivirus:defender_namespace_unavailable");
-        return;
+        // The namespace is absent when Defender isn't the active AV or is uninstalled, and the
+        // helper does not tell that from a broken query: both are reported the same way.
+        a.level = yuzu::shared::StatusLevel::constrained;
+        a.token = "antivirus:defender_namespace_unavailable";
+        a.typed = yuzu::agent::RunnerFailureStatus{YUZU_RESULT_STATUS_UNAVAILABLE,
+                                                   YUZU_RESULT_COMPLETENESS_PARTIAL,
+                                                   "antivirus:defender_namespace_unavailable"};
+    } else if (result.rows.empty()) {
+        a.level = yuzu::shared::StatusLevel::constrained;
+        a.token = "defender:no_status_instance";
+    } else {
+        a.rows.push_back(yuzu::antivirus::defender_av_status_row(result.rows.front()));
+        for (auto& line : yuzu::antivirus::render_defender_status(result.rows.front()))
+            a.rows.push_back(std::move(line));
     }
-    if (result.rows.empty()) {
-        ctx.write_output("status|not_available");
-        return;
-    }
-    for (const auto& line : yuzu::antivirus::render_defender_status(result.rows.front()))
-        ctx.write_output(line);
+    emit(ctx, "status", a);
 }
 
 // Ordered worst-to-best so a plain `std::max` across all six subkey reads
