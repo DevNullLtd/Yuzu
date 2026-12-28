@@ -51512,6 +51512,157 @@ TEST_CASE("MCP get_host_topology: denies without Response:Read",
     CHECK(res->status == 403);
 }
 
+// ── Topology replies need a saved access record ────────────────────────────
+//
+// get_fleet_topology and get_host_topology write their success row before the reply is
+// handed over. A row that is not saved (the sink returns false or throws) answers the
+// retryable internal error the hardware tools use and returns no topology; a served reply
+// therefore never carries audit_persisted.
+
+namespace {
+
+constexpr const char* kVizSeedHost = "sentinel-host-qz";
+constexpr const char* kVizSeedProc = "sentinel-proc-qz";
+constexpr const char* kVizSeedUser = "sentinel-user-qz";
+constexpr const char* kVizSeedLocalIp = "10.77.0.5";
+constexpr const char* kVizSeedRemoteIp = "198.51.100.77";
+
+constexpr std::array<const char*, 5> kVizSeedNeedles{kVizSeedHost, kVizSeedProc, kVizSeedUser,
+                                                     kVizSeedLocalIp, kVizSeedRemoteIp};
+
+/// An agent that reports a process, an established connection and a listening socket.
+RawAgentSnapshot viz_mk_rich_agent(std::string id) {
+    RawAgentSnapshot r = b3_mk_agent(std::move(id), kVizSeedHost);
+    r.local_ips = {kVizSeedLocalIp};
+    r.processes.push_back(
+        {4242, 1, kVizSeedProc, std::string(kVizSeedProc) + " --serve", kVizSeedUser});
+    r.connections.push_back({"tcp", kVizSeedLocalIp, 40000, kVizSeedRemoteIp, "", 443,
+                             "ESTABLISHED", 4242, kVizSeedProc});
+    r.connections.push_back({"tcp", "0.0.0.0", 8443, "", "", 0, "LISTEN", 4242, kVizSeedProc});
+    return r;
+}
+
+void expect_viz_audit_withheld(const std::unique_ptr<httplib::Response>& res,
+                               const McpTestServer& ts, const char* success_row) {
+    REQUIRE(res);
+    const auto body = nlohmann::json::parse(res->body);
+    REQUIRE(body.contains("error"));
+    CHECK_FALSE(body.contains("result"));
+    CHECK(body["error"]["code"] == kInternalError);
+    CHECK(body["error"]["message"].get<std::string>() ==
+          "audit subsystem unavailable, request not served");
+    CHECK(body["error"]["data"]["retry_after_ms"] == mcp::kMcpStoreFaultRetryMs);
+    CHECK(body["error"]["data"]["remediation"] == "retry the request");
+    CHECK(res->body.find("audit_persisted") == std::string::npos);
+    for (const char* needle : kVizSeedNeedles)
+        CHECK(res->body.find(needle) == std::string::npos);
+    // One attempted success row, and nothing else is written on this path.
+    REQUIRE(ts.audit_log.size() == 1);
+    CHECK(ts.audit_log[0] == success_row);
+}
+
+} // namespace
+
+TEST_CASE("MCP get_fleet_topology: a success row that is not saved returns no topology and a "
+          "retryable internal error",
+          "[mcp][integration][viz][audit]") {
+    const bool throws = GENERATE(false, true);
+    INFO(throws ? "audit sink throws" : "audit row not saved");
+    FleetTopologyStore store{b3_fixed_fetcher({viz_mk_rich_agent("agent-viz-1")}), /*nvd=*/nullptr,
+                             /*ttl=*/std::chrono::seconds(60),
+                             /*fetch_deadline=*/std::chrono::milliseconds(50),
+                             /*max_snapshot_bytes=*/0};
+    McpTestServer ts;
+    ts.fleet_topology_store_for_test = &store;
+    ts.audit_succeeds_ = false;
+    ts.audit_throws_ = throws;
+    ts.start();
+
+    auto res = ts.call(
+        R"({"jsonrpc":"2.0","method":"tools/call","id":10,"params":{"name":"get_fleet_topology",)"
+        R"("arguments":{}}})");
+    expect_viz_audit_withheld(res, ts, "viz.fleet_topology|success");
+}
+
+TEST_CASE("MCP get_host_topology: a success row that is not saved returns no topology and a "
+          "retryable internal error",
+          "[mcp][integration][viz][audit]") {
+    const bool throws = GENERATE(false, true);
+    INFO(throws ? "audit sink throws" : "audit row not saved");
+    FleetTopologyStore store{b3_fixed_fetcher({viz_mk_rich_agent("agent-viz-1")}), /*nvd=*/nullptr,
+                             /*ttl=*/std::chrono::seconds(60),
+                             /*fetch_deadline=*/std::chrono::milliseconds(50),
+                             /*max_snapshot_bytes=*/0};
+    McpTestServer ts;
+    ts.fleet_topology_store_for_test = &store;
+    ts.audit_succeeds_ = false;
+    ts.audit_throws_ = throws;
+    ts.start();
+
+    auto res = ts.call(
+        R"({"jsonrpc":"2.0","method":"tools/call","id":14,"params":{"name":"get_host_topology",)"
+        R"("arguments":{"agent_id":"agent-viz-1"}}})");
+    expect_viz_audit_withheld(res, ts, "viz.host_topology|success");
+}
+
+TEST_CASE("MCP viz topology tools: a saved success row serves the topology with no "
+          "audit_persisted key",
+          "[mcp][integration][viz][audit]") {
+    FleetTopologyStore store{b3_fixed_fetcher({viz_mk_rich_agent("agent-viz-1")}), /*nvd=*/nullptr,
+                             /*ttl=*/std::chrono::seconds(60),
+                             /*fetch_deadline=*/std::chrono::milliseconds(50),
+                             /*max_snapshot_bytes=*/0};
+    McpTestServer ts;
+    ts.fleet_topology_store_for_test = &store;
+    ts.start();
+
+    auto fleet = ts.call(
+        R"({"jsonrpc":"2.0","method":"tools/call","id":10,"params":{"name":"get_fleet_topology",)"
+        R"("arguments":{}}})");
+    REQUIRE(fleet);
+    const auto fleet_payload = operator_surface_payload(fleet);
+    CHECK_FALSE(fleet_payload.contains("audit_persisted"));
+    for (const char* needle : kVizSeedNeedles)
+        CHECK(fleet->body.find(needle) != std::string::npos);
+
+    auto host = ts.call(
+        R"({"jsonrpc":"2.0","method":"tools/call","id":14,"params":{"name":"get_host_topology",)"
+        R"("arguments":{"agent_id":"agent-viz-1"}}})");
+    REQUIRE(host);
+    const auto host_payload = operator_surface_payload(host);
+    CHECK_FALSE(host_payload.contains("audit_persisted"));
+    for (const char* needle : kVizSeedNeedles)
+        CHECK(host->body.find(needle) != std::string::npos);
+
+    REQUIRE(ts.audit_log.size() == 2);
+    CHECK(ts.audit_log[0] == "viz.fleet_topology|success");
+    CHECK(ts.audit_log[1] == "viz.host_topology|success");
+}
+
+TEST_CASE("MCP viz topology tools: the output schema has no audit_persisted and the description "
+          "states the refusal",
+          "[mcp][viz][audit]") {
+    McpTestServer ts;
+    ts.start();
+    auto res = ts.call(R"({"jsonrpc":"2.0","method":"tools/list","id":1})");
+    REQUIRE(res);
+    const auto tools = nlohmann::json::parse(res->body)["result"]["tools"];
+    int seen = 0;
+    for (const auto& t : tools) {
+        const auto name = t["name"].get<std::string>();
+        if (name != "get_fleet_topology" && name != "get_host_topology")
+            continue;
+        ++seen;
+        INFO(name);
+        REQUIRE(t.contains("outputSchema"));
+        CHECK_FALSE(t["outputSchema"]["properties"].contains("audit_persisted"));
+        const auto desc = t["description"].get<std::string>();
+        CHECK(desc.find("access record cannot be saved") != std::string::npos);
+        CHECK(desc.find("retry_after_ms") != std::string::npos);
+    }
+    CHECK(seen == 2);
+}
+
 // ── #2146 Batch B2: result-set MCP twins ───────────────────────────────────
 //
 // REST's own test suite (test_rest_result_sets_async.cpp, test_result_set_

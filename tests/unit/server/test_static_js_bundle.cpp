@@ -710,6 +710,26 @@ TEST_CASE("static_js_bundle: kYuzuVizJs handles 401 / 403 / 503 fetch outcomes",
     CHECK_THAT(yuzu::server::kYuzuVizJs, ContainsSubstring("r.status === 503"));
 }
 
+TEST_CASE("static_js_bundle: kYuzuVizJs tells an unrecorded-access 503 from a disabled one",
+          "[static-js][viz]") {
+    // A 503 that carries `Sec-Audit-Failed: true` means the access record could not be saved
+    // and no topology was returned. It must read differently from the kill-switch 503.
+    const auto& js = yuzu::server::kYuzuVizJs;
+    const auto status_503 = js.find("r.status === 503");
+    REQUIRE(status_503 != std::string::npos);
+    const auto header = js.find("Sec-Audit-Failed", status_503);
+    REQUIRE(header != std::string::npos);
+    const auto recorded = js.find("could not be recorded", header);
+    REQUIRE(recorded != std::string::npos);
+    // The kill-switch text stays, and it is the branch after the header test.
+    const auto disabled = js.find("currently disabled by an administrator", header);
+    REQUIRE(disabled != std::string::npos);
+    CHECK(recorded < disabled);
+    CHECK(js.find("Retry shortly", header) < disabled);
+    // The scene is cleared on this path, like every other refusal.
+    CHECK(js.find("clearFleet();", status_503) < recorded);
+}
+
 TEST_CASE("static_js_bundle: kYuzuVizJs validates fleet_topology.v1 schema string",
           "[static-js][viz]") {
     // The renderer must reject anything that isn't fleet_topology.v1 --
@@ -1576,6 +1596,22 @@ TEST_CASE("static_js_bundle: kYuzuVizHostJs fetches per-host topology endpoint",
     // Schema gate (UP-17 mirror — render must reject non-host_topology.v1
     // responses, just like the fleet renderer rejects non-fleet_topology.v1).
     CHECK_THAT(yuzu::server::kYuzuVizHostJs, ContainsSubstring("host_topology.v1"));
+}
+
+TEST_CASE("static_js_bundle: kYuzuVizHostJs tells an unrecorded-access 503 from a disabled one",
+          "[static-js][viz-host]") {
+    // A 503 with `Sec-Audit-Failed: true` means the access record could not be saved and no
+    // topology was returned: loadTopology marks the error and showError words it differently
+    // from the kill-switch 503.
+    const auto& js = yuzu::server::kYuzuVizHostJs;
+    const auto status_503 = js.find("r.status === 503");
+    REQUIRE(status_503 != std::string::npos);
+    const auto header = js.find("Sec-Audit-Failed", status_503);
+    REQUIRE(header != std::string::npos);
+    CHECK_THAT(js, ContainsSubstring("auditFailed"));
+    CHECK_THAT(js, ContainsSubstring("could not be recorded"));
+    CHECK_THAT(js, ContainsSubstring("disabled by the operator"));
+    CHECK_THAT(js, ContainsSubstring("Retry shortly"));
 }
 
 TEST_CASE("static_js_bundle: kYuzuVizHostJs builds bipartite process + socket nodes",

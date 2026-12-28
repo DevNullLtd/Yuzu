@@ -24,6 +24,11 @@
  *   - cache-miss / cache-hit metric increments across sequential calls
  *   - histogram receives an observation on success
  *   - include_vuln=1 round-trips through the JSON shape
+ *   - the access row is saved before any topology byte is handed over: a row
+ *     that is not saved (returns false) or whose callback throws gives a 503
+ *     A4 envelope with `Sec-Audit-Failed: true` and no seeded process,
+ *     connection, host or user text, on all four routes; no callback (audit
+ *     off) still serves
  */
 
 #include "fleet_topology_store.hpp"
@@ -36,11 +41,14 @@
 #include <catch2/catch_test_macros.hpp>
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 using namespace yuzu::server;
@@ -61,6 +69,24 @@ RawAgentSnapshot mk_agent(std::string id, std::string host) {
     return r;
 }
 
+// Text that only the seeded topology carries. A refused reply must hold none of it.
+constexpr const char* kSeedHost = "sentinel-host-qz";
+constexpr const char* kSeedProc = "sentinel-proc-qz";
+constexpr const char* kSeedUser = "sentinel-user-qz";
+constexpr const char* kSeedLocalIp = "10.77.0.5";
+constexpr const char* kSeedRemoteIp = "198.51.100.77";
+
+/// An agent that reports a process, an established connection and a listening socket.
+RawAgentSnapshot mk_rich_agent(std::string id) {
+    RawAgentSnapshot r = mk_agent(std::move(id), kSeedHost);
+    r.local_ips = {kSeedLocalIp};
+    r.processes.push_back({4242, 1, kSeedProc, std::string(kSeedProc) + " --serve", kSeedUser});
+    r.connections.push_back(
+        {"tcp", kSeedLocalIp, 40000, kSeedRemoteIp, "", 443, "ESTABLISHED", 4242, kSeedProc});
+    r.connections.push_back({"tcp", "0.0.0.0", 8443, "", "", 0, "LISTEN", 4242, kSeedProc});
+    return r;
+}
+
 FleetTopologyStore::Fetcher fixed_fetcher(std::vector<RawAgentSnapshot> data) {
     return [data = std::move(data)](std::chrono::milliseconds) {
         return data;
@@ -73,6 +99,14 @@ FleetTopologyStore::Fetcher throwing_fetcher() {
     };
 }
 
+/// What the access-audit callback does when a route calls it.
+enum class AuditOutcome {
+    Saved,      ///< returns true
+    NotSaved,   ///< returns false (row not persisted)
+    Throws,     ///< throws std::runtime_error
+    NoCallback, ///< no callback registered (audit off)
+};
+
 /// In-process harness for VizRoutes -- no httplib::Server / sockets / threads.
 struct VizHarness {
     yuzu::server::test::TestRouteSink sink;
@@ -80,11 +114,14 @@ struct VizHarness {
     yuzu::MetricsRegistry metrics;
     std::atomic<bool> kill_switch{false};
     bool perm_grant{true};
-    std::vector<AuditRecord> audit_log;
+    AuditOutcome audit_outcome{AuditOutcome::Saved};
+    std::vector<AuditRecord> audit_log; ///< every attempted row, saved or not
     VizRoutes routes;
 
     explicit VizHarness(std::vector<RawAgentSnapshot> seed = {}, bool with_store = true,
-                        bool fetcher_throws = false, OfflineRosterFn offline = {}) {
+                        bool fetcher_throws = false, OfflineRosterFn offline = {},
+                        AuditOutcome outcome = AuditOutcome::Saved)
+        : audit_outcome(outcome) {
         if (with_store) {
             auto fetcher = fetcher_throws ? throwing_fetcher() : fixed_fetcher(std::move(seed));
             store = std::make_unique<FleetTopologyStore>(
@@ -111,12 +148,25 @@ struct VizHarness {
             return true;
         };
         auto audit_fn = [this](const httplib::Request&, const std::string& a, const std::string& r,
-                               const std::string& tt, const std::string& ti, const std::string& d) {
+                               const std::string& tt, const std::string& ti,
+                               const std::string& d) -> bool {
             audit_log.push_back({a, r, tt, ti, d});
+            switch (audit_outcome) {
+            case AuditOutcome::Throws:
+                throw std::runtime_error("simulated audit failure");
+            case AuditOutcome::NotSaved:
+                return false;
+            default:
+                return true;
+            }
         };
+        VizRoutes::AuditFn registered_audit_fn;
+        if (outcome != AuditOutcome::NoCallback)
+            registered_audit_fn = audit_fn;
 
-        routes.register_routes(sink, auth_fn, perm_fn, audit_fn, with_store ? store.get() : nullptr,
-                               &metrics, &kill_switch, std::move(offline));
+        routes.register_routes(sink, auth_fn, perm_fn, registered_audit_fn,
+                               with_store ? store.get() : nullptr, &metrics, &kill_switch,
+                               std::move(offline));
     }
 };
 
@@ -767,4 +817,146 @@ TEST_CASE("REST viz: the oversize 413 audit row records a truncated roster",
     REQUIRE(h.audit_log.size() == 1);
     CHECK(h.audit_log[0].result == "denied");
     CHECK(h.audit_log[0].detail.find("offline_roster_truncated=1") != std::string::npos);
+}
+
+// =============================================================================
+// The access row is saved before the topology is handed over
+// =============================================================================
+//
+// Every route that returns the process and connection data writes its success row
+// first. A row that is not saved (the callback returns false, or throws) gives a
+// 503 A4 envelope with `Sec-Audit-Failed: true` and none of the topology. No
+// callback registered means audit is off and the data is served.
+
+namespace {
+
+struct VizRouteCase {
+    const char* name;
+    const char* path;
+    const char* action;
+    const char* target_type;
+    const char* target_id;
+    bool fragment;
+};
+
+constexpr std::array<VizRouteCase, 4> kVizRoutes{{
+    {"fleet JSON", "/api/v1/viz/fleet/topology", "viz.fleet_topology", "FleetTopology", "", false},
+    {"fleet fragment", "/fragments/viz/fleet/topology", "viz.fleet_topology", "FleetTopology", "",
+     true},
+    {"host JSON", "/api/v1/viz/host/a1/topology", "viz.host_topology", "HostTopology", "a1", false},
+    {"host fragment", "/fragments/viz/host/a1/topology", "viz.host_topology", "HostTopology", "a1",
+     true},
+}};
+
+constexpr std::array<const char*, 5> kSeedNeedles{kSeedHost, kSeedProc, kSeedUser, kSeedLocalIp,
+                                                  kSeedRemoteIp};
+
+long success_rows(const VizHarness& h, const VizRouteCase& rc) {
+    return std::count_if(h.audit_log.begin(), h.audit_log.end(), [&](const AuditRecord& r) {
+        return r.action == rc.action && r.result == "success";
+    });
+}
+
+void expect_audit_refusal(const httplib::Response& res, VizHarness& h, const VizRouteCase& rc) {
+    CHECK(res.status == 503);
+    CHECK(res.get_header_value("Sec-Audit-Failed") == "true");
+    CHECK(res.get_header_value("Content-Type").find("application/json") != std::string::npos);
+    const auto j = json::parse(res.body);
+    CHECK(j["error"]["code"].get<int>() == 503);
+    CHECK(j["error"]["message"].get<std::string>() ==
+          "audit subsystem unavailable; request not served");
+    CHECK(j["error"]["retry_after_ms"].get<int>() == 5000);
+    // The one attempted success row is the only row: nothing else is written on this path.
+    CHECK(success_rows(h, rc) == 1);
+    CHECK(h.audit_log.size() == 1);
+    CHECK(h.audit_log[0].target_type == rc.target_type);
+    CHECK(h.audit_log[0].target_id == rc.target_id);
+    for (const char* needle : kSeedNeedles)
+        CHECK(res.body.find(needle) == std::string::npos);
+    CHECK(res.body.find("<script") == std::string::npos);
+    CHECK(h.metrics.histogram("yuzu_viz_topology_request_seconds").snapshot().count == 0u);
+}
+
+} // namespace
+
+TEST_CASE("REST viz: a success row that is not saved gives 503 and no topology on all four routes",
+          "[viz][routes][audit][viz_topology_audit]") {
+    for (const auto& rc : kVizRoutes) {
+        INFO(rc.name);
+        VizHarness h({mk_rich_agent("a1")}, true, false, {}, AuditOutcome::NotSaved);
+        auto res = h.sink.Get(rc.path);
+        REQUIRE(res);
+        expect_audit_refusal(*res, h, rc);
+    }
+}
+
+TEST_CASE("REST viz: an audit callback that throws gives 503 and no topology on all four routes",
+          "[viz][routes][audit][viz_topology_audit]") {
+    for (const auto& rc : kVizRoutes) {
+        INFO(rc.name);
+        VizHarness h({mk_rich_agent("a1")}, true, false, {}, AuditOutcome::Throws);
+        auto res = h.sink.Get(rc.path);
+        REQUIRE(res);
+        expect_audit_refusal(*res, h, rc);
+    }
+}
+
+TEST_CASE("REST viz: a saved success row serves the topology with no failure header on all four "
+          "routes",
+          "[viz][routes][audit][viz_topology_audit]") {
+    for (const auto& rc : kVizRoutes) {
+        INFO(rc.name);
+        VizHarness h({mk_rich_agent("a1")});
+        auto res = h.sink.Get(rc.path);
+        REQUIRE(res);
+        CHECK(res->status == 200);
+        CHECK_FALSE(res->has_header("Sec-Audit-Failed"));
+        CHECK(success_rows(h, rc) == 1);
+        for (const char* needle : kSeedNeedles)
+            CHECK(res->body.find(needle) != std::string::npos);
+        CHECK((res->body.find("<script") != std::string::npos) == rc.fragment);
+        CHECK(h.metrics.histogram("yuzu_viz_topology_request_seconds").snapshot().count == 1u);
+    }
+}
+
+TEST_CASE("REST viz: with no audit callback registered the topology is served on all four routes",
+          "[viz][routes][audit][viz_topology_audit]") {
+    for (const auto& rc : kVizRoutes) {
+        INFO(rc.name);
+        VizHarness h({mk_rich_agent("a1")}, true, false, {}, AuditOutcome::NoCallback);
+        auto res = h.sink.Get(rc.path);
+        REQUIRE(res);
+        CHECK(res->status == 200);
+        CHECK_FALSE(res->has_header("Sec-Audit-Failed"));
+        CHECK(h.audit_log.empty());
+        for (const char* needle : kSeedNeedles)
+            CHECK(res->body.find(needle) != std::string::npos);
+    }
+}
+
+// The refusal arms that already carry no topology keep their rows and statuses whether or not the
+// row is saved: only the data-carrying reply is withheld.
+TEST_CASE("REST viz: refusals that carry no topology keep their status when their row is not saved",
+          "[viz][routes][audit][viz_topology_audit]") {
+    VizHarness h({mk_rich_agent("a1")}, true, false, {}, AuditOutcome::NotSaved);
+
+    auto missing = h.sink.Get("/api/v1/viz/host/no-such-host/topology");
+    REQUIRE(missing);
+    CHECK(missing->status == 404);
+
+    auto bad_cap = h.sink.Get("/api/v1/viz/fleet/topology?machines_max=0");
+    REQUIRE(bad_cap);
+    CHECK(bad_cap->status == 400);
+
+    h.kill_switch.store(true);
+    auto disabled = h.sink.Get("/api/v1/viz/fleet/topology");
+    REQUIRE(disabled);
+    CHECK(disabled->status == 503);
+    CHECK(json::parse(disabled->body)["error"]["message"].get<std::string>().find("disabled") !=
+          std::string::npos);
+    for (const char* needle : kSeedNeedles) {
+        CHECK(missing->body.find(needle) == std::string::npos);
+        CHECK(bad_cap->body.find(needle) == std::string::npos);
+        CHECK(disabled->body.find(needle) == std::string::npos);
+    }
 }
