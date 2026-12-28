@@ -5788,9 +5788,9 @@ static const ToolDef kTools[] = {
      "link; undo it with clear_account_person; read list_account_persons first (a SCIM-linked "
      "identity's person is shown there as scim:<scim_id>, and that value is a valid person_id, so a "
      "local account can be tied to a linked identity; set only on the local account, that tie "
-     "lapses without an account_person.* audit row when the identity provider re-provisions the "
-     "user under a new SCIM id, so set the same person_id (the identity's scim:<scim_id> serves) "
-     "on both accounts. A hand-set person belongs to one principal name: an identity the provider "
+     "lapses without an account_person.* audit row once a sign-in records a new SCIM id on the "
+     "identity's link (after the identity provider re-provisions the user), so set the same "
+     "person_id (the identity's scim:<scim_id> serves) on both accounts. A hand-set person belongs to one principal name: an identity the provider "
      "signs in under a new name (a new OIDC subject or issuer, or a new SAML NameID or entity ID) must be "
      "mapped again unless its SCIM link gives it that id). principal: a local username (1..64 characters "
      "of letters, digits and . _ -) or the exact lower-case oidc: or saml: principal id, at most 255 "
@@ -12515,9 +12515,13 @@ McpServer::HandlerFn McpServer::build_handler(
                                 tool_name == "set_account_person"
                                     ? std::string(yuzu::server::AccountPersonStore::kSetAction)
                                     : std::string(yuzu::server::AccountPersonStore::kClearAction);
-                            (void)audit_fn(req, verb, "denied", "AccountPerson", "account",
-                                           decision.audit_reason +
-                                               " (before the approval ticket)");
+                            // One server-minted id ties the refusal to its audit row (A4), and
+                            // the persist result reaches the envelope as audit_persisted:false.
+                            const std::string cid = yuzu::server::detail::make_correlation_id();
+                            const bool audit_ok = yuzu::server::detail::try_persist_audit(
+                                audit_fn, req, verb, "denied", "AccountPerson", "account",
+                                decision.audit_reason +
+                                    " (before the approval ticket) correlation_id=" + cid);
                             if (decision.outcome == rs_pre::AdminDecision::Outcome::kUnavailable) {
                                 spdlog::warn("{}: {} (user={})", tool_name, decision.audit_reason,
                                              session->username);
@@ -12525,14 +12529,16 @@ McpServer::HandlerFn McpServer::build_handler(
                                     a4_error(kInternalError, decision.message,
                                              "retry shortly; no approval ticket was created or "
                                              "consumed",
-                                             /*retry_after_ms=*/mcp::kMcpStoreFaultRetryMs),
+                                             /*retry_after_ms=*/mcp::kMcpStoreFaultRetryMs, cid,
+                                             audit_ok),
                                     "application/json");
                             } else {
                                 res.set_content(
                                     a4_error(kPermissionDenied, decision.message,
                                              "only a durable Administrator may change the "
                                              "account-to-person mapping; no approval ticket was "
-                                             "created or consumed"),
+                                             "created or consumed",
+                                             -1, cid, audit_ok),
                                     "application/json"); // retry-hint-exempt: permission denial
                             }
                             return;
@@ -16005,8 +16011,10 @@ McpServer::HandlerFn McpServer::build_handler(
                 const auto decision = rs::decide_admin(*session, auth_db, rbac_store,
                                                        RbacAdminSurface::kMcp, /*is_write=*/true);
                 if (decision.outcome != rs::AdminDecision::Outcome::kAdmin) {
-                    (void)audit_fn(req, verb, "denied", "AccountPerson", "account",
-                                   decision.audit_reason);
+                    const std::string cid = yuzu::server::detail::make_correlation_id();
+                    const bool audit_ok = yuzu::server::detail::try_persist_audit(
+                        audit_fn, req, verb, "denied", "AccountPerson", "account",
+                        decision.audit_reason + " correlation_id=" + cid);
                     if (decision.outcome == rs::AdminDecision::Outcome::kUnavailable) {
                         spdlog::warn("{}: {} (user={})", tool_name, decision.audit_reason,
                                      session->username);
@@ -16016,10 +16024,11 @@ McpServer::HandlerFn McpServer::build_handler(
                             a4_error(kInternalError, decision.message,
                                      "retry shortly; at the supervised tier the approval ticket "
                                      "was already used, so the retry needs a new approval",
-                                     /*retry_after_ms=*/mcp::kMcpStoreFaultRetryMs),
+                                     /*retry_after_ms=*/mcp::kMcpStoreFaultRetryMs, cid, audit_ok),
                             "application/json");
                     } else {
-                        res.set_content(a4_error(kPermissionDenied, decision.message),
+                        res.set_content(a4_error(kPermissionDenied, decision.message, {}, -1, cid,
+                                                 audit_ok),
                                         "application/json"); // retry-hint-exempt: permission denial
                     }
                     return;

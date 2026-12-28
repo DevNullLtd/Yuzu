@@ -507,6 +507,26 @@ TEST_CASE("account person MCP twins: a non-administrator is refused every tool b
                                                 std::string::npos);
             CHECK(denied_row);
         }
+        // The refusal's correlation id is the one in its audit row (A4), and a persisted row
+        // adds no audit_persisted key (adversarial review CODEX-R2-01).
+        const std::string cid = set["error"]["data"]["correlation_id"].get<std::string>();
+        REQUIRE_FALSE(cid.empty());
+        CHECK_FALSE(set["error"]["data"].contains("audit_persisted"));
+        bool cid_row = false;
+        for (const auto& row : fx.h.audit_log)
+            cid_row = cid_row || (row.action == AccountPersonStore::kSetAction &&
+                                  row.result == "denied" &&
+                                  row.detail.find("correlation_id=" + cid) != std::string::npos);
+        CHECK(cid_row);
+        // A denied row that does not persist is reported on the refusal.
+        fx.h.audit_fail_result = "denied";
+        const auto dropped = mcp_body(fx.h.mcp_call_tool(
+            "set_account_person", json{{"principal", "alice"}, {"person_id", "p-bob"}}));
+        INFO(dropped.dump());
+        REQUIRE(dropped.contains("error"));
+        CHECK(dropped["error"]["code"] == mcp::kPermissionDenied);
+        CHECK(dropped["error"]["data"]["audit_persisted"] == false);
+        fx.h.audit_fail_result.clear();
     }
     SECTION("an administrator with no MCP tier") {
         Fx fx;
