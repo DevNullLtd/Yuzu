@@ -15,7 +15,7 @@ scope: >-
 builds-on: >-
   ADR-3008 (bounded OS calls in agent-core)
 related: ["3008-bounded-os-calls-in-agent-core", "3009-cap-sys-ptrace-on-the-packaged-linux-agent"]
-context-refs: ["agents/core/include/yuzu/agent/open_descriptor_read.hpp", "agents/core/src/open_descriptor_read.cpp", "agents/shared/open_descriptors.hpp", "agents/shared/proc_net_sockets.hpp", "tests/test_open_descriptors_lexical.py", "tests/unit/test_open_descriptors_linux.cpp", "tests/unit/test_open_descriptors_macos.cpp", "tests/unit/test_open_descriptor_read.cpp", "agents/core/src/open_descriptor_read_win.cpp", "agents/core/src/open_descriptor_probe_lane.hpp", "agents/shared/open_descriptors_win.hpp", "tests/unit/test_open_descriptors_win.cpp", "tests/unit/test_open_descriptor_probe_lane.cpp", "agents/core/include/yuzu/agent/open_descriptor_hash.hpp", "agents/core/src/open_descriptor_hash.cpp", "agents/core/src/open_descriptor_reopen_win.hpp", "agents/shared/open_descriptors_hash.hpp", "tests/unit/test_open_descriptor_hash.cpp", "tests/unit/test_open_descriptors_hash.cpp"]
+context-refs: ["agents/core/include/yuzu/agent/open_descriptor_read.hpp", "agents/core/src/open_descriptor_read.cpp", "agents/shared/open_descriptors.hpp", "agents/shared/proc_net_sockets.hpp", "tests/test_open_descriptors_lexical.py", "tests/unit/test_open_descriptors_linux.cpp", "tests/unit/test_open_descriptors_macos.cpp", "tests/unit/test_open_descriptor_read.cpp", "agents/core/src/open_descriptor_read_win.cpp", "agents/core/src/open_descriptor_probe_lane.hpp", "agents/shared/open_descriptors_win.hpp", "tests/unit/test_open_descriptors_win.cpp", "tests/unit/test_open_descriptor_probe_lane.cpp", "agents/core/include/yuzu/agent/open_descriptor_hash.hpp", "agents/core/src/open_descriptor_hash.cpp", "agents/core/src/open_descriptor_reopen_win.hpp", "agents/shared/open_descriptors_hash.hpp", "tests/unit/test_open_descriptor_hash.cpp", "tests/unit/test_open_descriptors_hash.cpp", "agents/plugins/processes/src/processes_plugin.cpp", "agents/shared/win_tcp_state.hpp"]
 ---
 
 # ADR-3012: the open descriptors of a process
@@ -27,8 +27,10 @@ them. A later action that answers "which process holds this file" or "which proc
 port" needs each descriptor's number, kind, name and, for a socket, its endpoints, for one process or
 for every process, in one bounded call. This decision is that primitive for Linux, macOS and Windows.
 
-No plugin action calls the reader or the hash of D1 and no instruction row exists for either. Which securable guards a
-listing of file names and socket endpoints belongs to the change that adds the action.
+The first caller of the reader and the hash of D1 is the `processes` plugin's `open_files` action
+(`agents/plugins/processes/src/processes_plugin.cpp`), the only file the lexical gate allows to name either. That
+change decides which securable guards a listing of file names and socket endpoints: `Inventory`, the securable of
+the plugin's other process listings, with no execute gate.
 
 ## Decision
 
@@ -173,6 +175,22 @@ between.
   one a concurrent change to a table hid from that read all read the same, and none of them is
   proof that the socket is not an IP socket.
 - **UNIX-domain sockets** carry no path and no peer.
+
+  **Decision, 2026-12-22: the limit stays.** A UNIX-domain socket reads `not_in_tables` with no path and no peer, and
+  the socket family is still not proved by the reader. Two ways to lift it were weighed and not taken:
+  - *Read `/proc/net/unix`.* The table is one text row per UNIX-domain socket on the host, in the agent's own
+    mount namespace, with no row count to bound it by and no way to tell a complete read from a cut one. Its
+    path column is untrusted text (it may hold any byte but NUL, including newlines and `|`), and its cut
+    would have to read as partial in every consumer. That is the unbounded text read the four IP tables are
+    kept clear of.
+  - *Ask the kernel through a netlink socket diagnostic (`sock_diag`).* It names the family and the path of one
+    socket by inode, but it is a new socket the agent opens, a dump whose size the kernel chooses, and a
+    syscall surface no other part of this primitive uses. It adds a second way to learn a socket's
+    identity beside the descriptor the reader already holds.
+
+  What would reopen it: a consumer that needs the path to answer its question (the planned `unix_sockets`
+  plugin, #972, is the one named), together with a fixed-size, kernel-bounded read that reports its own
+  completeness. Until then a UNIX-domain socket is a socket row with no endpoint.
 - **Cached attributes.** `statx` is asked with `AT_STATX_DONT_SYNC`, which asks for cached
   attributes where the filesystem has them. On a network filesystem the link count can be stale, so
   `link_state` can be wrong or `unknown`. The flag is not credited with preventing a stalled call.
@@ -332,6 +350,12 @@ that is not a list makes the listing `failed`.
 | Socket endpoints | joined by inode to the agent's own `/proc/<pid>/net/{tcp,tcp6,udp,udp6}` | taken from the same libproc answer as the socket id | per process, in `pid_endpoints`, for the processes whose rows are returned; a row is `pid_only`, `not_in_tables` or `unavailable` |
 | UNIX-domain sockets | `not_in_tables`, no path | `not_ip`, no path | a socket row in no owner-pid table: `pid_only` when its process has other endpoints, else `not_in_tables` |
 
+On Windows the state name of a TCP endpoint comes from `agents/shared/win_tcp_state.hpp`
+(`win_tcp_state_name`), the one table of the names `CLOSED`, `LISTEN`, `SYN_SENT`, `SYN_RECV`, `ESTABLISHED`,
+`FIN_WAIT1`, `FIN_WAIT2`, `CLOSE_WAIT`, `CLOSING`, `LAST_ACK`, `TIME_WAIT` and `DELETE_TCB` that the `netstat` and `echo`
+plugins read as well, so a consumer of the listing, the `processes` plugin's `open_files` action among them,
+shows one spelling of a state wherever it comes from.
+
 The Windows kind comes from the device type and the standard information, never from the name: a socket
 is the named-pipe device type whose standard query answers "not implemented", and a disk object that
 refuses that query is a volume or raw disk (`device`). What the two cannot separate is `other`. The
@@ -376,8 +400,10 @@ The hash (`hash_open_descriptor`) adds no grant on any OS and asks of another pr
   `FILE_READ_DATA`, `FILE_READ_ATTRIBUTES` and `SYNCHRONIZE` with full sharing, is asked by a second `ReOpenFile` made from the agent's own
   attribute handle, in agent-core's held-file hash body, and the hash is made from that handle only. A request
   that carries the file index the listing gave is compared with the file index of the agent's own attribute
-  handle (`GetFileInformationByHandle`) before the data reopen: another file is `descriptor_reused`, and 0 is not
-  checked. Nothing is
+  handle (`GetFileInformationByHandle`) before the data reopen: another file is `descriptor_reused`, and a request that
+  carries 0 as the file index or as the volume serial is refused as `descriptor_reused`. That refusal is made on
+  the agent's own handle, so what the reopen answers comes first: ADR-3008 lists those exceptions with the
+  refusals made before the first byte is read. Nothing is
   opened by id or by path: `OpenFileById` would open the main stream when the handle names a named one. A file
   the owner opened with `FILE_SHARE_NONE` refuses the data reopen with `ERROR_SHARING_VIOLATION`, and the answer is
   `sharing_violation`. Measured 2026-12-18 on one Windows host (OS build 26300, NTFS, an elevated administrator

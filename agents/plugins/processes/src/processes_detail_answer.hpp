@@ -9,8 +9,10 @@
  */
 #pragma once
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -27,6 +29,62 @@
 #include "processes_detail_rows.hpp"
 
 namespace yuzu::processes {
+
+/// What one lookup of a listed process's image answered: its path, or that it has none. Neither
+/// when the image could not be read or the pid belongs to a different process than the one listed.
+struct ImageFact {
+    std::string path;
+    bool no_image{false};
+};
+
+/// What is known of a listed process's whole name beyond the kept one: the image's file name, or
+/// that the process has no image. Neither is nothing.
+struct NameFact {
+    std::optional<std::string> uncut;
+    bool no_image{false};
+};
+
+/// `image` kept only when the pid still names the process that was listed: `now` is a read of that pid after
+/// the image was resolved, and its start token must equal the one the row was read with. A read that did not
+/// answer, a row with no token, or another token is no answer (an empty fact), never a verdict on the listed
+/// process.
+[[nodiscard]] inline ImageFact image_of_listed_process(ImageFact image,
+                                                       std::optional<std::uint64_t> listed_token,
+                                                       const yuzu::shared::ProcessDetailList& now,
+                                                       std::uint32_t pid) {
+    if (!listed_token)
+        return {};
+    for (const yuzu::shared::ProcessDetail& row : now.rows)
+        if (row.pid == pid)
+            return row.start_token && *row.start_token == *listed_token ? std::move(image) : ImageFact{};
+    return {};
+}
+
+/// The image behind one macOS `detail` row: the image path first, then a read of that pid that checks the start
+/// token (image_of_listed_process). Each read is given what is left of `deadline`, sampled straight before it, and a
+/// read with nothing left is not made. `now()` is the clock; `read_path(left)` and `read_list(left)` return nullopt
+/// when their read did not complete.
+template <typename Now, typename ReadPath, typename ReadList>
+[[nodiscard]] ImageFact macos_row_image(std::uint32_t pid, std::optional<std::uint64_t> listed_token,
+                                        std::chrono::steady_clock::time_point deadline, Now&& now,
+                                        ReadPath&& read_path, ReadList&& read_list) {
+    const auto left = [&deadline, &now] {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now());
+    };
+    const std::chrono::milliseconds for_path = left();
+    if (for_path <= std::chrono::milliseconds::zero())
+        return {};
+    std::optional<std::string> path = read_path(for_path);
+    if (!path)
+        return {};
+    const std::chrono::milliseconds for_list = left();
+    if (for_list <= std::chrono::milliseconds::zero())
+        return {};
+    const std::optional<yuzu::shared::ProcessDetailList> list = read_list(for_list);
+    if (!list)
+        return {};
+    return image_of_listed_process({std::move(*path), false}, listed_token, *list, pid);
+}
 
 namespace detail {
 
@@ -49,14 +107,23 @@ inline unsigned field_causes_of(yuzu::shared::ProcessDetail row) {
     return out;
 }
 
-/// What the filters see of a row, the owner's id and name left out.
+inline const NameFact& fact_at(const std::vector<NameFact>& facts, std::size_t row) {
+    static const NameFact none;
+    return row < facts.size() ? facts[row] : none;
+}
+
+/// What the filters see of a row, the owner's id and name left out. `fact` is what is known of its
+/// whole name; the subject views its string.
 inline Subject subject_of(const yuzu::shared::ProcessDetail& row, std::int64_t now_unix_ms,
-                          NameSource name_source) {
+                          NameSource name_source, const NameFact& fact) {
     Subject out;
     out.pid = row.pid;
     if (!is_unidentified(row)) {
         out.name = row.name;
         out.name_may_be_cut = may_be_cut(row.name, name_source);
+        out.no_image = fact.no_image;
+        if (fact.uncut)
+            out.uncut_name = *fact.uncut;
     }
     // A start later than now is a clock that stepped: the row shows age 0, which is no age to
     // filter on.
@@ -67,18 +134,46 @@ inline Subject subject_of(const yuzu::shared::ProcessDetail& row, std::int64_t n
 
 } // namespace detail
 
+/// One fact per listing row, in listing order. A row is asked about only with a name filter set,
+/// when it is identified, its kept name may be cut and does not hold the text: `lookup(pid,
+/// start_token)` answers an ImageFact, and `start_token` is the one the row was read with.
+template <typename Lookup>
+[[nodiscard]] std::vector<NameFact>
+resolve_name_facts(const yuzu::shared::ProcessDetailList& listing, const Filters& filters,
+                   NameSource name_source, const Lookup& lookup) {
+    std::vector<NameFact> out(listing.rows.size());
+    if (!filters.name)
+        return out;
+    for (std::size_t i = 0; i < listing.rows.size(); ++i) {
+        const yuzu::shared::ProcessDetail& row = listing.rows[i];
+        if (detail::is_unidentified(row) || !may_be_cut(row.name, name_source) ||
+            ascii_lower(row.name).find(*filters.name) != std::string::npos)
+            continue;
+        const std::optional<std::uint64_t> token =
+            row.start_token ? std::optional<std::uint64_t>{*row.start_token} : std::nullopt;
+        const ImageFact image = lookup(row.pid, token);
+        out[i].no_image = image.no_image;
+        if (!image.no_image)
+            out[i].uncut = uncut_from_image(row.name, image.path);
+    }
+    return out;
+}
+
 /// The owner ids to look up names for: the distinct ids of the rows that pass every filter but
-/// `user`, in listing order.
+/// `user`, in listing order. `facts` is resolve_name_facts of the same listing and filters.
 [[nodiscard]] inline std::vector<std::string>
 owner_ids_to_look_up(const yuzu::shared::ProcessDetailList& listing, Filters filters,
-                     std::int64_t now_unix_ms, NameRule rule = kHostNameRule,
-                     NameSource name_source = kHostDetailNames) {
+                     const std::vector<NameFact>& facts, std::int64_t now_unix_ms,
+                     NameRule rule = kHostNameRule, NameSource name_source = kHostDetailNames,
+                     NameEqual equal = ascii_name_equal) {
     filters.user.reset();
+    filters.user_id.reset();
     std::vector<std::string> out;
     std::unordered_set<std::string> seen;
-    for (const yuzu::shared::ProcessDetail& row : listing.rows) {
-        if (matches(filters, detail::subject_of(row, now_unix_ms, name_source), rule) !=
-            FilterVerdict::yes)
+    for (std::size_t i = 0; i < listing.rows.size(); ++i) {
+        const yuzu::shared::ProcessDetail& row = listing.rows[i];
+        if (matches(filters, detail::subject_of(row, now_unix_ms, name_source, detail::fact_at(facts, i)),
+                    rule) != FilterVerdict::yes)
             continue;
         const yuzu::shared::Field<std::string> id = owner_id_of(row, rule);
         if (id && seen.insert(*id).second)
@@ -96,7 +191,8 @@ struct DetailAnswer {
     std::string provenance;
 };
 
-/// `ids` are what `names` was asked for, in order; with no ids no name read was made and
+/// `facts` is resolve_name_facts of the same listing and filters. `ids` are what `names` was asked
+/// for, in order; with no ids no name read was made and
 /// `names_status` is not looked at. Process rows stop at the first one that does not fit
 /// `max_bytes` less the summary's reserve (kDetailMaxBytes is what the action passes).
 [[nodiscard]] inline DetailAnswer
@@ -104,8 +200,10 @@ build_detail_answer(yuzu::agent::BoundedStatus listing_status,
                     const yuzu::shared::ProcessDetailList& listing,
                     const std::vector<std::string>& ids, yuzu::agent::BoundedStatus names_status,
                     const yuzu::shared::AccountNameList& names, const Filters& filters,
-                    std::int64_t now_unix_ms, std::size_t max_bytes,
-                    NameRule rule = kHostNameRule, NameSource name_source = kHostDetailNames) {
+                    const std::vector<NameFact>& facts, std::int64_t now_unix_ms,
+                    std::size_t max_bytes,
+                    NameRule rule = kHostNameRule, NameSource name_source = kHostDetailNames,
+                    NameEqual equal = ascii_name_equal) {
     using yuzu::agent::BoundedStatus;
     using yuzu::shared::AccountNameCause;
     DetailAnswer out;
@@ -134,9 +232,11 @@ build_detail_answer(yuzu::agent::BoundedStatus listing_status,
     yuzu::shared::RowByteBudget budget;
     budget.max_bytes = max_bytes > kSummaryReserveBytes ? max_bytes - kSummaryReserveBytes : 0;
 
-    for (const yuzu::shared::ProcessDetail& row : listing.rows) {
+    for (std::size_t row_index = 0; row_index < listing.rows.size(); ++row_index) {
+        const yuzu::shared::ProcessDetail& row = listing.rows[row_index];
         const yuzu::shared::Field<std::string> id = owner_id_of(row, rule);
-        Subject subject = detail::subject_of(row, now_unix_ms, name_source);
+        Subject subject = detail::subject_of(row, now_unix_ms, name_source,
+                                             detail::fact_at(facts, row_index));
         OwnerName owner;
         bool name_failed = false, past_cap = false;
         if (id) {
@@ -161,7 +261,7 @@ build_detail_answer(yuzu::agent::BoundedStatus listing_status,
         if (owner.status == "ok")
             subject.owner_name = owner.name;
 
-        const FilterVerdict verdict = matches(filters, subject, rule);
+        const FilterVerdict verdict = matches(filters, subject, rule, equal);
         if (verdict == FilterVerdict::no)
             continue;
         if (name_failed) {

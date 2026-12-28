@@ -251,6 +251,8 @@ designed here.
 
 ## Reproducing
 
+The probe client now waits 15 ms between probe sends (added with the #9696 chaos scenarios, so the REST limiter of 100 requests per second does not answer 429), which spreads a 100-agent probe over about 1.5 s; the timings recorded in this document were measured without it. The chaos scenarios have their own record, [ws9696-chaos-remaining.md](ws9696-chaos-remaining.md).
+
 `scripts/ha/ha-gateway-two-replica-probe.sh up --tag <image-tag> --agents N`, then `scenario NOFAULT` or
 `scenario F3-2r --victim gateway-N`, then `down`. Build the three `yuzu-spike-{server,gateway,agent}` images
 from the commit under test with `Dockerfile.server`, `Dockerfile.gateway` and `Dockerfile.agent`. Also needed:
