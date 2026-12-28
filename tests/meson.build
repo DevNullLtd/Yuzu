@@ -5929,6 +5929,16 @@ test('open descriptor reader lexical gate',
   timeout: 120,
 )
 
+# The mapped-file units (agent core) name what a process has mapped and read no memory of it: the one
+# libproc flavour, the one Windows process right, one checked open per hash leg, pure headers with no
+# OS call and no plugin naming a seam are pinned in source text. Carries its own mutation self-test.
+test('mapped files lexical gate',
+  _python3_test,
+  args: [files('test_mapped_files_lexical.py')],
+  suite: 'agent',
+  timeout: 120,
+)
+
 # #8985: the Spark mechanism test-control exports (`*_for_test` in spark_mechanism.hpp) are
 # YUZU_EXPORT; no production file may name one except the three that define them. Lexical; carries
 # its own mutation self-test.
