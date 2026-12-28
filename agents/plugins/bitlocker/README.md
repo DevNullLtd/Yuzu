@@ -14,7 +14,7 @@
 
 ## How it works
 
-The plugin has one action, `state`, which branches to a different acquisition path per OS behind `#ifdef` and always emits an honest "nothing found" row rather than silence. On Windows it queries `Win32_EncryptableVolume` in-process over WMI for every BitLocker-encryptable volume, then makes two further in-process WMI method calls per volume — `GetConversionStatus` and `GetEncryptionMethod`; either call failing degrades only that one field to `Unknown` rather than aborting the scan. On Linux it enumerates raw `crypto_LUKS` superblocks via libblkid and separately reads `/sys/class/block/dm-*/dm/uuid` to learn which of those devices are currently open (mapped) — no subprocess either way. On macOS it runs `fdesetup status` for a global on/off signal and `diskutil apfs list` for per-volume detail, both as direct argv through the bounded subprocess runner with a 20-second deadline, then parses the diskutil transcript with a pure text parser. It is deliberately not an encrypt/decrypt/enable action — every leg is a pure status read — and it never fabricates a value it can't verify: an unreadable field reports `unknown`/`Unknown` rather than a guess.
+The plugin has one action, `state`, which answers in the row schema of the daily-sync `protection` source (ADR-0016): one `status|state|<level>|<reasons>` row first, then one `encryption|<volume>|<state>|<method>` row per volume. It branches to a different acquisition path per OS behind `#ifdef`. On Windows it queries `Win32_EncryptableVolume` in-process over WMI for every BitLocker-encryptable volume, then makes two further in-process WMI method calls per volume, `GetConversionStatus` and `GetEncryptionMethod`; either call failing degrades only that one field (`unknown` state, `-` method) rather than aborting the scan. On Linux it first tries a read-only open of every block device the kernel lists in `/sys/class/block`, because a host that refuses the caller those devices cannot be probed, then enumerates raw `crypto_LUKS` superblocks via libblkid; no subprocess. On macOS it runs `fdesetup status` for the machine-wide FileVault verdict, judged by its exact lines, and `diskutil apfs list` for one row per APFS volume, both as direct argv through the bounded subprocess runner with a 20-second deadline; a tool that is cut short ends the read and the second tool is not run. It is deliberately not an encrypt, decrypt or enable action: every leg is a pure status read, and it never fabricates a value it cannot verify.
 
 ```mermaid
 flowchart LR
@@ -22,8 +22,8 @@ flowchart LR
   SRV -- gRPC mTLS --> HOST[Agent plugin host] --> EX[bitlocker.execute]
   EX --> WIN[Windows leg<br/>Win32_EncryptableVolume WMI +<br/>GetConversionStatus / GetEncryptionMethod]
   EX --> MAC[macOS leg<br/>fdesetup status + diskutil apfs list]
-  EX --> LIN[Linux leg<br/>libblkid crypto_LUKS +<br/>/sys/class/block/dm-*]
-  WIN & MAC & LIN --> ROWS[rows + typed result status] --> RS[(ResponseStore)] --> API[REST /api/responses]
+  EX --> LIN[Linux leg<br/>read-only open of /dev nodes +<br/>libblkid crypto_LUKS]
+  WIN & MAC & LIN --> ROWS[status row + encryption rows + typed result status] --> RS[(ResponseStore)] --> API[REST /api/responses]
 ```
 
 ## OS capability
@@ -38,11 +38,11 @@ flowchart LR
 
 | OS | Runs as | Extra grant needed | Measured | If the read is refused |
 |---|---|---|---|---|
-| Windows | LocalSystem today (#1442; intended target is the virtual service account `NT SERVICE\YuzuAgent`) | The WMI namespace `root\CIMV2\Security\MicrosoftVolumeEncryption` is admin-only per Microsoft's docs (`bitlocker_plugin.cpp:97-99`); `docs/agent-privilege-model.md` names the `Administrators` group at both its rows for `bitlocker.state` (lines 99 and 122), matching that ACL — see Caveat 4 | 2026-09-07, bare-metal, `SYSTEM` (`docs/samples/windows.txt:1`) | typed sentinel row `error\|permission_denied: administrator privilege required to read BitLocker status` (`bitlocker_plugin.cpp:114-115`); `execute()` returns 1 |
-| macOS | root — the shipped LaunchDaemon has no `UserName` key (`docs/agent-privilege-model.md:15`) | none observed in this plugin's code — both `fdesetup` and `diskutil` calls are unprivileged reads | 2026-09-07, bare-metal, euid 501 (jsmith) — unprivileged (`docs/samples/macos.txt:1`) | no distinct denial path: a timed-out or failed tool call still returns whatever text it produced, logged via `spdlog::warn` (`bitlocker_plugin.cpp:78-83`); the parser reports `filevault\|unknown\|<diagnostic>` rather than a typed permission error |
-| Linux | `yuzu`, an unprivileged system account by design (`docs/agent-privilege-model.md:47-52`); the sample below was captured as root in a container, not the account's real identity | none — libblkid `TYPE` probing and `/sys/class/block/dm-*/dm/uuid` reads need no elevated capability (not listed in either `agent-privilege-model.md` table) | 2026-09-06, container, `euid 0` (`docs/samples/linux.txt:1`) — captured privileged, not representative of the production account | no distinct denial path: a `blkid_get_cache` failure or unreadable `/sys` entry silently yields fewer devices/mappings (`bitlocker_plugin.cpp:187-189, 253-256`), surfacing as `volume\|none\|no_encrypted_volumes` if nothing is found |
+| Windows | LocalSystem today (#1442; intended target is the virtual service account `NT SERVICE\YuzuAgent`) | The WMI namespace `root\CIMV2\Security\MicrosoftVolumeEncryption` is admin-only per Microsoft's docs; `docs/agent-privilege-model.md` names the `Administrators` group at its rows for `bitlocker.state`, matching that ACL | Sample output below (capture stamp) | typed `PERMISSION_DENIED` with provenance `bitlocker:access_denied`, a `status\|state\|constrained\|bitlocker:access_denied` row and no encryption row; `execute()` returns 0 |
+| macOS | root: the shipped LaunchDaemon has no `UserName` key (`docs/agent-privilege-model.md`) | none in this plugin's code: `fdesetup status` and `diskutil apfs list` are reads | Sample output below (capture stamp) | no distinct denial path: the answer carries the volumes `diskutil` lists for the calling account, and a listing that yields none is constrained (`diskutil:no_volumes_parsed`); a run as a non-root account reads only what that account may list |
+| Linux | `yuzu`, an unprivileged system account by design (`docs/agent-privilege-model.md`) | read access to the block devices: their nodes are normally readable by root and the `disk` group only | Sample output below (capture stamp) | a read-only open of a listed block device refused with `EACCES` or `EPERM` is typed `PERMISSION_DENIED` with provenance `bitlocker:block_devices_unreadable`, because a probe that found no LUKS device there has not shown there is none; the open reads nothing |
 
-Binaries/subprocesses: macOS only — `/usr/bin/fdesetup status` and `/usr/bin/diskutil apfs list`, both invoked as direct argv through the bounded subprocess runner (`run_bounded_subprocess`) with a 20-second deadline (`bitlocker_plugin.cpp:68-77, 299, 317`). Windows and Linux use no subprocess at all — in-process WMI/COM and libblkid/`/sys` reads only. No network access on any OS.
+Binaries/subprocesses: macOS only, `/usr/bin/fdesetup status` and `/usr/sbin/diskutil apfs list`, both invoked as direct argv through the bounded subprocess runner (`run_bounded_subprocess`) with a 20-second deadline (`bitlocker_macos_leg.hpp`). Windows and Linux use no subprocess at all: in-process WMI/COM, libblkid and `open(2)` only. No network access on any OS.
 
 ## Data contract
 
@@ -54,7 +54,13 @@ The action takes no parameters.
 
 ### Outputs
 
-Rows are pipe-delimited, but the row shape is genuinely different per OS, not one schema with blanks. Windows emits `volume|<drive>|<conversion>|<pct>|<method>|<protection>` — six fields, one row per encryptable volume (`bitlocker_windows_wmi.hpp` `format_volume_row`). Linux emits `volume|<device>|crypto_LUKS|<active|inactive>` — four fields, one row per LUKS superblock (`bitlocker_linux_parsers.hpp` `format_volume_row`). macOS emits a single global `filevault|enabled` / `filevault|disabled` / `filevault|unknown|<diagnostic>` row, followed by zero or more `volume|<label>|<type>|<encrypted|not_encrypted|unknown>` rows, one per APFS volume `diskutil` reported (`bitlocker_plugin.cpp:300-333`). The YAML's five declared `result.columns` (`volume`, `conversion_status`, `percentage_encrypted`, `encryption_method`, `protection_status`) match the Windows row's five post-prefix fields exactly; Linux and macOS populate only the `volume` identifier field from that set — their other fields carry a type/role/state string, not a BitLocker-shaped value, so this table's `Platforms` column is genuinely narrow rather than a stylistic omission. A host that finds nothing still emits one row (`volume|none|no_encryptable_volumes` on Windows, `volume|none|no_encrypted_volumes` on Linux) rather than zero rows, so an empty result is never misread as "the query didn't run".
+Every OS answers the same shape, the AM-12 row schema (`agents/shared/protection_row_schema.hpp`): `status|state|<supported|constrained>|<reasons or ->` first, then `encryption|<volume>|<state>|<method>`, one row per volume.
+
+- **volume**: the drive letter on Windows (`C:`), or the brace-less volume GUID for a volume without a letter; the block-device name on Linux (`sda3`, `dm-0`); the APFS disk id on macOS (`disk3s5`). A volume whose identifier the schema refuses (a path, a label) gets no row and constrains the answer (`bitlocker:volume_id_unreadable`).
+- **state**: `encrypted`, `suspended`, `encrypting`, `decrypting`, `not_encrypted` or `unknown`. Windows maps the conversion status and protection status together: a fully encrypted volume with protection on is `encrypted`, with protection off `suspended`; a failed call is `unknown`. Every LUKS device on Linux is `encrypted`. macOS reads each volume's `FileVault:` line (`unknown` when it has none) and skips the Preboot, Recovery and VM volumes, which read `FileVault: No` on an encrypted Mac.
+- **method**: one lower-case token from `GetEncryptionMethod` on Windows (`xts_aes_128`, `aes_256`, `hardware`), `-` when the call failed or names none, and always `-` on Linux and macOS.
+
+The schema carries no percentage encrypted, recovery protector, TPM or LUKS detail, so none is reported. A host with no encryptable volume answers a supported status row and no encryption row. No `error|`, `volume|` or `filevault|` line is written; the detail of a failure goes to the agent log and never into the answer.
 
 <!-- BEGIN GENERATED: plugin-doc-gen outputs -->
 **`security.encryption.state` — `volume|conversion_status|percentage_encrypted|encryption_method|protection_status`**
@@ -72,21 +78,31 @@ Rows are pipe-delimited, but the row shape is genuinely different per OS, not on
 
 | Status | Completeness | Provenance | When |
 |---|---|---|---|
-| `OK` | PARTIAL | `bitlocker:volume_enumeration_truncated` | Windows only — the shared bounded-WMI-query row cap truncated the encryptable-volume list (`bitlocker_plugin.cpp:136-137`) |
-| `UNAVAILABLE` | `PARTIAL` | `subprocess_runner:spawn_error` | macOS only — the `fdesetup` or `diskutil` child could not be spawned at all |
-| `CONSTRAINED` | `PARTIAL` | `subprocess_runner:deadline` | macOS only — the runner's 20s deadline elapsed and the still-running tool was killed |
-| `CONSTRAINED` | `PARTIAL` | `subprocess_runner:cancelled` | macOS only — the run was cancelled before it finished |
-| `CONSTRAINED` | `PARTIAL` | `subprocess_runner:signaled` | macOS only — the tool was killed by a signal rather than exiting cleanly |
-| `OK` | `PARTIAL` | `subprocess_runner:line_limit` | macOS only — the runner deliberately capped output at its line limit and killed a still-producing child |
+| `OK` | `FULL` | none | the read completed and every volume is reported (zero volumes included) |
+| `CONSTRAINED` | `PARTIAL` | `bitlocker:volume_enumeration_truncated` | Windows: the shared bounded-WMI-query row cap truncated the encryptable-volume list |
+| `CONSTRAINED` | `PARTIAL` | `bitlocker:volume_id_unreadable` | a volume has an identifier the schema refuses, so it has no row |
+| `CONSTRAINED` | `PARTIAL` | `bitlocker:volume_rows_capped` | more volumes than the schema's 64-row cap; the rest are not reported |
+| `PERMISSION_DENIED` | `PARTIAL` | `bitlocker:access_denied` | Windows: the WMI namespace refused the caller |
+| `UNAVAILABLE` | `PARTIAL` | `bitlocker:wmi_query_failed` | Windows: the volume query failed for another reason |
+| `PERMISSION_DENIED` | `PARTIAL` | `bitlocker:block_devices_unreadable` | Linux: the OS refused a read-only open of a block device |
+| `CONSTRAINED` | `PARTIAL` | `bitlocker:blkid_unavailable` | Linux: libblkid could not be set up |
+| `CONSTRAINED` | `PARTIAL` | `filevault:change_in_progress` | macOS: `fdesetup status` reports a pending restart or an encryption or decryption in progress; the volumes are still read |
+| `CONSTRAINED` | `PARTIAL` | `filevault:status_unreadable` | macOS: `fdesetup status` printed an error or a line this plugin does not know; the volumes are still read |
+| `CONSTRAINED` | `PARTIAL` | `diskutil:no_volumes_parsed` or `diskutil:output_truncated` | macOS: the `diskutil` listing held no volume, or was cut off |
+| `UNAVAILABLE` | `PARTIAL` | `subprocess_runner:spawn_error` | macOS: a tool could not be spawned at all |
+| `CONSTRAINED` | `PARTIAL` | `subprocess_runner:deadline` | macOS: the 20-second deadline elapsed and the still-running tool was killed |
+| `CONSTRAINED` | `PARTIAL` | `subprocess_runner:cancelled` | macOS: the run was cancelled before it finished |
+| `CONSTRAINED` | `PARTIAL` | `subprocess_runner:signaled` | macOS: the tool was killed by a signal rather than exiting cleanly |
+| `OK` | `PARTIAL` | `subprocess_runner:line_limit` | macOS: the runner capped a tool's output at a line limit (this plugin sets none; a runner outcome is forwarded as it is) |
 
-These are the plugin's only `set_result_status` calls. On macOS the read stops at the first tool that hits its deadline, so that status is the one reported; a failure of the first tool that is not a deadline can be replaced by a later tool's status. Every other run leaves the status unset: the agent records `UNDECLARED`, and all three sample captures show `UNDECLARED / UNKNOWN /` for a clean run.
+Reasons join with commas when more than one applies. On macOS a tool cut short ends the read: the second tool is not run, no volume row is returned, and that tool's outcome is the typed result. A constrained or typed answer is status-only for the daily sync, so a degraded read never clears the stored rows.
 
 ### Where the data goes
 
-- **Instruction result only.** Rows travel over the agent's mTLS gRPC channel as the command response and land in the ResponseStore at the DSL default 90-day retention (`docs/yaml-dsl-spec.md` `spec.response.retentionDays`, not overridden by this definition), queryable at `/api/responses/{id}` and chartable via the `pie` / `single_series` visualization declared in the YAML (`content/definitions/bitlocker.yaml:69-76`).
-- **Visualization caveat.** `result_parsing.hpp` treats `bitlocker` as a key|value-schema plugin, and the chart filters on `whereField: 0, whereEquals: volume` (`content/definitions/bitlocker.yaml:72-73`). That filter matches every Windows and Linux row and every macOS per-volume `volume|` row, but macOS's global `filevault|...` row has `filevault`, not `volume`, in field 0 — it is silently excluded from the "BitLocker volumes seen across the fleet" pie chart.
-- **Consumed by** the daily-sync `protection` source (ADR-0016): its `state` action is read once a day, and a call that does not answer, a bounded read that did not complete or a tool that hit its deadline skips that cycle and sends nothing. **Not consumed by** the Echo warehouse, DEX, or metrics. (DEX's `security.bitlocker_error` observation type, `server/core/src/dex_routes.cpp:109`, is an unrelated tamper/health event taxonomy label, not a consumer of this plugin's rows.)
-- **Sensitivity.** `volume` rows carry a drive letter, block-device basename, or APFS volume label — not a device serial, MAC, hostname, username, or installed-software name; `conversion_status`/`percentage_encrypted`/`encryption_method`/`protection_status` describe the encryption state only.
+- **Instruction result only.** Rows travel over the agent's mTLS gRPC channel as the command response and land in the ResponseStore at the DSL default 90-day retention (`docs/yaml-dsl-spec.md` `spec.response.retentionDays`, not overridden by this definition), queryable at `/api/responses/{id}` and chartable via the `pie` / `single_series` visualization declared in the YAML (`content/definitions/bitlocker.yaml`).
+- **Visualization caveat.** `result_parsing.hpp` treats `bitlocker` as a key|value-schema plugin, and the chart filters on `whereField: 0, whereEquals: encryption`, so the leading status row is not a bucket and every volume row is. Each bucket is one `<volume>|<state>|<method>` descriptor; a pie of the state column alone needs a value extractor on the engine (issue #626).
+- **Consumed by** the daily-sync `protection` source (ADR-0016): its `state` action is read once a day. Rows are stored only for an `OK` / `FULL` answer with a `supported` status row; a constrained, unsupported or typed answer is stored as a status-only section, and a call that does not answer, a bounded read that did not complete or a tool that hit its deadline skips that cycle. **Not consumed by** the Echo warehouse, DEX, or metrics. (DEX's `security.bitlocker_error` observation type, `server/core/src/dex_routes.cpp`, is an unrelated tamper/health event taxonomy label, not a consumer of this plugin's rows.)
+- **Sensitivity.** A `volume` is a drive letter, block-device name, volume GUID or APFS disk id, never a path, label, device serial, MAC, hostname, username or installed-software name; `state` and `method` describe the encryption state only.
 - **Bundled in** (not siblings — instruction-set references, not data producers): `core.security.endpoint-security` (`content/definitions/security_set.yaml:30`) and the visualization demo set `demo.visualization.fleet-posture` (`content/definitions/visualization_demo_set.yaml:48`).
 - **MCP / REST.** Discover: `discover_plugins` (summary) → `yuzu://plugin-docs` (this page as data) → `discover_instructions` / `get_definition("security.encryption.state")`. Run: `execute_instruction {definition_id, parameters}`. Read: `/api/responses/{id}`.
 
@@ -121,11 +137,11 @@ volume|none|no_encrypted_volumes
 
 ## Caveats and known gaps
 
-1. **The Linux fixtures backing the parser are synthetic, not captured.** `bitlocker_linux_parsers.hpp`'s file header states a privileged Docker loopback-LUKS capture was attempted for this migration but no Docker daemon was reachable in the sandbox it was written in, so the dm-crypt `/sys/class/block/dm-*/dm/uuid` fixtures are built to the documented `CRYPT-<SUBSYS>-<uuid>-<name>` shape rather than a real capture. The live sample above (`docs/samples/linux.txt`) has zero LUKS volumes, so it does not exercise this code path either.
-2. **The YAML's `result.columns` are Windows-shaped only.** `conversion_status`, `percentage_encrypted`, `encryption_method`, and `protection_status` are populated exclusively by the Windows leg; Linux and macOS rows carry a different field count and different (non-BitLocker) values in those positions. See the Outputs paragraph above.
-3. **macOS's global FileVault row is invisible to the fleet chart.** The `whereField: 0, whereEquals: volume` visualization filter excludes the `filevault|...` row emitted once per macOS run, because that row's first field is `filevault`, not `volume` (tracked generally under issue #626, which covers the same plugin's coarser labelField limitation).
-4. **The Windows grant is the `Administrators` group, not a privilege.** Both privilege-model rows (`docs/agent-privilege-model.md:99` and `:122`) name the `Administrators` group, matching the admin-ACL'd `root\CIMV2\Security\MicrosoftVolumeEncryption` namespace the plugin queries (`bitlocker_windows_wmi.hpp:270-278`); an unprivileged caller gets the typed `permission_denied` sentinel (`bitlocker_plugin.cpp:114-115`), not a raw WMI error.
-5. **`DeviceIoControl`-style WMI calls have no explicit per-call timeout.** `run_bounded_wmi_query` / `exec_object_method` are the shared helper's responsibility, not this plugin's; a wedged WMI provider is bounded only by whatever deadline `wmi_bounded.hpp` applies, which this plugin's code does not override.
+1. **The macOS skip list is measured on one host, and a non-root run is narrower.** Preboot, Recovery and VM are the roles skipped, as read on one macOS release; a role spelled differently on another release gets a row, which is the safe direction (an extra volume, never a hidden one). The packaged agent runs as root; an unprivileged run can list fewer containers.
+2. **The Linux packaged account may be refused the block devices.** Where it is, the answer is `permission_denied` (`bitlocker:block_devices_unreadable`) and the daily sync stores that status, not a guess that no volume is encrypted. The open of each device node reads nothing.
+3. **The Windows grant is the `Administrators` group, not a privilege.** `docs/agent-privilege-model.md` names the `Administrators` group for the `bitlocker.state` rows, matching the admin-ACL'd `root\CIMV2\Security\MicrosoftVolumeEncryption` namespace; an unprivileged caller gets the typed `bitlocker:access_denied`, not a raw WMI error.
+4. **WMI calls have no explicit per-call timeout in this plugin.** `run_bounded_wmi_query` / `exec_object_method` are the shared helper's responsibility; a wedged WMI provider is bounded only by whatever deadline `wmi_bounded.hpp` applies.
+5. **The schema holds one state and one method per volume.** Percentage encrypted, TPM and recovery-protector presence, LUKS version and key-slot detail, eCryptfs mounts and recovery-key escrow have no slot (#978 asks for them) and are not reported.
 
 ## Source and tests
 
