@@ -35063,14 +35063,23 @@ TEST_CASE("Registry chain (real mechanism): a decided periodic verification of a
     }
     if (partial) {
         // One repair for the whole partial episode (the first periodic verification), then KEEP.
-        CHECK(c.chain_installed_total >= c0.chain_installed_total + 1);
+        // An event verification of a shared-node signal that landed before `c0` can make that
+        // one repair itself: the window then has none to make, so the repair checks below hold
+        // only when the set-up saw no signal (chain_quiet_since_creation on `c0`).
+        if (chain_quiet_since_creation(c0)) {
+            CHECK(c.chain_installed_total >= c0.chain_installed_total + 1);
+            CHECK(st->count(RegistryChainStage::repoint) >= 1);
+            CHECK(st->count(RegistryChainStage::retire) >= 1);
+            CHECK(chain_partial_of(c, registry_chain::ChainCause::denied) >=
+                  chain_partial_of(c0, registry_chain::ChainCause::denied) + 1);
+        } else {
+            chain_exact_counts_skipped(
+                "harvest install: a shared-node signal arrived before the baseline, so the "
+                "episode's one repair may have been made before the window");
+        }
         CHECK(st->count(RegistryChainStage::install) >= harvests);
-        CHECK(st->count(RegistryChainStage::repoint) >= 1);
-        CHECK(st->count(RegistryChainStage::retire) >= 1);
         CHECK(c.chain_nodes_live == 2);
         CHECK(c.chain_partial_now == 1);
-        CHECK(chain_partial_of(c, registry_chain::ChainCause::denied) >=
-              chain_partial_of(c0, registry_chain::ChainCause::denied) + 1);
         CHECK(c.warns_claimed_chain_partial == 1);
         if (quiet) {
             CHECK(c.chain_installed_total == c0.chain_installed_total + 1);
@@ -35194,9 +35203,20 @@ TEST_CASE("Registry chain (real mechanism): a strike installs a chain it attempt
         const bool quiet = chain_quiet_since_creation(c);
         if (!quiet)
             chain_exact_counts_skipped("strike harvest (Ancestor): a shared-node signal arrived");
-        CHECK(c.chain_installed_total >=
-              c0.chain_installed_total + 1); // the first strike installed
-        CHECK(st->count(RegistryChainStage::install) >= harvests - 1);
+        if (chain_quiet_since_creation(c0)) {
+            CHECK(c.chain_installed_total >=
+                  c0.chain_installed_total + 1); // the first strike installed
+            CHECK(st->count(RegistryChainStage::install) >= harvests - 1);
+        } else {
+            // An event verification of a shared-node signal that landed before `c0` can make the
+            // partial episode's one repair: the first strike then has none to make and, like the
+            // second, makes no install visit.
+            chain_exact_counts_skipped(
+                "strike harvest (Ancestor): a shared-node signal arrived before the baseline, so "
+                "the episode's one repair may have been made before the strikes");
+            CHECK(c.chain_installed_total >= c0.chain_installed_total);
+            CHECK(st->count(RegistryChainStage::install) >= harvests - 2);
+        }
         CHECK(c.chain_nodes_live == 2);
         CHECK(c.chain_kept_stale == 0);
         CHECK(c.chain_same_resync == 0);
@@ -35222,13 +35242,26 @@ TEST_CASE("Registry chain (real mechanism): a strike installs a chain it attempt
         names.push(rig.path, /*held=*/true, nt_status(kNtUnsuccessful), 2);
         h.apply(ctl(20ms));
         REQUIRE(eventually([&] { return names.consumed(rig.path, true) >= 2; }, kDeafBound));
-        REQUIRE(eventually([&] { return h.counters().verify_name_undecided >= 2; }, kDeafBound));
+        // A held check (#9604) of a shared-node signal reads the held name too, so it can take a
+        // scripted failed read: it then falls through to a verification by path and strikes
+        // nothing. Each scripted read is therefore a strike or a held fall-through.
+        const auto taken = [&](const RegistryMechanismDebugCounters& k) {
+            return k.verify_name_undecided + (k.chain_held_fallthrough - c0.chain_held_fallthrough);
+        };
+        REQUIRE(eventually([&] { return taken(h.counters()) >= 2; }, kDeafBound));
         REQUIRE(decided_result_after(h));
         h.apply(ctl(60s));
         REQUIRE(quiesced(h));
         const auto c = h.counters();
         const std::uint64_t harvests = c.verify_launched;
-        CHECK(c.verify_name_undecided == 2);
+        if (c.chain_held_launched == c0.chain_held_launched) {
+            CHECK(c.verify_name_undecided == 2);
+        } else {
+            chain_exact_counts_skipped(
+                "strike harvest (Target): a held check ran and may have taken a scripted read");
+            CHECK(c.verify_name_undecided <= 2);
+            CHECK(taken(c) >= 2);
+        }
         CHECK(c.verify_strike_faults == 0);
         // The quiet check is against the mechanism's creation, not `c0`
         // (chain_quiet_since_creation).
@@ -35332,7 +35365,15 @@ TEST_CASE("Registry chain (real mechanism): a permanent partial Target chain is 
     CHECK(c00.chain_nodes_live == ChainRig::kNodes - 1);
     CHECK(c00.chain_partial_now == 1);
     CHECK(chain_partial_of(c00, registry_chain::ChainCause::denied) >= 1);
-    CHECK(c00.warns_claimed_chain_partial == 0); // the establishment's warn was never logged
+    // An event verification of a shared-node signal that landed before `c00` can make the
+    // episode's one repair (and log its line) before the periodic checks start: the window then
+    // has no repair to make. The repair checks below hold only when the set-up saw no signal.
+    const bool setup_quiet = chain_quiet_since_creation(c00);
+    if (setup_quiet)
+        CHECK(c00.warns_claimed_chain_partial == 0); // the establishment's warn was never logged
+    else
+        chain_exact_counts_skipped("permanent repair: a shared-node signal arrived before the "
+                                   "baseline, so the episode's one repair may already be made");
     // The refusal persists: the first periodic verification repairs (installs another partial
     // chain) and logs the line; the later ones install nothing.
     h.apply(chain_controls(20ms, st));
@@ -35344,7 +35385,8 @@ TEST_CASE("Registry chain (real mechanism): a permanent partial Target chain is 
     CHECK(c.warns_claimed_chain_partial == 1);
     CHECK(c.chain_partial_now == 1);
     CHECK(c.chain_nodes_live == ChainRig::kNodes - 1);
-    CHECK(c.chain_installed_total >= c00.chain_installed_total + 1); // the one repair
+    if (setup_quiet)
+        CHECK(c.chain_installed_total >= c00.chain_installed_total + 1); // the one repair
     // A shared-node signal earns an event verification whose install is not a periodic one: the
     // exact counts then do not hold (the quiet check is against the mechanism's creation).
     if (chain_quiet_since_creation(c)) {
@@ -38466,6 +38508,10 @@ TEST_CASE("Registry chain (real mechanism): an event verification of a watch wit
     REQUIRE(quiesced(h));
     CHECK((h.counters().commit_name_missing >= 1) == unnamed);
     fail_fresh.store(false, std::memory_order_release); // later fresh reads are real
+    // A shared-node signal before this point earns an event verification whose fresh read was
+    // still made to fail: it warns "could not decide" with that cause, and the watch's one
+    // undecided warn per blind episode is then spent before the strike below.
+    const bool fresh_failed_quiet = chain_quiet_since_creation(h.counters());
     park_next.store(true, std::memory_order_release);
     fail_held.store(!unnamed, std::memory_order_release); // an unnamed watch has no held check
     REQUIRE(rig.add_sibling("s1")); // a signal under node A: an event verification is staged
@@ -38500,7 +38546,11 @@ TEST_CASE("Registry chain (real mechanism): an event verification of a watch wit
         if (cap.hits() == 0)
             skip_or_fail_registry("the default-logger swap did not reach the mechanism's logging, so "
                                   "the warn text cannot be asserted");
-        CHECK_FALSE(cap.find("the watch recorded no key name").empty());
+        if (fresh_failed_quiet)
+            CHECK_FALSE(cap.find("the watch recorded no key name").empty());
+        else
+            chain_exact_counts_skipped("unnamed-watch strike: a shared-node verification spent the "
+                                       "undecided warn while the fresh reads were made to fail");
         CHECK(cap.find("the names could not be compared").empty());
     }
 }
