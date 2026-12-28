@@ -69,6 +69,17 @@ Bytes v3(std::uint64_t frn_lo, std::uint64_t frn_hi, std::uint64_t parent_lo,
     return r;
 }
 
+/// Fills the change fields of a V2 or V3 record at the offsets the kernel documents.
+Bytes journalled(Bytes r, std::uint64_t usn, std::uint64_t timestamp, std::uint32_t reason,
+                 std::uint32_t source) {
+    const bool is_v3 = std::to_integer<int>(r[4]) == 3;
+    put_at(r, is_v3 ? 40 : 24, usn, 8);
+    put_at(r, is_v3 ? 48 : 32, timestamp, 8);
+    put_at(r, is_v3 ? 56 : 40, reason, 4);
+    put_at(r, is_v3 ? 60 : 44, source, 4);
+    return r;
+}
+
 /// An enumeration buffer: the next start id, then the records.
 Bytes page(std::uint64_t next, std::initializer_list<Bytes> records) {
     Bytes b(8);
@@ -290,6 +301,87 @@ TEST_CASE("a bad third record returns the error and no records", "[ntfs_usn]") {
         as_span(page(9, {v2(1, 5, 0, u"a"), v2(2, 5, 0, u"b"), third})));
     REQUIRE_FALSE(r.has_value()); // an std::expected holding the error carries no page
     CHECK(r.error() == UsnParseError::malformed);
+}
+
+TEST_CASE("a journal page decodes the next USN and two chained V2 records", "[ntfs_usn]") {
+    const auto r = ntfs::parse_usn_journal_output(as_span(page(
+        900, {journalled(v2(10, 5, kDirectory, u"new"), 100, 111, ntfs::kUsnReasonFileCreate, 7),
+              journalled(v2(11, 10, 0x20, u"a.txt"), 200, 222, ntfs::kUsnReasonClose, 0)})));
+    REQUIRE(r.has_value());
+    CHECK(r->next_usn == 900);
+    REQUIRE(r->records.size() == 2);
+    CHECK(r->records[0].frn_lo == 10);
+    CHECK(r->records[0].parent_lo == 5);
+    CHECK(r->records[0].attributes == kDirectory);
+    CHECK(r->records[0].name == u"new");
+    CHECK(r->records[0].usn == 100);
+    CHECK(r->records[0].timestamp == 111);
+    CHECK(r->records[0].reason == ntfs::kUsnReasonFileCreate);
+    CHECK(r->records[0].source_info == 7);
+    CHECK(r->records[1].name == u"a.txt");
+    CHECK(r->records[1].usn == 200);
+    CHECK(r->records[1].timestamp == 222);
+    CHECK(r->records[1].reason == ntfs::kUsnReasonClose);
+}
+
+TEST_CASE("a V3 journal record keeps both halves of each 128-bit id", "[ntfs_usn]") {
+    const auto r = ntfs::parse_usn_journal_output(as_span(page(
+        1, {journalled(v3(0x1111111111111111ULL, 0x2222222222222222ULL, 0x3333333333333333ULL,
+                          0x4444444444444444ULL, 0x20, u"b"),
+                       50, 60, ntfs::kUsnReasonFileDelete, 3)})));
+    REQUIRE(r.has_value());
+    REQUIRE(r->records.size() == 1);
+    const auto& rec = r->records[0];
+    CHECK(rec.frn_lo == 0x1111111111111111ULL);
+    CHECK(rec.frn_hi == 0x2222222222222222ULL);
+    CHECK(rec.parent_lo == 0x3333333333333333ULL);
+    CHECK(rec.parent_hi == 0x4444444444444444ULL);
+    CHECK(rec.usn == 50);
+    CHECK(rec.timestamp == 60);
+    CHECK(rec.reason == ntfs::kUsnReasonFileDelete);
+    CHECK(rec.source_info == 3);
+}
+
+TEST_CASE("a journal page under 8 bytes is truncated and 8 bytes is no records", "[ntfs_usn]") {
+    const Bytes short_page(7);
+    const auto bad = ntfs::parse_usn_journal_output(as_span(short_page));
+    REQUIRE_FALSE(bad.has_value());
+    CHECK(bad.error() == UsnParseError::truncated);
+    const auto empty = ntfs::parse_usn_journal_output(as_span(page(4321, {})));
+    REQUIRE(empty.has_value());
+    CHECK(empty->next_usn == 4321);
+    CHECK(empty->records.empty());
+}
+
+TEST_CASE("one bad journal record fails the whole page", "[ntfs_usn]") {
+    const Bytes good = journalled(v2(1, 5, 0, u"ab"), 1, 1, 0, 0);
+    struct Case {
+        const char* what;
+        std::size_t at; // offset inside the second record
+        std::uint64_t value;
+        std::size_t width;
+        UsnParseError error;
+    };
+    for (const Case& c : {Case{"length zero", 0, 0, 4, UsnParseError::malformed},
+                          Case{"length unaligned", 0, 63, 4, UsnParseError::malformed},
+                          Case{"length past the buffer", 0, 4096, 4, UsnParseError::truncated},
+                          Case{"name past the record", 56, 8, 2, UsnParseError::malformed}}) {
+        INFO(c.what);
+        Bytes second = journalled(v2(2, 5, 0, u"cd"), 2, 2, 0, 0);
+        put_at(second, c.at, c.value, c.width);
+        const auto r = ntfs::parse_usn_journal_output(as_span(page(9, {good, second})));
+        REQUIRE_FALSE(r.has_value());
+        CHECK(r.error() == c.error);
+    }
+}
+
+TEST_CASE("a reason of only EA change and close is EA-only", "[ntfs_usn]") {
+    CHECK(ntfs::usn_reason_is_ea_only(ntfs::kUsnReasonEaChange));
+    CHECK(ntfs::usn_reason_is_ea_only(ntfs::kUsnReasonEaChange | ntfs::kUsnReasonClose));
+    CHECK(ntfs::usn_reason_is_ea_only(ntfs::kUsnReasonClose));
+    CHECK_FALSE(ntfs::usn_reason_is_ea_only(ntfs::kUsnReasonEaChange | 0x2)); // DATA_EXTEND
+    CHECK_FALSE(ntfs::usn_reason_is_ea_only(ntfs::kUsnReasonFileCreate));
+    CHECK_FALSE(ntfs::usn_reason_is_ea_only(ntfs::kUsnReasonRenameNewName | ntfs::kUsnReasonClose));
 }
 
 TEST_CASE("file links: one entry and three chained entries", "[ntfs_usn]") {
