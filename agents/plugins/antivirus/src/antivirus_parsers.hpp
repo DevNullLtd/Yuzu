@@ -354,9 +354,13 @@ struct MergedProducts {
     return yuzu::shared::protection_date_ok(d) ? d : "-";
 }
 
-/// `YYYY-MM-DD` (UTC) of a file time given in seconds since the Unix epoch, or "-" before 1970.
+/// `YYYY-MM-DD` (UTC) of a file time given in seconds since the Unix epoch, or "-" before 1970
+/// and after 9999-12-31T23:59:59Z, the last second the grammar holds (so the day count fits).
 [[nodiscard]] inline std::string utc_date_from_epoch(std::int64_t seconds) {
     using namespace std::chrono;
+    constexpr std::int64_t kLastSecond = 253402300799;
+    if (seconds < 0 || seconds > kLastSecond)
+        return "-";
     const std::chrono::year_month_day ymd{
         floor<days>(sys_time<std::chrono::seconds>{std::chrono::seconds{seconds}})};
     char buf[16];

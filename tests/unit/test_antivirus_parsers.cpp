@@ -19,6 +19,8 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <cstdint>
+#include <limits>
 #include <map>
 #include <string>
 #include <string_view>
@@ -273,6 +275,10 @@ TEST_CASE("utc_date_from_epoch: the UTC day, at a day boundary", "[antivirus]") 
     CHECK(utc_date_from_epoch(86400) == "1970-01-02");
     CHECK(utc_date_from_epoch(1788656400) == "2026-09-06"); // 2026-09-06T01:00:00Z
     CHECK(utc_date_from_epoch(-1) == "-");
+    CHECK(utc_date_from_epoch(253402300799) == "9999-12-31"); // the last second the grammar holds
+    CHECK(utc_date_from_epoch(253402300800) == "-");
+    CHECK(utc_date_from_epoch(std::numeric_limits<std::int64_t>::max()) == "-");
+    CHECK(utc_date_from_epoch(std::numeric_limits<std::int64_t>::min()) == "-");
 }
 
 TEST_CASE("format_av_status_row: exact row, vocabulary and date enforced", "[antivirus]") {
