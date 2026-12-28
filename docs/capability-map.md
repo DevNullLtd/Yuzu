@@ -363,7 +363,7 @@ Not implemented. Legacy reverse lookup on IP addresses.
 
 ### 5.1 Process Enumeration :white_check_mark: `T1`
 
-`processes` plugin (cross-platform): listing, name query, image hashes, parent ids and, with the `detail` action, owner, times, memory, I/O and state per process, and, with the `open_files` action, the descriptors a process holds open (files, directories, pipes, sockets and devices) with the SHA-256 of each file. `procfetch` for formatted view with executable hash.
+`processes` plugin (cross-platform): listing, name query, image hashes, parent ids and, with the `detail` action, owner, times, memory, I/O and state per process, and, with the `open_files` action, the descriptors a process holds open (files, directories, pipes, sockets and devices) with the SHA-256 of each file, or with `kind=mapped` the files it has mapped as code. `procfetch` for formatted view with executable hash.
 
 ### 5.2 Process Termination :x: `T1` *(verified 2026-09-07)*
 
