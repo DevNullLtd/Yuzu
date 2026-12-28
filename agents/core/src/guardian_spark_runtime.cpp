@@ -691,8 +691,7 @@ void GuardianSparkRuntime::enqueue_retained_disarm_locked(const std::shared_ptr<
             spdlog::warn("Guardian spark: queueing the retained disarm for key '{}' threw - "
                          "the sweep will redrive it",
                          ::yuzu::log_key_token(claim->key));
-        } catch (...) {
-        }
+        } catch (...) {}
     }
 }
 
@@ -788,8 +787,7 @@ void GuardianSparkRuntime::dispatch_retained_disarm_guarded(
         try {
             spdlog::warn("Guardian spark: redriving the retained disarm for key '{}' threw",
                          ::yuzu::log_key_token(c->key));
-        } catch (...) {
-        }
+        } catch (...) {}
         try {
             std::lock_guard<std::mutex> lk{registry_mu_};
             const auto eit = claims_.find(c->key);
