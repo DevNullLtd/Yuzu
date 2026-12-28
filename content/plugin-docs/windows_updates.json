@@ -1105,7 +1105,7 @@
   },
   "version": "1.1.0",
   "where_the_data_goes": [
-    "**Instruction result only.** Rows travel over the agent's mTLS gRPC channel as the command response and land in the ResponseStore, queryable at `/api/responses/{id}`. The dashboard renders every action of this plugin generically as Agent/Key/Value rows (`result_parsing.hpp`'s `kKeyValuePlugins`), not a plugin-specific table.",
+    "**Instruction result only.** Rows travel over the agent's mTLS gRPC channel as the command response and land in the ResponseStore, queryable at `/api/responses/{id}`. The dashboard renders this plugin generically as Agent/Key/Value rows (`result_parsing.hpp`'s `kKeyValuePlugins`), except where the definition declares a row discriminator (`installed`), whose rows show one cell per declared column.",
     "**`pending_reboot` also feeds `/auto` Pre-flight.** `preflight_parse.hpp` parses its trailing `reboot_required|<bool>|<reasons>` row as an unconditional summary for the \"reboot\" readiness check.",
     "**Not consumed by** the daily-sync inventory framework (ADR-0016), Echo, DEX, or metrics.",
     "**Sensitivity.** `installed`/`missing` rows can name specific installed software indirectly (on Linux every installed package) — a Windows KB title/description often embeds a product name (e.g. \"...for Microsoft Defender Antivirus...\") — an installed-software signal by another route; `pending_reboot` and `patch_connectivity` rows carry nothing beyond boolean/timing/target-URL data and the device id.",

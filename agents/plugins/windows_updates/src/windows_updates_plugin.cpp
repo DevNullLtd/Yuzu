@@ -1084,7 +1084,7 @@ int do_patch_connectivity(yuzu::CommandContext& ctx, yuzu::Params params) {
 
 // ── ABI4 capability declarations (#2204) ────────────────────────────────────
 //
-// installed: Linux reads the dpkg or rpm database in-process in one bounded agent-core call (ADR-3008;
+// installed: Linux reads the dpkg and rpm databases in-process in one bounded agent-core call (ADR-3008;
 // no child process, rung 1); macOS runs `system_profiler SPInstallHistoryDataType -json` as a direct
 // argv through yuzu::agent::run_bounded_subprocess (no shell, ADR-3002 rung 2); Windows reads the
 // Windows Update Agent's install history in one bounded agent-core call and the

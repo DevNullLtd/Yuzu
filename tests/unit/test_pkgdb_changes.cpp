@@ -9,8 +9,8 @@
  *     info directory that cannot be opened failing the read with its token.
  *   - rpm: for each committed capture the packages, their [epoch:]version-release and rpm's own install
  *     time (fedora41's list.txt and inventory.tsv are the oracle: the old path's own output).
- *   - the read is all or nothing: a failure of read_host_packages passes through verbatim with no
- *     packages, and a clock that lapses after the host read is pkgdb:timeout with none.
+ *   - the read is all or nothing: a failure of either database passes through verbatim with no
+ *     packages, and a clock that lapses after the dpkg and rpm detection is pkgdb:timeout with none.
  *   - dpkg bracket: a status file rewritten, a journal record written, or a status.d directory created
  *     between the status read and the last list file refuses the read with its token and no packages
  *     (the test acts on the first clock poll after the host read, so nothing waits or races).

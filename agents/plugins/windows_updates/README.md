@@ -214,9 +214,9 @@ placeholder.
 ### Where the data goes
 
 - **Instruction result only.** Rows travel over the agent's mTLS gRPC channel as the command response
-  and land in the ResponseStore, queryable at `/api/responses/{id}`. The dashboard renders every action
-  of this plugin generically as Agent/Key/Value rows (`result_parsing.hpp`'s `kKeyValuePlugins`), not a
-  plugin-specific table.
+  and land in the ResponseStore, queryable at `/api/responses/{id}`. The dashboard renders this plugin generically
+  as Agent/Key/Value rows (`result_parsing.hpp`'s `kKeyValuePlugins`), except where the definition declares a row
+  discriminator (`installed`), whose rows show one cell per declared column.
 - **`pending_reboot` also feeds `/auto` Pre-flight.** `preflight_parse.hpp` parses its trailing
   `reboot_required|<bool>|<reasons>` row as an unconditional summary for the "reboot" readiness check.
 - **Not consumed by** the daily-sync inventory framework (ADR-0016), Echo, DEX, or metrics.
