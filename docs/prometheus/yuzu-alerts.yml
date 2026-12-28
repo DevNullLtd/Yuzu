@@ -8475,8 +8475,9 @@ groups:
             does not show that fix writes are being measured: read
             sum by (job) (yuzu_fleet_agents_guardian_fix_reporting{os="windows"} -
             yuzu_fleet_agents_guardian_fix_disabled{os="windows"}), which counts Spark-path agents
-            that can have a fix coordinator (subtract before summing: a scrape in the middle of a
-            sweep can otherwise read zero, and a missing pair reads as no data). The 5 minute window and the absence
+            that can have a fix coordinator (subtract before summing: a replica caught in the middle of
+            a sweep then drops out instead of skewing the figure, and a missing pair reads as no
+            data). The 5 minute window and the absence
             of a hold are not tuned against fleet data; revisit them at the Spark flip.
           runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/guaranteed-state.md#a-fix-write-that-does-not-finish"
   # MASS-ABSENT META-ALERT — COMMENTED until the fleet is past staged rollout (gov UP-12).

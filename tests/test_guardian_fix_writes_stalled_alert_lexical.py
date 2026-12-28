@@ -76,7 +76,7 @@ def case_is_real(chunk: str) -> bool:
         re.search(r"(?m)^    name: fix writes stalled - ", live)
         and re.search(r"(?m)^    input_series:\s*\n\s+- series:", live)
         and re.search(r"(?m)^    (?:alert_rule_test|promql_expr_test):", live)
-        and re.search(r"alertname(?::\s*|=\")" + ALERT + r"\b", live)
+        and re.search(r"(?m)^[^#\n]*alertname(?::\s*|=\")" + ALERT + r"\b", live)
     )
 
 
@@ -267,6 +267,11 @@ class Gate(unittest.TestCase):
         def other(s):
             return s.replace("alertname: " + ALERT, "alertname: Other").replace('alertname="' + ALERT + '"', 'alertname="Other"')
         self.assertTrue(any("that assert on" in x for x in self.mutated("promtool", other)))
+
+    def test_self_check_alert_named_only_in_a_trailing_comment(self):
+        def trailing(s):
+            return s.replace("alertname: " + ALERT, "alertname: Other  # alertname: " + ALERT).replace('alertname="' + ALERT + '"', 'alertname="Other"  # alertname="' + ALERT + '"')
+        self.assertTrue(any("that assert on" in x for x in self.mutated("promtool", trailing)))
 
     def test_self_check_no_case_asserts_firing(self):
         def never(s):
