@@ -38,6 +38,14 @@ spec:
 
   result:
     columns:
+      - name: row_kind
+        type: string
+        discriminator: true
+        description: >-
+          Which kind of item the row is: update on Windows and macOS, package on Linux. Values: update, package.
+        values: [update, package]
+        example: "update"
+        platforms: [windows, linux, darwin]
       - name: identifier
         type: string
         description: >-

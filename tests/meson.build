@@ -5019,6 +5019,15 @@ test('wifi definition columns',
   timeout: 30,
 )
 
+# device.windows_updates.installed (content/definitions/windows_updates.yaml): row_kind first with the discriminator,
+# then the four cells format_installed_row writes after it.
+test('windows_updates definition columns',
+  _python3_test,
+  args: [files('test_windows_updates_definition.py')],
+  suite: 'docs',
+  timeout: 30,
+)
+
 # The files definitions (content/definitions/files.yaml and search_dir in t2_capabilities.yaml):
 # the search and package_files columns pinned to the wire rows the plugin and the shared coverage
 # header emit (ten row kinds), the parameter grammar and its bounds, the approval modes against the

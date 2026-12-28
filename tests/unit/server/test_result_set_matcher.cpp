@@ -1613,3 +1613,24 @@ TEST_CASE("matcher: processes.list and query columns bind on the rows the plugin
     CHECK_FALSE(hashed_matches(kQuerySchema, "pid", "true", found));
     CHECK_FALSE(hashed_matches(kQuerySchema, "row_kind", "found", "found|false"));
 }
+
+TEST_CASE("matcher: every cell of a windows_updates installed row binds its declared column",
+          "[result_set][matcher]") {
+    // device.windows_updates.installed: the kind cell is declared as the row discriminator, so the
+    // five-cell row splits at every pipe rather than into the plugin's two-cell key and remainder.
+    constexpr const char* kSchema =
+        R"({"columns":[{"name":"row_kind","type":"string","discriminator":true},)"
+        R"({"name":"identifier","type":"string"},{"name":"description","type":"string"},)"
+        R"({"name":"install_date","type":"string"},{"name":"source","type":"string"}]})";
+    const auto hit = [](const char* column, const char* value) {
+        nlohmann::json m{{"column", column}, {"op", "eq"}, {"value", value}};
+        bind_declared_columns(m, kSchema, "windows_updates");
+        return response_matches(m.dump(), kOk, "package|bash|5.2-1|2026-09-01T10:22:31Z|dpkg");
+    };
+    CHECK(hit("row_kind", "package"));
+    CHECK(hit("identifier", "bash"));
+    CHECK(hit("description", "5.2-1"));
+    CHECK(hit("install_date", "2026-09-01T10:22:31Z"));
+    CHECK(hit("source", "dpkg"));
+    CHECK_FALSE(hit("source", "rpm"));
+}
