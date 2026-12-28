@@ -12,7 +12,10 @@ the row the operation itself read, so a Baseline that changes after that read is
 The gate requires, in non-test source under `server/core/src`:
   1. the only calls to the three store writes are in `guardian_baseline_ops.cpp` (a new caller is a
      change to review, not a silent addition);
-  2. each such call's argument list names `expected_updated_at`, and the two single-statement
+  2. no production code calls the three UNCONDITIONAL store writes (`update_baseline`,
+     `set_members`, `set_assignment`) on a Baseline store: they carry no version token, so a new
+     caller is a change to review, not a silent addition;
+  3. each such call's argument list names `expected_updated_at`, and the two single-statement
      writes (`mark_deployed`, `delete_baseline`) pass it through `value_or(` so an absent token
      falls back to the version the operation read.
 
@@ -30,6 +33,12 @@ OPS_FILE = "guardian_baseline_ops.cpp"
 STORE_FILES = {"baseline_store.cpp", "baseline_store.hpp"}
 WRITES = ("mark_deployed", "delete_baseline", "update_baseline_atomic")
 SINGLE_STATEMENT = ("mark_deployed", "delete_baseline")
+# Writes with no version token. Matched only on a receiver that names a Baseline store, because
+# `set_members` is also an unrelated method on other types.
+UNCONDITIONAL = ("update_baseline", "set_members", "set_assignment")
+_UNCONDITIONAL_CALL = re.compile(
+    r"\b(?:baselines|baseline_store_?)\s*(?:->|\.)\s*(" + "|".join(UNCONDITIONAL) + r")\s*\("
+)
 
 _LEX = re.compile(r'//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\\n])*"', re.DOTALL)
 # A store call: a member access (`->` or `.`) to the write, then its argument list.
@@ -62,6 +71,8 @@ def calls(text: str):
 
 def problems_for(filename: str, raw: str):
     out = []
+    for m in _UNCONDITIONAL_CALL.finditer(code_only(raw)):
+        out.append(f"{filename}: calls {m.group(1)}, a Baseline write with no version token")
     for name, args in calls(code_only(raw)):
         if filename != OPS_FILE:
             out.append(f"{filename}: calls {name}; only {OPS_FILE} may write a Baseline row")
@@ -84,6 +95,11 @@ def selftest() -> None:
     assert problems_for("other.cpp", ok)
     assert not problems_for("other.cpp", "// d.baselines->mark_deployed(id);")
     assert not problems_for("other.cpp", 'auto s = "->delete_baseline(id)";')
+    assert problems_for("other.cpp", "baseline_store_->set_members(id, ids);")
+    assert problems_for(OPS_FILE, "d.baselines->update_baseline(id, n);")
+    assert problems_for("other.cpp", "baseline_store.set_assignment(id, x);")
+    assert not problems_for("other.cpp", "out.set_members(expr, std::move(ids));")
+    assert not problems_for("other.cpp", "// baselines->set_members(id, ids);")
     # Nested parentheses in the argument list are balanced.
     nested = "x->delete_baseline(f(id), g(in).expected_updated_at.value_or(h(b)));"
     assert not problems_for(OPS_FILE, nested)

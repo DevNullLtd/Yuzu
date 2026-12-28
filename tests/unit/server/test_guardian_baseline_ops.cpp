@@ -1074,6 +1074,8 @@ TEST_CASE("delete_baseline of a deployed baseline converges the fleet",
     const auto r2 = delete_baseline(d, id2, acked());
     CHECK(r2.status == Status::Ok);
     CHECK(r2.push_result == -1);
+    // With no Guard store nothing raised the generation, so the answer says so.
+    CHECK(r2.generation_bump_failed);
 }
 
 TEST_CASE("delete_baseline: statuses and a refused attempt row write nothing",
@@ -1209,7 +1211,10 @@ TEST_CASE("deploy_baseline: an unreadable Guard list is a read fault, never an e
     auto d2 = h2.deps();
     d2.guards = nullptr;
     CHECK(deploy_baseline(d2, empty).status == Status::EmptyRuleSetNotAcknowledged);
-    CHECK(deploy_baseline(d2, empty, acked()).status == Status::Ok);
+    const auto deployed_empty = deploy_baseline(d2, empty, acked());
+    CHECK(deployed_empty.status == Status::Ok);
+    // With no Guard store nothing raised the generation, so the answer says so.
+    CHECK(deployed_empty.generation_bump_failed);
 }
 
 TEST_CASE("probe_baseline_deploy: counts, observe-only and the member-state digest",

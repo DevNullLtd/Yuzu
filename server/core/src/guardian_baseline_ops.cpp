@@ -184,12 +184,13 @@ struct FleetConvergence {
 // run, after the write committed. The bump is a separate statement: when it does not land, a
 // connected agent still receives the push but an agent that was offline is never told, so the
 // failure is logged at error level and reported on the result. A throw from either step is a
-// failed step, never an exception through a write that already committed. `push_result` is -1
+// failed step, never an exception through a write that already committed. A missing Guard store
+// is a failed bump too: nothing raised the generation. `push_result` is -1
 // when no push is wired or the push threw.
 FleetConvergence converge_fleet(const BaselineOpsDeps& d, const std::string& baseline_id) {
     FleetConvergence out;
     try {
-        if (d.guards && !d.guards->bump_policy_generation())
+        if (!d.guards || !d.guards->bump_policy_generation())
             out.generation_bump_failed = true;
     } catch (...) {
         out.generation_bump_failed = true;
