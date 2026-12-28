@@ -517,7 +517,7 @@ transport, so a pair entry also changes every REST route that shares the pair. `
 `kApprovalExemptTools` and `kApprovalForcedTools` (the latter holds `deploy_guardian_baseline`, whose ticket is waived per call when
 every member Guard and, on a redeploy, every dropped previous member is in `audit` mode), both read only through `requires_approval_for_tool()`. Adding a name to either is a
 security decision. A tool that needs a ticket also needs a gate that refuses what the operation would refuse anyway before it mints or
-spends one (`mcp_baseline_lifecycle_gate.hpp` is the reference), so an approval is never used up by a call that could not run.
+spends one (`mcp_baseline_lifecycle_gate.hpp` is the reference), so an approval is not used up by a call the gate refuses.
 
 ### Superseding, not duplicating, `docs/mcp-server.md`
 
