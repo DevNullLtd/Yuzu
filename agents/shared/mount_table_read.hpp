@@ -209,8 +209,8 @@ struct KeptMounts {
 /// one chunk and line loop with read_strict_network_mounts_stream and hands every batch of complete lines to
 /// shared::mount_entries(), so the table is never held whole. nullopt when the table cannot be had in full (a failed
 /// read, a table over `max_total`, a line over 1 MiB), when it yields no entry at all (no bytes, blank lines, lines the
-/// parser refused: the kernel always lists the root) and when more than `max_kept` distinct mount points are kept: a
-/// mount the caller did not see is not "no mount".
+/// parser refused: the kernel always lists the root) and when the kept entries plus the covered points
+/// (MountTable::covered_network) would pass `max_kept`: a mount the caller did not see is not "no mount".
 ///
 /// `stop` (when set) is asked before EVERY read; once it answers true no further read is made and the answer is
 /// nullopt, the same as for a failed read: a caller that needs to tell them apart asks its own stop flag.
@@ -382,7 +382,7 @@ read_strict_network_mounts(std::size_t max_total = kMaxMountTable) {
 
 /// The host's mount table: getmntinfo_r_np(MNT_NOWAIT), the kernel's cache, answered without a call into any server.
 /// The same keep rule as the Linux read; a table of zero entries is a failed read (the root mount is always listed),
-/// as is one with more kept mounts than `max_kept`.
+/// as is one whose kept entries plus covered points (MountTable::covered_network) would pass `max_kept`.
 [[nodiscard]] inline std::optional<shared::MountTable> read_mount_table(const MountKeep& keep,
                                                                        std::size_t max_kept = kMaxKeptMounts) {
     return shared::with_macos_mount_table([&](const struct statfs* table, int n) -> std::optional<shared::MountTable> {
