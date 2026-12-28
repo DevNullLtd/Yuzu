@@ -547,14 +547,18 @@ TEST_CASE("account person MCP twins: a non-administrator is refused every tool b
             "set_account_person", json{{"principal", "alice"}, {"person_id", "p-bob"}}));
         INFO(dropped.dump());
         REQUIRE(dropped.contains("error"));
+        REQUIRE(dropped["error"].contains("code"));
         CHECK(dropped["error"]["code"] == mcp::kPermissionDenied);
+        REQUIRE(dropped["error"].contains("data"));
         REQUIRE(dropped["error"]["data"].contains("audit_persisted"));
         CHECK(dropped["error"]["data"]["audit_persisted"] == false);
         const auto dropped_clear =
             mcp_body(fx.h.mcp_call_tool("clear_account_person", json{{"principal", "alice"}}));
         INFO(dropped_clear.dump());
         REQUIRE(dropped_clear.contains("error"));
+        REQUIRE(dropped_clear["error"].contains("code"));
         CHECK(dropped_clear["error"]["code"] == mcp::kPermissionDenied);
+        REQUIRE(dropped_clear["error"].contains("data"));
         REQUIRE(dropped_clear["error"]["data"].contains("audit_persisted"));
         CHECK(dropped_clear["error"]["data"]["audit_persisted"] == false);
         CHECK(fx.root("alice").person_id == "p-alice");
