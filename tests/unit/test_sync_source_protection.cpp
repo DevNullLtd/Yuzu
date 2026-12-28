@@ -11,6 +11,8 @@
 #include "sync_scheduler.hpp"
 #include "sync_source_protection.hpp"
 
+#include "antivirus_parsers.hpp"
+
 #include <protection_row_schema.hpp>
 #include <yuzu/plugin.h>
 
@@ -274,23 +276,36 @@ TEST_CASE("protection parse: a status row with a field past the fourth is a bad 
     }
 }
 
-TEST_CASE("protection parse: the answers the plugins give in this build carry no schema rows",
+TEST_CASE("protection parse: the antivirus plugin's own rows read back as av_product and av_status",
           "[sync][protection][parse]") {
-    // Windows, Linux and macOS shapes of antivirus products and status.
-    for (const char* text : {"av|Acme Guard|enabled|current\n", "av|Zed AV|running\nav_count|0\n",
-                             "av|Orbit Shield|active\nshield_version|2200\n"}) {
-        const auto s = parse_products(text);
-        CHECK(s.level == "unavailable");
-        CHECK(s.rows.empty());
-    }
-    for (const char* text :
-         {"realtime_protection|enabled\ndefinition_version|1.2\nlast_update|2026-12-01\n",
-          "status|not_available\n", "status|unknown\ndefinition_version|x\n"}) {
-        const auto s = parse_status(text);
-        CHECK(s.level == "unavailable");
-        CHECK(s.reason == "agent:no_status_row");
-        CHECK(s.rows.empty());
-    }
+    // Products: the Windows mapper's rows, the macOS detail lines, and a pipe in a name.
+    std::string text = std::string(kProductsOk);
+    for (const auto& p : yuzu::antivirus::merge_products(yuzu::antivirus::wsc_products(
+             {{{"displayName", "Windows Defender"}, {"productState", "266240"}},
+              {{"displayName", "Evil|AV"}, {"productState", "397568"}},
+              {{"displayName", "Old AV"}, {"productState", "262144"}}})).products)
+        text += *yuzu::antivirus::format_av_product_row(p.name, p.state) + "\n";
+    text += "xprotect_version|5351\nedr|com.vendor.agent|1.2\n";
+    const auto products = parse_products(text);
+    CHECK(products.level == "ok");
+    CHECK(products.rows == std::vector<std::vector<std::string>>{
+                               {"Evil|AV", "snoozed"}, {"Old AV", "inactive"},
+                               {"Windows Defender", "active"}});
+
+    // Status: Defender's row and the detail line that follows it.
+    const auto status = parse_status(
+        std::string(kStatusOk) +
+        yuzu::antivirus::defender_av_status_row({{"RealTimeProtectionEnabled", "True"},
+                                                 {"AntivirusSignatureLastUpdated",
+                                                  "20260906211522.000000+000"}}) +
+        "\ndefinition_version|1.417.123.0\n");
+    CHECK(status.level == "ok");
+    CHECK(status.rows == std::vector<std::vector<std::string>>{{"enabled", "2026-09-06"}});
+
+    // An unknown realtime state and a missing date are still schema rows.
+    const auto unknown = parse_status(std::string(kStatusOk) +
+                                      yuzu::antivirus::format_av_status_row("unknown", "-") + "\n");
+    CHECK(unknown.rows == std::vector<std::vector<std::string>>{{"unknown", "-"}});
 }
 
 TEST_CASE("protection parse: constrained and unsupported answers are status-only",
