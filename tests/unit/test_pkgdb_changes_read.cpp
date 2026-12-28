@@ -46,6 +46,7 @@ bool slot_recovers() {
 } // namespace
 
 TEST_CASE("package changes read: the seam returns the injected answer whole", "[pkgdb_changes_read][agent]") {
+    REQUIRE(slot_recovers());
     const auto r = read_package_changes_bounded_for_test(5000ms, [](const Expired&) {
         PackageChangesRead out;
         out.ecosystem = "dpkg";
@@ -62,6 +63,7 @@ TEST_CASE("package changes read: the seam returns the injected answer whole", "[
 }
 
 TEST_CASE("package changes read: a reader that throws is pkgdb:unreadable", "[pkgdb_changes_read][agent]") {
+    REQUIRE(slot_recovers());
     const auto r = read_package_changes_bounded_for_test(
         5000ms, [](const Expired&) -> PackageChangesRead { throw std::runtime_error("boom"); });
     CHECK(r.status == BoundedStatus::Completed);
@@ -71,6 +73,7 @@ TEST_CASE("package changes read: a reader that throws is pkgdb:unreadable", "[pk
 
 TEST_CASE("package changes read: a reader that outlives the deadline is pkgdb:timeout, then pkgdb:busy",
           "[pkgdb_changes_read][agent]") {
+    REQUIRE(slot_recovers()); // the first call must time out, not meet a slot still held
     auto gate = std::make_shared<std::promise<void>>();
     const std::shared_future<void> opened = gate->get_future().share();
     const yuzu::test::ScopeExit release{[gate] { gate->set_value(); }};
