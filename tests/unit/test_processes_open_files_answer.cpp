@@ -747,6 +747,29 @@ TEST_CASE("open_files answer: rows stop at the byte cap, and no row after the fi
     CHECK(summary_of(out)[15] == "byte_budget");
 }
 
+TEST_CASE("open_files answer: a row the path cannot judge is counted after the byte cut too",
+          "[processes][agent]") {
+    OpenDescriptor unread = file(5, "");
+    unread.name = std::unexpected(FieldCause::permission_denied);
+    OpenDescriptor mapped_off = file(6, "\\Device\\HarddiskVolume9\\other");
+    const auto list = listing(
+        {process(10, {file(3, "/a/1"), file(4, "/a/2"), unread, mapped_off})});
+    Hashes hashes;
+    const auto whole = answer(list, filters_of({{"path", "/a/"}}), hashes);
+    const std::size_t row_bytes = whole.rows[0].size() + 1;
+
+    // One row fits: the second is refused, and the two after it are unevaluated (one for its
+    // unread name, one for a device path under an incomplete volume map).
+    hashes.asked.clear();
+    const auto out = answer(list, filters_of({{"path", "/a/"}}), hashes, false,
+                            BoundedStatus::Completed, pr::kSummaryReserveBytes + row_bytes);
+    REQUIRE(out.rows.size() == 2);
+    CHECK(hashes.asked == std::vector<std::uint64_t>{3, 4});
+    const auto summary = summary_of(out);
+    CHECK(summary[21] == "2"); // filter_unevaluated
+    CHECK(summary[15] == "byte_budget,filter_unevaluated,volume_names");
+}
+
 // ── mapped rows ─────────────────────────────────────────────────────────────
 
 namespace {

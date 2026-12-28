@@ -191,8 +191,15 @@ build_open_files_answer(yuzu::agent::BoundedStatus listing_status,
             }
             if (verdict == FilterVerdict::no)
                 continue;
-            if (budget.refused)
+            if (budget.refused) {
+                // Nothing is hashed or written after the cut; a row the path could not judge is
+                // still counted.
+                if (verdict == FilterVerdict::unevaluated && !filters.sha256) {
+                    ++summary.filter_unevaluated;
+                    map_unevaluated = map_unevaluated || by_map;
+                }
                 continue;
+            }
             std::string sha256;
             // A row whose path could not be judged is never written: it is counted as unevaluated. Without a
             // sha256 filter it is not hashed, so no hash budget is spent on it; with one, the digest can still
