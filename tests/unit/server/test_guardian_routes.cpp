@@ -4786,6 +4786,11 @@ TEST_CASE("baseline deploy (fragment): a Baseline with no member an agent can ar
         CHECK(h.audit_log[0].result == "denied");
         CHECK(h.audit_log[0].target_id == id);
         CHECK(h.audit_log[0].detail.starts_with("empty rule set not acknowledged rules="));
+        if (id == "empty") {
+            // No member, so the Guard store is never read: the figure says so rather than 0.
+            CHECK(h.audit_log[0].detail ==
+                  "empty rule set not acknowledged rules=unread members=0 effective=0");
+        }
         check_refusal_changed_nothing(h, id, gen_before, kBaselineDraft);
     }
     // Only the value true acknowledges; a false or a stray value does not.
