@@ -329,6 +329,35 @@ TEST_CASE("file_search worker environment: the work does not run when the read e
     CHECK(ran->load() == 1);
 }
 
+#if !defined(_WIN32)
+TEST_CASE("file_search shell: the search leg opens no file for a reader", "[file_search][file_search_shell]") {
+    Fixture fx{"yuzu_test_fs_noopen_"};
+    std::ofstream(fx.root / "real.bin") << "x";
+    CHECK_FALSE(os_make_leg(Unit{}).ops.open_file((fx.root / "real.bin").string()).has_value());
+}
+#endif
+
+#if defined(__APPLE__)
+TEST_CASE("file_search worker environment: dataless materialisation is off for the work and left as it was for the caller",
+          "[file_search][file_search_shell]") {
+    const auto policy = [] {
+        return ::getiopolicy_np(IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES, IOPOL_SCOPE_THREAD);
+    };
+    const int before = policy();
+    REQUIRE(before >= 0);
+    const auto inside = std::make_shared<std::atomic<int>>(-1);
+    const auto out = run_on_worker(std::chrono::seconds{60}, [inside, policy]() -> WorkResult {
+        inside->store(policy());
+        return WorkResult{};
+    });
+    REQUIRE(out.status == RunStatus::completed);
+    REQUIRE(out.value.has_value());
+    CHECK_FALSE(out.value->threw);
+    CHECK(inside->load() == IOPOL_MATERIALIZE_DATALESS_FILES_OFF);
+    CHECK(policy() == before);
+}
+#endif
+
 // ---- the worker's I/O class ----
 
 TEST_CASE("file_search worker environment: the work function runs at the background I/O class",
@@ -456,6 +485,36 @@ TEST_CASE("file_search extents shell: a dense, an empty and a sparse file read a
     CHECK(h.total == 0);
 #endif
 }
+
+#if defined(__linux__)
+TEST_CASE("file_search extents shell: a file with more extents than one request holds reports their count",
+          "[file_search][file_search_shell][file_search_extents]") {
+    Fixture fx{"yuzu_test_fs_shell_"};
+    const fs::path many = fx.root / "many.bin";
+    constexpr std::size_t kBlocks = kMaxExtents + 8;
+    constexpr off_t kStride = 1024 * 1024; // the gap after each block keeps it an extent of its own
+    {
+        const yuzu::agent::ScopedFd fd{::open(many.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0600)};
+        REQUIRE(fd.valid());
+        REQUIRE(::ftruncate(fd.get(), static_cast<off_t>(kBlocks) * kStride) == 0);
+        const std::string block(4096, 'z');
+        for (std::size_t i = 0; i < kBlocks; ++i)
+            REQUIRE(::pwrite(fd.get(), block.data(), block.size(), static_cast<off_t>(i) * kStride) ==
+                    static_cast<ssize_t>(block.size()));
+        REQUIRE(::fsync(fd.get()) == 0); // the blocks are allocated before the extents are read
+    }
+
+    const FileExtents x = extents_of(many);
+    REQUIRE((x.state == ExtentsState::ok || x.state == ExtentsState::unsupported));
+    if (x.state == ExtentsState::unsupported) {
+        WARN("file_search extents: this volume does not report extents; the count past one request is not checked");
+        return;
+    }
+    CHECK(x.total == kBlocks);
+    CHECK(x.total_exact);
+    CHECK(x.extents.size() == kMaxExtents);
+}
+#endif
 
 #if defined(__APPLE__)
 TEST_CASE("file_search extents shell: a clone shares all its blocks and a plain file shares none",
