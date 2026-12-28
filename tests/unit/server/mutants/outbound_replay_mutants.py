@@ -335,9 +335,9 @@ MUTANTS = [
                                    "now.generation != head->generation)\n"))]),
     # 27 a replay is not made again after its owed row is stored
     ("27-replay-not-made-again-after-the-owed-row", T_SVC_REPLAY_OWED, [
-        (SERVICE_CPP, replace_once("        if (step == Step::Refuse)\n            return deny(now->state, now->attempt_no);",
+        (SERVICE_CPP, replace_once("        if (step == Step::Refuse)\n            return deny(now->state, now->attempt_no,",
                                    "        if (step == Step::Refuse || plan.kind == Kind::Replay)\n"
-                                   "            return deny(now->state, now->attempt_no);"))]),
+                                   "            return deny(now->state, now->attempt_no,"))]),
     # 28 the replay does not mark its change as one whose commit is unconfirmed: a commit that
     # fails after the statement matched is answered as a plain failure (the service then says
     # nothing was changed)

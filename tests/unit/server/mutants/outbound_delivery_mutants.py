@@ -97,8 +97,8 @@ MUTANTS = [
         ('set(RequestState::NeedsResolution, attempt_result::kAmbiguous, reason::kAmbiguousSend);',
          'set(RequestState::RetryWait, attempt_result::kAmbiguous, reason::kAmbiguousSend);')]),
     ("15-throttle-end-forgets-the-group-hold", "outbound_sender.cpp", [
-        ("out.group_hold = std::min(d.seconds, kRetryAfterHorizonCap);",
-         "out.group_hold = std::chrono::seconds{0};")]),
+        ("reason::kThrottleBeyondHorizon);\n            out.group_hold = std::min(d.seconds, kRetryAfterHorizonCap);",
+         "reason::kThrottleBeyondHorizon);\n            out.group_hold = std::chrono::seconds{0};")]),
     ("16-reference-bound-removed", "outbound_sender.cpp", [
         ("in.reference->size() <= kMaxExternalRefBytes)", "true)")]),
     ("17-pacer-hold-not-applied", "outbound_sender.cpp", [
@@ -107,11 +107,11 @@ MUTANTS = [
         ("if (settle_with(spec))\n            count_settled(spec);",
          "settle_with(spec);\n        count_settled(spec);")]),
     ("19-reference-written-to-the-audit-row", "outbound_sender.cpp", [
-        ('(spec.external_ref ? " has_ref=true" : " has_ref=false");',
-         '(spec.external_ref ? " has_ref=true ref=" + *spec.external_ref : std::string{" has_ref=false"});')]),
+        ('(spec.external_ref ? " has_ref=true" : " has_ref=false") +',
+         '(spec.external_ref ? " has_ref=true ref=" + *spec.external_ref : std::string{" has_ref=false"}) +')]),
     ("20-paced-release-has-no-delay", "outbound_sender.cpp", [
-        ("void give_back_waiting(std::chrono::milliseconds wait) {\n        const auto f = fence();\n        if (!f) {\n            spdlog::warn(\"outbound_sender: request {}: no leadership to release the claim\",\n                         rec_.id);\n            return;\n        }\n        ReleaseSpec spec;\n        spec.to = RequestState::RetryWait;\n        spec.reason = std::string{reason::kPaced};\n        spec.delay =\n            std::max(std::chrono::seconds{1}, std::chrono::ceil<std::chrono::seconds>(wait));",
-         "void give_back_waiting(std::chrono::milliseconds wait) {\n        const auto f = fence();\n        if (!f) {\n            spdlog::warn(\"outbound_sender: request {}: no leadership to release the claim\",\n                         rec_.id);\n            return;\n        }\n        ReleaseSpec spec;\n        spec.to = RequestState::RetryWait;\n        spec.reason = std::string{reason::kPaced};\n        spec.delay = std::chrono::seconds{0};")]),
+        ("void give_back_waiting(std::chrono::milliseconds wait) {\n        const auto f = fence();\n        if (!f) {\n            spdlog::warn(\"outbound_sender: request {}: no leadership to release the claim\",\n                         rec_.id);\n            return;\n        }\n        const ReleaseSpec spec = held_release(\n            std::string{reason::kPaced},\n            std::max(std::chrono::seconds{1}, std::chrono::ceil<std::chrono::seconds>(wait)));",
+         "void give_back_waiting(std::chrono::milliseconds wait) {\n        const auto f = fence();\n        if (!f) {\n            spdlog::warn(\"outbound_sender: request {}: no leadership to release the claim\",\n                         rec_.id);\n            return;\n        }\n        const ReleaseSpec spec = held_release(\n            std::string{reason::kPaced},\n            std::chrono::seconds{0});\n        static_cast<void>(wait);")]),
     ("21-minimum-interval-ignored", "outbound_sender.cpp", [
         ("pacer_(deps_.min_send_interval)", "pacer_(std::chrono::milliseconds{0})")]),
     # --- the pacer ---
@@ -145,8 +145,8 @@ MUTANTS = [
     ("32-reconciler-does-not-stop-at-a-failure", "outbound_audit_reconciler.cpp", [
         ('the pass stops");\n                return false;', 'the pass stops");\n                return true;')]),
     ("33-reconciler-drops-the-reconciled-mark", "outbound_audit_reconciler.cpp", [
-        ('(r.external_ref ? " has_ref=true" : " has_ref=false") + " reconciled=true";',
-         '(r.external_ref ? " has_ref=true" : " has_ref=false");')]),
+        ('probe_audit_suffix(*r.outcome_reason) + " reconciled=true";',
+         'probe_audit_suffix(*r.outcome_reason);')]),
     ("34-reconciler-writes-a-request-with-an-empty-reason", "outbound_audit_reconciler.cpp", [
         ("if (!r.outcome_reason || r.outcome_reason->empty())", "if (!r.outcome_reason)")]),
     ("35-reconciler-ignores-the-leader-gate", "outbound_audit_reconciler.cpp", [
@@ -156,8 +156,8 @@ MUTANTS = [
         ('(r.external_ref ? " has_ref=true" : " has_ref=false")',
          '(r.external_ref ? " has_ref=true ref=" + *r.external_ref : std::string{" has_ref=false"})')]),
     ("42-release-replaces-the-reason-of-an-owed-row", "outbound_request_store.cpp", [
-        ('outcome_reason = CASE WHEN "\n            "r.audit_owed AND $3 = \'retry_wait\' THEN r.outcome_reason ELSE $4 END, "',
-         'outcome_reason = $4, "')]),
+        ('"r.audit_owed AND $3 = \'retry_wait\' THEN r.outcome_reason ELSE $4 END, "',
+         '"false THEN r.outcome_reason ELSE $4 END, "')]),
     ("43-reclaim-replaces-the-reason-of-an-owed-row", "outbound_request_store.cpp", [
         ('" THEN \'claim_lost_after_intent\' WHEN r.audit_owed THEN r.outcome_reason ELSE "\n            "\'claim_lost_before_intent\' END, next_attempt_at',
          '" THEN \'claim_lost_after_intent\' ELSE \'claim_lost_before_intent\' END, "\n            "next_attempt_at')]),
