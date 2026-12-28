@@ -1887,7 +1887,7 @@ void GuardianRoutes::deploy_baseline(const httplib::Request& req, httplib::Respo
         (void)detail::emit_behavioral_audit(
             audit_fn_, req, res, "guaranteed_state.baseline.deploy", "denied", "GuaranteedState",
             baseline_id,
-            "empty rule set not acknowledged rules=" + std::to_string(op.rules_total) +
+            "empty rule set not acknowledged rules=" + guardian::baseline_rules_figure(op) +
                 " members=" + std::to_string(op.member_count) +
                 " effective=" + std::to_string(op.effective_rules));
         refuse_missing_acknowledgement(

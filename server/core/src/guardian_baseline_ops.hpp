@@ -297,6 +297,11 @@ struct BaselineLifecycleAudit {
 };
 BaselineLifecycleAudit baseline_deploy_audit(const BaselineOpResult& result,
                                              bool with_member_digest = false);
+
+/// The `rules=` figure of an empty-rule-set refusal: the Guard rows the store holds, or the word
+/// `unread` when the call had no member to resolve and so never read the Guard store (a bare 0
+/// would read as "the store holds none").
+std::string baseline_rules_figure(const BaselineOpResult& result);
 BaselineLifecycleAudit baseline_delete_audit(const BaselineOpResult& result,
                                              bool with_member_digest = false);
 

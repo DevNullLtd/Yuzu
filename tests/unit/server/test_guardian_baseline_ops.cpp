@@ -1142,8 +1142,21 @@ TEST_CASE("deploy_baseline: a Baseline no agent can arm is refused without the a
     CHECK(r.member_count == 1);
     CHECK(r.rules_total == 2);
     CHECK(r.effective_rules == 0);
-    // A deploy with no member reads no Guard row.
-    CHECK(deploy_baseline(h.deps(), none).rules_total == 0);
+    CHECK(r.rules_read);
+    CHECK(baseline_rules_figure(r) == "2");
+    // A deploy with no member reads no Guard row, and the refusal says so rather than printing a
+    // zero that reads as "the store holds none".
+    const auto none_result = deploy_baseline(h.deps(), none);
+    CHECK(none_result.rules_total == 0);
+    CHECK_FALSE(none_result.rules_read);
+    CHECK(baseline_rules_figure(none_result) == "unread");
+    REQUIRE(none_result.status == Status::EmptyRuleSetNotAcknowledged);
+    const auto none_failure = baseline_lifecycle_failure(
+        BaselineSurface::Rest, BaselineLifecycleAction::Deploy, none, none_result);
+    REQUIRE(none_failure.has_value());
+    CHECK(none_failure->message.find("rules=unread, members=0, effective=0") != std::string::npos);
+    CHECK(none_failure->audit_detail ==
+          "empty rule set not acknowledged rules=unread members=0 effective=0");
 }
 
 TEST_CASE("deploy_baseline: the acknowledgement lets an empty rule set deploy, and is never "
@@ -2002,6 +2015,7 @@ BaselineOpResult result_of(Status s, std::string error = {}) {
     r.status = s;
     r.error = std::move(error);
     r.rules_total = 7;
+    r.rules_read = true;
     r.member_count = 3;
     r.effective_rules = 0;
     return r;

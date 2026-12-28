@@ -226,6 +226,7 @@ void fill_from_probe(BaselineOpResult& r, const BaselineDeployProbe& p) {
     r.was_deployed = p.was_deployed;
     r.member_count = p.member_count;
     r.rules_total = p.rules_total;
+    r.rules_read = p.rules_read;
     r.effective_rules = p.effective_rules;
     r.enforcing_members = p.enforcing_members;
     r.observing_members = p.observing_members;
@@ -312,12 +313,14 @@ build_deploy_probe(const BaselineOpsDeps& d, const Baseline& b,
                                           std::move(listed.error())));
         rows = std::move(*listed);
         p.rules_total = rows.size();
+        p.rules_read = true;
     } else if (!dropped.empty() && d.guards && d.guards->is_open()) {
         // Only the dropped members need resolving. A failed read leaves them unresolved, which
         // is never observe-only: the call is ticketed, not refused.
         if (auto listed = d.guards->list_rules()) {
             rows = std::move(*listed);
             p.rules_total = rows.size();
+            p.rules_read = true;
         } else {
             spdlog::warn("Baseline {}: the Guard rows could not be read to resolve the dropped "
                          "members: {}",
@@ -1110,6 +1113,10 @@ std::string baseline_lifecycle_request_summary(const BaselineLifecycleInput& in)
     return out;
 }
 
+std::string baseline_rules_figure(const BaselineOpResult& result) {
+    return result.rules_read ? std::to_string(result.rules_total) : std::string{"unread"};
+}
+
 BaselineLifecycleAudit baseline_deploy_audit(const BaselineOpResult& r, bool with_member_digest) {
     // -2 is "a store read degraded": the Baseline IS persisted and the row must not claim a
     // completed fan-out.
@@ -1241,7 +1248,7 @@ std::optional<BaselineFailure> baseline_lifecycle_failure(BaselineSurface surfac
         f.audit_result = "denied";
         if (deploy) {
             f.message = "the Baseline has no enabled Guard an agent can arm (rules=" +
-                        std::to_string(result.rules_total) +
+                        baseline_rules_figure(result) +
                         ", members=" + std::to_string(result.member_count) +
                         ", effective=" + std::to_string(result.effective_rules) +
                         "), so deploying it converges the agents it reaches to no Guards from it; "
@@ -1251,7 +1258,7 @@ std::optional<BaselineFailure> baseline_lifecycle_failure(BaselineSurface surfac
                                  : "add or enable member Guards, or call again with "
                                    "acknowledge_empty_rule_set true if that is intended";
             f.audit_detail = "empty rule set not acknowledged rules=" +
-                             std::to_string(result.rules_total) +
+                             baseline_rules_figure(result) +
                              " members=" + std::to_string(result.member_count) +
                              " effective=" + std::to_string(result.effective_rules);
         } else {

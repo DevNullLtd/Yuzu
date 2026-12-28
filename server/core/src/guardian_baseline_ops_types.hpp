@@ -116,8 +116,10 @@ struct BaselineDeployProbe {
     /// The Baseline row's `updated_at` as read.
     std::int64_t updated_at{0};
     std::size_t member_count{0};
-    /// The Guard rows the store holds.
+    /// The Guard rows the store holds. Zero, with `rules_read` false, when the call had no member
+    /// to resolve and read nothing.
     std::size_t rules_total{0};
+    bool rules_read{false};
     /// Members an agent can arm: enabled, a valid rule id, a spec within the depth cap and a
     /// structured spec with a recognised spark and assertion that fit together (the full-sync
     /// push's own test, `push_row_is_deliverable` plus `push_row_has_armable_spec`). Zero is an
@@ -232,8 +234,10 @@ struct BaselineOpResult {
     /// Deploy refusals and successes: the number of Guard rows the store holds, and how many of the
     /// Baseline's members an agent can arm (enabled, a valid rule id, a depth within the cap, and a
     /// structured spec with a recognised spark and assertion that fit together; the push's own
-    /// test). `member_count` is the number of members. Zero when the rule rows were not read.
+    /// test). `member_count` is the number of members. Zero when the rule rows were not read, which
+    /// `rules_read` says; use `baseline_rules_figure` to print it.
     std::size_t rules_total{0};
+    bool rules_read{false};
     std::size_t effective_rules{0};
     /// Deploy: members, enabled or not, whose enforcement mode is not audit (or that name no Guard),
     /// and members in audit mode; and, for a redeploy, the dropped previous members and how many of
