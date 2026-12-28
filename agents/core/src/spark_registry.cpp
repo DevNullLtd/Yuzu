@@ -3186,9 +3186,9 @@ private:
     /// once, with no backend attempt counted; the re-arm's commit emits the owed resync. With no
     /// token, and for the 'hive unloaded' name verdict, it takes the backend retry like any
     /// failure. That exception covers the name verdict only: a check that runs after a user hive
-    /// is already gone sees the path as lost and re-arms at once, and the ordinary unload route
-    /// (the held handle fires, the watch re-arms by path) does not come through here and was
-    /// already immediate. Under mu_.
+    /// is already gone sees the path as lost and re-arms at once. The ordinary unload route does
+    /// not come through here: when the held handle fires, the watch re-opens the path at once.
+    /// Under mu_.
     void fail_decided_move_locked(RegWatch& w, const char* reason) {
         if (std::string_view{reason} == kReasonHiveUnloaded ||
             !registry_chain::take_move(w.move_budget, Clock::now(), backend_retry_base())) {

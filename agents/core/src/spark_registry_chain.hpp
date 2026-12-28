@@ -705,9 +705,9 @@ constexpr void fire_converted_void(ChainDebt& d, ChainTime now, std::chrono::mil
 
 // -- Decided-move re-arm budget (#10167) -------------------------------------------------------
 //
-// A Target watch whose key was decided moved, re-pointed or lost is re-armed at once instead of
-// after the backend retry delay, while this budget has a token. Without the budget a rename loop
-// would drive one re-arm, and its audit records, per rename.
+// A Target watch whose key was decided moved, re-pointed or lost is re-armed at once, without the
+// backend retry delay, while this budget has a token. Without the budget a rename loop would
+// drive one re-arm, and its audit records, per rename.
 
 /// The at-once re-arms one watch may spend before a token has to be refilled.
 inline constexpr std::uint8_t kRegMoveBurst = 3;
