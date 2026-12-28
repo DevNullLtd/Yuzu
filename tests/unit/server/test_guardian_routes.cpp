@@ -4657,7 +4657,7 @@ TEST_CASE("baseline delete (fragment): with no Baseline store wired it is a pane
 }
 
 TEST_CASE("baseline delete (fragment): a baseline read that degrades is its own panel and degraded row",
-          "[pg][guardian_routes][baseline][delete][degraded][characterization]") {
+          "[pg][guardian_routes][baseline][delete][degraded]") {
     // A store fault is not a missing Baseline: the panel says to retry and the row is `degraded`,
     // as the deploy action answers the same status.
     Harness h;
@@ -5099,6 +5099,12 @@ TEST_CASE("baseline list and page: a member read that degrades says the members 
     CHECK(has(page->body, "<b>Members unreadable</b>"));
     CHECK_FALSE(has(page->body, "No Guards in this Baseline"));
     CHECK_FALSE(has(page->body, "Member Guards changed since last deploy"));
+    // The tiles that are computed from the member list say so, rather than reading 0 and green,
+    // and the Observe-baseline note (which also depends on the members) is withheld.
+    CHECK_FALSE(has(page->body, "<div class=\"n good\">0</div><div class=\"l\">Guards drifting"));
+    CHECK(has(page->body, "<div class=\"n mute\">unreadable</div><div class=\"l\">Guards drifting"));
+    CHECK(has(page->body, "<div class=\"n mute\">unreadable</div><div class=\"l\">Drift detected"));
+    CHECK_FALSE(has(page->body, "Observe baseline"));
     // The deploy button carries no acknowledgement (the delete of a deployed Baseline does).
     CHECK_FALSE(has(page->body, "/deploy?acknowledge_empty_rule_set"));
 }

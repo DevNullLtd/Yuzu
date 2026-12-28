@@ -2622,9 +2622,16 @@ std::string GuardianRoutes::render_baseline_page_fragment(const std::string& bas
               members_read ? std::to_string(guards_drifting) + " drifting &middot; " +
                                  std::to_string(guards_ok) + " clean"
                            : std::string());
-    h += tile(std::to_string(agents), "", "Agents", "reporting now");
-    h += tile(std::to_string(guards_drifting), guards_drifting ? "warn" : "good", "Guards drifting", "");
-    h += tile(std::to_string(det), det ? "warn" : "mute", "Drift detected", "7d");
+    if (members_read) {
+        h += tile(std::to_string(agents), "", "Agents", "reporting now");
+        h += tile(std::to_string(guards_drifting), guards_drifting ? "warn" : "good", "Guards drifting", "");
+        h += tile(std::to_string(det), det ? "warn" : "mute", "Drift detected", "7d");
+    } else {
+        // The figures below are computed from the member list; with it unread they would read 0.
+        h += tile("unreadable", "mute", "Agents", "");
+        h += tile("unreadable", "mute", "Guards drifting", "");
+        h += tile("unreadable", "mute", "Drift detected", "");
+    }
     if (enforce_members > 0) {
         const int success_pct = (rem + fail > 0) ? static_cast<int>((rem * 100) / (rem + fail)) : 100;
         h += tile(std::to_string(rem), "good", "Remediated", "7d");
@@ -2632,7 +2639,7 @@ std::string GuardianRoutes::render_baseline_page_fragment(const std::string& bas
         h += tile(std::to_string(success_pct) + "%", "good", "Enforcement success", "");
     }
     h += "</div>";
-    if (enforce_members == 0)
+    if (members_read && enforce_members == 0)
         h += "<div class=\"gp-note\"><b>Observe baseline</b> &mdash; no auto-remediation, so no "
              "enforcement-success tiles. Add an Enforce-mode Guard and a remediation block appears here.</div>";
 
