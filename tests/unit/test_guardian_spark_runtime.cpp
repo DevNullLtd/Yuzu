@@ -18169,6 +18169,87 @@ TEST_CASE("#10874: a slot a same-class refill arm will use is not offered to a d
     CHECK(rig.rejected_capacity() == 1);
 }
 
+TEST_CASE("#10874: a refusal does not recheck into a slot set aside for a refill arm",
+          "[spark][runtime][liveness][10874]") {
+    using RT = GuardianSparkRuntime;
+    const auto& k = kRedriveFile;
+    std::atomic<bool> refill_held{false};
+    std::atomic<bool> go{false};
+    RedriveRig rig{k, 5};
+    struct Go {
+        std::atomic<bool>& flag;
+        ~Go() { flag.store(true); }
+    } let_go{go};
+    for (int i = 0; i < 4; ++i) {
+        const std::string rid = RedriveRig::id(i);
+        rig.rt->detach_rule(rid);
+        REQUIRE(rig.rt->attach_rule(RT::NonWaiting{}, rid, k.spec(i),
+                                    file_exists_rule_redeployed(rid), true));
+    }
+    REQUIRE(yuzu::test::spin_until([&] { return rig.b->disarm_entries.load() == 4; },
+                                   std::chrono::seconds(10)));
+    const auto arms_before = rig.b->arm_entries.load();
+    // Hold the refill arm before it is admitted, with its slot already freed.
+    rig.rt->set_dispatch_entry_hook_for_test([&] {
+        refill_held.store(true);
+        (void)yuzu::test::spin_until([&] { return go.load(); }, std::chrono::seconds(10));
+    });
+    bool held = false;
+    rig.rt->set_disarm_post_submit_hook_for_test([&] {
+        rig.b->release_disarms(1);
+        held = yuzu::test::spin_until([&] { return refill_held.load(); }, std::chrono::seconds(10));
+    });
+    rig.rt->detach_rule(RedriveRig::id(4));
+    REQUIRE(held);
+    CHECK(rig.b->disarm_entries.load() == 4);
+    CHECK(rig.rejected_capacity() == 1);
+    CHECK(rig.rt->retained_disarm_waiter_depth_for_test() == 1);
+    go.store(true);
+    CHECK(yuzu::test::spin_until([&] { return rig.b->arm_entries.load() == arms_before + 1; },
+                                 std::chrono::seconds(10)));
+}
+
+TEST_CASE("#10874: retries that settle out of order keep first-refusal order",
+          "[spark][runtime][liveness][10874]") {
+    using RT = GuardianSparkRuntime;
+    const auto& k = kRedriveFile;
+    RedriveRig rig{k, 7};
+    rig.fill_quota();
+    rig.rt->detach_rule(RedriveRig::id(4)); // older waiter
+    rig.rt->detach_rule(RedriveRig::id(5)); // newer waiter
+    REQUIRE(rig.rt->retained_disarm_waiter_depth_for_test() == 2);
+    // A same-key attach retries a retained disarm. The older claim's retry runs inside the
+    // newer one's, so it settles first; a release pops both entries while they are in flight.
+    const auto retry = [&](int i) {
+        const std::string rid = "again" + std::to_string(i);
+        return rig.rt->attach_rule(RT::NonWaiting{}, rid, k.spec(i), file_exists_rule(rid), true)
+            .has_value();
+    };
+    bool older = false, newer = false, popped = false;
+    rig.rt->set_disarm_post_submit_hook_for_test([&] {
+        rig.rt->set_disarm_post_submit_hook_for_test([&] {
+            rig.b->release_disarms(1);
+            popped = yuzu::test::spin_until(
+                [&] { return rig.rt->retained_disarm_waiter_depth_for_test() == 0; },
+                std::chrono::seconds(10));
+            rig.rt->detach_rule(RedriveRig::id(6)); // a fresh disarm takes the freed slot
+            popped =
+                popped && yuzu::test::spin_until([&] { return rig.b->disarm_entries.load() == 5; },
+                                                 std::chrono::seconds(10));
+        });
+        older = retry(4);
+    });
+    newer = retry(5);
+    REQUIRE(older);
+    REQUIRE(newer);
+    REQUIRE(popped);
+    REQUIRE(rig.rt->retained_disarm_waiter_depth_for_test() == 2);
+    rig.b->release_disarms(1);
+    REQUIRE(yuzu::test::spin_until([&] { return rig.b->disarm_entries.load() == 6; },
+                                   std::chrono::seconds(10)));
+    CHECK(rig.b->disarm_entry_ids()[5] == rig.b->armed_ids()[4]);
+}
+
 TEST_CASE("#10874: a redrive that throws before submitting goes back to the front",
           "[spark][runtime][liveness][10874]") {
     RedriveRig rig{kRedriveFile, 6};
