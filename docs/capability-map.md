@@ -601,7 +601,7 @@ rung 1, no subprocess), and macOS FileVault (`fdesetup` + per-APFS-volume
 `diskutil apfs list`, direct argv through the bounded subprocess runner,
 rung 2) — all three dispatched from the plugin's `state` action.
 
-The `protection` daily-sync source reads the `state` action once a day and stores the per-volume state and method per device on the server (`protection_store`); it is switched off with the plugin's kill switch. Rows are stored only from an answer in the protection row schema, which neither plugin gives in this build, so the store holds section status only.
+The `protection` daily-sync source reads the `state` action once a day and stores the per-volume state and method per device on the server (`protection_store`); it is switched off with the plugin's kill switch. The `bitlocker` plugin does not answer in the protection row schema in this build, so the `encryption` section holds a status and no rows.
 
 ### 9.4 Vulnerability Scanning :large_orange_diamond: `T1`
 
