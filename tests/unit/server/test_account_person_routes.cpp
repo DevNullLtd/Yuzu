@@ -518,6 +518,19 @@ TEST_CASE("account person MCP twins: a non-administrator is refused every tool b
                                   row.result == "denied" &&
                                   row.detail.find("correlation_id=" + cid) != std::string::npos);
         CHECK(cid_row);
+        // The clear refusal carries its own id, tied to its own audit row.
+        const std::string clear_cid = clear["error"]["data"]["correlation_id"].get<std::string>();
+        REQUIRE_FALSE(clear_cid.empty());
+        CHECK(clear_cid != cid);
+        CHECK_FALSE(clear["error"]["data"].contains("audit_persisted"));
+        bool clear_cid_row = false;
+        for (const auto& row : fx.h.audit_log)
+            clear_cid_row =
+                clear_cid_row || (row.action == AccountPersonStore::kClearAction &&
+                                  row.result == "denied" &&
+                                  row.detail.find("(before the approval ticket) correlation_id=" +
+                                                  clear_cid) != std::string::npos);
+        CHECK(clear_cid_row);
         // A denied row that does not persist is reported on the refusal.
         fx.h.audit_fail_result = "denied";
         const auto dropped = mcp_body(fx.h.mcp_call_tool(
@@ -527,6 +540,14 @@ TEST_CASE("account person MCP twins: a non-administrator is refused every tool b
         CHECK(dropped["error"]["code"] == mcp::kPermissionDenied);
         REQUIRE(dropped["error"]["data"].contains("audit_persisted"));
         CHECK(dropped["error"]["data"]["audit_persisted"] == false);
+        const auto dropped_clear =
+            mcp_body(fx.h.mcp_call_tool("clear_account_person", json{{"principal", "alice"}}));
+        INFO(dropped_clear.dump());
+        REQUIRE(dropped_clear.contains("error"));
+        CHECK(dropped_clear["error"]["code"] == mcp::kPermissionDenied);
+        REQUIRE(dropped_clear["error"]["data"].contains("audit_persisted"));
+        CHECK(dropped_clear["error"]["data"]["audit_persisted"] == false);
+        CHECK(fx.root("alice").person_id == "p-alice");
         fx.h.audit_fail_result.clear();
     }
     SECTION("an administrator with no MCP tier") {
