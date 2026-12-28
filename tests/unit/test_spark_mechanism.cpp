@@ -25472,6 +25472,9 @@ void skip_or_fail_registry(const std::string& why) {
     SKIP(why);
 }
 
+/// Declared here for the cases above its definition, which sits with the inconclusive tally.
+void chain_inconclusive_skip(const std::string& why);
+
 using NameHookFn = decltype(RegistryMechanismTestControls::name_hook);
 using NameResult = std::optional<std::pair<long, std::wstring>>;
 
@@ -27085,10 +27088,23 @@ TEST_CASE("Registry chain (real mechanism): no at-once re-arm is earned while th
     const auto failed_before_fourth = h.counters().probe_backend_failed;
     const auto rsyn_before_fourth = h.counters().synthetic_fires;
     move();
-    REQUIRE(eventually([&] { return h.counters().probe_backend_failed > failed_before_fourth; },
-                       kDeafBound));
-    // Premise of the fourth being refused: no refill period passed since the first spend.
-    REQUIRE(std::chrono::steady_clock::now() - first_move < kBase);
+    // Either outcome ends the wait: a refusal counts a backend failure, an at-once re-arm pushes
+    // a resync without one.
+    REQUIRE(eventually(
+        [&] {
+            const auto c = h.counters();
+            return c.probe_backend_failed > failed_before_fourth ||
+                   c.synthetic_fires > rsyn_before_fourth;
+        },
+        kDeafBound));
+    // Premise of the fourth being refused: no refill period passed since the first spend. On a
+    // box too slow for that a token is free and either outcome is correct, so nothing is asserted.
+    if (std::chrono::steady_clock::now() - first_move >= kBase) {
+        h.engine.stop();
+        chain_inconclusive_skip("#10167 hold: a refill period passed before the fourth move "
+                                "was seen to be decided");
+    }
+    REQUIRE(h.counters().probe_backend_failed > failed_before_fourth);
     // The failure count can rise before the fault reaches the engine, so healthy() alone could
     // pass before the delayed retry ran. Its commit pushes the resync the refused move owes.
     REQUIRE(eventually([&] { return h.counters().synthetic_fires > rsyn_before_fourth; },
@@ -27097,13 +27113,24 @@ TEST_CASE("Registry chain (real mechanism): no at-once re-arm is earned while th
     REQUIRE(::RegDeleteTreeA(HKEY_CURRENT_USER, rig.renamed_sub.c_str()) == ERROR_SUCCESS);
 
     const auto failed_before_fifth = h.counters().probe_backend_failed;
+    const auto rsyn_before_fifth = h.counters().synthetic_fires;
     move();
-    CHECK(eventually([&] { return h.counters().probe_backend_failed > failed_before_fifth; },
-                     kDeafBound));
+    REQUIRE(eventually(
+        [&] {
+            const auto c = h.counters();
+            return c.probe_backend_failed > failed_before_fifth ||
+                   c.synthetic_fires > rsyn_before_fifth;
+        },
+        kDeafBound));
     // Premise of the fifth: under two periods since the first spend. The retry delay held one of
     // them, so less than one period has accrued (the part period before the delay counts towards
-    // it) and no token is free.
-    CHECK(std::chrono::steady_clock::now() - first_move < 2 * kBase);
+    // it) and no token is free. On a box too slow for that, nothing is asserted.
+    if (std::chrono::steady_clock::now() - first_move >= 2 * kBase) {
+        h.engine.stop();
+        chain_inconclusive_skip("#10167 hold: two refill periods passed before the fifth move "
+                                "was seen to be decided");
+    }
+    CHECK(h.counters().probe_backend_failed > failed_before_fifth);
     h.engine.stop();
 }
 
