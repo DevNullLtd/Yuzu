@@ -9,13 +9,20 @@ cannot see the alert, the runbook anchor or the docs. This gate does, by source 
 
   1. The agent's heartbeat header still names the tag `yuzu.guardian_fix_writes_stalled`.
   2. kGuardianHealthMetrics has a row for that tag; its gauge name is G.
-  3. docs/prometheus/yuzu-alerts.yml has the alert `YuzuGuardianFixWritesStalled`, its `expr` names G
-     as a whole identifier, it carries NO `for:` (Ruling 139: the first nonzero is the trigger; a
-     `for:` shorter than the [5m] window holds nothing and a longer one drops short stalls), has
-     severity warning, and a `runbook_url` whose anchor is `a-fix-write-that-does-not-finish`.
+  3. docs/prometheus/yuzu-alerts.yml has exactly one alert `YuzuGuardianFixWritesStalled`, in the
+     group `yuzu-fleet-spark-rung1`, whose `expr` is exactly `sum by (job) (max_over_time(G[5m])) > 0`
+     (so G is named as a whole identifier and the window, aggregation and comparison cannot drift),
+     with NO `for:` and NO `keep_firing_for:` (Ruling 139: the first nonzero is the trigger; a `for:`
+     shorter than the [5m] window holds nothing and a longer one drops short stalls), severity
+     warning, and a `runbook_url` whose anchor is `a-fix-write-that-does-not-finish`.
   4. The runbook heading that anchor names still exists in docs/user-manual/guaranteed-state.md.
-  5. docs/user-manual/metrics.md names the alert, and docs/prometheus's promtool file has at least
-     MIN_CASES cases that name it (what each catches is recorded in that file's comments).
+  5. docs/user-manual/metrics.md names the alert, and tests/prometheus/yuzu-alerts.test.yml has at
+     least MIN_CASES cases named `fix writes stalled - ...` (what each catches is recorded in that
+     file's comments).
+
+What this does NOT prove: it pins the text of the rule, not its behaviour. `promtool test rules` is the
+semantic gate, and `meson test --suite docs` skips it unless YUZU_TEST_ENABLE_PROMTOOL_DOCKER=1 is set,
+so on a developer machine only CI's Prometheus alert-rules check covers semantics.
 
 Usage:
   python3 -I tests/test_guardian_fix_writes_stalled_alert_lexical.py
@@ -30,7 +37,8 @@ TAG = "yuzu.guardian_fix_writes_stalled"
 ALERT = "YuzuGuardianFixWritesStalled"
 ANCHOR = "a-fix-write-that-does-not-finish"
 HEADING = "#### A fix write that does not finish"
-MIN_CASES = 8
+MIN_CASES = 12
+GROUP = "yuzu-fleet-spark-rung1"
 
 FILES = {
     "heartbeat": "agents/core/src/guardian_health_heartbeat.hpp",
@@ -50,11 +58,16 @@ def strip_cpp_line_comments(src: str) -> str:
     return "\n".join(re.sub(r"//.*$", "", ln) for ln in src.splitlines())
 
 
-def alert_block(yml: str) -> str:
-    """The alert's own text (comment lines dropped), from its `- alert:` line to the next
-    non-comment line indented no deeper than that dash."""
+def alert_blocks(yml: str) -> list:
+    """Every alert named ALERT, as (group name, text with comment lines dropped), the text running from
+    its `- alert:` line to the next non-comment line indented no deeper than that dash."""
     lines = yml.splitlines()
+    found = []
+    group = ""
     for i, ln in enumerate(lines):
+        g = re.match(r"^\s*- name:\s*(\S+)\s*$", ln)
+        if g:
+            group = g.group(1)
         m = re.match(r"^(\s*)- alert:\s*" + ALERT + r"\s*$", ln)
         if not m:
             continue
@@ -65,8 +78,8 @@ def alert_block(yml: str) -> str:
                 break
             if not nxt.lstrip().startswith("#"):
                 body.append(nxt)
-        return "\n".join(body)
-    return ""
+        found.append((group, "\n".join(body)))
+    return found
 
 
 def table_gauge(table: str):
@@ -81,16 +94,25 @@ def problems(f: dict) -> list:
     gauge = table_gauge(f["table"])
     if gauge is None:
         out.append(f"{FILES['table']}: no kGuardianHealthMetrics row for {TAG}")
-    block = alert_block(f["alerts"])
-    if not block:
+    blocks = alert_blocks(f["alerts"])
+    if not blocks:
         out.append(f"{FILES['alerts']}: alert {ALERT} not found")
     else:
-        m = re.search(r"\n\s*expr:(.*?)(?=\n\s*(?:for|labels|annotations|keep_firing_for):)", "\n" + block, re.S)
-        expr = m.group(1) if m else ""
+        if len(blocks) != 1:
+            out.append(f"{FILES['alerts']}: {len(blocks)} alerts named {ALERT}, need exactly one")
+        group, block = blocks[0]
+        if group != GROUP:
+            out.append(f"alert {ALERT} is in group '{group}', expected {GROUP}")
+        m = re.search(r"\n\s*expr:(.*?)(?=\n\s*(?:\"?for\"?|labels|annotations|\"?keep_firing_for\"?)\s*:)", "\n" + block, re.S)
+        expr = " ".join((m.group(1) if m else "").split()).lstrip("|>-+ ")
         if gauge and not re.search(r"(?<![A-Za-z0-9_])" + re.escape(gauge) + r"(?![A-Za-z0-9_])", expr):
             out.append(f"alert {ALERT} expr does not name the exported gauge {gauge}")
-        if re.search(r"\n\s*for:", "\n" + block):
+        if gauge and expr != f"sum by (job) (max_over_time({gauge}[5m])) > 0":
+            out.append(f"alert {ALERT} expr is not exactly `sum by (job) (max_over_time({gauge}[5m])) > 0`: {expr!r}")
+        if re.search(r"\n\s*[\"']?for[\"']?\s*:", "\n" + block):
             out.append(f"alert {ALERT} has a `for:` (Ruling 139: no hold; see the rule comment)")
+        if re.search(r"\n\s*[\"']?keep_firing_for[\"']?\s*:", "\n" + block):
+            out.append(f"alert {ALERT} has `keep_firing_for:` (it would hold the alert past the window)")
         if not re.search(r"\n\s*severity:\s*warning\s*\n", "\n" + block + "\n"):
             out.append(f"alert {ALERT} is not severity warning")
         r = re.search(r'runbook_url:\s*"([^"]+)"', block)
@@ -100,9 +122,10 @@ def problems(f: dict) -> list:
         out.append(f"{FILES['runbook']}: heading '{HEADING}' (the runbook anchor) is gone")
     if ALERT not in f["metrics"]:
         out.append(f"{FILES['metrics']}: does not name {ALERT}")
-    cases = [c for c in re.split(r"(?m)^(?=  - interval:)", f["promtool"]) if ALERT in c and "input_series" in c]
+    cases = [c for c in re.split(r"(?m)^(?=  - interval:)", f["promtool"])
+             if re.search(r"(?m)^    name: fix writes stalled - ", c) and "input_series" in c]
     if len(cases) < MIN_CASES:
-        out.append(f"{FILES['promtool']}: {len(cases)} cases name {ALERT}, need at least {MIN_CASES}")
+        out.append(f"{FILES['promtool']}: {len(cases)} cases named 'fix writes stalled - ...', need at least {MIN_CASES}")
     return out
 
 
@@ -151,7 +174,48 @@ class Gate(unittest.TestCase):
         self.assertTrue(any("metrics.md" in x for x in self.mutated("metrics", lambda s: s.replace(ALERT, "X"))))
 
     def test_self_check_promtool_cases_deleted(self):
-        self.assertTrue(any("cases name" in x for x in self.mutated("promtool", lambda s: s.replace(ALERT, "Y"))))
+        self.assertTrue(any("cases named" in x for x in self.mutated("promtool", lambda s: s.replace("name: fix writes stalled - ", "name: other - "))))
+
+    def test_self_check_three_cases_deleted(self):
+        def drop(s):
+            return re.sub(r"(?m)^    name: fix writes stalled - (?:two replicas|a blip|the text)[^\n]*", "    name: other - x", s, count=3)
+        self.assertTrue(any("cases named" in x for x in self.mutated("promtool", drop)))
+
+    def test_self_check_for_with_space_and_quotes(self):
+        for form in ("        for : 5m\n", '        "for": 5m\n'):
+            def add(s, form=form):
+                i = s.index("- alert: " + ALERT)
+                j = s.index("        labels:", i)
+                return s[:j] + form + s[j:]
+            self.assertTrue(any("has a `for:`" in x for x in self.mutated("alerts", add)), form)
+
+    def test_self_check_keep_firing_for(self):
+        def add(s):
+            i = s.index("- alert: " + ALERT)
+            j = s.index("        labels:", i)
+            return s[:j] + "        keep_firing_for: 10m\n" + s[j:]
+        self.assertTrue(any("keep_firing_for" in x for x in self.mutated("alerts", add)))
+
+    def test_self_check_expr_semantics_drift(self):
+        for old, new in (("[5m]", "[6m]"), ("sum by (job)", "max by (job)"), ("> 0", ">= 0")):
+            def mut(s, old=old, new=new):
+                i = s.index("- alert: " + ALERT)
+                j = s.index(old, i)
+                return s[:j] + new + s[j + len(old):]
+            self.assertTrue(any("is not exactly" in x for x in self.mutated("alerts", mut)), old)
+
+    def test_self_check_alert_moved_to_other_group(self):
+        def move(s):
+            i = s.index("- alert: " + ALERT)
+            j = s.rindex("- name: yuzu-fleet-spark-rung1", 0, i)
+            return s[:j] + "- name: yuzu-fleet-moved" + s[j + len("- name: yuzu-fleet-spark-rung1"):]
+        self.assertTrue(any("expected " + GROUP in x for x in self.mutated("alerts", move)))
+
+    def test_self_check_second_alert_block(self):
+        def dup(s):
+            i = s.index("      - alert: " + ALERT)
+            return s[:i] + "      - alert: " + ALERT + "\n        expr: vector(1)\n" + s[i:]
+        self.assertTrue(any("need exactly one" in x for x in self.mutated("alerts", dup)))
 
 
 if __name__ == "__main__":
