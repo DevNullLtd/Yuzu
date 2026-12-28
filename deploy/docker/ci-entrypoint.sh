@@ -77,7 +77,7 @@ echo ""
 echo "════════════════════════════════════════════════════════"
 echo "  Running tests..."
 echo "════════════════════════════════════════════════════════"
-meson test -C builddir --print-errorlogs
+meson test -C builddir --no-suite trial --print-errorlogs
 
 echo ""
 echo "════════════════════════════════════════════════════════"

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Tests for scripts/test/ci_case_history.py: the per-case CI history."""
+import argparse
 import contextlib
 import importlib.util
 import io
@@ -21,7 +22,7 @@ sys.path.insert(0, str(ROOT / "scripts" / "test"))
 import ci_case_history as cch  # noqa: E402
 
 DAY = 86400
-T0 = 1_800_000_000
+T0 = 1_780_000_000  # and 60 days on: in the past, because a future date is a finding of its own
 JOB = "Linux gcc-15 debug"
 TESTS = [
     {"name": "agent shard A", "cmd": ["/b/tests/yuzu_agent_tests", "~[x]", "[a]", "--durations=yes"]},
@@ -66,7 +67,7 @@ class Database(unittest.TestCase):
         return key, rows
 
     def missing(self, renames=None, dbs=None):
-        return cch.find_missing(dbs or [self.db], cch.Renames(renames or {}), 3 * DAY, 30 * DAY)
+        return cch.find_missing([cch.snapshot(db) for db in dbs or [self.db]], cch.Renames(renames or {}), 3 * DAY, 30 * DAY)
 
 
 class Parsing(unittest.TestCase):
@@ -311,9 +312,18 @@ class Commands(Database):
 
     def test_missing_fails_when_cases_are_not_recorded(self):
         self.job(T0, [], entries=["A"], record=False)
+        with unittest.mock.patch.object(cch, "CASES_EXPECTED_FROM", cch._day(int(time.time()))):
+            rc, text = self.run_command("missing", "--fail")
+        self.assertEqual(rc, 1)
+        self.assertRegex(text, f"(?s)NOT BEING RECORDED.*never +{JOB}")
+        with unittest.mock.patch.object(cch, "CASES_EXPECTED_FROM", cch._day(int(time.time()) + 2 * DAY)):
+            rc, text = self.run_command("missing", "--fail")
+        self.assertEqual(rc, 0)  # recording is new, and no job of any database has recorded a case yet
+        self.assertIn("RECORDING HAS NOT STARTED", text)
+        self.job(T0, [("A", "a", "success")], entries=["A"], name="Windows")
         rc, text = self.run_command("missing", "--fail")
         self.assertEqual(rc, 1)
-        self.assertIn("NOT BEING RECORDED", text)
+        self.assertRegex(text, f"(?s)NOT BEING RECORDED.*never +{JOB}")
 
     def test_a_database_without_runs_is_not_a_clean_result(self):
         other = self.dir / "other.db"
@@ -332,10 +342,11 @@ class Commands(Database):
         rc, text = self.run_command("missing", "--fail", "--db", paths[0], "--db", paths[1])
         self.assertEqual(rc, 1)
         self.assertIn(f"SILENT RUNNER: nothing from dev/main since {cch._day(T0)} in {paths[1]}", text)
+        paths = [f"{self.dir.name}/test-runs.db", paths[1]]
         for path, day in zip(paths, (T0 + 35 * DAY, T0)):
             self.assertIn(f"{cch._day(day)}  {path}", text)
         self.assertEqual(self.run_command("missing", "--fail", "--silent-after", "36d",
-                                          "--db", paths[0], "--db", paths[1])[0], 0)
+                                          "--db", str(self.dir / "test-runs.db"), "--db", paths[1])[0], 0)
 
     def test_recording_that_stopped_everywhere_is_reported_only_with_max_age(self):
         self.job(int(time.time()) - 8 * DAY, [("A", "a", "success")], entries=["A"])
@@ -343,16 +354,158 @@ class Commands(Database):
         rc, text = self.run_command("missing", "--fail", "--max-age", "7d")
         self.assertEqual(rc, 1)
         self.assertIn("NOTHING IS BEING RECORDED", text)
+        self.assertEqual(self.run_command("missing", "--max-age", "7d")[0], 0)
+        self.assertEqual(self.run_command("missing", "--fail", "--max-age", "9d")[0], 0)
+        self.job(int(time.time()) + 400 * DAY, [], entries=["A"], record=False)
+        self.assertIn("NOTHING IS BEING RECORDED", self.run_command("missing", "--max-age", "7d")[1])
+        # One database that still records is enough.
+        self.job(int(time.time()), [("A", "a", "success")], entries=["A"], db=self.new_db("new.db"))
+        text = self.run_command("missing", "--max-age", "7d", "--db", str(self.dir / "test-runs.db"),
+                                "--db", str(self.dir / "new.db"))[1]
+        self.assertNotIn("NOTHING IS BEING RECORDED", text)
 
-    def pool_report(self, *names):
+    def test_a_job_from_the_future_hides_no_loss(self):
+        now = int(time.time())
+        self.job(now - 10 * DAY, [("A", "lost case", "success"), ("A", "a", "success")], entries=["A", "lost entry"])
+        self.job(now + 400 * DAY, [("A", "lost case", "success"), ("A", "a", "success")], entries=["A", "lost entry"])
+        self.job(now - DAY, [("A", "a", "success")], entries=["A"], db=self.new_db("other.db"))
+        both = ("--db", str(self.dir / "test-runs.db"), "--db", str(self.dir / "other.db"))
+        rc, text = self.run_command("missing", "--fail", *both)
+        self.assertEqual(rc, 1)
+        self.assertEqual(text.count("FUTURE DATE: "), 1)
+        self.assertIn(f"FUTURE DATE: {JOB} was recorded on {cch._day(now + 400 * DAY)}", text)
+        self.assertIn(f"{cch._day(now - 10 * DAY)}  lost entry", text)
+        self.assertRegex(text, r"future date, and not since[^\n]*: 1\n[^\n]*lost case")
+        self.assertNotRegex(text, r"\] a  ")  # it still runs
+        text = self.run_command("missing", "--silent-after", "30d", *both)[1]
+        self.assertNotIn("SILENT", text)
+
+    def test_the_first_real_job_after_a_wrong_clock_dates_its_cases_again(self):
+        now = int(time.time())
+        self.job(now + 400 * DAY, [("A", "a", "success"), ("A", "b", "success")], entries=["A"])
+        self.assertEqual(self.missing().undated, [])  # its job has not recorded since: nothing to compare
+        self.job(now, [("A", "a", "success")], entries=["A"])
+        self.assertEqual([c[3] for c in self.missing().undated], ["b"])
+
+    def test_a_slow_clock_does_not_hide_a_loss(self):
+        now = int(time.time())
+        self.job(now - 400 * DAY, [("A", "lost", "success"), ("A", "a", "success")], entries=["A"])
+        self.job(now - 6 * DAY, [("A", "lost", "success"), ("A", "a", "success")], entries=["A"])
+        self.job(now - 50 * DAY, [("A", "lost", "success"), ("A", "a", "success")], entries=["A"])  # really: 5 days ago
+        self.job(now, [("A", "a", "success")], entries=["A"])
+        self.assertEqual([(c[3], c[4]) for c in self.missing().cases], [("lost", now - 6 * DAY)])
+
+    def test_a_pull_request_moves_neither_date(self):
+        self.job(T0, [("A", "a", "success")], entries=["A"], branch="topic", event="pull_request")
+        self.assertEqual(self.db.execute("SELECT base_last_seen, base_max_seen FROM ci_case_runs").fetchall(), [(None, None)])
+        self.job(T0 + DAY, [("A", "a", "success")], entries=["A"])
+        self.job(T0 + 2 * DAY, [("A", "a", "success")], entries=["A"], branch="topic", event="pull_request")
+        self.assertEqual(self.db.execute("SELECT base_last_seen, base_max_seen FROM ci_case_runs").fetchall(),
+                         [(T0 + DAY, T0 + DAY)])
+
+    def test_an_old_date_elsewhere_does_not_hide_a_case_with_a_future_date(self):
+        now = int(time.time())
+        for old, named in ((40, "undated"), (10, "cases"), (1, None)):
+            with self.subTest(old):
+                a, b = self.new_db(f"a{old}.db"), self.new_db(f"b{old}.db")
+                self.job(now + 400 * DAY, [("A", "c", "success")], entries=["A"], db=a)
+                self.job(now - old * DAY, [("A", "c", "success")], entries=["A"], db=b)
+                self.job(now, [("A", "a", "success")], entries=["A"], db=b)
+                got = self.missing(dbs=[a, b])
+                self.assertEqual({k: [c[3] for c in getattr(got, k)] for k in ("undated", "cases")},
+                                 {k: ["c"] if k == named else [] for k in ("undated", "cases")})
+
+    def test_the_clean_up_after_a_wrong_clock_hides_no_later_loss(self):
+        """The two UPDATEs of docs/ci-architecture.md, "Case history", then the case comes back and is lost again."""
+        now = int(time.time())
+        self.job(now + 100 * DAY, [("A", "c", "success")], entries=["A"])
+        self.job(now, [("A", "a", "success")], entries=["A"])
+        self.db.execute("UPDATE ci_case_runs SET base_max_seen = base_last_seen WHERE base_max_seen > ?", (now,))
+        self.assertEqual([c[3] for c in self.missing().undated], ["c"])
+        self.db.execute("UPDATE ci_case_runs SET base_last_seen = NULL, base_max_seen = NULL WHERE base_last_seen > ?", (now,))
+        self.assertFalse(self.missing().undated)
+        self.job(now + 90 * DAY, [("A", "c", "success")], entries=["A"])
+        self.job(now + 101 * DAY, [("A", "a", "success")], entries=["A"])
+        with unittest.mock.patch.object(cch.time, "time", lambda: now + 101 * DAY):
+            self.assertEqual([(c[3], c[4]) for c in self.missing().cases], [("c", now + 90 * DAY)])
+
+    def test_a_wrong_clock_on_a_big_database_is_read_in_seconds(self):
+        now, names = int(time.time()), [f"c{i}" for i in range(20000)]
+        fast = ([(JOB, "A", True, now + 400 * DAY)], [(JOB, "A", "bin", n, now + 400 * DAY) for n in names])
+        good = ([(JOB, "A", False, now)], [(JOB, "A", "bin", n, now) for n in names])
+        t0 = time.process_time()
+        self.assertEqual(cch.find_missing([fast, good], cch.Renames({}), 3 * DAY, 30 * DAY).undated, [])
+        self.assertLess(time.process_time() - t0, 5)  # 0.1 s; one pass over all cases per case took 20 s
+
+    def test_a_wrong_date_alone_is_a_finding(self):
+        for field in ("future", "undated"):
+            got = cch.Missing()
+            self.assertFalse(got)
+            setattr(got, field, [("x",)])
+            self.assertTrue(got, field)
+
+    def test_a_removed_case_is_shown_and_does_not_fail(self):
+        self.job(T0, [("A", "gone", "success")], entries=["A"])
+        self.job(T0 + 5 * DAY, [("A", "x", "success")], entries=["A"])
+        binary = self.missing().cases[0][2]
+        got = self.missing({"retired_cases": {binary: {"gone": "why"}}})
+        self.assertFalse(got)
+        self.assertEqual([c[3] for c in got.retired], ["gone"])
+        self.job(int(time.time()) + 400 * DAY, [("A", "gone", "success")], entries=["A"])
+        self.assertEqual(self.missing({"retired_cases": {binary: {"gone": "why"}}}).undated, [])
+        self.assertEqual(len(self.missing().undated), 1)
+        self.db.execute("UPDATE ci_case_runs SET base_last_seen=?, base_max_seen=? WHERE base_max_seen > ?",
+                        (T0, T0, time.time()))
+        self.assertEqual(len(self.missing({"retired_cases": {"other": {"gone": "why"}}}).cases), 1)
+        renames = cch.Renames({"binaries": {"old": "new"}, "retired_cases": {"old": {"c": "why"}}})
+        self.assertEqual(renames.reused([], [("new", "c")]), ["case 'c' of new"])
+
+    def test_one_bad_database_does_not_hide_the_others(self):
+        self.job(T0, [("A", "gone", "success")], entries=["A"])
+        self.job(T0 + 5 * DAY, [("A", "x", "success")], entries=["A"])
+        bad = self.dir / "bad" / "test-runs.db"
+        bad.parent.mkdir()
+        for content in (b"not a database, but long enough to be read as one" * 20, None, b""):
+            if content is not None:
+                bad.write_bytes(content)
+            else:
+                bad.unlink()
+            rc, text = self.run_command("missing", "--db", str(bad), "--db", str(self.dir / "test-runs.db"))
+            self.assertEqual(rc, 1)
+            self.assertIn("UNREADABLE DATABASE: bad/test-runs.db: ", text)
+            self.assertIn("gone", text)
+
+    def test_suite_stats_count_skips_and_leave_them_out_of_the_times(self):
+        now = int(time.time())
+        db = sqlite3.connect(":memory:")
+        db.executescript("CREATE TABLE ci_runs (workflow_id, run_id, run_attempt, job_name, platform, runner);"
+                         "CREATE TABLE ci_test_suites (workflow_id, run_id, run_attempt, job_name, suite_name, status,"
+                         " duration_seconds, timeout_seconds, recorded_at);")
+        for n, (status, secs) in enumerate((("success", 10), ("success", 20), ("skipped", 0))):
+            db.execute("INSERT INTO ci_runs VALUES ('w',?,1,'j','linux','r')", (n,))
+            db.execute("INSERT INTO ci_test_suites VALUES ('w',?,1,'j','A',?,?,60,?)", (n, status, secs, now))
+        with unittest.mock.patch.object(cch.test_db, "connect", lambda: contextlib.closing(db)), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            cch.test_db.cmd_ci_suite_stats(argparse.Namespace(since="1d", platform=None, runner=None))
+        self.assertRegex(out.getvalue(), r"A +3 +0 +0 +1 +15\.0s +20\.0s +20\.0s")
+
+    def test_the_daily_dates_come_last(self):
+        """ci-missing-tests.yml compares what stands above them with its last report."""
+        self.job(T0, [("A", "a", "success")], entries=["A"])
+        above, below = self.run_command("missing")[1].split(cch.DATABASES_READ)
+        self.assertNotIn(cch._day(T0), above)
+        self.assertEqual(below.split(), [cch._day(T0), f"{self.dir.name}/test-runs.db"])
+
+    def pool_report(self, *names, dbs="*/test-runs.db"):
         spec = importlib.util.spec_from_file_location("pool", ROOT / "scripts/ci/ci-missing-report.py")
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
         inventory = self.dir / "inventory.json"
-        inventory.write_text(json.dumps({"expected_runners": [{"name": n, "labels": ["pool"]} for n in names]}))
+        inventory.write_text(json.dumps({"expected_runners": [
+            *({"name": n, "labels": ["pool"]} for n in names), {"name": "elsewhere", "labels": ["other pool"]}]}))
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
-            rc = module.main(["--label", "pool", "--glob", str(self.dir / "*/test-runs.db")], inventory)
+            rc = module.main(["--label", "pool", "--glob", str(self.dir / dbs)], inventory)
         return rc, out.getvalue()
 
     def test_a_pool_report_needs_a_database_from_every_runner(self):
@@ -365,6 +518,46 @@ class Commands(Database):
         self.assertEqual(rc, 1)
         self.assertIn("for runner r-2", text)
         self.assertEqual(self.pool_report()[0], 1)
+        self.assertEqual(self.pool_report("r-3")[0], 1)
+        for name in ("r-0", "r-1"):
+            (self.dir / name / "test-runs.db").unlink()
+        self.assertEqual(self.pool_report("r-0"), (1, "NO DATABASE: nothing for runner r-0\n"))
+
+    def pool(self, **dbs):
+        for name, jobs in dbs.items():
+            (self.dir / name).mkdir()
+            db = self.new_db(f"{name}/test-runs.db")
+            for when, entries in jobs:
+                self.job(int(time.time()) + when * DAY, [("A", "a", "success")], entries=entries, db=db)
+
+    def test_a_pool_report_fails_on_a_lost_test(self):
+        self.pool(r0=[(-5, ["A", "lost"]), (0, ["A"])], r1=[(-1, ["A"])])
+        rc, text = self.pool_report("r0", "r1")
+        self.assertEqual(rc, 1)
+        self.assertRegex(text, r"entries that stopped[^\n]*: 1\n[^\n]* lost ")
+
+    def test_a_pool_report_reads_both_databases_of_a_runner_that_moved(self):
+        now = int(time.time())
+        for old, new in (("w1", "w2"), ("w4", "w3")):
+            for place, when, entries in ((old, now - 5 * DAY, ["A", "lost"]), (new, now, ["A"])):
+                (self.dir / place / "r0").mkdir(parents=True)
+                self.job(when, [("A", "a", "success")], entries=entries, db=self.new_db(f"{place}/r0/test-runs.db"))
+            rc, text = self.pool_report("r0", dbs=f"w[{old[1]}{new[1]}]/*/test-runs.db")
+            self.assertEqual(rc, 1)
+            self.assertIn(f"SAME RUNNER TWICE: r0 has 2 databases, all read here, in {', '.join(sorted((old, new)))}. ", text)
+            self.assertRegex(text, r"entries that stopped[^\n]*: 1\n[^\n]* lost ")
+
+    def test_a_pool_report_fails_when_nothing_is_recorded_any_more(self):
+        self.pool(r0=[(-8, ["A"])])
+        self.assertEqual(self.pool_report("r0")[0], 1)
+
+    def test_a_pool_report_reads_a_runner_that_left_the_inventory(self):
+        self.pool(r0=[(0, ["A"])], gone=[(-5, ["A", "only here"])])
+        rc, text = self.pool_report("r0")
+        self.assertEqual(rc, 1)
+        self.assertIn("UNLISTED RUNNER: gone ", text)
+        self.assertIn("only here", text)
+        self.assertNotIn(str(self.dir), text)  # the report becomes a public issue
 
     def test_failures_follow_renames(self):
         now = int(time.time())
@@ -477,7 +670,7 @@ class RenameFile(unittest.TestCase):
 
     def test_bad_maps_are_refused(self):
         for data in ({"entries": {"a": "b", "b": "a"}}, {"entries": {"a": "a"}}, {"entries": {"a": ""}},
-                     {"retired_entries": {"a": " "}}, {"job": {"a": "b"}}, {"entries": {"a": "b"}, "retired_entries": {"a": "x"}}):
+                     {"retired_entries": {"a": " "}}, {"retired_cases": {"b": {"a": ""}}}, {"job": {"a": "b"}}, {"entries": {"a": "b"}, "retired_entries": {"a": "x"}}):
             with self.subTest(data=data), self.assertRaises(ValueError):
                 cch.Renames(data)
 

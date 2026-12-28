@@ -10,6 +10,9 @@ scripts it runs print SKIP but exit 0, which Meson would report as a pass.
 second between SIGTERM and SIGKILL, too short for a script that has a stack to stop and a database
 to drop. The command runs in a session of its own, so that it can finish even if Meson kills this
 wrapper.
+
+YUZU_LIVE_STOP_AT (seconds since 1970, set by scripts/ci/trial-tests.py): stop by then at the latest.
+A command whose turn comes later is not started, which is a skip.
 """
 import argparse
 import os
@@ -17,6 +20,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import time
 
 MESON_SKIP = 77
 OPT_IN = "YUZU_LIVE_TESTS"
@@ -60,7 +64,7 @@ def run(cmd, deadline):
     try:
         rc = proc.wait(deadline)
     except subprocess.TimeoutExpired:
-        print(f"run_live: stopped after {deadline} s", file=sys.stderr, flush=True)
+        print(f"run_live: stopped after {deadline:.0f} s", file=sys.stderr, flush=True)
         stop()
         try:
             proc.wait(CLEANUP_SECS)
@@ -84,6 +88,13 @@ def main(argv=None):
     if why:
         print(f"SKIP: {why}")
         return MESON_SKIP
+    stop_at = os.environ.get("YUZU_LIVE_STOP_AT")
+    if stop_at:
+        left = float(stop_at) - time.time()
+        if left <= 0:
+            print("SKIP: the time for live tests is used up")
+            return MESON_SKIP
+        args.deadline = min(left, args.deadline or left)
     return run(args.command, args.deadline)
 
 

@@ -43,6 +43,16 @@ class RunLive(unittest.TestCase):
         self.check(0, "", "--need-env", "YUZU_TEST_X", *cmd, YUZU_LIVE_TESTS="1", YUZU_TEST_X="1")
         self.check(5, "", "--", *PY, "print('started'); raise SystemExit(5)", YUZU_LIVE_TESTS="1")
 
+    def test_a_shared_stop_time_only_shortens(self):
+        cmd = ["--", *PY, "print('started')"]
+        self.check(77, "time for live tests is used up", *cmd, YUZU_LIVE_TESTS="1", YUZU_LIVE_STOP_AT="1000")
+        self.check(0, "", *cmd, YUZU_LIVE_TESTS="1", YUZU_LIVE_STOP_AT=str(int(time.time()) + 600))
+        slow = ["--", *PY, "import time; print('started', flush=True); time.sleep(60)"]
+        self.check(1, "stopped after", "--deadline", "500", *slow, YUZU_LIVE_TESTS="1",
+                   YUZU_LIVE_STOP_AT=str(int(time.time()) + 4))
+        self.check(1, "stopped after 2 s", "--deadline", "2", *slow, YUZU_LIVE_TESTS="1",
+                   YUZU_LIVE_STOP_AT=str(int(time.time()) + 600))
+
     @unittest.skipIf(os.name == "nt", "POSIX signals")
     def test_the_deadline_leaves_time_to_clean_up(self):
         with tempfile.TemporaryDirectory(prefix="yuzu_test_") as d:

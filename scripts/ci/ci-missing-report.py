@@ -5,8 +5,9 @@
 
 The runners of a pool share one machine and one account, so a job on any of them can read all their
 databases. They are read together: a test that moved to another runner is not missing. A runner that is in
-.github/runner-inventory.json without a database is reported, never left out. Exit code 1: something is
-missing. The report is `ci_case_history.py missing`; see docs/ci-architecture.md, "Case history".
+.github/runner-inventory.json without a database is reported, never left out. A database whose runner is
+not in the inventory (renamed or retired) is read too, because it may be the only trace of what that runner
+ran. Exit code 1: something needs a person. The report is `ci_case_history.py missing`; see docs/ci-architecture.md, "Case history".
 """
 import argparse
 import glob
@@ -29,11 +30,23 @@ def main(argv=None, inventory=ROOT / ".github" / "runner-inventory.json"):
     if not names:
         print(f"no runner in the inventory has the label {args.label}")
         return 1
-    found = {Path(p).parent.name: p for p in glob.glob(args.glob)}
+    found = {}
+    for path in sorted(glob.glob(args.glob)):
+        found.setdefault(Path(path).parent.name, []).append(path)
+    show = ci_case_history._show
     lost = [n for n in names if n not in found]
     for name in lost:
-        print(f"NO DATABASE: nothing at {args.glob} for runner {name}")
-    dbs = [arg for n in names if n in found for arg in ("--db", found[n])]
+        print(f"NO DATABASE: nothing for runner {show(name)}")
+    for name in sorted(set(found) - set(names)):
+        print(f"UNLISTED RUNNER: {show(name)} has a database and is not in the inventory. Once nothing it alone ran is "
+              "listed below, move its database away")
+    for name in sorted(n for n, paths in found.items() if len(paths) > 1):
+        parts = [Path(p).parts for p in found[name]]
+        # Only what tells the paths apart, in the order of the dates at the end: the report is public.
+        where = ", ".join("/".join(x for x in p if not all(x in q for q in parts)) for p in parts)
+        print(f"SAME RUNNER TWICE: {show(name)} has {len(parts)} databases, all read here, in {show(where)}. Once "
+              "nothing only the old one has is listed below, move it away")
+    dbs = [arg for n in sorted(found) for path in found[n] for arg in ("--db", path)]
     if not dbs:
         return 1
     rc = ci_case_history.main(["missing", "--fail", "--since", "3d", "--max-age", "7d", *dbs])

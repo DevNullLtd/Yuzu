@@ -65,7 +65,8 @@ CREATE TABLE IF NOT EXISTS ci_case_runs (
     case_id          INTEGER NOT NULL REFERENCES ci_case_names(case_id),
     first_seen       INTEGER NOT NULL,
     last_seen        INTEGER NOT NULL,
-    base_last_seen   INTEGER,
+    base_last_seen   INTEGER,  -- when it last ran on dev/main, by the runner's clock
+    base_max_seen    INTEGER,  -- the latest such date: differs only if the clock was ever wrong
     jobs             INTEGER NOT NULL,
     failed           INTEGER NOT NULL,
     skipped          INTEGER NOT NULL,
@@ -108,7 +109,7 @@ class Renames:
     """Old name -> current name, followed through chains (a -> b -> c)."""
 
     def __init__(self, data: dict):
-        unknown = set(data) - {"_comment", "jobs", "entries", "binaries", "cases", "retired_entries"}
+        unknown = set(data) - {"_comment", "jobs", "entries", "binaries", "cases", "retired_entries", "retired_cases"}
         if unknown:
             raise ValueError(f"unknown key(s) {sorted(unknown)}")
         self.entries = self._flatten("entries", data.get("entries", {}))
@@ -125,6 +126,11 @@ class Renames:
         for name, reason in self.retired.items():
             if not isinstance(reason, str) or not reason.strip():
                 raise ValueError(f"retired_entries: {name!r} needs a reason")
+        self.retired_cases = {(self.binary(b), n) for b, names in data.get("retired_cases", {}).items() for n in names}
+        for names in data.get("retired_cases", {}).values():
+            for name, reason in names.items():
+                if not isinstance(reason, str) or not reason.strip():
+                    raise ValueError(f"retired_cases: {name!r} needs a reason")
 
     @staticmethod
     def _flatten(where: str, names: dict) -> dict[str, str]:
@@ -161,7 +167,8 @@ class Renames:
         out = [f"job {j!r}" for j in sorted(jobs) if j in self.jobs]
         out += [f"entry {e!r}" for e in sorted(entries) if e in self.entries or e in self.retired]
         out += [f"binary {b!r}" for b in sorted({b for b, _ in cases}) if b in self.binaries]
-        return out + [f"case {n!r} of {b}" for b, n in sorted(cases) if self.case(b, n) != n]
+        return out + [f"case {n!r} of {b}" for b, n in sorted(cases) if self.case(b, n) != n
+                      or (self.binary(b), n) in self.retired_cases]
 
 
 def _no_duplicates(pairs):
@@ -330,10 +337,11 @@ def record(conn: sqlite3.Connection, key: tuple, rows: dict, now: int) -> bool:
         conn.executemany(
             """
             INSERT INTO ci_case_runs (job_name, entry, case_id, first_seen, last_seen, base_last_seen,
-                jobs, failed, skipped, last_status, total_ms, max_ms) VALUES (?,?,?,?,?,?,1,?,?,?,?,?)
+                base_max_seen, jobs, failed, skipped, last_status, total_ms, max_ms) VALUES (?,?,?,?,?,?6,?6,1,?,?,?,?,?)
             ON CONFLICT(job_name, entry, case_id) DO UPDATE SET
                 last_seen=excluded.last_seen,
                 base_last_seen=COALESCE(excluded.base_last_seen, base_last_seen),
+                base_max_seen=COALESCE(MAX(base_max_seen, excluded.base_max_seen), base_max_seen, excluded.base_max_seen),
                 jobs=jobs+1, failed=failed+excluded.failed, skipped=skipped+excluded.skipped,
                 last_status=excluded.last_status, total_ms=total_ms+excluded.total_ms,
                 max_ms=MAX(max_ms, excluded.max_ms)
@@ -417,26 +425,65 @@ def cmd_import(args) -> int:
 
 
 # -- reading --------------------------------------------------------------------
+CLOCK_SLACK = 86400  # a job dated further ahead than this was recorded with a wrong clock
+# Until then a pool without a single recorded case is a note: recording has only just been introduced. From then
+# on it is a finding, because a recorder that never worked looks the same.
+CASES_EXPECTED_FROM = "2027-02-01"
+DATABASES_READ = "Databases read, with the date of the newest dev/main result:"
+
+
 def _show(text: str) -> str:
     """Case names are free text: no control character reaches a terminal or a workflow log."""
     return "".join(c if c.isprintable() else c.encode("unicode_escape").decode() for c in text)
 
 
+def _connect(path):
+    if not Path(path).is_file():
+        raise FileNotFoundError(f"no database at {path}")
+    # mode=ro: a report never creates or migrates a runner's database.
+    return closing(sqlite3.connect(f"{Path(path).resolve().as_uri()}?mode=ro", uri=True))
+
+
 def _open(paths):
     for path in paths or [test_db.db_path()]:
-        if not Path(path).is_file():
-            raise FileNotFoundError(f"no database at {path}")
-        # mode=ro: a report never creates or migrates a runner's database.
-        with closing(sqlite3.connect(f"{Path(path).resolve().as_uri()}?mode=ro", uri=True)) as conn:
+        with _connect(path) as conn:
             yield conn
+
+
+def _label(path) -> str:
+    """The report is public: a runner's own database is named by its runner, not by its place on the machine."""
+    path = Path(path)
+    return _show(f"{path.parent.name}/{path.name}") if path.name == "test-runs.db" else str(path)
 
 
 def _has_cases(conn) -> bool:
     return conn.execute("SELECT 1 FROM sqlite_master WHERE name='ci_case_runs'").fetchone() is not None
 
 
+def snapshot(conn):
+    """What `missing` needs of one database, read whole: one that fails midway contributes nothing."""
+    jobs = list(conn.execute(
+        f"""SELECT s.job_name, s.suite_name, r.started_at > :future, MAX(r.started_at) FROM ci_test_suites s
+              JOIN ci_runs r USING (workflow_id, run_id, run_attempt, job_name)
+             WHERE r.branch IN ({",".join(f"'{b}'" for b in BASE_BRANCHES)})
+               AND r.event_name != 'pull_request' AND s.status != 'skipped'
+             GROUP BY 1, 2, 3""", {"future": time.time() + CLOCK_SLACK}))
+    cases = list(conn.execute(
+        # A clock that was behind has set base_last_seen back, a clock that was ahead has set base_max_seen
+        # forward. So take the latest date, unless it is in the future.
+        """SELECT r.job_name, r.entry, n.binary, n.name,
+                  CASE WHEN r.base_max_seen > :future THEN r.base_last_seen ELSE r.base_max_seen END
+             FROM ci_case_runs r JOIN ci_case_names n USING (case_id)
+            WHERE r.base_last_seen IS NOT NULL""", {"future": time.time() + CLOCK_SLACK})) if _has_cases(conn) else []
+    return jobs, cases
+
+
 class Missing:
     def __init__(self):
+        self.unreadable: list[tuple] = []  # (position, error)
+        self.future: list[tuple] = []      # (position, job, date): recorded while the clock was wrong
+        self.undated: list[tuple] = []     # (job, entry, binary, name, future date), not seen since
+        self.not_started = False           # no database has a case of any job yet
         self.jobs: list[tuple] = []        # (job, last)
         self.recording: list[tuple] = []   # (job, last case or None): entries run on, cases do not
         self.entries: list[tuple] = []     # (job, name, last)
@@ -447,10 +494,11 @@ class Missing:
         self.silent: list[int] = []        # of those, the ones far behind the newest of all
 
     def __bool__(self):
-        return bool(self.empty or self.silent or self.jobs or self.recording or self.entries or self.cases)
+        return bool(self.unreadable or self.future or self.undated or self.empty or self.silent or self.jobs
+                    or (self.recording and not self.not_started) or self.entries or self.cases)
 
 
-def find_missing(conns, renames: Renames, window: int, horizon: int,
+def find_missing(snapshots, renames: Renames, window: int, horizon: int,
                  silent_after: int = 7 * 86400) -> Missing:
     """What last ran on dev/main over `window` seconds, and at most `horizon` seconds, before the
     data's own newest run: an idle weekend reports nothing. A job is measured against the newest
@@ -458,44 +506,55 @@ def find_missing(conns, renames: Renames, window: int, horizon: int,
     a pool that is off while another works IS reported: nothing of it is being tested. What only
     skips has stopped: an entry or case that lost a tool it needs still starts in every job.
     A database more than `silent_after` behind the newest is named, however old: its runner is gone
-    or no longer records, and what only it ran would otherwise age out of the report unseen."""
+    or no longer records, and what only it ran would otherwise age out of the report unseen.
+    A job dated in the future (a runner's clock was wrong) counts for nothing here, because every real
+    date would look old beside it. It also overwrote the date of each case it ran. A case that still runs
+    has a real date again; one that does not is `undated`, once its job has recorded with a real date.
+    `snapshots`: what snapshot() returned for each database, or the error that reading it raised."""
+    out = Missing()
+    future_from = time.time() + CLOCK_SLACK
+    undated: dict[tuple, tuple[int, str]] = {}
+    future: dict[tuple, int] = {}
     entry_last: dict[tuple, int] = {}
     entry_newest: dict[str, int] = {}
     case_last: dict[tuple, tuple[int, str]] = {}
     case_newest: dict[str, int] = {}
     db_newest: dict[int, int] = {}
     empty = []
-    for i, conn in enumerate(conns):
-        empty.append(i)
-        for job, name, last in conn.execute(
-            f"""SELECT s.job_name, s.suite_name, MAX(r.started_at) FROM ci_test_suites s
-                  JOIN ci_runs r USING (workflow_id, run_id, run_attempt, job_name)
-                 WHERE r.branch IN ({",".join("?" * len(BASE_BRANCHES))})
-                   AND r.event_name != 'pull_request' AND s.status != 'skipped'
-                 GROUP BY 1, 2""", BASE_BRANCHES):
-            if empty and empty[-1] == i:
-                empty.pop()
+    for i, snap in enumerate(snapshots):
+        if isinstance(snap, Exception):
+            out.unreadable.append((i, snap))
+            continue
+        for job, name, is_future, last in snap[0]:
+            if is_future:
+                future[(i, job)] = max(future.get((i, job), 0), last)
+                continue
             db_newest[i] = max(db_newest.get(i, 0), last)
             job = renames.job(job)
             key = (job, renames.entry(name))
             entry_last[key] = max(entry_last.get(key, 0), last)
             entry_newest[job] = max(entry_newest.get(job, 0), last)
-        if not _has_cases(conn):
-            continue
-        for job, entry, binary, name, last in conn.execute(
-            """SELECT r.job_name, r.entry, n.binary, n.name, r.base_last_seen
-                 FROM ci_case_runs r JOIN ci_case_names n USING (case_id)
-                WHERE r.base_last_seen IS NOT NULL"""):
+        if i not in db_newest:
+            empty.append(i)
+        for job, entry, binary, name, last in snap[1]:
             # Keyed without the entry: a case that moved to another shard is not missing.
             job = renames.job(job)
             key = (job, renames.binary(binary), renames.case(binary, name))
+            if last > future_from:
+                undated[key] = max(undated.get(key, (0, "")), (last, entry))
+                continue
             case_last[key] = max(case_last.get(key, (0, "")), (last, entry))
             case_newest[job] = max(case_newest.get(job, 0), last)
 
     def stopped(last, newest):
         return window < newest - last <= horizon
 
-    out = Missing()
+    out.future = sorted((i, job, last) for (i, job), last in future.items())
+    dated = {key for key, (last, _) in case_last.items() if case_newest[key[0]] - last <= horizon}
+    out.undated = sorted((job, entry, binary, name, last) for (job, binary, name), (last, entry) in undated.items()
+                         if (binary, name) not in renames.retired_cases and renames.entry(entry) not in renames.retired
+                         and job in case_newest and (job, binary, name) not in dated)
+    out.not_started = not case_newest and not undated and _day(time.time()) < CASES_EXPECTED_FROM
     out.empty = empty
     out.newest = db_newest
     newest = max(entry_newest.values(), default=0)
@@ -509,7 +568,7 @@ def find_missing(conns, renames: Renames, window: int, horizon: int,
                          if stopped(last, entry_newest[job]) and name not in renames.retired)
     for (job, binary, name), (last, entry) in sorted(case_last.items()):
         if stopped(last, case_newest[job]):
-            retired = renames.entry(entry) in renames.retired
+            retired = renames.entry(entry) in renames.retired or (binary, name) in renames.retired_cases
             (out.retired if retired else out.cases).append((job, entry, binary, name, last))
     out.cases.sort()
     return out
@@ -533,12 +592,23 @@ def _databases(args) -> str:
 
 
 def cmd_missing(args) -> int:
-    got = find_missing(_open(args.db), load_renames(), test_db._parse_window(args.since),
-                       test_db._parse_window(args.horizon), test_db._parse_window(args.silent_after))
     paths = args.db or [test_db.db_path()]
-    print("Read, with the date of the newest dev/main result:")
-    for i, path in enumerate(paths):
-        print(f"  {_day(got.newest[i]) if i in got.newest else 'none':<10}  {path}")
+    snapshots = []
+    for path in paths:
+        try:
+            with _connect(path) as conn:
+                snapshots.append(snapshot(conn))
+        except (OSError, sqlite3.Error) as exc:
+            snapshots.append(exc)
+    paths = [_label(p) for p in paths]
+    got = find_missing(snapshots, load_renames(), test_db._parse_window(args.since),
+                       test_db._parse_window(args.horizon), test_db._parse_window(args.silent_after))
+    for i, exc in got.unreadable:
+        print(f"UNREADABLE DATABASE: {paths[i]}: {_show(str(exc))}. What only it recorded is not in this report, "
+              "or is listed as stopped")
+    for i, job, last in got.future:
+        print(f"FUTURE DATE: {_show(job)} was recorded on {_day(last)} in {paths[i]}. The clock was wrong: "
+              "the job is left out")
     for i in got.empty:
         print(f"NOTHING TO COMPARE: no dev/main test result in {paths[i]}")
     for i in got.silent:
@@ -551,7 +621,10 @@ def cmd_missing(args) -> int:
     print(f"CI jobs that stopped running on dev/main: {len(got.jobs)}")
     for job, last in got.jobs:
         print(f"  {_day(last)}  {_show(job)}")
-    if got.recording:
+    if got.recording and got.not_started:
+        print("CASE RECORDING HAS NOT STARTED in any of these databases, so there is no case list to compare. "
+              f"From {CASES_EXPECTED_FROM} on this is an error")
+    elif got.recording:
         print("CASES ARE NOT BEING RECORDED, so the case list below proves nothing for:")
         for job, last in got.recording:
             print(f"  {_day(last) if last else 'never':<10}  {_show(job)}")
@@ -559,16 +632,24 @@ def cmd_missing(args) -> int:
     for line in _by_name((name, job, last) for job, name, last in got.entries):
         print(_show(line))
     for title, cases in (("Cases that stopped running, or only skip, on dev/main", got.cases),
-                         ("Cases that stopped with their retired entry (did any have to move?)", got.retired)):
+                         ("Retired cases, and cases of a retired entry (did any have to move?)", got.retired)):
         if cases or cases is got.cases:
             print(f"{title}: {len({(b, n) for _, _, b, n, _ in cases})}")
         for line in _by_name((f"{binary} [{entry}] {name}", job, last)
                              for job, entry, binary, name, last in cases):
             print(_show(line))
+    if got.undated:
+        print("Cases last recorded with a future date, and not since, so when they stopped is unknown: "
+              f"{len({(b, n) for _, _, b, n, _ in got.undated})}")
+        for line in _by_name((f"{binary} [{entry}] {name}", job, last) for job, entry, binary, name, last in got.undated):
+            print(_show(line))
     if got:
-        print("Renamed job, entry, binary or case, or removed entry? Record it in "
-              f"tests/{RENAMES.name}. A removed case drops off after --horizon ({args.horizon}).")
-    return 1 if (got or stale) and args.fail else 0
+        print(f"Renamed job, entry, binary or case, or removed entry or case? Record it in tests/{RENAMES.name}.")
+    # Last, because these dates change every day: ci-missing-tests.yml compares what stands above.
+    print(DATABASES_READ)
+    for i, path in enumerate(paths):
+        print(f"  {_day(got.newest[i]) if i in got.newest else 'none':<10}  {path}")
+    return 1 if got.unreadable or ((got or stale) and args.fail) else 0
 
 
 def cmd_failures(args) -> int:
@@ -635,7 +716,7 @@ def main(argv=None) -> int:
     p.add_argument("--silent-after", default="7d",
                    help="name a database this far behind the newest one (default 7d)")
     p.add_argument("--max-age", help="also report when the newest result of all is older than this")
-    p.add_argument("--fail", action="store_true", help="exit 1 if anything is missing or not recorded, or a database is empty")
+    p.add_argument("--fail", action="store_true", help="exit 1 if this report names anything that needs a person")
     p.set_defaults(func=cmd_missing)
     p = sub.add_parser("failures")
     p.add_argument("--since", default="7d")

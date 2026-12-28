@@ -7927,7 +7927,8 @@ test('ci case history', _python3_test,
   env: {'MESON_BUILD_ROOT': meson.project_build_root(),
         'YUZU_CASE_LOG_FIXTURE': _case_log_fixture.full_path()})
 test('trial tests', _python3_test,
-  args: [files('test_trial_tests.py')], suite: 'docs', timeout: 30)
+  args: [files('test_trial_tests.py')], suite: 'docs', timeout: 60,
+  env: {'MESON_BUILD_ROOT': meson.project_build_root()})
 test('run live', _python3_test,
   args: [files('test_run_live.py')], suite: 'docs', timeout: 60)
 test('run hidden catch2', _python3_test,
@@ -7970,7 +7971,7 @@ endif
 # ── Live entries: opt in with YUZU_LIVE_TESTS=1 ───────────────────────────────
 # Suite `server-live` starts real servers, creates and drops databases, and can use a
 # passwordless sudo to add a system account or files below /opt and /srv. A test DSN alone must
-# not start that (nightly, coverage and fork-review jobs export one and run every suite), so
+# not start that (nightly, coverage and fork-review jobs export one and run every suite but `trial`), so
 # tests/run_live.py skips (77) unless YUZU_LIVE_TESTS is set. Only ci.yml's trial steps set it; ci.yml
 # also runs scripts/integration-test.sh and all but the first of these scripts directly, as gates.
 _run_live = files('run_live.py')
@@ -7993,7 +7994,8 @@ endif
 # `*-child` and `*_helper` cases, which their parent case starts by name.
 # Suite `trial` holds entries that CI has not gated on before. CI runs it in a step that cannot fail the job
 # (scripts/ci/trial-tests.py) and every other step leaves it out. To make an entry gate, give it its real
-# suite: a failure then blocks a pull request, without a retry where its command is not a Catch2 binary.
+# suite: a failure then blocks a pull request, without a retry where its command is not a Catch2 binary. Not
+# `live tools` or suite `server-live`: they would skip there, see docs/ci-architecture.md, "Tests on trial".
 _hidden_agent_tests = {
   'outbox drain stress': ['[drain][.stress]', 180],
   'outbox drain chaos': ['[drain][.chaos]', 120],

@@ -1288,12 +1288,15 @@ def cmd_ci_suite_stats(args: argparse.Namespace) -> int:
         print(f"(no CI suite timings since {args.since})")
         return 0
     print(
-        f"{'platform':<9} {'suite':<32} {'n':>4} {'fail':>5} {'tout':>5} "
+        f"{'platform':<9} {'suite':<32} {'n':>4} {'fail':>5} {'tout':>5} {'skip':>5} "
         f"{'median':>9} {'p95':>9} {'max':>9}"
     )
-    print("-" * 92)
+    print("-" * 98)
     for (platform_name, suite_name), samples in sorted(grouped.items()):
-        durations = sorted(float(r["duration_seconds"]) for r in samples)
+        skipped = sum(r["status"] == "skipped" for r in samples)
+        # A skip takes no time, so it would pull the figures down. Only skips: show those.
+        durations = sorted(float(r["duration_seconds"]) for r in samples
+                           if r["status"] != "skipped" or skipped == len(samples))
         median = (
             durations[len(durations) // 2]
             if len(durations) % 2
@@ -1304,7 +1307,7 @@ def cmd_ci_suite_stats(args: argparse.Namespace) -> int:
         timeouts = sum(r["status"] == "timeout" for r in samples)
         print(
             f"{platform_name[:9]:<9} {suite_name[:32]:<32} {len(samples):>4} "
-            f"{failures:>5} {timeouts:>5} {median:>8.1f}s {p95:>8.1f}s "
+            f"{failures:>5} {timeouts:>5} {skipped:>5} {median:>8.1f}s {p95:>8.1f}s "
             f"{durations[-1]:>8.1f}s"
         )
     return 0
