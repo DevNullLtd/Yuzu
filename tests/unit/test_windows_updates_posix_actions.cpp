@@ -156,11 +156,15 @@ std::vector<std::vector<std::string>> data_rows(const std::string& captured, con
             continue;
         INFO(line);
         auto c = cells_of(line);
-        REQUIRE(c.size() == 5);
+        REQUIRE(c.size() >= 3);
         CHECK(c[0] == kind);
+        if (c.size() == 3) { // the row a failed or empty read writes
+            CHECK(c[1] == "none");
+            continue;
+        }
+        REQUIRE(c.size() == 5);
         CHECK(iso_or_dash(c[3]));
-        if (c[1] != "none")
-            rows.push_back(std::move(c));
+        rows.push_back(std::move(c));
     }
     return rows;
 }

@@ -1633,4 +1633,12 @@ TEST_CASE("matcher: every cell of a windows_updates installed row binds its decl
     CHECK(hit("install_date", "2026-09-01T10:22:31Z"));
     CHECK(hit("source", "dpkg"));
     CHECK_FALSE(hit("source", "rpm"));
+
+    // The row a failed or empty read writes is narrower than the declaration: no matcher reads it.
+    const std::string failed = "package|none|package database unavailable: dpkg_list:unreadable";
+    for (auto m : {nlohmann::json{{"column", "identifier"}, {"op", "exists"}},
+                   nlohmann::json{{"column", "row_kind"}, {"op", "eq"}, {"value", "package"}}}) {
+        bind_declared_columns(m, kSchema, "windows_updates");
+        CHECK_FALSE(response_matches(m.dump(), kOk, failed));
+    }
 }

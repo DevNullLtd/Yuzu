@@ -340,7 +340,7 @@ TEST_CASE("installed_answer_windows: neither source coming up is one sentinel ro
     CHECK(a.completeness == YUZU_RESULT_COMPLETENESS_PARTIAL);
     REQUIRE(a.lines.size() == 1);
     CHECK(a.lines[0].starts_with("update|none|update history unavailable: "));
-    CHECK(a.lines[0].ends_with("|-|-"));
+    CHECK(std::ranges::count(a.lines[0], '|') == 2);
     CHECK(a.provenance ==
           "windows_updates:wua_history:com_init,wmi_bounded:com_init_failed");
 }
@@ -401,7 +401,7 @@ TEST_CASE("installed_answer_windows: a history or a QFE cut at its cap is CONSTR
     const auto empty = installed_answer_windows(history_of({}), qfe_of({}));
     check_plain(empty);
     REQUIRE(empty.lines.size() == 1);
-    CHECK(empty.lines[0] == "update|none|no update history reported|-|-");
+    CHECK(empty.lines[0] == "update|none|no update history reported");
 }
 
 TEST_CASE("format_installed_row: a pipe in any cell is escaped", "[windows_updates]") {
@@ -473,7 +473,7 @@ TEST_CASE("installed_answer_linux: rows, a failed read, no database", "[windows_
     CHECK(bad.completeness == YUZU_RESULT_COMPLETENESS_PARTIAL);
     CHECK(bad.provenance == "windows_updates:dpkg_list:unreadable");
     REQUIRE(bad.lines.size() == 1);
-    CHECK(bad.lines[0] == "package|none|package database unavailable: dpkg_list:unreadable|-|-");
+    CHECK(bad.lines[0] == "package|none|package database unavailable: dpkg_list:unreadable");
 
     // A read that did not complete names its bounded cause, whatever token the unit wrote beside it.
     struct Incomplete {
@@ -495,7 +495,7 @@ TEST_CASE("installed_answer_linux: rows, a failed read, no database", "[windows_
         CHECK(yuzu::agent::carries_bounded_cause(a.provenance));
         REQUIRE(a.lines.size() == 1);
         CHECK(a.lines[0] ==
-              std::string("package|none|package database unavailable: pkgdb:") + c.cause + "|-|-");
+              std::string("package|none|package database unavailable: pkgdb:") + c.cause);
     }
 
     // Rows that are short of something are kept, and the answer names what is missing.
@@ -512,7 +512,7 @@ TEST_CASE("installed_answer_linux: rows, a failed read, no database", "[windows_
     const auto empty = installed_answer_linux(packages_of({}));
     check_plain(empty);
     REQUIRE(empty.lines.size() == 1);
-    CHECK(empty.lines[0] == "package|none|no packages reported|-|-");
+    CHECK(empty.lines[0] == "package|none|no packages reported");
 
     // A read that never ran (the default answer) is a failed read, never "no database".
     const auto unset = installed_answer_linux(yuzu::agent::PackageChangesRead{});
@@ -523,7 +523,7 @@ TEST_CASE("installed_answer_linux: rows, a failed read, no database", "[windows_
     CHECK(none.status == YUZU_RESULT_STATUS_UNAVAILABLE);
     CHECK(none.provenance == "windows_updates:pkgdb:no_database");
     REQUIRE(none.lines.size() == 1);
-    CHECK(none.lines[0] == "package|none|no dpkg or rpm database found|-|-");
+    CHECK(none.lines[0] == "package|none|no dpkg or rpm database found");
 }
 
 // ── installed rows, macOS ───────────────────────────────────────────────────
@@ -605,7 +605,7 @@ TEST_CASE("installed_answer_macos: rows, a failed run, an unreadable document, a
     CHECK(failed.status == YUZU_RESULT_STATUS_CONSTRAINED);
     CHECK(failed.provenance == "subprocess_runner:deadline");
     REQUIRE(failed.lines.size() == 1);
-    CHECK(failed.lines[0] == "update|none|install history unavailable: subprocess_runner:deadline|-|-");
+    CHECK(failed.lines[0] == "update|none|install history unavailable: subprocess_runner:deadline");
 
     const auto cut = installed_answer_macos("", {doc[0], doc[1]});
     CHECK(cut.status == YUZU_RESULT_STATUS_CONSTRAINED);
@@ -628,10 +628,10 @@ TEST_CASE("installed_answer_macos: rows, a failed run, an unreadable document, a
     CHECK(none.provenance == "windows_updates:install_history:unreadable_entry");
     REQUIRE(none.lines.size() == 1);
     CHECK(none.lines[0] ==
-          "update|none|install history unavailable: windows_updates:install_history:unreadable_entry|-|-");
+          "update|none|install history unavailable: windows_updates:install_history:unreadable_entry");
 
     const auto empty = installed_answer_macos("", {R"({"SPInstallHistoryDataType":[]})"});
     check_plain(empty);
     REQUIRE(empty.lines.size() == 1);
-    CHECK(empty.lines[0] == "update|none|no update history reported|-|-");
+    CHECK(empty.lines[0] == "update|none|no update history reported");
 }

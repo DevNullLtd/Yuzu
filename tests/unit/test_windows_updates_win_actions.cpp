@@ -128,7 +128,7 @@ TEST_CASE("windows_updates plugin (Windows): installed reads the update history 
     CHECK((result.result_provenance.find("wua_history") == std::string::npos ||
            result.result_provenance == "windows_updates:wua_history:row_cap"));
 
-    // `update|identifier|description|install_date|source`; a sentinel row has the same width.
+    // `update|identifier|description|install_date|source`, or the sentinel `update|none|<reason>`.
     const auto cells = [](const std::string& line) {
         std::vector<std::string> out(1);
         for (std::size_t i = 0; i < line.size(); ++i) {
@@ -154,16 +154,17 @@ TEST_CASE("windows_updates plugin (Windows): installed reads the update history 
             continue;
         const auto c = cells(line);
         INFO(line);
-        REQUIRE(c.size() == 5);
+        REQUIRE(c.size() >= 3);
         CHECK(c[0] == "update");
-        CHECK(iso_or_dash(c[3]));
-        if (c[1] == "none") {
-            CHECK(c[4] == "-");
-        } else {
-            CHECK((c[4] == "wua_history" || c[4] == "qfe"));
-            ++sources;
-        }
         ++rows;
+        if (c.size() == 3) {
+            CHECK(c[1] == "none");
+            continue;
+        }
+        REQUIRE(c.size() == 5);
+        CHECK(iso_or_dash(c[3]));
+        CHECK((c[4] == "wua_history" || c[4] == "qfe"));
+        ++sources;
     }
     // Every dispatch answers with at least one row: data, or the sentinel naming why not.
     CHECK(rows >= 1);

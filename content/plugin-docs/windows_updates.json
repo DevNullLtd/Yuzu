@@ -108,7 +108,7 @@
   ],
   "caveats": [
     "**macOS `missing` can return zero rows with no placeholder.** `do_missing`'s macOS branch only writes an `available|none|...` placeholder when `softwareupdate -l`'s raw output is empty (`windows_updates_plugin.cpp:569-575`); when the raw output is non-empty but entirely banner/status text, `parse_softwareupdate_list` filters every line out (`windows_updates_parsers.hpp:228-243`, drops `\"Software Update\"`/`\"Finding\"`/`\"No new\"` lines) and nothing is written at all — exactly what the macOS sample above shows for `missing`. A consumer cannot distinguish \"no updates\" from \"the tool produced nothing recognisable\" for this action on macOS.",
-    "**`missing` has no single field schema.** It emits the raw tool line on Linux (`apt`, then `yum`) and macOS and three fields on Windows; `installed` is the one five-cell shape on every OS.",
+    "**`missing` has no single field schema.** It emits the raw tool line on Linux (`apt`, then `yum`) and macOS and three fields on Windows; `installed` data rows are the one five-cell shape on every OS.",
     "**A row is evidence of what the source holds, not of what is installed now.** The Windows update history lists installations that a later removal may have undone, and the QFE list is the servicing stack's own view; a Linux row dated from a dpkg `.list` file's modification time is that file's modification time, which may differ from the time of the install or upgrade. A date of `-` means the source held none, not that the item is undated in fact. An empty answer is a sentinel row saying no history was reported, never a statement that nothing is installed.",
     "**The `raw_sockets` mechanism name is ordinary TCP, not `SOCK_RAW`.** `test_dns`/`test_tcp` (`windows_updates_plugin.cpp:788-881`) use `getaddrinfo` + a plain `SOCK_STREAM` `connect()`; the descriptor's mechanism string is a convention shared across plugins for \"direct BSD/Winsock sockets\", not a literal raw-socket claim.",
     "**`missing`'s Windows leg is unverified on real Windows.** The header comment above `do_missing`'s WUA branch (`windows_updates_plugin.cpp:309-320`) states it \"could not be verified on this (non-Windows) host\" and was written from the documented COM API surface; `test_windows_updates_win_actions.cpp` deliberately exercises only `installed`, not `missing`, to avoid a network-dependent unit test."
@@ -338,7 +338,7 @@
           "values": null
         },
         {
-          "description": "Where the row came from. Windows: wua_history or qfe. Linux: dpkg or rpm. macOS: install_history. A row whose identifier is none is the one row a failed or empty read writes in place of data, and its source is -. Values: wua_history, qfe, dpkg, rpm, install_history, -.",
+          "description": "Where the row came from. Windows: wua_history or qfe. Linux: dpkg or rpm. macOS: install_history. A failed or empty read writes no such row: it writes the three-cell row <kind>|none|<reason> instead, which no column matcher reads. Values: wua_history, qfe, dpkg, rpm, install_history.",
           "example": "wua_history",
           "name": "source",
           "platforms": [
@@ -615,7 +615,7 @@
       "definition_id": "workflow.patch_connectivity_audit"
     }
   ],
-  "outputs_note": "Pipe-delimited rows, one `write_output()` call per line. `installed` is one five-cell shape on every\nOS (`<kind>|identifier|description|install_date|source`; the kind is the `row_kind` column, `update`\non Windows and macOS and `package` on Linux; a failed or empty read is `<kind>|none|<reason>|-|-`; a `|` inside a cell is\nwritten `\\|`). `missing` is **not** a single stable schema: the field count and the meaning of each\nfield vary by OS, and on Linux by which tool ran (`apt` vs its `yum` fallback). `pending_reboot`\nis a stable 3-field `source|pending|detail` shape for every row including the summary. `patch_connectivity`\nmultiplexes three distinct row shapes (DNS, TCP, summary) as `tag|value` pairs after a shared\n`target|<url>|` (or `summary|`) prefix — an unpopulated field is simply absent from that row, never a `-`\nplaceholder.",
+  "outputs_note": "Pipe-delimited rows, one `write_output()` call per line. An `installed` data row is one five-cell shape on every\nOS (`<kind>|identifier|description|install_date|source`; the kind is the `row_kind` column, `update`\non Windows and macOS and `package` on Linux; a failed or empty read writes the three-cell row `<kind>|none|<reason>`,\nwhich no result-set column matcher reads; a `|` inside a cell is\nwritten `\\|`). `missing` is **not** a single stable schema: the field count and the meaning of each\nfield vary by OS, and on Linux by which tool ran (`apt` vs its `yum` fallback). `pending_reboot`\nis a stable 3-field `source|pending|detail` shape for every row including the summary. `patch_connectivity`\nmultiplexes three distinct row shapes (DNS, TCP, summary) as `tag|value` pairs after a shared\n`target|<url>|` (or `summary|`) prefix — an unpopulated field is simply absent from that row, never a `-`\nplaceholder.",
   "platforms": {
     "linux": "supported",
     "macos": "supported",

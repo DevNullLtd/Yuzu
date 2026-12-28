@@ -190,7 +190,7 @@ struct WmiFailureStatus {
 
 /// `<kind>|identifier|description|install_date|source`: kind `update` (Windows, macOS) or
 /// `package` (Linux); install_date is ISO 8601 UTC, a bare ISO date where the source has only a
-/// date, or `-`. Sentinel rows are the same width.
+/// date, or `-`. The row a failed or empty read writes is narrower: see installed_sentinel.
 struct InstalledRow {
     std::string kind;
     std::string identifier;
@@ -222,10 +222,12 @@ inline constexpr std::size_t kMaxCellBytes = 4096;
                        installed_cell(r.source));
 }
 
-/// The one row a failed or empty read writes in place of data.
+/// The one row a failed or empty read writes in place of data: `<kind>|none|<reason>`. Three cells,
+/// not five, so a result-set column matcher, which takes only a row of the declared width, never reads
+/// it as an item of the device.
 [[nodiscard]] inline std::string installed_sentinel(std::string_view kind,
                                                     std::string_view description) {
-    return format_installed_row({std::string(kind), "none", std::string(description), "-", "-"});
+    return std::format("{}|none|{}", installed_cell(kind), installed_cell(description));
 }
 
 // ── installed (Windows: WUA update history + WMI Win32_QuickFixEngineering) ────

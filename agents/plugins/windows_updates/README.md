@@ -118,9 +118,10 @@ Siblings below.
 
 ### Outputs
 
-Pipe-delimited rows, one `write_output()` call per line. `installed` is one five-cell shape on every
+Pipe-delimited rows, one `write_output()` call per line. An `installed` data row is one five-cell shape on every
 OS (`<kind>|identifier|description|install_date|source`; the kind is the `row_kind` column, `update`
-on Windows and macOS and `package` on Linux; a failed or empty read is `<kind>|none|<reason>|-|-`; a `|` inside a cell is
+on Windows and macOS and `package` on Linux; a failed or empty read writes the three-cell row `<kind>|none|<reason>`,
+which no result-set column matcher reads; a `|` inside a cell is
 written `\|`). `missing` is **not** a single stable schema: the field count and the meaning of each
 field vary by OS, and on Linux by which tool ran (`apt` vs its `yum` fallback). `pending_reboot`
 is a stable 3-field `source|pending|detail` shape for every row including the summary. `patch_connectivity`
@@ -137,7 +138,7 @@ placeholder.
 | `identifier` | string | - | Windows, Linux, macOS | `KB5122385` | The updated item's identifier: the KB number on Windows (the update's id when its title names none, or - when it has neither), the package name on Linux, the update or app name on macOS. Values: free text. |
 | `description` | string | - | Windows, Linux, macOS | `2026-09 Cumulative Update for Windows 11 (KB5122385)` | What the item is: the update title on Windows, the package version on Linux (rpm: epoch:version-release), the installed version on macOS. Values: free text or empty. |
 | `install_date` | string | - | Windows, Linux, macOS | `2026-09-01T10:22:31Z` | When the item was installed or last changed, as ISO 8601 UTC (YYYY-MM-DDTHH:MM:SSZ), a bare date (YYYY-MM-DD) where the source holds only a date, or - when the source gives none. Windows: the update history's date, or the QFE InstalledOn date. Linux: rpm's install time, or the modification time of dpkg's package list file (which may differ from the time of the install or upgrade; a restored or imaged system carries the image's times). macOS: the install history's date. Removals are not rows. |
-| `source` | string | - | Windows, Linux, macOS | `wua_history` | Where the row came from. Windows: wua_history or qfe. Linux: dpkg or rpm. macOS: install_history. A row whose identifier is none is the one row a failed or empty read writes in place of data, and its source is -. Values: wua_history, qfe, dpkg, rpm, install_history, -. |
+| `source` | string | - | Windows, Linux, macOS | `wua_history` | Where the row came from. Windows: wua_history or qfe. Linux: dpkg or rpm. macOS: install_history. A failed or empty read writes no such row: it writes the three-cell row <kind>\|none\|<reason> instead, which no column matcher reads. Values: wua_history, qfe, dpkg, rpm, install_history. |
 
 **`device.windows_updates.missing` — `title|severity`**
 
@@ -376,7 +377,7 @@ summary|targets_tested|2|targets_reachable|2|targets_failed|0
    the macOS sample above shows for `missing`. A consumer cannot distinguish "no updates" from "the tool
    produced nothing recognisable" for this action on macOS.
 2. **`missing` has no single field schema.** It emits the raw tool line on Linux (`apt`, then `yum`)
-   and macOS and three fields on Windows; `installed` is the one five-cell shape on every OS.
+   and macOS and three fields on Windows; `installed` data rows are the one five-cell shape on every OS.
 3. **A row is evidence of what the source holds, not of what is installed now.** The Windows update
    history lists installations that a later removal may have undone, and the QFE list is the servicing
    stack's own view; a Linux row dated from a dpkg `.list` file's modification time is that file's
