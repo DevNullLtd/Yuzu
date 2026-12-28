@@ -397,7 +397,7 @@ Derived directly from `server/core/src/body_cap_policy.hpp`'s `kBodyCapTable` (l
 | any | `/api/v1/config` | 16 KiB | `config` | The runtime-configuration REST v1 subtree. The only body-bearing route is `PUT /api/v1/config/{key}` (`{"value": ...}`, one scalar: an integer, a flag, a log level, a tag key, an OIDC client secret or a string holding a short JSON array); 16 KiB is far above any legal value. Any method, because the sibling `GET /api/v1/config` is bodyless and shares the prefix. The legacy `PUT /api/config/{key}` stays on the catch-all. |
 | any | `/api/v1/commands` | 4 MiB | `commands` | The fifth `requires_measurable=true` class. The REST v1 twin of MCP `execute_instruction` (`POST /api/v1/commands`). The same 4 MiB as the `/mcp/` class, because the same worst case rides it: 10000 agent ids, 32 parameters of 64 KiB and an 8 KiB scope come to about 3.3 MiB. `requires_measurable=true`, like `/mcp/`: a chunked (unmeasurable) body is refused here rather than read unbounded. Any method, so a sibling under the prefix is capped too. |
 | any | `/api/v1/result-sets` | 4 MiB | `result_sets` | The result-set create subtree (`POST` and the producer sub-routes). The same 4 MiB as the catch-all, but its own class because `device_ids` admits 100,000 members, so it carries the 200,000-value budget (see JSON value budget); result-set requests therefore appear under `path_class="result_sets"`, not `default`, in `yuzu_body_cap_rejected_total`. The longer `/api/v1/result-sets/from-echo-query` row outranks it. |
-| any | `/api/v1/inventory/software/normalization/` | 64 KiB | `software_curation` | The software-title curation subtree. The body-bearing routes are `POST .../aliases` (one JSON object of at most eight strings, each at most 256 bytes) and `POST .../queue/{key}/reject` (bodyless); the status and queue GETs are bodyless siblings sharing the prefix, so any method. |
+| any | `/api/v1/inventory/software/normalization/` | 64 KiB | `software_curation` | The software-title curation subtree. The body-bearing routes are `PUT .../products/{norm_key}/governance` (two fields), `POST .../aliases` (one JSON object of at most eight strings, each at most 256 bytes) and `POST .../queue/{key}/reject` (bodyless); the status and queue GETs are bodyless siblings sharing the prefix, so any method. |
 | any | `/api/v1/inventory/software/normalization/pack` | 1 MiB | `software_alias_pack` | The alias-pack CSV upload. The raw body is the CSV, which `parse_normalization_pack` refuses over 1 MiB, so the cap mirrors that bound exactly. A longer prefix than the row above, so it wins for this path. |
 | any | `/api/v1/crypto/revocation-sources` | 192 KiB | `crypto_revocation_sources` | ADR-0070 R1 registered CRL sources: `POST` and `PUT` carry `{name, ca_certificates (up to 8 PEM certificates), crl_urls (up to 8 URLs of up to 2,048 bytes)}`. 192 KiB mirrors the handler's own `revocation_source::kBodyMaxBytes` exactly (a `static_assert` pins the pair) and outranks the 16 KiB `/api/v1/crypto` row for this subtree only (longest match). |
 | any | `/api/v1/inventory/software/collection-settings` | 16 KiB | `software_collection_settings` | The per-group collection settings routes. The only body-bearing route is `PUT .../{group_id}`: one small JSON object (an interval, a window, a zone name, six boolean switches, a priority and a version). The GET siblings share the prefix. |
@@ -10538,6 +10538,30 @@ Marks one open queue entry `rejected` (`200 {"data": {"rejected": true}}`). `key
 #### `POST /api/v1/inventory/software/normalization/pack`
 
 Replaces the stored alias pack. The body is the alias-pack CSV (`Content-Type: text/csv` or `text/plain`, else `415`); the format and the 1 MiB, 5,000-row (and at least 50-row) and 256-byte-field limits are those of the seed pack parser, whose refusal reason is returned in the `400` (a NUL byte or invalid UTF-8 included). A body over 1 MiB never reaches the parser: the pre-auth body cap answers `413`. A replace keeps products a curator owns (`origin` curated) at their category, and at their `cpe_product` once it is non-empty. A replace also leaves curated aliases active. An alias curated with the category omitted still marks its product curated, which freezes that product's category against later packs. The pack aliases the new pack no longer carries stop resolving, the ones it carries stay, and every title is marked for re-resolution. A pack whose `pack_version` equals the stored one is a `409`. `200` returns `{pack_version, sha256, rows}`.
+
+#### Catalogue product governance status
+
+Each catalogue product carries a governance status (`approved`, `prohibited`, `evaluation` or `none`, the default) and a `managed` flag (a managed application; default `false`). They are labels: no rule acts on either value. Both routes need a **global** grant; a management-group-confined caller gets `403`, and a service-scoped API token is denied. These two routes have no MCP tool.
+
+**`GET /api/v1/inventory/software/normalization/products?limit=`** (`Inventory:Read`) lists the products in `norm_key` order. `limit` is 1-10000, default 10000; another value or a repeated parameter is a `400`.
+
+```json
+{"data": {"items": [{"product_id": 7, "norm_key": "contoso:studio:standard", "vendor": "contoso",
+                     "title": "studio", "edition": "standard", "platform": "", "category": "other",
+                     "origin": "curated", "governance_status": "approved", "managed": true}],
+          "count": 1, "truncated": false},
+ "meta": {"api_version": "v1"}}
+```
+
+`truncated` is `true` when more products follow the limit. A degraded read is a `503` with `retry_after_ms`, never an empty list.
+
+**`PUT /api/v1/inventory/software/normalization/products/{norm_key}/governance`** (`Inventory:Write`) sets both values on one product. Percent-encode `norm_key` as listed (it can hold spaces and `/`). The body is a JSON object with exactly these two fields, both required:
+
+```json
+{"governance_status": "prohibited", "managed": false}
+```
+
+`200` returns the product in the shape of a list item. A missing, extra or wrongly typed field, a status outside the four words, or a key that is not valid text is a `400`; a `norm_key` no product has is a `404`. The write is audited as `inventory.software.curation.governance` BEFORE the store is touched; an audit row that cannot be stored is a `503` with `Sec-Audit-Failed: true` and nothing is written. The route is exempt from MFA step-up and dispatches no work to a device.
 
 #### Software collection settings
 
