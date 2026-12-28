@@ -15,6 +15,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <set>
 #include <string>
 #include <string_view>
@@ -381,6 +382,48 @@ TEST_CASE("keep_mounts: the covered network points count against the bound on ev
     KeptMounts insert; // one entry and one covered point fill a bound of two
     REQUIRE(keep_mounts(insert, batch({mount("/n", "nfs4"), mount("/n")}), {}, 2));
     CHECK_FALSE(keep_mounts(insert, batch({mount("/b")}), {}, 2));
+}
+
+// ---- the stop poll of the listed stream reader ----
+
+TEST_CASE("read_mount_entries_stream: a stop set ends the read, with no further read made", "[mount_table_read][stop]") {
+    const std::string table = kLocal + kNfs;
+    int reads = 0;
+    bool stopped = false;
+    int stop_in_read = 0; // the read that sets the flag (0: none)
+    const auto counting = [&](std::size_t slice) -> ReadChunk {
+        return [&, inner = serve(table, slice)](char* buf, std::size_t len) -> ssize_t {
+            if (++reads == stop_in_read)
+                stopped = true;
+            return inner(buf, len);
+        };
+    };
+    const std::function<bool()> stop = [&stopped] { return stopped; };
+    const auto read = [&](std::size_t slice) {
+        reads = 0;
+        return read_mount_entries_stream(counting(slice), {}, kMaxMountTable, kMaxKeptMounts, stop);
+    };
+
+    // positive control: the flag is never set, and the table is read whole
+    const auto whole = read(16);
+    REQUIRE(whole.has_value());
+    REQUIRE(whole->entries.size() == 2);
+    CHECK(whole->entries[0].mount_point == "/");
+    CHECK(whole->entries[1].mount_point == "/mnt/nfs");
+
+    stopped = true; // set before the first read
+    CHECK_FALSE(read(16).has_value());
+    CHECK(reads == 0);
+
+    stopped = false;
+    stop_in_read = 2; // the second of several chunks
+    CHECK_FALSE(read(16).has_value());
+    CHECK(reads == 2);
+
+    stopped = false;
+    stop_in_read = 1; // in the middle of the first line
+    CHECK_FALSE(read(7).has_value());
+    CHECK(reads == 1);
 }
 
 // ---- the strict stream reader ----

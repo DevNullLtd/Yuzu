@@ -210,11 +210,22 @@ struct KeptMounts {
 /// read, a table over `max_total`, a line over 1 MiB), when it yields no entry at all (no bytes, blank lines, lines the
 /// parser refused: the kernel always lists the root) and when more than `max_kept` distinct mount points are kept: a
 /// mount the caller did not see is not "no mount".
+///
+/// `stop` (when set) is asked before EVERY read; once it answers true no further read is made and the answer is
+/// nullopt, the same as for a failed read: a caller that needs to tell them apart asks its own stop flag.
 [[nodiscard]] inline std::optional<shared::MountTable>
 read_mount_entries_stream(const ReadChunk& read_chunk, const MountKeep& keep,
-                          std::size_t max_total = kMaxMountTable, std::size_t max_kept = kMaxKeptMounts) {
+                          std::size_t max_total = kMaxMountTable, std::size_t max_kept = kMaxKeptMounts,
+                          const std::function<bool()>& stop = {}) {
+    const ReadChunk polled = [&read_chunk, &stop](char* buf, std::size_t len) -> ssize_t {
+        if (stop && stop()) {
+            errno = ECANCELED; // not EINTR: the stream does not retry it
+            return -1;
+        }
+        return read_chunk(buf, len);
+    };
     KeptMounts kept;
-    const bool ok = posix_detail::stream_mount_tables(read_chunk, max_total, [&](shared::MountTable batch) {
+    const bool ok = posix_detail::stream_mount_tables(polled, max_total, [&](shared::MountTable batch) {
         return keep_mounts(kept, std::move(batch), keep, max_kept);
     });
     if (!ok)
@@ -333,11 +344,13 @@ template <typename Use>
 } // namespace posix_detail
 
 /// The host's mount table, streamed through `keep` (an empty `keep` accepts all). nullopt when it cannot be had in
-/// full: see read_mount_entries_stream.
+/// full and when `stop` answers true before a read: see read_mount_entries_stream.
 [[nodiscard]] inline std::optional<shared::MountTable> read_mount_table(const MountKeep& keep,
-                                                                       std::size_t max_kept = kMaxKeptMounts) {
-    return posix_detail::with_mountinfo(
-        [&](const ReadChunk& chunk) { return read_mount_entries_stream(chunk, keep, kMaxMountTable, max_kept); });
+                                                                       std::size_t max_kept = kMaxKeptMounts,
+                                                                       const std::function<bool()>& stop = {}) {
+    return posix_detail::with_mountinfo([&](const ReadChunk& chunk) {
+        return read_mount_entries_stream(chunk, keep, kMaxMountTable, max_kept, stop);
+    });
 }
 
 /// The host's strict network mounts (read_strict_network_mounts_stream over its mount table); nullopt when the table
