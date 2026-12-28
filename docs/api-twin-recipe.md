@@ -515,7 +515,7 @@ When the decision is that ONE tool needs a ticket although its pair does not, or
 answer is a tool-name list, never a pair-level entry: `AuthRoutes::require_permission` mirrors the pair-keyed rule on every non-MCP
 transport, so a pair entry also changes every REST route that shares the pair. `mcp_policy.hpp` has two such closed lists,
 `kApprovalExemptTools` and `kApprovalForcedTools` (the latter holds `deploy_guardian_baseline`, whose ticket is waived per call when
-every enabled member Guard is in `audit` mode), both read only through `requires_approval_for_tool()`. Adding a name to either is a
+every member Guard and, on a redeploy, every dropped previous member is in `audit` mode), both read only through `requires_approval_for_tool()`. Adding a name to either is a
 security decision. A tool that needs a ticket also needs a gate that refuses what the operation would refuse anyway before it mints or
 spends one (`mcp_baseline_lifecycle_gate.hpp` is the reference), so an approval is never used up by a call that could not run.
 
