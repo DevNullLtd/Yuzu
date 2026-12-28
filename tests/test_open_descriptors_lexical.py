@@ -167,6 +167,10 @@ PUBLIC_INCLUDES = {"chrono", "cstdint", "optional", "open_descriptors.hpp",
 BOUNDED_READ = re.compile(r"\brun_bounded_read\s*<")
 BOUNDED_READ_CALL = re.compile(r"\brun_bounded_read\s*<\s*OpenDescriptorRead\s*>\s*\(\s*"
                                r"g_open_descriptor_slot\s*,\s*deadline\s*,")
+# The stalled-handle count is logged by the caller, after the read and only for an answer it has:
+# a worker that outlived its deadline would log late.
+STALLED_LOG = re.compile(r"\bout\s*\.\s*list\s*=\s*owned\s*\(\s*\)\s*;\s*return\s+out\s*;\s*\}\s*\)\s*;\s*"
+                         r"if\s*\(\s*read\s*\.\s*status\s*==\s*BoundedStatus\s*::\s*Completed\s*\)")
 # A name that fills its buffer was cut: readlinkat gives no other sign, and the path buffer must
 # leave room for its terminator. Each comparison is `>=`, written once.
 LINK_NAME_FULL = re.compile(
@@ -1508,6 +1512,8 @@ def findings(tu: str, public: str, shared: dict[str, str], plugins: dict[str, st
         out.append(f"{TU}: statx must be called exactly once")
     if len(BOUNDED_READ.findall(ident)) != 1 or not BOUNDED_READ_CALL.search(ident):
         out.append(f"{TU}: not exactly one bounded read on its slot with the caller's deadline")
+    if not STALLED_LOG.search(ident):
+        out.append(f"{TU}: the worker must only fill the list, and the caller log a completed read")
     if len(LINK_NAME_FULL.findall(ident)) != 1:
         out.append(f"{TU}: the Linux link text must be marked cut by "
                    "`out.full = static_cast<std::size_t>(n) >= out.target.size()`, written once")
@@ -1621,6 +1627,8 @@ def self_check(tu: str, public: str, shared: dict[str, str], plugins: dict[str, 
         ("the named-pid hidepid judge on every pid",
          swap("only && absent ?", "absent ?"), "unopened pid must be settled"),
         ("no libproc listing", swap("proc_listallpids", "list_all"), "vacuously"),
+        ("a stalled count logged in the worker", swap("return out;\n        });", "spdlog::warn(\"x\");\n            return out;\n        });"),
+         "caller log a completed read"),
         ("no fd walk", swap("walk_dir_capped", "walk_all"), "vacuously"),
         ("a plugin include", add('#include "../../plugins/echo/src/echo_proc_perf.hpp"'),
          "plugin header"),
