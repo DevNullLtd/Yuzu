@@ -1031,6 +1031,16 @@ public:
     /// stacked-wiring reason as set_engine_principal_store.
     void set_scim_store(ScimStore* store) { scim_store_ = store; }
 
+    /// The MCP tools that take an approval ticket for a (securable, operation) pair, for the
+    /// remediation text of a supervised-tier refusal. Injected by the server (the catalogue lives
+    /// in the routes library, and the core library must not call across to it). Unset, the
+    /// refusal still says the operation is ticketed and does not claim to know the tool names.
+    using ApprovalGatedToolsFn =
+        std::function<std::vector<std::string>(std::string_view securable, std::string_view op)>;
+    void set_approval_gated_tools_fn(ApprovalGatedToolsFn fn) {
+        approval_gated_tools_fn_ = std::move(fn);
+    }
+
     /// Cookie attribute string: "; Path=/; HttpOnly; SameSite=Lax; Max-Age=28800" + optional ";
     /// Secure".
     std::string session_cookie_attrs() const;
@@ -1405,6 +1415,7 @@ private:
     // refuses the sign-in) and to deny a deprovisioned identity, and by the service-token
     // gates to judge an SSO minter's account (fail CLOSED).
     ScimStore* scim_store_{nullptr};
+    ApprovalGatedToolsFn approval_gated_tools_fn_;
     AuditStore* audit_store_;
     ManagementGroupStore* mgmt_group_store_;
     TagStore* tag_store_;

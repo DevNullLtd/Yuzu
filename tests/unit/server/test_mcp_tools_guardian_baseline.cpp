@@ -26,6 +26,7 @@
 #include "mcp_tool_deps.hpp"
 #include "pg/pg_pool.hpp"
 #include "pg/pg_raii.hpp"
+#include "test_approval_manager_pg_helper.hpp"
 #include "test_json_schema_subset.hpp"
 
 #include "../test_helpers.hpp"
@@ -100,6 +101,7 @@ struct Twin {
     std::optional<pg::PgPool> bl_pool;
     std::unique_ptr<GuaranteedStateStore> guards;
     std::unique_ptr<BaselineStore> baselines;
+    std::unique_ptr<yuzu::test::ApprovalManagerPg> approvals;
     int mutations{0};
 
     // ── the seams ──
@@ -144,6 +146,7 @@ struct Twin {
         REQUIRE(gs_pool->valid());
         guards = std::make_unique<GuaranteedStateStore>(*gs_pool);
         REQUIRE(guards->is_open());
+        approvals = std::make_unique<yuzu::test::ApprovalManagerPg>();
         bl_db.emplace(baselinestore_tpl);
         REQUIRE(bl_db->available());
         bl_pool.emplace(pg::PgPool::Options{.conninfo = bl_db->dsn(), .size = 4});
@@ -249,7 +252,7 @@ struct Twin {
             /*rbac_store=*/nullptr, /*instruction_store=*/nullptr, /*execution_tracker=*/nullptr,
             /*response_store=*/nullptr, /*audit_store=*/nullptr, /*tag_store=*/nullptr,
             /*inventory_store=*/nullptr, /*policy_store=*/nullptr, /*mgmt_store=*/nullptr,
-            /*approval_manager=*/nullptr, /*schedule_engine=*/nullptr, read_only_mode_,
+            /*approval_manager=*/approvals->get(), /*schedule_engine=*/nullptr, read_only_mode_,
             mcp_disabled_);
     }
 
@@ -265,12 +268,39 @@ struct Twin {
         return res;
     }
 
-    json call(const std::string& tool, const json& arguments = json::object()) {
-        json params = {{"name", tool}, {"arguments", arguments}};
-        auto res = post(json{{"jsonrpc", "2.0"}, {"method", "tools/call"}, {"id", 7}, {"params", params}}
-                            .dump());
+    /// Both write tools are ticketed at the supervised tier: a first call that answers
+    /// approval_required is approved by another principal and repeated with its id. Answers the
+    /// response of the call that decided the outcome. The mint's own generic row is dropped, so a
+    /// test reads the rows of the call that ran.
+    std::unique_ptr<httplib::Response> post_ticketed(const std::string& tool,
+                                                     const json& arguments) {
+        const auto request = [&tool](const json& a) {
+            return json{{"jsonrpc", "2.0"},
+                        {"method", "tools/call"},
+                        {"id", 7},
+                        {"params", {{"name", tool}, {"arguments", a}}}}
+                .dump();
+        };
+        const bool generic_ok = generic_audit_ok;
+        generic_audit_ok = true; // the mint must persist its row; a test drops the recall's
+        auto res = post(request(arguments));
+        generic_audit_ok = generic_ok;
         REQUIRE(res);
-        return json::parse(res->body);
+        const json first = json::parse(res->body, nullptr, /*allow_exceptions=*/false);
+        if (!first.is_object() || !first.contains("error") ||
+            first["error"].value("code", 0) != mcp::kApprovalRequired)
+            return res;
+        const std::string id = first["error"]["data"]["approval_id"].get<std::string>();
+        REQUIRE((*approvals)->approve(id, "reviewer-bob", ""));
+        std::erase_if(generic_rows,
+                      [](const std::string& row) { return row.ends_with("|pending"); });
+        json again = arguments;
+        again["approval_id"] = id;
+        return post(request(again));
+    }
+
+    json call(const std::string& tool, const json& arguments = json::object()) {
+        return json::parse(post_ticketed(tool, arguments)->body);
     }
 
     json tool_listing(const std::string& tool) {
@@ -560,10 +590,10 @@ TEST_CASE("create_guardian_baseline: every bound and every unknown field is refu
     for (int i = 0; i < 501; ++i)
         too_many.push_back("r" + std::to_string(i));
     const std::vector<Case> cases = {
-        {"no name", json::object(), "name is required"},
-        {"empty name", {{"name", ""}}, "name must be 1 to 200 bytes"},
-        {"name not a string", {{"name", 5}}, "name must be a string"},
-        {"name 201 bytes", {{"name", long_name}}, "name must be 1 to 200 bytes"},
+        {"no name", json::object(), "input schema"},
+        {"empty name", {{"name", ""}}, "input schema"},
+        {"name not a string", {{"name", 5}}, "input schema"},
+        {"name 201 bytes", {{"name", long_name}}, "input schema"},
         {"name with a tab", {{"name", std::string("a\tb")}}, "control characters"},
         {"name with a line feed", {{"name", std::string("a\nb")}}, "control characters"},
         {"name with a NUL", {{"name", std::string("a\0b", 3)}}, "control characters"},
@@ -571,25 +601,25 @@ TEST_CASE("create_guardian_baseline: every bound and every unknown field is refu
         {"name of one space", {{"name", " "}}, "name must not be blank"},
         {"name of only spaces", {{"name", "     "}}, "name must not be blank"},
         {"description 2049 bytes", {{"name", "ok"}, {"description", long_description}},
-         "description must be at most 2048 bytes"},
+         "input schema"},
         {"description not a string", {{"name", "ok"}, {"description", 7}},
-         "description must be a string"},
+         "input schema"},
         {"501 members", {{"name", "ok"}, {"member_rule_ids", too_many}},
-         "member_rule_ids must have at most 500 entries"},
+         "input schema"},
         {"members not an array", {{"name", "ok"}, {"member_rule_ids", "r1"}},
-         "member_rule_ids must be an array of strings"},
+         "input schema"},
         {"member id with a bad character",
-         {{"name", "ok"}, {"member_rule_ids", json::array({"a b"})}}, "each member rule id"},
+         {{"name", "ok"}, {"member_rule_ids", json::array({"a b"})}}, "input schema"},
         {"member id empty", {{"name", "ok"}, {"member_rule_ids", json::array({""})}},
-         "each member rule id"},
+         "input schema"},
         {"member id 257 bytes",
          {{"name", "ok"}, {"member_rule_ids", json::array({std::string(257, 'a')})}},
-         "each member rule id"},
+         "input schema"},
         {"member id not a string", {{"name", "ok"}, {"member_rule_ids", json::array({1})}},
-         "member_rule_ids must be an array of strings"},
-        {"unknown field", {{"name", "ok"}, {"bogus", 1}}, "unknown field: bogus"},
+         "input schema"},
+        {"unknown field", {{"name", "ok"}, {"bogus", 1}}, "input schema"},
         {"baseline_id is an update field", {{"name", "ok"}, {"baseline_id", "0123456789ab"}},
-         "unknown field: baseline_id"},
+         "input schema"},
     };
     for (const auto& c : cases) {
         INFO(c.what);
@@ -597,9 +627,14 @@ TEST_CASE("create_guardian_baseline: every bound and every unknown field is refu
         const json r = t.call("create_guardian_baseline", c.args);
         check_a4_refusal(r, c.message_has);
         CHECK(t.baseline_count() == 0);
-        REQUIRE(t.domain.size() == 1);
-        CHECK(t.domain[0].line() == std::string(kCreateAction) + "|denied|GuaranteedState|");
-        CHECK(t.domain[0].detail == "invalid request body");
+        // A shape the input schema refuses never reaches the handler, so it has no domain row.
+        if (std::string_view(c.message_has) == "input schema") {
+            CHECK(t.domain.empty());
+        } else {
+            REQUIRE(t.domain.size() == 1);
+            CHECK(t.domain[0].line() == std::string(kCreateAction) + "|denied|GuaranteedState|");
+            CHECK(t.domain[0].detail == "invalid request body");
+        }
         CHECK(count_rows(t.generic_rows, "mcp.create_guardian_baseline|denied") == 1);
     }
     // The bounds are inclusive: a 200-byte name and a 2048-byte description are accepted.
@@ -739,18 +774,35 @@ TEST_CASE("update_guardian_baseline: an unknown id, a malformed id, nothing to u
         check_a4_refusal(missing, "baseline_id");
         CHECK(t.domain.empty());
     }
-    SECTION("nothing to update and unknown fields are refused with a denied row") {
+    SECTION("nothing to update is refused by the handler with a denied row") {
+        t.clear_audit();
+        const json r = t.call("update_guardian_baseline", {{"baseline_id", id}});
+        check_a4_refusal(r, "at least one");
+        REQUIRE(t.domain.size() == 1);
+        CHECK(t.domain[0].line() == std::string(kUpdateAction) + "|denied|GuaranteedState|" + id);
+        CHECK(t.domain[0].detail == "invalid request body");
+        CHECK(t.baselines->get_baseline(id)->name == "A");
+    }
+    SECTION("unknown fields and over-long names are refused by the input schema, before a ticket") {
         for (const json& args :
-             {json{{"baseline_id", id}}, json{{"baseline_id", id}, {"name", "Z"}, {"bogus", true}},
+             {json{{"baseline_id", id}, {"name", "Z"}, {"bogus", true}},
               json{{"baseline_id", id}, {"name", std::string(201, 'n')}}}) {
             INFO(args.dump());
             t.clear_audit();
-            const json r = t.call("update_guardian_baseline", args);
-            check_a4_refusal(r, "");
-            REQUIRE(t.domain.size() == 1);
-            CHECK(t.domain[0].line() == std::string(kUpdateAction) + "|denied|GuaranteedState|" + id);
-            CHECK(t.domain[0].detail == "invalid request body");
+            // One plain post, no ticket handling: a minted ticket would answer approval_required.
+            const json r = json::parse(
+                t.post(json{{"jsonrpc", "2.0"},
+                            {"method", "tools/call"},
+                            {"id", 7},
+                            {"params", {{"name", "update_guardian_baseline"}, {"arguments", args}}}}
+                           .dump())
+                    ->body);
+            CHECK(r["error"]["code"] == mcp::kInvalidParams);
+            check_a4_refusal(r, "input schema");
+            CHECK(t.domain.empty());
+            CHECK(count_rows(t.generic_rows, "mcp.update_guardian_baseline|denied") == 1);
         }
+        CHECK((*t.approvals)->pending_count() == 0);
         CHECK(t.baselines->get_baseline(id)->name == "A");
     }
     SECTION("a name another Baseline uses is a conflict; the Baseline is unchanged") {
@@ -830,11 +882,7 @@ TEST_CASE("guardian baseline mcp: the RBAC gate is GuaranteedState:Write, loud, 
                                        {{"baseline_id", id}, {"name", "N"}}}}) {
         INFO(tool);
         t.clear_audit();
-        auto res = t.post(json{{"jsonrpc", "2.0"},
-                               {"method", "tools/call"},
-                               {"id", 7},
-                               {"params", {{"name", tool}, {"arguments", args}}}}
-                              .dump());
+        auto res = t.post_ticketed(tool, args);
         REQUIRE(res);
         CHECK(res->status == 403); // the gate's own body, not an A4 -32602
         CHECK(t.baseline_count() == 1);
@@ -898,12 +946,12 @@ TEST_CASE("guardian baseline mcp: a lost denied row or a lost generic row is fla
     Twin t;
     SECTION("the denied domain row is not stored") {
         t.domain_fail_result = "denied";
-        const json r = t.call("create_guardian_baseline", {{"bogus", 1}});
+        const json r = t.call("create_guardian_baseline", {{"name", "   "}});
         check_a4_refusal(r, "", /*audit_persisted=*/false);
     }
     SECTION("the generic row is not stored") {
         t.generic_audit_ok = false;
-        const json r = t.call("create_guardian_baseline", {{"bogus", 1}});
+        const json r = t.call("create_guardian_baseline", {{"name", "   "}});
         check_a4_refusal(r, "", /*audit_persisted=*/false);
     }
     CHECK(t.baseline_count() == 0);
@@ -1113,11 +1161,7 @@ TEST_CASE("guardian baseline mcp: authority lost after the attempted row changes
         SECTION(arm("the permission is withdrawn")) {
             t.clear_audit();
             t.after_attempt = [&t] { t.perm_deny = "GuaranteedState:Write"; };
-            auto res = t.post(json{{"jsonrpc", "2.0"},
-                                   {"method", "tools/call"},
-                                   {"id", 7},
-                                   {"params", {{"name", tool}, {"arguments", args}}}}
-                                  .dump());
+            auto res = t.post_ticketed(tool, args);
             REQUIRE(res);
             // The permission gate writes its own HTTP 403 (the same refusal every MCP tool
             // returns for a permission not held), not a JSON-RPC error body.
@@ -1321,12 +1365,12 @@ TEST_CASE("guardian baseline mcp: names are trimmed and the shared name rules ap
     REQUIRE_FALSE(renamed.contains("error"));
     CHECK(renamed["result"]["structuredContent"]["name"] == "Renamed");
 
-    // The 200-byte bound applies after trimming.
-    CHECK_FALSE(t.call("create_guardian_baseline", {{"name", " " + std::string(200, 'a') + " "}})
+    // The input schema bounds the name as sent (200 characters), before the handler trims it.
+    CHECK_FALSE(t.call("create_guardian_baseline", {{"name", " " + std::string(198, 'a') + " "}})
                     .contains("error"));
     check_a4_refusal(
-        t.call("create_guardian_baseline", {{"name", " " + std::string(201, 'b') + " "}}),
-        "name must be 1 to 200 bytes");
+        t.call("create_guardian_baseline", {{"name", " " + std::string(200, 'b') + " "}}),
+        "input schema");
     check_a4_refusal(t.call("create_guardian_baseline", {{"name", "\tCore2"}}),
                      "control characters");
 }
@@ -1405,8 +1449,8 @@ TEST_CASE("update_guardian_baseline: every bound is refused with -32602 and name
     };
     const std::vector<Case> cases = {
         {"no field to change", {{"baseline_id", id}}, "at least one"},
-        {"name 201 bytes", {{"baseline_id", id}, {"name", std::string(201, 'n')}}, "name must be"},
-        {"empty name", {{"baseline_id", id}, {"name", ""}}, "name must be"},
+        {"name 201 bytes", {{"baseline_id", id}, {"name", std::string(201, 'n')}}, "input schema"},
+        {"empty name", {{"baseline_id", id}, {"name", ""}}, "input schema"},
         {"name with a NUL", {{"baseline_id", id}, {"name", std::string("a\0b", 3)}},
          "control characters"},
         {"name with DEL", {{"baseline_id", id}, {"name", std::string("a\x7f" "b")}},
@@ -1415,11 +1459,11 @@ TEST_CASE("update_guardian_baseline: every bound is refused with -32602 and name
          "control characters"},
         {"name of only spaces", {{"baseline_id", id}, {"name", "   "}}, "name must not be blank"},
         {"description 2049 bytes",
-         {{"baseline_id", id}, {"description", std::string(2049, 'd')}}, "description must be"},
-        {"501 members", {{"baseline_id", id}, {"member_rule_ids", too_many}}, "at most 500"},
+         {{"baseline_id", id}, {"description", std::string(2049, 'd')}}, "input schema"},
+        {"501 members", {{"baseline_id", id}, {"member_rule_ids", too_many}}, "input schema"},
         {"member id with a bad character",
-         {{"baseline_id", id}, {"member_rule_ids", json::array({"a b"})}}, "each member rule id"},
-        {"unknown field", {{"baseline_id", id}, {"name", "x"}, {"bogus", 1}}, "unknown field"},
+         {{"baseline_id", id}, {"member_rule_ids", json::array({"a b"})}}, "input schema"},
+        {"unknown field", {{"baseline_id", id}, {"name", "x"}, {"bogus", 1}}, "input schema"},
         {"malformed baseline_id", {{"baseline_id", "A1B2%0AFAKE"}, {"name", "x"}}, "baseline_id"},
     };
     for (const auto& c : cases) {

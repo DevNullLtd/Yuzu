@@ -28,6 +28,7 @@
 #include "mcp_server_testonly.hpp"
 #include "mcp_tool_deps.hpp"
 #include "mcp_tool_registry.hpp"
+#include "test_approval_manager_pg_helper.hpp"
 #include "test_json_schema_subset.hpp"
 
 #include <catch2/catch_test_macros.hpp>
@@ -200,10 +201,26 @@ struct Twin {
         bool wire_access = true;
         bool wire_audit = true;
         bool wire_username = true;
+        /// The layout write is ticketed at the supervised tier: the Twin owns a real approval
+        /// manager and `call` mints, approves and recalls each ticket request, so a test reaches
+        /// the handler through the production gate. Needs PostgreSQL.
+        bool tickets = false;
     };
+    static Opts ticketed() {
+        Opts o;
+        o.tickets = true;
+        return o;
+    }
+
+    std::unique_ptr<yuzu::test::ApprovalManagerPg> owned_approval;
+    bool auto_ticket = false;
 
     Twin() : Twin(Opts{}) {}
     explicit Twin(Opts o) {
+        if (o.tickets) {
+            owned_approval = std::make_unique<yuzu::test::ApprovalManagerPg>();
+            auto_ticket = true;
+        }
         mcp::ToolDeps td;
         if (o.wire_fleet)
             td.fleet_read_fn = [this](const httplib::Request&, httplib::Response& res,
@@ -293,7 +310,8 @@ struct Twin {
             /*rbac_store=*/nullptr, /*instruction_store=*/nullptr, /*execution_tracker=*/nullptr,
             /*response_store=*/nullptr, /*audit_store=*/nullptr, /*tag_store=*/nullptr,
             /*inventory_store=*/nullptr, /*policy_store=*/nullptr, /*mgmt_store=*/nullptr,
-            /*approval_manager=*/nullptr, /*schedule_engine=*/nullptr, read_only_mode_,
+            /*approval_manager=*/owned_approval ? owned_approval->get() : nullptr,
+            /*schedule_engine=*/nullptr, read_only_mode_,
             mcp_disabled_);
     }
 
@@ -318,9 +336,36 @@ struct Twin {
 
     // tools/call -> parsed JSON-RPC body.
     json call(const std::string& tool, const json& arguments = json::object()) {
+        // The ticket-minting request must itself persist its generic row: a test that drops the
+        // generic row means the one the handler writes on the recall.
+        const bool generic_ok_for_recall = generic_audit_ok;
+        if (auto_ticket)
+            generic_audit_ok = true;
         auto res = call_raw(tool, arguments);
+        generic_audit_ok = generic_ok_for_recall;
         REQUIRE(res);
-        return json::parse(res->body);
+        json first = json::parse(res->body);
+        if (!auto_ticket || !first.contains("error") ||
+            first["error"].value("code", 0) != mcp::kApprovalRequired)
+            return first;
+        // A ticketed tool: a different principal approves the ticket, then the same call repeats
+        // with its id.
+        const std::string id = first["error"]["data"]["approval_id"].get<std::string>();
+        REQUIRE(owned_approval->get()->approve(id, "reviewer-bob", ""));
+        json again = arguments;
+        again["approval_id"] = id;
+        auto res2 = call_raw(tool, again);
+        REQUIRE(res2);
+        // The gate's own bookkeeping rows (the ticket's mint and its approval) are not what a
+        // test asserts on; every other row stays.
+        for (std::size_t i = generic_rows.size(); i-- > 0;) {
+            if (generic_rows[i].ends_with("|pending") || generic_rows[i].ends_with("|approved")) {
+                generic_rows.erase(generic_rows.begin() + static_cast<std::ptrdiff_t>(i));
+                if (i < generic_details.size())
+                    generic_details.erase(generic_details.begin() + static_cast<std::ptrdiff_t>(i));
+            }
+        }
+        return json::parse(res2->body);
     }
 
     json output_schema(const std::string& tool) {
@@ -437,7 +482,7 @@ TEST_CASE("mcp crypto tools: a read-only token reads every tool but cannot set a
 
 TEST_CASE("mcp crypto tools: the operator tier reads but cannot set a layout (Infrastructure:Write)",
           "[mcp][crypto][security]") {
-    Twin t;
+    Twin t{Twin::ticketed()};
     t.tier = "operator";
     REQUIRE_FALSE(t.call("get_crypto_dashboard_layout").contains("error"));
     const json r = t.call("set_crypto_dashboard_layout", args_for("set_crypto_dashboard_layout"));
@@ -520,7 +565,7 @@ TEST_CASE("mcp crypto tools: the widget catalogue, layout read and CA stats serv
 
 TEST_CASE("mcp crypto tools: set layout writes the session user's own layout, audit row first",
           "[mcp][crypto][widgets]") {
-    Twin t;
+    Twin t{Twin::ticketed()};
     t.username = "alice";
     const json r = t.call("set_crypto_dashboard_layout",
                           {{"widgets", json::array({"ca.active"})}, {"expected_version", 3}});
@@ -539,7 +584,7 @@ TEST_CASE("mcp crypto tools: set layout writes the session user's own layout, au
     CHECK_FALSE(r["result"]["structuredContent"].contains("audit_persisted"));
 
     // A lost SUCCESS row is flagged in the body, not fatal (set-and-proceed after the write).
-    Twin lost;
+    Twin lost{Twin::ticketed()};
     lost.domain_fail_result = "success";
     const json r2 = lost.call("set_crypto_dashboard_layout", args_for("set_crypto_dashboard_layout"));
     REQUIRE_FALSE(r2.contains("error"));
@@ -650,7 +695,7 @@ TEST_CASE("mcp crypto tools: a store-reported invalid layout leaves ONE failure 
     // answer_invalid_params; going through refuse_params would write a second (denied) row.
     using K = CryptoReadError::Kind;
     {
-        Twin t;
+        Twin t{Twin::ticketed()};
         t.api->layout = std::unexpected(CryptoReadError{K::kInvalid, "layout rejected"});
         const json r = t.call("get_crypto_dashboard_layout");
         REQUIRE(r.contains("error"));
@@ -659,7 +704,7 @@ TEST_CASE("mcp crypto tools: a store-reported invalid layout leaves ONE failure 
         CHECK(audit_count(t.generic_rows, "mcp.get_crypto_dashboard_layout|denied") == 0);
     }
     {
-        Twin t;
+        Twin t{Twin::ticketed()};
         t.api->set_error = CryptoReadError{K::kInvalid, "layout rejected"};
         const json r = t.call("set_crypto_dashboard_layout", args_for("set_crypto_dashboard_layout"));
         REQUIRE(r.contains("error"));
@@ -696,7 +741,7 @@ TEST_CASE("mcp crypto tools: set layout - no audit row, no mutation; failure kin
           "[mcp][crypto][widgets][security]") {
     using K = CryptoReadError::Kind;
     {
-        Twin t;
+        Twin t{Twin::ticketed()};
         t.domain_audit_ok = false; // the attempted row cannot persist
         const json r = t.call("set_crypto_dashboard_layout", args_for("set_crypto_dashboard_layout"));
         REQUIRE(r.contains("error"));
@@ -718,7 +763,7 @@ TEST_CASE("mcp crypto tools: set layout - no audit row, no mutation; failure kin
                           Case{K::kOutcomeUnknown, mcp::kInternalError, true, "outcome=unknown"},
                           Case{K::kDegraded, mcp::kInternalError, true, "outcome=degraded"}}) {
         INFO(c.tag);
-        Twin t;
+        Twin t{Twin::ticketed()};
         CryptoReadError e{c.kind, "write refused"};
         e.version = 5;
         t.api->set_error = e;
@@ -738,7 +783,7 @@ TEST_CASE("mcp crypto tools: set layout - no audit row, no mutation; failure kin
     }
     // A conflict names the stored version so the caller can re-read and save again.
     {
-        Twin t;
+        Twin t{Twin::ticketed()};
         CryptoReadError e{K::kConflict, "the layout changed"};
         e.version = 5;
         t.api->set_error = e;
@@ -752,7 +797,7 @@ TEST_CASE("mcp crypto tools: set layout - no audit row, no mutation; failure kin
 
 TEST_CASE("mcp crypto tools: strict arguments are refused before any read or write",
           "[mcp][crypto]") {
-    Twin t;
+    Twin t{Twin::ticketed()}; // the layout write is ticketed: its refusals are reached through the ticket flow
     const std::vector<std::pair<std::string, json>> bad = {
         {"get_crypto_libraries", {{"family", "notalib"}}},
         {"list_crypto_library_devices", {{"family", 3}}},
@@ -790,7 +835,7 @@ TEST_CASE("mcp crypto tools: a non-object `arguments` is refused by the dispatch
     // The carve moves the seven tools behind the registry path's central is_object() check, so
     // the refusal for a scalar, array or null `arguments` is the generic -32602 (not the legacy
     // per-tool message) and it precedes the Inventory:Read gate: the error code is unchanged.
-    Twin t;
+    Twin t{Twin::ticketed()};
     for (const auto& tool : kAllTools)
         for (const json& args : {json::array(), json("openssl"), json(3), json(nullptr)}) {
             INFO(tool << " " << args.dump());
@@ -812,6 +857,7 @@ TEST_CASE("mcp crypto tools: an unwired provider is an internal error, never an 
     SECTION("no CryptoApi: every data tool answers an internal error and audits no success") {
         Twin::Opts o;
         o.wire_api = false;
+        o.tickets = true;
         Twin t(o);
         for (const auto& tool : kAllTools) {
             if (tool == "list_crypto_widgets")
@@ -877,6 +923,7 @@ TEST_CASE("mcp crypto tools: an unwired provider is an internal error, never an 
     SECTION("no username closure: the layout tools fail closed and write nothing") {
         Twin::Opts o;
         o.wire_username = false;
+        o.tickets = true;
         Twin t(o);
         for (const char* tool : {"get_crypto_dashboard_layout", "set_crypto_dashboard_layout"}) {
             INFO(tool);
@@ -926,7 +973,7 @@ TEST_CASE("mcp crypto tools: a service-scoped token is refused at C8 for the fou
 TEST_CASE("mcp crypto tools: a throwing domain audit sink fails the layout write closed and never "
           "escapes the handler",
           "[mcp][crypto][widgets][security]") {
-    Twin t;
+    Twin t{Twin::ticketed()};
     t.domain_audit_throws = true;
     // The "attempted" row throws: caught by the shared audit kernel, so the write is refused.
     const json w = t.call("set_crypto_dashboard_layout", args_for("set_crypto_dashboard_layout"));
@@ -945,6 +992,7 @@ TEST_CASE("mcp crypto tools: a throwing domain audit sink fails the layout write
 TEST_CASE("mcp crypto tools: with no audit sink wired the layout write is refused, not made",
           "[mcp][crypto][widgets][security]") {
     Twin::Opts o;
+    o.tickets = true;
     o.wire_audit = false;
     Twin t(o);
     const json w = t.call("set_crypto_dashboard_layout", args_for("set_crypto_dashboard_layout"));
@@ -960,7 +1008,7 @@ TEST_CASE("mcp crypto tools: the layout is keyed on the username_fn identity, an
           "unresolvable one is refused before any row or write",
           "[mcp][crypto][widgets][security]") {
     {
-        Twin t;
+        Twin t{Twin::ticketed()};
         t.username = "session-user";
         t.resolved_username = "resolved-user"; // the two differ ONLY in this fake
         REQUIRE_FALSE(t.call("get_crypto_dashboard_layout").contains("error"));
@@ -973,7 +1021,7 @@ TEST_CASE("mcp crypto tools: the layout is keyed on the username_fn identity, an
                           "crypto.dashboard.layout.update|attempted|CryptoDashboard|resolved-user") == 1);
     }
     {
-        Twin t;
+        Twin t{Twin::ticketed()};
         t.resolved_username = ""; // resolves, but to no one
         for (const char* tool : {"get_crypto_dashboard_layout", "set_crypto_dashboard_layout"}) {
             INFO(tool);
@@ -994,7 +1042,7 @@ TEST_CASE("mcp crypto tools: the layout is keyed on the username_fn identity, an
 TEST_CASE("mcp crypto tools: writes never outnumber 'attempted' rows across an audit sink that throws "
           "and then recovers",
           "[mcp][crypto][widgets][security]") {
-    Twin t;
+    Twin t{Twin::ticketed()};
     t.domain_audit_throws = true; // the sink records the row, then throws
     REQUIRE(t.call("set_crypto_dashboard_layout", args_for("set_crypto_dashboard_layout")).contains("error"));
     CHECK(t.api->layout_writes.empty());
@@ -1015,7 +1063,7 @@ TEST_CASE("mcp crypto tools: writes never outnumber 'attempted' rows across an a
 TEST_CASE("mcp crypto tools: losing both the 'attempted' row and the generic row still refuses the write, "
           "without throwing, and recovers",
           "[mcp][crypto][widgets][security]") {
-    Twin t;
+    Twin t{Twin::ticketed()};
     t.domain_fail_result = "attempted";
     t.generic_audit_ok = false;
     const json r = t.call("set_crypto_dashboard_layout", args_for("set_crypto_dashboard_layout"));
@@ -1033,7 +1081,7 @@ TEST_CASE("mcp crypto tools: losing both the 'attempted' row and the generic row
 TEST_CASE("mcp crypto tools: a flood of malformed `arguments` is refused before any read, one denial row "
           "each, whether or not the audit sink works",
           "[mcp][crypto][registry_seam]") {
-    Twin t;
+    Twin t{Twin::ticketed()};
     constexpr int kRounds = 40;
     for (int i = 0; i < kRounds; ++i) {
         t.generic_audit_ok = (i % 2 == 0); // a failing sink must not change the answer

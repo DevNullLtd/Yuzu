@@ -1333,8 +1333,9 @@ public:
                           "(docs/ops-runbooks/mcp-tool-registration-recovery.md)",
                           "counter");
         metrics_.describe("yuzu_mcp_tool_args_invalid_total",
-                          "MCP tools/call denials where the arguments failed the tool's "
-                          "input schema before approval-ticket mint/consume (#2405); a "
+                          "MCP tools/call denials for refused arguments before "
+                          "approval-ticket mint/consume: input schema (#2405), an inventory "
+                          "condition or an empty result-set parent_id; a "
                           "spike on one tool means a supervised worker is submitting "
                           "malformed arguments or probing",
                           "counter");
@@ -11631,6 +11632,12 @@ public:
         // checked here) makes AuthRoutes::synthesize_token_session fail closed
         // for every engine-kind token rather than dereference a dangling store.
         auth_routes_->set_engine_principal_store(engine_principal_store_.get());
+        // The remediation text of a supervised-tier refusal names the MCP tools that take the
+        // ticket; the catalogue is in this library, so it is handed to the auth layer.
+        auth_routes_->set_approval_gated_tools_fn(
+            [](std::string_view securable, std::string_view operation) {
+                return mcp::approval_gated_tools_for_pair(securable, operation);
+            });
         // ADR-2001 §2/D2: at the OIDC login site a failed link or observation
         // write does not fail the login, and a null scim_store_ is a safe
         // no-op. A failed read of what decides the link write refuses the
