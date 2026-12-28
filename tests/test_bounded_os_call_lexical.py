@@ -203,6 +203,9 @@ ALLOWED = {("firewall/src/firewall_plugin.cpp", "GetAdaptersAddresses"),
            # the one consumer of the descriptor hash and of its digest-cache token: the processes plugin's `open_files`
            ("processes/src/processes_plugin.cpp", "hash_open_descriptor"),
            ("processes/src/processes_plugin.cpp", "new_descriptor_hash_action_token"),
+           # and the one consumer of the mapped-file listing and its hash: `open_files` with kind=mapped
+           ("processes/src/processes_plugin.cpp", "read_mapped_files"),
+           ("processes/src/processes_plugin.cpp", "hash_mapped_file"),
            # the one consumer of the bounded macOS firmlink read (the all-volumes and root `/` searches on macOS)
            ("files/src/file_search_posix.cpp", "read_macos_firmlinks"),
            # the digest a search takes of a matched file, one bounded chunk per call, once in each OS shell

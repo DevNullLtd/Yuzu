@@ -14,7 +14,8 @@
  *                   one summary row. Filters: pid, name, user, min_age.
  *   "open_files"  — One row per open descriptor of a process (or of every process) with its kind,
  *                   path and, for a file, its SHA-256, then one summary row. Filters: pid, path,
- *                   sha256, kind.
+ *                   sha256, kind. kind=mapped lists instead the files each process has mapped as
+ *                   code, one row per file.
  *
  * Output is pipe-delimited via write_output():
  *   proc|pid|name                  (list / query)
@@ -28,6 +29,7 @@
 
 #include <yuzu/agent/account_name_read.hpp>   // yuzu::agent::read_account_names
 #include <yuzu/agent/passwd_lookup.hpp>       // yuzu::agent::resolve_passwd_bounded
+#include <yuzu/agent/mapped_file_read.hpp>    // read_mapped_files, hash_mapped_file
 #include <yuzu/agent/open_descriptor_hash.hpp> // hash_open_descriptor, new_descriptor_hash_action_token
 #include <yuzu/agent/open_descriptor_read.hpp> // yuzu::agent::read_open_descriptors
 #include <yuzu/agent/plugin_loader.hpp>
@@ -774,20 +776,24 @@ const YuzuActionDescriptor kActionDescriptors[] = {
         /* .linux_leg   = */
         {YUZU_SUPPORT_SUPPORTED, 1,
          "/proc/<pid>/fd and /proc/net tables through agent core's bounded descriptor read + the "
-         "bounded descriptor hash",
+         "bounded descriptor hash; kind=mapped reads /proc/<pid>/maps and hashes each file by its "
+         "path while it is still that file",
          "CONSTRAINED/PARTIAL when a listing, process, descriptor, hash or filter could not be read "
          "or judged, or the answer is cut: processes:open_files:<list_causes>; when the OS gave "
          "no listing: processes:open_files:not_listed:<cause>"},
         /* .macos_leg   = */
         {YUZU_SUPPORT_SUPPORTED, 1,
-         "libproc through agent core's bounded descriptor read + the bounded descriptor hash",
+         "libproc through agent core's bounded descriptor read + the bounded descriptor hash; "
+         "kind=mapped walks each process's regions with proc_pidinfo(PROC_PIDREGIONPATHINFO)",
          "CONSTRAINED/PARTIAL when a listing, process, descriptor, hash or filter could not be read "
          "or judged, or the answer is cut: processes:open_files:<list_causes>; when the OS gave "
          "no listing: processes:open_files:not_listed:<cause>"},
         /* .windows_leg = */
         {YUZU_SUPPORT_SUPPORTED, 1,
          "the handle snapshot (File-object handles only) and the volume names through agent core's "
-         "bounded reads + the bounded descriptor hash",
+         "bounded reads + the bounded descriptor hash; kind=mapped opens each process with "
+         "PROCESS_QUERY_INFORMATION, names its image mappings (VirtualQueryEx, "
+         "GetMappedFileNameW) and opens each file by that name for its attributes",
          "CONSTRAINED/PARTIAL when a listing, process, handle, hash or filter could not be read or "
          "judged, or the answer is cut: processes:open_files:<list_causes>; when the OS gave no "
          "listing: processes:open_files:not_listed:<cause>"},
@@ -1033,8 +1039,13 @@ private:
             return std::chrono::duration_cast<std::chrono::milliseconds>(
                 action_deadline - std::chrono::steady_clock::now());
         };
-        const auto read = yuzu::agent::read_open_descriptors(
-            filters->pid, std::min(yuzu::agent::kOpenDescriptorsDeadline, time_left()));
+        // kind=mapped is another read with the same rows: the files mapped as code.
+        const auto read =
+            filters->kind == "mapped"
+                ? yuzu::agent::read_mapped_files(
+                      filters->pid, std::min(yuzu::agent::kMappedFilesDeadline, time_left()))
+                : yuzu::agent::read_open_descriptors(
+                      filters->pid, std::min(yuzu::agent::kOpenDescriptorsDeadline, time_left()));
 #if defined(_WIN32)
         const auto volumes = yuzu::agent::win::read_volume_names(
             std::min(yuzu::agent::win::kVolumeNamesDeadline, time_left()));
@@ -1054,9 +1065,21 @@ private:
         const std::uint64_t action_token = yuzu::agent::new_descriptor_hash_action_token();
         const auto hash = [&](const yuzu::shared::ProcessDescriptors& process,
                               const yuzu::shared::OpenDescriptor& descriptor) {
+            const bool mapped = descriptor.kind == yuzu::shared::DescriptorKind::mapped;
+            if (mapped && !descriptor.name) // no path to open
+                return yuzu::processes::DescriptorHash{"hash_unavailable:path_unavailable", false};
             return yuzu::processes::hash_descriptor_within(
                 budget, time_left(),
                 [&](std::uint64_t max_bytes, std::chrono::milliseconds deadline) {
+                    if (mapped) {
+                        yuzu::agent::MappedFileHashRequest file;
+                        file.path = *descriptor.name;
+                        file.expected_object_id = descriptor.object_id;
+                        file.expected_object_dev = descriptor.object_dev;
+                        file.max_bytes = max_bytes;
+                        file.action_token = action_token;
+                        return yuzu::agent::hash_mapped_file(file, deadline);
+                    }
                     yuzu::agent::DescriptorHashRequest request;
                     request.pid = process.pid;
                     request.start_token = process.start_token;
