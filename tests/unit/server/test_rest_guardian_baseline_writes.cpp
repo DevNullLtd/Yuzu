@@ -269,6 +269,16 @@ struct Harness {
         return *id;
     }
 
+    // Remove the Guard store's generation row, so no later bump finds a row to raise.
+    void remove_generation_row() {
+        pg::PgConn conn{PQconnectdb(gs_db->dsn().c_str())};
+        REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
+        pg::PgResult r{PQexec(conn.get(),
+                              "DELETE FROM guaranteed_state_store.guardian_meta WHERE key = "
+                              "'policy_generation'")};
+        REQUIRE(r.ok());
+    }
+
     void bl_exec(const std::string& sql) {
         pg::PgConn conn{PQconnectdb(bl_db->dsn().c_str())};
         REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
@@ -1689,6 +1699,7 @@ TEST_CASE("baseline REST deploy: a Baseline with an armable member deploys, answ
     CHECK(d["deploy"]["member_count"] == 1);
     CHECK(d["deploy"]["fan_out"] == "dispatched");
     CHECK(d["deploy"]["agents"] == 3);
+    CHECK(d["deploy"]["generation_bump"] == "applied");
     CHECK_FALSE(d.contains("audit_persisted"));
     // The ETag is the token the deploy itself produced, and the body carries the same value.
     CHECK(r.etag == "\"" + std::to_string(d["updated_at"].get<std::int64_t>()) + "\"");
@@ -1990,6 +2001,33 @@ TEST_CASE("baseline REST deploy: a lost closing row keeps the 200 and flags the 
     CHECK(h.audit[0].result == "attempted");
 }
 
+TEST_CASE("baseline REST deploy and delete: a generation that could not be raised is in the answer "
+          "and the closing row",
+          "[guardian][baseline_lifecycle][rest][pg][generation_bump]") {
+    Harness h;
+    h.seed_armable_guard("g.a");
+    const auto id = h.seed_baseline("B", {"g.a"});
+    h.remove_generation_row();
+    h.push_return = 3;
+    auto r = h.deploy(id);
+    REQUIRE(r.status == 200);
+    CHECK(r.body["data"]["deploy"]["generation_bump"] == "failed");
+    CHECK(r.body["data"]["deploy"]["fan_out"] == "not_dispatched");
+    CHECK(r.body["data"]["deploy"]["agents"].is_null());
+    REQUIRE(h.audit.size() == 2);
+    CHECK(h.audit[1].result == "degraded");
+    CHECK(h.audit[1].detail.find(" generation_bump=failed") != std::string::npos);
+
+    h.audit.clear();
+    auto d = h.del(id, "acknowledge_empty_rule_set=true");
+    REQUIRE(d.status == 200);
+    CHECK(d.body["data"]["generation_bump"] == "failed");
+    CHECK(d.body["data"]["fan_out"] == "not_dispatched");
+    REQUIRE(h.audit.size() == 2);
+    CHECK(h.audit[1].result == "degraded");
+    CHECK(h.audit[1].detail.find(" generation_bump=failed") != std::string::npos);
+}
+
 TEST_CASE("baseline REST deploy: a closed or unwired Baseline store is a 503",
           "[guardian][baseline_lifecycle][rest][pg]") {
     {
@@ -2006,7 +2044,11 @@ TEST_CASE("baseline REST deploy: a closed or unwired Baseline store is a 503",
         Harness h(/*wire_baselines=*/false, /*wire_closed_store=*/true);
         auto r = h.deploy("0123456789ab");
         CHECK(r.status == 503);
-        CHECK(r.body["error"]["retry_after_ms"] == 5000);
+        // No blind retry: the write may have taken effect, so the caller reads first.
+        CHECK(r.body["error"]["retry_after_ms"].is_null());
+        CHECK(r.body["error"]["remediation"] ==
+              "the outcome is not confirmed; read the Baseline before repeating.");
+        CHECK(r.text.find("nothing was changed") == std::string::npos);
         CHECK(r.text.find("192.0.2.1") == std::string::npos);
         REQUIRE(h.audit.size() == 1);
         CHECK(h.audit[0].result == "failure");
@@ -2079,6 +2121,7 @@ TEST_CASE(
     CHECK(d["was_deployed"] == false);
     CHECK(d["fan_out"] == "not_applicable");
     CHECK(d["agents"].is_null());
+    CHECK_FALSE(d.contains("generation_bump"));
     CHECK_FALSE(d.contains("audit_persisted"));
     CHECK_FALSE(h.baselines->get_baseline(id).has_value());
     CHECK(h.push_calls == 0);
@@ -2145,6 +2188,7 @@ TEST_CASE(
     CHECK(r.body["data"]["was_deployed"] == true);
     CHECK(r.body["data"]["fan_out"] == "dispatched");
     CHECK(r.body["data"]["agents"] == 4);
+    CHECK(r.body["data"]["generation_bump"] == "applied");
     CHECK_FALSE(h.baselines->get_baseline(id).has_value());
     REQUIRE(h.push_args.size() == 1);
     CHECK(h.push_args[0] == std::make_pair(std::string{}, true));

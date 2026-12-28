@@ -201,7 +201,7 @@ struct BaselineOpResult {
     /// reads true. Always false for a create.
     bool was_deployed{false};
     /// Create and update: the number of distinct member ids stored (duplicates collapse), 0 when
-    /// none were written. Deploy: the stored member count read after the push.
+    /// none were written. Deploy: the member count the deploy read before it wrote.
     std::size_t member_count{0};
     /// Update: the member set was replaced. Create: members were supplied.
     bool members_written{false};
@@ -211,6 +211,10 @@ struct BaselineOpResult {
     /// Deploy and delete of a deployed Baseline: what the fleet push returned (agent count, -1
     /// push not wired or failed, -2 a store read degraded). -1 when no push ran.
     int push_result{-1};
+    /// Deploy and delete of a deployed Baseline: the policy generation could not be raised after
+    /// the write committed. A connected agent still receives the push, but an agent that was
+    /// offline is not told until the generation is raised. False for every other operation.
+    bool generation_bump_failed{false};
     /// Member ids that name no Guard (status Invalid from the existence check only).
     std::vector<std::string> unknown_rule_ids;
     /// Create, update and deploy: the `updated_at` the write itself produced, answered by its own

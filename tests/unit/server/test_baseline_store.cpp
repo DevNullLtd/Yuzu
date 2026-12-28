@@ -1907,3 +1907,193 @@ TEST_CASE("get_baseline_with_members is a degrade, not a not-found, when the rea
     REQUIRE_FALSE(broken.has_value());
     CHECK(broken.error().starts_with("query failed"));
 }
+
+// ── mark_deployed and delete_baseline: how a failed single statement is told apart ───────────
+// A connection lost after the statement was sent leaves the outcome unknown: the server may have
+// committed before the link dropped. Any failure on a live connection is a definite refusal.
+
+TEST_CASE("mark_deployed: a connection lost after the statement is an unconfirmed outcome",
+          "[pg][baseline_store][baseline_write][fault]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, baselinestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    BaselineStore store{pool};
+    REQUIRE(store.is_open());
+    const auto id = store.create_baseline(make_baseline("A"));
+    REQUIRE(id.has_value());
+    int fired = 0;
+    store.set_on_baseline_mutation([&] { ++fired; });
+    yuzu::test::install_baseline_connection_drop(db.dsn(), "UPDATE");
+
+    const auto r = store.mark_deployed(*id, R"(["r1"])", "bob");
+    REQUIRE_FALSE(r.has_value());
+    CHECK(r.error().starts_with(kBaselineOutcomeUnconfirmedPrefix));
+    CHECK(fired == 0); // no hook for a write that did not confirm
+    // The dropped session never committed it: the row is as it was.
+    CHECK(store.get_baseline(*id)->lifecycle == kBaselineDraft);
+}
+
+TEST_CASE("delete_baseline: a connection lost after the statement is an unconfirmed outcome",
+          "[pg][baseline_store][baseline_write][fault]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, baselinestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    BaselineStore store{pool};
+    REQUIRE(store.is_open());
+    const auto id = store.create_baseline(make_baseline("A"));
+    REQUIRE(id.has_value());
+    int fired = 0;
+    store.set_on_baseline_mutation([&] { ++fired; });
+    yuzu::test::install_baseline_connection_drop(db.dsn(), "DELETE");
+
+    const auto r = store.delete_baseline(*id);
+    REQUIRE_FALSE(r.has_value());
+    CHECK(r.error().starts_with(kBaselineOutcomeUnconfirmedPrefix));
+    CHECK(fired == 0);
+    CHECK(store.get_baseline(*id).has_value());
+}
+
+TEST_CASE("mark_deployed and delete_baseline: a statement a live connection refuses is a plain failure",
+          "[pg][baseline_store][baseline_write][fault]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, baselinestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    BaselineStore store{pool};
+    REQUIRE(store.is_open());
+    const auto id = store.create_baseline(make_baseline("A"));
+    REQUIRE(id.has_value());
+    exec_sql(db.dsn(),
+             "CREATE FUNCTION baseline_store.yuzu_test_refuse() RETURNS trigger LANGUAGE plpgsql "
+             "AS $$ BEGIN RAISE EXCEPTION 'yuzu_test_refused'; END $$");
+    exec_sql(db.dsn(),
+             "CREATE TRIGGER yuzu_test_refuse_upd BEFORE UPDATE OR DELETE ON "
+             "baseline_store.baselines FOR EACH ROW EXECUTE FUNCTION "
+             "baseline_store.yuzu_test_refuse()");
+
+    const auto deployed = store.mark_deployed(*id, "[]", "bob");
+    REQUIRE_FALSE(deployed.has_value());
+    CHECK(deployed.error().starts_with("update failed:"));
+    CHECK_FALSE(deployed.error().starts_with(kBaselineOutcomeUnconfirmedPrefix));
+    const auto removed = store.delete_baseline(*id);
+    REQUIRE_FALSE(removed.has_value());
+    CHECK(removed.error().starts_with("delete failed:"));
+    CHECK_FALSE(removed.error().starts_with(kBaselineOutcomeUnconfirmedPrefix));
+}
+
+// ── The version compare is inside the write's own statement ─────────────────────────────────────
+// Another session holds the row, then commits a change that moves the token. The waiting write
+// re-evaluates its WHERE after the lock is released, so a compare made before the wait cannot
+// pass for it.
+
+namespace {
+
+// Hold the row lock of `id` on a second connection, move its token and release it after
+// `hold_ms`, from a helper thread; returns after the lock is taken.
+struct RowHolder {
+    pg::PgConn conn;
+    std::thread releaser;
+
+    RowHolder(const std::string& dsn, const std::string& id, int hold_ms) {
+        conn = pg::PgConn{PQconnectdb(dsn.c_str())};
+        REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
+        pg::PgResult begin{PQexec(conn.get(), "BEGIN")};
+        REQUIRE(begin.ok());
+        const std::string sql = "UPDATE baseline_store.baselines SET updated_at = updated_at + 100 "
+                                "WHERE baseline_id = '" + id + "'";
+        pg::PgResult upd{PQexec(conn.get(), sql.c_str())};
+        REQUIRE(upd.ok());
+        releaser = std::thread([this, hold_ms] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(hold_ms));
+            pg::PgResult commit{PQexec(conn.get(), "COMMIT")};
+        });
+    }
+    ~RowHolder() {
+        if (releaser.joinable())
+            releaser.join();
+    }
+};
+
+} // namespace
+
+TEST_CASE("mark_deployed: a token that another session moves while the write waits is stale",
+          "[pg][baseline_store][baseline_write][race]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, baselinestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4, .lock_timeout_ms = 5000}};
+    BaselineStore store{pool};
+    REQUIRE(store.is_open());
+    const auto id = store.create_baseline(make_baseline("A"));
+    REQUIRE(id.has_value());
+    const auto token = store.get_baseline(*id)->updated_at;
+    int fired = 0;
+    store.set_on_baseline_mutation([&] { ++fired; });
+    std::expected<void, std::string> r;
+    {
+        RowHolder holder{db.dsn(), *id, 300};
+        r = store.mark_deployed(*id, R"(["r1"])", "bob", token);
+    }
+    REQUIRE_FALSE(r.has_value());
+    CHECK(r.error().starts_with(kBaselineStalePrefix));
+    CHECK(fired == 0);
+    const auto row = store.get_baseline(*id);
+    REQUIRE(row.has_value());
+    CHECK(row->lifecycle == kBaselineDraft);
+    CHECK(row->updated_at == token + 100);
+}
+
+TEST_CASE("delete_baseline: a token that another session moves while the write waits is stale",
+          "[pg][baseline_store][baseline_write][race]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, baselinestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4, .lock_timeout_ms = 5000}};
+    BaselineStore store{pool};
+    REQUIRE(store.is_open());
+    const auto id = store.create_baseline(make_baseline("A"));
+    REQUIRE(id.has_value());
+    const auto token = store.get_baseline(*id)->updated_at;
+    int fired = 0;
+    store.set_on_baseline_mutation([&] { ++fired; });
+    std::expected<void, std::string> r;
+    {
+        RowHolder holder{db.dsn(), *id, 300};
+        r = store.delete_baseline(*id, token);
+    }
+    REQUIRE_FALSE(r.has_value());
+    CHECK(r.error().starts_with(kBaselineStalePrefix));
+    CHECK(fired == 0);
+    CHECK(store.get_baseline(*id).has_value());
+}
+
+TEST_CASE("mark_deployed and delete_baseline: a failed existence probe is a plain store fault",
+          "[pg][baseline_store][baseline_write][fault]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, baselinestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    BaselineStore store{pool};
+    REQUIRE(store.is_open());
+    const auto id = store.create_baseline(make_baseline("A"));
+    REQUIRE(id.has_value());
+    const auto token = store.get_baseline(*id)->updated_at;
+    // A statement-level trigger runs even when the write matched no row. It drops the session to a
+    // built-in role that holds no access to the table, so the write answers "no row" and the read
+    // that tells a stale token from an absent row is then refused by the database.
+    exec_sql(db.dsn(),
+             "CREATE FUNCTION baseline_store.yuzu_test_drop_role() RETURNS trigger LANGUAGE "
+             "plpgsql AS $$ BEGIN PERFORM set_config('role', 'pg_monitor', false); "
+             "RETURN NULL; END $$");
+    exec_sql(db.dsn(),
+             "CREATE TRIGGER yuzu_test_drop_role_trg AFTER UPDATE OR DELETE ON "
+             "baseline_store.baselines FOR EACH STATEMENT EXECUTE FUNCTION "
+             "baseline_store.yuzu_test_drop_role()");
+
+    // A token the row does not carry, so both writes match nothing.
+    const auto deployed = store.mark_deployed(*id, "[]", "bob", token + 1);
+    REQUIRE_FALSE(deployed.has_value());
+    CHECK(deployed.error().starts_with("existence probe failed:"));
+    CHECK_FALSE(deployed.error().starts_with(kBaselineStalePrefix));
+    CHECK_FALSE(deployed.error().starts_with(kBaselineRowGonePrefix));
+    CHECK_FALSE(deployed.error().starts_with(kBaselineOutcomeUnconfirmedPrefix));
+
+    // A fresh session for the delete: the first one stays on the role the trigger chose.
+    PgPool second_pool{{.conninfo = db.dsn(), .size = 1}};
+    BaselineStore second{second_pool};
+    REQUIRE(second.is_open());
+    const auto removed = second.delete_baseline(*id, token + 1);
+    REQUIRE_FALSE(removed.has_value());
+    CHECK(removed.error().starts_with("existence probe failed:"));
+    CHECK_FALSE(removed.error().starts_with(kBaselineOutcomeUnconfirmedPrefix));
+}

@@ -11,6 +11,8 @@
 
 #include <yuzu/log_token.hpp> // is_valid_rule_id, kRuleIdMaxLength
 
+#include <spdlog/spdlog.h>
+
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
@@ -53,6 +55,15 @@ BaselineOpResult write_refused(std::string error) {
     else if (error.starts_with(kBaselineOutcomeUnconfirmedPrefix))
         status = BaselineOpStatus::OutcomeUnconfirmed;
     return refuse(status, std::move(error));
+}
+
+// What a caller reads when a deploy or a delete may or may not have taken effect. A REST call
+// carries no approval ticket, so it omits the sentence about one.
+std::string outcome_not_confirmed_remediation(bool rest) {
+    std::string text = "the outcome is not confirmed; read the Baseline before repeating.";
+    if (!rest)
+        text += " A ticketed call has spent its approval: request a new one before repeating.";
+    return text;
 }
 
 // The distinct ids of a member list, sorted: what the store keeps (it collapses duplicates), so
@@ -151,12 +162,39 @@ std::expected<Baseline, BaselineOpResult> read_baseline(const BaselineOpsDeps& d
     return std::unexpected(refuse(BaselineOpStatus::NotFound, "no such baseline"));
 }
 
+// What a deploy or a delete of a deployed Baseline did to converge the fleet after its write.
+struct FleetConvergence {
+    int push_result{-1};
+    bool generation_bump_failed{false};
+};
+
 // The generation bump and the fleet push both a deploy and the delete of a deployed Baseline
-// run. Returns the push result (-1 when no push is wired).
-int converge_fleet(const BaselineOpsDeps& d) {
-    if (d.guards)
-        d.guards->bump_policy_generation();
-    return d.push_fn ? d.push_fn(/*scope=*/"", /*full_sync=*/true) : -1;
+// run, after the write committed. The bump is a separate statement: when it does not land, a
+// connected agent still receives the push but an agent that was offline is never told, so the
+// failure is logged at error level and reported on the result. A throw from either step is a
+// failed step, never an exception through a write that already committed. `push_result` is -1
+// when no push is wired or the push threw.
+FleetConvergence converge_fleet(const BaselineOpsDeps& d, const std::string& baseline_id) {
+    FleetConvergence out;
+    try {
+        if (d.guards && !d.guards->bump_policy_generation())
+            out.generation_bump_failed = true;
+    } catch (...) {
+        out.generation_bump_failed = true;
+    }
+    if (out.generation_bump_failed)
+        spdlog::error("Baseline {}: the policy generation was not raised after the write; agents "
+                      "that were offline are not told until it is raised",
+                      ::yuzu::log_key_token(baseline_id));
+    try {
+        if (d.push_fn)
+            out.push_result = d.push_fn(/*scope=*/"", /*full_sync=*/true);
+    } catch (...) {
+        out.push_result = -1;
+        spdlog::error("Baseline {}: the fleet push failed after the write",
+                      ::yuzu::log_key_token(baseline_id));
+    }
+    return out;
 }
 
 // Copy the figures of a probe into a result (a refusal or a success), so every outcome of a deploy
@@ -216,7 +254,8 @@ build_deploy_probe(const BaselineOpsDeps& d, const Baseline& b,
             p.observe_only = false;
         } else {
             const auto previous = baseline_parse_deployed_snapshot(b.deployed_snapshot);
-            std::ranges::set_difference(previous, members, std::back_inserter(dropped));
+            std::set_difference(previous.begin(), previous.end(), members.begin(), members.end(),
+                                std::back_inserter(dropped));
         }
     }
     p.dropped_members = dropped.size();
@@ -236,8 +275,15 @@ build_deploy_probe(const BaselineOpsDeps& d, const Baseline& b,
     } else if (!dropped.empty() && d.guards && d.guards->is_open()) {
         // Only the dropped members need resolving. A failed read leaves them unresolved, which
         // is never observe-only: the call is ticketed, not refused.
-        if (auto listed = d.guards->list_rules())
+        if (auto listed = d.guards->list_rules()) {
             rows = std::move(*listed);
+            p.rules_total = rows.size();
+        } else {
+            spdlog::warn("Baseline {}: the Guard rows could not be read to resolve the dropped "
+                         "members: {}",
+                         ::yuzu::log_key_token(b.baseline_id),
+                         ::yuzu::log_key_token(listed.error()));
+        }
     }
     std::unordered_map<std::string_view, const GuaranteedStateRuleRow*> by_id;
     by_id.reserve(rows.size());
@@ -557,8 +603,9 @@ BaselineOpResult deploy_baseline(const BaselineOpsDeps& d, const std::string& ba
     }
     // A deploy changes the desired guard set without mutating a rule, so the policy generation
     // is bumped here; otherwise the heartbeat reconcile would never see the change.
-    r.push_result = converge_fleet(d);
-    r.member_count = d.baselines->member_count(baseline_id);
+    const auto fleet = converge_fleet(d, baseline_id);
+    r.push_result = fleet.push_result;
+    r.generation_bump_failed = fleet.generation_bump_failed;
     return r;
 }
 
@@ -588,8 +635,11 @@ BaselineOpResult delete_baseline(const BaselineOpsDeps& d, const std::string& ba
     r.was_deployed = b->lifecycle == kBaselineDeployed;
     // A deployed Baseline's Guards are torn down where no other deployed Baseline still delivers
     // them, so the fleet is converged; a draft changes nothing the fleet enforces.
-    if (r.was_deployed)
-        r.push_result = converge_fleet(d);
+    if (r.was_deployed) {
+        const auto fleet = converge_fleet(d, baseline_id);
+        r.push_result = fleet.push_result;
+        r.generation_bump_failed = fleet.generation_bump_failed;
+    }
     return r;
 }
 
@@ -963,11 +1013,13 @@ BaselineLifecycleAudit baseline_deploy_audit(const BaselineOpResult& r, bool wit
                                : degraded  ? "a store read degraded - fan-out deferred to reconcile"
                                            : "push not wired/failed";
     BaselineLifecycleAudit a;
-    a.result = degraded ? "degraded" : "success";
+    a.result = degraded || r.generation_bump_failed ? "degraded" : "success";
     a.detail = r.name + " deployed fleet-wide (" + deploy +
                ", members=" + std::to_string(r.member_count) + ")";
     if (with_member_digest && !r.members_sha256.empty())
         a.detail += " members_sha256=" + r.members_sha256;
+    if (r.generation_bump_failed)
+        a.detail += " generation_bump=failed";
     return a;
 }
 
@@ -976,18 +1028,24 @@ BaselineLifecycleAudit baseline_delete_audit(const BaselineOpResult& r) {
     const bool degraded = r.was_deployed && pushed == -2;
     const bool not_pushed = r.was_deployed && pushed == -1;
     BaselineLifecycleAudit a;
-    a.result = degraded ? "degraded" : "success";
+    a.result = degraded || r.generation_bump_failed ? "degraded" : "success";
     a.detail = r.name + (!r.was_deployed ? " (draft)"
                          : degraded      ? " (was deployed; a store read degraded - fan-out deferred to reconcile)"
                          : not_pushed    ? " (was deployed; push not wired or failed; fleet not re-converged)"
                                          : " (was deployed; reconciled agents=" +
                                                std::to_string(pushed) + ")");
+    if (r.generation_bump_failed)
+        a.detail += " generation_bump=failed";
     return a;
 }
 
 BaselineFanOut baseline_fan_out(BaselineLifecycleAction action, const BaselineOpResult& r) {
     if (action == BaselineLifecycleAction::Delete && !r.was_deployed)
         return {"not_applicable", std::nullopt};
+    // A generation that was not raised leaves an agent that was offline untold, so the fan-out is
+    // not reported as dispatched even when connected agents received the push.
+    if (r.generation_bump_failed)
+        return {"not_dispatched", std::nullopt};
     if (r.push_result >= 0)
         return {"dispatched", r.push_result};
     if (r.push_result == -2)
@@ -1001,7 +1059,6 @@ std::optional<BaselineFailure> baseline_lifecycle_failure(BaselineSurface surfac
                                                           const BaselineOpResult& result) {
     const bool rest = surface == BaselineSurface::Rest;
     const bool deploy = action == BaselineLifecycleAction::Deploy;
-    const std::string what = deploy ? "deploy" : "delete";
     // How the caller re-reads the Baseline before repeating, in the surface's own words.
     const std::string read_it =
         rest ? "read the Baseline with GET /api/v1/guaranteed-state/baselines/{baseline_id}"
@@ -1056,8 +1113,7 @@ std::optional<BaselineFailure> baseline_lifecycle_failure(BaselineSurface surfac
     case BaselineOpStatus::OutcomeUnconfirmed:
         f.kind = BaselineFailureKind::OutcomeUnconfirmed;
         f.message = "the outcome is not confirmed; read the Baseline before repeating";
-        f.remediation = read_it + ", then " + repeat + " only if the " + what +
-                        " is not there";
+        f.remediation = outcome_not_confirmed_remediation(rest);
         f.audit_result = "failure";
         f.audit_detail = "outcome unconfirmed";
         return f;
@@ -1121,10 +1177,12 @@ std::optional<BaselineFailure> baseline_lifecycle_failure(BaselineSurface surfac
     case BaselineOpStatus::StoreUnavailable:
     case BaselineOpStatus::ReadDegraded:
     case BaselineOpStatus::MemberReadDegraded:
+        // The write may have committed before the fault, and a ticketed call has already spent
+        // its approval, so no blind retry is offered: the caller reads first.
         f.kind = BaselineFailureKind::StoreFault;
-        f.message = "Guardian Baseline store unavailable; nothing was changed";
-        f.remediation = "retry shortly";
-        f.retryable = true;
+        f.message = "Guardian Baseline store unavailable";
+        f.remediation = outcome_not_confirmed_remediation(rest);
+        f.retryable = false;
         f.audit_result = "failure";
         f.audit_detail = "store unavailable";
         return f;

@@ -265,7 +265,9 @@ public:
     // is absent stays a kBaselineRowGonePrefix error (told apart by a read after the statement
     // matched nothing). `new_updated_at`, when given, receives the `updated_at` this write
     // produced, answered by the statement itself. `updated_at` is the Baseline row's own version
-    // token: editing, disabling or deleting a Guard does not move it.
+    // token: editing, disabling or deleting a Guard does not move it. A connection lost after the
+    // statement was sent is a kBaselineOutcomeUnconfirmedPrefix error: the row may or may not
+    // carry the deploy, and no hook fires. Any other failure of the statement changed nothing.
     std::expected<void, std::string>
     mark_deployed(const std::string& baseline_id, const std::string& deployed_snapshot,
                   const std::string& deployed_by,
@@ -274,7 +276,9 @@ public:
     // Deletes the Baseline and (via ON DELETE CASCADE) its member + assignment
     // rows. Unknown id is a non-conflict error. `expected_updated_at` behaves as for
     // mark_deployed: the compare is part of the delete statement, a stale token is a
-    // kBaselineStalePrefix error and the Baseline is left in place.
+    // kBaselineStalePrefix error and the Baseline is left in place. A connection lost after the
+    // statement was sent is a kBaselineOutcomeUnconfirmedPrefix error: the Baseline may or may not
+    // be gone, and no hook fires. Any other failure of the statement changed nothing.
     std::expected<void, std::string>
     delete_baseline(const std::string& baseline_id,
                     std::optional<std::int64_t> expected_updated_at = std::nullopt);

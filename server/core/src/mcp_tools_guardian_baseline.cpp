@@ -109,7 +109,7 @@ constexpr const char* kDeployOutputSchema =
     R"j("baseline_id":{"type":"string","description":"The 12 lower-case hex characters that name the Baseline"},)j"
     R"j("name":{"type":"string"},)j"
     R"j("description":{"type":"string"},)j"
-    R"j("lifecycle":{"type":"string","enum":["draft","deployed"],"description":"deployed after a successful deploy"},)j"
+    R"j("lifecycle":{"type":"string","enum":["deployed"],"description":"deployed after a successful deploy"},)j"
     R"j("updated_at":{"type":"integer","description":"The Baseline's version token after the deploy (epoch seconds, but a write within the same second of the last still moves it forward, so it is not a reliable time of day). Send it as if_match on a later update, deploy or delete to apply that call only if nothing changed since"},)j"
     R"j("member_rule_ids":{"type":"array","items":{"type":"string"},"description":"The Guards in the Baseline now, sorted"},)j"
     R"j("members_changed_since_deploy":{"type":"boolean","description":"False straight after a deploy"},)j"
@@ -117,9 +117,10 @@ constexpr const char* kDeployOutputSchema =
     R"j("deploy":{"type":"object","properties":{)j"
     R"j("was_deployed":{"type":"boolean","description":"True when the Baseline was already deployed before this call (a redeploy)"},)j"
     R"j("member_count":{"type":"integer","description":"How many Guards were in the Baseline's member list at the snapshot"},)j"
-    R"j("fan_out":{"type":"string","enum":["dispatched","not_dispatched","deferred"],"description":"What became of the fleet push after the deploy was recorded. dispatched: sent to every connected agent (agents = how many); not_dispatched: no push ran or it failed, the Baseline is still deployed and agents converge when they next reconcile; deferred: a store read degraded, the reconcile converges"},)j"
-    R"j("agents":{"type":["integer","null"],"description":"The number of agents the push reached when fan_out is dispatched, otherwise null"})j"
-    R"j(},"required":["was_deployed","member_count","fan_out","agents"]},)j"
+    R"j("fan_out":{"type":"string","enum":["dispatched","not_dispatched","deferred"],"description":"What became of the fleet push after the deploy was recorded. dispatched: sent to every connected agent (agents = how many); not_dispatched: no push ran or it failed, or the policy generation could not be raised (generation_bump failed); the Baseline is still deployed, and agents converge only once the policy generation was raised, see Restoring the policy generation; deferred: a store read degraded during the push, and agents converge only once the policy generation was raised, see Restoring the policy generation"},)j"
+    R"j("agents":{"type":["integer","null"],"description":"The number of agents the push reached when fan_out is dispatched, otherwise null"},)j"
+    R"j("generation_bump":{"type":"string","enum":["applied","failed"],"description":"Whether the policy generation was raised after the deploy was recorded. failed: an agent that was offline is not told of the deploy until the generation is raised (see Restoring the policy generation)"})j"
+    R"j(},"required":["was_deployed","member_count","fan_out","agents","generation_bump"]},)j"
     R"j("audit_persisted":{"type":"boolean","description":"Present and false only when an audit row failed to persist; the deploy stands"})j"
     R"j(},"required":["baseline_id","name","description","lifecycle","updated_at","member_rule_ids","members_changed_since_deploy","redeploy_required","deploy"]})j";
 
@@ -129,8 +130,9 @@ constexpr const char* kDeleteOutputSchema =
     R"j("baseline_id":{"type":"string","description":"The 12 lower-case hex characters that named the Baseline"},)j"
     R"j("name":{"type":"string","description":"The Baseline's name as read before the delete"},)j"
     R"j("was_deployed":{"type":"boolean","description":"True when the Baseline was deployed: the policy generation was raised and a fleet push followed"},)j"
-    R"j("fan_out":{"type":"string","enum":["dispatched","not_dispatched","deferred","not_applicable"],"description":"What became of the fleet push after a delete of a deployed Baseline. not_applicable: a draft was deleted and nothing needed to converge"},)j"
+    R"j("fan_out":{"type":"string","enum":["dispatched","not_dispatched","deferred","not_applicable"],"description":"What became of the fleet push after a delete of a deployed Baseline. not_dispatched: no push ran or it failed, or the policy generation could not be raised; deferred: a store read degraded during the push; for both, agents converge only once the policy generation was raised, see Restoring the policy generation. not_applicable: a draft was deleted and nothing needed to converge"},)j"
     R"j("agents":{"type":["integer","null"],"description":"The number of agents the push reached when fan_out is dispatched, otherwise null"},)j"
+    R"j("generation_bump":{"type":"string","enum":["applied","failed"],"description":"Present for a deployed Baseline only: whether the policy generation was raised after the delete. failed: an agent that was offline is not told until the generation is raised (see Restoring the policy generation)"},)j"
     R"j("audit_persisted":{"type":"boolean","description":"Present and false only when an audit row failed to persist; the delete stands"})j"
     R"j(},"required":["baseline_id","name","was_deployed","fan_out","agents"]})j";
 
@@ -798,7 +800,7 @@ void handle_deploy_guardian_baseline(const ToolCallContext& ctx) {
                                      /*retry_after_ms=*/static_cast<long>(kMcpStoreFaultRetryMs),
                                      {}, run.audited));
         } else if (lifecycle_failure_code(f) == kInternalError) {
-            answer(ctx, ctx.a4_error(kInternalError, f.message, f.remediation, -1, {}, run.audited)); // retry-hint-exempt: the acting principal no longer resolves, or the outcome is not confirmed (the caller reads the Baseline first)
+            answer(ctx, ctx.a4_error(kInternalError, f.message, f.remediation, -1, {}, run.audited)); // retry-hint-exempt: the acting principal no longer resolves, a store fault or an unconfirmed outcome (the write may have committed and a ticket is spent, so the caller reads the Baseline first)
         } else {
             answer(ctx, ctx.a4_error(kInvalidParams, f.message, f.remediation, -1, {},
                                      run.audited)); // retry-hint-exempt: no such Baseline, a missing
@@ -812,6 +814,7 @@ void handle_deploy_guardian_baseline(const ToolCallContext& ctx) {
         nlohmann::ordered_json block = fan_out_json(guardian_ops::BaselineLifecycleAction::Deploy, run);
         block["was_deployed"] = run.result.was_deployed;
         block["member_count"] = run.result.member_count;
+        block["generation_bump"] = run.result.generation_bump_failed ? "failed" : "applied";
         out["deploy"] = std::move(block);
         if (!run.audited)
             out["audit_persisted"] = false;
@@ -845,7 +848,7 @@ void handle_delete_guardian_baseline(const ToolCallContext& ctx) {
                                      /*retry_after_ms=*/static_cast<long>(kMcpStoreFaultRetryMs),
                                      {}, run.audited));
         } else if (lifecycle_failure_code(f) == kInternalError) {
-            answer(ctx, ctx.a4_error(kInternalError, f.message, f.remediation, -1, {}, run.audited)); // retry-hint-exempt: the acting principal no longer resolves, or the outcome is not confirmed (the caller reads the Baseline first)
+            answer(ctx, ctx.a4_error(kInternalError, f.message, f.remediation, -1, {}, run.audited)); // retry-hint-exempt: the acting principal no longer resolves, a store fault or an unconfirmed outcome (the write may have committed and a ticket is spent, so the caller reads the Baseline first)
         } else {
             answer(ctx, ctx.a4_error(kInvalidParams, f.message, f.remediation, -1, {},
                                      run.audited)); // retry-hint-exempt: no such Baseline, a missing
@@ -862,6 +865,8 @@ void handle_delete_guardian_baseline(const ToolCallContext& ctx) {
         const auto fan = fan_out_json(guardian_ops::BaselineLifecycleAction::Delete, run);
         out["fan_out"] = fan["fan_out"];
         out["agents"] = fan["agents"];
+        if (run.result.was_deployed)
+            out["generation_bump"] = run.result.generation_bump_failed ? "failed" : "applied";
         if (!run.audited)
             out["audit_persisted"] = false;
         answer(ctx, success_response(ctx.id, ctx.tool_result(dump_replace(out), kDeleteOutputSchema)));
@@ -980,8 +985,8 @@ constexpr ToolRecord kToolRecords[] = {
      "the set to every connected agent. Use it after create_guardian_baseline or "
      "update_guardian_baseline; read the Baseline and its members first (get_guardian_baseline, "
      "list_guardian_rules), because a deploy replaces what the fleet enforces from this Baseline. "
-     "A deployed Baseline keeps enforcing the snapshot taken at its last deploy: editing the "
-     "Baseline afterwards changes nothing on a device until it is deployed again, and the answer's "
+     "A deployed Baseline keeps the membership snapshot taken at its last deploy: editing the "
+     "Baseline's members afterwards changes nothing on a device until it is deployed again, and the answer's "
      "lifecycle says deployed. To stop enforcing a Baseline use delete_guardian_baseline. "
      "baseline_id is required. if_match is optional: the updated_at that get_guardian_baseline or an "
      "earlier answer returned, as digits; when given the deploy is applied only if the Baseline "
@@ -1004,7 +1009,7 @@ constexpr ToolRecord kToolRecords[] = {
      "Baseline, every member rule id (enabled or not) with its enabled flag, enforcement mode, "
      "version and definition (spec, source, scope expression and OS target), and for a redeploy "
      "the dropped previous members, as read when it was requested (shown to the approver as "
-     "members_sha256 with the enforcing, observing and dropped_enforcing counts), so it covers "
+     "member_state_sha256 with the enforcing, observing and dropped_enforcing counts), so it covers "
      "exactly that member state and content: the approval is point-in-time. If a member was "
      "added, removed, enabled, disabled, moved between modes or had its definition edited since, "
      "or a dropped previous member changed, the repeated call no longer matches the ticket (the "
@@ -1014,10 +1019,13 @@ constexpr ToolRecord kToolRecords[] = {
      "Baseline or a degraded read mints and spends no ticket. The answer is the Baseline as stored "
      "after the deploy (baseline_id, name, description, lifecycle, updated_at, member_rule_ids, "
      "members_changed_since_deploy, redeploy_required) plus deploy: was_deployed (true for a "
-     "redeploy), member_count and fan_out, the fleet push outcome: dispatched (agents = how many "
-     "agents it reached), not_dispatched (no push ran or it failed: the Baseline is deployed and "
-     "agents converge when they reconcile) or deferred (a store read degraded; the reconcile "
-     "converges). A deploy whose push did not run is still a successful deploy. NOT idempotent: a "
+     "redeploy), member_count, fan_out, the fleet push outcome, and generation_bump (applied or "
+     "failed, whether the policy generation was raised): fan_out is dispatched (agents = how many "
+     "agents it reached), not_dispatched (no push ran or it failed, or the generation was not "
+     "raised: the Baseline is deployed, and agents converge only once the policy generation was "
+     "raised; see Restoring the policy generation) or deferred (a store read degraded; agents "
+     "converge only once the policy generation was raised; see Restoring the policy generation). "
+     "A deploy whose push did not run is still a successful deploy. NOT idempotent: a "
      "repeat deploys the same members again, raises the policy generation again and pushes again, "
      "and moves updated_at, so after a lost answer read the Baseline (get_guardian_baseline) "
      "before calling again; a repeat that carries the old if_match is refused as stale. Fleet-wide "
@@ -1028,8 +1036,10 @@ constexpr ToolRecord kToolRecords[] = {
      "Errors: -32602 (not retryable) for an unknown argument, a baseline_id that is not 12 "
      "lower-case hex characters, no such Baseline, a malformed or stale if_match, a missing "
      "acknowledgement, or members or member Guards that changed since the approval; -32006 approval required; "
-     "-32603 with retry_after_ms for an unavailable Baseline or Guard store and for an audit store "
-     "that refused the attempted row (nothing was deployed); -32603 without retry_after_ms for a "
+     "-32603 with retry_after_ms for an audit store that refused the attempted row (nothing was "
+     "deployed); -32603 without retry_after_ms for an unavailable Baseline or Guard store, or a "
+     "write whose outcome is not confirmed (read the Baseline with get_guardian_baseline before "
+     "repeating; a ticketed call has spent its approval, so request a new one), and for a "
      "deploy that was applied but could not be read back (read it with get_guardian_baseline; do "
      "not repeat the deploy blindly). A deploy is one write: the snapshot, the lifecycle and the "
      "version token change together or not at all. audit_persisted:false appears only when an audit "
@@ -1072,9 +1082,12 @@ constexpr ToolRecord kToolRecords[] = {
      "spends no ticket. The "
      "answer is baseline_id, name, was_deployed and fan_out, the fleet push outcome after a delete "
      "of a deployed Baseline: dispatched (agents = how many agents it reached), not_dispatched (no "
-     "push ran or it failed; the Baseline is deleted and agents converge when they reconcile), "
-     "deferred (a store read degraded; the reconcile converges) or not_applicable (a draft: "
-     "nothing to converge). Idempotent in effect but not in answer: after a successful delete a "
+     "push ran or it failed, or the policy generation was not raised; the Baseline is deleted, and "
+     "agents converge only once the policy generation was raised; see Restoring the policy "
+     "generation), deferred (a store read degraded; agents converge only once the policy "
+     "generation was raised; see Restoring the policy generation) or not_applicable (a draft: "
+     "nothing to converge); a deployed Baseline's answer also carries generation_bump (applied or "
+     "failed). Idempotent in effect but not in answer: after a successful delete a "
      "repeat answers -32602 no such Baseline, so after a lost answer call get_guardian_baseline or "
      "list_guardian_baselines to see whether it is gone. Fleet-wide configuration: requires "
      "GuaranteedState:Delete held outright (a management-group-scoped grant alone does not pass) at "
@@ -1084,8 +1097,10 @@ constexpr ToolRecord kToolRecords[] = {
      "MCP applies none. Errors: -32602 (not retryable) for an unknown argument, a baseline_id that "
      "is not 12 lower-case hex characters, no such Baseline, a malformed or stale if_match or a "
      "missing acknowledgement; -32006 approval required; -32603 with retry_after_ms for an "
-     "unavailable Baseline or Guard store and for an audit store that refused the attempted row "
-     "(nothing was deleted). A delete is one write. audit_persisted:false appears only when an "
+     "audit store that refused the attempted row (nothing was deleted); -32603 without "
+     "retry_after_ms for an unavailable Baseline or Guard store or a write whose outcome is not "
+     "confirmed (read the Baseline with get_guardian_baseline before repeating; a ticketed call has "
+     "spent its approval, so request a new one). A delete is one write. audit_persisted:false appears only when an "
      "audit row failed to persist: on a success the delete stands and a row after it is missing; "
      "on an error answer the row recording that refusal was not stored. Audited as "
      "guaranteed_state.baseline.delete (an attempted row first: if it cannot be written nothing is "

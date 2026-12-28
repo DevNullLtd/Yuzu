@@ -441,6 +441,15 @@ struct Twin {
                 "FOR EACH ROW EXECUTE FUNCTION baseline_store.yuzu_test_refuse()");
     }
     void drop_member_table() { db_exec("DROP TABLE baseline_store.baseline_rules"); }
+    /// Remove the Guard store's generation row, so no later bump finds a row to raise.
+    void remove_generation_row() {
+        pg::PgConn conn{PQconnectdb(gs_db->dsn().c_str())};
+        REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
+        pg::PgResult r{PQexec(conn.get(),
+                              "DELETE FROM guaranteed_state_store.guardian_meta WHERE key = "
+                              "'policy_generation'")};
+        REQUIRE(r.ok());
+    }
 
     /// Every domain row of this request was stamped from the one session it resolved, and none
     /// went through the per-row resolving sink.
@@ -1627,7 +1636,7 @@ TEST_CASE("guardian baseline mcp: deploy and delete are served with their securi
     }
     const std::string ddesc = t.tool_listing("deploy_guardian_baseline")["description"];
     for (const char* needle :
-         {"snapshot", "approval ticket", "observe-only", "members_sha256", "point-in-time",
+         {"membership snapshot", "approval ticket", "observe-only", "member_state_sha256", "point-in-time",
           "enabled or not", "dropped_enforcing", "definition", "previously deployed",
           "acknowledge_empty_rule_set", "if_match", "NOT idempotent", "fan_out", "dispatched",
           "not_dispatched", "deferred", "retry_after_ms", "-32006", "service-scoped",
@@ -1668,6 +1677,7 @@ TEST_CASE("deploy_guardian_baseline: every member in audit mode needs no ticket;
     CHECK(sc["deploy"]["member_count"] == 2);
     CHECK(sc["deploy"]["fan_out"] == "dispatched");
     CHECK(sc["deploy"]["agents"] == 3);
+    CHECK(sc["deploy"]["generation_bump"] == "applied");
     CHECK_FALSE(sc.contains("audit_persisted"));
     // The token in the answer is the one the deploy wrote.
     CHECK(sc["updated_at"] == t.baselines->get_baseline(id)->updated_at);
@@ -2150,6 +2160,26 @@ TEST_CASE("deploy_guardian_baseline: a push that did not run is still a deploy a
     }
 }
 
+TEST_CASE("deploy_guardian_baseline: a generation that could not be raised is visible in the answer "
+          "and the rows",
+          "[mcp][guardian_baseline_mcp][baseline_lifecycle][generation_bump]") {
+    Twin t;
+    t.seed_armable_guard("g1", "audit");
+    const auto id = t.seed_baseline("Core", {"g1"});
+    t.remove_generation_row();
+    const json r = t.call("deploy_guardian_baseline", deploy_args(id));
+    REQUIRE_FALSE(r.contains("error"));
+    const json& sc = r["result"]["structuredContent"];
+    CHECK(schema_violation(t.output_schema("deploy_guardian_baseline"), sc) == "");
+    CHECK(sc["deploy"]["generation_bump"] == "failed");
+    CHECK(sc["deploy"]["fan_out"] == "not_dispatched");
+    CHECK(sc["deploy"]["agents"].is_null());
+    CHECK(t.baselines->get_baseline(id)->lifecycle == "deployed");
+    REQUIRE(t.domain.size() == 2);
+    CHECK(t.domain[1].result == "degraded");
+    CHECK(t.domain[1].detail.find(" generation_bump=failed") != std::string::npos);
+}
+
 TEST_CASE("deploy_guardian_baseline: a read-back that fails after the deploy says the deploy is "
           "applied and offers no retry",
           "[mcp][guardian_baseline_mcp][baseline_lifecycle]") {
@@ -2252,6 +2282,7 @@ TEST_CASE("delete_guardian_baseline: a draft is removed with a ticket and no ack
     CHECK(sc["was_deployed"] == false);
     CHECK(sc["fan_out"] == "not_applicable");
     CHECK(sc["agents"].is_null());
+    CHECK_FALSE(sc.contains("generation_bump")); // a draft changes nothing the fleet enforces
     CHECK_FALSE(t.baselines->get_baseline(id).has_value());
     CHECK(t.pushes.empty());
     REQUIRE(t.domain.size() == 2);
@@ -2382,6 +2413,7 @@ TEST_CASE("delete_guardian_baseline: a deployed Baseline needs the acknowledgeme
     CHECK(sc["was_deployed"] == true);
     CHECK(sc["fan_out"] == "dispatched");
     CHECK(sc["agents"] == 3);
+    CHECK(sc["generation_bump"] == "applied");
     CHECK_FALSE(t.baselines->get_baseline(id).has_value());
     REQUIRE(t.pushes.size() == 1);
     CHECK(t.pushes[0].second); // a full sync
@@ -2492,10 +2524,10 @@ TEST_CASE("deploy_guardian_baseline and delete_guardian_baseline: every operatio
         const char* message_has;
     };
     const std::vector<Case> cases = {
-        {S::StoreUnavailable, "", mcp::kInternalError, true, "store unavailable"},
-        {S::ReadDegraded, "", mcp::kInternalError, true, "store unavailable"},
-        {S::MemberReadDegraded, "", mcp::kInternalError, true, "store unavailable"},
-        {S::StoreFailure, "secret store text", mcp::kInternalError, true, "store unavailable"},
+        {S::StoreUnavailable, "", mcp::kInternalError, false, "store unavailable"},
+        {S::ReadDegraded, "", mcp::kInternalError, false, "store unavailable"},
+        {S::MemberReadDegraded, "", mcp::kInternalError, false, "store unavailable"},
+        {S::StoreFailure, "secret store text", mcp::kInternalError, false, "store unavailable"},
         {S::StoreFailure, std::string(kBaselineRowGonePrefix) + " gone", mcp::kInvalidParams,
          false, "baseline not found"},
         {S::NotFound, "", mcp::kInvalidParams, false, "baseline not found"},
@@ -2564,7 +2596,11 @@ TEST_CASE("deploy_guardian_baseline and delete_guardian_baseline: a precheck tha
     const auto id = t.seed_baseline("Core", {"g1"});
     t.drop_member_table();
     const json r = t.call("deploy_guardian_baseline", deploy_args(id));
-    check_retryable(r, "store unavailable");
+    // No blind retry: the remediation tells the caller to read first and to ask for a new approval.
+    check_internal_no_retry(r, "store unavailable",
+                            "the outcome is not confirmed; read the Baseline before repeating. A "
+                            "ticketed call has spent its approval: request a new one before "
+                            "repeating.");
     REQUIRE(t.domain.size() == 1);
     CHECK(t.domain[0].result == "failure");
     CHECK(t.domain[0].detail == "store unavailable");

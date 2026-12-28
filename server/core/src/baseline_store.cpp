@@ -83,6 +83,17 @@ std::string zero_row_text(PGconn* conn, const std::string& baseline_id, bool tok
     return row_gone_text(baseline_id);
 }
 
+// The refusal text of a single-statement write that did not answer. The statement was sent, so a
+// connection lost afterwards leaves the outcome unknown (the server may have committed it before
+// the link dropped): that is a kBaselineOutcomeUnconfirmedPrefix error. A failure on a live
+// connection is a definite refusal of the statement, and the autocommit rolled it back.
+std::string statement_failure_text(std::string_view what, PGconn* conn, const pg::PgResult& res) {
+    if (PQstatus(conn) == CONNECTION_BAD)
+        return std::string(kBaselineOutcomeUnconfirmedPrefix) +
+               " the connection was lost after the statement was sent";
+    return std::string(what) + PQresultErrorMessage(res.get());
+}
+
 // Same treatment as CustomPropertiesStore/RbacStore/TagStore (ADR-0041/0045/0050):
 // scrub invalid UTF-8 to U+FFFD, then replace any embedded NUL the scrub leaves
 // behind — PostgreSQL TEXT can't store NUL and libpq's text-format bind
@@ -625,7 +636,7 @@ BaselineStore::mark_deployed(const std::string& baseline_id, const std::string& 
     sql += " RETURNING updated_at";
     pg::PgResult res = pg::exec_params(conn, sql.c_str(), params);
     if (res.status() != PGRES_TUPLES_OK)
-        return std::unexpected("update failed: " + std::string(PQresultErrorMessage(res.get())));
+        return std::unexpected(statement_failure_text("update failed: ", conn, res));
     if (PQntuples(res.get()) == 0)
         return std::unexpected(zero_row_text(conn, id, expected_updated_at.has_value()));
     if (new_updated_at)
@@ -655,7 +666,7 @@ std::expected<void, std::string> BaselineStore::delete_baseline(
     sql += " RETURNING baseline_id";
     pg::PgResult res = pg::exec_params(lease.get(), sql.c_str(), params);
     if (res.status() != PGRES_TUPLES_OK)
-        return std::unexpected("delete failed: " + std::string(PQresultErrorMessage(res.get())));
+        return std::unexpected(statement_failure_text("delete failed: ", lease.get(), res));
     if (PQntuples(res.get()) == 0)
         return std::unexpected(zero_row_text(lease.get(), id, expected_updated_at.has_value()));
     lease.reset(); // no pool lease held while the hook runs

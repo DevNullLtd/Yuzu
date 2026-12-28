@@ -4194,7 +4194,8 @@ TEST_CASE(
                                     "member_rule_ids", "members_changed_since_deploy",
                                     "redeploy_required", "deploy", "audit_persisted"});
         CHECK(key_set(deploy_result.at("properties").at("deploy").at("properties")) ==
-              std::set<std::string>{"was_deployed", "member_count", "fan_out", "agents"});
+              std::set<std::string>{"was_deployed", "member_count", "fan_out", "agents",
+                                    "generation_bump"});
         CHECK(
             deploy_result.at("properties").at("deploy").at("properties").at("fan_out").at("enum") ==
             json::array({"dispatched", "not_dispatched", "deferred"}));
@@ -4207,7 +4208,9 @@ TEST_CASE(
                                                          .at("data"));
         CHECK(key_set(delete_result.at("properties")) ==
               std::set<std::string>{"baseline_id", "name", "was_deployed", "fan_out", "agents",
-                                    "audit_persisted"});
+                                    "generation_bump", "audit_persisted"});
+        CHECK(delete_result.at("properties").at("generation_bump").at("enum") ==
+              json::array({"applied", "failed"}));
         CHECK(delete_result.at("properties").at("fan_out").at("enum") ==
               json::array({"dispatched", "not_dispatched", "deferred", "not_applicable"}));
     }
