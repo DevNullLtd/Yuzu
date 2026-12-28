@@ -3163,14 +3163,15 @@ private:
         w.probe = ProbeState::Deferred;
         w.call.reset();
         ++w.backend_attempts;
-        w.next_retry_at = Clock::now() + doubled(backend_retry_base(), w.backend_attempts,
-                                                 kRegBackendRetryCap);
+        const auto now = Clock::now();
+        w.next_retry_at =
+            now + doubled(backend_retry_base(), w.backend_attempts, kRegBackendRetryCap);
         if (!w.faulted_now) {
             w.faulted_now = true;
             w.fault_reason = reason;
         }
         // A decided-move re-arm token does not accrue while the watch waits out this delay.
-        registry_chain::hold_moves(w.move_budget, w.next_retry_at);
+        registry_chain::hold_moves(w.move_budget, now, w.next_retry_at, backend_retry_base());
         // Genuine backend failure - no coverage, in every calling context
         // (commit_locked's no-TP_WAIT branch, resolve_probe_locked's failure
         // branch) - mark unconditionally.

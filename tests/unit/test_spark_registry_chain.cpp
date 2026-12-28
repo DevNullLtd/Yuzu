@@ -2553,7 +2553,7 @@ TEST_CASE("Registry chain L12: a rename loop gets no more than one re-arm per pe
             ++at_once;
         } else {
             ++delayed;
-            hold_moves(b, now + refill);
+            hold_moves(b, now, now + refill, refill);
             now += refill;
         }
     }
@@ -2562,11 +2562,86 @@ TEST_CASE("Registry chain L12: a rename loop gets no more than one re-arm per pe
     CHECK(delayed <= 600 / 30);
 }
 
+TEST_CASE("Registry chain L12: whole tokens earned before a retry delay survive it (#10167)",
+          "[spark][mechanism][7877][r3chain]") {
+    using std::chrono::seconds;
+    const ChainTime t0{seconds{1000}};
+    const std::chrono::milliseconds refill{seconds{30}};
+    MoveBudget b;
+    for (int i = 0; i < kRegMoveBurst; ++i)
+        REQUIRE(take_move(b, t0, refill));
+    // Hours quiet, then one backend failure: the whole burst is still there.
+    const ChainTime fail = t0 + seconds{7200};
+    const ChainTime until = fail + seconds{30};
+    hold_moves(b, fail, until, refill);
+    for (int i = 0; i < kRegMoveBurst; ++i)
+        CHECK(take_move(b, until, refill));
+    CHECK_FALSE(take_move(b, until, refill));
+
+    // Two whole periods earned: two tokens, not three.
+    MoveBudget two;
+    for (int i = 0; i < kRegMoveBurst; ++i)
+        REQUIRE(take_move(two, t0, refill));
+    hold_moves(two, t0 + seconds{65}, t0 + seconds{95}, refill);
+    CHECK(take_move(two, t0 + seconds{95}, refill));
+    CHECK(take_move(two, t0 + seconds{95}, refill));
+    CHECK_FALSE(take_move(two, t0 + seconds{95}, refill));
+}
+
+TEST_CASE("Registry chain L12: a part period earned before a retry delay resumes after it (#10167)",
+          "[spark][mechanism][7877][r3chain]") {
+    using std::chrono::seconds;
+    const ChainTime t0{seconds{1000}};
+    const std::chrono::milliseconds refill{seconds{30}};
+    MoveBudget b;
+    for (int i = 0; i < kRegMoveBurst; ++i)
+        REQUIRE(take_move(b, t0, refill));
+    // 20 s earned, then a 30 s delay: 10 s are still owed after it.
+    hold_moves(b, t0 + seconds{20}, t0 + seconds{50}, refill);
+    CHECK_FALSE(take_move(b, t0 + seconds{59}, refill));
+    CHECK(take_move(b, t0 + seconds{60}, refill));
+    CHECK_FALSE(take_move(b, t0 + seconds{89}, refill));
+    CHECK(take_move(b, t0 + seconds{90}, refill));
+}
+
+TEST_CASE("Registry chain L12: nothing accrues during a retry delay, overlapping or not (#10167)",
+          "[spark][mechanism][7877][r3chain]") {
+    using std::chrono::seconds;
+    const ChainTime t0{seconds{1000}};
+    const std::chrono::milliseconds refill{seconds{30}};
+    MoveBudget b;
+    for (int i = 0; i < kRegMoveBurst; ++i)
+        REQUIRE(take_move(b, t0, refill));
+    hold_moves(b, t0, t0 + seconds{600}, refill);
+    CHECK_FALSE(take_move(b, t0 + seconds{599}, refill));
+    CHECK_FALSE(take_move(b, t0 + seconds{629}, refill));
+    CHECK(take_move(b, t0 + seconds{630}, refill));
+
+    // A second hold inside the first adds only the time past it: held 20 s to 100 s.
+    MoveBudget two;
+    for (int i = 0; i < kRegMoveBurst; ++i)
+        REQUIRE(take_move(two, t0, refill));
+    hold_moves(two, t0 + seconds{20}, t0 + seconds{50}, refill);
+    hold_moves(two, t0 + seconds{40}, t0 + seconds{100}, refill);
+    hold_moves(two, t0 + seconds{45}, t0 + seconds{60}, refill); // ends sooner: no change
+    CHECK_FALSE(take_move(two, t0 + seconds{109}, refill));
+    CHECK(take_move(two, t0 + seconds{110}, refill));
+
+    // A full budget spent inside a delay does not start refilling until the delay ends.
+    MoveBudget full;
+    hold_moves(full, t0, t0 + seconds{300}, refill);
+    for (int i = 0; i < kRegMoveBurst; ++i)
+        CHECK(take_move(full, t0 + seconds{10}, refill));
+    CHECK_FALSE(take_move(full, t0 + seconds{329}, refill));
+    CHECK(take_move(full, t0 + seconds{330}, refill));
+}
+
 TEST_CASE("Registry chain L12: holding an untouched budget changes nothing (#10167)",
           "[spark][mechanism][7877][r3chain]") {
     using std::chrono::seconds;
     MoveBudget b;
-    hold_moves(b, ChainTime{seconds{5000}});
+    hold_moves(b, ChainTime{seconds{4000}}, ChainTime{seconds{5000}},
+               std::chrono::milliseconds{seconds{30}});
     CHECK(b.spent == 0);
     CHECK(take_move(b, ChainTime{seconds{1000}}, std::chrono::milliseconds{seconds{30}}));
 }

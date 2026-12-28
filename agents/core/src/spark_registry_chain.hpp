@@ -79,6 +79,7 @@
  */
 #pragma once
 
+#include <algorithm>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -712,16 +713,19 @@ constexpr void fire_converted_void(ChainDebt& d, ChainTime now, std::chrono::mil
 inline constexpr std::uint8_t kRegMoveBurst = 3;
 
 /// One per watch. A commit never resets it: a successful re-arm is exactly what a rename loop
-/// produces. `since` is the instant the next refill is counted from.
+/// produces. `since` is the instant the next refill is counted from; `hold_moves` shifts it forward
+/// by the time spent held, so it can lie ahead of the clock. `held_until` is the end of the latest
+/// hold.
 struct MoveBudget {
     std::uint8_t spent{0};
     ChainTime since{};
+    ChainTime held_until{};
 };
 static_assert(std::is_trivially_copyable_v<MoveBudget>);
 
-/// Takes a token if one is free, after refilling one per whole `refill` elapsed since `since`.
-[[nodiscard]] constexpr bool take_move(MoveBudget& b, ChainTime now,
-                                       std::chrono::milliseconds refill) noexcept {
+/// Gives back one token per whole `refill` elapsed since `since`; the part period stays counted.
+constexpr void refill_moves(MoveBudget& b, ChainTime now,
+                            std::chrono::milliseconds refill) noexcept {
     if (b.spent != 0 && refill.count() > 0 && now > b.since) {
         const auto whole = (now - b.since) / refill;
         if (whole >= b.spent) {
@@ -731,19 +735,33 @@ static_assert(std::is_trivially_copyable_v<MoveBudget>);
             b.since += whole * refill;
         }
     }
+}
+
+/// Takes a token if one is free, after refilling.
+[[nodiscard]] constexpr bool take_move(MoveBudget& b, ChainTime now,
+                                       std::chrono::milliseconds refill) noexcept {
+    refill_moves(b, now, refill);
     if (b.spent >= kRegMoveBurst)
         return false;
     if (b.spent == 0)
-        b.since = now;
+        b.since = std::max(now, b.held_until);
     ++b.spent;
     return true;
 }
 
-/// No token accrues before `until`, the end of the watch's backend retry delay. Without this a
-/// rename loop would get one delayed retry AND one at-once re-arm per refill period.
-constexpr void hold_moves(MoveBudget& b, ChainTime until) noexcept {
-    if (b.spent != 0 && until > b.since)
-        b.since = until;
+/// No token accrues from `now` to `until`, the end of the watch's backend retry delay. Without
+/// this a rename loop would get one delayed retry AND one at-once re-arm per refill period. Credit
+/// earned before `now` is kept: whole tokens are given back here, and the part period resumes at
+/// `until`. A hold that overlaps an earlier one adds only the time past it.
+constexpr void hold_moves(MoveBudget& b, ChainTime now, ChainTime until,
+                          std::chrono::milliseconds refill) noexcept {
+    refill_moves(b, now, refill);
+    const ChainTime from = std::max(now, b.held_until);
+    if (until <= from)
+        return;
+    if (b.spent != 0)
+        b.since += until - from;
+    b.held_until = until;
 }
 
 } // namespace yuzu::agent::registry_chain

@@ -26983,7 +26983,6 @@ TEST_CASE("Registry chain (real mechanism): no at-once re-arm is earned while th
     }
     const auto failed_before_fourth = h.counters().probe_backend_failed;
     const auto rsyn_before_fourth = h.counters().synthetic_fires;
-    const auto fourth_move = std::chrono::steady_clock::now();
     move();
     REQUIRE(eventually([&] { return h.counters().probe_backend_failed > failed_before_fourth; },
                        kDeafBound));
@@ -27000,9 +26999,9 @@ TEST_CASE("Registry chain (real mechanism): no at-once re-arm is earned while th
     move();
     CHECK(eventually([&] { return h.counters().probe_backend_failed > failed_before_fifth; },
                      kDeafBound));
-    // Premise of the fifth: the retry delay ended no earlier than fourth_move + kBase, so no
-    // whole refill period has passed since then.
-    CHECK(std::chrono::steady_clock::now() - fourth_move < 2 * kBase);
+    // Premise of the fifth: under two periods since the first spend. The retry delay held one of
+    // them, and the part period earned before the delay still counts.
+    CHECK(std::chrono::steady_clock::now() - first_move < 2 * kBase);
     h.engine.stop();
 }
 
