@@ -114,8 +114,9 @@ inline constexpr const char* kGuardianIoCeilingReportingHelp =
     "yuzu.guardian_io_* tag from this family - the coverage denominator for "
     "its counters. Published every sweep INCLUDING 0. The writer is sparse "
     "(0 refusals ships no tag), so 0 here means no CURRENTLY-RETAINED agent "
-    "has had a refusal since its own process last started (or none is running "
-    "spark) - counters reset on agent restart and this reads only the latest "
+    "sent a parseable tag: no refusal since its own process last started, no "
+    "spark, or only rejected values (see the tag_rejected gauge) - counters "
+    "reset on agent restart and this reads only the latest "
     "retained heartbeats, so a restarted or stale-evicted agent's prior hits are "
     "not durable history here; not that the telemetry path is dark";
 
