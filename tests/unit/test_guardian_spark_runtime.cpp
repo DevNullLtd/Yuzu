@@ -7023,32 +7023,17 @@ TEST_CASE("rung 9c R5.2: rapid attaches on distinct keys all commit (the callbac
     for (int i = 0; i < 200; ++i)
         CHECK(rt->claim_queue_depth_for_test(spark_key(file_spec("/k" + std::to_string(i)))) == 0);
     rt->detach_all();
-    // rung 9c R5.2 (governance qe-303): detach_all() submits each key's disarm
-    // sequentially and does NOT redrive an admission-refused claim - there is no
-    // redrive timer in PR-1, and nothing else touches these 200 distinct keys again
-    // after this call, so a claim refused at admission (CapacityExhausted etc, the
-    // class quota exhausted by workers still draining under contention) stays
-    // retained forever rather than eventually landing in disarms. The two counters
-    // are a strict partition of the 200 claims: every claim's disarm either actually
-    // ran (disarms) or was refused-and-retained with nothing to re-drive it
-    // (disarm_retained()) - CHECK(disarms == 200) is a guarantee this design never
-    // made and is a proven false invariant under CPU contention (observed under
-    // TSan+starvation: as few as 4/200 actually dispatched). Asserting the sum
-    // pins the real contract instead of masking ch-202's retention mechanism.
-    //
-    // rung 9c PR-2 Unit 3: detach_all() dispatches every disarm off-lock
-    // (submit_disarm_off_lock) and returns once each is ADMITTED, not once its
-    // backend call physically finishes - a disarm that was admitted but has not
-    // yet completed is in NEITHER bucket for a brief window (not in `disarms`
-    // until its own completion callback runs, not in disarm_retained() since it
-    // was never refused). The partition above is still exactly right; it just
-    // is not necessarily true the INSTANT detach_all() returns any more. Settle
-    // on it rather than asserting immediately - once true it stays true (the
-    // comment above already establishes neither bucket ever un-counts a claim).
+    // detach_all() submits each key's disarm off-lock and returns before they finish. A
+    // claim refused for class capacity is retained and resubmitted when a slot of its class
+    // frees (#10874); the sweep is the backstop, so drive it while settling. A claim is
+    // counted by disarm_retained() until its completion, so a resubmitted one can be in
+    // both counters for a moment: the settled state is every disarm run and none retained.
     REQUIRE(yuzu::test::spin_until(
-        [&] { return b->disarms.load() + rt->disarm_retained() == 200; },
-        std::chrono::seconds(10)));
-    CHECK(b->disarms.load() + rt->disarm_retained() == 200);
+        [&] {
+            rt->redrive_retained_disarms();
+            return b->disarms.load() == 200 && rt->disarm_retained() == 0;
+        },
+        std::chrono::seconds(30)));
     CHECK(rt->armed_key_count() == 0);
 }
 
