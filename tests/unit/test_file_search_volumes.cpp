@@ -965,6 +965,66 @@ TEST_CASE("file_search volumes: a mount below any network-backed overlay is behi
     }
 }
 
+TEST_CASE("file_search volumes: the plan judges an overlay once and is invalid one step short of that",
+          "[file_search][file_search_volumes][overlay]") {
+    using yuzu::shared::OverlayJudgeBudget;
+    Mounts m;
+    add_overlay(m, "/", "rw,lowerdir=/a:/b,upperdir=/u,workdir=/w");
+    m.add("/data", "ext4", "8:2");
+    // E = 2 entries, no covered or network point, P = L = 4 plain layers: (E + C) + P + L*N + L*E
+    constexpr std::uint64_t kOne = 2 + 4 + 0 + 4 * 2;
+    OverlayJudgeBudget exact{.steps_left = kOne};
+    const VolumePlan p = build_plan(m.table(), "/", Os::linux_os, exact);
+    REQUIRE(p.valid);
+    CHECK(mount_points(p) == Strs{"/", "/data"});
+    CHECK(exact.steps_left == 0);
+    OverlayJudgeBudget less{.steps_left = kOne - 1};
+    const VolumePlan cut = build_plan(m.table(), "/", Os::linux_os, less);
+    CHECK_FALSE(cut.valid);
+    CHECK(cut.units.empty());
+    CHECK(cut.refused.empty());
+}
+
+TEST_CASE("file_search volumes: a cut budget never admits a mount below a network-backed overlay",
+          "[file_search][file_search_volumes][overlay]") {
+    using yuzu::shared::OverlayJudgeBudget;
+    Mounts m = overlay_at_o("/mnt/net/lower");
+    m.add("/o/disk", "ext4", "8:2");
+    OverlayJudgeBudget spare;
+    const VolumePlan whole = build_plan(m.table(), "/", Os::linux_os, spare);
+    REQUIRE(whole.valid);
+    CHECK(reason_at(whole, "/o/disk") == fsr::Reason::behind_network_mount); // positive control
+    const std::uint64_t used = yuzu::shared::kMaxOverlayJudgeSteps - spare.steps_left;
+    REQUIRE(used > 0);
+    for (std::uint64_t steps = 0; steps < used; ++steps) {
+        CAPTURE(steps);
+        OverlayJudgeBudget budget{.steps_left = steps};
+        const VolumePlan p = build_plan(m.table(), "/", Os::linux_os, budget);
+        CHECK_FALSE(p.valid);
+        CHECK(p.units.empty());
+    }
+}
+
+TEST_CASE("file_search volumes: a stop set while the plan is built gives an invalid plan",
+          "[file_search][file_search_volumes][overlay]") {
+    Mounts m;
+    add_overlay(m, "/", "rw,lowerdir=/a,upperdir=/u,workdir=/w");
+    m.add("/data", "ext4", "8:2");
+    const VolumePlan stopped = build_plan(m.table(), "/", Os::linux_os, [] { return true; });
+    CHECK_FALSE(stopped.valid);
+    CHECK(stopped.units.empty());
+    const VolumePlan running = build_plan(m.table(), "/", Os::linux_os, [] { return false; }); // positive control
+    REQUIRE(running.valid);
+    CHECK(mount_points(running) == Strs{"/", "/data"});
+
+    Mounts plain; // no overlay: the only polls are the one per mount point
+    plain.add("/", "ext4", "8:1").add("/a", "ext4", "8:2").add("/b", "ext4", "8:3").add("/c", "ext4", "8:4");
+    int polls = 0;
+    const VolumePlan third = build_plan(plain.table(), "/", Os::linux_os, [&polls] { return ++polls >= 3; });
+    CHECK_FALSE(third.valid);
+    CHECK(polls == 3);
+}
+
 #if !defined(_WIN32)
 TEST_CASE("file_search volumes: a named root below a network-backed overlay plans no unit, as the reader keeps it",
           "[file_search][file_search_volumes][overlay]") {
