@@ -302,6 +302,15 @@ SRC_REQUIRED: list[tuple[str, str, str, str]] = [
      "return read_os(req, until);",
      "on macOS a worker whose dataless policy did not take refuses with `unreadable` before it reads, or a read "
      "could download a file"),
+    # A stop request reaches the mount read of each shell.
+    ("posix-mount-read-stop", POSIX_CPP,
+     "auto table = fsw::read_mount_table(keep_for(root), fsw::kMaxKeptMounts, stop);",
+     "the Linux mount read is given the stop flag, which it asks before every read of the table"),
+]
+
+# (id, a part of the real source, what replaces it): the form a required statement exists to rule out.
+SRC_SWAPS: list[tuple[str, str, str]] = [
+    ("posix-mount-read-stop", "fsw::kMaxKeptMounts, stop);", "fsw::kMaxKeptMounts);"),
 ]
 
 
@@ -587,7 +596,7 @@ def selftest() -> int:
     src, srv, agents, binding = load_sources(), load_server(), load_agents(), load_binding()
     base = problems(src, srv, agents, binding)
     expect(base == [], "the real tree must pass the gate: " + "; ".join(m for _, m in base))
-    expect(len(SRC_FORBIDDEN) >= 16 and len(SRC_REQUIRED) >= 1, "the rule lists must not shrink silently")
+    expect(len(SRC_FORBIDDEN) >= 16 and len(SRC_REQUIRED) >= 14, "the rule lists must not shrink silently")
 
     def src_ids(extra_path: str, spelling: str, replace: dict[str, str] | None = None) -> set[str]:
         texts = dict(src, **(replace or {}))
@@ -962,6 +971,12 @@ def selftest() -> int:
             expect("fm-flags-write" in ids, "fm-flags-write: deleting the only fm_flags write was NOT detected")
         ids = {r for r, _ in source_problems(dict(src, **{path: canonical("// " + snippet + "\n")}))}
         expect(rid in ids, f"{rid}: a comment mentioning its statement satisfied it")
+    for rid, old, new in SRC_SWAPS:
+        path = next(p for r, p, _snippet, _why in SRC_REQUIRED if r == rid)
+        text, old = src.get(path, ""), canonical(old).strip()
+        expect(old in text, f"{rid}: the swap no longer matches the real source (stale snippet)")
+        expect(rid in {r for r, _ in source_problems(dict(src, **{path: text.replace(old, canonical(new).strip(), 1)}))},
+               f"{rid}: `{new}` in place of `{old}` was NOT detected")
 
     # The capability raise stays at the head of open_posix, once: moved over the reads, or doubled, is named.
     reader_text = src.get(READER_CPP, "")

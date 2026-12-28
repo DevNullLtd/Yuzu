@@ -115,15 +115,18 @@ verified_firmlinks_of(const std::string& root, const yuzu::shared::MountTable& t
 
 /// The host's mount table (fsw::read_mount_table: /proc/<pid>/mountinfo on Linux, getmntinfo_r_np on macOS), streamed
 /// through the keep rule: the table is never held whole. nullopt when it cannot be had in full, and when `stop` answers
-/// true before the table read or, on macOS, before the firmlink read (a read in flight runs to its own end). On macOS, a
-/// table for `/`, for every volume or for a root on the Data volume also carries the verified firmlinks when the bounded
-/// read answered them.
+/// true. Linux asks it before the table read and before every read(2) of it. macOS asks it before the table read (one
+/// kernel call) and before the firmlink read, and a call in flight there runs to its own end. On macOS, a table for
+/// `/`, for every volume or for a root on the Data volume also carries the verified firmlinks when the bounded read
+/// answered them.
 std::optional<yuzu::shared::MountTable> os_read_mounts(const std::string& root,
                                                        const std::function<bool()>& stop, bool /*depth_limited*/) {
     if (stop && stop())
         return std::nullopt;
+#if defined(__linux__)
+    auto table = fsw::read_mount_table(keep_for(root), fsw::kMaxKeptMounts, stop);
+#else
     auto table = fsw::read_mount_table(keep_for(root));
-#if defined(__APPLE__)
     if (table) {
         if (stop && stop())
             return std::nullopt;

@@ -802,6 +802,11 @@ TEST_CASE("file_search posix: the mount read answers nothing once the stop flag 
     int polls = 0; // set after the table read: the firmlink read is not made
     CHECK_FALSE(os_read_mounts("/", [&polls] { return ++polls > 1; }, false));
     CHECK(polls == 2);
+#elif defined(__linux__)
+    REQUIRE(os_read_mounts("/", [] { return false; }, false).has_value()); // positive control
+    int polls = 0; // set at the second poll, the one before the first read of the table
+    CHECK_FALSE(os_read_mounts("/", [&polls] { return ++polls > 1; }, false));
+    CHECK(polls == 2);
 #endif
 }
 
