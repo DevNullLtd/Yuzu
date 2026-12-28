@@ -3143,7 +3143,7 @@ jobs:
             echo "r3chain: no inconclusive report found (shards B and F may not have run)." >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
-          echo "### Registry chain cases ([r3chain]): inconclusive runs" >> "$GITHUB_STEP_SUMMARY"
+          echo "### Registry chain and held-check cases: inconclusive runs" >> "$GITHUB_STEP_SUMMARY"
           # Summed over every file before the 25% test: a flake-retry rerun of one case is
           # its own process and file (cases=1), which alone would read as 100%.
           tm=0; tn=0

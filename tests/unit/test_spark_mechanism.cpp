@@ -36467,11 +36467,20 @@ TEST_CASE("Registry chain (real mechanism): a struck event verification installs
         // the settle is no sooner than one floor after the struck launch.
         REQUIRE(starts.size() >= 2);
         CHECK(settled_at - starts[1] >= 1400ms);
-        // The owed event check after the strike can itself be held: the strike installed a
-        // complete chain, and the debt it left stages an event verification (snap != 0) with no
-        // new signal. So a held decider is not proof of a shared-node signal, and a quiet canary
-        // does not make it a failure. Only the stamp check is lost; the floor check above stands.
-        if (!w18_recorded)
+        // A held check answers Same only when a chain node fired since the install (NoFiredNode
+        // falls through to a by-path check). The case writes nothing after the strike and every
+        // node but HKCU\Software is its own salted key, so a held decider means the shared
+        // node fired: with a quiet canary (read again after 250 ms, as chain_quiet_with_own does)
+        // it is a failure. Under YUZU_R3_REQUIRE_QUIET the WARN below is a failure too.
+        bool canary_fired = chain_canary(h.counters()) != 0;
+        if (!canary_fired) {
+            std::this_thread::sleep_for(250ms);
+            canary_fired = chain_canary(h.counters()) != 0;
+        }
+        if (!canary_fired)
+            FAIL_CHECK("W18: the deciding verification was a held check and the shared-node "
+                       "canary saw no change");
+        else if (!w18_recorded)
             chain_exact_counts_skipped(
                 "W18: the deciding verification was a held check, so its launch left no stamp");
     } else {
