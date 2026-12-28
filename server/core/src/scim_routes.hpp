@@ -80,6 +80,8 @@ namespace yuzu::server {
 /// cannot drift apart (a label missing from the seed would make `increase()` skip the first fault
 /// per guard).
 inline constexpr std::string_view kScimGuardProvenance = "provenance";
+/// `role` also counts the account-state read of a POST /Users pre-check (the elevated-tombstone and
+/// `externalId` refusals): an AuthDB read, like the role reads.
 inline constexpr std::string_view kScimGuardRole = "role";
 /// #6835: the bearer-token check could not read the SCIM token store (was a false 401), and a
 /// SCIM resource / Group lookup could not read the SCIM store (was a false 404 / 409 / skipped
