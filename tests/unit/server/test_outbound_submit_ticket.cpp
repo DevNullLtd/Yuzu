@@ -668,7 +668,7 @@ TEST_CASE("submit ticket: the approver table names the one extra permission",
     CHECK(ob::approver_permission_for("deploy_guardian_baseline") == nullptr);
     CHECK(ob::kBaselineDeployApproverRemediation.find("GuaranteedState:Push") !=
           std::string_view::npos);
-    CHECK(ob::kBaselineDeployApproverRemediation.find("members_sha256") != std::string_view::npos);
+    CHECK(ob::kBaselineDeployApproverRemediation.find("member_state_sha256") != std::string_view::npos);
     CHECK(ob::kBaselineDeleteApproverRemediation.find("GuaranteedState:Delete") !=
           std::string_view::npos);
     for (const auto text : {ob::kBaselineDeployApproverRemediation, ob::kBaselineDeleteApproverRemediation}) {

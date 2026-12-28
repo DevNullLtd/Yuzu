@@ -1453,6 +1453,8 @@ TEST_CASE("probe_baseline_deploy: the digest binds a member Guard's content, not
     });
     expect_moved("scope_expr", [](GuaranteedStateRuleRow& r) { r.scope_expr = "tag:tier == 'prod'"; });
     expect_moved("os_target", [](GuaranteedStateRuleRow& r) { r.os_target = "linux"; });
+    expect_moved("yaml_source", [](GuaranteedStateRuleRow& r) { r.yaml_source += "\n# edited"; });
+    expect_moved("prerequisites", [](GuaranteedStateRuleRow& r) { r.prerequisites = "[\"edited\"]"; });
     expect_moved("enforcement_mode", [](GuaranteedStateRuleRow& r) { r.enforcement_mode = "enforce"; });
 
     // An approval granted for the digest read before the spec edit no longer matches.
@@ -1464,6 +1466,30 @@ TEST_CASE("probe_baseline_deploy: the digest binds a member Guard's content, not
     CHECK(h.baselines->get_baseline(id)->lifecycle == kBaselineDraft);
     approved.expected_member_digest = previous;
     CHECK(deploy_baseline(h.deps(), id, approved).status == Status::Ok);
+}
+
+TEST_CASE("probe_baseline_deploy: the digest moves on a member added or removed, and each digest line "
+          "is length-prefixed",
+          "[pg][guardian_baseline_ops][deploy][probe][digest_members]") {
+    OpsHarness h;
+    h.seed_armable_guard("a.audit", "audit");
+    h.seed_armable_guard("b.audit", "audit");
+    const auto one = h.seed_baseline("One", {"a.audit"});
+    const auto two = h.seed_baseline("Two", {"a.audit", "b.audit"});
+    const auto three = h.seed_baseline("Three", {"b.audit"});
+    const auto d_one = mixed_digest_of(h, one);
+    const auto d_two = mixed_digest_of(h, two);
+    const auto d_three = mixed_digest_of(h, three);
+    CHECK(d_one != d_two);
+    CHECK(d_one != d_three);
+    CHECK(d_two != d_three);
+    // The same member set digests the same whichever Baseline holds it.
+    const auto again = h.seed_baseline("One again", {"a.audit"});
+    CHECK(mixed_digest_of(h, again) == d_one);
+    // A member id that merely extends another is a different member, never a shifted field.
+    h.seed_armable_guard("a.audit.x", "audit");
+    const auto longer = h.seed_baseline("Longer", {"a.audit.x"});
+    CHECK(mixed_digest_of(h, longer) != d_one);
 }
 
 TEST_CASE("deploy_baseline: a waived call that finds the previous members changed is refused",
@@ -1838,6 +1864,89 @@ TEST_CASE("baseline_deploy_audit and baseline_delete_audit word every outcome as
     a = baseline_delete_audit(d);
     CHECK(a.result == "success");
     CHECK(a.detail == "Core (was deployed; push not wired or failed; fleet not re-converged)");
+}
+
+TEST_CASE("the closing rows name the Baseline through audit_token, and a delete or a redeploy adds "
+          "its evidence",
+          "[guardian_baseline_ops][lifecycle_text][audit_evidence]") {
+    BaselineOpResult r;
+    r.name = "Core set=1,x\ny";
+    r.push_result = 3;
+    r.member_count = 2;
+    r.members_sha256 = "abc";
+    // The stored name cannot spell a field of the row: a space, `=`, `,` or a control byte is `_`.
+    CHECK(baseline_deploy_audit(r).detail ==
+          "Core_set_1_x_y deployed fleet-wide (agents=3, members=2)");
+    CHECK(baseline_deploy_audit(r, true).detail ==
+          "Core_set_1_x_y deployed fleet-wide (agents=3, members=2) members_sha256=abc");
+    // A first deploy drops nothing and says nothing about it; a redeploy names the count.
+    r.was_deployed = true;
+    r.dropped_members = 1;
+    CHECK(baseline_deploy_audit(r, true).detail ==
+          "Core_set_1_x_y deployed fleet-wide (agents=3, members=2) members_sha256=abc dropped=1");
+    CHECK(baseline_deploy_audit(r).detail ==
+          "Core_set_1_x_y deployed fleet-wide (agents=3, members=2)");
+
+    BaselineOpResult d;
+    d.name = "A B";
+    d.was_deployed = true;
+    d.push_result = 2;
+    d.member_count = 2;
+    d.members_sha256 = "def";
+    CHECK(baseline_delete_audit(d).detail == "A_B (was deployed; reconciled agents=2)");
+    CHECK(baseline_delete_audit(d, true).detail ==
+          "A_B (was deployed; reconciled agents=2) members=2 members_sha256=def");
+    d.members_sha256.clear();
+    CHECK(baseline_delete_audit(d, true).detail ==
+          "A_B (was deployed; reconciled agents=2) members_sha256=unavailable");
+    d.was_deployed = false;
+    CHECK(baseline_delete_audit(d, true).detail == "A_B (draft)");
+}
+
+TEST_CASE("delete_baseline: a deployed Baseline reports the member count and digest of the snapshot "
+          "it withdrew, a draft and an unreadable snapshot report none",
+          "[pg][guardian_baseline_ops][delete][audit_evidence]") {
+    OpsHarness h;
+    h.seed_armable_guard("g.a", "audit");
+    h.seed_armable_guard("g.b", "audit");
+    const auto id = h.seed_baseline("Dep", {"g.b", "g.a"});
+    REQUIRE(deploy_baseline(h.deps(), id, acked()).status == Status::Ok);
+    // The live members move after the deploy; the delete reports what was deployed.
+    REQUIRE(h.baselines->set_members(id, {"g.a"}).has_value());
+    auto r = delete_baseline(h.deps(), id, acked());
+    REQUIRE(r.status == Status::Ok);
+    CHECK(r.member_count == 2);
+    const auto digest = yuzu::server::sha256_hex("g.a\ng.b");
+    REQUIRE(digest.has_value());
+    CHECK(r.members_sha256 == *digest);
+    CHECK(baseline_delete_audit(r, true).detail.ends_with(" members=2 members_sha256=" + *digest));
+
+    const auto draft = h.seed_baseline("Draft", {"g.a"});
+    auto dr = delete_baseline(h.deps(), draft, {});
+    REQUIRE(dr.status == Status::Ok);
+    CHECK(dr.members_sha256.empty());
+    CHECK(baseline_delete_audit(dr, true).detail == "Draft (draft)");
+
+    const auto broken = h.seed_baseline("Broken", {"g.a"});
+    REQUIRE(deploy_baseline(h.deps(), broken, acked()).status == Status::Ok);
+    h.bl_exec("UPDATE baseline_store.baselines SET deployed_snapshot = 'not json' WHERE baseline_id = '" +
+              broken + "'");
+    auto br = delete_baseline(h.deps(), broken, acked());
+    REQUIRE(br.status == Status::Ok);
+    CHECK(br.members_sha256.empty());
+    CHECK(baseline_delete_audit(br, true).detail.ends_with(" members_sha256=unavailable"));
+}
+
+TEST_CASE("deploy_baseline: a redeploy that drops members reports how many in the closing evidence",
+          "[pg][guardian_baseline_ops][deploy][audit_evidence]") {
+    OpsHarness h;
+    h.seed_armable_guard("a.audit", "audit");
+    h.seed_armable_guard("b.audit", "audit");
+    const auto id = redeploy_candidate(h, "Drop", {"a.audit", "b.audit"}, {"a.audit"});
+    const auto r = deploy_baseline(h.deps(), id, waived_call());
+    REQUIRE(r.status == Status::Ok);
+    CHECK(r.dropped_members == 1);
+    CHECK(baseline_deploy_audit(r, true).detail.ends_with(" dropped=1"));
 }
 
 TEST_CASE("baseline_fan_out is one vocabulary for both twins", "[guardian_baseline_ops][lifecycle_text]") {

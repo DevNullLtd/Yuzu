@@ -281,7 +281,7 @@ inline constexpr std::string_view kBaselineDeployApproverRemediation =
     "a second administrator must approve this approval_id (see status_url), with MFA; the approver "
     "needs GuaranteedState:Push, and the person who made the call cannot approve it. The approval "
     "covers deploying this Baseline with exactly the member Guards, enforcement modes and Guard "
-    "definitions shown in the request (members_sha256, the enforcing, observing and "
+    "definitions shown in the request (member_state_sha256, the enforcing, observing and "
     "dropped_enforcing counts, and for a redeploy the members it drops); if a member, a mode or a "
     "member Guard's definition changes before the call is repeated, a new approval is needed. Then call again with the SAME arguments "
     "plus approval_id. A call without approval_id returns the pending approval for the same "

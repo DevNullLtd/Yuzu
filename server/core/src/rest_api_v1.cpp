@@ -675,6 +675,9 @@ void guardian_baseline_write(const guardian::BaselineWriteMode mode, const std::
 // DELETE of a Baseline that did go answers 404.
 constexpr std::size_t kBaselineLifecycleBodyMaxBytes = 1024;
 constexpr const char* kBaselineAckField = "acknowledge_empty_rule_set";
+/// Written as the audit `target_id` when the path segment is not a well-formed Baseline id
+/// (CWE-117: the raw bytes never reach an audit row; the approvals routes use the same stand-in).
+constexpr const char* kInvalidBaselineIdPlaceholder = "invalid-id";
 
 void guardian_baseline_lifecycle(const guardian::BaselineLifecycleAction act,
                                  const std::string& baseline_id, const auth::Session& session,
@@ -890,7 +893,7 @@ void guardian_baseline_lifecycle(const guardian::BaselineLifecycleAction act,
     // The closing row carries the dashboard's own text, so one audit query reads every surface.
     const auto closing = deploy
                              ? guardian::baseline_deploy_audit(result, /*with_member_digest=*/true)
-                             : guardian::baseline_delete_audit(result);
+                             : guardian::baseline_delete_audit(result, /*with_member_digest=*/true);
     const bool audit_persisted = row(closing.result.c_str(), baseline_id, closing.detail);
     const auto fan_out = guardian::baseline_fan_out(act, result);
     nlohmann::ordered_json fan;
@@ -21599,6 +21602,13 @@ void RestApiV1::register_routes(
                                                      "guaranteed_state_baseline_deploy"))
                       return;
                   if (!id_ok) {
+                      // The path bytes never reach an audit row (CWE-117): a fixed placeholder
+                      // stands in for the target id.
+                      (void)detail::emit_behavioral_audit(audit_fn, req, res,
+                                                          "guaranteed_state.baseline.deploy",
+                                                          "denied", "GuaranteedState",
+                                                          kInvalidBaselineIdPlaceholder,
+                                                          "baseline_id malformed");
                       res.status = 400;
                       res.set_content(detail::a4_error(res, "baseline_id must be 12 lowercase hex "
                                                             "characters"),
@@ -21647,6 +21657,11 @@ void RestApiV1::register_routes(
                                                "guaranteed_state_baseline_delete"))
                 return;
             if (!id_ok) {
+                (void)detail::emit_behavioral_audit(audit_fn, req, res,
+                                                    "guaranteed_state.baseline.delete", "denied",
+                                                    "GuaranteedState",
+                                                    kInvalidBaselineIdPlaceholder,
+                                                    "baseline_id malformed");
                 res.status = 400;
                 res.set_content(detail::a4_error(res, "baseline_id must be 12 lowercase "
                                                       "hex characters"),

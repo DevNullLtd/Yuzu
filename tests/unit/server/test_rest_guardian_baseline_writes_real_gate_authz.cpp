@@ -88,14 +88,14 @@ struct Rig {
         REQUIRE(tags.is_open());
         REQUIRE(audit_store.is_open());
 
-        // gary: GLOBAL Write. bob: Write only through his management group. dave: nothing.
+        // gary: GLOBAL Write. bob: Write only through his management group. lena: nothing.
         REQUIRE(rig.rbac.create_role({"BaselineWriterRest", "", false, 0}).has_value());
         REQUIRE(rig.rbac.set_permission({"BaselineWriterRest", "GuaranteedState", "Write", "allow"})
                     .has_value());
         REQUIRE(rig.rbac.assign_role({"user", "gary", "BaselineWriterRest"}).has_value());
         REQUIRE(
             rig.mgmt.assign_role({rig.bob_group, "user", "bob", "BaselineWriterRest"}).has_value());
-        // pete: GLOBAL Push only. dora: GLOBAL Delete only. Deploy and delete have a permission
+        // pete: GLOBAL Push only. omar: GLOBAL Delete only. Deploy and delete have a permission
         // each, and neither admits the other.
         REQUIRE(rig.rbac.create_role({"BaselinePusherRest", "", false, 0}).has_value());
         REQUIRE(rig.rbac.set_permission({"BaselinePusherRest", "GuaranteedState", "Push", "allow"})
@@ -105,8 +105,8 @@ struct Rig {
         REQUIRE(
             rig.rbac.set_permission({"BaselineDeleterRest", "GuaranteedState", "Delete", "allow"})
                 .has_value());
-        REQUIRE(rig.rbac.assign_role({"user", "dora", "BaselineDeleterRest"}).has_value());
-        for (const char* u : {"gary", "dave"})
+        REQUIRE(rig.rbac.assign_role({"user", "omar", "BaselineDeleterRest"}).has_value());
+        for (const char* u : {"gary", "lena"})
             REQUIRE(rig.auth_mgr.upsert_user(u, "correct-horse-battery-staple", auth::Role::user));
 
         auth = std::make_unique<AuthRoutes>(rig.cfg, rig.auth_mgr, &rig.rbac, rig.api_tokens.get(),
@@ -327,13 +327,13 @@ TEST_CASE("baseline write REST: no grant at all is a 403 with a denial row and n
           "[guardian][baseline_write][authz][audit][pg]") {
     YUZU_REQUIRE_PG_DB_TPL(db, bl_write_tpl);
     Rig r{db.dsn()};
-    const auto dave = r.mint("dave");
+    const auto lena = r.mint("lena");
 
-    CHECK(r.create(dave, "Nope").status == 403);
-    CHECK(r.update(dave, r.existing_id, "Nope").status == 403);
+    CHECK(r.create(lena, "Nope").status == 403);
+    CHECK(r.update(lena, r.existing_id, "Nope").status == 403);
     auto denied = r.audit_rows("auth.permission_required");
     REQUIRE(denied.size() == 2);
-    CHECK(denied[0].principal == "dave");
+    CHECK(denied[0].principal == "lena");
     CHECK(denied[0].result == "denied");
     CHECK(r.baseline_count() == 1);
 }
@@ -479,7 +479,7 @@ TEST_CASE("baseline write REST: with RBAC off the Baseline routes admit exactly 
     Rig r{db.dsn()};
     r.rig.rbac.set_rbac_enabled(false);
 
-    for (const char* user : {"bob", "gary", "dave"}) {
+    for (const char* user : {"bob", "gary", "lena"}) {
         INFO(user);
         const auto token = r.mint(user);
         const auto rules = r.send(token, "POST", "/api/v1/guaranteed-state/rules", "{}");
@@ -498,7 +498,7 @@ TEST_CASE("baseline write REST: with RBAC off the Baseline routes admit exactly 
     CHECK(r.send(root_token, "POST", kBaselines, "{}").status == 400);
     CHECK(r.send(root_token, "PUT", std::string(kBaselines) + "/" + r.existing_id, "{}").status ==
           400);
-    CHECK(r.send(r.mint("dave"), "POST", kBaselines, "{}").status == 403);
+    CHECK(r.send(r.mint("lena"), "POST", kBaselines, "{}").status == 403);
     CHECK(r.send(r.mint("gary"), "PUT", std::string(kBaselines) + "/" + r.existing_id, "{}")
               .status == 403);
     CHECK(r.baseline_count() == 1);
@@ -512,13 +512,13 @@ TEST_CASE("baseline lifecycle REST: deploy needs Push and delete needs Delete, e
     YUZU_REQUIRE_PG_DB_TPL(db, bl_write_tpl);
     Rig r{db.dsn()};
     const auto pete = r.mint("pete");
-    const auto dora = r.mint("dora");
-    const auto dave = r.mint("dave");
+    const auto omar = r.mint("omar");
+    const auto lena = r.mint("lena");
     const std::string ack = json{{"acknowledge_empty_rule_set", true}}.dump();
 
-    // Nothing is granted to dave; Delete-only dora cannot deploy.
-    CHECK(r.deploy(dave, r.existing_id, ack).status == 403);
-    CHECK(r.deploy(dora, r.existing_id, ack).status == 403);
+    // Nothing is granted to lena; Delete-only omar cannot deploy.
+    CHECK(r.deploy(lena, r.existing_id, ack).status == 403);
+    CHECK(r.deploy(omar, r.existing_id, ack).status == 403);
     CHECK(r.baselines.get_baseline(r.existing_id)->lifecycle == "draft");
     CHECK(r.audit_rows("guaranteed_state.baseline.deploy").empty());
 
@@ -531,21 +531,21 @@ TEST_CASE("baseline lifecycle REST: deploy needs Push and delete needs Delete, e
     CHECK(deploy_rows[0].principal == "pete");
     CHECK(deploy_rows[1].result == "attempted");
 
-    // Push-only pete cannot delete; Delete-only dora can, with the acknowledgement.
+    // Push-only pete cannot delete; Delete-only omar can, with the acknowledgement.
     CHECK(r.del(pete, r.existing_id, "acknowledge_empty_rule_set=true").status == 403);
-    CHECK(r.del(dave, r.existing_id, "acknowledge_empty_rule_set=true").status == 403);
+    CHECK(r.del(lena, r.existing_id, "acknowledge_empty_rule_set=true").status == 403);
     CHECK(r.baselines.get_baseline(r.existing_id).has_value());
-    auto no_ack = r.del(dora, r.existing_id);
+    auto no_ack = r.del(omar, r.existing_id);
     CHECK(no_ack.status == 400);
     CHECK(r.baselines.get_baseline(r.existing_id).has_value());
-    auto del = r.del(dora, r.existing_id, "acknowledge_empty_rule_set=true");
+    auto del = r.del(omar, r.existing_id, "acknowledge_empty_rule_set=true");
     REQUIRE(del.status == 200);
     CHECK_FALSE(r.baselines.get_baseline(r.existing_id).has_value());
     auto delete_rows = r.audit_rows("guaranteed_state.baseline.delete");
     // newest first: success, attempted, the denied row of the missing acknowledgement
     REQUIRE(delete_rows.size() == 3);
     CHECK(delete_rows[0].result == "success");
-    CHECK(delete_rows[0].principal == "dora");
+    CHECK(delete_rows[0].principal == "omar");
     CHECK(delete_rows[1].result == "attempted");
     CHECK(delete_rows[2].result == "denied");
     CHECK(r.audit_rows("auth.permission_required").size() == 4);
@@ -586,10 +586,10 @@ TEST_CASE("baseline lifecycle REST: an audit outage refuses the deploy and the d
     YUZU_REQUIRE_PG_DB_TPL(db, bl_write_tpl);
     Rig r{db.dsn()};
     const auto pete = r.mint("pete");
-    const auto dora = r.mint("dora");
+    const auto omar = r.mint("omar");
     r.audit_ok = false;
     auto dep = r.deploy(pete, r.existing_id, json{{"acknowledge_empty_rule_set", true}}.dump());
-    auto del = r.del(dora, r.existing_id);
+    auto del = r.del(omar, r.existing_id);
     CHECK(dep.status == 503);
     CHECK(dep.audit_failed_header);
     CHECK(del.status == 503);

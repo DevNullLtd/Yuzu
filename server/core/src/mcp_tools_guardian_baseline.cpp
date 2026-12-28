@@ -677,6 +677,18 @@ Run run_baseline_lifecycle(const ToolCallContext& ctx, guardian_ops::BaselineLif
         if (!input.expected_updated_at)
             input.expected_updated_at = *ctx.approval_baseline_updated_at;
     }
+    if (!deploy && !ctx.approval_ticket_consumed &&
+        requires_approval_for_tool(ctx.tier, tool, "GuaranteedState", operation)) {
+        // The tier needs a ticket for a delete, and none was consumed: the call reached the
+        // handler without passing the approval gate. Fail closed rather than delete.
+        spdlog::error("{}: no approval ticket reached the handler for a ticketed delete - failing "
+                      "closed, nothing changed",
+                      tool);
+        const bool row_ok = rows.write("failure", la.baseline_id, "approval missing");
+        const bool audited = ctx.audit("failure", "approval missing; nothing changed") && row_ok;
+        answer(ctx, ctx.a4_error(kInternalError, "service unavailable", {}, -1, {}, audited)); // retry-hint-exempt: a call that bypassed the approval gate; resending as sent fails identically
+        return run;
+    }
     if (deploy) {
         if (ctx.approval_effect_digest.empty()) {
             // Only a call that bypassed the approval gate reaches here with no digest: fail closed
@@ -696,11 +708,22 @@ Run run_baseline_lifecycle(const ToolCallContext& ctx, guardian_ops::BaselineLif
         input.require_observe_only = !ctx.approval_ticket_consumed;
     }
 
+    // The ticket a call spent is named in its rows, so an auditor ties the write to the approval
+    // that allowed it. The id is the caller's text, so it passes through `log_token`.
+    std::string approval_label;
+    if (ctx.approval_ticket_consumed) {
+        const auto it = ctx.args.find("approval_id");
+        approval_label = " approval=" + ::yuzu::log_token(
+                                            it != ctx.args.end() && it->is_string()
+                                                ? it->get<std::string>()
+                                                : std::string("unknown"));
+    } else if (deploy) {
+        approval_label = " approval=waived_observe_only";
+    }
     std::string summary = guardian_ops::baseline_lifecycle_request_summary(input);
     if (summary.empty())
         summary = "no preconditions";
-    if (deploy)
-        summary += ctx.approval_ticket_consumed ? " approval=ticket" : " approval=waived_observe_only";
+    summary += approval_label;
     // Set by the attempt hook when it ends the request itself (authority lost after the row).
     bool authority_lost = false;
     const auto result = ctx.deps->guardian_baseline_lifecycle_fn(
@@ -737,7 +760,7 @@ Run run_baseline_lifecycle(const ToolCallContext& ctx, guardian_ops::BaselineLif
     run.result = result;
     run.baseline_id = la.baseline_id;
     const auto closing = deploy ? guardian_ops::baseline_deploy_audit(result, /*with_member_digest=*/true)
-                                : guardian_ops::baseline_delete_audit(result);
+                                : guardian_ops::baseline_delete_audit(result, /*with_member_digest=*/true);
     const bool row_ok = rows.write(closing.result, la.baseline_id, closing.detail);
     if (deploy) {
         // The answer is the Baseline as stored now, carrying the token the deploy itself produced.
@@ -755,9 +778,7 @@ Run run_baseline_lifecycle(const ToolCallContext& ctx, guardian_ops::BaselineLif
     run.phase = Run::Phase::Done;
     const bool generic_ok = ctx.audit(
         "success", "baseline_id=" + la.baseline_id +
-                       (deploy ? (ctx.approval_ticket_consumed ? " approval=ticket"
-                                                               : " approval=waived_observe_only")
-                               : std::string{}));
+                       approval_label);
     run.audited = row_ok && generic_ok;
     return run;
 }
@@ -922,8 +943,8 @@ constexpr ToolRecord kToolRecords[] = {
     {"update_guardian_baseline",
      "Update a Guardian Baseline's name, description and members. At least one of name, "
      "description and member_rule_ids must be given besides baseline_id. This edits the stored "
-     "Baseline only and never changes what agents enforce: a deployed Baseline keeps enforcing the "
-     "snapshot taken at its last deploy until it is deployed again (deploy_guardian_baseline), and "
+     "Baseline only and never changes what agents enforce: a deployed Baseline keeps the "
+     "membership snapshot taken at its last deploy until it is deployed again (deploy_guardian_baseline), and "
      "the answer's redeploy_required says when the live members have drifted from that snapshot. An ABSENT member_rule_ids leaves the members as "
      "they are; a PRESENT one replaces the whole member set (an empty array clears it), so send "
      "the full list you want. An absent name or description is kept. Each member rule id must name "
@@ -1237,7 +1258,7 @@ BaselineGateVerdict evaluate_baseline_lifecycle_gate(std::string_view tool, cons
         v.kind = Verdict::Kind::Waive;
         return v;
     }
-    v.canon_prefix = "baseline=" + la.baseline_id + " members_sha256=" + probe.member_state_sha256 +
+    v.canon_prefix = "baseline=" + la.baseline_id + " member_state_sha256=" + probe.member_state_sha256 +
                      " enforcing=" + std::to_string(probe.enforcing_members) +
                      " observing=" + std::to_string(probe.observing_members) +
                      " dropped_enforcing=" + std::to_string(probe.dropped_unaudited) +

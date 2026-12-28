@@ -484,8 +484,9 @@ constexpr std::array<ToolFamily, 45> kFamilies{{
     {"Discovery", "enumerate permissions, instructions, routes, scope kinds, and plugins",
      kDiscovery},
     {"Guardian",
-     "live Guardian rule/event state, per-device guard status and recovery of the "
-     "policy generation (not the schema catalog -- see Policy & compliance for that)",
+     "live Guardian rule/event state, per-device guard status, Baselines (read, create, update, "
+     "deploy and delete) and recovery of the policy generation (not the schema catalog -- see "
+     "Policy & compliance for that)",
      kGuardian},
     {"Pre-flight & deploy",
      "owner-scoped saved pre-flight runs, the deploy-config go/warn "

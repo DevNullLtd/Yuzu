@@ -1875,7 +1875,7 @@ TEST_CASE(
 }
 
 TEST_CASE(
-    "baseline REST deploy: unknown id is a 404 with a denied row, a malformed id a 400 with no row",
+    "baseline REST deploy: unknown id is a 404 with a denied row, a malformed id a 400 with a denied row naming a fixed placeholder",
     "[guardian][baseline_lifecycle][rest][pg]") {
     Harness h;
     auto missing = h.deploy("0123456789ab");
@@ -1894,7 +1894,14 @@ TEST_CASE(
         CHECK(r.status == 400);
         CHECK(message_of(r.body) == "baseline_id must be 12 lowercase hex characters");
     }
-    CHECK(h.audit.empty());
+    // One denied row per refusal; the path bytes never reach it, a fixed placeholder does.
+    REQUIRE(h.audit.size() == 4);
+    for (const auto& a : h.audit) {
+        CHECK(a.action == kDeployAction);
+        CHECK(a.result == "denied");
+        CHECK(a.target_id == "invalid-id");
+        CHECK(a.detail == "baseline_id malformed");
+    }
     CHECK(h.push_calls == 0);
 }
 
@@ -2197,7 +2204,7 @@ TEST_CASE(
     CHECK(rows[0].result == "attempted");
     CHECK(rows[0].detail == "ack_empty_rule_set=true");
     CHECK(rows[1].result == "success");
-    CHECK(rows[1].detail == "B (was deployed; reconciled agents=4)");
+    CHECK(rows[1].detail.starts_with("B (was deployed; reconciled agents=4) members=1 members_sha256="));
 }
 
 TEST_CASE(
@@ -2217,8 +2224,9 @@ TEST_CASE(
     CHECK(none.body["data"]["fan_out"] == "not_dispatched");
     CHECK(none.body["data"]["agents"].is_null());
     CHECK(h.audit.back().result == "success");
-    CHECK(h.audit.back().detail ==
-          "A (was deployed; push not wired or failed; fleet not re-converged)");
+    CHECK(h.audit.back().detail.starts_with(
+        "A (was deployed; push not wired or failed; fleet not re-converged) members=1 "
+        "members_sha256="));
 
     h.audit.clear();
     h.push_return = -2;
@@ -2336,7 +2344,7 @@ TEST_CASE("baseline REST deploy and delete: with no If-Match a change after the 
 }
 
 TEST_CASE(
-    "baseline REST delete: unknown id is a 404 with a denied row, a malformed id a 400 with no row",
+    "baseline REST delete: unknown id is a 404 with a denied row, a malformed id a 400 with a denied row naming a fixed placeholder",
     "[guardian][baseline_lifecycle][rest][pg]") {
     Harness h;
     auto missing = h.del("0123456789ab");
@@ -2349,7 +2357,13 @@ TEST_CASE(
         INFO(bad);
         CHECK(h.del(bad).status == 400);
     }
-    CHECK(h.audit.empty());
+    REQUIRE(h.audit.size() == 3);
+    for (const auto& a : h.audit) {
+        CHECK(a.action == kDeleteAction);
+        CHECK(a.result == "denied");
+        CHECK(a.target_id == "invalid-id");
+        CHECK(a.detail == "baseline_id malformed");
+    }
 }
 
 TEST_CASE("baseline REST delete: an attempted row that cannot be stored changes nothing; a lost "
@@ -2445,7 +2459,7 @@ TEST_CASE("baseline REST lifecycle: a service-scoped session is refused with a d
     CHECK(h.audit[0].target_id == id);
     CHECK(h.audit[1].action == kDeleteAction);
     CHECK(h.audit[2].action == kDeployAction);
-    CHECK(h.audit[2].target_id.empty()); // a malformed id never reaches an audit row
+    CHECK(h.audit[2].target_id.empty()); // a refusal before the id is judged carries no target
     CHECK(h.perm_calls.empty());
     CHECK(h.baselines->get_baseline(id)->lifecycle == "draft");
 }

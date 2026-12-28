@@ -194,6 +194,16 @@ FleetConvergence converge_fleet(const BaselineOpsDeps& d, const std::string& bas
         spdlog::error("Baseline {}: the fleet push failed after the write",
                       ::yuzu::log_key_token(baseline_id));
     }
+    // -1 is the same answer for a push that was never wired and one that did not run, so the log
+    // line is the only place an operator tells them apart.
+    if (!d.push_fn)
+        spdlog::warn("Baseline {}: no fleet push is wired; connected agents are not told until the "
+                     "next reconcile",
+                     ::yuzu::log_key_token(baseline_id));
+    else if (out.push_result == -1)
+        spdlog::warn("Baseline {}: the fleet push did not run (it is not wired in the server or it "
+                     "failed); connected agents are not told until the next reconcile",
+                     ::yuzu::log_key_token(baseline_id));
     return out;
 }
 
@@ -224,6 +234,24 @@ std::optional<std::string> rule_content_sha256(const GuaranteedStateRuleRow& row
         joined += *field;
     }
     return sha256_hex(joined);
+}
+
+// The digest every closing row and ticket-free answer shows for a member id list: SHA-256 over the
+// sorted distinct ids joined by a line feed. nullopt when the digest provider fails.
+std::optional<std::string> member_ids_sha256(const std::vector<std::string>& ids) {
+    std::string joined;
+    for (const auto& id : distinct_sorted(ids)) {
+        if (!joined.empty())
+            joined += '\n';
+        joined += id;
+    }
+    return sha256_hex(joined);
+}
+
+// One digest-line field with its byte length in front, so no two different field splits of a line
+// digest alike whatever bytes an id or a mode holds.
+std::string length_prefixed(std::string_view field) {
+    return std::to_string(field.size()) + ":" + std::string(field);
 }
 
 // The ONE computation of what a deploy would enforce and whether it needs an approval: resolve each
@@ -300,7 +328,7 @@ build_deploy_probe(const BaselineOpsDeps& d, const Baseline& b,
         const auto it = by_id.find(id);
         if (it == by_id.end()) {
             // A member that names no Guard: its state is unknown, so it is never observe-only.
-            add_line(id + "\t?\t?");
+            add_line(length_prefixed(id) + "\t?\t?");
             ++p.enforcing_members;
             p.observe_only = false;
             continue;
@@ -309,8 +337,9 @@ build_deploy_probe(const BaselineOpsDeps& d, const Baseline& b,
         const auto content = rule_content_sha256(row);
         if (!content)
             content_digest_failed = true;
-        add_line(id + (row.enabled ? "\t1\t" : "\t0\t") + row.enforcement_mode + "\tv" +
-                 std::to_string(row.version) + "\t" + content.value_or(std::string{}));
+        add_line(length_prefixed(id) + (row.enabled ? "\t1\t" : "\t0\t") +
+                 length_prefixed(row.enforcement_mode) + "\tv" + std::to_string(row.version) +
+                 "\t" + content.value_or(std::string{}));
         if (row.enforcement_mode == "audit") {
             ++p.observing_members;
         } else {
@@ -325,13 +354,14 @@ build_deploy_probe(const BaselineOpsDeps& d, const Baseline& b,
     for (const auto& id : dropped) {
         const auto it = by_id.find(id);
         if (it == by_id.end()) {
-            add_line("dropped\t" + id + "\t?\t?");
+            add_line("dropped\t" + length_prefixed(id) + "\t?\t?");
             ++p.dropped_unaudited;
             p.observe_only = false;
             continue;
         }
         const auto& row = *it->second;
-        add_line("dropped\t" + id + (row.enabled ? "\t1\t" : "\t0\t") + row.enforcement_mode);
+        add_line("dropped\t" + length_prefixed(id) + (row.enabled ? "\t1\t" : "\t0\t") +
+                 length_prefixed(row.enforcement_mode));
         if (row.enforcement_mode != "audit") {
             ++p.dropped_unaudited;
             p.observe_only = false;
@@ -590,17 +620,8 @@ BaselineOpResult deploy_baseline(const BaselineOpsDeps& d, const std::string& ba
     fill_from_probe(r, *probe);
     r.updated_at = written_at;
     // The member ids the snapshot stored, digested as a create's and an update's are.
-    {
-        auto distinct = distinct_sorted(*members);
-        std::string joined;
-        for (const auto& id : distinct) {
-            if (!joined.empty())
-                joined += '\n';
-            joined += id;
-        }
-        if (auto digest = sha256_hex(joined))
-            r.members_sha256 = std::move(*digest);
-    }
+    if (auto digest = member_ids_sha256(*members))
+        r.members_sha256 = std::move(*digest);
     // A deploy changes the desired guard set without mutating a rule, so the policy generation
     // is bumped here; otherwise the heartbeat reconcile would never see the change.
     const auto fleet = converge_fleet(d, baseline_id);
@@ -633,6 +654,16 @@ BaselineOpResult delete_baseline(const BaselineOpsDeps& d, const std::string& ba
     r.baseline_id = baseline_id;
     r.name = b->name;
     r.was_deployed = b->lifecycle == kBaselineDeployed;
+    // The membership snapshot that was withdrawn: its count and digest are the evidence of what
+    // the delete stopped delivering. A snapshot that cannot be read leaves both unset (the
+    // closing row says so), and a draft has none.
+    if (r.was_deployed &&
+        baseline_snapshot_state(b->lifecycle, b->deployed_snapshot) == kBaselineSnapshotOk) {
+        const auto snapshot_members = baseline_parse_deployed_snapshot(b->deployed_snapshot);
+        r.member_count = distinct_sorted(snapshot_members).size();
+        if (auto digest = member_ids_sha256(snapshot_members))
+            r.members_sha256 = std::move(*digest);
+    }
     // A deployed Baseline's Guards are torn down where no other deployed Baseline still delivers
     // them, so the fleet is converged; a draft changes nothing the fleet enforces.
     if (r.was_deployed) {
@@ -1005,8 +1036,8 @@ std::string baseline_lifecycle_request_summary(const BaselineLifecycleInput& in)
 }
 
 BaselineLifecycleAudit baseline_deploy_audit(const BaselineOpResult& r, bool with_member_digest) {
-    // -2 is "a store read degraded": the Baseline IS persisted and the generation bumped, so the
-    // reconcile converges once the store heals, but the row must not claim a completed fan-out.
+    // -2 is "a store read degraded": the Baseline IS persisted and the row must not claim a
+    // completed fan-out.
     const int pushed = r.push_result;
     const bool degraded = pushed == -2;
     const std::string deploy = pushed >= 0 ? ("agents=" + std::to_string(pushed))
@@ -1014,26 +1045,39 @@ BaselineLifecycleAudit baseline_deploy_audit(const BaselineOpResult& r, bool wit
                                            : "push not wired/failed";
     BaselineLifecycleAudit a;
     a.result = degraded || r.generation_bump_failed ? "degraded" : "success";
-    a.detail = r.name + " deployed fleet-wide (" + deploy +
+    a.detail = audit_token(r.name) + " deployed fleet-wide (" + deploy +
                ", members=" + std::to_string(r.member_count) + ")";
     if (with_member_digest && !r.members_sha256.empty())
         a.detail += " members_sha256=" + r.members_sha256;
+    // A redeploy names how many previous members it drops, so a reader of the row sees a deploy
+    // that stopped delivering Guards.
+    if (with_member_digest && r.was_deployed)
+        a.detail += " dropped=" + std::to_string(r.dropped_members);
     if (r.generation_bump_failed)
         a.detail += " generation_bump=failed";
     return a;
 }
 
-BaselineLifecycleAudit baseline_delete_audit(const BaselineOpResult& r) {
+BaselineLifecycleAudit baseline_delete_audit(const BaselineOpResult& r, bool with_member_digest) {
     const int pushed = r.push_result;
     const bool degraded = r.was_deployed && pushed == -2;
     const bool not_pushed = r.was_deployed && pushed == -1;
     BaselineLifecycleAudit a;
     a.result = degraded || r.generation_bump_failed ? "degraded" : "success";
-    a.detail = r.name + (!r.was_deployed ? " (draft)"
+    a.detail = audit_token(r.name) + (!r.was_deployed ? " (draft)"
                          : degraded      ? " (was deployed; a store read degraded - fan-out deferred to reconcile)"
                          : not_pushed    ? " (was deployed; push not wired or failed; fleet not re-converged)"
                                          : " (was deployed; reconciled agents=" +
                                                std::to_string(pushed) + ")");
+    // The snapshot the delete withdrew: its member count and digest, or the fixed word when the
+    // snapshot could not be read. A draft has no snapshot and adds nothing.
+    if (with_member_digest && r.was_deployed) {
+        if (r.members_sha256.empty())
+            a.detail += " members_sha256=unavailable";
+        else
+            a.detail += " members=" + std::to_string(r.member_count) +
+                        " members_sha256=" + r.members_sha256;
+    }
     if (r.generation_bump_failed)
         a.detail += " generation_bump=failed";
     return a;

@@ -280,19 +280,25 @@ std::string baseline_lifecycle_request_summary(const BaselineLifecycleInput& inp
 /// `<name> (was deployed; ...)`), so one audit query reads every surface. `result` is "degraded"
 /// when the fan-out was deferred to the reconcile (push result -2), else "success". With
 /// `with_member_digest` a deploy's detail ends ` members_sha256=<hex>` when the operation produced
-/// one.
+/// one, then ` dropped=<n>` for a redeploy (the previous members it drops); a delete of a deployed
+/// Baseline adds ` members=<n> members_sha256=<hex>` of the snapshot it withdrew, or
+/// ` members_sha256=unavailable` when that snapshot could not be read. The Baseline name in a
+/// detail is passed through `audit_token`.
 struct BaselineLifecycleAudit {
     std::string result;
     std::string detail;
 };
 BaselineLifecycleAudit baseline_deploy_audit(const BaselineOpResult& result,
                                              bool with_member_digest = false);
-BaselineLifecycleAudit baseline_delete_audit(const BaselineOpResult& result);
+BaselineLifecycleAudit baseline_delete_audit(const BaselineOpResult& result,
+                                             bool with_member_digest = false);
 
 /// How a twin reports what became of the fleet push after a deploy or a delete. `token` is one of
-/// `dispatched` (agents = the count), `not_dispatched` (no push was wired or it failed; agents
-/// absent), `deferred` (a store read degraded, the reconcile converges; agents absent) and, for
-/// the delete of a draft, `not_applicable` (nothing to converge; agents absent).
+/// `dispatched` (agents = the count), `not_dispatched` (no push was wired, it failed, or the
+/// policy generation was not raised; agents absent), `deferred` (a store read degraded; agents
+/// absent) and, for the delete of a draft, `not_applicable` (nothing to converge; agents absent).
+/// For `not_dispatched` and `deferred` an agent that was offline converges only once the policy
+/// generation was raised.
 struct BaselineFanOut {
     std::string_view token;
     std::optional<int> agents;
