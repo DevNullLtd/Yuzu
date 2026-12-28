@@ -405,6 +405,16 @@ struct Twin {
         return json::parse(post_ticketed(tool, arguments)->body);
     }
 
+    /// One raw call with no ticket handling: the lifecycle tests assert on the first answer
+    /// (approval_required, a refusal) and drive approval themselves.
+    json call_once(const std::string& tool, const json& arguments = json::object()) {
+        json params = {{"name", tool}, {"arguments", arguments}};
+        auto res = post(json{{"jsonrpc", "2.0"}, {"method", "tools/call"}, {"id", 7}, {"params", params}}
+                            .dump());
+        REQUIRE(res);
+        return json::parse(res->body);
+    }
+
     json tool_listing(const std::string& tool) {
         auto res = post(R"({"jsonrpc":"2.0","method":"tools/list","id":1})");
         REQUIRE(res);
@@ -1627,7 +1637,7 @@ constexpr const char* kEmptySha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e464
 
 /// The first call of a ticketed tool: its approval id, or "" when no ticket was minted.
 std::string mint_ticket(Twin& t, const char* tool, const json& args) {
-    const json first = t.call(tool, args);
+    const json first = t.call_once(tool, args);
     if (!first.contains("error") || first["error"]["code"] != mcp::kApprovalRequired)
         return {};
     return first["error"]["data"]["approval_id"].get<std::string>();
@@ -1702,7 +1712,7 @@ TEST_CASE("deploy_guardian_baseline: every member in audit mode needs no ticket;
     const auto id = t.seed_baseline("Core", {"g2", "g1"});
     const auto token = t.baselines->get_baseline(id)->updated_at;
 
-    const json r = t.call("deploy_guardian_baseline", deploy_args(id, {{"if_match", std::to_string(token)}}));
+    const json r = t.call_once("deploy_guardian_baseline", deploy_args(id, {{"if_match", std::to_string(token)}}));
     REQUIRE_FALSE(r.contains("error"));
     const json& sc = r["result"]["structuredContent"];
     CHECK(schema_violation(t.output_schema("deploy_guardian_baseline"), sc) == "");
@@ -1749,7 +1759,7 @@ TEST_CASE("deploy_guardian_baseline: an empty rule set needs the acknowledgement
           "[mcp][guardian_baseline_mcp][baseline_lifecycle]") {
     Twin t;
     const auto id = t.seed_baseline("Empty");
-    const json refused = t.call("deploy_guardian_baseline", deploy_args(id));
+    const json refused = t.call_once("deploy_guardian_baseline", deploy_args(id));
     check_a4_refusal(refused, "no enabled Guard an agent can arm");
     CHECK(refused["error"]["data"]["remediation"].get<std::string>().find(
               "acknowledge_empty_rule_set") != std::string::npos);
@@ -1763,7 +1773,7 @@ TEST_CASE("deploy_guardian_baseline: an empty rule set needs the acknowledgement
 
     // The same call with the acknowledgement deploys it (vacuously observe-only: no ticket).
     t.clear_audit();
-    const json ok = t.call("deploy_guardian_baseline", deploy_args(id, {{"acknowledge_empty_rule_set", true}}));
+    const json ok = t.call_once("deploy_guardian_baseline", deploy_args(id, {{"acknowledge_empty_rule_set", true}}));
     REQUIRE_FALSE(ok.contains("error"));
     CHECK(ok["result"]["structuredContent"]["deploy"]["member_count"] == 0);
     CHECK(t.baselines->get_baseline(id)->lifecycle == "deployed");
@@ -1779,7 +1789,7 @@ TEST_CASE("deploy_guardian_baseline: a member that enforces needs a ticket bound
     t.seed_armable_guard("g2", "audit");
     const auto id = t.seed_baseline("Core", {"g1", "g2"});
 
-    const json first = t.call("deploy_guardian_baseline", deploy_args(id));
+    const json first = t.call_once("deploy_guardian_baseline", deploy_args(id));
     REQUIRE(first.contains("error"));
     CHECK(first["error"]["code"] == mcp::kApprovalRequired);
     const std::string approval_id = first["error"]["data"]["approval_id"];
@@ -1807,7 +1817,7 @@ TEST_CASE("deploy_guardian_baseline: a member that enforces needs a ticket bound
     REQUIRE((*t.approvals)->approve(approval_id, "reviewer-bob", "ok"));
     const std::string approved_token = t.token_of(id);
     t.clear_audit();
-    const json ok = t.call("deploy_guardian_baseline", deploy_args(id, {{"approval_id", approval_id}}));
+    const json ok = t.call_once("deploy_guardian_baseline", deploy_args(id, {{"approval_id", approval_id}}));
     REQUIRE_FALSE(ok.contains("error"));
     CHECK(schema_violation(t.output_schema("deploy_guardian_baseline"), ok["result"]["structuredContent"]) == "");
     CHECK(t.baselines->get_baseline(id)->lifecycle == "deployed");
@@ -1818,7 +1828,7 @@ TEST_CASE("deploy_guardian_baseline: a member that enforces needs a ticket bound
 
     // The ticket is spent: the same call again is refused and deploys nothing more.
     t.pushes.clear();
-    const json again = t.call("deploy_guardian_baseline", deploy_args(id, {{"approval_id", approval_id}}));
+    const json again = t.call_once("deploy_guardian_baseline", deploy_args(id, {{"approval_id", approval_id}}));
     REQUIRE(again.contains("error"));
     CHECK(again["error"]["code"] == mcp::kPermissionDenied);
     CHECK(again["error"]["message"] == "approval already used (one-time ticket)");
@@ -1835,7 +1845,7 @@ TEST_CASE("deploy_guardian_baseline: a pending ticket and a rejected ticket neve
 
     // Pending: the call is handed the same ticket back and nothing is deployed.
     const json pending =
-        t.call("deploy_guardian_baseline", deploy_args(id, {{"approval_id", approval_id}}));
+        t.call_once("deploy_guardian_baseline", deploy_args(id, {{"approval_id", approval_id}}));
     REQUIRE(pending.contains("error"));
     CHECK(pending["error"]["code"] == mcp::kApprovalRequired);
     CHECK(pending["error"]["data"]["approval_id"] == approval_id);
@@ -1850,7 +1860,7 @@ TEST_CASE("deploy_guardian_baseline: a pending ticket and a rejected ticket neve
     // the ticket is not consumed.
     REQUIRE((*t.approvals)->reject(approval_id, "reviewer-bob", "no"));
     const json rejected =
-        t.call("deploy_guardian_baseline", deploy_args(id, {{"approval_id", approval_id}}));
+        t.call_once("deploy_guardian_baseline", deploy_args(id, {{"approval_id", approval_id}}));
     REQUIRE(rejected.contains("error"));
     CHECK(rejected["error"]["code"] == mcp::kPermissionDenied);
     CHECK(rejected["error"]["message"] == "approval was rejected");
@@ -1874,7 +1884,7 @@ TEST_CASE("deploy_guardian_baseline: a member state that changed after the appro
     // A member moves from audit to enforce after the approval: the digest the gate reads differs.
     t.set_mode("g2", "enforce");
     t.clear_audit();
-    const json r = t.call("deploy_guardian_baseline", deploy_args(id, {{"approval_id", approval_id}}));
+    const json r = t.call_once("deploy_guardian_baseline", deploy_args(id, {{"approval_id", approval_id}}));
     REQUIRE(r.contains("error"));
     CHECK(r["error"]["code"] == mcp::kPermissionDenied);
     CHECK(r["error"]["message"].get<std::string>().find("does not match") != std::string::npos);
@@ -1886,7 +1896,7 @@ TEST_CASE("deploy_guardian_baseline: a member state that changed after the appro
     // A different if_match is a different subject too: the ticket is for the arguments it saw.
     t.set_mode("g2", "audit");
     const auto token = t.baselines->get_baseline(id)->updated_at;
-    const json other = t.call(
+    const json other = t.call_once(
         "deploy_guardian_baseline", deploy_args(id, {{"approval_id", approval_id}, {"if_match", std::to_string(token)}}));
     REQUIRE(other.contains("error"));
     CHECK(other["error"]["code"] == mcp::kPermissionDenied);
@@ -1914,7 +1924,7 @@ TEST_CASE("deploy_guardian_baseline: a member Guard edited after the approval no
         REQUIRE(t.guards->update_rule(row));
     }
     t.clear_audit();
-    const json r = t.call("deploy_guardian_baseline", deploy_args(id, {{"approval_id", approval_id}}));
+    const json r = t.call_once("deploy_guardian_baseline", deploy_args(id, {{"approval_id", approval_id}}));
     REQUIRE(r.contains("error"));
     CHECK(r["error"]["code"] == mcp::kPermissionDenied);
     CHECK(r["error"]["message"].get<std::string>().find("does not match") != std::string::npos);
@@ -1940,7 +1950,7 @@ TEST_CASE("deploy_guardian_baseline: an unrelated Guard edit leaves an approval 
     REQUIRE((*t.approvals)->approve(approval_id, "reviewer-bob", "ok"));
     t.set_mode("other", "enforce");
     t.clear_audit();
-    const json ok = t.call("deploy_guardian_baseline", deploy_args(id, {{"approval_id", approval_id}}));
+    const json ok = t.call_once("deploy_guardian_baseline", deploy_args(id, {{"approval_id", approval_id}}));
     REQUIRE_FALSE(ok.contains("error"));
     CHECK(t.baselines->get_baseline(id)->lifecycle == "deployed");
 }
@@ -1960,7 +1970,7 @@ TEST_CASE("deploy_guardian_baseline: members that change between the gate and th
         // After the gate read and consumed the ticket, a member's mode changes.
         t.before_lifecycle = [&t] { t.set_mode("g1", "audit"); };
         t.clear_audit();
-        const json r = t.call("deploy_guardian_baseline", deploy_args(id, {{"approval_id", approval_id}}));
+        const json r = t.call_once("deploy_guardian_baseline", deploy_args(id, {{"approval_id", approval_id}}));
         check_a4_refusal(r, "changed after the approval");
         CHECK(t.baselines->get_baseline(id)->lifecycle == "draft");
         CHECK(t.pushes.empty());
@@ -1975,7 +1985,7 @@ TEST_CASE("deploy_guardian_baseline: members that change between the gate and th
         t.seed_armable_guard("g1", "audit");
         const auto id = t.seed_baseline("Core", {"g1"});
         t.before_lifecycle = [&t] { t.set_mode("g1", "enforce"); };
-        const json r = t.call("deploy_guardian_baseline", deploy_args(id));
+        const json r = t.call_once("deploy_guardian_baseline", deploy_args(id));
         check_a4_refusal(r, "needs an approval");
         CHECK(t.baselines->get_baseline(id)->lifecycle == "draft");
         CHECK(t.pushes.empty());
@@ -2008,7 +2018,7 @@ TEST_CASE("deploy_guardian_baseline: the waiver needs every member, enabled or n
         const auto id = t.seed_baseline("Core", {"a1", "a2"});
         t.deploy_directly(id);
         REQUIRE(t.baselines->set_members(id, {"a1"}).has_value());
-        const json r = t.call("deploy_guardian_baseline", deploy_args(id));
+        const json r = t.call_once("deploy_guardian_baseline", deploy_args(id));
         REQUIRE_FALSE(r.contains("error"));
         CHECK(r["result"]["structuredContent"]["deploy"]["was_deployed"] == true);
         CHECK(t.baselines->get_baseline(id)->deployed_snapshot == R"(["a1"])");
@@ -2021,7 +2031,7 @@ TEST_CASE("deploy_guardian_baseline: the waiver needs every member, enabled or n
         t.deploy_directly(id);
         REQUIRE(t.baselines->set_members(id, {"a1"}).has_value());
         t.before_lifecycle = [&t] { t.set_mode("a2", "enforce"); };
-        const json r = t.call("deploy_guardian_baseline", deploy_args(id));
+        const json r = t.call_once("deploy_guardian_baseline", deploy_args(id));
         check_a4_refusal(r, "needs an approval");
         CHECK(t.baselines->get_baseline(id)->deployed_snapshot == R"(["a1","a2"])");
         CHECK(t.pushes.empty());
@@ -2051,10 +2061,10 @@ TEST_CASE("deploy_guardian_baseline: the waiver needs every member, enabled or n
         Twin t;
         t.seed_armable_guard("a1", "audit");
         const auto empty = t.seed_baseline("Empty");
-        const json e = t.call("deploy_guardian_baseline", deploy_args(empty, {{"acknowledge_empty_rule_set", true}}));
+        const json e = t.call_once("deploy_guardian_baseline", deploy_args(empty, {{"acknowledge_empty_rule_set", true}}));
         REQUIRE_FALSE(e.contains("error"));
         const auto one = t.seed_baseline("One", {"a1"});
-        REQUIRE_FALSE(t.call("deploy_guardian_baseline", deploy_args(one)).contains("error"));
+        REQUIRE_FALSE(t.call_once("deploy_guardian_baseline", deploy_args(one)).contains("error"));
     }
 }
 
@@ -2067,20 +2077,20 @@ TEST_CASE("deploy_guardian_baseline: a stale if_match, an unknown Baseline and a
     const auto token = t.baselines->get_baseline(id)->updated_at;
 
     SECTION("stale if_match") {
-        const json r = t.call("deploy_guardian_baseline", deploy_args(id, {{"if_match", std::to_string(token - 1)}}));
+        const json r = t.call_once("deploy_guardian_baseline", deploy_args(id, {{"if_match", std::to_string(token - 1)}}));
         check_a4_refusal(r, "changed since it was read");
         REQUIRE(t.domain.size() == 1);
         CHECK(t.domain[0].result == "denied");
         CHECK(t.domain[0].detail == "precondition failed");
     }
     SECTION("no such Baseline") {
-        const json r = t.call("deploy_guardian_baseline", deploy_args("000000000000"));
+        const json r = t.call_once("deploy_guardian_baseline", deploy_args("000000000000"));
         check_a4_refusal(r, "baseline not found");
         REQUIRE(t.domain.size() == 1);
         CHECK(t.domain[0].line() == std::string(kDeployAction) + "|denied|GuaranteedState|000000000000");
     }
     SECTION("malformed if_match") {
-        const json r = t.call("deploy_guardian_baseline", deploy_args(id, {{"if_match", "not-a-number"}}));
+        const json r = t.call_once("deploy_guardian_baseline", deploy_args(id, {{"if_match", "not-a-number"}}));
         REQUIRE(r.contains("error"));
         CHECK(r["error"]["code"] == mcp::kInvalidParams);
         REQUIRE(t.domain.size() == 1);
@@ -2108,7 +2118,7 @@ TEST_CASE("deploy_guardian_baseline: a ticketed call whose ticket was approved f
     REQUIRE(t.baselines->set_members(id, {"g1"}).has_value());
     json recall = args;
     recall["approval_id"] = approval_id;
-    const json r = t.call("deploy_guardian_baseline", recall);
+    const json r = t.call_once("deploy_guardian_baseline", recall);
     check_a4_refusal(r, "changed since it was read");
     CHECK(t.ticket_of(approval_id)->consumed_at == 0);
     CHECK(t.lifecycle_calls == 0);
@@ -2143,7 +2153,7 @@ TEST_CASE("deploy_guardian_baseline and delete_guardian_baseline: the loud permi
             Twin t;
             const auto id = t.seed_baseline("Core");
             t.tier = "operator";
-            const json r = t.call(tool.name, {{"baseline_id", id}});
+            const json r = t.call_once(tool.name, {{"baseline_id", id}});
             REQUIRE(r.contains("error"));
             CHECK(r["error"]["code"] == mcp::kTierDenied);
             CHECK(t.precheck_calls == 0);
@@ -2153,7 +2163,7 @@ TEST_CASE("deploy_guardian_baseline and delete_guardian_baseline: the loud permi
             Twin t;
             const auto id = t.seed_baseline("Core");
             t.tier = "readonly";
-            const json r = t.call(tool.name, {{"baseline_id", id}});
+            const json r = t.call_once(tool.name, {{"baseline_id", id}});
             REQUIRE(r.contains("error"));
             CHECK(r["error"]["code"] == mcp::kTierDenied);
             CHECK(t.precheck_calls == 0);
@@ -2162,7 +2172,7 @@ TEST_CASE("deploy_guardian_baseline and delete_guardian_baseline: the loud permi
             Twin t;
             const auto id = t.seed_baseline("Core");
             t.scope_service = "ci-service";
-            const json r = t.call(tool.name, {{"baseline_id", id}});
+            const json r = t.call_once(tool.name, {{"baseline_id", id}});
             REQUIRE(r.contains("error"));
             CHECK(r["error"]["code"] == mcp::kPermissionDenied);
             CHECK(t.precheck_calls == 0);
@@ -2183,7 +2193,7 @@ TEST_CASE("deploy_guardian_baseline and delete_guardian_baseline: the loud permi
                 args["approval_id"] = approval_id;
             }
             t.scope_service_in_session_fn = "ci-service";
-            const json r = t.call(tool.name, args);
+            const json r = t.call_once(tool.name, args);
             REQUIRE(r.contains("error"));
             CHECK(r["error"]["code"] == mcp::kPermissionDenied);
             CHECK(r["error"]["message"] ==
@@ -2204,7 +2214,7 @@ TEST_CASE("deploy_guardian_baseline: a no-op redeploy of an enforcing Baseline n
     const std::string first = mint_ticket(t, "deploy_guardian_baseline", deploy_args(id));
     REQUIRE_FALSE(first.empty());
     REQUIRE((*t.approvals)->approve(first, "reviewer-bob", "ok"));
-    const json deployed = t.call("deploy_guardian_baseline", deploy_args(id, {{"approval_id", first}}));
+    const json deployed = t.call_once("deploy_guardian_baseline", deploy_args(id, {{"approval_id", first}}));
     REQUIRE_FALSE(deployed.contains("error"));
     CHECK(t.ticket_of(first)->consumed_at != 0);
     CHECK(t.pushes.size() == 1);
@@ -2244,7 +2254,7 @@ TEST_CASE("delete_guardian_baseline: a ticket for another tool, another Baseline
     // Pending: the call is handed the same ticket back and nothing is deleted.
     json with_a = args_a;
     with_a["approval_id"] = delete_a;
-    const json pending = t.call("delete_guardian_baseline", with_a);
+    const json pending = t.call_once("delete_guardian_baseline", with_a);
     REQUIRE(pending.contains("error"));
     CHECK(pending["error"]["code"] == mcp::kApprovalRequired);
     CHECK(t.baselines->get_baseline(a).has_value());
@@ -2255,7 +2265,7 @@ TEST_CASE("delete_guardian_baseline: a ticket for another tool, another Baseline
     with_b["approval_id"] = delete_a;
     {
         INFO("another Baseline");
-        expect_mismatch(t.call("delete_guardian_baseline", with_b));
+        expect_mismatch(t.call_once("delete_guardian_baseline", with_b));
     }
     {
         // A deploy of an enforcing Baseline needs a ticket; a delete ticket is not one.
@@ -2263,7 +2273,7 @@ TEST_CASE("delete_guardian_baseline: a ticket for another tool, another Baseline
         t.seed_armable_guard("g2", "enforce");
         const auto enforcing = t.seed_baseline("E", {"g2"});
         json deploy_with_delete_ticket = {{"baseline_id", enforcing}, {"approval_id", delete_a}};
-        expect_mismatch(t.call("deploy_guardian_baseline", deploy_with_delete_ticket));
+        expect_mismatch(t.call_once("deploy_guardian_baseline", deploy_with_delete_ticket));
         CHECK(t.baselines->get_baseline(enforcing)->lifecycle == "draft");
     }
     {
@@ -2271,7 +2281,7 @@ TEST_CASE("delete_guardian_baseline: a ticket for another tool, another Baseline
         INFO("another caller");
         t.username = "mallory";
         // The answer is the generic one-time-ticket refusal, which does not say whose ticket it is.
-        expect_mismatch(t.call("delete_guardian_baseline", with_a),
+        expect_mismatch(t.call_once("delete_guardian_baseline", with_a),
                         "approval already used (one-time ticket)");
         t.username = "tester";
     }
@@ -2282,7 +2292,7 @@ TEST_CASE("delete_guardian_baseline: a ticket for another tool, another Baseline
     REQUIRE((*t.approvals)->reject(delete_b, "reviewer-bob", "no"));
     json with_rejected = args_b;
     with_rejected["approval_id"] = delete_b;
-    const json rejected = t.call("delete_guardian_baseline", with_rejected);
+    const json rejected = t.call_once("delete_guardian_baseline", with_rejected);
     REQUIRE(rejected.contains("error"));
     CHECK(rejected["error"]["code"] == mcp::kPermissionDenied);
     CHECK(rejected["error"]["message"] == "approval was rejected");
@@ -2292,7 +2302,7 @@ TEST_CASE("delete_guardian_baseline: a ticket for another tool, another Baseline
     // The one matching approved ticket deletes, once. (An expired ticket's refusal is the generic
     // C8 recall test "MCP recall: an approved ticket past its 7-day lifetime is refused as
     // expired" in test_mcp_server.cpp; the gate is shared.)
-    const json ok = t.call("delete_guardian_baseline", with_a);
+    const json ok = t.call_once("delete_guardian_baseline", with_a);
     REQUIRE_FALSE(ok.contains("error"));
     CHECK_FALSE(t.baselines->get_baseline(a).has_value());
     CHECK(t.ticket_of(delete_a)->consumed_at != 0);
@@ -2307,7 +2317,7 @@ TEST_CASE("delete_guardian_baseline: a ticketed call writes the approval id in i
     REQUIRE((*t.approvals)->approve(approval_id, "reviewer-bob", "ok"));
     const std::string approved_token = t.token_of(id);
     t.clear_audit();
-    const json ok = t.call("delete_guardian_baseline", deploy_args(id, {{"approval_id", approval_id}}));
+    const json ok = t.call_once("delete_guardian_baseline", deploy_args(id, {{"approval_id", approval_id}}));
     REQUIRE_FALSE(ok.contains("error"));
     REQUIRE(t.domain.size() == 2);
     CHECK(t.domain[0].detail == "if_match=" + approved_token + " approval=" + approval_id);
@@ -2389,7 +2399,7 @@ TEST_CASE("deploy_guardian_baseline: an attempted row the audit store refuses ch
     t.seed_armable_guard("g1", "audit");
     const auto id = t.seed_baseline("Core", {"g1"});
     t.domain_fail_result = "attempted";
-    const json r = t.call("deploy_guardian_baseline", deploy_args(id));
+    const json r = t.call_once("deploy_guardian_baseline", deploy_args(id));
     check_retryable(r, "audit log could not record the attempt");
     CHECK(t.baselines->get_baseline(id)->lifecycle == "draft");
     CHECK(t.pushes.empty());
@@ -2404,7 +2414,7 @@ TEST_CASE("deploy_guardian_baseline: a closing row that cannot be stored leaves 
     t.seed_armable_guard("g1", "audit");
     const auto id = t.seed_baseline("Core", {"g1"});
     t.domain_fail_result = "success";
-    const json r = t.call("deploy_guardian_baseline", deploy_args(id));
+    const json r = t.call_once("deploy_guardian_baseline", deploy_args(id));
     REQUIRE_FALSE(r.contains("error"));
     const json& sc = r["result"]["structuredContent"];
     CHECK(sc["audit_persisted"] == false);
@@ -2422,7 +2432,7 @@ TEST_CASE("deploy_guardian_baseline: a push that did not run is still a deploy a
         t.seed_armable_guard("g1", "audit");
         const auto id = t.seed_baseline("Core", {"g1"});
         t.push_result = push_result;
-        const json r = t.call("deploy_guardian_baseline", deploy_args(id));
+        const json r = t.call_once("deploy_guardian_baseline", deploy_args(id));
         REQUIRE_FALSE(r.contains("error"));
         const json& sc = r["result"]["structuredContent"];
         CHECK(sc["deploy"]["fan_out"] == token);
@@ -2439,7 +2449,7 @@ TEST_CASE("deploy_guardian_baseline: a generation that could not be raised is vi
     t.seed_armable_guard("g1", "audit");
     const auto id = t.seed_baseline("Core", {"g1"});
     t.remove_generation_row();
-    const json r = t.call("deploy_guardian_baseline", deploy_args(id));
+    const json r = t.call_once("deploy_guardian_baseline", deploy_args(id));
     REQUIRE_FALSE(r.contains("error"));
     const json& sc = r["result"]["structuredContent"];
     CHECK(schema_violation(t.output_schema("deploy_guardian_baseline"), sc) == "");
@@ -2459,7 +2469,7 @@ TEST_CASE("deploy_guardian_baseline: a read-back that fails after the deploy say
     t.seed_armable_guard("g1", "audit");
     const auto id = t.seed_baseline("Core", {"g1"});
     t.read_fails = true;
-    const json r = t.call("deploy_guardian_baseline", deploy_args(id));
+    const json r = t.call_once("deploy_guardian_baseline", deploy_args(id));
     check_internal_no_retry(r, "was deployed", "get_guardian_baseline");
     // A repeat after the read is safe and is also what raises a generation the fault may have
     // left unraised; the wording must not discourage it.
@@ -2497,7 +2507,7 @@ TEST_CASE("deploy_guardian_baseline and delete_guardian_baseline: unreadable arg
         for (const auto& c : cases) {
             INFO(std::string(tool) + ": " + c.what);
             Twin t;
-            const json r = t.call(tool, c.args);
+            const json r = t.call_once(tool, c.args);
             REQUIRE(r.contains("error"));
             CHECK(r["error"]["code"] == mcp::kInvalidParams);
             // The schema check ahead of a ticket answers the unreadable shapes; its text is the
@@ -2517,7 +2527,7 @@ TEST_CASE("deploy_guardian_baseline and delete_guardian_baseline: a handler reac
     Twin t(Opts{.wire_precheck = false});
     const auto id = t.seed_baseline("Core");
     for (const char* tool : {"deploy_guardian_baseline", "delete_guardian_baseline"}) {
-        const json r = t.call(tool, {{"baseline_id", id}});
+        const json r = t.call_once(tool, {{"baseline_id", id}});
         REQUIRE(r.contains("error"));
         CHECK(r["error"]["code"] == mcp::kInternalError);
         CHECK(r["error"]["data"]["retry_after_ms"].is_null());
@@ -2533,7 +2543,7 @@ TEST_CASE("delete_guardian_baseline: a draft is removed with a ticket and no ack
     t.seed_armable_guard("g1");
     const auto id = t.seed_baseline("Drafty", {"g1"});
 
-    const json first = t.call("delete_guardian_baseline", deploy_args(id));
+    const json first = t.call_once("delete_guardian_baseline", deploy_args(id));
     REQUIRE(first.contains("error"));
     CHECK(first["error"]["code"] == mcp::kApprovalRequired);
     const std::string approval_id = first["error"]["data"]["approval_id"];
@@ -2551,7 +2561,7 @@ TEST_CASE("delete_guardian_baseline: a draft is removed with a ticket and no ack
     REQUIRE((*t.approvals)->approve(approval_id, "reviewer-bob", "ok"));
     const std::string approved_token = t.token_of(id);
     t.clear_audit();
-    const json ok = t.call("delete_guardian_baseline", deploy_args(id, {{"approval_id", approval_id}}));
+    const json ok = t.call_once("delete_guardian_baseline", deploy_args(id, {{"approval_id", approval_id}}));
     REQUIRE_FALSE(ok.contains("error"));
     const json& sc = ok["result"]["structuredContent"];
     CHECK(schema_violation(t.output_schema("delete_guardian_baseline"), sc) == "");
@@ -2591,7 +2601,7 @@ TEST_CASE("delete_guardian_baseline: a ticket is bound to the Baseline's lifecyc
         json recall = args;
         recall["approval_id"] = approval_id;
         t.clear_audit();
-        const json r = t.call("delete_guardian_baseline", recall);
+        const json r = t.call_once("delete_guardian_baseline", recall);
         REQUIRE(r.contains("error"));
         CHECK(r["error"]["code"] == mcp::kPermissionDenied);
         CHECK(r["error"]["message"].get<std::string>().find("does not match") != std::string::npos);
@@ -2623,7 +2633,7 @@ TEST_CASE("delete_guardian_baseline: a ticket is bound to the Baseline's lifecyc
         json recall = args;
         recall["approval_id"] = approval_id;
         t.clear_audit();
-        const json r = t.call("delete_guardian_baseline", recall);
+        const json r = t.call_once("delete_guardian_baseline", recall);
         REQUIRE(r.contains("error"));
         CHECK(r["error"]["code"] == mcp::kPermissionDenied);
         CHECK(t.ticket_of(approval_id)->consumed_at == 0);
@@ -2654,7 +2664,7 @@ TEST_CASE("delete_guardian_baseline: a ticket is bound to the Baseline's lifecyc
         REQUIRE((*t.approvals)->approve(approval_id, "reviewer-bob", "ok"));
         json recall = args;
         recall["approval_id"] = approval_id;
-        REQUIRE_FALSE(t.call("delete_guardian_baseline", recall).contains("error"));
+        REQUIRE_FALSE(t.call_once("delete_guardian_baseline", recall).contains("error"));
         CHECK_FALSE(t.baselines->get_baseline(id).has_value());
     }
 }
@@ -2667,7 +2677,7 @@ TEST_CASE("delete_guardian_baseline: a deployed Baseline needs the acknowledgeme
     const auto id = t.seed_baseline("Live", {"g1"});
     t.deploy_directly(id);
 
-    const json refused = t.call("delete_guardian_baseline", deploy_args(id));
+    const json refused = t.call_once("delete_guardian_baseline", deploy_args(id));
     check_a4_refusal(refused, "the Baseline is deployed");
     CHECK(refused["error"]["data"]["remediation"].get<std::string>().find(
               "acknowledge_empty_rule_set") != std::string::npos);
@@ -2684,7 +2694,7 @@ TEST_CASE("delete_guardian_baseline: a deployed Baseline needs the acknowledgeme
     t.clear_audit();
     json recall = args;
     recall["approval_id"] = approval_id;
-    const json ok = t.call("delete_guardian_baseline", recall);
+    const json ok = t.call_once("delete_guardian_baseline", recall);
     REQUIRE_FALSE(ok.contains("error"));
     const json& sc = ok["result"]["structuredContent"];
     CHECK(schema_violation(t.output_schema("delete_guardian_baseline"), sc) == "");
@@ -2708,9 +2718,9 @@ TEST_CASE("delete_guardian_baseline: a stale if_match and an unknown Baseline ar
     const auto id = t.seed_baseline("Core");
     const auto token = t.baselines->get_baseline(id)->updated_at;
 
-    check_a4_refusal(t.call("delete_guardian_baseline", deploy_args(id, {{"if_match", std::to_string(token + 5)}})),
+    check_a4_refusal(t.call_once("delete_guardian_baseline", deploy_args(id, {{"if_match", std::to_string(token + 5)}})),
                      "changed since it was read");
-    check_a4_refusal(t.call("delete_guardian_baseline", deploy_args("000000000000")), "baseline not found");
+    check_a4_refusal(t.call_once("delete_guardian_baseline", deploy_args("000000000000")), "baseline not found");
     CHECK(t.pending_tickets() == 0);
     CHECK(t.baselines->get_baseline(id).has_value());
 
@@ -2723,7 +2733,7 @@ TEST_CASE("delete_guardian_baseline: a stale if_match and an unknown Baseline ar
         REQUIRE(t.baselines->update_baseline_atomic(id, std::nullopt, "changed after the read",
                                                     "tester", std::nullopt));
     };
-    const json r = t.call("delete_guardian_baseline", deploy_args(id, {{"approval_id", approval_id}}));
+    const json r = t.call_once("delete_guardian_baseline", deploy_args(id, {{"approval_id", approval_id}}));
     check_a4_refusal(r, "changed since it was read");
     CHECK(t.baselines->get_baseline(id).has_value());
 }
@@ -2745,7 +2755,7 @@ TEST_CASE("a ticketed deploy or delete is held to the Baseline version the gate 
                                                             "tester", std::nullopt));
             };
             t.clear_audit();
-            const json r = t.call(tool, deploy_args(id, {{"approval_id", approval_id}}));
+            const json r = t.call_once(tool, deploy_args(id, {{"approval_id", approval_id}}));
             check_a4_refusal(r, "changed since it was read");
             CHECK(t.baselines->get_baseline(id)->lifecycle == "draft");
             CHECK(t.baselines->get_baseline(id).has_value());
@@ -2759,7 +2769,7 @@ TEST_CASE("a ticketed deploy or delete is held to the Baseline version the gate 
             REQUIRE_FALSE(approval_id.empty());
             REQUIRE((*t.approvals)->approve(approval_id, "reviewer-bob", "ok"));
             t.clear_audit();
-            const json r = t.call(tool, deploy_args(id, {{"approval_id", approval_id}}));
+            const json r = t.call_once(tool, deploy_args(id, {{"approval_id", approval_id}}));
             CHECK_FALSE(r.contains("error"));
         }
     }
@@ -2775,7 +2785,7 @@ TEST_CASE("delete_guardian_baseline: the attempted row and a refused closing row
         REQUIRE_FALSE(approval_id.empty());
         REQUIRE((*t.approvals)->approve(approval_id, "reviewer-bob", "ok"));
         t.domain_fail_result = "attempted";
-        const json r = t.call("delete_guardian_baseline", deploy_args(id, {{"approval_id", approval_id}}));
+        const json r = t.call_once("delete_guardian_baseline", deploy_args(id, {{"approval_id", approval_id}}));
         check_retryable(r, "audit log could not record the attempt");
         CHECK(t.baselines->get_baseline(id).has_value());
     }
@@ -2785,7 +2795,7 @@ TEST_CASE("delete_guardian_baseline: the attempted row and a refused closing row
         const std::string approval_id = mint_ticket(t, "delete_guardian_baseline", deploy_args(id));
         REQUIRE((*t.approvals)->approve(approval_id, "reviewer-bob", "ok"));
         t.domain_fail_result = "success";
-        const json r = t.call("delete_guardian_baseline", deploy_args(id, {{"approval_id", approval_id}}));
+        const json r = t.call_once("delete_guardian_baseline", deploy_args(id, {{"approval_id", approval_id}}));
         REQUIRE_FALSE(r.contains("error"));
         CHECK(r["result"]["structuredContent"]["audit_persisted"] == false);
         CHECK_FALSE(t.baselines->get_baseline(id).has_value());
@@ -2846,7 +2856,7 @@ TEST_CASE("deploy_guardian_baseline and delete_guardian_baseline: every operatio
                 r.baseline_id = id;
                 return r;
             };
-            const json r = t.call(tool, args);
+            const json r = t.call_once(tool, args);
             REQUIRE(r.contains("error"));
             CHECK(r["error"]["code"] == c.code);
             // The empty-rule-set refusal reads differently for a delete.
@@ -2875,7 +2885,7 @@ TEST_CASE("deploy_guardian_baseline: a precheck that cannot read the "
     t.seed_armable_guard("g1");
     const auto id = t.seed_baseline("Core", {"g1"});
     t.drop_member_table();
-    const json r = t.call("deploy_guardian_baseline", deploy_args(id));
+    const json r = t.call_once("deploy_guardian_baseline", deploy_args(id));
     // Nothing was written and no approval was minted or spent, so the answer says so and offers
     // a retry hint like the sibling tools' store faults.
     REQUIRE(r.contains("error"));

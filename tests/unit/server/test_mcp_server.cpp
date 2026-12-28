@@ -61272,7 +61272,7 @@ TEST_CASE("MCP cancel_execution: the exempt list is closed, in the metric seedin
 }
 
 TEST_CASE("MCP approval policy: the forced-ticket list is closed, sorted and disjoint from the "
-          "exempt list, and leaves the pair-keyed rule alone",
+          "exempt list, and the pair rule tickets the same pair independently",
           "[mcp][approval][policy][guardian_baseline_mcp]") {
     using namespace yuzu::server::mcp;
     CHECK(kApprovalForcedTools.size() == 1);
@@ -61285,13 +61285,15 @@ TEST_CASE("MCP approval policy: the forced-ticket list is closed, sorted and dis
     CHECK_FALSE(tool_forced_approval("delete_guardian_baseline"));
     CHECK_FALSE(tool_forced_approval("push_guardian_rules"));
     CHECK_FALSE(tool_forced_approval(""));
-    // The name-keyed entry gates the one tool; the pair GuaranteedState:Push stays ungated for every
-    // other tool and for the REST mirror (requires_approval reads the pair alone).
-    CHECK_FALSE(requires_approval("supervised", "GuaranteedState", "Push"));
+    // The supervised rule tickets the pair GuaranteedState:Push for every tool; the forced entry
+    // keeps the deploy ticket independent of that rule. The operator tier takes no ticket.
+    CHECK(requires_approval("supervised", "GuaranteedState", "Push"));
     CHECK_FALSE(requires_approval("operator", "GuaranteedState", "Push"));
     CHECK(requires_approval_for_tool("supervised", "deploy_guardian_baseline", "GuaranteedState",
                                      "Push"));
-    CHECK_FALSE(requires_approval_for_tool("supervised", "push_guardian_rules", "GuaranteedState",
+    CHECK(requires_approval_for_tool("supervised", "push_guardian_rules", "GuaranteedState",
+                                     "Push"));
+    CHECK_FALSE(requires_approval_for_tool("operator", "push_guardian_rules", "GuaranteedState",
                                            "Push"));
     // A Delete is gated by the generic rule, so the delete tool needs no list entry.
     CHECK(requires_approval_for_tool("supervised", "delete_guardian_baseline", "GuaranteedState",

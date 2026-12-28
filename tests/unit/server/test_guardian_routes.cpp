@@ -204,9 +204,6 @@ struct Harness {
     // Registry JSON the agents_json_fn returns — tests set this to inject connected
     // agents (with "os") so the platform "not implemented" fold can be exercised.
     std::string agents_json{"[]"};
-
-    /// The MCP tier of the token the mock session carries ("" = a cookie session).
-    std::string session_mcp_tier;
     std::vector<AuditRecord> audit_log;
     // `audit_ok=false` models an audit store that cannot persist (the row is lost and
     // the seam returns false); `audit_throws` models a sink that throws.
@@ -5288,6 +5285,7 @@ TEST_CASE("baseline delete (fragment): a Baseline that changes after the read is
     CHECK(h.audit_log[0].result == "denied");
     CHECK(h.audit_log[0].detail == "baseline changed since it was read");
     check_refusal_changed_nothing(h, "bl1", gen_before, kBaselineDeployed);
+}
 
 TEST_CASE("guard detail page: a supervised-tier token's render probes no ticketed pair, so the "
           "gate writes no approval-required row for it",
@@ -5323,7 +5321,7 @@ TEST_CASE("guard detail page: a supervised-tier token's render probes no tickete
 TEST_CASE("deploy_baseline keeps a rename saved while the deploy was running",
           "[pg][guardian_routes][baseline][deploy]") {
     Harness h;
-    h.seed_rule(make_rule("a1", "AuditOne"));
+    h.seed_rule(armable_rule("a1", "AuditOne"));
     h.seed_baseline("bl1", "Before", {"a1"});
     // The deploy looks the session up after it has read the Baseline and before it writes.
     // The first look-up is the route's own, before the read; the second is the deploy's.
