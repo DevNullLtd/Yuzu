@@ -29,8 +29,8 @@
 /// Writes here: enqueue (a new `pending` request, deduplicated by caller key, under a global queue
 /// cap), expire_due (a `pending` or `retry_wait` request past its expiry becomes `expired`) and,
 /// for the sender (PR 1.6), claim_next, record_send_intent, settle, release_unsent,
-/// record_late_result, reclaim_expired and mark_audit_written. Each of those but
-/// record_late_result and mark_audit_written embeds the leader epoch fence
+/// record_late_result, reclaim_expired, end_overdue_probes and mark_audit_written. Each of those
+/// but record_late_result and mark_audit_written embeds the leader epoch fence
 /// (LeaderElector::epoch_fence_sql) in its write, so a former leader changes nothing; a zero-row
 /// answer there means "fenced out or stale", never an error. The `attempt` table holds one row per
 /// send intent and is written by the sender only.
@@ -39,17 +39,18 @@
 /// sending a keyed request until every earlier request of its key (same connection, same submitter)
 /// has ended: `claim_next` skips a keyed request while an earlier one of its scope is `pending`,
 /// `sending`, `retry_wait`, `needs_resolution` or `dead` (kOrderingBlockingStatesSql). `dead` and
-/// `needs_resolution` hold the key until an operator acts; the operator's cancel releases a keyed
-/// `dead` request. A `retry_wait` request that still owes its earlier attempt's outcome audit row
-/// is not claimed until the row is stored, so a keyed one held this way holds its key like any
-/// earlier request of the key. The order is the `ordering_seq` the store takes from a sequence
-/// inside the enqueue transaction, while the enqueue lock is held to the commit, so a later
-/// sequence number is a later commit. The number taken is never at or below one held by a request
-/// committed when the insert ran: it is the larger of the sequence's next number and one more than
-/// the highest stored number, and the sequence is moved forward when the second was larger. Not
-/// promised: that the vendor sees requests in that order while an earlier ambiguous attempt may
-/// still be in flight. Two submitters' requests for one record are not ordered against each other
-/// (a design limit); a key is the scope of one submitter on one connection.
+/// `needs_resolution` hold the key until an operator acts, except that a check that finds the
+/// record of a class C request ends it `delivered`, which releases the key; the operator's cancel
+/// releases a keyed `dead` request. A `retry_wait` request that still owes its earlier attempt's
+/// outcome audit row is not claimed until the row is stored, so a keyed one held this way holds its
+/// key like any earlier request of the key. The order is the `ordering_seq` the store takes from a
+/// sequence inside the enqueue transaction, while the enqueue lock is held to the commit, so a
+/// later sequence number is a later commit. The number taken is never at or below one held by a
+/// request committed when the insert ran: it is the larger of the sequence's next number and one
+/// more than the highest stored number, and the sequence is moved forward when the second was
+/// larger. Not promised: that the vendor sees requests in that order while an earlier ambiguous
+/// attempt may still be in flight. Two submitters' requests for one record are not ordered against
+/// each other (a design limit); a key is the scope of one submitter on one connection.
 ///
 /// Dropping a payload: the retention pass (outbound_request_retention.hpp) empties `variables` of
 /// an ended request and sets `payload_dropped_at` (migration 4), leaving every other column, the
@@ -335,11 +336,13 @@ public:
                                                         const LeaderFence& fence);
     /// Ends up to `limit` checks whose deadline has passed, whatever state the connection is in:
     /// `needs_resolution` rows with `probe_deadline` at or before the database's now() lose their
-    /// check, get `audit_owed` set and the reason probe_timed_out, except that a row that already
-    /// owes an outcome row keeps its reason (its own row would otherwise replace the one that is
-    /// lost). Fenced, and a row another transaction holds is left for the next call. A check in
-    /// flight (`sending`) is not touched: it finishes, and a lost one is reclaimed. Returns how
-    /// many checks ended.
+    /// check, get `audit_owed` set and the reason probe_timed_out, except that a row that owes an
+    /// outcome row keeps its reason when the reason is not the check's own (the reason of the
+    /// unclear send: a reason of the sweep's would replace the one its owed row is built from). A
+    /// row that owes with probe_retry or probe_lost, which say the check is still open, gets
+    /// probe_timed_out, and its owed row is written with that reason. Fenced, and a row
+    /// another transaction holds is left for the next call. A check in flight (`sending`) is not
+    /// touched: it finishes, and a lost one is reclaimed. Returns how many checks ended.
     [[nodiscard]] Result<std::size_t> end_overdue_probes(std::size_t limit,
                                                          const LeaderFence& fence);
     /// Clears `audit_owed` of the attempt `attempt_no` once its audit row is stored. false when it

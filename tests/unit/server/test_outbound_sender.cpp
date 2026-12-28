@@ -10,6 +10,7 @@
 #include "outbound_pack.hpp"
 #include "outbound_render.hpp"
 #include "outbound_replay_preview.hpp"
+#include "outbound_submit_common.hpp"
 
 #include <catch2/catch_test_macros.hpp>
 #include <spdlog/sinks/ostream_sink.h>
@@ -3903,7 +3904,7 @@ TEST_CASE("sender: every exit before a check's send gives the claim back to need
              r.backend.conn->spec.allowed.push_back({"probe_api", "gone"});
          },
          false, "definition_not_shipped"},
-        {"the connection no longer fits the row",
+        {"the connection does not fit the row",
          [](Rig& r) { r.backend.conn->spec.host = "10.0.0.1"; }, false, "connection_invalid"},
         {"the credential cannot be opened",
          [](Rig& r) { r.backend.credential_error = ConnectionError::CredentialUnavailable; }, true,
@@ -3967,6 +3968,27 @@ TEST_CASE("sender: a denial of a check is audited as a check and clears its owed
     CHECK(rebuilt->detail.find(" finding=") == std::string::npos);
 }
 
+TEST_CASE("sender: a check refused for a credential fault is read as one neutral reason",
+          "[outbound_sender][outbound_probe][security]") {
+    // A denied check stores `probe_` and the refusal's name; a read shows the two credential
+    // denials as the same reason, which still reads as a check that ended before it was sent. (A
+    // held check, for an unavailable credential, keeps the reason it had.)
+    for (const auto error :
+         {ConnectionError::CredentialMismatch, ConnectionError::CredentialMissing}) {
+        Rig rig;
+        rig.backend.queue = {check_of(rig)};
+        rig.backend.credential_error = error;
+        CHECK(rig.tick() == 1);
+        REQUIRE(rig.backend.releases.size() == 1);
+        const auto& stored = rig.backend.releases[0].reason;
+        INFO(stored);
+        CHECK(stored.starts_with("probe_credential_"));
+        CHECK(neutral_outcome_reason(stored) == kNeutralProbeCredentialReason);
+        CHECK(check_reason_text(neutral_outcome_reason(stored)) ==
+              "the check ended before it was sent");
+    }
+}
+
 TEST_CASE("sender: a held check is spaced and is given back to needs_resolution",
           "[outbound_sender][outbound_probe]") {
     Rig rig(60s);
@@ -4018,7 +4040,8 @@ TEST_CASE("sender: an exception after a check's intent asks again and never send
     CHECK(rig.backend.releases.empty());
 }
 
-TEST_CASE("sender: a check is sent with the connection's credential as it is now",
+TEST_CASE("sender: a check is sent with the credential the connection holds at the time of the "
+          "check",
           "[outbound_sender][outbound_probe]") {
     // The credential changed between the send and the check: the check uses the new one, and an
     // empty answer still only ends the check for an operator.

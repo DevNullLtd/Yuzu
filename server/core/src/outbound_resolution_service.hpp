@@ -100,10 +100,12 @@
 ///
 /// OPEN CHECK. A request whose class C mutation left an unclear send waits in `needs_resolution`
 /// while the sender's check is open. `send_again`, and the preview of it, are refused while
-/// the check is open (CheckOpen) and, for good, after it found more than one row (DuplicateFound): the
-/// service reads both from the request's head before it writes anything, and the store's guard is
-/// the authority, so a request whose check opened or whose duplicate was found after the first
-/// read is refused with the same answer from a fresh read. `delivered` and `abandon` stay allowed.
+/// the check is open (CheckOpen) and, for good, after it found more than one row (DuplicateFound):
+/// the service reads both from the request's head before it writes anything, and the store's guard
+/// is the authority, so a request whose check opened or whose duplicate was found after the first
+/// read is refused with the same answer from a fresh read. `delivered` and `abandon` are allowed
+/// while the check waits (the request is in `needs_resolution`); while a check is being sent the
+/// state is `sending` and every action is refused as WrongState.
 ///
 /// The service opens no credential, resolves no name and sends nothing. The caller authorises the
 /// operator; the service records who it was told. A re-sent request keeps its original submitter:

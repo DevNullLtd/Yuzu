@@ -2359,8 +2359,8 @@ TEST_CASE("resolution service: send_again is allowed once the check ended with n
     CHECK(r->generation == 2);
 }
 
-TEST_CASE("resolution service: a request in another state is refused as before, check flags or "
-          "not",
+TEST_CASE("resolution service: a request in another state is refused as wrong_state, check flags "
+          "or not",
           "[outbound_resolution][outbound_probe]") {
     // A check in progress is `sending`: the open-check refusal is for needs_resolution only, so an
     // operator is told the request is being sent, as for any other attempt in flight.
@@ -2434,7 +2434,7 @@ TEST_CASE("resolution service: a preview of a request whose check is open or fou
         CHECK(h.service.preview(h.actor, kId).has_value());
     }
     {
-        // A request that cannot be read is not_found or unavailable, as before.
+        // A request that cannot be read is not_found or unavailable.
         Harness h;
         h.backend.head_error = RequestError::NotFound;
         CHECK(error_of_preview(h.service.preview(h.actor, kId)) == Err::NotFound);

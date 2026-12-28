@@ -9,7 +9,7 @@
  * statement moves a request with an open check to pending, retry_wait or dead.
  *
  * The [pg] cases skip when YUZU_TEST_POSTGRES_DSN is unset and fail when it is set but broken
- * (docs/postgres-store-playbook.md section 7). The case without that tag needs no database.
+ * (docs/postgres-store-playbook.md step 7). The case without that tag needs no database.
  */
 #include "outbound_request_store.hpp"
 
@@ -417,7 +417,7 @@ TEST_CASE("request store[pg]: a check that is not due, owes a row or is past its
     const std::string change =
         GENERATE(as<std::string>{},
                  // The outcome row of the unclear send is still owed: a claim would end in a settle
-                 // that replaces the reason that row is built from.
+                 // that overwrites the reason that row is built from.
                  "audit_owed = true", "probe_next_at = now() + interval '1 hour'",
                  "probe_deadline = now() - interval '1 second', probe_next_at = now() - interval "
                  "'2 seconds'",
@@ -501,7 +501,7 @@ TEST_CASE("request store[pg]: a keyed head with an open check keeps its key, and
     REQUIRE(f.store->mark_audit_written(head, check.attempt_no).value());
     CHECK_FALSE(f.try_claim().has_value());
     CHECK(f.column(next, "state") == "pending");
-    // A check that ended with none holds the key as before: the request is still needs_resolution.
+    // A check that ended with none holds the key: the request is still needs_resolution.
     const auto again = f.claim_check_with_intent(head);
     REQUIRE(f.store
                 ->settle(head, *again.attempt_token,
@@ -568,7 +568,7 @@ TEST_CASE("request store[pg]: sends and checks share one due-time order",
     CHECK_FALSE(first.claim_is_probe);
     CHECK_FALSE(f.try_claim().has_value());
 
-    // The same hundred checks, now due before a send that has waited longer: the send goes first,
+    // The same hundred checks, due before a send that has waited longer: the send goes first,
     // and then the checks follow in the order of their own times, one at a time per connection.
     f.sql("UPDATE outbound_request_store.request r SET probe_next_at = now() - interval '10 "
           "minutes' + (n.rn * interval '1 second') FROM (SELECT id, row_number() OVER (ORDER BY "
@@ -1062,7 +1062,7 @@ TEST_CASE("request store[pg]: an overdue check ends, whatever the request owes",
     CHECK(f.column(plain, "probe_deadline IS NULL AND probe_next_at IS NULL") == "true");
     CHECK(f.column(plain, "outcome_reason") == "probe_timed_out");
     CHECK(f.column(plain, "audit_owed") == "true");
-    // The row that owed a row keeps the reason that row is built from.
+    // A row that owes a row keeps the reason of the unclear send, the one that row is built from.
     CHECK(f.column(owing, "probe_deadline IS NULL AND probe_next_at IS NULL") == "true");
     CHECK(f.column(owing, "outcome_reason") == "ambiguous_send");
     CHECK(f.column(owing, "audit_owed") == "true");
@@ -1075,6 +1075,67 @@ TEST_CASE("request store[pg]: an overdue check ends, whatever the request owes",
     CHECK(*none == 0);
     CHECK_FALSE(f.try_claim().has_value());
     const auto head = f.store->head_of(plain);
+    REQUIRE(head.has_value());
+    CHECK_FALSE(head->check_open);
+}
+
+TEST_CASE("request store[pg]: an overdue check that owes a row keeps the reason of the unclear "
+          "send, and the reasons of the check itself end as probe_timed_out",
+          "[pg][outbound_request][outbound_probe]") {
+    Fixture f;
+    const auto retry = f.unclear("retry");
+    const auto lost = f.unclear("lost");
+    const auto thrown = f.unclear("thrown");
+    const auto after_intent = f.unclear("after-intent");
+    const auto ambiguous = f.unclear("ambiguous");
+    const std::vector<std::pair<std::string, std::string>> owed = {
+        {retry, "probe_retry"},
+        {lost, "probe_lost"},
+        {thrown, "sender_exception"},
+        {after_intent, "claim_lost_after_intent"},
+        {ambiguous, "ambiguous_send"}};
+    for (const auto& [id, why] : owed)
+        f.sql("UPDATE outbound_request_store.request SET audit_owed = true, outcome_reason = '" +
+              why +
+              "', probe_deadline = now() - interval '1 second', probe_next_at = now() - "
+              "interval '2 seconds' WHERE id = '" +
+              id + "'");
+    const auto ended = f.store->end_overdue_probes(10, fence());
+    REQUIRE(ended.has_value());
+    CHECK(*ended == 5);
+    for (const auto& [id, why] : owed) {
+        INFO(why);
+        const bool own = why == "probe_retry" || why == "probe_lost";
+        CHECK(f.column(id, "state") == "needs_resolution");
+        CHECK(f.column(id, "probe_deadline IS NULL AND probe_next_at IS NULL") == "true");
+        CHECK(f.column(id, "audit_owed") == "true");
+        CHECK(f.column(id, "outcome_reason") == (own ? std::string{"probe_timed_out"} : why));
+    }
+}
+
+TEST_CASE("request store[pg]: a check lost near its deadline is reclaimed and ended in one pass "
+          "as probe_timed_out",
+          "[pg][outbound_request][outbound_probe]") {
+    Fixture f;
+    const auto id = f.unclear("k1");
+    f.claim_check_with_intent(id);
+    f.lapse_claim(id);
+    f.sql("UPDATE outbound_request_store.request SET probe_deadline = now() - interval '1 second', "
+          "probe_next_at = now() - interval '2 seconds' WHERE id = '" +
+          id + "'");
+    const auto counts = f.store->reclaim_expired(10, fence());
+    REQUIRE(counts.has_value());
+    CHECK(counts->checks == 1);
+    CHECK(f.column(id, "outcome_reason") == "probe_lost");
+    CHECK(f.column(id, "audit_owed") == "true");
+    const auto ended = f.store->end_overdue_probes(10, fence());
+    REQUIRE(ended.has_value());
+    CHECK(*ended == 1);
+    CHECK(f.column(id, "state") == "needs_resolution");
+    CHECK(f.column(id, "outcome_reason") == "probe_timed_out");
+    CHECK(f.column(id, "audit_owed") == "true");
+    CHECK(f.column(id, "probe_deadline IS NULL AND probe_next_at IS NULL") == "true");
+    const auto head = f.store->head_of(id);
     REQUIRE(head.has_value());
     CHECK_FALSE(head->check_open);
 }
@@ -1363,15 +1424,15 @@ TEST_CASE("request store[pg]: the counts and gauges keep requests with an open c
     CHECK(f.metrics.gauge(kProbesOpen).value() == 1);
 }
 
-// --- a build that does not know the columns ------------------------------------------------------
+// --- statements written for a send alone ---------------------------------------------------------
 
 namespace {
 
-/// The statements of the build before the check existed, as text (the parameters filled with the
-/// values the sender passed: a claim of 120 seconds, no excluded connection, one named request).
-/// They are run against a version 6 store to show that what that build does to a request with an
-/// open check is nothing, or is refused by the table.
-std::string previous_claim_sql() {
+/// The claim, expiry and reclaim statements of the send path with no arm for a check, as text (the
+/// parameters filled with the values the sender passes: a claim of 120 seconds, no excluded
+/// connection, one named request). They are run against a version 6 store to show that what such
+/// a statement does to a request with an open check is nothing, or is refused by the table.
+std::string send_only_claim_sql() {
     return "UPDATE outbound_request_store.request SET state = 'sending', "
            "attempt_token = gen_random_uuid(), "
            "claim_expires_at = now() + make_interval(secs => 120::double precision), "
@@ -1392,7 +1453,7 @@ std::string previous_claim_sql() {
            LeaderElector::epoch_fence_sql(kLock, kEpoch) + " RETURNING id::text";
 }
 
-std::string previous_expire_sql() {
+std::string send_only_expire_sql() {
     return "UPDATE outbound_request_store.request SET state = 'expired', "
            "outcome_reason = CASE WHEN audit_owed AND outcome_reason IS NOT NULL THEN "
            "outcome_reason ELSE 'expired_unsent' END, updated_at = now() WHERE id IN ("
@@ -1401,7 +1462,7 @@ std::string previous_expire_sql() {
            "AND state IN ('pending','retry_wait') RETURNING id::text";
 }
 
-std::string previous_reclaim_sql(const std::string& id) {
+std::string send_only_reclaim_sql(const std::string& id) {
     const std::string had =
         "EXISTS (SELECT 1 FROM outbound_request_store.attempt a WHERE a.request_id = r.id AND "
         "a.attempt_token = r.attempt_token)";
@@ -1418,8 +1479,8 @@ std::string previous_reclaim_sql(const std::string& id) {
 
 } // namespace
 
-TEST_CASE("request store[pg]: the statements of a build without checks pick nothing of a request "
-          "with an open check",
+TEST_CASE("request store[pg]: claim and expiry statements written for a send alone pick nothing "
+          "of a request with an open check",
           "[pg][outbound_request][outbound_probe]") {
     Fixture f;
     const auto id = f.unclear("k1");
@@ -1428,18 +1489,18 @@ TEST_CASE("request store[pg]: the statements of a build without checks pick noth
           "expires_at = now() - interval '1 second' WHERE id = '" +
           id + "'");
     // The claim and the expiry pick nothing: neither statement reads a needs_resolution row.
-    CHECK(f.value(previous_claim_sql()).empty());
-    CHECK(f.value(previous_expire_sql()).empty());
+    CHECK(f.value(send_only_claim_sql()).empty());
+    CHECK(f.value(send_only_expire_sql()).empty());
     CHECK(f.column(id, "state") == "needs_resolution");
     CHECK(f.column(id, "probe_deadline IS NOT NULL") == "true");
     CHECK(f.column(id, "attempt_no") == "1");
     // The statement is a working one: it claims a pending request.
     const auto pending = f.enqueue("pending");
-    CHECK(f.value(previous_claim_sql()) == pending);
+    CHECK(f.value(send_only_claim_sql()) == pending);
 }
 
-TEST_CASE("request store[pg]: the reclaim of a build without checks cannot move a check claim to "
-          "retry_wait",
+TEST_CASE("request store[pg]: a reclaim statement written for a send alone cannot move a check "
+          "claim to retry_wait",
           "[pg][outbound_request][outbound_probe]") {
     Fixture f;
     const auto lost_before = f.unclear("before");
@@ -1454,13 +1515,13 @@ TEST_CASE("request store[pg]: the reclaim of a build without checks cannot move 
     // A check claim, with or without an attempt row: the move leaves the claim mark on a row that
     // is not sending, or a check on a row in retry_wait, and the table refuses it. The row stays
     // a sending row with its check; it never reaches retry_wait.
-    CHECK(sql_refused(f.dsn(), previous_reclaim_sql(lost_before)));
-    CHECK(sql_refused(f.dsn(), previous_reclaim_sql(lost_after)));
+    CHECK(sql_refused(f.dsn(), send_only_reclaim_sql(lost_before)));
+    CHECK(sql_refused(f.dsn(), send_only_reclaim_sql(lost_after)));
     for (const auto& id : {lost_before, lost_after}) {
         CHECK(f.column(id, "state") == "sending");
         CHECK(f.column(id, "claim_is_probe") == "true");
         CHECK(f.column(id, "probe_deadline IS NOT NULL") == "true");
     }
     // The same statement is a working one for a send claim.
-    CHECK(f.value(previous_reclaim_sql(plain)) == "retry_wait");
+    CHECK(f.value(send_only_reclaim_sql(plain)) == "retry_wait");
 }

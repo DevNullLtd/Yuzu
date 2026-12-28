@@ -259,10 +259,10 @@ void add_pre_ordering_requests(const Fixture& f, int n, int age_days, const std:
           ", 'seeded_reason' FROM generate_series(1, " + std::to_string(n) + ") g");
 }
 
-/// Rewinds the database to what a build with migration 4 left: none of the check columns of
-/// migration 6, no ordering key, sequence number or sequence, the prune, payload-drop and
-/// per-submitter indexes as that build made them, the recorded version 4 and no recorded hash for
-/// version 5 or 6. Dropping the columns takes with it every constraint and index that names them.
+/// Sets the database to schema version 4: none of the check columns of migration 6, no ordering
+/// key, sequence number or sequence, the prune, payload-drop and per-submitter indexes in their
+/// version 4 form, the recorded version 4 and no recorded hash for version 5 or 6. Dropping the
+/// columns takes with it every constraint and index that names them.
 void rewind_to_version_4(const Fixture& f) {
     const std::string prunable =
         "CASE WHEN state IN ('delivered','dead','cancelled','expired','abandoned') "

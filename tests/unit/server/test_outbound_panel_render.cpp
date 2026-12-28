@@ -159,7 +159,7 @@ TEST_CASE(
     auto checking_only = conn(2, "checking_only");
     checking_only.queue.needs_resolution = 2;
     checking_only.queue.checking = 2;
-    // Two held, none checking: as before.
+    // Two held, none checking: both count as held.
     auto held_only = conn(3, "held_only");
     held_only.queue.needs_resolution = 2;
     const auto html =
@@ -317,6 +317,20 @@ TEST_CASE("panel render: a credential reason prints in its neutral form, any oth
     other.outcome_reason = "sender_exception";
     const auto html = render_outbound_body(report_of({conn(1, "alpha")}), held_of({other}), kNow);
     CHECK_THAT(html, ContainsSubstring("<span class=\"mono\">sender_exception</span>"));
+}
+
+TEST_CASE("panel render: the credential reasons of a check print in their neutral form",
+          "[outbound][panel][render][security][outbound_probe]") {
+    // A check that is refused for a credential fault stores `probe_` and the refusal's name. The
+    // panel prints the one neutral reason of a check, as the REST and MCP views do.
+    for (const char* stored : {"probe_credential_unavailable", "probe_credential_mismatch",
+                               "probe_credential_missing"}) {
+        auto r = held_request("r1", 1);
+        r.outcome_reason = stored;
+        const auto html = render_outbound_body(report_of({conn(1, "alpha")}), held_of({r}), kNow);
+        CHECK_THAT(html, ContainsSubstring("<span class=\"mono\">probe_credential_problem</span>"));
+        CHECK(!has(html, stored));
+    }
 }
 
 TEST_CASE("panel render: the held list shows 100 rows and a note that more exist",

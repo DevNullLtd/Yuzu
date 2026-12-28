@@ -75,12 +75,22 @@ inline constexpr std::string_view kFederatedRemediation =
 /// mismatch or missing), so a read never tells what is wrong with a sealed credential.
 inline constexpr std::string_view kNeutralCredentialReason = "credential_problem";
 
-/// `reason` as a read may show it: the three credential reasons become one neutral reason, every
-/// other reason is shown as stored.
+/// The same for a check. The sender's check stores the refusal's name behind `probe_`
+/// (`probe_credential_unavailable`, `probe_credential_mismatch`, `probe_credential_missing`); a
+/// read shows them as this one reason, which still starts `probe_`, so `check_reason_text` answers
+/// it.
+inline constexpr std::string_view kNeutralProbeCredentialReason = "probe_credential_problem";
+
+/// `reason` as a read may show it: the three credential reasons become one neutral reason, and
+/// the three of a check become one neutral reason of a check. Every other reason is shown as
+/// stored.
 [[nodiscard]] constexpr std::string_view neutral_outcome_reason(std::string_view reason) noexcept {
     if (reason == "credential_unavailable" || reason == "credential_mismatch" ||
         reason == "credential_missing")
         return kNeutralCredentialReason;
+    if (reason == "probe_credential_unavailable" || reason == "probe_credential_mismatch" ||
+        reason == "probe_credential_missing")
+        return kNeutralProbeCredentialReason;
     return reason;
 }
 

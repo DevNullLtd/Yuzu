@@ -26,7 +26,8 @@
 /// vendor answer of no effect and a failed read of the answer wait in retry_wait (backoff, a
 /// vendor's Retry-After as a floor; a throttle that ends the request, see `throttle_ends_request`,
 /// goes to `dead`); only an answer classed ambiguous, or a value outside the table, waits in
-/// needs_resolution for an operator and is never repeated. There is no re-send of a class A
+/// needs_resolution and is never repeated. A request of a class other than C waits there for an
+/// operator; a class C mutation waits with an open check (below). There is no re-send of a class A
 /// request in this release: an ambiguous answer is handled as for every other class.
 ///
 /// THE CHECK OF A CLASS C MUTATION: an unclear send of a mutation whose definition declares the

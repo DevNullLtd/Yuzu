@@ -249,8 +249,8 @@ std::string migration_v5_sql() {
 /// of a check. The CHECKs: the two times come together, a check is open only in `needs_resolution`
 /// (waiting) or `sending` (being sent), the claim mark only on a `sending` row that has a check,
 /// and the stored delay only on a `sending` row. The partial index serves the claim's check arm.
-/// Existing rows get no check, no delay and false in the flags. This text is frozen: it reads no
-/// constant and is never edited once released.
+/// A row with no check has NULL in both times and in the delay, 0 in `probe_checks` and false in
+/// the two flags. This text is frozen: it reads no constant and is never edited once released.
 std::string migration_v6_sql() {
     return "ALTER TABLE request ADD COLUMN probe_deadline TIMESTAMPTZ;"
            "ALTER TABLE request ADD COLUMN probe_next_at TIMESTAMPTZ;"
@@ -773,9 +773,9 @@ bool schema_sound(PGconn* conn) {
                      "pg_get_expr(i.indpred, i.indrelid) LIKE '%ordering_key%'") &&
            // The same reasoning for migration 6. Without the four checks a request could hold an
            // open check in a state the sender never claims it from, or a claim mark without a
-           // check, and a check left open on a `pending` or `retry_wait` request would be sent
-           // again by a build that does not know the columns; without the partial index the
-           // claim's check arm would scan every request.
+           // check, and a check left open on a `pending` or `retry_wait` request would let the
+           // request be sent again; without the partial index the claim's check arm would scan
+           // every request.
            probe_one(conn, "the check constraints on request are missing or not validated",
                      "SELECT (count(*) = 4)::int FROM pg_constraint c JOIN pg_class t ON t.oid = "
                      "c.conrelid "
@@ -2084,12 +2084,15 @@ OutboundRequestStore::end_overdue_probes(std::size_t limit, const LeaderFence& f
         // Every `needs_resolution` request whose deadline has come, whatever its connection is
         // doing, so a paused or held connection cannot keep a check open past its limit. A row
         // another transaction holds (a claim in progress) is left for the next call; a check in
-        // flight is `sending` and is not in this statement's reach. The row now waits for an
-        // operator. A row that already owes an outcome row keeps its reason: a reason of its own
-        // would replace the one the owed row is built from, so the limit would cost that row. The
-        // flag is set in either case, so the end of the check is itself recorded. The pick is
-        // MATERIALIZED so it runs once: read as a plain subquery it can run again for each row,
-        // and the limit then bounds nothing.
+        // flight is `sending` and is not in this statement's reach. The request then waits for an
+        // operator. A row that owes an outcome row keeps its reason when that reason is not the
+        // check's own: the reason of the unclear send (`ambiguous_send`, `sender_exception` or
+        // `claim_lost_after_intent`) is what the owed row is built from, and a reason of the
+        // sweep's would replace it. The check's own reasons, `probe_retry` and `probe_lost`, say
+        // the check is still open, so a row that owes with one of them gets `probe_timed_out`, and
+        // its owed row is written with that reason. The flag is set in every case. The pick is
+        // MATERIALIZED so it runs once: read as a plain subquery it can run again for each row, and
+        // the limit then bounds nothing.
         const std::string sql =
             "WITH due AS MATERIALIZED (SELECT id FROM "
             "outbound_request_store.request WHERE state = 'needs_resolution' AND probe_deadline "
@@ -2097,9 +2100,10 @@ OutboundRequestStore::end_overdue_probes(std::size_t limit, const LeaderFence& f
             fence_sql(fence) +
             " ORDER BY probe_deadline, id LIMIT $1::bigint FOR UPDATE SKIP LOCKED) "
             "UPDATE outbound_request_store.request SET probe_next_at = NULL, probe_deadline = "
-            "NULL, outcome_reason = CASE WHEN audit_owed AND outcome_reason IS NOT NULL THEN "
-            "outcome_reason ELSE '" +
-            std::string{reason::kProbeTimedOut} +
+            "NULL, outcome_reason = CASE WHEN audit_owed AND outcome_reason IS NOT NULL AND "
+            "outcome_reason NOT IN ('" +
+            std::string{reason::kProbeRetry} + "', '" + std::string{reason::kProbeLost} +
+            "') THEN outcome_reason ELSE '" + std::string{reason::kProbeTimedOut} +
             "' END, audit_owed = true, updated_at = now() WHERE id IN (SELECT id FROM due) AND "
             "state = "
             "'needs_resolution' AND probe_deadline <= now() AND " +

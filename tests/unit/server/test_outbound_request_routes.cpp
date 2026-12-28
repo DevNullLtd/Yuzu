@@ -336,6 +336,22 @@ TEST_CASE("neutral_outcome_reason: the three credential reasons become one, othe
     CHECK(neutral_outcome_reason("connection_paused") == "connection_paused");
 }
 
+TEST_CASE("neutral_outcome_reason: the three credential reasons of a check become one, others stay",
+          "[outbound_request_routes][common][outbound_probe]") {
+    for (const auto* r :
+         {"probe_credential_unavailable", "probe_credential_mismatch", "probe_credential_missing"})
+        CHECK(neutral_outcome_reason(r) == kNeutralProbeCredentialReason);
+    CHECK(kNeutralProbeCredentialReason == "probe_credential_problem");
+    // The neutral reason of a check still starts with the check prefix, so its operator text is
+    // the one for a check that ended before it was sent.
+    CHECK(kNeutralProbeCredentialReason.starts_with(reason::kProbePrefix));
+    CHECK(check_reason_text(kNeutralProbeCredentialReason) == "the check ended before it was sent");
+    // The reasons of a check that name no credential fault are shown as stored.
+    CHECK(neutral_outcome_reason("probe_retry") == "probe_retry");
+    CHECK(neutral_outcome_reason("probe_rejected_by_vendor") == "probe_rejected_by_vendor");
+    CHECK(neutral_outcome_reason("probe_credential_other") == "probe_credential_other");
+}
+
 // --- the pinned limits ------------------------------------------------------------------------
 
 TEST_CASE("the submit body cap is 1 MiB, derived from the variable limits, and in both tables",
@@ -1467,6 +1483,29 @@ TEST_CASE("views: the credential reasons are one neutral reason",
     r.outcome_reason = "credential_mismatch";
     CHECK(request_item_view(r, "records")["outcome_reason"] ==
           std::string{kNeutralCredentialReason});
+}
+
+TEST_CASE("views: the credential reasons of a check are one neutral reason",
+          "[outbound_request_routes][views][outbound_probe][security]") {
+    Harness h;
+    h.start();
+    for (const char* reason : {"probe_credential_unavailable", "probe_credential_mismatch",
+                               "probe_credential_missing"}) {
+        auto r = sample_record();
+        r.state = RequestState::NeedsResolution;
+        r.outcome_reason = reason;
+        h.get_answer = r;
+        const auto res = h.call("GET", std::string{kBase} + "/abc");
+        INFO(reason);
+        const auto body = body_of(*res);
+        REQUIRE(body.contains("data"));
+        REQUIRE(body["data"].contains("outcome_reason"));
+        CHECK(body["data"]["outcome_reason"] == std::string{kNeutralProbeCredentialReason});
+        CHECK_FALSE(has(res->body, reason));
+        // The list view builder is the one the single view builds on.
+        CHECK(request_item_view(r, "records")["outcome_reason"] ==
+              std::string{kNeutralProbeCredentialReason});
+    }
 }
 
 TEST_CASE("views: a hostile vendor reference is data, escaped in the body",

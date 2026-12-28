@@ -2,7 +2,8 @@
  * test_outbound_ordering_property.cpp -- PR 2.3 (outbound REST engine): the ordering rule of the
  * request store under random fault schedules. Yuzu does not start sending a keyed request until
  * every earlier request of its key (same connection, same submitter) has ended; `dead` and
- * `needs_resolution` hold the key until an operator acts, and retention never removes a keyed
+ * `needs_resolution` hold the key until an operator acts or, for an unclear class C send, until
+ * its check finds the record and ends it `delivered`, and retention never removes a keyed
  * `dead` request that holds its key. Arrival order at the vendor while an earlier ambiguous
  * attempt may still be in flight is not promised and is not tested here.
  *

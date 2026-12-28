@@ -118,6 +118,8 @@ T_RECLAIM_AFTER = ("request store[pg]: a check claim lost after its intent owes 
 T_RECLAIM_SEND = ("request store[pg]: a send lost after its intent opens its check when a delay "
                   "was stored, and waits for an operator when not")
 T_OVERDUE = "request store[pg]: an overdue check ends, whatever the request owes"
+T_OVERDUE_OWED = ("request store[pg]: an overdue check that owes a row keeps the reason of the "
+                  "unclear send, and the reasons of the check itself end as probe_timed_out")
 T_SEND_AGAIN = ("request store[pg]: send again is refused while a check is open and for good "
                 "after a duplicate, and allowed after none")
 
@@ -138,6 +140,7 @@ T_S_SWEEP = ("sender: housekeeping ends overdue checks before any claim, whateve
              "connection's state, and a failure there does not stop the claims")
 T_S_COUNT = ("sender: a check is counted by what it found, once, and only when its settle took "
              "effect")
+T_S_NEUTRAL = ("sender: a check refused for a credential fault is read as one neutral reason")
 T_S_ROWS = ("sender: a check's outcome row and the reconciler's row for the same columns agree")
 
 T_P_CONSISTENT = ("T-PROBE classify_probe_result: only a consistent Definite result reaches "
@@ -272,10 +275,11 @@ MUTANTS = [
 
     # --- request store: the overdue sweep (outbound_request_store.cpp) ---
     # 13 the sweep gives a row that owes its outcome row a reason of its own
-    ("13-overdue-sweep-replaces-the-reason-of-a-row-that-owes-one", ("store",), T_OVERDUE, [
+    ("13-overdue-sweep-gives-a-row-that-owes-one-a-reason-of-its-own", ("store",),
+     T_OVERDUE + "; " + T_OVERDUE_OWED, [
         (STORE_CPP, replace_once(
-            "\"NULL, outcome_reason = CASE WHEN audit_owed AND outcome_reason IS NOT NULL THEN \"",
-            "\"NULL, outcome_reason = CASE WHEN false THEN \""))]),
+            "\"NULL, outcome_reason = CASE WHEN audit_owed AND outcome_reason IS NOT NULL AND \"",
+            "\"NULL, outcome_reason = CASE WHEN false AND \""))]),
     # 14 the sweep ends a check before its deadline (the pick and the outer statement both)
     ("14-overdue-sweep-ends-checks-before-their-deadline", ("store",), T_OVERDUE, [
         (STORE_CPP, in_region(OVERDUE_FN, FN_END, "\"<= now() AND \" +", "\"IS NOT NULL AND \" +")),
@@ -416,6 +420,21 @@ MUTANTS = [
     ("37-sender-check-uses-the-mutation-budget", ("sender",), T_S_BUDGET, [
         (SENDER_CPP, replace_once("? std::string_view{definition->id}",
                                   "? std::string_view{rec_.definition_id}"))]),
+]
+MUTANTS += [
+    # 38 a row that owes with the check's own reason (probe_retry, probe_lost) keeps it past the
+    # deadline, so a request is held for an operator with a reason that says the check is open
+    ("38-overdue-sweep-keeps-the-reasons-of-the-check-itself", ("store",), T_OVERDUE_OWED, [
+        (STORE_CPP, replace_once(
+            "            \"outcome_reason NOT IN ('\" +\n"
+            "            std::string{reason::kProbeRetry} + \"', '\" + "
+            "std::string{reason::kProbeLost} +\n"
+            "            \"') THEN outcome_reason ELSE '\" + std::string{reason::kProbeTimedOut} +",
+            "            \"true THEN outcome_reason ELSE '\" + std::string{reason::kProbeTimedOut} +"))]),
+    # 39 a read shows the credential faults of a check as stored, which tells them apart
+    ("39-read-shows-the-credential-faults-of-a-check-as-stored", ("sender",), T_S_NEUTRAL, [
+        ("outbound_submit_common.hpp", replace_once("        return kNeutralProbeCredentialReason;",
+                                                    "        return reason;"))]),
 ]
 assert len({m[0] for m in MUTANTS}) == len(MUTANTS)
 

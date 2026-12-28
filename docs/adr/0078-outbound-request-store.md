@@ -332,7 +332,7 @@ among the operator changes that write a request's owed row first.
 
 The store holds the state of a class C request's check (ADR-0079 decisions 19 to 23).
 
-1. **Schema.** A later migration adds to `request`: `probe_deadline` and `probe_next_at` (the
+1. **Schema.** The `request` table holds `probe_deadline` and `probe_next_at` (the
    database's time; set together, and only in `needs_resolution` or `sending`), `probe_checks` (the
    checks sent for this unclear send), `probe_delay_s` (the settle delay, stored with the intent so a
    reclaim after a lost claim can open the check), `duplicate_found` and `claim_is_probe` (a claim
@@ -344,13 +344,14 @@ The store holds the state of a class C request's check (ADR-0079 decisions 19 to
 3. **Settles never leave the check.** A settle of a check goes to `delivered` or back to
    `needs_resolution`; a release of a check goes back to `needs_resolution`; a reclaim of a lost
    check goes back to `needs_resolution`. The database's checks refuse a check claim in any other
-   state, so a server that does not know the check cannot move such a row to `retry_wait` (the
-   statement fails instead).
+   state, so no statement can move such a row to `retry_wait`: the database refuses it.
 4. **The sweep.** `end_overdue_probes` closes the checks past their deadline, fenced, whatever the
-   connection's state. `resolve_send_again` matches only a request with no open check and no
+   connection's state. A row that owes its audit row keeps its reason unless that reason is the
+   check's own (`probe_retry`, `probe_lost`), which become `probe_timed_out`. `resolve_send_again` matches only a request with no open check and no
    `duplicate_found`; `resolve_delivered` and `resolve_abandon` match while a check waits and close
-   it. Cancel, `expire_due`, replay and retention do not match a request in `needs_resolution`, and
-   are unchanged.
+   it. Cancel, `expire_due`, replay and retention do not match a request in `needs_resolution`.
+   While a check is being sent the request is `sending`, and `resolve_delivered` and
+   `resolve_abandon` do not match it.
 5. **Reads.** The queue depth read counts `checking`, the part of `needs_resolution` whose check is
    open, which is not added again to the total; the needs-resolution stats read leaves open checks out
    and counts them as `open_checks`.

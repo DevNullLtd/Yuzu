@@ -32,7 +32,7 @@ the answer with `evaluate_probe`:
 
 The deadline is the settle delay plus one hour, fixed on the database clock when the unclear send is
 recorded and never extended. At the deadline the check ends, whatever its last answer was, with the
-reason `probe_timed_out`; a request that still owed its outcome audit row keeps its earlier reason.
+reason `probe_timed_out`. A request that still owes its outcome audit row keeps the reason of the unclear send (`ambiguous_send`, `sender_exception`, `claim_lost_after_intent`); the check's own `probe_retry` and `probe_lost` become `probe_timed_out`.
 A check that is already being sent at the deadline finishes: at most the 120 second claim.
 
 Nothing in the check sends the mutation again. No path moves a request with an open check to
@@ -685,8 +685,8 @@ secret; this is the one place a credential is put into a request.
   after the connection's credential changed between the send and the check, and a vendor that
   indexes slowly, or that lists a record only after the check, answers the same way. The sender
   holds such a request for an operator and sends nothing again.
-- The sender sends the check once per unclear send and asks again only for an answer that decided
-  nothing. A check covers the generation of the request it belongs to: a late record of an earlier
+- The sender sends the check after an unclear send and asks again, until the deadline, only for an
+  answer that decided nothing. A check covers the generation of the request it belongs to: a late record of an earlier
   generation is not looked for. A finding of `none` is final for that check; a later `one` does not
   replace it.
 - A paged answer is read as one page. An empty first page with a next-page link, a filter the vendor
@@ -702,7 +702,7 @@ secret; this is the one place a credential is put into a request.
   sent only after every earlier request of its key (same connection, same submitter) has ended, and the
   claim in the request store decides that ([outbound sender](outbound-sender.md#ordering-within-a-key)).
   An answer the evaluator reads as ambiguous moves the request to `needs_resolution`,
-  which holds its key until an operator resolves it. The key orders when Yuzu starts sends. It does not
+  which holds its key until an operator resolves it (or, for a class C request, until its check marks it `delivered`). The key orders when Yuzu starts sends. It does not
   promise the vendor receives or finishes the calls in that order while an earlier attempt may still be
   in flight.
 

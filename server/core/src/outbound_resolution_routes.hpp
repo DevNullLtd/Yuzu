@@ -47,13 +47,13 @@
 /// `audit_persisted: false` (and `Sec-Audit-Failed: true`) means the change committed and its
 /// outcome audit row could not be stored. Refusals, fixed text: 400 `bad_body` or `bad_request`,
 /// 403, 404 `not_found`, 409 `wrong_state` / `attempt_mismatch` / `in_flight` / `preview_stale` /
-/// `payload_expired` / `effect_unknown` (the request's current state is named in the
-/// remediation), 413, 422 `duplicate_risk_unconfirmed` / `not_replayable` (the remediation names
-/// the refusal a send would meet), 429 `queue_full` with `Retry-After` and `retry_after_ms` (30
-/// seconds), 503 `unavailable` with `Retry-After` and `retry_after_ms` (5 seconds; nothing was
-/// changed), 503 `outcome_unknown` with no `Retry-After` and a null `retry_after_ms` (the change
-/// matched but its commit is not confirmed: it is not known whether it was made, so the caller
-/// reads the request). The preview
+/// `payload_expired` / `effect_unknown` / `check_open` / `duplicate_found` (the last two only for
+/// `send_again` and its preview; the request's current state is named in the remediation), 413, 422
+/// `duplicate_risk_unconfirmed` / `not_replayable` (the remediation names the refusal a send would
+/// meet), 429 `queue_full` with `Retry-After` and `retry_after_ms` (30 seconds), 503 `unavailable`
+/// with `Retry-After` and `retry_after_ms` (5 seconds; nothing was changed), 503 `outcome_unknown`
+/// with no `Retry-After` and a null `retry_after_ms` (the change matched but its commit is not
+/// confirmed: it is not known whether it was made, so the caller reads the request). The preview
 /// answers 200 `{request_id, state, next_generation, guarantee, method, url, headers, content_type,
 /// body, body_shown, masked, paused, preview_token}` or the same refusals.
 ///

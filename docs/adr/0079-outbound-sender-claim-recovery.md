@@ -211,19 +211,18 @@ that finds the record carrying the request's wire key. The sender sends it.
 
 19. **A class C request waits in `needs_resolution` with an open check.** An unclear send of such a
     mutation (an ambiguous answer, an exception after the intent, or a claim lost after the intent)
-    settles to `needs_resolution` as before, and the settle opens a check: due after the declaration's
+    settles to `needs_resolution`, and the settle opens a check: due after the declaration's
     settle delay, with a deadline of that delay plus one hour, fixed when the unclear send is recorded
     and never extended. The request waits in `needs_resolution`, not in `retry_wait`: `retry_wait`
-    means "send this again", and a store that did not know the new columns would claim a
-    `retry_wait` row and send the mutation again, which is the duplicate this class exists to
-    prevent. No statement moves a request with an open check to `pending`, `retry_wait` or `dead`.
+    means "send this again": a request in it is claimed and its mutation is sent, which
+    is the duplicate this class exists to prevent. No statement moves a request with an open check to `pending`, `retry_wait` or `dead`.
 20. **A check is a claim.** After the delay the claim hands the request out again
     (`needs_resolution` to `sending`), in one order by due time with the sends so neither starves
     the other, under the same one-in-flight, exclusion and fence rules. It runs the same send-time
     steps as a send, with the allow and digest checks on the mutation's definition, the check
     request rendered with no variables and the same wire key, and every exit before the send giving
     the claim back to `needs_resolution` (a denial ends the check with the reason `probe_` and the
-    refusal's name). Each check raises the attempt number.
+    refusal's name; a credential fault shows in a view as the one reason `probe_credential_problem`). Each check raises the attempt number.
 21. **The answer is read by `evaluate_probe`, and only a complete answer counts.** One row is
     `delivered` (`probe_found`, or `probe_found_reference_unknown`); none ends the check and an
     operator decides (`probe_found_none`); more than one ends it with `duplicate_found` set, which
@@ -231,10 +230,12 @@ that finds the record carrying the request's wire key. The sender sends it.
     (`probe_retry`) until the deadline. Nothing sends the mutation again. A finding of none says the
     check did not find a record this account can see; it is not proof that none exists.
 22. **The deadline holds whatever the connection is doing.** Housekeeping ends the checks past their
-    deadline before it claims, for every connection (`probe_timed_out`, an owed audit row; a request
-    that already owed its row keeps its reason). A lost check claim goes back to `needs_resolution`
+    deadline before it claims, for every connection (`probe_timed_out`, an owed audit row). A request
+    that already owed its row keeps its reason unless it is the check's own (`probe_retry`,
+    `probe_lost`), which become `probe_timed_out`; `ambiguous_send`, `sender_exception` and
+    `claim_lost_after_intent` are kept. A lost check claim goes back to `needs_resolution`
     with its check open.
-23. **Audit and metrics.** The rows of a check end ` probe=true`, and an outcome row with a finding
+23. **Audit and metrics.** The rows of a check carry ` probe=true`, and an outcome row with a finding
     ends ` finding=<none|one|many>`, both built from the stored reason so the sender's row and the
     reconciler's agree. `yuzu_server_outbound_probes_total{finding}` counts what each check came to
     and `yuzu_server_outbound_probes_open` is the gauge of open checks; the needs-resolution gauges and

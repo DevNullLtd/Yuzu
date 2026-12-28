@@ -64,7 +64,7 @@ was given, never its value.
 - **The guarantee.** Yuzu does not start sending a keyed request until every earlier request with the same
   key, from the same account and on the same connection, has ended (`delivered`, `cancelled`, `expired` or
   `abandoned`). A request that ended `dead`, and one in `needs_resolution`, holds the key until an operator
-  acts (a `dead` one is cancelled, or replayed and then ends), so a later request is not sent ahead of a failed or unknown one. A request that passes its lifetime
+  acts (a `dead` one is cancelled, or replayed and then ends; a class C request in `needs_resolution` is also released when its own check marks it `delivered`), so a later request is not sent ahead of a failed or unknown one. A request that passes its lifetime
   and ends `expired`, never sent, also releases the key: the next request of the key is then sent. The
   lifetime you chose is the bound on how long a request can hold up the ones behind it.
 - **What it does not promise.** Arrival order at the vendor is not promised while an earlier attempt may
@@ -107,11 +107,12 @@ was given, never its value.
   on since you looked is refused, not changed.
 - **A class C request checks first.** A request of a pack that declares guarantee class C
   (`probe_reconcile`) whose send was unclear waits in `needs_resolution` while the server asks the
-  vendor for the record itself with the pack's check request (one read, after the pack's settle
-  delay; the check ends at the latest one hour after that delay). The single get shows a `check`
+  vendor for the record itself with the pack's check request (a read sent after the pack's settle
+  delay and sent again while it gets no usable answer; the check ends at the latest one hour after that delay). The single get shows a `check`
   object (`open`, `deadline_ms`, `duplicate_found`) and the panel says "checking". **Nothing is sent
   again automatically.** While the check is open, `send_again` is refused (`409` `check_open`);
-  `delivered` and `abandon` still work and close the check. A check that finds one row marks the
+  `delivered` and `abandon` still work and close the check, except while a check is being sent: the
+  request is then `sending` and they are refused `wrong_state` until the send ends. A check that finds one row marks the
   request `delivered`. A check that finds none ends and leaves the request for you: it says only
   that the check did not find a record this account can see, never that no record exists (the account
   may not be able to see it, above all after the connection's credential changed, and a vendor may
@@ -147,7 +148,7 @@ was given, never its value.
   runbook](../outbound-runbook.md#an-owed-audit-row-is-holding-retries)). So while the audit store
   is down, a request that needs a retry and whose outcome row could not be stored is not retried,
   and it ends `expired` if the outage outlasts its lifetime.
-- A request in `needs_resolution` holds a queue slot until you act. Nothing sends it again automatically; the check of a class C request only marks it delivered when it finds one row.
+- A request in `needs_resolution` holds a queue slot until you act. Nothing sends it again automatically, and nothing moves it on except the check of a class C request, which marks it delivered when it finds one row.
   A request in `needs_resolution` or `dead` with an ordering key also holds the later requests of its key.
 - A cancelled, abandoned, dead or expired request keeps its caller key; to send the same payload again
   after an `expired`, `cancelled` or `abandoned` one, use a new key. A `dead` one can be replayed (below).
@@ -238,7 +239,7 @@ leader and are dropped by a restart or a change of leader. The
 
 ## Limits
 
-- Requests waiting for an operator hold queue slots until an operator cancels, resolves or abandons them.
+- Requests waiting for an operator hold queue slots until an operator cancels, resolves or abandons them (a class C request whose check marks it `delivered` is released without one).
 - Revoking a token does not recall requests it already queued.
 - A pack change after a request is queued ends the request `dead`; resubmitting with the same
   caller key then conflicts: read the first request's state before using a new key, or the vendor can get

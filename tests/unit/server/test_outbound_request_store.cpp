@@ -1806,11 +1806,11 @@ constexpr const char* kPayloadDroppableAtSqlBeforeV5 =
     "AND payload_dropped_at IS NULL "
     "THEN (EXTRACT(EPOCH FROM (updated_at AT TIME ZONE 'UTC')) * 1000)::bigint END";
 
-/// Rewinds the database to what a build with migration 4 left: none of the check columns of
-/// migration 6 (dropping a column takes with it every constraint and index that names it), no
-/// ordering key, sequence number, sequence or ordering index, the three indexes migration 5
-/// recreates as they were before it, the recorded version 4 and no recorded hash for version 5
-/// or 6. Dropping the columns takes with it every index that names them.
+/// Sets the database to schema version 4: none of the check columns of migration 6 (dropping a
+/// column takes with it every constraint and index that names it), no ordering key, sequence
+/// number, sequence or ordering index, the three indexes migration 5 creates in their version 4
+/// form, the recorded version 4 and no recorded hash for version 5 or 6. Dropping the columns
+/// takes with it every index that names them.
 void rewind_to_version_4(const Fixture& f) {
     const std::string prunable = kPrunableAtSqlBeforeV5;
     const std::string droppable = kPayloadDroppableAtSqlBeforeV5;
@@ -2062,7 +2062,7 @@ TEST_CASE("request store[pg]: migrations 4 to 6 applied to a store that holds ro
     CHECK(recorded_hash(f, 4).size() == 64);
     CHECK(recorded_hash(f, 5).size() == 64);
     CHECK(recorded_hash(f, 6).size() == 64);
-    // Migration 6 leaves every existing row without a check: no times, no delay, no checks sent,
+    // The rows that migration 6 was applied to hold no check: no times, no delay, no checks sent,
     // and the flags false.
     CHECK(f.count("probe_deadline IS NULL AND probe_next_at IS NULL AND probe_delay_s IS NULL AND "
                   "probe_checks = 0 AND NOT duplicate_found AND NOT claim_is_probe") == "4");

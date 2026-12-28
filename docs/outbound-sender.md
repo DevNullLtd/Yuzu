@@ -58,10 +58,11 @@ An exception after step 8 is treated as an ambiguous send, never as "not sent".
 
 ## What is checked at send time
 
-Every row below is checked on the claimed request, not trusted from submit time. A **hold** puts the
+Every row below is checked on the claimed request, not trusted from submit time. For a send, a **hold** puts the
 request back to `retry_wait` for 60 seconds and tries again until it expires (a fixed wait, not the
-backoff below). A **denial** ends it
-`dead` with an audit row `outbound.request.authorization_revoked`.
+backoff below). For a send, a **denial** ends it
+`dead` with an audit row `outbound.request.authorization_revoked`. The check of a class C request is
+held and denied by the same rows, with other outcomes: see "What each exit before the send does".
 
 | Check | Outcome |
 |---|---|
@@ -121,7 +122,7 @@ of a class C request"); it never sends the mutation again. The table below is fo
 | A throttle whose stated wait is longer than the request's life, or a throttle after the request's own expiry | `dead` | `throttle_beyond_horizon` | none for the request. The quota group is still held, for the larger of the backoff and the vendor's stated wait, at most 72 hours, so the requests queued behind it respect it. |
 | Not sent (nothing reached the vendor), or a definite no-effect answer | `retry_wait` | `not_sent` or `no_effect` | backoff |
 | A read that failed | `retry_wait` | `read_failed` | backoff |
-| Ambiguous (a timeout or reset after bytes were written, a 5xx by default, an answer a rule marks ambiguous) | `needs_resolution` | `ambiguous_send` | none. Waits for an operator; never repeated. For a class C mutation the same state carries an open check, which the sender sends after the settle delay. |
+| Ambiguous (a timeout or reset after bytes were written, a 5xx by default, an answer a rule marks ambiguous) | `needs_resolution` | `ambiguous_send` | none. Waits for an operator; never repeated. For a class C mutation the same state carries an open check, which the sender sends after the settle delay; the request waits for an operator once the check ends without a row. |
 | The sender threw after the intent | `needs_resolution` | `sender_exception` | none (treated as an ambiguous send; a class C mutation gets its open check as above) |
 
 The attempt's own result text names what happened: `delivered`, `rejected`, `auth_failed`,
@@ -158,7 +159,7 @@ request with an open check is never claimed as a send.
    stored row (the sender writes it at once, otherwise the reconciler does), and the deadline does
    not move while the row is owed. A connection that has a request `sending` is not given a check; a connection whose
    quota group is held, whose circuit is open or that is paused waits as for a send.
-3. The check runs steps 3 to 14 of "One attempt" with the differences in the next section, writes
+3. After its claim (step 2) the check runs steps 2a to 14 of "One attempt" with the differences in the next section, writes
    its own `send_intent` row (` probe=true`) and an `attempt` row, sends the check request once,
    and settles by the table below.
 4. At the deadline the check ends whatever state its connection is in (see "Housekeeping").
@@ -194,7 +195,7 @@ the same deadline, never to `retry_wait` or `dead`:
 | A hold of "What is checked at send time" (paused connection, authority unavailable, credential or token unavailable, quota or circuit wait, spacing, `claim_too_short`, `audit_unavailable`, `internal_error`) | back to `needs_resolution`, due again after the hold (60 seconds for a send-time hold, the wait for spacing, quota and circuit); the check stays open and the reason and any owed audit row are unchanged |
 | A denial of "What is checked at send time" (the submitter or the definition not allowed, the connection gone, the pack changed, a render, prepare or inject fault, a mismatched credential) | the check **ends**: the request stays in `needs_resolution` for an operator with the reason `probe_` plus the refusal's name (for example `probe_connection_removed`), `audit_owed` set, and a ` disposition=denied` row with ` probe=true` |
 | An exception before the intent | back to `needs_resolution`, check open |
-| An exception after the intent | the check asks again (`probe_retry`) |
+| An exception after the intent | the check asks again after 60 seconds (`probe_retry`) |
 | The claim is lost (the server stops, or the sender loses leadership) | reclaimed to `needs_resolution` with the check still open and due now; if the check's intent row exists the reason is `probe_lost` and an audit row is owed |
 
 ### What a check's answer does
@@ -208,10 +209,11 @@ short or over the body cap, a result that disagrees with itself) is a failed rea
 | One row carries the key | `delivered`, the row's reference stored when declared and read | `probe_found`, or `probe_found_reference_unknown` when a reference was declared and could not be read or is over the 256 byte bound | the check ends. The outcome audit row is `recorded` rather than `success` for `probe_found_reference_unknown`. |
 | No row | `needs_resolution`, check closed | `probe_found_none` | the check ends and an operator decides. It is not asked again: a later record is not looked for. |
 | More than one row | `needs_resolution`, check closed, `duplicate_found` set | `probe_found_many` | the check ends and an operator decides. `send_again` is refused for good. The sender logs one error line with the ids and counts the finding. |
-| A failed read, an undecidable answer (a status other than 200, a body that is not usable, a row that does not carry the key, a bare object, an `error` field the pack's rules call rejected, a 404 or 204), a `401`, a throttle | `needs_resolution`, check open | `probe_retry` | asked again after the backoff of the checks made so far (5 seconds doubling to 15 minutes, as "Backoff and Retry-After"), raised to a vendor's `Retry-After`; a refused credential also holds the connection for 15 minutes; a throttle holds the quota group as for a send. The deadline does not move: the next check is never due after it, and a check due at or after it is never sent. |
+| A failed read, an undecidable answer (a status other than 200, a body that is not usable, a row that does not carry the key, a bare object, an `error` field the pack's rules call rejected, a 404 or 204), a `401`, a throttle | `needs_resolution`, check open | `probe_retry` | asked again after the backoff of the checks made so far (5 seconds doubling to 15 minutes, as "Backoff and Retry-After"), raised to a vendor's `Retry-After`. A `401` (a refused credential) is asked again after 15 minutes and holds the connection for the same time; a throttle is asked again after the backoff or the vendor's wait and holds the quota group as for a send. The deadline does not move: the next check is never due after it, and a check due at or after it is never sent. |
 
-The attempt row of a check keeps the reason as its result text (for example `probe_found_none`), so
-the attempts list of the request shows each check's outcome. A check is never `dead` and never
+The attempt row of a check keeps the reason as its result text (for example `probe_found_none`),
+except after an exception, where the result text is `exception` and the reason is `probe_retry`; the
+attempts list of the request shows each check's outcome. A check is never `dead` and never
 `retry_wait`, whatever it reads. An answer other than a complete
 list never states a finding, so a vendor that ignores the filter and answers other requests' rows
 gives `probe_retry`, not `none`.
@@ -230,15 +232,21 @@ Each housekeeping pass (leader only) expires requests, reclaims expired claims, 
 overdue checks, **before** any claim and whatever state the request's connection is in (paused,
 circuit open, quota held or removed). A request whose check reaches its deadline has its check closed,
 the reason `probe_timed_out` and `audit_owed` set, and waits in `needs_resolution` for an operator.
-A request that already owed its outcome audit row keeps its earlier reason (so during an audit
-outage the limit still holds and the reason shown is the earlier one). A failure of the sweep is
+A request that already owed its outcome audit row keeps its reason when that reason is not the
+check's own: `ambiguous_send`, `sender_exception` and `claim_lost_after_intent` stay, so the row still
+owed is written for the unclear send. The check's own reasons `probe_retry` and `probe_lost` are not
+kept: they become `probe_timed_out`, and the audit row the request owes is written with it. So during
+an audit outage the limit still holds, and a reason that says the check is open is never shown for a
+check that has ended. A failure of the sweep is
 logged as a warning and tried again at the next pass. With no leader nothing sweeps; `delivered` and
 `abandon` do not need the sweep and still work.
 
 ### What an operator can do
 
-While a check is open or waits, `delivered` and `abandon` are allowed, and either one closes the
-check. `send_again` and its preview are refused with `check_open`; after a check found more than one
+While a check is open and the request waits in `needs_resolution`, `delivered` and `abandon` are
+allowed, and either one closes the check. While a check is being sent the request is `sending`:
+`delivered` and `abandon` are refused `wrong_state`, and the request is in neither
+`yuzu_server_outbound_probes_open` nor the Outbound connections panel's "checking" figure. `send_again` and its preview are refused with `check_open`; after a check found more than one
 row they are refused with `duplicate_found`, for good ([outbound
 requests](outbound-requests.md#the-check-of-an-unclear-class-c-send)). `cancel` does not match a
 request in `needs_resolution`, and `expire_due` and `replay_dead` do not touch it, with or without a
@@ -373,7 +381,7 @@ submits committed. A request without an ordering key is not checked and is claim
   `delivered`, `cancelled`, `expired` or `abandoned`. `dead` and `needs_resolution` hold it until an
   operator acts: a `dead` request is released by cancelling it, or sent in its place by replaying it (it then holds the
   key until it ends), a `needs_resolution`
-  request by resolving it ([operator runbook](outbound-runbook.md#a-key-is-blocked)). An operator's `send_again` returns the request to
+  request by resolving it (or, for a class C request, by its own check marking it `delivered`; an open check holds the key too) ([operator runbook](outbound-runbook.md#a-key-is-blocked)). An operator's `send_again` returns the request to
   `pending` with the position it had, so it is sent before the requests queued after it.
 - **A request that is not sent yet holds the key too.** A `retry_wait` request waits out its backoff, and
   the later requests of its key wait with it. A held connection, an open circuit breaker or a quota group
@@ -601,8 +609,9 @@ settled to `retry_wait` is sent again once its row is stored) and `audit_owed` s
 
 - **A blocked key holds its later requests back.** A `dead` or `needs_resolution` request with an ordering
   key blocks every later request of that key, at any age: a `dead` one until an operator cancels it, or replays it and it then ends, a
-  `needs_resolution` one until an operator resolves it (while its check is open the key is held as
-  well: the check ends first, by itself, at its deadline at the latest). The
+  `needs_resolution` one until an operator resolves it or, for a class C request, its check marks it
+  `delivered` (the key is held while its check is open as well; the check ends by itself at its
+  deadline at the latest). The
   held requests are still due, so they count in `yuzu_server_outbound_oldest_due_age_seconds`, and when
   nothing else is claimed they can raise `YuzuOutboundSenderStalled`. They end `expired` at their lifetime.
   No metric or alert names a blocked key in this release.
@@ -746,4 +755,5 @@ What the sender and its wiring borrow, and what is cleared or joined before the 
 - **Metrics**: [metrics](user-manual/metrics.md) lists the `yuzu_server_outbound_*` series this adds,
   including the three quota series, `yuzu_server_outbound_probes_total{finding}` (what each check
   came to: `none`, `one`, `many` or `undecided`, counted once its settle took effect) and the gauge
-  `yuzu_server_outbound_probes_open` (requests whose check is open).
+  `yuzu_server_outbound_probes_open` (requests in `needs_resolution` whose check is open; a check being
+  sent is `sending` and is not counted).

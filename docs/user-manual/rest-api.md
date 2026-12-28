@@ -14932,7 +14932,7 @@ string; an unknown or repeated key is refused):
 | `definition_id` | yes | request definition on the connection's allowed list |
 | `variables` | yes | object of strings; may be empty |
 | `caller_key` | no, but required when `ordering_key` is sent | 1 to 128 characters of letters, digits and `. _ : -` |
-| `ordering_key` | no | 1 to 128 characters of letters, digits and `. _ : -`. Requests with the same `ordering_key`, from the same account on the same connection, are sent in the order they were queued: Yuzu does not start sending one until every earlier request of the key has ended (`delivered`, `cancelled`, `expired` or `abandoned`); a `dead` or `needs_resolution` request holds the key until an operator acts. It is part of the payload a caller key is bound to: the same `caller_key` with a different `ordering_key` (or with none) is `409` `key_conflict`. A bad value, or one that is not a string, is `400` `bad_ordering_key`. A body with an `ordering_key` and no `caller_key` is `400` `ordering_key_needs_caller_key`: without the caller key a repeat of a submit whose answer was lost would queue a copy. |
+| `ordering_key` | no | 1 to 128 characters of letters, digits and `. _ : -`. Requests with the same `ordering_key`, from the same account on the same connection, are sent in the order they were queued: Yuzu does not start sending one until every earlier request of the key has ended (`delivered`, `cancelled`, `expired` or `abandoned`); a `dead` or `needs_resolution` request holds the key until an operator acts (a class C request whose own check marks it `delivered` is released without one). It is part of the payload a caller key is bound to: the same `caller_key` with a different `ordering_key` (or with none) is `409` `key_conflict`. A bad value, or one that is not a string, is `400` `bad_ordering_key`. A body with an `ordering_key` and no `caller_key` is `400` `ordering_key_needs_caller_key`: without the caller key a repeat of a submit whose answer was lost would queue a copy. |
 | `ttl_seconds` | no | integer, 1 second to 7 days, default 24 hours |
 
 An ordering key promises no arrival order at the vendor while an earlier attempt may still be in flight,
@@ -14986,11 +14986,12 @@ request of the same ordering key that keeps this one from being sent; present on
 held back by its key, and always a request of the same submitter), `payload_digest` (the first 16
 characters), `audit_pending`, `check` (only while the sender's check of an unclear class C send is
 open or found more than one row: `{open, duplicate_found}` and, while it is open, `deadline_ms`,
-milliseconds since the epoch, when the check ends if it has no usable answer; the list entries do not
-carry it) and `external_ref` (when held). `external_ref` is the vendor's
+milliseconds since the epoch, when the check ends if it has no usable answer; `open` is also true while
+a check is being sent, when the request is `sending` and `delivered` and `abandon` are refused
+`wrong_state`; the list entries do not carry it) and `external_ref` (when held). `external_ref` is the vendor's
 reference: untrusted data, show it as text. The variables, the caller key, the ordering key, the attempt token and any
 vendor text are never returned. The credential failures (unavailable, mismatch, missing) all show as
-one neutral `outcome_reason`. `attempt_no` counts every claim, including claims given back for pacing.
+one neutral `outcome_reason` (`credential_problem`; a check refused for one of them shows `probe_credential_problem`). `attempt_no` counts every claim, including claims given back for pacing.
 `audit_pending` means the audit row for the latest finished attempt is not yet confirmed; rows for
 earlier attempts may be missing. A `retry_wait` request with `audit_pending` set is not retried
 until its row is stored. It does not cover a lost submit row, which the reconciler repairs

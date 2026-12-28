@@ -19,7 +19,7 @@ is, and the rules the queue keeps.
 | `pending` | queued, not yet claimed |
 | `sending` | claimed by the sender: it holds an attempt token and a claim that ends two minutes after it began |
 | `retry_wait` | not sent or not delivered; waits to be tried again (the sender moves a request here, [outbound sender](outbound-sender.md)). While its outcome audit row is still owed (`audit_pending`) the sender does not claim it again; it waits until that row is stored |
-| `needs_resolution` | the outcome is unknown; the sender puts a request here, and only an operator moves it on (resolve, below). It never expires. A request of a class C mutation (`probe_reconcile`) waits here with an open **check**: the sender looks for its record itself, and the single get shows a `check` object until the check ends ([The check of an unclear class C send](#the-check-of-an-unclear-class-c-send)). A request whose check is open is waiting for the sender, not held for an operator |
+| `needs_resolution` | the outcome is unknown; the sender puts a request here. It never expires. A request of a class C mutation (`probe_reconcile`) waits here with an open **check**: the sender looks for its record itself, and the single get shows a `check` object until the check ends. A check that finds one row marks the request `delivered`; every other request in this state, and a class C request whose check ended without a row, waits for an operator to move it on (resolve, below) ([The check of an unclear class C send](#the-check-of-an-unclear-class-c-send)). A request whose check is open is waiting for the sender, not held for an operator |
 | `delivered`, `dead` | finished (the sender settles a request into one of these). An operator can send a `dead` request again ([Replay and preview](#replay-and-preview)) |
 | `cancelled`, `abandoned` | finished by an operator: `cancelled` from `pending` or `retry_wait` (not being sent) or from a `dead` request that has an ordering key, `abandoned` from `needs_resolution` |
 | `expired` | finished undelivered: it ran out of life before it was delivered |
@@ -97,7 +97,8 @@ being sent), the first 16 characters of the payload digest, the `audit_pending` 
 (below, present only while a check is open or after it found more than one row) and the vendor reference
 (`external_ref`, which is untrusted vendor data: show it as text only). It never shows the
 variables, the caller key, the ordering key, the attempt token or vendor text. The credential reasons (unavailable,
-mismatch, missing) are all shown as one neutral reason.
+mismatch, missing) are all shown as one neutral reason, `credential_problem`; a check that was refused for
+one of them shows `probe_credential_problem`.
 
 `attempt_no` counts every claim by the sender, including claims given back for pacing and every
 check of a class C request (see [the check](#the-check-of-an-unclear-class-c-send)). A connection whose circuit breaker is open is normally not claimed, so its queued requests keep their `attempt_no` (see [outbound circuit breaker](outbound-circuit-breaker.md)).
@@ -237,7 +238,7 @@ it. A replayed request holds the key until it ends, and if it ends `expired` (fo
 connection stayed paused for its whole lifetime) the key is released and the later requests are sent
 without it. A cancelled request keeps its outcome and its audit trail, and the later requests of the key
 are then sent.
-A `needs_resolution` request holds its key until it is resolved, while its check is open as well. `send_again` keeps its place, so it is
+A `needs_resolution` request holds its key until it is resolved: by an operator, or by its own check marking it `delivered`. A request whose check is open holds it too. `send_again` keeps its place, so it is
 sent before the requests queued after it.
 
 **What an operator sees.** The single get shows `has_ordering_key` (the key itself is never returned,
@@ -388,7 +389,7 @@ more than one row:
 
 | Field | Meaning |
 |---|---|
-| `open` | a check is open: it waits for its time or is being sent |
+| `open` | a check is open: the request is in `needs_resolution` and the check waits for its time or for its next try. While the check is being sent the request's state is `sending` and the `check` object shows `open` as true |
 | `deadline_ms` | present while the check is open: when it ends if it has no usable answer, in milliseconds since the epoch. Fixed when the unclear send is recorded (the settle delay plus one hour) and never moved |
 | `duplicate_found` | an earlier check found more than one row for the request's key; `send_again` is then refused for good |
 
@@ -397,14 +398,17 @@ decided nothing; the check asks again), `probe_found` or `probe_found_reference_
 is `delivered`), `probe_found_none` (the check did not find a record this account can see),
 `probe_found_many` (the check found more than one row), `probe_timed_out` (the deadline passed
 without an answer), `probe_lost` (a check was lost before it ended), or `probe_` plus the refusal's
-name (the check ended before it was sent). The reason of the unclear send itself (`ambiguous_send`,
+name (the check ended before it was sent; a refusal for a credential fault shows as the one reason
+`probe_credential_problem`). The reason of the unclear send itself (`ambiguous_send`,
 `sender_exception`, `claim_lost_after_intent`) shows until the first check settles.
 
-**What an operator can do.** While the check is open, `delivered` and `abandon` stay allowed and
-either one closes the check; `send_again` and its preview are refused `409` `check_open`. When the
+**What an operator can do.** While the check is open and the request waits in `needs_resolution`,
+`delivered` and `abandon` stay allowed and either one closes the check; `send_again` and its preview
+are refused `409` `check_open`. While the check is being sent the request is `sending`, and `delivered`
+and `abandon` are refused `409` `wrong_state` until the send ends. When the
 check ended without finding a row the request waits for an operator as any `needs_resolution`
 request does. A finding of `none` says only that the check did not find a record this account can
-see; it is never proof that none exists, and nothing is sent again automatically. When the check
+see; it is never proof that none exists, and the mutation is never sent again automatically. When the check
 found more than one row, `send_again` is refused `409` `duplicate_found` for good: read the vendor's
 records, then mark the request `delivered` or `abandon` it. The refusals write no change. Each
 check raises the request's attempt number, so a resolve that names an attempt read before a check
@@ -412,10 +416,12 @@ is answered `409` `attempt_mismatch`: read the request again. The runbook has th
 ([a request waits for its check](outbound-runbook.md#a-request-waits-for-its-check)).
 
 Cancel does not match a request in `needs_resolution`; expiry and replay do not touch it, with or
-without a check, and retention is unchanged. A request with an open check counts in
+without a check, and retention keeps its row and variables at any age. A request with an open check in `needs_resolution` counts in
 `yuzu_server_outbound_probes_open` and is left out of
 `yuzu_server_outbound_needs_resolution` and its oldest-age gauge; the queue depth gauge
-`yuzu_server_outbound_queue_depth{state="needs_resolution"}` counts every request in the state.
+`yuzu_server_outbound_queue_depth{state="needs_resolution"}` counts every request in the state. A check
+that is being sent is in the state `sending`: it is in neither `yuzu_server_outbound_probes_open` nor
+`yuzu_server_outbound_needs_resolution`, and the queue depth gauge counts it under `sending`.
 
 ## Replay and preview
 
@@ -451,7 +457,8 @@ credential, resolves no name and sends nothing, and it writes no `outbound.reque
   preview that passes can still be refused or held when the sender sends. A preview that fails answers `payload_expired` (the variables were removed when retention ended) or `not_replayable`,
   whose remediation names one fixed refusal token: `connection_removed`, `definition_not_allowed`,
   `definition_not_shipped`, `pack_changed`, `connection_invalid`, `render_fault` or `prepare_failed`. A
-  paused connection is not a refusal. A request in another state is `409` `wrong_state`.
+  paused connection is not a refusal. A request in another state is `409` `wrong_state`. A request in `needs_resolution` whose check is open is refused
+  `409` `check_open`, and one whose check found more than one row is refused `409` `duplicate_found`.
 - **The token.** `preview_token` is 32 hexadecimal characters. It binds a confirmation to what the next
   send depends on: the request id, its attempt number, the next generation, the digest of its variables,
   the pack digest stored on the request and the connection's id and revision. It changes when the
@@ -574,7 +581,7 @@ other submitters. A `dead` request without an ordering key counts toward none of
 over the cap is refused as `queue_full` (retry after 30 seconds), and so is a replay of a `dead` request
 that would pass a cap (a replay adds a queued request as a submit does; a keyed `dead` request already
 counts toward its submitter's cap and is not counted twice). A request waiting for an operator
-holds capacity until an operator cancels, resolves or abandons it. An unreleased keyed
+holds capacity until an operator cancels, resolves or abandons it (a class C request whose check marks it `delivered` is released without one). An unreleased keyed
 `dead` request holds its submitter's share until an operator cancels it, or replays it and it then ends. A request that waits behind its
 key counts like any other queued request. A design limit: one submitter's unreleased keyed `dead`
 requests fill only that submitter's own cap, so the submitter is then refused `queue_full` until an
@@ -740,10 +747,10 @@ Every timestamp is written by Postgres (`now()`). No server clock value is bound
   ([ServiceNow](outbound-servicenow-pack.md): create an incident, or create a normal change request). Data leaves only when an account holding `OutboundConnection:Write` creates a
   connection that allows one of its definitions and a local account holding `OutboundRequest:Execute`
   (an Administrator by default) submits a request for it.
-- **Requests waiting for an operator hold queue slots** until an operator acts. Nothing resolves or
-  expires a `needs_resolution` request automatically, and the sender's check of a class C request
-  only reads: it marks a request `delivered` when it finds one row and otherwise leaves it to the
-  operator. The gauges
+- **Requests waiting for an operator hold queue slots** until an operator acts. Nothing expires a
+  `needs_resolution` request, and nothing resolves one except the sender's check of a class C request:
+  the check only reads, marks the request `delivered` when it finds one row and otherwise leaves it to
+  the operator. The gauges
   `yuzu_server_outbound_needs_resolution` and
   `yuzu_server_outbound_needs_resolution_oldest_age_seconds` show the backlog of requests held for an
   operator; a request whose check is open is counted in `yuzu_server_outbound_probes_open` instead.
@@ -778,7 +785,7 @@ Every timestamp is written by Postgres (`now()`). No server clock value is bound
   (for example on a paused connection) can send it to a host nobody previewed. The preview masks personal values with no way to show them, and names the
   credential header without a value.
 - **An ordering key can be blocked for a long time.** A keyed `dead` or `needs_resolution` request holds
-  its key until an operator acts, with no limit of age, and each keyed `dead` request counts toward its
+  its key until an operator acts (or, for a class C request, until its check marks it `delivered`), with no limit of age, and each keyed `dead` request counts toward its
   submitter's own queue cap. Requests queued behind it keep their own lifetime and end `expired` when it passes. No
   metric or alert in this release reports a blocked key: a request held back for its key is still due,
   so it counts in `yuzu_server_outbound_oldest_due_age_seconds`, and when nothing else is claimed the
@@ -800,7 +807,7 @@ system row marked `reconciled=true`) before the change. The outcome row follows,
 
 - `success` when the change was applied;
 - `denied` when the request is refused because of what it is or what the caller sent: `wrong_state`,
-  `attempt_mismatch`, `in_flight`, and, for a replay, `payload_expired`, `effect_unknown`,
+  `attempt_mismatch`, `in_flight`, `check_open` and `duplicate_found` (for a `send_again` refused on its second read, below), and, for a replay, `payload_expired`, `effect_unknown`,
   `not_replayable` (with the fixed refusal token) and `preview_stale`, with the reason (a `send_again`
   that carries a preview token can be refused `preview_stale` or `not_replayable` too);
 - `failure` when the store fails, when the sender's owed row could not be written (nothing changed), or

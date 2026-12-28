@@ -31,7 +31,7 @@ earlier generation: if an operator sent the request again before, read the earli
 | `pending` | queued, not yet claimed | `cancel` if it should not be sent |
 | `sending` | the sender holds it and is sending now | none. `cancel` is refused (`in_flight`); wait for the attempt to finish |
 | `retry_wait` | not sent or not delivered; the sender will try again | `cancel` if it should not be tried again. Otherwise wait, and fix the cause (a paused connection, a refused credential, a token endpoint that is down or refuses the client, a vendor that keeps failing: see "When a connection's breaker is open"). A vendor throttle or a quota group hold needs no fix: see "When the vendor throttles". A `pending` or `retry_wait` request behind an open breaker keeps its state until the breaker closes |
-| `needs_resolution` | the outcome is unknown: the request may or may not have reached the vendor | decide, then `resolve` (below). Nothing moves this request on its own. If it has an ordering key, the later requests of the key wait for your decision. A request that shows a `check` object (class C) is waiting for the sender's check: see [a request waits for its check](#a-request-waits-for-its-check). `send_again` is refused for it until the check ends |
+| `needs_resolution` | the outcome is unknown: the request may or may not have reached the vendor | decide, then `resolve` (below). The one thing that moves it on without you is the sender's check of a class C request, which marks it `delivered` when it finds one row; every other request in this state waits for you. If it has an ordering key, the later requests of the key wait until it is resolved. A request that shows a `check` object (class C) is waiting for the sender's check: see [a request waits for its check](#a-request-waits-for-its-check). `send_again` is refused for it until the check ends |
 | `delivered` | finished: sent, or marked delivered by an operator | none |
 | `dead` | finished: refused by the vendor or ended by a send-time check | `preview`, then `replay` it to send it again as the same request ([A `dead` request is to be sent again](#a-dead-request-is-to-be-sent-again)), or leave it. Or submit a new request with a new caller key. A `dead` request that has an ordering key still holds its key: `replay` it (it is then sent in its place and holds the key until it ends), or `cancel` it to release the key and let the later requests be sent ([A key is blocked](#a-key-is-blocked)) |
 | `expired` | finished undelivered: it ran out of life before it was delivered | none. Submit again with a new caller key |
@@ -48,7 +48,7 @@ again](#a-dead-request-is-to-be-sent-again).
 
 A request submitted with an ordering key is sent only after every earlier request of its key (same
 connection, same submitter) has ended, and a `dead` or `needs_resolution` request holds its key until you
-act. See [A key is blocked](#a-key-is-blocked).
+act (a class C request whose check marks it `delivered` releases it without you). See [A key is blocked](#a-key-is-blocked).
 
 ## When the vendor throttles
 
@@ -127,12 +127,12 @@ once its check has ended without delivering it.
 
 Two things to know:
 
-- A request in `needs_resolution` **holds queue capacity** until you act. The queue has one global
+- A request in `needs_resolution` **holds queue capacity** until you act (or, for a class C request, until its check marks it `delivered`). The queue has one global
   cap. If the backlog grows, new submits are refused with `429`. The metrics
   `yuzu_server_outbound_needs_resolution` (how many) and
   `yuzu_server_outbound_needs_resolution_oldest_age_seconds` (how long the oldest has waited) show it;
   both leave out a request whose check is open, which is counted in
-  `yuzu_server_outbound_probes_open` instead. Nothing expires these automatically, and nothing sends
+  `yuzu_server_outbound_probes_open` instead. Nothing expires these, and nothing sends
   one again.
 - The audit row for the sender's own outcome may still be owed (`audit_pending` in the view). The
   store refuses every operator change (cancel, delivered, send again, abandon and replay) of a request
@@ -188,11 +188,14 @@ request) whose send was unclear is `needs_resolution` and, in the single get, sh
 `open: true`, `deadline_ms` (when the check ends if it has no usable answer: the pack's settle delay
 plus one hour after the unclear send) and `duplicate_found: false`. The Held requests table says
 "checking" for it and the Outbound connections table counts it under "checking", not "held". It is
-not waiting for you yet: the sender sends one read of its own (the check request) after the settle
-delay and reads the vendor's answer. **Nothing is sent again automatically**; the check is a GET.
+not waiting for you yet: the sender sends a read of its own (the check request) after the settle
+delay and reads the vendor's answer. A read that gets no usable answer is sent again, until the deadline. **Nothing is sent again automatically**; the check is a GET.
 
 What you can do meanwhile: wait, or resolve it as `delivered` or `abandon` (either closes the check).
-`send_again` and its preview are refused `409` `check_open` until the check ends.
+`send_again` and its preview are refused `409` `check_open` until the check ends. While a check is
+being sent the request is `sending`, not `needs_resolution`: `delivered` and `abandon` are then refused
+`wrong_state`, the request is not in `yuzu_server_outbound_probes_open` and the panel does not count it
+under "checking"; read it again after the send ends (a send's claim lasts two minutes at most).
 
 What the check decides, as the reason `outcome_reason` shows:
 
@@ -205,7 +208,7 @@ What the check decides, as the reason `outcome_reason` shows:
 | `probe_found_many` | the check found more than one row for the request's key; `duplicate_found` is true and `send_again` is refused for good (`409` `duplicate_found`) | read the vendor's records, then resolve as `delivered` (with the reference you choose) or `abandon`; close the extra records at the vendor |
 | `probe_timed_out` | the deadline passed with no usable answer; the request waits for you | as a request that waits for an operator, below |
 | `probe_lost` | a check was lost before it ended (the server stopped or lost leadership mid-check); the check is still open and tried again | wait |
-| `probe_` and a refusal's name (for example `probe_connection_removed`) | the check was refused before it was sent (a send-time check, see [outbound sender](outbound-sender.md#what-is-checked-at-send-time)); it ended and the request waits for you | fix the cause, then judge it |
+| `probe_` and a refusal's name (for example `probe_connection_removed`) | the check was refused before it was sent (a send-time check, see [outbound sender](outbound-sender.md#what-is-checked-at-send-time)); it ended and the request waits for you. A refusal for a credential fault (unavailable, mismatch or missing) shows as the one reason `probe_credential_problem` | fix the cause, then judge it |
 
 **How to judge `probe_found_none`.** It is never proof that the record does not exist. It says the
 check, made with the connection's credential, did not see one. Three common reasons it is empty
@@ -237,7 +240,11 @@ nothing: read the request again and resolve at the new number.
 
 **The check ends at its deadline whatever happens**, even with the connection paused, its circuit
 open or its quota held: the request then waits for you with `probe_timed_out`. A check that was
-already being sent at the deadline finishes first.
+already being sent at the deadline finishes first. One reason is kept when the check ends: the reason of
+the unclear send itself (`ambiguous_send`, `sender_exception` or `claim_lost_after_intent`) while its
+audit row is still owed. The check's own reasons `probe_retry` and `probe_lost` are not kept: a check
+that ends at its deadline shows `probe_timed_out`, and the audit row it owes is written with that
+reason.
 
 ### What `send_again` does
 
@@ -264,7 +271,7 @@ only after every earlier request of the same connection, submitter and key has e
 `pending` or `retry_wait` until then. The guarantee has limits you should know when you act:
 
 - `dead` and `needs_resolution` are not ended for ordering. They hold the key until an operator acts, at
-  any age (a `dead` one is cancelled, or replayed and then ends; a `needs_resolution` one is resolved),
+  any age (a `dead` one is cancelled, or replayed and then ends; a `needs_resolution` one is resolved, by an operator or, for a class C request, by its check marking it `delivered`),
   and retention does not delete a keyed `dead` request.
 - Yuzu does not promise the vendor sees the calls in order while an earlier attempt may still be in
   flight: a request in `needs_resolution` may have reached the vendor, and the vendor may still act on it
@@ -624,7 +631,8 @@ when it began.
   delivered](#how-to-decide-delivered-or-not-delivered). For a large backlog, check the vendor's
   status first and search the vendor for each request's own record: the cause is often one outage, and the right answer is often the same for the
   whole run of requests, but each one is still resolved by its own call.
-- Nothing resolves or expires these requests automatically. A class C request whose check found
+- Nothing expires these requests, and nothing resolves one except the sender's check of a class C
+  request, which marks it `delivered` when it finds one row. A class C request whose check found
   `none` or more than one row waits here with its check closed.
 - A request in `needs_resolution` that has an ordering key also holds the later requests of its key, so
   they wait for your decision too (see [A key is blocked](#a-key-is-blocked)).
@@ -1045,8 +1053,8 @@ and the rows of any attempt that was made).
   the checked parser refuses shows in
   `yuzu_server_outbound_audit_reconciled_total{result="skipped"}`, the owed-row gauges and the
   store's error log, none of which names the request.
-- `needs_resolution` requests hold queue capacity until an operator acts. Nothing resolves them
-  automatically; the check of a class C request only marks a request `delivered` when it finds one
-  row, and otherwise leaves the decision to you. Its finding of none is not proof that no record
+- `needs_resolution` requests hold queue capacity until an operator acts. Nothing expires them, and
+  nothing resolves one except the check of a class C request, which marks a request `delivered` when
+  it finds one row and otherwise leaves the decision to you. Its finding of none is not proof that no record
   exists, and nothing is sent again by it.
 - The MCP step-up table is data only; the approval ticket is the control for the MCP tools.

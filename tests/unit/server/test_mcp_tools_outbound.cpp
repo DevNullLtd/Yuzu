@@ -1127,6 +1127,30 @@ TEST_CASE("outbound request tools: the reads work for every tier, with views tha
     }
 }
 
+TEST_CASE("outbound request tools: the credential reasons of a check show as one neutral reason",
+          "[mcp][outbound_request][outbound_probe][security]") {
+    Harness h;
+    const char* stored[] = {"probe_credential_unavailable", "probe_credential_mismatch",
+                            "probe_credential_missing"};
+    for (const char* reason : stored) {
+        auto r = make_record(kRequestId, ob::RequestState::NeedsResolution);
+        r.outcome_reason = reason;
+        h.records = {r};
+
+        const auto listed = structured_of(h.call(kList, json::object()));
+        INFO(reason);
+        REQUIRE(listed.contains("requests"));
+        REQUIRE(listed["requests"].size() == 1);
+        REQUIRE(listed["requests"][0].contains("outcome_reason"));
+        CHECK(listed["requests"][0]["outcome_reason"] == "probe_credential_problem");
+
+        const auto got = structured_of(h.call(kGet, {{"id", kRequestId}}));
+        REQUIRE(got.contains("outcome_reason"));
+        CHECK(got["outcome_reason"] == "probe_credential_problem");
+        CHECK(got.dump().find(reason) == std::string::npos);
+    }
+}
+
 TEST_CASE("outbound request tools: the list arguments are strict and reach the store",
           "[mcp][outbound_request]") {
     Harness h;

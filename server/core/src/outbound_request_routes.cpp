@@ -238,8 +238,9 @@ json request_view(const RequestRecord& r, std::string_view connection_slug) {
         v["blocked_by"] = *r.blocked_by;
     v["payload_digest"] = r.payload_digest_hex.substr(0, kDigestPrefixChars);
     v["audit_pending"] = r.audit_owed;
-    // A check is open while its deadline is set. A request whose check is open, or found more than
-    // one row, is not sent again by an operator: send_again is not among its actions.
+    // A check is open while its deadline is set: the request is in needs_resolution while the
+    // check waits and in sending while it is sent. A request whose check is open, or found more
+    // than one row, is not sent again by an operator: send_again is not among its actions.
     const bool check_open = r.probe_deadline_ms.has_value();
     json actions = json::array();
     for (const auto action :
