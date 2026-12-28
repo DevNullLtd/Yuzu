@@ -27,6 +27,18 @@
 
 #if defined(__linux__) || defined(__APPLE__)
 #include <sys/stat.h>
+#elif defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+
+#include "guard_win_handle.hpp" // agents/core/src
+
+#include <win_str.hpp>
 #endif
 
 using namespace std::chrono_literals;
@@ -162,6 +174,71 @@ TEST_CASE("a path that does not name the listed file has no digest",
     through_link.path = link.string();
     CHECK(refused(through_link) == DescriptorHashOutcome::path_unavailable);
     std::filesystem::remove(link);
+}
+
+#elif defined(_WIN32)
+
+namespace {
+
+/// The request a listing of the file at `path` would make: its NT name and its identity.
+MappedFileHashRequest listed_request(const std::filesystem::path& path) {
+    const yuzu::agent::detail::ScopedWinHandle<&yuzu::agent::detail::close_handle_> file{
+        ::CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES,
+                      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                      OPEN_EXISTING, 0, nullptr)};
+    REQUIRE(file);
+    BY_HANDLE_FILE_INFORMATION info{};
+    REQUIRE(::GetFileInformationByHandle(file.get(), &info));
+    std::wstring name(32768, L'\0');
+    const DWORD length = ::GetFinalPathNameByHandleW(
+        file.get(), name.data(), static_cast<DWORD>(name.size()), VOLUME_NAME_NT);
+    REQUIRE((length > 0 && length < name.size()));
+    MappedFileHashRequest out;
+    out.path = yuzu::win::from_wide(name.data(), static_cast<int>(length));
+    out.expected_object_id = (std::uint64_t{info.nFileIndexHigh} << 32) | info.nFileIndexLow;
+    out.expected_object_dev = info.dwVolumeSerialNumber;
+    return out;
+}
+
+DescriptorHashRead hashed(const MappedFileHashRequest& request) {
+    const auto read = yuzu::agent::hash_mapped_file(request, 20s);
+    REQUIRE(read.status == BoundedStatus::Completed);
+    return read;
+}
+
+} // namespace
+
+TEST_CASE("the listed file is hashed by its NT name, and only while the name is that file",
+          "[mapped_files][bounded_os_call][agent]") {
+    const yuzu::test::TempDir dir{"yuzu_test_mapped_"};
+    REQUIRE(std::filesystem::create_directory(dir.path));
+    const auto path = dir.path / "mapped.bin";
+    std::ofstream(path, std::ios::binary) << "first contents of a mapped file\n";
+    const auto listed = listed_request(path);
+
+    const auto first = hashed(listed);
+    REQUIRE(first.outcome == DescriptorHashOutcome::ok);
+    CHECK(first.hex == sh::sha256_hex("first contents of a mapped file\n"));
+
+    auto no_identity = listed;
+    no_identity.expected_object_id = 0;
+    CHECK(hashed(no_identity).outcome == DescriptorHashOutcome::path_unavailable);
+
+    std::filesystem::rename(path, dir.path / "moved.bin");
+    std::ofstream(path, std::ios::binary) << "another file under the listed name\n";
+    const auto replaced = hashed(listed);
+    CHECK(replaced.outcome == DescriptorHashOutcome::path_unavailable);
+    CHECK(replaced.hex.empty());
+}
+
+TEST_CASE("a mapped name off the local disks is refused with no open",
+          "[mapped_files][bounded_os_call][agent]") {
+    MappedFileHashRequest remote;
+    remote.path = "\\Device\\Mup\\server\\share\\library.dll";
+    remote.expected_object_id = 1;
+    remote.expected_object_dev = 1;
+    // An open of this name would answer path_unavailable; the refusal comes before it.
+    CHECK(hashed(remote).outcome == DescriptorHashOutcome::unverifiable_filesystem);
 }
 
 #endif

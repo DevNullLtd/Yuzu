@@ -22,6 +22,10 @@
 #include <optional>
 #include <span>
 #include <utility>
+#elif defined(_WIN32)
+#include <mapped_files_win.hpp> // nt_name_on_local_disk
+#include <win_no_reparse_open.hpp>
+#include <win_str.hpp>
 #endif
 
 namespace yuzu::agent {
@@ -92,6 +96,38 @@ namespace sh = yuzu::shared;
     out.bytes = hashed.bytes;
     out.identity = sh::file_stamp_of(hashed.facts);
     out.from_cache = hashed.from_cache;
+    return out;
+}
+
+#elif defined(_WIN32)
+
+/// The hash on the worker. A listing with no identity and a name off the local disks are refused
+/// with nothing opened; then the name is opened for attributes only, with no reparse point followed,
+/// and that handle goes through the descriptor hash's own-handle tail. A file of another identity
+/// there means the path no longer names the listed file.
+[[nodiscard]] DescriptorHashRead hash_mapped_os(const MappedFileHashRequest& request,
+                                                std::uint64_t max_bytes,
+                                                std::chrono::steady_clock::time_point stop_at) {
+    constexpr NTSTATUS kAccessDenied = static_cast<NTSTATUS>(0xC0000022L);
+    if (request.expected_object_id == 0 || request.expected_object_dev == 0)
+        return answer(sh::DescriptorHashOutcome::path_unavailable);
+    if (!sh::nt_name_on_local_disk(request.path))
+        return answer(sh::DescriptorHashOutcome::unverifiable_filesystem);
+    const auto opened = yuzu::win::open_nt_name_for_attributes(
+        yuzu::win::to_wide(request.path, /*strict=*/true));
+    if (opened.status == yuzu::win::NoReparseOpen::unsupported)
+        return answer(sh::DescriptorHashOutcome::unsupported);
+    if (opened.status != yuzu::win::NoReparseOpen::ok)
+        return answer(opened.nt_status == kAccessDenied
+                          ? sh::DescriptorHashOutcome::permission_denied
+                          : sh::DescriptorHashOutcome::path_unavailable);
+    DescriptorHashRequest own = driver_request(request);
+    own.max_bytes = max_bytes;
+    own.expected_object_id = request.expected_object_id;
+    own.expected_object_dev = request.expected_object_dev;
+    DescriptorHashRead out = detail::hash_own_file_handle(opened.file.get(), own, stop_at);
+    if (out.outcome == sh::DescriptorHashOutcome::descriptor_reused)
+        out.outcome = sh::DescriptorHashOutcome::path_unavailable;
     return out;
 }
 

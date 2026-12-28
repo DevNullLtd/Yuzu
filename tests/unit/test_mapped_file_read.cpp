@@ -43,6 +43,10 @@
 #include <utility>
 #ifdef _WIN32
 #include <filesystem>
+#include <fstream>
+#include <iterator>
+
+#include <sha256.hpp>
 #endif
 
 #if defined(__linux__)
@@ -252,6 +256,20 @@ TEST_CASE("a mapped image renamed and replaced is listed under its new name with
             found = true;
             CHECK(row.object_id == first.index);
             CHECK(row.object_dev == first.serial);
+            // The digest a row asks for is of the FIRST file, never of the one now at the old name.
+            const auto digest_of = [](const std::filesystem::path& path) {
+                std::ifstream in(path, std::ios::binary);
+                return sh::sha256_hex(std::string{std::istreambuf_iterator<char>(in), {}});
+            };
+            yuzu::agent::MappedFileHashRequest request;
+            request.path = *row.name;
+            request.expected_object_id = row.object_id;
+            request.expected_object_dev = row.object_dev;
+            const auto hashed = yuzu::agent::hash_mapped_file(request, 20s);
+            REQUIRE(hashed.status == BoundedStatus::Completed);
+            REQUIRE(hashed.outcome == sh::DescriptorHashOutcome::ok);
+            CHECK(hashed.hex == digest_of(moved));
+            CHECK(hashed.hex != digest_of(original));
         }
     }
     CHECK(found);
