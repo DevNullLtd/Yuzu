@@ -41,6 +41,12 @@ A gateway that carries the Guardian hold holds a report and sends it again when 
 
 `--auth-reserved-source-cidr` (`YUZU_AUTH_RESERVED_SOURCE_CIDRS`) defaults to `127.0.0.0/8,::1/128`. A request from a listed address is rate limited by its own login and API limiter instances and may use 2 extra password-hash slots, so a break-glass sign-in from it is admitted when other addresses have filled the limiter. It skips no authentication, lockout, MFA or audit. A list replaces the default; `none` reserves nothing; a range wider than /16 (IPv4) or /48 (IPv6), outside `127.0.0.0/8`, stops the server from starting. With no trusted proxy configured, and a reserved list or the account lockout active, the server logs that posture as a WARNING: behind a proxy on the same host every client is loopback, so declare the proxy. Label values: `yuzu_auth_client_key_degraded_total{reason="no_claim_reserved_peer"}` and `yuzu_rate_limiter_overflow_total{limiter="login_reserved"|"api_reserved"}`. Container installs have no reservation for a remote operator unless the management range is listed and distinguishable; see [Authentication](authentication.md#reserved-sources-break-glass-during-a-login-flood).
 
+## Guardian Spark: refused disarms are retried when a slot frees, with eight new metrics (#10874)
+
+A Spark disarm that the agent refuses for lack of capacity is submitted again when a slot of its rule class frees. Spark is not enabled in production, so no production behaviour changes. An agent whose Guardian rules run on Spark (none in production) reports `yuzu.guardian_disarms_retained`, `yuzu.guardian_arms_expired_behind_retained_disarm` and six `yuzu.guardian_io_*_rejected_capacity` tags, and the server publishes the matching `yuzu_fleet_guardian_*` gauges (see `metrics.md`). No alert rule ships.
+
+`yuzu_fleet_guardian_io_ceiling_reporting` counts agents that sent any `yuzu.guardian_io_*` tag, and `yuzu_fleet_guardian_io_ceiling_tag_rejected` counts refused values of any of them, the six capacity tags included.
+
 ## ⚠️ Breaking: login rate limits and the password-hash budget key on the client; IPv6 clients in one /64 share them (#8307)
 
 With NO flag set, every IPv6 client inside one /64 shares ONE login rate-limit bucket, ONE per-source password-hash cap and ONE break-glass slot. The general API and health-probe rate limits also collapse an IPv6 address to its /64. The /64 is fixed and is not a flag. A site that hands a /64 to many users sees those users share the budgets.

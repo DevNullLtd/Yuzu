@@ -1323,6 +1323,27 @@ if host_machine.system() == 'linux' and get_option('b_sanitize') == 'none'
   )
 endif
 
+# ── #10874 disarm dispatch under allocation failure (separate binary, deliberately) ──
+# test_guardian_spark_disarm_alloc.cpp replaces the global operator new to inject
+# std::bad_alloc (see its header): same Linux, unsanitised condition as the probe above.
+if host_machine.system() == 'linux' and get_option('b_sanitize') == 'none'
+  guardian_disarm_alloc_exe = executable(
+    'yuzu_guardian_disarm_alloc_tests',
+    files('unit/test_guardian_spark_disarm_alloc.cpp'),
+    include_directories: [include_directories('../agents/core/src')],
+    cpp_args: test_partial_init_args + agent_platform_args,
+    dependencies: [yuzu_agent_core_dep, yuzu_sdk_dep, agent_test_proto_dep, catch2_dep,
+                   spdlog_dep],
+  )
+  test(
+    'guardian disarm allocation failure',
+    guardian_disarm_alloc_exe,
+    args: ['--allow-running-no-tests', '--durations=yes'],
+    suite: 'agent',
+    timeout: 300,
+  )
+endif
+
 # ── WP01 re-registration audit budget under allocation failure (separate binary, deliberately) ──
 # test_reregistration_audit_budget_alloc.cpp replaces the global operator new to inject
 # std::bad_alloc at every allocation point (see its header): absent under sanitizers and on Windows.

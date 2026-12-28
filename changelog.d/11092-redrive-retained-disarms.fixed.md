@@ -1,0 +1,1 @@
+- **Spark disarms refused for lack of capacity are retried as soon as a slot frees (#10874).** The periodic sweep remains as a backstop. Spark is not enabled in production.
