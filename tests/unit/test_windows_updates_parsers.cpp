@@ -402,11 +402,11 @@ TEST_CASE("format_installed_row: a pipe in any cell is escaped", "[windows_updat
 
 namespace {
 
-yuzu::agent::PackageChangesRead packages_of(std::string ecosystem,
-                                            std::vector<yuzu::agent::PackageChangeRow> rows) {
+yuzu::agent::PackageChangesRead packages_of(std::vector<yuzu::agent::PackageChangeRow> rows,
+                                            bool database_found = true) {
     yuzu::agent::PackageChangesRead r;
     r.status = BoundedStatus::Completed;
-    r.ecosystem = std::move(ecosystem);
+    r.database_found = database_found;
     r.packages = std::move(rows);
     return r;
 }
@@ -415,29 +415,28 @@ yuzu::agent::PackageChangesRead packages_of(std::string ecosystem,
 
 TEST_CASE("package_change_rows: newest first, then by name, undated last", "[windows_updates]") {
     const auto rows = package_change_rows(
-        {{"zlib", "1.3", "arm64", 1796126400},
-         {"acl", "2.3", "arm64", 1796126400},
-         {"old", "1.0", "all", 86400},
-         {"nodate", "9", "all", std::nullopt},
-         {"alpha", "1", "all", std::nullopt}},
-        "dpkg");
+        {{"zlib", "1.3", "arm64", 1796126400, "dpkg"},
+         {"acl", "2.3", "arm64", 1796126400, "dpkg"},
+         {"old", "1.0", "all", 86400, "dpkg"},
+         {"nodate", "9", "all", std::nullopt, "rpm"},
+         {"alpha", "1", "all", std::nullopt, "dpkg"}});
     REQUIRE(rows.size() == 5);
     CHECK(rows[0] == "package|acl|2.3|2026-12-01T12:00:00Z|dpkg");
     CHECK(rows[1] == "package|zlib|1.3|2026-12-01T12:00:00Z|dpkg");
     CHECK(rows[2] == "package|old|1.0|1970-01-02T00:00:00Z|dpkg");
     CHECK(rows[3] == "package|alpha|1|-|dpkg");
-    CHECK(rows[4] == "package|nodate|9|-|dpkg");
+    CHECK(rows[4] == "package|nodate|9|-|rpm"); // each row names its own database
 }
 
 TEST_CASE("package_change_rows: a pipe in a name is escaped and an empty list is empty", "[windows_updates]") {
-    const auto rows = package_change_rows({{"a|b", "1", "all", 0}}, "rpm");
+    const auto rows = package_change_rows({{"a|b", "1", "all", 0, "rpm"}});
     REQUIRE(rows.size() == 1);
     CHECK(rows[0] == "package|a\\|b|1|1970-01-01T00:00:00Z|rpm");
-    CHECK(package_change_rows({}, "rpm").empty());
+    CHECK(package_change_rows({}).empty());
 }
 
 TEST_CASE("installed_answer_linux: rows, a failed read, no database", "[windows_updates]") {
-    const auto ok = installed_answer_linux(packages_of("rpm", {{"bash", "5.2-1", "x86_64", 100}}));
+    const auto ok = installed_answer_linux(packages_of({{"bash", "5.2-1", "x86_64", 100, "rpm"}}));
     check_plain(ok);
     REQUIRE(ok.lines.size() == 1);
     CHECK(ok.lines[0] == "package|bash|5.2-1|1970-01-01T00:01:40Z|rpm");
@@ -476,7 +475,7 @@ TEST_CASE("installed_answer_linux: rows, a failed read, no database", "[windows_
     }
 
     // A completed read that lists no package is a sentinel row, never zero rows.
-    const auto empty = installed_answer_linux(packages_of("dpkg", {}));
+    const auto empty = installed_answer_linux(packages_of({}));
     check_plain(empty);
     REQUIRE(empty.lines.size() == 1);
     CHECK(empty.lines[0] == "package|none|no packages reported|-|-");
@@ -486,7 +485,7 @@ TEST_CASE("installed_answer_linux: rows, a failed read, no database", "[windows_
     CHECK(unset.status == YUZU_RESULT_STATUS_CONSTRAINED);
     CHECK(unset.provenance == "windows_updates:pkgdb:deadline_exceeded");
 
-    const auto none = installed_answer_linux(packages_of("none", {}));
+    const auto none = installed_answer_linux(packages_of({}, false));
     CHECK(none.status == YUZU_RESULT_STATUS_UNAVAILABLE);
     CHECK(none.provenance == "windows_updates:pkgdb:no_database");
     REQUIRE(none.lines.size() == 1);

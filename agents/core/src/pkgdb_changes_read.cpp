@@ -57,15 +57,12 @@ PackageChangesRead read_live(const std::function<bool()>& expired) {
     db::PackageChanges read = db::read_package_changes("/", db::Limits{}, expired);
     PackageChangesRead out;
     out.failure = std::move(read.failure);
-    switch (read.ecosystem) {
-    case db::HostPackages::Ecosystem::dpkg: out.ecosystem = "dpkg"; break;
-    case db::HostPackages::Ecosystem::rpm: out.ecosystem = "rpm"; break;
-    case db::HostPackages::Ecosystem::none: out.ecosystem = "none"; break;
-    }
+    out.database_found = read.database_found;
     out.packages.reserve(read.packages.size());
     for (auto& p : read.packages)
         out.packages.push_back(
-            {std::move(p.name), std::move(p.version), std::move(p.arch), p.changed_at});
+            {std::move(p.name), std::move(p.version), std::move(p.arch), p.changed_at,
+             p.ecosystem == db::HostPackages::Ecosystem::rpm ? "rpm" : "dpkg"});
     return out;
 }
 

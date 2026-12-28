@@ -379,9 +379,9 @@ struct UpdateRow {
 // ── installed (Linux: the dpkg and rpm databases) ───────────────────────────
 
 /// `package|name|version|iso|dpkg-or-rpm` for every package, the most recently changed first, then by
-/// name; a package with no date comes last. The caller's `ecosystem` names the database.
+/// name; a package with no date comes last. The last cell is the database the package is in.
 [[nodiscard]] inline std::vector<std::string> package_change_rows(
-    const std::vector<yuzu::agent::PackageChangeRow>& packages, std::string_view ecosystem) {
+    const std::vector<yuzu::agent::PackageChangeRow>& packages) {
     std::vector<const yuzu::agent::PackageChangeRow*> order;
     order.reserve(packages.size());
     for (const auto& p : packages)
@@ -398,7 +398,7 @@ struct UpdateRow {
     for (const auto* p : order)
         out.push_back(format_installed_row({"package", p->name, p->version,
                                             p->changed_at ? iso_utc(*p->changed_at) : "-",
-                                            std::string(ecosystem)}));
+                                            p->source}));
     return out;
 }
 
@@ -418,13 +418,13 @@ struct UpdateRow {
         out.completeness = YUZU_RESULT_COMPLETENESS_PARTIAL;
         out.provenance = "windows_updates:" + failure;
         out.lines.push_back(installed_sentinel("package", "package database unavailable: " + failure));
-    } else if (read.ecosystem != "dpkg" && read.ecosystem != "rpm") {
+    } else if (!read.database_found) {
         out.status = YUZU_RESULT_STATUS_UNAVAILABLE;
         out.completeness = YUZU_RESULT_COMPLETENESS_PARTIAL;
         out.provenance = "windows_updates:pkgdb:no_database";
         out.lines.push_back(installed_sentinel("package", "no dpkg or rpm database found"));
     } else {
-        out.lines = package_change_rows(read.packages, read.ecosystem);
+        out.lines = package_change_rows(read.packages);
         if (out.lines.empty())
             out.lines.push_back(installed_sentinel("package", "no packages reported"));
     }

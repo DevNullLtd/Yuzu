@@ -153,6 +153,12 @@ const pkgdb::PackageChange* find(const pkgdb::PackageChanges& got, std::string_v
     return nullptr;
 }
 
+/// A database was found, packages were listed, and every one is from `eco`.
+bool all_from(const pkgdb::PackageChanges& got, Eco eco) {
+    return got.database_found && !got.packages.empty() &&
+           std::ranges::all_of(got.packages, [eco](const auto& p) { return p.ecosystem == eco; });
+}
+
 } // namespace
 
 TEST_CASE("package changes, rpm: name, [epoch:]version-release, arch and install time of a capture",
@@ -161,7 +167,7 @@ TEST_CASE("package changes, rpm: name, [epoch:]version-release, arch and install
     install(root, kRpm[0]);
     const auto got = pkgdb::read_package_changes(root.str(), pkgdb::Limits{}, {});
     REQUIRE(got.failure.empty());
-    CHECK(got.ecosystem == Eco::rpm);
+    CHECK(all_from(got, Eco::rpm));
     REQUIRE(got.packages.size() == 4);
     // list.txt of the capture: Sun Nov 30 2025 07:47:31 UTC is 1764488851.
     const auto* ssh = find(got, "libssh-config");
@@ -184,11 +190,38 @@ TEST_CASE("package changes, rpm: every capture lists one package per database ro
         install(root, c);
         const auto got = pkgdb::read_package_changes(root.str(), pkgdb::Limits{}, {});
         REQUIRE(got.failure.empty());
-        CHECK(got.ecosystem == Eco::rpm);
+        CHECK(all_from(got, Eco::rpm));
         CHECK(got.packages.size() == line_count(fixture(c.name, "inventory.tsv")));
         for (const auto& p : got.packages)
             CHECK(p.changed_at.has_value());
     }
+}
+
+TEST_CASE("package changes: a host holding packages in both databases lists both", "[pkgdb][changes]") {
+    Root root;
+    fill_deb_root(root, false);
+    install(root, kRpm[0]);
+    const auto got = pkgdb::read_package_changes(root.str(), pkgdb::Limits{}, {});
+    REQUIRE(got.failure.empty());
+    CHECK(got.database_found);
+    REQUIRE(got.packages.size() == std::size(kDeb) + 4);
+    CHECK(find(got, "sed")->ecosystem == Eco::dpkg);
+    CHECK(find(got, "gmp")->ecosystem == Eco::rpm);
+}
+
+TEST_CASE("package changes: an empty dpkg database is found, and the rpm database beside it is read",
+          "[pkgdb][changes]") {
+    Root root;
+    root.put_text("var/lib/dpkg/status", "");
+    const auto empty = pkgdb::read_package_changes(root.str(), pkgdb::Limits{}, {});
+    REQUIRE(empty.failure.empty());
+    CHECK(empty.database_found);
+    CHECK(empty.packages.empty());
+    install(root, kRpm[0]);
+    const auto got = pkgdb::read_package_changes(root.str(), pkgdb::Limits{}, {});
+    REQUIRE(got.failure.empty());
+    CHECK(got.packages.size() == 4);
+    CHECK(all_from(got, Eco::rpm));
 }
 
 TEST_CASE("package changes: read_host_packages failures pass through verbatim with no packages",
@@ -200,7 +233,7 @@ TEST_CASE("package changes: read_host_packages failures pass through verbatim wi
     const auto got = pkgdb::read_package_changes(root.str(), pkgdb::Limits{}, {});
     CHECK(got.failure == host.failure);
     CHECK(got.packages.empty());
-    CHECK(got.ecosystem == Eco::none);
+    CHECK_FALSE(got.database_found);
 }
 
 TEST_CASE("package changes: a clock that lapses after the host read is pkgdb:timeout with no packages",
@@ -227,7 +260,7 @@ TEST_CASE("package changes, dpkg: each installed package carries the mtime of it
     fill_deb_root(root, false);
     const auto got = pkgdb::read_package_changes(root.str(), pkgdb::Limits{}, {});
     REQUIRE(got.failure.empty());
-    CHECK(got.ecosystem == Eco::dpkg);
+    CHECK(all_from(got, Eco::dpkg));
     REQUIRE(got.packages.size() == std::size(kDeb));
     for (std::size_t i = 0; i < std::size(kDeb); ++i) {
         INFO(kDeb[i].name);

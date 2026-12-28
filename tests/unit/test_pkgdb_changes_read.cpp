@@ -49,15 +49,17 @@ TEST_CASE("package changes read: the seam returns the injected answer whole", "[
     REQUIRE(slot_recovers());
     const auto r = read_package_changes_bounded_for_test(5000ms, [](const Expired&) {
         PackageChangesRead out;
-        out.ecosystem = "dpkg";
-        out.packages = {{"libacl1", "2.3.1-3", "arm64", 1'700'000'000}, {"tzdata", "2026f-0", "all", std::nullopt}};
+        out.database_found = true;
+        out.packages = {{"libacl1", "2.3.1-3", "arm64", 1'700'000'000, "dpkg"},
+                        {"tzdata", "2026f-0", "all", std::nullopt, "dpkg"}};
         return out;
     });
     REQUIRE(r.status == BoundedStatus::Completed);
     CHECK(r.failure.empty());
-    CHECK(r.ecosystem == "dpkg");
+    CHECK(r.database_found);
     REQUIRE(r.packages.size() == 2);
     CHECK(r.packages[0].name == "libacl1");
+    CHECK(r.packages[0].source == "dpkg");
     CHECK(r.packages[0].changed_at == 1'700'000'000);
     CHECK_FALSE(r.packages[1].changed_at.has_value());
 }

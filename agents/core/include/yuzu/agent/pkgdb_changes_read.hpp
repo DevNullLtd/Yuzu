@@ -17,8 +17,8 @@
  *                      one is still blocked, or the outstanding-call ceiling refused
  *   pkgdb:unreadable   the reader threw
  *   pkgdb:unsupported  this build has no reader (Windows)
- * With `failure` set there are no packages. With it empty, `ecosystem` "none" is "no package
- * database" and otherwise every installed package is listed.
+ * With `failure` set there are no packages. With it empty, `database_found` false is "no package
+ * database" and otherwise every installed package of both databases is listed.
  */
 
 #include <chrono>
@@ -38,11 +38,12 @@ struct PackageChangeRow {
     std::string version; ///< dpkg: the Version field; rpm: [epoch:]version-release
     std::string arch;
     std::optional<std::int64_t> changed_at; ///< Unix seconds of the package record time (dpkg: its list file modification time; rpm: INSTALLTIME); empty when unknown
+    std::string source; ///< "dpkg" or "rpm", the database the package is in
 };
 
 struct PackageChangesRead {
     BoundedStatus status = BoundedStatus::Rejected;
-    std::string ecosystem; ///< "dpkg", "rpm" or "none"
+    bool database_found = false;
     std::string failure;
     std::vector<PackageChangeRow> packages;
 };
