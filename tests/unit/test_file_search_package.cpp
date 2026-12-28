@@ -503,6 +503,19 @@ TEST_CASE("package_files: a mount read that ended on the stop flag answers cance
     CHECK(read.reason == "cancelled");
     CHECK(rig.reads == 0);
     CHECK(rig.runner_calls == 0);
+
+    // a stop first seen while the plan is built (the second poll after the read) ends the call the same way
+    int polls = -1; // counts from the read on
+    rig.b.read_mounts = [&](const std::string&) {
+        polls = 0;
+        return std::optional<yuzu::shared::MountTable>(rig.mounts.table());
+    };
+    rig.b.stop_requested = [&polls] { return polls >= 0 && ++polls > 1; };
+    const SliceResult planning = checked(rig);
+    CHECK(planning.status == Status::failed);
+    CHECK(planning.reason == "cancelled");
+    CHECK(rig.reads == 0);
+    CHECK(rig.runner_calls == 0);
 }
 
 // ---- budgets and paging ----

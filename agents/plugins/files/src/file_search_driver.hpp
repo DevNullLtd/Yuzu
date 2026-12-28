@@ -733,10 +733,12 @@ inline void add_bounded_gap(std::vector<fsr::Gap>& gaps, std::size_t& dropped, s
     if (!table || table->malformed > 0)
         return conclude(seed_envelope(inner, VolumePlan{}), {}, Status::failed,
                         fsr::to_token(fsr::Reason::mount_table_unreadable), {}, 0);
-    const VolumePlan plan = build_plan(*table, req.query.root, b.os);
-    if (!plan.valid)
+    const VolumePlan plan = build_plan(*table, req.query.root, b.os, b.stop_requested);
+    if (!plan.valid) {
+        const bool stopped = b.stop_requested && b.stop_requested();
         return conclude(seed_envelope(inner, plan), {}, Status::failed,
-                        fsr::to_token(fsr::Reason::mount_table_unreadable), {}, 0);
+                        fsr::to_token(stopped ? fsr::Reason::cancelled : fsr::Reason::mount_table_unreadable), {}, 0);
+    }
     if (outer && outer->units_hash != plan.units_hash) {
         // the same mounts under the other source (a facts read that did not answer this time, an agent no longer
         // elevated) is retryable with the same cursor; any other difference is a changed mount table, terminal
