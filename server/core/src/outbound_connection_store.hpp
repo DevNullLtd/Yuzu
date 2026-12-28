@@ -30,11 +30,12 @@
 /// only when a write bypasses the CHECK) is a staged credential that cannot be opened (promote
 /// answers NextUnusable and the codec audits it), and discard and an update that drops it clear it.
 /// The staged value has the same plaintext layout and destination binding as `credential` and is
-/// registered with the codec as its own column, so a KEK re-wrap and the retire guard cover it. Its envelope names its own column, so promote opens it
-/// and seals it again for `credential`. stage, promote and discard compare the numbers the caller
-/// read (`revision`, `next_revision`) against the row, never numbers read inside the call, and
-/// return the numbers they committed. A stage first opens the current credential (the destination
-/// check, see stage). Staging does not move `revision`, so no send is disturbed by it.
+/// registered with the codec as its own column, so a KEK re-wrap and the retire guard cover it. Its
+/// envelope names its own column, so promote opens it and seals it again for `credential`. stage,
+/// promote and discard compare the numbers the caller read (`revision`, `next_revision`) against
+/// the row, never numbers read inside the call, and return the numbers they committed. A stage
+/// first opens the current credential (the destination check, see stage). Staging does not move
+/// `revision`, so no send is disturbed by it.
 ///
 /// Logs name ids, slugs and fault names; never a host, a header, a user name or a secret.
 
