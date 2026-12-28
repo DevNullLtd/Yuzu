@@ -35207,8 +35207,8 @@ TEST_CASE("Registry chain (real mechanism): a strike installs a chain it attempt
         } else {
             // An event verification of a shared-node signal that landed before `c0` can make the
             // partial episode's one repair: the first strike then has none to make and, like the
-            // second, makes no install visit.
-            // Already recorded inconclusive above (a signal before c0 is also one before c).
+            // second, makes no install visit. The run is already recorded inconclusive above (a
+            // signal before c0 is also one before c).
             CHECK(st->count(RegistryChainStage::install) >= harvests - 2);
         }
         CHECK(c.chain_nodes_live == 2);
@@ -36224,10 +36224,21 @@ TEST_CASE("Registry chain (real mechanism): a struck event verification installs
     REQUIRE(eventually([&] { return h.counters().chain_verify_unverifiable >= 1; }, kDeafBound));
     REQUIRE(eventually([&] { return h.counters().verify_name_undecided >= 1; }, kDeafBound));
     std::this_thread::sleep_for(200ms);
+    bool w18_recorded = false; // the run is recorded inconclusive once, whichever check skips
     {
         const auto c = h.counters();
-        CHECK(c.chain_debt_owed_now == 1);                       // a strike settles nothing
-        CHECK(c.chain_same_resync == c0.chain_same_resync);      // and stages no resync
+        CHECK(c.chain_debt_owed_now == 1); // a strike settles nothing
+        // and stages no resync. A shared-node signal (another job adding or removing a subkey of
+        // HKCU\Software) earns an event verification of its own, which can decide Same and stage
+        // a resync in this window; the case's own change is the one signal it expects.
+        if (c0.chain_signals == 0 && c.chain_signals <= 1) {
+            CHECK(c.chain_same_resync == c0.chain_same_resync);
+        } else {
+            w18_recorded = true;
+            chain_exact_counts_skipped(
+                "W18: a shared-node signal arrived, so another verification may have staged a "
+                "resync before the strike's check");
+        }
         CHECK(c.chain_installed_total > c0.chain_installed_total); // but it installed its chain
         CHECK(c.chain_nodes_live == ChainRig::kNodes);
         CHECK(faulted_events(h) == 0); // one strike is not a fault
@@ -36245,8 +36256,9 @@ TEST_CASE("Registry chain (real mechanism): a struck event verification installs
         // the settle is no sooner than one floor after the struck launch.
         REQUIRE(starts.size() >= 2);
         CHECK(settled_at - starts[1] >= 1400ms);
-        chain_exact_counts_skipped(
-            "W18: the deciding verification was a held check, so its launch left no stamp");
+        if (!w18_recorded)
+            chain_exact_counts_skipped(
+                "W18: the deciding verification was a held check, so its launch left no stamp");
     } else {
         // By path: the stamps are [establishment, struck, deciding].
         REQUIRE(starts.size() >= 3);
@@ -37165,9 +37177,10 @@ TEST_CASE("Registry chain (real mechanism): debt that finds no room on the verif
         REQUIRE(x.add_sibling("Sib" + std::to_string(episode))); // four event verifications park
         REQUIRE(eventually([&] { return gate->parked.load() >= parked0 + 4; }, kDeafBound));
         base.starved0 = h.counters().chain_debt_starved;
-        // The four parked X watches owe debt; a fifth watch owing debt here can only be Y, given
-        // debt by a signal on a shared chain node (another job adding or removing a subkey of
-        // HKCU\Software) before its own change below.
+        // The four parked X watches owe debt (keys holds those four, then Y, so keys.size() is 5);
+        // a fifth watch owing debt here can only be Y, given debt by a signal on a shared chain
+        // node (another job adding or removing a subkey of HKCU\Software) before its own change
+        // below.
         const std::uint64_t owed_before_y = h.counters().chain_debt_owed_now;
         REQUIRE(y.add_sibling("Sib" + std::to_string(episode))); // Y's debt: due, no room
         const bool starved =
