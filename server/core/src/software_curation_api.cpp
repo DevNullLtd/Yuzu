@@ -155,6 +155,45 @@ Reply list_products(ProductRegistryStore* registry,
                           {"truncated", truncated}}};
 }
 
+Reply set_governance(ProductRegistryStore* registry, std::string_view norm_key, const json& body,
+                     const AuditSink& audit) {
+    static constexpr const char* kVerb = kVerbGovernance;
+    // A NUL would truncate the bound parameter onto a different product, Postgres refuses invalid
+    // UTF-8, and the key is stored verbatim as the audit target.
+    if (norm_key.empty() || !valid_utf8(norm_key) ||
+        std::any_of(norm_key.begin(), norm_key.end(),
+                    [](unsigned char c) { return c < 0x20 || c == 0x7F; }))
+        return deny(audit, kVerb, "invalid product key");
+    if (body.is_discarded() || !body.is_object())
+        return deny(audit, kVerb, "body must be a JSON object");
+    for (const auto& [name, value] : body.items()) {
+        if (name != "governance_status" && name != "managed")
+            return deny(audit, kVerb, "unknown field: only governance_status and managed");
+    }
+    const auto status_it = body.find("governance_status");
+    const std::string status = status_it != body.end() && status_it->is_string()
+                                   ? status_it->get<std::string>()
+                                   : std::string{};
+    if (status != "approved" && status != "prohibited" && status != "evaluation" &&
+        status != "none")
+        return deny(audit, kVerb,
+                    "governance_status must be approved, prohibited, evaluation or none");
+    const auto managed_it = body.find("managed");
+    if (managed_it == body.end() || !managed_it->is_boolean())
+        return deny(audit, kVerb, "managed must be true or false");
+    const bool managed = managed_it->get<bool>();
+    if (auto refused =
+            audit_first(audit, kVerb, std::string{norm_key},
+                        "governance_status=" + status + " managed=" + (managed ? "true" : "false")))
+        return std::move(*refused);
+    const auto row = registry->set_governance(norm_key, status, managed);
+    if (!row)
+        return unavailable("governance write failed");
+    if (!*row)
+        return Reply{.kind = Kind::NotFound, .message = "no product with that norm_key"};
+    return Reply{.kind = Kind::Ok, .body = product_json(**row)};
+}
+
 Reply curate_alias(ProductRegistryStore* registry, const json& body, const AuditSink& audit) {
     static constexpr const char* kVerb = kVerbAlias;
     if (body.is_discarded() || !body.is_object())

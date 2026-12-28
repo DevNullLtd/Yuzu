@@ -39,6 +39,7 @@ inline constexpr const char* kVerbAlias = "inventory.software.curation.alias";
 inline constexpr const char* kVerbReject = "inventory.software.curation.reject";
 inline constexpr const char* kVerbPack = "inventory.software.curation.pack";
 inline constexpr const char* kVerbProducts = "inventory.software.curation.products";
+inline constexpr const char* kVerbGovernance = "inventory.software.curation.governance";
 inline constexpr const char* kTargetType = "Inventory";
 
 /// Default page size of the queue read when the caller names none.
@@ -83,6 +84,12 @@ using AuditSink = std::function<bool(const char* verb, const char* result, const
 /// products follow the ones listed.
 [[nodiscard]] Reply list_products(ProductRegistryStore* registry,
                                   const std::optional<std::string_view>& limit_text);
+
+/// Set the governance tags of the product named `norm_key` from a JSON object holding exactly
+/// `governance_status` ("approved" | "prohibited" | "evaluation" | "none") and `managed` (a
+/// boolean). Ok carries the updated product; NotFound when no product has that key.
+[[nodiscard]] Reply set_governance(ProductRegistryStore* registry, std::string_view norm_key,
+                                   const nlohmann::json& body, const AuditSink& audit);
 
 /// Curate one title from a JSON object of string fields: ecosystem, raw_name, raw_publisher,
 /// vendor, product, edition, category, cpe_product. Answers Created on success. A body that is

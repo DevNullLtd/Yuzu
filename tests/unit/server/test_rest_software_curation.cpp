@@ -12,6 +12,7 @@
 #include "pg/pg_pool.hpp"
 #include "pg/pg_raii.hpp"
 #include "product_registry_store.hpp"
+#include "software_curation_api.hpp"
 #include "software_curation_routes.hpp"
 #include "software_normalization_pack.hpp"
 #include "test_route_sink.hpp"
@@ -332,6 +333,82 @@ TEST_CASE("product list limit: a value outside 1..10000 or a repeat is a 400",
         REQUIRE(h.sink.Get(kBase + "/products" + q)->status == 400);
     }
     CHECK(h.sink.Get(kBase + "/products?limit=10000")->status == 503); // past validation
+}
+
+// ── governance tags (API) ─────────────────────────────────────────────────────────────────
+
+TEST_CASE("set_governance refuses each bad input with a denied row and no requested row",
+          "[software_curation][rest][governance]") {
+    ClosedStore cs;
+    std::vector<AuditRow> audits;
+    const software_curation_api::AuditSink sink =
+        [&](const char* verb, const char* result, const std::string& target,
+            const std::string& detail, bool) {
+            audits.push_back({verb, result, target, detail});
+            return true;
+        };
+    const json good = {{"governance_status", "approved"}, {"managed", true}};
+    struct Bad {
+        std::string key;
+        std::string body;
+    };
+    // One defect per fixture.
+    const std::vector<Bad> bad = {
+        {"acme:widget", "not json"},
+        {"acme:widget", "[]"},
+        {"acme:widget", R"({"governance_status":"banned","managed":true})"},
+        {"acme:widget", R"({"governance_status":"Approved","managed":true})"},
+        {"acme:widget", R"({"governance_status":"approved ","managed":true})"},
+        {"acme:widget", R"({"governance_status":1,"managed":true})"},
+        {"acme:widget", R"({"managed":true})"},
+        {"acme:widget", R"({"governance_status":"approved"})"},
+        {"acme:widget", R"({"governance_status":"approved","managed":"true"})"},
+        {"acme:widget", R"({"governance_status":"approved","managed":1})"},
+        {"acme:widget", R"({"governance_status":"approved","managed":null})"},
+        {"acme:widget", R"({"governance_status":"approved","managed":true,"note":"x"})"},
+        {"", good.dump()},
+        {std::string("acme\0widget", 11), good.dump()},
+        {"acme:wid\nget", good.dump()},
+        {"acme:\xC3\x28", good.dump()},
+    };
+    for (const auto& b : bad) {
+        INFO(b.key << " " << b.body);
+        audits.clear();
+        const auto r = software_curation_api::set_governance(
+            &cs.store, b.key, json::parse(b.body, nullptr, false), sink);
+        CHECK(r.kind == software_curation_api::Reply::Kind::BadRequest);
+        REQUIRE(audits.size() == 1);
+        CHECK(audits[0].action == "inventory.software.curation.governance");
+        CHECK(audits[0].result == "denied");
+    }
+}
+
+TEST_CASE("set_governance audits BEFORE the store, and a lost audit row stops the write",
+          "[software_curation][rest][governance]") {
+    ClosedStore cs;
+    std::vector<AuditRow> audits;
+    bool audit_ok = true;
+    const software_curation_api::AuditSink sink =
+        [&](const char* verb, const char* result, const std::string& target,
+            const std::string& detail, bool) {
+            audits.push_back({verb, result, target, detail});
+            return audit_ok;
+        };
+    const json body = {{"governance_status", "prohibited"}, {"managed", false}};
+
+    const auto stored =
+        software_curation_api::set_governance(&cs.store, "acme:widget", body, sink);
+    REQUIRE(audits.size() == 1);
+    CHECK(audits[0].result == "requested");
+    CHECK(audits[0].target_id == "acme:widget");
+    CHECK(audits[0].detail == "governance_status=prohibited managed=false");
+    CHECK(stored.message == "governance write failed"); // the closed store was reached
+
+    audit_ok = false;
+    const auto refused =
+        software_curation_api::set_governance(&cs.store, "acme:widget", body, sink);
+    CHECK(refused.kind == software_curation_api::Reply::Kind::Unavailable);
+    CHECK(refused.message == "audit subsystem unavailable - request not served");
 }
 
 // ── aliases ───────────────────────────────────────────────────────────────────────────────
