@@ -412,7 +412,7 @@ TEST_CASE("request store[pg]: cancel ends a request only in the state and attemp
     // what the first read saw: the row is pending again and the replay stands.
     const auto head = f.enqueue_ordered("k-cancel-replayed", "order-replayed", 31);
     f.make_dead(head, 2);
-    const auto seen = f.store->head_of(head);
+    const auto seen = f.store->head_of(head, RequestReadScope::all());
     REQUIRE(seen.has_value());
     REQUIRE(seen->state == S::Dead);
     REQUIRE(seen->attempt_no == 2);
@@ -424,7 +424,7 @@ TEST_CASE("request store[pg]: cancel ends a request only in the state and attemp
     CHECK(f.column(head, "generation") == "2");
     CHECK(f.column(head, "outcome_reason") == "operator_replayed");
     // The same row, read as it is now, can be cancelled (the replay was not an end).
-    const auto now = f.store->head_of(head);
+    const auto now = f.store->head_of(head, RequestReadScope::all());
     REQUIRE(now.has_value());
     CHECK(now->state == S::Pending);
     CHECK(cancel_now(*f.store, head)->applied);
@@ -734,14 +734,14 @@ TEST_CASE("request store[pg]: every operator action works on a row whose variabl
     // the variables were never read or rewritten
     CHECK(f.column(a, "variables") == "\\xffffffff");
     CHECK(f.column(c, "variables") == "\\xffffffff");
-    CHECK(f.store->head_of(a)->state == S::Abandoned);
+    CHECK(f.store->head_of(a, RequestReadScope::all())->state == S::Abandoned);
 }
 
 TEST_CASE("request store[pg]: head_of answers the columns an operator action needs",
           "[pg][outbound_request][outbound_resolution]") {
     Fixture f;
     const auto id = f.needs_resolution("k-head");
-    const auto head = f.store->head_of(id);
+    const auto head = f.store->head_of(id, RequestReadScope::all());
     REQUIRE(head.has_value());
     CHECK(head->state == S::NeedsResolution);
     CHECK(head->attempt_no == 1);
@@ -751,14 +751,15 @@ TEST_CASE("request store[pg]: head_of answers the columns an operator action nee
     CHECK(head->audit_owed);
 
     const auto pending = f.enqueue("k-head-pending");
-    const auto fresh = f.store->head_of(pending);
+    const auto fresh = f.store->head_of(pending, RequestReadScope::all());
     REQUIRE(fresh.has_value());
     CHECK(fresh->attempt_no == 0);
     CHECK_FALSE(fresh->outcome_reason.has_value());
     CHECK_FALSE(fresh->audit_owed);
 
-    CHECK(error_of(f.store->head_of("00000000-0000-0000-0000-000000000000")) == Err::NotFound);
-    CHECK(error_of(f.store->head_of("x")) == Err::BadId);
+    CHECK(error_of(f.store->head_of("00000000-0000-0000-0000-000000000000",
+                                    RequestReadScope::all())) == Err::NotFound);
+    CHECK(error_of(f.store->head_of("x", RequestReadScope::all())) == Err::BadId);
 }
 
 TEST_CASE("request store[pg]: attempts_for lists the attempt evidence, late results included",
@@ -1282,7 +1283,7 @@ TEST_CASE("request store[pg]: a replayed keyed head that is not sent before its 
     const auto follower = f.enqueue_ordered("k-held-follower", "order-held", 7);
     f.make_dead(head);
     const auto blocked = [&](const std::string& id) {
-        const auto record = f.store->get(id, false);
+        const auto record = f.store->get(id, RequestReadScope::all(), false);
         REQUIRE(record.has_value());
         return record->blocked_by;
     };
@@ -1448,7 +1449,7 @@ TEST_CASE("request store[pg]: a cancel and a replay queued on one dead head both
     Fixture f;
     const auto id = f.enqueue_ordered("k-queued-pair", "order-queued", 7);
     f.make_dead(id);
-    const auto seen = f.store->head_of(id);
+    const auto seen = f.store->head_of(id, RequestReadScope::all());
     REQUIRE(seen.has_value());
     REQUIRE(seen->state == S::Dead);
 
@@ -1625,7 +1626,7 @@ TEST_CASE("resolution service[pg]: a replayed head whose claim is lost after the
 
     // The follower stays held behind the head, and nothing is claimed: one attempt for the
     // generation and no second one.
-    const auto held = f.store->get(follower, false);
+    const auto held = f.store->get(follower, RequestReadScope::all(), false);
     REQUIRE(held.has_value());
     REQUIRE(held->blocked_by.has_value());
     CHECK(*held->blocked_by == head);
@@ -1817,7 +1818,7 @@ TEST_CASE("request store[pg]: a commit that fails after a cancel or a resolve ma
     for (const auto& id : {again, delivered, abandon})
         f.clear_owed(id);
     const auto pending = f.enqueue("k-lost-cancel");
-    const auto head = f.store->head_of(pending);
+    const auto head = f.store->head_of(pending, RequestReadScope::all());
     REQUIRE(head.has_value());
     fail_commit_after_update(f);
 

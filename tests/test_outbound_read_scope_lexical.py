@@ -1,0 +1,586 @@
+#!/usr/bin/env python3
+"""Lexical gate: whose outbound requests a read returns.
+
+A caller holding `OutboundRequest:Read` reads the requests they submitted; a caller who also holds
+`OutboundRequestAll:Read` reads every submitter's. The scope is decided by ONE resolver
+(`resolve_request_read_scope`, outbound_request_visibility.cpp), wired once in server.cpp and given
+to both the REST routes and the MCP tools, and it is applied inside the store's own statements.
+
+What it reads: server/core/src/outbound_*.{hpp,cpp}, mcp_tools_outbound.cpp, server.cpp,
+rbac_store.cpp, mcp_server.cpp and authz_topology_floor.hpp. Comments are dropped and string
+literals are kept: every check below runs on tokens, so a comment satisfies nothing and trips
+nothing. A source scan: it says nothing about what runs. The behavioural proof is
+test_outbound_request_visibility.cpp, the store, REST and MCP tests, and the mutation suite
+tests/unit/server/mutants/outbound_read_scope_mutants.py.
+
+  1. `RequestReadScope::all(` is called from exactly the frozen sites below, by file and count: the
+     resolver (once) and the resolution service's three store reads. A new site is a decision to
+     show every submitter's requests, so it is added here on purpose.
+  2. The scope type has no default constructor and no default scope: its constructor is private and
+     takes an argument, and `get`, `list` and `head_of` of the request store take a
+     `RequestReadScope` that has no default argument.
+  3. The store applies the scope in SQL. The statement of `get`, `list` and `head_of` holds
+     `($N::text IS NULL OR [r.]submitter = $N)` with one N, and the statement of `list` holds it
+     before `ORDER BY`, so it narrows the rows before the order and the limit. Each of the three
+     binds `scope.submitter()`.
+  4. One resolver, one wiring. server.cpp calls `resolve_request_read_scope` once, in the closure
+     `outbound_read_scope_fn`; that closure is the value of `read_scope_fn` of the request routes
+     and of `outbound_request_ports.read_scope`; no other file calls the resolver, and the
+     resolver reads the one pair `"OutboundRequestAll"`, `"Read"` through
+     `probe_permission_unavailable_aware`.
+  5. Order of the REST reads: in the request routes, the read gate runs `auth_fn`, `perm_fn`, the
+     readiness check and then `read_scope_fn`, and each of the two reads takes the gate's scope
+     before its store closure. In the MCP tools, `read_scope_of` calls `read_scope` and each of
+     `list_outbound_requests` and `get_outbound_request` calls `read_scope_of` before `ports.list`
+     or `ports.get`.
+  6. The three reads that cover every submitter's requests name `OutboundRequestAll`: the panel
+     fragment, the REST health route and the MCP health tool each hold the string once (twice for
+     the MCP tool, which checks the tier and the permission) and never `"OutboundRequest"`.
+  7. The securable exists on all three catalogues: the topology floor entry, the seed array of
+     rbac_store.cpp and the `kRbacSecurables` mirror of mcp_server.cpp.
+
+Each check has a planted-bad case in the self-test, which mutates synthetic in-memory copies of the
+real files only; the real-tree test runs the live checks over the tree this file sits in.
+"""
+import importlib.util
+import pathlib
+import re
+import unittest
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+SRC = "server/core/src/"
+RETENTION_GATE = "tests/test_outbound_retention_lexical.py"
+
+SCOPE_HPP = SRC + "outbound_request_read_scope.hpp"
+VIS_HPP = SRC + "outbound_request_visibility.hpp"
+VIS_CPP = SRC + "outbound_request_visibility.cpp"
+STORE_HPP = SRC + "outbound_request_store.hpp"
+STORE_CPP = SRC + "outbound_request_store.cpp"
+ROUTES_CPP = SRC + "outbound_request_routes.cpp"
+MCP_CPP = SRC + "mcp_tools_outbound.cpp"
+SERVER_CPP = SRC + "server.cpp"
+PANEL_CPP = SRC + "outbound_panel_routes.cpp"
+CONN_CPP = SRC + "outbound_connection_routes.cpp"
+FLOOR_HPP = SRC + "authz_topology_floor.hpp"
+RBAC_CPP = SRC + "rbac_store.cpp"
+MCPSRV_CPP = SRC + "mcp_server.cpp"
+RESOLUTION_CPP = SRC + "outbound_resolution_service.cpp"
+
+ALL_SITES = {VIS_CPP: 1, RESOLUTION_CPP: 3}
+SECURABLE = "OutboundRequestAll"
+OWN_SECURABLE = "OutboundRequest"
+RESOLVER = "resolve_request_read_scope"
+SCOPE_LAMBDA = "outbound_read_scope_fn"
+HEALTH_HANDLER = "handle_list_outbound_connection_health"
+REST_HEALTH_PATH = "/api/v1/outbound/connections/health"
+PANEL_PATH = "/fragments/settings/outbound"
+SCOPED_STORE_FNS = {
+    "OutboundRequestStore::get": False,
+    "OutboundRequestStore::list": True,
+    "OutboundRequestStore::head_of": False,
+}
+PREDICATE_RE = re.compile(r"\(\$(\d+)::text IS NULL OR (?:r\.)?submitter = \$(\d+)\)")
+
+
+def _load_retention_gate(root=ROOT):
+    spec = importlib.util.spec_from_file_location("outbound_retention_gate_for_read_scope",
+                                                  pathlib.Path(root) / RETENTION_GATE)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+G = _load_retention_gate()
+base, match_close, str_groups = G.base, G.match_close, G.str_groups
+_TOKEN_CACHE = {}
+
+
+def tokenize(text):
+    """The retention gate's tokens, kept per text: server.cpp is large and the self-test reads it
+    many times."""
+    got = _TOKEN_CACHE.get(text)
+    if got is None:
+        got = _TOKEN_CACHE[text] = G.tokenize(text)
+    return got
+
+
+def method_body(toks, qualified):
+    """(open, close) token indices of the brace body of the definition of `qualified`, or None."""
+    for i, t in enumerate(toks):
+        if t.kind == "id" and t.text == qualified and i + 1 < len(toks) and toks[i + 1].text == "(":
+            j = match_close(toks, i + 1) + 1
+            while j < len(toks) and toks[j].text not in ("{", ";"):
+                j += 1
+            if j < len(toks) and toks[j].text == "{":
+                return j, match_close(toks, j)
+    return None
+
+
+def ids(toks, lo, hi):
+    return [(i, t.text) for i, t in enumerate(toks[lo:hi], lo) if t.kind == "id"]
+
+
+def strs(toks, lo, hi):
+    return [t.text for t in toks[lo:hi] if t.kind == "str"]
+
+
+def first_index(toks, lo, hi, text):
+    """Index of the first id token in [lo, hi) whose last name part is `text`, or None."""
+    for i in range(lo, hi):
+        if toks[i].kind == "id" and base(toks[i].text) == text:
+            return i
+    return None
+
+
+def call_index(toks, lo, hi, text):
+    """Index of the first call `text(` in [lo, hi), or None. A name in a capture list is no call."""
+    for i in range(lo, min(hi, len(toks) - 1)):
+        if toks[i].kind == "id" and base(toks[i].text) == text and toks[i + 1].text == "(":
+            return i
+    return None
+
+
+# --- check 1 -----------------------------------------------------------------------------------
+def check1(files):
+    probs = []
+    seen = {}
+    for rel, text in files.items():
+        if not (rel.startswith(SRC) and rel.endswith((".hpp", ".cpp"))):
+            continue
+        if "RequestReadScope::all" not in text:
+            continue
+        toks = tokenize(text)
+        n = sum(1 for i, t in enumerate(toks)
+                if t.kind == "id" and t.text.endswith("RequestReadScope::all")
+                and i + 1 < len(toks) and toks[i + 1].text == "(")
+        if n:
+            seen[rel] = n
+    for rel in sorted(set(seen) | set(ALL_SITES)):
+        if seen.get(rel, 0) != ALL_SITES.get(rel, 0):
+            probs.append(f"{rel}: RequestReadScope::all( is called {seen.get(rel, 0)} time(s), "
+                         f"the frozen count is {ALL_SITES.get(rel, 0)}")
+    return probs
+
+
+# --- check 2 -----------------------------------------------------------------------------------
+def check2(files):
+    probs = []
+    toks = tokenize(files[SCOPE_HPP])
+    texts = [t.text for t in toks]
+    if "private" not in texts:
+        probs.append(f"{SCOPE_HPP}: RequestReadScope has no private section")
+    else:
+        after = texts[texts.index("private"):]
+        ctor = [i for i in range(len(after) - 3)
+                if after[i] == "explicit" and after[i + 1] == "RequestReadScope"
+                and after[i + 2] == "("]
+        if not ctor:
+            probs.append(f"{SCOPE_HPP}: the constructor is not a private explicit one")
+        elif after[ctor[0] + 3] == ")":
+            probs.append(f"{SCOPE_HPP}: the private constructor takes no argument")
+    for i in range(len(texts) - 2):
+        if texts[i] == "RequestReadScope" and texts[i + 1] == "(" and texts[i + 2] == ")":
+            probs.append(f"{SCOPE_HPP}: RequestReadScope has a default constructor")
+    for i in range(len(texts) - 2):
+        if texts[i] == "=" and texts[i + 1] == "default":
+            probs.append(f"{SCOPE_HPP}: a defaulted member makes a default scope possible")
+    # The store's three reads take a scope, with no default argument.
+    stoks = tokenize(files[STORE_HPP])
+    for name in ("get", "list", "head_of"):
+        found = False
+        for i, t in enumerate(stoks):
+            if t.kind == "id" and t.text == name and i + 1 < len(stoks) and stoks[i + 1].text == "(":
+                close = match_close(stoks, i + 1)
+                args = [x.text for x in stoks[i + 2:close]]
+                if "RequestReadScope" in args:
+                    found = True
+                    at = args.index("RequestReadScope")
+                    rest = args[at:]
+                    stop = rest.index(",") if "," in rest else len(rest)
+                    if "=" in rest[:stop]:
+                        probs.append(f"{STORE_HPP}: {name} gives its scope a default argument")
+        if not found:
+            probs.append(f"{STORE_HPP}: {name} does not take a RequestReadScope")
+    return probs
+
+
+# --- check 3 -----------------------------------------------------------------------------------
+def check3(files):
+    probs = []
+    toks = tokenize(files[STORE_CPP])
+    for fn, before_order in SCOPED_STORE_FNS.items():
+        span = method_body(toks, fn)
+        if span is None:
+            probs.append(f"{STORE_CPP}: {fn} is not defined")
+            continue
+        lo, hi = span
+        sql = "".join(strs(toks, lo, hi))
+        matches = [m for m in PREDICATE_RE.finditer(sql)]
+        if len(matches) != 1:
+            probs.append(f"{STORE_CPP}: {fn} holds {len(matches)} submitter predicate(s), want 1")
+        else:
+            m = matches[0]
+            if m.group(1) != m.group(2):
+                probs.append(f"{STORE_CPP}: {fn} tests parameter ${m.group(1)} for NULL and "
+                             f"compares ${m.group(2)}")
+            order = sql.find("ORDER BY")
+            if before_order and order != -1 and m.start() > order:
+                probs.append(f"{STORE_CPP}: {fn} applies the scope after ORDER BY")
+            limit = sql.find("LIMIT")
+            if before_order and limit != -1 and m.start() > limit:
+                probs.append(f"{STORE_CPP}: {fn} applies the scope after LIMIT")
+        if first_index(toks, lo, hi, "submitter") is None:
+            probs.append(f"{STORE_CPP}: {fn} does not bind scope.submitter()")
+    return probs
+
+
+# --- check 4 -----------------------------------------------------------------------------------
+def check4(files):
+    probs = []
+    for rel, text in files.items():
+        if not (rel.startswith(SRC) and rel.endswith((".hpp", ".cpp"))):
+            continue
+        if RESOLVER not in text:
+            continue
+        toks = tokenize(text)
+        calls = [i for i, t in enumerate(toks)
+                 if t.kind == "id" and base(t.text) == RESOLVER and i + 1 < len(toks)
+                 and toks[i + 1].text == "("]
+        if rel == SERVER_CPP:
+            if len(calls) != 1:
+                probs.append(f"{rel}: {len(calls)} call(s) of {RESOLVER}, want 1")
+            else:
+                lam = [i for i, t in enumerate(toks) if t.kind == "id" and t.text == SCOPE_LAMBDA]
+                if not lam or not any(calls[0] > i and calls[0] - i < 40 for i in lam):
+                    probs.append(f"{rel}: the call of {RESOLVER} is not in {SCOPE_LAMBDA}")
+            text_ns = re.sub(r"\s+", "", "".join(t.text for t in toks))
+            if f".read_scope_fn={SCOPE_LAMBDA}," not in text_ns:
+                probs.append(f"{rel}: the request routes' read_scope_fn is not {SCOPE_LAMBDA}")
+            if f"outbound_request_ports.read_scope={SCOPE_LAMBDA};" not in text_ns:
+                probs.append(f"{rel}: the MCP ports' read_scope is not {SCOPE_LAMBDA}")
+        elif rel == VIS_CPP:
+            span = method_body(toks, RESOLVER)
+            if span is None:
+                probs.append(f"{rel}: the body of {RESOLVER} was not found")
+            else:
+                lo, hi = span
+                literals = strs(toks, lo, hi)
+                if SECURABLE not in literals or "Read" not in literals:
+                    probs.append(f"{rel}: the resolver does not read {SECURABLE}:Read")
+                if first_index(toks, lo, hi, "probe_permission_unavailable_aware") is None:
+                    probs.append(f"{rel}: the resolver does not use "
+                                 "probe_permission_unavailable_aware")
+        elif rel != VIS_HPP and calls:
+            probs.append(f"{rel}: calls {RESOLVER}; only server.cpp wires it")
+    return probs
+
+
+# --- check 5 -----------------------------------------------------------------------------------
+def check5(files):
+    probs = []
+    toks = tokenize(files[ROUTES_CPP])
+    # The read gate: auth_fn, perm_fn, ready, read_scope_fn, in that order.
+    gate = None
+    for i, t in enumerate(toks):
+        if t.kind == "id" and t.text == "read_gate" and toks[i + 1].text == "=":
+            j = i + 2
+            while j < len(toks) and toks[j].text != "{":
+                j += 1
+            gate = (j, match_close(toks, j))
+            break
+    if gate is None:
+        probs.append(f"{ROUTES_CPP}: the read_gate closure was not found")
+    else:
+        names = [base(t) for _i, t in ids(toks, *gate)]
+        order = [n for n in names if n in ("auth_fn", "perm_fn", "ready", "read_scope_fn")]
+        want = ["auth_fn", "perm_fn", "ready", "read_scope_fn"]
+        if order != want:
+            probs.append(f"{ROUTES_CPP}: the read gate runs {order}, want {want}")
+    # Each read takes the gate's scope before its store closure.
+    for path, store_fns in (('/api/v1/outbound/requests', ("list_fn",)),
+                            (r'/api/v1/outbound/requests/([0-9A-Za-z-]{1,64})', ("get_fn",))):
+        spans = [i for i, t in enumerate(toks)
+                 if t.kind == "str" and t.text == path
+                 and i >= 2 and toks[i - 1].text == "(" and base(toks[i - 2].text) == "Get"]
+        if len(spans) != 1:
+            probs.append(f"{ROUTES_CPP}: {len(spans)} GET route(s) for {path}, want 1")
+            continue
+        close = match_close(toks, spans[0] - 1)
+        gate_at = call_index(toks, spans[0], close, "read_gate")
+        for fn in store_fns:
+            use = call_index(toks, spans[0], close, fn)
+            if gate_at is None or use is None or gate_at > use:
+                probs.append(f"{ROUTES_CPP}: the GET {path} does not run read_gate before {fn}")
+    # MCP.
+    mtoks = tokenize(files[MCP_CPP])
+    span = method_body(mtoks, "read_scope_of")
+    if span is None:
+        probs.append(f"{MCP_CPP}: read_scope_of is not defined")
+    elif first_index(mtoks, span[0], span[1], "read_scope") is None:
+        probs.append(f"{MCP_CPP}: read_scope_of does not call the ports' read_scope")
+    for handler, port in (("handle_list_outbound_requests", "list"),
+                          ("handle_get_outbound_request", "get")):
+        span = method_body(mtoks, handler)
+        if span is None:
+            probs.append(f"{MCP_CPP}: {handler} is not defined")
+            continue
+        lo, hi = span
+        scope_at = first_index(mtoks, lo, hi, "read_scope_of")
+        port_at = None
+        for i in range(lo, hi):
+            if (mtoks[i].kind == "id" and mtoks[i].text == "ports" and
+                    mtoks[i + 1].text == "." and mtoks[i + 2].text == port and
+                    mtoks[i + 3].text == "("):
+                port_at = i
+                break
+        if scope_at is None or port_at is None or scope_at > port_at:
+            probs.append(f"{MCP_CPP}: {handler} does not call read_scope_of before ports.{port}")
+    return probs
+
+
+# --- check 6 -----------------------------------------------------------------------------------
+def count_str(toks, lo, hi, text):
+    return sum(1 for t in toks[lo:hi] if t.kind == "str" and t.text == text)
+
+
+def check6(files):
+    probs = []
+    for rel, want in ((PANEL_CPP, 1), (CONN_CPP, 1)):
+        toks = tokenize(files[rel])
+        path = PANEL_PATH if rel == PANEL_CPP else REST_HEALTH_PATH
+        at = [i for i, t in enumerate(toks) if t.kind == "str" and t.text == path]
+        if len(at) != 1:
+            probs.append(f"{rel}: {len(at)} route(s) for {path}, want 1")
+            continue
+        close = match_close(toks, at[0] - 1)
+        n_all = count_str(toks, at[0], close, SECURABLE)
+        n_own = count_str(toks, at[0], close, OWN_SECURABLE)
+        if n_all != want:
+            probs.append(f"{rel}: {n_all} gate(s) on {SECURABLE}, want {want}")
+        if n_own:
+            probs.append(f"{rel}: the route names {OWN_SECURABLE}: its counts and rows cover "
+                         "every submitter")
+    toks = tokenize(files[MCP_CPP])
+    span = method_body(toks, HEALTH_HANDLER)
+    if span is None:
+        probs.append(f"{MCP_CPP}: {HEALTH_HANDLER} is not defined")
+    else:
+        n_all = count_str(toks, *span, SECURABLE)
+        n_own = count_str(toks, *span, OWN_SECURABLE)
+        if n_all != 2:
+            probs.append(f"{MCP_CPP}: {HEALTH_HANDLER} names {SECURABLE} {n_all} time(s), want 2")
+        if n_own:
+            probs.append(f"{MCP_CPP}: {HEALTH_HANDLER} names {OWN_SECURABLE}")
+    return probs
+
+
+# --- check 7 -----------------------------------------------------------------------------------
+def check7(files):
+    probs = []
+    toks = tokenize(files[FLOOR_HPP])
+    texts = [t.text for t in toks]
+    found = any(texts[i:i + 5] == ["{", SECURABLE, ",", "Read", "}"]
+                for i in range(len(texts) - 4))
+    if not found:
+        probs.append(f"{FLOOR_HPP}: no topology floor entry for {SECURABLE}:Read")
+    for rel in (RBAC_CPP, MCPSRV_CPP):
+        toks = tokenize(files[rel])
+        if count_str(toks, 0, len(toks), SECURABLE) != 1:
+            probs.append(f"{rel}: {SECURABLE} is not named exactly once as a securable")
+    return probs
+
+
+def problems(files):
+    out = []
+    for check in (check1, check2, check3, check4, check5, check6, check7):
+        out += check(files)
+    return out
+
+
+GATE_FILES = (SCOPE_HPP, VIS_HPP, VIS_CPP, STORE_HPP, STORE_CPP, ROUTES_CPP, MCP_CPP, SERVER_CPP,
+              PANEL_CPP, CONN_CPP, FLOOR_HPP, RBAC_CPP, MCPSRV_CPP, RESOLUTION_CPP)
+
+
+def read_real(root=ROOT):
+    root = pathlib.Path(root)
+    rels = sorted(str(p.relative_to(root)) for p in (root / SRC).glob("*")
+                  if p.name.endswith((".hpp", ".cpp")))
+    for rel in GATE_FILES:
+        if rel not in rels:
+            rels.append(rel)
+    return {rel: (root / rel).read_text(encoding="utf-8", errors="replace") for rel in rels}
+
+
+class RealTree(unittest.TestCase):
+    def test_the_tree_passes(self):
+        probs = problems(read_real())
+        self.assertEqual(probs, [], "\n".join(probs))
+
+    def test_the_files_the_gate_reads_exist(self):
+        for rel in GATE_FILES + (RETENTION_GATE,):
+            self.assertTrue((ROOT / rel).is_file(), f"{rel} is missing")
+
+    def test_the_gate_reads_real_things(self):
+        files = read_real()
+        self.assertIsNotNone(method_body(tokenize(files[STORE_CPP]), "OutboundRequestStore::get"))
+        self.assertIsNotNone(method_body(tokenize(files[MCP_CPP]), "read_scope_of"))
+        self.assertIsNotNone(method_body(tokenize(files[MCP_CPP]), HEALTH_HANDLER))
+        sites = 0
+        for rel, text in files.items():
+            sites += text.count("RequestReadScope::all(")
+        self.assertGreaterEqual(sites, 4)
+
+
+def replace_once(text, old, new):
+    assert text.count(old) == 1, f"{old!r} found {text.count(old)} times"
+    return text.replace(old, new)
+
+
+class SelfTest(unittest.TestCase):
+    """Each planted fault in a copy of the real text must be flagged, or the gate is decorative."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.real = read_real()
+
+    def mutate(self, name, fn):
+        files = dict(self.real)
+        before = files[name]
+        files[name] = fn(before)
+        self.assertNotEqual(before, files[name], "the mutation did not change the text")
+        return problems(files)
+
+    def flagged(self, got, needle):
+        self.assertTrue(any(needle in g for g in got), f"{needle!r} not flagged: {got}")
+
+    def test_the_real_tree_is_clean_before_mutating(self):
+        self.assertEqual(problems(self.real), [])
+
+    # check 1
+    def test_a_new_all_site_is_flagged(self):
+        got = self.mutate(ROUTES_CPP, lambda t: t + "\nvoid f() { auto s = RequestReadScope::all(); }\n")
+        self.flagged(got, "is called 1 time(s), the frozen count is 0")
+
+    def test_a_removed_all_site_is_flagged(self):
+        got = self.mutate(RESOLUTION_CPP, lambda t: t.replace("RequestReadScope::all()", "scope_x", 1))
+        self.flagged(got, "the frozen count is 3")
+
+    def test_an_all_site_in_a_comment_is_not_flagged(self):
+        got = self.mutate(ROUTES_CPP, lambda t: t + "\n// RequestReadScope::all()\n")
+        self.assertEqual(got, [])
+
+    # check 2
+    def test_a_default_scope_is_flagged(self):
+        got = self.mutate(SCOPE_HPP, lambda t: replace_once(
+            t, "private:\n", "public:\n    RequestReadScope() = default;\nprivate:\n"))
+        self.flagged(got, "default constructor")
+
+    def test_a_default_scope_argument_is_flagged(self):
+        got = self.mutate(STORE_HPP, lambda t: replace_once(
+            t, "head_of(std::string_view id,\n                                              const RequestReadScope& scope) const;",
+            "head_of(std::string_view id,\n                                              const RequestReadScope& scope = "
+            "RequestReadScope::all()) const;"))
+        self.flagged(got, "head_of gives its scope a default argument")
+
+    def test_a_store_read_without_a_scope_is_flagged(self):
+        got = self.mutate(STORE_HPP, lambda t: replace_once(
+            t, "list(const RequestReadScope& scope, const ListFilter& filter,",
+            "list(const ListFilter& filter,"))
+        self.flagged(got, "list does not take a RequestReadScope")
+
+    # check 3
+    def test_a_dropped_predicate_is_flagged(self):
+        got = self.mutate(STORE_CPP, lambda t: replace_once(
+            t, " AND ($2::text IS NULL OR r.submitter = $2)", ""))
+        self.flagged(got, "OutboundRequestStore::get holds 0 submitter predicate(s)")
+        got = self.mutate(STORE_CPP, lambda t: replace_once(
+            t, "\"($6::text IS NULL OR submitter = $6) \"", "\"\""))
+        self.flagged(got, "OutboundRequestStore::list holds 0 submitter predicate(s)")
+        got = self.mutate(STORE_CPP, lambda t: replace_once(
+            t, "\"($2::text IS NULL OR submitter = $2)\"", "\"true\""))
+        self.flagged(got, "OutboundRequestStore::head_of holds 0 submitter predicate(s)")
+
+    def test_a_scope_applied_after_the_order_is_flagged(self):
+        def move(t):
+            t = replace_once(t, " AND \"\n        \"($6::text IS NULL OR submitter = $6) \"\n        \"ORDER BY",
+                             " \"\n        \"ORDER BY")
+            return replace_once(t, "\"LIMIT $5::bigint\";",
+                                "\"LIMIT $5::bigint AND ($6::text IS NULL OR submitter = $6)\";")
+        got = self.mutate(STORE_CPP, move)
+        self.flagged(got, "after ORDER BY")
+
+    def test_a_mismatched_parameter_is_flagged(self):
+        got = self.mutate(STORE_CPP, lambda t: replace_once(
+            t, "($2::text IS NULL OR r.submitter = $2)", "($2::text IS NULL OR r.submitter = $1)"))
+        self.flagged(got, "tests parameter $2 for NULL and compares $1")
+
+    # check 4
+    def test_a_second_resolver_call_is_flagged(self):
+        got = self.mutate(ROUTES_CPP, lambda t: t + "\nvoid f() { resolve_request_read_scope(a, r, u); }\n")
+        self.flagged(got, "calls resolve_request_read_scope; only server.cpp wires it")
+
+    def test_a_server_that_does_not_wire_the_closure_is_flagged(self):
+        got = self.mutate(SERVER_CPP, lambda t: replace_once(
+            t, ".read_scope_fn = outbound_read_scope_fn,", ".read_scope_fn = nullptr,"))
+        self.flagged(got, "request routes' read_scope_fn is not outbound_read_scope_fn")
+        got = self.mutate(SERVER_CPP, lambda t: replace_once(
+            t, "tool_deps.outbound_request_ports.read_scope = outbound_read_scope_fn;",
+            "tool_deps.outbound_request_ports.read_scope = nullptr;"))
+        self.flagged(got, "MCP ports' read_scope is not outbound_read_scope_fn")
+
+    def test_a_resolver_reading_another_securable_is_flagged(self):
+        got = self.mutate(VIS_CPP, lambda t: replace_once(
+            t, '"OutboundRequestAll"', '"OutboundRequest"'))
+        self.flagged(got, "does not read OutboundRequestAll:Read")
+
+    def test_a_resolver_on_the_plain_probe_is_flagged(self):
+        got = self.mutate(VIS_CPP, lambda t: t.replace(
+            "probe_permission_unavailable_aware", "probe_permission"))
+        self.flagged(got, "does not use probe_permission_unavailable_aware")
+
+    # check 5
+    def test_a_read_gate_out_of_order_is_flagged(self):
+        got = self.mutate(ROUTES_CPP, lambda t: replace_once(
+            t, "        if (!ready(res, true))\n            return std::nullopt;\n        auto scope",
+            "        auto scope"))
+        self.flagged(got, "the read gate runs")
+
+    def test_a_route_that_skips_the_gate_is_flagged(self):
+        got = self.mutate(ROUTES_CPP, lambda t: replace_once(
+            t, "const auto scope = read_gate(req, res);\n        if (!scope)\n            return;\n        const auto bad",
+            "const std::optional<ob::RequestReadScope> scope = ob::RequestReadScope::all();\n        const auto bad"))
+        self.flagged(got, "does not run read_gate before list_fn")
+
+    def test_an_mcp_handler_reading_before_the_scope_is_flagged(self):
+        got = self.mutate(MCP_CPP, lambda t: replace_once(
+            t, "    const auto scope = read_scope_of(ctx);\n    if (!scope)\n        return;\n    const auto found = ports.get(id, *scope);",
+            "    const auto found = ports.get(id, outbound::RequestReadScope::all());\n"
+            "    const auto scope = read_scope_of(ctx);\n    if (!scope)\n        return;"))
+        self.flagged(got, "does not call read_scope_of before ports.get")
+
+    # check 6
+    def test_a_health_gate_on_the_own_read_is_flagged(self):
+        got = self.mutate(PANEL_CPP, lambda t: replace_once(
+            t, '"OutboundRequestAll"', '"OutboundRequest"'))
+        self.flagged(got, "0 gate(s) on OutboundRequestAll")
+        got = self.mutate(CONN_CPP, lambda t: replace_once(
+            t, '"OutboundRequestAll"', '"OutboundRequest"'))
+        self.flagged(got, "0 gate(s) on OutboundRequestAll")
+        got = self.mutate(MCP_CPP, lambda t: replace_once(
+            t, 'tier_admitted(ctx, "OutboundRequestAll", "Read")',
+            'tier_admitted(ctx, "OutboundRequest", "Read")'))
+        self.flagged(got, "names OutboundRequestAll 1 time(s), want 2")
+
+    # check 7
+    def test_a_missing_catalogue_entry_is_flagged(self):
+        got = self.mutate(FLOOR_HPP, lambda t: replace_once(
+            t, '    {"OutboundRequestAll", "Read"},\n', ""))
+        self.flagged(got, "no topology floor entry")
+        got = self.mutate(RBAC_CPP, lambda t: replace_once(t, '"OutboundRequestAll"', '"OutboundRequestAl"'))
+        self.flagged(got, "is not named exactly once as a securable")
+        got = self.mutate(MCPSRV_CPP, lambda t: replace_once(t, '"OutboundRequestAll"', '"OutboundRequestAl"'))
+        self.flagged(got, "is not named exactly once as a securable")
+
+
+if __name__ == "__main__":
+    unittest.main()

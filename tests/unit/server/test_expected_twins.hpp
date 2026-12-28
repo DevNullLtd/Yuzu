@@ -331,7 +331,7 @@ inline constexpr TwinRow kExpectedTwins[] = {
     {"get_rbac_enforcement", "Infrastructure", "Read", true},
     // The outbound connection reads: twins of GET /api/v1/outbound/connections[/{id}] and of
     // GET /api/v1/outbound/connections/health. MCP has no tool that changes a connection. The
-    // health read also needs OutboundRequest:Read, which its handler checks itself.
+    // health read also needs OutboundRequestAll:Read, which its handler checks itself.
     {"list_outbound_connections", "OutboundConnection", "Read", true},
     {"get_outbound_connection", "OutboundConnection", "Read", true},
     {"list_outbound_connection_health", "OutboundConnection", "Read", true},

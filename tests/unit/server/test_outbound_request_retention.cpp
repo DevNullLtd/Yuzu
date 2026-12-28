@@ -792,14 +792,14 @@ TEST_CASE("payload retention[pg]: a request whose payload was dropped is still r
     f.settle("payload");
     CHECK(f.retention->run_payload_pass() == 1);
 
-    const auto rec = f.store->get(id);
+    const auto rec = f.store->get(id, RequestReadScope::all());
     REQUIRE(rec.has_value());
     CHECK(rec->id == id);
     CHECK(rec->state == RequestState::Delivered);
     CHECK(rec->payload_digest_hex == std::string(64, 'c'));
     CHECK(rec->caller_key == "k-dropped");
     CHECK(rec->body_bytes == 10);
-    const auto with_variables = f.store->get(id, true);
+    const auto with_variables = f.store->get(id, RequestReadScope::all(), true);
     REQUIRE(with_variables.has_value());
     REQUIRE(with_variables->variables.has_value());
     CHECK(with_variables->variables->empty());
