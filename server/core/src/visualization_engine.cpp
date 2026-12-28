@@ -129,10 +129,10 @@ int parse_field_index(const json& obj, std::string_view camel,
 
 /// Optional row pre-filter so a single chart can isolate one logical
 /// "category" of rows from a plugin that emits a mixed key|value layout.
-/// Example: antivirus emits `realtime_protection|enabled`,
-/// `definition_version|...`, `last_update|...` rows for a single device —
+/// Example: antivirus emits a `status|...` row, an `av_status|<realtime>|<date>`
+/// row and `definition_version|...` rows for a single device —
 /// charting "real-time protection across the fleet" needs whereField=0
-/// whereEquals="realtime_protection" to filter to just the relevant rows
+/// whereEquals="av_status" to filter to just the relevant rows
 /// before labelField=1 picks the value.
 ///
 /// `where_field == -1` means "no filter". `where_value` is matched
