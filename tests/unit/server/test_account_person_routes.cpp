@@ -452,6 +452,7 @@ TEST_CASE("account person MCP twins: a caller demoted after the approval does no
         const auto body = mcp_body(fx.h.mcp_call_tool("set_account_person", recall));
         INFO(body.dump());
         REQUIRE(body.contains("error"));
+        REQUIRE(body["error"].contains("code"));
         CHECK(body["error"]["code"] == mcp::kPermissionDenied);
         const auto ticket = fx.h.appr->get(approval_id);
         REQUIRE(ticket.has_value());
@@ -488,6 +489,7 @@ TEST_CASE("account person MCP twins: a non-administrator is refused every tool b
             "set_account_person", json{{"principal", "alice"}, {"person_id", "p-bob"}}));
         INFO(set.dump());
         REQUIRE(set.contains("error"));
+        REQUIRE(set["error"].contains("code"));
         CHECK(set["error"]["code"] == mcp::kPermissionDenied);
         REQUIRE(set["error"].contains("data"));
         REQUIRE(set["error"]["data"].contains("remediation"));
@@ -498,6 +500,7 @@ TEST_CASE("account person MCP twins: a non-administrator is refused every tool b
             mcp_body(fx.h.mcp_call_tool("clear_account_person", json{{"principal", "alice"}}));
         INFO(clear.dump());
         REQUIRE(clear.contains("error"));
+        REQUIRE(clear["error"].contains("code"));
         CHECK(clear["error"]["code"] == mcp::kPermissionDenied);
         REQUIRE(clear["error"].contains("data"));
         REQUIRE(clear["error"]["data"].contains("remediation"));
@@ -561,6 +564,8 @@ TEST_CASE("account person MCP twins: a non-administrator is refused every tool b
         REQUIRE(dropped_clear["error"].contains("data"));
         REQUIRE(dropped_clear["error"]["data"].contains("audit_persisted"));
         CHECK(dropped_clear["error"]["data"]["audit_persisted"] == false);
+        // A refusal whose audit row failed still creates no approval ticket.
+        CHECK(fx.h.appr->pending_count() == 0);
         CHECK(fx.root("alice").person_id == "p-alice");
         fx.h.audit_fail_result.clear();
     }
