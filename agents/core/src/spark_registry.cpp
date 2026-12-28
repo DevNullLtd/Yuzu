@@ -3092,8 +3092,10 @@ private:
     /// fail_decided_move_locked, by every other fire-converted verification result (an
     /// Ancestor-mode result, an unreadable name or the verification-only root outcome: no name to
     /// confirm, so not a confirmation retry and no `commit_capture_retry` count) and by
-    /// refuse_launch_locked. The grace of the obligation the fire recorded restarts here unless it
-    /// was already reported. Scalar writes only. Under mu_.
+    /// refuse_launch_locked. The grace of the obligation a fire recorded restarts here unless it
+    /// was already reported. fail_decided_move_locked has no fire: the verification it judges was
+    /// staged with `grace_counted` set, so grace does not restart there, and its fault is already
+    /// staged. Scalar writes only. Under mu_.
     void retry_rearm_now_locked(RegWatch& w) {
         w.probe = ProbeState::Deferred;
         w.call.reset();

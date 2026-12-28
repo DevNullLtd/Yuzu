@@ -7239,7 +7239,7 @@ check (repair count inferred) and 0 at every later one with Registry auditing al
 periodic check does not retry a permanent partial chain: if the cause clears, only an event verification, a fire of the watched key, the retry after a fault, a
 move of the shelter, a fresh watch (the rule pushed again) or an agent restart re-arms it (see the Registry paragraph linked below). A check that finds a
 moved shelter or an appeared target re-establishes the watch (which opens and registers and so writes events), and a check that
-faults the watch is followed by a retry that re-establishes it (both by construction from the code, not measured). Not
+faults the watch is followed by a re-establishment, at once or after the retry delay (both by construction from the code, not measured). Not
 measured: real fleet SACLs (which may audit other rights), many keys, checks that start together after a boot, and a release
 build; leave it at `0` where SACLs audit object access. With it on, three checks in a row that cannot decide fault the watch
 (reason `registry watch unverifiable`), and every establishment, re-arm and retry of a non-root Target watch whose first name read
