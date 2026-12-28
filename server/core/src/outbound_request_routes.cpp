@@ -320,29 +320,48 @@ void OutboundRequestRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
         return true;
     };
 
-    // The service and its stores are open. 503 with the store wait when not.
-    const auto ready = [this, count](httplib::Response& res, bool reading) {
-        const bool wired = reading ? static_cast<bool>(deps_.get_fn && deps_.list_fn)
-                                   : static_cast<bool>(deps_.submit_fn);
-        if (wired && deps_.ready_fn && deps_.ready_fn())
-            return true;
+    // The answer of a store that is unavailable: 503 with the store wait.
+    const auto answer_unavailable = [count](httplib::Response& res) {
         count(ob::kRefusedUnavailable);
         rest_error(res, 503, ob::request_error_message(ob::RequestError::Unavailable),
                    ob::request_error_name(ob::RequestError::Unavailable), {},
                    ob::kStoreUnavailableRetrySeconds);
+    };
+
+    // The service and its stores are open (and, for a read, the scope closure is wired). 503 with
+    // the store wait when not.
+    const auto ready = [this, answer_unavailable](httplib::Response& res, bool reading) {
+        const bool wired =
+            reading ? static_cast<bool>(deps_.get_fn && deps_.list_fn && deps_.read_scope_fn)
+                    : static_cast<bool>(deps_.submit_fn);
+        if (wired && deps_.ready_fn && deps_.ready_fn())
+            return true;
+        answer_unavailable(res);
         return false;
     };
 
-    const auto read_gate = [this, unwired, ready](const httplib::Request& req,
-                                                  httplib::Response& res) {
+    // The gates of a read, in order: prepare, unwired, auth_fn, perm_fn (OutboundRequest:Read),
+    // ready, then the scope. Gives the caller's scope, or nullopt when the call has been answered.
+    // A scope that could not be decided answers as an unavailable store does, before any read.
+    const auto read_gate = [this, unwired, ready, answer_unavailable](
+                               const httplib::Request& req,
+                               httplib::Response& res) -> std::optional<ob::RequestReadScope> {
         (void)prepare(res);
         if (unwired(res))
-            return false;
-        if (!deps_.auth_fn(req, res))
-            return false;
+            return std::nullopt;
+        const auto session = deps_.auth_fn(req, res);
+        if (!session)
+            return std::nullopt;
         if (!deps_.perm_fn(req, res, kTargetType, "Read"))
-            return false;
-        return ready(res, true);
+            return std::nullopt;
+        if (!ready(res, true))
+            return std::nullopt;
+        auto scope = deps_.read_scope_fn(req, session->username);
+        if (!scope) {
+            answer_unavailable(res);
+            return std::nullopt;
+        }
+        return std::move(*scope);
     };
 
     // The slug of each connection a page names, looked up once per id.
@@ -457,7 +476,8 @@ void OutboundRequestRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
 
     sink.Get("/api/v1/outbound/requests", [this, read_gate, slug_of, count](
                                               const httplib::Request& req, httplib::Response& res) {
-        if (!read_gate(req, res))
+        const auto scope = read_gate(req, res);
+        if (!scope)
             return;
         const auto bad = [&](std::string_view message) {
             count(ob::kRefusedBadRequest);
@@ -494,7 +514,7 @@ void OutboundRequestRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                 return bad("the query holds an unknown parameter");
             }
         }
-        const auto page = deps_.list_fn(filter, after, static_cast<std::size_t>(limit));
+        const auto page = deps_.list_fn(*scope, filter, after, static_cast<std::size_t>(limit));
         if (!page) {
             refuse_read(res, page.error());
             return;
@@ -511,16 +531,18 @@ void OutboundRequestRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
 
     sink.Get(R"(/api/v1/outbound/requests/([0-9A-Za-z-]{1,64}))",
              [this, read_gate, slug_of](const httplib::Request& req, httplib::Response& res) {
-                 if (!read_gate(req, res))
+                 const auto scope = read_gate(req, res);
+                 if (!scope)
                      return;
                  const std::string id = req.matches[1].str();
-                 const auto found = deps_.get_fn(id);
+                 const auto found = deps_.get_fn(id, *scope);
                  if (!found) {
                      // A store fault on a request whose classifying columns still read means the
-                     // row exists and cannot be parsed: say so, and keep cancel and abandon (which
-                     // never parse the row) reachable by id.
+                     // row exists, is the caller's to see and cannot be parsed: say so, and keep
+                     // cancel and abandon (which never parse the row) reachable by id. A request
+                     // the scope does not admit is NotFound here and in the columns read too.
                      if (found.error() == ob::RequestError::DbError && deps_.head_fn &&
-                         deps_.head_fn(id)) {
+                         deps_.head_fn(id, *scope)) {
                          spdlog::warn("outbound request {} cannot be read by the checked parser", id);
                          rest_error(res, 422, ob::kUnreadableRowMessage, ob::kUnreadableRowReason,
                                     ob::kUnreadableRowRemediation);

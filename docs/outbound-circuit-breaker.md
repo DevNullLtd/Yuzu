@@ -189,7 +189,8 @@ The state of each connection's breaker is shown in the **Outbound connections** 
 Integrations page, and answered by `GET /api/v1/outbound/connections/health` and the MCP tool
 `list_outbound_connection_health`. Each gives the circuit state (closed, half-open or open with the
 seconds until the next test), the failure count of a run that is going, and one health word. It is a
-snapshot of the moment it is read.
+snapshot of the moment it is read. The three need `OutboundConnection:Read` and
+`OutboundRequestAll:Read`, because the queue counts cover every submitter's requests.
 
 The figures are the **leader's**: the breaker is in the leader replica's memory and nothing is stored.
 A replica that does not believe it holds leadership reads the circuit as unavailable (the panel says

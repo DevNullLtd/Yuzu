@@ -560,7 +560,9 @@ public:
     /// (`global_authority` in `software_collection_settings_routes.cpp`), which writes its own
     /// audited refusal and re-checks the write grant behind its `requested` audit row, where a
     /// collapsed answer would record an RBAC outage as a refused or withdrawn grant instead of
-    /// answering 503. A new caller needs the same justification;
+    /// answering 503, and the outbound request read scope (`resolve_request_read_scope`), where a
+    /// collapsed answer would narrow or widen whose requests a read returns. A new caller needs
+    /// the same justification;
     /// do not switch `require_permission` itself (about a hundred routes document the 403).
     [[nodiscard]] bool probe_permission_unavailable_aware(const httplib::Request& req,
                                                           httplib::Response& res,

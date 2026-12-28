@@ -10,6 +10,13 @@
 /// Every timestamp is authored by Postgres (`now()`); no process clock value is bound into any
 /// statement, and the interface has no parameter that could carry one.
 ///
+/// Read scope: `get`, `list` and `head_of` take a RequestReadScope
+/// (outbound_request_read_scope.hpp) with no default. It is a condition of the statement itself, so
+/// a request of another submitter is never fetched, and `NotFound` is the answer for it, as for an
+/// unknown id. An internal caller that needs every submitter's request (the resolution service,
+/// whose routes and tools are gated by `OutboundRequest:Write`) passes `RequestReadScope::all()` by
+/// name.
+///
 /// Operator writes (PR 1.9): cancel, resolve_delivered, resolve_send_again, resolve_abandon, each
 /// one guarded UPDATE, plus head_of, attempts_for and needs_resolution_stats reads. replay_dead
 /// (PR 2.4) is the same kind of write for a `dead` request, run with the queue-cap check in one
@@ -70,6 +77,7 @@
 #include <vector>
 
 #include "outbound_request.hpp"
+#include "outbound_request_read_scope.hpp"
 #include "outbound_request_types.hpp"
 
 namespace yuzu {
@@ -185,12 +193,16 @@ public:
     /// request to see whether it was stored).
     [[nodiscard]] Result<EnqueueOutcome> enqueue(const NewRequest& request);
 
-    /// The request with `id` (a uuid), or NotFound. `with_variables` also reads the canonical
-    /// variable bytes, which can hold Personal-class values; they are empty once the request's
-    /// payload has been dropped. `blocked_by` is filled here and nowhere else: for a `pending` or
-    /// `retry_wait` request that carries an ordering key, the id of the earliest earlier request of
-    /// its connection, submitter and key that is in a blocking state; empty for any other request.
-    [[nodiscard]] Result<RequestRecord> get(std::string_view id, bool with_variables = false) const;
+    /// The request with `id` (a uuid) that `scope` admits, or NotFound. A request of another
+    /// submitter is NotFound, the same answer as an id nothing has: the scope is a condition of
+    /// the SELECT, so a hidden row is never fetched or parsed (not even to learn that it cannot be
+    /// parsed). `with_variables` also reads the canonical variable bytes, which can hold
+    /// Personal-class values; they are empty once the request's payload has been dropped.
+    /// `blocked_by` is filled here and nowhere else: for a `pending` or `retry_wait` request that
+    /// carries an ordering key, the id of the earliest earlier request of its connection, submitter
+    /// and key that is in a blocking state; empty for any other request.
+    [[nodiscard]] Result<RequestRecord> get(std::string_view id, const RequestReadScope& scope,
+                                            bool with_variables = false) const;
     /// Up to `limit` (at most kMaxRequestPage) requests in `state`, oldest first. Never variables.
     [[nodiscard]] Result<std::vector<RequestRecord>> list_by_state(RequestState state,
                                                                    std::size_t limit) const;
@@ -204,11 +216,15 @@ public:
     [[nodiscard]] Result<std::vector<ConnectionQueueCounts>> count_by_connection() const;
 
     /// Up to `limit` (clamped to 1..kMaxListPage) requests, newest first on (created_at_ms, id),
-    /// that match `filter`, after `after` when given. Never variables. The rows and the cursor
-    /// use the same millisecond-truncated creation time, so a page boundary never repeats or
-    /// skips a row. An unreadable row fails the whole call (DbError), as for `get`.
-    [[nodiscard]] Result<ListPage>
-    list(const ListFilter& filter, const std::optional<ListCursor>& after, std::size_t limit) const;
+    /// that `scope` admits and that match `filter`, after `after` when given. Never variables. The
+    /// scope is a condition of the SELECT, applied before the order and the limit, so a page of
+    /// one submitter is full whatever other submitters have queued, and the next cursor is that
+    /// submitter's own last row. The rows and the cursor use the same millisecond-truncated
+    /// creation time, so a page boundary never repeats or skips a row. An unreadable row fails
+    /// the whole call (DbError), as for `get`.
+    [[nodiscard]] Result<ListPage> list(const RequestReadScope& scope, const ListFilter& filter,
+                                        const std::optional<ListCursor>& after,
+                                        std::size_t limit) const;
 
     /// Read-only: the request stored under (`namespace_key`, `caller_key`), or nullopt. A request
     /// that has been deleted answers from its tombstone (its id, final state and payload digest),
@@ -335,8 +351,10 @@ public:
     // --- again (head_of) to learn which guard it failed.
 
     /// The columns an operator action classifies a request by, or NotFound. Plain column reads:
-    /// works on a row `get` would refuse as unparsable.
-    [[nodiscard]] Result<RequestHead> head_of(std::string_view id) const;
+    /// works on a row `get` would refuse as unparsable. `scope` is a condition of the SELECT: a
+    /// request it does not admit is NotFound, as an unknown id is.
+    [[nodiscard]] Result<RequestHead> head_of(std::string_view id,
+                                              const RequestReadScope& scope) const;
 
     /// A request in `from` with attempt number `attempt_no`, the state and attempt the caller
     /// read: `pending` or `retry_wait` with no claim token -> `cancelled`, reason
@@ -394,7 +412,9 @@ public:
                                                             std::int32_t attempt_no);
 
     /// The attempts of a request, oldest first: evidence for an operator, never vendor text. An
-    /// unknown id gives an empty list; the caller reads the request to tell NotFound.
+    /// unknown id gives an empty list; the caller reads the request to tell NotFound. It takes no
+    /// scope: a caller reads the attempts of a request only after a scoped `get` or `head_of`
+    /// admitted that request.
     [[nodiscard]] Result<std::vector<AttemptEvidence>> attempts_for(std::string_view id) const;
 
     /// How many requests wait in `needs_resolution` and how long the oldest has waited.

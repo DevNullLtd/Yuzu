@@ -10,7 +10,7 @@ the queue are described for developers in [`docs/outbound-requests.md`](../outbo
 ## Who can submit
 
 - A **local** administrator: a user who holds `OutboundRequest:Execute` (given to the Administrator
-  role only, and `OutboundRequest:Read` for the list and get). Over REST a browser session needs MFA
+  role only, and `OutboundRequest:Read` for the list and get of the requests the account submitted). Over REST a browser session needs MFA
   step-up for the submit.
 - Not a user who signed in through SAML or OIDC, not a token owned by such a user, not an engine
   principal and not a service-scoped token. If your administrators use single sign-on, create a
@@ -35,13 +35,28 @@ the queue are described for developers in [`docs/outbound-requests.md`](../outbo
   `OutboundRequest:Execute` grant ends `dead` the next time the sender claims it. A check that
   cannot be completed holds the request instead of sending it.
 
+## Who can read
+
+- **`OutboundRequest:Read`** reads the requests the account submitted. Ownership is the account name
+  stored when the request was submitted. A request id that belongs to another submitter answers as an
+  unknown id does (`404`; not found on MCP).
+- **`OutboundRequest:Read` with `OutboundRequestAll:Read`** reads every submitter's requests.
+- **`OutboundConnection:Read` with `OutboundRequestAll:Read`** shows the connection health read and
+  the Integrations page's **Outbound connections** section, whose counts and held requests cover
+  every submitter's requests.
+- Only the Administrator role holds these by default. A role meant to see every submitter's
+  requests, connection health or the outbound settings panel needs `OutboundRequestAll:Read`.
+- With RBAC enforcement off, only administrators read, and they read all.
+- An account that is deleted and created again under the same name reads the earlier account's
+  requests.
+
 ## Submit and read
 
 | Call | MCP twin | Permission |
 |---|---|---|
 | `POST /api/v1/outbound/requests` | `submit_outbound_request` | `OutboundRequest:Execute` |
-| `GET /api/v1/outbound/requests` | `list_outbound_requests` | `OutboundRequest:Read` |
-| `GET /api/v1/outbound/requests/{id}` | `get_outbound_request` | `OutboundRequest:Read` |
+| `GET /api/v1/outbound/requests` | `list_outbound_requests` | `OutboundRequest:Read` (own requests; every submitter's with `OutboundRequestAll:Read`) |
+| `GET /api/v1/outbound/requests/{id}` | `get_outbound_request` | `OutboundRequest:Read` (own requests; every submitter's with `OutboundRequestAll:Read`) |
 | `POST /api/v1/outbound/requests/{id}/cancel` | `cancel_outbound_request` | `OutboundRequest:Write` |
 | `POST /api/v1/outbound/requests/{id}/resolve` | `resolve_outbound_request` | `OutboundRequest:Write` |
 | `POST /api/v1/outbound/requests/{id}/replay` | `replay_outbound_request` | `OutboundRequest:Write` |

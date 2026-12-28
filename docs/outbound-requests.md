@@ -85,7 +85,16 @@ a `403` that names the MCP tool; operator and readonly tier tokens are refused b
 filters `state` and `connection_id`, a `limit` (default 50) and a cursor made of the creation
 time in milliseconds and the id. `GET /api/v1/outbound/requests/{id}` returns one request. `list_outbound_requests` and
 `get_outbound_request` are the MCP twins. All reads need `OutboundRequest:Read` (Administrator
-only by default) and are snapshots, not live.
+only by default) and are snapshots, not live. A caller with `OutboundRequest:Read` reads the requests
+they submitted; ownership is the account name stored at submit. A caller who also holds
+`OutboundRequestAll:Read` (Administrator only by default) reads every submitter's requests. With RBAC
+enforcement off, administrators read all. The get answers another submitter's id exactly as it
+answers an unknown id (`404`, not found), and the `422` unreadable-row answer is given only for a
+row the caller may read. The scope is part of the store's `get`, `list` and `head_of` queries, so a
+hidden row is not read. A scope that cannot be decided answers `503` and no row is read. The per-connection health read and the
+Integrations panel show every submitter's queue counts, so they need `OutboundRequestAll:Read` as
+well as `OutboundConnection:Read`. An account deleted and created again under the same name reads the
+requests of the earlier account. Run every server of a deployment on the same build.
 
 What a list entry shows: id, connection id and slug, pack, definition, state, outcome, a neutral
 outcome reason, the attempt number, the created, updated, expiry and next-attempt times in

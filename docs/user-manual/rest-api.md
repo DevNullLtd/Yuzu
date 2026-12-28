@@ -14803,7 +14803,7 @@ audit are in [Outbound connections](outbound-connections.md). Requests are submi
 | Method and path | MCP twin | Permission |
 |---|---|---|
 | `GET /api/v1/outbound/connections` | `list_outbound_connections` | `OutboundConnection:Read` |
-| `GET /api/v1/outbound/connections/health` | `list_outbound_connection_health` | `OutboundConnection:Read` and `OutboundRequest:Read` |
+| `GET /api/v1/outbound/connections/health` | `list_outbound_connection_health` | `OutboundConnection:Read` and `OutboundRequestAll:Read` |
 | `GET /api/v1/outbound/connections/{id}` | `get_outbound_connection` | `OutboundConnection:Read` |
 | `POST /api/v1/outbound/connections` | none | `OutboundConnection:Write` |
 | `PUT /api/v1/outbound/connections/{id}` | none | `OutboundConnection:Write` |
@@ -14819,7 +14819,7 @@ List every connection (at most 1000, not paged). **Permission:** `OutboundConnec
 #### `GET /api/v1/outbound/connections/health`
 
 The health of every connection: its queue depth, circuit state and one health word. **Permission:**
-`OutboundConnection:Read` and `OutboundRequest:Read`, because the counts cover every submitter's
+`OutboundConnection:Read` and `OutboundRequestAll:Read`, because the counts cover every submitter's
 requests. Not audited; `Cache-Control: no-store, private`. `data` is `{connections, total,
 circuit_known}`; each connection has `id`, `slug`, `origin` (scheme, host and port, no path),
 `auth_scheme` (the scheme's name only), `paused`, `quota_group`, `queue` (`pending`, `sending`,
@@ -14908,8 +14908,8 @@ service-scoped token are refused.
 | Method and path | MCP twin | Permission |
 |---|---|---|
 | `POST /api/v1/outbound/requests` | `submit_outbound_request` | `OutboundRequest:Execute` |
-| `GET /api/v1/outbound/requests` | `list_outbound_requests` | `OutboundRequest:Read` |
-| `GET /api/v1/outbound/requests/{id}` | `get_outbound_request` | `OutboundRequest:Read` |
+| `GET /api/v1/outbound/requests` | `list_outbound_requests` | `OutboundRequest:Read` (own requests; every submitter's with `OutboundRequestAll:Read`) |
+| `GET /api/v1/outbound/requests/{id}` | `get_outbound_request` | `OutboundRequest:Read` (own requests; every submitter's with `OutboundRequestAll:Read`) |
 | `POST /api/v1/outbound/requests/{id}/cancel` | `cancel_outbound_request` | `OutboundRequest:Write` |
 | `POST /api/v1/outbound/requests/{id}/resolve` | `resolve_outbound_request` | `OutboundRequest:Write` |
 | `GET /api/v1/outbound/requests/{id}/preview` | `preview_outbound_request` | `OutboundRequest:Write` |
@@ -14963,13 +14963,13 @@ retry. Audited as `outbound.request.submit`.
 
 #### `GET /api/v1/outbound/requests`
 
-List requests, newest first. **Permission:** `OutboundRequest:Read`. Query: `state`, `connection_id`,
+List requests, newest first. **Permission:** `OutboundRequest:Read`: a caller reads the requests they submitted, and a caller who also holds `OutboundRequestAll:Read` reads every submitter's. With RBAC off, administrators read all. A read scope that cannot be decided answers `503` and no request is read. Query: `state`, `connection_id`,
 `limit` (1 to 100, default 50) and `cursor` (opaque, from `next_cursor`, which is `null` on the last
 page); a bad or repeated parameter is `400` `bad_query`. `data` is `{requests, next_cursor}`. Not audited. A snapshot, not live.
 
 #### `GET /api/v1/outbound/requests/{id}`
 
-One request. **Permission:** `OutboundRequest:Read`. `404` for an unknown id, and for a request that
+One request. **Permission:** `OutboundRequest:Read`, for a request the caller submitted, or any request with `OutboundRequestAll:Read`. `404` for an unknown id, for another submitter's request (the answer is the same as for an unknown id) and for a request that
 retention deleted: a request that has ended has its variable values removed 30 days after it ended
 and is deleted 180 days after it ended, with its attempt records, and a repeat submit with its
 caller key still returns the original id and final state for another 30 days. The exception is a `dead`
@@ -14996,7 +14996,7 @@ ordering key and `["replay"]` for one that has none, even when its variables wer
 an operator ended or moved the request). For a request in `needs_resolution` it returns `attempts`:
 each with `attempt_no`, `send_intent_at_ms`, `late_result` and, when set, `result` and `settled_at_ms`,
 so the operator can decide. A stored row the server cannot read answers `422` with the reason
-`unreadable_row`, not a server fault. Cancel and abandon read only the row's classifying columns and work on such a row, except when it still owes its sender audit row: the server must then read the whole record to write that row and answers `503` with a retry hint until the row is readable or the audit debt is cleared (a known limit; contact the administrator of the platform).
+`unreadable_row`, not a server fault, and only to a caller who may read that row. Cancel and abandon read only the row's classifying columns and work on such a row, except when it still owes its sender audit row: the server must then read the whole record to write that row and answers `503` with a retry hint until the row is readable or the audit debt is cleared (a known limit; contact the administrator of the platform).
 
 #### `POST /api/v1/outbound/requests/{id}/cancel`
 

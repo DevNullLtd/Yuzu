@@ -892,6 +892,10 @@ and the rows of any attempt that was made).
 
 ## Who to ask
 
+- **A request answers `404` that you know exists**: with `OutboundRequest:Read` alone you read the
+  requests you submitted. Reading every submitter's requests, the connection health and the
+  Integrations panel needs `OutboundRequestAll:Read`, which only the Administrator role holds by
+  default.
 - **Cannot act (`403`)**: you need `OutboundRequest:Write`, which only the Administrator role
   holds by default. An engine principal, a service-scoped token and an MCP operator-tier or read-only
   token cannot resolve or cancel. Ask the administrator who manages roles.

@@ -259,7 +259,7 @@ targets, Directory Read for directory sync), so a fragment is never wider than i
 - **Outbound connections** shows each connection's authentication scheme, queue counts and circuit
   state, and the requests held in `needs_resolution`, with **Pause**, **Resume** and **Resolve**
   buttons that call the existing REST routes. The section needs both `OutboundConnection:Read` and
-  `OutboundRequest:Read`; each button also needs the matching `Write`. See
+  `OutboundRequestAll:Read`; each button also needs the matching `Write`. See
   [outbound connections](outbound-connections.md#panel).
 
 **Upgrade note.** `POST /api/settings/mcp` now requires exactly one `enabled` and exactly one

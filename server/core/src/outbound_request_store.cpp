@@ -1238,6 +1238,7 @@ OutboundRequestStore::Result<EnqueueOutcome> OutboundRequestStore::enqueue(const
 }
 
 OutboundRequestStore::Result<RequestRecord> OutboundRequestStore::get(std::string_view id,
+                                                                      const RequestReadScope& scope,
                                                                       bool with_variables) const {
     if (!open_) {
         count_degrade(metrics_, kReasonStoreNotOpen);
@@ -1253,7 +1254,8 @@ OutboundRequestStore::Result<RequestRecord> OutboundRequestStore::get(std::strin
     // Column 29: the earliest earlier request of this request's ordering scope that still holds
     // the key, for a request that is waiting (`pending` or `retry_wait`) and has a key; NULL for
     // every other row. The scope is the connection, the submitter and the key, so the id named is
-    // always the same submitter's.
+    // always the same submitter's. The scope is a condition of the WHERE: a request the scope does
+    // not admit gives no row, so it is NotFound before anything of it is parsed.
     const std::string sql =
         "SELECT " + record_columns(with_variables) +
         ", (SELECT h.id::text FROM outbound_request_store.request h WHERE "
@@ -1262,9 +1264,10 @@ OutboundRequestStore::Result<RequestRecord> OutboundRequestStore::get(std::strin
         "h.ordering_key = r.ordering_key AND h.ordering_seq < r.ordering_seq AND h.state IN (" +
         std::string{kOrderingBlockingStatesSql} +
         ") ORDER BY h.ordering_seq LIMIT 1) FROM outbound_request_store.request r "
-        "WHERE r.id = $1::uuid";
-    const pg::PgResult res =
-        pg::exec_params(lease.get(), sql.c_str(), std::vector<std::string>{std::string{id}});
+        "WHERE r.id = $1::uuid AND ($2::text IS NULL OR r.submitter = $2)";
+    const pg::PgResult res = pg::exec_params(
+        lease.get(), sql.c_str(),
+        std::vector<std::optional<std::string>>{std::string{id}, scope.submitter()});
     if (res.status() != PGRES_TUPLES_OK) {
         spdlog::error("outbound_request_store: {}", failure(res, "read failed"));
         count_degrade(metrics_, kReasonQueryError);
@@ -2009,8 +2012,8 @@ OutboundRequestStore::list_audit_owed(std::size_t limit, std::chrono::seconds mi
 }
 
 OutboundRequestStore::Result<ListPage>
-OutboundRequestStore::list(const ListFilter& filter, const std::optional<ListCursor>& after,
-                           std::size_t limit) const {
+OutboundRequestStore::list(const RequestReadScope& scope, const ListFilter& filter,
+                           const std::optional<ListCursor>& after, std::size_t limit) const {
     if (!open_) {
         count_degrade(metrics_, kReasonStoreNotOpen);
         return std::unexpected(Error::Unavailable);
@@ -2027,13 +2030,16 @@ OutboundRequestStore::list(const ListFilter& filter, const std::optional<ListCur
     }
     // Newest first on the millisecond-truncated creation time and the id: the same expression the
     // v2 index holds, the same truncation the rows report, so the cursor and the order agree.
-    // One extra row says whether another page follows.
+    // One extra row says whether another page follows. The scope ($6) is a condition of the WHERE,
+    // so it narrows the rows before the order and the limit: a page is full of the scope's own
+    // rows, and the extra row is one of them too.
     const std::string sql =
         "SELECT " + record_columns(false) +
         " FROM outbound_request_store.request WHERE ($1::text IS NULL OR state = $1) AND "
         "($2::bigint IS NULL OR connection_id = $2) AND ($3::bigint IS NULL OR "
         "(date_trunc('milliseconds', created_at AT TIME ZONE 'UTC'), id) < "
-        "(timestamp 'epoch' + $3::bigint * interval '1 millisecond', $4::uuid)) "
+        "(timestamp 'epoch' + $3::bigint * interval '1 millisecond', $4::uuid)) AND "
+        "($6::text IS NULL OR submitter = $6) "
         "ORDER BY date_trunc('milliseconds', created_at AT TIME ZONE 'UTC') DESC, id DESC "
         "LIMIT $5::bigint";
     std::vector<std::optional<std::string>> params;
@@ -2047,6 +2053,7 @@ OutboundRequestStore::list(const ListFilter& filter, const std::optional<ListCur
                            : std::nullopt);
     params.push_back(after ? std::optional<std::string>{after->id} : std::nullopt);
     params.push_back(std::to_string(limit + 1));
+    params.push_back(scope.submitter());
     const pg::PgResult res = pg::exec_params(lease.get(), sql.c_str(), params);
     if (res.status() != PGRES_TUPLES_OK) {
         spdlog::error("outbound_request_store: {}", failure(res, "list failed"));
@@ -2200,7 +2207,8 @@ run_transition(pg::PgPool& pool, const std::string& sql,
 
 } // namespace
 
-OutboundRequestStore::Result<RequestHead> OutboundRequestStore::head_of(std::string_view id) const {
+OutboundRequestStore::Result<RequestHead>
+OutboundRequestStore::head_of(std::string_view id, const RequestReadScope& scope) const {
     if (!open_) {
         count_degrade(metrics_, kReasonStoreNotOpen);
         return std::unexpected(Error::Unavailable);
@@ -2212,11 +2220,12 @@ OutboundRequestStore::Result<RequestHead> OutboundRequestStore::head_of(std::str
         count_degrade(metrics_, kReasonPoolTimeout);
         return std::unexpected(Error::Unavailable);
     }
-    const pg::PgResult res =
-        pg::exec_params(lease.get(),
-                        "SELECT state, attempt_no, generation, outcome_reason, audit_owed FROM "
-                        "outbound_request_store.request WHERE id = $1::uuid",
-                        std::vector<std::string>{std::string{id}});
+    const pg::PgResult res = pg::exec_params(
+        lease.get(),
+        "SELECT state, attempt_no, generation, outcome_reason, audit_owed FROM "
+        "outbound_request_store.request WHERE id = $1::uuid AND "
+        "($2::text IS NULL OR submitter = $2)",
+        std::vector<std::optional<std::string>>{std::string{id}, scope.submitter()});
     if (res.status() != PGRES_TUPLES_OK) {
         spdlog::error("outbound_request_store: {}", failure(res, "head read failed"));
         count_degrade(metrics_, kReasonQueryError);

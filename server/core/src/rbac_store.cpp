@@ -566,7 +566,7 @@ void RbacStore::seed_defaults() {
          "ON CONFLICT (key) DO NOTHING");
 
     // Securable types.
-    const std::array<std::string_view, 41> types = {
+    const std::array<std::string_view, 42> types = {
         "Infrastructure", "UserManagement", "InstructionDefinition", "InstructionSet", "Execution",
         "Schedule", "Approval", "Tag", "AuditLog", "Response", "ManagementGroup", "ApiToken",
         "Security", "Policy", "DeviceToken", "SoftwareDeployment", "License", "FileRetrieval",
@@ -693,7 +693,13 @@ void RbacStore::seed_defaults() {
         // MCP twins. The Administrator loop below grants every operation and NO other role
         // is seeded; a custom role may be granted it. `Read` is in the topology floor, so an
         // RBAC-off install stays admin-only.
-        "OutboundRequest"};
+        "OutboundRequest",
+        // The all-submitters read of outbound requests: `OutboundRequest:Read` shows the requests
+        // the caller submitted, and this pair (Read only is consumed) shows every submitter's, and
+        // the health counts and panel that cover them. The Administrator loop below grants every
+        // operation and NO other role is seeded; a custom role may be granted it. `Read` is in the
+        // topology floor, so an RBAC-off install stays admin-only.
+        "OutboundRequestAll"};
     for (auto t : types)
         exec("INSERT INTO rbac_store.securable_types (name, is_system) VALUES ($1, TRUE) "
              "ON CONFLICT (name) DO NOTHING",

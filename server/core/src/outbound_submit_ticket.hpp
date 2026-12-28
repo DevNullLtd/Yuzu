@@ -48,6 +48,8 @@
 
 #include "outbound_enqueue_service.hpp"
 #include "outbound_request.hpp"
+#include "outbound_request_read_scope.hpp"
+#include "outbound_request_visibility.hpp" // ReadScopeFn
 
 namespace httplib {
 struct Request;
@@ -198,11 +200,13 @@ struct OutboundRequestPorts {
     using DryRunFn = std::function<std::expected<DryRunResult, RequestError>(const SubmitRequest&)>;
     /// OutboundEnqueueService::submit.
     using SubmitFn = std::function<std::expected<Accepted, RequestError>(const SubmitRequest&)>;
-    /// OutboundRequestStore::list. The page it returns holds no variables.
+    /// OutboundRequestStore::list, limited to `scope`. The page it returns holds no variables.
     using ListFn = std::function<std::expected<ListPage, RequestError>(
-        const ListFilter&, const std::optional<ListCursor>&, std::size_t limit)>;
-    /// OutboundRequestStore::get without variables.
-    using GetFn = std::function<std::expected<RequestRecord, RequestError>(std::string_view id)>;
+        const RequestReadScope&, const ListFilter&, const std::optional<ListCursor>&,
+        std::size_t limit)>;
+    /// OutboundRequestStore::get without variables, limited to `scope`.
+    using GetFn = std::function<std::expected<RequestRecord, RequestError>(
+        std::string_view id, const RequestReadScope&)>;
     /// The slug of a connection, for a read; nullopt when it cannot be found.
     using ConnectionSlugFn = std::function<std::optional<std::string>(std::int64_t connection_id)>;
 
@@ -214,6 +218,9 @@ struct OutboundRequestPorts {
     AttributionFn attribution;
     ListFn list;
     GetFn get;
+    /// The scope of a read (outbound_request_visibility.hpp): the one resolver the REST reads use.
+    /// `list` and `get` are called only with a scope it gave.
+    ReadScopeFn read_scope;
     ConnectionSlugFn connection_slug;
 };
 

@@ -183,11 +183,13 @@ bool valid_external_ref(std::string_view ref) noexcept {
 bool StoreResolutionBackend::open() const {
     return requests_.is_open();
 }
+// The operator routes and tools are gated by OutboundRequest:Write, so these reads take every
+// submitter's request, by name.
 ResolutionBackend::Result<RequestHead> StoreResolutionBackend::head_of(std::string_view id) const {
-    return requests_.head_of(id);
+    return requests_.head_of(id, RequestReadScope::all());
 }
 ResolutionBackend::Result<RequestRecord> StoreResolutionBackend::record_of(std::string_view id) const {
-    return requests_.get(id, false);
+    return requests_.get(id, RequestReadScope::all(), false);
 }
 ResolutionBackend::Result<bool> StoreResolutionBackend::mark_audit_written(std::string_view id,
                                                                            std::int32_t attempt_no) {
@@ -214,7 +216,7 @@ StoreResolutionBackend::resolve_abandon(std::string_view id, std::int32_t attemp
 
 ResolutionBackend::Result<RequestRecord>
 StoreResolutionBackend::record_with_variables_of(std::string_view id) const {
-    return requests_.get(id, true);
+    return requests_.get(id, RequestReadScope::all(), true);
 }
 ResolutionBackend::Result<TransitionOutcome>
 StoreResolutionBackend::replay_dead(std::string_view id, std::int32_t attempt_no,

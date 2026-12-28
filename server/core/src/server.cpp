@@ -375,6 +375,7 @@
 #include "outbound_request_retention.hpp" // PR 1.10: row and tombstone retention
 #include "outbound_request_routes.hpp" // /api/v1/outbound/requests (PR 1.8)
 #include "outbound_request_store.hpp"
+#include "outbound_request_visibility.hpp" // the one read-scope resolver (REST and MCP)
 #include "outbound_resolution_routes.hpp" // /api/v1/outbound/requests/{id}/cancel, /resolve (PR 1.9)
 #include "outbound_resolution_service.hpp" // operator cancel, resolve, replay and preview
 #include "outbound_submitter_authority.hpp" // PR 1.8: the sender's OutboundRequest:Execute check
@@ -20622,6 +20623,16 @@ private:
             return outbound::build_health(*connections, *counts, circuit_known, snapshot);
         };
 
+        // Whose outbound requests a read returns: one closure for the REST reads and the MCP
+        // reads, so the two cannot disagree. It reads the account's own grant of
+        // `OutboundRequestAll:Read` through the auth routes (read at call time) and answers every
+        // submitter's requests, the caller's own, or Unavailable when that grant cannot be read.
+        const outbound::ReadScopeFn outbound_read_scope_fn = [this](const httplib::Request& req,
+                                                                    const std::string& username)
+            -> std::expected<outbound::RequestReadScope, outbound::RequestError> {
+            return outbound::resolve_request_read_scope(auth_routes_.get(), req, username);
+        };
+
         // System pages (SYS-5): the six Integrations read fragments (webhooks,
         // offload targets, directory sync) and the page controller script.
         // Reads only; every write the page makes goes to the existing JSON
@@ -24380,11 +24391,12 @@ private:
                 .health_fn = outbound_health_fn});
 
         // OutboundRequestRoutes - /api/v1/outbound/requests (PR 1.8): submit, list and read one.
-        // perm_fn gates the OutboundRequest securable (Execute to submit, Read to read; seeded to
-        // Administrator only, Read floored under RBAC off). A federated principal is refused in
-        // the route. The service, the request store and the connection store are read at call
-        // time, so a store that did not open answers 503. The MCP twins are wired in
-        // ToolDeps below.
+        // perm_fn gates the OutboundRequest securable (Execute to submit, Read to read the
+        // caller's own requests; OutboundRequestAll:Read, through read_scope_fn, to read every
+        // submitter's; seeded to Administrator only, Read floored under RBAC off). A federated
+        // principal is refused in the route. The service, the request store and the connection
+        // store are read at call time, so a store that did not open answers 503. The MCP twins
+        // are wired in ToolDeps below.
         outbound_request_routes_ = std::make_unique<OutboundRequestRoutes>();
         outbound_request_routes_->register_routes(
             *web_server_,
@@ -24402,20 +24414,22 @@ private:
                         return std::unexpected(outbound::RequestError::Unavailable);
                     return outbound_enqueue_service_->submit(request);
                 },
-                .get_fn = [this](std::string_view id)
+                .get_fn = [this](std::string_view id, const outbound::RequestReadScope& scope)
                     -> std::expected<outbound::RequestRecord, outbound::RequestError> {
                     if (!outbound_request_store_)
                         return std::unexpected(outbound::RequestError::Unavailable);
-                    return outbound_request_store_->get(id);
+                    return outbound_request_store_->get(id, scope);
                 },
-                .list_fn = [this](const outbound::ListFilter& filter,
+                .list_fn = [this](const outbound::RequestReadScope& scope,
+                                  const outbound::ListFilter& filter,
                                   const std::optional<outbound::ListCursor>& after,
                                   std::size_t limit)
                     -> std::expected<outbound::ListPage, outbound::RequestError> {
                     if (!outbound_request_store_)
                         return std::unexpected(outbound::RequestError::Unavailable);
-                    return outbound_request_store_->list(filter, after, limit);
+                    return outbound_request_store_->list(scope, filter, after, limit);
                 },
+                .read_scope_fn = outbound_read_scope_fn,
                 .slug_fn = [this](std::int64_t id) -> std::optional<std::string> {
                     if (!outbound_connection_store_)
                         return std::nullopt;
@@ -24437,12 +24451,11 @@ private:
                         return std::unexpected(outbound::RequestError::Unavailable);
                     return outbound_request_store_->attempts_for(id);
                 },
-                .head_fn =
-                    [this](std::string_view id)
+                .head_fn = [this](std::string_view id, const outbound::RequestReadScope& scope)
                     -> std::expected<outbound::RequestHead, outbound::RequestError> {
                     if (!outbound_request_store_)
                         return std::unexpected(outbound::RequestError::Unavailable);
-                    return outbound_request_store_->head_of(id);
+                    return outbound_request_store_->head_of(id, scope);
                 },
                 .metrics = &metrics_});
 
@@ -27937,19 +27950,21 @@ private:
                 return outbound_enqueue_service_->submit(request);
             };
             tool_deps.outbound_request_ports.list =
-                [this](const outbound::ListFilter& filter,
+                [this](const outbound::RequestReadScope& scope, const outbound::ListFilter& filter,
                        const std::optional<outbound::ListCursor>& after, std::size_t limit)
                 -> std::expected<outbound::ListPage, outbound::RequestError> {
                 if (!outbound_request_store_)
                     return std::unexpected(outbound::RequestError::Unavailable);
-                return outbound_request_store_->list(filter, after, limit);
+                return outbound_request_store_->list(scope, filter, after, limit);
             };
-            tool_deps.outbound_request_ports.get = [this](std::string_view id)
+            tool_deps.outbound_request_ports.get = [this](std::string_view id,
+                                                          const outbound::RequestReadScope& scope)
                 -> std::expected<outbound::RequestRecord, outbound::RequestError> {
                 if (!outbound_request_store_)
                     return std::unexpected(outbound::RequestError::Unavailable);
-                return outbound_request_store_->get(id, false);
+                return outbound_request_store_->get(id, scope, false);
             };
+            tool_deps.outbound_request_ports.read_scope = outbound_read_scope_fn;
             tool_deps.outbound_request_ports.connection_slug =
                 [this](std::int64_t id) -> std::optional<std::string> {
                 if (!outbound_connection_store_)

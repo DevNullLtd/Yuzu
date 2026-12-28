@@ -19,8 +19,9 @@ role may be granted it, and there is no further administrator check.
 | `Write` | create, replace, pause, resume |
 | `Delete` | delete |
 
-The health read and the panel also need `OutboundRequest:Read`, because the queue counts cover every
-submitter's requests; it too is held by `Administrator` by default.
+The health read and the panel also need `OutboundRequestAll:Read`, because the queue counts cover every
+submitter's requests; it too is held by `Administrator` by default. A role meant to see connection
+health or the panel needs both reads.
 
 A `Write` holder cannot read a stored credential, and cannot move one to another destination without
 supplying it again. A `Write` holder can widen the allowed definitions of a connection that already
@@ -195,7 +196,7 @@ later; a sender must judge every address again when it sends.
 `auth_scheme` (the scheme's name only), `paused`, `quota_group`, the queue depth (`pending`, `sending`,
 `retry_wait`, `needs_resolution` and their `total`), its circuit (`state`, `failures`,
 `retry_in_seconds`) and one `health` word, with the list's `total` and `circuit_known`. It needs
-`OutboundConnection:Read` and `OutboundRequest:Read`, writes no audit row and is a snapshot of the
+`OutboundConnection:Read` and `OutboundRequestAll:Read`, writes no audit row and is a snapshot of the
 moment it is read. The panel, this route and the MCP tool read the same figures.
 
 `health` is the first that applies of `paused`, `circuit_open`, `circuit_half_open` and
@@ -215,7 +216,7 @@ path prefix; no credential, key reference or header value is returned. How the f
 ## Panel
 
 The Integrations page has an **Outbound connections** section. It needs an administrator session and
-both `OutboundConnection:Read` and `OutboundRequest:Read`; without them the fragment is refused with
+both `OutboundConnection:Read` and `OutboundRequestAll:Read`; without them the fragment is refused with
 `403`, the section keeps showing "Loading..." and the page shows the server's error message once as a
 notice. It loads when the page opens and on **Refresh**, and it refreshes after an action that
 succeeded or whose outcome is left open (see below). It never refreshes on a timer: **it is a snapshot
@@ -286,7 +287,7 @@ The first two return `id`, `slug`, `paused`, `auth_scheme` (which may be `oauth2
 name, `has_credential`, token endpoint or credential. `list_outbound_connection_health` takes no
 arguments and answers the same body as the health route: per connection the queue depth, the
 circuit and one health word (see [Health](#health)); it needs `OutboundConnection:Read` and
-`OutboundRequest:Read`, and the circuit is the leader's and reads `unavailable` on another replica.
+`OutboundRequestAll:Read`, and the circuit is the leader's and reads `unavailable` on another replica.
 MCP has no tool that creates, changes, pauses or deletes
 a connection (recorded in the ADR-1005 exception ledger).
 

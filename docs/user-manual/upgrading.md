@@ -530,11 +530,38 @@ attempted and gets no `attempt` row. There is nothing to configure and no manual
 
 The Integrations page gains an **Outbound connections** section, and `GET /api/v1/outbound/connections/health`
 and the MCP tool `list_outbound_connection_health` answer the same figures. The route, the tool and
-the section need both `OutboundConnection:Read` and `OutboundRequest:Read`; a custom role that holds
+the section need both `OutboundConnection:Read` and `OutboundRequestAll:Read`; a custom role that holds
 one of them does not gain the new surface. There is no schema change, flag or configuration. See
 [outbound connections](outbound-connections.md#panel).
 
 - **One new OpenAPI operation.** The document gains `getOutboundConnectionsHealth`, typed. No existing `operationId` changed, so a generated client only gains one method.
+
+## Outbound request reads: what `OutboundRequest:Read` and `OutboundRequestAll:Read` cover
+
+`OutboundRequestAll` is a securable type (42 in all). Only its `Read` operation is used, and the
+Administrator role holds it, so the default stays administrator-only. See
+[outbound requests](outbound-requests.md#who-can-read) and [RBAC](rbac.md).
+
+- **`OutboundRequest:Read`** reads the outbound requests the caller submitted: `GET /api/v1/outbound/requests`,
+  `GET /api/v1/outbound/requests/{id}` and the MCP tools `list_outbound_requests` and
+  `get_outbound_request`. Ownership is the account name stored when the request was submitted. A request
+  id that belongs to another submitter answers exactly as an unknown id does (`404`; not found on MCP).
+- **`OutboundRequest:Read` with `OutboundRequestAll:Read`** reads every submitter's requests on the same
+  routes and tools.
+- **`OutboundRequestAll:Read` with `OutboundConnection:Read`** is what the connection health read
+  (`GET /api/v1/outbound/connections/health`, the MCP tool `list_outbound_connection_health`) and the
+  Integrations page's **Outbound connections** section need, because their counts and held requests
+  cover every submitter's requests.
+- **A role meant to see every submitter's requests, connection health or the outbound settings panel
+  needs `OutboundRequestAll:Read`.** `OutboundRequest:Read` alone does not give it. Grant it to the
+  role in addition to the permissions it already holds.
+- With RBAC enforcement off, only administrators read these, and they read all.
+- Cancel, resolve, replay, preview, submit, the approvals, the audit rows, the metrics and the sender
+  are not changed by either read.
+- **Limits.** Ownership is the account name, so an account that is deleted and created again under the
+  same name reads the earlier account's requests. Run every server of a deployment on the same build.
+  The RBAC seed runs at every server start and does not overwrite existing rows, so a database that
+  already exists holds the securable and the Administrator grant after a start.
 
 ## ⚠️ Breaking: the files on the local disks are one plugin, `files`, and what it stores is read with `Response:Read` alone
 
