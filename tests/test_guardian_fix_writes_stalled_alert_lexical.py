@@ -16,8 +16,9 @@ cannot see the alert, the runbook anchor or the docs. This gate does, by source 
      shorter than the [5m] window holds nothing and a longer one drops short stalls), severity
      warning, and a `runbook_url` whose anchor is `a-fix-write-that-does-not-finish`.
   4. The runbook heading that anchor names still exists in docs/user-manual/guaranteed-state.md.
-  5. No other kGuardianHealthMetrics gauge is named by any rule or annotation (the alert is the one row of
-     the family that has one).
+  5. No other gauge row of server/core/src/guardian_health_fleet_tags.hpp (every table in the file, not
+     only kGuardianHealthMetrics) is named by any rule or annotation (the alert is the one row of the
+     family that has one).
   6. docs/user-manual/metrics.md names the alert, and tests/prometheus/yuzu-alerts.test.yml has at
      least MIN_CASES cases named `fix writes stalled - ...` (what each catches is recorded in that
      file's comments).
@@ -62,15 +63,28 @@ def strip_cpp_line_comments(src: str) -> str:
     return "\n".join(re.sub(r"//.*$", "", ln) for ln in src.splitlines())
 
 
+def live_text(chunk: str) -> str:
+    return "\n".join(ln for ln in chunk.splitlines() if not ln.lstrip().startswith("#"))
+
+
 def case_is_real(chunk: str) -> bool:
-    """A promtool case that names this alert: a `fix writes stalled - ` name line, at least one
-    series under input_series, and an assertion block, all outside comments."""
-    live = "\n".join(ln for ln in chunk.splitlines() if not ln.lstrip().startswith("#"))
+    """A promtool case for this alert: a `fix writes stalled - ` name line, at least one series
+    under input_series, and an assertion block that names ALERT (as `alertname: ALERT` or
+    `alertname="ALERT"`), all outside comments."""
+    live = live_text(chunk)
     return bool(
         re.search(r"(?m)^    name: fix writes stalled - ", live)
         and re.search(r"(?m)^    input_series:\s*\n\s+- series:", live)
         and re.search(r"(?m)^    (?:alert_rule_test|promql_expr_test):", live)
+        and re.search(r"alertname(?::\s*|=\")" + ALERT + r"\b", live)
     )
+
+
+def case_asserts_firing(chunk: str) -> bool:
+    """A case that asserts the alert IS firing: an expected alert (`exp_labels`) or an ALERTS
+    sample whose value is 1."""
+    live = live_text(chunk)
+    return bool(re.search(r"(?m)^\s+exp_labels:", live) or re.search(r"(?m)^\s+value:\s*1\s*$", live))
 
 
 def other_health_gauges(table: str, gauge) -> list:
@@ -142,13 +156,16 @@ def problems(f: dict) -> list:
     for other in other_health_gauges(f["table"], gauge):
         if re.search(r"(?<![A-Za-z0-9_])" + re.escape(other) + r"(?![A-Za-z0-9_])", live_alerts):
             out.append(f"{FILES['alerts']}: a rule or annotation names {other}; ALERT is the one row of the health family with an alert (Ruling 139), another needs its own ruling and a change here")
-    if HEADING not in re.sub(r"<!--.*?-->", "", f["runbook"], flags=re.S):
-        out.append(f"{FILES['runbook']}: heading '{HEADING}' (the runbook anchor) is gone")
+    visible = re.sub(r"<!--.*?(?:-->|\Z)", "", f["runbook"], flags=re.S)
+    if not re.search(r"(?m)^" + re.escape(HEADING) + r"[ \t]*$", visible):
+        out.append(f"{FILES['runbook']}: heading '{HEADING}' (the runbook anchor) is gone or has text after it (a suffix changes the anchor)")
     if ALERT not in f["metrics"]:
         out.append(f"{FILES['metrics']}: does not name {ALERT}")
     cases = [c for c in re.split(r"(?m)^(?=  - interval:)", f["promtool"]) if case_is_real(c)]
     if len(cases) < MIN_CASES:
-        out.append(f"{FILES['promtool']}: {len(cases)} cases named 'fix writes stalled - ...', need at least {MIN_CASES}")
+        out.append(f"{FILES['promtool']}: {len(cases)} cases named 'fix writes stalled - ...' that assert on {ALERT}, need at least {MIN_CASES}")
+    if not any(case_asserts_firing(c) for c in cases):
+        out.append(f"{FILES['promtool']}: no 'fix writes stalled - ...' case asserts that {ALERT} fires")
     return out
 
 
@@ -239,6 +256,22 @@ class Gate(unittest.TestCase):
             self.assertTrue(any("is not exactly" in x for x in self.mutated("alerts", with_expr(bad))), bad)
         for good in ("|-\n          ", ">\n          ", "|+\n          "):
             self.assertEqual(self.mutated("alerts", with_expr(good)), [], good)
+
+    def test_self_check_heading_with_suffix(self):
+        self.assertTrue(any("text after it" in x for x in self.mutated("runbook", lambda s: s.replace(HEADING, HEADING + " (Windows)"))))
+
+    def test_self_check_heading_in_unterminated_comment(self):
+        self.assertTrue(any("anchor" in x for x in self.mutated("runbook", lambda s: s.replace(HEADING, "<!--\n" + HEADING))))
+
+    def test_self_check_assertions_for_another_alert(self):
+        def other(s):
+            return s.replace("alertname: " + ALERT, "alertname: Other").replace('alertname="' + ALERT + '"', 'alertname="Other"')
+        self.assertTrue(any("that assert on" in x for x in self.mutated("promtool", other)))
+
+    def test_self_check_no_case_asserts_firing(self):
+        def never(s):
+            return re.sub(r"(?m)^(\s+)exp_labels:", r"\1exp_other:", re.sub(r"(?m)^(\s+value:\s*)1\s*$", r"\g<1>0", s))
+        self.assertTrue(any("asserts that" in x for x in self.mutated("promtool", never)))
 
     def test_self_check_heading_in_html_comment(self):
         self.assertTrue(any("anchor" in x for x in self.mutated("runbook", lambda s: s.replace(HEADING, "<!-- " + HEADING + " -->"))))
