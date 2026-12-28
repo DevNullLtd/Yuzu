@@ -17951,6 +17951,34 @@ TEST_CASE("#10874: a second refusal can race a second slot release and is not mi
                                  std::chrono::seconds(10)));
 }
 
+TEST_CASE("#10874: a disarm never queued before does not go ahead of older waiters",
+          "[spark][runtime][liveness][10874]") {
+    const auto& k = kRedriveFile;
+    RedriveRig rig{k, k.quota + 3};
+    rig.fill_quota();
+    rig.rt->detach_rule(RedriveRig::id(4)); // waiter A
+    rig.rt->detach_rule(RedriveRig::id(5)); // waiter B
+    REQUIRE(rig.rt->retained_disarm_waiter_depth_for_test() == 2);
+    // C's first refusal races a release that A takes, so C is refused twice before it has
+    // ever been queued.
+    bool a_entered = false;
+    rig.rt->set_disarm_post_submit_hook_for_test([&] {
+        rig.b->release_disarms(1);
+        a_entered = yuzu::test::spin_until([&] { return rig.b->disarm_entries.load() == 5; },
+                                           std::chrono::seconds(10));
+    });
+    rig.rt->detach_rule(RedriveRig::id(6));
+    REQUIRE(a_entered);
+    REQUIRE(rig.rt->retained_disarm_waiter_depth_for_test() == 2);
+    rig.b->release_disarms(1);
+    REQUIRE(yuzu::test::spin_until([&] { return rig.b->disarm_entries.load() == 6; },
+                                   std::chrono::seconds(10)));
+    CHECK(rig.b->disarm_entry_ids()[5] == rig.b->armed_ids()[5]); // B, not C
+    rig.b->open_disarms();
+    REQUIRE(yuzu::test::spin_until([&] { return rig.rt->disarm_retained() == 0; },
+                                   std::chrono::seconds(10)));
+}
+
 TEST_CASE("#10874: a disarm taken on release has exactly one submitter",
           "[spark][runtime][liveness][10874]") {
     RedriveRig rig{kRedriveFile, 5};

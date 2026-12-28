@@ -25,6 +25,7 @@
 #include <cstdlib>
 #include <memory>
 #include <new>
+#include <stdexcept>
 #include <string>
 #include <thread>
 
@@ -129,6 +130,7 @@ struct Backend : ISparkBackend {
 
 /// Longer than any small-string buffer, so a copy of the key allocates.
 const SparkSpec kSpec{SparkType::File, FileSparkParams{"/" + std::string(200, 'k')}};
+const SparkSpec kOtherSpec{SparkType::File, FileSparkParams{"/" + std::string(200, 'm')}};
 
 RuleAssertion rule(const std::string& id) {
     RuleAssertion a;
@@ -152,18 +154,18 @@ struct Rig {
             std::this_thread::yield();
     }
     /// What a running agent does next, then a re-arm on the same key.
-    bool key_can_arm_again() {
+    bool key_can_arm_again(const SparkSpec& spec) {
         rt->detach_rule("r");
         settle();
         rt->redrive_retained_disarms();
         settle();
-        return rt->attach_rule("again", kSpec, rule("again"), true).has_value();
+        return rt->attach_rule("again", spec, rule("again"), true).has_value();
     }
 };
 
 /// Run `op` on a fresh rig with its nth allocation failing; false once `op` has no nth.
 template <class Prepare, class Op>
-bool survives_failure_at(std::uint64_t n, Prepare prepare, Op op) {
+bool survives_failure_at(std::uint64_t n, Prepare prepare, Op op, const SparkSpec& spec = kSpec) {
     Rig rig;
     prepare(rig);
     g_failed = false;
@@ -175,7 +177,7 @@ bool survives_failure_at(std::uint64_t n, Prepare prepare, Op op) {
     const bool injected = g_failed;
     rig.settle();
     INFO("failed allocation #" << n);
-    CHECK(rig.key_can_arm_again());
+    CHECK(rig.key_can_arm_again(spec));
     return injected;
 }
 
@@ -206,6 +208,19 @@ TEST_CASE("#10874: a failed allocation during the retained disarm sweep never st
     std::uint64_t n = 1;
     while (n < kMaxAllocations &&
            survives_failure_at(n, retain, [](Rig& r) { r.rt->redrive_retained_disarms(); }))
+        ++n;
+    CHECK(n > 1);
+    CHECK(n < kMaxAllocations);
+}
+
+TEST_CASE("#10874: a failed allocation while a rule moves key never strands the new arm",
+          "[spark][runtime][liveness][10874]") {
+    spdlog::set_level(spdlog::level::off);
+    const auto move = [](Rig& r) {
+        (void)r.rt->attach_rule("r", kOtherSpec, rule("r"), true);
+    };
+    std::uint64_t n = 1;
+    while (n < kMaxAllocations && survives_failure_at(n, [](Rig&) {}, move, kOtherSpec))
         ++n;
     CHECK(n > 1);
     CHECK(n < kMaxAllocations);
