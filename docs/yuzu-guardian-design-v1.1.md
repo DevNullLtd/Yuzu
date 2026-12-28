@@ -1260,7 +1260,7 @@ History of the collision row: PR 3 first planned `INVALID_ARGUMENT`, then `ackno
 (the gateway classifies that as `{retry, unacknowledged, counted}`, so a collision would be retried
 and returned). Owner ruling 123 changed it to `acknowledged = true`: only faults no device can cause
 answer `false`, because a device that can author the collision could otherwise make the gateway retry
-it, and the retry can never succeed. The collision is counted once per report, no longer once per retry.
+it, and the retry can never succeed. The collision is counted once per report.
 
 **What the fix recovers, exactly.** Only a gateway that carries the Guardian hold re-sends: a gateway
 built before it (every tag through v0.16.0) ignores the answer and counts the report delivered, and a

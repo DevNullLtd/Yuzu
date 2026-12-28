@@ -5936,9 +5936,8 @@ groups:
             the last 15 minutes. On the gateway path the counter is per ATTEMPT: the
             server answers acknowledged=false to a store fault, so a gateway that carries
             the Guardian hold sends the report again and each send counts, and a rise can
-            be one report re-sent. A
-            permanent failure of one report (a NUL byte, an oversize field) is not counted
-            here; see yuzu_server_guardian_events_rejected_total. While this persists, an
+            be one report re-sent. A permanent failure of one report (a NUL byte, an
+            oversize field) is not counted here; see yuzu_server_guardian_events_rejected_total. While this persists, an
             event_id conflict cannot be classified redelivery-vs-collision, so a genuine
             forged-id collision can escape yuzu_server_guardian_events_dropped_total.
             Check the server logs and the guaranteed-state DB health (disk pressure,

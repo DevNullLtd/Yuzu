@@ -3117,9 +3117,12 @@ written by the VM, and whether it contains the held frames has not been checked.
   gateway was keeping for it. Do not add a restart to a response to `YuzuGatewayUpstreamSlow`.
 - Events the gateway gives up on are counted, not re-sent by the gateway: held past the TTL during a
   long outage, refused at a full store, or refused by the server after
-  repeated errors, or retired on an `INVALID_ARGUMENT` answer (the server never sends one on this call). Those with a reason on `returned_total` can be sent again by an agent that keeps
-  its own copy (see "Returned and lost" above); no released agent does yet, so until one does they are
-  gone from the agent, and `lost_total` is the count of reports the gateway cannot get back: `no_custody` counts what an agent's own answer said (it keeps no copy), which the gateway does not check any further.
+  repeated errors (a report the server answers `INVALID_ARGUMENT` is also retired, but the server
+  never sends that on this call). Those with a reason on `returned_total` can be sent again by an
+  agent that keeps its own copy (see "Returned and lost" above); no released agent does yet, so
+  until one does they are gone from the agent, and `lost_total` is the count of reports the gateway
+  cannot get back: `no_custody` counts what an agent's own answer said (it keeps no copy), which the
+  gateway does not check any further.
 - **Delivered means the server answered `acknowledged=true`, not that it stored the event.**
   The server answers `acknowledged=false` (the gateway's counted retry) ONLY for a fault no device
   can cause: a store or pool failure, or no Guardian store wired. It answers `true` for everything
@@ -3163,9 +3166,8 @@ written by the VM, and whether it contains the held frames has not been checked.
   replica and repair its database access. Removing the endpoint from the gateway upstream list needs
   a gateway restart, which discards every held report and disconnects the agents on that node (see
   "What can still be lost"); do that only when `yuzu_gw_guardian_forward_held` is 0, and prefer
-  stopping the replica. The
-  gateway never avoids a replica that answers `false`, and the server's `/readyz` does not steer the gateway. While
-  it keeps answering, the gateway's shared Guardian window shrinks to about 2(N-1) slots for one faulty
+  stopping the replica. The gateway never avoids a replica that answers `false`, and the server's
+  `/readyz` does not steer the gateway. While it keeps answering, the gateway's shared Guardian window shrinks to about 2(N-1) slots for one faulty
   replica of N (2 slots with two replicas, 4 with three; capped at the window maximum; derived from the
   code, not measured), so every agent behind that gateway delivers Guardian reports more slowly under
   load. A quiet fleet may see nothing. Watch `yuzu_gw_guardian_forward_window`,
