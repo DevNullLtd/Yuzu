@@ -106,10 +106,12 @@ Three internal actions are exempt on purpose, because refusing them would stop t
 convergence: `__guard__.push_rules` (the Guardian rule push), `asset_tags.sync` (tags) and
 `__sync__.settings` (software collection settings). The server sends them itself, but an
 operator's edit of a Guardian rule, a tag or a collection setting is not gated by this preview,
-and the next push carries it to the device. The deploy and the delete of a Guardian Baseline are not gated either:
-their only device effect is that same push (see the controls each surface carries in
-[Guaranteed State](guaranteed-state.md#baseline-deploy-and-delete-controls-by-surface)). Closing those three gaps belongs to later releases;
-until then four-eyes does not stop an operator who can edit them. It also does not cover a
+and the next push carries it to the device. Closing those three gaps belongs to later releases;
+until then four-eyes does not stop an operator who can edit them. The deploy and the delete of a
+Guardian Baseline are not gated either: their only device effect is that same push (see the
+controls each surface carries in
+[Guaranteed State](guaranteed-state.md#baseline-deploy-and-delete-controls-by-surface)). Four-eyes
+also does not cover a
 gateway management-port command, an agent update, an outbound REST request (a call to a vendor's
 HTTP service, never a device action), or anyone with access to the host or the database.
 
