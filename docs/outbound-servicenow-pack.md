@@ -13,9 +13,10 @@ version 6. It declares no `throttle` key, so no request budget is read from resp
 group ([`outbound-quota-groups.md`](outbound-quota-groups.md)). A request queued
 under other pack bytes (another digest) ends `dead`, reason `pack_changed`: the digest covers the whole
 pack, the registry version it states included, and `version` alone does not decide. A `dead` request of that kind cannot be
-replayed. A repeat of a caller key first used under other bytes answers `key_conflict`, whatever
-became of the first request: read that request's state before using a new caller key, or the vendor
-can get a second record. A `dead` request with an ordering key holds the key until it is cancelled.
+replayed. A repeat of a caller key first used under other bytes answers `key_conflict` until at
+least 210 days after the first request ended. Read that request's state before using a new caller key,
+or the vendor can get a second record; the answer does not name the request, so find it in the request
+list by its connection, definition and creation time. A `dead` request with an ordering key holds the key until it is cancelled.
 
 ## Definitions
 

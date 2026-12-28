@@ -697,7 +697,8 @@ Every timestamp is written by Postgres (`now()`). No server clock value is bound
 - **Revoking a token does not recall its queued requests.** The row records the id of the token
   that submitted it, for the audit trail only; the send-time check is on the submitting user.
 - **A pack change after a request is queued ends it `dead`** (`pack_changed`). A resubmit with the
-  same caller key is then a key conflict: use a new key.
+  same caller key is then a key conflict: read the first request's state before using a new key, or the
+  vendor can get a second record.
 - **Local administrators only.** A federated principal cannot submit (see How to submit).
 - **A caller key is not a complete duplicate guard** (see above).
 - **A `dead`, `expired`, `cancelled` or `abandoned` request keeps its caller key** for the 210 days of
