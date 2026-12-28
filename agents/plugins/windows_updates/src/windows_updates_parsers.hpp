@@ -292,9 +292,9 @@ struct InstalledAnswer {
 /// and PARTIAL naming the failed source. Both failed: one sentinel row, PARTIAL, UNAVAILABLE when
 /// neither source came up (the history read completed with a stage failure or no API, and the WMI
 /// connection itself failed), else CONSTRAINED: a history read that did not complete (timed out,
-/// busy, abandoned, rejected) is CONSTRAINED (ADR-3008 D4). The history read cut at its
-/// entry cap is CONSTRAINED and PARTIAL (ADR-3008 D4: a read that stopped at a cap); the QFE query
-/// cut at its row cap is OK and PARTIAL. A read that answered with nothing is a sentinel row
+/// busy, abandoned, rejected) is CONSTRAINED (ADR-3008 D4). A history read cut at its entry cap, or
+/// a QFE query cut at its row cap, is CONSTRAINED and PARTIAL (ADR-3008 D4: a read that stopped at a
+/// cap). A read that answered with nothing is a sentinel row
 /// saying so, never a statement that nothing is installed.
 [[nodiscard]] inline InstalledAnswer installed_answer_windows(
     const yuzu::agent::win::UpdateHistoryRead& history, const QfeRead& qfe) {
@@ -342,6 +342,7 @@ struct InstalledAnswer {
         out.completeness = YUZU_RESULT_COMPLETENESS_PARTIAL;
         out.provenance = "windows_updates:wua_history:row_cap";
     } else if (qfe.truncated) {
+        out.status = YUZU_RESULT_STATUS_CONSTRAINED;
         out.completeness = YUZU_RESULT_COMPLETENESS_PARTIAL;
         out.provenance = "wmi_bounded:row_cap_truncated";
     }
@@ -593,7 +594,7 @@ inline constexpr std::size_t kMaxInstallHistoryRows = 2000;
 /// The macOS answer. `run_failure` is the provenance of a run that is not a complete document (the
 /// caller's judgement of the runner's outcome), empty when it is one. A failed run or a document of
 /// another shape is a sentinel row and CONSTRAINED/PARTIAL, never zero rows; an empty history is a
-/// sentinel row saying nothing was reported; a cut at the row cap is OK/PARTIAL. An entry that could not
+/// sentinel row saying nothing was reported; a cut at the row cap is CONSTRAINED/PARTIAL. An entry that could not
 /// be read makes the answer CONSTRAINED/PARTIAL: the readable rows are kept, and with none of them
 /// the answer is the failure's sentinel row.
 [[nodiscard]] inline InstalledAnswer installed_answer_macos(std::string_view run_failure,
@@ -629,6 +630,7 @@ inline constexpr std::size_t kMaxInstallHistoryRows = 2000;
         out.completeness = YUZU_RESULT_COMPLETENESS_PARTIAL;
         out.provenance = kUnreadable;
     } else if (parsed->truncated) {
+        out.status = YUZU_RESULT_STATUS_CONSTRAINED;
         out.completeness = YUZU_RESULT_COMPLETENESS_PARTIAL;
         out.provenance = "windows_updates:install_history:row_cap";
     }

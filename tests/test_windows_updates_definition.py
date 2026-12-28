@@ -35,6 +35,9 @@ class InstalledDefinition(unittest.TestCase):
         self.assertIsNotNone(row, "format_installed_row not found")
         self.assertEqual(row.group(1), "|".join(["{}"] * len(columns)))
 
+    def test_a_partial_answer_is_reported_as_unresolved(self):
+        self.assertIs(installed().get("partialWhenConstrained"), True)
+
 
 if __name__ == "__main__":
     unittest.main()

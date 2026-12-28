@@ -37,6 +37,7 @@ spec:
     properties: {}
 
   result:
+    partialWhenConstrained: true
     columns:
       - name: row_kind
         type: string

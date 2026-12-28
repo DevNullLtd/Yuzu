@@ -368,7 +368,7 @@ TEST_CASE("installed_answer_windows: both failed with one read that did not come
     CHECK(b.provenance == "windows_updates:wua_history:query,wmi_bounded:wmi_next_timeout");
 }
 
-TEST_CASE("installed_answer_windows: a history cut at its cap is CONSTRAINED and PARTIAL, a QFE-only cut OK and "
+TEST_CASE("installed_answer_windows: a history or a QFE cut at its cap is CONSTRAINED and "
           "PARTIAL; an empty answer is a sentinel",
           "[windows_updates]") {
     auto cut = history_of({entry("Update (KB1)", "id-1")});
@@ -382,7 +382,7 @@ TEST_CASE("installed_answer_windows: a history cut at its cap is CONSTRAINED and
     auto qfe_cut = qfe_of({HotfixRow{"KB2", "Security Update", "9/2/2026"}});
     qfe_cut.truncated = true;
     const auto q = installed_answer_windows(history_of({entry("Update (KB1)", "id-1")}), qfe_cut);
-    CHECK(q.status == YUZU_RESULT_STATUS_OK);
+    CHECK(q.status == YUZU_RESULT_STATUS_CONSTRAINED);
     CHECK(q.completeness == YUZU_RESULT_COMPLETENESS_PARTIAL);
     CHECK(q.provenance == "wmi_bounded:row_cap_truncated");
     CHECK(q.lines.size() == 2);
@@ -559,6 +559,11 @@ TEST_CASE("parse_install_history_json: the row cap keeps the newest and says so"
     REQUIRE(got.has_value());
     CHECK(got->truncated);
     CHECK(got->lines.size() == kMaxInstallHistoryRows);
+    const auto answer = installed_answer_macos("", {doc});
+    CHECK(answer.status == YUZU_RESULT_STATUS_CONSTRAINED);
+    CHECK(answer.completeness == YUZU_RESULT_COMPLETENESS_PARTIAL);
+    CHECK(answer.provenance == "windows_updates:install_history:row_cap");
+    CHECK(answer.lines.size() == kMaxInstallHistoryRows);
 }
 
 TEST_CASE("installed_answer_macos: rows, a failed run, an unreadable document, an empty history",
