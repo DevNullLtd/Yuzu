@@ -512,7 +512,9 @@ class Commands(Database):
         now = int(time.time())
         for name in ("r-0", "r-1"):
             (self.dir / name).mkdir()
-            self.job(now, [("A", "a", "success")], entries=["A"], db=self.new_db(f"{name}/test-runs.db"))
+            db = self.new_db(f"{name}/test-runs.db")
+            self.job(now, [("A", "a", "success")], entries=["A"], db=db)
+            db.close()  # Windows does not delete an open file, see below
         self.assertEqual(self.pool_report("r-0", "r-1")[0], 0)
         rc, text = self.pool_report("r-0", "r-1", "r-2")
         self.assertEqual(rc, 1)

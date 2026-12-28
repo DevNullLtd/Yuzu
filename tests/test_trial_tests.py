@@ -30,6 +30,11 @@ ON_TRIAL = {"gateway xref", "gateway dialyzer", "agent outbox drain stress", "ag
 
 class Trial(unittest.TestCase):
     def setUp(self):
+        # In CI it names the summary of the step that runs this test, as a relative path on Linux.
+        env = mock.patch.dict(os.environ)
+        env.start()
+        self.addCleanup(env.stop)
+        os.environ.pop("GITHUB_STEP_SUMMARY", None)
         tmp = tempfile.TemporaryDirectory(prefix="yuzu_test_")
         self.addCleanup(tmp.cleanup)
         self.dir = Path(tmp.name)
