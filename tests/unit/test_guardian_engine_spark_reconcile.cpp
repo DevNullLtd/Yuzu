@@ -14166,3 +14166,166 @@ TEST_CASE("#10874 live (prefer_spark=false, spark wired): a legacy apply ships n
     for (const auto& [key, value] : tags)
         CHECK(key.find("_rejected_capacity") == std::string::npos);
 }
+
+// ---------------------------------------------------------------------------
+// #10874 Part B: a rule whose arm EXPIRED BEHIND CONGESTION at an already-held policy
+// generation must be re-armed by the agent itself, from the maintenance tick, with no
+// further push. Nothing else repairs it: the server sends nothing to an agent that is at
+// or above the current generation.
+namespace {
+
+/// Holds generation 5 with a clean seed rule, then pushes two rules on ONE watch key whose
+/// first watch() hangs, and expires both claims on a synthetic deadline: the head ends
+/// Wedged (retained, its backend call still running) and the follower, which never left
+/// the key's queue, ends CongestionExpired.
+struct CongestedFollowerRig10874 {
+    static constexpr std::uint64_t kHeld = 5;
+    std::shared_ptr<std::chrono::steady_clock::time_point> ack_now =
+        std::make_shared<std::chrono::steady_clock::time_point>(std::chrono::steady_clock::now());
+    SparkReconcileFixture f; // its destructor opens every gate before tearing down
+    std::string key;         // the key shared by r1 and r2
+
+    yuzu::agent::GuardianSparkRuntime& runtime() {
+        auto* rt = f.engine->spark_runtime_for_test();
+        REQUIRE(rt != nullptr);
+        return *rt;
+    }
+    void push(std::uint64_t generation, bool with_pair) {
+        gpb::GuaranteedStatePush p;
+        p.set_full_sync(true);
+        p.set_policy_generation(generation);
+        *p.add_rules() = make_service_rule("r0", true, "SvcSeed");
+        if (with_pair) {
+            *p.add_rules() = make_service_rule("r1");
+            *p.add_rules() = make_service_rule("r2");
+        }
+        const auto dr =
+            yuzu::agent::guardian_dispatch_push_bytes_for_test(*f.engine, p.SerializeAsString());
+        REQUIRE(dr.exit_code == 0);
+    }
+    /// One maintenance tick, then wait for any backend call it started to finish.
+    void tick_and_settle() {
+        f.engine->journal_maintenance_tick();
+        REQUIRE(yuzu::test::spin_until([&] { return f.engine->active_io_workers() == 0; },
+                                       std::chrono::seconds{10}));
+    }
+    std::size_t failed() const {
+        const auto s = f.engine->arm_stats();
+        REQUIRE(s.has_value());
+        return s->failed;
+    }
+
+    /// `second_generation` is the label of the push that carries r1 and r2.
+    void congest(std::uint64_t second_generation) {
+        using namespace std::chrono_literals;
+        push(kHeld, /*with_pair=*/false);
+        REQUIRE(yuzu::test::spin_until(
+            [&] {
+                f.engine->journal_maintenance_tick();
+                return f.engine->policy_generation() == kHeld;
+            },
+            10s));
+        REQUIRE(yuzu::test::spin_until([&] { return f.engine->active_io_workers() == 0; }, 10s));
+        REQUIRE(f.engine->spark_armed_rule_count() == 1);
+
+        f.mechanism->hang_next_watch();
+        push(second_generation, /*with_pair=*/true);
+        REQUIRE(f.mechanism->wait_entered_hang(30s));
+        key = f.mechanism->hung_watch_key();
+        auto& rt = runtime();
+        REQUIRE(rt.claim_queue_depth_for_test(key) == 2); // head dispatched, follower queued
+        REQUIRE(f.mechanism->watch_call_count() == 2);    // r0 and the head, never the follower
+
+        REQUIRE(rt.expire_overdue_claims_at_for_test(std::chrono::steady_clock::now() + 600s) == 2);
+        // Only a never-dispatched claim is erased at its deadline, and that end is
+        // CongestionExpired; the dispatched head stays, retained.
+        REQUIRE(rt.claim_queue_depth_for_test(key) == 1);
+        REQUIRE(yuzu::test::spin_until(
+            [&] {
+                f.engine->journal_maintenance_tick();
+                return f.engine->ack_pending_count_for_test() == 0;
+            },
+            10s));
+        REQUIRE(failed() == 2);
+        REQUIRE(f.engine->ack_failed_receipt_count_for_test() == 1); // the head's wedge only
+        REQUIRE(f.engine->policy_generation() == kHeld);
+        REQUIRE(f.engine->generation_report().reported == kHeld);
+    }
+
+    /// Bounded number of ticks, each with the ack clock stepped past any retry time floor.
+    void run_ticks() {
+        f.engine->set_ack_clock_for_test([now = ack_now] { return *now; });
+        for (int i = 0; i < 40; ++i) {
+            *ack_now += std::chrono::seconds{60};
+            tick_and_settle();
+        }
+        tick_and_settle(); // drain anything the last iteration started
+    }
+};
+
+} // namespace
+
+TEST_CASE("#10874 dormant (prefer_spark=true): a rule whose arm expired behind congestion at a "
+          "held generation is "
+          "re-armed by the maintenance tick, and the refused head is not",
+          "[spark][guardian][reconcile][claim][10874]") {
+    using namespace std::chrono_literals;
+    CongestedFollowerRig10874 r;
+    r.congest(CongestedFollowerRig10874::kHeld); // the same generation the agent already holds
+
+    // The hung head is now refused late: its key is free again and its failure stays.
+    r.f.mechanism->set_late_watch_outcome(FakeServiceMechanism::LateWatchOutcome::Refuse);
+    r.f.mechanism->release_hang();
+    auto& rt = r.runtime(); // once, outside the poll (runtime() holds a REQUIRE)
+    REQUIRE(yuzu::test::spin_until(
+        [&] {
+            return r.f.engine->active_io_workers() == 0 &&
+                   rt.claim_queue_depth_for_test(r.key) == 0;
+        },
+        10s));
+    // Read before the next tick, which is free to retry the follower.
+    REQUIRE(r.f.engine->spark_armed_rule_count() == 1); // only the seed
+    REQUIRE(r.f.mechanism->watch_call_count() == 2);
+    r.tick_and_settle();
+    REQUIRE(r.failed() == 2);
+    REQUIRE(r.f.engine->ack_failed_receipt_count_for_test() == 0);
+    REQUIRE(r.f.engine->policy_generation() == CongestedFollowerRig10874::kHeld);
+
+    r.run_ticks();
+
+    // Exactly one new watch(): the follower's. The wedged rule gets none.
+    CHECK(r.f.mechanism->watch_call_count() == 3);
+    CHECK(r.f.mechanism->is_watching(r.key));
+    CHECK(r.f.engine->spark_armed_rule_count() == 2);
+    CHECK(r.failed() == 1); // the refused head only
+}
+
+TEST_CASE("#10874 dormant (prefer_spark=true): a generation held only by an arm that expired "
+          "behind congestion advances "
+          "once the agent re-arms it",
+          "[spark][guardian][reconcile][claim][10874]") {
+    using namespace std::chrono_literals;
+    constexpr auto kHeld = CongestedFollowerRig10874::kHeld;
+    CongestedFollowerRig10874 r;
+    r.congest(kHeld + 1); // held: two failures
+
+    // The hung head succeeds late and is adopted, so only the follower holds the generation.
+    // The bounds are loose because an adopting tick is free to retry the follower at once.
+    r.f.mechanism->release_hang();
+    REQUIRE(yuzu::test::spin_until(
+        [&] {
+            r.f.engine->journal_maintenance_tick();
+            const auto st = r.f.engine->arm_stats(); // no REQUIRE inside a polled predicate
+            return st && st->failed <= 1 && r.f.engine->active_io_workers() == 0;
+        },
+        10s));
+    REQUIRE(r.f.engine->ack_failed_receipt_count_for_test() == 0);
+    REQUIRE(r.f.engine->spark_armed_rule_count() >= 2); // at least the seed and the adopted head
+
+    r.run_ticks();
+
+    CHECK(r.failed() == 0);
+    CHECK(r.f.engine->spark_armed_rule_count() == 3);
+    CHECK(r.f.engine->policy_generation() == kHeld + 1);
+    CHECK(r.f.engine->generation_report().reported == kHeld + 1);
+}
