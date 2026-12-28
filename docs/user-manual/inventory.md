@@ -923,6 +923,25 @@ document and the plugin kill switches reach the machines.
 
 ## Reading the inventory
 
+**When a row reads `unconfirmed` because the device is silent.** A software or component row
+reads `current` only while its device keeps reporting. Once the device's last accepted
+installed-software report (a full one or a hash-only poll) is more than 72 hours old, measured
+on the database clock, every row of that device reads `unconfirmed` (a switched-off facet still
+reads `disabled`). This applies to the software lists and their `status` filter, the CSV and
+JSON exports, the component totals (`devices_unconfirmed`), each host facet's `row_status` and
+the `component_coverage=incomplete` filter. The 72 hours are fixed (three missed reports at the
+default daily interval), so a device whose group collects less often than every 72 hours reads
+`unconfirmed` between its reports. The last-confirmed time stays on the row
+(`last_confirmed_at`, or `component_last_confirmed_at`), next to `last_seen`. The hourly
+component totals pick a silent device up at their next refresh.
+
+The device list and record (`/api/v1/hardware`, `list_hardware_ci`, `get_hardware_ci`) carry a
+`status` of `current` or `unconfirmed` with the same window, counted from when the device was
+last heard from; `last_seen` is its last-confirmed time. The amber `stale` mark after 48 hours
+is a separate, earlier signal and does not change the status. The installed-software list
+inside a device record carries no per-row status: read the record's `status`.
+
+
 The data lands in the Postgres schema **`software_inventory_store`**:
 
 - `installed_software(agent_id, name, version, publisher, install_date, kind,
