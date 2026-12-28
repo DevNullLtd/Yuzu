@@ -2055,11 +2055,10 @@ TEST_CASE("baseline REST deploy: a closed or unwired Baseline store is a 503",
         Harness h(/*wire_baselines=*/false, /*wire_closed_store=*/true);
         auto r = h.deploy("0123456789ab");
         CHECK(r.status == 503);
-        // No blind retry: the write may have taken effect, so the caller reads first.
-        CHECK(r.body["error"]["retry_after_ms"].is_null());
-        CHECK(r.body["error"]["remediation"] ==
-              "the outcome is not confirmed; read the Baseline before repeating.");
-        CHECK(r.text.find("nothing was changed") == std::string::npos);
+        // The store was not reachable before any write, so nothing was changed and a retry is safe.
+        CHECK(r.body["error"]["retry_after_ms"] == 5000);
+        CHECK(r.body["error"]["remediation"] == "retry shortly");
+        CHECK(r.text.find("nothing was changed") != std::string::npos);
         CHECK(r.text.find("192.0.2.1") == std::string::npos);
         REQUIRE(h.audit.size() == 1);
         CHECK(h.audit[0].result == "failure");

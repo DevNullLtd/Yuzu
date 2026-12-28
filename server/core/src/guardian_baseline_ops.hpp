@@ -204,8 +204,9 @@ enum class BaselineSurface { Rest, Mcp };
 /// Conflict, PreconditionFailed and PreconditionRequired refuse the request (REST 400, 404, 409,
 /// 412, 428; MCP -32602). StoreFault (REST 503), ActorUnavailable (the dashboard's session gone:
 /// the twins always have an actor) and OutcomeUnconfirmed (REST 503) are faults (MCP -32603). Only
-/// a failure with `retryable` set carries retry advice (`retry_after_ms`): a StoreFault, where
-/// repeating the request as sent can succeed. OutcomeUnconfirmed carries none: the caller reads the
+/// a failure with `retryable` set carries retry advice (`retry_after_ms`): a StoreFault where
+/// nothing was written, so repeating the request as sent can succeed. A deploy's or delete's
+/// StoreFault for a refused write, and OutcomeUnconfirmed, carry none: the caller reads the
 /// Baseline first.
 enum class BaselineFailureKind {
     InvalidInput,
@@ -314,13 +315,15 @@ BaselineFanOut baseline_fan_out(BaselineLifecycleAction action, const BaselineOp
 /// The deploy and delete counterpart of `baseline_failure`: the one description of a refused or
 /// failed deploy or delete that both twins render, for EVERY status the two operations return
 /// (`Ok` and `AuditRefused` give nullopt, as there). REST: InvalidInput 400, NotFound 404,
-/// PreconditionFailed 412, PreconditionRequired 428, StoreFault 503 (retryable),
-/// ActorUnavailable 500, OutcomeUnconfirmed 503; MCP -32602 for the refusals and -32603 for the
-/// faults. `EmptyRuleSetNotAcknowledged`, `MemberSetChanged` and `ApprovalNowRequired` are
+/// PreconditionFailed 412, PreconditionRequired 428, StoreFault 503 (retryable when nothing was
+/// written), ActorUnavailable 500, OutcomeUnconfirmed 503; MCP -32602 for the refusals and -32603
+/// for the faults. `EmptyRuleSetNotAcknowledged`, `MemberSetChanged` and `ApprovalNowRequired` are
 /// InvalidInput. A `StoreFailure` whose text starts `kBaselineRowGonePrefix` is NotFound (the
-/// Baseline was removed during the request); any other `StoreFailure` is a retryable StoreFault
-/// whose text is never echoed. Texts are fixed literals (the refusal counts are numbers the server
-/// computed).
+/// Baseline was removed during the request); any other `StoreFailure` is a StoreFault that is NOT
+/// retryable (its write was sent: the caller reads the Baseline first). A read that faulted before
+/// any write (`StoreUnavailable`, `ReadDegraded`, `MemberReadDegraded`) is a retryable StoreFault:
+/// nothing was changed. A store's own text is never echoed. Texts are fixed literals (the refusal
+/// counts are numbers the server computed).
 std::optional<BaselineFailure> baseline_lifecycle_failure(BaselineSurface surface,
                                                           BaselineLifecycleAction action,
                                                           const std::string& request_target,

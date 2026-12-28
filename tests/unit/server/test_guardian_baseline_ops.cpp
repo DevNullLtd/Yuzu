@@ -2020,12 +2020,13 @@ struct LifecycleRow {
 TEST_CASE("baseline_lifecycle_failure classifies every status for both transports and both actions",
           "[guardian_baseline_ops][classifier]") {
     const std::vector<LifecycleRow> table = {
+        // A read that faulted before any write: nothing was changed, so a retry is safe.
         {Status::StoreUnavailable, "Baseline store unavailable.", BaselineFailureKind::StoreFault,
-         false, "failure"},
-        {Status::ReadDegraded, "baseline read degraded", BaselineFailureKind::StoreFault, false,
+         true, "failure"},
+        {Status::ReadDegraded, "baseline read degraded", BaselineFailureKind::StoreFault, true,
          "failure"},
         {Status::MemberReadDegraded, "no database connection: x", BaselineFailureKind::StoreFault,
-         false, "failure"},
+         true, "failure"},
         {Status::NotFound, "no such baseline", BaselineFailureKind::NotFound, false, "denied"},
         {Status::StoreFailure, std::string(kBaselineRowGonePrefix) + " 'x'",
          BaselineFailureKind::NotFound, false, "denied"},
@@ -2062,9 +2063,9 @@ TEST_CASE("baseline_lifecycle_failure classifies every status for both transport
                 CHECK(f->audit_target == "0123456789ab");
                 CHECK_FALSE(f->message.empty());
                 CHECK_FALSE(f->audit_detail.empty());
-                // A lifecycle write may have committed before the fault and a ticketed call has
-                // spent its approval, so no outcome carries retry advice.
-                CHECK_FALSE(f->retryable);
+                // Only a read that faulted before any write carries retry advice (the table's
+                // `retryable`): a refused or unconfirmed write may have taken effect, and a
+                // ticketed call has spent its approval, so the caller reads the Baseline first.
                 // A store's own text never reaches the caller of a fault.
                 if (f->kind == BaselineFailureKind::StoreFault) {
                     CHECK(f->message.find("boom") == std::string::npos);
@@ -2958,8 +2959,8 @@ constexpr const char* kNotConfirmedMcp =
 TEST_CASE("baseline_lifecycle_failure words an unknown outcome for both transports",
           "[guardian_baseline_ops][classifier][unconfirmed]") {
     for (const auto action : {BaselineLifecycleAction::Deploy, BaselineLifecycleAction::Delete}) {
-        for (const auto status : {Status::OutcomeUnconfirmed, Status::StoreUnavailable,
-                                  Status::ReadDegraded, Status::MemberReadDegraded}) {
+        // A lost reply and a refused write: the write was sent, so the caller reads first.
+        for (const auto status : {Status::OutcomeUnconfirmed, Status::StoreFailure}) {
             INFO(baseline_op_status_name(status));
             const auto rest = baseline_lifecycle_failure(
                 BaselineSurface::Rest, action, "0123456789ab",
@@ -2983,6 +2984,35 @@ TEST_CASE("baseline_lifecycle_failure words an unknown outcome for both transpor
     }
 }
 
+TEST_CASE("baseline_lifecycle_failure words a read that faulted before any write as safe to retry",
+          "[guardian_baseline_ops][classifier][unconfirmed]") {
+    for (const auto action : {BaselineLifecycleAction::Deploy, BaselineLifecycleAction::Delete}) {
+        for (const auto status :
+             {Status::StoreUnavailable, Status::ReadDegraded, Status::MemberReadDegraded}) {
+            INFO(baseline_op_status_name(status));
+            const auto rest = baseline_lifecycle_failure(BaselineSurface::Rest, action, "0123456789ab",
+                                                         result_of(status, "store text"));
+            const auto mcp = baseline_lifecycle_failure(BaselineSurface::Mcp, action, "0123456789ab",
+                                                        result_of(status, "store text"));
+            REQUIRE(rest.has_value());
+            REQUIRE(mcp.has_value());
+            for (const auto* f : {&*rest, &*mcp}) {
+                CHECK(f->kind == BaselineFailureKind::StoreFault);
+                CHECK(f->retryable);
+                CHECK(f->message == "Guardian Baseline store unavailable; nothing was changed");
+                CHECK(f->message.find("store text") == std::string::npos);
+                CHECK(f->audit_result == "failure");
+                CHECK(f->audit_detail == "store unavailable");
+            }
+            CHECK(rest->remediation == "retry shortly");
+            // A ticketed MCP call may have spent its approval before the read faulted.
+            CHECK(mcp->remediation ==
+                  "retry shortly; if the call carried an approval_id and the retry is refused for "
+                  "it, request a new approval");
+        }
+    }
+}
+
 TEST_CASE("deploy_baseline: a connection lost after the write is an unconfirmed outcome",
           "[pg][guardian_baseline_ops][deploy][unconfirmed]") {
     OpsHarness h;
@@ -2993,6 +3023,15 @@ TEST_CASE("deploy_baseline: a connection lost after the write is an unconfirmed 
     const auto r = deploy_baseline(h.deps(), id, acked());
     CHECK(r.status == Status::OutcomeUnconfirmed);
     CHECK(r.error.starts_with(kBaselineOutcomeUnconfirmedPrefix));
+    // The closing row keeps what the call read before it wrote: the name and the member set it
+    // tried to deploy, which a lost reply leaves nowhere else.
+    REQUIRE_FALSE(r.members_sha256.empty());
+    for (const auto surface : {BaselineSurface::Rest, BaselineSurface::Mcp}) {
+        const auto f = baseline_lifecycle_failure(surface, BaselineLifecycleAction::Deploy, id, r);
+        REQUIRE(f.has_value());
+        CHECK(f->audit_detail ==
+              "outcome unconfirmed name=Core members=1 members_sha256=" + r.members_sha256);
+    }
     // Nothing converged: no hook, no push, no generation bump.
     CHECK(h.mutations == 0);
     CHECK(h.pushes.empty());
@@ -3011,12 +3050,21 @@ TEST_CASE("delete_baseline: a connection lost after the write is an unconfirmed 
           "[pg][guardian_baseline_ops][delete][unconfirmed]") {
     OpsHarness h;
     const auto id = h.seed_baseline("Live");
-    REQUIRE(h.baselines->mark_deployed(id, "[]", "bob").has_value());
+    REQUIRE(h.baselines->mark_deployed(id, R"(["r1"])", "bob").has_value());
     h.mutations = 0;
     const auto gen = h.generation();
     yuzu::test::install_baseline_connection_drop(h.bl_db->dsn(), "DELETE");
     const auto r = delete_baseline(h.deps(), id, acked());
     CHECK(r.status == Status::OutcomeUnconfirmed);
+    // The name and the snapshot the delete tried to withdraw are read before the write and kept.
+    CHECK(r.name == "Live");
+    REQUIRE_FALSE(r.members_sha256.empty());
+    for (const auto surface : {BaselineSurface::Rest, BaselineSurface::Mcp}) {
+        const auto f = baseline_lifecycle_failure(surface, BaselineLifecycleAction::Delete, id, r);
+        REQUIRE(f.has_value());
+        CHECK(f->audit_detail ==
+              "outcome unconfirmed name=Live members=1 members_sha256=" + r.members_sha256);
+    }
     CHECK(h.mutations == 0);
     CHECK(h.pushes.empty());
     CHECK(h.generation() == gen);

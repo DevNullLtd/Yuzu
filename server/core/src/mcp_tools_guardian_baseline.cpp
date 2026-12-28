@@ -1058,9 +1058,10 @@ constexpr ToolRecord kToolRecords[] = {
      "lower-case hex characters, no such Baseline, a malformed or stale if_match, a missing "
      "acknowledgement, or members or member Guards that changed since the approval; -32006 approval required; "
      "-32603 with retry_after_ms for an audit store that refused the attempted row (nothing was "
-     "deployed); -32603 without retry_after_ms for an unavailable Baseline or Guard store, or a "
-     "write whose outcome is not confirmed (read the Baseline with get_guardian_baseline before "
-     "repeating; a ticketed call has spent its approval, so request a new one), and for a "
+     "deployed); -32603 with retry_after_ms for an unavailable Baseline or Guard store (nothing was "
+     "changed); -32603 without retry_after_ms for a write whose outcome is not confirmed (read "
+     "the Baseline with get_guardian_baseline before repeating; a ticketed call has spent its "
+     "approval, so request a new one), and for a "
      "deploy that was applied but could not be read back (read it with get_guardian_baseline; do "
      "not repeat the deploy blindly). A deploy is one write: the snapshot, the lifecycle and the "
      "version token change together or not at all. audit_persisted:false appears only when an audit "
@@ -1118,8 +1119,9 @@ constexpr ToolRecord kToolRecords[] = {
      "MCP applies none. Errors: -32602 (not retryable) for an unknown argument, a baseline_id that "
      "is not 12 lower-case hex characters, no such Baseline, a malformed or stale if_match or a "
      "missing acknowledgement; -32006 approval required; -32603 with retry_after_ms for an "
-     "audit store that refused the attempted row (nothing was deleted); -32603 without "
-     "retry_after_ms for an unavailable Baseline or Guard store or a write whose outcome is not "
+     "audit store that refused the attempted row (nothing was deleted) and for an unavailable "
+     "Baseline or Guard store (nothing was changed); -32603 without "
+     "retry_after_ms for a write whose outcome is not "
      "confirmed (read the Baseline with get_guardian_baseline before repeating; a ticketed call has "
      "spent its approval, so request a new one). A delete is one write. audit_persisted:false appears only when an "
      "audit row failed to persist: on a success the delete stands and a row after it is missing; "
@@ -1209,6 +1211,13 @@ BaselineGateVerdict evaluate_baseline_lifecycle_gate(std::string_view tool, cons
             failure->kind == guardian_ops::BaselineFailureKind::OutcomeUnconfirmed)
             spdlog::warn("{}: {} ({})", tool, guardian_ops::baseline_op_status_name(pre.error().status),
                          ::yuzu::log_key_token(pre.error().error));
+        // The precheck runs before an approval is looked up or minted, so a read fault here spent
+        // nothing: say so, where the shared text can only say an approval may have been spent.
+        if (failure->kind == guardian_ops::BaselineFailureKind::StoreFault && failure->retryable) {
+            failure->message =
+                "Guardian Baseline store unavailable; nothing was changed and no approval was spent";
+            failure->remediation = "retry shortly";
+        }
         refuse(lifecycle_failure_code(*failure), failure->message, failure->remediation,
                failure->retryable ? static_cast<long>(kMcpStoreFaultRetryMs) : -1,
                failure->audit_result, failure->audit_detail);

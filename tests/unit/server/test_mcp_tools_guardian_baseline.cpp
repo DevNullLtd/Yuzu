@@ -2723,9 +2723,9 @@ TEST_CASE("deploy_guardian_baseline and delete_guardian_baseline: every operatio
         const char* message_has;
     };
     const std::vector<Case> cases = {
-        {S::StoreUnavailable, "", mcp::kInternalError, false, "store unavailable"},
-        {S::ReadDegraded, "", mcp::kInternalError, false, "store unavailable"},
-        {S::MemberReadDegraded, "", mcp::kInternalError, false, "store unavailable"},
+        {S::StoreUnavailable, "", mcp::kInternalError, true, "nothing was changed"},
+        {S::ReadDegraded, "", mcp::kInternalError, true, "nothing was changed"},
+        {S::MemberReadDegraded, "", mcp::kInternalError, true, "nothing was changed"},
         {S::StoreFailure, "secret store text", mcp::kInternalError, false, "store unavailable"},
         {S::StoreFailure, std::string(kBaselineRowGonePrefix) + " gone", mcp::kInvalidParams,
          false, "baseline not found"},
@@ -2795,11 +2795,14 @@ TEST_CASE("deploy_guardian_baseline and delete_guardian_baseline: a precheck tha
     const auto id = t.seed_baseline("Core", {"g1"});
     t.drop_member_table();
     const json r = t.call("deploy_guardian_baseline", deploy_args(id));
-    // No blind retry: the remediation tells the caller to read first and to ask for a new approval.
-    check_internal_no_retry(r, "store unavailable",
-                            "the outcome is not confirmed; read the Baseline before repeating. A "
-                            "ticketed call has spent its approval: request a new one before "
-                            "repeating.");
+    // Nothing was written and no approval was minted or spent, so the answer says so and offers
+    // a retry hint like the sibling tools' store faults.
+    REQUIRE(r.contains("error"));
+    CHECK(r["error"]["code"] == mcp::kInternalError);
+    CHECK(r["error"]["message"] ==
+          "Guardian Baseline store unavailable; nothing was changed and no approval was spent");
+    CHECK(r["error"]["data"]["retry_after_ms"] == mcp::kMcpStoreFaultRetryMs);
+    CHECK(r["error"]["data"]["remediation"] == "retry shortly");
     REQUIRE(t.domain.size() == 1);
     CHECK(t.domain[0].result == "failure");
     CHECK(t.domain[0].detail == "store unavailable");

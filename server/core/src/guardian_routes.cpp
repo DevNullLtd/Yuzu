@@ -1942,9 +1942,14 @@ void GuardianRoutes::deploy_baseline(const httplib::Request& req, httplib::Respo
     case guardian::BaselineOpStatus::OutcomeUnconfirmed:
         // The connection was lost after the write was sent, so the Baseline may or may not be
         // deployed. The row says so with the same detail the REST and MCP twins write.
-        (void)detail::emit_behavioral_audit(audit_fn_, req, res, "guaranteed_state.baseline.deploy",
-                                            "failure", "GuaranteedState", baseline_id,
-                                            "outcome unconfirmed");
+        (void)detail::emit_behavioral_audit(
+            audit_fn_, req, res, "guaranteed_state.baseline.deploy", "failure", "GuaranteedState",
+            baseline_id,
+            guardian::baseline_lifecycle_failure(guardian::BaselineSurface::Rest,
+                                                 guardian::BaselineLifecycleAction::Deploy, baseline_id,
+                                                 op)
+                .value_or(guardian::BaselineFailure{})
+                .audit_detail);
         res.set_content(panel("The outcome of the deploy is not confirmed: the connection was lost "
                               "after the change was sent. Read the Baseline before repeating."),
                         "text/html; charset=utf-8");
@@ -2157,9 +2162,14 @@ void GuardianRoutes::delete_baseline_action(const httplib::Request& req, httplib
     case guardian::BaselineOpStatus::OutcomeUnconfirmed:
         // The connection was lost after the delete was sent, so the Baseline may or may not be
         // gone. The row says so with the same detail the REST and MCP twins write.
-        (void)detail::emit_behavioral_audit(audit_fn_, req, res, "guaranteed_state.baseline.delete",
-                                            "failure", "GuaranteedState", baseline_id,
-                                            "outcome unconfirmed");
+        (void)detail::emit_behavioral_audit(
+            audit_fn_, req, res, "guaranteed_state.baseline.delete", "failure", "GuaranteedState",
+            baseline_id,
+            guardian::baseline_lifecycle_failure(guardian::BaselineSurface::Rest,
+                                                 guardian::BaselineLifecycleAction::Delete, baseline_id,
+                                                 op)
+                .value_or(guardian::BaselineFailure{})
+                .audit_detail);
         res.set_content(panel("The outcome of the delete is not confirmed: the connection was lost "
                               "after the change was sent. Read the Baseline before repeating."),
                         "text/html; charset=utf-8");

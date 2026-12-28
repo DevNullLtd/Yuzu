@@ -4587,7 +4587,10 @@ TEST_CASE("baseline deploy (fragment): a lost connection after the write says th
     CHECK(h.audit_log[0].action == kDeployVerb);
     CHECK(h.audit_log[0].result == "failure");
     CHECK(h.audit_log[0].target_id == "bl1");
-    CHECK(h.audit_log[0].detail == "outcome unconfirmed");
+    // The same detail the REST and MCP twins write: the name and the member set read before the write.
+    CHECK(h.audit_log[0].detail.starts_with("outcome unconfirmed name=BL1 members=1 members_sha256="));
+    CHECK(h.audit_log[0].detail.size() ==
+          std::string("outcome unconfirmed name=BL1 members=1 members_sha256=").size() + 64);
     CHECK(h.pushes.empty());
     CHECK(generation(h) == gen_before);
 }
@@ -4615,7 +4618,10 @@ TEST_CASE("baseline delete (fragment): a lost connection after the write says th
     CHECK(h.audit_log[0].action == kDeleteVerb);
     CHECK(h.audit_log[0].result == "failure");
     CHECK(h.audit_log[0].target_id == "bl1");
-    CHECK(h.audit_log[0].detail == "outcome unconfirmed");
+    // The same detail the REST and MCP twins write: the name and the member set read before the write.
+    CHECK(h.audit_log[0].detail.starts_with("outcome unconfirmed name=BL1 members=1 members_sha256="));
+    CHECK(h.audit_log[0].detail.size() ==
+          std::string("outcome unconfirmed name=BL1 members=1 members_sha256=").size() + 64);
     CHECK(h.pushes.empty());
     CHECK(generation(h) == gen_before);
 }

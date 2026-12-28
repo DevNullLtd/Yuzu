@@ -66,6 +66,18 @@ std::string outcome_not_confirmed_remediation(bool rest) {
     return text;
 }
 
+// What the call read before its write, kept on an unconfirmed outcome so the closing row still
+// names the Baseline and the member set it acted on (a delete removes both). Empty when the
+// result carries nothing: the row then says only that the outcome is unconfirmed.
+std::string unconfirmed_evidence(const BaselineOpResult& r) {
+    std::string out;
+    if (!r.name.empty())
+        out += " name=" + audit_token(r.name);
+    if (!r.members_sha256.empty())
+        out += " members=" + std::to_string(r.member_count) + " members_sha256=" + r.members_sha256;
+    return out;
+}
+
 // The distinct ids of a member list, sorted: what the store keeps (it collapses duplicates), so
 // the count and the digest an operation reports describe the stored set, not the request.
 std::vector<std::string> distinct_sorted(const std::vector<std::string>& ids) {
@@ -613,8 +625,17 @@ static BaselineOpResult run_deploy_baseline(const BaselineOpsDeps& d,
     if (auto m = d.baselines->mark_deployed(baseline_id, snapshot, *actor,
                                             in.expected_updated_at.value_or(b->updated_at),
                                             &written_at);
-        !m)
-        return write_refused(std::move(m.error()));
+        !m) {
+        auto refused = write_refused(std::move(m.error()));
+        // A reply that never arrived leaves the outcome unknown; the closing row keeps the
+        // figures this call read before it wrote, the only record of the set it tried to deploy.
+        if (refused.status == BaselineOpStatus::OutcomeUnconfirmed) {
+            fill_from_probe(refused, *probe);
+            if (auto digest = member_ids_sha256(*members))
+                refused.members_sha256 = std::move(*digest);
+        }
+        return refused;
+    }
 
     BaselineOpResult r;
     r.baseline_id = baseline_id;
@@ -646,26 +667,35 @@ static BaselineOpResult run_delete_baseline(const BaselineOpsDeps& d,
     if (!actor)
         return std::move(actor.error());
 
+    // The membership snapshot that a delete withdraws: its count and digest are the evidence of
+    // what the delete stopped delivering. A snapshot that cannot be read leaves both unset (the
+    // closing row says so), and a draft has none.
+    const auto note_withdrawn_snapshot = [&](BaselineOpResult& out) {
+        out.name = b->name;
+        out.was_deployed = b->lifecycle == kBaselineDeployed;
+        if (out.was_deployed &&
+            baseline_snapshot_state(b->lifecycle, b->deployed_snapshot) == kBaselineSnapshotOk) {
+            const auto snapshot_members = baseline_parse_deployed_snapshot(b->deployed_snapshot);
+            out.member_count = distinct_sorted(snapshot_members).size();
+            if (auto digest = member_ids_sha256(snapshot_members))
+                out.members_sha256 = std::move(*digest);
+        }
+    };
+
     // As a deploy's: the write compares the token of the row that was read.
     if (auto m = d.baselines->delete_baseline(baseline_id,
                                               in.expected_updated_at.value_or(b->updated_at));
-        !m)
-        return write_refused(std::move(m.error()));
+        !m) {
+        auto refused = write_refused(std::move(m.error()));
+        // As a deploy's: a lost reply keeps the evidence read before the write.
+        if (refused.status == BaselineOpStatus::OutcomeUnconfirmed)
+            note_withdrawn_snapshot(refused);
+        return refused;
+    }
 
     BaselineOpResult r;
     r.baseline_id = baseline_id;
-    r.name = b->name;
-    r.was_deployed = b->lifecycle == kBaselineDeployed;
-    // The membership snapshot that was withdrawn: its count and digest are the evidence of what
-    // the delete stopped delivering. A snapshot that cannot be read leaves both unset (the
-    // closing row says so), and a draft has none.
-    if (r.was_deployed &&
-        baseline_snapshot_state(b->lifecycle, b->deployed_snapshot) == kBaselineSnapshotOk) {
-        const auto snapshot_members = baseline_parse_deployed_snapshot(b->deployed_snapshot);
-        r.member_count = distinct_sorted(snapshot_members).size();
-        if (auto digest = member_ids_sha256(snapshot_members))
-            r.members_sha256 = std::move(*digest);
-    }
+    note_withdrawn_snapshot(r);
     // A deployed Baseline's Guards are torn down where no other deployed Baseline still delivers
     // them, so the fleet is converged; a draft changes nothing the fleet enforces.
     if (r.was_deployed) {
@@ -1204,7 +1234,7 @@ std::optional<BaselineFailure> baseline_lifecycle_failure(BaselineSurface surfac
         f.message = "the outcome is not confirmed; read the Baseline before repeating";
         f.remediation = outcome_not_confirmed_remediation(rest);
         f.audit_result = "failure";
-        f.audit_detail = "outcome unconfirmed";
+        f.audit_detail = "outcome unconfirmed" + unconfirmed_evidence(result);
         return f;
     case BaselineOpStatus::EmptyRuleSetNotAcknowledged:
         f.kind = BaselineFailureKind::InvalidInput;
@@ -1262,16 +1292,26 @@ std::optional<BaselineFailure> baseline_lifecycle_failure(BaselineSurface surfac
             f.audit_detail = "baseline removed during the request";
             return f;
         }
-        [[fallthrough]];
-    case BaselineOpStatus::StoreUnavailable:
-    case BaselineOpStatus::ReadDegraded:
-    case BaselineOpStatus::MemberReadDegraded:
-        // The write may have committed before the fault, and a ticketed call has already spent
-        // its approval, so no blind retry is offered: the caller reads first.
+        // A refused write that is not a lost reply: the write was sent, so the caller reads the
+        // Baseline first, and a ticketed call has already spent its approval.
         f.kind = BaselineFailureKind::StoreFault;
         f.message = "Guardian Baseline store unavailable";
         f.remediation = outcome_not_confirmed_remediation(rest);
         f.retryable = false;
+        f.audit_result = "failure";
+        f.audit_detail = "store unavailable";
+        return f;
+    case BaselineOpStatus::StoreUnavailable:
+    case BaselineOpStatus::ReadDegraded:
+    case BaselineOpStatus::MemberReadDegraded:
+        // A read faulted before any write was sent: nothing was changed, so a retry is safe. An
+        // MCP call that carried an approval may have spent it before the fault.
+        f.kind = BaselineFailureKind::StoreFault;
+        f.message = "Guardian Baseline store unavailable; nothing was changed";
+        f.remediation = rest ? "retry shortly"
+                             : "retry shortly; if the call carried an approval_id and the retry "
+                               "is refused for it, request a new approval";
+        f.retryable = true;
         f.audit_result = "failure";
         f.audit_detail = "store unavailable";
         return f;
