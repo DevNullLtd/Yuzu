@@ -18,6 +18,16 @@
 #include <optional>
 #include <utility>
 
+#if defined(__linux__)
+#include "open_descriptor_proc_visibility.hpp" // detail::own_proc_visibility
+
+#include <bounded_wait.hpp> // time_budget_spent (agents/shared)
+#include <mapped_files_linux.hpp>
+#include <posix_secure_read.hpp>
+
+#include <string>
+#endif
+
 namespace yuzu::agent {
 
 namespace {
@@ -27,6 +37,44 @@ SingleFlightSlot& g_mapped_files_slot = bounded_run::new_slot();
 
 namespace sh = yuzu::shared;
 
+#if defined(__linux__)
+
+sh::OpenDescriptorList read_all(std::optional<std::uint32_t> only,
+                                std::chrono::steady_clock::time_point started,
+                                std::chrono::milliseconds deadline) {
+    const sh::DirOpen proc = sh::open_dir_no_follow("/proc");
+    if (!proc.opened()) {
+        sh::OpenDescriptorList failed;
+        failed.list_error = proc.err;
+        return failed;
+    }
+    const sh::PidEnumeration listed =
+        only ? sh::single_pid_enumeration(*only)
+             : sh::enumerate_proc_pids(proc.dir.get(), sh::kMaxProcessDetailRows);
+    sh::DescriptorBudget budget;
+    budget.out_of_time = [started, deadline] {
+        return sh::time_budget_spent(started, deadline, std::chrono::steady_clock::now());
+    };
+    return sh::assemble_descriptor_list(
+        listed, {}, std::move(budget),
+        [&](std::uint32_t pid, sh::DescriptorBudget& left, sh::EndpointJoin&) {
+            // Everything below is read through this one descriptor, so a recycled pid cannot mix in.
+            const sh::DirOpen dir =
+                sh::open_dir_no_follow_at(proc.dir.fd(), std::to_string(pid).c_str());
+            if (!dir.opened()) {
+                // A named pid that /proc answers "no such file" for may be hidden: the mount
+                // options say.
+                const bool absent = sh::linux_errno_cause(dir.err) == sh::FieldCause::exited;
+                return sh::settle_unopened_pid(pid, dir.err,
+                                               only && absent ? detail::own_proc_visibility(proc.dir.fd())
+                                                              : sh::ProcVisibility::visible);
+            }
+            return sh::assemble_linux_mapped(pid, {sh::bind_proc_dir(dir.dir.fd()).read}, left);
+        });
+}
+
+#else
+
 /// An OS with no leg: a failed list, never an empty success.
 sh::OpenDescriptorList read_all([[maybe_unused]] std::optional<std::uint32_t> only,
                                 [[maybe_unused]] std::chrono::steady_clock::time_point started,
@@ -35,6 +83,8 @@ sh::OpenDescriptorList read_all([[maybe_unused]] std::optional<std::uint32_t> on
     failed.list_error = ENOSYS;
     return failed;
 }
+
+#endif
 
 // The driver is instantiated here so every byte the detached thread runs is agent-core text. The
 // worker owns the reader it is handed and nothing of the caller's frame is touched after it returns.

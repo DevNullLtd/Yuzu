@@ -19,11 +19,25 @@
 #include "mapped_file_read_seam.hpp"
 #include "test_helpers.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <functional>
 #include <future>
 #include <memory>
+#include <optional>
+#include <string>
+#include <utility>
+
+#if defined(__linux__)
+#include <posix_secure_read.hpp> // read_file_no_follow
+#include <proc_visibility.hpp>
+
+#include <sys/stat.h>
+#include <sys/vfs.h>
+#include <unistd.h>
+#endif
 
 using namespace std::chrono_literals;
 using yuzu::agent::BoundedStatus;
@@ -42,7 +56,76 @@ sh::OpenDescriptorList listed_with_one_process() {
     return list;
 }
 
+#if defined(__linux__)
+
+/// This test binary as the listing should name it. `identity` is empty on a filesystem whose maps
+/// lines carry another device and inode than stat gives (overlayfs, a btrfs subvolume).
+struct Executable {
+    std::string path;
+    std::optional<std::pair<std::uint64_t, std::uint64_t>> identity; ///< device, inode
+};
+
+Executable own_executable() {
+    Executable out;
+    char path[4096] = {};
+    const ssize_t length = ::readlink("/proc/self/exe", path, sizeof path - 1);
+    REQUIRE(length > 0);
+    out.path.assign(path, static_cast<std::size_t>(length));
+    struct stat st{};
+    struct statfs fs{};
+    REQUIRE(::stat("/proc/self/exe", &st) == 0);
+    REQUIRE(::statfs("/proc/self/exe", &fs) == 0);
+    const auto magic = static_cast<std::uint64_t>(fs.f_type) & 0xFFFFFFFFu;
+    if (magic != 0x794c7630u && magic != 0x9123683Eu) // overlayfs, btrfs
+        out.identity = {static_cast<std::uint64_t>(st.st_dev), static_cast<std::uint64_t>(st.st_ino)};
+    return out;
+}
+
+std::uint32_t own_pid() { return static_cast<std::uint32_t>(::getpid()); }
+
+#endif
+
 } // namespace
+
+#if defined(__linux__)
+
+TEST_CASE("a real mapped-file listing of this process holds its own executable",
+          "[mapped_files][bounded_os_call][agent]") {
+    const auto read = read_mapped_files(own_pid(), yuzu::agent::kMappedFilesDeadline);
+    REQUIRE(read.status == BoundedStatus::Completed);
+    CHECK(read.list.outcome == sh::ListOutcome::listed);
+    REQUIRE(read.list.processes.size() == 1); // a named pid is read alone
+    const auto& process = read.list.processes[0];
+    CHECK(process.pid == own_pid());
+    CHECK(process.outcome == sh::ProcessOutcome::complete);
+    const Executable self = own_executable();
+    const auto row = std::find_if(process.rows.begin(), process.rows.end(),
+                                  [&](const auto& r) { return r.name && *r.name == self.path; });
+    REQUIRE(row != process.rows.end());
+    CHECK(row->kind == sh::DescriptorKind::mapped);
+    if (self.identity) {
+        CHECK(row->object_dev == self.identity->first);
+        CHECK(row->object_id == self.identity->second);
+    }
+}
+
+TEST_CASE("a mapped-file listing of a pid that cannot exist is exited",
+          "[mapped_files][bounded_os_call][agent]") {
+    const auto read = read_mapped_files(0x7fffffffu, yuzu::agent::kMappedFilesDeadline);
+    REQUIRE(read.status == BoundedStatus::Completed);
+    REQUIRE(read.list.processes.size() == 1);
+    CHECK(read.list.processes[0].rows.empty());
+    auto expected = sh::ProcessOutcome::exited;
+#if defined(__linux__)
+    // Where /proc may hide other accounts' processes, "no such file" says nothing about a live one.
+    const auto mounts = sh::read_file_no_follow("/proc/self/mountinfo", sh::kMountInfoCap);
+    if (!mounts.ok() || sh::proc_visibility(mounts.data) != sh::ProcVisibility::visible)
+        expected = sh::ProcessOutcome::unreadable;
+#endif
+    CHECK(read.list.processes[0].outcome == expected);
+}
+
+#endif
 
 TEST_CASE("a spent deadline starts no mapped-file read", "[mapped_files][bounded_os_call][agent]") {
     const auto read = read_mapped_files(std::nullopt, -5ms);
