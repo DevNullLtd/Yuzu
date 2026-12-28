@@ -268,6 +268,8 @@ The three in-process failure counters on the Spark runtime (`health_probe_failur
 
 **When it happens.** The server's policy generation is one counter in the Guardian state store. It goes backwards relative to the agents when that store is restored to an earlier state, when Postgres is rebuilt or re-provisioned while agents keep the generation they persisted, or when a deployment moves from the retired SQLite store to Postgres (the legacy `guaranteed-state.db` counter is not carried over: ADR-0038 "Update (2026-09-02)" and ADR-0009's fresh-start-by-default amendment). Agents also hold a generation above the server's when an agent that was enrolled with another Yuzu server (or restored from a backup of another server's state) is re-enrolled against this one: it carries the other server's higher counter. Agents then hold a generation above the server's and refuse every full push, as described above.
 
+A Baseline deploy or delete whose generation raise failed leaves the opposite gap: the server's generation did not move, so an agent that was offline is never told. That case and its levers are in [When a deploy or delete does not finish](#when-a-deploy-or-delete-does-not-finish).
+
 **How to detect it.**
 
 - `yuzu_server_guardian_agent_generation_ahead_total` (see [Metrics](metrics.md)) rises. A non-zero value means at least one agent has held a generation above the server's; it does not count agents. It is sampled at most once a minute per server replica, only after a fresh store read confirms the agent is ahead. The shipped alert `YuzuGuardianAgentGenerationAhead` (warning) fires on `sum(increase(yuzu_server_guardian_agent_generation_ahead_total[15m])) > 0` held for 5 minutes, and keeps firing for about 15 minutes after the cause is fixed.
