@@ -10,10 +10,9 @@
  * the same in-process dispatch pattern test_registry_local_dispatcher.cpp
  * established for other Windows-only plugins.
  *
- * Scope, deliberately: only `installed` (bounded WMI Win32_QuickFixEngineering
- * query) is exercised here. It is local-only (no network) and any real
- * Windows host has SOME hotfix/QFE history, so this proves the WMI code
- * path -- not just its formatter -- actually runs and returns real rows.
+ * Scope, deliberately: only `installed` (the Windows Update Agent history and the
+ * bounded WMI Win32_QuickFixEngineering query) is exercised here. Both reads are
+ * local-only (no network). The case fails when the history read reports a failure.
  * `missing` (WUA COM async search) is deliberately left out: even bounded
  * to 120s, it may contact Windows Update servers, which is exactly the
  * network-dependent-unit-test risk CLAUDE.md's test-efficiency discipline
@@ -123,6 +122,11 @@ TEST_CASE("windows_updates plugin (Windows): installed reads the update history 
     yuzu::agent::LocalDispatcher dispatcher;
     auto result = dispatcher.run(plugin->descriptor, "installed");
     CHECK(result.rc == 0);
+    // The update history must have answered: the only history token a successful read reports is the
+    // row cap. A failed, timed-out or unavailable read is named here, even when the QFE rows arrive.
+    INFO(result.result_provenance);
+    CHECK((result.result_provenance.find("wua_history") == std::string::npos ||
+           result.result_provenance == "windows_updates:wua_history:row_cap"));
 
     // `update|identifier|description|install_date|source`; a sentinel row has the same width.
     const auto cells = [](const std::string& line) {
