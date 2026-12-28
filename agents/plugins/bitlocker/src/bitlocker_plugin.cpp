@@ -34,7 +34,6 @@
 #include <vector>
 
 #ifdef __linux__
-#include <cstdlib>     // std::free — blkid_get_tag_value's returned string ownership
 #include <memory>      // std::unique_ptr
 #include <type_traits> // std::remove_pointer_t — blkid_cache/blkid_dev_iterate RAII wrappers
 #endif
@@ -51,8 +50,6 @@
 
 #include <cerrno>
 #include <filesystem>
-#include <fstream>
-#include <iterator>
 #include <system_error>
 
 #include <yuzu/agent/scoped_fd.hpp> // yuzu::agent::ScopedFd
@@ -252,38 +249,6 @@ int open_block_device_errno(const std::string& name) {
     const int err = fd < 0 ? errno : 0;
     const yuzu::agent::ScopedFd guard{fd};
     return err;
-}
-
-// Enumerate currently-open (mapped) dm-crypt devices via plain
-// /sys/class/block/dm-*/dm/uuid reads — no subprocess, no cryptsetup.
-std::vector<yuzu::bitlocker::linux_dm::DmCryptMapping> enumerate_dm_mappings() {
-    std::vector<yuzu::bitlocker::linux_dm::DmCryptMapping> mappings;
-
-    namespace fs = std::filesystem;
-    // Error-code form throughout: construction AND every increment take the
-    // error_code, so an I/O or permission error mid-walk (hardened/sandboxed
-    // host) ends the walk with what was collected so far instead of throwing
-    // std::filesystem::filesystem_error out of execute(). Same shape as
-    // dex_linux_collector.cpp's /sys/devices/system/cpu walk. No
-    // /sys/class/block at all (non-Linux kernel, container without sysfs
-    // mounted) fails construction and yields the same honest empty result.
-    std::error_code ec;
-    for (fs::directory_iterator it{"/sys/class/block", ec}, end; !ec && it != end;
-         it.increment(ec)) {
-        auto name = it->path().filename().string();
-        if (name.rfind("dm-", 0) != 0)
-            continue;
-
-        std::ifstream f(it->path() / "dm" / "uuid");
-        if (!f)
-            continue;
-        std::string content{std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>()};
-
-        auto parsed = yuzu::bitlocker::linux_dm::parse_dm_uuid(name, content);
-        if (parsed)
-            mappings.push_back(std::move(*parsed));
-    }
-    return mappings;
 }
 
 void list_luks_volumes(yuzu::CommandContext& ctx) {
