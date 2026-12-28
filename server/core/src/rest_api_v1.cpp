@@ -834,7 +834,7 @@ void guardian_baseline_lifecycle(const guardian::BaselineLifecycleAction act,
         }
         // A credential class the route's gate refuses stays refused: a token that gained an MCP
         // tier or a service scope during the wait is not admitted by the permission check alone.
-        if (!fresh->mcp_tier.empty() || !fresh->token_scope_service.empty()) {
+        if (detail::is_mcp_tier_session(*fresh) || !fresh->token_scope_service.empty()) {
             (void)row("denied", baseline_id, "session no longer valid");
             res.status = 403;
             res.set_content(detail::a4_error(res, "this credential cannot use this route"),

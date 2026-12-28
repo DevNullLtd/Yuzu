@@ -15,10 +15,11 @@
 ///     claim missing authority (CC7.2 audit-evidence accuracy; A2, PR #4985 round 2).
 ///
 /// ONE copy of each (the MCP-tier decision and its audit detail text are `is_mcp_tier_session` and
-/// `mcp_token_denial_audit_detail`, also taken by the dashboard route's own refusal). `rest_api_v1.cpp` (the A2/A1 routes, the Guardian policy-generation raise, and,
-/// for `deny_mcp_token_session` alone, the Guardian Baseline deploy and delete routes, which are
-/// gated by a plain permission rather than the predicate) and
-/// `hardware_routes.cpp` (the removals epoch bump) both call these; EXTEND them, never fork a
+/// `mcp_token_denial_audit_detail`, also taken by the dashboard route's own refusal).
+/// `rest_api_v1.cpp` (the A2/A1 routes, the Guardian policy-generation raise, and, for
+/// `deny_mcp_token_session` alone, the Guardian Baseline deploy and delete routes, which are
+/// gated by a plain permission rather than the predicate) and `hardware_routes.cpp` (the removals
+/// epoch bump) both call these; EXTEND them, never fork a
 /// per-file copy (the A2/A1 row of `.claude/routed-concerns-access-control.md`). A route calls all
 /// three, in this order, right after `auth_fn` and BEFORE the predicate. Each returns true (having
 /// already written the 403 A4 body and a `denied` row) when the caller must stop.
