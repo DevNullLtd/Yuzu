@@ -1138,7 +1138,7 @@ int main(int argc, char* argv[]) {
     app.add_option("--saml-email-attribute", cfg.saml_email_attribute,
                    "SAML <Attribute Name=\"...\"> whose first value is the user's email "
                    "(e.g. the Entra emailaddress claim URI); empty disables email parsing. "
-                   "Used only as a display fallback and logged, never stored or used for identity")
+                   "Used only as a display fallback and logged, never written to the SAML account row or used for identity")
         ->envname("YUZU_SAML_EMAIL_ATTRIBUTE");
 
     // Data infrastructure options. Bound to plain ints (CLI11 cannot fill a LiveInt) and copied into
@@ -1152,8 +1152,8 @@ int main(int argc, char* argv[]) {
         ->default_val(90)
         ->envname("YUZU_RESPONSE_RETENTION_DAYS");
     app.add_option("--response-max-rows-per-agent", response_max_rows_per_agent,
-                   "Most stored response rows per (command, agent) pair; frames past it are "
-                   "dropped at the store and counted on "
+                   "Most stored response rows per (command, agent) pair; output frames past it "
+                   "are dropped before any database work (or at the store) and counted on "
                    "yuzu_server_response_ingest_dropped_total{reason=per_agent_cap}. One "
                    "terminal-status frame is still kept past the cap. 1-65536 (default: 256, "
                    "roughly 16 MiB of streamed output at the agent's ~64 KiB flush size)")

@@ -465,6 +465,7 @@ enum class Trigger {
     kRetagGrowsScope,
     kElevationLapsed,
     kRbacEnforcementEnabled,
+    kCreatorRemoved,
 };
 
 struct Expect {
@@ -515,6 +516,14 @@ Expect expect_for(Trigger t) {
                 "dan",
                 "user",
                 "agent"};
+    case Trigger::kCreatorRemoved:
+        // The token row is untouched and still resolves; the account that created it is gone.
+        return {"service-scoped token's creating account removed",
+                "authority_changed",
+                "forbidden",
+                "mina",
+                "user",
+                "agent"};
     }
     return {};
 }
@@ -527,7 +536,7 @@ TEST_CASE("events stream: authority lost or changed closes with one frame and dr
     const auto trigger =
         GENERATE(Trigger::kTokenRevoked, Trigger::kSessionSignedOut, Trigger::kGrantRemoved,
                  Trigger::kRetagShrinksScope, Trigger::kRetagGrowsScope, Trigger::kElevationLapsed,
-                 Trigger::kRbacEnforcementEnabled);
+                 Trigger::kRbacEnforcementEnabled, Trigger::kCreatorRemoved);
     const auto want = expect_for(trigger);
     INFO(want.name);
     EventsRig R{db.dsn()};
@@ -590,6 +599,12 @@ TEST_CASE("events stream: authority lost or changed closes with one frame and dr
         headers = ExecutionOwnerRig::bearer(r.creds.dan);
         mutate = [&r] {
             r.rbac.set_rbac_enabled(true);
+        };
+        break;
+    case Trigger::kCreatorRemoved:
+        headers = ExecutionOwnerRig::bearer(r.creds.svc_a);
+        mutate = [&r] {
+            REQUIRE(r.auth_mgr.remove_user("mina"));
         };
         break;
     }
@@ -1139,4 +1154,39 @@ TEST_CASE("GET /api/v1/events rechecks only the credential it was admitted on",
     const auto run = drive(*res);
     CHECK(run.body == EventsRig::close_frame(*res, exec, "credential_revoked"));
     CHECK(run.done_called);
+}
+
+TEST_CASE("GET /api/v1/events counts a service-scoped token under its creating account's ceiling",
+          "[pg][stream][events_api][7815]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, yuzu::test::response_execution_authz_tpl);
+    EventsRig E{db.dsn()};
+    const auto exec = E.r.ids.run;
+
+    // The account's other service-scoped tokens hold the whole ceiling on this surface. Each
+    // lease is keyed as a different token, so no per-token allowance is the cause of a refusal.
+    const std::size_t ceiling = std::min(det::kCreatorCeilingApiEvents,
+                                         std::max<std::size_t>(E.budget.capacity() / 4, 1));
+    std::vector<det::StreamBudget::Lease> held;
+    for (std::size_t i = 0; i < ceiling; ++i) {
+        auto got = E.budget.try_acquire(det::SseSurface::kApiEvents,
+                                        "\x1f" "tok:other" + std::to_string(i),
+                                        det::kPerPrincipalApiEvents,
+                                        det::StreamBudget::Admission::kEnforceCaps, 0, "mina",
+                                        det::kCreatorCeilingApiEvents);
+        REQUIRE(got.lease);
+        held.push_back(std::move(got.lease));
+    }
+
+    // The route passes the ceiling: a new stream from the same creator's token is refused.
+    const auto refused =
+        E.sink.dispatch("GET", "/api/v1/events?execution_id=" + exec, {}, "application/json",
+                        ExecutionOwnerRig::bearer(E.r.creds.svc_a));
+    REQUIRE(refused);
+    CHECK(refused->status == 429);
+    CHECK(E.budget.active() == ceiling);
+
+    // The account's own credential is not under the ceiling.
+    const auto own = E.attach(exec, ExecutionOwnerRig::bearer(E.r.creds.mina));
+    REQUIRE(own);
+    CHECK(own->status == 200);
 }

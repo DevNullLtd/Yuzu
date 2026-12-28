@@ -23,6 +23,7 @@
 #include "agent_registry.hpp" // classify_and_authorize_dispatch: the real chokepoint over the real registry
 #include "auth_routes.hpp"
 #include "baseline_store.hpp"
+#include "mcp_policy.hpp"
 #include "dex_app_perf_model.hpp" // the app-perf read types (slice-2)
 #include "dex_perf_model.hpp"     // kDexPerfSql: the canned SQL the perf-live read must send
 #include "dispatch_caller.hpp"    // the caller both dispatches of a two-command read must carry
@@ -49,6 +50,7 @@
 #include "request_credential_pin.hpp"
 #include "test_dex_perf_api_double.hpp"
 #include "test_events_table_lock.hpp"
+#include "test_execution_owner_scope_rig.hpp" // ExecutionOwnerRig: the real gates over real stores
 #include "test_forensics_tier_fixture.hpp" // #4990
 #include "test_guardian_api_double.hpp" // ADR-0031 WS-A4 (ninth family): FnGuardianApi
 #include "test_network_api_double.hpp"
@@ -72,8 +74,10 @@
 #include <yuzu/server/server.hpp> // Config's full definition (auth_routes.hpp only forward-declares it)
 
 #include "../test_helpers.hpp"
+#include "test_auth_db_pg_helper.hpp"   // AuthDbPg: an account store that can be made unreadable
 #include "test_api_token_pg_helper.hpp" // ApiTokenStorePg — real tokens for the ADR-0017 list-read gate ladder
 #include "test_mgmt_group_pg_helper.hpp"
+#include "test_response_execution_authz_pg_helper.hpp" // response_execution_authz_tpl
 #include "test_rbac_store_pg_helper.hpp" // RbacStorePg — RbacStore is PG-only (ADR-0041)
 
 #include <algorithm>
@@ -244,6 +248,11 @@ struct RestGsHarness {
     yuzu::server::authz::VisibleSet last_live_exec_visible;
     /// What the wired derivation answers; nullopt = unfiltered.
     yuzu::server::authz::VisibleSet exec_visible_override{};
+    /// When set, every per-device scoped decision is THIS (a real `AuthRoutes` gate), not the
+    /// local stand-in.
+    std::function<bool(const httplib::Request&, httplib::Response&, const std::string&,
+                       const std::string&, const std::string&)>
+        real_scoped_gate;
 
     // BaselineStore for the baseline-anchored per-device status route.
     // Migrated to Postgres (ADR-0055) — separate clone/pool from gs_db_pg/
@@ -291,6 +300,11 @@ struct RestGsHarness {
     std::unique_ptr<AuthRoutes> auth_routes_;
 
     std::string session_user{"alice"};
+    /// The MCP tier of the token the stub session carries ("" = a cookie session). With
+    /// `mirror_supervised_gate` the stub perm_fn applies the supervised ticket rule exactly as the
+    /// production mirror does (requires_approval).
+    std::string session_mcp_tier;
+    bool mirror_supervised_gate{false};
     /// The stub auth_fn holds the request to one credential, as `resolve_session` does.
     bool pinned_auth{false};
     auth::Role session_role{auth::Role::admin};
@@ -703,6 +717,7 @@ struct RestGsHarness {
             s.role = session_role;
             s.token_scope_service = session_token_scope_service;
             s.auth_source = session_auth_source;
+            s.mcp_tier = session_mcp_tier;
             if (pinned_auth && !yuzu::server::request_pin::admits(s)) {
                 res.status = 401;
                 res.set_content(R"({"error":{"code":401,"retry_after_ms":null}})",
@@ -726,6 +741,11 @@ struct RestGsHarness {
                 (req.path == "/api/v1/dex/app" || req.path == "/api/v1/dex/overview" ||
                  req.path == "/api/v1/dex/apps/usage"))
                 return auth_routes_->require_permission(req, res, securable_type, operation);
+            if (mirror_supervised_gate && session_mcp_tier == "supervised" &&
+                mcp::requires_approval(session_mcp_tier, securable_type, operation)) {
+                res.status = 403;
+                return false;
+            }
             if (grant_perms)
                 return true;
             res.status = 403;
@@ -757,6 +777,8 @@ struct RestGsHarness {
                                      const std::string& agent_id) -> bool {
             last_scoped_agent_id = agent_id;
             scoped_gate_log.push_back(securable_type + ":" + operation + ":" + agent_id);
+            if (real_scoped_gate)
+                return real_scoped_gate(req, res, securable_type, operation, agent_id);
             if (wire_real_gs_scoped_perm_ && securable_type == "GuaranteedState")
                 return auth_routes_->require_scoped_permission(req, res, securable_type, operation,
                                                                 agent_id);
@@ -10289,7 +10311,8 @@ TEST_CASE("REST guaranteed-state: order_uncertain and projection_pending on the 
               false)["data"]["guards"][0]["projection_pending"]
               .get<bool>());
     int uncertain_guards = 0;
-    for (const auto& g : get("/api/v1/guaranteed-state/agents/WS-1/rules", false)["data"]["guards"])
+    auto range_src_10216 = get("/api/v1/guaranteed-state/agents/WS-1/rules", false);
+    for (const auto& g : range_src_10216["data"]["guards"])
         if (g["order_uncertain"].get<bool>())
             ++uncertain_guards;
     CHECK(uncertain_guards == 1);
@@ -14599,6 +14622,101 @@ TEST_CASE("REST gs.baselines (seam-bypass tripwire): both routes answer via Guar
     CHECK(nlohmann::json::parse(one->body)["data"]["name"] == "seam-only-baseline");
 }
 
+// ── the minting account bounds a service-scoped token on /live ───────────
+
+TEST_CASE("REST dex/devices/{id}/live: a service-scoped token is refused when its minting account "
+          "lacks the pairs or is removed, and nothing is dispatched",
+          "[pg][rest][dex][device][live][scope][minter]") {
+    YUZU_REQUIRE_PG_DB_TPL(authz_db, yuzu::test::response_execution_authz_tpl);
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    yuzu::test::ExecutionOwnerRig r{authz_db.dsn()};
+    REQUIRE(r.tags.set_tag("WS-1", "service", "A").has_value());
+    REQUIRE(r.rbac.create_role({"LiveRestMinter", "", false, 0}).has_value());
+    for (const auto& [sec, op] : std::vector<std::pair<const char*, const char*>>{
+             {"GuaranteedState", "Read"}, {"Execution", "Execute"}})
+        REQUIRE(r.rbac.set_permission({"LiveRestMinter", sec, op, "allow"}).has_value());
+
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    RestGsHarness h(true, true, true, true, &pool);
+    h.session_user = "mina";
+    h.session_token_scope_service = "A";
+    h.real_scoped_gate = [&](const httplib::Request& req, httplib::Response& res,
+                             const std::string& sec, const std::string& op,
+                             const std::string& agent) {
+        return r.auth->require_scoped_permission(req, res, sec, op, agent);
+    };
+    h.sink.default_headers["Authorization"] = "Bearer " + r.mint("mina", "A");
+
+    const auto check_refused = [&](const std::string& reason) {
+        auto res = h.sink.Post(live_ceiling_path("uptime"), "");
+        REQUIRE(res);
+        CHECK(res->status == 403);
+        const auto body = nlohmann::json::parse(res->body);
+        CHECK(body.value("error", nlohmann::json::object()).value("reason", "") == reason);
+        CHECK(h.live_dispatches == 0);
+        CHECK_FALSE(has_live_row(h, "uptime"));
+    };
+    SECTION("the minting account does not hold the pairs") {
+        check_refused("minter_grant_missing");
+    }
+    SECTION("the minting account is removed though its grants survive") {
+        REQUIRE(r.rbac.assign_role({"user", "mina", "LiveRestMinter"}).has_value());
+        REQUIRE(r.auth_mgr.remove_user("mina"));
+        check_refused("minter_account_inactive");
+    }
+    SECTION("the minting account's grants cannot be read: a retryable 503") {
+        REQUIRE(r.rbac.assign_role({"user", "mina", "LiveRestMinter"}).has_value());
+        yuzu::test::SqlFault fault{
+            r.pool, "ALTER TABLE rbac_store.principal_roles RENAME TO principal_roles_gone",
+            "ALTER TABLE rbac_store.principal_roles_gone RENAME TO principal_roles"};
+        fault.arm();
+        auto res = h.sink.Post(live_ceiling_path("uptime"), "");
+        REQUIRE(res);
+        CAPTURE(res->body);
+        CHECK(res->status == 503);
+        const auto error =
+            nlohmann::json::parse(res->body).value("error", nlohmann::json::object());
+        CHECK(error.value("retry_after_ms", 0) == 5000);
+        CHECK_FALSE(error.contains("permission"));
+        CHECK(h.live_dispatches == 0);
+    }
+    SECTION("the minting account cannot be read: a retryable 503") {
+        REQUIRE(r.rbac.assign_role({"user", "mina", "LiveRestMinter"}).has_value());
+        yuzu::test::AuthDbPg accounts;
+        {
+            yuzu::server::pg::PgConn conn{PQconnectdb(accounts.dsn().c_str())};
+            REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
+            yuzu::server::pg::PgResult renamed{
+                PQexec(conn.get(), "ALTER TABLE auth.users RENAME TO users_gone")};
+            REQUIRE(renamed.ok());
+        }
+        r.auth_mgr.set_auth_db(accounts.get());
+        // Unbinds before `accounts` is destroyed, also when a REQUIRE unwinds.
+        const struct AuthDbUnbind {
+            decltype(r.auth_mgr)& mgr;
+            ~AuthDbUnbind() { mgr.set_auth_db(nullptr); }
+        } unbind{r.auth_mgr};
+        auto res = h.sink.Post(live_ceiling_path("uptime"), "");
+        REQUIRE(res);
+        CAPTURE(res->body);
+        CHECK(res->status == 503);
+        const auto error =
+            nlohmann::json::parse(res->body).value("error", nlohmann::json::object());
+        CHECK(error.value("message", "") ==
+              "authorization store degraded, cannot verify the token minter's authority");
+        CHECK(error.value("retry_after_ms", 0) == 5000);
+        CHECK(h.live_dispatches == 0);
+    }
+    SECTION("control: an active minting account that holds them is admitted") {
+        REQUIRE(r.rbac.assign_role({"user", "mina", "LiveRestMinter"}).has_value());
+        store_live_answer(h, "os_info", {"uptime_display|9d"});
+        auto res = h.sink.Post(live_ceiling_path("uptime"), "");
+        REQUIRE(res);
+        CHECK(res->status == 200);
+        CHECK(h.live_dispatches == 1);
+    }
+}
+
 // ── #7553: errored_rules counts online agents only ──
 
 TEST_CASE("REST gs.status: an offline agent's errored rule moves to offline_errored_rules, and the "
@@ -14678,4 +14796,68 @@ TEST_CASE("REST gs.status: a confined caller counts neither offline nor out-of-s
     j = fleet();
     CHECK(j["errored_rules"].get<int>() == 1);
     CHECK(j["offline_errored_rules"].get<int>() == 0);
+}
+
+
+// ── the supervised tier on the REST push ──────────
+
+namespace {
+
+nlohmann::json audit_rule_body(const std::string& rule_id, const std::string& name,
+                               const std::string& key = "SYSTEM\\CurrentControlSet\\Control\\Lsa",
+                               const std::string& value = "RunAsPPL") {
+    return {{"rule_id", rule_id},
+            {"name", name},
+            {"enforcement_mode", "audit"},
+            {"spark", {{"type", "registry-change"}}},
+            {"assertion", {{"type", "registry-value-equals"},
+                           {"params", {{"hive", "HKLM"},
+                                       {"key", key},
+                                       {"value_name", value},
+                                       {"value_type", "REG_DWORD"},
+                                       {"expected", "1"}}}}},
+            {"remediation", {{"type", "alert-only"}}}};
+}
+
+} // namespace
+
+TEST_CASE("REST gs.push: a supervised token is ticketed even when every deployed rule is "
+          "audit-mode",
+          "[pg][rest][guaranteed_state][push][security]") {
+    RestGsHarness h;
+    h.mirror_supervised_gate = true;
+    REQUIRE(h.baseline_store != nullptr);
+
+    const auto deploy = [&](const std::string& id, const std::vector<std::string>& members) {
+        Baseline b;
+        b.baseline_id = id;
+        b.name = id;
+        REQUIRE(h.baseline_store->create_baseline(b));
+        REQUIRE(h.baseline_store->set_members(id, members));
+        auto got = h.baseline_store->get_baseline(id);
+        REQUIRE(got.has_value());
+        got->lifecycle = kBaselineDeployed;
+        got->deployed_snapshot = nlohmann::json(members).dump();
+        REQUIRE(h.baseline_store->update_baseline(*got));
+    };
+
+    // Rules authored by an untiered session (an administrator), one audit and one enforce.
+    REQUIRE(h.sink.Post("/api/v1/guaranteed-state/rules", audit_rule_body("r-a", "A").dump())->status == 201);
+    auto enforce = audit_rule_body("r-e", "E");
+    enforce["enforcement_mode"] = "enforce";
+    REQUIRE(h.sink.Post("/api/v1/guaranteed-state/rules", enforce.dump())->status == 201);
+
+    nlohmann::json push = {{"full_sync", true}};
+    h.session_mcp_tier = "supervised";
+
+    deploy("bl-audit", {"r-a"});
+    auto refused = h.sink.Post("/api/v1/guaranteed-state/push", push.dump());
+    REQUIRE(refused);
+    CHECK(refused->status == 403);
+
+    // The same push by an untiered session is unchanged.
+    h.session_mcp_tier.clear();
+    auto cookie = h.sink.Post("/api/v1/guaranteed-state/push", push.dump());
+    REQUIRE(cookie);
+    CHECK(cookie->status == 202);
 }

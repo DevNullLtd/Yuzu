@@ -150,7 +150,7 @@ Server dispatches a new agent action `echo.purge_source` with `{source: <name>}`
 
 - When both the management-group store and the RBAC store fail, the label names the first failed read, which is the RBAC store, so a combined outage reads `rbac_store`.
 - An engine principal's degraded read is still recorded as a refusal: the gate's engine branch is deliberately deny-only and uses the unchecked read, so the gate returns the plain-denial class and the REST purge counts `scope_violation` for it.
-- A service token's `ITServiceOwner` ceiling failure or tag-store failure is answered `503` by the gate itself and counts `infra_unavailable`, not `store_unavailable`.
+- A service token's `ITServiceOwner` ceiling failure or tag-store failure, or a failed read of its creating account or that account's grants, is answered `503` by the gate itself and counts `infra_unavailable`, not `store_unavailable`.
 - In a partial management-group outage where the member read works and the ancestor read fails, a device with group membership answers `503` while an unknown id still answers `404`: a narrow existence signal that the 404 collapse otherwise prevents (an authenticated operator, one failure shape, nothing the caller can induce).
 
 ### 3.6 Tests

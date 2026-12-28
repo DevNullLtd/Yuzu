@@ -358,21 +358,20 @@ TEST_CASE("baseline write REST: a service-scoped token is refused and its 403 na
     CHECK(r.baselines.get_baseline(r.existing_id)->name == "Existing");
 }
 
-// The token's MCP tier decides for a bearer: supervised carries Write, the lower tiers do not.
+// The token's MCP tier decides for a bearer: no tier writes over REST. The lower tiers do not carry
+// Write, and supervised needs an approval ticket, which only /mcp/v1/ can take.
 TEST_CASE("baseline write REST: a token's tier must admit GuaranteedState:Write",
           "[guardian][baseline_write][authz][pg]") {
     YUZU_REQUIRE_PG_DB_TPL(db, bl_write_tpl);
     Rig r{db.dsn()};
 
-    CHECK(r.create(r.mint("gary", "", "supervised"), "FromSupervised").status == 201);
-    for (const char* tier : {"readonly", "operator"}) {
+    for (const char* tier : {"readonly", "operator", "supervised"}) {
         INFO(tier);
         const auto token = r.mint("gary", "", tier);
-        auto c = r.create(token, std::string("From-") + tier);
-        CHECK(c.status == 403);
+        CHECK(r.create(token, std::string("From-") + tier).status == 403);
         CHECK(r.update(token, r.existing_id, std::string("From-") + tier).status == 403);
     }
-    CHECK(r.baseline_count() == 2); // the seed and the supervised create only
+    CHECK(r.baseline_count() == 1); // the seed only
     CHECK(r.baselines.get_baseline(r.existing_id)->name == "Existing");
 }
 

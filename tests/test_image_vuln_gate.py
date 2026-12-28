@@ -376,6 +376,24 @@ def have_bash():
     return os.name != "nt" and shutil.which("bash") is not None
 
 
+def have_gnu_stat():
+    """The attach block sizes a downloaded asset with GNU `stat -c %s` (it runs on the Linux
+    release runners). BSD stat (macOS) has no -c, so every fetch would read as an incomplete
+    upload; the cases that run the block skip there instead of failing for that reason."""
+    if not have_bash():
+        return False
+    r = subprocess.run(["bash", "-c", 'stat -c %s "$0"', __file__], capture_output=True, text=True)
+    return r.returncode == 0 and r.stdout.strip().isdigit()
+
+
+NO_TIMEOUT = ("needs coreutils `timeout` on PATH: image-vuln-gate.sh runs every scanner under "
+              "`timeout --kill-after` on its Linux runner, and this host has none (macOS ships no `timeout`)")
+
+
+NO_GNU_STAT = ("needs GNU stat (`stat -c %s`), which release.yml's attach block uses on its Linux runner; "
+               "this host's stat is not GNU (macOS: brew install coreutils does not replace /usr/bin/stat)")
+
+
 def days(n):
     # UTC, as the checker reads it (G8P5-unhappy-path-7: a local date is a day
     # off in a timezone far from UTC).
@@ -426,6 +444,7 @@ def gate_lines(text):
 
 
 @unittest.skipUnless(have_bash(), "the gate is a bash script")
+@unittest.skipUnless(shutil.which("timeout"), NO_TIMEOUT)
 class GateBehaviour(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="yuzu_test_vuln_gate_"))
@@ -1683,6 +1702,7 @@ class GateBehaviour(unittest.TestCase):
 
 
 @unittest.skipUnless(have_bash(), "the gate is a bash script")
+@unittest.skipUnless(shutil.which("timeout"), NO_TIMEOUT)
 class GrypeMutants(unittest.TestCase):
     """Each grype rule the gate adds (WP15) must be load-bearing: a copy of the
     gate (and its checker) with that one rule mutated away must give the WRONG
@@ -1774,6 +1794,7 @@ class GrypeMutants(unittest.TestCase):
 
 
 @unittest.skipUnless(have_bash(), "the gate is a bash script")
+@unittest.skipUnless(shutil.which("timeout"), NO_TIMEOUT)
 class ProviderWaiver(unittest.TestCase):
     """A provider waiver in .grypeignore.yaml admits ONE grype DB provider whose
     capture is merely older than 72 hours, says so in the reports, and waives
@@ -2141,6 +2162,7 @@ class ProviderWaiver(unittest.TestCase):
 
 
 @unittest.skipUnless(have_bash(), "the gate is a bash script")
+@unittest.skipUnless(shutil.which("timeout"), NO_TIMEOUT)
 class ProviderWaiverMutants(unittest.TestCase):
     """Each provider-waiver rule is load-bearing: the gate (or its checker)
     with that one rule mutated away gives the wrong answer on the scenario the
@@ -3790,6 +3812,7 @@ def attach_block():
 
 
 @unittest.skipUnless(have_bash() and shutil.which("cmp") and shutil.which("sha256sum"), "runs the bash block")
+@unittest.skipUnless(have_gnu_stat(), NO_GNU_STAT)
 class AttachBundleReport(unittest.TestCase):
     """release.yml's attach-bundle-gate-report `Sign and attach` block, run as
     written against stub gh and cosign (G8P4-chaos-injector-1,
@@ -4858,4 +4881,7 @@ def gate_budget_violations(texts, default):
     return violations, checked
 
 if __name__ == "__main__":
-    unittest.main()
+    _result = unittest.main(exit=False).result
+    for _case, _reason in _result.skipped:  # name every skip, so an environment gap is never silent
+        print(f"SKIPPED {_case.id()}: {_reason}", file=sys.stderr)
+    sys.exit(0 if _result.wasSuccessful() else 1)

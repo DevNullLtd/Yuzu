@@ -526,7 +526,7 @@ it was read from:
   user. If the token is service-scoped (`scope_service` non-empty), the
   role is floored to `user` regardless of the creator's live role — an
   `ITServiceOwner` RBAC grant is the sole authority ceiling for such a
-  token (#3201, shipped after this design was written; closes a
+  token, further bounded by what the creating account can do (ADR-1006) (#3201, shipped after this design was written; closes a
   privilege-inheritance gap the original "re-resolve their current role"
   wording here didn't anticipate). Otherwise, unchanged from before this
   design: re-resolve the creator's current role.
