@@ -14648,3 +14648,57 @@ TEST_CASE("#10874 dormant (prefer_spark=true): a retry onto a key whose disarm i
     CHECK(r.f.engine->spark_claim_health_stats().disarms_retained == 0);
     CHECK(r.failed() == 0);
 }
+
+TEST_CASE("#10874 dormant (prefer_spark=true): a retry that is refused outright is not recorded "
+          "as a new failure and ends retrying",
+          "[spark][guardian][reconcile][claim][10874]") {
+    CongestedFollowerRig10874 r;
+    r.use_fake_clock();
+    r.congest(CongestedFollowerRig10874::kHeld);
+    r.refuse_head();
+    const auto failures_before = r.f.engine->arm_failure_count();
+    r.runtime().set_io_executor_fail_launch_for_test(true); // refused before attach returns
+    r.step(10);
+    r.runtime().set_io_executor_fail_launch_for_test(false);
+    CHECK(r.f.engine->arm_retries() == 1);
+    CHECK_FALSE(r.attempts("r2").has_value());
+    CHECK(r.f.engine->ack_sync_failed_count_for_test() == 0);
+    CHECK(r.f.engine->arm_failure_count() == failures_before);
+    CHECK(r.failed() == 2);
+}
+
+TEST_CASE("#10874 dormant (prefer_spark=true): a delta while a retried arm is outstanding keeps "
+          "the rule retried until it commits, without restarting fix policies",
+          "[spark][guardian][reconcile][claim][10874]") {
+    CongestedFollowerRig10874 r;
+    r.use_fake_clock();
+    r.congest(CongestedFollowerRig10874::kHeld);
+    r.refuse_head();
+    r.f.mechanism->set_park_all_watches();
+    for (int i = 0; i < 2; ++i) {
+        *r.ack_now += std::chrono::seconds{60};
+        r.f.engine->journal_maintenance_tick();
+    }
+    REQUIRE(yuzu::test::spin_until([&] { return r.f.mechanism->parked_watch_count() == 1; },
+                                   std::chrono::seconds{10}));
+    gpb::GuaranteedStatePush delta; // drops the ledger's pending copy of the retried arm
+    delta.set_full_sync(false);
+    delta.set_policy_generation(CongestedFollowerRig10874::kHeld);
+    REQUIRE(yuzu::agent::guardian_dispatch_push_bytes_for_test(*r.f.engine,
+                                                               delta.SerializeAsString())
+                .exit_code == 0);
+    const auto marks_after_delta = r.f.engine->last_fix_repush_marks_for_test();
+    for (int i = 0; i < 2; ++i) {
+        *r.ack_now += std::chrono::seconds{60};
+        r.f.engine->journal_maintenance_tick();
+    }
+    CHECK(r.f.engine->arm_retries() == 2);
+    CHECK(r.f.engine->last_fix_repush_marks_for_test() == marks_after_delta);
+    r.f.mechanism->release_park_all();
+    REQUIRE(yuzu::test::spin_until([&] { return r.f.engine->active_io_workers() == 0; },
+                                   std::chrono::seconds{10}));
+    r.step(2);
+    CHECK(r.f.mechanism->watch_call_count() == 3); // one arm, not one per retry
+    CHECK(r.failed() == 1);
+    CHECK_FALSE(r.attempts("r2").has_value());
+}
