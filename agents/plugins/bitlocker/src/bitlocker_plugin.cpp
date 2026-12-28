@@ -22,6 +22,9 @@
 #include <yuzu/plugin.hpp>
 #include <yuzu/string_utils.hpp> // yuzu::util::safe_output_field (plg-L1)
 
+#include <constraint_accumulator.hpp>
+#include <inventory_status_row.hpp> // format_status_row
+
 #include <spdlog/spdlog.h>
 
 #include <format>
@@ -61,6 +64,34 @@
 #endif
 
 namespace {
+
+// The answer of the one action, in the AM-12 row schema of the protection daily-sync source
+// (agents/shared/protection_row_schema.hpp): the status row first, then the schema rows. A degraded
+// read is `constrained` with closed tokens, never `supported` with fewer rows. A command that
+// answered returns 0 whatever the answer says.
+void emit_state(yuzu::CommandContext& ctx, const std::vector<std::string>& rows,
+                const yuzu::shared::ConstraintAccumulator& constraint) {
+    const bool constrained = constraint.any_failure();
+    const std::string reason = constraint.reason();
+    ctx.write_output(yuzu::shared::format_status_row(
+        "state",
+        constrained ? yuzu::shared::StatusLevel::constrained : yuzu::shared::StatusLevel::supported,
+        reason));
+    for (const auto& row : rows)
+        ctx.write_output(row);
+    if (constrained)
+        ctx.set_result_status(YUZU_RESULT_STATUS_CONSTRAINED, YUZU_RESULT_COMPLETENESS_PARTIAL,
+                              reason);
+    else
+        ctx.set_result_status(YUZU_RESULT_STATUS_OK, YUZU_RESULT_COMPLETENESS_FULL, "");
+}
+
+// A read that produced no answer: the status row and the typed status both carry the one token.
+void emit_unanswered(yuzu::CommandContext& ctx, YuzuResultStatus status, std::string_view token) {
+    ctx.write_output(
+        yuzu::shared::format_status_row("state", yuzu::shared::StatusLevel::constrained, token));
+    ctx.set_result_status(status, YUZU_RESULT_COMPLETENESS_PARTIAL, token);
+}
 
 #ifdef __APPLE__
 // A generous per-call wall-clock bound for the local disk-encryption tools
@@ -102,80 +133,56 @@ std::string run_macos_tool(yuzu::CommandContext& ctx, const std::vector<std::str
 // (MS docs) — shared by both WMI calls below.
 constexpr wchar_t kBitlockerWmiNamespace[] = L"root\\CIMV2\\Security\\MicrosoftVolumeEncryption";
 
-// Returns false on a total acquisition failure (query error) so execute()
-// can report a non-zero exit code, matching the pre-migration contract
-// (an empty/failed `manage-bde -status` also returned 1). An empty-but-
-// successful volume list is NOT a failure — it returns true.
-bool report_bitlocker_status(yuzu::CommandContext& ctx) {
-    // sink: bitlocker/report_bitlocker_status#1 — rung 1, in-process WMI
-    // query (Win32_EncryptableVolume) replacing the raw `manage-bde
-    // -status` popen this plugin used to run.
+// One WMI enumeration of Win32_EncryptableVolume, then per volume its conversion status and
+// method (rows: bitlocker_windows_wmi.hpp). A volume list that came back empty is a supported,
+// empty answer; a failed query is typed, and no row says anything about the volumes.
+void report_bitlocker_status(yuzu::CommandContext& ctx) {
+    // sink: bitlocker/report_bitlocker_status#1 -- rung 1, in-process WMI
+    // query (Win32_EncryptableVolume).
     auto query = yuzu::shared::wmi::run_bounded_wmi_query(
         kBitlockerWmiNamespace,
         L"SELECT DeviceID, DriveLetter, ProtectionStatus FROM Win32_EncryptableVolume");
 
     if (query.error.has_value()) {
-        // Unprivileged runs get a typed sentinel instead of a raw COM
-        // failure string or a crash — this namespace is admin-only.
+        // This namespace is admin-only: an unprivileged run is a typed permission_denied, not a
+        // raw COM failure. The failure text goes to the log, never to the answer.
         if (yuzu::bitlocker::windows::is_permission_denied(query.error)) {
-            ctx.write_output(
-                "error|permission_denied: administrator privilege required to read BitLocker status");
+            emit_unanswered(ctx, YUZU_RESULT_STATUS_PERMISSION_DENIED, "bitlocker:access_denied");
         } else {
-            ctx.write_output(
-                std::format("error|{}", yuzu::util::safe_output_field(*query.error)));
+            spdlog::warn("bitlocker: Win32_EncryptableVolume query failed: {}", *query.error);
+            emit_unanswered(ctx, YUZU_RESULT_STATUS_UNAVAILABLE, "bitlocker:wmi_query_failed");
         }
-        return false;
+        return;
     }
 
-    auto volumes = yuzu::bitlocker::windows::parse_encryptable_volumes(query.rows);
-    if (volumes.empty()) {
-        ctx.write_output("volume|none|no_encryptable_volumes");
-        return true;
-    }
+    yuzu::shared::ConstraintAccumulator constraint;
     if (query.truncated) {
-        // A host with more encryptable volumes than the shared WMI helper's
-        // row cap silently dropped the rest -- signal partial completeness
-        // rather than let a truncated volume list read as the full picture
-        // on this compliance-verification surface (mirrors
-        // list_av_products_win's identical handling of the same shared
-        // helper's truncation flag; security-guardian gate-2 finding).
-        ctx.set_result_status(YUZU_RESULT_STATUS_OK, YUZU_RESULT_COMPLETENESS_PARTIAL,
-                              "bitlocker:volume_enumeration_truncated");
+        // More encryptable volumes than the shared WMI helper's row cap: the rest were dropped, so
+        // the list must not read as the full picture.
+        constraint.add_failure("bitlocker:volume_enumeration_truncated");
     }
 
-    for (const auto& vol : volumes) {
-        // sink: bitlocker/report_bitlocker_status#2 and #3 — rung 1,
-        // in-process WMI method calls (GetConversionStatus,
-        // GetEncryptionMethod), one of each per enumerated volume. Routed
-        // through acquire_volume_row's injected-executor seam
-        // (bitlocker_windows_wmi.hpp) rather than inlined here, so the
-        // wiring itself — does GetEncryptionMethod's result actually reach
-        // the output row — is fixture-testable without a live WMI provider
-        // (adversarial-review gate 2 finding, PR3.3-b).
-        auto row = yuzu::bitlocker::windows::acquire_volume_row(
-            vol, [&](const std::string& object_path,
-                     const std::string& method_name) -> std::optional<yuzu::bitlocker::windows::WmiRow> {
-                auto call = yuzu::shared::wmi::exec_object_method(
-                    kBitlockerWmiNamespace, yuzu::win::to_wide(object_path),
-                    yuzu::win::to_wide(method_name), {});
-                if (call.error.has_value()) {
-                    // A per-volume method-call failure degrades only that
-                    // one field to an honest "Unknown" rather than
-                    // aborting the whole scan or fabricating a value — the
-                    // GetConversionStatus and GetEncryptionMethod calls are
-                    // independent, so a failure in one never suppresses
-                    // the other's already-collected fields.
-                    spdlog::warn("bitlocker: {} failed for {}: {}", method_name, vol.device_id,
-                                 *call.error);
-                    return std::nullopt;
-                }
-                if (call.rows.empty())
-                    return std::nullopt;
-                return call.rows.front();
-            });
-        ctx.write_output(row);
-    }
-    return true;
+    // sink: bitlocker/report_bitlocker_status#2 and #3 -- rung 1, in-process WMI method calls
+    // (GetConversionStatus, GetEncryptionMethod), one of each per enumerated volume, through
+    // acquire_state_rows' injected-executor seam (bitlocker_windows_wmi.hpp).
+    const auto rows = yuzu::bitlocker::windows::acquire_state_rows(
+        yuzu::bitlocker::windows::parse_encryptable_volumes(query.rows),
+        [&](const std::string& object_path,
+            const std::string& method_name) -> std::optional<yuzu::bitlocker::windows::WmiRow> {
+            auto call = yuzu::shared::wmi::exec_object_method(
+                kBitlockerWmiNamespace, yuzu::win::to_wide(object_path),
+                yuzu::win::to_wide(method_name), {});
+            if (call.error.has_value()) {
+                // A failed call degrades only that volume's one field.
+                spdlog::warn("bitlocker: {} failed: {}", method_name, *call.error);
+                return std::nullopt;
+            }
+            if (call.rows.empty())
+                return std::nullopt;
+            return call.rows.front();
+        },
+        constraint);
+    emit_state(ctx, rows, constraint);
 }
 
 #elif defined(__linux__)
@@ -394,8 +401,7 @@ public:
 
         if (action == "state") {
 #ifdef _WIN32
-            if (!report_bitlocker_status(ctx))
-                return 1;
+            report_bitlocker_status(ctx);
 #elif defined(__linux__)
             list_luks_volumes(ctx);
 #elif defined(__APPLE__)
