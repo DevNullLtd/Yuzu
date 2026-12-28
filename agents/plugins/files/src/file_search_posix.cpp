@@ -215,11 +215,12 @@ UnitLeg os_make_leg(const Unit& unit) {
 
 namespace {
 
-/// The package_files probe of one slice. Directory hops are no-follow opens kept as a stack, so paths under
-/// one directory open it once; a held directory is reused only while its name still leads to it. The leaf is looked at without following it, and only a regular file is
-/// opened, for its size, time and extents, and never read. No link is followed anywhere. Every lookup runs
-/// inside around_lookup_hook(); the extent request does not (the search leg's rule). Only the Linux factory
-/// below makes one for the plugin; the class is plain POSIX and compiles on macOS too.
+/// The package_files probe of one slice. Directory hops are no-follow opens kept as a stack, so paths under one
+/// directory open it once; a held directory is reused only while its name still leads to it. The leaf is looked
+/// at without following it, and only a regular file is opened, for its size, time and extents, and never read.
+/// No link is followed anywhere. Every lookup runs inside around_lookup_hook(); the extent request does not
+/// (the search leg's rule). Only the Linux factory below makes one for the plugin; the class is plain POSIX and
+/// compiles on macOS too.
 class LinuxPackageProbe {
 public:
     explicit LinuxPackageProbe(DescriptorStat descriptor_stat) : descriptor_stat_(std::move(descriptor_stat)) {}

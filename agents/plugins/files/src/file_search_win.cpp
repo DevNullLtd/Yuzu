@@ -261,8 +261,9 @@ BlockedQueries g_blocked_queries;
 } // namespace
 
 /// The mount table of a Windows search. A named root: the ONE entry of the volume that holds it; a timeout, a
-/// refused worker and a set stop flag read as an unreadable table (win_rules::named_root_mount_table). The all-volumes root: an entry per volume of the host, from one
-/// bounded listing and one bounded query per volume, all inside kVolumeDiscoveryDeadline (win_rules).
+/// refused worker and a set stop flag read as an unreadable table (win_rules::named_root_mount_table). The
+/// all-volumes root: an entry per volume of the host, from one bounded listing and one bounded query per volume,
+/// all inside kVolumeDiscoveryDeadline (win_rules).
 std::optional<yuzu::shared::MountTable> os_read_mounts(const std::string& root, const std::function<bool()>& stop,
                                                        bool depth_limited) {
     if (root == fsr::kAllVolumesRoot) {
