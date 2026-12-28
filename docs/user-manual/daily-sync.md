@@ -753,7 +753,9 @@ this is the agent's side.
 - **Where it runs.** Where the `antivirus` and `bitlocker` plugins are loaded. A plugin that is not
   loaded gives its section the level `unavailable` and the reason `agent:plugin_not_loaded`. In
   this build the `bitlocker` plugin answers in the row schema, so its section carries a row per
-  volume; the `antivirus` plugin does not, so its two sections carry a status and no rows.
+  volume it reports (each encryptable volume on Windows, each LUKS device on Linux, each APFS volume
+  except Preboot, Recovery and VM on macOS); the `antivirus` plugin does not, so its two sections
+  carry a status and no rows.
 - **How to opt out.** Switch off the `antivirus` plugin, the `bitlocker` plugin or both with the
   plugin kill switches. The switch is carried to the device with its other collection settings (see
   "Registered apps and the kill switch"), and the section it feeds reads `disabled`. Only the
