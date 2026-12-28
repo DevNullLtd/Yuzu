@@ -13,6 +13,14 @@
  * metric set. The fragment is identical-data for agentic-first parity (A1):
  * any operator action that the dashboard can do, an MCP / REST agent can do.
  *
+ * Audit: the process, connection and listener data is served only after its
+ * success audit row (`viz.fleet_topology`, `viz.host_topology`) is saved, on all four
+ * routes. When the row is not saved (the callback returns false or throws) the answer is
+ * a 503 A4 envelope with `retry_after_ms` and `Sec-Audit-Failed: true`, and the body holds no
+ * topology. An empty callback is audit-off and the data is served. Rows on the refusal arms
+ * (kill switch, store null, bad parameter, oversize, fetch failure, not found) carry no
+ * topology and keep their set-and-proceed posture.
+ *
  * Kill switch: the constructor takes a `kill_switch` flag (`yuzu_viz_disabled`
  * runtime config + `--no-viz` server flag). When set, both routes return 503
  * with a structured error envelope rather than serving topology data.
@@ -51,7 +59,9 @@ public:
     using PermFn =
         std::function<bool(const httplib::Request&, httplib::Response&,
                            const std::string& securable_type, const std::string& operation)>;
-    using AuditFn = std::function<void(const httplib::Request&, const std::string& action,
+    /// Returns true when the row is saved, as the sibling route classes' `AuditFn` does. The
+    /// success row of a topology reply gates the reply (see the header comment above).
+    using AuditFn = std::function<bool(const httplib::Request&, const std::string& action,
                                        const std::string& result, const std::string& target_type,
                                        const std::string& target_id, const std::string& detail)>;
 

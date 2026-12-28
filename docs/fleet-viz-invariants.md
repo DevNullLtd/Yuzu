@@ -77,10 +77,38 @@ fleet-summary and by-definition aggregates are unconfined by design).
 
 ## Audit
 
-- **Actions.** `viz.fleet_topology` (read) and
-  `viz.fleet_topology.invalidate` (cache bust).
-- **Envelope.** `target_type = FleetTopology`. Results are one of `success` /
-  `denied` / `failure`.
+- **Actions.** `viz.fleet_topology` (read), `viz.host_topology` (per-host
+  read) and `viz.fleet_topology.invalidate` (cache bust).
+- **Envelope.** `target_type = FleetTopology` (`HostTopology` for the per-host
+  read). Results are one of `success` / `denied` / `failure`.
+- **The success row is saved before the data is handed over.** Six surfaces
+  return the process, connection and listener data, and each writes its
+  `success` row first: `GET /api/v1/viz/fleet/topology`,
+  `GET /fragments/viz/fleet/topology` (the same JSON in a script tag),
+  `GET /api/v1/viz/host/{id}/topology`,
+  `GET /fragments/viz/host/{id}/topology`, and the MCP tools
+  `get_fleet_topology` and `get_host_topology`. When the row is not saved (the
+  audit callback returns false or throws) the reply carries no topology. REST
+  and the fragments answer 503 with the A4 envelope (`audit subsystem
+  unavailable; request not served`, `retry_after_ms` 5000) and
+  `Sec-Audit-Failed: true`. MCP answers the retryable internal error with
+  `retry_after_ms` and no `audit_persisted` key, so `audit_persisted` never
+  appears in a served MCP reply. A deployment with no audit callback (audit
+  off) serves. The two fragments carry the same JSON as their REST routes, so
+  they refuse too: they are the stated exception to the fragment posture of
+  `docs/api-twin-recipe.md` section 4.
+- **Rows that do not gate a reply.** The `viz.fleet_topology.invalidate` row
+  records a cache flush, not a disclosure. The `denied` and `failure` rows on
+  the refusal arms (kill switch, store unavailable, bad parameter, oversize,
+  fetch failure, host not found) belong to replies that carry no topology.
+  Those rows are written and their result is not read.
+- **A new surface that returns this data** writes its `success` row first and
+  refuses the same way; it does not set a body before the row is saved.
+- **Latency histogram.** `yuzu_viz_topology_request_seconds` observes served
+  replies only.
+- **Browser.** `static/yuzu-viz.js` and `static/yuzu-viz-host.js` read
+  `Sec-Audit-Failed` on a 503 and show that the access could not be recorded
+  and nothing is shown, instead of the kill-switch text.
 
 ## Fragment / JSON escape
 

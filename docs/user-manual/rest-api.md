@@ -12616,7 +12616,7 @@ Returns the full topology as JSON.
 | `400` | `machines_max` non-numeric, out of `[1, 100000]`, or overflows `int` | `{"error":{"code":400,"message":"..."}, "meta":{"api_version":"v1"}}` |
 | `403` | RBAC denied | Standard auth error envelope |
 | `413` | Snapshot exceeds `machines_max` | `{"error":{"code":413,"message":"fleet topology exceeds machines_max..."}, "meta":{"api_version":"v1"}}` |
-| `503` | Kill switch on (`--viz-disable`) or store unavailable | `{"error":{"code":503,"message":"..."}, "meta":{"api_version":"v1"}}` |
+| `503` | Kill switch on (`--viz-disable`), store unavailable, or the access record could not be saved. In the last case the answer carries `Sec-Audit-Failed: true`, `retry_after_ms: 5000` and no topology, and the call is safe to retry | `{"error":{"code":503,"message":"..."}, "meta":{"api_version":"v1"}}` |
 
 **Schema (`fleet_topology.v1`)**
 
@@ -12669,11 +12669,11 @@ Optional top-level key `offline_roster_degraded: true` is present only when the 
 
 **Audit emissions**
 
-Every request produces a `viz.fleet_topology` row (target_type `FleetTopology`, target_id empty). `?fresh=1` additionally produces a `viz.fleet_topology.invalidate` row immediately before the get. See [Audit Log](audit-log.md) for the full vocabulary.
+Every request produces a `viz.fleet_topology` row (target_type `FleetTopology`, target_id empty). `?fresh=1` additionally produces a `viz.fleet_topology.invalidate` row immediately before the get. The `success` row is saved before the body is set: when it cannot be saved the answer is the `503` above with no topology (a server running with audit off serves). See [Audit Log](audit-log.md) for the full vocabulary.
 
 **Metrics**
 
-- `yuzu_viz_topology_request_seconds` (histogram) — end-to-end request latency on the success path (auth + RBAC + store + serialisation + response).
+- `yuzu_viz_topology_request_seconds` (histogram) — end-to-end request latency on the success path (auth + RBAC + store + serialisation + response). A reply refused because its access record could not be saved is not observed.
 - `yuzu_viz_topology_fetch_duration_seconds` (histogram) — duration of the inner agent-dispatch path (`echo.fleet_snapshot` fan-out + response aggregation), measured only on cache-miss refills. Use to distinguish slow agent dispatch from slow auth / serialisation. Observed even on fetcher exception so a hung fetcher produces a visible upper-bound observation. (PR 6 / OBS-2.)
 - `yuzu_viz_cache_hit_total` / `yuzu_viz_cache_miss_total` (counters).
 - `yuzu_viz_oversize_response_total` (counter) — 413 cap-check fires.
@@ -12700,7 +12700,7 @@ curl -H 'Authorization: Bearer <token>' \
 
 Identical data, wrapped in `<script type="application/json" id="viz-data">...</script>` for HTMX-driven swap-and-parse rendering. The `<` characters in JSON strings are escaped (`<\/`) before wrapping so an agent-controlled hostname or `cmdline` containing `</script>` cannot break out of the script element.
 
-**Permission, query params, status codes:** identical to the JSON route above.
+**Permission, query params, status codes:** identical to the JSON route above. When the access record cannot be saved the answer is the same `503` JSON envelope with `Sec-Audit-Failed: true`, never the script tag.
 
 **Content-Type:** `text/html; charset=utf-8` (the body is HTML wrapping JSON, not JSON proper).
 
@@ -12720,7 +12720,7 @@ current fleet snapshot — for the per-host IPC-graph drill-down page. The
 | `404` | No machine with that `agent_id` in the current snapshot | `{"error":{"code":404,"message":"host not found"}, ...}` |
 | `403` | RBAC denied | Standard auth error envelope |
 | `500` | Topology fetch threw or returned null | `{"error":{"code":500,"message":"..."}, ...}` |
-| `503` | Kill switch on (`--viz-disable`) or store unavailable | `{"error":{"code":503,"message":"..."}, ...}` |
+| `503` | Kill switch on (`--viz-disable`), store unavailable, or the access record could not be saved (`Sec-Audit-Failed: true`, `retry_after_ms: 5000`, no topology; safe to retry) | `{"error":{"code":503,"message":"..."}, ...}` |
 
 **Schema (`host_topology.v1`)**
 
@@ -12742,7 +12742,10 @@ renderer can decide whether to show a stale banner without reaching into
 **Audit emissions:** every request produces a `viz.host_topology` row
 (target_type `HostTopology`, target_id = `agent_id`), with result
 `success` / `denied` / `failure` and a detail of `kill_switch`,
-`store_null`, `fetch_threw`, `snap_null`, `not_found`, or `fragment=1`.
+`store_null`, `fetch_threw`, `snap_null`, `not_found`, or `fragment=1`. The
+`success` row is saved before the body is set: when it cannot be saved the
+answer is the `503` above with no topology (a server running with audit off
+serves).
 
 **Example**
 
@@ -12756,7 +12759,8 @@ curl -H 'Authorization: Bearer <token>' \
 Identical data, wrapped in `<script type="application/json" id="viz-data">...</script>`
 for HTMX rendering — same escaping and `Content-Type` posture as
 `/fragments/viz/fleet/topology`. Permission and status codes identical to
-the JSON route above.
+the JSON route above, including the `503` JSON envelope when the access record
+cannot be saved.
 
 #### `GET /viz/host/<agent_id>`
 
