@@ -13,7 +13,8 @@
 /// (docs/spark-legacy-delta-registry.md row D10) is the broader, still-open gap
 /// this file does not close; that is scoped to a separate follow-up ("PR-3a").
 /// This is one narrow, separately-motivated signal (R5.1's own ask), not the start
-/// of #3415's general counter wiring.
+/// of #3415's general counter wiring. #10874 adds the six per-class arm/disarm
+/// capacity-refusal tags to this emitter.
 ///
 /// Ordinary sparse-counter shape (0 omits the tag), like
 /// guardian_journal_heartbeat.hpp's 33-row counter family - NOT the age-gauge

@@ -10,7 +10,8 @@
 /// domain-separation reason the writer side splits guardian_arm_heartbeat.hpp
 /// from guardian_io_ceiling_heartbeat.hpp: this signal is executor-fault-family,
 /// not ack-ledger-family, and #3415/"PR-3a" is expected to extend THIS table with
-/// more GuardianIoExecutor::Counters fields later, not the arm one).
+/// more GuardianIoExecutor::Counters fields later, not the arm one). #10874 added
+/// the six per-class arm/disarm capacity-refusal rows, the same monotonic shape.
 ///
 /// ── SHAPE: SUM, MONOTONIC COUNTER (the ordinary shape, unlike the arm gauges) ──
 /// `rejected_ceiling` genuinely IS a cumulative per-agent counter (never

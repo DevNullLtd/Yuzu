@@ -30,7 +30,9 @@ This describes the build in a fresh deployment (see "Deployment contract (hard c
 
 ## Guardian Spark: refused disarms are retried when a slot frees, with eight new metrics (#10874)
 
-A Spark disarm that the agent refuses for lack of capacity is now submitted again when a slot of its rule class frees, instead of waiting for the periodic sweep. Spark is not enabled in production, so no production behaviour changes. An agent with Spark enabled reports `yuzu.guardian_disarms_retained`, `yuzu.guardian_arms_expired_behind_retained_disarm` and six `yuzu.guardian_io_*_rejected_capacity` tags, and the server publishes the matching `yuzu_fleet_guardian_*` gauges (see `metrics.md`). No alert rule ships.
+A Spark disarm that the agent refuses for lack of capacity is now submitted again when a slot of its rule class frees, instead of waiting for the periodic sweep. Spark is not enabled in production, so no production behaviour changes. An agent whose Guardian rules run on Spark (none in production) reports `yuzu.guardian_disarms_retained`, `yuzu.guardian_arms_expired_behind_retained_disarm` and six `yuzu.guardian_io_*_rejected_capacity` tags, and the server publishes the matching `yuzu_fleet_guardian_*` gauges (see `metrics.md`). No alert rule ships.
+
+Two existing gauges now cover more: `yuzu_fleet_guardian_io_ceiling_reporting` and `yuzu_fleet_guardian_io_ceiling_tag_rejected` include the six capacity tags, so a nonzero `_reporting` no longer means an agent hit the ceiling.
 
 ## Reserved sources keep login capacity during a flood (#10879)
 

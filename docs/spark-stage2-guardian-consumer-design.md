@@ -667,7 +667,9 @@ policy allowance, not a structural bound: successive submissions can reuse relea
 quota while earlier callbacks are still alive, so it is a per-instance backstop that
 can impose cross-class back-pressure. Two disarms behave differently under a refusal:
 the caller-driven R5.2 disarm claim (`submit_disarm_off_lock`) is RETAINED at the head
-of its key entry and re-driven by the next same-key event, never dropped; the drain's
+of its key entry and re-driven by a freed slot of its class (see the #10874 amendment
+below), the next same-key event or the retained-disarm sweep, never dropped by a
+capacity refusal; the drain's
 own compensating disarm (a subscription nobody adopted) runs as a bounded `run()` on
 the worker and, on a non-timeout refusal at admission, falls back to a direct
 `backend_->disarm` call on that worker: alive-counted for F3, outside the class
@@ -716,6 +718,18 @@ per-key wedge marker is distinct from — and not wired to — the existing
 per-mechanism `mech_quarantined_total` counter (a fleet-alerting signal expected to
 stay at 0); this design's wedge is the ordinary, non-alerting outcome of a single
 wedged key (held and suppressed, never acknowledged), not a mechanism-wide fault.
+
+**Amended for #10874 - a retained disarm takes a freed slot of its class.** Dormant for
+the same reason as the #5168 amendment below. A disarm refused with `CapacityExhausted` or
+`CeilingExhausted` joins a per-class queue, and a slot release of that class submits the
+oldest one; a claim refused again after it was queued returns to the front. Other refusals
+(launch failure, key already running, worker threw, a throw while building the
+submission) are left to a same-key event or `redrive_retained_disarms()`. A release serves
+a retained disarm BEFORE a parked arm (a same-class refill arm keeps the slot), and a
+release of a compensation permit alone admits only a parked arm. The trade-off is
+deliberate: a standing disarm backlog in a class delays that class's parked arms, which
+keep their deadline, and `arms_expired_behind_retained_disarm` counts only an arm
+waiting behind its own key's disarm. Re-derive this before `prefer_spark_` is turned on.
 
 **Amended for #5168 - a congestion refusal is PARKED, not failed.** This applies to the
 spark arm path only, which is dormant in shipped agents until the ADR-0021 F14 flip
@@ -1603,7 +1617,8 @@ settled via Astra (codex opine) + Fable (advisor) review, both checked against
    `completed_after_stop`/`completion_failures`) stays a **separate follow-up**
    ("PR-3a"), scheduled after PR-3 and before PR-5's fault-validation work - this PR's
    `rejected_ceiling` counter is one narrow, separately-motivated signal (R5.1's own
-   ask), not the start of #3415's general wiring. See
+   ask), not the start of #3415's general wiring. #10874 later added per-class arm and
+   disarm `rejected_capacity` egress; the other fields stay with #3415. See
    `docs/spark-legacy-delta-registry.md` row D10.
 
 Fleet-side rollup: `server/core/src/guardian_arm_fleet_tags.hpp` (SUM of current
