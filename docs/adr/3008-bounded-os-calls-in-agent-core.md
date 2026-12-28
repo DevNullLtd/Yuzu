@@ -189,7 +189,8 @@ call together.
 - Of the headers this decision adds, a plugin includes `bounded_status.hpp`, `binary_version_read.hpp`,
   `process_detail_read.hpp`, `account_name_read.hpp`, `open_descriptor_read.hpp` and `macos_firmlinks_read.hpp` (each of which itself includes only `bounded_status.hpp` of this decision's headers),
   `file_content_read.hpp`, `file_content_write.hpp`, `efi_variable_read.hpp`, `walk_read.hpp`, `action_slot.hpp` and the `win_*.hpp` headers only (among them
-  `win_profile_list_read.hpp`, read by the certificates `discover` and `scan` Windows shells). It does not include
+  `win_profile_list_read.hpp`, read by the certificates `discover` and `scan` Windows shells), and
+  `mapped_file_read.hpp`, which itself includes `open_descriptor_read.hpp` and `open_descriptor_hash.hpp`. It does not include
   `bounded_single_flight.hpp`. `action_slot.hpp` is not a bounded read: it keeps one process-wide slot per certificates
   action, held for a whole call by a guard whose destructor is the only release, with the slot built on the driver's
   single-flight slot and never destroyed, so it outlives every plugin image that touches it. Its two exported
@@ -259,6 +260,10 @@ call together.
   reopen, own handle, refusal, hash, with the cache passed only for a non-zero action token). The checks of the
   agent's own handle are written ahead of the function that runs them, so the text order is not the run order,
   which is the reopen, the judgment of its answer, those checks in the order named, then the hash.
+- The gate allow-lists the same one plugin file, `processes_plugin.cpp`, for `read_mapped_files` and
+  `hash_mapped_file` (ADR-3012). A plugin that includes `open_descriptor_hash_internal.hpp` or spells a seam of
+  `mapped_file_read_seam.hpp` is refused, and neither exported function takes a default argument or a
+  `std::function`. `tests/test_mapped_files_lexical.py` pins the calls of the three mapped-file units in source text.
 
 ### D6. Deadline sizing
 
@@ -607,6 +612,30 @@ quarter of the slowest healthy rate, the longest deadline at least four times th
 `kDescriptorReopenStall` at least four times the slowest healthy reopen; a constant under that margin is raised in its own
 commit. Not covered by any figure: a cold file on a spinning disk, a loaded volume, a network or FUSE filesystem (refused),
 and on Windows a non-administrator service account.
+
+`yuzu::agent::read_mapped_files` and `yuzu::agent::hash_mapped_file` (`agents/core/include/yuzu/agent/mapped_file_read.hpp`,
+ADR-3012) are the files a process has mapped as code and the SHA-256 of one of them, on Linux, macOS and Windows. Both
+run under D1 to D4.
+
+| Function (`yuzu::agent`) | Header | Constants | Deadline | Slot | One deadline covers |
+|---|---|---|---|---|---|
+| `read_mapped_files` | `mapped_file_read.hpp` | `kMappedFilesDeadline` | 30000 ms | `g_mapped_files_slot` | the wait for the slot and one listing of one process, or of every process up to 16,384. Linux: the `/proc` walk and, for each process, the directory open, two `stat` reads and one read of `maps` (16 MiB at most), and for a named pid whose directory is absent one read of this process's own mount table. macOS: the one pid listing and for each process two resource-usage reads and one `PROC_PIDREGIONPATHINFO` call per region (1,048,576 at most). Windows: the one process snapshot, for each process one open, two time samples and one `VirtualQueryEx` call per region (1,048,576 at most), and for each image mapping one kernel name read and, for a name on a local disk, one attribute open of that name and a second name read |
+| `hash_mapped_file` | `mapped_file_read.hpp` | those of `hash_open_descriptor`, through `descriptor_hash_deadline(size)` | 2000 ms plus the file size at 4 MiB/s, at most 130,000 ms; a request's byte limit is clamped to 512 MiB | `g_descriptor_hash_slot`, shared with `hash_open_descriptor` | the wait for the slot and the whole hash of one file: on Linux and macOS one open of the listed path by the checked opener, the identity and filesystem checks and the reads; on Windows one attribute open of the listed NT name, then the own-handle checks, the data reopen and the reads |
+
+The listing's worker takes no new process or region after three quarters of the deadline, so a listing the budget cut is
+`Completed` with the rows it has; the time is checked before every 64th region and, on Windows, again before each
+attribute open. An open, a name read or a region query that does not return abandons the worker, which holds the slot
+until it does. Neither function runs a probe thread. A zero or negative deadline starts nothing and answers `TimedOut`.
+
+Measurement for `read_mapped_files` and `hash_mapped_file` on macOS (2026-12-28, one Apple M4 host, 10 cores, macOS
+27.3.1, a debug build of agent-core, an ordinary user, load average between 2 and 5; a throwaway program with the same
+calls, not committed): 20 listings of the whole host (874 processes, 333 of them refused, 1,213 rows) took 407 ms at the
+fastest, 413 ms at the median and 426 ms at the slowest, so `kMappedFilesDeadline` is about 70 times the slowest; 100
+listings of one process took 0.7 ms at the median and 1.4 ms at the slowest. Five hashes per size of a file warm in the
+page cache took at most 13.7 ms for 1 MiB, 861 ms for 64 MiB and 6,927 ms for 512 MiB, each digest equal to
+`shasum -a 256`; the tightest deadline ratio is about 19 times (512 MiB). Not measured: the Linux and Windows legs,
+including the Windows cost of one attribute open and two name reads per image mapping, root on macOS, and a cold file. A
+host that measures a healthy listing over 7,500 ms raises the constant.
 
 The time of `read_usn_enum_page` grows with the unused records one call passes, not with its buffer,
 so its constant covers a limited gap only: the header states how large, and a caller that must cover

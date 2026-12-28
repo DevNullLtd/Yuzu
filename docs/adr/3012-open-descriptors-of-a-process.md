@@ -6,16 +6,18 @@ deciders: >-
   @Doomgoose (author and product owner for this decision). Ratified by PR approval from the
   engineering colleagues under the dev-branch protection rule.
 effective: >-
-  Binding on merge for `read_open_descriptors`, for `hash_open_descriptor` and for any code that lists
-  what a process has open or hashes a file behind one of its descriptors, on any OS.
+  Binding on merge for `read_open_descriptors`, `hash_open_descriptor`, `read_mapped_files`,
+  `hash_mapped_file` and for any code that lists what a process has open or has mapped as code, or hashes
+  a file behind one of those rows, on any OS.
 scope: >-
   agent-core: what one listing of a process's open descriptors reports, the one identity check that
   decides whether its rows are returned, what the snapshot does not prove, the outcomes and caps,
-  which OS answers what, and the rights the listing and the hash of one descriptor's file use
+  which OS answers what, the rights the listing and the hash of one descriptor's file use, and the same
+  for the files a process has mapped as code
 builds-on: >-
   ADR-3008 (bounded OS calls in agent-core)
 related: ["3008-bounded-os-calls-in-agent-core", "3009-cap-sys-ptrace-on-the-packaged-linux-agent"]
-context-refs: ["agents/core/include/yuzu/agent/open_descriptor_read.hpp", "agents/core/src/open_descriptor_read.cpp", "agents/shared/open_descriptors.hpp", "agents/shared/proc_net_sockets.hpp", "tests/test_open_descriptors_lexical.py", "tests/unit/test_open_descriptors_linux.cpp", "tests/unit/test_open_descriptors_macos.cpp", "tests/unit/test_open_descriptor_read.cpp", "agents/core/src/open_descriptor_read_win.cpp", "agents/core/src/open_descriptor_probe_lane.hpp", "agents/shared/open_descriptors_win.hpp", "tests/unit/test_open_descriptors_win.cpp", "tests/unit/test_open_descriptor_probe_lane.cpp", "agents/core/include/yuzu/agent/open_descriptor_hash.hpp", "agents/core/src/open_descriptor_hash.cpp", "agents/core/src/open_descriptor_reopen_win.hpp", "agents/shared/open_descriptors_hash.hpp", "tests/unit/test_open_descriptor_hash.cpp", "tests/unit/test_open_descriptors_hash.cpp", "agents/plugins/processes/src/processes_plugin.cpp", "agents/shared/win_tcp_state.hpp"]
+context-refs: ["agents/core/include/yuzu/agent/open_descriptor_read.hpp", "agents/core/src/open_descriptor_read.cpp", "agents/shared/open_descriptors.hpp", "agents/shared/proc_net_sockets.hpp", "tests/test_open_descriptors_lexical.py", "tests/unit/test_open_descriptors_linux.cpp", "tests/unit/test_open_descriptors_macos.cpp", "tests/unit/test_open_descriptor_read.cpp", "agents/core/src/open_descriptor_read_win.cpp", "agents/core/src/open_descriptor_probe_lane.hpp", "agents/shared/open_descriptors_win.hpp", "tests/unit/test_open_descriptors_win.cpp", "tests/unit/test_open_descriptor_probe_lane.cpp", "agents/core/include/yuzu/agent/open_descriptor_hash.hpp", "agents/core/src/open_descriptor_hash.cpp", "agents/core/src/open_descriptor_reopen_win.hpp", "agents/shared/open_descriptors_hash.hpp", "tests/unit/test_open_descriptor_hash.cpp", "tests/unit/test_open_descriptors_hash.cpp", "agents/plugins/processes/src/processes_plugin.cpp", "agents/shared/win_tcp_state.hpp", "agents/core/include/yuzu/agent/mapped_file_read.hpp", "agents/core/src/mapped_file_read.cpp", "agents/core/src/mapped_file_read_win.cpp", "agents/core/src/mapped_file_hash.cpp", "agents/shared/mapped_files.hpp", "agents/shared/mapped_files_linux.hpp", "agents/shared/mapped_files_macos.hpp", "agents/shared/mapped_files_win.hpp", "tests/test_mapped_files_lexical.py", "tests/unit/test_mapped_file_read.cpp", "tests/unit/test_mapped_file_hash.cpp", "tests/unit/test_mapped_files.cpp"]
 ---
 
 # ADR-3012: the open descriptors of a process
@@ -90,6 +92,27 @@ descriptors of one socket, in one process or in two, point at one endpoint; Wind
 identity. On Windows the file index is asked of the duplicate with `NtQueryInformationFile`
 (`FileInternalInformation`, eight bytes) right after the name, and only for a File handle that names a disk
 file: a handle of another kind, and an answer that is not exactly eight bytes, leave `object_id` 0.
+
+**A mapped row.** `yuzu::agent::read_mapped_files(pid, deadline)` (`mapped_file_read.hpp`) is a second listing, on its
+own slot: the files a process has mapped as code, in the same row model with kind `mapped`. `read_open_descriptors`
+returns no such row. There is one row per distinct file (device, id and name) per process, never an address: a `name`, an
+`object_id` with its device, a `link_state`, no number and no endpoint. A region gives a row on Linux when its
+`/proc/<pid>/maps` line is executable, has an inode and names a path that starts with `/`; on macOS when the region is
+executable, has an inode and has a path; on Windows when it is part of an image mapping (`MEM_IMAGE`), named by
+`GetMappedFileNameW` in NT form. The listing reads no memory of the process. D3 applies: the rows are returned only when
+the closing identity read shows the same live process.
+
+**The Windows identity of a mapped row.** A mapping has no file handle and no file id, only the kernel's name for it.
+These four rules bind:
+
+1. An identity (file index and volume serial) must be recorded only between two equal reads of the mapping's kernel name
+   around an attribute-only open of that name.
+2. Only a name on a local disk volume (`\Device\HarddiskVolume<digits>\`) is opened.
+3. A row without an identity keeps its name and is never hashed.
+4. An identity is never carried between mappings or processes.
+
+The rules rest on `GetMappedFileNameW` reporting the current name of the mapped file after that file is renamed;
+`tests/unit/test_mapped_file_read.cpp` renames a mapped image, puts another file at the old name and checks the row.
 
 ### D3. The identity invariant
 
@@ -269,6 +292,22 @@ between.
   as root only) and a run as root. The root run is not measured. No descriptor answered either error on two passes, so the reader keeps its rule: both errors drop the row
   as a descriptor that closed.
 
+**The mapped listing.** A mapping made or removed during the walk can be listed or missed. On top of that:
+
+- **Windows: the two name reads are not one atomic read.** A local actor who can rename files in the image's folder, and
+  alternates two files between the reads, can make one listing identify the other file.
+
+  **Decision, 2026-12-28: the gap stays.** Closing it needs a data-right open that denies delete sharing while the agent
+  holds it, which would fail other programs' renames and start on-access scans, against the D8 rule that the agent's
+  handle neither reads nor delays another holder.
+- **macOS: the dyld shared cache.** On the measured host (macOS 27.3.1) a process listing held its executable and the
+  libraries loaded from their own files, and no row for a system library served from the shared cache.
+- **Linux: the text of a path.** The kernel marks a deleted file with ` (deleted)` and writes a newline as `\012`, so a
+  file whose own name ends in the one reads `unlinked`, and a name that holds the other reads with a newline there.
+- **The digest is of a file on disk**, never of pages in memory. The path is resolved as the agent sees it: a file
+  reachable only in another mount namespace is `path_unavailable`, as is one whose `maps` device differs from its
+  `stat` device (btrfs subvolumes); an overlay file is `unverifiable_filesystem`.
+
 ### D5. The outcomes
 
 Each entry in `processes` ends in one of eleven outcomes. Rows are kept for the first six and are
@@ -312,6 +351,16 @@ entries). A listing that is not `listed` is never
 reported as one, and a call that did not complete (`TimedOut`, `Busy`, `Abandoned`, `Rejected`)
 returns an empty list with outcome `failed` and `list_error` 0.
 
+A mapped listing ends each process in the same outcomes and has the same list outcomes. `partial_descriptor_cap` covers
+more than 4,096 distinct files, more than 1,048,576 regions and, on Linux, a `maps` file over 16 MiB, which gives that
+process no row; `partial_enumeration_error` covers a region query or a mapping name that did not answer and a `maps` line
+that does not parse, counted in the entry's `unlisted`; `partial_name_cap` covers a name of 4,096 bytes or more.
+
+The hash of a mapped row (`hash_mapped_file`) answers `path_unavailable` for a row with no identity (nothing is opened),
+for a path that is gone or goes through a link and for a file of another identity. On Windows a name off the local disks
+is `unverifiable_filesystem` with nothing opened, and a refused attribute open is `permission_denied`. Its other causes
+are those of `hash_open_descriptor` over a regular file.
+
 ### D6. Caps and the time budget
 
 `kMaxDescriptorsPerProcess` 65,536; `kMaxDescriptorRows` 262,144 and `kMaxDescriptorNameBytes`
@@ -339,6 +388,12 @@ remains before the three-quarters point.
 socket row `unavailable`. The process and handle snapshots are each capped at 64 MiB; a handle snapshot
 that is not a list makes the listing `failed`.
 
+A mapped listing holds `kMaxMappedFilesPerProcess` 4,096 distinct files of one process, reads `kMapsReadCap` 16 MiB of one
+`maps` file and asks about `kMaxRegionSteps` 1,048,576 regions of one process, inside the same row, name-byte and name
+caps over the whole list. `kMappedFilesDeadline` is 30,000 ms, and the walk takes no new process or region after three
+quarters of it (ADR-3008 D6 has the measurement). `hash_mapped_file` has the byte and deadline clamps of
+`hash_open_descriptor` and shares its slot and its one-action digest cache.
+
 ### D7. Support by OS
 
 | | Linux | macOS | Windows |
@@ -361,6 +416,16 @@ is the named-pipe device type whose standard query answers "not implemented", an
 refuses that query is a volume or raw disk (`device`). What the two cannot separate is `other`. The
 socket rule is not a proof: any named-pipe-device object answering "not implemented" reads `socket`
 (on the measured host all 179 such handles were `\Device\Afd`).
+
+The mapped listing and its hash:
+
+| | Linux | macOS | Windows |
+|---|---|---|---|
+| Source | `/proc/<pid>/maps` | `proc_pidinfo(PROC_PIDREGIONPATHINFO)`, one region at a time | `VirtualQueryEx` and `GetMappedFileNameW` |
+| Name | the path; a deleted file's text ends in ` (deleted)` | the vnode path | the NT object name |
+| `object_id` | the line's inode and device | the region's vnode inode and device | the file index and volume serial, under the D2 rules; else 0 |
+| `link_state` | from the ` (deleted)` text | from the vnode's link count | `unknown` |
+| Digest | yes | yes | yes, for a row with an identity on NTFS |
 
 ### D8. Rights used
 
@@ -405,11 +470,28 @@ The hash (`hash_open_descriptor`) adds no grant on any OS and asks of another pr
   compare is made on the agent's own handle (`GetFileInformationByHandle`) before the data reopen, and a request
   that carries 0 as the file index or as the volume serial is refused as `descriptor_reused`. That refusal is made on
   the agent's own handle, so what the reopen answers comes first: ADR-3008 lists those exceptions with the
-  refusals made before the first byte is read. Nothing is
-  opened by id or by path: `OpenFileById` would open the main stream when the handle names a named one. A file
+  refusals made before the first byte is read. The descriptor hash
+  opens nothing by id or by path: `OpenFileById` would open the main stream when the handle names a named one. A file
   the owner opened with `FILE_SHARE_NONE` refuses the data reopen with `ERROR_SHARING_VIOLATION`, and the answer is
   `sharing_violation`. Measured 2026-12-18 on one Windows host (OS build 26300, NTFS, an elevated administrator
   token); LocalSystem and the virtual service account were not measured.
+
+The mapped listing and `hash_mapped_file` add one right, on Windows:
+
+- **Linux:** the agent's own. It opens `/proc` and `/proc/<pid>` without following a link and reads `stat` and `maps`;
+  reading another account's `maps` needs the ptrace access check of ADR-3009, and a process the agent may not inspect is
+  `refused`.
+- **macOS:** `proc_listallpids`, `proc_pid_rusage` (V2) and `proc_pidinfo(PROC_PIDREGIONPATHINFO)`. No task port is taken.
+- **Windows:** one `OpenProcess` per process with `PROCESS_QUERY_INFORMATION` and nothing else, not inheritable, the
+  documented right of `VirtualQueryEx`; it is wider than the limited query right of the other listings, and an
+  endpoint-security product can log it. No memory is read or written, no handle is duplicated and no privilege is
+  enabled. A file is opened by its kernel name for `FILE_READ_ATTRIBUTES` and `SYNCHRONIZE` only, with full sharing and
+  no reparse point followed.
+
+`hash_mapped_file` takes no process: nothing of the process is read after the listing. It opens the listed path and hashes
+only a file of the listed identity: on Linux and macOS through the checked opener, which follows no link and judges the
+opened file's filesystem; on Windows by an attribute-only open of the NT name, then the descriptor hash's own-handle
+checks and data reopen. `tests/test_mapped_files_lexical.py` holds the calls of these units in source text.
 
 ## Consequences
 
@@ -422,6 +504,8 @@ The hash (`hash_open_descriptor`) adds no grant on any OS and asks of another pr
 - A consumer that hashes a row's file passes the listing's start stamp and descriptor, reads the answer's cause
   before it reads a digest, and shows a cause through `descriptor_hash_field`. A digest is never half of an
   answer, and a refusal is not "the file has no hash".
+- A consumer that hashes a mapped row passes the row's name as read with its `object_id` and device. An entry's `unlisted`
+  count says that mappings are missing from its rows.
 - On Windows the first listing of a host with stuck objects waits one stall for each (measured: 5.7 s
   for the whole host as administrator and 5.9 s as LocalSystem, then 104 to 439 ms for later listings
   by the administrator's process while those probes stayed parked). A parked probe thread and its duplicate stay until the OS answers or the agent exits.
