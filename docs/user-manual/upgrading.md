@@ -28,15 +28,15 @@ This describes the build in a fresh deployment (see "Deployment contract (hard c
 
 **What to do.** Treat a return code of 1 from `domain` or `ou` as no answer and run the command again once the directory is reachable; the daily sync tries again on its own schedule. Read `domain` on Linux as the directory domain, not the DNS domain.
 
-## Guardian Spark: refused disarms are retried when a slot frees, with eight new metrics (#10874)
-
-A Spark disarm that the agent refuses for lack of capacity is now submitted again when a slot of its rule class frees, instead of waiting for the periodic sweep. Spark is not enabled in production, so no production behaviour changes. An agent whose Guardian rules run on Spark (none in production) reports `yuzu.guardian_disarms_retained`, `yuzu.guardian_arms_expired_behind_retained_disarm` and six `yuzu.guardian_io_*_rejected_capacity` tags, and the server publishes the matching `yuzu_fleet_guardian_*` gauges (see `metrics.md`). No alert rule ships.
-
-Two existing gauges now cover more: `yuzu_fleet_guardian_io_ceiling_reporting` and `yuzu_fleet_guardian_io_ceiling_tag_rejected` include the six capacity tags, so a nonzero `_reporting` no longer means an agent hit the ceiling.
-
 ## Reserved sources keep login capacity during a flood (#10879)
 
 `--auth-reserved-source-cidr` (`YUZU_AUTH_RESERVED_SOURCE_CIDRS`) defaults to `127.0.0.0/8,::1/128`. A request from a listed address is rate limited by its own login and API limiter instances and may use 2 extra password-hash slots, so a break-glass sign-in from it is admitted when other addresses have filled the limiter. It skips no authentication, lockout, MFA or audit. A list replaces the default; `none` reserves nothing; a range wider than /16 (IPv4) or /48 (IPv6), outside `127.0.0.0/8`, stops the server from starting. With no trusted proxy configured, and a reserved list or the account lockout active, the server logs that posture as a WARNING: behind a proxy on the same host every client is loopback, so declare the proxy. Label values: `yuzu_auth_client_key_degraded_total{reason="no_claim_reserved_peer"}` and `yuzu_rate_limiter_overflow_total{limiter="login_reserved"|"api_reserved"}`. Container installs have no reservation for a remote operator unless the management range is listed and distinguishable; see [Authentication](authentication.md#reserved-sources-break-glass-during-a-login-flood).
+
+## Guardian Spark: refused disarms are retried when a slot frees, with eight new metrics (#10874)
+
+A Spark disarm that the agent refuses for lack of capacity is submitted again when a slot of its rule class frees. Spark is not enabled in production, so no production behaviour changes. An agent whose Guardian rules run on Spark (none in production) reports `yuzu.guardian_disarms_retained`, `yuzu.guardian_arms_expired_behind_retained_disarm` and six `yuzu.guardian_io_*_rejected_capacity` tags, and the server publishes the matching `yuzu_fleet_guardian_*` gauges (see `metrics.md`). No alert rule ships.
+
+`yuzu_fleet_guardian_io_ceiling_reporting` counts agents that sent any `yuzu.guardian_io_*` tag, and `yuzu_fleet_guardian_io_ceiling_tag_rejected` counts refused values of any of them, the six capacity tags included.
 
 ## ⚠️ Breaking: login rate limits and the password-hash budget key on the client; IPv6 clients in one /64 share them (#8307)
 
