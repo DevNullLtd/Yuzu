@@ -127,7 +127,7 @@ class Trial(unittest.TestCase):
         with mock.patch.dict(os.environ, {"PATH": str(self.dir)}):
             code, out, summary = self.main("trial")
         self.assertEqual(code, 1)
-        self.assertRegex(out, "::warning.*the trial did not run: .*meson")
+        self.assertRegex(out, "::warning.*the trial did not run: FileNotFoundError")  # Windows does not name the program
         self.assertIn("the trial did not run", summary)
 
     @unittest.skipIf(os.name == "nt", "POSIX signals")
