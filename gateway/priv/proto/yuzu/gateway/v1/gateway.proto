@@ -37,9 +37,16 @@ service GatewayUpstream {
   // is NOT a reply to any SendCommand, so it cannot ride the SendCommand
   // response stream and would otherwise be dropped as an orphaned response
   // at the gateway. agent_id is gateway-asserted from the agent's bound
-  // Subscribe-stream identity, never from the frame. Best-effort: dropped
-  // if the upstream circuit is open (durable buffering is Guardian A3).
-  // Half B, Guardian gateway fix. See docs/guardian-mvp-contract.md.
+  // Subscribe-stream identity, never from the frame. The gateway HOLDS a
+  // forward it cannot deliver (an open circuit included) and sends it again,
+  // within its hold bounds. The server answers acknowledged=false ONLY for a
+  // fault no device can cause (a store or pool failure, or no store wired):
+  // the gateway then retries. Every other answer is acknowledged=true,
+  // including a report the server can never store (a NUL byte, an unparseable
+  // payload, an event-id collision), which it counts instead. The status is
+  // always OK: INVALID_ARGUMENT is never sent on this call.
+  // Half B, Guardian gateway fix. See docs/guardian-mvp-contract.md and
+  // docs/yuzu-guardian-design-v1.1.md section 7.4.
   rpc ForwardGuardianMessage(ForwardGuardianRequest)
       returns (ForwardGuardianAck);
 }
@@ -162,5 +169,8 @@ message ForwardGuardianRequest {
 }
 
 message ForwardGuardianAck {
+  // false asks the gateway to hold the report and send it again (a store or
+  // pool fault, or no store); true means the report is stored, already stored,
+  // or can never be stored (counted by the server). Not proof of storage.
   bool acknowledged = 1;
 }
