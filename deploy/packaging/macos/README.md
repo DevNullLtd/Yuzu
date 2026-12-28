@@ -15,22 +15,38 @@ starts the helper for every call that needs the signed-in user.
 
 ## The user-session helper
 
-The loose lane also delivers the per-user session helper and the LaunchAgent that
-defines its job (`docs/user-session-bridge.md` section 3.2):
+Both lanes deliver the per-user session helper and the LaunchAgent that defines
+its job (`docs/user-session-bridge.md` section 3.2):
 
 | File | Owner and mode | What it is |
 |---|---|---|
-| `/usr/local/bin/yuzu-session-helper` | root:wheel, 755 | The program launchd starts in a signed-in user's session. It takes no argument. |
-| `/Library/LaunchAgents/com.yuzu.session-helper.plist` | root:wheel, 644 | The job: `Label`, `ProgramArguments` (the helper), `LimitLoadToSessionType` `Aqua`, `ThrottleInterval` `1`. It has no `RunAtLoad` and no `KeepAlive`: launchd loads it in each graphical session and only the agent starts it. |
+| `/usr/local/bin/yuzu-session-helper` (loose lane) or `/Library/Application Support/YuzuAgent/YuzuAgent.app/Contents/MacOS/yuzu-session-helper` (bundle lane) | root:wheel, 755 | The program launchd starts in a signed-in user's session. It takes no argument. The bundle's copy is signed under the identifier `com.yuzu.session-helper` before the app is sealed. |
+| `/Library/LaunchAgents/com.yuzu.session-helper.plist` | root:wheel, 644 | The job: `Label`, `ProgramArguments` (the lane's helper path), `LimitLoadToSessionType` `Aqua`, `ThrottleInterval` `1`. It has no `RunAtLoad` and no `KeepAlive`: launchd loads it in each graphical session and only the agent starts it. |
+
+**What the owner sees in System Settings.** Under General > Login Items & Extensions >
+Allow in the Background, a loose-lane install lists two entries: `yuzu-agent` (the
+daemon, `/Library/LaunchDaemons/com.yuzu.agent.plist`) and `yuzu-session-helper` (the
+per-user job, `/Library/LaunchAgents/com.yuzu.session-helper.plist`). Both are switched
+on and no notification is raised. Measured on one Apple silicon Mac, macOS 27.2, with a
+debug build signed ad hoc: both entries carry no developer name (the system
+dump shows "Unknown Developer"). A build signed with a Team ID is expected to show its
+developer name; that has not been measured. The bundle lane's entries have not been
+measured either, and what switching an entry off does has not been measured.
 
 `/Library/LaunchDaemons/com.yuzu.agent.plist` declares the Mach service
-`com.yuzu.agent.session-bridge`, which the helper dials. The helper's bytes are
-hash-checked with the agent's before the service is touched, both files are
-snapshotted, restored and removed with the agent's, and `/Library/LaunchAgents`
-is held to the same root-owned, not group- or world-writable bar as
-`/usr/local/bin` in the loose lane. The package does not load the job: the agent
-loads it on demand with `launchctl bootstrap`, and a restart of the agent ends
-every running helper. The bundle lane delivers no helper.
+`com.yuzu.agent.session-bridge`, which the helper dials. The loose lane's helper
+bytes are hash-checked with the agent's before the service is touched, and the
+bundle lane's helper is verified under its signing identifier when the package is
+built and sealed with the app. Before the agent is stopped, the install checks
+that the incoming plist starts the lane's own helper. Both files are snapshotted,
+restored and removed with the agent's, and `/Library/LaunchAgents` is held to the
+same root-owned, not group- or world-writable bar as `/usr/local/bin` in the
+loose lane, on both lanes, at install and in recovery. The package does not
+load the job: the agent loads it on demand with `launchctl bootstrap`, and a
+restart of the agent ends every running helper. At install, at restore and at
+uninstall the package boots the job out of the graphical session of each user who is signed in:
+launchd keeps a loaded definition, so the agent's next call loads the plist now on
+disk.
 
 **The peer identity.** The agent accepts a helper only when its code meets a
 code-signing requirement compiled into the build from the meson option
@@ -39,14 +55,17 @@ signs the helper under the identifier `com.yuzu.session-helper` and proves the
 signature against the same requirement. A build with the option empty (the
 default) refuses every helper, so the four interaction actions answer
 `status|not_reachable` on macOS. A package built from such a build still
-installs; it reaches no user until the agent is built with the identity.
+installs; it reaches no user until the agent is built with the identity. The bundle lane's helper is signed
+with a development identity, which meets the requirement of an agent built with the development peer identity
+(a debug or debugoptimized build) and not the Team ID requirement, so an agent built with a Team ID refuses it
+and the four interaction actions answer `status|not_reachable`.
 
 Both lanes run root code from below `/usr/local`, a tree the package shares
 with other tools and never re-owns: plugins from `/usr/local/lib/yuzu`, and in
 the loose lane the daemon itself from `/usr/local/bin`. Installation therefore
-requires each existing directory of `/usr/local`, `/usr/local/lib` and
-`/usr/local/lib/yuzu` (plus `/usr/local/bin` for the loose lane) to be
-root-owned and not group- or world-writable. These checks run in `preinstall`,
+requires each existing directory of `/usr/local`, `/usr/local/lib`,
+`/usr/local/lib/yuzu` and `/Library/LaunchAgents` (plus `/usr/local/bin` for the
+loose lane) to be root-owned and not group- or world-writable. These checks run in `preinstall`,
 before Installer writes or removes anything, so a refusal leaves the existing
 installation exactly as it was. Hosts this can stop:
 
@@ -232,6 +251,12 @@ launchd starts it at the next boot, exactly as before the install. Disable it
 still completes, so the next install is never blocked by it. A payload failure
 before postinstall leaves the active installation in place. Development app
 signing does not installer-sign or notarize the `.pkg`.
+
+Recovery writes the helper's LaunchAgent plist back into `/Library/LaunchAgents`
+whatever lane the snapshot holds, so it needs that directory real, root-owned and
+not group- or world-writable on both lanes (and `/usr/local/bin` too for a loose
+snapshot). Otherwise it refuses before writing or removing anything, keeps its
+pointer, and a later install recovers once the directory is fixed.
 
 Do not install the root LaunchDaemon, grant Full Disk Access, or test live
 Endpoint Security without explicit test-rig authorization. A valid signature, a

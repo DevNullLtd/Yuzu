@@ -1,0 +1,35 @@
+apiVersion: yuzu.io/v1alpha1
+kind: InstructionSet
+metadata:
+  id: core.crossplatform.files
+  displayName: File Operations
+  version: 0.3.0
+  description: >
+    Secure file operations including path existence checks, directory
+    listing, file hashing, file reading, and temporary file/directory
+    creation. The existence and listing checks resolve links in a path; file
+    hashing, file reading and temporary entry creation follow no link.
+    Read-only operations are available to operators; write operations
+    (temp file/dir creation) require admin role.
+  platforms: [windows, linux, darwin]
+
+  permissions:
+    executeRoles: [endpoint-admin, endpoint-operator]
+    authorRoles: [content-author]
+    approveRoles: [endpoint-admin]
+
+  contents:
+    instructionDefinitions:
+      - crossplatform.files.exists
+      - crossplatform.files.list_dir
+      - crossplatform.files.file_hash
+      - crossplatform.files.read
+      - crossplatform.files.create_temp
+      - crossplatform.files.create_temp_dir
+
+  defaults:
+    approvalMode: auto
+    responseRetentionDays: 30
+
+status:
+  phase: active

@@ -53,12 +53,12 @@ cert::ObjectRecord ac_of(const Bytes& b) {
 }
 
 bool accepted(const cert::ObjectRecord& r) {
-    return r.decode == cert::DecodeStatus::ok && r.walked_as_certificate;
+    return r.decode == cert::DecodeStatus::ok && r.walked_as_object;
 }
 
 /// Refused: a failed decode that is not a certificate and carries nothing of the object but its id.
 bool refused(const cert::ObjectRecord& r) {
-    return r.decode == cert::DecodeStatus::failed && !r.walked_as_certificate && r.id.size() == 64 && r.subject.empty() &&
+    return r.decode == cert::DecodeStatus::failed && !r.walked_as_object && r.id.size() == 64 && r.subject.empty() &&
            r.issuer.empty() && r.not_before.empty() && r.not_after.empty() && r.key_alg.empty() && r.sig_alg.empty() &&
            !r.key_bits && r.notes.empty() && r.fields.empty() && r.exts.empty() && r.names.empty() && r.sans.empty();
 }
@@ -688,7 +688,7 @@ TEST_CASE("csr and ac: a single flipped byte is a decode or a refusal, never a c
         for (std::size_t i = 0; i < source->size(); ++i) {
             const Bytes b = with_byte(*source, i, static_cast<unsigned char>((*source)[i] ^ 0xFF));
             for (const auto& r : {csr_of(b), ac_of(b)}) {
-                CHECK((r.decode == cert::DecodeStatus::ok) == r.walked_as_certificate);
+                CHECK((r.decode == cert::DecodeStatus::ok) == r.walked_as_object);
                 CHECK((r.decode == cert::DecodeStatus::ok) != refused(r));
             }
         }

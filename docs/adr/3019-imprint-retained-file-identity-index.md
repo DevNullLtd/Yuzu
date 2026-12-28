@@ -17,7 +17,7 @@ builds-on: >-
   ADR-3006 (plugin enablement defaults), ADR-3008 (bounded OS calls in agent core), ADR-3009 (capabilities of the packaged Linux agent),
   ADR-0033 (access-control spine)
 related: ["3007-os-activated-read-helpers", "3010-on-demand-certificate-discovery", "0016-agent-daily-sync-framework"]
-context-refs: ["agents/plugins/file_search/README.md", "agents/plugins/echo/README.md", "docs/agent-privilege-model.md"]
+context-refs: ["agents/plugins/files/README.md", "agents/plugins/echo/README.md", "docs/agent-privilege-model.md"]
 ---
 
 # ADR-3019: Imprint — a retained file identity index on every device
@@ -99,7 +99,9 @@ eligible local volume, each volume enumerated in its own right, except:
 - pseudo-filesystems that expose no stored content;
 - Imprint's own store.
 
-A removable volume is indexed while attached. While detached it reports `detached` and its retained
+A removable volume is indexed while attached on macOS and Linux. On Windows, Imprint indexes fixed NTFS
+drives that have a drive letter; removable drives, other fixed filesystems and volumes mounted only on a
+folder are not indexed and are reported. While detached a volume reports `detached` and its retained
 entries are labelled historical; it is never reported as "not present", and Imprint never spins up media
 to read it.
 
@@ -132,7 +134,9 @@ to read it.
   cannot show the content unchanged.
 - **Build without a gap.** Notification capture starts before baseline enumeration, changes made during
   enumeration are replayed, and the notification position is committed in the same transaction as the
-  index updates it covers.
+  index updates it covers. This build captures no notifications and replays nothing: a volume reads
+  `current` only after a reconcile pass that began after its baseline finished has ended with no gap, stall
+  or removal in progress.
 - **Recover.** Where notification is lost (an overflow, a wrapped journal, a platform that keeps no
   journal across an agent restart), the volume is reconciled and the gap recorded. A slow periodic
   reconcile also runs when no gap is reported, to bound the life of an event the platform dropped without
@@ -140,13 +144,17 @@ to read it.
 - **Hash safely.** Files are read and tagged through held handles, never by re-resolving a path; the
   file's identity and stability are checked across hashing and tagging, and a failed check leaves the work
   pending. Imprint never changes a file's permissions to read or tag it. A file is hashed after it closes
-  and stops changing; under backlog that delay grows, and answers say so.
+  and stops changing; under backlog that delay grows, and answers say so. This build cannot see a file
+  close: a file is hashed when its identity, size and times are unchanged since an earlier maintenance step
+  and across the read.
 - **Bound everything.** Every blocking call (enumeration, opens, reads, metadata writes, notification
   reads, store waits) is bounded under ADR-3008, queues are bounded, and hashing runs at low priority
   within a budget that yields to the device's load and power state. A crash resumes from the last
   committed position. A policy change (exclusions, the cap) takes effect by invalidating what it
   affects. Amended 2026-12-16: file and database calls on a disk that never answers are not
-  time-limited per call. Agent shutdown is bounded by the agent's shutdown deadline; a command still
+  time-limited per call. The calls with no per-call limit are SQLite's reads, writes, syncs and checkpoints
+  of the store files, the resolution and owner-only securing of the store at open, and the quarantine
+  rename. Agent shutdown is bounded by the agent's shutdown deadline; a command still
   running is waited for outside that deadline, and a thread inside an uninterruptible operating system
   disk wait can still delay process exit.
 - **State.** Each volume reports one of `building`, `current`, `reconciling`, `capped`, `unsupported` or
@@ -237,6 +245,16 @@ only when a second consumer needs the same reader.
   rehashing. No guarantee is made that the tag's key stays out of an image: a copied key proves nothing, so a
   tag is relied on only with a continuity record, and a device that cannot show its continuity records are
   its own, or finds its key missing, treats every tag as a lead.
+  This build's continuity record is the file's row in the device index: the volume, the file id, the
+  incarnation, the size, the modification time and the change time that a hash of the file held stable, kept
+  beside the digest. Setting a tag moves the change time, so a file whose tag was set is hashed once more
+  through the same handle and the row records what that hash proved; a tag that already holds the right
+  bytes is not set again. A digest is stored only from a hash of that file, so a tag never confirms a
+  digest: a tag whose MAC verifies is a lead that orders the hashing. The index tells a copy by the volume's
+  root identity: a volume whose root answers with another identity is rebuilt by rehashing, and a restore
+  that keeps the root identity is judged file by file, so a file whose size or times differ is hashed again
+  and a file that matches keeps its row and its digest. A writer that sets a file's change time back is not
+  seen by this check.
 - Where the platform has an attribute namespace that only privileged processes can read or write, the
   tag lives there, so a standard user can neither strip it nor copy it.
 - A failure to write a tag never stops a file being indexed; it is reported.
@@ -456,9 +474,14 @@ Imprint is not called ready on any operating system until, on a real device of t
    "not present": the answer is partial and names the scope.
 3. The first build and the steady state are measured for disk read, CPU, battery and elapsed time on
    representative devices, against stated budgets, and the index size against the default budget.
-4. A forged tag, a copied tag and a tag on a file changed with its timestamps restored are each refused.
-5. After a restore from backup, a cloned image and a snapshot revert, every tag is a lead and the affected
-   volume is rebuilt by rehashing; none is trusted.
+4. A forged tag and a copied tag are each refused: neither is a lead. A tag on a file changed with its
+   size and modification time restored is never taken as proof of the file's content: it is at most a
+   lead, the file's change time no longer matches its continuity record, and the file is hashed again <!-- cutover-ok: a file's change time against its record, not an earlier build -->
+   before a digest is stored or answered for it.
+5. After a restore from backup, a cloned image and a snapshot revert, every tag is a lead and none is
+   trusted. A volume whose root answers with another identity is rebuilt by rehashing. A restore that keeps the
+   root identity is judged file by file: a file whose size or times differ is hashed again, and a file that
+   matches keeps its row and its digest.
 6. The effect of tag writes on backup, sync, file-integrity and signature-verification tools is recorded.
 
 ## Review record

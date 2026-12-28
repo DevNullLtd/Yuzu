@@ -12,6 +12,7 @@
 
 #include "../test_helpers.hpp"
 #include "../test_log_capture.hpp"
+#include "../test_getenv.hpp"
 
 #include <yuzu/metrics.hpp>
 
@@ -732,7 +733,7 @@ TEST_CASE("PgCollationRecheck against a real database: the documented reindex cl
 
     // The opt-in run at the production cadence (a minute): YUZU_TEST_REAL_CADENCE=1. The default
     // run uses 200 ms so the suite does not wait a minute.
-    const bool real_cadence = std::getenv("YUZU_TEST_REAL_CADENCE") != nullptr;
+    const bool real_cadence = yuzu::test::get_env("YUZU_TEST_REAL_CADENCE") != nullptr;
     const std::chrono::milliseconds production(kCollationUnsettledRecheckInterval);
     const auto unsettled_interval = real_cadence ? production : std::chrono::milliseconds(200);
 

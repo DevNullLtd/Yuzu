@@ -45,7 +45,7 @@ struct Caller {
     std::string_view tier;        ///< that session's MCP tier
     std::function<bool(const std::string& securable, const std::string& operation)> perm;
     std::function<std::optional<auth::Session>()> resolve_again; ///< the second resolution
-    std::function<ForensicsVisibility()> forensics; ///< the server's one resolver; results only
+    std::function<authz::FleetReadGate()> response_scope;        ///< Response:Read; results only
 };
 
 /// What one call answered. `ok`: `data` is the twin route's `data` object. Otherwise `code` is the

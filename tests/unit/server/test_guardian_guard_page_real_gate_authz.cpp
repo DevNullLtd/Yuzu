@@ -36,6 +36,7 @@
 #include "test_route_sink.hpp"
 
 #include "../test_helpers.hpp"
+#include "../test_getenv.hpp"
 
 #include <catch2/catch_test_macros.hpp>
 #include <nlohmann/json.hpp>
@@ -342,7 +343,7 @@ constexpr auto kOutsideBob = {"alice-agent", "alice-host", "alice-b-agent", "ali
 void check_golden(const std::string& cell, const std::string& html) {
     const auto dir = std::filesystem::path(YUZU_TEST_GOLDEN_DIR) / "guardian";
     const auto path = dir / (cell + ".html");
-    if (std::getenv("YUZU_UPDATE_GOLDEN") != nullptr) {
+    if (yuzu::test::get_env("YUZU_UPDATE_GOLDEN") != nullptr) {
         std::error_code ec;
         std::filesystem::create_directories(dir, ec);
         std::ofstream out(path, std::ios::binary | std::ios::trunc);

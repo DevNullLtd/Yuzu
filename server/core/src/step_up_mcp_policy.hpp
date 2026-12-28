@@ -119,6 +119,8 @@ inline constexpr McpStepUpPolicyEntry kMcpStepUpPolicy[] = {
     step_up_mcp_detail::pending("delete_guardian_rule",                 "DELETE", R"(/api/v1/guaranteed-state/rules/([A-Za-z0-9._\-]+))"),
     step_up_mcp_detail::pending("push_guardian_rules",                  "POST",   R"(/api/v1/guaranteed-state/push)"),
     step_up_mcp_detail::pending("create_guardian_rule",                 "POST",   R"(/api/v1/guaranteed-state/rules)"),
+    step_up_mcp_detail::pending("create_guardian_baseline",             "POST",   R"(/api/v1/guaranteed-state/baselines)"),
+    step_up_mcp_detail::pending("update_guardian_baseline",             "PUT",    R"(/api/v1/guaranteed-state/baselines/([^/]+))"),
     step_up_mcp_detail::pending("update_guardian_rule",                 "PUT",    R"(/api/v1/guaranteed-state/rules/([A-Za-z0-9._\-]+))"),
     // Infrastructure:Delete / Write
     step_up_mcp_detail::exempt ("delete_result_set",                    step_up_detail::kOperationalData,   "DELETE", R"(/api/v1/result-sets/(rs_[0-9a-f]+))"),
@@ -162,6 +164,18 @@ inline constexpr McpStepUpPolicyEntry kMcpStepUpPolicy[] = {
     step_up_mcp_detail::pending("create_management_group",              "POST",   R"(/api/v1/management-groups)"),
     step_up_mcp_detail::exempt ("preview_management_group_agent_count", step_up_mcp_detail::kReadOnlyOperation),
     step_up_mcp_detail::pending("update_management_group",              "PUT",    R"(/api/v1/management-groups/([a-f0-9]+))"),
+    // OutboundRequest:Execute: a submit queues a call to an external service. Data only, like every row here: the
+    // supervised tier's approval ticket is what gates the tool. The row is on kMcpPendingBecauseRestTwinRequired
+    // because the REST twin is kRequired and no MCP consumer enforces kRequired yet.
+    step_up_mcp_detail::pending("submit_outbound_request",              "POST",   R"(/api/v1/outbound/requests)"),
+    // OutboundRequest:Write: a cancel ends a queued request, a resolve settles one whose send outcome is unknown
+    // (and may allow a second send) and a replay sends a dead one again. Data only: the supervised tier's approval
+    // ticket gates all three tools. All three are on kMcpPendingBecauseRestTwinRequired for the same reason as the
+    // submit. The preview shows what the next send would be and changes nothing, so it is exempt as a read.
+    step_up_mcp_detail::pending("cancel_outbound_request",              "POST",   R"(/api/v1/outbound/requests/([0-9A-Za-z-]{1,64})/cancel)"),
+    step_up_mcp_detail::exempt ("preview_outbound_request",             step_up_mcp_detail::kReadOnlyOperation),
+    step_up_mcp_detail::pending("replay_outbound_request",              "POST",   R"(/api/v1/outbound/requests/([0-9A-Za-z-]{1,64})/replay)"),
+    step_up_mcp_detail::pending("resolve_outbound_request",             "POST",   R"(/api/v1/outbound/requests/([0-9A-Za-z-]{1,64})/resolve)"),
     // PluginConfig:Delete / Write
     step_up_mcp_detail::pending("delete_plugin_config",                 "DELETE", R"(/api/v1/plugin-config/([^/]+)/([^/]+))"),
     step_up_mcp_detail::pending("set_plugin_config",                    "PUT",    R"(/api/v1/plugin-config/([^/]+)/([^/]+))"),
@@ -227,13 +241,19 @@ inline constexpr std::size_t kMcpPendingBaselineMax = 44;
 /// kRequired cannot be listed here and must be kExempt. Many baseline tools also have a kRequired
 /// twin; this list is not the only such group. The class of these entries needs a maintainer
 /// ruling once an MCP step-up consumer exists. Sorted, unique.
-inline constexpr std::array<std::string_view, 7> kMcpPendingBecauseRestTwinRequired = {
+inline constexpr std::array<std::string_view, 13> kMcpPendingBecauseRestTwinRequired = {
     "bump_device_removals_epoch",
+    "cancel_outbound_request",
+    "create_guardian_baseline",
     "raise_guardian_policy_generation",
     "register_revocation_source",
     "remove_revocation_source",
+    "replay_outbound_request",
     "reset_revocation_source_high_water",
+    "resolve_outbound_request",
     "set_runtime_config",
+    "submit_outbound_request",
+    "update_guardian_baseline",
     "update_revocation_source",
 };
 

@@ -26,11 +26,14 @@
 //        "attempted" audit row BEFORE calling the closure and refuses to run without an
 //        audit sink ("no audit row, no mutation");
 //   (ii) a pure forward of the REST twin's shared audit-first apply function (today
-//        `apply_dex_score_policy`), which itself writes "attempted" before touching the
-//        store and fails closed when that row is refused. The audit sink is injected per
-//        request by the handler, which refuses to call the closure without one. The dex
-//        closure is this shape, not literally (i): the guarantee is kept, the handler is
-//        just not the one writing the row.
+//        `apply_dex_score_policy`, and `guardian::create_baseline` / `update_baseline`
+//        for the Guardian Baseline write closure), which itself writes "attempted"
+//        before touching the store and fails closed when that row is refused. The audit
+//        sink is injected per request by the handler, which refuses to call the closure
+//        without one; the Baseline closure also answers AuditRefused itself when it is
+//        handed an empty attempt hook, so a caller that forgot it changes nothing. These
+//        closures are this shape, not literally (i): the guarantee is kept, the handler
+//        is just not the one writing the row.
 // Either way there is one write path and one audit-row shape shared with REST. Nothing
 // else here dispatches, pushes a tag or mutates a store.
 //
@@ -66,11 +69,17 @@
 #include "crypto_widget_catalogue.hpp" // crypto_widgets::Access / WidgetGate
 #include "dex_api.hpp"            // DexApi's usage types (the abstract seam, no store)
 #include "dex_score_policy_writer.hpp"  // DexScorePolicyProvider::ReadFn, the write request / result / audit hook
+#include "guardian_baseline_ops_types.hpp" // BaselineWriteMode / BaselineWriteInput / BaselineOpResult / BaselineView (store-free)
 #include "hardware_ci_page_model.hpp" // hardware_ci_page::Reader
 #include "device_removals_epoch_bump.hpp" // device_removals_epoch_bump::EpochBumpFn (store-free)
 #include "device_removals_page_model.hpp" // device_removals_page::Reader (the removals feed)
 #include "hardware_list_model.hpp" // HardwareCiDetail
 #include "inventory_types.hpp"    // InventoryDevicesResult
+#include "outbound_connection.hpp" // outbound::Connection / ConnectionError (store-free)
+#include "outbound_replay_preview.hpp" // outbound::ReplayPreview
+#include "outbound_connection_health.hpp" // outbound::HealthFn (pure, store-free)
+#include "outbound_resolution_service.hpp" // outbound::ResolutionService's result and argument types
+#include "outbound_submit_ticket.hpp" // outbound::OutboundRequestPorts (closures only, store-free)
 #include "quarantine_visible.hpp" // QuarantineListFn
 
 #include <httplib.h>
@@ -81,6 +90,7 @@
 #include <functional>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace yuzu::server::mcp {
@@ -223,6 +233,68 @@ struct ToolDeps {
         const std::string& window, const std::string& platform_scope, const DexUsageSlice& slice,
         std::int64_t floor, const authz::VisibleSet& visible)>;
     DexAppsUsageFn dex_apps_usage_fn;
+
+    // Outbound connections (mcp_tools_outbound.cpp): the two reads of the connection store that
+    // REST GET /api/v1/outbound/connections[/{id}] makes, and the health read that REST GET
+    // /api/v1/outbound/connections/health makes. Read-only. Empty when the store is not wired.
+    using OutboundListFn = std::function<
+        std::expected<std::vector<outbound::Connection>, outbound::ConnectionError>()>;
+    using OutboundGetFn =
+        std::function<std::expected<outbound::Connection, outbound::ConnectionError>(
+            std::int64_t id)>;
+    OutboundListFn outbound_list_fn;
+    OutboundGetFn outbound_get_fn;
+    using OutboundHealthFn = outbound::HealthFn;
+    OutboundHealthFn outbound_health_fn;
+
+    // Outbound requests (mcp_tools_outbound.cpp, and the approval gate in mcp_server.cpp): the
+    // closures of the enqueue service and the request store that REST /api/v1/outbound/requests
+    // uses. Unset members mean "not wired": every user answers an internal error.
+    outbound::OutboundRequestPorts outbound_request_ports;
+
+    // Outbound request resolution (PR 1.9; mcp_tools_outbound.cpp): the two closures of the
+    // ResolutionService that REST POST /api/v1/outbound/requests/{id}/cancel and .../resolve use.
+    // The service writes the audit rows and makes the one store change; the tools only adapt the
+    // arguments and the answer. An unset closure means "not wired": the tool answers an internal
+    // error and changes nothing.
+    using OutboundCancelFn =
+        std::function<outbound::ResolutionService::Result<outbound::ResolutionResult>(
+            const outbound::Actor&, std::string_view id, const std::optional<std::string>& note)>;
+    using OutboundResolveFn =
+        std::function<outbound::ResolutionService::Result<outbound::ResolutionResult>(
+            const outbound::Actor&, const outbound::ResolveCommand&)>;
+    OutboundCancelFn outbound_cancel_fn;
+    OutboundResolveFn outbound_resolve_fn;
+
+    // Guardian Baseline create / update (mcp_tools_guardian_baseline.cpp): shape (ii) above. The
+    // write closure is a pure forward of guardian::create_baseline / update_baseline, the same
+    // functions the REST twin and the dashboard form call, with the stores already bound; the
+    // handler passes the caller's username as the actor and the per-request writer of the
+    // `attempted` audit row as `attempt` (the operation calls it after its reads and before its
+    // first write, and a false answer means nothing was written). The handler refuses to call it
+    // without an audit sink. The read closure is guardian::read_baseline_view over the same
+    // stores. Both are EMPTY when the deployment has no Baseline store, and a handler then answers
+    // an internal error.
+    using GuardianBaselineWriteFn = std::function<guardian::BaselineOpResult(
+        guardian::BaselineWriteMode mode, const std::string& baseline_id,
+        const guardian::BaselineWriteInput& input, const std::string& actor,
+        std::function<bool()> attempt)>;
+    using GuardianBaselineReadFn =
+        std::function<std::expected<std::optional<guardian::BaselineView>, std::string>(
+            const std::string& baseline_id)>;
+    GuardianBaselineWriteFn guardian_baseline_write_fn;
+    GuardianBaselineReadFn guardian_baseline_read_fn;
+    // Replay and preview of an outbound request (PR 2.4; mcp_tools_outbound.cpp): the two closures
+    // of the same ResolutionService that REST POST .../replay and GET .../preview use. The preview
+    // opens no credential and sends nothing. Unset means "not wired", as above.
+    using OutboundReplayFn =
+        std::function<outbound::ResolutionService::Result<outbound::ResolutionResult>(
+            const outbound::Actor&, const outbound::ReplayCommand&)>;
+    using OutboundPreviewFn =
+        std::function<outbound::ResolutionService::Result<outbound::ReplayPreview>(
+            const outbound::Actor&, std::string_view id)>;
+    OutboundReplayFn outbound_replay_fn;
+    OutboundPreviewFn outbound_preview_fn;
 };
 
 } // namespace yuzu::server::mcp

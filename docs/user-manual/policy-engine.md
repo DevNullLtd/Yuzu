@@ -280,7 +280,7 @@ The policy engine tracks compliance status per agent per policy. Each
 | `unknown` | Not yet evaluated, status invalidated, or the agent did not respond to a check within the grace window |
 | `fixing` | Fix instruction is currently running |
 | `error` | Check or fix instruction failed to execute, **or the policy is misconfigured** (e.g. an empty compliance expression — a policy that checks nothing is reported as `error`, never `compliant`), **or the agent's response could not be evaluated** (output nested past the depth guard, an evaluation that threw, or a compliance expression that fails to evaluate, such as a division by zero; all three are counted in `yuzu_server_policy_unevaluable_responses_total{reason}`; a numeric JSON value is compared as text and is not an error; `reason="expression"` covers an expression that evaluates to no value: a division by zero, a type error, a timeout, or an expression that does not parse or is over-long. A `result.<field>` the response lacks reads as an empty string, which is false: the verdict is `non_compliant`, not `error`, and nothing is counted; only that device is affected) |
-| `blocked` | Policy evaluation did not dispatch the check or fix, because its instruction names an action that policy evaluation does not run, or has an approval mode other than `auto` (see [Action approval and the `blocked` status](#action-approval-and-the-blocked-status)). Nothing was sent to the device. A check that runs an action of a Forensics-tier plugin that carries an execute gate shows `blocked` for this reason (`gated`); a check on a `certificates` read action (`list`, `details`, `discover` or `protocols`) or on `interaction.survey_result`, which have no gate, is scored instead, while a check on `certificates.scan` or `certificates.walk`, which have one, shows `blocked` (see [Forensics-tier plugins](#forensics-tier-plugins-as-policy-checks)). It counts as failing and clears when a later dispatch records a real result. |
+| `blocked` | Policy evaluation did not dispatch the check or fix, because its instruction names an action that policy evaluation does not run, or has an approval mode other than `auto` (see [Action approval and the `blocked` status](#action-approval-and-the-blocked-status)). Nothing was sent to the device. A check that runs an action of a Forensics-tier plugin that carries an execute gate shows `blocked` for this reason (`gated`); a check on a `certificates` read action (`list`, `details`, `discover` or `protocols`), on `imprint.status` or on `interaction.survey_result`, which have no gate, is scored instead, while a check on `certificates.scan`, `certificates.walk`, `imprint.configure` or `imprint.find`, which have one, shows `blocked` (see [Forensics-tier plugins](#forensics-tier-plugins-as-policy-checks)). It counts as failing and clears when a later dispatch records a real result. |
 
 ### Action approval and the `blocked` status
 
@@ -313,8 +313,10 @@ Otherwise nothing is sent, and the policy shows `blocked` for its devices. The d
 | `unwired` | The server holds no capability catalogue for policy evaluation, so every dispatch is refused. |
 | `approval_required` | The instruction's approval mode is not `auto` (`role-gated`, `always`, or a value that is not one of the modes). The action itself is one policy evaluation would dispatch; only the instruction's own approval requirement refuses it. It is reported after every other reason, so an action that is also gated, destructive or reserved shows that reason. |
 | `dispatch_identifier_invalid` | The plugin or action is over 128 bytes or uses a character other than letters, digits, `_`, `.` and `-`. The row stores no plugin or action text. |
-| `instruction_pair_mismatch` | The instruction resolves to a different `plugin` and `action` than the pair recorded for it when the fragment was approved (the definition was edited after approval). The row shows the current pair; the approved pair, and the fragment to re-approve (`fragment=`), are in the `policy.dispatch` audit row. Every other reason above takes precedence in the row, but the mismatch is still counted. |
-| `snapshot_missing` | The fragment holds no record of the actions its instructions were approved for. Re-approve the fragment (see "Re-approving a fragment" below); the `policy.dispatch` audit row names it (`fragment=`). |
+| `instruction_pair_mismatch` | The instruction resolves to a different `plugin` and `action` than the pair recorded for it when the fragment was approved (the definition was edited after approval). The row shows the current pair; the approved pair, and the fragment to re-approve (`fragment=`), are in the `policy.dispatch` audit row. Every other reason above takes precedence in the row, but the mismatch is still counted. It takes precedence over `fix_blocked_four_eyes` below: while four-eyes is enforcing, a repointed fix is refused under this reason (`409`), counted, with the approved pair in the audit row. |
+| `snapshot_missing` | The fragment holds no record of the actions its instructions were approved for. Re-approve the fragment (see "Re-approving a fragment" below); the `policy.dispatch` audit row names it (`fragment=`). Like `instruction_pair_mismatch`, it takes precedence over `fix_blocked_four_eyes`. |
+| `fix_blocked_four_eyes` | Four-eyes is enforcing and the fix changes a device, so a manual remediation was refused before the fix was claimed (`403`; see [four-eyes.md](four-eyes.md#automations-that-stop-while-four-eyes-is-enforcing)). Phase `fix` only. It is written only on a device that is `non_compliant` or already `blocked`: a compliant, unknown, error or never-checked device named in the request keeps its status, since nothing was sent. It is not written on a device another remediation owns (status `fixing`, or a claim taken and not yet stale) or on one at the retry cap, and a fix that any reason above refuses shows that reason instead. The next check that reads the device replaces it with the device's own result. A check that only reads still runs while four-eyes is enforcing; a check or post-fix check whose action changes a device is refused under `check_blocked_four_eyes` below. |
+| `check_blocked_four_eyes` | Four-eyes is enforcing and the check or post-fix check names an action that changes a device (policy evaluation runs four such actions: `tags.set`, `tags.delete`, `agent_actions.set_log_level` and `chargen.chargen_stop`), so it was refused before anything was sent (`POST /api/policies/{id}/evaluate` answers `403`; see [four-eyes.md](four-eyes.md#automations-that-stop-while-four-eyes-is-enforcing)). Phase `check` or `verify`. A check that only reads is never refused under it, and every reason above takes precedence over it. A post-fix check refused this way does not undo the fix that already ran. When the four-eyes state cannot be read the check is held instead: nothing is sent and no status is written. For a scheduled or forced check the earlier verdict stays as it was, and since the check's interval is used up all the same, the policy's next due check asks again (one interval later, not at the next tick); `/evaluate` answers a retryable `503` `four_eyes_state_unknown` and can be retried at once. A held post-fix check leaves its devices `fixing` until the stranded-fixing sweep returns them to `unknown`. |
 
 What this means in use:
 
@@ -356,7 +358,17 @@ What this means in use:
   Devices the person cannot see are dropped from the request; if none is left the route answers
   `409`. If the person's visible devices cannot be read the route answers `503` (A4 `reason`
   `visibility_unavailable`, retry after 5 seconds), audited as `error`, and nothing is claimed.
-  The order of refusals is: the action itself (`409`, `blocked`, as above), then the person
+  While four-eyes is enforcing, a fix that changes a device, that the action check admits, that the
+  person may run and whose stored pair matches is refused with `403` `fix_blocked_four_eyes` (a
+  retryable `503` `four_eyes_state_unknown` when the four-eyes state cannot be read, which writes
+  no status and comes before the person and stored-pair checks), before anything is claimed. If
+  four-eyes starts enforcing after that check, the
+  person check or the send refuses with the same `403` after the claim: every claimed device
+  shows `blocked` and the claims are released. If the state cannot be read at the person check,
+  the answer is the person's retryable `503` `fix_instruction_authorization_unavailable`; at the
+  send it is `four_eyes_state_unknown`; either way nothing is written. A person who may not run the fix gets their own answer
+  instead, with no status written, and a fix whose stored pair does not match (or is missing) is
+  refused under that reason (`409`, `blocked`, counted), also before anything is claimed. The order of refusals is otherwise: the action itself (`409`, `blocked`, as above), then the person
   (`403`, or `503` when their authority cannot be checked; no device status written, claims
   released), then the stored pair (`instruction_pair_mismatch` or `snapshot_missing`, `409`,
   `blocked`). The `policy.remediate` audit row names the cause: `denied` with
@@ -413,8 +425,8 @@ What this means in use:
   as `503`. Nothing is stored or sent either way, and the same request answered after the store
   recovers gets the correct answer. A product pack's fragments are stored the
   same way, by the person installing the pack (see the [REST API](rest-api.md) product-packs
-  section): pack documents install by kind, definitions first, so a pack's fragment can name a
-  definition the same pack carries.
+  section). A pack's instruction definitions are stored under new generated ids, so a pack's
+  fragment cannot name a definition the same pack carries: it names one that is already stored.
 - Creating a fragment or a policy, and enabling a policy, also runs the dispatch check above on
   each instruction and answers `400` for a pair it refuses (and `503` when the lookup cannot be
   answered, with `retry_after_ms` 5000 if the instruction store failed and `null` if the
@@ -437,8 +449,8 @@ What this means in use:
   plan and others. The mutating actions that remain usable as a policy fix are exactly four:
   `tags.set`, `tags.delete`, `agent_actions.set_log_level` and `chargen.chargen_stop`. Every
   read-only action that has no execute gate and is not reserved for the server is usable as a
-  check; a read-only action that carries a gate or is reserved (including every action of seven of
-  the nine Forensics-tier plugins, `certificates.scan`, `certificates.walk` and `interaction.survey_cancel`, which cannot be undone) is refused. The read actions `list`, `details`, `discover` and `protocols` of `certificates` and the `interaction` action `survey_result` carry
+  check; a read-only action that carries a gate or is reserved (including every action of six of
+  the nine Forensics-tier plugins, `certificates.scan`, `certificates.walk`, `imprint.find` and `interaction.survey_cancel`, which cannot be undone) is refused. The read actions `list`, `details`, `discover` and `protocols` of `certificates`, the `imprint` action `status` and the `interaction` action `survey_result` carry
   no gate, so a check on one is dispatched and scored (see [Forensics-tier plugins](#forensics-tier-plugins-as-policy-checks)). A remediation policy that
   needs any other action has to be run another way, for example by an operator running the
   action interactively, where the approval requirement applies. The Remediate button is still
@@ -490,16 +502,16 @@ fails the CEL → `non_compliant`; one that satisfies it → `compliant`. A chec
 
 <a id="forensics-tier-plugins-as-policy-checks"></a>
 **A policy check on a Forensics-tier action yields a verdict and nothing else.** The Forensics-tier plugins
-(`app_usage`, `browser_inventory`, `certificates`, `execution_artifacts`, `file_search`, `interaction`,
+(`app_usage`, `browser_inventory`, `certificates`, `execution_artifacts`, `imprint`, `interaction`,
 `privacy_permissions`, `process_introspect`, `remote_access_audit`; the set is derived from the capability catalogue)
 fall into two groups for policy evaluation.
 
-- **A gated action is refused.** An action that carries an execute gate (every action of seven of these plugins,
-  `certificates` `scan`, `walk` and `delete`) is refused before anything is sent (see [Action approval and the
+- **A gated action is refused.** An action that carries an execute gate (every action of six of these plugins,
+  `certificates` `scan`, `walk` and `delete`, `imprint` `configure` and `find`) is refused before anything is sent (see [Action approval and the
   `blocked` status](#action-approval-and-the-blocked-status)). The policy shows `blocked` for every agent, with
   reason `gated` and no check output. `interaction.survey_cancel` carries no execute gate, but it cannot be undone,
   so the policy refuses it with reason `destructive` and shows `blocked`.
-- **An ungated action is scored.** The `certificates` actions `list`, `details`, `discover` and `protocols` and the
+- **An ungated action is scored.** The `certificates` actions `list`, `details`, `discover` and `protocols`, the `imprint` action `status` and the
   `interaction` action `survey_result` carry no execute gate, so the check is sent to the targets. The evaluator reads
   each device's response, applies the policy's compliance expression and stores the verdict: `compliant`,
   `non_compliant`, or `error` when the response cannot be evaluated or the plugin fails, and `unknown` for a device
@@ -592,6 +604,9 @@ remediation text that starts `policy_dispatch_refused` and names the reason; the
 devices become `blocked` (see above). For every reason except `unwired` the text says to
 change the instruction the policy uses. For `unwired` (the server's capability registry is
 not available) the instruction is not at fault, and the text says to try again later.
+While four-eyes is enforcing, a check that changes a device is refused with `403`
+`check_blocked_four_eyes` (not the `409` above), or answered with a retryable `503` `four_eyes_state_unknown`
+when the four-eyes state cannot be read.
 
 ---
 
@@ -855,4 +870,4 @@ Compliance evaluation pipeline — `PolicyEvaluator` background thread (10s tick
 
 Dispatch approval (G01) — `PolicyEvaluator::dispatch_instruction` is the ONLY place the evaluator reaches `dispatch_fn`, and it applies `authorize_policy_dispatch` (`policy_dispatch.hpp`) before anything is minted or sent, so one refusal covers the check, the fix and the post-fix check from every entry point (the scheduler tick, `evaluate_now`, `remediate` and the verify in `collect_ready`). The seam is deny-only: it refuses a pair that is unclassified, ambiguous, system-reserved, carries any execute gate or is Destructive, one whose plugin or action is not a well formed identifier, and (decided last, so every other reason keeps its precedence) an instruction whose `approval_mode` is anything but exactly `auto`; it never admits a pair on the strength of a caller. The evaluator dispatches as the system caller, so this seam is the only approval enforcement on this surface. An unset `Deps::capability_registry` REFUSES every dispatch (`unwired`): the evaluator fails closed, never open. A refusal sends nothing, mints no `polchk-*` id, and is recorded by `PolicyStore::mark_blocked`, the only writer of `blocked` (`update_agent_status` rejects it), fenced on the claim generation for a refused fix or post-fix check when one exists (a post-fix check dispatched without a claim generation writes unfenced). `tests/test_policy_dispatch_wiring_lexical.py` and its self-test (docs-lint) pin the single dispatch site and the `server.cpp` wiring lexically; they are best effort and cannot see control-flow relocation. The authoring-time dispatch check (the `400` on create and enable) is advisory and the dispatch seam is the control. The behaviour an operator sees is in "Action approval and the `blocked` status" above.
 
-Authorised-pair snapshot (WP06 F4) — every route that stores a fragment (`POST /api/policy-fragments` and pack install) authorises the caller for each instruction through the ONE `authorize_instruction` closure in `server.cpp` (the shared dispatch dry run, for the request's principal) and passes the answers to `PolicyStore::create_fragment`, which has no default for them and refuses a record that does not cover every named instruction. An outage is never a denial: an unreadable store behind the answer is `503` and an `error` audit row. The record is compared at the ONE dispatch seam, after the definition is read and before the gate decides, so a mismatch is counted even when the gate also refuses. `PolicyStore::reapprove_fragment` is the only write to a stored fragment and is compare-and-set on the old record; it stores `approved_by`/`approved_at` and its route writes the `attempted` audit row first and refuses when it cannot. A manual remediation checks the operator against the fix pair and the operator's visible devices after the gate and before the snapshot compare; a refused operator causes no status write, and the claim on the devices is released on every way out (`RemediationClaimGuard`). `tests/test_policy_snapshot_wiring_lexical.py` pins the call sites and the store writers lexically (best effort). Residual: a person demoted or removed after approving keeps their fragments live. `approved_by` and `approved_at` are stored in `policy_store.policy_fragments` and can be read there by SQL; no REST, MCP or dashboard surface shows them. A re-approve by a current holder that changes the pairs replaces the record; one with the same pairs changes nothing, so `approved_by` keeps the earlier approver.
+Authorised-pair snapshot (WP06 F4) — every route that stores a fragment (`POST /api/policy-fragments` and pack install) authorises the caller for each instruction through the ONE `authorize_instruction` closure in `server.cpp` (the shared dispatch dry run, for the request's principal) and passes the answers to `PolicyStore::create_fragment`, which has no default for them and refuses a record that does not cover every named instruction. An outage is never a denial: an unreadable store behind the answer is `503` and an `error` audit row. The record is compared, through the one `compare_snapshot`, at the dispatch seam (after the definition is read and before the gate decides, so a mismatch is counted even when the gate also refuses) and, for a manual remediation while four-eyes is enforcing, in `refuse_fix_for_four_eyes` before any claim; a request reaches only one of the two, so a mismatch is counted once. `PolicyStore::reapprove_fragment` is the only write to a stored fragment and is compare-and-set on the old record; it stores `approved_by`/`approved_at` and its route writes the `attempted` audit row first and refuses when it cannot. A manual remediation checks the operator against the fix pair and the operator's visible devices after the gate and before the snapshot refusal (the compare and its count may come first); a refused operator causes no status write, and the claim on the devices is released on every way out (`RemediationClaimGuard`). `tests/test_policy_snapshot_wiring_lexical.py` pins the call sites and the store writers lexically (best effort). Residual: a person demoted or removed after approving keeps their fragments live. `approved_by` and `approved_at` are stored in `policy_store.policy_fragments` and can be read there by SQL; no REST, MCP or dashboard surface shows them. A re-approve by a current holder that changes the pairs replaces the record; one with the same pairs changes nothing, so `approved_by` keeps the earlier approver.

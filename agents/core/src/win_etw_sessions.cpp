@@ -3,7 +3,7 @@
 
 #include <yuzu/agent/win_etw_sessions.hpp>
 
-#include "win_bounded_run.hpp"
+#include "bounded_run.hpp"
 
 #ifdef _WIN32
 
@@ -29,7 +29,7 @@ namespace yuzu::agent::win {
 namespace {
 
 // Process-wide: one read in flight.
-SingleFlightSlot& g_etw_slot = detail::new_slot();
+SingleFlightSlot& g_etw_slot = bounded_run::new_slot();
 
 #ifdef _WIN32
 
@@ -112,13 +112,13 @@ EtwSessionsRead read_raw() {
 // The driver is instantiated here so every byte the detached thread runs is agent-core text.
 
 EtwSessionsRead read_etw_sessions(std::chrono::milliseconds deadline) {
-    return detail::run_bounded_read<EtwSessionsRead>(g_etw_slot, deadline, "etw_sessions",
+    return bounded_run::run_bounded_read<EtwSessionsRead>(g_etw_slot, deadline, "etw_sessions",
                                                      [] { return read_raw(); });
 }
 
 EtwSessionsRead read_etw_sessions_for_test(std::chrono::milliseconds deadline,
                                            const std::function<EtwSessionsRead()>& reader) {
-    return detail::run_bounded_read<EtwSessionsRead>(g_etw_slot, deadline, "etw_sessions", reader);
+    return bounded_run::run_bounded_read<EtwSessionsRead>(g_etw_slot, deadline, "etw_sessions", reader);
 }
 
 } // namespace yuzu::agent::win

@@ -133,7 +133,7 @@ planning document that is not in this repository; the `met` rows describe the tr
   (`four_eyes_state_unknown`); a failed read is retried every 10 s. Migration v6 adds the database
   guard described below. Full rules: `server/core/src/four_eyes_state.hpp`.
 * The gate (rulings R-1, R-2, D1): `requires_second_person` (`command_capability.hpp`) is every
-  Mutating or Destructive row except the three system-reserved ones, 49 operator-reachable rows.
+  Mutating or Destructive row except the three system-reserved ones, 50 operator-reachable rows.
   While enforcing, `classify_and_authorize_dispatch` refuses them for every caller, system callers
   included (checked before the system early return). The one admission is
   `ApprovalProvenance::StoredContainmentReplay`, stamped only by the quarantine reconciler's
@@ -165,7 +165,7 @@ These are written here so a reader of this ADR is not told more than the build d
   row that cannot be read (the error includes the database error), and so does a failed
   acknowledge-disable. The runbook is `docs/user-manual/four-eyes.md`, "Recovery".
 * **The three system-reserved rows are named gaps.** Ruling D1 says "no exceptions: every Mutating
-  or Destructive row needs a second person". The gate refuses 49 operator-reachable rows and exempts
+  or Destructive row needs a second person". The gate refuses 50 operator-reachable rows and exempts
   `__guard__.push_rules`, `asset_tags.sync` and `__sync__.settings`, which only the server sends.
   The plan (section 2) names the three as exempt gaps: the Guardian rule push is protective
   (refusing it would stop enforcement) and its content is closed by M2; the tag and collection-setting
@@ -178,8 +178,8 @@ These are written here so a reader of this ADR is not told more than the build d
   Mutating or Destructive instruction is refused `second_person_required` at that moment, not only
   at send time.
 * **No read of the state yet.** There is no REST route or MCP tool that reads the four-eyes state.
-  ADR-1005's headless rule asks for one; it is deferred to P2 and noted here as the recorded
-  exception until then.
+  ADR-1005's headless rule asks for one; it was deferred to P2, and P2 did not add it. Owner ruling
+  2026-12-20: the recorded exception continues until P7, to which the read is now deferred.
 * **MCP approved-ticket spend.** In MCP, recalling a tool with an approved one-time ticket spends the
   ticket and then the dispatch is refused while four-eyes is enforcing. That ticket could never have
   succeeded while enforcing, but it is lost for use after four-eyes is turned off. Owner ruling
@@ -691,7 +691,7 @@ keep them green and extend them to the new surface. Test names are the case titl
   that history, followed by a cosmetic edit from a colleague who then submits, is not excluded.
   Per-version author history is out of scope.
 - **Stale-payload ordering** is not closed fleet-wide until PR7 (agent stale-generation rejection).
-- **Mutating-class writes** (for example `filesystem.write_content`, `registry.set_value`),
+- **Mutating-class writes** (for example `files.write_content`, `registry.set_value`),
   `echo.*`, `power_health.set_power_plan`, `printing.clear_queue` and `content_dist` via the
   deployment pipeline (#3686) are not in the mandatory set.
 - **Scheduled execution of mandatory pairs is refused** (intent, PR5), not approved.

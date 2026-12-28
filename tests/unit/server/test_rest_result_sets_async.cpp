@@ -5321,7 +5321,7 @@ TEST_CASE("materialise: a CONSTRAINED answer with no matching row is a failed ag
         R"({"partialWhenConstrained":true,"columns":[{"name":"row_kind","type":"string",)"
         R"("discriminator":true},{"name":"path","type":"string"},)"
         R"({"name":"entry_type","type":"string"}]})",
-        "filesystem");
+        "files");
     PendingSet pending;
     pending.id = "rs-sd";
     pending.source_execution_id = "exec-sd";

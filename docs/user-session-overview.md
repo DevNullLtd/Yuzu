@@ -264,11 +264,12 @@ programs and not with the shipped helper. The Linux figures come from containers
   duplicate-command store never holds an answer. The live output feed carries nothing for these
   frames. Answers and account names are never logged above debug level, and never appear in metrics,
   the heartbeat or the daily sync.
-- **The delivery trail** records, for each person, when the form was shown, shown again, and closed
+- **The delivery trail** records, for each person, when the form was requested, requested again, and closed
   and why (`answered`, `suppressed`, `declined`, `cancelled`, `retry`, `disconnect`, `window_end`).
-  It is written before a form is shown, so support can tell "never shown" from "shown and ignored".
-  A person's trail keeps at most 16 entries; past that the second entry is folded into a count, so
-  the first time a form was shown is always kept.
+  It is written before a helper is acquired, so a request that never reached a helper still leaves an
+  entry. An entry records intent: it does not prove that a request was sent or a form drawn. A person's
+  trail keeps at most 16 entries; past that the
+  second entry is folded into a count, so the first time a form was requested is always kept.
 - **Limits.** At most 16 surveys open at once, 500 kept and 32 MiB of records in all. A survey that
   does not fit is **refused with the limit named**. Nothing unread is ever deleted to make room.
 - **An answer the store has not taken.** The form closes when the person submits; the agent writes
@@ -400,7 +401,7 @@ Who may do what through Yuzu:
 | Helper program and how it starts | Built; the installer registers a scheduled task | Built; the package installs the helper and a LaunchAgent | Built; the `.deb` and `.rpm` packages install the helper and two systemd user units |
 | `notify` | Through the helper (balloon) | Through the helper (a transient panel) | Through the helper (`notify-send` in the person's session) |
 | `message_box`, `input`, `survey` (ask now) | Through the helper, native form | Through the helper, native AppKit panel | Through the helper (`zenity` in the person's session) |
-| Answer-later survey, `survey_result`, `survey_cancel` | Built | Built; a person who signs in later is reached within five minutes | Not built: `answer_window_minutes` is refused and the other two answer `status\|error\|answer-later surveys are not available on this OS` |
+| Answer-later survey, `survey_result`, `survey_cancel` | Built | Built; a person who signs in later is reached when the console user changes, and the five-minute relist is the backstop | Not built: `answer_window_minutes` is refused and the other two answer `status\|error\|answer-later surveys are not available on this OS` |
 | `set_dnd` | Works | Works | Works |
 
 - **Built on Windows:** the bridge and its helper, the native forms, answer-later surveys, result
@@ -414,8 +415,10 @@ Who may do what through Yuzu:
   to their own session; a call that names nobody, and every survey, ask the console person only.
   The agent only accepts a helper signed with Yuzu's release identity: a build made without that
   identity refuses every helper, so the four actions answer `status|not_reachable` on macOS until the
-  release carries it (`macos:peer_identity_unset`). The macOS package that ships as the bundle lane
-  has no helper, so the release ships the loose-lane package.
+  release carries it (`macos:peer_identity_unset`). Both macOS package lanes install the helper. The bundle
+  lane's copy is signed with a development identity, so it meets the requirement of an agent built with the
+  development peer identity only; an agent built with a Team ID refuses it and the four actions answer
+  `status|not_reachable`. The release ships the loose-lane package.
 - **Not checked on a real Mac by the author of this change:** fast user switching, two sessions of
   one user, a second user's helper, the keyboard and VoiceOver rows, and the signing and notarization
   of a release (measured on one Mac with stand-in programs, and by unit tests).
@@ -433,9 +436,10 @@ Who may do what through Yuzu:
   three read-only actions that report what is set for the signed-in person: `network_config.proxy`,
   `network_config.mapped_drives` and `printing.printer_connections`. Their rows name the person (`user|`).
   On a device where nobody is signed in they answer `status|not_reachable`. Other plugins are not built. ADR-3003 names the
-  macOS Wi-Fi scan and macOS location as possible users. The foreground-application usage plugin
-  needs a helper that stays running, which this on-demand design does not give, and needs its own
-  decision (#2744).
+  macOS Wi-Fi scan and macOS location as possible users. `app_usage` collects per-user foreground
+  time on Windows through a standing collector: the agent runs it in every signed-in session, one
+  slice of at most five minutes at a time, but only after an operator switches it on for one device
+  (`foreground_switch`); it is off otherwise (ADR-3020, section 6.1 of the guide).
 - **Windows needs two things the installer puts there:** the task and `yuzu-session-helper.exe`. Agent
   self-update replaces only `yuzu-agent.exe` and places neither, so an agent must run the runtime and
   plugins of its own release's installer or archive (#8934).
@@ -512,7 +516,7 @@ Known gaps, each tracked:
 | Issue | Gap |
 |---|---|
 | #8934 | Agent self-update places neither the task nor the helper; a Windows agent whose files come only from self-update answers `status\|not_reachable`. The same holds for the macOS helper and its LaunchAgent. |
-| #8935 | A standing collector (one that watches continuously) needs an operator enable and disable and kept agent state. Not built. |
+| #8935 | A standing collector (one that watches continuously) has its agent half: the switch, the slices and the kept day records, used by `app_usage`. The server half is not built: the plugin kill switch does not stop a device that is already switched on. |
 | #8936 | `interaction` results sit entirely behind the global `Forensics:Read`; there is no per-action or per-group read. |
 | #8937 | Forms ignore presentation mode, screen sharing and quiet hours. Only Do Not Disturb holds one back. |
 | #8938 | Titles, messages, questions and choices still pass through a command-line cleaner, so quotes and most other punctuation, and as the code stands any text that is not plain English letters, appear as underscores. |

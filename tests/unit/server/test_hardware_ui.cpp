@@ -34,6 +34,7 @@
 #include "device_estate_render.hpp"
 #include "device_routes.hpp" // device_column_label
 #include "hardware_routes.hpp"
+#include "../test_getenv.hpp"
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -729,13 +730,13 @@ TEST_CASE("hardware action result: deeply nested agent JSON is rendered as text,
     v.phase = HwActionResultView::Phase::Rendered;
     v.output = std::string(200000, '[') + std::string(200000, ']');
     std::string html;
-    REQUIRE_NOTHROW(html = render_hardware_action_result("filesystem", "list_dir", v));
+    REQUIRE_NOTHROW(html = render_hardware_action_result("files", "list_dir", v));
     CHECK(html.find("<pre>") != std::string::npos);
     CHECK(html.find("<table>") == std::string::npos);
 
     // Shallow JSON still gets the table / pretty-print path.
     v.output = R"([{"a":"1","b":[1,2]}])";
-    CHECK(render_hardware_action_result("filesystem", "list_dir", v).find("<table>") !=
+    CHECK(render_hardware_action_result("files", "list_dir", v).find("<table>") !=
           std::string::npos);
 }
 
@@ -747,7 +748,7 @@ TEST_CASE("hardware action result: depth guard boundary at 31/32/33 (F7)", "[har
         v.phase = HwActionResultView::Phase::Rendered;
         v.output = std::string(static_cast<std::size_t>(depth), '[') +
                    std::string(static_cast<std::size_t>(depth), ']');
-        return render_hardware_action_result("filesystem", "list_dir", v);
+        return render_hardware_action_result("files", "list_dir", v);
     };
     const std::string span = "<span class=\"hw-line\">";
     CHECK(render(31).find(span) == std::string::npos);
@@ -851,7 +852,7 @@ std::filesystem::path hardware_golden_dir() {
 
 void check_golden(const std::string& cell, const std::string& actual) {
     const auto path = hardware_golden_dir() / (cell + ".html");
-    if (std::getenv("YUZU_UPDATE_GOLDEN") != nullptr) {
+    if (yuzu::test::get_env("YUZU_UPDATE_GOLDEN") != nullptr) {
         std::error_code ec;
         std::filesystem::create_directories(hardware_golden_dir(), ec);
         std::ofstream out(path, std::ios::binary | std::ios::trunc);

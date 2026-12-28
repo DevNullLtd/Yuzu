@@ -256,6 +256,14 @@ event and leave an orphan `agent_exec_status` row that the executions drawer /
   `query_by_execution`; there is no `ExecutionTracker` row, and `FileSearchJobStore` is the job's
   completion authority, deliberately outside this ladder.
 
+**`gwg-` is reserved and is not on that list.** It is the command-id prefix of the two fixed
+commands the Erlang gateway sends its own agents (`__guard__` `hold` and `replay`), minted only by
+`yuzu_gw_guardian_signal:new_id/0`. It is gateway-minted, never server-minted: the gateway's session
+looks its own pending commands up first, and a reply that matches none and carries the prefix is
+read by the gateway as the answer to a signal and never reaches the server. So no server code sees
+a gateway-minted id and none may mint one. A server-side prefix must not start with `gwg-`: a server
+command id that did would still complete (the pending lookup comes first), but the prefix is reserved.
+
 All ids are **server-minted, never caller-supplied** into `notify_exec_tracker`,
 and their namespaces are disjoint from real tracker ids (32-hex, no prefix), so a
 caller cannot collide a real execution into the skip. **Any new correlation-id
@@ -366,7 +374,7 @@ notice, and
 `yuzu_server_forensics_tier_withheld_total{reason}` counts it (see `docs/observability-conventions.md`).
 The plugin set comes from the capability catalogue
 (`forensics_plugin_set.hpp`: every plugin with a row on the `Forensics` securable, plus every plugin whose row carries the
-stored-row flag, today `file_search`, `interaction` and `certificates`), never a hand-kept list, and boot refuses an empty set; it also carries the
+stored-row flag, today `interaction` and `certificates`), never a hand-kept list, and boot refuses an empty set; it also carries the
 `~unverified` provenance sentinel (below). Only a global `Forensics:Read` admits a row: there is no scoped
 (management-group) read tier on the stored-response reads, and a hand-authored scoped grant reads nothing from
 them (the per-device application-usage read is a separate data set with its own scoped gate). Only `plugin` is
@@ -377,19 +385,16 @@ out through `unrestricted_internal_consumer()` are frozen by
 dispatched itself from a fixed non-Forensics plugin (the pre-flight check collation, the quarantine
 containment poll, the `echo.fleet_snapshot` topology poll and the deployment collect), none of which returns raw rows
 to an operator. The server-side consumers apply the tier
-through a real filter: the policy evaluator refuses a gated Forensics check at dispatch (every action of seven of these
-plugins has an execute gate, and so do `certificates.scan`, `walk` and `delete`; the policy shows `blocked`) and reads the stored answer of an ungated one (the `certificates` actions `list`, `details`, `discover` and `protocols`, and `interaction.survey_result`) through `ResponseTierFilter::policy_verdict_read`, which admits the Forensics plugins to the evaluator for the check phase only, because it reduces each row to a verdict and stores the fixed token `{"reason":"restricted_answer"}` in `policy_status.check_result`; that factory has one production call site, frozen by `tests/test_response_store_read_tripwire.py` (CHECK 2c), and the read of a fix's own answer excludes the tier; the post-fix check is read as a check. The result-set materializer excludes the tier outright (and the result-set producers refuse
+through a real filter: the policy evaluator refuses a gated Forensics check at dispatch (every action of six of these
+plugins has an execute gate, and so do `certificates.scan`, `walk` and `delete` and `imprint.configure` and `find`; the policy shows `blocked`) and reads the stored answer of an ungated one (the `certificates` actions `list`, `details`, `discover` and `protocols`, `imprint.status` and `interaction.survey_result`) through `ResponseTierFilter::policy_verdict_read`, which admits the Forensics plugins to the evaluator for the check phase only, because it reduces each row to a verdict and stores the fixed token `{"reason":"restricted_answer"}` in `policy_status.check_result`; that factory has one production call site, frozen by `tests/test_response_store_read_tripwire.py` (CHECK 2c), and the read of a fix's own answer excludes the tier; the post-fix check is read as a check. The result-set materializer excludes the tier outright (and the result-set producers refuse
 such a command as a source), and bundle collation applies the caller's own decision
 (approval to dispatch a step does not imply reading its output; a step the caller may not read stays
 `pending` with an empty output; a collation that serves a Forensics-tier step's output writes the
 `response.forensics.read` row with `surface=bundle`, REST fail-closed and MCP `audit_persisted:false`).
-The file search job tick, which has no request, resolves the job creator's authority with
-`resolve_forensics_visible_stored`, reads each `file_search` slice's rows through
-`ResponseTierFilter::exclude` with that answer, and copies the match rows to
+The file search job tick reads each `files.search` slice's rows as a fixed-plugin poll and copies the match rows to
 `file_search_job_store.job_match`. Its one reader is `FileSearchJobRunner::results`, served by
-`GET /api/v1/file-search/jobs/{id}/results` and the MCP tool `get_file_search_job_results`, which
-serves a page only to a global `Forensics:Read` grant and writes one `response.forensics.read` row
-(`surface=rest` or `surface=mcp`) for it.
+`GET /api/v1/file-search/jobs/{id}/results` and the MCP tool `get_file_search_job_results`, which ask for
+`Response:Read`, read the rows of the devices that grant covers and write one `file_search_job.results` row.
 `tests/test_forensics_tier_wiring_lexical.py` pins that `server.cpp`
 wires the plugin set and the resolver into each of these.
 
@@ -878,7 +883,8 @@ It covers the three held-open execution streams: `GET /api/v1/events`, the dashb
 as the same principal with the same fleet-read scope. Any difference closes it. The check is the
 existing `require_fleet_read` gate run unchanged, so a future change to what that gate admits changes
 what keeps a stream open; nothing here copies its logic. The owning account of a human API token is
-not checked, because a fresh request with that token is not checked against it either.
+not checked, because a fresh request with that token is not checked against it either. The exception
+is a service-scoped token: the gate requires its creating account to be active.
 
 **One credential per attach.** A request can carry a session cookie and an API token at once, and the
 server takes the first that still works. A stream uses one of them: the session its fleet-read gate
@@ -918,8 +924,8 @@ wire, in the audit row and on the counter. The event name of the final frame fol
 
 | Reason | Cause |
 |---|---|
-| `credential_revoked` | The token is revoked, expired or rebound; the cookie session is signed out, wiped, past its absolute expiry or past its idle window; the account was deactivated or deleted; an engine principal was disabled or deleted. |
-| `authority_changed` | The gate's answer or its scope differs from the one the stream attached with: a grant removed, a group membership change, an agent retagged out of a service scope, JIT elevation lapsed or revoked, RBAC enforcement switched in a way that changes the gate's answer (a caller whose answer stays the same stays connected), or the scope **grew**. Growth closes too, so the reconnect replays under the new scope rather than a stream mixing two. The scope of a confined caller is a set of agent ids, so ordinary fleet activity that changes it (enrolment, removal, retag, a dynamic group refresh) closes the stream the same way. An invariant violation, or a gate answer the watch cannot interpret, also closes as `authority_changed` (`cause=invariant`). |
+| `credential_revoked` | The token is revoked, expired or rebound; the cookie session is signed out, wiped, past its absolute expiry or past its idle window; the account was deactivated or deleted; an engine principal was disabled or deleted. A service-scoped token whose creating account is deactivated or deleted through SCIM or the dashboard has its tokens revoked, so it closes here; if the account is inactive while the token is still live it closes as `authority_changed`. |
+| `authority_changed` | The gate's answer or its scope differs from the one the stream attached with: a service-scoped token's creating account inactive while the token is still live (`cause=forbidden`), a grant removed, a group membership change, an agent retagged out of a service scope, JIT elevation lapsed or revoked, RBAC enforcement switched in a way that changes the gate's answer (a caller whose answer stays the same stays connected), or the scope **grew**. Growth closes too, so the reconnect replays under the new scope rather than a stream mixing two. The scope of a confined caller is a set of agent ids, so ordinary fleet activity that changes it (enrolment, removal, retag, a dynamic group refresh) closes the stream the same way. An invariant violation, or a gate answer the watch cannot interpret, also closes as `authority_changed` (`cause=invariant`). |
 | `auth_unavailable` | A recheck could not be completed for longer than the outage grace: a store could not answer, or the stale RBAC view above. A failed re-read of an idle-looking cookie session counts here, not as a revocation. During the grace the stream keeps its attach-time scope and never widens. Nothing was found wrong with the caller, so the final frame is `stream-renew`. |
 | `lifetime_expired` | The stream reached the maximum lifetime. Nothing about the caller changed, so the final frame is `stream-renew`. |
 
@@ -1091,7 +1097,7 @@ The counter is `yuzu_server_sse_stream_closes_total{surface,reason}`: `surface` 
 `dashboard_exec` or `legacy_events`, and `reason` is the four wire reasons plus `client_disconnect`, which
 exists on the counter only (never on the wire, never audited). It counts each close the server decides,
 before the frame is written, and each client departure that a failed write notices; a departure that is
-not noticed, and a stream ended by server shutdown, are not counted. No alert rule ships for it. The
+not noticed, and a stream ended by server shutdown, are not counted. Only `reason="auth_unavailable"` has an alert, `YuzuSseStreamAuthUnavailable` (any increase within 10 minutes, held for 5); the other reasons have none. The
 design of the row suppression and of the session injection behind it is recorded in
 `docs/security-reviews/sse-stream-revalidation-injection-2026-12.md`.
 

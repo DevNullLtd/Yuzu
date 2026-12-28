@@ -1,6 +1,6 @@
 // certificates_governor.hpp -- what the certificates actions share about running at all: whether a call is admitted,
 // before any plan is built and before any read is made. Pure: STL only; the slot's answer and the device-load check are
-// handed in, so no OS call, clock or file lives here (the heartbeat counters' one lock aside) and every OS runs the same
+// handed in, so no OS call, clock or file lives here (the heartbeat counters' locks aside) and every OS runs the same
 // cases.
 //
 // ONE ADMISSION RULE, for `discover`, `scan`, `walk` and `protocols` alike: the action's family slot first (agent-core's
@@ -12,15 +12,20 @@
 // slowed or ended a slice. Every line is `certificates: <action> <token>` (or the load text below): the action is one of
 // the four action names and the token is the trailer's status and reason, both closed vocabularies. A path, a cursor, a
 // row, a certificate name or an exception's text is never an argument, and a token that is not plain lower-case words is
-// logged as `unlisted`, so a caller cannot put one in.
+// logged as `unlisted`, so a caller cannot put one in. A refusal is ONE line: a call the slot refused logs its
+// `busy|action_in_progress` answer (with the holder's age), and a call the load check refused logs the load line, which
+// names the answer and the signals, so its `busy|device_busy` answer writes no second line. A load reading that did not
+// finish is a refusal too (LoadWatch): the device's load is unknown, not clear, and the line says the reading did not finish.
 //
 // EIGHT HEARTBEAT COUNTERS, one per kind of answer: the totals since the plugin was loaded, published into the plugin's
 // own KV namespace under `heartbeat.<key>` (docs/observability-conventions.md, "Plugin heartbeat-tag bridge") when a
 // total changes; a write the host refuses is made again with the next count. A key is absent until its event happens.
 // A count is a number: no path, cursor, row text or reason string.
-// `ok` and `gapped` are judged per slice: by the gaps that slice's own rows name, not by the trailer's `coverage`, which
-// also carries the gaps of prior slices. A continuation answered `busy` with the cause of a plan read that did not
-// answer (certificates_discover.hpp, Source::unanswered) is counted only when that cause is `call_in_progress`.
+// `ok` and `gapped` are judged per slice (SliceResult::whole): by the gaps that slice's own rows name, not by the
+// trailer's `coverage`, which also carries the gaps of prior slices, and a slice a read of which did not answer is
+// `gapped` and writes one `unanswered|<cause>` line (log_unanswered). A continuation answered `busy` with the cause of a plan read that did not
+// answer (certificates_discover.hpp, Source::unanswered) names that read's cause (`deadline_exceeded`, `call_in_progress`
+// or `abandoned_call_pending`), which is a coverage reason and never an admission's: no counter holds it.
 #pragma once
 
 #include <file_search_load.hpp>
@@ -31,6 +36,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -43,8 +49,9 @@
 namespace yuzu::certificates_governor {
 
 /// The `busy` reasons of an admission, a closed pair: another action of the family holds the slot, or the device reads busy.
+/// Neither is a coverage reason: `call_in_progress` (a bounded read was already running) names a read's cause.
 namespace busy {
-inline constexpr std::string_view kCallInProgress = "call_in_progress";
+inline constexpr std::string_view kActionInProgress = "action_in_progress";
 inline constexpr std::string_view kDevice = "device_busy";
 } // namespace busy
 
@@ -99,11 +106,42 @@ private:
 /// the load is never checked. Returns the `busy` reason, or empty when the call runs.
 [[nodiscard]] inline std::string_view admit(bool slot_admitted, const std::function<bool()>& device_busy) {
     if (!slot_admitted)
-        return busy::kCallInProgress;
+        return busy::kActionInProgress;
     if (device_busy && device_busy())
         return busy::kDevice;
     return {};
 }
+
+/// The load readings of one admission check, and whether the last of them finished. The agent reads the device load
+/// through a bounded call; one that did not complete (its slot is held, or its worker did not return) is a reading with
+/// nothing readable, which the tracker judges as every signal unchecked and so as not busy. A device whose load could not
+/// be read is not known to be clear: a check whose last reading did not finish refuses the call (`refuses`). Declare it
+/// before the tracker that holds its `reader()`; it is neither copied nor moved.
+class LoadWatch {
+public:
+    /// One reading; empty when the bounded call did not complete.
+    using Read = std::function<std::optional<yuzu::shared::DeviceLoadReading>()>;
+
+    explicit LoadWatch(Read read) : read_(std::move(read)) {}
+    LoadWatch(const LoadWatch&) = delete;
+    LoadWatch& operator=(const LoadWatch&) = delete;
+
+    /// The reader the tracker takes: every reading it makes updates `unfinished`.
+    [[nodiscard]] yuzu::shared::file_search::LoadReader reader() {
+        return [this]() -> yuzu::shared::DeviceLoadReading {
+            auto reading = read_();
+            unfinished_ = !reading.has_value();
+            return reading ? *reading : yuzu::shared::DeviceLoadReading{};
+        };
+    }
+
+    /// True when the last reading did not finish.
+    [[nodiscard]] bool unfinished() const noexcept { return unfinished_; }
+
+private:
+    Read read_;
+    bool unfinished_{false};
+};
 
 namespace detail {
 
@@ -147,18 +185,34 @@ inline void log_event(std::string_view action, std::string_view token,
     }
 }
 
-/// The line for a call's answer: the trailer's status, then its reason when it has one. A `busy|call_in_progress` line
-/// carries `held`, the age of the holder's slot, when the call read one.
+/// The line for a call's answer: the trailer's status, then its reason when it has one. A `busy|action_in_progress` line
+/// carries `held`, the age of the holder's slot, when the call read one. A `busy|device_busy` answer writes nothing: its
+/// one line is the load line (log_load) the refusal wrote, which names the answer and the signals.
 inline void log_answer(std::string_view action, std::string_view status, std::string_view reason,
                        std::optional<std::chrono::milliseconds> held = std::nullopt) noexcept {
     try {
+        if (status == "busy" && reason == busy::kDevice)
+            return;
         std::string token(status);
         if (!reason.empty() && reason != "-") {
             token += '|';
             token += reason;
         }
-        const bool refused_by_slot = status == "busy" && reason == busy::kCallInProgress;
+        const bool refused_by_slot = status == "busy" && reason == busy::kActionInProgress;
         log_event(action, token, refused_by_slot ? held : std::nullopt);
+    } catch (...) { // NOLINT(bugprone-empty-catch)
+    }
+}
+
+/// The line for a slice a read of which did not answer: `unanswered|<cause>`, the cause one of the bounded-call tokens
+/// (`deadline_exceeded`, `call_in_progress`, `abandoned_call_pending`). It is how a content reader that holds its slot, or
+/// a mount that does not answer, shows in the log, since the next slice's coverage row is the only other place the cause is
+/// named. One line per slice.
+inline void log_unanswered(std::string_view action, std::string_view cause) noexcept {
+    try {
+        std::string token = "unanswered|";
+        token += cause;
+        log_event(action, token);
     } catch (...) { // NOLINT(bugprone-empty-catch)
     }
 }
@@ -175,6 +229,22 @@ inline void log_load(std::string_view action, const yuzu::shared::file_search::L
             spdlog::info("certificates: {} device busy, {}", action, text);
     } catch (...) { // NOLINT(bugprone-empty-catch)
     }
+}
+
+/// The load check's verdict for one admission: `busy` is the tracker's answer, `watch` says whether the reading it judged
+/// finished. A reading that did not finish refuses the call and writes the refusal's one line, in the form of the load
+/// line (log_load); a busy device's line is the caller's (log_load).
+[[nodiscard]] inline bool refused_by_load(std::string_view action, bool busy, const LoadWatch& watch) noexcept {
+    const bool refused = busy || watch.unfinished();
+    if (refused && !busy) {
+        try {
+            if (!detail::is_log_token(action))
+                action = "unlisted";
+            spdlog::info("certificates: {} device busy, load reading unfinished, answered busy", action);
+        } catch (...) { // NOLINT(bugprone-empty-catch)
+        }
+    }
+    return refused;
 }
 
 /// What a governed call ended as, one counter each. A call is counted once: an answer is one of the first seven, and the
@@ -204,7 +274,7 @@ inline constexpr std::array<const char*, kOutcomeCount> kHeartbeatKeys = {
     if (status == "ok")
         return complete ? Outcome::ok : Outcome::gapped;
     if (status == "busy") {
-        if (reason == busy::kCallInProgress)
+        if (reason == busy::kActionInProgress)
             return Outcome::busy_slot;
         if (reason == busy::kDevice)
             return Outcome::busy_device;
@@ -221,7 +291,15 @@ inline constexpr std::array<const char*, kOutcomeCount> kHeartbeatKeys = {
 /// deletes every key, so a key this process never counts is absent and not the last process's value; `count` publishes
 /// every total that differs from its last published value, so a write the host refused goes out with the next count;
 /// `unbind` (`shutdown`) ends publication. The publish (true: stored) and delete steps are handed in, so a test feeds a
-/// fake context and the plugin feeds the host's storage calls. Thread-safe: actions run on pool threads.
+/// fake context and the plugin feeds the host's storage calls.
+///
+/// Thread-safe: actions run on pool threads, and a call that holds a family slot counts its own answer. A count adds to
+/// its total under the lock and writes nothing under it: the thread that finds no publisher takes the role and writes the
+/// keys whose total differs from the published one, in key order (the order of `kHeartbeatKeys`), with no lock held; a
+/// count made meanwhile finds the role taken and returns, and the publisher reads the totals again before it gives the
+/// role up, so that count is written by the pass that is running. A host write that blocks therefore holds back the
+/// publishing thread alone, not the other counts. `bind` and `unbind` wait for a write in flight, so none reaches the
+/// host after `unbind` returns.
 class Heartbeat {
 public:
     using SetFn = std::function<bool(const char* key, const std::string& value)>;
@@ -229,7 +307,8 @@ public:
 
     void bind(SetFn set, const DeleteFn& remove) noexcept {
         try {
-            const std::lock_guard<std::mutex> lock(mutex_);
+            std::unique_lock<std::mutex> lock(mutex_);
+            idle_.wait(lock, [this] { return !publishing_; });
             totals_.fill(0);
             published_.fill(0);
             set_ = std::move(set);
@@ -242,7 +321,8 @@ public:
 
     void unbind() noexcept {
         try {
-            const std::lock_guard<std::mutex> lock(mutex_);
+            std::unique_lock<std::mutex> lock(mutex_);
+            idle_.wait(lock, [this] { return !publishing_; });
             set_ = nullptr;
         } catch (...) { // NOLINT(bugprone-empty-catch)
         }
@@ -250,11 +330,14 @@ public:
 
     void count(Outcome outcome) noexcept {
         try {
-            const std::lock_guard<std::mutex> lock(mutex_);
-            ++totals_[static_cast<std::size_t>(outcome)];
-            for (std::size_t i = 0; set_ && i < kOutcomeCount; ++i)
-                if (totals_[i] != published_[i] && set_(kHeartbeatKeys[i], std::to_string(totals_[i])))
-                    published_[i] = totals_[i];
+            {
+                const std::lock_guard<std::mutex> lock(mutex_);
+                ++totals_[static_cast<std::size_t>(outcome)];
+                if (publishing_)
+                    return; // the publisher reads the totals again before it gives the role up
+                publishing_ = true;
+            }
+            publish();
         } catch (...) { // NOLINT(bugprone-empty-catch)
         }
     }
@@ -271,7 +354,41 @@ public:
     }
 
 private:
+    /// Called by the thread that took the publisher role (`publishing_` is true). Gives the role up, and wakes `bind` and
+    /// `unbind`, whatever ends the loop.
+    void publish() noexcept {
+        const auto give_up = [this] {
+            const std::lock_guard<std::mutex> lock(mutex_);
+            publishing_ = false;
+            idle_.notify_all();
+        };
+        try {
+            for (;;) {
+                std::array<std::uint64_t, kOutcomeCount> totals;
+                SetFn set;
+                {
+                    const std::lock_guard<std::mutex> lock(mutex_);
+                    totals = totals_;
+                    set = set_;
+                }
+                for (std::size_t i = 0; set && i < kOutcomeCount; ++i)
+                    if (totals[i] != published_[i] && set(kHeartbeatKeys[i], std::to_string(totals[i])))
+                        published_[i] = totals[i];
+                const std::lock_guard<std::mutex> lock(mutex_);
+                if (!set || totals_ == totals) { // nothing was counted while the keys were written
+                    publishing_ = false;
+                    idle_.notify_all();
+                    return;
+                }
+            }
+        } catch (...) { // NOLINT(bugprone-empty-catch): a counter that cannot be published goes out with the next count
+            give_up();
+        }
+    }
+
     mutable std::mutex mutex_;
+    std::condition_variable idle_; ///< `publishing_` turned false
+    bool publishing_{false};       ///< a thread holds the publisher role; `published_` is its alone
     std::array<std::uint64_t, kOutcomeCount> totals_{};
     std::array<std::uint64_t, kOutcomeCount> published_{};
     SetFn set_;

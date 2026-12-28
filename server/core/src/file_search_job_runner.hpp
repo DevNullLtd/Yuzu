@@ -52,8 +52,7 @@
 /// Authority, asked again on every tick (once per creator, however many of its jobs are active,
 /// except the approval cover, which is asked of each job that holds one, and the read that
 /// confirms a refused slice, which is asked for each refused job). Every answer is three-state:
-///   - stored rows are read only while the job's creator holds global
-///     Forensics:Read, and the job runs only while its creator is an
+///   - the job runs only while its creator is an
 ///     administrator or, for a job created under an approval, while that approval still covers it
 ///     (`Deps::approval_covers`, asked at every turn for the subject recomputed from the stored
 ///     row; it ends 24 hours after the ticket's first use, or with the approval's own lifetime,
@@ -104,7 +103,6 @@ namespace yuzu::server {
 class ApprovalManager; // approval_manager.hpp
 class ResponseStore;
 struct AuditEvent; // audit_store.hpp
-enum class ForensicsSurface : std::uint8_t; // forensics_read_audit.hpp
 
 /// One stored response row of a slice: the only three columns that are copied.
 struct SliceChunk {
@@ -162,13 +160,12 @@ struct ResultsRequest {
                                       std::size_t page_bytes = file_search_job::kResultsPageBytes);
 
 /// The production read of one slice's stored answer, newest page first, through
-/// the Forensics tier: `visible` is what the visibility resolver answered for the
-/// job's creator. An unwired plugin set reads no row. nullopt = a page could not
+/// the fixed-plugin poll filter: the job reads the answers of commands it sent
+/// itself. An unwired plugin set reads no row. nullopt = a page could not
 /// be read. The bounds are parameters for tests.
 [[nodiscard]] std::optional<ChunkRead>
 read_slice_chunks(const ResponseStore& store, const ForensicsPluginSet* plugins,
                   const std::string& execution_id, const std::string& agent_id,
-                  const authz::VisibleSet& visible,
                   std::size_t max_chunks = file_search_job::kMaxAnswerChunks,
                   std::size_t max_bytes = file_search_job::kMaxAnswerBytes);
 
@@ -229,15 +226,13 @@ public:
             const std::unordered_map<std::string, std::string>& parameters,
             const std::string& execution_id, const DispatchCaller& caller)>
             dispatch;
-        std::function<ForensicsVisibility(const std::string& username)> forensics_for;
         /// The creator's CURRENT administrator role, asked by `create` and by every tick. true = an
         /// administrator; false = definitely not (no such account, or another role); unexpected =
         /// the auth store could not answer (`create` answers `unavailable`, a tick holds the job).
         std::function<std::expected<bool, std::string>(const std::string& username)> admin_for;
         /// nullopt = the response store could not be read.
         std::function<std::optional<ChunkRead>(const std::string& execution_id,
-                                               const std::string& agent_id,
-                                               const authz::VisibleSet& visible)>
+                                               const std::string& agent_id)>
             read_chunks;
         /// Epoch milliseconds. Unset = the system clock.
         std::function<std::int64_t()> now_ms;
@@ -267,8 +262,8 @@ public:
         /// and `cancel` answer `unavailable` as their first statement and a tick does nothing. The
         /// rows are the runner's, so every surface that reaches it inherits them:
         /// `file_search_job.create` and `file_search_job.cancel` (requested, denied, failure),
-        /// `file_search_job.end` (principal system), and the tick's `response.forensics.read` with
-        /// surface `job`. A `requested` row is written before its effect and fails closed (no row,
+        /// `file_search_job.end` (principal system). A `requested` row is written before its effect
+        /// and fails closed (no row,
         /// no effect); every other row is best effort or set-and-proceed, and a sink that cannot
         /// persist one counts it.
         std::function<bool(const AuditEvent&)> audit;
@@ -280,7 +275,7 @@ public:
         std::function<std::expected<bool, std::string>(
             const std::string& approval_id, const std::string& creator, const std::string& subject)>
             approval_covers;
-        /// May the stored creator send the slice's own pair (`file_search.search`, which the
+        /// May the stored creator send the slice's own pair (`files.search`, which the
         /// dispatch chokepoint gates on `FileRetrieval:Read`) with this job's `root`, `pattern` and
         /// `kinds`? The shape of `ScheduleRunner::ArmingCheckFn`, bound to the same
         /// `schedule_arming` the schedule runner and the command outbox ask. true = yes; false =
@@ -314,14 +309,14 @@ public:
 
     /// The job id, or a refusal token: `invalid_root`, `invalid_pattern`, `invalid_kinds`,
     /// `invalid_targets` (an id that cannot be written to an audit row), `empty_targets`,
-    /// `forensics_read_required`, `file_retrieval_read_required`, `confirmation_required`,
+    /// `file_retrieval_read_required`, `confirmation_required`,
     /// `creator_not_administrator`, `approval_refused`, `unavailable` or `audit_unavailable`. The
     /// last two are the retryable ones, faults of the server and not of the request: `unavailable`
-    /// is Forensics, dispatch-permission, administrator or approval authority that could not be
+    /// is dispatch-permission, administrator or approval authority that could not be
     /// determined, an audit sink that is not wired, a store that is not open or no random id;
     /// `audit_unavailable` is a `requested` row that did not persist. A refusal stores nothing and
     /// dispatches nothing. The shape of the request is judged first and asks no authority. The
-    /// checks run in this order: shape, targets, entitlement (Forensics), dispatch permission
+    /// checks run in this order: shape, targets, dispatch permission
     /// (`Deps::arming_check`: `FileRetrieval:Read`, else `file_retrieval_read_required`),
     /// confirmation, administrator, store; each refusal asks nothing after it.
     /// `confirm` is the caller's explicit choice and is never inferred. `create` asks the same
@@ -329,8 +324,7 @@ public:
     /// job of a creator who stops being one.
     ///
     /// Audit. Every refusal that `create` decides for a reason that is the caller's (the shape,
-    /// the targets, no Forensics grant, no dispatch permission, no confirmation, not an
-    /// administrator) writes ONE
+    /// the targets, no dispatch permission, no confirmation, not an administrator) writes ONE
     /// `file_search_job.create` row with result `denied`, `reason=<token>` and no job id, best
     /// effort: a row that does not persist changes nothing and the caller gets the same token.
     /// `unavailable` and `audit_unavailable` are faults of the server and write no row. A request
@@ -355,10 +349,10 @@ public:
            const Origin& origin = {});
 
     /// Everything `create` decides before it asks for an administrator or an approval, in the same
-    /// order and with the same tokens: the shape of the request, the targets, the Forensics
-    /// entitlement, the dispatch permission, the confirmation and the digest. The answer is the approval subject of the
-    /// request (`file_search_job::approval_subject`), or the refusal token `create` would answer. It
-    /// asks no administrator or approval authority, stores nothing and writes no audit row. A
+    /// order and with the same tokens: the shape of the request, the targets, the dispatch
+    /// permission, the confirmation and the digest. The answer is the approval subject of the
+    /// request (`file_search_job::approval_subject`), or the refusal token `create` would answer.
+    /// It asks no administrator or approval authority, stores nothing and writes no audit row. A
     /// surface that mints or spends a ticket asks it first, so the subject it names is the one
     /// `create` spells and a request `create` would refuse for a reason of its own uses no ticket.
     [[nodiscard]] std::expected<std::string, std::string>
@@ -409,15 +403,11 @@ public:
     [[nodiscard]] std::expected<FileSearchJobStore::JobView, std::string>
     view(const std::string& job_id, const std::string& actor) const;
 
-    /// One page of a job's stored match rows, read as `reader`, the caller's Forensics visibility
-    /// for THIS request (`ForensicsVisibilityFn`: the server's one resolver), and as `actor`, who
-    /// may read a job it created, and an administrator any job. This is the ONE reader of
-    /// `job_match`; the REST route and the MCP tool decide no authority and carry the resolver's
-    /// tri-state here. The checks run in this order, and each refusal asks nothing after it: the
-    /// audit sink (not wired:
-    /// `unavailable`); the reader (Unknown: a `failure` row and `unavailable`; a present set, which
-    /// is Denied: a `denied` row `reason=forensics_read_required` and `forensics_read_required`,
-    /// before any store is read, so an unentitled caller learns nothing about a job id);
+    /// One page of a job's stored match rows, read as `actor`, who may read a job it created, and
+    /// an administrator any job, within `devices`: the reader's `Response:Read` device scope
+    /// (nullopt = every device). This is the ONE reader of `job_match`; the REST route and the MCP
+    /// tool ask the server's fleet read gate and carry its scope here. The checks run in this
+    /// order, and each refusal asks nothing after it: the audit sink (not wired: `unavailable`);
     /// `find_for` (`unavailable`: a `failure` row; `hidden`, a caller who is not an administrator
     /// and does not own the id, whether it is another creator's or does not exist: a `denied` row
     /// `reason=not_administrator` and `not_found`; `absent`, an administrator's unknown id:
@@ -425,15 +415,14 @@ public:
     /// `unavailable`, never an empty page). The page is then cut with `results_fit` so the whole
     /// response body stays within `ResultsRequest::page_bytes`; a cut page has `more` set. A page
     /// always holds its first entry, which fits a REST page and may exceed a smaller budget. One
-    /// `response.forensics.read` row (target type `FileSearchJob`, target id the job id, detail
-    /// `forensics_rows=<match rows served> plugins=file_search surface=<surface> devices=<n>`) is
-    /// written for EVERY served page, a page with no row included, and a row that does not persist
-    /// is `audit_unavailable` and the page is dropped. Refusal rows use the verb
-    /// `file_search_job.results`; the served read keeps the one read-audit verb. Every
+    /// `file_search_job.results` `success` row (target type `FileSearchJob`, target id the job id,
+    /// detail `rows=<match rows served> devices=<n> surface=<rest|mcp>`) is written for EVERY
+    /// served page, a page with no row included, and a row that does not persist is
+    /// `audit_unavailable` and the page is dropped. Refusal rows use the same verb. Every
     /// caller-supplied text a row carries is cut to 256 bytes and neutralised.
     [[nodiscard]] std::expected<FileSearchJobStore::ResultsPage, std::string>
-    results(const std::string& job_id, const std::string& actor, const ForensicsVisibility& reader,
-            const ResultsRequest& request, ForensicsSurface surface, const Origin& origin);
+    results(const std::string& job_id, const std::string& actor, const authz::VisibleSet& devices,
+            const ResultsRequest& request, std::string_view surface, const Origin& origin);
 
     /// One scheduler cycle: a page of the active jobs from the resume point, one turn each,
     /// within the budget.
@@ -482,13 +471,7 @@ private:
     [[nodiscard]] bool turn(FileSearchJobStore::JobRow& job, Pass& pass);
     /// Reads and records the answers of the job's in-flight devices. False when the in-flight
     /// list could not be read (counted) or the pass ran out part-way; `spent` tells which.
-    /// `rows_read` is added the stored response rows the reads returned.
-    [[nodiscard]] bool collect(const FileSearchJobStore::JobRow& job,
-                               const authz::VisibleSet& visible, Pass& pass,
-                               std::size_t& rows_read);
-    /// The tick's `response.forensics.read` row for the stored rows one job turn read.
-    void audit_forensics_read(const FileSearchJobStore::JobRow& job, std::size_t rows,
-                              std::int64_t now);
+    [[nodiscard]] bool collect(const FileSearchJobStore::JobRow& job, Pass& pass);
     /// The trial verdict, then completion. True when the job is to end; nullopt when a read
     /// failed (counted), and the job is held. `trial` holds the job's trial rows, read only while
     /// it is on trial; completion is one existence probe, made only once it runs.

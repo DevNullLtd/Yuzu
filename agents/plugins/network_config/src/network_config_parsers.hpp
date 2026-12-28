@@ -52,6 +52,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
@@ -86,6 +87,8 @@
 #include <net/route.h>
 #include <netinet/in.h>
 #endif
+
+#include <yuzu/plugin.h> // YUZU_RESULT_STATUS_* for the failure writers
 
 #include <uri_userinfo_redact.hpp> // yuzu::shared::redact_proxy_value
 #include <row_field.hpp>           // yuzu::shared::row_field
@@ -192,10 +195,181 @@ mapped_drive_rows(const std::vector<MappedDrive>& drives) {
     return rows;
 }
 
+// ── adapter kind ─────────────────────────────────────────────────────────
+
+/// What the OS declares an adapter to be, as the last column of an adapter row. A closed
+/// vocabulary taken only from the interface type or the driver family the OS reports, never from
+/// an adapter name on Windows or Linux.
+enum class AdapterKind { ethernet, loopback, tunnel, vpn, ppp, virt, other };
+
+[[nodiscard]] inline std::string_view adapter_kind_token(AdapterKind k) {
+    switch (k) {
+    case AdapterKind::ethernet:
+        return "ethernet";
+    case AdapterKind::loopback:
+        return "loopback";
+    case AdapterKind::tunnel:
+        return "tunnel";
+    case AdapterKind::vpn:
+        return "vpn";
+    case AdapterKind::ppp:
+        return "ppp";
+    case AdapterKind::virt:
+        return "virtual";
+    case AdapterKind::other:
+        break;
+    }
+    return "other";
+}
+
+/// The kind of a Linux interface. `info_kind` is IFLA_INFO_KIND, the kernel's own name for the
+/// device's driver family; `arphrd_type` is ifinfomsg.ifi_type, written here as the kernel's
+/// ARPHRD_* numbers (linux/if_arp.h) so the rule is pure and runs on every host. No interface name
+/// is read.
+[[nodiscard]] inline AdapterKind linux_adapter_kind(unsigned short arphrd_type,
+                                                    std::string_view info_kind) {
+    constexpr unsigned short kArphrdEther = 1, kArphrdPpp = 512, kArphrdTunnel = 768,
+                             kArphrdTunnel6 = 769, kArphrdLoopback = 772, kArphrdSit = 776,
+                             kArphrdIpgre = 778, kArphrdIp6gre = 823;
+    if (!info_kind.empty()) {
+        constexpr std::array<std::string_view, 5> kVpn{"wireguard", "xfrm", "ovpn", "vti", "vti6"};
+        constexpr std::array<std::string_view, 14> kTunnel{
+            "gre",   "gretap", "ip6gre", "ip6gretap", "ipip",  "sit",  "ip6tnl",
+            "vxlan", "geneve", "erspan", "ip6erspan", "gtp",   "l2tpeth", "bareudp"};
+        if (std::ranges::find(kVpn, info_kind) != kVpn.end())
+            return AdapterKind::vpn;
+        if (info_kind == "tun") // a tap device carries Ethernet frames, a tun device raw IP
+            return arphrd_type == kArphrdEther ? AdapterKind::virt : AdapterKind::tunnel;
+        if (std::ranges::find(kTunnel, info_kind) != kTunnel.end())
+            return AdapterKind::tunnel;
+        return info_kind == "ppp" ? AdapterKind::ppp : AdapterKind::virt;
+    }
+    switch (arphrd_type) {
+    case kArphrdLoopback:
+        return AdapterKind::loopback;
+    case kArphrdEther:
+        return AdapterKind::ethernet;
+    case kArphrdPpp:
+        return AdapterKind::ppp;
+    case kArphrdTunnel:
+    case kArphrdTunnel6:
+    case kArphrdSit:
+    case kArphrdIpgre:
+    case kArphrdIp6gre:
+        return AdapterKind::tunnel;
+    default:
+        return AdapterKind::other;
+    }
+}
+
+// macOS interface types (net/if_types.h), static_asserted against the SDK in
+// network_config_plugin.cpp.
+inline constexpr std::uint8_t kIftOther = 0x1;
+inline constexpr std::uint8_t kIftEther = 0x6;
+inline constexpr std::uint8_t kIftPpp = 0x17;
+inline constexpr std::uint8_t kIftLoop = 0x18;
+inline constexpr std::uint8_t kIftGif = 0x37;
+inline constexpr std::uint8_t kIftStf = 0x39;
+inline constexpr std::uint8_t kIftL2vlan = 0x87;
+inline constexpr std::uint8_t kIftIeee8023adLag = 0x88;
+inline constexpr std::uint8_t kIftBridge = 0xd1;
+
+/// The kind of a macOS interface from its interface type (if_data.ifi_type). A tunnel or VPN
+/// pseudo device registers as IFT_OTHER, so for that one type the kernel's own unit-name family
+/// (the letters before the unit number: `utun`, `ipsec`) decides; that is the driver family's
+/// name, not a guess from a user-chosen label.
+[[nodiscard]] inline AdapterKind macos_adapter_kind(std::uint8_t if_type,
+                                                    std::string_view bsd_name) {
+    switch (if_type) {
+    case kIftLoop:
+        return AdapterKind::loopback;
+    case kIftPpp:
+        return AdapterKind::ppp;
+    case kIftGif:
+    case kIftStf:
+        return AdapterKind::tunnel;
+    case kIftBridge:
+    case kIftL2vlan:
+    case kIftIeee8023adLag:
+        return AdapterKind::virt;
+    case kIftEther:
+        return AdapterKind::ethernet;
+    case kIftOther: {
+        const auto family = bsd_name.substr(0, bsd_name.find_first_of("0123456789"));
+        if (family == "utun")
+            return AdapterKind::tunnel;
+        if (family == "ipsec")
+            return AdapterKind::vpn;
+        return AdapterKind::other;
+    }
+    default:
+        return AdapterKind::other;
+    }
+}
+
+// ── result-row formatters (every leg, every OS) ──────────────────────────
+//
+// One formatter per row shape, so no site builds a row by hand. Free text goes through
+// yuzu::shared::row_field (a '|', CR or LF cannot add a column or forge a row); the closed tokens
+// (status, family, type) are written as they are.
+
+/// `adapter|name|mac|speed_mbps|status|kind`; the kind is the LAST column, so the MAC stays the
+/// second field after the prefix for every reader.
+[[nodiscard]] inline std::string format_adapter_row(std::string_view name, std::string_view mac,
+                                                    std::string_view speed_mbps,
+                                                    std::string_view status, AdapterKind kind) {
+    return std::format("adapter|{}|{}|{}|{}|{}", yuzu::shared::row_field(name),
+                       yuzu::shared::row_field(mac), yuzu::shared::row_field(speed_mbps), status,
+                       adapter_kind_token(kind));
+}
+
+/// `ip|name|address|prefix_len|gateway`.
+[[nodiscard]] inline std::string format_ip_row(std::string_view name, std::string_view address,
+                                               unsigned int prefix_len, std::string_view gateway) {
+    return std::format("ip|{}|{}|{}|{}", yuzu::shared::row_field(name),
+                       yuzu::shared::row_field(address), prefix_len,
+                       yuzu::shared::row_field(gateway));
+}
+
+/// `dns|name|address|family`; family is `IPv4` or `IPv6`, name is `system` where the OS has no
+/// per-adapter resolver list.
+[[nodiscard]] inline std::string format_dns_row(std::string_view name, std::string_view address,
+                                                std::string_view family) {
+    return std::format("dns|{}|{}|{}", yuzu::shared::row_field(name),
+                       yuzu::shared::row_field(address), family);
+}
+
+/// `arp|iface|ip|mac|type`.
+[[nodiscard]] inline std::string format_arp_row(std::string_view iface, std::string_view ip,
+                                                std::string_view mac, std::string_view type) {
+    return std::format("arp|{}|{}|{}|{}", yuzu::shared::row_field(iface),
+                       yuzu::shared::row_field(ip), yuzu::shared::row_field(mac), type);
+}
+
+/// `cache_entry|name|type|0|`, the Windows resolver-cache row.
+[[nodiscard]] inline std::string format_cache_entry_row(std::string_view name,
+                                                        std::string_view type) {
+    return std::format("cache_entry|{}|{}|0|", yuzu::shared::row_field(name), type);
+}
+
+/// `cache_entry|line`, one line of `resolvectl cache`.
+[[nodiscard]] inline std::string format_cache_line_row(std::string_view line) {
+    return std::format("cache_entry|{}", yuzu::shared::row_field(line));
+}
+
+/// `dns_stats|line`, one cache-statistics line.
+[[nodiscard]] inline std::string format_dns_stats_row(std::string_view line) {
+    return std::format("dns_stats|{}", yuzu::shared::row_field(line));
+}
+
 // ── Windows adapters / ip_addresses / dns_servers rows ───────────────────
 
 // SDK values, static_asserted against the headers in network_config_plugin.cpp.
+inline constexpr std::uint32_t kIfTypeEthernetCsmacd = 6;    // IF_TYPE_ETHERNET_CSMACD
+inline constexpr std::uint32_t kIfTypePpp = 23;              // IF_TYPE_PPP
 inline constexpr std::uint32_t kIfTypeSoftwareLoopback = 24; // IF_TYPE_SOFTWARE_LOOPBACK
+inline constexpr std::uint32_t kIfTypePropVirtual = 53;      // IF_TYPE_PROP_VIRTUAL
+inline constexpr std::uint32_t kIfTypeIeee80211 = 71;        // IF_TYPE_IEEE80211
 inline constexpr std::uint32_t kIfTypeTunnel = 131;          // IF_TYPE_TUNNEL
 inline constexpr std::uint32_t kIfOperStatusUp = 1;          // IfOperStatusUp
 
@@ -210,34 +384,70 @@ inline bool adapter_list_answered(const yuzu::agent::win::AdapterList& list) {
     return list.status == yuzu::agent::BoundedStatus::Completed && list.win_error == 0;
 }
 
-/// Loopback and tunnel adapters are left out of all three actions.
+/// Loopback adapters are left out of all three actions; every other adapter, tunnel included, is
+/// listed.
 inline bool is_listed_adapter(const yuzu::agent::win::Adapter& a) {
-    return a.if_type != kIfTypeSoftwareLoopback && a.if_type != kIfTypeTunnel;
+    return a.if_type != kIfTypeSoftwareLoopback;
 }
 
-/// The Windows MAC rendering: uppercase, the first six bytes, '-' when shorter. Not format_mac
-/// below, which is lowercase and refuses any length but six.
+/// The kind of a Windows adapter from its IANA ifType. Wi-Fi is an Ethernet-class link here (the
+/// wifi plugin owns radio detail). Windows never answers `vpn`: IP_ADAPTER_ADDRESSES has no field
+/// that says so, so a VPN client reads as tunnel, ppp or virtual by how its driver registers.
+[[nodiscard]] inline AdapterKind windows_adapter_kind(std::uint32_t if_type) {
+    switch (if_type) {
+    case kIfTypeEthernetCsmacd:
+    case kIfTypeIeee80211:
+        return AdapterKind::ethernet;
+    case kIfTypeSoftwareLoopback:
+        return AdapterKind::loopback;
+    case kIfTypeTunnel:
+        return AdapterKind::tunnel;
+    case kIfTypePpp:
+        return AdapterKind::ppp;
+    case kIfTypePropVirtual:
+        return AdapterKind::virt;
+    default:
+        return AdapterKind::other;
+    }
+}
+
+/// Declares a completed adapter-list read that the OS refused as UNAVAILABLE/PARTIAL with the
+/// provenance `network_config:adapter_list:win32_<code>`; true when it did. A read that did not
+/// complete is reported by forward_bounded_failure, not here. Templated over the context so a test
+/// can pass a recording fake.
+template <typename Ctx>
+inline bool emit_adapter_list_failure(Ctx& ctx, const yuzu::agent::win::AdapterList& list) {
+    if (list.status != yuzu::agent::BoundedStatus::Completed || list.win_error == 0)
+        return false;
+    ctx.set_result_status(YUZU_RESULT_STATUS_UNAVAILABLE, YUZU_RESULT_COMPLETENESS_PARTIAL,
+                          std::format("network_config:adapter_list:win32_{}", list.win_error));
+    return true;
+}
+
+/// The Windows MAC rendering: uppercase colon-separated hex of an address of exactly six bytes,
+/// '-' for any other length, so an eight-byte or twenty-byte hardware address never reads as a
+/// six-byte MAC. Not format_mac below, which is lowercase (the same exact-six rule).
 inline std::string format_windows_mac(const std::vector<std::uint8_t>& addr) {
-    if (addr.size() < 6)
+    if (addr.size() != 6)
         return "-";
     return std::format("{:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}", addr[0], addr[1], addr[2],
                        addr[3], addr[4], addr[5]);
 }
 
-/// `adapter|name|mac|speed_mbps|status`. A failed read is an in-band error row at rc 1.
+/// `adapter|name|mac|speed_mbps|status|kind`. A failed read is an in-band error row at rc 1.
 inline WindowsRows windows_adapter_rows(const yuzu::agent::win::AdapterList& list) {
     if (!adapter_list_answered(list))
-        return {{"adapter|Error enumerating adapters|-|0|unknown"}, 1};
+        return {{"adapter|Error enumerating adapters|-|0|unknown|-"}, 1};
     if (list.empty_table)
-        return {{"adapter|No adapters found|-|0|unknown"}, 0};
+        return {{"adapter|No adapters found|-|0|unknown|-"}, 0};
     WindowsRows out;
     for (const auto& a : list.adapters) {
         if (!is_listed_adapter(a))
             continue;
-        out.rows.push_back(std::format("adapter|{}|{}|{}|{}", a.friendly_name,
-                                       format_windows_mac(a.physical_address),
-                                       a.transmit_link_speed / 1'000'000,
-                                       a.oper_status == kIfOperStatusUp ? "up" : "down"));
+        out.rows.push_back(format_adapter_row(
+            a.friendly_name, format_windows_mac(a.physical_address),
+            std::to_string(a.transmit_link_speed / 1'000'000),
+            a.oper_status == kIfOperStatusUp ? "up" : "down", windows_adapter_kind(a.if_type)));
     }
     return out;
 }
@@ -257,8 +467,8 @@ inline WindowsRows windows_ip_rows(const yuzu::agent::win::AdapterList& list) {
         for (const auto& ua : a.unicast) {
             if (ua.address.empty())
                 continue;
-            out.rows.push_back(std::format("ip|{}|{}|{}|{}", a.friendly_name, ua.address,
-                                           ua.prefix_len, gateway));
+            out.rows.push_back(
+                format_ip_row(a.friendly_name, ua.address, ua.prefix_len, gateway));
         }
     }
     return out;
@@ -275,11 +485,47 @@ inline WindowsRows windows_dns_rows(const yuzu::agent::win::AdapterList& list) {
         for (const auto& dns : a.dns_servers) {
             if (dns.address.empty())
                 continue;
-            out.rows.push_back(std::format("dns|{}|{}|{}", a.friendly_name, dns.address,
-                                           dns.family == 6 ? "IPv6" : "IPv4"));
+            out.rows.push_back(format_dns_row(a.friendly_name, dns.address,
+                                              dns.family == 6 ? "IPv6" : "IPv4"));
         }
     }
     return out;
+}
+
+// ── Windows dns_cache failures ───────────────────────────────────────────
+
+/// Why the Windows resolver-cache read could not run.
+enum class WindowsDnsCacheFailure { dnsapi_missing, export_missing, query_failed };
+
+/// The sentinel row and the provenance token of one failure.
+struct WindowsDnsCacheFailureRow {
+    std::string_view row;
+    std::string_view provenance;
+};
+
+[[nodiscard]] inline WindowsDnsCacheFailureRow windows_dns_cache_failure(WindowsDnsCacheFailure c) {
+    switch (c) {
+    case WindowsDnsCacheFailure::dnsapi_missing:
+        return {"dns_cache|not_available|dnsapi.dll not found",
+                "network_config:dns_cache:dnsapi_missing"};
+    case WindowsDnsCacheFailure::export_missing:
+        return {"dns_cache|not_available|DnsGetCacheDataTable not found",
+                "network_config:dns_cache:export_missing"};
+    case WindowsDnsCacheFailure::query_failed:
+        break;
+    }
+    return {"dns_cache|not_available|query failed", "network_config:dns_cache:query_failed"};
+}
+
+/// Writes the sentinel row of a failure and declares it UNAVAILABLE/PARTIAL with its provenance,
+/// the pairing the Linux leg writes for an absent resolver cache. Templated over the context so a
+/// test can pass a recording fake; every Windows failure path calls this and no other writer.
+template <typename Ctx>
+inline void emit_windows_dns_cache_failure(Ctx& ctx, WindowsDnsCacheFailure cause) {
+    const auto f = windows_dns_cache_failure(cause);
+    ctx.write_output(f.row);
+    ctx.set_result_status(YUZU_RESULT_STATUS_UNAVAILABLE, YUZU_RESULT_COMPLETENESS_PARTIAL,
+                          f.provenance);
 }
 
 // ── /proc/net/arp (Linux arp leg) ────────────────────────────────────────
@@ -608,28 +854,55 @@ struct RtLinkRecord {
     // NIC is administratively up (IFF_UP) but operationally down
     // (IF_OPER_LOWERLAYERDOWN), and `ip link` prints the operational one.
     int oper_state = -1;
+    unsigned short arp_type = 0; // ifinfomsg.ifi_type, the ARPHRD_* link-layer type
+    bool lower_up = false;       // IFF_LOWER_UP — the carrier is present
+    // IFLA_LINKINFO / IFLA_INFO_KIND, the kernel's own name for the device's driver family
+    // ("wireguard", "vxlan", "veth", ...). Empty when the device has none or the nested attribute
+    // is malformed.
+    std::string info_kind;
 };
 
-/// Map a link record to the `adapter|...|<status>` field exactly as the
-/// pre-migration `ip -o link show` parse did.
-///
-/// The old leg read iproute2's `state <TOKEN>` field — which iproute2 renders
-/// from IFLA_OPERSTATE, not from IFF_UP — and normalised "UP" to "up" and
-/// EVERY other token ("DOWN", "UNKNOWN", "LOWERLAYERDOWN", "DORMANT", ...) to
-/// "down". Reporting IFF_UP here instead would silently flip a carrier-down
-/// NIC and every tun/tap/WireGuard device (which sit at IF_OPER_UNKNOWN) from
-/// "down" to "up", so operational state is what this returns.
-///
-/// When the kernel omits IFLA_OPERSTATE there is no operational signal at all,
-/// and the old leg's `status` variable kept its initialiser, "unknown" — so
-/// that is what is returned, rather than the administrative flag or a
-/// fabricated "down". In practice the kernel attaches IFLA_OPERSTATE to every
-/// RTM_NEWLINK (rtnl_fill_ifinfo), so this branch is defensive; it is written
-/// to match the oracle's initialiser exactly rather than to model any
-/// particular iproute2 rendering, which this code does not depend on.
+/// The NUL-bounded text of one rtattr payload — bounded by the attribute's own declared payload,
+/// never trusting the kernel to have NUL-terminated within it. Empty for a zero-length payload.
+inline std::string rta_text(const struct rtattr* rta) {
+    const auto payload = static_cast<std::size_t>(RTA_PAYLOAD(rta));
+    const auto* data = static_cast<const char*>(RTA_DATA(rta));
+    std::size_t len = 0;
+    while (len < payload && data[len] != '\0')
+        ++len;
+    return std::string(data, len);
+}
+
+/// IFLA_INFO_KIND inside one IFLA_LINKINFO attribute. The nested walk is bounded by the outer
+/// attribute's payload with the same RTA_OK discipline as every other attribute walk here, so a
+/// short, overlong or zero-length nested attribute ends the walk and leaves the kind empty.
+inline std::string link_info_kind(const struct rtattr* linkinfo) {
+    int len = static_cast<int>(RTA_PAYLOAD(linkinfo));
+    const auto* inner = static_cast<const struct rtattr*>(RTA_DATA(linkinfo));
+    for (; RTA_OK(inner, len); inner = RTA_NEXT(inner, len)) {
+        if (inner->rta_type == IFLA_INFO_KIND)
+            return rta_text(inner);
+    }
+    return {};
+}
+
+/// The `adapter|...|<status>` field of a link record, from the OPERATIONAL state (RFC 2863,
+/// IFLA_OPERSTATE) and not the administrative IFF_UP flag: a cable-unplugged NIC is
+/// administratively up but operationally down (IF_OPER_LOWERLAYERDOWN), and `ip link` prints the
+/// operational one.
+///   - IF_OPER_UP reads `up`.
+///   - IF_OPER_UNKNOWN, which tun, tap and WireGuard devices report because they have no
+///     operational state of their own, reads `up` when both IFF_UP and IFF_LOWER_UP are set (the
+///     kernel treats such a device as usable while its carrier is up) and `down` otherwise.
+///   - Every other known state reads `down`.
+///   - An absent IFLA_OPERSTATE reads `unknown`: there is no operational signal, so neither the
+///     administrative flag nor a fabricated `down` is reported. The kernel attaches the attribute
+///     to every RTM_NEWLINK (rtnl_fill_ifinfo), so this branch is defensive.
 inline const char* link_status_string(const RtLinkRecord& rec) {
     if (rec.oper_state < 0)
         return "unknown";
+    if (rec.oper_state == IF_OPER_UNKNOWN)
+        return rec.up && rec.lower_up ? "up" : "down";
     return rec.oper_state == IF_OPER_UP ? "up" : "down";
 }
 
@@ -707,6 +980,8 @@ inline RtLinkParse parse_rtnetlink_link_chunk(std::span<const unsigned char> blo
         RtLinkRecord rec;
         rec.index = ifi.ifi_index;
         rec.up = (ifi.ifi_flags & IFF_UP) != 0;
+        rec.lower_up = (ifi.ifi_flags & IFF_LOWER_UP) != 0;
+        rec.arp_type = ifi.ifi_type;
 
         int rta_len =
             static_cast<int>(h->nlmsg_len) - static_cast<int>(NLMSG_LENGTH(sizeof(ifi)));
@@ -714,16 +989,11 @@ inline RtLinkParse parse_rtnetlink_link_chunk(std::span<const unsigned char> blo
             static_cast<const unsigned char*>(NLMSG_DATA(h)) + NLMSG_ALIGN(sizeof(ifi)));
         for (; RTA_OK(rta, rta_len); rta = RTA_NEXT(rta, rta_len)) {
             if (rta->rta_type == IFLA_IFNAME) {
-                const auto payload = static_cast<std::size_t>(RTA_PAYLOAD(rta));
-                if (payload == 0)
+                if (RTA_PAYLOAD(rta) == 0)
                     continue;
-                const auto* data = static_cast<const char*>(RTA_DATA(rta));
-                // NUL-bounded by the attribute's own declared payload --
-                // never trust the kernel to have NUL-terminated within it.
-                std::size_t name_len = 0;
-                while (name_len < payload && data[name_len] != '\0')
-                    ++name_len;
-                rec.name.assign(data, name_len);
+                rec.name = rta_text(rta);
+            } else if (rta->rta_type == IFLA_LINKINFO) {
+                rec.info_kind = link_info_kind(rta);
             } else if (rta->rta_type == IFLA_ADDRESS) {
                 const auto payload = static_cast<std::size_t>(RTA_PAYLOAD(rta));
                 // EXACTLY 6, never ">= 6 then truncate": a non-Ethernet link

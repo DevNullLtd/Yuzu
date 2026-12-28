@@ -10,9 +10,10 @@
 /// counts only what is still refused. An agent without it (dev, a container, an opted-out unit)
 /// gets EACCES for nearly every /proc/<pid>/exe (kernel threads and root-owned processes
 /// included), so for such an agent CONSTRAINED/PARTIAL is the steady state, not an incident. For
-/// such an agent a /proc mounted with hidepid=1|2 hides foreign pids from the listing altogether:
-/// nothing is refused, so the tally stays 0 and the result is a shorter list that this tally
-/// cannot flag.
+/// such an agent a /proc mounted with hidepid=1 keeps foreign pids in the listing and hides the
+/// contents of their /proc/<pid> directories, so their reads are refused and counted. Mounted with
+/// hidepid=2 or above it hides the foreign pids themselves: nothing is refused, so the tally stays
+/// 0 and the result is a shorter list that this tally cannot flag.
 ///
 /// Pure + header-only; the single syscall helper is Linux-only.
 

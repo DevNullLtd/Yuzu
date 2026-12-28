@@ -222,6 +222,8 @@ raw route is tracked by `#5856` (revisit by 2026-11-14).
 
 **File search job routes and their MCP twins.** `POST /api/v1/file-search/jobs`, `GET /api/v1/file-search/jobs/{id}`, `POST /api/v1/file-search/jobs/{id}/cancel` and `GET /api/v1/file-search/jobs/{id}/results` are twinned by the MCP tools `create_file_search_job`, `get_file_search_job`, `cancel_file_search_job` and `get_file_search_job_results`, which call the same ports as the routes (#10065). The 2026-12-11 entry of `docs/adr/1005-headless-platform-use-case-engines.md` removes their four exception rows and records where the tools' gates differ from the routes'.
 
+**File search start-token retry.** A first step of `files.search`, `files.search_dir` or `files.find_by_hash` that is `busy` or `failed` answers a start token only when MCP `execute_instruction` dispatched it under an approval. It has no REST twin: the REST route to an approved `files.search` is the file search job, and the job runs `search` only. The 2026-12-13 entry of `docs/adr/1005-headless-platform-use-case-engines.md` records the exception.
+
 **Execution target list route and its MCP twin.** `GET /api/v1/executions/{id}/targets` (one page of a run's recorded target list, including the devices the dispatch never reached) is twinned by the MCP tool `get_execution_targets`, which reads through `ExecutionTracker::get_targets_checked`, admits through `execution_targets_visible` and builds its body with the route's builder. A twinned v1 route carries no ledger row. The 2026-12-15 entry of `docs/adr/1005-headless-platform-use-case-engines.md` removes its exception row and records where the tool differs from the route.
 
 ## Summary
@@ -233,7 +235,7 @@ raw route is tracked by `#5856` (revisit by 2026-11-14).
 | devices | 24 | 16 | 8 |
 | inventory | 6 | 5 | 1 |
 | dex | 32 | 25 | 7 |
-| guardian | 18 | 12 | 6 |
+| guardian | 18 | 14 | 4 |
 | echo | 12 | 3 | 9 |
 | auto-preflight | 4 | 1 | 3 |
 | auto-deploy | 6 | 3 | 3 |
@@ -244,7 +246,7 @@ raw route is tracked by `#5856` (revisit by 2026-11-14).
 | scope-result-sets | 1 | 0 | 1 |
 | instructions | 27 | 22 | 5 |
 | compliance-policy | 23 | 5 | 18 |
-| settings | 30 | 11 | 19 |
+| settings | 31 | 12 | 19 |
 | rbac | 17 | 6 | 11 |
 | auth-mfa | 7 | 0 | 7 |
 | engine-principals | 3 | 1 | 2 |
@@ -253,12 +255,12 @@ raw route is tracked by `#5856` (revisit by 2026-11-14).
 | ota | 15 | 1 | 14 |
 | enrollment | 21 | 4 | 17 |
 | crypto | 5 | 5 | 0 |
-| other | 82 | 38 | 44 |
-| **Total** | **355** | **168** | **187** |
+| other | 87 | 38 | 49 |
+| **Total** | **361** | **171** | **190** |
 
-Registered `/api/vN/*` routes: 322. OpenAPI `paths` entries: 321. Missing from OpenAPI: 1 (1 carried in `check-api-parity.py`'s `ALLOWLIST_OPENAPI_MISSING` pending F2, 0 unallowlisted). MCP tools: 263.
+Registered `/api/vN/*` routes: 339. OpenAPI `paths` entries: 338. Missing from OpenAPI: 1 (1 carried in `check-api-parity.py`'s `ALLOWLIST_OPENAPI_MISSING` pending F2, 0 unallowlisted). MCP tools: 275.
 
-Ratchet baseline (untwinned rows; shrinks as routes are twinned, or rises only with a reviewed reason stated in the change that raises it): 187. Generic `planned:#2146` placeholder baseline (shrinks only; a new row names a specific issue): 61.
+Ratchet baseline (untwinned rows; shrinks as routes are twinned, or rises only with a reviewed reason stated in the change that raises it): 190. Generic `planned:#2146` placeholder baseline (shrinks only; a new row names a specific issue): 59.
 
 <!-- END GENERATED -->
 

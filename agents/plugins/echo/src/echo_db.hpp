@@ -578,6 +578,15 @@ struct OpenSeams {
     /// they ask for autocommit, so a seam returning SQLITE_OK with the transaction still open is
     /// not caught. Empty = the real ROLLBACK; production never sets it.
     std::function<int(sqlite3*)> rollback;
+    /// Makes one store file owner-only (POSIX; Windows has its own DACL pass). Empty = mode 0600 by
+    /// `std::filesystem::permissions`, replacing the mode and refusing to follow a link. Called for
+    /// echo.db and each sidecar at both passes (before SQLite opens anything, and at the end of
+    /// open), so a test counts the calls and fails one. Production never sets it.
+    std::function<std::error_code(const std::filesystem::path&)> set_owner_only;
+    /// Windows: makes the owner-only DACL read as not built, with this Win32 error (the fault point
+    /// of the refusal made before anything is touched). Consulted only on Windows. Production
+    /// never sets it.
+    std::optional<unsigned long> dacl_build_error;
 };
 
 /// What `PRAGMA integrity_check` says about echo.db at open (#559, #7286). Only `corrupt` moves the
@@ -611,7 +620,8 @@ public:
      * that is not corruption (refused, nothing quarantined, retried on the next start, #7286), a
      * schema transaction wedged, or -- on Windows only --
      * a planted echo.db (refused) or a planted -wal, -shm or -journal that could not be replaced
-     * (foreign owner or extra hard link), or -- for a database that still holds the retired raw
+     * (foreign owner or extra hard link), or a store that cannot be shown to be owner-only (the
+     * DACL was not built, or a file kept the ACL it had), or -- for a database that still holds the retired raw
      * tables -- a volume with less than twice the file's size (plus its log) free, or a v10 migration that
      * rolled back (the retired tables are then intact and the next open retries). The plugin ABI
      * carries only an error CODE, so the caller must log this text.

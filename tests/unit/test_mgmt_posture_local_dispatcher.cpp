@@ -24,6 +24,7 @@
 #include "local_dispatcher.hpp"
 
 #include "mgmt_posture_legs.hpp" // execute_posture / report_posture
+#include "test_getenv.hpp"
 
 #include <cstdlib>
 #include <filesystem>
@@ -59,7 +60,7 @@ bool starts_with(const std::string& s, const std::string& p) { return s.rfind(p,
 #pragma warning(disable : 4996)
 #endif
 void require_plugin_or_skip() {
-    if (std::getenv("MESON_BUILD_ROOT") != nullptr) {
+    if (yuzu::test::get_env("MESON_BUILD_ROOT") != nullptr) {
         FAIL("mgmt_posture plugin library not found under meson test -- the plugin did not "
              "build, or link_depends is not forcing it to build before this test runs");
     }
@@ -84,7 +85,7 @@ fs::path find_plugin() {
 #pragma warning(push)
 #pragma warning(disable : 4996)
 #endif
-    auto* build_root = std::getenv("MESON_BUILD_ROOT");
+    auto* build_root = yuzu::test::get_env("MESON_BUILD_ROOT");
 #if defined(_MSC_VER)
 #pragma warning(pop)
 #endif
@@ -169,15 +170,28 @@ TEST_CASE("mgmt_posture plugin: status row first, fixed row order, rc 0 on the h
     REQUIRE_FALSE(rows.empty());
     INFO("status row: " << rows[0]);
     REQUIRE(starts_with(rows[0], "status|posture|"));
+    for (const auto& r : rows)
+        CHECK(r.find("windows:planned") == std::string::npos);
 
 #if defined(_WIN32)
-    // PLANNED leg: exactly one row and UNAVAILABLE/UNKNOWN.
-    // MUTATION: wiring any Windows read changes this row.
-    REQUIRE(rows.size() == 1);
-    CHECK(rows[0] == "status|posture|unsupported|windows:planned");
-    CHECK(result.result_status == YUZU_RESULT_STATUS_UNAVAILABLE);
-    CHECK(result.result_completeness == YUZU_RESULT_COMPLETENESS_UNKNOWN);
-    CHECK(result.result_provenance == "windows:planned");
+    // Windows: supported, constrained or permission_denied; in every case the same four data
+    // rows follow in fixed order, and the status is typed (never UNAVAILABLE).
+    REQUIRE(rows.size() == 5);
+    CHECK(starts_with(rows[1], "plane|"));
+    CHECK(starts_with(rows[2], "mdm_enrolled|"));
+    CHECK(starts_with(rows[3], "mdm_provider|"));
+    CHECK(starts_with(rows[4], "tenant_id|"));
+    if (starts_with(rows[0], "status|posture|supported|")) {
+        CHECK(result.result_status == YUZU_RESULT_STATUS_OK);
+        CHECK(result.result_completeness == YUZU_RESULT_COMPLETENESS_FULL);
+    } else if (starts_with(rows[0], "status|posture|permission_denied|")) {
+        CHECK(result.result_status == YUZU_RESULT_STATUS_PERMISSION_DENIED);
+        CHECK(result.result_completeness == YUZU_RESULT_COMPLETENESS_PARTIAL);
+    } else {
+        CHECK(starts_with(rows[0], "status|posture|constrained|"));
+        CHECK(result.result_status == YUZU_RESULT_STATUS_CONSTRAINED);
+        CHECK(result.result_completeness == YUZU_RESULT_COMPLETENESS_PARTIAL);
+    }
 #elif defined(__APPLE__)
     if (starts_with(rows[0], "status|posture|supported|")) {
         REQUIRE(rows.size() == 5);

@@ -6,7 +6,7 @@
 /// callers pass elapsed times and window flags. The one rule that shapes the rest: an answer that
 /// cannot be proven complete is `unknown`, never an empty or finished result.
 ///
-/// Rows are parsed as text only (the shapes are the file_search plugin's, file_search_rows.hpp).
+/// Rows are parsed as text only (the shapes are the files plugin's, file_search_rows.hpp).
 /// The 50-row cap is NOT decided here: the store decides `capped` from the rows it holds, so these
 /// rules never count matches. A chunk's error detail is never an input.
 
@@ -80,7 +80,7 @@ inline constexpr std::size_t kMaxAnswerChunks = 4096;
 /// Twice the plugin's 8 MiB slice row budget (file_search_rows.hpp, kSliceRowBytes); reasoned.
 inline constexpr std::size_t kMaxAnswerBytes = 16u * 1024 * 1024;
 /// The most bytes one stored `job_match` row may hold: the plugin's own ceiling for one match row
-/// (kMaxMatchRowBytes, agents/plugins/file_search/src/file_search_rows.hpp, which the server cannot
+/// (kMaxMatchRowBytes, agents/plugins/files/src/file_search_rows.hpp, which the server cannot
 /// include), so no row the plugin can send is refused. Three layers use this one number: the answer
 /// rule below, the refusal in the store's record_answer, and the column CHECK of migration 3.
 inline constexpr std::size_t kMaxMatchRowBytes = 192u * 1024;
@@ -233,7 +233,7 @@ enum class CreateDecision { ok, empty_targets, confirmation_required };
 // ---- the job's spec ----
 
 /// The longest root and pattern a job may carry. They mirror the plugin's own ceilings
-/// (kMaxRootBytes, agents/plugins/file_search/src/file_search_rows.hpp; kMaxPatternBytes,
+/// (kMaxRootBytes, agents/plugins/files/src/file_search_rows.hpp; kMaxPatternBytes,
 /// agents/shared/file_search_query.hpp), which the server cannot include: a job is refused here, once,
 /// and not after one slice has been sent to every device. Pinned by literals in the rules test.
 inline constexpr std::size_t kMaxRootBytes = 4'096;

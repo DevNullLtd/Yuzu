@@ -1623,6 +1623,32 @@ TEST_CASE("v2 round trip: every scalar and every list column reads back exactly;
                                      "'agent-rt' AND slot LIKE 'A-%'")) == 0);
 }
 
+TEST_CASE("a swap row whose total is `-` is stored and read back as the literal `-`",
+          "[pg][device_ci][v2]") {
+    // The daily row of a Mac carries `-` for the total; total_mb is TEXT NOT NULL, so the store
+    // keeps the literal and only the read model serves null.
+    YUZU_REQUIRE_PG_DB_TPL(db, device_ci_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 3}};
+    REQUIRE(pool.valid());
+    DeviceInventoryStore store{pool};
+    REQUIRE(store.is_open());
+
+    DeviceCiRecord r = distinct_v2_record("A");
+    for (auto& sec : r.sections)
+        if (sec.kind == "swap")
+            sec.rows = {{"/System/Volumes/VM/swapfile", "-", "sysctl"}};
+    REQUIRE(store.apply_device_ci("agent-swap", DeviceInventoryStore::canonical_hash(r),
+                                  std::optional<DeviceCiRecord>{r},
+                                  1) == InventoryIngestOutcome::kStored);
+    const auto secs = store.get_device_ci_sections("agent-swap");
+    REQUIRE(secs.has_value());
+    const auto* swap = find_section(*secs, "swap");
+    REQUIRE(swap != nullptr);
+    REQUIRE(swap->rows.size() == 1);
+    CHECK(swap->rows[0] ==
+          std::vector<std::string>{"/System/Volumes/VM/swapfile", "-", "sysctl"});
+}
+
 TEST_CASE("get_device_ci_sections on an open store: broken child read degrades; "
           "a missing or stray status row reconciles",
           "[pg][device_ci][v2]") {

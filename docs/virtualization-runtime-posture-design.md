@@ -233,7 +233,7 @@ dispatch through the shared reader (`agents/shared/mount_table_read.hpp`: `/proc
 no link followed at any hop) and does not `stat` a data root that is on, under or containing a network
 filesystem (`agents/shared/network_fstype.hpp`, the `runtimes` precedent): that root reads `absent` for
 detection purposes with the token `<runtime>:network_fs_skipped`; a mount table that cannot be had in full,
-or has a row the parser cannot take, is `mountinfo:unreadable` and the data roots are then stat'd anyway. Sockets and config files live under
+or has a row the parser cannot take, is `mountinfo:unreadable` and no data root is stat'd. Sockets and config files live under
 `/run` and `/etc`; they are not guarded.
 
 The read timeout alone does not bound a peer that sends one byte just inside each window, which is why

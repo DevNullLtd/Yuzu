@@ -289,7 +289,7 @@ TEST_CASE("efi siglist: the budget ends the walk: the cap names objects, a stop 
         for (std::size_t i = 0; i <= sc::kMaxCertsPerSource; ++i)
             entries.push_back(entry(cert(static_cast<unsigned char>(i))));
         const Bytes data = list(kX509, entries);
-        auto budget = sc::production_budget({}, {});
+        auto budget = sc::production_budget({});
         const auto r = sc::efi::parse_signature_lists(data, budget);
         CHECK(r.ok);
         CHECK(r.capped);

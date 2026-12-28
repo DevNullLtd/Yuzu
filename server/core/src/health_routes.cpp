@@ -39,6 +39,7 @@
 #include "offline_endpoint_store.hpp"
 #include "offload_target_store.hpp"
 #include "outbound_connection_store.hpp"
+#include "outbound_request_store.hpp"
 #include "patch_manager.hpp"
 #include "pg/pg_pool.hpp"
 #include "pg_reachability_probe.hpp" // HA WS-8
@@ -60,6 +61,7 @@
 #include "software_licensing_store.hpp"
 #include "app_usage_store.hpp"
 #include "certificate_inventory_store.hpp"
+#include "protection_store.hpp"
 #include "tag_store.hpp"
 #include "update_registry.hpp"
 #include "upload_grant_store.hpp"
@@ -408,6 +410,10 @@ void register_health_routes(HttpRouteSink& sink, Deps deps) {
         // /readyz row.
         bool outbound_connection_ok =
             deps.outbound_connection_store && deps.outbound_connection_store->is_open();
+        // Outbound request queue (ADR-0078): born on Postgres, latched at boot; mirrors its
+        // /readyz row.
+        bool outbound_request_ok =
+            deps.outbound_request_store && deps.outbound_request_store->is_open();
         // ADR-3006: the enablement tables live in the plugin-config schema, and
         // both stores are latched at boot like the rows above. The plugin-config store
         // was /readyz-only until now (the same readyz-vs-healthz drift class), so its
@@ -426,7 +432,7 @@ void register_health_routes(HttpRouteSink& sink, Deps deps) {
             tag_ok && runtime_config_ok && patch_manager_ok && session_store_ok &&
             directory_sync_ok && workflow_engine_ok && schedule_engine_ok && execution_tracker_ok &&
             command_outbox_ok && file_search_job_ok && outbound_connection_ok &&
-            plugin_config_store_ok && enablement_store_ok;
+            outbound_request_ok && plugin_config_store_ok && enablement_store_ok;
         std::string status = all_stores_ok ? "healthy" : "degraded";
 
         nlohmann::json health = {
@@ -481,6 +487,7 @@ void register_health_routes(HttpRouteSink& sink, Deps deps) {
               {"command_outbox_store", command_outbox_ok ? "ok" : "error"},
               {"file_search_job_store", file_search_job_ok ? "ok" : "error"},
               {"outbound_connection_store", outbound_connection_ok ? "ok" : "error"},
+              {"outbound_request_store", outbound_request_ok ? "ok" : "error"},
               {"plugin_config_store", plugin_config_store_ok ? "ok" : "error"},
               {"enablement_store", enablement_store_ok ? "ok" : "error"}}},
             // #401: was hardcoded "0.1.0" — now derived from the
@@ -741,6 +748,9 @@ void register_health_routes(HttpRouteSink& sink, Deps deps) {
             // Outbound connections (ADR-0077): born on Postgres, fail-closed at boot.
             {"outbound_connection_store",
              deps.outbound_connection_store && deps.outbound_connection_store->is_open()},
+            // Outbound request queue (ADR-0078): born on Postgres, fail-closed at boot.
+            {"outbound_request_store",
+             deps.outbound_request_store && deps.outbound_request_store->is_open()},
             // Fleet file search jobs: the runner ticks on a store that is not open as a no-op,
             // so a node whose store failed would look healthy while no job advanced. Boot
             // state only (is_open() is latched, #3061); read faults are the degrade counters.
@@ -824,6 +834,10 @@ void register_health_routes(HttpRouteSink& sink, Deps deps) {
             // state (latched, #3061).
             {"certificate_inventory_store",
              deps.certificate_inventory_store && deps.certificate_inventory_store->is_open()},
+            // AM-12 born-on-Pg store (ADR-0016 §5). Same rationale as certificate_inventory_store
+            // above: fail-closed at boot; a store that failed to open would make
+            // ReportInventory/ProxyInventory acknowledge the protection blob with nothing stored.
+            {"protection_store", deps.protection_store && deps.protection_store->is_open()},
             {"product_registry_store",
              deps.product_registry_store && deps.product_registry_store->is_open()},
             {"software_collection_settings_store",

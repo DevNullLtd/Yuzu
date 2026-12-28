@@ -1,15 +1,15 @@
-captured: macos macOS 26.6.2 arm64 · bare-metal · 2026-09-07 · euid 501 (jsmith) · leg-hash 45e627d9dfa2
+captured: macos macOS 27.2.1 arm64 · bare-metal · 2026-12-19 · euid 501 · leg-hash dcc94fce5269
 == action=os_name
-os_name|macOS 26.6.2
+os_name|macOS 27.2.1
 [result_status] UNDECLARED / UNKNOWN / 
 
 == action=os_version
-os_version|25.6.0
-os_product_version|26.6.2
+os_version|27.2.0
+os_product_version|27.2.1
 [result_status] UNDECLARED / UNKNOWN / 
 
 == action=os_build
-os_build|25G83
+os_build|26B131
 [result_status] UNDECLARED / UNKNOWN / 
 
 == action=os_arch
@@ -17,7 +17,23 @@ os_arch|arm64
 [result_status] UNDECLARED / UNKNOWN / 
 
 == action=uptime
-uptime_seconds|48996
-uptime_display|0d 13h 36m
+uptime_seconds|1982096
+uptime_display|22d 22h 34m
 [result_status] UNDECLARED / UNKNOWN / 
+
+== action=os_display_version
+os_display_version|27.2.1
+[result_status] OK / FULL /
+
+== action=timezone
+timezone|Europe/London
+[result_status] OK / FULL /
+
+== action=last_boot
+last_boot_epoch|1795702700
+[result_status] OK / FULL /
+
+== action=install_date
+install_date_epoch|1787151343
+[result_status] OK / FULL /
 

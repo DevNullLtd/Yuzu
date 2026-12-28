@@ -93,8 +93,10 @@ TagKeyReason check_volume(const std::filesystem::path& data_dir) {
                                               : TagKeyReason::acl_unsupported_volume;
 }
 
-/// Whether the DACL of the open `file` is the one write_temp applies: protected, and every entry an allow
-/// entry for SYSTEM, Administrators or `agent`. nullopt when the DACL cannot be read. Reads, never repairs.
+/// Whether the DACL of the open `file` meets the rule: protected, allow entries only, and no trustee but SYSTEM,
+/// Administrators and `agent`. It is a subset rule: a DACL that names fewer of the three passes, and a deny
+/// entry, another trustee or an unprotected or NULL DACL does not. nullopt when the DACL cannot be read.
+/// Reads, never repairs.
 std::optional<bool> dacl_is_owner_only(HANDLE file, PSID agent) {
     PACL dacl = nullptr;
     PSECURITY_DESCRIPTOR raw = nullptr;

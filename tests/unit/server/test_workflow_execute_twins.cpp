@@ -123,6 +123,8 @@ struct Fx {
     std::set<std::string> killed;
     // When set, the chokepoint dry run refuses every pair with this denial (the four-eyes cases).
     std::optional<detail::DispatchDenial> force_denial;
+    /// The four-eyes mode the real chokepoint dry run is asked under (four-eyes P2 cases).
+    FourEyesMode four_eyes{FourEyesMode::NotEnforcing};
     std::vector<std::string> authorize_calls; // "plugin.action", in call order
     std::vector<DispatchCaller> dispatched_callers;
     std::vector<std::vector<std::string>> dispatched_ids;
@@ -171,6 +173,9 @@ struct Fx {
     /// `on_interrupted`, makes no retry and skips the later steps (the refusal stays the step's
     /// last announced attempt).
     bool interrupt_during_retry_wait{false};
+    /// As the real engine on a DRAINING server at a retry decision (#10617): the retry is not
+    /// made and nothing is interrupted (`on_interrupted` is not called); the step's refusal stands.
+    bool drain_during_retry_wait{false};
     /// Retry attempts the stand-in engine makes for a step whose dispatch failed non-permanently
     /// (each asks `before_attempt` again, as the real engine does after its retry sleep).
     int engine_retries{0};
@@ -454,6 +459,8 @@ struct Fx {
                         stopped = true;
                         break;
                     }
+                    if (drain_during_retry_wait)
+                        break;
                 }
                 row.status = ok ? "success" : "failed";
                 row.result_json = last;
@@ -515,7 +522,8 @@ struct Fx {
                     caps, c, plugin, action,
                     [this](std::string_view, std::string_view securable, authz::Operation) {
                         return !rbac_denied.contains(std::string(securable));
-                    });
+                    },
+                    /*parameters=*/nullptr, four_eyes);
                 if (!decision)
                     return decision;
                 const detail::KillSwitchFn allowed =
@@ -786,7 +794,7 @@ TEST_CASE("workflow execute: a Destructive step whose named agents are ALL outsi
           "[workflow][twin][security][targeting]") {
     {
         Fx f;
-        f.defs["i-ro"] = def("i-ro", "filesystem", "delete_lines");
+        f.defs["i-ro"] = def("i-ro", "files", "delete_lines");
         auto req = f.request({"a1", "a2"});
         req.caller.principal_is_admin = true;
         req.caller.exec_visible = authz::VisibleSet{std::unordered_set<std::string>{"zzz"}};
@@ -799,7 +807,7 @@ TEST_CASE("workflow execute: a Destructive step whose named agents are ALL outsi
     }
     { // One visible agent is enough to admit; the chokepoint then narrows to it.
         Fx f;
-        f.defs["i-ro"] = def("i-ro", "filesystem", "delete_lines");
+        f.defs["i-ro"] = def("i-ro", "files", "delete_lines");
         auto req = f.request({"a1", "a2"});
         req.caller.principal_is_admin = true;
         req.caller.exec_visible = authz::VisibleSet{std::unordered_set<std::string>{"a2"}};
@@ -807,7 +815,7 @@ TEST_CASE("workflow execute: a Destructive step whose named agents are ALL outsi
     }
     { // A present-EMPTY visible set (deny-all) is "none visible", never "unfiltered".
         Fx f;
-        f.defs["i-ro"] = def("i-ro", "filesystem", "delete_lines");
+        f.defs["i-ro"] = def("i-ro", "files", "delete_lines");
         auto req = f.request({"a1"});
         req.caller.principal_is_admin = true;
         req.caller.exec_visible = authz::deny_all();
@@ -863,7 +871,7 @@ TEST_CASE("workflow execute: a refusal at send time is a PERMANENT step failure,
     }
     SECTION("a step turned Destructive and out of view after the preflight") {
         Fx f;
-        f.late_defs["i-ro"] = def("i-ro", "filesystem", "delete_lines");
+        f.late_defs["i-ro"] = def("i-ro", "files", "delete_lines");
         auto req = f.request({"a1"});
         req.caller.exec_visible = authz::VisibleSet{std::unordered_set<std::string>{"other"}};
         (void)f.run(req);
@@ -1017,7 +1025,7 @@ TEST_CASE("workflow execute: a step edited after the preflight is refused AT SEN
 TEST_CASE("workflow execute: a step turned Destructive after the preflight is refused at send time",
           "[workflow][twin][security][late][targeting]") {
     Fx f;
-    f.late_defs["i-ro"] = def("i-ro", "filesystem", "delete_lines");
+    f.late_defs["i-ro"] = def("i-ro", "files", "delete_lines");
     auto req = f.request({"a1"});
     req.caller.exec_visible = authz::VisibleSet{std::unordered_set<std::string>{"other"}};
     // Preflight (os_info.version) passes; at send time the pair is Destructive and none of the
@@ -1471,7 +1479,7 @@ namespace {
 
 // A pair whose catalogue row carries ExecuteGate::AdminOrApproval (a non-admin with no approval
 // provenance is refused by the chokepoint), and a read-only pair with ExecuteGate::None.
-constexpr const char* kGatedPlugin = "filesystem";
+constexpr const char* kGatedPlugin = "files";
 constexpr const char* kGatedAction = "create_temp";
 
 Fx two_step_with_later_gated_pair() {
@@ -1492,7 +1500,7 @@ TEST_CASE("workflow execute: a caller-level denial of a LATER step's pair refuse
     CHECK(o.reason == "dispatch_denied");
     CHECK_FALSE(o.retryable); // the chokepoint would say the same on every retry
     CHECK(o.message.find("step-i-gated") != std::string::npos);
-    CHECK(o.message.find("filesystem.create_temp") != std::string::npos);
+    CHECK(o.message.find("files.create_temp") != std::string::npos);
     CHECK_FALSE(o.remediation.empty());
     // Step 1 was NOT sent (it used to be, and the run then reported a retryable
     // "no_agents_reached" for step 2).
@@ -1505,7 +1513,7 @@ TEST_CASE("workflow execute: a caller-level denial of a LATER step's pair refuse
     CHECK(f.audit_details[0].find("reason=dispatch_denied") != std::string::npos);
     CHECK(f.audit_details[0].find("denial=approval_required") != std::string::npos);
     CHECK(f.audit_details[0].find("step=i-gated") != std::string::npos);
-    CHECK(f.audit_details[0].find("action=filesystem.create_temp") != std::string::npos);
+    CHECK(f.audit_details[0].find("action=files.create_temp") != std::string::npos);
     CHECK(f.counted_denials == std::vector<std::string>{"approval_required"});
 }
 
@@ -1592,7 +1600,7 @@ TEST_CASE("workflow execute: a four-eyes refusal at send time writes a denied ro
         INFO(row.token << " retries=" << row.retries);
         Fx f;
         f.step_ids = {"i-ro", "i-change", "i-ro2"};
-        f.defs["i-change"] = def("i-change", "filesystem", "create_temp");
+        f.defs["i-change"] = def("i-change", "files", "create_temp");
         f.defs["i-ro2"] = def("i-ro2", "os_info", "os_version");
         f.step_retries = {{0, 0}, {row.retries, 0}, {0, 0}};
         f.engine_retries = row.retries;
@@ -1676,7 +1684,7 @@ TEST_CASE("workflow execute: a four-eyes refusal that a retry gets past does not
           "[workflow][twin][security][authorize][four_eyes]") {
     Fx f;
     f.step_ids = {"i-ro", "i-change", "i-ro2"};
-    f.defs["i-change"] = def("i-change", "filesystem", "create_temp");
+    f.defs["i-change"] = def("i-change", "files", "create_temp");
     f.defs["i-ro2"] = def("i-ro2", "os_info", "os_version");
     f.step_retries = {{0, 0}, {1, 0}, {0, 0}};
     f.engine_retries = 1;
@@ -1713,7 +1721,7 @@ TEST_CASE(
     "[workflow][twin][security][authorize][four_eyes]") {
     Fx f;
     f.step_ids = {"i-ro", "i-change", "i-ro2"};
-    f.defs["i-change"] = def("i-change", "filesystem", "create_temp");
+    f.defs["i-change"] = def("i-change", "files", "create_temp");
     f.defs["i-ro2"] = def("i-ro2", "os_info", "os_version");
     f.step_retries = {{0, 0}, {1, 0}, {0, 0}};
     f.engine_retries = 1;
@@ -1749,7 +1757,7 @@ TEST_CASE("workflow execute: a refusal a retry got past, then a refusal that sta
           "[workflow][twin][security][authorize][four_eyes]") {
     Fx f;
     f.step_ids = {"i-ro", "i-change", "i-ro2", "i-ro3"};
-    f.defs["i-change"] = def("i-change", "filesystem", "create_temp");
+    f.defs["i-change"] = def("i-change", "files", "create_temp");
     f.defs["i-ro2"] = def("i-ro2", "os_info", "os_version");
     f.defs["i-ro3"] = def("i-ro3", "os_info", "os_version");
     f.step_retries = {{0, 0}, {1, 0}, {0, 0}, {0, 0}};
@@ -1798,7 +1806,7 @@ TEST_CASE("workflow execute: a four-eyes stop that sent something names the last
           "[workflow][twin][security][authorize][four_eyes]") {
     Fx f;
     f.step_ids = {"i-ro", "i-change", "i-ro2"};
-    f.defs["i-change"] = def("i-change", "filesystem", "create_temp");
+    f.defs["i-change"] = def("i-change", "files", "create_temp");
     f.defs["i-ro2"] = def("i-ro2", "os_info", "os_version");
     f.step_retries = {{0, 0}, {1, 0}, {0, 0}};
     f.engine_retries = 1;
@@ -1849,7 +1857,7 @@ TEST_CASE("workflow execute: a server stop outranks a four-eyes stop on the answ
           "[workflow][twin][security][authorize][four_eyes]") {
     Fx f;
     f.step_ids = {"i-ro", "i-change", "i-ro2"};
-    f.defs["i-change"] = def("i-change", "filesystem", "create_temp");
+    f.defs["i-change"] = def("i-change", "files", "create_temp");
     f.defs["i-ro2"] = def("i-ro2", "os_info", "os_version");
     f.step_retries = {{0, 0}, {1, 0}, {0, 0}};
     f.engine_retries = 1;
@@ -1885,7 +1893,7 @@ TEST_CASE("workflow execute: a shutdown during a four-eyes retry wait with nothi
           "[workflow][twin][security][authorize][four_eyes][outcome][metrics]") {
     Fx f;
     f.step_ids = {"i-change"};
-    f.defs["i-change"] = def("i-change", "filesystem", "create_temp");
+    f.defs["i-change"] = def("i-change", "files", "create_temp");
     f.step_retries = {{1, 0}};
     f.engine_retries = 1;
     f.interrupt_during_retry_wait = true;
@@ -1912,6 +1920,54 @@ TEST_CASE("workflow execute: a shutdown during a four-eyes retry wait with nothi
           std::pair<std::string, std::string>{"aborted", "four_eyes_state_unknown"});
 }
 
+// #10617: a DRAIN (not a stop) at the retry decision after a four_eyes_state_unknown refusal. The
+// retry is not made, so the refused attempt is the step's last announced one: the refusal stands,
+// the later step is skipped, and the answer is the aborted class with the token (a server stop
+// would have outranked it, see "a server stop outranks a four-eyes stop").
+TEST_CASE("workflow execute: a drain during a four-eyes retry wait ends the run aborted with the "
+          "refusal's token (#10617)",
+          "[workflow][twin][security][authorize][four_eyes][drain]") {
+    // What this pins is the twin's answer to the stand-in's drain shape (the retry loop left
+    // early, no interruption): aborted with the refusal's token. The stand-in itself decides to
+    // stop after one attempt, so this case does not prove the engine stops on a drain; the
+    // engine case for #10617 in test_workflow_engine.cpp does.
+    Fx f;
+    f.step_ids = {"i-ro", "i-change", "i-ro2"};
+    f.defs["i-change"] = def("i-change", "files", "create_temp");
+    f.defs["i-ro2"] = def("i-ro2", "os_info", "os_version");
+    f.step_retries = {{0, 0}, {1, 0}, {0, 0}};
+    f.engine_retries = 1;
+    f.drain_during_retry_wait = true;
+    int change_calls = 0;
+    f.dispatch_override = [&](const WorkflowStepInstruction& d, const std::vector<std::string>&,
+                              const DispatchCaller&) -> ConfinedDispatchOutcome {
+        if (d.id == "i-change") {
+            ++change_calls;
+            return {.denied =
+                        detail::DispatchDenial{detail::DispatchDenialReason::FourEyesStateUnknown,
+                                               "Infrastructure", authz::Operation::Write}};
+        }
+        return {.sent = 1, .command_id = "cmd-" + d.id};
+    };
+    auto request = f.request();
+    request.caller.principal_is_admin = true;
+    const auto out = f.run(request);
+    CAPTURE(f.events, f.audit_details);
+    REQUIRE(out.status == WorkflowExecuteStatus::kRunIncomplete);
+    CHECK(change_calls == 1); // the retry was not made
+    CHECK_FALSE(out.interrupted);
+    CHECK(out.late_denied);
+    CHECK(out.run_outcome == WorkflowRunOutcome::kAborted);
+    CHECK(out.four_eyes_stop == "four_eyes_state_unknown");
+    CHECK(out.reason == "four_eyes_state_unknown");
+    CHECK(std::count(f.events.begin(), f.events.end(), "dispatch:i-ro2") == 0);
+    CHECK(f.events.back() == "audit:failure");
+    CHECK(f.audit_details.back().find(" reason=four_eyes_state_unknown") != std::string::npos);
+    CHECK(f.run_outcomes.size() == 1);
+    CHECK(f.run_outcomes.front() ==
+          std::pair<std::string, std::string>{"aborted", "four_eyes_state_unknown"});
+}
+
 TEST_CASE("workflow execute: the chokepoint is asked once per DISTINCT step pair, with the caller's real "
           "DispatchCaller",
           "[workflow][twin][security][authorize]") {
@@ -1923,8 +1979,7 @@ TEST_CASE("workflow execute: the chokepoint is asked once per DISTINCT step pair
     auto req = f.request();
     req.caller.principal_is_admin = true; // so the gated pair is admitted and every pair is asked
     REQUIRE(f.run(req).status == WorkflowExecuteStatus::kOk);
-    CHECK(f.authorize_calls ==
-          std::vector<std::string>{"os_info.os_version", "filesystem.create_temp"});
+    CHECK(f.authorize_calls == std::vector<std::string>{"os_info.os_version", "files.create_temp"});
 
     // The caller passed in is the one judged: provenance and admin flag are not re-derived.
     Fx g = two_step_with_later_gated_pair();
@@ -5900,4 +5955,36 @@ TEST_CASE("kEmittedEvents names workflow.executed once, so its failure counter h
     // The instruction-definition authoring twins (#2146 batch C) each have their own series too.
     for (const char* name : {"instruction.created", "instruction.updated", "instruction.deleted"})
         CHECK(std::count(kEmittedEvents.begin(), kEmittedEvents.end(), name) == 1);
+}
+
+// Four-eyes P2 (owner ruling D2 A): the REST v1 and MCP twins refuse the whole run in the
+// precheck when ANY step is in scope, so a three-step workflow whose third step changes a device
+// sends nothing for steps one and two. Asked through the REAL chokepoint with the mode, not a
+// forced denial, so it is the read-only steps that are admitted and the third that refuses.
+TEST_CASE("workflow execute (four-eyes P2): a third step in scope refuses the run before step one; "
+          "not enforcing the same run sends all three",
+          "[workflow][twin][security][authorize][four_eyes]") {
+    for (const auto mode : {FourEyesMode::Enforcing, FourEyesMode::NotEnforcing}) {
+        const bool enforcing = mode == FourEyesMode::Enforcing;
+        INFO((enforcing ? "enforcing" : "not enforcing"));
+        Fx f;
+        f.four_eyes = mode;
+        f.step_ids = {"i-ro", "i-ro2", "i-change"};
+        f.defs["i-ro2"] = def("i-ro2", "os_info", "os_version");
+        f.defs["i-change"] = def("i-change", "tags", "set"); // Mutating, no execute gate
+        const auto o = f.run();
+        if (enforcing) {
+            REQUIRE(o.status == WorkflowExecuteStatus::kDispatchDenied);
+            CHECK(o.reason == "second_person_required");
+            CHECK_FALSE(o.retryable);
+            CHECK(o.message.find("step-i-change") != std::string::npos);
+            CHECK(f.authorize_calls == std::vector<std::string>{"os_info.os_version", "tags.set"});
+            CHECK_FALSE(f.engine_called);
+            CHECK_FALSE(f.dispatched_anything());
+        } else {
+            REQUIRE(o.status == WorkflowExecuteStatus::kOk);
+            CHECK(f.engine_called);
+            CHECK(f.dispatched_ids.size() == 3);
+        }
+    }
 }

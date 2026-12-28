@@ -129,9 +129,12 @@ if [[ -n "$BUNDLE_DIR" ]]; then
         install -m 755 "$plugin" "$STAGED_PLUGINS/$(basename "$plugin")"
         [[ ! -f "$plugin.sig" ]] || install -m 644 "$plugin.sig" "$STAGED_PLUGINS/$(basename "$plugin").sig"
     done
-    # Validate only this private archive snapshot. Source bundle paths are
-    # intentionally never read again, closing validation-to-publication races.
+    # The per-user session helper ships inside the bundle. Validate only this private archive snapshot.
+    # Source bundle paths are intentionally never read again, closing validation-to-publication races.
+    STAGED_HELPER="$STAGED_APP/Contents/MacOS/yuzu-session-helper"
+    [[ -x "$STAGED_HELPER" ]] || { echo "ERROR: staged bundle has no executable yuzu-session-helper" >&2; exit 1; }
     codesign --verify --deep --strict --verbose=2 "$STAGED_APP"
+    codesign --verify --strict -R='identifier "com.yuzu.session-helper"' "$STAGED_HELPER"
     [[ ! -f "$STAGED_POLICY" ]] || POLICY_ARGS=(--plugin-signing-policy "$STAGED_POLICY")
     CMS_ENFORCEMENT=0
     if [[ -f "$STAGED_POLICY" ]] || compgen -G "$STAGED_PLUGINS/*.dylib.sig" >/dev/null; then
@@ -146,6 +149,12 @@ if [[ -n "$BUNDLE_DIR" ]]; then
                 echo "ERROR: all external plugins must have CMS sidecars when signing policy is present" >&2; exit 1; }
         done
     fi
+    # The LaunchAgent that starts the helper names the bundle's copy, in the place the loose lane stages it.
+    install -d "${STAGING}/Library/LaunchAgents"
+    install -m 644 "$SCRIPT_DIR/com.yuzu.session-helper.plist" \
+        "${STAGING}/Library/LaunchAgents/.com.yuzu.session-helper.incoming.plist"
+    /usr/libexec/PlistBuddy -c 'Set :ProgramArguments:0 /Library/Application Support/YuzuAgent/YuzuAgent.app/Contents/MacOS/yuzu-session-helper' \
+        "${STAGING}/Library/LaunchAgents/.com.yuzu.session-helper.incoming.plist"
     python3 "$SCRIPT_DIR/generate-launchd-plist.py" --source "$SCRIPT_DIR/com.yuzu.agent.plist" \
         --output "${STAGING}/Library/LaunchDaemons/.com.yuzu.agent.incoming.plist" \
         --bundle-executable "/Library/Application Support/YuzuAgent/YuzuAgent.app/Contents/MacOS/yuzu-agent" \
@@ -209,6 +218,15 @@ else
             stage_loose_plugin "$plugin"
         done < <(find "$BIN_DIR/agents/plugins" -type f -name '*.dylib' -print0)
     fi
+    # An Objective-C++ target the native file's link flags do not reach carries the SDK's minos, and a
+    # binary that does not load on the project's floor must not ship: check every staged Mach-O.
+    MINOS_CHECK=("${STAGING}/usr/local/bin/.yuzu-agent.incoming"
+                 "${STAGING}/usr/local/bin/.libyuzu_agent_core.incoming.dylib"
+                 "${STAGING}/usr/local/bin/.yuzu-session-helper.incoming")
+    for staged_plugin in "${STAGING}/usr/local/lib/yuzu/.plugins.incoming"/*.dylib; do
+        [[ -f "$staged_plugin" ]] && MINOS_CHECK+=("$staged_plugin")
+    done
+    python3 "$SCRIPT_DIR/build-app.py" --check-deployment-target "${MINOS_CHECK[@]}"
     install -d "${STAGING}/Library/LaunchDaemons"
     install -m 644 "$SCRIPT_DIR/com.yuzu.agent.plist" "${STAGING}/Library/LaunchDaemons/.com.yuzu.agent.incoming.plist"
 fi

@@ -1,0 +1,2668 @@
+#include "outbound_request_store.hpp"
+
+#include <yuzu/metrics.hpp>
+
+#include <spdlog/spdlog.h>
+
+#include <algorithm>
+#include <array>
+#include <charconv>
+#include <chrono>
+#include <limits>
+#include <optional>
+#include <string>
+#include <utility>
+
+#include "leader_elector.hpp"
+#include "outbound_request_retention.hpp"
+#include "pg/pg_array.hpp"
+#include "pg/pg_exec.hpp"
+#include "pg/pg_migration_runner.hpp"
+#include "pg/pg_pool.hpp"
+#include "pg/pg_raii.hpp"
+
+namespace yuzu::server::outbound {
+namespace {
+
+using Error = RequestError;
+
+constexpr const char* kStoreName = "outbound_request_store";
+
+// Bounded acquires (ADR-0012 section 2). Construction is the only unbounded acquire.
+constexpr std::chrono::milliseconds kReadTimeout{2000};
+constexpr std::chrono::milliseconds kWriteTimeout{4000};
+/// Bounds of one enqueue transaction (the shape of outbound_connection_store.cpp): the longest it
+/// may wait for the enqueue lock or a row, run one statement, or sit idle between statements.
+constexpr std::chrono::milliseconds kEnqueueLockWait{2000};
+constexpr std::chrono::milliseconds kEnqueueStatement{5000};
+constexpr std::chrono::milliseconds kEnqueueIdle{5000};
+/// Bounds of the one transaction that checks the ordering sequence when the store opens. It waits
+/// for the enqueue lock longer than a request does: a refusal here costs a restart, and the lock
+/// is held only for the length of one enqueue transaction. The statement bound is longer than the
+/// lock bound, because statement_timeout also counts the time a statement waits for a lock.
+constexpr std::chrono::milliseconds kBootLockWait{15000};
+constexpr std::chrono::milliseconds kBootStatement{20000};
+/// SQLSTATE of a statement that waited longer than lock_timeout, and of one cancelled by
+/// statement_timeout.
+constexpr std::string_view kLockNotAvailable = "55P03";
+constexpr std::string_view kQueryCanceled = "57014";
+/// The advisory lock that makes the cap check and the insert one step.
+constexpr const char* kEnqueueLockSql =
+    "SELECT pg_advisory_xact_lock(hashtextextended('outbound_request_store:enqueue', 0))";
+
+/// The advisory lock that makes "no other request of this connection is sending" and the claim
+/// one step. Claims are quick, so one global claim lock is enough; it is not the enqueue lock.
+constexpr const char* kClaimLockSql =
+    "SELECT pg_advisory_xact_lock(hashtextextended('outbound_request_store:claim', 0))";
+
+constexpr const char* kRequestsMetric = "yuzu_server_outbound_requests_total";
+constexpr const char* kDepthMetric = "yuzu_server_outbound_queue_depth";
+constexpr const char* kBytesMetric = "yuzu_server_outbound_queue_bytes";
+constexpr const char* kNeedsResolutionMetric = "yuzu_server_outbound_needs_resolution";
+constexpr const char* kNeedsResolutionAgeMetric =
+    "yuzu_server_outbound_needs_resolution_oldest_age_seconds";
+constexpr const char* kOldestDueAgeMetric = "yuzu_server_outbound_oldest_due_age_seconds";
+constexpr const char* kPayloadsOverdueMetric = "yuzu_server_outbound_retention_payloads_overdue";
+constexpr const char* kDegradeMetric = "yuzu_server_outbound_request_read_degrade_total";
+constexpr const char* kReasonStoreNotOpen = "store_not_open";
+constexpr const char* kReasonPoolTimeout = "pool_acquire_timeout";
+constexpr const char* kReasonQueryError = "query_error";
+
+/// Count one failed read (get, list_by_state, count_queue) under its reason.
+void count_degrade(yuzu::MetricsRegistry* metrics, const char* reason) {
+    if (metrics)
+        metrics->counter(kDegradeMetric, {{"reason", reason}}).increment();
+}
+
+/// The body of the trigger function (migration 3). The function runs with a pinned search_path, so
+/// every name in it is schema-qualified. It copies a keyed request in a terminal state into the
+/// tombstone table and lets the delete go on; a tombstone already there for the same key is kept.
+/// A request that has no key, or that has not ended, leaves nothing and is not refused. A failed
+/// insert raises one fixed message with no row value in its message, detail or hint (the
+/// database's own error would quote the failing row, key included, and callers log the text); the
+/// error still aborts the delete.
+constexpr std::string_view kKeepTombstoneBody =
+    "\n"
+    "BEGIN\n"
+    "  IF OLD.caller_key IS NOT NULL AND OLD.state IN "
+    "('delivered','dead','cancelled','expired','abandoned') THEN\n"
+    "    BEGIN\n"
+    "      INSERT INTO outbound_request_store.dedup_tombstone (namespace_key, caller_key, "
+    "payload_digest, request_id, state, outcome, outcome_reason, external_ref)\n"
+    "      VALUES (OLD.namespace_key, OLD.caller_key, OLD.payload_digest, OLD.id, OLD.state, "
+    "OLD.outcome, OLD.outcome_reason, OLD.external_ref)\n"
+    "      ON CONFLICT (namespace_key, caller_key) DO NOTHING;\n"
+    "    EXCEPTION WHEN OTHERS THEN\n"
+    "      RAISE EXCEPTION 'outbound request tombstone write failed' "
+    "USING ERRCODE = 'P0001', DETAIL = '';\n"
+    "    END;\n"
+    "  END IF;\n"
+    "  RETURN OLD;\n"
+    "END\n";
+
+/// The text of `kPrunableAtSql` as migration 3 applied it, copied here and never read from the
+/// header: the migration runner records the hash of migration 3's whole text, so a change to the
+/// constant must not change this migration. The constant has changed since (a `dead` request that
+/// carries an ordering key is no longer prunable), and migration 5 recreates the index from its own
+/// frozen copy of the new text. A test pins this copy to the text migration 3 applied.
+constexpr std::string_view kFrozenPrunableAtSqlV3 =
+    "CASE WHEN state IN ('delivered','dead','cancelled','expired','abandoned') "
+    "AND NOT audit_owed AND NOT submit_audit_owed "
+    "THEN (EXTRACT(EPOCH FROM (updated_at AT TIME ZONE 'UTC')) * 1000)::bigint END";
+
+/// The text of `kPayloadDroppableAtSql` as migration 4 applied it, frozen for the same reason and
+/// pinned by a test in the same way.
+constexpr std::string_view kFrozenPayloadDroppableAtSqlV4 =
+    "CASE WHEN state IN ('delivered','dead','cancelled','expired','abandoned') "
+    "AND payload_dropped_at IS NULL "
+    "THEN (EXTRACT(EPOCH FROM (updated_at AT TIME ZONE 'UTC')) * 1000)::bigint END";
+
+/// Migration 3, unqualified DDL like the others. The index is built from the frozen copy of the
+/// prune expression, so the text of this migration does not move with the header constant.
+std::string migration_v3_sql() {
+    const std::string prunable{kFrozenPrunableAtSqlV3};
+    std::string sql;
+    sql += "ALTER TABLE attempt DROP CONSTRAINT attempt_request_id_fkey;"
+           "ALTER TABLE attempt ADD CONSTRAINT attempt_request_id_fkey "
+           "  FOREIGN KEY (request_id) REFERENCES request(id) ON DELETE CASCADE;"
+           // The retention guard's anchor, settled marker and fact set (the shape of the siblings).
+           "CREATE TABLE retention_meta ("
+           "  key   TEXT PRIMARY KEY,"
+           "  value TEXT NOT NULL);"
+           // One row per (namespace, key) of a request that was deleted. No foreign key: the
+           // request is gone by design. No variables, submitter, token id or connection id.
+           "CREATE TABLE dedup_tombstone ("
+           "  namespace_key  BYTEA   NOT NULL CHECK (octet_length(namespace_key) = 32),"
+           "  caller_key     TEXT    NOT NULL CHECK (caller_key ~ '^[A-Za-z0-9._:-]{1,128}$'),"
+           "  payload_digest BYTEA   NOT NULL CHECK (octet_length(payload_digest) = 32),"
+           "  request_id     UUID    NOT NULL,"
+           "  state          TEXT    NOT NULL CHECK (state IN ('delivered','dead','cancelled',"
+           "                 'expired','abandoned')),"
+           "  outcome        TEXT    CHECK (length(outcome) <= 64),"
+           "  outcome_reason TEXT    CHECK (length(outcome_reason) <= 128),"
+           "  external_ref   TEXT    CHECK (length(external_ref) <= 256),"
+           // The database's clock, in milliseconds: the tombstone's own retention timestamp.
+           "  pruned_at_ms   BIGINT  NOT NULL DEFAULT (EXTRACT(EPOCH FROM now()) * 1000)::bigint,"
+           "  PRIMARY KEY (namespace_key, caller_key));"
+           "CREATE INDEX dedup_tombstone_pruned_idx ON dedup_tombstone (pruned_at_ms);"
+           "CREATE FUNCTION request_keep_tombstone() RETURNS trigger LANGUAGE plpgsql "
+           "SET search_path = pg_catalog, pg_temp AS $$";
+    sql += kKeepTombstoneBody;
+    sql += "$$;"
+           "CREATE TRIGGER request_keep_tombstone BEFORE DELETE ON request "
+           "FOR EACH ROW EXECUTE FUNCTION request_keep_tombstone();";
+    sql += "CREATE INDEX request_prune_idx ON request ((" + prunable + ")) WHERE (" + prunable +
+           ") IS NOT NULL;";
+    return sql;
+}
+
+/// Migration 4, unqualified DDL: the column that marks a request whose variables were dropped,
+/// the CHECK that lets the column be set only in an ended state (so a request whose payload is
+/// gone can never be claimed by the sender) and the partial index the payload-drop pass's probe
+/// reads, built from the frozen copy of the expression. Existing rows get NULL: payload present.
+std::string migration_v4_sql() {
+    const std::string droppable{kFrozenPayloadDroppableAtSqlV4};
+    std::string sql;
+    sql += "ALTER TABLE request ADD COLUMN payload_dropped_at TIMESTAMPTZ;"
+           "ALTER TABLE request ADD CONSTRAINT request_payload_drop_needs_end CHECK "
+           "(payload_dropped_at IS NULL OR state IN "
+           "('delivered','dead','cancelled','expired','abandoned'));";
+    sql += "CREATE INDEX request_payload_drop_idx ON request ((" + droppable + ")) WHERE (" +
+           droppable + ") IS NOT NULL;";
+    return sql;
+}
+
+/// The texts of `kPrunableAtSql` and `kPayloadDroppableAtSql` as migration 5 applies them, frozen
+/// for the same reason as the two above: the recorded hash of migration 5 must not move when the
+/// constants do. A test pins each copy to the constant today (they are equal until a new migration
+/// recreates the index; the planner serves a range from the index only for an equal expression).
+constexpr std::string_view kFrozenPrunableAtSqlV5 =
+    "CASE WHEN (state IN ('delivered','cancelled','expired','abandoned') "
+    "OR (state = 'dead' AND ordering_key IS NULL)) "
+    "AND NOT audit_owed AND NOT submit_audit_owed "
+    "THEN (EXTRACT(EPOCH FROM (updated_at AT TIME ZONE 'UTC')) * 1000)::bigint END";
+constexpr std::string_view kFrozenPayloadDroppableAtSqlV5 =
+    "CASE WHEN (state IN ('delivered','cancelled','expired','abandoned') "
+    "OR (state = 'dead' AND ordering_key IS NULL)) "
+    "AND payload_dropped_at IS NULL "
+    "THEN (EXTRACT(EPOCH FROM (updated_at AT TIME ZONE 'UTC')) * 1000)::bigint END";
+
+/// The texts of `kOrderingBlockingStatesSql` and `kCountsTowardCapSql` as migration 5 applies them,
+/// frozen on the same terms: the claim index's state list and the per-submitter queue index's
+/// predicate. A test pins each copy to its constant today (the index each one built has the same
+/// predicate as one built from the constant); a later change to a constant needs a new migration
+/// that recreates the index, and leaves these two alone.
+constexpr std::string_view kFrozenOrderingBlockingStatesSqlV5 =
+    "'pending','sending','retry_wait','needs_resolution','dead'";
+constexpr std::string_view kFrozenCountsTowardCapSqlV5 =
+    "state IN ('pending','sending','retry_wait','needs_resolution') "
+    "OR (state = 'dead' AND ordering_key IS NOT NULL)";
+
+/// Migration 5, unqualified DDL: the ordering key (its charset and length CHECK as the caller
+/// key's, the sequence number taken at enqueue, the sequence owned by that column so that a dump of
+/// the table can carry it, and the CHECK that the two come together), the
+/// unique index on the sequence number, the partial index the claim's "is an earlier request of
+/// this key still holding it" probe reads, and the three indexes that follow a changed predicate,
+/// recreated: the prune and the payload-drop index (from the frozen copies of the constants, which
+/// now keep a keyed `dead` request) and the per-submitter queue index (from the frozen copy of the
+/// text of the queue cap). The claim index's state list is a frozen copy too. Nothing here reads a
+/// live constant, so no later edit of one moves the recorded hash of this migration.
+/// Existing rows get NULL in both columns: no key, behaviour unchanged. `IF EXISTS` on the drops
+/// only so that a store whose older index is already gone ends with the new one.
+std::string migration_v5_sql() {
+    const std::string prunable{kFrozenPrunableAtSqlV5};
+    const std::string droppable{kFrozenPayloadDroppableAtSqlV5};
+    std::string sql;
+    sql += "CREATE SEQUENCE request_ordering_seq CACHE 1;"
+           "ALTER TABLE request ADD COLUMN ordering_key TEXT "
+           "CHECK (ordering_key IS NULL OR ordering_key ~ '^[A-Za-z0-9._:-]{1,128}$');"
+           "ALTER TABLE request ADD COLUMN ordering_seq BIGINT;"
+           "ALTER SEQUENCE request_ordering_seq OWNED BY request.ordering_seq;"
+           "ALTER TABLE request ADD CONSTRAINT request_ordering_seq_with_key "
+           "CHECK ((ordering_key IS NULL) = (ordering_seq IS NULL));"
+           "CREATE UNIQUE INDEX request_ordering_seq_idx ON request (ordering_seq) "
+           "WHERE ordering_seq IS NOT NULL;"
+           "CREATE INDEX request_ordering_block_idx ON request "
+           "(connection_id, submitter, ordering_key, ordering_seq) "
+           "WHERE ordering_key IS NOT NULL AND state IN (";
+    sql += kFrozenOrderingBlockingStatesSqlV5;
+    sql += ");";
+    sql += "DROP INDEX IF EXISTS request_prune_idx;"
+           "CREATE INDEX request_prune_idx ON request ((" +
+           prunable + ")) WHERE (" + prunable + ") IS NOT NULL;";
+    sql += "DROP INDEX IF EXISTS request_payload_drop_idx;"
+           "CREATE INDEX request_payload_drop_idx ON request ((" +
+           droppable + ")) WHERE (" + droppable + ") IS NOT NULL;";
+    sql += "DROP INDEX IF EXISTS request_submitter_queue_idx;"
+           "CREATE INDEX request_submitter_queue_idx ON request (submitter) WHERE ";
+    sql += kFrozenCountsTowardCapSqlV5;
+    sql += ";";
+    return sql;
+}
+
+const std::vector<pg::PgMigration>& migrations() {
+    // Unqualified DDL: the runner sets search_path to the store schema for the migration txn.
+    static const std::vector<pg::PgMigration> kMigrations = {
+        {1,
+         "CREATE TABLE request ("
+         "  id              UUID        PRIMARY KEY DEFAULT gen_random_uuid(),"
+         "  connection_id   BIGINT      NOT NULL,"
+         "  pack            TEXT        NOT NULL,"
+         "  pack_version    INTEGER     NOT NULL,"
+         "  pack_digest     BYTEA       NOT NULL CHECK (octet_length(pack_digest) = 32),"
+         "  definition_id   TEXT        NOT NULL,"
+         "  submitter       TEXT        NOT NULL CHECK (length(submitter) BETWEEN 1 AND 256),"
+         "  namespace_key   BYTEA       NOT NULL CHECK (octet_length(namespace_key) = 32),"
+         "  caller_key      TEXT        CHECK (caller_key ~ '^[A-Za-z0-9._:-]{1,128}$'),"
+         "  payload_digest  BYTEA       NOT NULL CHECK (octet_length(payload_digest) = 32),"
+         // The canonical variable bytes hold u32 length prefixes, so they can hold NUL: bytea.
+         "  variables       BYTEA       NOT NULL CHECK (octet_length(variables) <= 262144),"
+         "  body_bytes      INTEGER     NOT NULL CHECK (body_bytes >= 0),"
+         "  state           TEXT        NOT NULL CHECK (state IN ('pending','sending',"
+         "                  'retry_wait','needs_resolution','delivered','dead','cancelled',"
+         "                  'expired','abandoned')),"
+         "  generation      INTEGER     NOT NULL DEFAULT 1,"
+         "  attempt_no      INTEGER     NOT NULL DEFAULT 0,"
+         "  attempt_token   UUID,"
+         "  claim_expires_at TIMESTAMPTZ,"
+         "  next_attempt_at TIMESTAMPTZ NOT NULL DEFAULT now(),"
+         "  expires_at      TIMESTAMPTZ NOT NULL,"
+         "  created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),"
+         "  updated_at      TIMESTAMPTZ NOT NULL DEFAULT now(),"
+         "  outcome         TEXT        CHECK (length(outcome) <= 64),"
+         "  outcome_reason  TEXT        CHECK (length(outcome_reason) <= 128),"
+         "  external_ref    TEXT        CHECK (length(external_ref) <= 256),"
+         "  audit_owed      BOOLEAN     NOT NULL DEFAULT FALSE,"
+         "  CONSTRAINT request_caller_key_unique UNIQUE (namespace_key, caller_key),"
+         "  CONSTRAINT request_sending_has_claim CHECK ((state = 'sending') ="
+         "    (attempt_token IS NOT NULL AND claim_expires_at IS NOT NULL)),"
+         "  CONSTRAINT request_terminal_has_reason CHECK (state NOT IN ('delivered','dead',"
+         "    'cancelled','expired','abandoned') OR outcome_reason IS NOT NULL),"
+         "  CONSTRAINT request_expiry_after_creation CHECK (expires_at > created_at)"
+         ");"
+         "CREATE INDEX request_claim_idx ON request (state, next_attempt_at);"
+         "CREATE INDEX request_expiry_idx ON request (state, expires_at);"
+         "CREATE INDEX request_connection_idx ON request (connection_id);"
+         "CREATE INDEX request_audit_owed_idx ON request (id) WHERE audit_owed;"
+         // Written by a later PR only; no row exists in 1.5. A result and its time come together.
+         "CREATE TABLE attempt ("
+         "  request_id      UUID        NOT NULL REFERENCES request(id),"
+         "  attempt_token   UUID        NOT NULL,"
+         "  attempt_no      INTEGER     NOT NULL,"
+         "  send_intent_at  TIMESTAMPTZ NOT NULL DEFAULT now(),"
+         "  result          TEXT        CHECK (length(result) <= 64),"
+         "  settled_at      TIMESTAMPTZ,"
+         "  late_result     BOOLEAN     NOT NULL DEFAULT FALSE,"
+         "  PRIMARY KEY (request_id, attempt_token),"
+         "  CONSTRAINT attempt_result_has_time CHECK ((result IS NULL) = (settled_at IS NULL))"
+         ");"},
+        // v2 (PR 1.8): the id of the API token a submit came in with (recorded only), the
+        // `submit_audit_owed` flag (set by the insert of a new request and cleared once its submit
+        // success row is stored; independent of `audit_owed`), the list
+        // order index (newest first, on the same millisecond-truncated time `list` compares and
+        // returns) and the per-submitter queue count index. A NULL token id is a row from before v2
+        // or a submit without a token.
+        {2, "ALTER TABLE request ADD COLUMN token_id TEXT "
+            "CHECK (token_id IS NULL OR length(token_id) BETWEEN 1 AND 128);"
+            "ALTER TABLE request ADD COLUMN submit_audit_owed BOOLEAN NOT NULL DEFAULT FALSE;"
+            "CREATE INDEX request_submit_audit_owed_idx ON request (id) WHERE submit_audit_owed;"
+            "CREATE INDEX request_list_idx ON request "
+            "(date_trunc('milliseconds', created_at AT TIME ZONE 'UTC') DESC, id DESC);"
+            "CREATE INDEX request_submitter_queue_idx ON request (submitter) "
+            "WHERE state IN ('pending','sending','retry_wait','needs_resolution');"},
+        // v3 (retention): a request delete takes its attempts with it (the foreign key
+        // cascades), the retention pass's bookkeeping table, the dedup tombstone table, the row
+        // trigger that writes a tombstone inside every delete of a keyed ended request, and the
+        // partial index the pass's probe reads.
+        {3, migration_v3_sql()},
+        // v4 (retention windows): the payload-drop marker, its CHECK and its partial index.
+        {4, migration_v4_sql()},
+        // v5 (ordering key): the key, its sequence number and indexes, and the retention and queue
+        // count indexes recreated for a keyed `dead` request.
+        {5, migration_v5_sql()},
+    };
+    return kMigrations;
+}
+
+std::string failure(const pg::PgResult& res, const char* step) {
+    return pg::query_failure_detail(step, PQresultErrorMessage(res.get()));
+}
+
+std::string_view text_at(const pg::PgResult& res, int row, int column) {
+    return {PQgetvalue(res.get(), row, column),
+            static_cast<std::size_t>(PQgetlength(res.get(), row, column))};
+}
+
+bool is_null(const pg::PgResult& res, int row, int column) {
+    return PQgetisnull(res.get(), row, column) != 0;
+}
+
+/// A whole-field integer, or nullopt: a malformed answer is an error, never a usable zero.
+std::optional<std::int64_t> int_at(const pg::PgResult& res, int row, int column) {
+    const auto text = text_at(res, row, column);
+    std::int64_t value = 0;
+    const auto done = std::from_chars(text.data(), text.data() + text.size(), value);
+    if (text.empty() || done.ec != std::errc{} || done.ptr != text.data() + text.size())
+        return std::nullopt;
+    return value;
+}
+
+bool sqlstate_is(const pg::PgResult& res, std::string_view wanted) {
+    const char* state = PQresultErrorField(res.get(), PG_DIAG_SQLSTATE);
+    return state != nullptr && wanted == state;
+}
+
+/// The shape of a uuid in text: 8-4-4-4-12 hex digits.
+bool is_uuid_text(std::string_view text) {
+    if (text.size() != 36)
+        return false;
+    for (std::size_t i = 0; i < text.size(); ++i) {
+        const char c = text[i];
+        if (i == 8 || i == 13 || i == 18 || i == 23) {
+            if (c != '-')
+                return false;
+        } else if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+std::optional<std::string> hex_decode(std::string_view hex) {
+    if (hex.size() % 2 != 0)
+        return std::nullopt;
+    const auto nibble = [](char c) -> int {
+        if (c >= '0' && c <= '9')
+            return c - '0';
+        if (c >= 'a' && c <= 'f')
+            return c - 'a' + 10;
+        return -1;
+    };
+    std::string out;
+    out.reserve(hex.size() / 2);
+    for (std::size_t i = 0; i < hex.size(); i += 2) {
+        const int hi = nibble(hex[i]);
+        const int lo = nibble(hex[i + 1]);
+        if (hi < 0 || lo < 0)
+            return std::nullopt;
+        out.push_back(static_cast<char>((hi << 4) | lo));
+    }
+    return out;
+}
+
+std::string hex_encode(std::string_view bytes) {
+    static constexpr char kDigits[] = "0123456789abcdef";
+    std::string out;
+    out.reserve(bytes.size() * 2);
+    for (const char c : bytes) {
+        const auto b = static_cast<std::uint8_t>(c);
+        out.push_back(kDigits[b >> 4]);
+        out.push_back(kDigits[b & 0xF]);
+    }
+    return out;
+}
+
+/// `col` as whole milliseconds since the epoch (truncated, never rounded), read from the
+/// database's own value. `list` orders and pages on the same truncation.
+std::string ms(const char* column) {
+    return std::string{"floor(EXTRACT(EPOCH FROM "} + column + ") * 1000)::bigint";
+}
+
+/// The select list of one request. Column 24 is the variables as hex, or NULL; column 25 is the
+/// token id; column 26 is `submit_audit_owed`; column 27 is the ordering key; column 28 is its
+/// sequence number.
+std::string record_columns(bool with_variables) {
+    return "id::text, connection_id, pack, pack_version, encode(pack_digest, 'hex'), "
+           "definition_id, submitter, encode(namespace_key, 'hex'), caller_key, "
+           "encode(payload_digest, 'hex'), body_bytes, state, generation, attempt_no, "
+           "attempt_token::text, " +
+           ms("claim_expires_at") + ", " + ms("next_attempt_at") + ", " + ms("expires_at") + ", " +
+           ms("created_at") + ", " + ms("updated_at") +
+           ", outcome, outcome_reason, external_ref, audit_owed, " +
+           (with_variables ? "encode(variables, 'hex')" : "NULL::text") +
+           ", token_id, submit_audit_owed, ordering_key, ordering_seq";
+}
+
+std::optional<std::string> optional_text(const pg::PgResult& res, int row, int column) {
+    if (is_null(res, row, column))
+        return std::nullopt;
+    return std::string{text_at(res, row, column)};
+}
+
+/// One row of record_columns, or nullopt when any field is not what the schema promises.
+std::optional<RequestRecord> parse_record(const pg::PgResult& res, int row) {
+    RequestRecord r;
+    const auto connection = int_at(res, row, 1);
+    const auto version = int_at(res, row, 3);
+    const auto body = int_at(res, row, 10);
+    const auto generation = int_at(res, row, 12);
+    const auto attempt = int_at(res, row, 13);
+    const auto next = int_at(res, row, 16);
+    const auto expires = int_at(res, row, 17);
+    const auto created = int_at(res, row, 18);
+    const auto updated = int_at(res, row, 19);
+    const auto state = state_from_name(text_at(res, row, 11));
+    if (!connection || !version || !body || !generation || !attempt || !next || !expires ||
+        !created || !updated || !state || !is_uuid_text(text_at(res, row, 0)))
+        return std::nullopt;
+    r.id = std::string{text_at(res, row, 0)};
+    r.connection_id = *connection;
+    r.pack = std::string{text_at(res, row, 2)};
+    r.pack_version = static_cast<std::uint32_t>(*version);
+    r.pack_digest_hex = std::string{text_at(res, row, 4)};
+    r.definition_id = std::string{text_at(res, row, 5)};
+    r.submitter = std::string{text_at(res, row, 6)};
+    r.namespace_key_hex = std::string{text_at(res, row, 7)};
+    r.caller_key = optional_text(res, row, 8);
+    r.payload_digest_hex = std::string{text_at(res, row, 9)};
+    r.body_bytes = static_cast<std::int32_t>(*body);
+    r.state = *state;
+    r.generation = static_cast<std::int32_t>(*generation);
+    r.attempt_no = static_cast<std::int32_t>(*attempt);
+    r.attempt_token = optional_text(res, row, 14);
+    if (!is_null(res, row, 15)) {
+        const auto claim = int_at(res, row, 15);
+        if (!claim)
+            return std::nullopt;
+        r.claim_expires_at_ms = *claim;
+    }
+    r.next_attempt_at_ms = *next;
+    r.expires_at_ms = *expires;
+    r.created_at_ms = *created;
+    r.updated_at_ms = *updated;
+    r.outcome = optional_text(res, row, 20);
+    r.outcome_reason = optional_text(res, row, 21);
+    r.external_ref = optional_text(res, row, 22);
+    r.audit_owed = text_at(res, row, 23) == "t";
+    if (!is_null(res, row, 24)) {
+        auto bytes = hex_decode(text_at(res, row, 24));
+        if (!bytes)
+            return std::nullopt;
+        r.variables = std::move(*bytes);
+    }
+    r.token_id = optional_text(res, row, 25);
+    r.submit_audit_owed = text_at(res, row, 26) == "t";
+    // The key and its sequence number come together (the table's CHECK says so); one without the
+    // other is a row the schema does not allow.
+    r.ordering_key = optional_text(res, row, 27);
+    if (!is_null(res, row, 28)) {
+        const auto seq = int_at(res, row, 28);
+        if (!seq)
+            return std::nullopt;
+        r.ordering_seq = *seq;
+    }
+    if (r.ordering_key.has_value() != r.ordering_seq.has_value())
+        return std::nullopt;
+    return r;
+}
+
+/// The tables, columns and types the runtime statements use. The migration runner skips a version
+/// at or below the stored one, so a database stamped v1 that lost or changed something would
+/// otherwise open and fail on its first request.
+struct ColumnSpec {
+    const char* table;
+    const char* column;
+    const char* type;
+};
+constexpr std::array<ColumnSpec, 48> kColumns{{
+    {"request", "id", "uuid"},
+    {"request", "connection_id", "bigint"},
+    {"request", "pack", "text"},
+    {"request", "pack_version", "integer"},
+    {"request", "pack_digest", "bytea"},
+    {"request", "definition_id", "text"},
+    {"request", "submitter", "text"},
+    {"request", "namespace_key", "bytea"},
+    {"request", "caller_key", "text"},
+    {"request", "payload_digest", "bytea"},
+    {"request", "variables", "bytea"},
+    {"request", "body_bytes", "integer"},
+    {"request", "state", "text"},
+    {"request", "generation", "integer"},
+    {"request", "attempt_no", "integer"},
+    {"request", "attempt_token", "uuid"},
+    {"request", "claim_expires_at", "timestamp with time zone"},
+    {"request", "next_attempt_at", "timestamp with time zone"},
+    {"request", "expires_at", "timestamp with time zone"},
+    {"request", "created_at", "timestamp with time zone"},
+    {"request", "updated_at", "timestamp with time zone"},
+    {"request", "outcome", "text"},
+    {"request", "outcome_reason", "text"},
+    {"request", "external_ref", "text"},
+    {"request", "audit_owed", "boolean"},
+    {"request", "token_id", "text"},
+    {"request", "submit_audit_owed", "boolean"},
+    {"request", "payload_dropped_at", "timestamp with time zone"},
+    {"request", "ordering_key", "text"},
+    {"request", "ordering_seq", "bigint"},
+    {"attempt", "request_id", "uuid"},
+    {"attempt", "attempt_token", "uuid"},
+    {"attempt", "attempt_no", "integer"},
+    {"attempt", "send_intent_at", "timestamp with time zone"},
+    {"attempt", "result", "text"},
+    {"attempt", "settled_at", "timestamp with time zone"},
+    {"attempt", "late_result", "boolean"},
+    {"dedup_tombstone", "namespace_key", "bytea"},
+    {"dedup_tombstone", "caller_key", "text"},
+    {"dedup_tombstone", "payload_digest", "bytea"},
+    {"dedup_tombstone", "request_id", "uuid"},
+    {"dedup_tombstone", "state", "text"},
+    {"dedup_tombstone", "outcome", "text"},
+    {"dedup_tombstone", "outcome_reason", "text"},
+    {"dedup_tombstone", "external_ref", "text"},
+    {"dedup_tombstone", "pruned_at_ms", "bigint"},
+    {"retention_meta", "key", "text"},
+    {"retention_meta", "value", "text"},
+}};
+
+bool probe_columns(PGconn* conn) {
+    const pg::PgResult res = pg::exec_params(
+        conn,
+        "SELECT c.relname, a.attname, format_type(a.atttypid, a.atttypmod) FROM pg_class c "
+        "JOIN pg_namespace n ON n.oid = c.relnamespace JOIN pg_attribute a ON a.attrelid = c.oid "
+        "WHERE n.nspname = 'outbound_request_store' AND c.relkind = 'r' AND a.attnum > 0 "
+        "AND NOT a.attisdropped",
+        std::vector<std::string>{});
+    if (res.status() != PGRES_TUPLES_OK) {
+        spdlog::error("OutboundRequestStore: the schema cannot be read: {}",
+                      failure(res, "column probe"));
+        return false;
+    }
+    for (const auto& want : kColumns) {
+        bool found = false;
+        for (int row = 0; row < PQntuples(res.get()); ++row) {
+            if (text_at(res, row, 0) == want.table && text_at(res, row, 1) == want.column &&
+                text_at(res, row, 2) == want.type) {
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            spdlog::error("OutboundRequestStore: schema check failed: {}.{} ({}) is missing or "
+                          "has another type, or the table is not a table",
+                          want.table, want.column, want.type);
+            return false;
+        }
+    }
+    return true;
+}
+
+/// One yes/no question about the catalogue, asked as `SELECT count(*) ...`; true when it counts 1.
+bool probe_one(PGconn* conn, const char* what, const char* sql) {
+    const pg::PgResult res = pg::exec_params(conn, sql, std::vector<std::string>{});
+    if (res.status() != PGRES_TUPLES_OK || PQntuples(res.get()) != 1 || text_at(res, 0, 0) != "1") {
+        spdlog::error("OutboundRequestStore: schema check failed: {}", what);
+        return false;
+    }
+    return true;
+}
+
+bool schema_sound(PGconn* conn) {
+    return probe_columns(conn) &&
+           probe_one(conn, "the unique index on (namespace_key, caller_key) is missing",
+                     "SELECT count(*) FROM pg_index i JOIN pg_class t ON t.oid = i.indrelid "
+                     "JOIN pg_namespace n ON n.oid = t.relnamespace "
+                     "WHERE n.nspname = 'outbound_request_store' AND t.relname = 'request' "
+                     "AND i.indisunique AND i.indisvalid AND i.indnatts = 2 "
+                     "AND pg_get_indexdef(i.indexrelid) LIKE '%(namespace_key, caller_key)%'") &&
+           probe_one(conn, "request.id has no gen_random_uuid() default",
+                     "SELECT count(*) FROM pg_attrdef d JOIN pg_class t ON t.oid = d.adrelid "
+                     "JOIN pg_namespace n ON n.oid = t.relnamespace "
+                     "JOIN pg_attribute a ON a.attrelid = d.adrelid AND a.attnum = d.adnum "
+                     "WHERE n.nspname = 'outbound_request_store' AND t.relname = 'request' "
+                     "AND a.attname = 'id' AND pg_get_expr(d.adbin, d.adrelid) LIKE "
+                     "'%gen_random_uuid()%'") &&
+           probe_one(conn, "the list order index is missing",
+                     "SELECT count(*) FROM pg_indexes WHERE schemaname = "
+                     "'outbound_request_store' AND tablename = 'request' AND indexname = "
+                     "'request_list_idx'") &&
+           probe_one(conn, "the audit_owed partial index is missing",
+                     "SELECT count(*) FROM pg_indexes WHERE schemaname = "
+                     "'outbound_request_store' AND tablename = 'request' AND indexname = "
+                     "'request_audit_owed_idx' AND indexdef LIKE '%WHERE audit_owed%'") &&
+           // The runner skips a version at or below the stored one, so a store that lost the
+           // retention objects would open, and a later delete of a request would leave no
+           // tombstone or fail on its attempts. These four questions refuse such a store.
+           probe_one(conn, "the primary key of dedup_tombstone is missing",
+                     "SELECT count(*) FROM pg_index i JOIN pg_class t ON t.oid = i.indrelid "
+                     "JOIN pg_namespace n ON n.oid = t.relnamespace "
+                     "WHERE n.nspname = 'outbound_request_store' AND t.relname = "
+                     "'dedup_tombstone' AND i.indisprimary AND i.indisvalid AND i.indnatts = 2 "
+                     "AND pg_get_indexdef(i.indexrelid) LIKE '%(namespace_key, caller_key)%'") &&
+           probe_one(conn, "the request prune index is missing",
+                     "SELECT count(*) FROM pg_index i JOIN pg_class x ON x.oid = i.indexrelid "
+                     "JOIN pg_class t ON t.oid = i.indrelid "
+                     "JOIN pg_namespace n ON n.oid = t.relnamespace "
+                     "WHERE n.nspname = 'outbound_request_store' AND t.relname = 'request' "
+                     "AND x.relname = 'request_prune_idx' AND i.indisvalid "
+                     "AND i.indpred IS NOT NULL AND "
+                     "pg_get_expr(i.indpred, i.indrelid) LIKE '%ordering_key%'") &&
+           probe_one(conn, "the attempt foreign key does not cascade",
+                     "SELECT count(*) FROM pg_constraint c JOIN pg_class t ON t.oid = c.conrelid "
+                     "JOIN pg_namespace n ON n.oid = t.relnamespace "
+                     "WHERE n.nspname = 'outbound_request_store' AND t.relname = 'attempt' "
+                     "AND c.contype = 'f' AND c.convalidated AND c.confdeltype = 'c' "
+                     "AND c.confrelid = 'outbound_request_store.request'::regclass") &&
+           // tgtype bits: ROW 1, BEFORE 2, DELETE 8, so 11 is exactly BEFORE DELETE FOR EACH ROW;
+           // tgenabled 'O' fires in the normal session mode; no WHEN clause may skip a row.
+           probe_one(conn, "the tombstone trigger on request is missing, disabled or altered",
+                     "SELECT count(*) FROM pg_trigger g JOIN pg_class t ON t.oid = g.tgrelid "
+                     "JOIN pg_namespace n ON n.oid = t.relnamespace "
+                     "JOIN pg_proc p ON p.oid = g.tgfoid "
+                     "WHERE n.nspname = 'outbound_request_store' AND t.relname = 'request' "
+                     "AND g.tgname = 'request_keep_tombstone' AND NOT g.tgisinternal "
+                     "AND g.tgenabled = 'O' AND (g.tgtype & 127) = 11 AND g.tgqual IS NULL "
+                     "AND p.proname = 'request_keep_tombstone'") &&
+           // The same reasoning for migration 4: without the index the payload-drop pass scans
+           // the table, and without a validated CHECK a request whose payload is gone could be
+           // put back in the queue and sent with empty variables.
+           probe_one(conn, "the payload drop index is missing",
+                     "SELECT count(*) FROM pg_index i JOIN pg_class x ON x.oid = i.indexrelid "
+                     "JOIN pg_class t ON t.oid = i.indrelid "
+                     "JOIN pg_namespace n ON n.oid = t.relnamespace "
+                     "WHERE n.nspname = 'outbound_request_store' AND t.relname = 'request' "
+                     "AND x.relname = 'request_payload_drop_idx' AND i.indisvalid "
+                     "AND i.indpred IS NOT NULL AND "
+                     "pg_get_expr(i.indpred, i.indrelid) LIKE '%ordering_key%'") &&
+           probe_one(conn, "the payload drop check is missing or not validated",
+                     "SELECT count(*) FROM pg_constraint c JOIN pg_class t ON t.oid = c.conrelid "
+                     "JOIN pg_namespace n ON n.oid = t.relnamespace "
+                     "WHERE n.nspname = 'outbound_request_store' AND t.relname = 'request' "
+                     "AND c.conname = 'request_payload_drop_needs_end' AND c.contype = 'c' "
+                     "AND c.convalidated") &&
+           // The same reasoning for migration 5. Without the sequence a keyed enqueue fails;
+           // without the unique index or the CHECK two requests of a key could share a position
+           // or hold one without the other; without the partial index the claim's probe would walk
+           // a key's history; and a prune, payload-drop or per-submitter index that still has
+           // the older predicate would not serve the statements that now use the newer one.
+           probe_one(
+               conn, "the ordering sequence is missing",
+               "SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
+               "WHERE n.nspname = 'outbound_request_store' AND c.relname = "
+               "'request_ordering_seq' AND c.relkind = 'S'") &&
+           // A later position is a later commit only while the sequence hands out one number at
+           // a time: with a cache, each session would take a block ahead and the numbers would
+           // leave the sequence out of commit order.
+           probe_one(conn, "the ordering sequence caches more than one number",
+                     "SELECT count(*) FROM pg_sequence s JOIN pg_class c ON c.oid = s.seqrelid "
+                     "JOIN pg_namespace n ON n.oid = c.relnamespace "
+                     "WHERE n.nspname = 'outbound_request_store' AND c.relname = "
+                     "'request_ordering_seq' AND s.seqcache = 1") &&
+           probe_one(conn, "the ordering check is missing or not validated",
+                     "SELECT count(*) FROM pg_constraint c JOIN pg_class t ON t.oid = c.conrelid "
+                     "JOIN pg_namespace n ON n.oid = t.relnamespace "
+                     "WHERE n.nspname = 'outbound_request_store' AND t.relname = 'request' "
+                     "AND c.conname = 'request_ordering_seq_with_key' AND c.contype = 'c' "
+                     "AND c.convalidated") &&
+           probe_one(conn, "the unique index on the ordering sequence number is missing",
+                     "SELECT count(*) FROM pg_index i JOIN pg_class x ON x.oid = i.indexrelid "
+                     "JOIN pg_class t ON t.oid = i.indrelid "
+                     "JOIN pg_namespace n ON n.oid = t.relnamespace "
+                     "WHERE n.nspname = 'outbound_request_store' AND t.relname = 'request' "
+                     "AND x.relname = 'request_ordering_seq_idx' AND i.indisvalid "
+                     "AND i.indisunique AND i.indnatts = 1 AND i.indpred IS NOT NULL") &&
+           probe_one(conn, "the ordering claim index is missing",
+                     "SELECT count(*) FROM pg_index i JOIN pg_class x ON x.oid = i.indexrelid "
+                     "JOIN pg_class t ON t.oid = i.indrelid "
+                     "JOIN pg_namespace n ON n.oid = t.relnamespace "
+                     "WHERE n.nspname = 'outbound_request_store' AND t.relname = 'request' "
+                     "AND x.relname = 'request_ordering_block_idx' AND i.indisvalid "
+                     "AND i.indnatts = 4 AND i.indpred IS NOT NULL") &&
+           probe_one(conn, "the per-submitter queue index does not count a keyed dead request",
+                     "SELECT count(*) FROM pg_index i JOIN pg_class x ON x.oid = i.indexrelid "
+                     "JOIN pg_class t ON t.oid = i.indrelid "
+                     "JOIN pg_namespace n ON n.oid = t.relnamespace "
+                     "WHERE n.nspname = 'outbound_request_store' AND t.relname = 'request' "
+                     "AND x.relname = 'request_submitter_queue_idx' AND i.indisvalid "
+                     "AND i.indpred IS NOT NULL AND "
+                     "pg_get_expr(i.indpred, i.indrelid) LIKE '%ordering_key%'");
+}
+
+/// The three bounds of one write transaction, each the stricter of the connection's own setting
+/// and ours. Exactly three rows must come back: a missing setting would leave one bound unset.
+bool set_write_bounds(PGconn* conn) {
+    const pg::PgResult bound = pg::exec_params(
+        conn,
+        "SELECT set_config(s.name, (CASE WHEN s.cur > 0 AND s.cur < s.cap THEN s.cur ELSE s.cap "
+        "END)::text || 'ms', true) FROM (SELECT p.name, p.setting::bigint AS cur, v.cap "
+        "FROM pg_settings p JOIN (VALUES ('idle_in_transaction_session_timeout', $1::bigint), "
+        "('lock_timeout', $2::bigint), ('statement_timeout', $3::bigint)) AS v(name, cap) "
+        "ON v.name = p.name) s",
+        std::vector<std::string>{std::to_string(kEnqueueIdle.count()),
+                                 std::to_string(kEnqueueLockWait.count()),
+                                 std::to_string(kEnqueueStatement.count())});
+    if (bound.status() != PGRES_TUPLES_OK || PQntuples(bound.get()) != 3) {
+        spdlog::warn("outbound_request_store: {}", failure(bound, "write bounds not set"));
+        return false;
+    }
+    return true;
+}
+
+/// A statement of the enqueue transaction failed: log it and set `fault`. A wait that went past
+/// lock_timeout, or a statement cancelled by statement_timeout, is Busy; anything else leaves
+/// DbError. Returns false.
+bool statement_failed(const pg::PgResult& res, const char* step, Error& fault) {
+    if (sqlstate_is(res, kLockNotAvailable) || sqlstate_is(res, kQueryCanceled)) {
+        spdlog::warn("outbound_request_store: gave up waiting at {}", step);
+        fault = Error::Busy;
+    } else {
+        spdlog::error("outbound_request_store: {}", failure(res, step));
+        fault = Error::DbError;
+    }
+    return false;
+}
+
+/// The queue count under the caps: the queued requests, their rendered bytes and the requests of
+/// one submitter ($1) that count toward its own cap. One statement of three scalar subqueries, so
+/// the three figures come from one snapshot, as the enqueue transaction's cap check needs. The
+/// global count and the byte sum read the four queued states only: an unreleased keyed `dead`
+/// request is not work the sender still has to do, so it counts toward its own submitter's cap and
+/// nothing else, and an unkeyed `dead` request is not read at all. The per-submitter count reads
+/// the rows of kCountsTowardCapSql (the four queued states and a `dead` request that carries an
+/// ordering key, which holds its key and its payload until an operator releases it) of that
+/// submitter only; it restricts `submitter` in the WHERE and puts the whole cap predicate in
+/// parentheses, so it can be served by the per-submitter partial index, whose predicate is that
+/// text. Columns: the global count, the queued bytes, the submitter's count.
+const std::string& cap_sql() {
+    static const std::string sql =
+        std::string{"SELECT "
+                    "(SELECT count(*) FROM outbound_request_store.request WHERE state IN "
+                    "('pending','sending','retry_wait','needs_resolution')), "
+                    "(SELECT COALESCE(sum(body_bytes), 0) FROM outbound_request_store.request "
+                    "WHERE state IN ('pending','sending','retry_wait','needs_resolution')), "
+                    "(SELECT count(*) FROM outbound_request_store.request WHERE submitter = $1 "
+                    "AND ("} +
+        std::string{kCountsTowardCapSql} + "))";
+    return sql;
+}
+
+/// The per-state counts and rendered bytes (count_queue): every state, or only the four queued
+/// states (the gauge refresh after a write, which must not count the ended rows). Same columns.
+constexpr const char* kCountAllSql = "SELECT state, count(*), COALESCE(sum(body_bytes), 0) FROM "
+                                     "outbound_request_store.request GROUP BY state";
+constexpr const char* kCountQueuedSql =
+    "SELECT state, count(*), COALESCE(sum(body_bytes), 0) FROM "
+    "outbound_request_store.request WHERE state IN "
+    "('pending','sending','retry_wait','needs_resolution') GROUP BY state";
+
+/// The first request of a caller key ($1 the namespace key as hex, $2 the caller key): the live
+/// request, or, once it has been deleted, its tombstone. ONE statement, so both tables are read in
+/// one snapshot: the retention pass deletes a request and writes its tombstone in one transaction,
+/// so this statement sees the request or the tombstone, never neither. Two statements in READ
+/// COMMITTED could read the tombstone table just before that transaction commits and the request
+/// table just after it. The live row sorts first; a key has at most one of the two in practice.
+/// Columns: the request id, the state, the payload digest in hex.
+constexpr const char* kKeyLookupSql =
+    "SELECT id, state, payload_digest FROM ("
+    "SELECT 0 AS source, id::text AS id, state, encode(payload_digest, 'hex') AS payload_digest "
+    "FROM outbound_request_store.request "
+    "WHERE namespace_key = decode($1, 'hex') AND caller_key = $2 "
+    "UNION ALL "
+    "SELECT 1, request_id::text, state, encode(payload_digest, 'hex') "
+    "FROM outbound_request_store.dedup_tombstone "
+    "WHERE namespace_key = decode($1, 'hex') AND caller_key = $2"
+    ") first_request ORDER BY source LIMIT 1";
+
+struct Existing {
+    std::string id;
+    RequestState state = RequestState::Pending;
+    std::string payload_digest_hex;
+};
+
+/// The highest ordering number any request holds, and the ordering sequence's own position
+/// (`last_value`, and whether that value has been handed out). Read in one statement, so the three
+/// figures are read together; the sequence is moved by a separate statement, after they are judged.
+constexpr const char* kOrderingSequenceStateSql =
+    "SELECT (SELECT max(ordering_seq) FROM outbound_request_store.request), s.last_value, "
+    "s.is_called::int FROM outbound_request_store.request_ordering_seq s";
+constexpr const char* kOrderingSequenceMoveSql =
+    "SELECT setval('outbound_request_store.request_ordering_seq', $1::bigint)";
+
+/// Moves the ordering sequence forward when a request holds a number the sequence would hand out
+/// again. A restore of the request table alone, or a manual change of the sequence, can leave the
+/// sequence behind the stored numbers: the next keyed submit would then collide with a stored
+/// number, or take a place before requests that were queued earlier. The sequence moves only
+/// forward: the next number handed out is then greater than every stored one. It never moves
+/// backward, and a sequence that is already ahead is left as it is.
+///
+/// The move runs under the enqueue lock, so no enqueue takes a number between the read and the
+/// move. The wait for that lock is the boot bound (kBootLockWait), longer than a request's; if it
+/// runs out, the store does not open. The same hazard while the server runs is closed by the keyed
+/// insert in enqueue, which takes a position above every committed one. `moved`, with the next
+/// number before and after, is meaningful only when the function returns true. False means the
+/// transaction could not be run or committed (no connection, or BEGIN, a statement or the commit
+/// failed), the state read was not what the schema promises, or a keyed request is stored and
+/// either the sequence has handed out the largest number an ordering position can hold or the
+/// highest stored position is that number: no next number exists to move to or stay ahead with, so
+/// the store must not open. With no keyed request stored the function returns true before either
+/// check, whatever the sequence holds; a keyed insert then fails at the sequence's next value if
+/// the sequence has no number left.
+bool bring_ordering_sequence_forward(pg::PgPool& pool, bool& moved, std::int64_t& next_before,
+                                     std::int64_t& next_after) {
+    moved = false;
+    return pool.with_txn([&](PGconn* conn) {
+        if (!set_write_bounds(conn))
+            return false;
+        // Boot only: wait for the enqueue lock longer than a request does, then refuse to open as
+        // before. The two bounds replace the ones set above for this transaction alone.
+        const pg::PgResult boot_bounds = pg::exec_params(
+            conn,
+            "SELECT set_config('lock_timeout', $1, true), set_config('statement_timeout', $2, "
+            "true)",
+            std::vector<std::string>{std::to_string(kBootLockWait.count()) + "ms",
+                                     std::to_string(kBootStatement.count()) + "ms"});
+        if (boot_bounds.status() != PGRES_TUPLES_OK || PQntuples(boot_bounds.get()) != 1) {
+            spdlog::error("OutboundRequestStore: {}",
+                          failure(boot_bounds, "ordering sequence bounds not set"));
+            return false;
+        }
+        const pg::PgResult lock =
+            pg::exec_params(conn, kEnqueueLockSql, std::vector<std::string>{});
+        if (lock.status() != PGRES_TUPLES_OK) {
+            spdlog::error("OutboundRequestStore: {}",
+                          failure(lock, "ordering sequence lock failed"));
+            return false;
+        }
+        const pg::PgResult state =
+            pg::exec_params(conn, kOrderingSequenceStateSql, std::vector<std::string>{});
+        if (state.status() != PGRES_TUPLES_OK || PQntuples(state.get()) != 1) {
+            spdlog::error("OutboundRequestStore: {}",
+                          failure(state, "ordering sequence read failed"));
+            return false;
+        }
+        const auto last = int_at(state, 0, 1);
+        const auto called = int_at(state, 0, 2);
+        if (!last || !called || (*called != 0 && *called != 1)) {
+            spdlog::error("OutboundRequestStore: the ordering sequence answered an unexpected row");
+            return false;
+        }
+        if (is_null(state, 0, 0))
+            return true; // no keyed request: nothing to stay ahead of
+        const auto highest = int_at(state, 0, 0);
+        if (!highest) {
+            spdlog::error("OutboundRequestStore: the ordering sequence answered an unexpected row");
+            return false;
+        }
+        // The next number the sequence hands out: `last` once it has not been taken, else the one
+        // after it. It must be greater than the highest stored number. These checks run only when a
+        // keyed request is stored (the early return above). If the sequence has handed out the
+        // largest number it holds, or the highest stored number is that number, there is no next
+        // number to move to or stay ahead with, and the sum would overflow: the store stays closed
+        // and says why.
+        if (*called != 0 && *last == std::numeric_limits<std::int64_t>::max()) {
+            spdlog::error("OutboundRequestStore: the ordering sequence has handed out the largest "
+                          "number it holds and has no next number");
+            return false;
+        }
+        const std::int64_t next = *called != 0 ? *last + 1 : *last;
+        if (next > *highest)
+            return true;
+        if (*highest == std::numeric_limits<std::int64_t>::max()) {
+            spdlog::error("OutboundRequestStore: a stored request holds the largest ordering "
+                          "number, so the sequence cannot be moved past it");
+            return false;
+        }
+        const pg::PgResult move = pg::exec_params(
+            conn, kOrderingSequenceMoveSql, std::vector<std::string>{std::to_string(*highest)});
+        if (move.status() != PGRES_TUPLES_OK || PQntuples(move.get()) != 1) {
+            spdlog::error("OutboundRequestStore: {}",
+                          failure(move, "ordering sequence move failed"));
+            return false;
+        }
+        next_before = next;
+        next_after = *highest + 1;
+        moved = true;
+        return true;
+    });
+}
+
+} // namespace
+
+OutboundRequestStore::OutboundRequestStore(pg::PgPool& pool) : pool_(pool) {
+    auto lease = pool_.acquire(); // construction only
+    if (!lease) {
+        spdlog::error("OutboundRequestStore: no database connection at construction ({})",
+                      pool_.last_error());
+        return;
+    }
+    if (!pg::PgMigrationRunner::run(lease.get(), kStoreName, migrations())) {
+        spdlog::error("OutboundRequestStore: schema migration failed");
+        return;
+    }
+    if (!schema_sound(lease.get()))
+        return;
+    // The migration step's connection goes back to the pool before the sequence is repaired,
+    // which takes its own transaction.
+    lease.reset();
+    bool moved = false;
+    std::int64_t next_before = 0;
+    std::int64_t next_after = 0;
+    if (!bring_ordering_sequence_forward(pool_, moved, next_before, next_after)) {
+        spdlog::error("OutboundRequestStore: the ordering sequence could not be checked; "
+                      "the store stays closed");
+        return;
+    }
+    if (moved)
+        spdlog::warn("OutboundRequestStore: the ordering sequence was behind the stored requests "
+                     "and was moved forward (next number {} -> {})",
+                     next_before, next_after);
+    open_ = true;
+    spdlog::info("OutboundRequestStore initialized (schema {})", kStoreName);
+}
+
+void OutboundRequestStore::set_metrics(yuzu::MetricsRegistry* metrics) {
+    metrics_ = metrics;
+    if (!metrics_)
+        return;
+    metrics_->describe(kRequestsMetric, "Outbound requests that entered a state, by state",
+                       "counter");
+    metrics_->describe(kDepthMetric, "Outbound requests held, by state", "gauge");
+    metrics_->describe(kBytesMetric, "Rendered body bytes of the queued outbound requests",
+                       "gauge");
+    metrics_->describe(kDegradeMetric, "Outbound request store reads that failed, by reason",
+                       "counter");
+    for (const char* reason : {kReasonStoreNotOpen, kReasonPoolTimeout, kReasonQueryError})
+        metrics_->counter(kDegradeMetric, {{"reason", reason}});
+    for (std::size_t i = 0; i < kRequestStateCount; ++i) {
+        const std::string state{state_name(static_cast<RequestState>(i))};
+        metrics_->counter(kRequestsMetric, {{"state", state}});
+        metrics_->gauge(kDepthMetric, {{"state", state}});
+    }
+    metrics_->gauge(kBytesMetric);
+    metrics_->describe(kNeedsResolutionMetric,
+                       "Outbound requests waiting in needs_resolution for an operator", "gauge");
+    metrics_->describe(kNeedsResolutionAgeMetric,
+                       "Seconds the oldest outbound request has waited in needs_resolution "
+                       "(0 when none)",
+                       "gauge");
+    metrics_->gauge(kNeedsResolutionMetric);
+    metrics_->gauge(kNeedsResolutionAgeMetric);
+    metrics_->describe(kOldestDueAgeMetric,
+                       "Seconds the oldest due outbound request has waited past its next attempt "
+                       "time (0 when none is due)",
+                       "gauge");
+    metrics_->gauge(kOldestDueAgeMetric);
+    metrics_->describe(kPayloadsOverdueMetric,
+                       "Ended outbound requests whose variables are still held more than 31 days "
+                       "after they ended (0 when none)",
+                       "gauge");
+    metrics_->gauge(kPayloadsOverdueMetric);
+}
+
+std::string payload_overdue_count_sql() {
+    const std::string expr{kPayloadDroppableAtSql};
+    return "SELECT count(*) FROM outbound_request_store.request WHERE (" + expr +
+           ") IS NOT NULL AND (" + expr +
+           ") < (EXTRACT(EPOCH FROM now()) * 1000)::bigint - $1::bigint AND "
+           "octet_length(variables) > 0";
+}
+
+void OutboundRequestStore::refresh_depth_gauges() const {
+    if (!metrics_)
+        return;
+    // The overdue gauge and the resolution gauges are read whether or not the queue counts were:
+    // one failed read leaves only its own gauges as they were.
+    refresh_payload_overdue_gauge();
+    refresh_resolution_gauges();
+    const auto counts = count_queue();
+    if (!counts)
+        return;
+    for (std::size_t i = 0; i < kRequestStateCount; ++i)
+        metrics_
+            ->gauge(kDepthMetric,
+                    {{"state", std::string{state_name(static_cast<RequestState>(i))}}})
+            .set(static_cast<double>(counts->by_state[i]));
+    metrics_->gauge(kBytesMetric).set(static_cast<double>(counts->queued_bytes));
+}
+
+void OutboundRequestStore::refresh_payload_overdue_gauge() const {
+    if (!metrics_)
+        return;
+    if (!open_) {
+        count_degrade(metrics_, kReasonStoreNotOpen);
+        return;
+    }
+    auto lease = pool_.try_acquire_for(kReadTimeout);
+    if (!lease) {
+        count_degrade(metrics_, kReasonPoolTimeout);
+        return;
+    }
+    const std::string sql = payload_overdue_count_sql();
+    const pg::PgResult res = pg::exec_params(
+        lease.get(), sql.c_str(), std::vector<std::string>{std::to_string(kPayloadOverdueAfterMs)});
+    const auto count = res.status() == PGRES_TUPLES_OK && PQntuples(res.get()) == 1
+                           ? int_at(res, 0, 0)
+                           : std::nullopt;
+    if (!count) {
+        spdlog::warn("outbound_request_store: {}", failure(res, "overdue payload count failed"));
+        count_degrade(metrics_, kReasonQueryError);
+        return;
+    }
+    metrics_->gauge(kPayloadsOverdueMetric).set(static_cast<double>(*count));
+}
+
+void OutboundRequestStore::refresh_queued_gauges() const {
+    if (!metrics_)
+        return;
+    const auto counts = read_counts(true);
+    if (!counts)
+        return;
+    for (std::size_t i = 0; i < kRequestStateCount; ++i) {
+        const auto state = static_cast<RequestState>(i);
+        if (!counts_toward_queue(state))
+            continue;
+        metrics_->gauge(kDepthMetric, {{"state", std::string{state_name(state)}}})
+            .set(static_cast<double>(counts->by_state[i]));
+    }
+    metrics_->gauge(kBytesMetric).set(static_cast<double>(counts->queued_bytes));
+    refresh_resolution_gauges();
+}
+
+OutboundRequestStore::Result<EnqueueOutcome> OutboundRequestStore::enqueue(const NewRequest& req) {
+    if (!open_)
+        return std::unexpected(Error::Unavailable);
+    if (req.ttl < std::chrono::seconds{1} || req.ttl > kMaxTtl)
+        return std::unexpected(Error::BadTtl);
+    if (req.variables.size() > kMaxVariablesBytes || req.body_bytes < 0)
+        return std::unexpected(Error::BadVariables);
+    if (req.token_id && (req.token_id->empty() || req.token_id->size() > kMaxTokenIdBytes))
+        return std::unexpected(Error::BadSubmitter);
+    if (req.ordering_key && !valid_ordering_key(*req.ordering_key))
+        return std::unexpected(Error::BadOrderingKey);
+
+    const std::string ns_hex = to_hex(req.namespace_key);
+    const std::string payload_hex = to_hex(req.payload_digest);
+    EnqueueOutcome outcome;
+    bool ran = false;
+    Error fault = Error::DbError;
+
+    // The transaction is a plain BEGIN: no isolation level is set, so it runs at the server's
+    // default, READ COMMITTED. That is enough because the advisory lock below is taken first and
+    // every later statement takes a fresh snapshot: a transaction that waited for the lock sees
+    // the rows the holder committed before it released the lock, so the key lookup, the cap
+    // count and the insert run one at a time.
+    const bool committed = pool_.with_txn_for(kWriteTimeout, [&](PGconn* conn) {
+        ran = true;
+        if (!set_write_bounds(conn)) {
+            fault = Error::Unavailable;
+            return false;
+        }
+        const pg::PgResult lock =
+            pg::exec_params(conn, kEnqueueLockSql, std::vector<std::string>{});
+        if (lock.status() != PGRES_TUPLES_OK)
+            return statement_failed(lock, "enqueue lock failed", fault);
+
+        // The first request of this key, if any: the live one, or its tombstone.
+        const auto lookup = [&](std::optional<Existing>& found) {
+            found.reset();
+            if (!req.caller_key)
+                return true;
+            const pg::PgResult res = pg::exec_params(
+                conn, kKeyLookupSql, std::vector<std::string>{ns_hex, *req.caller_key});
+            if (res.status() != PGRES_TUPLES_OK)
+                return statement_failed(res, "key lookup failed", fault);
+            if (PQntuples(res.get()) == 0)
+                return true;
+            const auto state = state_from_name(text_at(res, 0, 1));
+            if (PQntuples(res.get()) != 1 || !state || !is_uuid_text(text_at(res, 0, 0))) {
+                spdlog::error("outbound_request_store: the key lookup answered an unexpected row");
+                return false;
+            }
+            found =
+                Existing{std::string{text_at(res, 0, 0)}, *state, std::string{text_at(res, 0, 2)}};
+            return true;
+        };
+        const auto answer_existing = [&](const Existing& e) {
+            if (e.payload_digest_hex != payload_hex) {
+                fault = Error::KeyConflict;
+                return false;
+            }
+            outcome = EnqueueOutcome{e.id, e.state, true};
+            fault = Error::DbError; // a failed COMMIT after this point is not a refusal
+            return true;
+        };
+
+        std::optional<Existing> found;
+        if (!lookup(found))
+            return false;
+        if (found)
+            return answer_existing(*found);
+
+        // The cap, under the lock, so two enqueues cannot both pass it.
+        const pg::PgResult cap =
+            pg::exec_params(conn, cap_sql().c_str(), std::vector<std::string>{req.submitter});
+        if (cap.status() != PGRES_TUPLES_OK)
+            return statement_failed(cap, "queue count failed", fault);
+        const auto queued = PQntuples(cap.get()) == 1 ? int_at(cap, 0, 0) : std::nullopt;
+        const auto queued_bytes = PQntuples(cap.get()) == 1 ? int_at(cap, 0, 1) : std::nullopt;
+        const auto queued_mine = PQntuples(cap.get()) == 1 ? int_at(cap, 0, 2) : std::nullopt;
+        if (!queued || !queued_bytes || !queued_mine) {
+            spdlog::error("outbound_request_store: the queue count answered an unexpected row");
+            return false;
+        }
+        if (*queued >= kMaxQueuedRequests || *queued_bytes + req.body_bytes > kMaxQueuedBytes ||
+            *queued_mine >= kMaxQueuedPerSubmitter) {
+            fault = Error::QueueFull;
+            return false;
+        }
+
+        const pg::PgResult row = pg::exec_params(
+            conn,
+            "INSERT INTO outbound_request_store.request (connection_id, pack, pack_version, "
+            "pack_digest, definition_id, submitter, namespace_key, caller_key, payload_digest, "
+            "variables, body_bytes, state, expires_at, token_id, submit_audit_owed, ordering_key, "
+            "ordering_seq) VALUES "
+            "($1::bigint, $2, "
+            "$3::integer, decode($4, 'hex'), $5, $6, decode($7, 'hex'), $8, decode($9, 'hex'), "
+            "decode($10, 'hex'), $11::integer, 'pending', "
+            "now() + make_interval(secs => $12::double precision), $13, true, $14::text, "
+            // The position is taken here, in the transaction that holds the enqueue lock to its
+            // commit, so a later number is a later commit. Only a keyed request takes one. It is
+            // the sequence's next number, or one more than the highest stored number if that is
+            // greater: a sequence that a table restore or a manual change left behind the stored
+            // positions while the server runs can then neither collide with a stored position nor
+            // place the request before an earlier one. The highest stored number can be read from
+            // the unique index on the position. The row is returned with the position and with the
+            // number the sequence handed out, which differ only when that guard raised it.
+            "CASE WHEN $14::text IS NULL THEN NULL ELSE "
+            "GREATEST(nextval('outbound_request_store.request_ordering_seq'), "
+            "(SELECT COALESCE(max(ordering_seq), 0) + 1 FROM outbound_request_store.request)) "
+            "END) "
+            "ON CONFLICT (namespace_key, caller_key) DO NOTHING RETURNING id::text, ordering_seq, "
+            "CASE WHEN ordering_seq IS NULL THEN NULL ELSE "
+            "currval('outbound_request_store.request_ordering_seq') END",
+            std::vector<std::optional<std::string>>{
+                std::to_string(req.connection_id), req.pack, std::to_string(req.pack_version),
+                to_hex(req.pack_digest), req.definition_id, req.submitter, ns_hex, req.caller_key,
+                payload_hex, hex_encode(req.variables), std::to_string(req.body_bytes),
+                std::to_string(req.ttl.count()), req.token_id, req.ordering_key});
+        if (row.status() != PGRES_TUPLES_OK)
+            return statement_failed(row, "insert failed", fault);
+        if (PQntuples(row.get()) == 0) {
+            // The unique index refused the insert: read the winner instead of failing.
+            if (!lookup(found) || !found)
+                return false;
+            return answer_existing(*found);
+        }
+        if (PQntuples(row.get()) != 1 || !is_uuid_text(text_at(row, 0, 0)) ||
+            PQnfields(row.get()) != 3) {
+            spdlog::error("outbound_request_store: the insert answered an unexpected row");
+            return false;
+        }
+        if (!req.ordering_key) {
+            if (!is_null(row, 0, 1) || !is_null(row, 0, 2)) {
+                spdlog::error("outbound_request_store: the insert answered an unexpected row");
+                return false;
+            }
+        } else {
+            const auto position = int_at(row, 0, 1);
+            const auto handed_out = int_at(row, 0, 2);
+            if (!position || !handed_out || *position < *handed_out) {
+                spdlog::error("outbound_request_store: the insert answered an unexpected row");
+                return false;
+            }
+            if (*position != *handed_out) {
+                // The guard raised the position: the sequence is behind the stored ones. Move it
+                // to the position taken, in this transaction and under the enqueue lock, so the
+                // next number handed out is the one after it. It moves forward only: the
+                // position is greater than the number the sequence handed out. If the move
+                // fails, so does the enqueue, and nothing is stored.
+                const pg::PgResult move =
+                    pg::exec_params(conn, kOrderingSequenceMoveSql,
+                                    std::vector<std::string>{std::to_string(*position)});
+                if (move.status() != PGRES_TUPLES_OK || PQntuples(move.get()) != 1)
+                    return statement_failed(move, "ordering sequence move failed", fault);
+                // Both figures are printed as they are: adding one to either is not safe at the
+                // largest number the column holds.
+                spdlog::warn("outbound_request_store: the ordering sequence was behind the stored "
+                             "requests while serving and was moved forward (the sequence handed "
+                             "out {}, the request took position {}, the next number follows it)",
+                             *handed_out, *position);
+            }
+        }
+        outcome = EnqueueOutcome{std::string{text_at(row, 0, 0)}, RequestState::Pending, false};
+        // From here a failed COMMIT leaves it unknown whether the row exists: say so, never
+        // "failed".
+        fault = Error::OutcomeUnknown;
+        return true;
+    });
+    if (!committed)
+        return std::unexpected(ran ? fault : Error::Unavailable);
+    if (!outcome.existing) {
+        if (metrics_)
+            metrics_->counter(kRequestsMetric, {{"state", std::string{state_name(outcome.state)}}})
+                .increment();
+        refresh_queued_gauges();
+    }
+    return outcome;
+}
+
+OutboundRequestStore::Result<RequestRecord> OutboundRequestStore::get(std::string_view id,
+                                                                      bool with_variables) const {
+    if (!open_) {
+        count_degrade(metrics_, kReasonStoreNotOpen);
+        return std::unexpected(Error::Unavailable);
+    }
+    if (!is_uuid_text(id))
+        return std::unexpected(Error::BadId);
+    auto lease = pool_.try_acquire_for(kReadTimeout);
+    if (!lease) {
+        count_degrade(metrics_, kReasonPoolTimeout);
+        return std::unexpected(Error::Unavailable);
+    }
+    // Column 29: the earliest earlier request of this request's ordering scope that still holds
+    // the key, for a request that is waiting (`pending` or `retry_wait`) and has a key; NULL for
+    // every other row. The scope is the connection, the submitter and the key, so the id named is
+    // always the same submitter's.
+    const std::string sql =
+        "SELECT " + record_columns(with_variables) +
+        ", (SELECT h.id::text FROM outbound_request_store.request h WHERE "
+        "r.ordering_key IS NOT NULL AND r.state IN ('pending','retry_wait') AND "
+        "h.connection_id = r.connection_id AND h.submitter = r.submitter AND "
+        "h.ordering_key = r.ordering_key AND h.ordering_seq < r.ordering_seq AND h.state IN (" +
+        std::string{kOrderingBlockingStatesSql} +
+        ") ORDER BY h.ordering_seq LIMIT 1) FROM outbound_request_store.request r "
+        "WHERE r.id = $1::uuid";
+    const pg::PgResult res =
+        pg::exec_params(lease.get(), sql.c_str(), std::vector<std::string>{std::string{id}});
+    if (res.status() != PGRES_TUPLES_OK) {
+        spdlog::error("outbound_request_store: {}", failure(res, "read failed"));
+        count_degrade(metrics_, kReasonQueryError);
+        return std::unexpected(Error::DbError);
+    }
+    if (PQntuples(res.get()) == 0)
+        return std::unexpected(Error::NotFound);
+    auto record = parse_record(res, 0);
+    if (!record || PQnfields(res.get()) != 30) {
+        spdlog::error("outbound_request_store: a request row is not what the schema promises");
+        count_degrade(metrics_, kReasonQueryError);
+        return std::unexpected(Error::DbError);
+    }
+    record->blocked_by = optional_text(res, 0, 29);
+    if (record->blocked_by && !is_uuid_text(*record->blocked_by)) {
+        spdlog::error("outbound_request_store: a request row is not what the schema promises");
+        count_degrade(metrics_, kReasonQueryError);
+        return std::unexpected(Error::DbError);
+    }
+    return std::move(*record);
+}
+
+OutboundRequestStore::Result<std::vector<RequestRecord>>
+OutboundRequestStore::list_by_state(RequestState state, std::size_t limit) const {
+    if (!open_) {
+        count_degrade(metrics_, kReasonStoreNotOpen);
+        return std::unexpected(Error::Unavailable);
+    }
+    if (state >= RequestState::kCount)
+        return std::unexpected(Error::DbError);
+    limit = std::min(limit, kMaxRequestPage);
+    auto lease = pool_.try_acquire_for(kReadTimeout);
+    if (!lease) {
+        count_degrade(metrics_, kReasonPoolTimeout);
+        return std::unexpected(Error::Unavailable);
+    }
+    const std::string sql = "SELECT " + record_columns(false) +
+                            " FROM outbound_request_store.request WHERE state = $1 "
+                            "ORDER BY created_at, id LIMIT $2::bigint";
+    const pg::PgResult res = pg::exec_params(
+        lease.get(), sql.c_str(),
+        std::vector<std::string>{std::string{state_name(state)}, std::to_string(limit)});
+    if (res.status() != PGRES_TUPLES_OK) {
+        spdlog::error("outbound_request_store: {}", failure(res, "list failed"));
+        count_degrade(metrics_, kReasonQueryError);
+        return std::unexpected(Error::DbError);
+    }
+    std::vector<RequestRecord> out;
+    for (int row = 0; row < PQntuples(res.get()); ++row) {
+        auto record = parse_record(res, row);
+        if (!record) {
+            spdlog::error("outbound_request_store: a request row is not what the schema promises");
+            count_degrade(metrics_, kReasonQueryError);
+            return std::unexpected(Error::DbError);
+        }
+        out.push_back(std::move(*record));
+    }
+    return out;
+}
+
+OutboundRequestStore::Result<QueueCounts> OutboundRequestStore::count_queue() const {
+    return read_counts(false);
+}
+
+OutboundRequestStore::Result<QueueCounts>
+OutboundRequestStore::read_counts(bool queued_only) const {
+    if (!open_) {
+        count_degrade(metrics_, kReasonStoreNotOpen);
+        return std::unexpected(Error::Unavailable);
+    }
+    auto lease = pool_.try_acquire_for(kReadTimeout);
+    if (!lease) {
+        count_degrade(metrics_, kReasonPoolTimeout);
+        return std::unexpected(Error::Unavailable);
+    }
+    // The queued-only form names the four queued states, the predicate the queue cap's count uses
+    // and `request_claim_idx (state, next_attempt_at)` is built for, so that a refresh after each
+    // write is not a count of the whole table. The all-states form is for the periodic refresh.
+    const pg::PgResult res = pg::exec_params(
+        lease.get(), queued_only ? kCountQueuedSql : kCountAllSql, std::vector<std::string>{});
+    if (res.status() != PGRES_TUPLES_OK) {
+        spdlog::error("outbound_request_store: {}", failure(res, "count failed"));
+        count_degrade(metrics_, kReasonQueryError);
+        return std::unexpected(Error::DbError);
+    }
+    QueueCounts counts;
+    for (int row = 0; row < PQntuples(res.get()); ++row) {
+        const auto state = state_from_name(text_at(res, row, 0));
+        const auto n = int_at(res, row, 1);
+        const auto bytes = int_at(res, row, 2);
+        if (!state || !n || !bytes) {
+            spdlog::error("outbound_request_store: the count answered an unexpected row");
+            count_degrade(metrics_, kReasonQueryError);
+            return std::unexpected(Error::DbError);
+        }
+        counts.by_state[static_cast<std::size_t>(*state)] = *n;
+        if (counts_toward_queue(*state))
+            counts.queued_bytes += *bytes;
+    }
+    return counts;
+}
+
+OutboundRequestStore::Result<std::vector<ConnectionQueueCounts>>
+OutboundRequestStore::count_by_connection() const {
+    if (!open_) {
+        count_degrade(metrics_, kReasonStoreNotOpen);
+        return std::unexpected(Error::Unavailable);
+    }
+    auto lease = pool_.try_acquire_for(kReadTimeout);
+    if (!lease) {
+        count_degrade(metrics_, kReasonPoolTimeout);
+        return std::unexpected(Error::Unavailable);
+    }
+    const pg::PgResult res = pg::exec_params(
+        lease.get(),
+        "SELECT connection_id, state, count(*) FROM outbound_request_store.request WHERE state "
+        "IN ('pending','sending','retry_wait','needs_resolution') GROUP BY connection_id, state",
+        std::vector<std::string>{});
+    if (res.status() != PGRES_TUPLES_OK) {
+        spdlog::error("outbound_request_store: {}", failure(res, "per-connection count failed"));
+        count_degrade(metrics_, kReasonQueryError);
+        return std::unexpected(Error::DbError);
+    }
+    std::vector<ConnectionQueueCounts> out;
+    for (int row = 0; row < PQntuples(res.get()); ++row) {
+        const auto connection = int_at(res, row, 0);
+        const auto state = state_from_name(text_at(res, row, 1));
+        const auto n = int_at(res, row, 2);
+        if (!connection || !state || !n || *n < 0) {
+            spdlog::error("outbound_request_store: the per-connection count answered an "
+                          "unexpected row");
+            count_degrade(metrics_, kReasonQueryError);
+            return std::unexpected(Error::DbError);
+        }
+        auto at = std::ranges::find(out, *connection, &ConnectionQueueCounts::connection_id);
+        if (at == out.end()) {
+            out.push_back(ConnectionQueueCounts{*connection, {}});
+            at = out.end() - 1;
+        }
+        QueueDepth& depth = at->depth;
+        switch (*state) {
+        case RequestState::Pending:
+            depth.pending = *n;
+            break;
+        case RequestState::Sending:
+            depth.sending = *n;
+            break;
+        case RequestState::RetryWait:
+            depth.retry_wait = *n;
+            break;
+        case RequestState::NeedsResolution:
+            depth.needs_resolution = *n;
+            break;
+        default:
+            spdlog::error("outbound_request_store: the per-connection count answered a state it "
+                          "did not ask for");
+            count_degrade(metrics_, kReasonQueryError);
+            return std::unexpected(Error::DbError);
+        }
+    }
+    std::ranges::sort(out, {}, &ConnectionQueueCounts::connection_id);
+    return out;
+}
+
+OutboundRequestStore::Result<std::vector<std::string>>
+OutboundRequestStore::expire_due(std::size_t limit) {
+    if (!open_)
+        return std::unexpected(Error::Unavailable);
+    limit = std::min(limit, kMaxRequestPage);
+    auto lease = pool_.try_acquire_for(kWriteTimeout);
+    if (!lease)
+        return std::unexpected(Error::Unavailable);
+    // The clock is now(): no process time is bound. SKIP LOCKED leaves a row another transaction
+    // holds (a claim, in 1.6) for the next call. A row whose audit flag is set keeps its stored
+    // reason (the earlier attempt's outcome, which the reconciler still owes a row for); the
+    // state still becomes `expired`.
+    const pg::PgResult res = pg::exec_params(
+        lease.get(),
+        "UPDATE outbound_request_store.request SET state = 'expired', "
+        "outcome_reason = CASE WHEN audit_owed AND outcome_reason IS NOT NULL THEN outcome_reason "
+        "ELSE 'expired_unsent' END, updated_at = now() WHERE id IN ("
+        "SELECT id FROM outbound_request_store.request WHERE state IN ('pending','retry_wait') "
+        "AND expires_at <= now() ORDER BY expires_at, id LIMIT $1::bigint FOR UPDATE SKIP LOCKED) "
+        "AND state IN ('pending','retry_wait') RETURNING id::text",
+        std::vector<std::string>{std::to_string(limit)});
+    if (res.status() != PGRES_TUPLES_OK) {
+        spdlog::error("outbound_request_store: {}", failure(res, "expire failed"));
+        return std::unexpected(Error::DbError);
+    }
+    std::vector<std::string> ids;
+    for (int row = 0; row < PQntuples(res.get()); ++row) {
+        if (!is_uuid_text(text_at(res, row, 0))) {
+            spdlog::error("outbound_request_store: the expire answered an unexpected row");
+            return std::unexpected(Error::DbError);
+        }
+        ids.emplace_back(text_at(res, row, 0));
+    }
+    if (!ids.empty()) {
+        if (metrics_)
+            metrics_->counter(kRequestsMetric, {{"state", "expired"}})
+                .increment(static_cast<double>(ids.size()));
+        refresh_queued_gauges();
+    }
+    return ids;
+}
+
+// --- the sender's writes (PR 1.6) ------------------------------------------------------------
+
+namespace {
+
+/// The leader fence of `fence` as an SQL boolean, composed into the writing statement itself.
+std::string fence_sql(const LeaderFence& fence) {
+    return LeaderElector::epoch_fence_sql(fence.lock_name, fence.epoch);
+}
+
+/// Run `fn` in one write transaction with the three bounds set. Unavailable when no transaction
+/// began, the fault `fn` set when it returned false, DbError otherwise.
+template <class Fn> std::expected<void, Error> in_write_txn(pg::PgPool& pool, Fn&& fn) {
+    bool ran = false;
+    Error fault = Error::DbError;
+    const bool committed = pool.with_txn_for(kWriteTimeout, [&](PGconn* conn) {
+        ran = true;
+        if (!set_write_bounds(conn)) {
+            fault = Error::Unavailable;
+            return false;
+        }
+        return fn(conn, fault);
+    });
+    if (committed)
+        return {};
+    return std::unexpected(ran ? fault : Error::Unavailable);
+}
+
+bool ids_ok(std::string_view id, std::string_view token) {
+    return is_uuid_text(id) && is_uuid_text(token);
+}
+
+/// A statement with a RETURNING of one column: the number of rows, or nullopt (the fault is set).
+std::optional<int> returning_rows(const pg::PgResult& res, const char* step, Error& fault) {
+    if (res.status() != PGRES_TUPLES_OK) {
+        statement_failed(res, step, fault);
+        return std::nullopt;
+    }
+    return PQntuples(res.get());
+}
+
+/// "attempt row exists for the request's current token", as an SQL predicate on alias `r`.
+constexpr const char* kHadIntent =
+    "EXISTS (SELECT 1 FROM outbound_request_store.attempt a WHERE a.request_id = r.id AND "
+    "a.attempt_token = r.attempt_token)";
+
+} // namespace
+
+OutboundRequestStore::Result<std::optional<RequestRecord>>
+OutboundRequestStore::claim_next(const LeaderFence& fence, std::chrono::seconds ttl,
+                                 std::span<const std::int64_t> excluded_connections) {
+    if (!open_)
+        return std::unexpected(Error::Unavailable);
+    if (ttl < std::chrono::seconds{1})
+        return std::unexpected(Error::BadTtl);
+    std::vector<std::string> excluded_text;
+    excluded_text.reserve(excluded_connections.size());
+    for (const std::int64_t id : excluded_connections)
+        excluded_text.push_back(std::to_string(id));
+    const std::vector<std::string_view> excluded_views(excluded_text.begin(), excluded_text.end());
+    const std::string excluded_array = pg::to_text_array(excluded_views);
+    std::optional<RequestRecord> claimed;
+    const auto done = in_write_txn(pool_, [&](PGconn* conn, Error& fault) {
+        // The claim lock first, so two claimers cannot both pass the "nothing of this connection
+        // is sending" check under READ COMMITTED: a claimer that waited for the lock sees what
+        // the holder committed before it released the lock.
+        const pg::PgResult lock = pg::exec_params(conn, kClaimLockSql, std::vector<std::string>{});
+        if (lock.status() != PGRES_TUPLES_OK)
+            return statement_failed(lock, "claim lock failed", fault);
+        // One statement: pick the oldest due row of a connection that has none sending (a row
+        // another transaction holds is skipped), claim it and return it, all under the epoch
+        // fence. The check counts ANY sending row, one whose claim has expired included: its
+        // sender may still be sending, so the connection is used again only once reclaim has
+        // resolved it. A connection in the caller's exclusion set is never picked, so the row
+        // keeps its attempt count. The clock is now(). A `retry_wait` request that still owes its
+        // earlier attempt's outcome audit row (`audit_owed`) is not picked: a claim would end in
+        // a settle that replaces the state and reason the reconciler builds that row from, so the
+        // row would be lost. It is picked once the row is stored (the sender's own write, the
+        // reconciler, or an operator action that writes it first). The guard reads `audit_owed`
+        // only, never `submit_audit_owed`. A `pending` request is picked whatever its flag says:
+        // no statement of this store leaves one owed, and a row built from `pending` is refused,
+        // so holding it would only hold it (and its key) until it expires.
+        const std::string sql =
+            "UPDATE outbound_request_store.request SET state = 'sending', "
+            "attempt_token = gen_random_uuid(), "
+            "claim_expires_at = now() + make_interval(secs => $1::double precision), "
+            "attempt_no = attempt_no + 1, updated_at = now() WHERE id = ("
+            "SELECT r.id FROM outbound_request_store.request r WHERE r.state IN "
+            "('pending','retry_wait') AND r.next_attempt_at <= now() AND r.expires_at > now() "
+            "AND r.connection_id <> ALL($2::bigint[]) "
+            "AND NOT (r.audit_owed AND r.state = 'retry_wait') "
+            "AND NOT EXISTS (SELECT 1 FROM outbound_request_store.request s WHERE "
+            "s.connection_id = r.connection_id AND s.state = 'sending') "
+            // A keyed request waits for every earlier request of its connection, submitter and
+            // key: it is not picked while one of them is pending, sending, retry_wait,
+            // needs_resolution or dead. The claim lock makes the check and the claim one step
+            // for claimers; a request of the key is enqueued with a larger number or not at all.
+            "AND (r.ordering_key IS NULL OR NOT EXISTS (SELECT 1 FROM "
+            "outbound_request_store.request h WHERE h.connection_id = r.connection_id AND "
+            "h.submitter = r.submitter AND h.ordering_key = r.ordering_key AND "
+            "h.ordering_seq < r.ordering_seq AND h.state IN (" +
+            std::string{kOrderingBlockingStatesSql} +
+            "))) ORDER BY "
+            "r.next_attempt_at, r.created_at LIMIT 1 FOR UPDATE OF r SKIP LOCKED) AND state IN "
+            "('pending','retry_wait') AND NOT (audit_owed AND state = 'retry_wait') AND " +
+            fence_sql(fence) + " RETURNING " + record_columns(true);
+        const pg::PgResult res =
+            pg::exec_params(conn, sql.c_str(),
+                            std::vector<std::string>{std::to_string(ttl.count()), excluded_array});
+        const auto rows = returning_rows(res, "claim failed", fault);
+        if (!rows)
+            return false;
+        if (*rows == 0)
+            return true;
+        auto record = *rows == 1 ? parse_record(res, 0) : std::nullopt;
+        if (!record) {
+            spdlog::error("outbound_request_store: the claim answered an unexpected row");
+            return false;
+        }
+        claimed = std::move(*record);
+        return true;
+    });
+    if (!done)
+        return std::unexpected(done.error());
+    if (claimed) {
+        if (metrics_)
+            metrics_->counter(kRequestsMetric, {{"state", "sending"}}).increment();
+        refresh_queued_gauges();
+    }
+    return claimed;
+}
+
+OutboundRequestStore::Result<bool>
+OutboundRequestStore::record_send_intent(std::string_view id, std::string_view token,
+                                         const LeaderFence& fence) {
+    if (!open_)
+        return std::unexpected(Error::Unavailable);
+    if (!ids_ok(id, token))
+        return std::unexpected(Error::BadId);
+    bool inserted = false;
+    const auto done = in_write_txn(pool_, [&](PGconn* conn, Error& fault) {
+        // The row is locked first, so a reclaim that checks for an attempt row either sees this
+        // insert or finds the row locked and skips it; the same statement checks the token, the
+        // claim's expiry and the fence. A token has one intent: a second insert does nothing.
+        const std::string sql =
+            "WITH locked AS (SELECT id, attempt_token, attempt_no FROM "
+            "outbound_request_store.request WHERE id = $1::uuid AND attempt_token = $2::uuid AND "
+            "state = 'sending' AND claim_expires_at > now() AND " +
+            fence_sql(fence) +
+            " FOR UPDATE) INSERT INTO outbound_request_store.attempt (request_id, attempt_token, "
+            "attempt_no) SELECT id, attempt_token, attempt_no FROM locked "
+            "ON CONFLICT DO NOTHING RETURNING request_id";
+        const pg::PgResult res = pg::exec_params(
+            conn, sql.c_str(), std::vector<std::string>{std::string{id}, std::string{token}});
+        const auto rows = returning_rows(res, "send intent failed", fault);
+        if (!rows)
+            return false;
+        inserted = *rows == 1;
+        return true;
+    });
+    if (!done)
+        return std::unexpected(done.error());
+    return inserted;
+}
+
+OutboundRequestStore::Result<bool> OutboundRequestStore::settle(std::string_view id,
+                                                                std::string_view token,
+                                                                const SettleSpec& spec,
+                                                                const LeaderFence& fence) {
+    if (!open_)
+        return std::unexpected(Error::Unavailable);
+    if (!ids_ok(id, token))
+        return std::unexpected(Error::BadId);
+    if (!transition_allowed(RequestState::Sending, spec.to) || spec.result.empty() ||
+        spec.result.size() > 64 || spec.reason.empty() || spec.reason.size() > 128 ||
+        (spec.to != RequestState::RetryWait && spec.delay.count() != 0) || spec.delay.count() < 0)
+        return std::unexpected(Error::DbError);
+    // A reference belongs to a delivery, is never empty and fits its column.
+    if (spec.external_ref && (spec.to != RequestState::Delivered || spec.external_ref->empty() ||
+                              spec.external_ref->size() > kMaxExternalRefBytes))
+        return std::unexpected(Error::DbError);
+    bool settled = false;
+    const auto done = in_write_txn(pool_, [&](PGconn* conn, Error& fault) {
+        const std::string sql =
+            "UPDATE outbound_request_store.request SET state = $3, outcome = $4, "
+            "outcome_reason = $5, next_attempt_at = CASE WHEN $6::double precision IS NULL THEN "
+            "next_attempt_at ELSE now() + make_interval(secs => $6::double precision) END, "
+            "external_ref = COALESCE($7::text, external_ref), "
+            "audit_owed = true, attempt_token = NULL, claim_expires_at = NULL, updated_at = now() "
+            "WHERE id = $1::uuid AND attempt_token = $2::uuid AND state = 'sending' AND " +
+            fence_sql(fence) + " RETURNING id";
+        const pg::PgResult res =
+            pg::exec_params(conn, sql.c_str(),
+                            std::vector<std::optional<std::string>>{
+                                std::string{id}, std::string{token},
+                                std::string{state_name(spec.to)}, spec.result, spec.reason,
+                                spec.to == RequestState::RetryWait
+                                    ? std::optional<std::string>{std::to_string(spec.delay.count())}
+                                    : std::nullopt,
+                                spec.external_ref});
+        const auto rows = returning_rows(res, "settle failed", fault);
+        if (!rows)
+            return false;
+        if (*rows == 0)
+            return true; // stale: nothing changed, nothing to roll back
+        // The attempt's own result, in the same transaction. A send intent exists for every
+        // settle; one that does not is refused, and the claim then ends by reclaim.
+        const pg::PgResult attempt = pg::exec_params(
+            conn,
+            "UPDATE outbound_request_store.attempt SET result = $3, settled_at = now() WHERE "
+            "request_id = $1::uuid AND attempt_token = $2::uuid AND result IS NULL RETURNING "
+            "request_id",
+            std::vector<std::string>{std::string{id}, std::string{token}, spec.result});
+        const auto attempt_rows = returning_rows(attempt, "attempt result failed", fault);
+        if (!attempt_rows)
+            return false;
+        if (*attempt_rows != 1) {
+            spdlog::error("outbound_request_store: a settle found no open attempt row; refused");
+            return false;
+        }
+        settled = true;
+        return true;
+    });
+    if (!done)
+        return std::unexpected(done.error());
+    if (settled) {
+        if (metrics_)
+            metrics_->counter(kRequestsMetric, {{"state", std::string{state_name(spec.to)}}})
+                .increment();
+        refresh_queued_gauges();
+    }
+    return settled;
+}
+
+OutboundRequestStore::Result<bool> OutboundRequestStore::release_unsent(std::string_view id,
+                                                                        std::string_view token,
+                                                                        const ReleaseSpec& spec,
+                                                                        const LeaderFence& fence) {
+    if (!open_)
+        return std::unexpected(Error::Unavailable);
+    if (!ids_ok(id, token))
+        return std::unexpected(Error::BadId);
+    if ((spec.to != RequestState::RetryWait && spec.to != RequestState::Dead) ||
+        !transition_allowed(RequestState::Sending, spec.to) || spec.reason.empty() ||
+        spec.reason.size() > 128 || spec.delay.count() < 0)
+        return std::unexpected(Error::DbError);
+    bool released = false;
+    const auto done = in_write_txn(pool_, [&](PGconn* conn, Error& fault) {
+        // A request with an attempt row is never released: it may have been sent, so only a
+        // settle or the reclaim ends it.
+        // The claim does not take a `retry_wait` request that owes its row, so a claimed request
+        // carries the flag only if it was claimed from `pending` with the flag set (no statement
+        // of this store leaves a pending request so). When the flag is set, a give-back to
+        // retry_wait keeps the stored reason (the earlier outcome's, which a row is still owed
+        // for); a release to dead always writes its own reason.
+        const std::string sql =
+            "UPDATE outbound_request_store.request r SET state = $3, outcome_reason = CASE WHEN "
+            "r.audit_owed AND $3 = 'retry_wait' THEN r.outcome_reason ELSE $4 END, "
+            "next_attempt_at = CASE WHEN $3 = 'retry_wait' THEN now() + make_interval(secs => "
+            "$5::double precision) ELSE r.next_attempt_at END, audit_owed = r.audit_owed OR "
+            "$6::boolean, attempt_token = NULL, claim_expires_at = NULL, updated_at = now() "
+            "WHERE r.id = $1::uuid AND r.attempt_token = $2::uuid AND r.state = 'sending' AND "
+            "NOT " +
+            std::string{kHadIntent} + " AND " + fence_sql(fence) + " RETURNING r.id";
+        const pg::PgResult res =
+            pg::exec_params(conn, sql.c_str(),
+                            std::vector<std::string>{std::string{id}, std::string{token},
+                                                     std::string{state_name(spec.to)}, spec.reason,
+                                                     std::to_string(spec.delay.count()),
+                                                     spec.audit_owed ? "t" : "f"});
+        const auto rows = returning_rows(res, "release failed", fault);
+        if (!rows)
+            return false;
+        released = *rows == 1;
+        return true;
+    });
+    if (!done)
+        return std::unexpected(done.error());
+    if (released) {
+        if (metrics_)
+            metrics_->counter(kRequestsMetric, {{"state", std::string{state_name(spec.to)}}})
+                .increment();
+        refresh_queued_gauges();
+    }
+    return released;
+}
+
+OutboundRequestStore::Result<bool>
+OutboundRequestStore::record_late_result(std::string_view id, std::string_view token,
+                                         std::string_view result) {
+    if (!open_)
+        return std::unexpected(Error::Unavailable);
+    if (!ids_ok(id, token))
+        return std::unexpected(Error::BadId);
+    if (result.empty() || result.size() > 64)
+        return std::unexpected(Error::DbError);
+    bool stored = false;
+    const auto done = in_write_txn(pool_, [&](PGconn* conn, Error& fault) {
+        // Not fenced: it records what a former leader's send returned. Insert-only: a result
+        // that is set is never replaced, and no request row is touched.
+        const pg::PgResult res = pg::exec_params(
+            conn,
+            "UPDATE outbound_request_store.attempt SET result = $3, late_result = true, "
+            "settled_at = now() WHERE request_id = $1::uuid AND attempt_token = $2::uuid AND "
+            "result IS NULL RETURNING request_id",
+            std::vector<std::string>{std::string{id}, std::string{token}, std::string{result}});
+        const auto rows = returning_rows(res, "late result failed", fault);
+        if (!rows)
+            return false;
+        stored = *rows == 1;
+        return true;
+    });
+    if (!done)
+        return std::unexpected(done.error());
+    return stored;
+}
+
+OutboundRequestStore::Result<ReclaimCounts>
+OutboundRequestStore::reclaim_expired(std::size_t limit, const LeaderFence& fence) {
+    if (!open_)
+        return std::unexpected(Error::Unavailable);
+    limit = std::min(limit, kMaxRequestPage);
+    ReclaimCounts counts;
+    const auto done = in_write_txn(pool_, [&](PGconn* conn, Error& fault) {
+        // Two statements. The first takes the row locks (a row another transaction holds, such as
+        // a send intent in progress, is skipped); the second takes its snapshot after the locks
+        // are held, so an attempt row committed before the lock is seen and no intent can start
+        // on a row this statement holds.
+        const std::string pick =
+            "SELECT id::text FROM outbound_request_store.request WHERE state = 'sending' AND "
+            "claim_expires_at <= now() AND " +
+            fence_sql(fence) +
+            " ORDER BY claim_expires_at, id LIMIT $1::bigint FOR UPDATE SKIP LOCKED";
+        const pg::PgResult due =
+            pg::exec_params(conn, pick.c_str(), std::vector<std::string>{std::to_string(limit)});
+        const auto due_rows = returning_rows(due, "reclaim pick failed", fault);
+        if (!due_rows)
+            return false;
+        if (*due_rows == 0)
+            return true;
+        std::vector<std::string_view> ids;
+        for (int row = 0; row < *due_rows; ++row) {
+            if (!is_uuid_text(text_at(due, row, 0))) {
+                spdlog::error("outbound_request_store: the reclaim answered an unexpected row");
+                return false;
+            }
+            ids.push_back(text_at(due, row, 0));
+        }
+        const std::string move =
+            std::string{"UPDATE outbound_request_store.request r SET state = CASE WHEN "} +
+            kHadIntent +
+            " THEN 'needs_resolution' ELSE 'retry_wait' END, outcome_reason = CASE WHEN " +
+            kHadIntent +
+            " THEN 'claim_lost_after_intent' WHEN r.audit_owed THEN r.outcome_reason ELSE "
+            "'claim_lost_before_intent' END, next_attempt_at = CASE WHEN " +
+            kHadIntent + " THEN r.next_attempt_at ELSE now() END, audit_owed = r.audit_owed OR " +
+            kHadIntent +
+            ", attempt_token = NULL, claim_expires_at = NULL, updated_at = now() "
+            "WHERE r.id = ANY($1::uuid[]) AND r.state = 'sending' AND r.claim_expires_at <= now() "
+            "AND " +
+            fence_sql(fence) + " RETURNING r.state";
+        const pg::PgResult res =
+            pg::exec_params(conn, move.c_str(), std::vector<std::string>{pg::to_text_array(ids)});
+        const auto rows = returning_rows(res, "reclaim failed", fault);
+        if (!rows)
+            return false;
+        for (int row = 0; row < *rows; ++row) {
+            if (text_at(res, row, 0) == "needs_resolution")
+                ++counts.ambiguous;
+            else
+                ++counts.unsent;
+        }
+        return true;
+    });
+    if (!done)
+        return std::unexpected(done.error());
+    if (counts.unsent + counts.ambiguous > 0) {
+        if (metrics_) {
+            if (counts.unsent > 0)
+                metrics_->counter(kRequestsMetric, {{"state", "retry_wait"}})
+                    .increment(static_cast<double>(counts.unsent));
+            if (counts.ambiguous > 0)
+                metrics_->counter(kRequestsMetric, {{"state", "needs_resolution"}})
+                    .increment(static_cast<double>(counts.ambiguous));
+        }
+        refresh_queued_gauges();
+    }
+    return counts;
+}
+
+OutboundRequestStore::Result<bool>
+OutboundRequestStore::mark_audit_written(std::string_view id, std::int32_t attempt_no) {
+    if (!open_)
+        return std::unexpected(Error::Unavailable);
+    if (!is_uuid_text(id))
+        return std::unexpected(Error::BadId);
+    bool cleared = false;
+    const auto done = in_write_txn(pool_, [&](PGconn* conn, Error& fault) {
+        const pg::PgResult res = pg::exec_params(
+            conn,
+            "UPDATE outbound_request_store.request SET audit_owed = false WHERE id = $1::uuid AND "
+            "audit_owed AND attempt_no = $2::integer RETURNING id",
+            std::vector<std::string>{std::string{id}, std::to_string(attempt_no)});
+        const auto rows = returning_rows(res, "audit flag failed", fault);
+        if (!rows)
+            return false;
+        cleared = *rows == 1;
+        return true;
+    });
+    if (!done)
+        return std::unexpected(done.error());
+    if (cleared)
+        refresh_queued_gauges();
+    return cleared;
+}
+
+OutboundRequestStore::Result<bool>
+OutboundRequestStore::mark_submit_audit_written(std::string_view id) {
+    if (!open_)
+        return std::unexpected(Error::Unavailable);
+    if (!is_uuid_text(id))
+        return std::unexpected(Error::BadId);
+    bool cleared = false;
+    const auto done = in_write_txn(pool_, [&](PGconn* conn, Error& fault) {
+        const pg::PgResult res = pg::exec_params(
+            conn,
+            "UPDATE outbound_request_store.request SET submit_audit_owed = false WHERE id = "
+            "$1::uuid AND submit_audit_owed RETURNING id",
+            std::vector<std::string>{std::string{id}});
+        const auto rows = returning_rows(res, "submit audit flag failed", fault);
+        if (!rows)
+            return false;
+        cleared = *rows == 1;
+        return true;
+    });
+    if (!done)
+        return std::unexpected(done.error());
+    if (cleared)
+        refresh_queued_gauges();
+    return cleared;
+}
+
+OutboundRequestStore::Result<std::int64_t> OutboundRequestStore::count_audit_owed() const {
+    if (!open_) {
+        count_degrade(metrics_, kReasonStoreNotOpen);
+        return std::unexpected(Error::Unavailable);
+    }
+    auto lease = pool_.try_acquire_for(kReadTimeout);
+    if (!lease) {
+        count_degrade(metrics_, kReasonPoolTimeout);
+        return std::unexpected(Error::Unavailable);
+    }
+    const pg::PgResult res = pg::exec_params(
+        lease.get(), "SELECT count(*) FROM outbound_request_store.request WHERE audit_owed",
+        std::vector<std::string>{});
+    const auto n = res.status() == PGRES_TUPLES_OK && PQntuples(res.get()) == 1 ? int_at(res, 0, 0)
+                                                                                : std::nullopt;
+    if (!n) {
+        spdlog::error("outbound_request_store: {}", failure(res, "audit count failed"));
+        count_degrade(metrics_, kReasonQueryError);
+        return std::unexpected(Error::DbError);
+    }
+    return *n;
+}
+
+OutboundRequestStore::Result<std::int64_t>
+OutboundRequestStore::oldest_audit_owed_age_seconds() const {
+    if (!open_) {
+        count_degrade(metrics_, kReasonStoreNotOpen);
+        return std::unexpected(Error::Unavailable);
+    }
+    auto lease = pool_.try_acquire_for(kReadTimeout);
+    if (!lease) {
+        count_degrade(metrics_, kReasonPoolTimeout);
+        return std::unexpected(Error::Unavailable);
+    }
+    // The database's clock on both sides. A `sending` request is a new attempt that will set the
+    // flag itself, so it is left out, as in list_audit_owed.
+    const pg::PgResult res = pg::exec_params(
+        lease.get(),
+        "SELECT COALESCE(GREATEST(floor(extract(epoch FROM (now() - min(updated_at)))), 0), "
+        "0)::bigint FROM outbound_request_store.request WHERE audit_owed AND state <> 'sending'",
+        std::vector<std::string>{});
+    const auto age = res.status() == PGRES_TUPLES_OK && PQntuples(res.get()) == 1
+                         ? int_at(res, 0, 0)
+                         : std::nullopt;
+    if (!age) {
+        spdlog::error("outbound_request_store: {}", failure(res, "audit age failed"));
+        count_degrade(metrics_, kReasonQueryError);
+        return std::unexpected(Error::DbError);
+    }
+    return *age;
+}
+
+OutboundRequestStore::Result<AuditOwedPage>
+OutboundRequestStore::list_audit_owed(std::size_t limit, std::chrono::seconds min_age) const {
+    if (!open_) {
+        count_degrade(metrics_, kReasonStoreNotOpen);
+        return std::unexpected(Error::Unavailable);
+    }
+    limit = std::clamp<std::size_t>(limit, 1, kMaxRequestPage);
+    min_age = std::max(min_age, std::chrono::seconds{0});
+    auto lease = pool_.try_acquire_for(kReadTimeout);
+    if (!lease) {
+        count_degrade(metrics_, kReasonPoolTimeout);
+        return std::unexpected(Error::Unavailable);
+    }
+    // Settled requests only: a `sending` one is a new attempt that will set the flag itself, and
+    // one changed a moment ago is probably still having its audit row written by the sender.
+    const std::string sql =
+        "SELECT " + record_columns(false) +
+        " FROM outbound_request_store.request WHERE (audit_owed OR submit_audit_owed) AND "
+        "state <> 'sending' AND "
+        "updated_at <= now() - make_interval(secs => $2::double precision) ORDER BY updated_at, "
+        "id LIMIT $1::bigint";
+    const pg::PgResult res = pg::exec_params(
+        lease.get(), sql.c_str(),
+        std::vector<std::string>{std::to_string(limit), std::to_string(min_age.count())});
+    if (res.status() != PGRES_TUPLES_OK) {
+        spdlog::error("outbound_request_store: {}", failure(res, "audit list failed"));
+        count_degrade(metrics_, kReasonQueryError);
+        return std::unexpected(Error::DbError);
+    }
+    AuditOwedPage page;
+    for (int row = 0; row < PQntuples(res.get()); ++row) {
+        auto record = parse_record(res, row);
+        if (!record) {
+            // Counted and left in place: its flag stays and the reconciler reports it skipped.
+            spdlog::error("outbound_request_store: an owed request row is not what the schema "
+                          "promises");
+            ++page.unreadable;
+            continue;
+        }
+        page.rows.push_back(std::move(*record));
+    }
+    return page;
+}
+
+OutboundRequestStore::Result<ListPage>
+OutboundRequestStore::list(const ListFilter& filter, const std::optional<ListCursor>& after,
+                           std::size_t limit) const {
+    if (!open_) {
+        count_degrade(metrics_, kReasonStoreNotOpen);
+        return std::unexpected(Error::Unavailable);
+    }
+    if (filter.state && *filter.state >= RequestState::kCount)
+        return std::unexpected(Error::DbError);
+    if (after && (after->created_at_ms < 0 || !is_uuid_text(after->id)))
+        return std::unexpected(Error::BadId);
+    limit = std::clamp<std::size_t>(limit, 1, kMaxListPage);
+    auto lease = pool_.try_acquire_for(kReadTimeout);
+    if (!lease) {
+        count_degrade(metrics_, kReasonPoolTimeout);
+        return std::unexpected(Error::Unavailable);
+    }
+    // Newest first on the millisecond-truncated creation time and the id: the same expression the
+    // v2 index holds, the same truncation the rows report, so the cursor and the order agree.
+    // One extra row says whether another page follows.
+    const std::string sql =
+        "SELECT " + record_columns(false) +
+        " FROM outbound_request_store.request WHERE ($1::text IS NULL OR state = $1) AND "
+        "($2::bigint IS NULL OR connection_id = $2) AND ($3::bigint IS NULL OR "
+        "(date_trunc('milliseconds', created_at AT TIME ZONE 'UTC'), id) < "
+        "(timestamp 'epoch' + $3::bigint * interval '1 millisecond', $4::uuid)) "
+        "ORDER BY date_trunc('milliseconds', created_at AT TIME ZONE 'UTC') DESC, id DESC "
+        "LIMIT $5::bigint";
+    std::vector<std::optional<std::string>> params;
+    params.push_back(filter.state
+                         ? std::optional<std::string>{std::string{state_name(*filter.state)}}
+                         : std::nullopt);
+    params.push_back(filter.connection_id
+                         ? std::optional<std::string>{std::to_string(*filter.connection_id)}
+                         : std::nullopt);
+    params.push_back(after ? std::optional<std::string>{std::to_string(after->created_at_ms)}
+                           : std::nullopt);
+    params.push_back(after ? std::optional<std::string>{after->id} : std::nullopt);
+    params.push_back(std::to_string(limit + 1));
+    const pg::PgResult res = pg::exec_params(lease.get(), sql.c_str(), params);
+    if (res.status() != PGRES_TUPLES_OK) {
+        spdlog::error("outbound_request_store: {}", failure(res, "list failed"));
+        count_degrade(metrics_, kReasonQueryError);
+        return std::unexpected(Error::DbError);
+    }
+    ListPage page;
+    const int rows = PQntuples(res.get());
+    for (int row = 0; row < rows; ++row) {
+        auto record = parse_record(res, row);
+        if (!record) {
+            spdlog::error("outbound_request_store: a request row is not what the schema promises");
+            count_degrade(metrics_, kReasonQueryError);
+            return std::unexpected(Error::DbError);
+        }
+        page.rows.push_back(std::move(*record));
+    }
+    if (page.rows.size() > limit) {
+        page.rows.resize(limit);
+        page.next = ListCursor{page.rows.back().created_at_ms, page.rows.back().id};
+    }
+    return page;
+}
+
+OutboundRequestStore::Result<std::optional<KeyHit>>
+OutboundRequestStore::find_by_key(const Sha256Digest& namespace_key,
+                                  std::string_view caller_key) const {
+    if (!open_) {
+        count_degrade(metrics_, kReasonStoreNotOpen);
+        return std::unexpected(Error::Unavailable);
+    }
+    if (!valid_caller_key(caller_key))
+        return std::unexpected(Error::BadCallerKey);
+    auto lease = pool_.try_acquire_for(kReadTimeout);
+    if (!lease) {
+        count_degrade(metrics_, kReasonPoolTimeout);
+        return std::unexpected(Error::Unavailable);
+    }
+    const pg::PgResult res =
+        pg::exec_params(lease.get(), kKeyLookupSql,
+                        std::vector<std::string>{to_hex(namespace_key), std::string{caller_key}});
+    if (res.status() != PGRES_TUPLES_OK) {
+        spdlog::error("outbound_request_store: {}", failure(res, "key lookup failed"));
+        count_degrade(metrics_, kReasonQueryError);
+        return std::unexpected(Error::DbError);
+    }
+    if (PQntuples(res.get()) == 0)
+        return std::optional<KeyHit>{};
+    const auto state = state_from_name(text_at(res, 0, 1));
+    if (PQntuples(res.get()) != 1 || !state || !is_uuid_text(text_at(res, 0, 0))) {
+        spdlog::error("outbound_request_store: the key lookup answered an unexpected row");
+        count_degrade(metrics_, kReasonQueryError);
+        return std::unexpected(Error::DbError);
+    }
+    return std::optional<KeyHit>{
+        KeyHit{std::string{text_at(res, 0, 0)}, *state, std::string{text_at(res, 0, 2)}}};
+}
+
+OutboundRequestStore::Result<bool> OutboundRequestStore::has_room(std::string_view submitter,
+                                                                  std::int32_t body_bytes) const {
+    if (!open_) {
+        count_degrade(metrics_, kReasonStoreNotOpen);
+        return std::unexpected(Error::Unavailable);
+    }
+    if (body_bytes < 0)
+        return std::unexpected(Error::BadVariables);
+    auto lease = pool_.try_acquire_for(kReadTimeout);
+    if (!lease) {
+        count_degrade(metrics_, kReasonPoolTimeout);
+        return std::unexpected(Error::Unavailable);
+    }
+    const pg::PgResult cap = pg::exec_params(lease.get(), cap_sql().c_str(),
+                                             std::vector<std::string>{std::string{submitter}});
+    const auto queued = cap.status() == PGRES_TUPLES_OK && PQntuples(cap.get()) == 1
+                            ? int_at(cap, 0, 0)
+                            : std::nullopt;
+    const auto bytes = queued ? int_at(cap, 0, 1) : std::nullopt;
+    const auto mine = queued ? int_at(cap, 0, 2) : std::nullopt;
+    if (!queued || !bytes || !mine) {
+        spdlog::error("outbound_request_store: {}", failure(cap, "queue count failed"));
+        count_degrade(metrics_, kReasonQueryError);
+        return std::unexpected(Error::DbError);
+    }
+    if (*queued >= kMaxQueuedRequests || *bytes + body_bytes > kMaxQueuedBytes ||
+        *mine >= kMaxQueuedPerSubmitter)
+        return std::unexpected(Error::QueueFull);
+    return true;
+}
+
+OutboundRequestStore::Result<bool> OutboundRequestStore::mark_audit_owed(std::string_view id) {
+    if (!open_)
+        return std::unexpected(Error::Unavailable);
+    if (!is_uuid_text(id))
+        return std::unexpected(Error::BadId);
+    bool raised = false;
+    const auto done = in_write_txn(pool_, [&](PGconn* conn, Error& fault) {
+        const pg::PgResult res = pg::exec_params(conn,
+                                                 "UPDATE outbound_request_store.request SET "
+                                                 "submit_audit_owed = true WHERE id = $1::uuid "
+                                                 "AND NOT submit_audit_owed RETURNING id",
+                                                 std::vector<std::string>{std::string{id}});
+        const auto rows = returning_rows(res, "audit flag failed", fault);
+        if (!rows)
+            return false;
+        raised = *rows == 1;
+        return true;
+    });
+    if (!done)
+        return std::unexpected(done.error());
+    if (raised)
+        refresh_queued_gauges();
+    return raised;
+}
+
+// --- operator actions (PR 1.9)
+// ---------------------------------------------------------------------
+
+namespace {
+
+/// One guarded UPDATE ... RETURNING state, generation: zero rows is `applied = false`.
+std::expected<TransitionOutcome, Error>
+run_transition(pg::PgPool& pool, const std::string& sql,
+               const std::vector<std::optional<std::string>>& params, const char* step) {
+    TransitionOutcome outcome;
+    const auto done = in_write_txn(pool, [&](PGconn* conn, Error& fault) {
+        const pg::PgResult res = pg::exec_params(conn, sql.c_str(), params);
+        const auto rows = returning_rows(res, step, fault);
+        if (!rows)
+            return false;
+        if (*rows == 0)
+            return true;
+        const auto state = state_from_name(text_at(res, 0, 0));
+        const auto generation = int_at(res, 0, 1);
+        if (*rows != 1 || !state || !generation) {
+            spdlog::error("outbound_request_store: {} answered an unexpected row", step);
+            fault = Error::DbError;
+            return false;
+        }
+        outcome.applied = true;
+        outcome.state_after = *state;
+        outcome.generation = static_cast<std::int32_t>(*generation);
+        // From here a failed COMMIT leaves it unknown whether the change was made: say so, never
+        // "failed".
+        fault = Error::OutcomeUnknown;
+        return true;
+    });
+    if (!done)
+        return std::unexpected(done.error());
+    return outcome;
+}
+
+} // namespace
+
+OutboundRequestStore::Result<RequestHead> OutboundRequestStore::head_of(std::string_view id) const {
+    if (!open_) {
+        count_degrade(metrics_, kReasonStoreNotOpen);
+        return std::unexpected(Error::Unavailable);
+    }
+    if (!is_uuid_text(id))
+        return std::unexpected(Error::BadId);
+    auto lease = pool_.try_acquire_for(kReadTimeout);
+    if (!lease) {
+        count_degrade(metrics_, kReasonPoolTimeout);
+        return std::unexpected(Error::Unavailable);
+    }
+    const pg::PgResult res =
+        pg::exec_params(lease.get(),
+                        "SELECT state, attempt_no, generation, outcome_reason, audit_owed FROM "
+                        "outbound_request_store.request WHERE id = $1::uuid",
+                        std::vector<std::string>{std::string{id}});
+    if (res.status() != PGRES_TUPLES_OK) {
+        spdlog::error("outbound_request_store: {}", failure(res, "head read failed"));
+        count_degrade(metrics_, kReasonQueryError);
+        return std::unexpected(Error::DbError);
+    }
+    if (PQntuples(res.get()) == 0)
+        return std::unexpected(Error::NotFound);
+    const auto state = state_from_name(text_at(res, 0, 0));
+    const auto attempt = int_at(res, 0, 1);
+    const auto generation = int_at(res, 0, 2);
+    if (!state || !attempt || !generation) {
+        spdlog::error("outbound_request_store: a request head is not what the schema promises");
+        count_degrade(metrics_, kReasonQueryError);
+        return std::unexpected(Error::DbError);
+    }
+    RequestHead head;
+    head.state = *state;
+    head.attempt_no = static_cast<std::int32_t>(*attempt);
+    head.generation = static_cast<std::int32_t>(*generation);
+    head.outcome_reason = optional_text(res, 0, 3);
+    head.audit_owed = text_at(res, 0, 4) == "t";
+    return head;
+}
+
+OutboundRequestStore::Result<TransitionOutcome>
+OutboundRequestStore::cancel(std::string_view id, RequestState from, std::int32_t attempt_no) {
+    if (!open_)
+        return std::unexpected(Error::Unavailable);
+    if (!is_uuid_text(id))
+        return std::unexpected(Error::BadId);
+    if (!transition_allowed(RequestState::Pending, RequestState::Cancelled) ||
+        !transition_allowed(RequestState::RetryWait, RequestState::Cancelled) ||
+        !transition_allowed(RequestState::Dead, RequestState::Cancelled) || attempt_no < 0 ||
+        from >= RequestState::kCount)
+        return std::unexpected(Error::DbError);
+    // A claimed request is `sending` and holds a token, so it never matches: a cancel cannot race
+    // the sender into a half-sent state. If the sender claims between a caller's read and this
+    // statement, the statement matches nothing. A `dead` request matches only when it carries an
+    // ordering key: it is the release of a head that holds its key. Its `outcome` stays as it was;
+    // only the reason, the state and the time change. A `dead` request without a key blocks
+    // nothing and matches nothing. No branch matches a request that still owes the sender's outcome
+    // row (`audit_owed`): the row is built from the state and reason this statement would replace,
+    // so it has to be stored first (the resolution service does that and then tries again), or a
+    // sender that settled the request after the caller's read would have its attempt recorded as
+    // an operator cancel. The state and attempt number are the ones the caller read: a request
+    // that moved since (a replay of a `dead` head, the sender's move between two queued states)
+    // matches nothing, so a cancel never ends a request the caller did not see.
+    const auto out = run_transition(
+        pool_,
+        "UPDATE outbound_request_store.request SET state = 'cancelled', outcome_reason = $2, "
+        "updated_at = now() WHERE id = $1::uuid AND NOT audit_owed AND "
+        "((state IN ('pending','retry_wait') AND attempt_token IS NULL) OR "
+        "(state = 'dead' AND ordering_key IS NOT NULL)) "
+        "AND state = $3 AND attempt_no = $4::integer RETURNING state, generation",
+        {std::string{id}, std::string{reason::kOperatorCancelled}, std::string{state_name(from)},
+         std::to_string(attempt_no)},
+        "cancel failed");
+    if (out && out->applied) {
+        if (metrics_)
+            metrics_->counter(kRequestsMetric, {{"state", "cancelled"}}).increment();
+        refresh_queued_gauges();
+    }
+    return out;
+}
+
+OutboundRequestStore::Result<TransitionOutcome>
+OutboundRequestStore::resolve_delivered(std::string_view id, std::int32_t attempt_no,
+                                        std::string_view ref) {
+    if (!open_)
+        return std::unexpected(Error::Unavailable);
+    if (!is_uuid_text(id))
+        return std::unexpected(Error::BadId);
+    if (!transition_allowed(RequestState::NeedsResolution, RequestState::Delivered) ||
+        attempt_no < 0 || ref.size() > kMaxExternalRefBytes)
+        return std::unexpected(Error::DbError);
+    // As for cancel, no resolve statement matches a request that still owes the sender's outcome
+    // row (`audit_owed`): that row is built from the state and reason the statement would replace
+    // (after a send again the request is `pending`, from which the builder makes no row), so the
+    // resolution service stores it first and then tries again.
+    const auto out = run_transition(
+        pool_,
+        "UPDATE outbound_request_store.request SET state = 'delivered', outcome_reason = $3, "
+        "external_ref = $4::text, attempt_token = NULL, claim_expires_at = NULL, "
+        "updated_at = now() WHERE id = $1::uuid AND NOT audit_owed AND "
+        "state = 'needs_resolution' AND attempt_no = $2::integer RETURNING state, generation",
+        {std::string{id}, std::to_string(attempt_no), std::string{reason::kOperatorDelivered},
+         ref.empty() ? std::optional<std::string>{} : std::optional<std::string>{std::string{ref}}},
+        "resolve delivered failed");
+    if (out && out->applied) {
+        if (metrics_)
+            metrics_->counter(kRequestsMetric, {{"state", "delivered"}}).increment();
+        refresh_queued_gauges();
+    }
+    return out;
+}
+
+OutboundRequestStore::Result<TransitionOutcome>
+OutboundRequestStore::resolve_send_again(std::string_view id, std::int32_t attempt_no,
+                                         std::chrono::seconds ttl) {
+    if (!open_)
+        return std::unexpected(Error::Unavailable);
+    if (!is_uuid_text(id))
+        return std::unexpected(Error::BadId);
+    if (ttl < std::chrono::seconds{1} || ttl > kMaxTtl)
+        return std::unexpected(Error::BadTtl);
+    if (!transition_allowed(RequestState::NeedsResolution, RequestState::Pending) || attempt_no < 0)
+        return std::unexpected(Error::DbError);
+    // generation + 1 changes the wire key the vendor sees. `attempt_no` keeps counting, so the
+    // evidence of the earlier attempts stays unique. `expires_at` is reset: without it the expiry
+    // pass would end the request at once. The caller key and the payload digest are not touched.
+    const auto out = run_transition(
+        pool_,
+        "UPDATE outbound_request_store.request SET state = 'pending', outcome_reason = $3, "
+        "generation = generation + 1, attempt_token = NULL, claim_expires_at = NULL, "
+        "next_attempt_at = now(), expires_at = now() + make_interval(secs => "
+        "$4::double precision), updated_at = now() WHERE id = $1::uuid AND NOT audit_owed AND "
+        "state = 'needs_resolution' AND attempt_no = $2::integer RETURNING state, generation",
+        {std::string{id}, std::to_string(attempt_no), std::string{reason::kOperatorResend},
+         std::to_string(ttl.count())},
+        "resolve send again failed");
+    if (out && out->applied) {
+        if (metrics_)
+            metrics_->counter(kRequestsMetric, {{"state", "pending"}}).increment();
+        refresh_queued_gauges();
+    }
+    return out;
+}
+
+OutboundRequestStore::Result<TransitionOutcome>
+OutboundRequestStore::replay_dead(std::string_view id, std::int32_t attempt_no,
+                                  std::chrono::seconds ttl) {
+    if (!open_)
+        return std::unexpected(Error::Unavailable);
+    if (!is_uuid_text(id))
+        return std::unexpected(Error::BadId);
+    if (ttl < std::chrono::seconds{1} || ttl > kMaxTtl)
+        return std::unexpected(Error::BadTtl);
+    if (!transition_allowed(RequestState::Dead, RequestState::Pending) || attempt_no < 0)
+        return std::unexpected(Error::DbError);
+    TransitionOutcome outcome;
+    bool found = true;
+    const auto done = in_write_txn(pool_, [&](PGconn* conn, Error& fault) {
+        // The enqueue lock first, so the cap check and the move are one step against every enqueue
+        // and every other replay. Then the row, locked, so a cancel cannot move it in between.
+        const pg::PgResult lock =
+            pg::exec_params(conn, kEnqueueLockSql, std::vector<std::string>{});
+        if (lock.status() != PGRES_TUPLES_OK)
+            return statement_failed(lock, "replay lock failed", fault);
+        const pg::PgResult head = pg::exec_params(
+            conn,
+            "SELECT state, attempt_no, submitter, body_bytes, ordering_key IS NOT NULL, "
+            "payload_dropped_at IS NOT NULL, audit_owed FROM outbound_request_store.request "
+            "WHERE id = $1::uuid FOR UPDATE",
+            std::vector<std::string>{std::string{id}});
+        const auto head_rows = returning_rows(head, "replay read failed", fault);
+        if (!head_rows)
+            return false;
+        if (*head_rows == 0) {
+            found = false;
+            return true;
+        }
+        const auto state = state_from_name(text_at(head, 0, 0));
+        const auto attempt = int_at(head, 0, 1);
+        const auto body_bytes = int_at(head, 0, 3);
+        if (*head_rows != 1 || !state || !attempt || !body_bytes) {
+            spdlog::error("outbound_request_store: replay read answered an unexpected row");
+            fault = Error::DbError;
+            return false;
+        }
+        const bool keyed = text_at(head, 0, 4) == "t";
+        const bool dropped = text_at(head, 0, 5) == "t";
+        const bool owed = text_at(head, 0, 6) == "t";
+        // Not applied, before the cap check: the row is left as it was. A request that owes the
+        // sender's outcome row is refused as the other operator changes refuse it (the owed row is
+        // stored and the flag cleared first).
+        if (*state != RequestState::Dead || *attempt != attempt_no || dropped || owed)
+            return true;
+
+        // The caps, as for an enqueue. The replayed row is read by the count only when it is keyed
+        // (and then for its submitter's figure only), so it is counted once: the global count and
+        // the byte sum add it, the submitter's own count does not add it a second time.
+        const pg::PgResult cap = pg::exec_params(
+            conn, cap_sql().c_str(), std::vector<std::string>{std::string{text_at(head, 0, 2)}});
+        if (cap.status() != PGRES_TUPLES_OK)
+            return statement_failed(cap, "queue count failed", fault);
+        const auto queued = PQntuples(cap.get()) == 1 ? int_at(cap, 0, 0) : std::nullopt;
+        const auto queued_bytes = PQntuples(cap.get()) == 1 ? int_at(cap, 0, 1) : std::nullopt;
+        const auto queued_mine = PQntuples(cap.get()) == 1 ? int_at(cap, 0, 2) : std::nullopt;
+        if (!queued || !queued_bytes || !queued_mine || (keyed && *queued_mine < 1)) {
+            spdlog::error("outbound_request_store: the queue count answered an unexpected row");
+            fault = Error::DbError;
+            return false;
+        }
+        const std::int64_t mine_without_row = *queued_mine - (keyed ? 1 : 0);
+        if (*queued >= kMaxQueuedRequests || *queued_bytes + *body_bytes > kMaxQueuedBytes ||
+            mine_without_row >= kMaxQueuedPerSubmitter) {
+            fault = Error::QueueFull;
+            return false;
+        }
+
+        // generation + 1 changes the wire key the vendor sees. `attempt_no` keeps counting, and
+        // `expires_at` is reset so the expiry pass does not end the request at once. The ordering
+        // key and sequence, the caller key and the payload digest are not touched, and a request
+        // whose payload was dropped or that owes the sender's outcome row never matches.
+        const pg::PgResult res = pg::exec_params(
+            conn,
+            "UPDATE outbound_request_store.request SET state = 'pending', outcome_reason = $3, "
+            "generation = generation + 1, attempt_token = NULL, claim_expires_at = NULL, "
+            "next_attempt_at = now(), expires_at = now() + make_interval(secs => "
+            "$4::double precision), updated_at = now() WHERE id = $1::uuid AND state = 'dead' "
+            "AND attempt_no = $2::integer AND payload_dropped_at IS NULL AND NOT audit_owed "
+            "RETURNING state, generation",
+            std::vector<std::optional<std::string>>{std::string{id}, std::to_string(attempt_no),
+                                                    std::string{reason::kOperatorReplayed},
+                                                    std::to_string(ttl.count())});
+        const auto rows = returning_rows(res, "replay failed", fault);
+        if (!rows)
+            return false;
+        if (*rows == 0)
+            return true;
+        const auto state_after = state_from_name(text_at(res, 0, 0));
+        const auto generation = int_at(res, 0, 1);
+        if (*rows != 1 || !state_after || !generation) {
+            spdlog::error("outbound_request_store: replay answered an unexpected row");
+            fault = Error::DbError;
+            return false;
+        }
+        outcome.applied = true;
+        outcome.state_after = *state_after;
+        outcome.generation = static_cast<std::int32_t>(*generation);
+        // From here a failed COMMIT leaves it unknown whether the replay was made: say so, never
+        // "failed".
+        fault = Error::OutcomeUnknown;
+        return true;
+    });
+    if (!done)
+        return std::unexpected(done.error());
+    if (!found)
+        return std::unexpected(Error::NotFound);
+    if (outcome.applied) {
+        if (metrics_)
+            metrics_->counter(kRequestsMetric, {{"state", "pending"}}).increment();
+        refresh_queued_gauges();
+    }
+    return outcome;
+}
+
+OutboundRequestStore::Result<bool>
+OutboundRequestStore::payload_dropped(std::string_view id) const {
+    if (!open_) {
+        count_degrade(metrics_, kReasonStoreNotOpen);
+        return std::unexpected(Error::Unavailable);
+    }
+    if (!is_uuid_text(id))
+        return std::unexpected(Error::BadId);
+    auto lease = pool_.try_acquire_for(kReadTimeout);
+    if (!lease) {
+        count_degrade(metrics_, kReasonPoolTimeout);
+        return std::unexpected(Error::Unavailable);
+    }
+    const pg::PgResult res = pg::exec_params(lease.get(),
+                                             "SELECT payload_dropped_at IS NOT NULL FROM "
+                                             "outbound_request_store.request WHERE id = $1::uuid",
+                                             std::vector<std::string>{std::string{id}});
+    if (res.status() != PGRES_TUPLES_OK) {
+        spdlog::error("outbound_request_store: {}", failure(res, "payload read failed"));
+        count_degrade(metrics_, kReasonQueryError);
+        return std::unexpected(Error::DbError);
+    }
+    if (PQntuples(res.get()) == 0)
+        return std::unexpected(Error::NotFound);
+    return text_at(res, 0, 0) == "t";
+}
+
+OutboundRequestStore::Result<TransitionOutcome>
+OutboundRequestStore::resolve_abandon(std::string_view id, std::int32_t attempt_no) {
+    if (!open_)
+        return std::unexpected(Error::Unavailable);
+    if (!is_uuid_text(id))
+        return std::unexpected(Error::BadId);
+    if (!transition_allowed(RequestState::NeedsResolution, RequestState::Abandoned) ||
+        attempt_no < 0)
+        return std::unexpected(Error::DbError);
+    const auto out = run_transition(
+        pool_,
+        "UPDATE outbound_request_store.request SET state = 'abandoned', outcome_reason = $3, "
+        "attempt_token = NULL, claim_expires_at = NULL, updated_at = now() WHERE id = $1::uuid "
+        "AND NOT audit_owed AND state = 'needs_resolution' AND attempt_no = $2::integer "
+        "RETURNING state, generation",
+        {std::string{id}, std::to_string(attempt_no), std::string{reason::kOperatorAbandoned}},
+        "resolve abandon failed");
+    if (out && out->applied) {
+        if (metrics_)
+            metrics_->counter(kRequestsMetric, {{"state", "abandoned"}}).increment();
+        refresh_queued_gauges();
+    }
+    return out;
+}
+
+OutboundRequestStore::Result<std::vector<AttemptEvidence>>
+OutboundRequestStore::attempts_for(std::string_view id) const {
+    if (!open_) {
+        count_degrade(metrics_, kReasonStoreNotOpen);
+        return std::unexpected(Error::Unavailable);
+    }
+    if (!is_uuid_text(id))
+        return std::unexpected(Error::BadId);
+    auto lease = pool_.try_acquire_for(kReadTimeout);
+    if (!lease) {
+        count_degrade(metrics_, kReasonPoolTimeout);
+        return std::unexpected(Error::Unavailable);
+    }
+    const std::string sql = "SELECT attempt_no, " + ms("send_intent_at") + ", result, " +
+                            ms("settled_at") +
+                            ", late_result FROM outbound_request_store.attempt WHERE "
+                            "request_id = $1::uuid ORDER BY attempt_no, send_intent_at";
+    const pg::PgResult res =
+        pg::exec_params(lease.get(), sql.c_str(), std::vector<std::string>{std::string{id}});
+    if (res.status() != PGRES_TUPLES_OK) {
+        spdlog::error("outbound_request_store: {}", failure(res, "attempts read failed"));
+        count_degrade(metrics_, kReasonQueryError);
+        return std::unexpected(Error::DbError);
+    }
+    std::vector<AttemptEvidence> out;
+    for (int row = 0; row < PQntuples(res.get()); ++row) {
+        const auto attempt = int_at(res, row, 0);
+        const auto intent = int_at(res, row, 1);
+        const auto settled =
+            is_null(res, row, 3) ? std::optional<std::int64_t>{} : int_at(res, row, 3);
+        if (!attempt || !intent || (!is_null(res, row, 3) && !settled)) {
+            spdlog::error("outbound_request_store: an attempt row is not what the schema promises");
+            count_degrade(metrics_, kReasonQueryError);
+            return std::unexpected(Error::DbError);
+        }
+        AttemptEvidence evidence;
+        evidence.attempt_no = static_cast<std::int32_t>(*attempt);
+        evidence.send_intent_at_ms = *intent;
+        evidence.result = optional_text(res, row, 2);
+        evidence.settled_at_ms = settled;
+        evidence.late_result = text_at(res, row, 4) == "t";
+        out.push_back(std::move(evidence));
+    }
+    return out;
+}
+
+OutboundRequestStore::Result<NeedsResolutionStats>
+OutboundRequestStore::needs_resolution_stats() const {
+    if (!open_) {
+        count_degrade(metrics_, kReasonStoreNotOpen);
+        return std::unexpected(Error::Unavailable);
+    }
+    auto lease = pool_.try_acquire_for(kReadTimeout);
+    if (!lease) {
+        count_degrade(metrics_, kReasonPoolTimeout);
+        return std::unexpected(Error::Unavailable);
+    }
+    const pg::PgResult res =
+        pg::exec_params(lease.get(),
+                        "SELECT count(*), COALESCE(GREATEST(0, floor(EXTRACT(EPOCH FROM (now() - "
+                        "min(updated_at)))))::bigint, 0) FROM outbound_request_store.request WHERE "
+                        "state = 'needs_resolution'",
+                        std::vector<std::string>{});
+    const auto count = res.status() == PGRES_TUPLES_OK && PQntuples(res.get()) == 1
+                           ? int_at(res, 0, 0)
+                           : std::nullopt;
+    const auto age = count ? int_at(res, 0, 1) : std::nullopt;
+    if (!count || !age) {
+        spdlog::error("outbound_request_store: {}", failure(res, "needs_resolution stats failed"));
+        count_degrade(metrics_, kReasonQueryError);
+        return std::unexpected(Error::DbError);
+    }
+    return NeedsResolutionStats{*count, *age};
+}
+
+void OutboundRequestStore::refresh_resolution_gauges() const {
+    if (!metrics_)
+        return;
+    const auto stats = needs_resolution_stats();
+    if (!stats)
+        return;
+    metrics_->gauge(kNeedsResolutionMetric).set(static_cast<double>(stats->count));
+    metrics_->gauge(kNeedsResolutionAgeMetric).set(static_cast<double>(stats->oldest_age_seconds));
+}
+
+void OutboundRequestStore::refresh_due_gauge() const {
+    if (!metrics_)
+        return;
+    if (!open_) {
+        count_degrade(metrics_, kReasonStoreNotOpen);
+        return;
+    }
+    auto lease = pool_.try_acquire_for(kReadTimeout);
+    if (!lease) {
+        count_degrade(metrics_, kReasonPoolTimeout);
+        return;
+    }
+    // The due test of the claim, without its owed-row exclusion: a `retry_wait` request that
+    // still owes its outcome audit row is counted although the claim skips it. Every row counted
+    // has next_attempt_at <= now(), so the age is never negative; no row gives NULL, read as 0.
+    const pg::PgResult res = pg::exec_params(
+        lease.get(),
+        "SELECT COALESCE(floor(EXTRACT(EPOCH FROM (now() - min(next_attempt_at))))::bigint, 0) "
+        "FROM outbound_request_store.request WHERE state IN ('pending','retry_wait') "
+        "AND next_attempt_at <= now() AND expires_at > now()",
+        std::vector<std::string>{});
+    const auto age = res.status() == PGRES_TUPLES_OK && PQntuples(res.get()) == 1
+                         ? int_at(res, 0, 0)
+                         : std::nullopt;
+    if (!age) {
+        spdlog::error("outbound_request_store: {}", failure(res, "oldest due age failed"));
+        count_degrade(metrics_, kReasonQueryError);
+        return;
+    }
+    metrics_->gauge(kOldestDueAgeMetric).set(static_cast<double>(*age));
+}
+
+void OutboundRequestStore::refresh_liveness_gauges() const {
+    refresh_depth_gauges();
+    refresh_due_gauge();
+}
+
+std::string encode_list_cursor(const ListCursor& cursor) {
+    return std::to_string(cursor.created_at_ms) + "." + cursor.id;
+}
+
+std::optional<ListCursor> parse_list_cursor(std::string_view text) {
+    const auto dot = text.find('.');
+    if (dot == std::string_view::npos || dot == 0 || dot > 15)
+        return std::nullopt;
+    const std::string_view digits = text.substr(0, dot);
+    const std::string_view id = text.substr(dot + 1);
+    if (digits.size() > 1 && digits.front() == '0')
+        return std::nullopt;
+    std::int64_t value = 0;
+    for (const char c : digits) {
+        if (c < '0' || c > '9')
+            return std::nullopt;
+        value = value * 10 + (c - '0');
+    }
+    if (!is_uuid_text(id))
+        return std::nullopt;
+    for (const char c : id) {
+        if (c >= 'A' && c <= 'F')
+            return std::nullopt;
+    }
+    return ListCursor{value, std::string{id}};
+}
+
+} // namespace yuzu::server::outbound

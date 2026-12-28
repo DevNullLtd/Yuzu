@@ -1,5 +1,5 @@
 /**
- * test_file_search_posix_shell.cpp -- the pieces of the file_search plugin that bind the operating system:
+ * test_file_search_posix_shell.cpp -- the pieces of the files plugin that bind the operating system:
  * the thread-capability planner and (Linux, where the capability is permitted) its system calls and the
  * plugin's own worker environment and lookup hook, the macOS name rule and mount-table converter, and the
  * extents of real files. The driver, the volume plan and the rows are pure and are tested beside it
@@ -54,9 +54,11 @@
 #include <linux_thread_caps.hpp>
 #include <macos_network_mounts.hpp>
 #include <network_fstype.hpp>
+#include <sha256.hpp>
 #include <yuzu/agent/scoped_fd.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <cstdint>
@@ -765,6 +767,118 @@ TEST_CASE("file_search posix: a directory skipped only through the typed root's 
 }
 
 #if defined(__APPLE__)
+TEST_CASE("file_search posix: with no firmlink list the Data tree's leg never opens a refused mount's Data spelling",
+          "[file_search][file_search_shell][firmlinks]") {
+    yuzu::test::TempDir tmp;
+    fs::create_directories(tmp.path);
+    const std::string top = fs::canonical(tmp.path).string(); // under /private, which the Data volume holds
+    fs::create_directories(top + "/disk/inner");
+    const std::string data = "/System/Volumes/Data";
+    yuzu::file_search_test::Mounts m;
+    m.add("/", "apfs", "1:1", "/", "/dev/disk3s1s1")
+        .add(data, "apfs", "1:5", "/", "/dev/disk3s5")
+        .add(top + "/disk", "exfat", "9:9", "/", "/dev/disk9s1");
+    const VolumePlan plan = build_plan(m.table(), data + top, Os::macos);
+    REQUIRE(plan.units.size() == 1);
+    const Unit& unit = plan.units[0];
+    const std::string left_out = data + top + "/disk";
+    std::vector<std::string> log;
+    auto leg = fsw::make_search_leg(
+        unit.prune, [&log](const std::string& path) { log.push_back(path); }, {}, {}, unit.network, unit.respelled);
+    const auto listing = leg.ops.list(unit.walk_root, 100);
+    REQUIRE_FALSE(listing.error);
+    REQUIRE(listing.entries.size() == 1);
+    CHECK(listing.entries[0].gap == fsr::GapCause::other_device);
+    CHECK(leg.ops.list(left_out, 100).error);
+    CHECK(std::ranges::none_of(log, [&](const std::string& p) { return p.starts_with(left_out); }));
+    CHECK(os_make_leg(unit).ops.list(left_out, 100).error);
+}
+#endif
+
+TEST_CASE("file_search posix: the mount read answers nothing once the stop flag is set",
+          "[file_search][file_search_shell]") {
+    CHECK_FALSE(os_read_mounts("/", [] { return true; }, false));
+#if defined(__APPLE__)
+    int polls = 0; // set after the table read: the firmlink read is not made
+    CHECK_FALSE(os_read_mounts("/", [&polls] { return ++polls > 1; }, false));
+    CHECK(polls == 2);
+#endif
+}
+
+// ---- the digest hook ----
+
+namespace {
+
+std::atomic<int> g_chunks{0};
+
+/// What agent core's seam serves: a three-byte file, device 7, file 9.
+yuzu::shared::fs_read::Chunk abc_chunk(const std::string&, std::uint64_t offset, std::size_t) {
+    ++g_chunks;
+    yuzu::shared::fs_read::Chunk c;
+    c.status = yuzu::shared::fs_read::ReadStatus::ok;
+    c.stamp = {7, 9, 3, 0, 0, 0, 0};
+    c.bytes = yuzu::shared::SecretBytes(std::string_view{"abc"}.substr(std::min<std::uint64_t>(offset, 3)));
+    c.eof = true;
+    return c;
+}
+
+const ReservedCheck kNotReserved = [](const std::string&) { return false; };
+
+fsw::DirEntry named(const char* name) {
+    fsw::DirEntry e;
+    e.name = name;
+    return e;
+}
+
+} // namespace
+
+TEST_CASE("file_search digest: the hook refuses the unit's network spellings on its own open",
+          "[file_search][file_search_shell][file_search_digest]") {
+    // Refused on the path, before any open, so nothing need exist and no mount table is read.
+    const std::string top = "/yuzu_test_digest_no_such_dir";
+    Unit unit;
+    unit.walk_root = top;
+    unit.network = {top + "/share", top + "/caf\xC3\xA9"};
+    const auto cause = [](const Unit& u, const std::string& dir) {
+        const DigestFacts d = os_make_leg(u).digest(dir, named("f"), {}, kNotReserved, {});
+        CHECK(d.digest.read.end == yuzu::shared::fs_read::StreamEnd::unreadable);
+        return d.digest.read.cause;
+    };
+    using yuzu::shared::fs_read::ReadStatus;
+    CHECK(cause(unit, top + "/share") == ReadStatus::mount_refused);
+#if defined(__APPLE__)
+    CHECK(cause(unit, top + "/SHARE") == ReadStatus::mount_refused);      // a case twin
+    CHECK(cause(unit, top + "/cafe\xCC\x81") == ReadStatus::mount_refused); // the decomposed spelling
+    CHECK(cause(unit, "/System/Volumes/Data" + top + "/share") == ReadStatus::mount_refused); // the Data volume's
+#endif
+    unit.network.clear(); // the control: with no list the same path is only not found
+    CHECK(cause(unit, top + "/share") == ReadStatus::not_found);
+}
+
+TEST_CASE("file_search digest: the hook hashes agent core's chunks, holds them to the listed identity and reads no "
+          "reserved file",
+          "[file_search][file_search_shell][file_search_digest]") {
+    using yuzu::shared::fs_read::StreamEnd;
+    const yuzu::test::ScopeExit restore{[] { yuzu::agent::detail::set_file_content_for_test(nullptr, false); }};
+    yuzu::agent::detail::set_file_content_for_test(&abc_chunk, true);
+    const UnitLeg leg = os_make_leg(Unit{});
+    const DigestFacts read = leg.digest("/d", named("f"), {7, 9}, kNotReserved, {});
+    CHECK_FALSE(read.reserved);
+    REQUIRE(read.digest.read.end == StreamEnd::ok);
+    yuzu::shared::Sha256 abc;
+    abc.update("abc", 3);
+    CHECK(read.digest.sha256 == abc.hex_digest());
+    CHECK(leg.digest("/d", named("f"), {7, 10}, kNotReserved, {}).digest.read.end == StreamEnd::changed);
+    CHECK(leg.digest("/d", named("f"), {7, 9}, kNotReserved, [] { return true; }).digest.read.end ==
+          StreamEnd::stopped);
+
+    g_chunks = 0;
+    CHECK(leg.digest("/d", named("f"), {7, 9}, [](const std::string& p) { return p == "/d/f"; }, {}).reserved);
+    CHECK(leg.digest("/d", named("f"), {7, 9}, ReservedCheck{}, {}).reserved); // no check: refused
+    CHECK(g_chunks.load() == 0);
+}
+
+#if defined(__APPLE__)
 TEST_CASE("file_search names: macOS folds ASCII inline and normalises and folds everything else",
           "[file_search][file_search_shell][file_search_names]") {
     CHECK(macos_canonical_name("Yuzu-FS-Ctl.BIN") == "yuzu-fs-ctl.bin");
@@ -967,7 +1081,7 @@ TEST_CASE("file_search macOS mounts: the table of `/` and of every volume carrie
         CAPTURE(root);
         std::optional<yuzu::shared::MountTable> table;
         CHECK(yuzu::test::spin_until([&] {
-            table = os_read_mounts(root, kNeverStop);
+            table = os_read_mounts(root, kNeverStop, false);
             return table && table->firmlinks;
         }));
         REQUIRE(table);
@@ -985,7 +1099,7 @@ TEST_CASE("file_search macOS mounts: a root outside `/`, every volume and the Da
           "[file_search][file_search_shell][file_search_mounts][firmlinks]") {
     for (const char* root : {"/System", "/Users", "/tmp"}) {
         CAPTURE(root);
-        const auto table = os_read_mounts(root, kNeverStop);
+        const auto table = os_read_mounts(root, kNeverStop, false);
         REQUIRE(table);
         CHECK_FALSE(table->firmlinks.has_value());
     }

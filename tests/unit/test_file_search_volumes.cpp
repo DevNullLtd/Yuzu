@@ -1,7 +1,7 @@
 /**
  * test_file_search_volumes.cpp -- the volume plan, the fsv1 cursor and its transition rule of the
  * on-demand file search plugin. The plan lives in agents/shared/file_search_volume_plan.hpp and the
- * plugin header (agents/plugins/file_search/src/file_search_volumes.hpp) re-exports it. Pure: a mount
+ * plugin header (agents/plugins/files/src/file_search_volumes.hpp) re-exports it. Pure: a mount
  * table is parsed from text and planned; nothing opens a path.
  *
  * MUTATION NOTES (each case FAILS if the named production rule is removed):
@@ -90,12 +90,49 @@ fsr::Reason reason_at(const VolumePlan& p, const std::string& mp) {
     return r->reason;
 }
 
+/// Every refused row as (mount point, reason), for an exact comparison.
+std::vector<std::pair<std::string, fsr::Reason>> rows_of(const VolumePlan& p) {
+    std::vector<std::pair<std::string, fsr::Reason>> out;
+    for (const auto& r : p.refused)
+        out.emplace_back(r.mount_point, r.reason);
+    return out;
+}
+
 const Unit& unit_at(const VolumePlan& p, const std::string& mp) {
     for (const Unit* t : trees(p))
         if (t->mount_point == mp)
             return *t;
     FAIL("no unit at " << mp);
     return p.units.front();
+}
+
+#if !defined(_WIN32)
+/// `m` as a search of `root` reads it: streamed through the reader's keep rule (fsr::kept_for_plan).
+std::optional<yuzu::shared::MountTable> read_kept(const Mounts& m, const std::string& root, Os os) {
+    std::size_t at = 0;
+    return yuzu::shared::fs_walk::read_mount_entries_stream(
+        [&](char* buf, std::size_t len) {
+            const std::size_t n = m.text.copy(buf, len, at);
+            at += n;
+            return static_cast<ssize_t>(n);
+        },
+        [&](const yuzu::shared::MountEntry& e) { return fsr::kept_for_plan(e, root, os); });
+}
+#endif
+
+/// `m` as the hand-built table and, off Windows, as a search of `root` reads it (read_kept), so that a row the reader's
+/// keep rule drops cannot hide behind the full table. `links`, when given, goes on both as the verified firmlinks.
+std::vector<yuzu::shared::MountTable> tables_of(const Mounts& m, const std::string& root, Os os,
+                                                const std::optional<std::vector<yuzu::shared::Firmlink>>& links = std::nullopt) {
+    std::vector<yuzu::shared::MountTable> tables{m.table()};
+#if !defined(_WIN32)
+    auto kept = read_kept(m, root, os);
+    REQUIRE(kept);
+    tables.push_back(std::move(*kept));
+#endif
+    for (auto& t : tables)
+        t.firmlinks = links;
+    return tables;
 }
 
 } // namespace
@@ -418,6 +455,106 @@ TEST_CASE("file_search volumes: verified firmlinks make the data volume a tree w
     }
 }
 
+TEST_CASE("file_search volumes: no firmlink probe when the mount at '/' or at the Data volume is not a local one",
+          "[file_search][file_search_volumes][firmlinks]") {
+    const std::string data = "/System/Volumes/Data";
+    for (const std::string root : {std::string{"/"}, std::string{"*"}, data + "/Users"}) {
+        CAPTURE(root);
+        for (const auto& table : tables_of(boot_container(), root, Os::macos))
+            CHECK(fsr::firmlink_probe_for(root, table) == fsr::firmlink_probe_mounts(table));
+    }
+    CHECK_FALSE(fsr::firmlink_probe_for("/Users", boot_container().table())); // the plan of this root reads no list
+
+    for (const std::string& point : {data, std::string{"/system/volumes/DATA/"}}) {
+        CAPTURE(point);
+        Mounts shared_data = boot_container();
+        shared_data.add(point, "nfs4", "9:9", "/", "server:/share");
+        for (const auto& table : tables_of(shared_data, "/", Os::macos)) {
+            // the pair filter alone keeps pairs: it places a side by the mount point, whatever the type there
+            CHECK_FALSE(yuzu::shared::probeable_firmlinks(kLinks, fsr::firmlink_probe_mounts(table)).empty());
+            CHECK_FALSE(fsr::firmlink_probe_for("/", table));
+        }
+    }
+    Mounts root_share;
+    root_share.add("/", "nfs4", "9:9", "/", "server:/root").add(data, "apfs", "1:5", "/", "/dev/disk3s5");
+    for (const auto& table : tables_of(root_share, "/", Os::macos))
+        CHECK_FALSE(fsr::firmlink_probe_for("/", table));
+    Mounts no_data;
+    no_data.add("/", "apfs", "1:1", "/", "/dev/disk3s1s1");
+    for (const auto& table : tables_of(no_data, "/", Os::macos))
+        CHECK_FALSE(fsr::firmlink_probe_for("/", table));
+}
+
+TEST_CASE("file_search volumes: a share at the Data volume's mount point closes every walk of the system volume",
+          "[file_search][file_search_volumes][firmlinks]") {
+    using fsr::Reason;
+    using Rows = std::vector<std::pair<std::string, Reason>>;
+    const std::string data = "/System/Volumes/Data";
+    const std::string vm = "/System/Volumes/VM";
+    for (const std::string point : {data, std::string{"/system/volumes/DATA/"}}) {
+        CAPTURE(point);
+        Mounts m;
+        m.add("/", "apfs", "1:1", "/", "/dev/disk3s1s1")
+            .add(point, "nfs4", "9:9", "/", "server:/share")
+            .add(vm, "apfs", "1:6", "/", "/dev/disk3s6");
+        const std::string share = point == data ? data : "/system/volumes/DATA";
+        const Rows all = point == data
+                             ? Rows{{"/", Reason::behind_network_mount}, {share, Reason::network_mount},
+                                    {vm, Reason::behind_network_mount}}
+                             : Rows{{"/", Reason::behind_network_mount}, {vm, Reason::behind_network_mount},
+                                    {share, Reason::network_mount}};
+        for (const auto& links : {std::optional<std::vector<Firmlink>>{}, std::optional{std::vector{kLinks[1]}},
+                                  std::optional{kLinks}}) {
+            CAPTURE(links.has_value());
+            const auto expect = [&](const std::string& root, const Rows& rows) {
+                CAPTURE(root);
+                for (const auto& table : tables_of(m, root, Os::macos, links)) {
+                    const VolumePlan p = build_plan(table, root, Os::macos);
+                    REQUIRE(p.valid);
+                    CHECK(p.units.empty());
+                    CHECK(rows_of(p) == rows);
+                }
+            };
+            expect("/", all);
+            expect("*", all);
+            expect("/Users", Rows{{"/", Reason::behind_network_mount}});
+            expect(data, Rows{{share, Reason::network_mount}});
+            expect(data + "/Users", Rows{{share, Reason::network_mount}});
+        }
+    }
+}
+
+TEST_CASE("file_search volumes: with no verified pair the data tree leaves out the Data spelling of a refused local mount",
+          "[file_search][file_search_volumes][firmlinks]") {
+    const std::string data = "/System/Volumes/Data";
+    Mounts m = boot_container();
+    m.add("/usr/local/disk", "exfat", "9:9", "/", "/dev/disk9s1").add("/mnt/apfs", "apfs", "9:8", "/", "/dev/disk8s1");
+    const std::string alias = data + "/usr/local/disk";
+    for (const std::string& root : {data, data + "/usr", std::string{"/System/Volumes"}, std::string{"/system/volumes/data/usr"}}) {
+        for (const auto& links : {std::optional<std::vector<Firmlink>>{}, std::optional{std::vector<Firmlink>{}}}) {
+            for (const auto& table : tables_of(m, root, Os::macos, links)) {
+                CAPTURE(root, table.firmlinks.has_value());
+                const std::string walked = root.starts_with("/system") ? root + "/local/disk" : alias;
+                const VolumePlan p = build_plan(table, root, Os::macos);
+                REQUIRE(p.valid);
+                const Unit& tree = unit_at(p, data);
+                CHECK(std::ranges::count(tree.prune, walked) == 1);
+                CHECK(std::ranges::count(tree.respelled, walked) == 1);
+                // a volume a search enters keeps its Data directory
+                CHECK(std::ranges::count(tree.prune, data + "/mnt/apfs") == 0);
+                CHECK(refused_at(p, "/usr/local/disk") == nullptr); // no row of its own
+            }
+        }
+    }
+    // a verified list, partial or full, keeps its own rule: pruned only on a verified pair, never as a gap
+    const Unit partial_tree = unit_at(build_plan(with_firmlinks(m, {kLinks[1]}), data, Os::macos), data);
+    CHECK(std::ranges::count(partial_tree.prune, alias) == 0);
+    CHECK(partial_tree.respelled.empty());
+    const Unit full_tree = unit_at(build_plan(with_firmlinks(m, kLinks), data, Os::macos), data);
+    CHECK(std::ranges::count(full_tree.prune, alias) == 1);
+    CHECK(full_tree.respelled.empty());
+}
+
 TEST_CASE("file_search volumes: a network mount on a firmlinked directory is pruned from the data tree under its data spelling",
           "[file_search][file_search_volumes][firmlinks]") {
     Mounts m = boot_container();
@@ -507,11 +644,104 @@ TEST_CASE("file_search volumes: two local mounts that differ only in case are tw
           "[file_search][file_search_volumes]") {
     Mounts m = boot_container();
     m.add("/Volumes/NAS", "apfs", "9:8", "/", "/dev/disk8s1").add("/Volumes/nas", "apfs", "9:9", "/", "/dev/disk9s1");
-    const VolumePlan p = build_plan(m.table(), "/", Os::macos);
-    CHECK(unit_at(p, "/Volumes/NAS").mount_point == "/Volumes/NAS");
-    CHECK(unit_at(p, "/Volumes/nas").mount_point == "/Volumes/nas");
-    // a named root is walked on the volume spelled as it is
-    CHECK(mount_points(build_plan(m.table(), "/Volumes/nas", Os::macos)).front() == "/Volumes/nas");
+    for (const auto& table : tables_of(m, "/", Os::macos)) {
+        const VolumePlan p = build_plan(table, "/", Os::macos);
+        CHECK(unit_at(p, "/Volumes/NAS").mount_point == "/Volumes/NAS");
+        CHECK(unit_at(p, "/Volumes/nas").mount_point == "/Volumes/nas");
+    }
+    // a named root is walked on the volume spelled as it is, and on no other
+    for (const auto& table : tables_of(m, "/Volumes/nas", Os::macos))
+        CHECK(mount_points(build_plan(table, "/Volumes/nas", Os::macos)) == Strs{"/Volumes/nas"});
+}
+
+TEST_CASE("file_search volumes: a named root on one case twin neither plans nor prunes the other's mounts",
+          "[file_search][file_search_volumes]") {
+    Mounts m = boot_container();
+    m.add("/Volumes/nas", "apfs", "9:9", "/", "/dev/disk9s1")
+        .add("/Volumes/NAS", "apfs", "9:8", "/", "/dev/disk8s1")
+        .add("/Volumes/NAS/disk", "apfs", "9:7", "/", "/dev/disk7s1");
+    for (const auto& table : tables_of(m, "/Volumes/nas", Os::macos)) {
+        const VolumePlan lower = build_plan(table, "/Volumes/nas", Os::macos);
+        CHECK(mount_points(lower) == Strs{"/Volumes/nas"});
+        CHECK(unit_at(lower, "/Volumes/nas").prune.empty());
+        CHECK(lower.refused.empty());
+    }
+    for (const auto& table : tables_of(m, "/Volumes/NAS/disk", Os::macos)) {
+        const VolumePlan below = build_plan(table, "/Volumes/NAS/disk", Os::macos);
+        CHECK(mount_points(below) == Strs{"/Volumes/NAS/disk"});
+        CHECK(below.refused.empty());
+    }
+
+    for (const auto& table : tables_of(m, "/", Os::macos)) {
+        const VolumePlan all = build_plan(table, "/", Os::macos);
+        CHECK(unit_at(all, "/Volumes/nas").prune.empty());
+        CHECK(unit_at(all, "/Volumes/NAS").prune == Strs{"/Volumes/NAS/disk"});
+    }
+
+    // one listed spelling only: a root typed in another case is placed by the fold
+    Mounts one = boot_container();
+    one.add("/Volumes/NAS", "apfs", "9:8", "/", "/dev/disk8s1").add("/Volumes/NAS/disk", "apfs", "9:7", "/", "/dev/disk7s1");
+    for (const auto& table : tables_of(one, "/volumes/nas", Os::macos))
+        CHECK(mount_points(build_plan(table, "/volumes/nas", Os::macos)) ==
+              Strs{"/Volumes/NAS", "/Volumes/NAS/disk"});
+}
+
+TEST_CASE("file_search volumes: a case twin's bytes decide only from the component its listed spellings differ in",
+          "[file_search][file_search_volumes]") {
+    // the twins differ in their second component: another case of `Volumes` folds
+    Mounts m = boot_container();
+    m.add("/Volumes/nas", "apfs", "9:9", "/", "/dev/disk9s1").add("/Volumes/NAS", "apfs", "9:8", "/", "/dev/disk8s1");
+    for (const auto& table : tables_of(m, "/volumes/NAS", Os::macos)) {
+        const VolumePlan p = build_plan(table, "/volumes/NAS", Os::macos);
+        CHECK(mount_points(p) == Strs{"/Volumes/NAS"});
+        CHECK(unit_at(p, "/Volumes/NAS").walk_root == "/volumes/NAS");
+    }
+    // a twin below a twin: each pair decides its own component
+    m.add("/Volumes/NAS/x", "apfs", "9:7", "/", "/dev/disk7s1").add("/Volumes/NAS/X", "apfs", "9:6", "/", "/dev/disk6s1");
+    for (const auto& table : tables_of(m, "/volumes/NAS/X", Os::macos))
+        CHECK(mount_points(build_plan(table, "/volumes/NAS/X", Os::macos)) == Strs{"/Volumes/NAS/X"});
+    for (const auto& table : tables_of(m, "/volumes/nas/X", Os::macos))
+        CHECK(mount_points(build_plan(table, "/volumes/nas/X", Os::macos)) == Strs{"/Volumes/nas"});
+
+    // twins that differ in the first component: its bytes decide too
+    Mounts up = boot_container();
+    up.add("/Volumes/nas", "apfs", "9:9", "/", "/dev/disk9s1").add("/volumes/nas", "apfs", "9:8", "/", "/dev/disk8s1");
+    for (const std::string point : {"/Volumes/nas", "/volumes/nas"})
+        for (const auto& table : tables_of(up, point, Os::macos))
+            CHECK(mount_points(build_plan(table, point, Os::macos)) == Strs{point});
+    for (const auto& table : tables_of(up, "/VOLUMES/nas", Os::macos))
+        CHECK(mount_points(build_plan(table, "/VOLUMES/nas", Os::macos)) == Strs{"/"});
+}
+
+TEST_CASE("file_search volumes: case twins leave every comparison outside their own subtree folded",
+          "[file_search][file_search_volumes]") {
+    Mounts plain = boot_container();
+    plain.add("/Volumes/Backup", "apfs", "9:6", "/", "/dev/disk6s1")
+        .add("/Volumes/Backup/usb", "exfat", "9:5", "/", "/dev/disk5s1")
+        .add("/Volumes/Backup/disk", "apfs", "9:4", "/", "/dev/disk4s1");
+    Mounts twinned = plain;
+    twinned.add("/Volumes/nas", "apfs", "9:9", "/", "/dev/disk9s1").add("/Volumes/NAS", "apfs", "9:8", "/", "/dev/disk8s1");
+
+    // a root typed in another case outside the twins: the plan the table gives without them
+    const VolumePlan with = build_plan(twinned.table(), "/volumes/Backup", Os::macos);
+    const VolumePlan without = build_plan(plain.table(), "/volumes/Backup", Os::macos);
+    CHECK(mount_points(with) == Strs{"/Volumes/Backup", "/Volumes/Backup/disk"});
+    CHECK(mount_points(with) == mount_points(without));
+    CHECK(rows_of(with) == rows_of(without));
+    CHECK(unit_at(with, "/Volumes/Backup").prune == unit_at(without, "/Volumes/Backup").prune);
+    CHECK(unit_at(with, "/Volumes/Backup").respelled == unit_at(without, "/Volumes/Backup").respelled);
+    CHECK_FALSE(unit_at(with, "/Volumes/Backup").respelled.empty());
+
+    // a root above the twins typed in another case: each twin is its own unit
+    const VolumePlan above = build_plan(twinned.table(), "/volumes", Os::macos);
+    CHECK(unit_at(above, "/Volumes/nas").mount_point == "/Volumes/nas");
+    CHECK(unit_at(above, "/Volumes/NAS").mount_point == "/Volumes/NAS");
+
+    // a root typed as neither twin is on the containing volume, with neither twin a unit or a prune
+    const VolumePlan neither = build_plan(twinned.table(), "/Volumes/Nas", Os::macos);
+    CHECK(mount_points(neither) == Strs{"/"});
+    CHECK(unit_at(neither, "/").prune.empty());
+    CHECK(neither.refused.empty());
 }
 
 TEST_CASE("file_search volumes: a local mount outside every firmlink keeps its own directory in the data tree",
@@ -663,10 +893,12 @@ TEST_CASE("file_search volumes: a local mount under a network-backed overlay roo
           "[file_search][file_search_volumes][overlay]") {
     Mounts m = container_table("rw,lowerdir=/mnt/nfs/lower:/ro,upperdir=/u,workdir=/w");
     m.add("/mnt/nfs", "nfs4", "0:60", "/", "srv:/e").add("/data", "ext4", "8:2", "/", "/dev/sda2");
-    const VolumePlan p = build_plan(m.table(), "/", Os::linux_os);
-    REQUIRE(p.valid);
-    CHECK(reason_at(p, "/") == fsr::Reason::network_mount);
-    CHECK(reason_at(p, "/data") == fsr::Reason::behind_network_mount);
+    for (const auto& table : tables_of(m, "/", Os::linux_os)) {
+        const VolumePlan p = build_plan(table, "/", Os::linux_os);
+        REQUIRE(p.valid);
+        CHECK(reason_at(p, "/") == fsr::Reason::network_mount);
+        CHECK(reason_at(p, "/data") == fsr::Reason::behind_network_mount);
+    }
 }
 
 TEST_CASE("file_search volumes: a local mount under a bare or unlisted fuse mount is behind_network_mount",
@@ -682,6 +914,73 @@ TEST_CASE("file_search volumes: a local mount under a bare or unlisted fuse moun
     // a known-local fuse suffix is no network mount: its disk stays a unit
     CHECK(mount_points(p) == Strs{"/", "/mnt/l/disk"});
 }
+
+namespace {
+
+/// An ext4 root, a share at /mnt/net and an overlay at /o whose lower layer is `lower`.
+Mounts overlay_at_o(const std::string& lower, const std::string& share_type = "nfs4") {
+    Mounts m;
+    m.add("/", "ext4", "8:1").add("/mnt/net", share_type, "0:61", "/", "srv:/e");
+    add_overlay(m, "/o", "rw,lowerdir=" + lower + ",upperdir=/u,workdir=/w", "0:70");
+    return m;
+}
+
+} // namespace
+
+TEST_CASE("file_search volumes: a mount below any network-backed overlay is behind_network_mount",
+          "[file_search][file_search_volumes][overlay]") {
+    using fsr::Reason;
+    using Rows = std::vector<std::pair<std::string, Reason>>;
+    const Rows refused{{"/mnt/net", Reason::network_mount},
+                       {"/o", Reason::fstype_not_allowed},
+                       {"/o/disk", Reason::behind_network_mount},
+                       {"/o/disk2", Reason::behind_network_mount}};
+    for (const char* share : {"nfs4", "cifs", "fuse.sshfs"}) {
+        CAPTURE(share);
+        Mounts m = overlay_at_o("/mnt/net/lower", share);
+        m.add("/o/disk", "ext4", "8:2").add("/o/disk2", "ext4", "8:3");
+        for (const auto& table : tables_of(m, "/", Os::linux_os)) {
+            const VolumePlan p = build_plan(table, "/", Os::linux_os);
+            CHECK(mount_points(p) == Strs{"/"});
+            CHECK(rows_of(p) == refused);
+        }
+    }
+    Mounts stacked = overlay_at_o("/s/lower"); // the overlay at /o rests on the one at /s, which rests on the share
+    add_overlay(stacked, "/s", "rw,lowerdir=/mnt/net/lower,upperdir=/u2,workdir=/w2", "0:71");
+    stacked.add("/o/disk", "ext4", "8:2").add("/o/disk2", "ext4", "8:3");
+    Rows with_s = refused;
+    with_s.emplace_back("/s", Reason::fstype_not_allowed);
+    for (const auto& table : tables_of(stacked, "/", Os::linux_os)) {
+        const VolumePlan over = build_plan(table, "/", Os::linux_os);
+        CHECK(mount_points(over) == Strs{"/"});
+        CHECK(rows_of(over) == with_s);
+    }
+
+    for (const char* lower : {"/var/l", "relative"}) { // local, and unjudged: neither refuses what is below it
+        CAPTURE(lower);
+        Mounts m = overlay_at_o(lower);
+        m.add("/o/disk", "ext4", "8:2");
+        for (const auto& table : tables_of(m, "/", Os::linux_os))
+            CHECK(mount_points(build_plan(table, "/", Os::linux_os)) == Strs{"/", "/o/disk"});
+    }
+}
+
+#if !defined(_WIN32)
+TEST_CASE("file_search volumes: a named root below a network-backed overlay plans no unit, as the reader keeps it",
+          "[file_search][file_search_volumes][overlay]") {
+    Mounts m = overlay_at_o("/mnt/net/lower");
+    m.add("/o/disk", "ext4", "8:2");
+    for (const std::string root : {std::string{"/o/disk"}, std::string{"/o/disk/sub"}}) {
+        CAPTURE(root);
+        const auto table = read_kept(m, root, Os::linux_os);
+        REQUIRE(table);
+        const VolumePlan p = build_plan(*table, root, Os::linux_os);
+        REQUIRE(p.valid);
+        CHECK(p.units.empty());
+        CHECK(rows_of(p) == std::vector<std::pair<std::string, fsr::Reason>>{{"/o/disk", fsr::Reason::behind_network_mount}});
+    }
+}
+#endif
 
 TEST_CASE("file_search volumes: an overlay that is not the root, and the overlay root on another OS, stay fstype_not_allowed",
           "[file_search][file_search_volumes][overlay]") {
@@ -1740,20 +2039,75 @@ TEST_CASE("file_search volumes: an overlay over NFS that an overlay root rests o
     m.add("/mnt/nfs", "nfs4", "0:60", "/", "srv:/e");
     for (const std::string root : {std::string{"/"}, std::string{"/home"}}) {
         CAPTURE(root);
-        std::size_t at = 0;
-        const auto table = yuzu::shared::fs_walk::read_mount_entries_stream(
-            [&](char* buf, std::size_t len) {
-                const std::size_t n = m.text.copy(buf, len, at);
-                at += n;
-                return static_cast<ssize_t>(n);
-            },
-            [&](const yuzu::shared::MountEntry& e) { return fsr::kept_for_plan(e, root, Os::linux_os); });
+        const auto table = read_kept(m, root, Os::linux_os);
         REQUIRE(table);
         const VolumePlan p = build_plan(*table, root, Os::linux_os);
         REQUIRE(p.valid);
         CHECK(p.units.empty());
         CHECK(reason_at(p, root) ==
               (root == "/" ? fsr::Reason::network_mount : fsr::Reason::behind_network_mount));
+    }
+}
+#endif
+
+#if !defined(_WIN32)
+TEST_CASE("file_search volumes: a share covered by a local mount still makes the overlay resting on it network",
+          "[file_search][file_search_volumes][overlay]") {
+    Mounts m;
+    add_overlay(m, "/", "rw,lowerdir=/mnt/n/lower,upperdir=/u,workdir=/w");
+    m.add("/home", "ext4", "8:2").add("/mnt/n", "nfs4", "0:60", "/", "srv:/e").add("/mnt/n", "ext4", "8:3");
+    // `/` keeps the covering entry (it replaces the share's); `/home` refuses it (the share's entry is removed)
+    for (const std::string root : {std::string{"/"}, std::string{"/home"}}) {
+        CAPTURE(root);
+        const auto table = read_kept(m, root, Os::linux_os);
+        REQUIRE(table);
+        const VolumePlan p = build_plan(*table, root, Os::linux_os);
+        REQUIRE(p.valid);
+        CHECK(p.units.empty());
+        using fsr::Reason;
+        const auto expected = root == "/"
+                                  ? std::vector<std::pair<std::string, Reason>>{{"/", Reason::network_mount},
+                                                                                {"/home", Reason::behind_network_mount},
+                                                                                {"/mnt/n", Reason::behind_network_mount}}
+                                  : std::vector<std::pair<std::string, Reason>>{{"/home", Reason::behind_network_mount}};
+        CHECK(rows_of(p) == expected);
+    }
+}
+#endif
+
+#if !defined(_WIN32)
+TEST_CASE("file_search volumes: an overlay layer on a local disk mounted over an autofs trigger stays local",
+          "[file_search][file_search_volumes][overlay]") {
+    Mounts m;
+    add_overlay(m, "/", "rw,lowerdir=/mnt/a/lower,upperdir=/u,workdir=/w");
+    m.add("/mnt/a", "autofs", "0:60", "/", "auto.map").add("/mnt/a", "ext4", "8:3");
+    const auto table = read_kept(m, "/", Os::linux_os);
+    REQUIRE(table);
+    const VolumePlan p = build_plan(*table, "/", Os::linux_os);
+    REQUIRE(p.valid);
+    CHECK(mount_points(p) == Strs{"/", "/mnt/a"});
+    CHECK(p.refused.empty());
+}
+#endif
+
+#if !defined(_WIN32)
+TEST_CASE("file_search volumes: an overlay layer below a mount point where an overlay was covered is not local",
+          "[file_search][file_search_volumes][overlay]") {
+    using fsr::Reason;
+    Mounts m;
+    add_overlay(m, "/", "rw,lowerdir=/mnt/o/lower,upperdir=/u,workdir=/w");
+    m.add("/home", "ext4", "8:2");
+    add_overlay(m, "/mnt/o", kLocalLayers, "0:42");
+    m.add("/mnt/o", "ext4", "8:3");
+    // `/` keeps the covering entry; `/home` refuses it
+    for (const std::string root : {std::string{"/"}, std::string{"/home"}}) {
+        CAPTURE(root);
+        const auto table = read_kept(m, root, Os::linux_os);
+        REQUIRE(table);
+        const VolumePlan p = build_plan(*table, root, Os::linux_os);
+        REQUIRE(p.valid);
+        CHECK(p.units.empty());
+        CHECK(reason_at(p, root) == (root == "/" ? Reason::network_mount : Reason::behind_network_mount));
     }
 }
 #endif
@@ -1786,6 +2140,23 @@ TEST_CASE("file_search volumes: a named Data root has a row for a refused volume
             const VolumePlan p = build_plan(table, root, Os::macos);
             CHECK(p.units.empty());
             CHECK(reason_at(p, "/usr/local/disk") == fsr::Reason::fstype_not_allowed);
+        }
+    }
+}
+
+TEST_CASE("file_search volumes: a root below nested refused volumes on the Data volume is refused by the innermost",
+          "[file_search][file_search_volumes][firmlinks]") {
+    const std::string root = "/System/Volumes/Data/mnt/outer/inner/sub";
+    for (const bool inner_first : {false, true}) {
+        CAPTURE(inner_first);
+        Mounts m = boot_container();
+        m.add(inner_first ? "/mnt/outer/inner" : "/mnt/outer", "exfat", "9:8", "/", "/dev/disk8s1")
+            .add(inner_first ? "/mnt/outer" : "/mnt/outer/inner", "exfat", "9:9", "/", "/dev/disk9s1");
+        for (const auto& table : tables_of(m, root, Os::macos)) {
+            const VolumePlan p = build_plan(table, root, Os::macos);
+            CHECK(p.units.empty());
+            CHECK(rows_of(p) == std::vector<std::pair<std::string, fsr::Reason>>{
+                                    {"/mnt/outer/inner", fsr::Reason::fstype_not_allowed}});
         }
     }
 }

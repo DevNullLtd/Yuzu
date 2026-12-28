@@ -52,10 +52,10 @@ def main() -> int:
     expect(g.problems_canonical(t) == [], "the real server.cpp must pass the gate")
     expect(len(g.REQUIRED) >= 42, "the required-statement list must not shrink silently")
     # The sessionless consumer's three statements are named here, so no row can be dropped.
-    expect({"file-search-job-admin-read", "stored-user-read", "file-search-job-visibility",
+    expect({"file-search-job-admin-read", "stored-user-read",
             "file-search-job-audit", "file-search-job-approval-covers", "file-search-job-creator-exists",
             "file-search-job-read", "file-search-job-kill-switch"} <= {r[0] for r in g.REQUIRED},
-           "the file search job tick's admin read, visibility and read bindings must stay required")
+           "the file search job tick's admin read and read bindings must stay required")
 
     # Delete each required statement's key text.
     for rid, pat, _why in g.REQUIRED:
@@ -68,13 +68,13 @@ def main() -> int:
         found = ids(g.problems_canonical(mutated))
         expect(rid in found, f"{rid}: deleting its statement was NOT detected")
 
-    # The file search job results route's resolver bound to another callable is not the wiring.
-    m = re.search(r"file_search_job_routes::Deps\{.{0,2500}?\.metrics=&metrics_,(?P<k>\.forensics_visibility_fn="
-                  r"forensics_visibility_fn),\.ports=", t, re.S)
+    # The file search job results route's read gate bound to another callable is not the wiring.
+    m = re.search(r"file_search_job_routes::Deps\{.{0,2500}?\.metrics=&metrics_,(?P<k>\.fleet_read_fn="
+                  r"fleet_read_fn),\.ports=", t, re.S)
     if m:
         a_, b_ = m.span("k")
-        for what, repl in (("a null callable", ".forensics_visibility_fn=nullptr"),
-                           ("another callable", ".forensics_visibility_fn=other_fn")):
+        for what, repl in (("a null callable", ".fleet_read_fn=nullptr"),
+                           ("another callable", ".fleet_read_fn=other_fn")):
             expect("file-search-job-results-fn" in ids(g.problems_canonical(t[:a_] + repl + t[b_:])),
                    f"file-search-job-results-fn: {what} was NOT detected")
     else:
@@ -267,10 +267,6 @@ def main() -> int:
         "resolver-no-mgmt-store-token": ("forensics_visibility.cpp", "if (!deps.mgmt_store) return x;"),
         "resolver-no-rbac-store-token": ("forensics_visibility.cpp", "if (!deps.rbac_store) return x;"),
         "resolver-deps-no-stores": ("forensics_visibility.hpp", "const RbacStore* rbac_store{nullptr};"),
-        "stored-resolver-no-scoped-lookup": ("forensics_visibility_stored.hpp",
-                                             "auto v = rbac->visible_agents_for_permission(u, s, op, m);"),
-        "stored-resolver-no-mgmt-store-token": ("forensics_visibility_stored.hpp",
-                                                "if (!mgmt_store) return x;"),
         "filter-no-exempt-agents": ("response_tier_filter.hpp", "std::vector<std::string> exempt_agents_;"),
         "store-no-exempt-agents": ("response_store.cpp", "const auto& e = tier.exempt_agents();"),
     }

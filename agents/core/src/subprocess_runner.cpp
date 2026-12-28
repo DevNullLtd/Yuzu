@@ -8,7 +8,7 @@
  * grew up in different plugins for the same underlying problem (no
  * built-in timeout on `log show`, `codesign`, `plutil`, and GNU `timeout`
  * is not available on macOS): the event_logs plugin's line-collecting
- * bounded_run() and the filesystem plugin's exit-code/output-capturing
+ * bounded_run() and the files plugin's exit-code/output-capturing
  * run_macos_tool(). Both forked+execed directly (no shell), killed the
  * child's whole process group on a deadline, and reaped it without leaving
  * a zombie behind -- this file is that logic, once, serving both

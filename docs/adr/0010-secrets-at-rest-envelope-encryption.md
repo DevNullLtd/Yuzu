@@ -105,6 +105,10 @@ existing `KeyProvider` seam and never enters Postgres.**
      disable signing/auth. The audit event carries **identifiers only** (the AAD tuple:
      store, table, column, row PK, kek_version) — never ciphertext, plaintext, DEK, or
      key bytes.
+     *Note (PR 1.6, owner approval given):* the outbound connection codec's audit hook,
+     as wired in `server.cpp`, writes the `secret.decrypt_failure` row at most once per
+     distinct detail every 5 minutes (the sender hook throttles the rows). The metrics
+     counters are not throttled, so every failure is still counted.
    - **NULL/absent semantics (anti-downgrade):** AAD stops blob *swap*, not blob
      *deletion*. A NULL or absent value in a secret column whose row is configured to
      carry a secret is a **hard error** (same handling as a tag failure), never "no

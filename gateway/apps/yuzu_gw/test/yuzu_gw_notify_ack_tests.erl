@@ -657,12 +657,43 @@ code_change_reads_the_configured_slow_phase() ->
     Old1 = setelement(field_index(unacked_max_ms), Old0, 900),
     PreSlow = list_to_tuple(lists:sublist(tuple_to_list(Old1),
                                           field_index(unacked_slow_after_ms) - 1)),
-    %% The four slow-phase fields and `eps' (#5648, appended after them) are cut off.
-    ?assertEqual(Size - 5, tuple_size(PreSlow)),
+    %% The four slow-phase fields, `eps' (#5648, appended after them) and every field appended
+    %% after `eps' (the Guardian hold's, gq .. gsig, and whatever is appended next) are cut off.
+    %% The count is derived from the record, not written down: the cut
+    %% runs from the first slow-phase field to the LAST field of the record (PreSlow below ends
+    %% before the first slow-phase field, and the live tuple's size is the record's, asserted from
+    %% the source), and `eps' sits between the slow phase and the hold. A field appended
+    %% later is cut with the rest and must be given its default in add_trailing_fields/1 and
+    %% asserted below.
+    ?assertEqual(Size, record_size()),
+    ?assert(field_index(unacked_slow_after_ms) < field_index(eps)),
+    ?assert(field_index(eps) < field_index(gq)),
+    ?assert(field_index(gq) < field_index(gsig)),
+    ?assert(field_index(gsig) =< Size),
+    ?assertEqual(field_index(unacked_slow_after_ms) - 1, tuple_size(PreSlow)),
     application:set_env(yuzu_gw, notify_unacked_slow_after_ms, 1000),
     application:set_env(yuzu_gw, notify_unacked_slow_max_ms, 700),
     {ok, Up1} = yuzu_gw_upstream:code_change(old, PreSlow, []),
     ?assertEqual(Size, tuple_size(Up1)),
+    %% The Guardian hold's fields come back at their defaults: no entry indexed, the full
+    %% window, nothing in flight or timed, and no continue-chain recorded as in flight
+    %% (a stale `true' there would stop the sweep or the dequeue expiry for ever).
+    ?assertEqual(yuzu_gw_guardian_queue:new(), element(field_index(gq), Up1)),
+    ?assertEqual(50, element(field_index(gwin_max), Up1)),
+    ?assertEqual(50, element(field_index(gwin), Up1)),
+    ?assertEqual(#{}, element(field_index(gfails), Up1)),
+    ?assertEqual(undefined, element(field_index(glast_ok_ms), Up1)),
+    ?assertEqual(undefined, element(field_index(gtimer), Up1)),
+    ?assertEqual(false, element(field_index(gsweep), Up1)),
+    ?assertEqual(false, element(field_index(gdrain_cont), Up1)),
+    ?assertEqual(#{}, element(field_index(gfirst), Up1)),
+    ?assertEqual([], element(field_index(gdeliv), Up1)),
+    %% no sweep of the owed rows has run: the first tick runs one
+    ?assertEqual(undefined, element(field_index(gowed_swept_ms), Up1)),
+    %% and no entry has a weak charged try on record
+    ?assertEqual(#{}, element(field_index(gweak), Up1)),
+    %% and the replay signal state starts empty
+    ?assertEqual(yuzu_gw_guardian_signal:new(), element(field_index(gsig), Up1)),
     ?assertEqual(1000, element(field_index(unacked_slow_after_ms), Up1)),
     ?assertEqual(900, element(field_index(unacked_slow_max_ms), Up1)),
     ?assertEqual(1, element(field_index(notify_unacked_slow), Up1)),
@@ -969,19 +1000,26 @@ up_field(Name) ->
     element(field_index(Name), sys:get_state(yuzu_gw_upstream)).
 
 field_index(Name) ->
-    Src = filename:join([code:lib_dir(yuzu_gw), "src", "yuzu_gw_upstream.erl"]),
-    {ok, Forms} = epp:parse_file(Src, []),
-    [Fs] = [Fs0 || {attribute, _, record, {state, Fs0}} <- Forms],
-    Names = [case F of
-                 {typed_record_field, {record_field, _, {atom, _, N}}, _} -> N;
-                 {typed_record_field, {record_field, _, {atom, _, N}, _}, _} -> N;
-                 {record_field, _, {atom, _, N}} -> N;
-                 {record_field, _, {atom, _, N}, _} -> N
-             end || F <- Fs],
+    Names = state_field_names(),
     case [I || {I, N} <- lists:zip(lists:seq(2, length(Names) + 1), Names), N =:= Name] of
         [I] -> I;
         [] -> error({no_state_field, Name})
     end.
+
+%% The size of the #state{} tuple, as the source declares it (the tag is element 1).
+record_size() ->
+    length(state_field_names()) + 1.
+
+state_field_names() ->
+    Src = filename:join([code:lib_dir(yuzu_gw), "src", "yuzu_gw_upstream.erl"]),
+    {ok, Forms} = epp:parse_file(Src, []),
+    [Fs] = [Fs0 || {attribute, _, record, {state, Fs0}} <- Forms],
+    [case F of
+         {typed_record_field, {record_field, _, {atom, _, N}}, _} -> N;
+         {typed_record_field, {record_field, _, {atom, _, N}, _}, _} -> N;
+         {record_field, _, {atom, _, N}} -> N;
+         {record_field, _, {atom, _, N}, _} -> N
+     end || F <- Fs].
 
 register_agents(Prefix0, N) ->
     Prefix = <<Prefix0/binary, "-", (list_to_binary(pid_to_list(self())))/binary>>,

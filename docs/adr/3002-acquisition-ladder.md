@@ -185,7 +185,7 @@ recognised categories:
   shell helpers of varying shapes (`run_command`, `run_command_rc`,
   `run_command_lines`, bare `system()` probes, bespoke `echo`/`interaction`
   helpers) wrapping `popen()`/`system()`. Exactly three plugins exec directly
-  today (`script_exec`, `content_dist`, `filesystem`), each with a private
+  today (`script_exec`, `content_dist`, `files`), each with a private
   helper. The divergence is itself the disease: timeouts, exit-code handling,
   and stderr behaviour differ per copy.
 - **The standard already points up-ladder.** `docs/cpp-conventions.md`

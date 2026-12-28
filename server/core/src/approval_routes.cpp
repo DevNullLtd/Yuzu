@@ -9,6 +9,7 @@
 #include "audited_write.hpp" // WriteGate (same-site gate for the cookie-authorised write)
 #include "http_route_sink.hpp"
 #include "json_extract.hpp" // extract_json_string
+#include "outbound_submit_ticket.hpp" // approver_permission_for (the extra approver permission table)
 #include "pg_error_class.hpp" // is_permanent_pg_error (store-failure classification)
 #include "rest_a4_envelope.hpp" // detail::error_json_a4, make_correlation_id
 #include "rest_audit.hpp" // detail::emit_behavioral_audit (audit-before-mutate)
@@ -211,6 +212,27 @@ void handle_review(const Deps& deps, const httplib::Request& req, httplib::Respo
     if (!deps.approval_manager) {
         write_manager_unwired_503(res);
         return;
+    }
+
+    // A ticket of some definitions may be decided only by a caller who also holds the permission
+    // that table row names (kApproverPermissions, outbound_submit_ticket.hpp: an outbound submit
+    // ticket needs OutboundRequest:Execute). One lookup, one row per definition; the refusal is
+    // the ordinary permission gate's (403 and its own audit row), so it comes before the MFA
+    // gate and spends none of the caller's proof. The ticket is read once here; an unreadable
+    // store refuses (the decision below would fail the same way), and an absent ticket falls
+    // through to the answers the decision itself gives.
+    if (id_ok) {
+        const auto ticket = deps.approval_manager->get_checked(id);
+        if (!ticket) {
+            write_store_read_503(res, *deps.approval_manager, ticket.error().sqlstate);
+            return;
+        }
+        if (*ticket) {
+            if (const auto* row = outbound::approver_permission_for((*ticket)->definition_id);
+                row != nullptr &&
+                !deps.perm_fn(req, res, std::string{row->securable}, std::string{row->operation}))
+                return;
+        }
     }
 
     if (!deps.step_up_fn) {

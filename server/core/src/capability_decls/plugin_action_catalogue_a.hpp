@@ -8,9 +8,8 @@
 
 /// @file plugin_action_catalogue_a.hpp
 /// PR1.10 group A + PR1.9 data A (#2204): the command-capability-catalogue
-/// fragment for five plugins — filesystem (16 actions), echo (13 of its 14
-/// actions — see the NOTE below), registry (12), license_scan (2), vuln_scan
-/// (5) — 48 rows total. Every `dispatch_class`/`mutability` pair and every
+/// fragment for four plugins — echo (13 of its 14 actions — see the NOTE
+/// below), registry (12), license_scan (2), vuln_scan (5) — 32 rows total. Every `dispatch_class`/`mutability` pair and every
 /// `securable`/`operation` choice was made by reading the implementation,
 /// never the action name; ambiguous calls are resolved conservatively
 /// (Mutating over ReadOnly, Irreversible over Reversible) and say so inline.
@@ -18,7 +17,7 @@
 /// `seed_defaults()` `types[]`; `operation` reuses only `authz::Operation`'s
 /// seven values; every `risk_tier` is at or above `authz::min_risk_tier_for`
 /// its row's operation. `system_reserved` is false on every row — none of
-/// these forty-eight dispatches is one the server issues to itself.
+/// these thirty-two dispatches is one the server issues to itself.
 ///
 /// NOTE — `echo.fleet_snapshot` is DELIBERATELY ABSENT from this fragment.
 /// `capability_decls/core_dispatch_capabilities.hpp` (a different package's
@@ -38,206 +37,7 @@ namespace yuzu::server::capdecls {
 
 namespace detail {
 
-inline constexpr std::array<CommandCapability, 48> kPluginActionCatalogueA{{
-    // ── filesystem (agents/plugins/filesystem/src/filesystem_plugin.cpp) ──
-    // All 16 actions classified under the `FileRetrieval` securable — the
-    // plugin's own doc comment names it a file-operations surface requiring
-    // admin role. Reads are ReadOnly/None/Read/Low. create_temp(_dir) create
-    // a new, trivially-undoable resource — Mutating/Reversible/Write/Medium.
-    // replace/write_content can overwrite existing content the caller may
-    // have no other copy of — conservatively Mutating/Irreversible (not
-    // Reversible) even though the *usual* case is a deliberate, caller-
-    // supplied replacement. append only adds bytes, never destroys existing
-    // content — Mutating/Reversible. delete_lines is named-explicit
-    // deletion of existing file content with no undo — Destructive/
-    // Irreversible/Delete/High, the same treatment as echo.purge_source.
-    {
-        .plugin = "filesystem",
-        .action = "exists",
-        .dispatch_class = DispatchClass::ReadOnly,
-        .mutability = Mutability::None,
-        .securable = "FileRetrieval",
-        .operation = authz::Operation::Read,
-        .risk_tier = authz::RiskTier::Low,
-        .system_reserved = false,
-        .execute_gate = ExecuteGate::None,
-    },
-    {
-        .plugin = "filesystem",
-        .action = "list_dir",
-        .dispatch_class = DispatchClass::ReadOnly,
-        .mutability = Mutability::None,
-        .securable = "FileRetrieval",
-        .operation = authz::Operation::Read,
-        .risk_tier = authz::RiskTier::Low,
-        .system_reserved = false,
-        .execute_gate = ExecuteGate::None,
-    },
-    {
-        .plugin = "filesystem",
-        .action = "file_hash",
-        .dispatch_class = DispatchClass::ReadOnly,
-        .mutability = Mutability::None,
-        .securable = "FileRetrieval",
-        .operation = authz::Operation::Read,
-        .risk_tier = authz::RiskTier::Low,
-        .system_reserved = false,
-        .execute_gate = ExecuteGate::None,
-    },
-    {
-        .plugin = "filesystem",
-        .action = "create_temp",
-        .dispatch_class = DispatchClass::Mutating,
-        .mutability = Mutability::Reversible,
-        .securable = "FileRetrieval",
-        .operation = authz::Operation::Write,
-        .risk_tier = authz::RiskTier::Medium,
-        .system_reserved = false,
-        .execute_gate = ExecuteGate::AdminOrApproval,
-    },
-    {
-        .plugin = "filesystem",
-        .action = "create_temp_dir",
-        .dispatch_class = DispatchClass::Mutating,
-        .mutability = Mutability::Reversible,
-        .securable = "FileRetrieval",
-        .operation = authz::Operation::Write,
-        .risk_tier = authz::RiskTier::Medium,
-        .system_reserved = false,
-        .execute_gate = ExecuteGate::AdminOrApproval,
-    },
-    {
-        .plugin = "filesystem",
-        .action = "read",
-        .dispatch_class = DispatchClass::ReadOnly,
-        .mutability = Mutability::None,
-        .securable = "FileRetrieval",
-        .operation = authz::Operation::Read,
-        .risk_tier = authz::RiskTier::Low,
-        .system_reserved = false,
-        .execute_gate = ExecuteGate::None,
-    },
-    {
-        .plugin = "filesystem",
-        .action = "get_acl",
-        .dispatch_class = DispatchClass::ReadOnly,
-        .mutability = Mutability::None,
-        .securable = "FileRetrieval",
-        .operation = authz::Operation::Read,
-        .risk_tier = authz::RiskTier::Low,
-        .system_reserved = false,
-        .execute_gate = ExecuteGate::None,
-    },
-    {
-        .plugin = "filesystem",
-        .action = "get_signature",
-        .dispatch_class = DispatchClass::ReadOnly,
-        .mutability = Mutability::None,
-        .securable = "FileRetrieval",
-        .operation = authz::Operation::Read,
-        .risk_tier = authz::RiskTier::Low,
-        .system_reserved = false,
-        .execute_gate = ExecuteGate::None,
-    },
-    {
-        .plugin = "filesystem",
-        .action = "find_by_hash",
-        .dispatch_class = DispatchClass::ReadOnly,
-        .mutability = Mutability::None,
-        .securable = "FileRetrieval",
-        .operation = authz::Operation::Read,
-        .risk_tier = authz::RiskTier::Low,
-        .system_reserved = false,
-        .execute_gate = ExecuteGate::AdminOrApproval,
-    },
-    {
-        .plugin = "filesystem",
-        .action = "search_dir",
-        .dispatch_class = DispatchClass::ReadOnly,
-        .mutability = Mutability::None,
-        .securable = "FileRetrieval",
-        .operation = authz::Operation::Read,
-        .risk_tier = authz::RiskTier::Low,
-        .system_reserved = false,
-        .execute_gate = ExecuteGate::None,
-    },
-    {
-        .plugin = "filesystem",
-        .action = "get_version_info",
-        .dispatch_class = DispatchClass::ReadOnly,
-        .mutability = Mutability::None,
-        .securable = "FileRetrieval",
-        .operation = authz::Operation::Read,
-        .risk_tier = authz::RiskTier::Low,
-        .system_reserved = false,
-        .execute_gate = ExecuteGate::None,
-    },
-    {
-        .plugin = "filesystem",
-        .action = "search",
-        .dispatch_class = DispatchClass::ReadOnly,
-        .mutability = Mutability::None,
-        .securable = "FileRetrieval",
-        .operation = authz::Operation::Read,
-        .risk_tier = authz::RiskTier::Low,
-        .system_reserved = false,
-        .execute_gate = ExecuteGate::None,
-    },
-    {
-        // Conservative: overwrites matched content in place; the caller's
-        // replacement text is not guaranteed to be recoverable to the prior
-        // state without an external copy — Irreversible, not Reversible.
-        .plugin = "filesystem",
-        .action = "replace",
-        .dispatch_class = DispatchClass::Mutating,
-        .mutability = Mutability::Irreversible,
-        .securable = "FileRetrieval",
-        .operation = authz::Operation::Write,
-        .risk_tier = authz::RiskTier::Medium,
-        .system_reserved = false,
-        .execute_gate = ExecuteGate::AdminOrApproval,
-    },
-    {
-        // Conservative: overwrite=true replaces the file's entire prior
-        // content with no automatic backup — Irreversible, not Reversible.
-        .plugin = "filesystem",
-        .action = "write_content",
-        .dispatch_class = DispatchClass::Mutating,
-        .mutability = Mutability::Irreversible,
-        .securable = "FileRetrieval",
-        .operation = authz::Operation::Write,
-        .risk_tier = authz::RiskTier::Medium,
-        .system_reserved = false,
-        .execute_gate = ExecuteGate::AdminOrApproval,
-    },
-    {
-        // Only adds bytes to the end of the file; no existing content is
-        // ever destroyed, so — unlike replace/write_content — Reversible.
-        .plugin = "filesystem",
-        .action = "append",
-        .dispatch_class = DispatchClass::Mutating,
-        .mutability = Mutability::Reversible,
-        .securable = "FileRetrieval",
-        .operation = authz::Operation::Write,
-        .risk_tier = authz::RiskTier::Medium,
-        .system_reserved = false,
-        .execute_gate = ExecuteGate::AdminOrApproval,
-    },
-    {
-        // Named-explicit deletion of existing file content with no undo —
-        // Destructive/Irreversible/Delete, the same treatment given to
-        // echo.purge_source below.
-        .plugin = "filesystem",
-        .action = "delete_lines",
-        .dispatch_class = DispatchClass::Destructive,
-        .mutability = Mutability::Irreversible,
-        .securable = "FileRetrieval",
-        .operation = authz::Operation::Delete,
-        .risk_tier = authz::RiskTier::High,
-        .system_reserved = false,
-        .execute_gate = ExecuteGate::AdminOrApproval,
-    },
-
+inline constexpr std::array<CommandCapability, 32> kPluginActionCatalogueA{{
     // ── echo (agents/plugins/echo/src/echo_plugin.cpp) — 13 of 14 actions; ──
     // ── fleet_snapshot is excluded, see the file-level NOTE above. ───────
     // Collector/report actions (status/query/snapshot/export/collect_*/

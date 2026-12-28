@@ -140,6 +140,8 @@ template <class DriveTypeFn>
     case S::is_link: return RootCause::link;
     case S::not_found: return RootCause::not_found;
     case S::not_a_directory: return RootCause::not_directory;
+    case S::network_mount:
+    case S::permission_denied:
     case S::other: return RootCause::unreadable;
     }
     return RootCause::unreadable; // unreachable for a valid enumerator

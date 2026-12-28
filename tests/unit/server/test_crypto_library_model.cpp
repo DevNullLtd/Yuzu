@@ -4,6 +4,7 @@
 #include "crypto_library_model.hpp"
 #include "list_keyset.hpp"
 #include "utf8_sanitize.hpp"
+#include "../test_getenv.hpp"
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -34,7 +35,7 @@ std::string cls(std::string_view n) {
 std::filesystem::path find_repo_file(const std::string& relative) {
     namespace fs = std::filesystem;
     std::vector<fs::path> candidates;
-    if (auto* root = std::getenv("MESON_SOURCE_ROOT"))
+    if (auto* root = yuzu::test::get_env("MESON_SOURCE_ROOT"))
         candidates.emplace_back(fs::path{root} / relative);
     candidates.emplace_back(fs::path{relative});
     std::error_code ec;

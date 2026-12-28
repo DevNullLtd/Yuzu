@@ -6,11 +6,14 @@
 
 #include <bounded_wait.hpp> // yuzu::shared::bounded_call_ex (agents/shared)
 
-#include "win_bounded_run.hpp" // the single-flight shell the discover reads below use (portable)
+#include "bounded_run.hpp" // the single-flight shell the discover reads below use (portable)
 
 #include <spdlog/spdlog.h>
 
 #include <cstddef>
+#include <optional>
+#include <span>
+#include <string>
 
 #if defined(__APPLE__) && defined(YUZU_HAVE_SECURITY_FRAMEWORK)
 #include <sha256.hpp>
@@ -229,15 +232,15 @@ KeychainReadResult secitem_keychain_read(const std::string&) {
 #endif
 
 // ---- the reads of the certificates plugin's discover action (ADR-3010) ----------------------------------
-// One exported function each, on detail::bounded_single_flight through win::detail::run_bounded_read, with its
+// One exported function each, on detail::bounded_single_flight through bounded_run::run_bounded_read, with its
 // own never-destroyed slot: a hung read pins one worker of its own kind and never takes a slot of another
 // read or of the shared bounded_call ceiling.
 
 namespace {
 
-SingleFlightSlot& g_keychain_page_slot = win::detail::new_slot();
-SingleFlightSlot& g_keychain_list_slot = win::detail::new_slot();
-SingleFlightSlot& g_trust_settings_slot = win::detail::new_slot();
+SingleFlightSlot& g_keychain_page_slot = bounded_run::new_slot();
+SingleFlightSlot& g_keychain_list_slot = bounded_run::new_slot();
+SingleFlightSlot& g_trust_settings_slot = bounded_run::new_slot();
 
 #if defined(__APPLE__) && defined(YUZU_HAVE_SECURITY_FRAMEWORK)
 
@@ -335,9 +338,21 @@ SingleFlightSlot& g_trust_settings_slot = win::detail::new_slot();
     return sha256_of(CFDataGetBytePtr(data.get()), data_size(data));
 }
 
-[[nodiscard]] std::vector<unsigned char> data_copy(const ScopedCFRef<CFDataRef>& data) {
-    const UInt8* p = CFDataGetBytePtr(data.get());
-    return {p, p + data_size(data)};
+/// The bytes of a copy, in place; nullopt for a copy that failed or answered nothing.
+[[nodiscard]] std::optional<std::span<const unsigned char>> data_bytes(const ScopedCFRef<CFDataRef>& data) {
+    if (!data)
+        return std::nullopt;
+    return std::span<const unsigned char>(CFDataGetBytePtr(data.get()), data_size(data));
+}
+
+/// The item a selected certificate becomes from its second copy; false when the copy failed (see take_certificate_copy).
+template <class Item>
+[[nodiscard]] bool take_second_copy(Item& item, CFTypeRef cert, std::uint32_t dup_index, const std::string& piece_id,
+                                    std::size_t piece_offset) {
+    const auto der = certificate_data(cert);
+    const auto bytes = data_bytes(der);
+    return detail::take_certificate_copy(item, bytes, bytes ? sha256_of(bytes->data(), bytes->size()) : std::string{}, dup_index,
+                                         piece_id, piece_offset);
 }
 
 /// The public key hashes of the private keys in `keychain`, and how the list answered: read whole, cut at the page bound
@@ -387,7 +402,7 @@ struct KeyHashes {
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
 
 KeychainPage keychain_page_raw(const std::string& keychain_path, const std::string& floor_id, std::size_t max_items,
-                               std::size_t max_bytes) {
+                               std::size_t max_bytes, const std::string& piece_id, std::size_t piece_offset) {
     KeychainPage page;
     page.status = BoundedStatus::Completed;
     page.keychain = KeychainReadStatus::OpenFailed;
@@ -457,28 +472,23 @@ KeychainPage keychain_page_raw(const std::string& keychain_path, const std::stri
             continue;
         candidates.push_back({data_sha256(der), data_size(der), i});
     }
-    const detail::PagePlan plan = detail::plan_page(std::move(candidates), floor_id, max_items, max_bytes);
+    const detail::PagePlan plan = detail::plan_page(std::move(candidates), floor_id, max_items, max_bytes, piece_id, piece_offset);
     page.more = plan.more;
     if (plan.selected.empty())
         return page;
 
     const KeyHashes key_hashes = private_key_hashes(keychain.get());
+    detail::PageTally tally(max_bytes);
     for (std::size_t n = 0; n < plan.selected.size(); ++n) {
+        if (plan.dup[n] == 0)
+            tally.next_run(page.items.size());
         const CFTypeRef item = items[plan.selected[n]];
         const CFTypeRef cert = cert_of(item);
         KeychainItem out;
-        const auto der = certificate_data(cert);
-        if (der) {
-            out.id = data_sha256(der);
-            out.der_len = data_size(der);
-        } else {
-            out.id = sha256_of(nullptr, 0);
+        if (!take_second_copy(out, cert, plan.dup[n], piece_id, piece_offset)) {
+            page.changed = true; // never a row under the hash of no bytes: the page says it moved under the read
+            continue;
         }
-        out.dup_index = plan.dup[n];
-        if (data_size(der) > kMaxKeychainObjectBytes)
-            out.over_object_bound = true;
-        else if (der)
-            out.der = data_copy(der);
         if (CFGetTypeID(item) == CFDictionaryGetTypeID()) {
             const auto dict = static_cast<CFDictionaryRef>(item);
             detail::FieldText label = cfstring_text(CFDictionaryGetValue(dict, kSecAttrLabel));
@@ -490,6 +500,11 @@ KeychainPage keychain_page_raw(const std::string& keychain_path, const std::stri
             const std::string public_hash = cfdata_hex(CFDictionaryGetValue(dict, kSecAttrPublicKeyHash));
             out.key_association = detail::key_association_of(key_hashes.answer, !public_hash.empty(),
                                                              key_hashes.hashes.contains(public_hash));
+        }
+        if (!tally.add(detail::keychain_item_bytes(out))) { // the page does not hold this run with its values: it ends before it
+            page.items.erase(page.items.begin() + static_cast<std::ptrdiff_t>(tally.run_from()), page.items.end());
+            page.more = true;
+            break;
         }
         page.items.push_back(std::move(out));
     }
@@ -550,7 +565,7 @@ KeychainList keychain_list_raw() {
 }
 
 TrustSettingsRead trust_settings_raw(TrustDomain domain, const std::string& floor_id, std::size_t max_items,
-                                     std::size_t max_bytes) {
+                                     std::size_t max_bytes, const std::string& piece_id, std::size_t piece_offset) {
     TrustSettingsRead out;
     out.status = BoundedStatus::Completed;
     const SecTrustSettingsDomain sdomain =
@@ -574,23 +589,18 @@ TrustSettingsRead trust_settings_raw(TrustDomain domain, const std::string& floo
         if (der)
             candidates.push_back({data_sha256(der), data_size(der), static_cast<std::size_t>(i)});
     }
-    const detail::PagePlan plan = detail::plan_page(std::move(candidates), floor_id, max_items, max_bytes);
+    const detail::PagePlan plan = detail::plan_page(std::move(candidates), floor_id, max_items, max_bytes, piece_id, piece_offset);
     out.more = plan.more;
+    detail::PageTally tally(max_bytes);
     for (std::size_t n = 0; n < plan.selected.size(); ++n) {
+        if (plan.dup[n] == 0)
+            tally.next_run(out.items.size());
         const CFTypeRef cert = CFArrayGetValueAtIndex(certs.get(), static_cast<CFIndex>(plan.selected[n]));
         TrustSettingsItem item;
-        const auto der = certificate_data(cert);
-        if (der) {
-            item.id = data_sha256(der);
-            item.der_len = data_size(der);
-        } else {
-            item.id = sha256_of(nullptr, 0);
+        if (!take_second_copy(item, cert, plan.dup[n], piece_id, piece_offset)) {
+            out.changed = true; // never a row under the hash of no bytes: the page says it moved under the read
+            continue;
         }
-        item.dup_index = plan.dup[n];
-        if (data_size(der) > kMaxKeychainObjectBytes)
-            item.over_object_bound = true;
-        else if (der)
-            item.der = data_copy(der);
         CFArrayRef raw_settings = nullptr;
         const OSStatus src = SecTrustSettingsCopyTrustSettings(static_cast<SecCertificateRef>(const_cast<void*>(cert)),
                                                                sdomain, &raw_settings);
@@ -606,6 +616,11 @@ TrustSettingsRead trust_settings_raw(TrustDomain domain, const std::string& floo
             }
             item.constraints = detail::flatten_trust_settings(dictionaries, &item.constraint_over_bound);
         }
+        if (!tally.add(detail::trust_item_bytes(item))) { // the page does not hold this run with its values: it ends before it
+            out.items.erase(out.items.begin() + static_cast<std::ptrdiff_t>(tally.run_from()), out.items.end());
+            out.more = true;
+            break;
+        }
         out.items.push_back(std::move(item));
     }
     return out;
@@ -615,7 +630,8 @@ TrustSettingsRead trust_settings_raw(TrustDomain domain, const std::string& floo
 
 #else // no Security framework: the reads exist, and say so
 
-KeychainPage keychain_page_raw(const std::string&, const std::string&, std::size_t, std::size_t) {
+KeychainPage keychain_page_raw(const std::string&, const std::string&, std::size_t, std::size_t, const std::string&,
+                               std::size_t) {
     KeychainPage page;
     page.status = BoundedStatus::Completed;
     page.keychain = KeychainReadStatus::OpenFailed;
@@ -630,7 +646,8 @@ KeychainList keychain_list_raw() {
     return out;
 }
 
-TrustSettingsRead trust_settings_raw(TrustDomain, const std::string&, std::size_t, std::size_t) {
+TrustSettingsRead trust_settings_raw(TrustDomain, const std::string&, std::size_t, std::size_t, const std::string&,
+                                     std::size_t) {
     TrustSettingsRead out;
     out.status = BoundedStatus::Completed;
     out.os_status = -1;
@@ -674,42 +691,45 @@ KeychainReadResult read_keychain_bounded_for_test(const std::string& keychain_pa
 // The driver is instantiated here so every byte a detached thread runs is agent-core text.
 
 KeychainPage read_keychain_page_bounded(const std::string& keychain_path, const std::string& floor_id,
-                                        std::size_t max_items, std::size_t max_bytes,
-                                        std::chrono::milliseconds deadline) {
+                                        std::size_t max_items, std::size_t max_bytes, const std::string& piece_id,
+                                        std::size_t piece_offset, std::chrono::milliseconds deadline) {
     // The worker owns copies of the request: it can outlive this call.
-    return win::detail::run_bounded_read<KeychainPage>(
+    return bounded_run::run_bounded_read<KeychainPage>(
         g_keychain_page_slot, deadline, "keychain_page",
-        [path = keychain_path, floor = floor_id, max_items, max_bytes] {
-            return keychain_page_raw(path, floor, max_items, max_bytes);
+        [path = keychain_path, floor = floor_id, max_items, max_bytes, id = piece_id, piece_offset] {
+            return keychain_page_raw(path, floor, max_items, max_bytes, id, piece_offset);
         });
 }
 
 KeychainList read_keychain_search_list_bounded(std::chrono::milliseconds deadline) {
-    return win::detail::run_bounded_read<KeychainList>(g_keychain_list_slot, deadline, "keychain_search_list",
+    return bounded_run::run_bounded_read<KeychainList>(g_keychain_list_slot, deadline, "keychain_search_list",
                                                        [] { return keychain_list_raw(); });
 }
 
 TrustSettingsRead read_trust_settings_page_bounded(TrustDomain domain, const std::string& floor_id,
                                                    std::size_t max_items, std::size_t max_bytes,
+                                                   const std::string& piece_id, std::size_t piece_offset,
                                                    std::chrono::milliseconds deadline) {
-    return win::detail::run_bounded_read<TrustSettingsRead>(
+    return bounded_run::run_bounded_read<TrustSettingsRead>(
         g_trust_settings_slot, deadline, "trust_settings_page",
-        [domain, floor = floor_id, max_items, max_bytes] { return trust_settings_raw(domain, floor, max_items, max_bytes); });
+        [domain, floor = floor_id, max_items, max_bytes, id = piece_id, piece_offset] {
+            return trust_settings_raw(domain, floor, max_items, max_bytes, id, piece_offset);
+        });
 }
 
 KeychainPage read_keychain_page_bounded_for_test(std::chrono::milliseconds deadline,
                                                  const std::function<KeychainPage()>& reader) {
-    return win::detail::run_bounded_read<KeychainPage>(g_keychain_page_slot, deadline, "keychain_page", reader);
+    return bounded_run::run_bounded_read<KeychainPage>(g_keychain_page_slot, deadline, "keychain_page", reader);
 }
 
 KeychainList read_keychain_search_list_bounded_for_test(std::chrono::milliseconds deadline,
                                                         const std::function<KeychainList()>& reader) {
-    return win::detail::run_bounded_read<KeychainList>(g_keychain_list_slot, deadline, "keychain_search_list", reader);
+    return bounded_run::run_bounded_read<KeychainList>(g_keychain_list_slot, deadline, "keychain_search_list", reader);
 }
 
 TrustSettingsRead read_trust_settings_page_bounded_for_test(std::chrono::milliseconds deadline,
                                                             const std::function<TrustSettingsRead()>& reader) {
-    return win::detail::run_bounded_read<TrustSettingsRead>(g_trust_settings_slot, deadline, "trust_settings_page",
+    return bounded_run::run_bounded_read<TrustSettingsRead>(g_trust_settings_slot, deadline, "trust_settings_page",
                                                             reader);
 }
 

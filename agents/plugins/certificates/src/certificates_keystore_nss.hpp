@@ -156,6 +156,23 @@ struct Cutoff {
     return out;
 }
 
+/// The untrusted-image posture of a cert9 connection, set before any statement is prepared: the value length limit,
+/// defensive mode, an untrusted schema, no views or triggers, a size-checked cell read and the cutoff's progress handler.
+/// False when a setting is refused: the image is then never queried.
+[[nodiscard]] inline bool harden(sqlite3* db, Cutoff& cutoff) {
+    sqlite3_limit(db, SQLITE_LIMIT_LENGTH, kNssValueLimit);
+    if (sqlite3_db_config(db, SQLITE_DBCONFIG_DEFENSIVE, 1, nullptr) != SQLITE_OK ||
+        sqlite3_db_config(db, SQLITE_DBCONFIG_TRUSTED_SCHEMA, 0, nullptr) != SQLITE_OK ||
+        sqlite3_db_config(db, SQLITE_DBCONFIG_ENABLE_VIEW, 0, nullptr) != SQLITE_OK ||
+        sqlite3_db_config(db, SQLITE_DBCONFIG_ENABLE_TRIGGER, 0, nullptr) != SQLITE_OK ||
+        sqlite3_exec(db, "PRAGMA cell_size_check=ON", nullptr, nullptr, nullptr) != SQLITE_OK)
+        return false;
+    sqlite3_progress_handler(
+        db, kNssProgressSteps, +[](void* p) noexcept -> int { return static_cast<const Cutoff*>(p)->expired() ? 1 : 0; },
+        &cutoff);
+    return true;
+}
+
 } // namespace nss_detail
 
 /// The certificates of a cert9 database image, or nullopt when `bytes` does not open as a SQLite database at all.
@@ -183,22 +200,14 @@ struct Cutoff {
                             static_cast<sqlite3_int64>(bytes.size()), static_cast<sqlite3_int64>(bytes.size()),
                             SQLITE_DESERIALIZE_READONLY) != SQLITE_OK)
         return std::nullopt;
-    sqlite3_limit(db.get(), SQLITE_LIMIT_LENGTH, kNssValueLimit);
     const auto fail = [&](NssEnd why) {
         if (out.end == NssEnd::complete)
             out.end = why;
     };
-    if (sqlite3_db_config(db.get(), SQLITE_DBCONFIG_DEFENSIVE, 1, nullptr) != SQLITE_OK ||
-        sqlite3_db_config(db.get(), SQLITE_DBCONFIG_TRUSTED_SCHEMA, 0, nullptr) != SQLITE_OK ||
-        sqlite3_db_config(db.get(), SQLITE_DBCONFIG_ENABLE_VIEW, 0, nullptr) != SQLITE_OK ||
-        sqlite3_db_config(db.get(), SQLITE_DBCONFIG_ENABLE_TRIGGER, 0, nullptr) != SQLITE_OK ||
-        sqlite3_exec(db.get(), "PRAGMA cell_size_check=ON", nullptr, nullptr, nullptr) != SQLITE_OK) {
+    if (!nss_detail::harden(db.get(), cutoff)) {
         out.end = NssEnd::unreadable;
         return out;
     }
-    sqlite3_progress_handler(
-        db.get(), kNssProgressSteps, +[](void* p) noexcept -> int { return static_cast<const nss_detail::Cutoff*>(p)->expired() ? 1 : 0; },
-        &cutoff);
 
     // nssPublic is a table of the image's own schema, never a view or a virtual table
     sqlite3_stmt* raw_check = nullptr;

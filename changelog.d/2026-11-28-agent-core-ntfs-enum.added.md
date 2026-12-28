@@ -5,4 +5,4 @@
   buffers that refuse a malformed one whole and a lexical gate that pins the control codes and rights
   the volume code may use. They return file-record metadata only (ids, attributes, names), never
   volume sectors and never file contents. The reads themselves add no action, setting or privilege;
-  `file_search` is the first plugin to call them.
+  `files` is the first plugin to call them.

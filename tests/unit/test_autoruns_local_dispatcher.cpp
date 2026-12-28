@@ -18,6 +18,7 @@
 #include "local_dispatcher.hpp"
 
 #include "autoruns_catalog.hpp"
+#include "test_getenv.hpp"
 
 #include <cstdlib>
 #include <filesystem>
@@ -59,7 +60,7 @@ std::vector<std::string> fields_of(const std::string& row) {
 }
 
 void require_plugin_or_skip() {
-    if (std::getenv("MESON_BUILD_ROOT") != nullptr) {
+    if (yuzu::test::get_env("MESON_BUILD_ROOT") != nullptr) {
         FAIL("autoruns plugin library not found under meson test -- the plugin did not build, "
              "or link_depends is not forcing it to build before this test runs");
     }
@@ -77,7 +78,7 @@ constexpr const char* kPluginExt = ".so";
 fs::path find_autoruns_plugin() {
     const std::string lib_name = std::string{"autoruns"} + kPluginExt;
     std::vector<fs::path> candidates;
-    if (auto* build_root = std::getenv("MESON_BUILD_ROOT"))
+    if (auto* build_root = yuzu::test::get_env("MESON_BUILD_ROOT"))
         candidates.emplace_back(fs::path{build_root} / "agents" / "plugins" / "autoruns" / lib_name);
     candidates.emplace_back(fs::path{"agents"} / "plugins" / "autoruns" / lib_name);
     candidates.emplace_back(fs::path{".."} / "agents" / "plugins" / "autoruns" / lib_name);

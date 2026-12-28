@@ -41,6 +41,7 @@
 #include "installed_apps_parsers.hpp"
 #include "installed_apps_pkgdb_read.hpp"
 #include "test_helpers.hpp"
+#include "test_getenv.hpp"
 
 #include <sqlite3.h>
 #include <sys/stat.h>
@@ -88,7 +89,7 @@ fs::path default_fixture_root() {
 }
 
 fs::path fixture_root(bool* overridden = nullptr) {
-    if (const char* env = std::getenv("YUZU_TEST_PKGDB_FIXTURE_ROOT"); env != nullptr && *env != '\0') {
+    if (const char* env = yuzu::test::get_env("YUZU_TEST_PKGDB_FIXTURE_ROOT"); env != nullptr && *env != '\0') {
         if (overridden)
             *overridden = true;
         return fs::path{env};

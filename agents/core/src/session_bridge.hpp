@@ -72,8 +72,8 @@ struct ChannelRead {
 
 /// One pipe to one helper. send() writes all of the data; recv() returns at least one byte when ok.
 /// A deadline of time_point::max() means none. One thread may send while another receives. A send()
-/// that finds the helper's end gone returns closed and leaves recv() able to return what the helper
-/// sent before it left. close() is safe from any thread, may be called again, does not block, and
+/// that finds the helper's end gone, or that runs after the channel closed, returns closed and leaves
+/// recv() able to return what the helper sent before it left. close() is safe from any thread, may be called again, does not block, and
 /// makes a blocked send() or recv() return.
 class YUZU_EXPORT HelperChannel {
 public:
@@ -145,6 +145,8 @@ struct BridgeEnv {
     ClaimRecorder record_claim;
     /// The agent's store was moved aside and started empty at this start, so a survey stored
     /// before it is gone from this device: a read that finds none says so (`bridge:store_reset`).
+    /// The same holds for a standing collector's switch and day records: a read that holds neither
+    /// says so.
     bool store_reset{false};
 };
 

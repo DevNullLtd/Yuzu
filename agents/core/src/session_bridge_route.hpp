@@ -88,6 +88,29 @@ find_session_action(const SessionDeclarations& d, std::string_view action, std::
     return nullptr;
 }
 
+/// A collector no session action names as its `deferred_collector` is a standing collector: it is
+/// not started by a command but switched on and off by its cancel action, and its result action
+/// reads what its slices stored.
+[[nodiscard]] inline bool is_standing_collector(const SessionDeclarations& d,
+                                                const YuzuSessionCollector& collector) {
+    return !std::ranges::any_of(d.actions, [&collector](const auto& a) {
+        return a.deferred_collector != nullptr &&
+               std::string_view{a.deferred_collector} == collector.name;
+    });
+}
+
+/// The collector of this OS whose result or cancel action is `action`, or nullptr.
+[[nodiscard]] inline const YuzuSessionCollector*
+find_collector_for_action(const SessionDeclarations& d, std::string_view action,
+                          std::uint32_t os_bit) {
+    for (const auto& c : d.collectors)
+        if ((c.os_mask & os_bit) != 0 &&
+            ((c.result_action != nullptr && action == c.result_action) ||
+             (c.cancel_action != nullptr && action == c.cancel_action)))
+            return &c;
+    return nullptr;
+}
+
 /// Why a descriptor's session tables are not acceptable, or nullopt. Names are unique and no action
 /// has two roles on one OS, so decide_route() never depends on table order. The text is fixed: it
 /// echoes nothing the plugin supplied.
@@ -171,6 +194,10 @@ validate_session_declarations(const YuzuPluginDescriptor* desc) {
                 return "two collectors on one OS share a result or cancel action";
         }
     }
+
+    for (const auto& c : d.collectors)
+        if (c.cancel_action == nullptr && is_standing_collector(d, c))
+            return "a standing collector needs a switch action";
 
     for (const auto& a : d.actions) {
         if (a.deferred_collector == nullptr)
@@ -286,7 +313,8 @@ struct SessionListing {
 }
 
 /// The uid a key names: `uid:` and then decimal digits only (no sign, no leading zero, no trailing
-/// byte) that fit in 32 bits. Anything else, a stored or hostile text included, names no uid.
+/// byte) that fit in 32 bits. Anything else, a stored or hostile text included, names no uid. Root
+/// (`uid:0`) is spelled by user_key_of_uid but names no session, so it is refused here too.
 [[nodiscard]] inline std::optional<std::uint32_t> uid_of_user_key(std::string_view key) {
     constexpr std::string_view prefix = "uid:";
     if (!key.starts_with(prefix))
@@ -297,7 +325,7 @@ struct SessionListing {
         return std::nullopt;
     std::uint32_t uid = 0;
     const auto [end, ec] = std::from_chars(digits.data(), digits.data() + digits.size(), uid);
-    if (ec != std::errc{} || end != digits.data() + digits.size())
+    if (ec != std::errc{} || end != digits.data() + digits.size() || uid == 0)
         return std::nullopt;
     return uid;
 }

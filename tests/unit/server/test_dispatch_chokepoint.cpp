@@ -33,7 +33,7 @@
 
 #include "agent_registry.hpp"
 #include "capability_decls/core_dispatch_capabilities.hpp"
-#include "capability_decls/plugin_action_catalogue_file_search.hpp"
+#include "capability_decls/plugin_action_catalogue_files.hpp"
 #include "command_capability.hpp"
 #include "command_capability_parsers.hpp"
 #include "dispatch_caller.hpp"
@@ -180,7 +180,7 @@ namespace {
 // and the plugin_action_catalogue_* fragments' own tests do that).
 inline constexpr std::array<CommandCapability, 4> kOperatorFixture{{
     {
-        .plugin = "filesystem",
+        .plugin = "files",
         .action = "read",
         .dispatch_class = DispatchClass::ReadOnly,
         .mutability = Mutability::None,
@@ -247,12 +247,12 @@ TEST_CASE("classify_and_authorize_dispatch: an ambiguous plugin.action is reject
           "DISTINCT counted error, never first-wins",
           "[server][dispatch][chokepoint]") {
     // A second, independently-authored fragment declaring the SAME
-    // plugin.action as kOperatorFixture's filesystem.read row, with
+    // plugin.action as kOperatorFixture's files.read row, with
     // deliberately CONFLICTING classification — proves Ambiguous is
     // detected regardless of whether the two rows happen to agree.
     static constexpr std::array<CommandCapability, 1> kDuplicateFragment{{
         {
-            .plugin = "filesystem",
+            .plugin = "files",
             .action = "read",
             .dispatch_class = DispatchClass::Mutating,
             .mutability = Mutability::Reversible,
@@ -267,8 +267,7 @@ TEST_CASE("classify_and_authorize_dispatch: an ambiguous plugin.action is reject
                                        std::span<const CommandCapability>(kDuplicateFragment)};
     DispatchCaller caller{.principal = "alice"};
 
-    auto result =
-        classify_and_authorize_dispatch(registry, caller, "filesystem", "read", always_allow);
+    auto result = classify_and_authorize_dispatch(registry, caller, "files", "read", always_allow);
     REQUIRE_FALSE(result.has_value());
     CHECK(result.error().reason == DispatchDenialReason::Ambiguous);
     CHECK(result.error().securable.empty());
@@ -292,7 +291,7 @@ TEST_CASE("classify_and_authorize_dispatch: a DispatchCaller with system == fals
     // RbacStore might otherwise admit an empty username by accident
     // (RbacStore::check_permission has no notion of "no such caller").
     auto result =
-        classify_and_authorize_dispatch(registry, anonymous, "filesystem", "read", always_allow);
+        classify_and_authorize_dispatch(registry, anonymous, "files", "read", always_allow);
     REQUIRE_FALSE(result.has_value());
     CHECK(result.error().reason == DispatchDenialReason::AnonymousOperator);
 }
@@ -323,7 +322,7 @@ TEST_CASE("caller_for_stored_username: an unresolvable creator denies at the cho
         CHECK(caller.exec_visible->empty());
 
         auto result =
-            classify_and_authorize_dispatch(registry, caller, "filesystem", "read", always_allow);
+            classify_and_authorize_dispatch(registry, caller, "files", "read", always_allow);
         REQUIRE_FALSE(result.has_value());
         CHECK(result.error().reason == DispatchDenialReason::AnonymousOperator);
     }
@@ -341,7 +340,7 @@ TEST_CASE("caller_for_stored_username: an unresolvable creator denies at the cho
         CHECK_FALSE(caller.principal_is_admin);
 
         auto result =
-            classify_and_authorize_dispatch(registry, caller, "filesystem", "read", always_allow);
+            classify_and_authorize_dispatch(registry, caller, "files", "read", always_allow);
         REQUIRE(result.has_value());
     }
     // #1398 (quality-engineer, Gate 3): the pure half of
@@ -365,7 +364,7 @@ TEST_CASE("caller_for_stored_username: an unresolvable creator denies at the cho
         CHECK(caller.principal_is_admin);
 
         auto result =
-            classify_and_authorize_dispatch(registry, caller, "filesystem", "read", always_allow);
+            classify_and_authorize_dispatch(registry, caller, "files", "read", always_allow);
         REQUIRE(result.has_value());
     }
 }
@@ -375,10 +374,10 @@ TEST_CASE("classify_and_authorize_dispatch: a non-authorized operator principal 
           "[server][dispatch][chokepoint]") {
     CommandCapabilityRegistry registry{std::span<const CommandCapability>(kOperatorFixture)};
 
-    SECTION("/api/command-shaped: an interactive operator dispatching filesystem.read") {
+    SECTION("/api/command-shaped: an interactive operator dispatching files.read") {
         DispatchCaller caller{.principal = "alice", .principal_role = "operator"};
-        auto result = classify_and_authorize_dispatch(registry, caller, "filesystem", "read",
-                                                       always_deny);
+        auto result =
+            classify_and_authorize_dispatch(registry, caller, "files", "read", always_deny);
         REQUIRE_FALSE(result.has_value());
         CHECK(result.error().reason == DispatchDenialReason::Forbidden);
         CHECK(result.error().securable == "FileRetrieval");
@@ -863,18 +862,18 @@ const yuzu::server::detail::KillSwitchFn kSwitchOn = [](std::string_view, std::s
 TEST_CASE("finalize_classified_command: a covered row carries the server's approval binding and "
           "never a caller-typed one",
           "[server][dispatch][chokepoint][approval_binding]") {
-    const auto& row = capdecls::detail::kPluginActionCatalogueFileSearch[0];
+    const auto& row = capdecls::detail::kPluginActionCatalogueFiles[0];
     const std::unordered_map<std::string, std::string> typed{{"root", "/data"},
                                                              {"approval_binding", "attacker"}};
 
-    auto bound = finalize_classified_command(row, kSwitchOn, "file_search", "search", "cmd-b1",
+    auto bound = finalize_classified_command(row, kSwitchOn, "files", "search", "cmd-b1",
                                              typed, {}, 0, 0, {}, {}, {}, kBindingA);
     REQUIRE(bound.has_value());
     CHECK(bound->wire().parameters().at("approval_binding") == kBindingA);
     CHECK(bound->wire().parameters().at("root") == "/data");
 
     // No binding from the caller derivation: the typed value is still erased, and none is set.
-    auto unbound = finalize_classified_command(row, kSwitchOn, "file_search", "search", "cmd-b2",
+    auto unbound = finalize_classified_command(row, kSwitchOn, "files", "search", "cmd-b2",
                                                typed, {}, 0, 0, {}, {});
     REQUIRE(unbound.has_value());
     CHECK(unbound->wire().parameters().count("approval_binding") == 0);
@@ -896,11 +895,11 @@ TEST_CASE("finalize_classified_command: an uncovered row reaches the wire byte f
 
 TEST_CASE("finalize_classified_command: the dispatch tag is computed over the bound parameters",
           "[server][dispatch][chokepoint][approval_binding]") {
-    const auto& row = capdecls::detail::kPluginActionCatalogueFileSearch[0];
+    const auto& row = capdecls::detail::kPluginActionCatalogueFiles[0];
     const std::unordered_map<std::string, std::string> params{{"root", "/data"}};
-    auto a = finalize_classified_command(row, kSwitchOn, "file_search", "search", "cmd-b4", params,
+    auto a = finalize_classified_command(row, kSwitchOn, "files", "search", "cmd-b4", params,
                                          {}, 0, 0, {}, {}, {}, kBindingA);
-    auto b = finalize_classified_command(row, kSwitchOn, "file_search", "search", "cmd-b5", params,
+    auto b = finalize_classified_command(row, kSwitchOn, "files", "search", "cmd-b5", params,
                                          {}, 0, 0, {}, {}, {}, kBindingB);
     REQUIRE(a.has_value());
     REQUIRE(b.has_value());
@@ -910,7 +909,7 @@ TEST_CASE("finalize_classified_command: the dispatch tag is computed over the bo
                                                      {"root", "/data"}};
     auto decoded = decode_dispatch_tag(a->wire().dispatch_tag());
     REQUIRE(decoded.has_value());
-    CHECK(decoded->plan_hash == compute_plan_hash("file_search", "search", ordered, {}, {}));
+    CHECK(decoded->plan_hash == compute_plan_hash("files", "search", ordered, {}, {}));
 }
 
 // ═════════════════════════════════════════════════════════════════════════

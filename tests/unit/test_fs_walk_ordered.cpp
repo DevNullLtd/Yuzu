@@ -165,6 +165,7 @@ struct Rig {
 DirEntry D(std::string n) { return {std::move(n), T::dir}; }
 DirEntry F(std::string n) { return {std::move(n), T::file}; }
 DirEntry L(std::string n) { return {std::move(n), T::link}; }
+DirEntry O(std::string n) { return {std::move(n), T::other}; }
 DirEntry M(std::string n) { return {std::move(n), T::network_mount}; }
 /// An entry the leg cannot search: reported with `c`, whatever its type.
 DirEntry G(std::string n, T t, Cause c) {
@@ -569,6 +570,102 @@ TEST_CASE("walk_ordered: a network mount is one gap, counted, never visited or l
     CHECK(res.stats.mounts_skipped == 1);
     CHECK(r.visits == Strs{"/r/f"});
     CHECK(r.fs.listed == Strs{"/r"});
+}
+
+TEST_CASE("walk_ordered: a skipped link is returned with its text only when the consumer asks, bounded in count",
+          "[fs_walk][walk_ordered]") {
+    Rig r;
+    r.dir("/r", {F("a"), D("d"), L("l1"), L("l2")});
+    r.dir("/r/d", {L("l3")});
+    auto ops = r.ops();
+    Strs asked;
+    ops.read_link = [&asked](const std::string& dir, const std::string& name) -> std::optional<std::string> {
+        asked.push_back(walk_detail::join(dir, name));
+        return name == "l2" ? std::nullopt : std::optional<std::string>("to-" + name); // l2's text cannot be read
+    };
+
+    // off by default: the links are counted and no text is read
+    const auto off = walk_ordered("/r", {}, {}, ops, r.fs.clock + 1h, r.visitor());
+    CHECK(off.stats.links_skipped == 3);
+    CHECK(off.links.empty());
+    CHECK(asked.empty());
+
+    WalkLimits ask;
+    ask.report_links = true;
+    const auto on = walk_ordered("/r", {}, ask, ops, r.fs.clock + 1h, r.visitor());
+    CHECK(on.stats.links_skipped == 3);
+    REQUIRE(on.links.size() == 3);
+    CHECK(asked == Strs{"/r/d/l3", "/r/l1", "/r/l2"}); // in walk order, one read each
+    CHECK(on.links[0].path == "/r/d/l3");
+    CHECK(on.links[0].text == std::optional<std::string>{"to-l3"});
+    CHECK(on.links[1].text == std::optional<std::string>{"to-l1"});
+    CHECK(on.links[2].path == "/r/l2");
+    CHECK_FALSE(on.links[2].text.has_value()); // unread text is nullopt, the link is still returned
+    CHECK(on.links_dropped == 0);
+
+    // a leg with no link text still returns the link, with no text
+    ops.read_link = {};
+    const auto bare = walk_ordered("/r", {}, ask, ops, r.fs.clock + 1h, r.visitor());
+    REQUIRE(bare.links.size() == 3);
+    CHECK_FALSE(bare.links[0].text.has_value());
+}
+
+TEST_CASE("walk_ordered: skipped links past the bound are counted, not kept", "[fs_walk][walk_ordered]") {
+    Rig r;
+    std::vector<DirEntry> many;
+    for (std::size_t i = 0; i < kMaxOrderedLinks + 44; ++i)
+        many.push_back(L("l" + std::to_string(1000 + i)));
+    r.dir("/r", many);
+    auto ops = r.ops();
+    ops.read_link = [](const std::string&, const std::string&) { return std::optional<std::string>{"t"}; };
+    WalkLimits ask;
+    ask.report_links = true;
+    ask.max_entries = 1000;
+    const auto res = walk_ordered("/r", {}, ask, ops, r.fs.clock + 1h, r.visitor());
+    CHECK(res.stats.links_skipped == kMaxOrderedLinks + 44);
+    CHECK(res.links.size() == kMaxOrderedLinks);
+    CHECK(res.links_dropped == 44);
+}
+
+TEST_CASE("walk_ordered: a skipped special entry is returned by name only when the consumer asks, under the link bound",
+          "[fs_walk][walk_ordered]") {
+    Rig r;
+    r.dir("/r", {F("a"), O("fifo"), L("l1"), D("d")});
+    r.dir("/r/d", {O("sock")});
+    auto ops = r.ops();
+    Strs asked;
+    ops.read_link = [&asked](const std::string& dir, const std::string& name) {
+        asked.push_back(walk_detail::join(dir, name));
+        return std::optional<std::string>("to-" + name);
+    };
+
+    // off by default, and asking for links alone never returns a special entry
+    CHECK(walk_ordered("/r", {}, {}, ops, r.fs.clock + 1h, r.visitor()).links.empty());
+    WalkLimits links_only;
+    links_only.report_links = true;
+    const auto linked = walk_ordered("/r", {}, links_only, ops, r.fs.clock + 1h, r.visitor());
+    REQUIRE(linked.links.size() == 1);
+    CHECK(linked.links[0].path == "/r/l1");
+    CHECK_FALSE(linked.links[0].special);
+
+    asked.clear();
+    WalkLimits ask;
+    ask.report_specials = true;
+    const auto on = walk_ordered("/r", {}, ask, ops, r.fs.clock + 1h, r.visitor());
+    CHECK(on.stats.links_skipped == 1); // the stat counts links only
+    REQUIRE(on.links.size() == 2);      // the special entries, in walk order, with no text asked of the leg
+    CHECK(on.links[0].path == "/r/d/sock");
+    CHECK(on.links[0].special);
+    CHECK_FALSE(on.links[0].text.has_value());
+    CHECK(on.links[1].path == "/r/fifo");
+    CHECK(on.links[1].special);
+    CHECK(asked.empty());
+
+    // both asked: one list, one bound
+    ask.report_links = true;
+    const auto both = walk_ordered("/r", {}, ask, ops, r.fs.clock + 1h, r.visitor());
+    CHECK(both.links.size() == 3);
+    CHECK(both.links_dropped == 0);
 }
 
 TEST_CASE("walk_ordered: a directory on another device is one gap and none of its entries is visited",
@@ -2904,6 +3001,187 @@ TEST_CASE("walk_ordered paged: the row cap that turns true between two pages end
     CHECK(run(1'000'000, pages, visited) == Stop::complete);
     CHECK(pages == 3);
     CHECK(visited == 25);
+}
+
+// ---- the page hooks (OrderedPageHooks) ----
+
+namespace {
+
+/// What the page hooks saw: `before` as "dir/begins_again", `after` as "dir|floor|names|whole|through|last".
+struct HookLog {
+    Strs events;
+    OrderedPageHooks hooks() {
+        OrderedPageHooks h;
+        h.before = [this](const std::string& dir, bool again) {
+            events.push_back("before " + dir + (again ? " again" : ""));
+        };
+        h.after = [this](const OrderedPage& p) {
+            std::string names;
+            for (const auto& e : p.entries)
+                names += (names.empty() ? "" : ",") + e.name;
+            events.push_back("after " + p.dir + "|" + p.floor.name + (p.floor.inclusive ? "=" : "") + "|" + names +
+                             "|" + (p.whole ? "whole" : "cut") + "|" + p.through + "|" + (p.last ? "last" : "more"));
+        };
+        return h;
+    }
+};
+
+OrderedResult slice_hooked(Rig& r, const fsr::Position& resume, const WalkLimits& lim, const OrderedPageHooks& h,
+                           std::chrono::milliseconds budget = 1h,
+                           std::size_t max_retained = kMaxOrderedRetainedBytes) {
+    auto ops = r.ops();
+    return walk_ordered("/r", resume, lim, ops, r.fs.clock + budget, r.visitor(), max_retained, {}, &h);
+}
+
+} // namespace
+
+TEST_CASE("walk_ordered page hooks: each page of a paged directory is reported whole, in order, with its floor",
+          "[fs_walk][paged][hooks]") {
+    Rig r;
+    r.dir("/r", {F("a"), F("b"), F("c"), F("d"), F("e")});
+    r.ids["/r"] = {1, 5};
+    HookLog log;
+    const auto h = log.hooks();
+    const auto res = slice_hooked(r, {}, paged(2), h);
+    CHECK(res.stop == Stop::complete);
+    CHECK(log.events == Strs{"before /r", "after /r||a,b|whole|b|more", "before /r",
+                             "after /r|b|c,d|whole|d|more", "before /r", "after /r|d|e|whole|e|last"});
+}
+
+TEST_CASE("walk_ordered page hooks: a slice that ends inside a page reports how far it got",
+          "[fs_walk][paged][hooks]") {
+    Rig r;
+    r.dir("/r", {F("a"), F("b"), F("c"), F("d")});
+    r.ids["/r"] = {1, 5};
+    HookLog log;
+    const auto h = log.hooks();
+    auto lim = paged(4);
+    lim.max_rows = 2;
+    const auto res = slice_hooked(r, {}, lim, h);
+    CHECK(res.stop == Stop::section_rows);
+    CHECK(log.events == Strs{"before /r", "after /r||a,b,c,d|cut|b|last"});
+}
+
+TEST_CASE("walk_ordered page hooks: a page one of whose subdirectories the slice ended inside is reported through it",
+          "[fs_walk][paged][hooks]") {
+    Rig r;
+    r.dir("/r", {F("a"), D("d"), F("z")});
+    r.dir("/r/d", {F("x"), F("y")});
+    r.ids["/r"] = {1, 5};
+    r.ids["/r/d"] = {1, 6};
+    HookLog log;
+    const auto h = log.hooks();
+    auto lim = paged(10);
+    lim.max_rows = 3; // a, d and x: the slice ends after x, inside d
+    const auto res = slice_hooked(r, {}, lim, h);
+    CHECK(res.stop == Stop::section_rows);
+    // The root page is reported through d: a and d were seen, so a name stored between them is absent.
+    CHECK(log.events == Strs{"before /r", "before /r/d", "after /r/d||x,y|cut|x|last", "after /r||a,d,z|cut|d|last"});
+    // The next slice resumes inside d: d's rest is reported, then the root page from d (inclusive: the frame).
+    log.events.clear();
+    const auto next = slice_hooked(r, res.position, paged(10), h);
+    CHECK(next.stop == Stop::complete);
+    CHECK(log.events == Strs{"before /r", "before /r/d", "after /r/d|x|y|whole|y|last", "after /r|d=|d,z|whole|z|last"});
+}
+
+TEST_CASE("walk_ordered page hooks: a slice that ends inside nested subdirectories reports each level through its child",
+          "[fs_walk][paged][hooks]") {
+    Rig r;
+    r.dir("/r", {F("a"), D("d"), F("z")});
+    r.dir("/r/d", {D("e"), F("x")});
+    r.dir("/r/d/e", {F("p"), F("q")});
+    r.ids["/r"] = {1, 5};
+    r.ids["/r/d"] = {1, 6};
+    r.ids["/r/d/e"] = {1, 7};
+    HookLog log;
+    const auto h = log.hooks();
+    auto lim = paged(10);
+    lim.max_rows = 4; // a, d, e and p: the slice ends after p, inside e inside d
+    const auto res = slice_hooked(r, {}, lim, h);
+    CHECK(res.stop == Stop::section_rows);
+    CHECK(log.events == Strs{"before /r", "before /r/d", "before /r/d/e", "after /r/d/e||p,q|cut|p|last",
+                             "after /r/d||e,x|cut|e|last", "after /r||a,d,z|cut|d|last"});
+}
+
+TEST_CASE("walk_ordered page hooks: a page the walker refuses is reported to neither hook",
+          "[fs_walk][paged][hooks]") {
+    Rig r;
+    r.dir("/r", {D("bad"), F("a")}); // /r/bad has no listing: MemTree reports an error
+    r.ids["/r"] = {1, 5};
+    HookLog log;
+    const auto h = log.hooks();
+    const auto res = slice_hooked(r, {}, paged(10), h);
+    CHECK(res.stop == Stop::complete);
+    CHECK(tokens(res) == Strs{"dir_unreadable /r/bad"});
+    CHECK(log.events == Strs{"before /r", "after /r||a,bad|whole|bad|last"});
+}
+
+TEST_CASE("walk_ordered page hooks: a refused, interrupted, truncated-without-id, other-device or over-memory page "
+          "is reported to neither hook",
+          "[fs_walk][paged][hooks]") {
+    enum class Fault { unreadable, interrupted, truncated_without_id, other_device, over_memory };
+    const auto fault = GENERATE(Fault::unreadable, Fault::interrupted, Fault::truncated_without_id,
+                                Fault::other_device, Fault::over_memory);
+    INFO("fault " << static_cast<int>(fault));
+
+    // /r is whole and fits every limit; /r/bad is the one page the walker refuses.
+    Rig r;
+    r.dir("/r", {D("bad"), F("a")});
+    r.ids["/r"] = {1, 5};
+    auto lim = paged(10);
+    std::size_t max_retained = kMaxOrderedRetainedBytes;
+    const char* cause = "dir_unreadable";
+    switch (fault) {
+    case Fault::unreadable:
+        break; // no listing at all
+    case Fault::interrupted:
+        r.causes["/r/bad"] = ListError::interrupted; // a leg that was cut with no stop asked for
+        break;
+    case Fault::truncated_without_id:
+        r.dir("/r/bad", {F("x"), F("y"), F("z")}); // more follows, and the leg reports no file id
+        lim = paged(2);
+        cause = "dir_truncated";
+        break;
+    case Fault::other_device:
+        r.dir("/r/bad", {F("x")});
+        r.ids["/r/bad"] = {2, 10};
+        cause = "other_device";
+        break;
+    case Fault::over_memory:
+        r.dir("/r/bad", {F("x"), F("y"), F("z")});
+        max_retained = charge_of(r.fs.dirs["/r"]) + charge_of(r.fs.dirs["/r/bad"]) - 1;
+        cause = "memory_cap";
+        break;
+    }
+    HookLog log;
+    const auto h = log.hooks();
+    const auto res = slice_hooked(r, {}, lim, h, 1h, max_retained);
+    CHECK(res.stop == Stop::complete);
+    CHECK(tokens(res) == Strs{std::string(cause) + " /r/bad"});
+    CHECK(log.events == Strs{"before /r", "after /r||a,bad|whole|bad|last"});
+}
+
+TEST_CASE("walk_ordered page hooks: a directory replaced between two pages begins again",
+          "[fs_walk][paged][hooks]") {
+    Rig r;
+    paged_root(r, 25);
+    int calls = 0;
+    auto ops = r.ops();
+    const auto inner = ops.list_page;
+    ops.list_page = [&](const std::string& d, const ListFloor& floor, std::size_t cap,
+                        const std::function<bool()>& stop) {
+        ListResult page = inner(d, floor, cap, stop);
+        if (++calls == 2)
+            page.file_id = 99; // another directory on the second page: a restart
+        return page;
+    };
+    HookLog log;
+    const auto h = log.hooks();
+    const auto res = walk_ordered("/r", {}, paged(10), ops, r.fs.clock + 1h, r.visitor(), kMaxOrderedRetainedBytes, {}, &h);
+    CHECK(res.restarted);
+    REQUIRE(log.events.size() >= 4);
+    CHECK(log.events[0] == "before /r");
+    CHECK(log.events[2] == "before /r again"); // the page after the replacement starts the directory again
 }
 
 namespace {

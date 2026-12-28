@@ -57,17 +57,18 @@ Owner: `server/core/src/outbound_encoders.hpp`.
 
 ## Registry
 
-Owner: `server/core/src/outbound_registry.hpp`. Registry version 4 (`kOutboundRegistryVersion`).
+Owner: `server/core/src/outbound_registry.hpp`. Registry version 5 (`kOutboundRegistryVersion`).
 Each enum is closed: a fixed number of enumerators, one stable snake_case `name()` each, and
-`"unknown"` for anything else. A pack names an enumerator by that text. Adding an enumerator
-raises the version and gives it an implementation (and a contract row where the enum has a
-`kRows` table) in the PR that adds it.
+`"unknown"` for anything else. A pack names an enumerator by that text, except for `AuthScheme`,
+which a pack never names. Adding an enumerator raises the version, unless it is an `AuthScheme`
+enumerator, and gives it an implementation (and a contract row where the enum has a `kRows` table)
+in the PR that adds it.
 
 | Enum | Enumerator names |
 |---|---|
 | `Effect` | `read`, `mutation` |
 | `HttpMethod` | `get`, `post`, `put`, `patch`, `delete`, `head` |
-| `AuthScheme` | `none`, `basic`, `bearer_static`, `api_key_header` |
+| `AuthScheme` | `none`, `basic`, `bearer_static`, `api_key_header`, `oauth2_client_credentials` |
 | `BodyEncoding` | `json` |
 | `GuaranteeClass` | `receiver_dedup`, `none` |
 | `KeyCarrier` | `header`, `body_pointer` |
@@ -76,22 +77,26 @@ raises the version and gives it an implementation (and a contract row where the 
 | `RuleOutcome` | `delivered`, `rejected`, `auth_failed`, `throttled`, `ambiguous`, `effect_assumed` |
 | `ExtractionSource` | `json_pointer`, `response_header` |
 | `ThrottleSource` | `retry_after` |
+| `ResetForm` | `epoch_seconds`, `delta_seconds`, `http_date` |
+| `ThrottleScope` | `group`, `definition` |
 | `EncoderPosition` | `path_segment`, `query_value`, `header_value`, `json_value` |
 | `VariableType` | `string`, `integer`, `boolean` |
 | `DataClass` | `operational`, `personal` |
 | `EvidenceSource` | `vendor_documentation`, `recorded_test` |
 
-Since PR 1.1c-1 the renderer acts on `EncoderPosition` and `BodyEncoding` and checks the auth
-header name for `AuthScheme`, and the Retry-After reader acts on `ThrottleSource`. Since PR
-1.1c-2 the credential injector acts on `AuthScheme`, and the response evaluator acts on
+The renderer acts on `EncoderPosition` and `BodyEncoding` and checks the auth header name for
+`AuthScheme`, and the Retry-After reader acts on `ThrottleSource` and, for a declared budget, on
+`ResetForm`. The credential injector acts on `AuthScheme`, and the response evaluator acts on
 `RuleOutcome` and `ExtractionSource`.
 
 Registry version 2 (PR 1.1c-1) added three bounds (below) and widened what
 `kMaxRequestBodyBytes` bounds, from the serialised body template to the rendered body as well.
 Registry version 3 (PR 1.1c-2) added two bounds (below): the response body the evaluator parses
 and one extracted value. Registry version 4 (PR 1.2) added the pack bounds, `EvidenceSource`,
-more reserved headers and the stricter definition rules below. A change to the list of statuses
-that may be read as "the vendor did not act" (`kNoEffectStatuses`) raises the version too.
+more reserved headers and the stricter definition rules below. Registry version 5 includes the
+throttle declaration of a pack: `ResetForm`, `ThrottleScope` and two bounds (below). A change to
+the list of statuses that may be read as "the vendor did not act" (`kNoEffectStatuses`) raises the
+version too.
 
 Left out of the registry on purpose, because nothing in the first release calls them: a lookup
 or probe read role, an equality filter dialect, a response-cardinality check, and the two
@@ -146,7 +151,9 @@ fault is reported.
 - Body template: JSON; depth at most 32 (counted as for strict JSON) and at most 100,000 nodes
   (`kMaxJsonValues`; every value counts once); strings and keys are constants; no non-finite
   number; at most 256 KiB when serialised. A key beginning `$` is allowed only as a placeholder
-  object with exactly that one key. The walk keeps a lower bound of the serialised size and
+  object with exactly that one key: `{"$var":"<name>"}`, `{"$wire_key":true}` or `{"$request_id":true}`.
+  `$request_id` is a body leaf only and its value must be `true` (else `BadPlaceholder`); it needs no
+  variable and no guarantee class. The walk keeps a lower bound of the serialised size and
   stops as soon as it passes the bound; the exact size is then checked for the rest.
 - JSON pointer text must be well-formed UTF-8 without control bytes, NUL included
   (`BadPointer`).
@@ -161,7 +168,10 @@ fault is reported.
   (`kRetryAfterHorizonCap`). Added in registry version 3 (used by the evaluator, below): a
   response body of at most 1 MiB (`kMaxResponseBodyBytes`) and an extracted value of at most 1 KiB
   (`kMaxExtractedBytes`). Added in registry version 4: the pack bounds and the 16 parts of one
-  header value ([`outbound-pack-format.md`](outbound-pack-format.md)).
+  header value ([`outbound-pack-format.md`](outbound-pack-format.md)). Registry version 5 holds, for
+  the budget reader (below): a throttle header name of at most 64 bytes
+  (`kMaxThrottleHeaderNameBytes`) and a declared limit or remaining count held at 1,000,000,000
+  (`kMaxBudgetCount`).
 - Reserved headers (any letter case, plus every name starting `Proxy-` or `X-Forwarded-`):
   Host, Content-Length, Transfer-Encoding, Connection, Expect, Accept-Encoding, Authorization,
   Cookie, Content-Type, TE, Upgrade, Keep-Alive, Trailer, X-HTTP-Method-Override,
@@ -250,7 +260,8 @@ it is total on one that was never validated, and a definition it cannot render a
   and the `Proxy-` and `X-Forwarded-` prefixes), else `BadDefinition`.
 - Body: present exactly when the definition has a body template; `{"$var":"<name>"}` is a JSON
   string, number or boolean by the variable's type, `{"$wire_key":true}` is the wire key as a
-  string, every other part is copied, except that a number is written in the canonical form of the
+  string, `{"$request_id":true}` is the Yuzu request id as a string (a body leaf only; the id must
+  pass the wire-key check, else `BadServerValue`), every other part is copied, except that a number is written in the canonical form of the
   JSON library (`1.10` becomes `1.1`, `1e2` becomes `100.0`). Keys are sorted and the text is
   compact, so equal input gives equal bytes. A body that is one placeholder is allowed. The
   256 KiB bound is on the RENDERED bytes, escapes counted: the writer keeps a running size and
@@ -260,7 +271,10 @@ it is total on one that was never validated, and a definition it cannot render a
   writes it. With the `header` carrier the renderer adds `<header>: <key>` after the definition's
   headers, once. A wire key where the validator would refuse one (a path segment of a
   header-carrier definition, a header or query value, `$wire_key` outside a body carrier) gives
-  `BadDefinition`.
+  `BadDefinition`. The request id is the server's own identifier of the request, given to the
+  renderer with the wire key; it is written only where a definition has `{"$request_id":true}`, and
+  an id that is not 1 to 64 bytes of `A-Za-z0-9-_` gives `BadServerValue`. The request id is not
+  part of the digest bytes (below).
 - Auth check: `None`, `Basic` and `BearerStatic` take no header name here (`BadAuthHeader` if one
   is given). `ApiKeyHeader` takes a name of letters, digits and `-` that is not reserved, or
   `X-Api-Key` (`connection_header_allowed`; otherwise `BadAuthHeader`) and is
@@ -269,7 +283,7 @@ it is total on one that was never validated, and a definition it cannot render a
   no secret.
 - Digest bytes: `canonical_variable_bytes` runs the value checks, then for each variable in name
   order writes `u32be(len) name`, `u32be(len) type-name` (`string`, `integer` or `boolean`) and
-  `u32be(len) value`. The wire key, the auth, the definition id and the registry version are not
+  `u32be(len) value`. The wire key, the request id, the auth, the definition id and the registry version are not
   in it.
 - Which fault wins: the phases run in this order and the first failure is returned: variables
   (declared ones in declaration order, then undeclared names in name order), wire key, auth,
@@ -281,6 +295,11 @@ it is total on one that was never validated, and a definition it cannot render a
 Owner: `server/core/src/outbound_retry_after.{hpp,cpp}` (`parse_retry_after`, `read_throttle`,
 `retry_horizon`). It reports facts about one response: it never retries, waits or gives up, and
 `now` is passed in, never read.
+
+The sender (`outbound_sender.cpp`, `docs/outbound-sender.md`) is its caller: it reads the stated delay
+from every response and turns it into a wait (a floor under the backoff), a hold on the quota group, or an
+end of the request with the reason `throttle_beyond_horizon`. At or past the request's expiry the
+reader states a horizon of 0, so the sender checks the expiry itself.
 
 - One header value, SP and HTAB trimmed at both ends; empty, or over 128 bytes after the trim, is
   unreadable. Several values ("120, 130") are unreadable. A date holds a comma of its own, so a
@@ -306,6 +325,29 @@ Owner: `server/core/src/outbound_retry_after.{hpp,cpp}` (`parse_retry_after`, `r
   returns the readable one with the largest delay; none readable is no result. The evaluator
   (below) reads it from the headers of every response and never lets it change the outcome.
 
+### Budget headers
+
+`read_budget` reads the response headers a pack declares as its budget (`throttle`,
+[`outbound-pack-format.md`](outbound-pack-format.md)): a limit, a remaining count and a reset. Like
+the rest of this file it reports facts and never decides; the quota engine
+([`outbound-quota-groups.md`](outbound-quota-groups.md)) acts on them.
+
+- A declared name is found ignoring letter case. A name sent more than once makes that field
+  unreadable: the reader never chooses between two values. SP and HTAB are trimmed at both ends; a
+  value that is empty, over 128 bytes after the trim, or not of the declared form is unreadable.
+  An unreadable field is left out of the reading, and the reading is empty when no declared field
+  is readable.
+- Limit and remaining: ASCII digits, leading zeros allowed, held at 1,000,000,000.
+- Reset, by `ResetForm`: `delta_seconds` is digits, the seconds from now; `epoch_seconds` is digits,
+  a Unix time, and the seconds from now are that time less `now` cut toward negative infinity to
+  whole seconds (0 when not positive); `http_date` is one of the three date forms of Retry-After,
+  read by the same code, so a date reads the same in both places. Every form is held at 366 days, as
+  Retry-After is, so a reset further away than the horizon reads as further than it. The sender then
+  ends the request exactly as it does for a Retry-After of that time; the quota engine holds a window
+  at 72 hours.
+- A reset is read against the server's clock, so a vendor clock a few seconds off moves the end of
+  a window by that much.
+
 ## Response evaluation
 
 Owner: `server/core/src/outbound_outcome_rules.{hpp,cpp}` (`evaluate_response`, `to_contract`).
@@ -319,6 +361,9 @@ The steps, in order:
 
 0. Retry-After is read from the headers of every response (see Retry-After). It is a fact beside
    the outcome and never changes it.
+   The sender reads `Extracted::reference` of a delivered response and stores it as the request's
+   `external_ref` (at most 256 bytes; a longer one is not stored), and acts on the outcome as the
+   table in `docs/outbound-sender.md` says.
 1. The rules, in order. A rule is considered when its status range holds the status (both ends
    included). A rule with no pointer matches. A rule with a pointer needs the body as strict JSON
    (`parse_strict`, at most 1 MiB), read at most once; the rules read it only when such a rule is
@@ -361,6 +406,11 @@ The steps, in order:
    (`kNoEffectStatuses` and `is_ambiguous_only_status` in `outbound_request_definition.hpp`): a 1xx,
    4xx or 5xx status that is not on the no-effect list is never read as "it did not happen".
 4. Extraction (below), only when the outcome is `delivered` and the definition is a mutation.
+
+`by_rule` is what the sender reads on a `401` for an OAuth connection: a `401` that a rule decided
+as `auth_failed` can end in an early retry with a new token, and one the status table decided keeps
+the 15-minute hold ([outbound sender](outbound-sender.md#a-rejected-token)). The evaluator itself
+does the same for both.
 
 A rule may map a status range to `ambiguous` on a mutation, which overrides the status default. A
 rule that yields `ambiguous` has `by_rule` set. What happens after an `ambiguous` (waiting for an
@@ -439,7 +489,7 @@ the only 1.1 code that includes the transport header (`outbound_transport.hpp`).
 Owner: `server/core/src/outbound_credential_injection.hpp` (header only). The renderer holds no
 secret; this is the one place a credential is put into a request.
 
-- The header is `Authorization` for `basic` and `bearer_static`, and the connection's header name
+- The header is `Authorization` for `basic`, `bearer_static` and `oauth2_client_credentials`, and the connection's header name
   for `api_key_header`, which must pass `connection_header_allowed`: a request header name
   (letters, digits and `-`) that is not reserved, or `X-Api-Key` (`BadHeaderName`). `none` adds nothing. A header of that name already on the request,
   in any letter case, is `HeaderPresent`; an existing header is never edited.
@@ -447,7 +497,9 @@ secret; this is the one place a credential is put into a request.
   empty and may hold any byte but `:` (`BasicUserColon`); the secret must not be empty
   (`BadCredentialBytes`). `bearer_static`: `Bearer ` and the secret. `api_key_header`: the secret.
   For the last two the secret must be non-empty with every byte in 0x21 to 0x7E
-  (`BadCredentialBytes`). A header value over 4096 bytes (`kMaxHeaderValueBytes`) is
+  (`BadCredentialBytes`). `oauth2_client_credentials`: `Bearer ` and the access token the token source
+  fetched, exactly as `bearer_static` does, with an empty user; the token is 1 to 4089 bytes of
+  0x21 to 0x7E, which the token parser checks as well. A header value over 4096 bytes (`kMaxHeaderValueBytes`) is
   `BadCredentialBytes` too; the connection rules refuse such a credential when it is written.
 - All or nothing: a fault leaves the request unchanged. A fault is a one-byte code and carries no
   credential byte. The two strings made from the credential (the `user:secret` text for `basic`,
@@ -462,7 +514,10 @@ secret; this is the one place a credential is put into a request.
 - The function does not look at the URL: a credential is attached to an `http` request as readily
   as to an `https` one. A connection has no scheme field and is `https` by rule
   (`docs/outbound-connections.md`); a sender must build its URL that way, and nothing enforces
-  that yet, since there is no sender.
+  that: the sender builds every URL `https` (`outbound_sender.cpp`). The sender is reached only
+  through the submit surface: data leaves only when an account holding `OutboundConnection:Write` creates a connection that
+  allows a definition from a loaded pack and a local account holding `OutboundRequest:Execute`
+  (an Administrator by default) submits a request for it.
 
 ## Known limits
 
@@ -493,7 +548,15 @@ secret; this is the one place a credential is put into a request.
   the request body.
 - The evaluator reports facts. It does not retry, wait, probe or give up, and it does not check a
   request's expiry itself.
-- No retention rule and no queue cap exist in this code.
+- The evaluator and the renderer hold no retention rule and no queue cap. The request store keeps
+  both ([outbound requests](outbound-requests.md#retention)).
+- The evaluator and the renderer hold no ordering rule either. A request that carries an ordering key is
+  sent only after every earlier request of its key (same connection, same submitter) has ended, and the
+  claim in the request store decides that ([outbound sender](outbound-sender.md#ordering-within-a-key)).
+  An answer the evaluator reads as ambiguous moves the request to `needs_resolution`,
+  which holds its key until an operator resolves it. The key orders when Yuzu starts sends. It does not
+  promise the vendor receives or finishes the calls in that order while an earlier attempt may still be
+  in flight.
 
 ## Neutrality floor
 

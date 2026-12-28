@@ -20,6 +20,7 @@
 #include "pg/pg_raii.hpp"
 #include "test_execution_tracker_pg_helper.hpp"
 #include "source_scan.hpp" // #3834: wiring pin for the server.cpp seed call
+#include "test_principal_lock_gate.hpp" // yuzu::test::SqlFault, TargetReadTimeoutFault
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -3065,6 +3066,142 @@ TEST_CASE("ExecutionTracker: reconcile_stale_concurrency_claims caps the number 
         REQUIRE(claimed.size() == 1);
     }
     CHECK(tracker.reconcile_stale_concurrency_claims(now) == 10);
+}
+
+namespace {
+
+// One claim row, read on a fresh lease: whether it is still open, and its two timestamps.
+struct ClaimState {
+    bool open{false};
+    std::string released_at;
+    std::string expires_at;
+};
+
+ClaimState read_claim(pg::PgPool& pool, const std::string& agent_id) {
+    auto lease = pool.acquire();
+    REQUIRE(lease);
+    pg::PgResult r = pg::exec_params(
+        lease.get(),
+        "SELECT released_at IS NULL, coalesce(released_at::text, ''), expires_at::text "
+        "FROM execution_tracker.concurrency_claims WHERE agent_id = $1",
+        std::vector<std::string>{agent_id});
+    REQUIRE(r.status() == PGRES_TUPLES_OK);
+    REQUIRE(PQntuples(r.get()) == 1);
+    return {std::string(PQgetvalue(r.get(), 0, 0)) == "t", PQgetvalue(r.get(), 0, 1),
+            PQgetvalue(r.get(), 0, 2)};
+}
+
+// Runs `tracker.reconcile_stale_concurrency_claims(now)` while another connection holds an open
+// transaction that has already run `writer_sql`, uncommitted, against a claim. The pass still sees
+// the last committed version of that claim and selects it, and its UPDATE then waits on the
+// writer's row lock. Once the pass is seen waiting, the writer commits and the pass finishes.
+// Returns the pass's release count.
+int reconcile_blocked_by(ExecutionTracker& tracker, pg::PgPool& writer_pool,
+                         const std::string& writer_sql, int64_t now) {
+    auto writer = writer_pool.acquire();
+    REQUIRE(writer);
+    REQUIRE(pg::exec_params(writer.get(), "BEGIN", std::vector<std::string>{}).status() ==
+            PGRES_COMMAND_OK);
+    REQUIRE(
+        pg::exec_params(writer.get(), writer_sql.c_str(), std::vector<std::string>{}).status() ==
+        PGRES_COMMAND_OK);
+
+    int released = -1;
+    std::thread reconciler([&] { released = tracker.reconcile_stale_concurrency_claims(now); });
+    // A failed REQUIRE below throws while the reconciler is joinable (and blocked on the writer's
+    // row lock): destroying a joinable std::thread calls std::terminate. Release the lock and join
+    // on every exit path instead.
+    yuzu::test::ScopeExit reconciler_cleanup{[&] {
+        if (reconciler.joinable()) {
+            (void)pg::exec_params(writer.get(), "ROLLBACK", std::vector<std::string>{});
+            reconciler.join();
+        }
+    }};
+
+    bool blocked = false;
+    for (int i = 0; i < 200 && !blocked; ++i) {
+        auto lease = writer_pool.acquire();
+        REQUIRE(lease);
+        auto r = pg::exec_params(lease.get(),
+                                 "SELECT count(*) FROM pg_stat_activity "
+                                 "WHERE wait_event_type = 'Lock' AND datname = current_database()",
+                                 std::vector<std::string>{});
+        REQUIRE(r.status() == PGRES_TUPLES_OK);
+        blocked = std::string(PQgetvalue(r.get(), 0, 0)) != "0";
+        if (!blocked)
+            std::this_thread::sleep_for(std::chrono::milliseconds(25));
+    }
+    REQUIRE(blocked);
+    REQUIRE(pg::exec_params(writer.get(), "COMMIT", std::vector<std::string>{}).status() ==
+            PGRES_COMMAND_OK);
+    reconciler.join();
+    return released;
+}
+
+} // namespace
+
+TEST_CASE("ExecutionTracker: reconcile_stale_concurrency_claims leaves a claim that was renewed or "
+          "released while the pass waited for its row lock",
+          "[pg][execution_tracker][concurrency]") {
+    yuzu::test::ExecutionTrackerPg tracker_bundle;
+    pg::PgPool& writer_pool = tracker_bundle.pool();
+
+    // The tracker under test uses its own pool whose connections refuse hash and merge joins. On
+    // PostgreSQL 16.10 the lost update shows when the plan is a nested loop with a Tid Scan,
+    // so the setting selects that plan. On PostgreSQL 18.4 these cases pass with or without the
+    // repeated condition in the statement; the source check in test_sweep_recheck_lexical.py is
+    // what pins the repeat. The test database's DSN is always keyword form, so the option is
+    // appended as a keyword (the same way test_pg_pool.cpp and test_outbound_connection_store.cpp
+    // do).
+    pg::PgPool plan_pool{{.conninfo = tracker_bundle.dsn() +
+                                      " options='-c enable_hashjoin=off -c enable_mergejoin=off'",
+                          .size = 2}};
+    REQUIRE(plan_pool.valid());
+    ExecutionTracker tracker{plan_pool};
+    REQUIRE(tracker.is_open());
+
+    const int64_t now = 2000000000;
+    REQUIRE(tracker.reconcile_stale_concurrency_claims(now) == 0); // prime the anchor
+    // Two claims past their expiry: the target the writer changes, and a control the pass must
+    // still release (so the pass has work and the count is not trivially zero).
+    REQUIRE(tracker
+                .claim_concurrency_slots("def-recheck-target", "exec-t", "cmd-recheck-t",
+                                         {"agent-target"}, now - 100)
+                .size() == 1);
+    REQUIRE(tracker
+                .claim_concurrency_slots("def-recheck-control", "exec-c", "cmd-recheck-c",
+                                         {"agent-control"}, now - 100)
+                .size() == 1);
+
+    SECTION("the claim is renewed: it stays open") {
+        const int released = reconcile_blocked_by(
+            tracker, writer_pool,
+            "UPDATE execution_tracker.concurrency_claims SET expires_at = 2000001000 "
+            "WHERE agent_id = 'agent-target'",
+            now);
+        CHECK(released == 1);
+        const ClaimState target = read_claim(writer_pool, "agent-target");
+        CHECK(target.open);
+        CHECK(target.expires_at == "2000001000");
+        const ClaimState control = read_claim(writer_pool, "agent-control");
+        CHECK_FALSE(control.open);
+        CHECK(control.released_at == std::to_string(now));
+    }
+
+    SECTION("the claim is released normally: it keeps the writer's release time") {
+        const int released = reconcile_blocked_by(
+            tracker, writer_pool,
+            "UPDATE execution_tracker.concurrency_claims SET released_at = 1999999950 "
+            "WHERE agent_id = 'agent-target'",
+            now);
+        CHECK(released == 1);
+        const ClaimState target = read_claim(writer_pool, "agent-target");
+        CHECK_FALSE(target.open);
+        CHECK(target.released_at == "1999999950");
+        const ClaimState control = read_claim(writer_pool, "agent-control");
+        CHECK_FALSE(control.open);
+        CHECK(control.released_at == std::to_string(now));
+    }
 }
 
 // ── HA WS-2a: durable event outbox (ADR-2002 §5) ─────────────────────────────
@@ -8201,6 +8338,54 @@ TEST_CASE("ExecutionTracker targets: the page carries the run's own record of it
     REQUIRE(page.has_value());
     CHECK(page->population == "connected_only");
     CHECK(page->targets_incomplete);
+}
+
+TEST_CASE("ExecutionTracker targets: SQLSTATE 57014 names the statement time limit, every other "
+          "state a fault worth retrying",
+          "[execution_tracker][targets]") {
+    static_assert(execution_target_read_fault("57014") ==
+                  ExecutionTargetReadFault::kStatementTimeout);
+    static_assert(execution_target_read_fault("") == ExecutionTargetReadFault::kUnavailable);
+    static_assert(execution_target_read_fault("42P01") == ExecutionTargetReadFault::kUnavailable);
+    static_assert(execution_target_read_fault("08006") == ExecutionTargetReadFault::kUnavailable);
+    static_assert(execution_target_read_fault("55P03") == ExecutionTargetReadFault::kUnavailable);
+    SUCCEED();
+}
+
+TEST_CASE("ExecutionTracker targets: a read that raises 57014 says so, and a missing table is "
+          "unavailable",
+          "[pg][execution_tracker][targets]") {
+    yuzu::test::ExecutionTrackerPg bundle;
+    auto& t = *bundle;
+    const auto id = run_with_targets(t, {{"a", TargetDisposition::Offline}});
+    const std::vector<ExecutionScope> scopes{std::nullopt,
+                                             ExecutionScope{ExecutionListScope{"", {"a"}}}};
+
+    SECTION("the statement time limit, for an unconfined and a confined read") {
+        yuzu::test::TargetReadTimeoutFault fault(bundle.pool());
+        fault.arm();
+        for (const auto& scope : scopes) {
+            const auto page = t.get_targets_checked(id, {}, scope);
+            REQUIRE_FALSE(page.has_value());
+            CHECK(page.error() == ExecutionTargetReadFault::kStatementTimeout);
+        }
+        // The undo leaves the schema as it found it.
+        fault.repair();
+        const auto after = t.get_targets_checked(id, {}, std::nullopt);
+        REQUIRE(after.has_value());
+        CHECK(ids_of(*after) == std::vector<std::string>{"a"});
+    }
+    SECTION("the table moved aside is a fault worth retrying") {
+        yuzu::test::SqlFault gone(
+            bundle.pool(), "ALTER TABLE execution_tracker.execution_target RENAME TO target_hidden",
+            "ALTER TABLE execution_tracker.target_hidden RENAME TO execution_target");
+        gone.arm();
+        for (const auto& scope : scopes) {
+            const auto page = t.get_targets_checked(id, {}, scope);
+            REQUIRE_FALSE(page.has_value());
+            CHECK(page.error() == ExecutionTargetReadFault::kUnavailable);
+        }
+    }
 }
 
 TEST_CASE("ExecutionTracker targets: the filter vocabularies are the stored tokens",

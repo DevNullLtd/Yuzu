@@ -467,7 +467,7 @@ Step 3 is the one people skip. It is the only cheap check that distinguishes
 "restored correctly" from "restored, and every MFA user will be locked out the
 moment they try to log in".
 
-**Enrolled accounts at generation 0 (#6079).** An enrolled account whose factor generation is not positive (`SELECT username FROM auth.users WHERE mfa_enrolled_at IS NOT NULL AND mfa_factor_gen <= 0;`) is refused `503` (audit `reason=mfa_proof_unavailable`) on the 43 step-up routes and on the 3 JIT-elevation routes (they probe the same factor state) until `yuzu-server --mfa-reset <user>` clears its factor (under `--mfa-enforcement=required`, or `admin-only` for an administrator, the user enrols again at next sign-in). The 43 are the 41 ordinary rows, approve and reject among them, and the 2 factor-credential routes (Settings recovery-code regeneration, `POST /api/settings/mfa/recovery-codes`, and MFA disable, `POST /api/settings/mfa/disable`). The 41 ordinary routes refuse only while `--mfa-step-up-window-secs` is above 0 (at 0 they pass without reading the store); approve and reject, the 2 factor-credential routes and the elevation routes refuse regardless. The command needs a host shell, the Postgres DSN and the keys directory, so an affected user cannot recover on their own. An administrator API token is no substitute for the reset: such a token is refused `403` on the two factor-credential routes, cannot approve or reject, and a generation-0 administrator cannot mint one while the window is above 0 (creating a token is itself an ordinary step-up row).
+**Enrolled accounts at generation 0 (#6079).** An enrolled account whose factor generation is not positive (`SELECT username FROM auth.users WHERE mfa_enrolled_at IS NOT NULL AND mfa_factor_gen <= 0;`) is refused `503` (audit `reason=mfa_proof_unavailable`) on the 54 step-up routes and on the 3 JIT-elevation routes (they probe the same factor state) until `yuzu-server --mfa-reset <user>` clears its factor (under `--mfa-enforcement=required`, or `admin-only` for an administrator, the user enrols again at next sign-in). The 54 are the 52 ordinary rows, approve and reject among them, and the 2 factor-credential routes (Settings recovery-code regeneration, `POST /api/settings/mfa/recovery-codes`, and MFA disable, `POST /api/settings/mfa/disable`). The 52 ordinary routes refuse only while `--mfa-step-up-window-secs` is above 0 (at 0 they pass without reading the store); approve and reject, the 2 factor-credential routes and the elevation routes refuse regardless. The command needs a host shell, the Postgres DSN and the keys directory, so an affected user cannot recover on their own. An administrator API token is no substitute for the reset: such a token is refused `403` on the two factor-credential routes, cannot approve or reject, and a generation-0 administrator cannot mint one while the window is above 0 (creating a token is itself an ordinary step-up row).
 
 ## Sessions are durable
 
@@ -563,10 +563,20 @@ endpoints.
 
 ## Account lockout recovery
 
-An operator is locked out by failed-login lockout
-(`--auth-lockout-threshold`, default 5 within `--auth-lockout-window-secs`,
-default 900). The window auto-expires, so the first question is whether you
-need to act at all — waiting it out is the zero-risk path.
+An operator is locked out by failed-login lockout. There are two locks: one
+address locked out of one account (`auth.login_source_attempts`,
+`--auth-lockout-threshold`, default 5) and an account refusing the addresses it
+does not recognise (`auth.users`, `--auth-lockout-account-threshold`, default
+100), each for `--auth-lockout-window-secs` (default 900). The window
+auto-expires, so the first question is whether you need to act at all: waiting it
+out is the zero-risk path.
+
+**Under a continuing attack, waiting may not help**: the lock can be armed again each window.
+
+1. Do not reset the password just to clear a lock. A reset forgets every recognised address.
+2. Block the attacking addresses at the edge. Find them in `source=` of the `auth.lockout.applied` rows.
+3. Unlock, and have the user sign in at once. That makes their address recognised, and an unlock keeps the addresses already recognised.
+4. Under `--auth-mode=sso-only`, the break-glass account takes no lockout (see "After the break-glass login" below).
 
 **Preferred — admin API** (audited, no database access needed):
 
@@ -579,55 +589,56 @@ Requires `UserManagement:Write` (plus MFA step-up when the caller is enrolled).
 Self-target is allowed.
 
 **Fallback — direct SQL**, when every admin is locked out and no valid token
-exists. This writes no audit row; record it in your change-management system, as described under
-[Fallback: direct SQL](#fallback-direct-sql):
+exists (see [Fallback: direct SQL](#fallback-direct-sql)):
 
 ```bash
 # Inspect first.
 psql "$YUZU_POSTGRES_DSN" -c \
-  "SELECT username, failed_login_count, locked_until, mfa_failed_count, mfa_locked_until FROM auth.users WHERE username = 'alice';"
-
-# Clear one account.
+  "SELECT username, failed_login_count, failed_login_window_started_at, last_failed_login_at, locked_until, mfa_failed_count, mfa_locked_until FROM auth.users WHERE username = 'alice';"
 psql "$YUZU_POSTGRES_DSN" -c \
-  "UPDATE auth.users SET failed_login_count = 0, last_failed_login_at = NULL, locked_until = NULL,
-   mfa_failed_count = 0, mfa_locked_until = NULL, mfa_last_attempt_at = NULL WHERE username = 'alice';"
+  "SELECT username, failed_login_count, last_failed_login_at, locked_until FROM auth.users WHERE locked_until > now();"
+psql "$YUZU_POSTGRES_DSN" -c \
+  "SELECT s.source, s.failed_count, s.locked_until, s.known_at FROM auth.login_source_attempts s
+   JOIN auth.users u ON u.id = s.user_id WHERE u.username = 'alice' ORDER BY s.source;"
+
+# Clear one account. The users UPDATE comes first: it takes the row lock every
+# write to the address rows is made under.
+psql "$YUZU_POSTGRES_DSN" <<'SQL'
+BEGIN;
+UPDATE auth.users SET failed_login_count = 0, last_failed_login_at = NULL, locked_until = NULL,
+  mfa_failed_count = 0, mfa_locked_until = NULL, mfa_last_attempt_at = NULL WHERE username = 'alice';
+UPDATE auth.login_source_attempts SET failed_count = 0, locked_until = NULL
+  WHERE user_id = (SELECT id FROM auth.users WHERE username = 'alice');
+COMMIT;
+SQL
 ```
+
+Neither statement writes an audit row; record the change in your change-management system.
 
 Mass-unlock is a threshold-misconfiguration remedy only (e.g. someone deployed
 `--auth-lockout-threshold=1`). Fix the flag in the same maintenance window, or
 you will be back:
 
 ```bash
-psql "$YUZU_POSTGRES_DSN" -c \
-  "UPDATE auth.users SET failed_login_count = 0, last_failed_login_at = NULL, locked_until = NULL,
-   mfa_failed_count = 0, mfa_locked_until = NULL, mfa_last_attempt_at = NULL;"
+psql "$YUZU_POSTGRES_DSN" <<'SQL'
+BEGIN;
+UPDATE auth.users SET failed_login_count = 0, last_failed_login_at = NULL, locked_until = NULL,
+  mfa_failed_count = 0, mfa_locked_until = NULL, mfa_last_attempt_at = NULL;
+UPDATE auth.login_source_attempts SET failed_count = 0, locked_until = NULL;
+COMMIT;
+SQL
 ```
 
-**Bulk unlock after an auth-store blip.** Before #5342 a login whose account
-row could not be read was answered as a wrong password and counted a lockout
-strike, so a Postgres blip during busy sign-in traffic could lock many
-legitimate accounts at once. A server on this release answers those logins
-`503` with no strike, but a wave of `auth.lockout.applied` audit rows clustered
-around a store outage can still happen (a server not yet upgraded, or
-automation retrying a stale password through the outage). Unlock only the
-accounts whose last failure falls inside the outage window, after confirming
-from the audit log that the window is right:
+To see which accounts have address locks:
 
 ```bash
-# Inspect: accounts locked by a failure inside the window (UTC).
 psql "$YUZU_POSTGRES_DSN" -c \
-  "SELECT username, failed_login_count, last_failed_login_at, locked_until FROM auth.users
-   WHERE locked_until > now()
-     AND last_failed_login_at BETWEEN '2026-10-04 09:00:00+00' AND '2026-10-04 09:20:00+00';"
-
-# Clear exactly those.
-psql "$YUZU_POSTGRES_DSN" -c \
-  "UPDATE auth.users SET failed_login_count = 0, last_failed_login_at = NULL, locked_until = NULL
-   WHERE locked_until > now()
-     AND last_failed_login_at BETWEEN '2026-10-04 09:00:00+00' AND '2026-10-04 09:20:00+00';"
+  "SELECT u.username, s.source, s.failed_count, s.last_attempt_at, s.locked_until
+   FROM auth.login_source_attempts s JOIN auth.users u ON u.id = s.user_id
+   WHERE s.locked_until > now() ORDER BY u.username, s.source;"
 ```
 
-Like the single-account fallback, this writes no audit row; record it. The
+The
 locks expire on their own after `--auth-lockout-window-secs`, so waiting is
 still the zero-risk choice.
 
@@ -642,7 +653,7 @@ until `--auth-lockout-window-secs` passes (audit: `auth.mfa.lockout.applied`, th
 1. **Wait the window** (default 900 s): zero risk.
 2. **Another administrator**, or an admin API/MCP token **minted beforehand** (you cannot mint one
    while locked out): `POST /api/v1/users/{name}/unlock` or the MCP `unlock_account` tool (clears the
-   password lock and the MFA lock in one statement).
+   password locks (account and every address) and the MFA lock in one transaction).
 3. **Host CLI**: `yuzu-server --break-glass-arm` resets the lock, but ONLY for the configured
    break-glass user; `yuzu-server --mfa-reset <user>` removes the factor (and the lock) and the user
    re-enrols.
@@ -660,9 +671,13 @@ use `--mfa-reset <user>` and re-enrol, or wait out the window. A self-service pa
 not be reserved in the auth store, so the code was deliberately NOT checked (fail closed). Treat it
 as an auth-store outage (see the store sections above), not a wrong code.
 
-**`429` with `Retry-After: 2` at `/login`, `/login/mfa` or the password-change proof.** A concurrency limit refused the request before any password was checked or counted. Read `reason` on `yuzu_auth_pbkdf2_budget_rejected_total{route,class,reason}`: `per_source` / `per_principal` / `class_full` / `global_full` (a hashing lane is full), `stripe_busy` (waited 150 ms for the per-username stripe), or `stripe_cap` (the per-stripe limit of 2 waiters, or the global waiter ceiling, was reached). A sustained rate from many addresses is login load, not a store fault; behind a proxy, raise `--auth-pbkdf2-per-source-cap`. The stripe is per server process (N replicas: about threshold + (N - 1) guesses per window; tracked as #8215).
+**`429` with `Retry-After: 2` at `/login`, `/login/mfa` or the password-change proof.** A concurrency limit refused the request before any password was checked or counted. Read `reason` on `yuzu_auth_pbkdf2_budget_rejected_total{route,class,reason}`: `per_source` / `per_principal` / `class_full` / `global_full` (a hashing lane is full). A sustained rate from many addresses is login load, not a store fault; behind a proxy, declare it (`--auth-trusted-proxy-cidr` with `--auth-trusted-proxy-count`) so each client is keyed separately, or raise `--auth-pbkdf2-per-source-cap`. The lanes are per server process; the password lockout itself is database-atomic and holds across replicas.
 
-**Pinned worker pool with no `429`s.** If `/metrics`, `/livez` or `/readyz` time out while the process is alive and no `yuzu_auth_pbkdf2_budget_rejected_total` series moves, the HTTP worker pool may be saturated by requests the budget does not count (requests waiting on a stripe or a database connection, or a stalled store). Check: (1) the rate of `yuzu_http_requests_total{status="401",principal_class="none"}` against baseline, (2) `yuzu_auth_login_stripe_waiters` (an instantaneous 15 s sample: zero does not rule it out), (3) login failure audit rows per second by source, (4) Postgres pool lease waits; the pool size is `yuzu_http_worker_pool_size` and there is no worker-busy gauge yet. Mitigate at the edge with per-source or /64 rate limits and request-body limits.
+**`429` for new clients while `yuzu_rate_limiter_overflow_total` rises (#8307).** The login or API per-address limiter is at its key cap (1,048,576) and NEW keys are sharing one overflow bucket. (1) Read `rate(yuzu_rate_limiter_overflow_total[5m])` by `limiter`. (2) Compare with `yuzu_auth_client_key_degraded_total{reason}`: `no_claim` or `bad_claim` rising together with the overflow means a proxy or count misconfiguration (the proxy is not appending, or `--auth-trusted-proxy-count` is wrong, so clients choose their own key); a flat degraded counter means a real many-address attack. (3) Check that `--auth-trusted-proxy-cidr` and `--auth-trusted-proxy-count` match the real proxies (the boot log line `Login client key: ...` shows what is configured). (4) Mitigate at the edge (per-/48 or per-ASN limits, a WAF). Legitimate NEW users may be refused while it lasts; clients whose key was active in the last 60 seconds are unaffected. During a flood of about 1,048,576 keys or more, new clients are denied almost entirely (per replica). Reserved sources (`--auth-reserved-source-cidr`, loopback by default) have their own limiter instances: sign in from one (see [Break-glass arm](#break-glass-arm-idp-outage-under---auth-modesso-only)). `limiter="login_reserved"` or `"api_reserved"` rising means more than 65,536 client keys inside the reserved list were tracked at once: check for a local process on the server host using many loopback addresses, or narrow `--auth-reserved-source-cidr`. Sweep timing, measured (2^20 keys, 4 request threads, one full pass): the sweep sleeps 150 microseconds between batches, and the measured worst request wait is 1-4 ms. The overflow clears by itself once the flood stops and the 15 s sweep has purged the idle keys. If the counter does not move but the symptom persists, look for `rate limiter sweep failed` in the server log.
+
+**`503` with `Retry-After: 2` at `/login` or the password-change proof, with `yuzu_auth_secret_unavailable_total{route="login"}` rising.** The attempt could not be reserved in the auth store, so the password was not checked, even a correct one: this is fail closed, and it is the same series as every other store-driven `503` on the route. Login needs a WRITABLE primary: a read-only replica or a failover window answers `503` to every local-password login (break-glass takes no reservation but still reads the account, so it can answer `503` when the pool is saturated). Read the reason on `yuzu_auth_read_degrade_total{route,reason}`: `pool_acquire_timeout` (no connection: pool saturated, or the pool's connect back-off is open; an unknown-name flood can saturate the shared pool), `row_lock_timeout` (one account's row was held for more than 150 ms: a stuck or idle-in-transaction session holding a lock on that user, so that user's logins `503` until the holder ends; no `idle_in_transaction_session_timeout` is set on the auth pool, so clear the holder with `pg_terminate_backend`; find it with `SELECT pid, usename, state, now() - xact_start AS held, pg_blocking_pids(pid) AS blocked_by, left(query, 80) FROM pg_stat_activity WHERE cardinality(pg_blocking_pids(pid)) > 0 OR pid IN (SELECT unnest(pg_blocking_pids(pid)) FROM pg_stat_activity) ORDER BY xact_start`), `query_error` (the write itself failed: read-only, permissions, a trigger), and `lockout_refund_failed` (not a refusal: a refund after a correct password failed and the attempt stayed counted). **Reconcile locks against their audit evidence** (a lock can exist with no `auth.lockout.applied` row after a crash between the arming reservation and the write, an exception unwind whose refund failed, or a failed audit write): list account locks with `SELECT username, locked_until FROM auth.users WHERE locked_until > now()` and address locks with `SELECT u.username, s.source, s.locked_until FROM auth.login_source_attempts s JOIN auth.users u ON u.id = s.user_id WHERE s.locked_until > now()`, and compare both with the applied rows in the audit log for the same window (match `scope` and `source` in the detail); a lock with no row is that residual, and an operator unlock clears it. Fix the store (see the sections above); logins resume by themselves. While the store was failing, a refund that could not be written leaves a correct-password attempt counted: after a brownout an account can be locked with no wrong password sent. Clear it with an operator unlock (`POST /api/v1/users/{name}/unlock`) or wait out `--auth-lockout-window-secs`.
+
+**Pinned worker pool with no `429`s.** If `/metrics`, `/livez` or `/readyz` time out while the process is alive and no `yuzu_auth_pbkdf2_budget_rejected_total` series moves, the HTTP worker pool may be saturated by requests the budget does not count (requests waiting on a database connection, or a stalled store). Check: (1) the rate of `yuzu_http_requests_total{status="401",principal_class="none"}` against baseline, (2) `yuzu_auth_pbkdf2_budget_in_flight_peak` against `yuzu_auth_pbkdf2_budget_capacity`, (3) login failure audit rows per second by source, (4) Postgres pool lease waits; the pool size is `yuzu_http_worker_pool_size` and there is no worker-busy gauge yet. Mitigate at the edge with per-source or /64 rate limits and request-body limits.
 
 **An auth migration (v3, v4 or v5) did not apply** ("Migration lock timeout" above): the
 migration's DDL uses a 3 s `lock_timeout` and the next boot retries it. Until it applies the auth store does not open and the server refuses to start (fail closed).
@@ -720,7 +735,8 @@ admin forgot their password). This writes no audit row and revokes no
 sessions; record it in your change-management system, as described under
 [Fallback: direct SQL](#fallback-direct-sql). Like the in-product
 reset, it discards an unfinished (never-enrolled) TOTP enrolment so nobody can
-complete it under the old password; an enrolled second factor is kept. Generate
+complete it under the old password; an enrolled second factor is kept. It also
+deletes the account's address rows (address locks and recognised addresses). Generate
 the hash the way the server does (PBKDF2-HMAC-SHA256, 100 000 iterations, 32-byte key,
 16-byte random salt, both hex-encoded):
 
@@ -736,10 +752,12 @@ print(f"UPDATE auth.users SET password_hash = '{dk.hex()}', salt_hex = '{salt.he
       "mfa_totp_secret = CASE WHEN mfa_enrolled_at IS NULL THEN NULL ELSE mfa_totp_secret END, "
       "mfa_last_counter = CASE WHEN mfa_enrolled_at IS NULL THEN 0 ELSE mfa_last_counter END, "
       "updated_at = now() WHERE username = 'admin' AND identity_source = 'local' "
-      "AND provisioning_source = 'local' AND is_active;")
+      "AND provisioning_source = 'local' AND is_active; "
+      "DELETE FROM auth.login_source_attempts "
+      "WHERE user_id = (SELECT id FROM auth.users WHERE username = 'admin');")
 PY
 # Review the printed statement, then run it:
-psql "$YUZU_POSTGRES_DSN" -c "<the printed UPDATE>"
+psql "$YUZU_POSTGRES_DSN" -c "<the printed statements>"
 ```
 
 The same on Windows (elevated PowerShell; needs Python 3 and `psql` on
@@ -758,13 +776,15 @@ print(f"UPDATE auth.users SET password_hash = '{dk.hex()}', salt_hex = '{salt.he
       "mfa_totp_secret = CASE WHEN mfa_enrolled_at IS NULL THEN NULL ELSE mfa_totp_secret END, "
       "mfa_last_counter = CASE WHEN mfa_enrolled_at IS NULL THEN 0 ELSE mfa_last_counter END, "
       "updated_at = now() WHERE username = 'admin' AND identity_source = 'local' "
-      "AND provisioning_source = 'local' AND is_active;")
+      "AND provisioning_source = 'local' AND is_active; "
+      "DELETE FROM auth.login_source_attempts "
+      "WHERE user_id = (SELECT id FROM auth.users WHERE username = 'admin');")
 '@ | python -
 Remove-Item Env:NEWPW
 # Review the printed statement, then run it:
 $DsnFile = "C:\ProgramData\Yuzu Server\postgres.dsn"
 $Dsn = if (Test-Path $DsnFile) { (Get-Content -LiteralPath $DsnFile -Raw).Trim() } else { $Env:YUZU_POSTGRES_DSN }
-psql $Dsn -c "<the printed UPDATE>"
+psql $Dsn -c "<the printed statements>"
 ```
 
 With the Docker Compose reference stack, generate the statement on the host
@@ -772,13 +792,13 @@ as above (the server image has no Python), then run it inside the `postgres`
 service, which needs no published port or password:
 
 ```bash
-docker compose exec -T postgres psql -U postgres -d yuzu -c "<the printed UPDATE>"
+docker compose exec -T postgres psql -U postgres -d yuzu -c "<the printed statements>"
 ```
 
 Run it from the directory holding your compose file (or add `-f <file>`);
 adjust `-d` if your server's DSN names a different database.
 
-Expect `UPDATE 1`. No restart is needed: login reads the auth store directly.
+Expect `UPDATE 1`, then a `DELETE` count. No restart is needed: login reads the auth store directly.
 Then sign in, revoke the account's old sessions
 (`DELETE /api/v1/sessions?username=admin`, or **Sign out everywhere**), and
 consider enrolling a second administrator so the in-product reset is
@@ -1326,13 +1346,15 @@ whatever the running service passes in its unit file. Omit it and the command
 exits non-zero with `error: --break-glass-arm requires --break-glass-user`,
 arming nothing.
 
+**Where to sign in from during a login flood.** Use a reserved source (`--auth-reserved-source-cidr`, default loopback): on the server host use `localhost`, or tunnel to it with `ssh -L 8443:127.0.0.1:8443 <server>`. The server runtime image has no HTTP client, and a published container port does not arrive as loopback, so for a container or Kubernetes install the management range has to be in the list beforehand (it is read at start), and it works only where that range is distinguishable from ordinary traffic. A proxy on the same host that is not declared makes every client loopback, which removes the reservation. `kubectl port-forward`, or a debug container sharing the server's network namespace, normally arrives as loopback. A reserved source tries 2 extra hash slots first, so it is refused for lack of a slot only when both are busy and no break-glass lane slot is free for its key. See [Authentication, Reserved sources](../user-manual/authentication.md#reserved-sources-break-glass-during-a-login-flood) for the limits.
+
 **After the break-glass login: revoke its sessions.** The arm window authorises the sign-in. The password step and the MFA step both check it (the arm being removed or the window ending between them, within the pending-token life of 120 seconds by default, ends the login with the generic `401`). A session that was already minted inside the window lives its full 8 hours and is NOT revoked when the window ends, and an API token minted from that session stays valid until its own expiry or revocation (token use does not check the arm state). So, after the incident, end the break-glass user's sessions AND revoke its API tokens. Before leaving the break-glass session, call `DELETE /api/v1/sessions/me` (with the session cookie the request needs a same-site `Origin` header) and read its answer: it ends every session of the user and revokes every API token it owns, and `db_persisted` and `api_tokens_db_persisted` must both be `true`. The answer is `200` even when a write did not persist. The Settings button **Sign out everywhere** makes the same call but sends the browser to the sign-in page whatever the answer was, so after using it read the `session.revoke_all.self` audit row instead: `result=success` means both writes persisted, and `result=partial` means one did not (`db_error=true` or `api_tokens_db_error=true` in its detail), so repeat the call (your cookie was cleared, so this needs a new break-glass sign-in, and a new `--break-glass-arm` if the window has ended), or, as an administrator, end the sessions (`db_error=true`) or revoke the tokens (`api_tokens_db_error=true`) as below. If there is no such row at all, the audit write failed (the API answer then carries `audit_emitted=false`): repeat with `DELETE /api/v1/sessions/me` and read its answer. `POST /logout` ends only the current session and leaves API tokens valid. An administrator with `UserManagement:Write` and a fresh MFA proof can run `DELETE /api/v1/sessions?username=<break-glass user>`, which also leaves API tokens valid. To revoke them as an administrator, open Access, Tokens and principals (`/access/tokens`, from a signed-in browser session): an administrator sees every owner's tokens there. Use **Revoke** on each token owned by the break-glass user, then check that it is no longer listed under Active (it is listed as Revoked under All). A revoke needs `ApiToken:Delete`, an effective administrator (or a just-in-time elevation) and a fresh MFA proof. `DELETE /api/v1/tokens/{token_id}` takes the token's id as that page shows it, not its name (the `api_token.create` audit row records the name), and it answers `404 token not found` for an id that does not exist or that you may not revoke; revoking a token that is already revoked answers `200`, so, for an administrator, a `404` means the id is wrong, not that the token is already revoked. There is no host-side command that ends sessions only. Do NOT use `--mfa-reset` for this: it also clears the account's MFA, and the next `--auth-mode=sso-only` start then refuses to boot.
 
-**Arm-state lag and read failures.** The gate that decides whether the break-glass user is armed reads the database at most once per second and fails closed. There is no disarm command: the window ends by itself at its authored end, which the server enforces locally on its monotonic clock. A change before that end (a later `--break-glass-arm`, which writes a new window end; the automatic un-arm when the arming audit row cannot be written; a deactivated account) stops being honoured within about 2 seconds when the database answers inside its caps (a read of at most 1 second plus the 1 second cache), and within 4.5 seconds otherwise: the server stops honouring an "armed" answer once 4.5 seconds have passed, on its monotonic clock, since the start of the read that produced it. That clock does not advance while the host or virtual machine is suspended, and the local end of the window and the life of the cache are measured on it too: after a resume, the password step and the first MFA check can still be answered "armed" from a cache entry that is up to one second old on that clock, even though the authored end has passed. When the second MFA check can read the database, the database's answer decides, on its own clock, with one exception: an "armed" answer is still refused, as a disarm, when this server has recorded a "not armed" read after that check's own read started; a suspend after it has answered and before the session is created is not seen. When that read fails, the login is admitted only if the wall clock also shows at most 4.5 seconds since the read behind the first check started (a wall clock that moved backwards changes nothing, and wall time is never used to admit). That check sees a suspend only if the wall clock moves forward across it, as it does for a host suspend; a virtual machine that its hypervisor pauses may stop the wall clock together with the monotonic clock until time is synchronised again, and then neither clock can see the pause. The 4.5 seconds bound the DECISION to admit; creating the session follows that decision and takes its own bounded database writes, which the figure does not include. If `yuzu_auth_break_glass_arm_gate_total{result="read_failed"}` rises (the server also logs `break-glass arm-state read failed`), the auth store is slow or unreachable and a break-glass login is refused at the password step until a read succeeds; `result="refresh_busy"` counts answers given while a refresh was in flight and the cache was older than 1 second (a flood naming the user, or a database answering slowly), and `result="stale_read"` counts "armed" reads that started more than 4.5 seconds earlier. While any of the three is rising, break-glass logins are being refused, and the cause to fix is the auth store's latency or reachability. None of the three is recorded as "not armed". `yuzu_auth_break_glass_pending_refused_total{reason,stage}` counts logins refused at the MFA step: `reason="disarmed"` (the arm was removed, or this server read it as not armed during the login), `"window_ended"`, or `"transient"` (the arm state could not be read); `stage="pre_verify"` (nothing was verified or spent, and for `transient` the pending token stays usable, so retry) or `"pre_mint"` (after the code was verified). `yuzu_auth_break_glass_pending_transient_admitted_total` counts logins completed while the arm state could not be re-read, inside the bound taken from the read made before verification. The second check at the MFA step reads the arm state itself (it does not wait for another request's read). A `transient` refusal at `pre_mint` needs that read to fail, or to take longer than 4.5 seconds, and either more than 4.5 seconds to have passed since the first check's read started (a slow or failing step in between: the auth store, the recovery-code hash scan, the audit write or the event emission) or this server to have seen a different arm window during the login (a "not armed" read seen in that time is counted as `disarmed`, not `transient`), or the wall clock to have moved forward by more than 4.5 seconds since that read started (a host suspend or a forward clock step). No shipped alert rule covers these series or the login concurrency caps.
+**Arm-state lag and read failures.** Triage order: (1) `result="read_failed"` above zero means an auth store problem (slow, unreachable, or no store); (2) `result="refresh_busy"` rising while reads succeed means any `sso-only` sign-in traffic or a slow store, so retry after 1 to 2 seconds; (3) refusals that persist beyond a few seconds mean the auth store is hung, which the read's own timeouts do not always end (see auth-architecture.md, "Uniform arm-state read" (3), UP-4: macOS and a backend that answers at the TCP level but never replies are not time-bounded). The gate that decides whether the break-glass user is armed reads the database about once per second, one read at a time (a request that checked the cache just before it was refreshed can occasionally cause one extra read), and fails closed. There is no disarm command: the window ends by itself at its authored end, which the server enforces locally on its monotonic clock. A change before that end (a later `--break-glass-arm`, which writes a new window end; the automatic un-arm when the arming audit row cannot be written; a deactivated account) stops being honoured within about 2 seconds when the database answers inside its caps (a read of at most 1 second plus the 1 second cache), and within 4.5 seconds otherwise: the server stops honouring an "armed" answer once 4.5 seconds have passed, on its monotonic clock, since the start of the read that produced it. That clock does not advance while the host or virtual machine is suspended, and the local end of the window and the life of the cache are measured on it too: after a resume, the password step and the first MFA check can still be answered "armed" from a cache entry that is up to one second old on that clock, even though the authored end has passed. When the second MFA check can read the database, the database's answer decides, on its own clock, with one exception: an "armed" answer is still refused, as a disarm, when this server has recorded a "not armed" read after that check's own read started; a suspend after it has answered and before the session is created is not seen. When that read fails, the login is admitted only if the wall clock also shows at most 4.5 seconds since the read behind the first check started (a wall clock that moved backwards changes nothing, and wall time is never used to admit). That check sees a suspend only if the wall clock moves forward across it, as it does for a host suspend; a virtual machine that its hypervisor pauses may stop the wall clock together with the monotonic clock until time is synchronised again, and then neither clock can see the pause. The 4.5 seconds bound the DECISION to admit; creating the session follows that decision and takes its own bounded database writes, which the figure does not include. If `yuzu_auth_break_glass_arm_gate_total{result="read_failed"}` rises (the server also logs `break-glass arm-state read failed`, about once per failure episode and then at most once every 10 seconds while the reads keep failing; during a flapping database it can repeat, and a burst of two lines can occur on the first failure, which is benign, so the counter, not the log, shows the volume), the auth store is slow or unreachable and a break-glass login is refused at the password step until a read succeeds; `result="refresh_busy"` counts answers given while a refresh was in flight and the cache was older than 1 second (any `--auth-mode=sso-only` sign-in traffic, whatever name it submits, or a database answering slowly: every such sign-in request now shares the one arm-state read, so a refusal of a break-glass sign-in as `refresh_busy` needs no knowledge of the name; the same refusal applies to the self-service password change, which answers `403 sso_only_local_disabled`; retry after 1 to 2 seconds), and `result="stale_read"` counts "armed" reads that started more than 4.5 seconds earlier. While any of the three is rising, break-glass logins are being refused, and the cause to fix is the auth store's latency or reachability. None of the three is recorded as "not armed". `yuzu_auth_break_glass_pending_refused_total{reason,stage}` counts logins refused at the MFA step: `reason="disarmed"` (the arm was removed, or this server read it as not armed during the login), `"window_ended"`, or `"transient"` (the arm state could not be read); `stage="pre_verify"` (nothing was verified or spent, and for `transient` the pending token stays usable, so retry) or `"pre_mint"` (after the code was verified). `yuzu_auth_break_glass_pending_transient_admitted_total` counts logins completed while the arm state could not be re-read, inside the bound taken from the read made before verification. The second check at the MFA step reads the arm state itself (it does not wait for another request's read). A `transient` refusal at `pre_mint` needs that read to fail, or to take longer than 4.5 seconds, and either more than 4.5 seconds to have passed since the first check's read started (a slow or failing step in between: the auth store, the recovery-code hash scan, the audit write or the event emission) or this server to have seen a different arm window during the login (a "not armed" read seen in that time is counted as `disarmed`, not `transient`), or the wall clock to have moved forward by more than 4.5 seconds since that read started (a host suspend or a forward clock step). No shipped alert rule covers these series or the login concurrency caps.
 
 **Recovery codes at a break-glass login.** Prefer the TOTP code. A recovery code is consumed as soon as it is checked, so ANY refusal after that (`stage="pre_mint"`: `disarmed`, `window_ended` or `transient`), and a session that cannot then be created because the auth store fails, leaves the code spent behind the same `401` as a wrong code. Each `mfa.recovery_code.used` audit row is one spent code: it is written, best effort, right after the code is consumed, so it also counts a code spent when the server restarted or the connection dropped before any answer reached you (a server killed before even that row was written, or an audit write that failed, spends a code with no row, so when in doubt strike it). After ANY answer other than a success at the code step, a `401` or a dropped connection included, strike that code off and never resubmit it; after a refusal that follows a TOTP code, wait for the next code, because a TOTP code is single-use too. A spent code that is resubmitted counts as a wrong code, and `--auth-lockout-threshold` of them (5 when `0`) lock the second factor (`--break-glass-arm` clears that lock). While `yuzu_auth_break_glass_arm_gate_total` is rising or the Postgres alerts are firing, do not try another recovery code: wait until the auth store answers normally, or use TOTP. For a `window_ended` or `disarmed` refusal, re-arm first. The account has 10 recovery codes; keep them with this runbook, and regenerate them after the incident (Settings, Two-factor sign-in, Regenerate recovery codes). A `disarmed` refusal can also happen while the account is armed: when another break-glass sign-in read the account as not armed just before a `--break-glass-arm` took effect, this server keeps that read, and a sign-in whose own check started before that read was recorded is refused. Re-arming again is harmless, but what clears this case is time: after `--break-glass-arm`, wait at least 5 seconds (longer than the 4.5-second bound on an arm-state answer) before signing in, do not run two break-glass sign-ins at once, and sign in with TOTP rather than a recovery code. Before each retry, count the codes spent: each `mfa.recovery_code.used` row is one, but a spent code can leave no row (see above), so the rows give the fewest codes spent, not the most.
 
-Break-glass password attempts are bounded without a lockout: they take no per-username stripe; each attempt takes a non-blocking slot in the break-glass lane (one per TCP peer address, so everyone behind a proxy shares one; so a second request from the same address is refused at once with the generic `401`, the same answer as a wrong password; `yuzu_auth_pbkdf2_budget_rejected_total{route="login",class="break_glass"}` with `reason` `per_source` or `class_full`). The lane is `min(4, cap/4)` slots: 4 from a pool of 64, 2 on pools of 16-47, and ONE on pools of 10-15, where a single address that keeps an attempt in flight makes the operator's own attempt be refused with that same generic `401` until it stops (a refused attempt is indistinguishable from a wrong password; read the metric above); retry, nothing is locked. A change to the arm state made with `--break-glass-arm` is honoured within about 2 seconds, and within 4.5 seconds at most (see "Arm-state lag and read failures" above). The lane is per server process (N replicas allow N times as many concurrent attempts). The break-glass exemption is from the **password lockout only**: wrong TOTP or recovery codes still
+Break-glass password attempts are bounded without a lockout: they keep no lockout counter, so they take no lockout reservation; each attempt takes a non-blocking slot in the break-glass lane (one per client key: the TCP peer address, IPv6 on its /64, or the `X-Forwarded-For` client behind a proxy declared with `--auth-trusted-proxy-cidr`; so everyone behind an undeclared proxy shares one; so a second request from the same address is refused at once with the generic `401`, the same answer as a wrong password; `yuzu_auth_pbkdf2_budget_rejected_total{route="login",class="break_glass"}` with `reason` `per_source` or `class_full`). The lane is `min(4, cap/4)` slots: 4 from a pool of 64, 2 on pools of 16-47, and ONE on pools of 10-15, where a single address that keeps an attempt in flight makes the operator's own attempt be refused with that same generic `401` until it stops (a refused attempt is indistinguishable from a wrong password; read the metric above); retry, nothing is locked. A change to the arm state made with `--break-glass-arm` is honoured within about 2 seconds, and within 4.5 seconds at most (see "Arm-state lag and read failures" above). The lane is per server process (N replicas allow N times as many concurrent attempts). The break-glass exemption is from the **password lockout only**: wrong TOTP or recovery codes still
 spend the per-account second-factor failure budget, so a break-glass login can be refused with the
 uniform `401` while that account's second factor is locked. Arming resets that lock in the same
 statement (the audit row says so), which is the host-side remedy; see
@@ -1838,7 +1860,7 @@ one of the two paths above.
 
 ## Step-up returns 503 while the authentication store is unavailable
 
-The 43 routes that need a fresh MFA step-up (token, session, engine-principal,
+The 54 routes that need a fresh MFA step-up (token, session, engine-principal,
 RBAC and Guardian writes, password reset and the others listed in the
 [REST API reference](../user-manual/rest-api.md#step-up-envelope-on-high-risk-endpoints))
 check the caller's MFA state before the route runs. Other mutating routes and all
@@ -2077,8 +2099,8 @@ keeps the [direct SQL fallback](#fallback-direct-sql) for a corrupt blob header.
 ### Last resort: disable the proof requirement fleet-wide
 
 `--mfa-step-up-window-secs 0` (or less) makes the check pass without reading the
-enrollment, so one of the 41 ordinary gated routes runs again for a local session. It is a deliberate
-security reduction for those 41 routes and every account (see
+enrollment, so one of the 52 ordinary gated routes runs again for a local session. It is a deliberate
+security reduction for those 52 routes and every account (see
 [Locked out by MFA enforcement misconfiguration](#locked-out-by-mfa-enforcement-misconfiguration)
 for the other recovery lever), so use it only when you cannot restore the
 authentication store or reset the affected account. Know its limits:
@@ -2098,13 +2120,13 @@ authentication store or reset the affected account. Know its limits:
   read. The two factor-credential routes (`POST /api/settings/mfa/recovery-codes` and
   `/disable`) ignore it too, with a window of at most 300 s.
 - **It also switches the binding check off, and does not fix a binding fault.** At a window of `0` or
-  less the 41 ordinary routes do not read the stored proof, so the factor-generation binding is not
+  less the 52 ordinary routes do not read the stored proof, so the factor-generation binding is not
   applied to them either; that stops them answering `503` for a failing binding only by turning the
   control off for them. Approvals, the two factor-credential routes and JIT elevation still answer
   `503` in that state, so the lever is not a remedy for
   [MFA binding enforcement failed](#mfa-binding-enforcement-failed): repair the trigger instead.
 - **SAML sessions pass too.** The window check precedes the SAML denial, so while
-  the window is `0` or less a SAML session reaches the 41 ordinary central routes instead of
+  the window is `0` or less a SAML session reaches the 52 ordinary central routes instead of
   getting its `403` (the two factor-credential routes, recovery-code regeneration and MFA disable,
   ignore the lever and refuse every non-local session), except approve and reject (`POST /api/approvals/{id}/approve` and
   `/reject`), which keep their own gate whatever this value is (next bullet).
@@ -2401,6 +2423,8 @@ left alone) and no cookie is set.
 **Recovery.** There is no `auth.users` state to repair. When group provisioning applied, the refused sign-in has already synced this user's identity-provider group memberships (additions and removals), which is correct and needs no repair. Sign-ins succeed again as soon as the write can land, and each refused user
 only needs to sign in again. The alert clears once no refusal has occurred for 10 minutes.
 
+**SAML sign-ins.** A SAML sign-in writes the principal's `auth.users` row before the session is minted, and the same failure refuses it: no session is created, and the browser lands on `/login?error=saml`. The server log carries `SAML callback refused before a session was minted: the identity row for '<principal>' could not be written`. The audit row is `auth.saml_login_failed` with `detail=reason=identity_fact_write_failed`, and the metric is `yuzu_auth_saml_login_total{result="error"}`. `YuzuOidcSignInAuthStoreWriteFailed` watches only the OIDC counter `yuzu_auth_sso_admin_fact_write_total` and does not fire for SAML, so watch the SAML counter or the audit row. Triage and recovery are as above. A principal id the account store cannot hold (a NameID with a space, `=`, `;`, a backslash, a quote or a backtick, or a principal over 255 bytes) is not refused: it gets no row and signs in.
+
 ## The last-Administrator guard counts a departed SSO administrator
 
 **Symptom.** An `Administrator` grant held by a signed-in-through-OIDC principal (`oidc:...`) is counted by the
@@ -2410,7 +2434,7 @@ the identity provider. Either way the guard is counting an account nobody can si
 
 **Cause.** The guard counts every `Administrator` grant whose `principal_id` names an active `auth.users` row. An
 OpenID Connect sign-in provisions that row, and no product path deactivates it: SCIM deprovisioning revokes the
-API tokens and sessions of the linked identity and denies its login, but leaves the row active. A SAML principal has no row and is
+API tokens and sessions of the linked identity and denies its login, but leaves the row active. A SAML sign-in also writes a row, but it is
 never counted. Nothing removes the grant either: a grant is deleted only by an explicit unassign.
 
 **Find the principal.** List every account row that holds the `Administrator` grant (SSO rows have a `username` starting `oidc:`), and compare them with the identity provider:

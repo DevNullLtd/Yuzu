@@ -20,6 +20,7 @@
 
 #include "body_cap_httplib.hpp"
 #include "body_cap_policy.hpp"
+#include "guardian_baseline_ops_types.hpp"
 #include "dex_score_policy_form.hpp"
 #include "post_read_stage_test_support.hpp"
 #include "data_export.hpp"
@@ -228,6 +229,13 @@ constexpr ExpectedResolution kExpected[] = {
     // lookalike sibling nor the guardian_rule_authoring prefix swallows it.
     {"POST",   "/api/v1/guaranteed-state/policy-generation/raise",     1u * 1024, false, "guardian_policy_generation"},
     {"POST",   "/api/v1/guaranteed-state/policy-generation-evil/raise", 4u * 1024 * 1024, false, "default"},
+    // body_cap_policy.hpp guardian_baseline row: the Guardian Baseline create and update routes
+    // (rest_api_v1.cpp). ANY method. A name, a description and up to 500 rule ids: 256 KiB. A
+    // segment-boundary probe proves a lookalike sibling does not inherit it.
+    {"POST",   "/api/v1/guaranteed-state/baselines",                   256u * 1024, false, "guardian_baseline"},
+    {"PUT",    "/api/v1/guaranteed-state/baselines/0123456789ab",      256u * 1024, false, "guardian_baseline"},
+    {"GET",    "/api/v1/guaranteed-state/baselines/0123456789ab",      256u * 1024, false, "guardian_baseline"},
+    {"POST",   "/api/v1/guaranteed-state/baselines-evil",              4u * 1024 * 1024, false, "default"},
     // body_cap_policy.hpp users row — the /api/v1/users REST v1 subtree
     // (#5342 password routes + unlock + elevation-eligibility). ANY method;
     // a segment-boundary probe proves "/api/v1/usersevil" does NOT inherit it.
@@ -303,6 +311,17 @@ constexpr ExpectedResolution kExpected[] = {
     {"PUT",    "/api/v1/crypto/revocation-sources/7",                  192u * 1024, false, "crypto_revocation_sources"},
     {"POST",   "/api/v1/crypto/revocation-sources/7/reset-high-water", 192u * 1024, false, "crypto_revocation_sources"},
     {"POST",   "/api/v1/crypto/revocation-sourcesevil",                16u * 1024, false, "crypto"},
+    // Outbound connections: a create or replace body holds a secret, so it must be measurable.
+    {"POST",   "/api/v1/outbound/connections",                         96u * 1024, true, "outbound_connections"},
+    {"PUT",    "/api/v1/outbound/connections/7",                       96u * 1024, true, "outbound_connections"},
+    {"POST",   "/api/v1/outbound/connections/7/pause",                 96u * 1024, true, "outbound_connections"},
+    {"POST",   "/api/v1/outbound/connectionsevil",                     4u * 1024 * 1024, false, "default"},
+    // Outbound requests: a submit body carries the variables of one definition; the same row
+    // covers the list and the get (no body).
+    {"POST",   "/api/v1/outbound/requests",                            1024u * 1024, true, "outbound_requests"},
+    {"GET",    "/api/v1/outbound/requests",                            1024u * 1024, true, "outbound_requests"},
+    {"GET",    "/api/v1/outbound/requests/0b9b1f0e-6f0a-4c36-9f55-0f2f6f3a1111", 1024u * 1024, true, "outbound_requests"},
+    {"POST",   "/api/v1/outbound/requestsevil",                        4u * 1024 * 1024, false, "default"},
     // Catch-all default — ordinary JSON/form traffic.
     {"POST",   "/api/v1/some-ordinary-mutation-route",    4u * 1024 * 1024,   false, "default"},
     {"GET",    "/api/v1/devices",                         4u * 1024 * 1024,   false, "default"},
@@ -344,12 +363,15 @@ constexpr std::string_view kExpectedPathClasses[] = {
     "rbac_role_assignment",
     "rbac_enforcement",
     "guardian_policy_generation",
+    "guardian_baseline",
     "users",
     "dex_score_policy",
     "dex_score_policy_form",
     "crypto",
     "config",
     "crypto_revocation_sources",
+    "outbound_connections",
+    "outbound_requests",
     "software_curation",
     "software_alias_pack",
     "software_collection_settings",
@@ -508,6 +530,7 @@ TEST_CASE("kBodyCapTable: the row count is locked", "[body_cap]") {
     // role assignment, .claude/plans/rbac-industry-leading-DELIVERY-PLAN.md
     // §2) + rbac_enforcement(1: A1 enforcement enable/disable toggle) +
     // guardian_policy_generation(1: the Guardian policy-generation raise) +
+    // guardian_baseline(1: the Guardian Baseline create and update routes, 256 KiB) +
     // users(1: the /api/v1/users subtree, #5342 password routes) +
     // dex_score_policy(1: the DEX score policy document) +
     // dex_score_policy_form(1: the DEX Scoring tab's form POSTs) +
@@ -516,13 +539,40 @@ TEST_CASE("kBodyCapTable: the row count is locked", "[body_cap]") {
     // crypto_revocation_sources(1: ADR-0070 R1 registered CRL sources, 192 KiB) +
     // software_curation(1: the curation subtree) + software_alias_pack(1: the pack CSV) +
     // software_collection_settings(1: the collection settings subtree) +
-    // software_lifecycle_rules(1: the lifecycle rule import) + removals_epoch_bump(1: the removals feed
-    // epoch bump, 1 KiB) + default(1).
+    // software_lifecycle_rules(1: the lifecycle rule import) + removals_epoch_bump(1: the removals
+    // feed epoch bump, 1 KiB) + default(1).
     // + result_sets(1: POST /api/v1/result-sets, the 200000-value budget of device_ids).
-    // + workflow_execute(1: POST under /api/workflows/, the execute subtree, 4 MiB and 30000 values).
+    // + workflow_execute(1: POST under /api/workflows/, the execute subtree, 4 MiB and 30000
+    // values).
     // + upload_commit(1: POST under /api/v1/uploads/, the commit's small JSON body, 4 KiB).
     // + file_search_jobs(1: the file search job routes, 4 MiB and 12000 values).
-    CHECK(std::size(kBodyCapTable) == 48);
+    // + outbound_connections(1: the outbound connection routes, 96 KiB and 2000 values).
+    // + outbound_requests(1: the outbound request routes, 1 MiB and 1000 values).
+    CHECK(std::size(kBodyCapTable) == 51);
+}
+
+// The guardian_baseline row is derived from the write bounds (guardian_baseline_ops_types.hpp),
+// not guessed: rebuild the largest legitimate body, with every string at its limit and every byte
+// one that escapes to six, and pin it under the cap.
+TEST_CASE("resolve_body_cap: the largest legitimate Baseline write fits under its row",
+          "[body_cap][baseline_write]") {
+    using namespace yuzu::server;
+    using namespace yuzu::server::guardian;
+    // Worst case for the two free-text fields: every byte a JSON control escape (\u00XX, 6 bytes).
+    const std::size_t escaped_text = (kBaselineNameMaxBytes + kBaselineDescriptionMaxBytes) * 6;
+    // Each member id is a quoted string of the id bytes plus a comma.
+    const std::size_t members = kBaselineMemberIdsMax * (kBaselineMemberIdMaxBytes + 3);
+    const std::size_t framing = 256; // keys, braces, whitespace
+    const std::size_t largest = escaped_text + members + framing;
+    for (const auto* probe : {"POST", "PUT"}) {
+        const auto row = resolve_body_cap(
+            probe, std::string_view(probe) == "PUT" ? "/api/v1/guaranteed-state/baselines/0123456789ab"
+                                                   : "/api/v1/guaranteed-state/baselines");
+        CHECK(row.path_class == std::string_view{"guardian_baseline"});
+        CHECK(row.max_body_bytes == 256u * 1024);
+        CHECK(largest < row.max_body_bytes);
+        CHECK(row.max_body_bytes <= largest * 3); // a real bound, not the catch-all
+    }
 }
 
 // The dex_score_policy_form row is derived from the document's own limits (body_cap_policy.hpp),
@@ -636,6 +686,10 @@ TEST_CASE("resolve_body_cap: requires_measurable is ON for /mcp/ and upload_sess
     CHECK(resolve_body_cap("POST", "/api/settings/dex-scoring/save").requires_measurable);
     CHECK(resolve_body_cap("POST", "/api/v1/inventory/removals/epoch-bump").requires_measurable);
     CHECK(resolve_body_cap("POST", "/api/v1/file-search/jobs").requires_measurable);
+    CHECK(resolve_body_cap("POST", "/api/v1/outbound/connections").requires_measurable);
+    CHECK(resolve_body_cap("POST", "/api/v1/outbound/connections/7/pause").requires_measurable);
+    CHECK(resolve_body_cap("POST", "/api/v1/outbound/requests").requires_measurable);
+    CHECK(resolve_body_cap("POST", "/api/v1/outbound/requests").max_json_values == 1'000);
     CHECK(resolve_body_cap("GET", "/api/v1/file-search/jobs/abc123").requires_measurable);
     CHECK(resolve_body_cap("POST", "/api/v1/file-search/jobs/abc123/cancel").requires_measurable);
     // The bodyless feed read stays on the catch-all, which does not require one.

@@ -28,6 +28,7 @@
  * though it would pass with a normal PATH.
  */
 #include <catch2/catch_test_macros.hpp>
+#include "test_getenv.hpp"
 
 #if defined(__APPLE__)
 
@@ -57,7 +58,7 @@ fs::path find_plugin(const char* plugin_name) {
     const std::string lib_name = std::string{plugin_name} + ".dylib";
 
     std::vector<fs::path> candidates;
-    if (auto* build_root = std::getenv("MESON_BUILD_ROOT")) {
+    if (auto* build_root = yuzu::test::get_env("MESON_BUILD_ROOT")) {
         candidates.emplace_back(fs::path{build_root} / "agents" / "plugins" / plugin_name /
                                  lib_name);
     }
@@ -105,7 +106,7 @@ std::optional<LoadedPlugin> load_plugin(const char* plugin_name) {
 class ClearedPath {
 public:
     ClearedPath() {
-        if (const char* p = std::getenv("PATH")) {
+        if (const char* p = yuzu::test::get_env("PATH")) {
             had_prev_ = true;
             prev_ = p;
         }
@@ -174,6 +175,23 @@ TEST_CASE("hardware plugin: model reads a real non-sentinel sysctlbyname value",
     CHECK(result.captured.find("model|unknown") == std::string::npos);
 }
 
+TEST_CASE("hardware plugin: model_name equals the real sysctlbyname hw.model value",
+          "[hardware][macos][posix_actions]") {
+    auto plugin = load_plugin("hardware");
+    if (!plugin) {
+        WARN("hardware plugin library not found -- skipping");
+        return;
+    }
+    char model[256] = {};
+    std::size_t len = sizeof model;
+    REQUIRE(::sysctlbyname("hw.model", model, &len, nullptr, 0) == 0);
+    yuzu::agent::LocalDispatcher dispatcher;
+    auto result = dispatcher.run(plugin->descriptor, "model_name");
+    CHECK(result.rc == 0);
+    CHECK(result.captured.find("model_name|" + std::string{model} + "|sysctl") != std::string::npos);
+    CHECK(result.captured.find("status|model_name|supported|-") != std::string::npos);
+}
+
 TEST_CASE("hardware plugin: processors reads real sysctlbyname CPU data",
           "[hardware][macos][posix_actions]") {
     auto plugin = load_plugin("hardware");
@@ -207,7 +225,7 @@ TEST_CASE("hardware plugin: processors reads real sysctlbyname CPU data",
 // The one place the type and manufacturer read from the real system_profiler are asserted;
 // test_hardware_local_dispatcher.cpp also runs the action and checks the row shape only.
 TEST_CASE("hardware plugin: memory reads the real total, type and manufacturer",
-          "[hardware][macos][posix_actions]") {
+          "[hardware][macos][posix_actions][.live_tools]") {
     auto plugin = load_plugin("hardware");
     if (!plugin) {
         WARN("hardware plugin library not found -- skipping");
@@ -227,13 +245,11 @@ TEST_CASE("hardware plugin: memory reads the real total, type and manufacturer",
     CHECK(f[2] != "unknown");
     CHECK(result.result_status == YUZU_RESULT_STATUS_CONSTRAINED);
     const std::string& token = result.result_provenance;
-    CHECK_FALSE(yuzu::agent::carries_bounded_cause(token));
 
-    // A loaded host may miss the deadline: the one run failure tolerated here.
-    if (token.ends_with(":timed_out")) {
-        WARN("system_profiler did not answer in time (" << token << ")");
-        return;
-    }
+    // This case runs only on a real host (`[.live_tools]`), so any failure token fails it, a
+    // deadline included.
+    INFO("provenance: " << token);
+    REQUIRE_FALSE(yuzu::agent::carries_bounded_cause(token));
     if (sysctl_int("hw.optional.arm64") == 1 && sysctl_int("kern.hv_vmm_present") == 0) {
         CHECK(token == "macos:per_dimm_api:absent");
         CHECK(f[3] != "unknown");
@@ -266,7 +282,7 @@ TEST_CASE("hardware plugin: system reads real IOKit serial + UUID",
 }
 
 TEST_CASE("hardware plugin: bios runs the real bounded system_profiler with PATH cleared",
-          "[hardware][macos][posix_actions]") {
+          "[hardware][macos][posix_actions][.live_tools]") {
     auto plugin = load_plugin("hardware");
     if (!plugin) {
         WARN("hardware plugin library not found -- skipping");
@@ -284,7 +300,7 @@ TEST_CASE("hardware plugin: bios runs the real bounded system_profiler with PATH
 }
 
 TEST_CASE("hardware plugin: disks runs the real bounded system_profiler with PATH cleared",
-          "[hardware][macos][posix_actions]") {
+          "[hardware][macos][posix_actions][.live_tools]") {
     auto plugin = load_plugin("hardware");
     if (!plugin) {
         WARN("hardware plugin library not found -- skipping");
@@ -332,6 +348,22 @@ TEST_CASE("device_identity plugin: ou runs the real bounded dsconfigad with PATH
     auto result = dispatcher.run(plugin->descriptor, "ou");
     CHECK(result.rc == 0);
     CHECK(result.captured.find("ou|") != std::string::npos);
+}
+
+TEST_CASE("device_identity plugin: site writes no row and declares itself unsupported here",
+          "[device_identity][macos][posix_actions]") {
+    auto plugin = load_plugin("device_identity");
+    if (!plugin) {
+        WARN("device_identity plugin library not found -- skipping");
+        return;
+    }
+    yuzu::agent::LocalDispatcher dispatcher;
+    auto result = dispatcher.run(plugin->descriptor, "site");
+    CHECK(result.rc == 0);
+    CHECK(result.captured.empty());
+    CHECK(result.result_status == YUZU_RESULT_STATUS_UNAVAILABLE);
+    CHECK(result.result_completeness == YUZU_RESULT_COMPLETENESS_UNKNOWN);
+    CHECK(result.result_provenance == "device_identity:site:unsupported_os");
 }
 
 #endif // __APPLE__

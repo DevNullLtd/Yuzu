@@ -3,7 +3,7 @@
 
 #include <yuzu/agent/win_physical_drives.hpp>
 
-#include "win_bounded_run.hpp"
+#include "bounded_run.hpp"
 
 #ifdef _WIN32
 
@@ -21,7 +21,7 @@ namespace yuzu::agent::win {
 namespace {
 
 // Process-wide: one read in flight.
-SingleFlightSlot& g_drives_slot = detail::new_slot();
+SingleFlightSlot& g_drives_slot = bounded_run::new_slot();
 
 #ifdef _WIN32
 
@@ -72,7 +72,7 @@ PhysicalDrives run(std::chrono::milliseconds deadline,
                    std::function<std::optional<DriveIdentity>(std::uint32_t)> read) {
     // The worker owns its own copies (`own` is a non-const copy, so the closure moves without
     // throwing): it can outlive this call.
-    auto out = detail::run_bounded_read<PhysicalDrives>(
+    auto out = bounded_run::run_bounded_read<PhysicalDrives>(
         g_drives_slot, deadline, "physical_drives",
         [own = indices, read = std::move(read)] { return read_each(own, read); });
     if (out.status != BoundedStatus::Completed)

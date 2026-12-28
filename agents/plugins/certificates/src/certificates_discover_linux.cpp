@@ -32,7 +32,7 @@ std::vector<Source> build_platform_plan(const PlatformCtx& ctx) {
     // take, refuses every root (linux_store_plan) rather than read as "no network mounts".
     std::vector<Source> plan = linux_store_plan(
         yuzu::shared::fs_walk::read_strict_network_mounts(kMountTableCap), [&ctx](std::vector<std::string> mounts) {
-            return paced(make_posix_file_leg(std::move(mounts), ctx.stop), ctx.pace);
+            return paced(make_posix_file_leg(std::move(mounts), ctx.stop), ctx.pace, ctx.yielding);
         });
 
     // The firmware: the Secure Boot variables and the shim's MOK lists, each read through agent core's bounded read of one

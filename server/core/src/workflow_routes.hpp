@@ -28,6 +28,7 @@
 #include "workflow_engine.hpp"
 #include "instruction_authority.hpp"
 #include "workflow_execute.hpp"  // WorkflowAuthorizeFn (Deps::authorize_dispatch)
+#include "four_eyes_automation.hpp" // four-eyes P2: FourEyesRefusalFn (Deps::four_eyes_refusal)
 #include "workflow_run_port.hpp" // WorkflowRunFn (Deps::workflow_run)
 
 #include <httplib.h>
@@ -260,6 +261,10 @@ public:
         /// execute route asks per distinct step pair before anything is sent. Unset ⇒ that
         /// route answers 503 "workflow dispatch not available" (fail closed, never "no gate").
         WorkflowAuthorizeFn authorize_dispatch;
+        /// Four-eyes P2: the legacy `POST /api/workflows/{id}/execute` asks it per step before the
+        /// execution row and step one, so a workflow with any step four-eyes refuses sends nothing.
+        /// Unset = not asked (the send-time refusal still stops the run at the refused step).
+        FourEyesRefusalFn four_eyes_refusal;
         /// The credential liveness check the v1 execute route hands its run (see
         /// `WorkflowExecuteRequest::reauthorize`). Unset == the run makes no per-step credential
         /// check: a test seam only, server.cpp always wires it (a lexical gate pins that).

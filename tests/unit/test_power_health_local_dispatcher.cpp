@@ -32,6 +32,7 @@
 #include <yuzu/plugin.hpp>
 
 #include "local_dispatcher.hpp"
+#include "test_getenv.hpp"
 
 #include <cstdlib>
 #include <filesystem>
@@ -76,7 +77,7 @@ std::vector<std::string> split_fields(const std::string& row) {
 // under `meson test` (MESON_BUILD_ROOT always set) a missing plugin means the
 // build is genuinely broken and must NOT report "All tests passed".
 void require_plugin_or_skip() {
-    if (std::getenv("MESON_BUILD_ROOT") != nullptr) {
+    if (yuzu::test::get_env("MESON_BUILD_ROOT") != nullptr) {
         FAIL("power_health plugin library not found under meson test — the plugin did not "
              "build, or link_depends is not forcing it to build before this test runs");
     }
@@ -96,7 +97,7 @@ fs::path find_power_health_plugin() {
     const std::string lib_name = std::string{"power_health"} + kPluginExt;
 
     std::vector<fs::path> candidates;
-    if (auto* build_root = std::getenv("MESON_BUILD_ROOT")) {
+    if (auto* build_root = yuzu::test::get_env("MESON_BUILD_ROOT")) {
         candidates.emplace_back(fs::path{build_root} / "agents" / "plugins" / "power_health" /
                                 lib_name);
     }

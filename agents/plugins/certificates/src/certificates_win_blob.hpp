@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -28,10 +29,14 @@ namespace wcs = ::yuzu::agent::win;
 namespace cd = ::yuzu::certificates_discover;
 
 // The agent-core reader and the row layer each state the same bounds; a change to one that is not made to the
-// other must fail the build, not drift (a property over 64 KiB is a prop row with no value; an object over
-// 4 MiB is reported skipped).
+// other must fail the build, not drift (a property over 64 KiB is kept whole while the certificate's long properties
+// total at most 4 MiB; an object over 4 MiB is delivered in pieces up to 16 MiB).
 static_assert(wcs::kMaxCertPropBytes == sc::kMaxPropBytes, "the store reader and the row layer bound a property alike");
+static_assert(wcs::kMaxCertPiecedPropBytes == sc::kMaxPiecedPropBytes,
+              "the store reader and the row layer bound the long properties of one certificate alike");
 static_assert(wcs::kMaxCertObjectBytes == sc::kMaxObjectBytes, "the store reader and the row layer bound an object alike");
+static_assert(wcs::kMaxCertPiecedBytes == sc::kMaxPiecedObjectBytes && wcs::kCertPieceBytes == sc::kPieceBytes,
+              "the store reader and the row layer deliver an object in pieces of one size under one ceiling");
 
 // ---- the property mapping ----
 
@@ -72,14 +77,17 @@ namespace detail {
 } // namespace detail
 
 /// One readable property as the prop row(s) it becomes: the listed ids by name, an unlisted id as
-/// `win.prop.<id>` with its raw value as hex; an over-bound property with its real length and no value.
+/// `win.prop.<id>` with its raw value as hex up to 64 KiB (sc::fitted_prop: a longer one is kept whole, as raw octets,
+/// while `kept`, the bytes of long values the certificate already holds, leaves room); a property the reader refused
+/// (`over_bound`) or that does not fit within the ceiling keeps its real length and no value. A text property is ruled on its UTF-8 text.
 [[nodiscard]] inline std::vector<sc::Prop> map_property(std::uint32_t id, std::span<const unsigned char> bytes,
-                                                        std::uint32_t real_len, bool over_bound) {
+                                                        std::uint32_t real_len, bool over_bound, std::uint64_t& kept) {
     std::vector<sc::Prop> out;
     const auto raw = [&](std::string key) {
         if (over_bound)
             return sc::Prop{std::move(key), sc::FieldType::bytes, {}, real_len, true};
-        return sc::Prop{std::move(key), sc::FieldType::bytes, sc::der::hex(bytes), bytes.size(), false};
+        return sc::fitted_prop(std::move(key), sc::FieldType::bytes,
+                               {reinterpret_cast<const char*>(bytes.data()), bytes.size()}, kept);
     };
     switch (id) {
     case 11: // CERT_FRIENDLY_NAME_PROP_ID
@@ -87,8 +95,8 @@ namespace detail {
         if (over_bound)
             out.push_back({id == 11 ? "win.friendly_name" : "win.description", sc::FieldType::text, {}, real_len, true});
         else
-            out.push_back(detail::make_prop(id == 11 ? "win.friendly_name" : "win.description", sc::FieldType::text,
-                                            detail::utf16le_text(bytes)));
+            out.push_back(sc::fitted_prop(id == 11 ? "win.friendly_name" : "win.description", sc::FieldType::text,
+                                          detail::utf16le_text(bytes), kept));
         break;
     case 19: // CERT_ARCHIVED_PROP_ID: present means archived
         out.push_back(detail::make_prop("win.archived", sc::FieldType::boolean, "true"));
@@ -113,8 +121,9 @@ namespace detail {
 /// (`win.key_prov.*`, only when the context carries the key provider information), and one key answer,
 /// `present` with its provider name or `none`.
 inline void live_props(const wcs::CertStoreItem& item, sc::Occurrence& occ) {
+    std::uint64_t kept = 0; // bytes of the long values of this certificate kept so far
     for (const wcs::CertStoreProp& p : item.props)
-        for (auto& prop : map_property(p.id, p.bytes, p.real_len, p.over_bound))
+        for (auto& prop : map_property(p.id, p.bytes, p.real_len, p.over_bound, kept))
             occ.props.push_back(std::move(prop));
     const auto text = [&](const char* key, std::string value) {
         const std::size_t n = value.size();
@@ -163,17 +172,7 @@ struct StoreIdentity {
 
 /// One context of a system store as a keyed item.
 [[nodiscard]] inline cd::KeyedItem store_item(const wcs::CertStoreItem& it, const StoreIdentity& where) {
-    cd::KeyedItem k;
-    k.id = it.id;
-    k.der.assign(it.der);
-    k.der_len = it.der_len;
-    k.over_object_bound = it.over_object_bound;
-    k.dup_index = it.dup_index;
-    k.occ.source_kind = where.kind;
-    k.occ.source_id = where.source_id;
-    k.occ.store_id = where.store_id;
-    k.occ.store_or_path = where.store_id;
-    k.occ.discriminator = std::to_string(it.dup_index);
+    cd::KeyedItem k = cd::keyed_item_of(it, where.kind, where.source_id, where.store_id);
     k.occ.user = where.user;
     k.occ.container = where.container;
     live_props(it, k.occ);
@@ -188,8 +187,21 @@ struct StoreIdentity {
     if ((win_error & 0xFFFF0000u) == 0x80070000u) // HRESULT_FROM_WIN32
         win_error &= 0xFFFFu;
     if (win_error == 2)
-        return {"complete", "absent"};
-    return {"inaccessible", win_error == 5 ? "permission_denied" : "open_failed"};
+        return {cd::CoverageState::complete, "absent"};
+    return {cd::CoverageState::inaccessible, win_error == 5 ? cd::Reason{"permission_denied"} : cd::Reason{"open_failed"}};
+}
+
+/// The one coverage row a store location makes from its name listing, or nullopt when its stores are to be opened: a
+/// listing the system failed (open_status), and a listing that ended with no store name and was not cut, whichever way the
+/// API reported it (an error 2 or an empty answer): the system saying nothing is there, complete, absent. A cut listing
+/// with no name is not that: it is the location's `:names` row alone.
+[[nodiscard]] inline std::optional<cd::SourceStatus> location_status(std::uint32_t win_error, bool truncated,
+                                                                      std::size_t name_count) {
+    if (win_error != 0)
+        return open_status(win_error);
+    if (name_count == 0 && !truncated)
+        return cd::SourceStatus{cd::CoverageState::complete, "absent"};
+    return std::nullopt;
 }
 
 // ---- the profile plan ----
@@ -227,18 +239,18 @@ struct ProfileStep {
 /// whose SID that location's names actually carry is skipped. Every other profile is ONE row, `win:profile:<sid>`,
 /// and nothing is read: a hive that is not loaded is `not_attempted` (no hive is mounted, so none of its stores
 /// is read), and a hive HKEY_USERS calls loaded that the Users listing did not carry (a logon between the two
-/// reads) is `partial`. A list that was cut, ended on a registry error or did not open is a row too: no silent
-/// skip.
+/// reads) is `partial` with `user_stores_absent`. A list that was cut, ended on a registry error or did not open is a
+/// row too: no silent skip.
 [[nodiscard]] inline std::vector<ProfileStep> plan_profiles(const ProfileFacts& f) {
     std::vector<ProfileStep> out;
     if (!f.list_ok) {
-        out.push_back({"win:profiles", {"inaccessible", "read_failed"}});
+        out.push_back({"win:profiles", {cd::CoverageState::inaccessible, "read_failed"}});
         return out;
     }
     if (f.truncated)
-        out.push_back({"win:profiles:names", {"partial", "walk_budget"}});
+        out.push_back({"win:profiles:names", {cd::CoverageState::partial, "walk_budget"}});
     else if (!f.walk_complete) // an error ended the walk: the profiles after it were never listed
-        out.push_back({"win:profiles", {"inaccessible", "read_failed"}});
+        out.push_back({"win:profiles", {cd::CoverageState::inaccessible, "read_failed"}});
     for (const ProfileFacts::Record& rec : f.records) {
         if (yuzu::profiles::is_system_sid(rec.sid))
             continue; // a service account: the Services locations are its stores
@@ -249,8 +261,8 @@ struct ProfileStep {
             continue; // the live Users location reads its stores
         out.push_back({"win:profile:" + rec.sid,
                        state == yuzu::profiles::HiveState::not_loaded
-                           ? cd::SourceStatus{"not_attempted", "profile_hive_not_loaded"}
-                           : cd::SourceStatus{"partial", "store_changed_during_read"}});
+                           ? cd::SourceStatus{cd::CoverageState::not_attempted, "profile_hive_not_loaded"}
+                           : cd::SourceStatus{cd::CoverageState::partial, "user_stores_absent"}});
     }
     return out;
 }
