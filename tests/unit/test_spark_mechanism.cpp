@@ -6459,8 +6459,14 @@ TEST_CASE("Legacy systemd guard (Linux, private bus): a systemd1 owner that vani
 #include <cwctype> // std::towlower - the #7877 canonical-name tail compare
 #include <condition_variable>
 #include <filesystem>
+#include <format> // the r3chain report line (#9604 governance, qe-F4)
 #include <fstream>
+#include <process.h> // _getpid: the r3chain report file name
 #include <sstream> // std::ostringstream - the failure-output state lines (#7877 item 31)
+
+#include <catch2/catch_test_case_info.hpp>
+#include <catch2/reporters/catch_reporter_event_listener.hpp>
+#include <catch2/reporters/catch_reporter_registrars.hpp>
 
 #include <spdlog/sinks/base_sink.h> // PfStallLogger (#4658 PF-11/PF-12)
 #include <spdlog/spdlog.h>
@@ -25226,10 +25232,101 @@ struct RegRenameRig {
     }
 };
 
+/// UP-6 (#9604 governance): the shared-node canary. The chain cases' noise oracle must not be the
+/// mechanism's own `chain_signals`: a regression that inflated that counter would turn every
+/// exact check into a skip and CI would stay green. This is an independent watch on
+/// HKCU\Software, the ONE chain node another job can change (every other chain node sits under
+/// the case's own salted root), with the filter the chain nodes use (a subkey added or removed,
+/// no subtree). It is armed BEFORE the mechanism exists. A poll that finds the event set counts
+/// one fire and re-arms; changes between polls merge into one fire. A change landing between the
+/// poll that consumed the event and its re-arm is lost: a baseline-relative window
+/// (`chain_quiet_between`) can then read quiet when it was not, which can only fail an exact
+/// check, never hide one. A since-creation check is not affected, because the first change always
+/// sets the event. The canary and the mechanism's node are two notifications on one key: nothing
+/// orders the kernel's completion of the two, so the cross-check re-polls before it fails
+/// (`chain_quiet_with_own`). A W37 hook reads the counters from the sweeper thread, so the poll
+/// is serialised. The notification is thread-agnostic, so it survives the thread that armed it.
+/// A hive other than HKCU arms nothing (`armed() == false`), and the chain helpers refuse an
+/// unarmed canary.
+class SharedNodeCanary {
+public:
+    explicit SharedNodeCanary(const std::string& hive) {
+        if (hive != "HKCU")
+            return;
+        if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software", 0, KEY_NOTIFY, &key_.h) !=
+            ERROR_SUCCESS) {
+            key_.h = nullptr;
+            return;
+        }
+        ev_.reset(CreateEventW(nullptr, TRUE, FALSE, nullptr));
+        arm();
+    }
+    SharedNodeCanary(const SharedNodeCanary&) = delete;
+    SharedNodeCanary& operator=(const SharedNodeCanary&) = delete;
+    [[nodiscard]] bool armed() {
+        std::lock_guard lk(mu_);
+        return armed_;
+    }
+    /// The number of polls that found a shared-node change, polling (and re-arming) now.
+    [[nodiscard]] std::uint64_t fires() {
+        std::lock_guard lk(mu_);
+        if (armed_ && WaitForSingleObject(ev_.h, 0) == WAIT_OBJECT_0) {
+            ++fires_;
+            ResetEvent(ev_.h);
+            arm();
+        }
+        return fires_;
+    }
+
+private:
+    void arm() {
+        armed_ = key_ && ev_.valid() &&
+                 RegNotifyChangeKeyValue(key_.h, FALSE,
+                                         REG_NOTIFY_CHANGE_NAME | REG_NOTIFY_THREAD_AGNOSTIC, ev_.h,
+                                         TRUE) == ERROR_SUCCESS;
+    }
+    // Declared before `key_`, so it is destroyed after it: closing the key first cancels the
+    // pending notification (which sets the event), then the event closes.
+    UniqueHandle ev_;
+    ScopedKey key_;
+    std::mutex mu_;
+    bool armed_{false};
+    std::uint64_t fires_{0};
+};
+
+/// A counters snapshot plus the canary count read AFTER the counters, and the canary itself, so the
+/// cross-check can re-poll it. Converts to the plain counters wherever a case passes it on.
+struct ChainSnap : RegistryMechanismDebugCounters {
+    std::uint64_t canary_fires{0};
+    bool canary_armed{false};
+    SharedNodeCanary* canary{nullptr};
+};
+
+[[nodiscard]] ChainSnap chain_snap(const RegistryMechanismDebugCounters& d,
+                                   SharedNodeCanary& canary) {
+    ChainSnap s;
+    static_cast<RegistryMechanismDebugCounters&>(s) = d;
+    s.canary_fires = canary.fires();
+    s.canary_armed = canary.armed();
+    s.canary = &canary;
+    return s;
+}
+
+/// UP-6: the same snapshot for a case that drives a mechanism directly (no RegVerifyHarness).
+/// Declare it BEFORE the mechanism is created, so the canary is armed first.
+struct DirectChainCounters {
+    SharedNodeCanary canary{"HKCU"};
+    [[nodiscard]] ChainSnap read(ISparkMechanism& m) {
+        return chain_snap(
+            registry_debug_counters_for_test(m).value_or(RegistryMechanismDebugCounters{}), canary);
+    }
+};
+
 /// The real Registry mechanism behind an engine, with one armed Notification-covered
 /// spark per key, started and healthy on return. Declared AFTER the RegRenameRig and
 /// any ProbeGate it captures (destroyed first: engine, then collector).
 struct RegVerifyHarness {
+    SharedNodeCanary canary; // first: armed before the mechanism exists (UP-6)
     Collector got;
     SparkEngine engine;
     ISparkMechanism* raw{nullptr};
@@ -25244,7 +25341,8 @@ struct RegVerifyHarness {
     /// confirming read is made to disagree) cannot be healthy on return, by construction.
     RegVerifyHarness(const std::vector<std::string>& keys, RegistryMechanismTestControls ctl,
                      const std::function<std::unique_ptr<ISparkMechanism>()>& make = nullptr,
-                     const std::string& hive = "HKCU", bool wait_healthy = true) {
+                     const std::string& hive = "HKCU", bool wait_healthy = true)
+        : canary(hive) {
         auto mech = make ? make() : make_registry_mechanism();
         raw = mech.get();
         REQUIRE(engine.register_mechanism(SparkType::Registry, std::move(mech)).has_value());
@@ -25269,9 +25367,12 @@ struct RegVerifyHarness {
                 return false;
         return true;
     }
-    [[nodiscard]] RegistryMechanismDebugCounters counters() const {
-        const auto d = registry_debug_counters_for_test(*raw);
-        return d.value_or(RegistryMechanismDebugCounters{});
+    /// The mechanism's counters, then the shared-node canary's count (in that order: see
+    /// ChainSnap).
+    [[nodiscard]] ChainSnap counters() {
+        return chain_snap(
+            registry_debug_counters_for_test(*raw).value_or(RegistryMechanismDebugCounters{}),
+            canary);
     }
     [[nodiscard]] std::size_t fired(std::size_t i = 0) {
         return count_kind(got, spark_key(specs.at(i)), SparkEventKind::Fired);
@@ -31939,7 +32040,8 @@ TEST_CASE("Registry spark (real mechanism): unwatch and stop while verification 
 //    f0 + 1 for a settle window). A hook that never throws fails `threw` rather than passing:
 //    the case cannot go green on the unfixed code by throwing in a pass with no Emit staged.
 //    (counters() and fired() are safe in the hook: it runs off mu_, and counters() would
-//    deadlock only against a thread parked UNDER mu_, which this case never does.)
+//    deadlock only against a thread parked UNDER mu_, which this case never does. The
+//    shared-node canary poll inside counters() is serialised by the canary's own mutex.)
 //
 // Inconclusive attempts. The hook only runs on a pass that staged a launch, and the visit budget
 // above can make the pass that harvests A stage none, so the Emit is then delivered without ever
@@ -33471,7 +33573,7 @@ TEST_CASE("Registry mechanism (Windows): a recovery edge whose submission throws
 //     exact count is asserted only where a shared node cannot feed it (the per-watch node count
 //     and cause); the hook invocation counts, the open counts and the install counts are ARM
 //     counts, which a shared signal feeds by earning a re-arm, so they are exact only through
-//     `chain_exact_if_quiet` or a `chain_signals` guard (#9972); `chain_signals` and
+//     `chain_exact_if_quiet` or a shared-node canary guard (#9972); `chain_signals` and
 //     `chain_callbacks_entered` are lower bounds, or exact zero only for a watch with no node;
 //   - the per-site open counters are CUT (plan ruling 1): the tests count INVOCATIONS of
 //     `chain_hook` (open(level), notify(level)) and of `name_hook`. A hook count is an ATTEMPT
@@ -33719,20 +33821,18 @@ void chain_inconclusive_skip(const std::string& why) {
     SKIP("inconclusive (" << n << " so far): " << why);
 }
 
-/// Waits one quiet window of `window` and answers whether the chain saw no signal since `since`
-/// (the signal count read BEFORE the case's mutation, or 0 for "since the mechanism was created"
-/// when the case's own mutation signals no chain node). #9972: a signal counted before the mutation
-/// earns an event verification that lands inside the window and detects it, so it ends the premise
-/// just as one inside the window does, and there is no retry. The window is a proof only on a box
-/// where nothing else writes under HKCU\Software (node 1 of every chain): a SERIAL run; a
-/// concurrent whole-suite run reports the inconclusive tally instead.
+/// Waits one quiet window of `window` and answers whether no shared-node change happened since the
+/// mechanism was created (the canary decides, with the UP-6 cross-check; defined below). #9972: a
+/// signal counted before the mutation earns an event verification that lands inside the window and
+/// detects it, so it ends the premise just as one inside the window does, and there is no retry.
+/// The window is a proof only on a box where nothing else writes under HKCU\Software (node 1 of
+/// every chain): a SERIAL run; a concurrent whole-suite run reports the inconclusive tally instead.
 template <typename Harness>
-[[nodiscard]] bool quiet_window(Harness& h, std::chrono::milliseconds window, std::uint64_t since) {
-    std::this_thread::sleep_for(window);
-    return h.counters().chain_signals == since;
-}
+[[nodiscard]] bool quiet_window_since_creation(Harness& h, std::chrono::milliseconds window);
 
-/// g8g-flake-1: true when the chain saw NO signal since the mechanism was created. The counters
+/// g8g-flake-1: true when no shared-node change happened since the mechanism was created. Since
+/// UP-6 this is decided by the shared-node canary, not by `chain_signals` (defined below, with the
+/// cross-check that fails a run whose mechanism counted a signal no change explains). The counters
 /// belong to the mechanism instance, so "since creation" is "since the harness was built": a signal
 /// on a shared chain node (HKCU\Software, another job's write) that landed during the rig or
 /// harness set-up, or during a `quiesced()` sleep, counts. A baseline `c0` taken AFTER `quiesced()`
@@ -33743,8 +33843,59 @@ template <typename Harness>
 /// was owed and every verification in the window was a periodic one. What it cannot prove: that
 /// no signal was DROPPED (a callback that did not run) or that nothing wrote before the mechanism
 /// existed (that write earns no chain and no verification, so it cannot move a counter).
-[[nodiscard]] bool chain_quiet_since_creation(const RegistryMechanismDebugCounters& c) {
-    return c.chain_signals == 0;
+[[nodiscard]] bool chain_quiet_since_creation(const ChainSnap& c);
+
+/// UP-6: the canary count of a snapshot. A chain case runs on HKCU, so an unarmed canary is a
+/// broken premise, never "quiet".
+[[nodiscard]] std::uint64_t chain_canary(const ChainSnap& c) {
+    REQUIRE(c.canary_armed); // the shared-node canary could not be armed on HKCU\Software
+    return c.canary_fires;
+}
+
+/// UP-6: true when no shared-node change happened between the snapshot `base` and the later
+/// snapshot `c`. Decided by the canary alone, never by `chain_signals`.
+[[nodiscard]] bool chain_quiet_between(const ChainSnap& base, const ChainSnap& c) {
+    return chain_canary(c) == chain_canary(base);
+}
+
+/// UP-6: true when no shared-node change happened since the mechanism was built (the canary is
+/// armed first). The cross-check: a quiet canary leaves the mechanism only the case's own chain
+/// signals (`own`, counted since creation), so a higher `chain_signals` is a mechanism that
+/// counted a signal no change explains: that FAILS (a FAIL_CHECK, so the case's other checks
+/// still run), and the run is NOT treated as noisy. That is what stops an inflated counter from
+/// turning the exact checks into skips. Before it fails it re-polls the canary for up to 250 ms:
+/// nothing orders the kernel's completion of the canary's notification and the mechanism's, so a
+/// real shared-node change can be counted by the mechanism a moment before the canary's event is
+/// set; a change the re-poll sees is noise, not a failure. Only the since-creation helpers
+/// (this one, `chain_quiet_since_creation`, `chain_exact_if_quiet`, `quiet_window_since_creation`)
+/// run the cross-check; `chain_quiet_between` decides on the canary alone.
+[[nodiscard]] bool chain_quiet_with_own(const ChainSnap& c, std::uint64_t own) {
+    bool quiet = chain_canary(c) == 0;
+    if (quiet && c.chain_signals > own && c.canary != nullptr) {
+        const auto until = std::chrono::steady_clock::now() + 250ms;
+        while (quiet && std::chrono::steady_clock::now() < until) {
+            quiet = c.canary->fires() == 0;
+            if (quiet)
+                std::this_thread::sleep_for(10ms);
+        }
+    }
+    if (quiet && c.chain_signals > own)
+        FAIL_CHECK("the mechanism counted " << c.chain_signals << " chain signal(s), the case "
+                                            << "expects " << own << " of its own, and the "
+                                            << "shared-node canary saw no change (UP-6)");
+    return quiet;
+}
+
+[[nodiscard]] bool chain_quiet_since_creation(const ChainSnap& c) {
+    return chain_quiet_with_own(c, 0);
+}
+
+/// Waits one quiet window of `window` and answers whether no shared-node change happened since
+/// the mechanism was created (with the UP-6 cross-check).
+template <typename Harness>
+[[nodiscard]] bool quiet_window_since_creation(Harness& h, std::chrono::milliseconds window) {
+    std::this_thread::sleep_for(window);
+    return chain_quiet_since_creation(h.counters());
 }
 
 /// Counts a run whose EXACT-count checks were skipped because of a shared-node signal while the
@@ -33760,21 +33911,22 @@ void chain_exact_counts_skipped(const char* what) {
 
 /// #9972: the ONE shape for "these counts are exact only when no shared-node signal was counted".
 /// Take every count the checks need (counters, hook counts) into locals BEFORE calling, then pass
-/// the checks as `exact`. The signal count is read here, AFTER those reads, so a late signal can
-/// only turn the checks into a skip, never fail them. A mechanism that saw no chain signal since it
-/// was created runs `exact` (a quiet run keeps the exact assertions, and so does a
-/// YUZU_R3_REQUIRE_QUIET run that stays quiet). Otherwise the gap is recorded
+/// the checks as `exact`. The canary is read here, AFTER those reads, so a late signal can
+/// only turn the checks into a skip, never fail them. A run whose shared-node canary saw no change
+/// since the mechanism was created runs `exact` (a quiet run keeps the exact assertions, and so
+/// does a YUZU_R3_REQUIRE_QUIET run that stays quiet). Otherwise the gap is recorded
 /// (`chain_exact_counts_skipped`: a WARN, or a failure under YUZU_R3_REQUIRE_QUIET) and `noisy`
 /// runs: put the bounds a shared signal cannot break there (lower bounds, upper bounds from
 /// `chain_signals`), or leave it out. Both callables run synchronously and are never stored. Use it
 /// wherever the case has a harness and the checks are counts; a mechanism-only case (no
 /// `h.counters()`), or a failing wait, uses `chain_exact_counts_skipped` /
 /// `chain_inconclusive_skip` directly. NEVER use it where the case's OWN change signals the chain
-/// (a rename, create or delete under a chain node): the helper would always skip there; take a
-/// baseline before that change instead (see W6 forced).
+/// (a rename, create or delete under a chain node): the UP-6 cross-check expects no signal of the
+/// case's own and FAILS there; use `chain_quiet_with_own` with the case's own count, or take a
+/// baseline before that change (see W6 forced).
 template <typename Harness, typename Exact, typename Noisy>
 void chain_exact_if_quiet(Harness& h, const char* what, Exact&& exact, Noisy&& noisy) {
-    if (h.counters().chain_signals != 0) {
+    if (!chain_quiet_since_creation(h.counters())) {
         chain_exact_counts_skipped(what);
         noisy();
         return;
@@ -33820,23 +33972,64 @@ chain_extra_arms_allowed(const RegistryMechanismDebugCounters& c) {
 
 /// #9972: the setup wait "the case's own change reached the one-shot chain wait and staged its
 /// resync" of the E4-2 cases. On timeout: skip when more chain signals were counted than the
-/// case's own (`own_signals`, since creation), else FAIL (the same shape as row 10 and E2-12). The
-/// known limit: a foreign signal that takes the one-shot wait first LOSES the case's own signal,
-/// which is then never counted, so the total reads `own_signals` and this FAILs; it cannot tell
-/// that from a real miss on a quiet box. It is rare, because the foreign verification's own
-/// harvest usually stages the resync the wait needs.
+/// case's own (`own_signals`, since creation), else FAIL (the same shape as row 10 and E2-12).
+/// Since UP-6 "a shared-node signal" is the canary's answer, so a foreign signal that takes the
+/// one-shot wait first (and LOSES the case's own signal, leaving the total at `own_signals`) now
+/// skips as it should; a quiet canary with a missed resync still FAILS.
 template <typename Harness>
 void chain_await_resync(Harness& h, std::uint64_t resync0, std::uint64_t own_signals) {
     if (eventually([&] { return h.counters().chain_same_resync > resync0; }, kDeafBound))
         return;
-    const auto signals_seen = h.counters().chain_signals;
+    const auto seen = h.counters();
+    const bool quiet = chain_quiet_with_own(seen, own_signals);
     h.engine.stop();
-    if (signals_seen > own_signals)
+    if (!quiet)
         chain_inconclusive_skip("setup wait: a shared-node signal took the one-shot chain wait");
-    FAIL("the case's own signal staged no resync (chain_signals " << signals_seen << ")");
+    FAIL("the case's own signal staged no resync (chain_signals " << seen.chain_signals << ")");
 }
 
 } // namespace
+
+/// qe-F4 (#9604 governance): at the end of a test run that ran at least one Registry chain case
+/// ([r3chain]), prints `r3chain report: cases=<M> inconclusive=<N>` (M chain cases started in this
+/// process, N inconclusive records: every SKIP and every skipped exact-count WARN the tally
+/// counted), and, when YUZU_R3CHAIN_REPORT_DIR is set, writes the same `cases=<M>
+/// inconclusive=<N>` line to `r3chain-inconclusive.<pid>.txt` there. The Windows CI job reads
+/// those files into its summary ("Surface the r3chain inconclusive rate", docs/ci-architecture.md);
+/// nothing gates on them. A process that ran no chain case reports nothing. N counts records, so a
+/// case with sections can add more than one, and the two [9604] held-check cases record into the
+/// same tally without the [r3chain] tag: N can exceed M.
+class R3ChainReportListener final : public Catch::EventListenerBase {
+public:
+    using Catch::EventListenerBase::EventListenerBase;
+    void testCaseStarting(const Catch::TestCaseInfo& info) override {
+        for (const auto& tag : info.tags) {
+            if (tag == Catch::Tag(Catch::StringRef("r3chain"))) { // case-insensitive
+                ++cases_;
+                return;
+            }
+        }
+    }
+    void testRunEnded(const Catch::TestRunStats&) override {
+        if (cases_ == 0)
+            return;
+        const std::string line = std::format("cases={} inconclusive={}", cases_,
+                                             g_chain_inconclusive.load(std::memory_order_relaxed));
+        std::printf("r3chain report: %s\n", line.c_str());
+        std::fflush(stdout);
+        const char* dir = yuzu::test::get_env("YUZU_R3CHAIN_REPORT_DIR");
+        if (dir == nullptr || dir[0] == '\0')
+            return;
+        std::ofstream out(std::filesystem::path(dir) /
+                              std::format("r3chain-inconclusive.{}.txt", _getpid()),
+                          std::ios::trunc);
+        out << line << '\n';
+    }
+
+private:
+    int cases_{0};
+};
+CATCH_REGISTER_LISTENER(R3ChainReportListener)
 
 // W1: establishment arms a COMPLETE chain on every ancestor it can open and register (here every
 // one: nothing refuses). The hook counts are the attempt
@@ -33874,7 +34067,7 @@ TEST_CASE("Registry chain (real mechanism): establishment arms a complete chain 
         ctl.name_hook = keyed_count_hook(kn);
         RegVerifyHarness h({rig.path}, ctl);
         const auto c = h.counters();
-        if (c.chain_signals != 0) { // a shared-node signal already moved the exact counts
+        if (!chain_quiet_since_creation(c)) { // a shared-node signal already moved the exact counts
             h.engine.stop();
             chain_inconclusive_skip("W1: a shared-node signal arrived before the read");
         }
@@ -33981,7 +34174,7 @@ TEST_CASE("Registry chain (real mechanism): a literal WOW6432Node component is a
     RegVerifyHarness h({tree.full("WOW6432Node\\B\\T")}, chain_controls(60s, st));
     auto c = h.counters();
     CHECK(c.chain_nodes_live == 4); // Software, <salted>, WOW6432Node, B
-    if (c.chain_signals != 0) { // a shared-node signal arms again: the exact counts do not hold
+    if (!chain_quiet_since_creation(c)) { // a shared-node signal: the exact counts do not hold
         chain_exact_counts_skipped("W8: a shared-node signal arrived at establishment");
     } else {
         CHECK(chain_partial_of(c, registry_chain::ChainCause::complete) == 1);
@@ -34027,6 +34220,7 @@ TEST_CASE("Registry chain (real mechanism): an empty-subkey root-key watch holds
     ChainRig rig("chain_w13");
     REQUIRE(rig.ok);
     auto st = std::make_shared<ChainHookState>();
+    DirectChainCounters snaps; // before the mechanism: the canary is armed first (UP-6)
     auto mech = make_registry_mechanism();
     REQUIRE(mech != nullptr);
     auto ctl = chain_controls(20ms, st);
@@ -34035,7 +34229,7 @@ TEST_CASE("Registry chain (real mechanism): an empty-subkey root-key watch holds
     mech->start([](const std::string&, SparkData) {},
                 [](const std::string&, bool, std::string_view) {});
     const auto counters = [&] {
-        return registry_debug_counters_for_test(*mech).value_or(RegistryMechanismDebugCounters{});
+        return snaps.read(*mech);
     };
     SECTION("the root-key watch") {
         const auto spec = registry_spec("HKCU", "");
@@ -34066,9 +34260,9 @@ TEST_CASE("Registry chain (real mechanism): an empty-subkey root-key watch holds
         const auto opens = st->count(RegistryChainStage::open);
         CHECK(c.chain_nodes_live == ChainRig::kNodes);
         // #9972: the open count is an ARM count; a signal on the shared node 1 earns a re-arm
-        // (kNodes more opens). The signal count is read AFTER the hook count, so a late signal
-        // only skips.
-        if (const auto sig = counters().chain_signals; sig != 0) {
+        // (kNodes more opens). The shared-node canary is read AFTER the hook count, so a late
+        // signal only skips.
+        if (!chain_quiet_since_creation(counters())) {
             chain_exact_counts_skipped(
                 "W13 control: a shared-node signal arrived at establishment");
             CHECK(opens >= ChainRig::kNodes);
@@ -34095,6 +34289,7 @@ TEST_CASE("Registry chain (real mechanism): a partial chain leaks nothing on unw
     const auto cycle = [&](bool explicit_unwatch) {
         auto st = std::make_shared<ChainHookState>();
         st->inject_code(RegistryChainStage::open, 3, ERROR_ACCESS_DENIED);
+        DirectChainCounters snaps; // before the mechanism: the canary is armed first (UP-6)
         auto mech = make_registry_mechanism();
         REQUIRE(mech != nullptr);
         auto ctl = chain_controls(60s, st);
@@ -34106,11 +34301,11 @@ TEST_CASE("Registry chain (real mechanism): a partial chain leaks nothing on unw
         const std::string key = spark_key(spec);
         const auto armed = mech->watch(key, spec.params);
         REQUIRE(armed.has_value());
-        const auto c = registry_debug_counters_for_test(*mech).value_or(RegistryMechanismDebugCounters{});
+        const auto c = snaps.read(*mech);
         CHECK(c.chain_nodes_live == ChainRig::kNodes - 1); // the partial chain really existed
         // #9972: every install counts its cause, so a re-arm earned by a shared-node signal
-        // installs a second denied chain. The signal count is in the same snapshot as the cause.
-        if (c.chain_signals != 0) {
+        // installs a second denied chain. The canary is read after the cause, in the same snapshot.
+        if (!chain_quiet_since_creation(c)) {
             chain_exact_counts_skipped("W14: a shared-node signal arrived at establishment");
             CHECK(chain_partial_of(c, registry_chain::ChainCause::denied) >= 1);
             CHECK(chain_partial_of(c, registry_chain::ChainCause::denied) <=
@@ -34201,7 +34396,7 @@ void run_w10_stage(const W10Stage& s) {
             continue; // re-quiesce and measure both again
         }
         const auto c = h.counters();
-        if (c.chain_signals != 0) { // a shared-node signal already moved the exact counts
+        if (!chain_quiet_since_creation(c)) { // a shared-node signal already moved the exact counts
             h.engine.stop();
             chain_inconclusive_skip("W10 stage: a shared-node signal arrived before the read");
         }
@@ -34301,10 +34496,12 @@ TEST_CASE("Registry chain (real mechanism): an install that throws at its entry 
         RegVerifyHarness h({rig.path}, chain_controls(60s, st));
         REQUIRE(quiesced(h));
         // The exact install counts below hold only while no signal on a SHARED chain node (another
-        // job's write under HKCU\Software) re-arms the chain: a signal makes them inconclusive.
-        const auto sig0 = h.counters().chain_signals;
+        // job's write under HKCU\Software) re-arms the chain: a signal makes them inconclusive. The
+        // shared-node canary decides (UP-6); the case's own changes are value writes on T, which
+        // signal no chain node.
+        const auto base = h.counters();
         CHECK(h.counters().chain_nodes_live == ChainRig::kNodes);
-        const bool exact0 = sig0 == 0;
+        const bool exact0 = chain_quiet_since_creation(base);
         if (!exact0)
             chain_exact_counts_skipped("W10f keep: a shared-node signal arrived at establishment");
         else
@@ -34318,7 +34515,7 @@ TEST_CASE("Registry chain (real mechanism): an install that throws at its entry 
         auto c = h.counters();
         check_establishment_stands(h);
         CHECK(c.chain_nodes_live == ChainRig::kNodes); // the watch's chain is KEPT
-        const bool exact1 = exact0 && c.chain_signals == sig0;
+        const bool exact1 = exact0 && chain_quiet_between(base, c);
         if (exact0 && !exact1)
             chain_exact_counts_skipped("W10f keep: a shared-node signal arrived before the lift");
         if (exact1) {
@@ -34333,7 +34530,7 @@ TEST_CASE("Registry chain (real mechanism): an install that throws at its entry 
         REQUIRE(quiesced(h));
         c = h.counters();
         CHECK(c.chain_nodes_live == ChainRig::kNodes);
-        if (exact1 && c.chain_signals == sig0) {
+        if (exact1 && chain_quiet_between(base, c)) {
             CHECK(c.chain_installed_total == 2);
             CHECK(chain_partial_of(c, registry_chain::ChainCause::complete) == 2);
         } else if (exact1) {
@@ -34698,7 +34895,7 @@ TEST_CASE("Registry chain (real mechanism): held components decide how many node
         CHECK(c.verify_launched >= 4);
         // A signal on a SHARED chain node earns an event verification that arms again: the exact
         // counts then do not hold.
-        if (c.chain_signals != 0) {
+        if (!chain_quiet_since_creation(c)) {
             chain_exact_counts_skipped("W35 leg 1: a shared-node signal arrived");
         } else {
             for (std::size_t level = 1; level <= ChainRig::kNodes; ++level) {
@@ -34734,7 +34931,7 @@ TEST_CASE("Registry chain (real mechanism): held components decide how many node
             // first, then the signal count: a late signal can only skip, never fail.
             const std::size_t opens0 = st->count(RegistryChainStage::open);
             const auto c_est = h.counters();
-            if (c_est.chain_signals != 0) {
+            if (!chain_quiet_since_creation(c_est)) {
                 chain_exact_counts_skipped("W35 leg 2 establishment: a shared-node signal arrived");
                 CHECK(opens0 >= 3);
                 CHECK(opens0 <= 3 * (1 + chain_extra_arms_allowed(c_est)));
@@ -34753,7 +34950,7 @@ TEST_CASE("Registry chain (real mechanism): held components decide how many node
             CHECK(c.verify_launched >= 4);
             // A signal on a SHARED chain node earns an event verification that arms again (#9746):
             // the exact counts then do not hold.
-            if (c.chain_signals != 0) {
+            if (!chain_quiet_since_creation(c)) {
                 chain_exact_counts_skipped("W35 leg 2: a shared-node signal arrived");
             } else {
                 for (std::size_t level = 1; level <= 3; ++level) {
@@ -34852,7 +35049,7 @@ TEST_CASE("Registry chain (real mechanism): every armed node under a registry li
         CHECK(c.chain_nodes_live == 3);
         CHECK(c.chain_partial_now == 0);
         CHECK(c.chain_kept_stale == 0);
-        if (c.chain_signals != 0) { // a shared-node signal arms again: the exact counts do not hold
+        if (!chain_quiet_since_creation(c)) { // a shared-node signal: the exact counts do not hold
             chain_exact_counts_skipped("three nodes, the discontinuous one: a shared-node signal arrived");
         } else {
             CHECK(chain_partial_of(c, registry_chain::ChainCause::complete) == 1);
@@ -35661,16 +35858,18 @@ TEST_CASE("Registry chain (real mechanism): a fire-converted periodic verificati
     REQUIRE(rig.make("A\\B\\Anchor")); // the first signal: due at once, anchors the floor
     REQUIRE(eventually([&] { return h.counters().chain_verify_launched >= 1; }, kDeafBound));
     if (!eventually([&] { return h.counters().chain_debt_owed_now == 0; }, kDeafBound)) {
-        // The anchor made ONE signal of this case's own. A second one is another job's write on a
-        // shared chain node landing after the anchoring verification launched: the 30 s floor then
-        // keeps that debt owed for the whole wait, so the premise of the case was never reached
-        // (#9746). With fewer than two signals the debt really did not settle: a failure.
-        const auto signals_seen = h.counters().chain_signals;
+        // The anchor made ONE signal of this case's own. A change the shared-node canary saw is
+        // another job's write on a shared chain node landing after the anchoring verification
+        // launched: the 30 s floor then keeps that debt owed for the whole wait, so the premise of
+        // the case was never reached (#9746). With a quiet canary the debt really did not settle:
+        // a failure.
+        const auto seen = h.counters();
+        const bool quiet = chain_quiet_with_own(seen, 1);
         h.engine.stop();
-        if (signals_seen >= 2)
+        if (!quiet)
             chain_inconclusive_skip("row 10: a shared-node signal re-owed the debt after the anchor");
         FAIL("row 10: the anchoring event verification never settled the chain debt (chain_signals "
-             << signals_seen << ")");
+             << seen.chain_signals << ")");
     }
     REQUIRE(quiesced(h));
     // A real signal: a child created under node 4 (`B`) fires that node's registration. The wait is
@@ -36230,8 +36429,9 @@ TEST_CASE("Registry chain (real mechanism): a struck event verification installs
         CHECK(c.chain_debt_owed_now == 1); // a strike settles nothing
         // and stages no resync. A shared-node signal (another job adding or removing a subkey of
         // HKCU\Software) earns an event verification of its own, which can decide Same and stage
-        // a resync in this window; the case's own change is the one signal it expects.
-        if (c0.chain_signals == 0 && c.chain_signals <= 1) {
+        // a resync in this window. The shared-node canary decides; the case's own change is the
+        // one chain signal it expects (UP-6 cross-check).
+        if (chain_quiet_with_own(c, 1)) {
             CHECK(c.chain_same_resync == c0.chain_same_resync);
         } else {
             w18_recorded = true;
@@ -36365,7 +36565,7 @@ TEST_CASE("Registry chain (real mechanism): an event verification that moves the
     REQUIRE(eventually(
         [&] {
             const auto now = h.counters();
-            return now.chain_debt_owed_now == 0 || now.chain_signals > held.chain_signals;
+            return now.chain_debt_owed_now == 0 || !chain_quiet_between(held, now);
         },
         kDeafBound));
     REQUIRE(quiesced(h));
@@ -36475,14 +36675,14 @@ TEST_CASE("Registry chain (real mechanism): an installed empty chain settles the
             // The recorded order holds for exactly ONE install. A signal on a SHARED chain node
             // (another job's write under HKCU\Software), counted at ANY time since the mechanism
             // was created (set-up or the `quiesced()` sleep included: its event verification is
-            // staged up to one floor later), can leave an arm in flight when the injection was set: it
-            // installs a complete chain first (repoint, retire) and the sequence starts
+            // staged up to one floor later), can leave an arm in flight when the injection was set:
+            // it installs a complete chain first (repoint, retire) and the sequence starts
             // differently (#9746). This case's own signal is the one sibling write, so the total is
-            // 1 on a quiet box. Hook record first, then the signal count: a late signal can only
-            // skip, never fail.
+            // 1 on a quiet box (chain_quiet_with_own, which also fails a mechanism that counted
+            // more with a quiet canary). Hook record first, then the canary read: a late signal can
+            // only skip, never fail.
             const auto seq = st->record_sequence();
-            const auto signals_total = h.counters().chain_signals;
-            if (c0.chain_signals != 0 || signals_total > 1) {
+            if (!chain_quiet_with_own(h.counters(), 1)) {
                 chain_exact_counts_skipped("E4-2 side 1: a shared-node signal arrived, the install "
                                            "order is not exact");
             } else {
@@ -36934,7 +37134,9 @@ TEST_CASE("Registry chain (real mechanism): deleting and re-creating the tree ab
         h.engine.stop();
         const DWORD handles1 = stable_handle_count();
         INFO("process handles before " << handles0 << ", after " << handles1);
-        CHECK(handles1 <= handles0 + 2); // measured against a baseline taken BEFORE the harness
+        // Measured against a baseline taken BEFORE the harness, with the harness still alive: its
+        // shared-node canary (UP-6) holds two handles of its own (a key and an event).
+        CHECK(handles1 <= handles0 + 2 + 2);
     }
     SECTION("(b)/(c) forced: a parked periodic verification and a change") {
         const bool forced_rename = GENERATE(false, true);
@@ -37165,7 +37367,8 @@ TEST_CASE("Registry chain (real mechanism): debt that finds no room on the verif
     };
     const auto starve = [&](int episode) {
         const int parked0 = gate->parked.load();
-        const std::uint64_t refused0 = h.counters().chain_verify_refused;
+        const auto episode0 = h.counters();
+        const std::uint64_t refused0 = episode0.chain_verify_refused;
         Baseline base{0, h.counters().warns_claimed_chain_debt_starved,
                       h.counters().warns_suppressed_holdoff};
         {
@@ -37189,9 +37392,12 @@ TEST_CASE("Registry chain (real mechanism): debt that finds no room on the verif
         // sees room; the full lane then refuses it and Y retries Deferred, which ends the episode
         // on every visit (the recorded residual above), so no starvation can be counted. Only
         // that case is recorded inconclusive: Y owed debt before its own change AND a launch was
-        // refused. A refusal with no early debt on Y (a room-test regression) still fails.
+        // refused AND the shared-node canary saw a change since the mechanism was built (not only
+        // in this episode: a change just before it can still leave Y owed). A refusal with no
+        // early debt on Y (a room-test regression), or with no change seen, still fails.
         const auto now_c = h.counters();
-        if (!starved && owed_before_y >= keys.size() && now_c.chain_verify_refused > refused0) {
+        if (!starved && owed_before_y >= keys.size() && now_c.chain_verify_refused > refused0 &&
+            chain_canary(now_c) != 0) {
             const std::string why =
                 "starvation: Y may have been staged by a shared-node signal before the lane was "
                 "full, then refused, so no episode could latch (owed before Y's change " +
@@ -37345,7 +37551,7 @@ TEST_CASE("Registry chain (real mechanism): a refused node leaves a partial chai
         CHECK(c.chain_nodes_live == (deny ? 3u : 4u));
         // A signal on a SHARED chain node (another job's write under HKCU\Software) re-installs the
         // chain, so the cumulative install counts below hold only without one.
-        if (c.chain_signals != 0)
+        if (!chain_quiet_since_creation(c))
             chain_exact_counts_skipped("W9a establishment: a shared-node signal arrived");
         else {
             CHECK(chain_partial_of(c, registry_chain::ChainCause::denied) == (deny ? 1u : 0u));
@@ -37409,7 +37615,7 @@ TEST_CASE("Registry chain (real mechanism): two refused adjacent nodes leave a r
     CHECK(c0.chain_partial_now == 1);
     // A signal on a SHARED chain node (another job's write under HKCU\Software) re-installs the
     // chain, so the cumulative install count holds only without one.
-    if (c0.chain_signals != 0)
+    if (!chain_quiet_since_creation(c0))
         chain_exact_counts_skipped("W9b establishment: a shared-node signal arrived");
     else
         CHECK(chain_partial_of(c0, registry_chain::ChainCause::denied_pair) == 1);
@@ -37421,7 +37627,7 @@ TEST_CASE("Registry chain (real mechanism): two refused adjacent nodes leave a r
     } else {
         // #9972: since creation, not since c0: a signal counted before c0 earns an event
         // verification up to one floor later, inside this window, which would detect the mutation.
-        const bool window_quiet = quiet_window(h, 700ms, 0); // three and a half floors
+        const bool window_quiet = quiet_window_since_creation(h, 700ms); // three and a half floors
         const auto c = h.counters();
         if (!window_quiet) {
             h.engine.stop();
@@ -37456,7 +37662,7 @@ TEST_CASE("Registry chain (real mechanism): a rename no registration covers is c
     CHECK(c0.chain_nodes_live == 2);
     CHECK(c0.chain_partial_now == 1);
     // As in W9b: the cumulative install count holds only without a shared-node signal.
-    if (c0.chain_signals != 0)
+    if (!chain_quiet_since_creation(c0))
         chain_exact_counts_skipped("W31 establishment: a shared-node signal arrived");
     else
         CHECK(chain_partial_sum(c0) == 1);
@@ -37468,7 +37674,7 @@ TEST_CASE("Registry chain (real mechanism): a rename no registration covers is c
     } else {
         // #9972: since creation, not since c0: a signal counted before c0 earns an event
         // verification up to one floor later, inside this window, which would detect the mutation.
-        const bool window_quiet = quiet_window(h, 700ms, 0); // three and a half floors
+        const bool window_quiet = quiet_window_since_creation(h, 700ms); // three and a half floors
         const auto c = h.counters();
         if (!window_quiet) {
             h.engine.stop();
@@ -37511,7 +37717,7 @@ TEST_CASE("Registry chain (real mechanism): a re-pointed registry link is caught
     } else {
         // #9972: since creation, not since c0: a signal counted before c0 earns an event
         // verification up to one floor later, inside this window, which would detect the mutation.
-        const bool window_quiet = quiet_window(h, 700ms, 0); // three and a half floors
+        const bool window_quiet = quiet_window_since_creation(h, 700ms); // three and a half floors
         const auto c = h.counters();
         if (!window_quiet) {
             h.engine.stop();
@@ -37989,7 +38195,7 @@ TEST_CASE("Registry chain (real mechanism): with no chain control a watch with a
     SECTION("seed positive: interval above 0, no control") {
         RegVerifyHarness h({rig.path}, rename_controls(60s)); // chain unset: the seed decides
         const auto c = h.counters();
-        if (c.chain_signals != 0) { // a shared-node signal already moved the exact counts
+        if (!chain_quiet_since_creation(c)) { // a shared-node signal already moved the exact counts
             h.engine.stop();
             chain_inconclusive_skip("seed positive: a shared-node signal arrived before the read");
         }
@@ -38033,6 +38239,7 @@ TEST_CASE("Registry chain (real mechanism): a resend of a failed recovery edge d
     std::atomic<bool> throw_recovery{true};
     std::atomic<int> recovery_calls{0};
     auto st = std::make_shared<ChainHookState>();
+    DirectChainCounters snaps; // before the mechanism: the canary is armed first (UP-6)
     auto mech = make_registry_mechanism();
     REQUIRE(mech != nullptr);
     yuzu::test::ScopeExit open_gate{[&gate] { gate.release(); }}; // after `mech`: unwinds first
@@ -38054,7 +38261,7 @@ TEST_CASE("Registry chain (real mechanism): a resend of a failed recovery edge d
                         throw std::runtime_error("injected recovery-edge failure (scripted test sink)");
                 });
     const auto counters = [&] {
-        return registry_debug_counters_for_test(*mech).value_or(RegistryMechanismDebugCounters{});
+        return snaps.read(*mech);
     };
     REQUIRE(mech->watch(key, spec.params).has_value());
     REQUIRE(eventually([&] { return counters().chain_nodes_live == ChainRig::kNodes; }, kDeafBound));
@@ -38064,13 +38271,15 @@ TEST_CASE("Registry chain (real mechanism): a resend of a failed recovery edge d
     const auto t0 = std::chrono::steady_clock::now();
     const auto launched0 = counters().chain_verify_launched;
     if (!eventually([&] { return counters().chain_debt_owed_now == 0; }, kDeafBound)) {
-        // The anchor made ONE signal of this case's own. A second one is another job's write on a
-        // shared chain node that re-owed the debt after the anchoring launch: the 4 s floor keeps
-        // it owed for about half of this 8 s wait. With fewer than two signals the debt really did
-        // not settle: a failure (#9972).
-        const auto signals_seen = counters().chain_signals;
+        // The anchor made ONE signal of this case's own. Another job's change on the shared chain
+        // node can re-owe the debt after the anchoring launch: the 4 s floor keeps it owed for
+        // about half of this 8 s wait. The shared-node canary decides (UP-6); with no change seen
+        // the debt really did not settle: a failure (#9972).
+        const auto seen = counters();
+        const auto signals_seen = seen.chain_signals;
+        const bool quiet = chain_quiet_with_own(seen, 1);
         mech->stop();
-        if (signals_seen >= 2)
+        if (!quiet)
             chain_inconclusive_skip(
                 "E2-12: a shared-node signal re-owed the debt after the anchor");
         FAIL("E2-12: the anchoring event verification never settled the chain debt (chain_signals "
@@ -38454,29 +38663,29 @@ TEST_CASE("Registry chain (real mechanism): a transient degrade of a re-arm is r
                                       // signal this case sees is another job's
         REQUIRE(eventually([&] { return h.counters().chain_repair_pulls >= 1; }, kDeafBound));
         // The pulled periodic verification runs once and degrades again; nothing pulls a second
-        // time. A signal on a SHARED chain node (another job's write under HKCU\Software), counted
-        // at any time since the mechanism was created, earns an event verification that is staged
-        // in the same visit as the pulled periodic one and serves both: it is counted in
-        // `chain_verify_launched`, never in `verify_launched`, so the wait never sees the launch
-        // (#9746). With no chain signal at all the pulled verification really did not launch: a
-        // failure.
+        // time. A signal on a SHARED chain node (another job's write under HKCU\Software), seen
+        // by the shared-node canary at any time since the mechanism was created, earns an event
+        // verification that is staged in the same visit as the pulled periodic one and serves
+        // both: it is counted in `chain_verify_launched`, never in `verify_launched`, so the wait
+        // never sees the launch (#9746). With a quiet canary the pulled verification really did
+        // not launch: a failure.
         if (!eventually([&] { return h.counters().verify_launched >= verify0 + 1; }, 6s)) {
             const auto seen = h.counters();
-            const auto signals_seen = seen.chain_signals;
+            const bool quiet = chain_quiet_since_creation(seen);
             h.engine.stop();
-            if (signals_seen != 0)
+            if (!quiet)
                 chain_inconclusive_skip("prompt repair, second failure: a shared-node signal arrived "
                                         "and absorbed the pulled verification");
-            FAIL("the pulled periodic verification never launched and no chain signal was counted "
-                 "(verify_launched "
+            FAIL("the pulled periodic verification never launched and no shared-node change was "
+                 "seen (verify_launched "
                  << seen.verify_launched << " vs base " << verify0 << ", chain_verify_launched "
                  << seen.chain_verify_launched << ", chain_repair_pulls " << seen.chain_repair_pulls
                  << ")");
         }
-        const auto signals0 = h.counters().chain_signals;
+        const auto window0 = h.counters();
         std::this_thread::sleep_for(1500ms);
         const auto c = h.counters();
-        if (c.chain_signals != signals0) { // a shared-node signal landed in the exact-count window
+        if (!chain_quiet_between(window0, c)) { // a shared-node signal landed in the window
             h.engine.stop();
             chain_inconclusive_skip("prompt repair, second failure: a shared-node signal arrived in the window");
         }
@@ -38699,15 +38908,14 @@ TEST_CASE("Registry chain (real mechanism): an unnamed watch takes one strike la
     // A signal on a SHARED chain node (another job's write under HKCU\Software) adds an event
     // verification this case does not drive: a wait that then fails is inconclusive, not wrong.
     // The case's own signal is the one `add_sibling` makes.
-    // #9972: counted SINCE CREATION, not since this read: a signal counted before a later baseline
+    // #9972: decided SINCE CREATION, not since this read: a signal counted before a later baseline
     // still earns an event verification inside the case (an extra strike, an extra resync). The
-    // case's own signal is the one `add_sibling` makes, so more than 1 in total is another job's.
-    constexpr std::uint64_t sig_base = 0;
+    // shared-node canary decides (UP-6), with that one own signal expected (chain_quiet_with_own).
     const auto require_or_inconclusive = [&](const auto& pred, std::chrono::milliseconds bound,
                                              const char* what) {
         if (eventually(pred, bound))
             return;
-        if (h.counters().chain_signals > sig_base + 1) {
+        if (!chain_quiet_with_own(h.counters(), 1)) {
             h.engine.stop();
             chain_inconclusive_skip(std::string("unnamed-episode bound: a shared-node signal arrived (") +
                                     what + ")");
@@ -38725,7 +38933,7 @@ TEST_CASE("Registry chain (real mechanism): an unnamed watch takes one strike la
             h.engine.stop();
             chain_inconclusive_skip("unnamed-episode bound: the retry commit never read a name unnamed");
         }
-        if (h.counters().chain_signals > sig_base + 1) {
+        if (!chain_quiet_with_own(h.counters(), 1)) {
             h.engine.stop();
             chain_inconclusive_skip("unnamed-episode bound: a shared-node signal arrived before the count");
         }
@@ -38738,7 +38946,6 @@ TEST_CASE("Registry chain (real mechanism): an unnamed watch takes one strike la
     fail_fresh.store(false, std::memory_order_release); // the verifications' reads succeed
     if (variant == 1)
         h.apply(controls(60ms, floor)); // several periodic verifications land inside every floor
-    constexpr std::uint64_t signals0 = 0; // since creation (#9972), see sig_base above
     REQUIRE(rig.add_sibling("S1")); // ONE signal: the only one this case makes
     if (variant == 2) {
         // The third verification must fail its fresh read too: a genuine undecided strike.
@@ -38775,7 +38982,7 @@ TEST_CASE("Registry chain (real mechanism): an unnamed watch takes one strike la
     const auto window = 15 * floor;
     std::this_thread::sleep_for(window);
     const auto c = h.counters();
-    if (c.chain_signals > signals0 + 1) {
+    if (!chain_quiet_with_own(c, 1)) {
         // Only the case's own signal is expected; a shared-node signal could add a verification.
         h.engine.stop();
         chain_inconclusive_skip("unnamed-episode bound: a shared-node signal arrived in the window");
@@ -38824,7 +39031,7 @@ TEST_CASE("Registry chain (real mechanism): a one-component key arms no event an
         const std::size_t events = st->count(RegistryChainStage::event);
         CHECK(st->count(RegistryChainStage::wait) == 1);
         const auto after = h.counters();
-        if (after.chain_signals != 0) {
+        if (!chain_quiet_since_creation(after)) {
             chain_exact_counts_skipped("depth-1 control: a shared-node signal arrived");
             CHECK(events >= 1);
             CHECK(events <= 1 + chain_extra_arms_allowed(after)); // see chain_extra_arms_allowed
@@ -39411,7 +39618,9 @@ TEST_CASE("Registry held check (real mechanism): a sibling change is answered on
     const auto notify = st->count(RegistryChainStage::notify) - notify0;
     const auto node4 = st->count(RegistryChainStage::notify, ChainRig::kNodes) - node4_0;
     const auto c = h.counters();
-    if (c.chain_signals == c0.chain_signals + 2) {
+    // The canary since creation, not since `c0`: a shared-node change just before `c0` can
+    // still move the held counters inside the window (its event verification lands later).
+    if (chain_canary(c) == 0) {
         CHECK(c.chain_held_launched == c0.chain_held_launched + 2);
         CHECK(c.chain_held_same == c0.chain_held_same + 2);
         CHECK(c.chain_held_fallthrough == c0.chain_held_fallthrough);
@@ -39560,7 +39769,8 @@ TEST_CASE("Registry held check (real mechanism): a check that finds no fired nod
     REQUIRE(h.counters().chain_debt_owed_now == 1); // the premise: still owed on the new chain
     REQUIRE(eventually([&] { return h.counters().chain_debt_owed_now == 0; }, kDeafBound * 2));
     const auto c = h.counters();
-    if (c.chain_signals == c0.chain_signals + 1) {
+    // The canary since creation, not since `c0` (as in the held Same case above).
+    if (chain_canary(c) == 0) {
         CHECK(c.chain_held_no_fired_node == c0.chain_held_no_fired_node + 1);
         CHECK(c.chain_held_fallthrough == c0.chain_held_fallthrough + 1);
         CHECK(c.chain_event_path_launched == c0.chain_event_path_launched + 1);
