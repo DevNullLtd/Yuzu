@@ -2386,6 +2386,12 @@ TEST_CASE("deploy_guardian_baseline: a read-back that fails after the deploy say
     t.read_fails = true;
     const json r = t.call("deploy_guardian_baseline", deploy_args(id));
     check_internal_no_retry(r, "was deployed", "get_guardian_baseline");
+    // A repeat after the read is safe and is also what raises a generation the fault may have
+    // left unraised; the wording must not discourage it.
+    const auto remediation = r["error"]["data"]["remediation"].get<std::string>();
+    CHECK(remediation.find("a repeat after that read is safe") != std::string::npos);
+    CHECK(remediation.find("policy generation") != std::string::npos);
+    CHECK(remediation.find("deploys again") == std::string::npos);
     CHECK(t.baselines->get_baseline(id)->lifecycle == "deployed");
     CHECK(count_rows(t.generic_rows, "mcp.deploy_guardian_baseline|failure") == 1);
 }

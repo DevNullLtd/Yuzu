@@ -925,13 +925,20 @@ void guardian_baseline_lifecycle(const guardian::BaselineLifecycleAction act,
     auto view = guardian::read_baseline_view(deps, baseline_id);
     if (!view || !*view) {
         spdlog::warn("{}: read-back after the deploy failed", action);
-        // No retry hint: a repeat deploys again and moves the policy generation again.
+        // No retry hint: the caller reads first. A repeat after that read is safe (it deploys the
+        // current members again), and it is also what raises a policy generation a fault failed
+        // to raise.
         refuse(503,
                "the Baseline was deployed (baseline_id " + baseline_id +
                    ") but could not be read back",
                {.remediation = "read the Baseline with GET "
                                "/api/v1/guaranteed-state/baselines/" +
-                               baseline_id + " before changing it again"});
+                               baseline_id +
+                               " before changing it again; a repeat of the deploy after that read "
+                               "is safe. The fault that blocked the read may also have stopped the "
+                               "policy generation being raised: until it is raised, agents that "
+                               "were offline are not told. See When a deploy or delete does not "
+                               "finish in the Guaranteed State manual."});
         return;
     }
     guardian::stamp_write_token(**view, result);

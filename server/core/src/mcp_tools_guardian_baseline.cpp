@@ -792,7 +792,11 @@ nlohmann::ordered_json fan_out_json(guardian_ops::BaselineLifecycleAction action
 }
 
 constexpr std::string_view kLifecycleReadBackRemediation =
-    "read the Baseline with get_guardian_baseline; the deploy is applied, and repeating it deploys again";
+    "read the Baseline with get_guardian_baseline; the deploy is applied, and a repeat after that "
+    "read is safe (it deploys the current members again). The fault that blocked the read may "
+    "also have stopped the policy generation being raised: until it is raised, agents that were "
+    "offline are not told. See When a deploy or delete does not finish in the Guaranteed State "
+    "manual.";
 
 // ── deploy_guardian_baseline ──────────────────────────────────────────────────────────────
 void handle_deploy_guardian_baseline(const ToolCallContext& ctx) {
@@ -812,7 +816,7 @@ void handle_deploy_guardian_baseline(const ToolCallContext& ctx) {
         answer(ctx, ctx.a4_error(kInternalError,
                                  "the Baseline was deployed (baseline_id " + run.baseline_id +
                                      ") but could not be read back",
-                                 std::string(kLifecycleReadBackRemediation), -1, {}, run.audited)); // retry-hint-exempt: the deploy is applied; a repeat deploys again, so the caller reads first
+                                 std::string(kLifecycleReadBackRemediation), -1, {}, run.audited)); // retry-hint-exempt: the deploy is applied, so the caller reads the Baseline first
         return;
     case Phase::Failed: {
         const auto& f = *run.failure;
@@ -821,7 +825,7 @@ void handle_deploy_guardian_baseline(const ToolCallContext& ctx) {
                                      /*retry_after_ms=*/static_cast<long>(kMcpStoreFaultRetryMs),
                                      {}, run.audited));
         } else if (lifecycle_failure_code(f) == kInternalError) {
-            answer(ctx, ctx.a4_error(kInternalError, f.message, f.remediation, -1, {}, run.audited)); // retry-hint-exempt: the acting principal no longer resolves, a store fault or an unconfirmed outcome (the write may have committed and a ticket is spent, so the caller reads the Baseline first)
+            answer(ctx, ctx.a4_error(kInternalError, f.message, f.remediation, -1, {}, run.audited)); // retry-hint-exempt: the acting principal no longer resolves, a refused write or an unconfirmed outcome (the write may have committed and a ticket is spent, so the caller reads the Baseline first)
         } else {
             answer(ctx, ctx.a4_error(kInvalidParams, f.message, f.remediation, -1, {},
                                      run.audited)); // retry-hint-exempt: no such Baseline, a missing
@@ -869,7 +873,7 @@ void handle_delete_guardian_baseline(const ToolCallContext& ctx) {
                                      /*retry_after_ms=*/static_cast<long>(kMcpStoreFaultRetryMs),
                                      {}, run.audited));
         } else if (lifecycle_failure_code(f) == kInternalError) {
-            answer(ctx, ctx.a4_error(kInternalError, f.message, f.remediation, -1, {}, run.audited)); // retry-hint-exempt: the acting principal no longer resolves, a store fault or an unconfirmed outcome (the write may have committed and a ticket is spent, so the caller reads the Baseline first)
+            answer(ctx, ctx.a4_error(kInternalError, f.message, f.remediation, -1, {}, run.audited)); // retry-hint-exempt: the acting principal no longer resolves, a refused write or an unconfirmed outcome (the write may have committed and a ticket is spent, so the caller reads the Baseline first)
         } else {
             answer(ctx, ctx.a4_error(kInvalidParams, f.message, f.remediation, -1, {},
                                      run.audited)); // retry-hint-exempt: no such Baseline, a missing
@@ -1062,8 +1066,8 @@ constexpr ToolRecord kToolRecords[] = {
      "changed); -32603 without retry_after_ms for a write whose outcome is not confirmed (read "
      "the Baseline with get_guardian_baseline before repeating; a ticketed call has spent its "
      "approval, so request a new one), and for a "
-     "deploy that was applied but could not be read back (read it with get_guardian_baseline; do "
-     "not repeat the deploy blindly). A deploy is one write: the snapshot, the lifecycle and the "
+     "deploy that was applied but could not be read back (read it with get_guardian_baseline; a "
+     "repeat after that read is safe). A deploy is one write: the snapshot, the lifecycle and the "
      "version token change together or not at all. audit_persisted:false appears only when an audit "
      "row failed to persist: on a success the deploy stands and a row after it is missing; on an "
      "error answer the row recording that refusal was not stored. Audited as "
