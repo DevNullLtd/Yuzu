@@ -5311,7 +5311,7 @@ CREATE TRIGGER account_person_link_no_truncate
   FOR EACH STATEMENT EXECUTE FUNCTION account_person_store.refuse_link_truncate();
 ```
 
-A link change made while the triggers were missing or disabled has no history row and did not raise a version, and a `TRUNCATE` made then was not refused. Approval decisions are not affected, because they read the link rows at the moment of the decision; what is missing is the record of the change, so note the window in the change ticket.
+A link change made while the triggers were missing or disabled has no history row and did not raise a version, and a `TRUNCATE` made then was not refused. Approval decisions read the link rows as they are at the moment of the decision, so a link row changed in that window counts from then on with no record of the change, and a link row removed in that window (a `TRUNCATE` removes them all) is gone from every later decision: an account whose only person came from that link reads as unmapped and is compared by its account name. Before approvals resume, check the link tables against the backup or the identity provider and restore any link that was lost, then note the window in the change ticket.
 
 **If a table, the sequence or a function is missing,** restore the `account_person_store` schema from the backup taken with the rest of the database. Do not drop the schema to start over: every administrator-set person and the whole link history are in it, and a restart would not recreate it, because the applied migration version stays recorded in `public.schema_meta`. If no backup exists, stop and keep the database as it is until the maintainers have advised.
 
