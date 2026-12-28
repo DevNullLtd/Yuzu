@@ -269,7 +269,8 @@ struct BaselineView {
 enum class BaselineOpSurface { Rest, Mcp, Dashboard };
 
 /// The one outcome a deploy or a delete attempt is counted under (`BaselineOpsDeps::
-/// lifecycle_result_fn`). Applied: the write committed and the policy generation was raised.
+/// lifecycle_result_fn`). Applied: the write committed and no generation raise failed (a draft
+/// delete raises none).
 /// BumpFailed: the write committed but the generation raise did not land. Unconfirmed: the write
 /// ended without the store reporting completion, so it may or may not have taken effect. Refused:
 /// the operation stopped before the write for a reason about the request or the Baseline (the
