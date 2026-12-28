@@ -474,6 +474,25 @@ TEST_CASE("read_products_by_norm_key returns exactly the products with the reque
     CHECK(none->empty());
 }
 
+TEST_CASE("a new product is governance 'none' and unmanaged, and the column refuses any other word",
+          "[pg][product_registry][governance]") {
+    PROD_SHARED(store, pool);
+    REQUIRE(store.upsert_product("acme:widget", "acme", "widget", "", "").has_value());
+    const auto row = store.get_product("acme:widget");
+    REQUIRE(row.has_value());
+    REQUIRE(row->has_value());
+    CHECK((*row)->governance_status == "none");
+    CHECK_FALSE((*row)->managed);
+
+    auto lease = pool.try_acquire_for(std::chrono::seconds{5});
+    REQUIRE(lease);
+    const pg::PgResult r = pg::exec_params(
+        lease.get(), "UPDATE product_registry_store.products SET governance_status = 'banned'",
+        std::vector<std::string>{});
+    CHECK(r.status() == PGRES_FATAL_ERROR);
+    CHECK(std::string_view{PQresultErrorField(r.get(), PG_DIAG_SQLSTATE)} == "23514");
+}
+
 TEST_CASE("the v2 migration upgrades populated v1 rows with the matcher defaults and leaves them "
           "out of the normalisation read",
           "[pg][product_registry][normalization]") {
