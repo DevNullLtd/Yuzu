@@ -104,7 +104,7 @@ def problems(f: dict) -> list:
         if group != GROUP:
             out.append(f"alert {ALERT} is in group '{group}', expected {GROUP}")
         m = re.search(r"\n\s*expr:(.*?)(?=\n\s*(?:\"?for\"?|labels|annotations|\"?keep_firing_for\"?)\s*:)", "\n" + block, re.S)
-        expr = " ".join((m.group(1) if m else "").split()).lstrip("|>-+ ")
+        expr = re.sub(r"^[|>][+-]?\d*\s*", "", " ".join((m.group(1) if m else "").split()))
         if gauge and not re.search(r"(?<![A-Za-z0-9_])" + re.escape(gauge) + r"(?![A-Za-z0-9_])", expr):
             out.append(f"alert {ALERT} expr does not name the exported gauge {gauge}")
         if gauge and expr != f"sum by (job) (max_over_time({gauge}[5m])) > 0":

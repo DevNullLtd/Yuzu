@@ -8417,8 +8417,8 @@ groups:
       # NO `for:`. The expression is already a [5m] window: any `for:` shorter than the window holds
       # nothing (one sample keeps the expression true for the whole window) and one at or above it
       # drops short stalls, which are the very first nonzero the trigger names. So every observed
-      # nonzero fires, and the alert stays up until about 5 minutes after the last sample (the
-      # window is left-open), which also damps flapping. Same sum/max_over_time shape as
+      # nonzero fires, and the alert stays up until about 5 minutes after the last sample (a sample
+      # exactly 5 minutes old no longer counts), which also damps flapping. Same sum/max_over_time shape as
       # YuzuGuardianBaselineUnpersisted: a missed heartbeat, the 90 s staleness prune or a failover
       # to another core replica moves the series (a new `instance`), and `sum by (job)` keeps one
       # alert identity. A failover can count one agent twice for a few minutes.
@@ -8429,12 +8429,14 @@ groups:
       # Spark flip. Limits (fleet total only, no agent name, no os label, a stall shorter than a
       # heartbeat can be missed) are in the annotation and in docs/user-manual/guaranteed-state.md.
       # It is a best-effort signal and can fail QUIET in two ways that no shipped alert watches:
-      # a sweep that is WEDGED but still served leaves the last value (the alert stays up), whereas
-      # a sweep that THROWS after recompute_metrics cleared the family leaves the series absent, so
-      # the alert resolves within 5 minutes while a stall persists. An agent that stalls and also
-      # stops heartbeating is pruned after 90 s and clears its own alert (read it with
-      # YuzuAgentDisconnected). A sweep-freshness alert (yuzu_fleet_health_sweep_last_success_
-      # timestamp_seconds, yuzu_server_health_sweep_failures_total) is a flip-gate obligation.
+      # a sweep that is WEDGED before the clear or after the publish, but still served, leaves the
+      # last value (the alert stays up), whereas a sweep that THROWS (or wedges) between the clear
+      # and the publish in recompute_metrics leaves the series absent, so the alert resolves within
+      # 5 minutes while a stall persists. An agent that stalls and also stops heartbeating is
+      # pruned after 90 s and clears its own alert (read YuzuAgentDisconnected alongside; it holds
+      # for 2m and may not cover a short silence). A sweep-freshness alert on
+      # yuzu_fleet_health_sweep_last_success_timestamp_seconds and
+      # yuzu_server_health_sweep_failures_total is a flip-gate obligation.
       - alert: YuzuGuardianFixWritesStalled
         expr: |
           sum by (job) (max_over_time(yuzu_fleet_guardian_fix_writes_stalled[5m])) > 0
@@ -8449,24 +8451,29 @@ groups:
             point in the last 5 minutes. It counts WRITES, not rules or agents: one agent can add
             more than 1. The count can include a write that was queued behind a hung call and never
             started. It names no agent and carries no os label (Windows is the only platform with a
-            fix path). It cannot see a read that hangs before any write, an evaluation pass stuck
-            after its write returned, or a stall shorter than one heartbeat (30 s by default); an
-            agent that stalls and then restarts or goes silent for 90 seconds drops its series and
-            the alert clears while the cause may remain, and so does a server sweep that throws
-            (see YuzuAgentDisconnected and the sweep freshness gauges). The figure is agent-self-reported, hence a
-            warning. If no guard.unhealthy event and no cause on the host explains it, treat the
-            figure as unverified and compare yuzu_fleet_guardian_health_tag_rejected. The alert
-            stays up until about 5 minutes after the last nonzero sample. The series exists only
-            on an agent running prefer_spark (no released agent does), and
-            an absent series is the healthy state, so a quiet alert does not show that fix writes
-            are being measured: read it with yuzu_fleet_agents_guardian_fix_reporting{os="windows"}
-            minus yuzu_fleet_agents_guardian_fix_disabled{os="windows"}, which counts Spark-path
-            agents that can have a fix coordinator. Firing is the owner's revisit trigger from
-            Ruling 107: record it on issue #10620 and re-decide the stalled-write items rather than
-            clearing it quietly. Find the agent and rule from the guard.unhealthy event ("fix write
-            has not finished"), then follow runbook steps 2 and 3 (check the key or service, then
-            restart the agent as described there). The 5 minute window and
-            the absence of a hold are not tuned against fleet data; revisit them at the Spark flip.
+            fix path). Firing is the owner's revisit trigger from Ruling 107 (the first nonzero on
+            any agent reopens the stalled-write items): record it on issue #10620 or in the
+            incident record and re-decide those items rather than clearing it quietly. Find the
+            agent and rule from the guard.unhealthy event ("fix write has not finished"), then
+            follow runbook steps 2 and 3 (check the key or service, then restart the agent as
+            described there). The figure is agent-self-reported, hence a warning. If no
+            guard.unhealthy event and no cause on the host explains it, treat it as unverified: a
+            nonzero yuzu_fleet_guardian_health_tag_rejected supports a forged or buggy agent, but
+            zero does not rule one out. The alert stays up until about 5 minutes after the last
+            nonzero sample, and it cannot see a read that hangs before any write, an evaluation
+            pass stuck after its write returned, or a stall shorter than one heartbeat (30 s by
+            default). It can also clear while the cause remains. An agent that stalls and then
+            restarts, or that stalls and goes silent for 90 seconds, drops its series: read
+            YuzuAgentDisconnected alongside, which may not cover a short silence. A server sweep
+            that throws does the same: watch
+            yuzu_fleet_health_sweep_last_success_timestamp_seconds and
+            yuzu_server_health_sweep_failures_total. The series exists only on an agent running
+            prefer_spark (no released agent does), and an absent series is the healthy state, so a
+            quiet alert does not show that fix writes are being measured: read
+            sum by (job) (yuzu_fleet_agents_guardian_fix_reporting{os="windows"}) minus
+            sum by (job) (yuzu_fleet_agents_guardian_fix_disabled{os="windows"}), which counts
+            Spark-path agents that can have a fix coordinator. The 5 minute window and the absence
+            of a hold are not tuned against fleet data; revisit them at the Spark flip.
           runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/guaranteed-state.md#a-fix-write-that-does-not-finish"
   # MASS-ABSENT META-ALERT — COMMENTED until the fleet is past staged rollout (gov UP-12).
   # absent() on yuzu_fleet_spark_reporting would catch "every spark-reporting agent went
