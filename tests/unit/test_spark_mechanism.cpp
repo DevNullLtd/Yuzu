@@ -27100,8 +27100,8 @@ TEST_CASE("Registry chain (real mechanism): no at-once re-arm is earned while th
     // Premise of the fourth being refused: no refill period passed since the first spend. A
     // refusal is judged at any speed. An at-once re-arm seen after that period is not judged,
     // because a token may have been free.
-    if (h.counters().probe_backend_failed == failed_before_fourth &&
-        std::chrono::steady_clock::now() - first_move >= kBase) {
+    const bool fourth_seen_late = std::chrono::steady_clock::now() - first_move >= kBase;
+    if (h.counters().probe_backend_failed == failed_before_fourth && fourth_seen_late) {
         h.engine.stop();
         chain_inconclusive_skip("#10167 hold: a refill period passed before the fourth move "
                                 "was seen to be decided, with no refusal");
@@ -27126,12 +27126,13 @@ TEST_CASE("Registry chain (real mechanism): no at-once re-arm is earned while th
         kDeafBound));
     // Premise of the fifth: under two periods since the first spend. The retry delay held one of
     // them, so less than one period has accrued (the part period before the delay counts towards
-    // it) and no token is free. A refusal is judged at any speed; an at-once re-arm seen after two
-    // periods is not judged.
+    // it) and no token is free. A refusal is judged at any speed. An at-once re-arm is not judged
+    // when it is seen after two periods, or when the fourth refusal was seen after one: a period
+    // can then end between that refusal and the start of its retry delay, which keeps the token.
     if (h.counters().probe_backend_failed == failed_before_fifth &&
-        std::chrono::steady_clock::now() - first_move >= 2 * kBase) {
+        (fourth_seen_late || std::chrono::steady_clock::now() - first_move >= 2 * kBase)) {
         h.engine.stop();
-        chain_inconclusive_skip("#10167 hold: two refill periods passed before the fifth move "
+        chain_inconclusive_skip("#10167 hold: a refill premise had passed before the fifth move "
                                 "was seen to be decided, with no refusal");
     }
     CHECK(h.counters().probe_backend_failed > failed_before_fifth);
