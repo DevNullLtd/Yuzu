@@ -526,6 +526,33 @@ TEST_CASE("file_search package probe: only Linux has a leg",
     CHECK(static_cast<bool>(os_make_package_probe()) == kLinuxHost);
 }
 
+#if !defined(_WIN32)
+TEST_CASE("file_search package probe: a file whose identity cannot be read is unreadable, with no facts",
+          "[file_search][file_search_shell][file_search_package_probe]") {
+    Fixture fx{"yuzu_test_fs_pkgstat_"};
+    write_file(fx.root / "a.bin", 4096);
+
+    int asked = 0;
+    const PackageProbe failing = make_posix_package_probe([&asked](int, struct stat&) {
+        ++asked;
+        return -1;
+    });
+    const ProbeResult refused = look_at_path(failing, fx.root / "a.bin");
+    CHECK(asked > 0);
+    CHECK(refused.kind == ProbeKind::unreadable);
+    CHECK_FALSE(refused.file.facts.opened);
+    CHECK(refused.file.facts.size == 0);
+    CHECK(refused.file.extents.extents.empty());
+    CHECK(refused.id.file_id == 0);
+
+    const ProbeResult read = look_at_path(make_posix_package_probe(), fx.root / "a.bin");
+    CHECK(read.kind == ProbeKind::file);
+    CHECK(read.file.facts.opened);
+    CHECK(read.file.facts.size == 4096);
+    CHECK(read.id.file_id != 0);
+}
+#endif
+
 TEST_CASE("file_search package probe: a file, a directory, a link, a missing name and a FIFO each answer what they are",
           "[file_search][file_search_shell][file_search_package_probe]") {
     const PackageProbeFactory make = os_make_package_probe();

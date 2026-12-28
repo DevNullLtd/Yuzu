@@ -28,7 +28,8 @@
  * THE PACKAGE PROBE (package_files, Linux only; file_search_package.hpp). The paths come from a package
  * database, already validated and mapped to a searched mount by the pure slice. Each is reached from "/" by
  * no-follow directory opens; the leaf is looked at without following it (one fstatat call site) and only a
- * regular file is opened, with the same flags as a search match. The ONE link text this plugin reads is the
+ * regular file is opened, with the same flags as a search match. A file whose descriptor cannot be statted has no
+ * identity to report and is an unreadable row. The ONE link text this plugin reads is the
  * merged-usr alias's, one readlinkat call site on the root descriptor for six fixed names.
  */
 #include "file_search_execute.hpp"
@@ -218,22 +219,24 @@ namespace {
 /// one directory open it once; the leaf is looked at without following it, and only a regular file is
 /// opened, for its size, time and extents, and never read. No link is followed anywhere. Every lookup runs
 /// inside around_lookup_hook(); the extent request does not (the search leg's rule). Only the Linux factory
-/// below makes one; the class is plain POSIX and compiles on macOS too.
+/// below makes one for the plugin; the class is plain POSIX and compiles on macOS too.
 class LinuxPackageProbe {
 public:
+    explicit LinuxPackageProbe(DescriptorStat descriptor_stat) : descriptor_stat_(std::move(descriptor_stat)) {}
+
     ProbeResult look(const std::vector<std::string>& components) {
         ProbeResult out;
         yuzu::shared::FileOpen leaf;
-        around_([&] { out = lookup(components, leaf); });
+        under_hook([&] { out = lookup(components, leaf); });
         if (!leaf.opened())
             return out;
-        out.file.facts = {.opened = true, .size = leaf.size, .mtime = static_cast<std::int64_t>(leaf.mtime.tv_sec)};
-        out.file.extents.state = ExtentsState::failed; // stays so with no fstat
         struct stat st {};
-        if (::fstat(leaf.file.fd(), &st) == 0) {
-            out.id = {static_cast<std::uint64_t>(st.st_dev), static_cast<std::uint64_t>(st.st_ino)};
-            out.file.extents = read_file_extents(leaf.file.fd(), st);
-        }
+        // No identity, no facts: an identity that was not read is the pair 0:0, the same for every such file.
+        if (descriptor_stat_(leaf.file.fd(), st) != 0)
+            return {.kind = ProbeKind::unreadable};
+        out.file.facts = {.opened = true, .size = leaf.size, .mtime = static_cast<std::int64_t>(leaf.mtime.tv_sec)};
+        out.id = {static_cast<std::uint64_t>(st.st_dev), static_cast<std::uint64_t>(st.st_ino)};
+        out.file.extents = read_file_extents(leaf.file.fd(), st);
         return out;
     }
 
@@ -241,7 +244,7 @@ public:
     /// only. The link is never followed. nullopt unless the whole text fits the buffer.
     std::optional<std::string> link_text(const std::string& name) {
         std::optional<std::string> out;
-        around_([&] {
+        under_hook([&] {
             if (!is_alias_name(name) || !open_root())
                 return;
             char text[64];
@@ -253,6 +256,9 @@ public:
     }
 
 private:
+    /// Runs `call` inside around_lookup_hook(), which is empty on macOS.
+    void under_hook(const std::function<void()>& call) { around_ ? around_(call) : call(); }
+
     [[nodiscard]] bool open_root() {
         if (!root_.opened())
             root_ = yuzu::shared::open_dir_no_follow("/");
@@ -315,21 +321,26 @@ private:
     }
 
     fsw::AroundLookup around_ = around_lookup_hook();
+    DescriptorStat descriptor_stat_;
     yuzu::shared::DirOpen root_;
     std::vector<std::pair<std::string, yuzu::shared::ScopedDir>> stack_; // the open hops below "/"
 };
 
 } // namespace
 
+PackageProbe make_posix_package_probe(DescriptorStat descriptor_stat) {
+    if (!descriptor_stat)
+        descriptor_stat = [](int fd, struct stat& st) { return ::fstat(fd, &st); };
+    const auto probe = std::make_shared<LinuxPackageProbe>(std::move(descriptor_stat));
+    PackageProbe out;
+    out.look = [probe](const std::vector<std::string>& components) { return probe->look(components); };
+    out.link_text = [probe](const std::string& name) { return probe->link_text(name); };
+    return out;
+}
+
 PackageProbeFactory os_make_package_probe() {
 #if defined(__linux__)
-    return [] {
-        const auto probe = std::make_shared<LinuxPackageProbe>();
-        PackageProbe out;
-        out.look = [probe](const std::vector<std::string>& components) { return probe->look(components); };
-        out.link_text = [probe](const std::string& name) { return probe->link_text(name); };
-        return out;
-    };
+    return [] { return make_posix_package_probe(); };
 #else
     return {}; // package_files is Linux only
 #endif
