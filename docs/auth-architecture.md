@@ -1062,7 +1062,7 @@ by each handler.
   calls may be deleted once handlers consume the centrally resolved session or the
   repeated resolves are removed (#6200); the pin stays until then. Until then
   the in-handler calls remain
-  as defence in depth (56 distinct labels: one per enforced row, 54 (52
+  as defence in depth (58 distinct labels: one per enforced row, 56 (54
   `kRequired` and 2 `kFactorCredential`), plus the two the elevation path uses).
 - **Audit.** Refusals written by the chokepoint go through
   `AuthRoutes::audit_log`, so the actor is the resolved session. Every row is
