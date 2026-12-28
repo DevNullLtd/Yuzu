@@ -58,8 +58,8 @@ flowchart LR
 | OS | Runs as | Extra grant needed | Measured | If the read is refused |
 |---|---|---|---|---|
 | Windows | agent service account, captured as `SYSTEM` (LocalSystem today, #1442) | None observed. In-process WMI queries against SecurityCenter2/Defender and the Defender exclusion registry keys all succeeded under this identity. | 2026-09-07, bare-metal host, `SYSTEM` | `products`/`status`: a `constrained` status row with the token `antivirus:securitycenter2_unavailable` or `antivirus:defender_namespace_unavailable`, and an `UNAVAILABLE`/`PARTIAL` result. `av_exclusions`: a per-subkey `ERROR_ACCESS_DENIED` open renders `permission_denied\|exclusions <kind> access denied` and the action's status becomes `PERMISSION_DENIED`/`PARTIAL`. |
-| macOS | agent daemon (docs describe default/unprivileged; sample was captured as an interactive user, euid 501, not the daemon identity) | None — `PlistBuddy`, `systemextensionsctl list`, and `pgrep` are all unprivileged reads. | 2026-09-07, bare-metal, euid 501 (jsmith) | An unreadable XProtect bundle answers a `constrained` status row with a token (`xprotect:bundle_unreadable` for `status`) — never assumed active/healthy. |
-| Linux | agent daemon (docs describe default/unprivileged; sample was captured as root in a container) | None — `pgrep` and the `/opt/*` existence checks need no capability. | 2026-09-06, container, euid 0 | A failed `pgrep` or `PlistBuddy` invocation is classified once and forwarded as the action's typed result with the worst runner failure kept; the answer is `constrained` with the runner's token, never a fabricated product list. |
+| macOS | agent daemon (docs describe default/unprivileged; sample was captured as an interactive user, euid 501, not the daemon identity) | None — `PlistBuddy`, `systemextensionsctl list`, and `pgrep` are all unprivileged reads. | 2026-09-07, bare-metal, euid 501 (jsmith) | An unreadable XProtect bundle answers a `constrained` status row with a token (`xprotect:bundle_unreadable` for `status`) — never assumed active/healthy. A `systemextensionsctl` exit other than 0 (its listing is not parsed), a `pgrep` exit other than 0 or 1, or an install path that cannot be examined answers `constrained` with `antivirus:probe_failed`, never a shorter product list. |
+| Linux | agent daemon (docs describe default/unprivileged; sample was captured as root in a container) | None — `pgrep` and the `/opt/*` existence checks need no capability. | 2026-09-06, container, euid 0 | A failed `pgrep` or `PlistBuddy` invocation is classified once and forwarded as the action's typed result with the worst runner failure kept; the answer is `constrained` with the runner's token, never a fabricated product list. A `pgrep` exit other than 0 or 1, or an install path or ClamAV database file that cannot be examined (any stat error but not-found), answers `constrained` with `antivirus:probe_failed`, never an empty `supported` list or a `-` date. |
 
 Binaries/subprocesses: macOS — `/usr/libexec/PlistBuddy`, `/usr/bin/systemextensionsctl`, `/usr/bin/pgrep` (bounded subprocess, 5s deadline). Linux — `/usr/bin/pgrep` or `/bin/pgrep` (bounded subprocess, 5s deadline). Windows — none; WMI and registry access are in-process. No network access on any OS.
 
@@ -122,6 +122,7 @@ Pipe-delimited rows with the first field a literal row-type discriminator. `prod
 | `CONSTRAINED` | partial | `defender:no_status_instance` | Windows `status`: the Defender namespace answered with no status instance |
 | `CONSTRAINED` | partial | `antivirus:products_truncated` | any OS `products`: more than 16 distinct products, the first 16 kept |
 | `CONSTRAINED` | partial | `xprotect:bundle_unreadable` | macOS `status`: the XProtect bundle could not be read, so no row and no spawn |
+| `CONSTRAINED` | `PARTIAL` | `antivirus:probe_failed` | macOS/Linux legs: a read did not answer: a path that could not be examined (any stat error but not-found), a `pgrep` exit other than 0 or 1, or a `systemextensionsctl` exit other than 0 |
 | `PERMISSION_DENIED` | partial | `antivirus:av_exclusions_access_denied` | Windows `av_exclusions`: any of the six subkey opens returned `ERROR_ACCESS_DENIED` (outranks the other two outcomes below) |
 | `UNAVAILABLE` | partial | `antivirus:av_exclusions_open_failed` | Windows `av_exclusions`: a subkey open failed for a reason other than access-denied/not-found |
 | `OK` | partial | `antivirus:av_exclusions_enumeration_incomplete` | Windows `av_exclusions`: a subkey opened but its value-name enumeration could not be confirmed complete |
@@ -131,7 +132,7 @@ Pipe-delimited rows with the first field a literal row-type discriminator. `prod
 | `CONSTRAINED` | `PARTIAL` | `subprocess_runner:signaled` | macOS/Linux legs: the child was killed by a signal rather than exiting cleanly |
 | `OK` | `PARTIAL` | `subprocess_runner:line_limit` | macOS/Linux legs: the runner deliberately capped output at its line limit and killed a still-producing child, a bounded stop and not a failure |
 
-When several runner failures occur in one answer, the worst is forwarded once (deadline, then cancelled, signaled, spawn_error, line_limit).
+When several runner failures occur in one answer, the worst is forwarded once (deadline, then cancelled, signaled, spawn_error, line_limit), and it outranks `antivirus:probe_failed`. A read that did not answer is never read as "nothing installed": a `constrained` section keeps the rows already stored, where a `supported` section with fewer rows would clear them.
 
 ### Where the data goes
 
