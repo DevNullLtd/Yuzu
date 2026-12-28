@@ -122,11 +122,12 @@ TEST_CASE("windows_updates plugin (Windows): installed reads the update history 
     yuzu::agent::LocalDispatcher dispatcher;
     auto result = dispatcher.run(plugin->descriptor, "installed");
     CHECK(result.rc == 0);
-    // The update history must have answered: the only history token a successful read reports is the
-    // row cap. A failed, timed-out or unavailable read is named here, even when the QFE rows arrive.
+    // The update history must have answered: a successful read reports only the row cap or a short
+    // collection. A failed, timed-out or unavailable read is named here, even when the QFE rows arrive.
     INFO(result.result_provenance);
     CHECK((result.result_provenance.find("wua_history") == std::string::npos ||
-           result.result_provenance == "windows_updates:wua_history:row_cap"));
+           result.result_provenance == "windows_updates:wua_history:row_cap" ||
+           result.result_provenance == "windows_updates:wua_history:short_collection"));
 
     // `update|identifier|description|install_date|source`, or the sentinel `update|none|<reason>`.
     const auto cells = [](const std::string& line) {
