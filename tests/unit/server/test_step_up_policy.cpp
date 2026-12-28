@@ -122,8 +122,9 @@ TEST_CASE("step-up policy: the table's total and per-class row counts are pinned
     // search job routes added the create and cancel POST rows, the v1 tag query added one
     // read-shaped POST row, and the Guardian Baseline create and update routes added two required
     // rows). A row added or reclassified without these numbers moving together fails here.
-    CHECK(kStepUpPolicyCount == 280);
-    CHECK(count_class(StepUpClass::kExempt) == 150);
+    // The product governance route added one exempt PUT row.
+    CHECK(kStepUpPolicyCount == 281);
+    CHECK(count_class(StepUpClass::kExempt) == 151);
     CHECK(count_class(StepUpClass::kPendingRuling) == 73);
     CHECK(count_class(StepUpClass::kRequired) + count_class(StepUpClass::kFactorCredential) +
               count_class(StepUpClass::kOwnGate) + count_class(StepUpClass::kStrong) +
@@ -435,4 +436,13 @@ TEST_CASE("step-up policy: unclassified-route sweep names exactly the missing mu
         const Routes routes = {{"PUT", "/api/v1/tokens"}};
         CHECK(step_up_unclassified_routes(routes).size() == 1);
     }
+}
+
+TEST_CASE("step-up policy: the product governance PUT is exempt reference data",
+          "[stepup][policy][governance]") {
+    const auto* e = step_up_policy_for(
+        "PUT", R"(/api/v1/inventory/software/normalization/products/(.+)/governance)");
+    REQUIRE(e != nullptr);
+    CHECK(e->cls == StepUpClass::kExempt);
+    CHECK(e->reason == step_up_detail::kReferenceDataReplace);
 }

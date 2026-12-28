@@ -248,6 +248,17 @@ void SoftwareCurationRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                  respond(res, api::list_products(deps.registry, limit));
              });
 
+    // -- PUT products/{norm_key}/governance -----------------------------------------------
+    // norm_key is percent-decoded once, by httplib, and may itself hold '/'.
+    sink.Put(R"(/api/v1/inventory/software/normalization/products/(.+)/governance)",
+             [deps, admit](const httplib::Request& req, httplib::Response& res) {
+                 if (!admit(req, res, "Write", api::kVerbGovernance))
+                     return;
+                 const auto body = nlohmann::json::parse(req.body, nullptr, false);
+                 respond(res, api::set_governance(deps.registry, req.matches[1].str(), body,
+                                                  audit_for(deps, req, res)));
+             });
+
     // -- POST aliases (curate a title) ----------------------------------------------------
     sink.Post("/api/v1/inventory/software/normalization/aliases",
               [deps, admit](const httplib::Request& req, httplib::Response& res) {

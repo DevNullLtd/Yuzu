@@ -220,10 +220,14 @@ TEST_CASE("every curation route refuses an unauthenticated caller, a service-sco
         {"GET", kBase + "/products"},
         {"POST", kBase + "/aliases"},
         {"POST", kBase + "/queue/" + key + "/reject"},
-        {"POST", kBase + "/pack"}};
+        {"POST", kBase + "/pack"},
+        {"PUT", kBase + "/products/acme:widget/governance"}};
     auto call = [&](const std::pair<std::string, std::string>& r) {
-        return r.first == "GET" ? h.sink.Get(r.second)
-                                : h.sink.Post(r.second, alias_body(), "text/csv");
+        if (r.first == "GET")
+            return h.sink.Get(r.second);
+        if (r.first == "PUT")
+            return h.sink.Put(r.second, R"({"governance_status":"approved","managed":true})");
+        return h.sink.Post(r.second, alias_body(), "text/csv");
     };
     SECTION("401") {
         h.authed = false;
@@ -247,7 +251,8 @@ TEST_CASE("every curation route refuses an unauthenticated caller, a service-sco
         const std::vector<std::string> verbs = {
             "inventory.software.curation.status", "inventory.software.curation.queue",
             "inventory.software.curation.products", "inventory.software.curation.alias",
-            "inventory.software.curation.reject", "inventory.software.curation.pack"};
+            "inventory.software.curation.reject", "inventory.software.curation.pack",
+            "inventory.software.curation.governance"};
         REQUIRE(h.audits.size() == verbs.size());
         for (std::size_t i = 0; i < verbs.size(); ++i) {
             INFO(verbs[i]);
@@ -275,7 +280,9 @@ TEST_CASE("reads ask Inventory:Read and writes ask Inventory:Write, globally",
     (void)h.sink.Get(kBase + "/status");
     (void)h.sink.Post(kBase + "/aliases", alias_body());
     (void)h.sink.Get(kBase + "/products");
-    REQUIRE(h.perms.size() == 3);
+    (void)h.sink.Put(kBase + "/products/acme:widget/governance", "{}");
+    REQUIRE(h.perms.size() == 4);
+    CHECK(h.perms[3] == "Inventory:Write");
     CHECK(h.perms[0] == "Inventory:Read");
     CHECK(h.perms[1] == "Inventory:Write");
     CHECK(h.perms[2] == "Inventory:Read");
@@ -754,4 +761,52 @@ TEST_CASE("GET products lists both governance tags and says when the list is cut
     REQUIRE(one["items"].size() == 1);
     CHECK(one["truncated"] == true);
     CHECK(h.audits.empty()); // admitted reads are never audited
+}
+
+TEST_CASE("PUT governance: 200 updates the product, 400, 404, 403 and a lost audit row write "
+          "nothing",
+          "[pg][software_curation][rest][governance]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, curation_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    REQUIRE(pool.valid());
+    ProductRegistryStore store{pool};
+    REQUIRE(store.is_open());
+    Harness h{&store};
+    // A key holding a space and a '/', as the normaliser can mint.
+    const std::string key = "acme:tcp/ip monitor";
+    REQUIRE(store.upsert_product(key, "acme", "tcp/ip monitor", "", "").has_value());
+    const std::string path = kBase + "/products/" + key + "/governance";
+    const std::string body = R"({"governance_status":"approved","managed":true})";
+    const auto stored = [&] {
+        const auto row = store.get_product(key);
+        REQUIRE(row.has_value());
+        REQUIRE(row->has_value());
+        return (*row)->governance_status + ((*row)->managed ? "/managed" : "/unmanaged");
+    };
+
+    CHECK(h.sink.Put(path, R"({"governance_status":"banned","managed":true})")->status == 400);
+    h.perm_ok = false;
+    CHECK(h.sink.Put(path, body)->status == 403);
+    h.perm_ok = true;
+    h.audit_ok = false;
+    const auto lost = h.sink.Put(path, body);
+    CHECK(lost->status == 503);
+    CHECK(lost->get_header_value("Sec-Audit-Failed") == "true");
+    CHECK(stored() == "none/unmanaged");
+
+    h.audit_ok = true;
+    h.audits.clear();
+    const auto ok = h.sink.Put(path, body);
+    REQUIRE(ok->status == 200);
+    const auto data = json::parse(ok->body)["data"];
+    CHECK(data["norm_key"] == key);
+    CHECK(data["governance_status"] == "approved");
+    CHECK(data["managed"] == true);
+    CHECK(stored() == "approved/managed");
+    REQUIRE(h.audits.size() == 1);
+    CHECK(h.audits[0].action == "inventory.software.curation.governance");
+    CHECK(h.audits[0].result == "requested");
+    CHECK(h.audits[0].target_id == key);
+
+    CHECK(h.sink.Put(kBase + "/products/acme:nothing/governance", body)->status == 404);
 }
