@@ -8,6 +8,8 @@
 #include "outbound_request_routes.hpp"
 
 #include "body_cap_policy.hpp"
+#include "outbound_enqueue_service.hpp"
+#include "outbound_request_support.hpp"
 #include "step_up_policy.hpp"
 #include "test_route_sink.hpp"
 
@@ -15,6 +17,7 @@
 #include <nlohmann/json.hpp>
 #include <yuzu/metrics.hpp>
 
+#include <functional>
 #include <map>
 #include <memory>
 #include <optional>
@@ -83,6 +86,8 @@ struct Harness {
 
     // The service and the stores.
     std::vector<SubmitRequest> submitted;
+    /// When set, a submit goes to it and `submit_answer` is not used.
+    std::function<std::expected<Accepted, RequestError>(const SubmitRequest&)> submit_override;
     std::expected<Accepted, RequestError> submit_answer{
         Accepted{"11111111-2222-3333-4444-555555555555", RequestState::Pending, false, true}};
     std::expected<RequestRecord, RequestError> get_answer{sample_record()};
@@ -149,6 +154,8 @@ struct Harness {
         };
         deps.submit_fn = [this](const SubmitRequest& request) {
             submitted.push_back(request);
+            if (submit_override)
+                return submit_override(request);
             return submit_answer;
         };
         deps.get_fn = [this](std::string_view) {
@@ -223,6 +230,42 @@ bool has(const std::string& text, std::string_view needle) {
     return text.find(needle) != std::string::npos;
 }
 
+/// A class ProbeReconcile mutation and the read that finds its record: the read is a check
+/// request, which no submitter queues.
+const char* const kCheckRequestPack =
+    R"({"pack_format":1,"registry_version":6,"name":"example_api","version":1,"definitions":[)"
+    R"({"id":"create_ticket","effect":"mutation","method":"post","path_segments":["records"],)"
+    R"("variables":[{"name":"title","type":"string","data_class":"operational","max_len":64}],)"
+    R"("body_template":{"ref":{"$wire_key":true},"title":{"$var":"title"}},)"
+    R"("guarantee":{"class":"probe_reconcile","body_pointer":"/ref","probe":"find_record",)"
+    R"("settle_delay_seconds":30,"on_absent":"hold"}},)"
+    R"({"id":"find_record","effect":"read","method":"get","path_segments":["records"],)"
+    R"("query":[{"name":"filter","value":{"$key_filter":"ref"}},{"name":"limit","value":"2"}],)"
+    R"("matches":{"result_pointer":"/result","key_pointer":"/ref","reference_pointer":"/id"}}]})";
+
+/// The store seam of the real enqueue service with nothing behind it: it holds a connection that
+/// allows both definitions of the pack above and counts what the service asks of it.
+class CountingBackend final : public SubmitBackend {
+public:
+    Connection conn = yuzu::test::request_connection();
+    mutable int connection_reads = 0;
+    int enqueues = 0;
+
+    CountingBackend() {
+        conn.spec.allowed = {{"example_api", "create_ticket"}, {"example_api", "find_record"}};
+    }
+
+    bool open() const override { return true; }
+    std::expected<Connection, ConnectionError> connection(std::int64_t) const override {
+        ++connection_reads;
+        return conn;
+    }
+    std::expected<EnqueueOutcome, RequestError> enqueue(const NewRequest&) override {
+        ++enqueues;
+        return std::unexpected(RequestError::Unavailable);
+    }
+};
+
 } // namespace
 
 // --- the shared predicate and refusal table ---------------------------------------------------
@@ -270,6 +313,12 @@ TEST_CASE("submit_refusal_of: every error has a fixed answer and the hints are t
     CHECK(submit_refusal_of(RequestError::KeyConflict).status == 409);
     CHECK(submit_refusal_of(RequestError::ConnectionPaused).status == 409);
     CHECK(submit_refusal_of(RequestError::DefinitionNotAllowed).status == 409);
+    // Its remediation names the connection's allowed definitions and says a check request cannot be
+    // submitted.
+    const auto not_allowed =
+        std::string{submit_refusal_of(RequestError::DefinitionNotAllowed).remediation};
+    CHECK(has(not_allowed, "allowed definitions"));
+    CHECK(has(not_allowed, "a check request (a read with `matches`) cannot be submitted"));
     for (const auto e :
          {RequestError::BadSubmitter, RequestError::BadCallerKey, RequestError::BadOrderingKey,
           RequestError::BadTtl, RequestError::UnknownDefinition, RequestError::UnknownConnection,
@@ -892,6 +941,59 @@ TEST_CASE("submit: the named statuses of the answers", "[outbound_request_routes
     const auto res = lost.post(valid_body().dump());
     CHECK_FALSE(res->has_header("Retry-After"));
     CHECK(has(body_of(*res)["error"]["remediation"].get<std::string>(), "same caller key"));
+}
+
+TEST_CASE("submit: a check request is 409 definition_not_allowed through the real service, and "
+          "nothing is read or stored",
+          "[outbound_request_routes][submit]") {
+    Harness h;
+    CountingBackend backend;
+    const auto catalogue = yuzu::test::request_catalogue(kCheckRequestPack);
+    std::vector<SubmitAuditRow> audit_rows;
+    OutboundEnqueueService service{backend, catalogue, [&audit_rows](const SubmitAuditRow& row) {
+                                       audit_rows.push_back(row);
+                                       return true;
+                                   }};
+    service.set_metrics(&h.metrics);
+    h.submit_override = [&service](const SubmitRequest& request) {
+        return service.submit(request);
+    };
+    h.start();
+
+    auto body = valid_body();
+    body["definition_id"] = "find_record";
+    body["variables"] = json::object();
+    const auto res = h.post(body.dump());
+
+    CHECK(res->status == 409);
+    const auto j = body_of(*res);
+    REQUIRE(j.contains("error"));
+    CHECK(j["error"]["reason"] == "definition_not_allowed");
+    CHECK(j["error"]["message"] ==
+          std::string{request_error_message(RequestError::DefinitionNotAllowed)});
+    REQUIRE(j["error"].contains("remediation"));
+    const auto remediation = j["error"]["remediation"].get<std::string>();
+    CHECK(has(remediation, "a check request (a read with `matches`) cannot be submitted"));
+    CHECK(has(remediation, "allowed definitions"));
+    CHECK_FALSE(res->has_header("Retry-After"));
+
+    // The service refused it before it read the connection, queued it or wrote an audit row.
+    REQUIRE(h.submitted.size() == 1);
+    CHECK(h.submitted[0].definition_id == "find_record");
+    CHECK(backend.connection_reads == 0);
+    CHECK(backend.enqueues == 0);
+    CHECK(audit_rows.empty());
+    CHECK(has(h.counters(),
+              "yuzu_server_outbound_submit_refused_total{reason=\"definition_not_allowed\"} 1"));
+
+    // The mutation that names the check is submittable on the same rig: the refusal is the
+    // definition's own, not the pack's or the connection's.
+    body["definition_id"] = "create_ticket";
+    body["variables"] = {{"title", "hello"}};
+    const auto other = h.post(body.dump());
+    CHECK(other->status != 409);
+    CHECK(backend.connection_reads > 0);
+    CHECK(backend.enqueues == 1);
 }
 
 // --- the reads --------------------------------------------------------------------------------

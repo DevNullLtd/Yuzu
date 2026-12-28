@@ -12,8 +12,9 @@ proof.
      reaches the build's parser; this check names it first.)
   2. guarantee class: the file declares at least one definition, and every definition whose
      `effect` is `mutation` has `"guarantee": {"class": "none"}` exactly and no `repeat_safe` key.
-     The pack ships as class D; a switch to class C needs probe-and-lookup support first, and this
-     check fails the day an edit changes the declaration.
+     The pack ships as class D; moving it to the probe-and-reconcile class is a change of its own
+     that needs recorded evidence from the vendor's developer instance, and this check fails the
+     day an edit changes the declaration.
   3. no credential and no host: no key at any depth is named like a credential (`authorization`,
      `password`, `secret`, `token`, `bearer`, `api_key`, matched as a case-insensitive
      substring), and no string value holds `://` or a `.service-now.com` host name. Host, port and
@@ -109,8 +110,8 @@ def check2(obj):
             continue
         name = d.get("id", f"definitions[{i}]")
         if d.get("guarantee") != {"class": "none"}:
-            faults.append(f"{name}: a mutation must declare guarantee class none (class D); a "
-                          "switch to class C waits for probe-and-lookup support")
+            faults.append(f"{name}: a mutation must declare guarantee class none (class D); "
+                          "moving it to the probe-and-reconcile class is a separate change")
         if "repeat_safe" in d:
             faults.append(f"{name}: repeat_safe is not declared on a class D mutation")
     return faults
@@ -260,7 +261,7 @@ class LiveTree(unittest.TestCase):
 
 GOOD = """{
   "pack_format": 1,
-  "registry_version": 5,
+  "registry_version": 6,
   "name": "demo_pack",
   "version": 1,
   "definitions": [

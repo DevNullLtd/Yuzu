@@ -416,8 +416,8 @@ for an operator**; Yuzu never decides it for you.
    target instance: the service account lacks the right to create in the table, or the path is wrong). Each request sent meanwhile also waits for an
    operator, so fix the cause first, then resolve the waiting requests.
 
-When a later release adds lookups for this pack (class C), a probe will answer step 4 for you. Until
-then it is manual.
+The pack format can declare a check request for a class C pack, but this pack does not use it and the
+sender does not send one, so no probe answers step 4 for you. It is manual.
 
 ## The token endpoint refuses or is down
 

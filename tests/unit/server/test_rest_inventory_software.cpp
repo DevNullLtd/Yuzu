@@ -1736,7 +1736,11 @@ TEST_CASE("REST inventory/software: the lookup row schema is typed in the OpenAP
     // The lookup keys are exactly those list_row_json adds to device_row_json.
     std::set<std::string> added;
     const auto base = software_catalogue::device_row_json(SoftwareFleetRow{});
-    for (const auto& [k, v] : software_list::list_row_json(SoftwareFleetRow{}, {}).items())
+    // Named, not iterated in place: items() of a temporary dangles once the range-init ends
+    // unless the compiler implements C++23 P2718 lifetime extension (GCC 15 does, GCC 13 and
+    // the Clang/MSVC versions this project supports do not, and the loop then reads freed nodes).
+    const auto listed = software_list::list_row_json(SoftwareFleetRow{}, {});
+    for (const auto& [k, v] : listed.items())
         if (!base.contains(k))
             added.insert(k);
     CHECK(properties == added);
@@ -2181,7 +2185,8 @@ TEST_CASE("REST inventory/software: rows carry purl (null when empty); purl= sel
     InvHarness h{&store};
 
     std::map<std::string, nlohmann::json> by_agent;
-    for (const auto& r : get_lookup(h, "?name=git").at("data").at("software"))
+    auto range_src_2188 = get_lookup(h, "?name=git");
+    for (const auto& r : range_src_2188.at("data").at("software"))
         by_agent[r["agent_id"].get<std::string>()] = r["purl"];
     CHECK(by_agent.at("dev-a") == purl_a);
     CHECK(by_agent.at("dev-b") == compose_purl(b));
