@@ -651,8 +651,8 @@ bool GuardianSparkRuntime::retained_disarm_entry_valid_locked(
     return eit != claims_.end() && !eit->second.fifo.empty() && eit->second.fifo.front() == c;
 }
 
-void GuardianSparkRuntime::enqueue_retained_disarm_locked(const std::shared_ptr<KeyClaim>& claim,
-                                                          bool front) noexcept {
+void GuardianSparkRuntime::enqueue_retained_disarm_locked(
+    const std::shared_ptr<KeyClaim>& claim) noexcept {
     if (claim->redrive_queued)
         return;
     auto& dq = retained_disarm_waiters_[io_class_index(claim->io_class)];
@@ -676,14 +676,22 @@ void GuardianSparkRuntime::enqueue_retained_disarm_locked(const std::shared_ptr<
             return true;
         });
     }
+    if (claim->redrive_seq == 0)
+        claim->redrive_seq = ++last_redrive_seq_;
     try {
         fault_here_for_test(11); // test seam: the deque push failing
-        if (front)
-            dq.push_front(claim);
-        else
+        // Ordered by first refusal, whatever order the retries settle in. The usual new
+        // claim is the newest, so the back is checked before searching.
+        const auto newer = [&](const std::weak_ptr<KeyClaim>& w) {
+            const auto c = w.lock();
+            return c && c->redrive_seq > claim->redrive_seq;
+        };
+        const auto last = dq.empty() ? nullptr : dq.back().lock();
+        if (last && last->redrive_seq < claim->redrive_seq)
             dq.push_back(claim);
+        else
+            dq.insert(std::find_if(dq.begin(), dq.end(), newer), claim);
         claim->redrive_queued = true;
-        claim->queued_before = true;
     } catch (...) {
         // Still a retained Queued head: redrive_retained_disarms() reaches it.
         claim_drain_failures_.fetch_add(1, std::memory_order_relaxed);
@@ -723,7 +731,7 @@ bool GuardianSparkRuntime::retain_disarm_locked(const std::shared_ptr<KeyClaim>&
         std::erase_if(retained_disarm_waiters_[io_class_index(claim->io_class)],
                       [&](const std::weak_ptr<KeyClaim>& w) { return w.lock() == claim; });
         claim->redrive_queued = false;
-        claim->queued_before = false;
+        claim->redrive_seq = 0;
     }
     if (!redrivable || stopping_)
         return false;
@@ -735,9 +743,9 @@ bool GuardianSparkRuntime::retain_disarm_locked(const std::shared_ptr<KeyClaim>&
         claim->release_epoch_at_flip = epoch;
         return true;
     }
-    // A claim that was queued before and is refused again goes back to the front; one never
-    // queued goes to the back, however often it has been refused.
-    enqueue_retained_disarm_locked(claim, claim->queued_before);
+    // A claim queued before keeps its place; one never queued goes to the back, however
+    // often it has been refused.
+    enqueue_retained_disarm_locked(claim);
     return false;
 }
 
@@ -747,7 +755,10 @@ std::shared_ptr<GuardianSparkRuntime::KeyClaim> GuardianSparkRuntime::take_after
     if (!slot_freed)
         return take_parked_arm_after_release_locked(freed, reserved_extra);
     const auto idx = io_class_index(freed);
-    ++class_release_epoch_[idx];
+    // The epoch tells a refused disarm that a slot is open to it; one set aside for a
+    // refill arm is not.
+    if (!refill_takes_slot)
+        ++class_release_epoch_[idx];
     auto& dq = retained_disarm_waiters_[idx];
     if (stopping_) {
         dq.clear();
@@ -782,7 +793,7 @@ void GuardianSparkRuntime::dispatch_retained_disarm_guarded(
         drive_dispatching_disarm_off_lock(c);
     } catch (...) {
         // Nothing completes a Dispatching claim that was never submitted: hand it back to
-        // the front of its deque.
+        // its place in the deque.
         claim_drain_failures_.fetch_add(1, std::memory_order_relaxed);
         try {
             spdlog::warn("Guardian spark: redriving the retained disarm for key '{}' threw",
@@ -800,7 +811,7 @@ void GuardianSparkRuntime::dispatch_retained_disarm_guarded(
                     claim_cv_.notify_all();
                 } else {
                     c->dispatch = ClaimDispatch::Queued;
-                    enqueue_retained_disarm_locked(c, true);
+                    enqueue_retained_disarm_locked(c);
                 }
             }
         } catch (...) {}

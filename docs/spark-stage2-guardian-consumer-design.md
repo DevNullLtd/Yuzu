@@ -722,7 +722,8 @@ wedged key (held and suppressed, never acknowledged), not a mechanism-wide fault
 **Amended for #10874 - a retained disarm takes a freed slot of its class.** Dormant for
 the same reason as the #5168 amendment below. A disarm refused with `CapacityExhausted` or
 `CeilingExhausted` joins a per-class queue, and an announced slot release of that class submits
-the oldest one; a claim refused again after it was queued returns to the front. A freed slot
+the oldest one; the queue is ordered by when a claim was first queued, so one refused again
+keeps its place. A freed slot
 can still wait for the sweep: the taker is refused for another reason, or the same-class
 refill that was to use the slot is parked or does not use it. Other refusals
 (launch failure, key already running, worker threw, a throw while building the

@@ -1706,7 +1706,7 @@ private:
         // `release_epoch_at_flip` is class_release_epoch_ as read when the claim was last
         // set Dispatching, so a refusal can tell that a slot freed in between.
         bool redrive_queued{false};
-        bool queued_before{false}; // goes back to the front of its queue if refused again
+        std::uint64_t redrive_seq{0}; // place in that queue: order of first queueing, 0 = none
         std::uint64_t release_epoch_at_flip{0};
     };
     struct KeyClaimQueue {
@@ -2654,8 +2654,7 @@ private:
     /// a redrivable refusal drops the key's claims with a count.
     [[nodiscard]] bool retain_disarm_locked(const std::shared_ptr<KeyClaim>& claim, IoFailure why,
                                             bool may_recheck) noexcept;
-    void enqueue_retained_disarm_locked(const std::shared_ptr<KeyClaim>& claim,
-                                        bool front) noexcept;
+    void enqueue_retained_disarm_locked(const std::shared_ptr<KeyClaim>& claim) noexcept;
     [[nodiscard]] bool
     retained_disarm_entry_valid_locked(const std::shared_ptr<KeyClaim>& c) const noexcept;
     /// #10874, registry_mu_ held. At most one claim to dispatch after a release, already
@@ -3402,10 +3401,12 @@ private:
     std::atomic<std::uint64_t> arms_parked_total_{0};
     std::atomic<std::uint64_t> arm_redrives_{0};
     /// #10874: per-class FIFO of retained disarms refused for executor capacity or
-    /// ceiling, oldest first, and the count of slot releases seen per class. Both
+    /// ceiling, ordered by first queueing, and the count of slot releases open to a
+    /// disarm per class (not one set aside for a refill arm). Both
     /// registry_mu_-guarded. Weak: claims_ owns the claims. Cleared by begin_stop().
     std::array<std::deque<std::weak_ptr<KeyClaim>>, kIoClassCount> retained_disarm_waiters_;
     std::array<std::uint64_t, kIoClassCount> class_release_epoch_{};
+    std::uint64_t last_redrive_seq_{0}; ///< registry_mu_; feeds KeyClaim::redrive_seq
     std::atomic<std::uint64_t> disarm_redrives_on_release_{0};
     /// #10874: executor CapacityExhausted refusals by class (attempts, not distinct
     /// claims); a compensating disarm counts as a disarm.
