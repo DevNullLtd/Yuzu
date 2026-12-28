@@ -1704,6 +1704,7 @@ private:
         // `release_epoch_at_flip` is class_release_epoch_ as read when the claim was last
         // set Dispatching, so a refusal can tell that a slot freed in between.
         bool redrive_queued{false};
+        bool queued_before{false}; // goes back to the front of its queue if refused again
         std::uint64_t release_epoch_at_flip{0};
     };
     struct KeyClaimQueue {

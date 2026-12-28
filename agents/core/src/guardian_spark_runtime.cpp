@@ -442,7 +442,9 @@ GuardianSparkRuntime::wait_for_claim(const std::string& key, const std::shared_p
 }
 
 void GuardianSparkRuntime::submit_disarm_off_lock(const std::shared_ptr<KeyClaim>& claim) {
-    const std::string key = claim->key;
+    // A reference: a copy could throw, and attach_core() still has its new arm to dispatch
+    // after this returns.
+    const std::string& key = claim->key;
     {
         std::lock_guard<std::mutex> lk{registry_mu_};
         const auto eit = claims_.find(key);
@@ -463,8 +465,8 @@ void GuardianSparkRuntime::drive_dispatching_disarm_off_lock(
     // below may throw.
     const std::string& key = claim->key;
     // rung 9c PR-2 Unit 3 (Astra opine review Blocker 4): genuinely non-blocking now -
-    // submit(), not run(). detach_rule()/detach_all() (this function's only callers
-    // besides attach_core()'s own off-lock prior-disarm/retained-head drives) return
+    // submit(), not run(). submit_disarm_off_lock()'s callers (detach_rule(),
+    // detach_all() and attach_core()'s off-lock prior-disarm/retained-head drives) return
     // as soon as this call is ADMITTED, not once the backend call physically
     // finishes; on_disarm_complete() below is the completion callback, invoked by
     // the detached worker whenever the real backend_->disarm() call actually
@@ -496,7 +498,7 @@ void GuardianSparkRuntime::drive_dispatching_disarm_off_lock(
                 spdlog::error(
                     "Guardian spark: building the disarm submission for key '{}' threw ({}) - "
                     "the disarm attempt itself failed, not just the backend call; the claim "
-                    "is retained for the next same-key event",
+                    "is retained for the next same-key event or the retained-disarm sweep",
                     ::yuzu::log_key_token(key), e.what());
             } catch (...) {}
         }
@@ -575,7 +577,7 @@ void GuardianSparkRuntime::on_disarm_complete(const std::string& key,
             try {
                 spdlog::error("Guardian spark: backend_->disarm() itself threw for key '{}' - "
                              "the disarm attempt failed on the worker, not at admission; the "
-                             "claim is retained for the next same-key event",
+                             "claim is retained for the next same-key event or the sweep",
                              ::yuzu::log_key_token(key));
             } catch (...) {
             }
@@ -682,6 +684,7 @@ void GuardianSparkRuntime::enqueue_retained_disarm_locked(const std::shared_ptr<
         else
             dq.push_back(claim);
         claim->redrive_queued = true;
+        claim->queued_before = true;
     } catch (...) {
         // Still a retained Queued head: redrive_retained_disarms() reaches it.
         claim_drain_failures_.fetch_add(1, std::memory_order_relaxed);
@@ -716,6 +719,7 @@ bool GuardianSparkRuntime::retain_disarm_locked(const std::shared_ptr<KeyClaim>&
         std::erase_if(retained_disarm_waiters_[io_class_index(claim->io_class)],
                       [&](const std::weak_ptr<KeyClaim>& w) { return w.lock() == claim; });
         claim->redrive_queued = false;
+        claim->queued_before = false;
     }
     if (!redrivable || stopping_)
         return false;
@@ -727,8 +731,9 @@ bool GuardianSparkRuntime::retain_disarm_locked(const std::shared_ptr<KeyClaim>&
         claim->release_epoch_at_flip = epoch;
         return true;
     }
-    // Ordered by first refusal: a claim refused again goes back to the front.
-    enqueue_retained_disarm_locked(claim, claim->admission_rejections > 1);
+    // A claim that was queued before and is refused again goes back to the front; one never
+    // queued goes to the back, however often it has been refused.
+    enqueue_retained_disarm_locked(claim, claim->queued_before);
     return false;
 }
 
@@ -2167,7 +2172,9 @@ void GuardianSparkRuntime::on_arm_complete(const std::string& key,
                 // it right here, off-lock, on this already-detached worker (never the
                 // engine caller, never under registry_mu_).
                 direct_disarm_fallback(key, sub);
-                // No executor slot was taken or freed here: only the permit is released.
+                // The compensating submit took no slot, so only the permit is released here.
+                // The arm's own slot was freed when its fn() returned and is not announced:
+                // a retained disarm of its class waits for the next release or the sweep.
                 finalize_arm_compensation(cont, false);
             }
             return;
