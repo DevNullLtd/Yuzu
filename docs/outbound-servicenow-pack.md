@@ -8,10 +8,20 @@ look a record up or de-duplicate by key, so every ambiguous send waits for an op
 
 Background: [outbound connections](outbound-connections.md), [outbound requests](outbound-requests.md),
 [operator runbook](outbound-runbook.md). The pack is at `version` 3 and is written for registry
-version 5. It declares no `throttle` key, so no request budget is read from response headers; a
+version 6. It declares no `throttle` key, so no request budget is read from response headers; a
 `Retry-After` header on any answer is read, and a throttle answer holds the connection's quota
-group ([`outbound-quota-groups.md`](outbound-quota-groups.md)). Any change to the pack's bytes (its digest) ends a request queued
-under the older bytes `dead`, reason `pack_changed`.
+group ([`outbound-quota-groups.md`](outbound-quota-groups.md)). A request queued
+under other pack bytes (another digest) ends `dead`, reason `pack_changed`: the digest covers the whole
+pack, the registry version it states included, and `version` alone does not decide. A `dead` request of that kind cannot be
+replayed. A repeat of a caller key first used under other bytes answers `key_conflict` until at
+least 210 days after the first request ended. Read that request's state before using a new caller key,
+or the vendor can get a second record; the answer does not name the request, so find it in the request
+list by its connection, definition and creation time. The list holds an ended request for 180 days. If it
+is not there, search the ServiceNow table before using a new caller key: by `correlation_id` if you kept the
+request id (see [Definitions](#definitions), "Request trace"), otherwise by the field values you submitted.
+A `dead` request can follow an earlier attempt that reached ServiceNow: check its `generation` as the
+[runbook](outbound-runbook.md) says. A `dead` request with an ordering key holds the ordering key until it
+is cancelled.
 
 ## Definitions
 
@@ -253,7 +263,7 @@ to ServiceNow, because a class D definition carries none.
 
 - Every ambiguous send waits for an operator, and a "send again" may create a duplicate. Mitigation:
   the runbook walk-through and the explicit duplicate confirmation.
-- There is no lookup or probe: the operator searches ServiceNow by hand.
+- There is no lookup or probe: this pack declares no check request, and the sender does not send one. The operator searches ServiceNow by hand.
 - Basic authentication with a static service-account password. The credential is sealed in the
   connection store and exists in a request header only while a send runs.
 - OAuth client credentials: the access token is held in the server's memory, per connection and per

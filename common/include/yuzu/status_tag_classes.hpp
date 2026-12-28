@@ -77,7 +77,7 @@ inline constexpr std::array<std::string_view, 6> kIntervalKeys = {
 /// Every static state key the agent core emits, in byte order. `yuzu.uptime_s`
 /// is listed while the agent still emits it; ADR-0073 D1 retires it in slice 5
 /// (for `yuzu.started_at`), and that change edits this list.
-inline constexpr std::array<std::string_view, 133> kStateKeys = {
+inline constexpr std::array<std::string_view, 141> kStateKeys = {
     "yuzu.agent_version",
     "yuzu.arch",
     "yuzu.clock_jumps",
@@ -100,6 +100,7 @@ inline constexpr std::array<std::string_view, 133> kStateKeys = {
     "yuzu.guardian_ack_maint_exceptions",
     "yuzu.guardian_arm_failed",
     "yuzu.guardian_arm_pending",
+    "yuzu.guardian_arms_expired_behind_retained_disarm",
     "yuzu.guardian_backend",
     "yuzu.guardian_baseline_malformed_at_boot",
     "yuzu.guardian_baseline_persist_failures",
@@ -118,6 +119,7 @@ inline constexpr std::array<std::string_view, 133> kStateKeys = {
     "yuzu.guardian_detach_sweep_left_residue",
     "yuzu.guardian_disarm_deadline_elapsed",
     "yuzu.guardian_disarm_pending_age_seconds",
+    "yuzu.guardian_disarms_retained",
     "yuzu.guardian_drain_exceptions",
     "yuzu.guardian_fix_disabled",
     "yuzu.guardian_fix_reports_dropped",
@@ -125,6 +127,12 @@ inline constexpr std::array<std::string_view, 133> kStateKeys = {
     "yuzu.guardian_generation",
     "yuzu.guardian_health_probe_failures",
     "yuzu.guardian_io_arm_disarm_rejected_ceiling",
+    "yuzu.guardian_io_file_arm_rejected_capacity",
+    "yuzu.guardian_io_file_disarm_rejected_capacity",
+    "yuzu.guardian_io_registry_arm_rejected_capacity",
+    "yuzu.guardian_io_registry_disarm_rejected_capacity",
+    "yuzu.guardian_io_service_arm_rejected_capacity",
+    "yuzu.guardian_io_service_disarm_rejected_capacity",
     "yuzu.guardian_journal_backpressure_drops",
     "yuzu.guardian_journal_batch_count",
     "yuzu.guardian_journal_batches_written",

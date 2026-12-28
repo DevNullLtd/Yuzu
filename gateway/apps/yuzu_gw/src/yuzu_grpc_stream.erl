@@ -12,7 +12,7 @@
 
 -include("yuzu_grpc.hrl").
 
--export([ctx/1, conn_pid/1, send/2, error/2]).
+-export([ctx/1, conn_pid/1, send/2, send_encoded/2, error/2]).
 
 -export_type([stream/0]).
 
@@ -34,9 +34,18 @@ conn_pid(#yuzu_grpc_stream{conn = Conn}) ->
 %% the connection died): stop sending. Waiting longer than the stream's send
 %% timeout for the connection to take the frame ends the call with UNAVAILABLE.
 -spec send(stream(), map()) -> ok | {error, closed}.
-send(#yuzu_grpc_stream{conn = Conn, stream_id = StreamId, pb = Pb, output = Output,
-                       send_timeout = Timeout}, Message) ->
-    Frame = yuzu_grpc_frame:encode(Pb:encode_msg(Message, Output)),
+send(#yuzu_grpc_stream{pb = Pb, output = Output} = Stream, Message) ->
+    send_encoded(Stream, Pb:encode_msg(Message, Output)).
+
+%% @doc Send one response message the handler has already encoded as the
+%% stream's response type (`Pb:encode_msg(Message, Output)'), with the answers
+%% of send/2. For a handler that must see the encoded size before it sends (a
+%% message the peer would refuse as too large ends the whole stream), so the
+%% message is encoded once.
+-spec send_encoded(stream(), iodata()) -> ok | {error, closed}.
+send_encoded(#yuzu_grpc_stream{conn = Conn, stream_id = StreamId,
+                               send_timeout = Timeout}, Encoded) ->
+    Frame = yuzu_grpc_frame:encode(Encoded),
     Ack = make_ref(),
     Mon = erlang:monitor(process, Conn),
     Conn ! {{Conn, StreamId}, {grpc_frame, self(), Ack, Frame}},

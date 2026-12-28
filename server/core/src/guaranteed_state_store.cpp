@@ -3153,6 +3153,19 @@ GuaranteedStateStore::CensusSqlForTest GuaranteedStateStore::census_sql_for_test
     return {kCensusUpsert, kCensusFold};
 }
 
+bool is_permanent_insert_sqlstate(std::string_view sqlstate) noexcept {
+    // A SQLSTATE is exactly five characters from [0-9A-Z]. Anything else (no SQLSTATE at all, a
+    // client-made libpq error, a truncated or padded string) is an unknown cause, which is
+    // RETRYABLE: only a code that is positively known to be caused by this report's own bytes
+    // may stop the retry.
+    if (sqlstate.size() != 5)
+        return false;
+    for (const char c : sqlstate)
+        if (!((c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z')))
+            return false;
+    return sqlstate.starts_with("22") || sqlstate == "54000";
+}
+
 EventInsertResult
 GuaranteedStateStore::insert_event_classified(const GuaranteedStateEventRow& row) {
     if (!open_)
@@ -3162,18 +3175,23 @@ GuaranteedStateStore::insert_event_classified(const GuaranteedStateEventRow& row
     // text-format bind (paramLengths=nullptr) computes length via strlen,
     // exactly like SQLite's -1 bind — an embedded NUL would silently
     // truncate, corrupting the event_id PK dedup and the redelivery compare.
+    // PERMANENT: the same bytes fail the same way on every re-send, so the result says so and the
+    // ingest never asks the gateway to retry it. It counts on no counter here: a device can send
+    // one at will, so it must not drive `events_ingest_errors_total` (the ingest counts it on
+    // `events_rejected_total{reason="permanent_store_error"}`).
     for (const std::string* f :
         {&row.event_id, &row.rule_id, &row.agent_id, &row.event_type, &row.severity,
          &row.guard_type, &row.guard_category, &row.detected_value, &row.expected_value,
          &row.remediation_action, &row.timestamp, &row.detail_json})
         if (f->find('\0') != std::string::npos)
-            return {EventInsertOutcome::Error, "event field contains an embedded NUL byte"};
+            return {EventInsertOutcome::Error, "event field contains an embedded NUL byte", 0,
+                    true};
 
-    // Transient ingest errors count on events_ingest_errors_total (the agent's
-    // durable journal redelivers) — NOT on a "dropped" counter; only a genuine
-    // conflict is a permanent drop (events_dropped_total). (Gate 4 consistency
-    // SHOULD-1: the earlier ingest_dropped_total double-counted this family and
-    // mislabelled transient errors as drops.)
+    // Transient ingest errors count on events_ingest_errors_total and come back RETRYABLE
+    // (`permanent` false): the ingest answers the gateway `acknowledged=false`, so the gateway
+    // holds the report and sends it again. NOT on a "dropped" counter; only a genuine conflict is
+    // a permanent drop (events_dropped_total). (Gate 4 consistency SHOULD-1: the earlier
+    // ingest_dropped_total double-counted this family and mislabelled transient errors as drops.)
     const auto op_error = [this](std::string msg, const char* /*reason*/) {
         events_ingest_errors_.fetch_add(1, std::memory_order_relaxed);
         return EventInsertResult{EventInsertOutcome::Error, std::move(msg)};
@@ -3260,10 +3278,9 @@ GuaranteedStateStore::insert_event_classified(const GuaranteedStateEventRow& row
                     // census write, no order write).
                     //
                     // What the ingest answers on a miss is the same as for a Failed Repair:
-                    // `Redelivered`. There is no backpressure to give: the direct Subscribe loop
-                    // and ForwardGuardianMessage both discard the outcome (the RPC is acknowledged
-                    // unconditionally, `ingest_guardian_response` returns void), so an `Error`
-                    // would reach no agent either, and it would count on
+                    // `Redelivered`. The event is ALREADY stored, so asking the gateway to retry
+                    // (an `Error` answers `acknowledged=false`) would re-send a report whose
+                    // retry can do no better than this call did, and it would count on
                     // `events_ingest_errors_total`, whose alert reads a sustained rate as a broken
                     // ingest. A shed Repair is therefore the stranded class of #7147 (the agent
                     // does not resend an event it was acknowledged for). What clears it is a later
@@ -3307,18 +3324,30 @@ GuaranteedStateStore::insert_event_classified(const GuaranteedStateEventRow& row
                     count_projection(metrics_, ProjectionSource::Repair, repaired);
                     count_decision(metrics_, decision);
                     note_refusal(decision, row, census_refusals_, census_refusal_last_ts_);
+                    // A fault from here on leaves the event stored and its evidence pending. A
+                    // re-send of a stored pending event is exactly what triggers a Repair, so
+                    // acknowledging it leaves that evidence for a later redelivery or a resync
+                    // (the stranded class of #7147); this is owner decision N2, and the report is
+                    // not retried. Each return is `Redelivered`, like the shed and Failed Repair
+                    // above, never an `Error` (which answers `acknowledged=false` and would send
+                    // a stored report round again). The fault is still a real
+                    // store fault that no device causes: it counts on `events_ingest_errors_`
+                    // and keeps its text for the ingest's log. The outcome-labelled duration
+                    // histogram reads `redelivered` for it (the metric's help says so).
+                    const auto repair_fault = [this](std::string msg) {
+                        events_ingest_errors_.fetch_add(1, std::memory_order_relaxed);
+                        return EventInsertResult{EventInsertOutcome::Redelivered, std::move(msg)};
+                    };
                     if (repaired == CensusOutcome::Abandoned)
-                        return op_error(std::string("census savepoint failed: ") +
-                                            PQerrorMessage(conn),
-                                        kReasonQueryError);
+                        return repair_fault(std::string("census savepoint failed: ") +
+                                            PQerrorMessage(conn));
                     if (pre_commit_hook_)
                         pre_commit_hook_(conn);
                     if (!txn_healthy(conn))
-                        return op_error("transaction aborted before the repair commit",
-                                        kReasonQueryError);
+                        return repair_fault("transaction aborted before the repair commit");
                     if (!txn.commit())
-                        return op_error(std::string("commit failed: ") + PQerrorMessage(conn),
-                                        kReasonQueryError);
+                        return repair_fault(std::string("commit failed: ") +
+                                            PQerrorMessage(conn));
                 }
                 events_redelivered_.fetch_add(1, std::memory_order_relaxed);
                 return {EventInsertOutcome::Redelivered, {}};
@@ -3336,6 +3365,13 @@ GuaranteedStateStore::insert_event_classified(const GuaranteedStateEventRow& row
                     ? "ingest sequence collision (constraint " + constraint + "): " + err
                     : "unique violation on unexpected constraint '" + constraint + "': " + err,
                 kReasonQueryError);
+        }
+        if (is_permanent_insert_sqlstate(sqlstate)) {
+            // This report's own bytes cannot be stored (invalid encoding, an index entry too
+            // large): a re-send fails identically. Not op_error: no events_ingest_errors_ bump
+            // (a device can cause it, N1); the ingest counts it as a rejection instead.
+            return EventInsertResult{EventInsertOutcome::Error, "insert failed: " + err, 0,
+                                     true};
         }
         return op_error("insert failed: " + err, kReasonQueryError);
     }

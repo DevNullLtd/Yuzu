@@ -461,7 +461,7 @@ TEST_CASE("GatewayMgmtStubPool: channel_via hands the keepalive arguments to the
                                            grpc::InsecureChannelCredentials());
     CHECK(seen_address == "gw.example:50063");
     CHECK(seen == integer_args_of(GatewayMgmtStubPool::default_channel_arguments()));
-    CHECK(seen.size() == 4);
+    CHECK(seen.size() == 5); // the four keepalive arguments and the receive limit (Gate 3 F1)
 
     // The production factory is one line over channel_via with grpc::CreateCustomChannel
     // (verified by inspection: grpc exposes no way to read a channel's arguments back).
@@ -469,4 +469,44 @@ TEST_CASE("GatewayMgmtStubPool: channel_via hands the keepalive arguments to the
     auto ch = GatewayMgmtStubPool::default_channel_factory("127.0.0.1:0",
                                                            grpc::InsecureChannelCredentials());
     REQUIRE(ch != nullptr);
+}
+
+// Gate 3 F1/F3: the receive limit covers a full-size agent frame plus its wrapping, and the
+// protective channel is built with its own subchannel pool (so its own connection).
+TEST_CASE("GatewayMgmtStubPool: the receive limit and the protective channel's own connection",
+          "[server][gateway_mgmt_stub_pool][g3]") {
+    const auto ord = integer_args_of(GatewayMgmtStubPool::default_channel_arguments());
+    REQUIRE(ord.contains(GRPC_ARG_MAX_RECEIVE_MESSAGE_LENGTH));
+    CHECK(ord.at(GRPC_ARG_MAX_RECEIVE_MESSAGE_LENGTH) == GatewayMgmtStubPool::kMaxReceiveMessageBytes);
+    CHECK(GatewayMgmtStubPool::kMaxReceiveMessageBytes > (4 << 20) + 4096);
+    CHECK_FALSE(ord.contains(GRPC_ARG_USE_LOCAL_SUBCHANNEL_POOL));
+
+    const auto prot = integer_args_of(GatewayMgmtStubPool::protective_channel_arguments());
+    REQUIRE(prot.contains(GRPC_ARG_USE_LOCAL_SUBCHANNEL_POOL));
+    CHECK(prot.at(GRPC_ARG_USE_LOCAL_SUBCHANNEL_POOL) == 1);
+    for (const auto& [k, v] : ord) // every ordinary argument, keepalive and limit included
+        CHECK(prot.at(k) == v);
+
+    std::map<std::string, int> seen;
+    auto spy = [&](const std::string&, std::shared_ptr<grpc::ChannelCredentials>,
+                   const grpc::ChannelArguments& args) -> std::shared_ptr<grpc::Channel> {
+        seen = integer_args_of(args);
+        return nullptr;
+    };
+    (void)GatewayMgmtStubPool::protective_channel_via(spy, "gw.example:50063",
+                                                      grpc::InsecureChannelCredentials());
+    CHECK(seen == prot);
+
+    int built = 0;
+    auto counting = [&](const std::string&, std::shared_ptr<grpc::ChannelCredentials>) {
+        ++built;
+        return grpc::CreateChannel("127.0.0.1:0", grpc::InsecureChannelCredentials());
+    };
+    GatewayMgmtStubPool pool("legacy-host:50063", {}, grpc::InsecureChannelCredentials(), counting,
+                             counting);
+    CHECK(built == 2); // one ordinary and one protective channel per cluster
+    const auto r = pool.resolve(std::nullopt);
+    REQUIRE(r.protective_stub != nullptr);
+    CHECK(r.protective_stub != r.stub);
+    CHECK(r.protective_channel != r.channel);
 }

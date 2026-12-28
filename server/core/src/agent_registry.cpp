@@ -983,6 +983,21 @@ bool AgentRegistry::deliver(AgentSession& s, const std::string& agent_id,
         return false;
     if (!identity_bound && refuse_secret_route(cmd, metrics_, agent_id, "unbound_stream"))
         return false; // before any Write: nothing reaches a stream that did not prove the agent
+    // Governance F2: remember a protective command BEFORE the write (the answer can arrive
+    // before Write returns), so its terminal answer takes the ingest gate's protective route.
+    // Only the containment actions (`is_firewall_control_plugin`): a `__guard__.push_rules`
+    // answer never reaches the ingest gate on this path (the Subscribe loop drops every
+    // `__guard__` reply first), so its id would never be consumed and would only fill this
+    // session's record (Gate 3 F6).
+    const bool protective = yuzu::protective::is_firewall_control_plugin(cmd.wire().plugin(),
+                                                                         cmd.wire().action()) &&
+                            !cmd.wire().command_id().empty();
+    if (protective) {
+        std::lock_guard plock(s.protective_mu);
+        if (s.protective_awaiting.size() >= kMaxProtectiveAwaiting)
+            s.protective_awaiting.pop_front();
+        s.protective_awaiting.push_back(cmd.wire().command_id());
+    }
     // The write is bounded by cancelling the stream at the deadline, which ends a pending Write.
     // `context` is borrowed from the stream's handler, which cannot return while this thread holds
     // write_mu (detach_stream), and `guard` is destroyed before the caller releases it. A null
@@ -999,6 +1014,12 @@ bool AgentRegistry::deliver(AgentSession& s, const std::string& agent_id,
     // The watchdog runs a callback and erases a registration under one mutex, so after this the
     // cancel has either happened and set `cancelled`, or never will.
     guard.reset();
+    if (protective && !ok) {
+        std::lock_guard plock(s.protective_mu);
+        if (const auto it = std::ranges::find(s.protective_awaiting, cmd.wire().command_id());
+            it != s.protective_awaiting.end())
+            s.protective_awaiting.erase(it);
+    }
     // PRECEDENCE: the return value is `ok`, the write's own result, whatever the watchdog did.
     // `cancelled` says the watchdog cancelled the stream at the deadline; it drives the counter
     // and the warning. A write that returned true is never reported as not sent, and a counted
@@ -1087,6 +1108,26 @@ bool AgentRegistry::send_via_directory(const std::string& agent_id, const Classi
         return false;
     std::lock_guard glock(gw_pending_mu_);
     gw_pending_.push_back({agent_id, cmd.wire(), cluster_id});
+    return true;
+}
+
+bool AgentRegistry::take_protective_answer(const std::string& agent_id,
+                                          const std::string& command_id) {
+    if (command_id.empty())
+        return false;
+    std::shared_ptr<AgentSession> session;
+    {
+        std::lock_guard lock(mu_);
+        const auto it = agents_.find(agent_id);
+        if (it == agents_.end())
+            return false;
+        session = it->second;
+    }
+    std::lock_guard plock(session->protective_mu);
+    const auto it = std::ranges::find(session->protective_awaiting, command_id);
+    if (it == session->protective_awaiting.end())
+        return false;
+    session->protective_awaiting.erase(it);
     return true;
 }
 

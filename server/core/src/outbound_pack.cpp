@@ -144,7 +144,9 @@ Result<RuleLiteral> read_literal(const Json& v, const std::string& where) {
     return RuleLiteral{*n};
 }
 
-/// A constant (a string) or a one-key placeholder, {"$var":"<name>"} or {"$wire_key":true}.
+/// A constant (a string) or a one-key placeholder, {"$var":"<name>"}, {"$wire_key":true} or
+/// {"$key_filter":"<field>"}. The field of a key filter is judged by the validator, with the
+/// position of the part.
 Result<TemplatePart> read_part(const Json& v, const std::string& where) {
     if (v.is_string())
         return TemplatePart{Constant{v.get<std::string>()}};
@@ -154,6 +156,8 @@ Result<TemplatePart> read_part(const Json& v, const std::string& where) {
             return TemplatePart{VariableRef{it->get<std::string>()}};
         if (it.key() == "$wire_key" && it->is_boolean() && it->get<bool>())
             return TemplatePart{WireKeyRef{}};
+        if (it.key() == "$key_filter" && it->is_string())
+            return TemplatePart{KeyFilter{it->get<std::string>()}};
     }
     return std::unexpected(make_fault(Code::BadPart, where));
 }
@@ -343,23 +347,9 @@ Check read_extraction(std::vector<ExtractionSpec>& out, const Json& v, const std
     });
 }
 
-Result<GuaranteeDecl> read_guarantee(const Json& g, const std::string& where) {
-    if (auto f = check_keys(g, where,
-                            {"class", "carrier", "scope", "same_key_diff", "window_seconds",
-                             "header", "body_pointer"}))
+Result<GuaranteeDecl> read_dedup_guarantee(const Json& g, const std::string& where) {
+    if (auto f = refuse_keys(g, where, {"probe", "settle_delay_seconds", "on_absent"}))
         return std::unexpected(std::move(*f));
-    if (auto f = require_keys(g, where, {"class"}))
-        return std::unexpected(std::move(*f));
-    GuaranteeClass klass{};
-    if (auto f = read_into(klass, g, "class", where, read_enum<GuaranteeClass>))
-        return std::unexpected(std::move(*f));
-    if (klass == GuaranteeClass::None) {
-        if (auto f = refuse_keys(
-                g, where,
-                {"carrier", "scope", "same_key_diff", "window_seconds", "header", "body_pointer"}))
-            return std::unexpected(std::move(*f));
-        return GuaranteeDecl{NoGuaranteeDecl{}};
-    }
     if (auto f = require_keys(g, where, {"carrier", "scope", "same_key_diff", "window_seconds"}))
         return std::unexpected(std::move(*f));
     ReceiverDedupDecl a;
@@ -394,13 +384,90 @@ Result<GuaranteeDecl> read_guarantee(const Json& g, const std::string& where) {
     return GuaranteeDecl{std::move(a)};
 }
 
+/// Class ProbeReconcile: all five keys, no other (`body_pointer` is spelled as for a body-carried
+/// dedup key). The bounds of the settle delay, the shape of the probe name and the probe's
+/// existence are the validator's.
+Result<GuaranteeDecl> read_probe_guarantee(const Json& g, const std::string& where) {
+    if (auto f = refuse_keys(g, where,
+                             {"carrier", "scope", "same_key_diff", "window_seconds", "header"}))
+        return std::unexpected(std::move(*f));
+    if (auto f =
+            require_keys(g, where, {"body_pointer", "probe", "settle_delay_seconds", "on_absent"}))
+        return std::unexpected(std::move(*f));
+    ProbeReconcileDecl a;
+    if (auto f = read_into(a.body_pointer, g, "body_pointer", where, read_pointer))
+        return std::unexpected(std::move(*f));
+    if (auto f = read_into(a.probe, g, "probe", where, read_string))
+        return std::unexpected(std::move(*f));
+    std::int64_t settle = 0;
+    if (auto f = read_into(settle, g, "settle_delay_seconds", where, read_int64))
+        return std::unexpected(std::move(*f));
+    a.settle_delay = std::chrono::seconds{settle};
+    if (auto f = read_into(a.on_absent, g, "on_absent", where, read_enum<OnAbsent>))
+        return std::unexpected(std::move(*f));
+    return GuaranteeDecl{std::move(a)};
+}
+
+Result<GuaranteeDecl> read_guarantee(const Json& g, const std::string& where) {
+    if (auto f =
+            check_keys(g, where,
+                       {"class", "carrier", "scope", "same_key_diff", "window_seconds", "header",
+                        "body_pointer", "probe", "settle_delay_seconds", "on_absent"}))
+        return std::unexpected(std::move(*f));
+    if (auto f = require_keys(g, where, {"class"}))
+        return std::unexpected(std::move(*f));
+    GuaranteeClass klass{};
+    if (auto f = read_into(klass, g, "class", where, read_enum<GuaranteeClass>))
+        return std::unexpected(std::move(*f));
+    switch (klass) {
+    case GuaranteeClass::None:
+        if (auto f = refuse_keys(g, where,
+                                 {"carrier", "scope", "same_key_diff", "window_seconds", "header"}))
+            return std::unexpected(std::move(*f));
+        if (auto f = refuse_keys(g, where, {"probe", "settle_delay_seconds", "on_absent"}))
+            return std::unexpected(std::move(*f));
+        if (auto f = refuse_keys(g, where, {"body_pointer"}))
+            return std::unexpected(std::move(*f));
+        return GuaranteeDecl{NoGuaranteeDecl{}};
+    case GuaranteeClass::ReceiverDedup:
+        return read_dedup_guarantee(g, where);
+    case GuaranteeClass::ProbeReconcile:
+        return read_probe_guarantee(g, where);
+    case GuaranteeClass::kCount:
+        break;
+    }
+    return std::unexpected(
+        make_fault(Code::UnknownName, at_key(where, "class"))); // read_enum never gives it
+}
+
+/// The `matches` object of a probe read: `result_pointer` and `key_pointer` required,
+/// `reference_pointer` optional. Which pointers may be the root, and where `matches` may stand, are
+/// the validator's.
+Check read_matches(std::optional<ProbeMatch>& out, const Json& v, const std::string& where) {
+    if (auto f = check_keys(v, where, {"result_pointer", "key_pointer", "reference_pointer"}))
+        return f;
+    if (auto f = require_keys(v, where, {"result_pointer", "key_pointer"}))
+        return f;
+    ProbeMatch m;
+    if (auto f = read_into(m.result_pointer, v, "result_pointer", where, read_pointer))
+        return f;
+    if (auto f = read_into(m.key_pointer, v, "key_pointer", where, read_pointer))
+        return f;
+    if (v.contains("reference_pointer")) {
+        if (auto f = read_into(m.reference_pointer, v, "reference_pointer", where, read_pointer))
+            return f;
+    }
+    out = std::move(m);
+    return std::nullopt;
+}
+
 /// One definition. Bounds (lengths, counts, ranges the validator knows) are the validator's; this
 /// only maps types and names.
 Check read_definition(RequestDefinition& d, const Json& v, const std::string& where) {
     if (auto f = check_keys(v, where,
                             {"id", "effect", "method", "repeat_safe", "path_segments", "query",
                              "headers", "body_template", "variables", "rules", "not_processed",
-                             "extraction", "guarantee"}))
+                             "extraction", "guarantee", "matches"}))
         return f;
     if (auto f = require_keys(v, where, {"id", "effect", "method"}))
         return f;
@@ -467,6 +534,10 @@ Check read_definition(RequestDefinition& d, const Json& v, const std::string& wh
         if (!g)
             return std::move(g.error());
         d.guarantee = std::move(*g);
+    }
+    if (v.contains("matches")) {
+        if (auto f = read_matches(d.matches, v.at("matches"), at_key(where, "matches")))
+            return f;
     }
     return std::nullopt;
 }

@@ -334,6 +334,48 @@ unary_test_() ->
                                                <<"grpc-message">> := <<"gone 100%25">>,
                                                <<"content-type">> := <<"application/grpc">>}, <<>>}], End)
            end),
+     ?CASE("extra trailer fields of an error status are in a trailers-only response",
+           begin
+               {Handler, St} = start_unary(Routes),
+               {End, _} = yuzu_grpc_stream_h:info(
+                            1, {grpc_end, Handler, 14, <<"busy">>,
+                                #{<<"x-yuzu-retry-after-ms">> => <<"5000">>,
+                                  <<"grpc-status">> => <<"0">>,
+                                  <<"content-type">> => <<"text/plain">>}}, St),
+               ?assertEqual([{response, 200, #{<<"grpc-status">> => <<"14">>,
+                                               <<"grpc-message">> => <<"busy">>,
+                                               <<"x-yuzu-retry-after-ms">> => <<"5000">>,
+                                               <<"content-type">> => <<"application/grpc">>}, <<>>}],
+                            End)
+           end),
+     ?CASE("extra trailer fields of an error status after a frame are in the trailers",
+           begin
+               {Handler, St} = start_unary(Routes),
+               {_, St1} = yuzu_grpc_stream_h:info(1, {grpc_frame, Handler, make_ref(), <<"F1">>}, St),
+               {End, _} = yuzu_grpc_stream_h:info(
+                            1, {grpc_end, Handler, 14, <<>>,
+                                #{<<"x-yuzu-retry-after-ms">> => <<"5000">>}}, St1),
+               ?assertEqual([{trailers, #{<<"grpc-status">> => <<"14">>,
+                                          <<"x-yuzu-retry-after-ms">> => <<"5000">>}}], End)
+           end),
+     ?CASE("extra trailer fields are left off an OK status, and ones that are no map are none",
+           begin
+               {H1, S1} = start_unary(Routes),
+               ?assertMatch({[{response, 200, Fields, <<>>}], _}
+                              when map_size(Fields) =:= 2,
+                            yuzu_grpc_stream_h:info(
+                              1, {grpc_end, H1, 0, <<>>,
+                                  #{<<"x-yuzu-retry-after-ms">> => <<"5000">>}}, S1)),
+               {H2, S2} = start_unary(Routes),
+               ?assertMatch({[{response, 200, Fields, <<>>}], _}
+                              when map_size(Fields) =:= 2,
+                            yuzu_grpc_stream_h:info(1, {grpc_end, H2, 14, <<>>, not_a_map}, S2)),
+               %% From a process that is not the stream's handler: ignored.
+               {_H3, S3} = start_unary(Routes),
+               Other = spawn(fun() -> ok end),
+               ?assertEqual({[], S3},
+                            yuzu_grpc_stream_h:info(1, {grpc_end, Other, 14, <<>>, #{}}, S3))
+           end),
      ?CASE("a status given as a binary, or not a status at all, is normalised",
            begin
                {H1, S1} = start_unary(Routes),

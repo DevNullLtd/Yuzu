@@ -1323,6 +1323,27 @@ if host_machine.system() == 'linux' and get_option('b_sanitize') == 'none'
   )
 endif
 
+# ── #10874 disarm dispatch under allocation failure (separate binary, deliberately) ──
+# test_guardian_spark_disarm_alloc.cpp replaces the global operator new to inject
+# std::bad_alloc (see its header): same Linux, unsanitised condition as the probe above.
+if host_machine.system() == 'linux' and get_option('b_sanitize') == 'none'
+  guardian_disarm_alloc_exe = executable(
+    'yuzu_guardian_disarm_alloc_tests',
+    files('unit/test_guardian_spark_disarm_alloc.cpp'),
+    include_directories: [include_directories('../agents/core/src')],
+    cpp_args: test_partial_init_args + agent_platform_args,
+    dependencies: [yuzu_agent_core_dep, yuzu_sdk_dep, agent_test_proto_dep, catch2_dep,
+                   spdlog_dep],
+  )
+  test(
+    'guardian disarm allocation failure',
+    guardian_disarm_alloc_exe,
+    args: ['--allow-running-no-tests', '--durations=yes'],
+    suite: 'agent',
+    timeout: 300,
+  )
+endif
+
 # ── WP01 re-registration audit budget under allocation failure (separate binary, deliberately) ──
 # test_reregistration_audit_budget_alloc.cpp replaces the global operator new to inject
 # std::bad_alloc at every allocation point (see its header): absent under sanitizers and on Windows.
@@ -1508,9 +1529,9 @@ endif
 # (docs/testing/unit-test-conventions.md) applied to D's 240 s timeout: past it D is split, never
 # given a longer timeout. A NEW REGISTRY CHAIN CASE MUST CARRY [r3chain]: a case without the tag
 # runs in D, which has almost no headroom (the #9604 held-check cases are the deliberate
-# exception: they carry [9604] and run in shard B). F holds the 67 Windows chain cases of
+# exception: they carry [9604] and run in shard B). F holds the 71 Windows chain cases of
 # test_spark_mechanism.cpp ("Registry chain (real mechanism)", all
-# under #ifdef _WIN32) and the 53 cross-platform pure model cases of test_spark_registry_chain.cpp,
+# under #ifdef _WIN32) and the 59 cross-platform pure model cases of test_spark_registry_chain.cpp,
 # so F is non-empty on Linux and macOS (the model cases) and the checker's 'matched ZERO cases'
 # guard holds there; the chain cases keep their [7877] tag and every other tag, and D, A, B and C
 # carry ~[r3chain], so a [r3chain] case runs in F only. The wall times of D and F standalone on
@@ -2335,6 +2356,8 @@ if build_server
       'unit/server/test_gateway_route_wiring.cpp', # HA WS-4 4.1: GatewayUpstreamServiceImpl wiring onto GatewayRouteStore (re-announce-vs-fresh, connect/disconnect/heartbeat, fail-open)
       'unit/server/test_gateway_mgmt_stub_pool.cpp', # HA WS-4 4.3: parse_gateway_cluster_addrs + GatewayMgmtStubPool resolution (cross-cluster fan-out)
       'unit/server/test_gateway_forward_guard.cpp', # #2146 D7: forward_gateway_pending spawn/setup guard seam (resolve-once, flag ordering, loop continues)
+      'unit/server/test_response_frame_budget.cpp', # per-agent response frame budget before the ingest gate (pure)
+      'unit/server/test_gateway_forward_batch.cpp', # batched gateway forwarding: planner, per-batch tally, executor against an in-process fake gateway
       'unit/server/test_checked_pending_count.cpp', # #2146 D7: MCP approval mint pending-count throw-folding wrapper
 
       'unit/server/test_execution_event_bus.cpp',
@@ -2539,6 +2562,8 @@ if build_server
       'unit/server/test_census_pair_order.cpp', # #5690 UP-14 PR B: census order decision on the agent's (boot_epoch, emit_seq) pair
       'unit/server/test_census_pair_harness.cpp', # #5690 UP-14 PR B (B4): randomised schedule exploration of that decision against the plan model
       'unit/server/test_guardian_ingest.cpp',
+      'unit/server/test_gateway_guardian_forward.cpp', # what ForwardGuardianMessage answers per class of frame (gateway store-error fix)
+      'unit/server/test_guardian_insert_permanent.cpp', # store `permanent` flag + SQLSTATE classifier (gateway store-error fix)
       'unit/server/test_baseline_store.cpp',
       'unit/server/test_guardian_push_builder.cpp',
       'unit/server/test_guardian_resilience_schema.cpp',
@@ -2557,6 +2582,7 @@ if build_server
       'unit/server/test_device_removals_feed_pg.cpp', # [pg] the removals feed over a real store: decommission, then read it back
       'unit/server/test_removals_epoch_bump.cpp', # [pg] the removals feed's operator epoch bump: store method, REST route, MCP twin
       'unit/server/test_hardware_ci_read_cap_pg.cpp', # #7949: [pg] the cap keeps pool connections free for authz + audit
+      'unit/server/test_response_ingest_gate.cpp', # response ingest admission bound (no drop, re-entrant, half the pool)
       'unit/server/test_bulk_read_slots.cpp', # #7949/#7951: bulk device-CI read concurrency cap (slots, boot arithmetic, read_page)
       'unit/server/test_quarantine_read_model.cpp', # Seam PR2: shared quarantine list JSON builder (key order, escaping)
       'unit/server/test_hardware_ui.cpp',         # round-3: Hardware CI list/record HTML fragment
@@ -4694,6 +4720,16 @@ test('shell bell script behaviour',
   timeout: 60,
 )
 
+# Gateway kTLS fuzz script: no log it leaves carries a crashing input (redact()
+# cut out of scripts/ci/gateway-ktls-fuzz.sh and run against a synthetic
+# libFuzzer log, including the fail-closed path), plus lexical pins on the EXIT
+# trap and the workflow's unconditional redaction.
+test('gateway ktls fuzz redaction',
+  _python3_test,
+  args: [files('test_gateway_ktls_fuzz_redaction.py')],
+  suite: ['docs'],
+  timeout: 60,
+)
 # Hardware Actions tab Run button: runs hwRunAction (cut from
 # server/core/src/guardian_page_ui.cpp) under node against a fake form and asserts the two
 # refusals (unreadable number, blank required field) and what is sent; skips (77) without node.
@@ -6229,11 +6265,12 @@ test('agent guardian sender-refusal wiring lexical gate (#5690)',
   timeout: 30,
 )
 
-# PR 3 gate (docs/yuzu-guardian-design-v1.1.md 7.4, owner ruling 2026-12-20): the server's
-# ForwardGuardianMessage handler may not answer INVALID_ARGUMENT until a mass-rejection rule has
-# shipped and been proven on the rig. Lexical over gateway_service_impl.cpp and guardian_ingest.*;
-# carries its own in-memory mutation self-test. No build required.
-test('guardian forward never answers INVALID_ARGUMENT lexical gate (PR 3 gate)',
+# Guardian forward wire answer (docs/yuzu-guardian-design-v1.1.md 7.4, ruling 119): the server's
+# ForwardGuardianMessage handler never answers INVALID_ARGUMENT, answers in one place, asks for a
+# retry (acknowledged=false) at exactly the two ruled sites, and guardian_ingest.* names no gRPC
+# status. Lexical over gateway_service_impl.cpp and guardian_ingest.*; carries its own in-memory
+# mutation self-test. No build required.
+test('guardian forward never answers INVALID_ARGUMENT lexical gate',
   _python3_test,
   args: [files('test_guardian_forward_no_invalid_argument_lexical.py')],
   suite: 'docs',
@@ -6789,6 +6826,25 @@ test('presence departure wiring lexical gate (#5678)',
   timeout: 30,
 )
 
+# Response ingest admission (response_ingest_gate.hpp): both ingest paths in agent_service_impl.cpp
+# take a permit before their store/tracker writes; the direct Subscribe loop has no unit harness, so
+# this pin is its coverage. Self-testing, no build required. Suite 'docs' for the reason above.
+test('response ingest gate wiring lexical gate',
+  _python3_test,
+  args: [files('test_response_ingest_gate_wiring_lexical.py')],
+  suite: 'docs',
+  timeout: 30,
+)
+
+# ServerImpl::stop() stops the gateway forwarder (its workers reach the tracker and the stores)
+# before any of them is nulled or released; ServerImpl's teardown has no unit harness. Self-testing.
+test('gateway forward stop order lexical gate',
+  _python3_test,
+  args: [files('test_gateway_forward_stop_order_lexical.py')],
+  suite: 'docs',
+  timeout: 30,
+)
+
 # The operator repair statement of the device removals feed is printed once in the review record and
 # copied into the [clock-repair] unit case; a C++ test cannot read docs/, so this pins the two together.
 test('removals repair statement pin (#8842)',
@@ -7340,6 +7396,12 @@ test('file_search source tripwire selftest',
 test('forensics tier wiring lexical',
   _python3_test,
   args: [files('test_forensics_tier_wiring_lexical.py')],
+  suite: 'docs',
+  timeout: 30,
+)
+test('mint reenrolment tokens',
+  _python3_test,
+  args: [files('test_mint_reenrolment_tokens.py')],
   suite: 'docs',
   timeout: 30,
 )
