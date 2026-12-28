@@ -322,6 +322,8 @@ list_outcome_cause(yuzu::shared::ListOutcome outcome) noexcept {
 struct OpenFilesSummary {
     std::string_view verdict{"complete"}; ///< complete, partial or not_listed
     std::string causes;                   ///< comma-joined closed tokens; empty when complete
+    /// descriptors_unread: descriptors that vanished or whose read failed. Those never reached
+    /// because a cap or the time budget stopped the walk are named by causes, not counted.
     std::size_t processes{0}, processes_unread{0}, descriptors{0}, descriptors_unread{0},
         hash_unavailable{0}, filter_unevaluated{0};
 };

@@ -929,7 +929,7 @@ spec:
         platforms: [windows, linux, darwin]
       - name: descriptors_unread
         type: int64
-        description: 'summary row: descriptors the OS gave no row for. Values: integer; empty on descriptor rows.'
+        description: 'summary row: descriptors that vanished or whose read failed; those never reached because a cap or the time budget stopped the walk are named by the process_* and list_* causes and are not counted. Values: integer; empty on descriptor rows.'
         example: "0"
         platforms: [windows, linux, darwin]
       - name: hash_unavailable
