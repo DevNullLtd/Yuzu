@@ -4,7 +4,7 @@
 | | |
 |---|---|
 | **What it does** | Antivirus product detection, status, and Defender exclusions |
-| **Version** | 0.3.0 |
+| **Version** | 0.4.0 |
 | **Kind** | Collector · read-only · gathered (security.antivirus.products, security.antivirus.defender_status, security.antivirus.xprotect_status, security.antivirus.av_exclusions) |
 | **Platforms** | Windows ✅ · macOS ✅ · Linux ✅ |
 | **Actions** | `av_exclusions` (definition `security.antivirus.av_exclusions`) · `products` (definition `security.antivirus.products`) · `status` (definition `security.antivirus.defender_status`, `security.antivirus.xprotect_status`) |
@@ -43,14 +43,15 @@ flowchart LR
 |---|---|---|---|
 | `av_exclusions` | ✅ supported · rung 1 · win32_registry | ⛔ unsupported | ⛔ unsupported |
 | `products` | ✅ supported · rung 1 · wmi_securitycenter2 | ✅ supported · rung 2 · plistbuddy+systemextensionsctl+pgrep | ✅ supported · rung 2 · pgrep+filesystem_probe |
-| `status` | ✅ supported · rung 1 · wmi_defender_status | ✅ supported · rung 2 · plistbuddy+stat | ✅ supported · rung 2 · pgrep+stat |
+| `status` | ✅ supported · rung 1 · wmi_defender_status | ✅ supported · rung 2 · plistbuddy+stat | ✅ supported · rung 1 · stat |
 
 **Declared limits per leg** (descriptor fallback text, verbatim):
 
 - **`av_exclusions` / Windows** — permission_denied sentinel on ACL'd key, never a silent empty list
 - **`av_exclusions` / macOS** — Windows-only concept
 - **`av_exclusions` / Linux** — Windows-only concept
-- **`status` / Linux** — ClamAV liveness+definitions mtime; CrowdStrike/Sophos presence-only
+- **`status` / macOS** — XProtect bundle file time; realtime protection is not readable
+- **`status` / Linux** — ClamAV database file time; realtime protection is not readable
 <!-- END GENERATED -->
 
 ## Privileges and prerequisites
@@ -84,31 +85,32 @@ Pipe-delimited rows with the first field a literal row-type discriminator. `prod
 | `source` | string | `local` `policy` `both` | Windows | `local` | Which registry hive the exclusion came from; "both" means it is present in both. |
 | `value` | string | - | Windows | `D:\yuzu-dev` | The excluded path, process, or extension, sanitized. Vendor/operator-controlled free text. |
 
-**`security.antivirus.defender_status` — `realtime_protection|definition_version|last_update|last_quick_scan`**
+**`security.antivirus.defender_status` — `row_kind|value|detail|tokens`**
 
 | Field | Type | Values | Available | Example | Description |
 |---|---|---|---|---|---|
-| `realtime_protection` | string | `enabled` `disabled` | Windows | `enabled` | Whether Windows Defender real-time protection is on. Row is omitted entirely when the WMI property is absent — never fabricated. |
-| `definition_version` | string | - | Windows | `1.459.88.0` | Antivirus signature version string as reported by MSFT_MpComputerStatus. Values: free text. |
-| `last_update` | string | - | Windows | `20260906211522.000000+000` | Signature last-updated timestamp, WMI CIM datetime format (not ISO-8601). Values: free text. |
-| `last_quick_scan` | string | - | Windows | `20260906150800.885000+000` | Last quick-scan completion timestamp, WMI CIM datetime format (not ISO-8601). Values: free text. |
+| `row_kind` | string | `status` `av_status` `definition_version` `last_quick_scan` | Windows | `av_status` | Row shape discriminator. Values: status (exactly one per result, always first), av_status (one), definition_version and last_quick_scan (detail rows). |
+| `value` | string | - | Windows | `enabled` | av_status rows: whether real-time protection is on. Status rows: the action name, always status. definition_version rows: the signature version string from MSFT_MpComputerStatus. last_quick_scan rows: the last quick-scan completion time, WMI CIM datetime format (not ISO-8601). Values: enabled, disabled, unknown; free text. |
+| `detail` | string | - | Windows | `2026-09-06` | av_status rows: the date of the last signature update, YYYY-MM-DD, or "-". Status rows: the completeness level (supported, constrained, unsupported). |
+| `tokens` | string | - | Windows | `-` | Status rows only: the comma-joined tokens that say why the read is constrained (for example defender:no_status_instance or antivirus:defender_namespace_unavailable), or "-" when none. |
 
-**`security.antivirus.products` — `name|state|definitions`**
-
-| Field | Type | Values | Available | Example | Description |
-|---|---|---|---|---|---|
-| `name` | string | - | Windows, Linux, macOS | `Windows Defender` | OS-supplied display name of the detected antivirus product or extension. Values: free text. |
-| `state` | string | `enabled` `snoozed` `disabled` `running` `installed` `active` `unknown` | Windows, Linux, macOS | `snoozed` | Protection/liveness state of the product — decoded productState on Windows, presence/liveness token elsewhere. |
-| `definitions` | string | `current` `stale` `unknown` | Windows | `current` | Definitions-freshness state decoded from productState's low byte. Windows only; absent (not blank) on Linux/macOS 3-field rows. |
-
-**`security.antivirus.xprotect_status` — `definition_version|last_update|remediator_version|mrt_version`**
+**`security.antivirus.products` — `row_kind|name|state|tokens`**
 
 | Field | Type | Values | Available | Example | Description |
 |---|---|---|---|---|---|
-| `definition_version` | string | - | macOS | `5358` | XProtect definition bundle version token (CFBundleShortVersionString). Values: free text. |
-| `last_update` | string | - | macOS | `2026-08-28T08:11:38` | XProtect bundle Info.plist modification time, ISO-8601 local time. Not the same format as the Windows defender_status last_update. Values: free text. |
-| `remediator_version` | string | - | macOS | `157` | XProtect Remediator (XProtect.app) version token, omitted if unreadable. Values: free text. |
-| `mrt_version` | string | - | macOS | `1.93` | Malware Removal Tool (MRT.app) version token, omitted if unreadable. Values: free text. |
+| `row_kind` | string | `status` `av_product` `xprotect_version` `edr` | Windows, Linux, macOS | `av_product` | Row shape discriminator. Values: status (exactly one per result, always first), av_product (one per distinct product), xprotect_version and edr (macOS detail rows). |
+| `name` | string | - | Windows, Linux, macOS | `Windows Defender` | av_product rows: the product display name, at most 128 bytes. Status rows: the action name, always products. xprotect_version rows: the XProtect bundle version. edr rows: the extension bundle id. Values: free text. |
+| `state` | string | `active` `snoozed` `inactive` `installed` `unknown` `supported` `constrained` `unsupported` | Windows, Linux, macOS | `active` | av_product rows: the product state. Status rows: the completeness level. edr rows: the extension version. Values: active, snoozed, inactive, installed, unknown; supported, constrained, unsupported. |
+| `tokens` | string | - | Windows, Linux, macOS | `-` | Status rows only: the comma-joined tokens that say why the read is constrained, or "-" when none (for example subprocess_runner:deadline, antivirus:products_truncated, antivirus:securitycenter2_unavailable). |
+
+**`security.antivirus.xprotect_status` — `row_kind|value|detail|tokens`**
+
+| Field | Type | Values | Available | Example | Description |
+|---|---|---|---|---|---|
+| `row_kind` | string | `status` `av_status` `definition_version` `remediator_version` `mrt_version` | macOS | `av_status` | Row shape discriminator. Values: status (exactly one per result, always first), av_status (one), definition_version, remediator_version and mrt_version (detail rows). |
+| `value` | string | - | macOS | `5358` | av_status rows: the real-time protection state, always unknown on macOS. Status rows: the action name, always status. Detail rows: the version token (CFBundleShortVersionString) of the XProtect bundle, XProtect Remediator or MRT. Values: unknown; free text. |
+| `detail` | string | - | macOS | `2026-08-28` | av_status rows: the XProtect bundle Info.plist modification date, YYYY-MM-DD, in UTC. Status rows: the completeness level (supported, constrained). |
+| `tokens` | string | - | macOS | `-` | Status rows only: the comma-joined tokens that say why a read is constrained (for example xprotect:bundle_unreadable or subprocess_runner:deadline), or "-" when none. |
 <!-- END GENERATED -->
 
 ### Result status
@@ -145,57 +147,71 @@ When several runner failures occur in one answer, the worst is forwarded once (d
 ## Sample output
 
 <!-- BEGIN GENERATED: plugin-doc-gen samples -->
-**Windows** — captured: windows Microsoft Windows NT 10.0.26200.0 x64 · bare-metal · 2026-09-07 · SYSTEM · leg-hash a4abf06e398d
+**Windows** — captured: windows Windows 10.0.26300 x86_64 · bare-metal · 2026-12-28 · interactive user (elevated; account name redacted in exclusion paths) · leg-hash ec6dfbddbc01
 
 ```
 == action=products
-av|Windows Defender|snoozed|current
-[result_status] UNDECLARED / UNKNOWN
+status|products|supported|-
+av_product|Windows Defender|snoozed
+[result_status] OK / FULL
 
 == action=status
-realtime_protection|enabled
-definition_version|1.459.88.0
-last_update|20260906211522.000000+000
-last_quick_scan|20260906150800.885000+000
-[result_status] UNDECLARED / UNKNOWN
+status|status|supported|-
+av_status|enabled|2026-12-28
+definition_version|1.469.4.0
+last_quick_scan|20261223120241.368000+000
+[result_status] OK / FULL
 
 == action=av_exclusions
-exclusion|path|local|D:\yuzu-dev
+exclusion|path|local|C:\Program Files (x86)\Yuzu
+exclusion|path|local|C:\Program Files\Erlang OTP
+exclusion|path|local|C:\Program Files\PostgreSQL
+exclusion|path|local|C:\Program Files\PostgreSQL\18\data
+exclusion|path|local|C:\Program Files\Yuzu
+exclusion|path|local|C:\Program Files\nodejs
+exclusion|path|local|C:\ProgramData\Yuzu
+exclusion|path|local|C:\Python314
+exclusion|path|local|C:\Users\*\AppData\Local\Temp\yuzu_test*
+exclusion|path|local|C:\Users\user\AppData\Local\Temp\yuzu_test*
+exclusion|path|local|C:\Users\user\AppData\Local\ccache
+exclusion|path|local|C:\Users\user\AppData\Local\vcpkg
+… 12 of 56 rows shown
 [result_status] UNDECLARED / UNKNOWN
 ```
 
-**macOS** — captured: macos macOS 26.6.2 arm64 · bare-metal · 2026-09-07 · euid 501 (jsmith) · leg-hash a4abf06e398d
+**macOS** — captured: macos macOS 27.3.1 arm64 · bare-metal · 2026-12-28 · euid 501 (interactive user) · leg-hash ec6dfbddbc01
 
 ```
 == action=products
-av|XProtect|active
-xprotect_version|5358
-[result_status] UNDECLARED / UNKNOWN
+status|products|supported|-
+av_product|XProtect|active
+xprotect_version|5380
+[result_status] OK / FULL
 
 == action=status
-definition_version|5358
-last_update|2026-08-28T08:11:38
-remediator_version|157
+status|status|supported|-
+av_status|unknown|2026-12-14
+definition_version|5380
+remediator_version|171
 mrt_version|1.93
-[result_status] UNDECLARED / UNKNOWN
+[result_status] OK / FULL
 
 == action=av_exclusions
 unsupported|av_exclusions is Windows-only
 [result_status] UNDECLARED / UNKNOWN
 ```
 
-**Linux** — captured: linux Debian GNU/Linux 13 (trixie) aarch64 · container · 2026-09-06 · euid 0 · leg-hash a4abf06e398d
+**Linux** — captured: linux Ubuntu 26.04.1 LTS aarch64 · container · 2026-12-28 · euid 0 · leg-hash ec6dfbddbc01
 
 ```
 == action=products
-av_count|0
-[result_status] UNDECLARED / UNKNOWN
+status|products|supported|-
+[result_status] OK / FULL
 
 == action=status
-av|ClamAV|not_running
-av|CrowdStrike Falcon|not_detected
-av|Sophos|not_detected
-[result_status] UNDECLARED / UNKNOWN
+status|status|supported|-
+av_status|unknown|-
+[result_status] OK / FULL
 
 == action=av_exclusions
 unsupported|av_exclusions is Windows-only
@@ -214,9 +230,10 @@ unsupported|av_exclusions is Windows-only
 ## Source and tests
 
 <!-- BEGIN GENERATED: plugin-doc-gen source -->
-- Plugin: `agents/plugins/antivirus/src/antivirus_parsers.hpp` · `agents/plugins/antivirus/src/antivirus_plugin.cpp`
+- Plugin: `agents/plugins/antivirus/src/antivirus_legs.hpp` · `agents/plugins/antivirus/src/antivirus_parsers.hpp` · `agents/plugins/antivirus/src/antivirus_plugin.cpp`
 - Definitions: `content/definitions/antivirus.yaml`
 - Capability rows: `server/core/src/capability_decls/plugin_action_catalogue_d.hpp`
-- Tests: `tests/unit/test_antivirus_local_dispatcher.cpp` · `tests/unit/test_antivirus_parsers.cpp`
+- Tests: `tests/unit/test_antivirus_legs.cpp` · `tests/unit/test_antivirus_local_dispatcher.cpp` · `tests/unit/test_antivirus_parsers.cpp`
 - Privilege row: `docs/agent-privilege-model.md`
+- Changelog: `changelog.d/977-antivirus-row-schema.changed.md`
 <!-- END GENERATED -->
