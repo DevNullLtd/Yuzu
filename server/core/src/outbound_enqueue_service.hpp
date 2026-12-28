@@ -12,8 +12,8 @@
 /// mutation) is refused with DefinitionNotAllowed right after it is found, before the connection
 /// is read, whatever the connection allows: a submitter never queues one. The sender does not
 /// repeat this one check.
-/// This service opens no credential and sends nothing. The caller authorises the submitter (the
-/// submit surface, a later release); this service only records who it was told.
+/// This service opens no credential and sends nothing. The caller, the submit surface, authorises the
+/// submitter; this service only records who it was told.
 ///
 /// No request is stored on a refusal, and a refusal before the attempted audit row writes no row.
 /// A request's variables, its caller key and its ordering key never reach an audit row or a log

@@ -10,9 +10,9 @@ Background: [outbound connections](outbound-connections.md), [outbound requests]
 [operator runbook](outbound-runbook.md). The pack is at `version` 3 and is written for registry
 version 6. It declares no `throttle` key, so no request budget is read from response headers; a
 `Retry-After` header on any answer is read, and a throttle answer holds the connection's quota
-group ([`outbound-quota-groups.md`](outbound-quota-groups.md)). Any change to the pack's bytes (its digest) ends a request queued
-under other bytes `dead`, reason `pack_changed`, and `version` need not change with them: the digest
-decides, and stating registry version 6 is such a change. A `dead` request of that kind cannot be
+group ([`outbound-quota-groups.md`](outbound-quota-groups.md)). A request queued
+under other pack bytes (another digest) ends `dead`, reason `pack_changed`: the digest covers the whole
+pack, the registry version it states included, and `version` alone does not decide. A `dead` request of that kind cannot be
 replayed. A repeat of a caller key first used under other bytes answers `key_conflict`, whatever
 became of the first request: read that request's state before using a new caller key, or the vendor
 can get a second record. A `dead` request with an ordering key holds the key until it is cancelled.

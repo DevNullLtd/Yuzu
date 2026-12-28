@@ -650,11 +650,14 @@ secret; this is the one place a credential is put into a request.
   parameter is vendor-specific. The key column must also hold the whole key (up to 64 bytes): a
   vendor that truncates it makes the rows differ from the key, and the answer is undecidable. The
   engine does not check this either.
+- An error field beside an empty array reads as `none` unless the read has a `rejected` rule with the
+  `pointer` of that field, and only the one answer is read: no next-page signal is looked for. Both
+  are for the pack author (see [Class C](outbound-pack-format.md#class-c-probe_reconcile-and-its-check-request)).
 - A finding of `none` says that the connection's account sees no record with the key. It is not proof
   that no record exists: an account that cannot read the record gets the same empty list.
 - The sender does not send a check request. A class C mutation whose outcome is unclear waits for an
-  operator, as a class D mutation does; no caller reads the finding or the reference of
-  `evaluate_probe` yet.
+  operator, as a class D mutation does; in this build no caller reads the finding or the
+  reference of `evaluate_probe`.
 - The evaluator reports facts. It does not retry, wait, probe or give up, and it does not check a
   request's expiry itself.
 - The evaluator and the renderer hold no retention rule and no queue cap. The request store keeps
