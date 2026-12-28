@@ -25,6 +25,7 @@
 
 #include "mcp_tool_deps.hpp"
 
+#include <httplib.h>
 #include <nlohmann/json.hpp>
 
 #include <cstdint>

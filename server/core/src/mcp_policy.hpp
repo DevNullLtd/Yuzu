@@ -354,10 +354,24 @@ inline constexpr std::array<std::string_view, 3> kApprovalExemptTools = {
 ///     so the MCP tool needs a ticket bound to the exact member set, each member's enforcement
 ///     mode and definition, and for a redeploy the dropped previous members. The tool's own gate
 ///     waives the ticket for ONE call when every member Guard (enabled or not) and every dropped
-///     previous member is in audit (observe-only) mode, decided per call from a fresh read and re-checked inside the
-///     deploy at snapshot time (mcp_baseline_lifecycle_gate.hpp). The REST twin has no ticket; it
-///     refuses an MCP-tier credential instead.
+///     previous member is in audit (observe-only) mode, decided per call from a fresh read and
+///     re-checked inside the deploy at snapshot time (mcp_baseline_lifecycle_gate.hpp). The REST
+///     twin has no ticket; it refuses an MCP-tier credential instead.
 inline constexpr std::array<std::string_view, 1> kApprovalForcedTools = {"deploy_guardian_baseline"};
+
+/// A tool is exempt or forced, never both: `requires_approval_for_tool` reads the exempt list first,
+/// so a name on both would be silently exempt.
+[[nodiscard]] constexpr bool approval_lists_are_disjoint() {
+    for (const auto e : kApprovalExemptTools) {
+        for (const auto f : kApprovalForcedTools) {
+            if (e == f)
+                return false;
+        }
+    }
+    return true;
+}
+static_assert(approval_lists_are_disjoint(),
+              "kApprovalExemptTools and kApprovalForcedTools must share no tool name");
 
 [[nodiscard]] constexpr bool tool_forced_approval(std::string_view tool) {
     for (const auto t : kApprovalForcedTools) {
