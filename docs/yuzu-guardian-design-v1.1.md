@@ -1244,13 +1244,13 @@ Each answer counts on `yuzu_server_guardian_forward_answers_total{result}`.
 |---|---|---|
 | New event | yes | `acknowledged = true` |
 | Same event id, identical fields (a redelivery) | already | `acknowledged = true` (rule 3) |
-| The payload cannot be parsed | no | `acknowledged = true` (answer label `acknowledged_refused`), counted on `events_rejected_total{reason="unparseable"}` |
-| Empty rule id | no | `acknowledged = true` (answer label `acknowledged_refused`), counted on `events_rejected_total{reason="empty_rule_id"}` |
-| A permanent store failure: an embedded NUL, or an INSERT failing with SQLSTATE class 22 or `54000` (an indexed field too large) | no | `acknowledged = true` (answer label `acknowledged_refused`), counted on `events_rejected_total{reason="permanent_store_error"}`; NOT on `events_ingest_errors_total` (a device can cause it) |
-| A `__guard__` frame whose action is not `event` | no | `acknowledged = true` (answer label `acknowledged_refused`), counted on `events_rejected_total{reason="not_event_action"}` |
+| The payload cannot be parsed | no | `acknowledged = true` (`result` label `acknowledged_refused`), counted on `events_rejected_total{reason="unparseable"}` |
+| Empty rule id | no | `acknowledged = true` (`result` label `acknowledged_refused`), counted on `events_rejected_total{reason="empty_rule_id"}` |
+| A permanent store failure: an embedded NUL, or an INSERT failing with SQLSTATE class 22 or `54000` (an indexed field too large) | no | `acknowledged = true` (`result` label `acknowledged_refused`), counted on `events_rejected_total{reason="permanent_store_error"}`; NOT on `events_ingest_errors_total` (a device can cause it) |
+| A `__guard__` frame whose action is not `event` | no | `acknowledged = true` (`result` label `acknowledged_refused`), counted on `events_rejected_total{reason="not_event_action"}` |
 | A mislabelled frame (plugin is not `__guard__`, or a command id is set) | no | `acknowledged = true`, counted as `acknowledged_refused` (the gateway never sends one, so reaching this is a gateway bug) |
 | A store or pool fault no device causes (pool wait timeout, BEGIN, SAVEPOINT, INSERT with another SQLSTATE or none, COMMIT, an aborted transaction, a first-delivery census or agent-step savepoint abandoned) | no | `acknowledged = false` (rule 1), counted on `events_ingest_errors_total` per attempt |
-| Same event id, DIFFERENT fields (a collision) | no | `acknowledged = true` (answer label `acknowledged_refused`; ruling 123; **departs from this table's earlier `false`**: a device can author a collision, and a retry only repeats it), counted once per report on `events_dropped_total`, with a WARN |
+| Same event id, DIFFERENT fields (a collision) | no | `acknowledged = true` (`result` label `acknowledged_refused`; ruling 123; **departs from this table's earlier `false`**: a device can author a collision, and a retry only repeats it), counted once per report on `events_dropped_total`, with a WARN |
 | No guaranteed-state store wired | no | `acknowledged = false`: a deployment state, not a property of the report, so the gateway retries and returns it (unreachable in production: boot refuses without an open store) |
 | The detail field is too large | yes, with the field cleared | `acknowledged = true` |
 | A redelivery of a stored event whose census repair hit a store fault | already | `acknowledged = true` (`Redelivered`); the fault still counts on `events_ingest_errors_total` and logs a WARN |
@@ -1266,7 +1266,7 @@ it, and the retry can never succeed. The collision is counted once per report, n
 built before it (every tag through v0.16.0) ignores the answer and counts the report delivered, and a
 directly connected agent gets no recovery either (the server does not pass the outcome of its Guardian
 events back to it). For a gateway with the hold, a report is held to the TTL
-(`guardian_hold_ttl_ms`, 600000) only when the failure is shared (two or more failing heads) or
+(`guardian_hold_ttl_ms`, 600000) only when the failure is shared (two or more failing agents' reports) or
 nothing upstream succeeded in the last 30000 ms. A lone failing report while any upstream call still
 succeeds is charged, and ends as `returned{attempts}` after 8 tries (or `returned{poison}` when other
 agents' reports were delivered meanwhile); both are returned, the agent is owed a replay, and with no

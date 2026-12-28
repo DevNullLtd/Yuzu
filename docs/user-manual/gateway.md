@@ -2908,8 +2908,8 @@ read "What can still be lost" below before you rely on it.
   one at a time. Nothing triggers that: the server answers `acknowledged` (true, or false for a
   store fault) on this call and never `INVALID_ARGUMENT`. It is not to send the status until a
   mass-rejection rule has shipped and a rig run has shown that a server that rejects everything
-  for an hour and is then fixed loses nothing (design doc 7.4, "The PR 3 gate", which an owner decision of
-  2026-12-27 skipped because the server never sends the status; a lexical test enforces that).
+  for an hour and is then fixed loses nothing (design doc 7.4, "The PR 3 gate", which was skipped
+  (2026-12-27) because the server never sends the status; a lexical test enforces that).
   A rise of `rejected` is a request the gateway could not encode: look at the
   `Upstream RPC <Method> raised` row of the log table (`code="encode"`). A restart of the gateway
   does not help and discards every held report and owed row (see "What can still be lost").
@@ -3116,8 +3116,8 @@ written by the VM, and whether it contains the held frames has not been checked.
   server outage `held` does not fall, so a restart to "fix" the outage discards the events the
   gateway was keeping for it. Do not add a restart to a response to `YuzuGatewayUpstreamSlow`.
 - Events the gateway gives up on are counted, not re-sent by the gateway: held past the TTL during a
-  long outage, refused at a full store, or refused by the server as a bad request or after
-  repeated errors. Those with a reason on `returned_total` can be sent again by an agent that keeps
+  long outage, refused at a full store, or refused by the server after
+  repeated errors, or retired on an `INVALID_ARGUMENT` answer (the server never sends one on this call). Those with a reason on `returned_total` can be sent again by an agent that keeps
   its own copy (see "Returned and lost" above); no released agent does yet, so until one does they are
   gone from the agent, and `lost_total` is the count of reports the gateway cannot get back: `no_custody` counts what an agent's own answer said (it keeps no copy), which the gateway does not check any further.
 - **Delivered means the server answered `acknowledged=true`, not that it stored the event.**
@@ -3160,7 +3160,10 @@ written by the VM, and whether it contains the held frames has not been checked.
   usually, but not always, lands on another closed endpoint, and an entry that fails on the faulty
   replica while another delivers can end as `poison` after 8 tries. If one server replica answers
   `unacknowledged_store_fault` while the others do not (compare the series per replica), stop that
-  replica (or remove its endpoint from the gateway upstream list) and repair its database access. The
+  replica and repair its database access. Removing the endpoint from the gateway upstream list needs
+  a gateway restart, which discards every held report and disconnects the agents on that node (see
+  "What can still be lost"); do that only when `yuzu_gw_guardian_forward_held` is 0, and prefer
+  stopping the replica. The
   gateway never avoids a replica that answers `false`, and the server's `/readyz` does not steer the gateway. While
   it keeps answering, the gateway's shared Guardian window shrinks to about 2(N-1) slots for one faulty
   replica of N (2 slots with two replicas, 4 with three; capped at the window maximum; derived from the
