@@ -347,3 +347,56 @@ TEST_CASE("extraction splits values from the reference", "[outbound_extraction]"
     CHECK(v.extracted.reference == std::optional<std::string>{"/items/1"});
     CHECK(v.extracted.faults.empty());
 }
+
+TEST_CASE(
+    "T29 probe reference: read from the one matching row by the reference rules of extract_one",
+    "[outbound_extraction]") {
+    RequestDefinition d;
+    d.id = "find_record";
+    d.effect = Effect::Read;
+    d.method = HttpMethod::Get;
+    d.path_segments = {Constant{"records"}};
+    d.query = {QueryParam{"filter", KeyFilter{"ref"}}, QueryParam{"limit", Constant{"2"}}};
+    d.matches = ProbeMatch{ptr("/result"), ptr("/ref"), ptr("/meta/id")};
+    REQUIRE_FALSE(validate_definition(d).has_value());
+
+    const EvalContext ctx{std::chrono::system_clock::time_point{},
+                          std::chrono::system_clock::time_point{}};
+    const auto probe_row = [&](const std::string& value) {
+        const std::string body = R"({"result":[{"ref":"k1","meta":{"id":)" + value + R"(}}]})";
+        return evaluate_probe(d, "k1", CompleteResponse{200, {}, body, false}, ctx);
+    };
+    // The same value, as extract_one would read it from the row as a reference spec.
+    ExtractionSpec spec;
+    spec.name = "reference";
+    spec.source = ExtractionSource::JsonPointer;
+    spec.pointer = ptr("/meta/id");
+    spec.is_reference = true;
+
+    const std::string long_text = "\"" + std::string(kMaxExtractedBytes + 1, 'x') + "\"";
+    const std::string exact_text = "\"" + std::string(kMaxExtractedBytes, 'x') + "\"";
+    for (const std::string& value :
+         {std::string(R"("r-1")"), std::string("7"), std::string("-7"), std::string(R"("")"),
+          std::string("true"), std::string("false"), std::string("null"), std::string("1.5"),
+          std::string("{}"), std::string("[]"), std::string(R"("a\u0001b")"),
+          std::string(R"("a\u0000b")"), long_text, exact_text}) {
+        INFO(value);
+        const json row = json::parse(R"({"meta":{"id":)" + value + "}}", nullptr, false);
+        const auto want =
+            row.is_discarded()
+                ? std::expected<std::string, ExtractFault>{std::unexpected(ExtractFault::NotUtf8)}
+                : extract_one(spec, &row, {});
+        const auto v = probe_row(value);
+        if (!v.finding.has_value()) {
+            // The row itself did not parse as strict JSON: no finding, nothing read.
+            CHECK_FALSE(want.has_value());
+            continue;
+        }
+        CHECK(*v.finding == ProbeFinding::One);
+        CHECK(v.reference.has_value() == want.has_value());
+        if (want.has_value())
+            CHECK(v.reference == std::optional<std::string>{*want});
+        else
+            CHECK(v.reference_fault == std::optional<ExtractFault>{want.error()});
+    }
+}

@@ -23,6 +23,7 @@ Imports the hyphenated script via importlib. Stdlib only. Exit 0 = pass.
 from __future__ import annotations
 
 import ast
+import errno
 import importlib.util
 import inspect
 import json
@@ -1285,10 +1286,23 @@ print("OK", len(findings))
         # ubuntu-24.04-only, confirmed by the reviewer's own check of the
         # workflow file), but guarding it costs one line and keeps this
         # fixture from becoming a landmine if a Windows leg is ever added.
+        # Some filesystems refuse a non-UTF-8 name outright (APFS answers
+        # EILSEQ, "Illegal byte sequence"), so the fixture cannot exist
+        # there: report the skip loudly instead of crashing the self-test.
+        # The ubuntu-24.04 docs-lint leg (ext4) always runs this case.
+        badname_written = False
         if os.name != "nt":
             bad_name = os.fsdecode(b"9-badname\xff.X.jsonl")
             bad_name_path = Path(d) / bad_name
-            bad_name_path.write_bytes(b'{"a": 1}\n')
+            try:
+                bad_name_path.write_bytes(b'{"a": 1}\n')
+                badname_written = True
+            except OSError as exc:
+                if exc.errno != errno.EILSEQ:
+                    raise
+                print("  SKIP: the non-UTF-8 FILENAME case was not run: this filesystem refuses "
+                      f"a name containing byte 0xff ({exc.strerror}); it runs on Linux CI")
+        if badname_written:
             cli_badname = subprocess.run([sys.executable, str(_SCRIPT), "--files", str(bad_name_path)],
                                           capture_output=True, text=True, errors="backslashreplace")
             expect(cli_badname.returncode == 1 and "Traceback" not in cli_badname.stderr,

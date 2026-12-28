@@ -31,14 +31,20 @@
 ///
 /// What render() builds:
 ///   - path: each segment is a pack constant used as is, a variable encoded as one path segment,
-///     or the wire key; then joined under `path_prefix` (join_and_canonicalise). A constant that
-///     is "." or holds ".." is refused (Path): the join alone would accept "..." and "a..b".
+///     or the wire key (a body-carried class A key or a class C key only); then joined under
+///     `path_prefix` (join_and_canonicalise). A constant that is "." or holds ".." is refused
+///     (Path): the join alone would accept "..." and "a..b".
 ///   - query: `name=value` joined by "&" after a "?", in definition order, values percent-encoded;
-///     no query, no "?". The path and query together are at most kMaxPathAndQueryBytes.
+///     no query, no "?". A key filter value (KeyFilter) is built as `field=<wire key>`
+///     (build_equality_filter) and percent-encoded as one value, so the check request of a class C
+///     mutation holds `name=field%3Dkey`. A key filter renders only in a query value of a read
+///     with `matches`, and anywhere else it is BadDefinition. The path and query together are at
+///     most kMaxPathAndQueryBytes.
 ///   - headers: in definition order, each value the concatenation of its parts. A variable part is
 ///     checked for control and non-ASCII bytes, then the WHOLE value is checked (control bytes,
 ///     non-ASCII bytes, a leading or trailing space) and held to kMaxHeaderValueBytes. An empty
-///     value is allowed. A wire-key header carrier is added after them, once.
+///     value is allowed. A class A header carrier adds the wire key as one more header after them,
+///     once; a class C mutation and a read with `matches` add no header.
 ///   - body: present exactly when the definition has a body template. A placeholder
 ///     {"$var":"<name>"} becomes a JSON string, number or boolean by the variable's type, and
 ///     {"$wire_key":true} becomes the wire key as a string, and {"$request_id":true} becomes
@@ -48,8 +54,11 @@
 ///     compact, so equal input gives equal bytes. The bound kMaxRequestBodyBytes is on the RENDERED
 ///     bytes: the writer counts as it goes and stops as soon as the count passes it. `content_type`
 ///     is set exactly when there is a body, and the headers never hold a Content-Type.
-///   - the wire key is used only by a definition with a receiver-dedup guarantee, which needs a
-///     valid key (is_wire_key); any other definition ignores `wire_key` and never writes it.
+///   - the wire key is used only by a keyed definition: a class A or class C mutation, or a read
+///     with `matches` (a GET read). It needs a valid key (is_wire_key), else BadWireKey. A class
+///     C mutation carries the key in the body and may also carry it as one path segment, as a
+///     body-carried class A key does; neither adds a header. A read with `matches` carries it in
+///     its key filter only. Any other definition ignores `wire_key` and never writes it.
 ///   - the auth check never applies a credential: see AuthInjection.
 ///
 /// Which fault wins when several apply: render runs these phases in order and returns the first
@@ -111,7 +120,7 @@ struct RenderInput {
     std::string_view path_prefix; ///< the connection's path prefix ("" or "/" is the root)
     AuthInjection auth;
     const VariableValues& variables;
-    std::string_view wire_key; ///< used only by a definition with a receiver-dedup guarantee
+    std::string_view wire_key; ///< used only by a keyed definition (see the file comment)
     /// The id of the request being sent: the value of a {"$request_id":true} body leaf. Empty by
     /// default. A definition without that placeholder ignores it; one with it needs a valid
     /// wire-key-shaped value (is_wire_key) or render refuses with BadServerValue.
@@ -126,7 +135,7 @@ enum class RenderFault : std::uint8_t {
     Encode,              ///< a value is refused by the path, query or JSON encoder
     Path,                ///< the path is not a canonical path under the prefix
     PathAndQueryTooLong, ///< more than kMaxPathAndQueryBytes
-    BadWireKey,          ///< a keyed definition was given no valid wire key
+    BadWireKey,          ///< a keyed definition (class A, class C, a probe read) has no valid key
     BodyTooLarge,        ///< the rendered body is over kMaxRequestBodyBytes
     HeaderValue,         ///< a header value is refused, or is over kMaxHeaderValueBytes
     AuthHeaderClash,     ///< the auth header is also a header of the request
