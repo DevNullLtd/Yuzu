@@ -30,7 +30,9 @@
  *
  * products and status answer in the protection row schema: exactly one
  * leading `status|<action>|...` row, rc 0, a declared result status, and
- * every other line a schema row or a detail line of a kept kind. The
+ * every other line a schema row or a detail line of a kept kind, and the
+ * daily-sync reader (parse_protection_rows) accepts the answer: it is not a
+ * missing or bad status row, and no row is dropped or cut. The
  * Linux/macOS legs are covered by test_antivirus_legs.cpp over an injected
  * host. Windows-only; the plugin's WMI/registry code is a no-op elsewhere.
  */
@@ -46,6 +48,7 @@
 #include <yuzu/plugin.h>
 
 #include "local_dispatcher.hpp"
+#include "sync_source_protection.hpp"
 
 #include <cstdlib>
 #include <filesystem>
@@ -116,6 +119,14 @@ void check_schema_answer(const yuzu::agent::LocalDispatcher::Result& result,
         CHECK(known);
     }
     CHECK(status_rows == 1);
+
+    // The reader takes the answer as it is: a host that answers `ok` has its rows read, and any
+    // other level is the plugin's own status with its own token, never a reader rejection.
+    const auto section = yuzu::agent::parse_protection_rows(row_kind, action, result.captured);
+    CHECK(section.reason != "agent:no_status_row");
+    CHECK(section.reason != "agent:bad_status");
+    CHECK_FALSE(section.reason.starts_with("agent:rows_dropped="));
+    CHECK(section.reason != "agent:row_cap");
 }
 
 bool any_line_starts_with(const std::vector<std::string>& lines, std::string_view prefix) {
