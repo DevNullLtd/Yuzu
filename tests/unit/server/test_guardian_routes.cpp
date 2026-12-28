@@ -49,6 +49,8 @@
 #include <atomic>
 #include <catch2/catch_test_macros.hpp>
 
+#include <algorithm>
+
 #include <httplib.h>
 #include <nlohmann/json.hpp>
 
@@ -191,6 +193,8 @@ struct Harness {
     // agents (with "os") so the platform "not implemented" fold can be exercised.
     std::string agents_json{"[]"};
 
+    /// The MCP tier of the token the mock session carries ("" = a cookie session).
+    std::string session_mcp_tier;
     std::vector<AuditRecord> audit_log;
     // `audit_ok=false` models an audit store that cannot persist (the row is lost and
     // the seam returns false); `audit_throws` models a sink that throws.
@@ -204,6 +208,7 @@ struct Harness {
     // Every perm_fn call, so a test can prove a polled fragment makes exactly
     // its own one gate check and no extra capability probes (S2).
     int perm_calls{0};
+    std::vector<std::string> perm_ops; // "Securable:Operation" of each perm_fn call
     // Step-up stub: records each labelled call; `step_up_pass=false` writes the
     // production 401 envelope (meta.mfa_step_up_required) and refuses.
     bool step_up_pass{true};
@@ -261,11 +266,13 @@ struct Harness {
             s.username = session_user;
             s.role = session_role;
             s.token_scope_service = session_token_scope_service;
+            s.mcp_tier = session_mcp_tier;
             return s;
         };
         auto perm_fn = [this](const httplib::Request&, httplib::Response& res,
                               const std::string& securable, const std::string& op) -> bool {
             ++perm_calls;
+            perm_ops.push_back(securable + ":" + op);
             if (denied.count(securable + ":" + op)) {
                 res.status = 403; // mirror production: the perm_fn owns the 403.
                 return false;
@@ -4514,4 +4521,62 @@ TEST_CASE("baseline delete (fragment): a lost audit row sets Sec-Audit-Failed an
     CHECK_FALSE(h.baselines->get_baseline("bl1").has_value());
     CHECK(h.audit_attempts == 1);
     CHECK(res->body == lists_oob(h));
+}
+
+
+TEST_CASE("guard detail page: a supervised-tier token's render probes no ticketed pair, so the "
+          "gate writes no approval-required row for it",
+          "[pg][guardian_routes][guard][security]") {
+    // GuaranteedState:Write and :Delete are ticketed at the supervised tier on this transport, and
+    // probing the gate for a token caller writes one auth.approval_required row per probe. The
+    // render answers both from the session (mcp::approval_gated_hint) and never asks the gate.
+    Harness h;
+    h.seed_guard("g1", "GuardOne");
+    h.agents_json = R"([{"agent_id":"WS-1","hostname":"ws1","os":"windows"}])";
+    h.session_mcp_tier = "supervised";
+
+    auto res = h.sink.Get("/fragments/guardian/guard/g1/page");
+    REQUIRE(res != nullptr);
+    CHECK(res->status == 200);
+    for (const auto& op : h.perm_ops) {
+        CHECK(op != "GuaranteedState:Write");
+        CHECK(op != "GuaranteedState:Delete");
+    }
+
+    // Control: a cookie session still probes both, so the controls render for it.
+    Harness cookie;
+    cookie.seed_guard("g1", "GuardOne");
+    cookie.agents_json = R"([{"agent_id":"WS-1","hostname":"ws1","os":"windows"}])";
+    auto res2 = cookie.sink.Get("/fragments/guardian/guard/g1/page");
+    REQUIRE(res2 != nullptr);
+    CHECK(res2->status == 200);
+    CHECK(std::count(cookie.perm_ops.begin(), cookie.perm_ops.end(), "GuaranteedState:Write") == 1);
+    CHECK(std::count(cookie.perm_ops.begin(), cookie.perm_ops.end(), "GuaranteedState:Delete") == 1);
+}
+
+
+TEST_CASE("deploy_baseline keeps a rename saved while the deploy was running",
+          "[pg][guardian_routes][baseline][deploy]") {
+    Harness h;
+    h.seed_rule(make_rule("a1", "AuditOne"));
+    h.seed_baseline("bl1", "Before", {"a1"});
+    // The deploy looks the session up after it has read the Baseline and before it writes.
+    // The first look-up is the route's own, before the read; the second is the deploy's.
+    bool renamed = false;
+    h.on_auth_call = [&](int n) {
+        if (n == 2)
+            renamed = h.baselines
+                          ->update_baseline_atomic("bl1", "After", std::nullopt, "bob",
+                                                   std::nullopt)
+                          .has_value();
+    };
+
+    auto res = h.sink.dispatch("POST", "/fragments/guardian/baseline/bl1/deploy", "",
+                               "application/x-www-form-urlencoded");
+    REQUIRE(res != nullptr);
+    auto bl = h.baselines->get_baseline("bl1");
+    REQUIRE(bl);
+    CHECK(bl->lifecycle == kBaselineDeployed);
+    CHECK(bl->name == "After");
+    CHECK(renamed);
 }

@@ -15,8 +15,10 @@
 //     ServiceScopeClass::denied, so the central gate refuses a service-scoped token before the
 //     handler runs; the handler repeats the tier check and then asks ctx.perm_fn (the loud pair
 //     tier_allows + perm_fn, never probe_permission).
-//   * Neither tool is approval-gated (GuaranteedState:Write is not on requires_approval's list)
-//     and neither applies the MFA step-up the REST routes apply.
+//   * Both tools take an approval ticket at the supervised tier (requires_approval: every
+//     non-read pair off the closed exempt lists). The generic gate consumes `approval_id`; the
+//     handler removes it before parse_baseline_write. Neither applies the MFA step-up the REST
+//     routes apply.
 //   * An update's absent `member_rule_ids` keeps the members and a present one replaces them;
 //     the dashboard form differs on purpose (there an absent guard list clears all members).
 //   * An update that sends `member_rule_ids` must carry `if_match` (the shared operation answers
@@ -251,6 +253,7 @@ Run run_baseline_write(const ToolCallContext& ctx, guardian_ops::BaselineWriteMo
     // The target the request names: a create has none until the store mints one.
     std::string request_target;
     nlohmann::json body = ctx.args; // ctx.args is a JSON object (the dispatch chain checks it)
+    body.erase("approval_id");      // the ticket id, already consumed by the generic gate
     if (!create) {
         const auto it = body.find("baseline_id");
         if (it == body.end() || !it->is_string() ||
@@ -492,8 +495,9 @@ constexpr ToolRecord kToolRecords[] = {
      "conflict, so after a lost response call list_guardian_baselines to see whether the "
      "Baseline exists before calling again. Fleet-wide configuration: requires GuaranteedState:"
      "Write held outright (a management-group-scoped grant alone does not pass) at the "
-     "supervised MCP tier, and is denied outright to a service-scoped API token; no approval "
-     "ticket. REST's twin applies an MFA step-up check; MCP applies none. Errors: -32602 (not "
+     "supervised MCP tier, and is denied outright to a service-scoped API token. "
+     "Approval-gated: the first call returns an approval_id (-32006) and changes nothing; once an administrator approves it, repeat the identical call with that approval_id. "
+     "REST's twin applies an MFA step-up check; MCP applies none. Errors: -32602 (not "
      "retryable) for an unknown argument, a value outside its bound, member rule ids that name no "
      "Guard (the message lists the first ten) or a name another Baseline uses; -32603 with "
      "retry_after_ms for an unavailable Baseline or Guard store and for an audit store that "
@@ -509,7 +513,8 @@ constexpr ToolRecord kToolRecords[] = {
      "(an attempted row first: if it cannot be written nothing is created), plus the generic "
      "mcp.create_guardian_baseline row. Mirrors POST /api/v1/guaranteed-state/baselines.",
      R"j({"type":"object","properties":{)j"
-     R"j("name":{"type":"string","minLength":1,"maxLength":200,"description":"Unique Baseline name. Leading and trailing spaces are removed and the trimmed name is stored; it is at most 200 bytes after trimming (not characters; a JSON Schema validator counts code points, the server counts bytes), valid UTF-8, no ASCII control characters, not only spaces"},)j"
+     R"j("approval_id":{"type":"string","maxLength":128,"description":"SUPERVISED tier: the approval ticket id from a prior approval_required (-32006) response, supplied after an admin approves it. Re-send exactly the same other arguments as the call that minted it."},)j"
+     R"j("name":{"type":"string","minLength":1,"maxLength":200,"description":"Unique Baseline name. Leading and trailing spaces are removed and the trimmed name is stored; it is at most 200 bytes after trimming (not characters; a JSON Schema validator counts code points, the server counts bytes), valid UTF-8, no ASCII control characters, not only spaces. The value as sent, spaces included, is at most 200 characters"},)j"
      R"j("description":{"type":"string","maxLength":2048,"description":"Free text; at most 2048 bytes (not characters)"},)j"
      R"j("member_rule_ids":{"type":"array","maxItems":500,"items":{"type":"string","minLength":1,"maxLength":256,"pattern":"^[A-Za-z0-9._-]{1,256}$"},"description":"Rule ids of existing Guards (list_guardian_rules); duplicates collapse. Omitted means no members"})j"
      R"j(},"required":["name"],"additionalProperties":false})j",
@@ -549,8 +554,8 @@ constexpr ToolRecord kToolRecords[] = {
      "reads as stale because the first call may have applied: read the Baseline first. "
      "Fleet-wide configuration: "
      "requires GuaranteedState:Write held outright (a management-group-scoped grant alone does "
-     "not pass) at the supervised MCP tier, and is denied outright to a service-scoped API token; "
-     "no approval ticket. REST's twin applies an MFA step-up check; MCP applies none. Errors: "
+     "not pass) at the supervised MCP tier, and is denied outright to a service-scoped API token."
+     " Approval-gated: the first call returns an approval_id (-32006) and changes nothing; once an administrator approves it, repeat the identical call with that approval_id. REST's twin applies an MFA step-up check; MCP applies none. Errors: "
      "-32602 (not retryable) for a baseline_id that is not 12 lower-case hex characters, an "
      "unknown argument, nothing to update, a value outside its bound, a malformed, stale or "
      "missing if_match (missing matters only when member_rule_ids is sent), member rule ids that "
@@ -568,9 +573,10 @@ constexpr ToolRecord kToolRecords[] = {
      "is changed), plus the generic mcp.update_guardian_baseline row. Mirrors PUT "
      "/api/v1/guaranteed-state/baselines/{baseline_id}.",
      R"j({"type":"object","properties":{)j"
+     R"j("approval_id":{"type":"string","maxLength":128,"description":"SUPERVISED tier: the approval ticket id from a prior approval_required (-32006) response, supplied after an admin approves it. Re-send exactly the same other arguments as the call that minted it."},)j"
      R"j("baseline_id":{"type":"string","pattern":"^[0-9a-f]{12}$","minLength":12,"maxLength":12,"description":"The Baseline to update (create_guardian_baseline or list_guardian_baselines returns it): 12 lower-case hex characters"},)j"
      R"j("if_match":{"type":"string","maxLength":24,"description":"The updated_at that get_guardian_baseline (or an earlier create or update answer) returned, as digits. Required when member_rule_ids is sent; optional otherwise. The update is applied only if the Baseline still carries it; a stale value is refused and nothing is changed. When omitted (a name or description update) the update applies whatever the Baseline holds now"},)j"
-     R"j("name":{"type":"string","minLength":1,"maxLength":200,"description":"New unique name. Leading and trailing spaces are removed and the trimmed name is stored; it is at most 200 bytes after trimming (not characters; a JSON Schema validator counts code points, the server counts bytes), valid UTF-8, no ASCII control characters, not only spaces. Omit to keep the name"},)j"
+     R"j("name":{"type":"string","minLength":1,"maxLength":200,"description":"New unique name. Leading and trailing spaces are removed and the trimmed name is stored; it is at most 200 bytes after trimming (not characters; a JSON Schema validator counts code points, the server counts bytes), valid UTF-8, no ASCII control characters, not only spaces. The value as sent, spaces included, is at most 200 characters. Omit to keep the name"},)j"
      R"j("description":{"type":"string","maxLength":2048,"description":"New description; at most 2048 bytes (not characters). Omit to keep it"},)j"
      R"j("member_rule_ids":{"type":"array","maxItems":500,"items":{"type":"string","minLength":1,"maxLength":256,"pattern":"^[A-Za-z0-9._-]{1,256}$"},"description":"The FULL member set to store, replacing the current one (an empty array clears it); rule ids of existing Guards. Requires if_match. Omit to keep the members"})j"
      R"j(},"required":["baseline_id"],"additionalProperties":false})j",
