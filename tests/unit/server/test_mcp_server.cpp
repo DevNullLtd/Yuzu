@@ -51548,11 +51548,14 @@ void expect_viz_audit_withheld(const std::unique_ptr<httplib::Response>& res,
     const auto body = nlohmann::json::parse(res->body);
     REQUIRE(body.contains("error"));
     CHECK_FALSE(body.contains("result"));
-    CHECK(body["error"]["code"] == kInternalError);
-    CHECK(body["error"]["message"].get<std::string>() ==
+    // Read by JSON pointer with a default: a missing field fails the check instead of aborting.
+    using ptr = nlohmann::json::json_pointer;
+    CHECK(body.value(ptr("/error/code"), 0) == kInternalError);
+    CHECK(body.value(ptr("/error/message"), std::string{}) ==
           "audit subsystem unavailable, request not served");
-    CHECK(body["error"]["data"]["retry_after_ms"] == mcp::kMcpStoreFaultRetryMs);
-    CHECK(body["error"]["data"]["remediation"] == "retry the request");
+    CHECK(body.value(ptr("/error/data/retry_after_ms"), std::int64_t{-1}) ==
+          mcp::kMcpStoreFaultRetryMs);
+    CHECK(body.value(ptr("/error/data/remediation"), std::string{}) == "retry the request");
     CHECK(res->body.find("audit_persisted") == std::string::npos);
     for (const char* needle : kVizSeedNeedles)
         CHECK(res->body.find(needle) == std::string::npos);
@@ -51567,7 +51570,7 @@ TEST_CASE("MCP get_fleet_topology: a success row that is not saved returns no to
           "retryable internal error",
           "[mcp][integration][viz][audit]") {
     const bool throws = GENERATE(false, true);
-    INFO(throws ? "audit sink throws" : "audit row not saved");
+    INFO((throws ? "audit sink throws" : "audit row not saved"));
     FleetTopologyStore store{b3_fixed_fetcher({viz_mk_rich_agent("agent-viz-1")}), /*nvd=*/nullptr,
                              /*ttl=*/std::chrono::seconds(60),
                              /*fetch_deadline=*/std::chrono::milliseconds(50),
@@ -51588,7 +51591,7 @@ TEST_CASE("MCP get_host_topology: a success row that is not saved returns no top
           "retryable internal error",
           "[mcp][integration][viz][audit]") {
     const bool throws = GENERATE(false, true);
-    INFO(throws ? "audit sink throws" : "audit row not saved");
+    INFO((throws ? "audit sink throws" : "audit row not saved"));
     FleetTopologyStore store{b3_fixed_fetcher({viz_mk_rich_agent("agent-viz-1")}), /*nvd=*/nullptr,
                              /*ttl=*/std::chrono::seconds(60),
                              /*fetch_deadline=*/std::chrono::milliseconds(50),
@@ -51655,6 +51658,7 @@ TEST_CASE("MCP viz topology tools: the output schema has no audit_persisted and 
         ++seen;
         INFO(name);
         REQUIRE(t.contains("outputSchema"));
+        REQUIRE(t["outputSchema"].contains("properties"));
         CHECK_FALSE(t["outputSchema"]["properties"].contains("audit_persisted"));
         const auto desc = t["description"].get<std::string>();
         CHECK(desc.find("access record cannot be saved") != std::string::npos);

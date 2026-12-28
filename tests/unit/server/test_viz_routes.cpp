@@ -861,14 +861,16 @@ void expect_audit_refusal(const httplib::Response& res, VizHarness& h, const Viz
     CHECK(res.status == 503);
     CHECK(res.get_header_value("Sec-Audit-Failed") == "true");
     CHECK(res.get_header_value("Content-Type").find("application/json") != std::string::npos);
+    // Read by JSON pointer with a default: a missing field fails the check instead of aborting.
     const auto j = json::parse(res.body);
-    CHECK(j["error"]["code"].get<int>() == 503);
-    CHECK(j["error"]["message"].get<std::string>() ==
+    REQUIRE(j.is_object());
+    CHECK(j.value(json::json_pointer("/error/code"), -1) == 503);
+    CHECK(j.value(json::json_pointer("/error/message"), std::string{}) ==
           "audit subsystem unavailable; request not served");
-    CHECK(j["error"]["retry_after_ms"].get<int>() == 5000);
+    CHECK(j.value(json::json_pointer("/error/retry_after_ms"), -1) == 5000);
     // The one attempted success row is the only row: nothing else is written on this path.
     CHECK(success_rows(h, rc) == 1);
-    CHECK(h.audit_log.size() == 1);
+    REQUIRE(h.audit_log.size() == 1);
     CHECK(h.audit_log[0].target_type == rc.target_type);
     CHECK(h.audit_log[0].target_id == rc.target_id);
     for (const char* needle : kSeedNeedles)
