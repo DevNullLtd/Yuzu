@@ -37,13 +37,18 @@ TEST_CASE("parse_encryptable_volumes maps a full WMI row", "[agent][bitlocker_wi
     CHECK(volumes[0].protection_status_raw == "1");
 }
 
-TEST_CASE("parse_encryptable_volumes drops a row missing DeviceID",
+TEST_CASE("parse_encryptable_volumes keeps a row missing DeviceID, with an empty device id",
           "[agent][bitlocker_windows_wmi]") {
     std::vector<WmiRow> rows = {
         {{"DriveLetter", "D:"}, {"ProtectionStatus", "0"}},
         {{"DeviceID", ""}, {"DriveLetter", "E:"}, {"ProtectionStatus", "0"}},
     };
-    CHECK(parse_encryptable_volumes(rows).empty());
+    const auto volumes = parse_encryptable_volumes(rows);
+    REQUIRE(volumes.size() == 2);
+    CHECK(volumes[0].device_id.empty());
+    CHECK(volumes[0].drive_letter == "D:");
+    CHECK(volumes[1].device_id.empty());
+    CHECK(volumes[1].drive_letter == "E:");
 }
 
 TEST_CASE("parse_encryptable_volumes tolerates a row missing DriveLetter/ProtectionStatus",
@@ -255,6 +260,18 @@ TEST_CASE("acquire_state_rows: a volume without an id is skipped and the answer 
     yuzu::shared::ConstraintAccumulator constraint;
     const auto rows = acquire_state_rows({bad, volume("D:", "1")}, std::ref(exec), constraint);
     CHECK(rows == std::vector<std::string>{"encryption|D:|unknown|-"});
+    CHECK(constraint.reason() == "bitlocker:volume_id_unreadable");
+}
+
+TEST_CASE("acquire_state_rows: a WMI row with no DeviceID gets no row, no WMI call, and constrains",
+          "[agent][bitlocker_windows_wmi]") {
+    RecordingExecutor exec;
+    yuzu::shared::ConstraintAccumulator constraint;
+    const auto rows = acquire_state_rows(
+        parse_encryptable_volumes({{{"DriveLetter", "D:"}, {"ProtectionStatus", "1"}}}),
+        std::ref(exec), constraint);
+    CHECK(rows.empty());
+    CHECK(exec.calls.empty());
     CHECK(constraint.reason() == "bitlocker:volume_id_unreadable");
 }
 

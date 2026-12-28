@@ -53,19 +53,18 @@ struct EncryptableVolume {
 };
 
 /// Parse the rows a run_bounded_wmi_query() over Win32_EncryptableVolume
-/// returns into typed volume records. A row missing DeviceID is dropped —
-/// there is nothing to key the follow-up GetConversionStatus call on.
+/// returns into typed volume records, one per row. A row missing DeviceID keeps an empty
+/// `device_id`: there is nothing to key the follow-up GetConversionStatus call on, so
+/// acquire_state_rows reports the volume as unreadable instead of the answer silently lacking it.
 /// Missing DriveLetter/ProtectionStatus are tolerated and reported
 /// honestly (empty drive / "Protection Unknown").
 inline std::vector<EncryptableVolume> parse_encryptable_volumes(const std::vector<WmiRow>& rows) {
     std::vector<EncryptableVolume> out;
     out.reserve(rows.size());
     for (const auto& row : rows) {
-        auto id_it = row.find("DeviceID");
-        if (id_it == row.end() || id_it->second.empty())
-            continue;
         EncryptableVolume vol;
-        vol.device_id = id_it->second;
+        if (auto it = row.find("DeviceID"); it != row.end())
+            vol.device_id = it->second;
         if (auto it = row.find("DriveLetter"); it != row.end())
             vol.drive_letter = it->second;
         if (auto it = row.find("ProtectionStatus"); it != row.end())
@@ -171,13 +170,16 @@ inline std::string build_volume_object_path(const std::string& device_id) {
     return "-";
 }
 
-/// One volume's row, or nullopt when the volume has no id the schema accepts. `exec_method(
+/// One volume's row, or nullopt when the volume has no DeviceID or no id the schema accepts, before
+/// any WMI call. `exec_method(
 /// object_path, method_name)` returns the method call's single out-parameter row, or nullopt on
 /// any transport or call failure (the real call site logs it). Both methods are called, so a
 /// failure of one never suppresses the other's field.
 template <typename MethodExecutor>
 [[nodiscard]] inline std::optional<std::string> acquire_volume_row(const EncryptableVolume& vol,
                                                                     MethodExecutor&& exec_method) {
+    if (vol.device_id.empty())
+        return std::nullopt;
     const auto id = volume_id(vol);
     if (!id)
         return std::nullopt;
