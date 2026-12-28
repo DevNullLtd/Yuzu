@@ -282,12 +282,15 @@ void publish_heartbeat(const fs_plugin::SliceCounters& c) {
 /// or a pattern), one INFO per slice that stopped at a budget. A retryable slice logs here too: the search goes on
 /// from the same cursor, and the reason says which kind it was. One INFO more for a slice the device load check
 /// refused, ended early or slowed: the status it answered with, then the signals and the values of the last
-/// reading judged busy.
+/// reading judged busy. The WARN names the unit's source, and one INFO more says that a slice gave up on a read whose
+/// slot stayed busy or abandoned.
 void log_slice(std::string_view action, const fs_plugin::SliceResult& r) {
-    if (r.status == fs_plugin::Status::failed)
-        spdlog::warn("files: {} {} slice failed: {}", action, r.query, r.reason);
+    if (const std::string failed = fs_plugin::failed_slice_log_text(action, r); !failed.empty())
+        spdlog::warn("{}", failed);
     else if (r.counters.budget_stops != 0)
         spdlog::info("files: {} {} slice stopped at a budget: {}", action, r.query, r.reason);
+    if (const std::string given_up = fs_plugin::given_up_log_text(action, r); !given_up.empty())
+        spdlog::info("{}", given_up);
     if (const std::string busy = fs_plugin::fsr::load_log_text(r.load, fs_plugin::to_token(r.status));
         !busy.empty())
         spdlog::info("files: {} {} device busy, {}", action, r.query, busy);

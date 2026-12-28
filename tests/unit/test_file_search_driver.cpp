@@ -4462,6 +4462,25 @@ TEST_CASE("file_search driver: a slice result names the source of its unit and a
     CHECK(given_up.read_given_up);
 }
 
+TEST_CASE("file_search driver: the failed-slice and given-up log lines name the unit source",
+          "[file_search][file_search_driver]") {
+    SliceResult r;
+    r.status = Status::failed;
+    r.reason = "stalled";
+    r.query = "0a1b2c3d";
+    CHECK(failed_slice_log_text("search", r) == "files: search 0a1b2c3d slice failed: stalled, source=none");
+    CHECK(given_up_log_text("search", r).empty());
+    r.source = UnitSource::walk;
+    CHECK(failed_slice_log_text("search", r) == "files: search 0a1b2c3d slice failed: stalled, source=walk");
+    r.source = UnitSource::ntfs_enum;
+    CHECK(failed_slice_log_text("search", r) == "files: search 0a1b2c3d slice failed: stalled, source=ntfs_enum");
+    r.status = Status::ok;
+    r.read_given_up = true;
+    CHECK(failed_slice_log_text("search", r).empty());
+    CHECK(given_up_log_text("find_by_hash", r) ==
+          "files: find_by_hash 0a1b2c3d gave up on a read whose slot stayed busy or abandoned, source=ntfs_enum");
+}
+
 TEST_CASE("file_search driver: an NTFS search cut by its budgets resumes by cursor and finds what an uncut one finds",
           "[file_search][file_search_driver][ntfs]") {
     for (const bool by_rows : {true, false}) {

@@ -87,6 +87,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <format>
 #include <functional>
 #include <limits>
 #include <memory>
@@ -197,6 +198,31 @@ struct SliceResult {
     std::optional<fsr::UnitSource> source; // how the slice's unit is searched; unset when the slice chose none
     bool read_given_up{false};             // NtfsEnumResult::read_given_up, from a worker that returned a result
 };
+
+/// The token a log line names a slice's source by: `walk`, `ntfs_enum`, or `none` when the slice chose no unit.
+[[nodiscard]] inline std::string_view log_source_token(const std::optional<fsr::UnitSource>& source) {
+    if (!source)
+        return "none";
+    return *source == fsr::UnitSource::ntfs_enum ? fsr::kNtfsEnumSource : std::string_view{"walk"};
+}
+
+/// The agent log's text for a failed slice: the action, the query prefix, the reason and the source of its unit (never
+/// a path or a pattern). Empty when the slice did not fail.
+[[nodiscard]] inline std::string failed_slice_log_text(std::string_view action, const SliceResult& r) {
+    if (r.status != Status::failed)
+        return {};
+    return std::format("files: {} {} slice failed: {}, source={}", action, r.query, r.reason,
+                       log_source_token(r.source));
+}
+
+/// The agent log's text for a slice that gave up on a read whose slot stayed busy or abandoned (the two are not told
+/// apart). Empty otherwise.
+[[nodiscard]] inline std::string given_up_log_text(std::string_view action, const SliceResult& r) {
+    if (!r.read_given_up)
+        return {};
+    return std::format("files: {} {} gave up on a read whose slot stayed busy or abandoned, source={}", action, r.query,
+                       log_source_token(r.source));
+}
 
 namespace driver_detail {
 
