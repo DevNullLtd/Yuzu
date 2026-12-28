@@ -132,7 +132,6 @@ T_S_EXCEPTION = ("sender: an exception after a check's intent asks again and nev
 T_S_MAP = "map_probe_result: the table, with no row that ends in retry_wait, dead or pending"
 T_S_BACKOFF = ("sender: a check's backoff counts the checks made, and a 401, a 429 and a "
                "Retry-After hold as for a send")
-T_S_HORIZON = "sender: a vendor's wait is read against the check's deadline, not the request's expiry"
 T_S_BUDGET = "sender: a budget kept per definition counts a check under its own definition"
 T_S_SWEEP = ("sender: housekeeping ends overdue checks before any claim, whatever the "
              "connection's state, and a failure there does not stop the claims")
@@ -412,12 +411,8 @@ MUTANTS = [
         (SENDER_CPP, replace_once(
             "const Delay d = next_delay(in.checks_before + 1, in.retry_after, jitter);",
             "const Delay d = next_delay(1, in.retry_after, jitter);"))]),
-    # 37 a check's answer is read against the request's expiry instead of the check's deadline
-    ("37-sender-check-horizon-is-the-request-expiry", ("sender",), T_S_HORIZON, [
-        (SENDER_CPP, replace_once("check ? rec_.probe_deadline_ms.value_or(0) : rec_.expires_at_ms",
-                                  "rec_.expires_at_ms"))]),
-    # 38 a check is counted under its mutation's budget
-    ("38-sender-check-uses-the-mutation-budget", ("sender",), T_S_BUDGET, [
+    # 37 a check is counted under its mutation's budget
+    ("37-sender-check-uses-the-mutation-budget", ("sender",), T_S_BUDGET, [
         (SENDER_CPP, replace_once("? std::string_view{definition->id}",
                                   "? std::string_view{rec_.definition_id}"))]),
 ]

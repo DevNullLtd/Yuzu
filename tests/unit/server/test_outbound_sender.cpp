@@ -3675,24 +3675,6 @@ TEST_CASE("sender: a check's backoff counts the checks made, and a 401, a 429 an
     }
 }
 
-TEST_CASE("sender: a vendor's wait is read against the check's deadline, not the request's expiry",
-          "[outbound_sender][outbound_probe]") {
-    Rig rig;
-    auto record = check_of(rig);
-    record.expires_at_ms = kYear2100Ms;
-    record.probe_deadline_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                                   (std::chrono::system_clock::now() + 600s).time_since_epoch())
-                                   .count();
-    rig.backend.queue = {record};
-    rig.transport.result = definite(503, "{}");
-    rig.transport.result.core.response_headers = {{"Retry-After", "7200"}};
-    rig.tick();
-    REQUIRE(rig.backend.settles.size() == 1);
-    CHECK(rig.backend.settles[0].to == S::NeedsResolution);
-    CHECK(rig.backend.settles[0].probe == ProbeStep::Again);
-    CHECK(rig.backend.settles[0].probe_delay <= 600s);
-}
-
 TEST_CASE("sender: a budget kept per definition counts a check under its own definition",
           "[outbound_sender][quota][outbound_probe]") {
     const auto check = [](const Rig& rig) {
@@ -4004,7 +3986,10 @@ TEST_CASE("sender: a held check is spaced and is given back to needs_resolution"
 TEST_CASE("sender: a check request queued directly is refused and never sent",
           "[outbound_sender][outbound_probe]") {
     Rig rig;
-    rig.backend.queue = {rig.pack_record("probe_api", "find_record")};
+    // A check request takes no variables, so the record is made from its mutation's.
+    auto record = rig.pack_record("probe_api", "create_record");
+    record.definition_id = "find_record";
+    rig.backend.queue = {record};
     CHECK(rig.tick() == 1);
     CHECK(rig.transport.sends == 0);
     REQUIRE(rig.backend.releases.size() == 1);

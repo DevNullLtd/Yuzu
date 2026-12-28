@@ -2087,17 +2087,21 @@ OutboundRequestStore::end_overdue_probes(std::size_t limit, const LeaderFence& f
         // flight is `sending` and is not in this statement's reach. The row now waits for an
         // operator. A row that already owes an outcome row keeps its reason: a reason of its own
         // would replace the one the owed row is built from, so the limit would cost that row. The
-        // flag is set in either case, so the end of the check is itself recorded.
+        // flag is set in either case, so the end of the check is itself recorded. The pick is
+        // MATERIALIZED so it runs once: read as a plain subquery it can run again for each row,
+        // and the limit then bounds nothing.
         const std::string sql =
+            "WITH due AS MATERIALIZED (SELECT id FROM "
+            "outbound_request_store.request WHERE state = 'needs_resolution' AND probe_deadline "
+            "<= now() AND " +
+            fence_sql(fence) +
+            " ORDER BY probe_deadline, id LIMIT $1::bigint FOR UPDATE SKIP LOCKED) "
             "UPDATE outbound_request_store.request SET probe_next_at = NULL, probe_deadline = "
             "NULL, outcome_reason = CASE WHEN audit_owed AND outcome_reason IS NOT NULL THEN "
             "outcome_reason ELSE '" +
             std::string{reason::kProbeTimedOut} +
-            "' END, audit_owed = true, updated_at = now() WHERE id IN (SELECT id FROM "
-            "outbound_request_store.request WHERE state = 'needs_resolution' AND probe_deadline "
-            "<= now() AND " +
-            fence_sql(fence) +
-            " ORDER BY probe_deadline, id LIMIT $1::bigint FOR UPDATE SKIP LOCKED) AND state = "
+            "' END, audit_owed = true, updated_at = now() WHERE id IN (SELECT id FROM due) AND "
+            "state = "
             "'needs_resolution' AND probe_deadline <= now() AND " +
             fence_sql(fence) + " RETURNING id";
         const pg::PgResult res =
