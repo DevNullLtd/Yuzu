@@ -292,6 +292,10 @@ inline constexpr GuardianHealthMetric kGuardianHealthMetrics[] = {
      "affected claim. Steady state 0. A nonzero value means inspect the agent log. Cumulative per "
      "agent process (resets on restart). "
      "MONITOR-ONLY, same posture as the rest of this family"},
+    {"yuzu.guardian_arm_retries", "yuzu_fleet_guardian_arm_retries",
+     "Fleet sum of Spark re-arm attempts agents made by themselves for rules whose arm expired "
+     "behind congestion (#10874). A cumulative per-agent counter; it counts attempts, not rules "
+     "recovered. MONITOR-ONLY, no alert on its rate"},
     {"yuzu.guardian_arms_expired_behind_retained_disarm",
      "yuzu_fleet_guardian_arms_expired_behind_retained_disarm",
      "Fleet sum of Spark arm claims whose deadline expired while the head of their key was "

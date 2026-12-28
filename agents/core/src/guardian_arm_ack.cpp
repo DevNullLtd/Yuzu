@@ -193,6 +193,12 @@ void GuardianArmAckLedger::begin_delta_application(
         // Set from what was actually carried, so the counter agrees with the sets by
         // construction (never copied from the old application).
         next->resolved_failed = next->failed_receipts.size() + next->failed_ids.size();
+        // #10874: retry state rides with the carried failure, attempts and all. A pending
+        // copy of a retried id was not carried above (failed_ids wins).
+        for (const auto& [id, state] : old.retries) {
+            if (next->failed_ids.contains(id) || next->failed_receipts.contains(id))
+                next->retries.emplace(id, state);
+        }
         // A boot tag rides only with an obligation that was carried.
         for (const auto& id : old.boot_origin_ids) {
             if (next->sync_failed_ids.contains(id) || next->failed_ids.contains(id) ||
@@ -330,6 +336,7 @@ void GuardianArmAckLedger::latch_failure() noexcept {
 std::size_t GuardianArmAckLedger::drain_locked(GuardianSparkRuntime& runtime,
                                                std::size_t max_per_tick, std::size_t* failed_out,
                                                bool* boot_origin_failed) {
+    ++tick_; // #10874: the retry schedule counts drain calls
     // Runtime-wide sweep, not scoped to this application's own pending set -
     // rung 9c PR-2 Unit 2's expire_overdue_claims() abandons any Arm claim
     // whose real deadline has passed regardless of which (if any) ledger is
@@ -383,6 +390,7 @@ std::size_t GuardianArmAckLedger::drain_locked(GuardianSparkRuntime& runtime,
                 current_->boot_origin_ids.erase(it->first);
             if (current_->resolved_failed > 0)
                 --current_->resolved_failed;
+            current_->retries.erase(it->first); // #10874: armed, nothing left to retry
             it = current_->failed_receipts.erase(it);
             break;
         case GuardianSparkRuntime::RecoveryStatus::WedgeEligible:
@@ -472,6 +480,15 @@ std::size_t GuardianArmAckLedger::drain_locked(GuardianSparkRuntime& runtime,
             continue;
         case S::Committed:
             ++current_->resolved_armed;
+            // #10874: a retried rule's arm committed, so the failure it was retried for is
+            // over. Before the boot tag test below, which keeps the tag of a failed id.
+            // Everything here is noexcept.
+            if (const auto retried = current_->retries.find(it->first);
+                retried != current_->retries.end()) {
+                if (current_->failed_ids.erase(it->first) != 0 && current_->resolved_failed > 0)
+                    --current_->resolved_failed;
+                current_->retries.erase(retried);
+            }
             // Committed: the rule has no obligation left, so its boot tag goes with it. The
             // id is still in `pending` here, hence the explicit exclusion.
             if (!current_->failed_receipts.contains(it->first) &&
@@ -507,14 +524,45 @@ std::size_t GuardianArmAckLedger::drain_locked(GuardianSparkRuntime& runtime,
             // unchanged by #5547; retaining it is FU-14, #5548).
             const std::string& id = it->first;
             bool added = false;
+            bool moved = false;
             if (status == S::Wedged &&
                 (wedge_aware.wedge_eligible || wedge_aware.compensation_pending)) {
+                // #10874: a retried arm that wedged is the SAME failure as the one already
+                // counted in failed_ids: move it, do not count it again. The fallible
+                // emplace comes first. The retry state stays, with its attempt count.
+                moved = current_->retries.contains(id) && current_->failed_ids.contains(id);
                 const auto [kept, inserted] = current_->failed_receipts.try_emplace(id, it->second);
                 if (!inserted)
                     kept->second = it->second; // refresh the handle; already counted
-                added = inserted;
+                if (moved) {
+                    current_->failed_ids.erase(id);
+                    if (!inserted && current_->resolved_failed > 0)
+                        --current_->resolved_failed;
+                    try {
+                        spdlog::warn("Guardian: the retried spark arm of rule '{}' is wedged "
+                                     "(still counted once)",
+                                     log_id_token(id));
+                    } catch (...) {}
+                }
+                added = inserted && !moved;
             } else {
                 added = current_->failed_ids.insert(id).second;
+            }
+            // #10874: state for a NEW in-scope failure; a retried rule that ends in a status
+            // out of scope stops being retried. Best effort: a throw leaves the failure
+            // counted and simply not retried.
+            if (added) {
+                if (retry_scope_admits(status) && !current_->boot_origin_ids.contains(id) &&
+                    !current_->sync_failed_ids.contains(id)) {
+                    try {
+                        current_->retries.try_emplace(
+                            id, RetryState{0, tick_, tick_ + 1, 0, clock_()});
+                    } catch (...) {}
+                }
+            } else if (!moved && !retry_scope_admits(status) && current_->failed_ids.contains(id)) {
+                // (A moved wedge re-drained after a throw is not in failed_ids and keeps its
+                // state.)
+                current_->retries.erase(id);
             }
             if (added) {
                 ++current_->resolved_failed;
@@ -726,6 +774,80 @@ GuardianArmAckLedger::RetryDecision GuardianArmAckLedger::decide_retry(
     }
     ++app.wedge_suppress_count;
     return RetryDecision::Suppress;
+}
+
+std::vector<std::string> GuardianArmAckLedger::take_due_retries(std::size_t max) {
+    std::vector<std::string> out;
+    if (!current_ || current_->retries.empty())
+        return out;
+    Application& app = *current_;
+    const auto now = clock_();
+    std::vector<std::map<std::string, RetryState>::iterator> due;
+    for (auto it = app.retries.begin(); it != app.retries.end(); ++it) {
+        const auto& [id, state] = *it;
+        if (state.attempts >= kArmRetryMaxAttempts || tick_ < state.next_due_tick ||
+            tick_ <= state.last_attempt_tick || now - state.last_attempt_at < kArmRetryFloor)
+            continue;
+        if (!app.failed_ids.contains(id) || app.failed_receipts.contains(id) ||
+            app.sync_failed_ids.contains(id) || app.boot_origin_ids.contains(id) ||
+            app.pending.contains(id))
+            continue;
+        due.push_back(it);
+    }
+    std::sort(due.begin(), due.end(), [](const auto& a, const auto& b) {
+        if (a->second.next_due_tick != b->second.next_due_tick)
+            return a->second.next_due_tick < b->second.next_due_tick;
+        if (a->second.observed_tick != b->second.observed_tick)
+            return a->second.observed_tick < b->second.observed_tick;
+        return a->first < b->first;
+    });
+    if (due.size() > max)
+        due.resize(max);
+    out.reserve(due.size());
+    for (const auto& it : due)
+        out.push_back(it->first); // all allocation happens before any state changes
+    for (const auto& it : due) {
+        RetryState& state = it->second;
+        ++state.attempts;
+        state.last_attempt_tick = tick_;
+        state.last_attempt_at = now;
+        state.next_due_tick = state.observed_tick + (std::uint64_t{1} << state.attempts);
+    }
+    return out;
+}
+
+void GuardianArmAckLedger::note_retry_result(const std::string& rule_id,
+                                             RetryResult result) noexcept {
+    if (!current_)
+        return;
+    Application& app = *current_;
+    const auto state = app.retries.find(rule_id);
+    if (state == app.retries.end())
+        return;
+    switch (result) {
+    case RetryResult::Accepted:
+    case RetryResult::KeyWedged:
+        return;
+    case RetryResult::Armed:
+        if (app.failed_ids.erase(rule_id) != 0 && app.resolved_failed > 0)
+            --app.resolved_failed;
+        break;
+    case RetryResult::Failed:
+    case RetryResult::NoRule:
+    case RetryResult::Inert:
+        break;
+    }
+    app.retries.erase(state);
+}
+
+std::optional<std::size_t>
+GuardianArmAckLedger::retry_attempts_for_test(const std::string& rule_id) const {
+    if (!current_)
+        return std::nullopt;
+    const auto it = current_->retries.find(rule_id);
+    if (it == current_->retries.end())
+        return std::nullopt;
+    return it->second.attempts;
 }
 
 void GuardianArmAckLedger::retire() {

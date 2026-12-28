@@ -573,10 +573,17 @@ public:
     [[nodiscard]] std::uint64_t valve_forced_reapplies() const noexcept {
         return valve_forced_reapplies_.load(std::memory_order_relaxed);
     }
+    /// #10874: re-arm attempts the agent made itself for rules whose arm expired behind
+    /// congestion (one per reconcile call made by the maintenance tick), whatever the
+    /// outcome. Cumulative since process start. Zero while prefer_spark_ is false. Lock-free.
+    [[nodiscard]] std::uint64_t arm_retries() const noexcept {
+        return arm_retries_.load(std::memory_order_relaxed);
+    }
     /// #5404 (P2): throws caught by the ack-bookkeeping maintenance firewall - the heartbeat
     /// thread's ack drain / generation advance in journal_maintenance_tick, and in apply_rules the
     /// content-id hash, the push-rule id indexing (the duplicate-id pre-scan) and the
-    /// begin_*_application preamble. A throw that recurs every tick
+    /// begin_*_application preamble, plus a throw from the tick's arm retry (#10874), which
+    /// skips that one rule's retry only. A throw that recurs every tick
     /// repeats the skip of that tick's remaining ack drain. Lock-free; zero is steady state.
     [[nodiscard]] std::uint64_t ack_maint_exceptions() const noexcept {
         return ack_maint_exceptions_.load(std::memory_order_relaxed);
@@ -824,6 +831,12 @@ public:
     /// wedge was RETAINED (kept recoverable) before it releases the late outcome (#5513).
     /// Defined out-of-line like ack_pending_count_for_test(); takes mtx_. No production caller.
     [[nodiscard]] std::size_t ack_failed_receipt_count_for_test() const;
+
+    /// TEST-ONLY (#10874): retry attempts taken for `rule_id` (nullopt when it has no retry
+    /// state), and the current application's synchronous-failure count. Both take mtx_.
+    [[nodiscard]] std::optional<std::size_t>
+    ack_retry_attempts_for_test(const std::string& rule_id) const;
+    [[nodiscard]] std::size_t ack_sync_failed_count_for_test() const;
 
     /// TEST-ONLY: the #5513 back-off state, read WITHOUT consuming holdoff (generation_report()
     /// consumes it, so it cannot be used to observe it). boot_catchup_failures_for_test() is
@@ -1462,6 +1475,12 @@ private:
     ReconcileOutcome reconcile_rule_locked(const yuzu::guardian::v1::GuaranteedStateRule& rule,
                                            bool emit_verdicts);
 
+    /// #10874: the maintenance tick's own re-arm of the rules the ack ledger reports due
+    /// (GuardianArmAckLedger::take_due_retries), through reconcile_rule_locked. mtx_ held.
+    /// Neither throws out of retry_expired_arms_locked: it runs on the bare heartbeat thread.
+    void retry_expired_arms_locked();
+    void retry_one_arm_locked(const std::string& rule_id);
+
     /// Unwind a partially-completed wire_spark_engine() attempt, in the
     /// reverse order construction attempted the steps (each step is
     /// independently null-safe, so this is correct regardless of exactly how
@@ -1790,6 +1809,7 @@ private:
     std::atomic<std::uint64_t> rules_skipped_{0};
     std::atomic<std::uint64_t> rules_rebuilt_unhealthy_{0};
     std::atomic<std::uint64_t> valve_forced_reapplies_{0}; // #10475: see valve_forced_reapplies()
+    std::atomic<std::uint64_t> arm_retries_{0};               // #10874: see arm_retries()
     std::atomic<std::uint64_t> lower_generation_refusals_{0}; // #5611: refused lower-label full_sync
     /// Durable lifecycle-audit journal (item 7 PR-Ag). Engine-owned (NOT the runtime: the runtime
     /// must borrow no KvStore); borrows kv_ (the agent owns it and destroys it AFTER the engine).

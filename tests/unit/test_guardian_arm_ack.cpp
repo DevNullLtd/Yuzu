@@ -4346,3 +4346,338 @@ TEST_CASE("GuardianArmAckLedger: the ack ledger raced against a real late outcom
         report_and_check_race(RaceScenario::CompensationFinishes, RaceLoop::Mixed, 10);
     }
 }
+
+// ═══════════════════════════════════════════════════════════════════════════
+// #10874: the ledger's own re-arm bookkeeping for a rule whose arm expired behind
+// congestion. One drain_locked() call is one tick of the schedule; the clock is injected.
+// ═══════════════════════════════════════════════════════════════════════════
+namespace {
+
+using RR = GuardianArmAckLedger::RetryResult;
+using namespace std::chrono_literals;
+
+struct Retry10874 {
+    Rig5459 f;
+    std::shared_ptr<std::chrono::steady_clock::time_point> now =
+        std::make_shared<std::chrono::steady_clock::time_point>(std::chrono::steady_clock::now());
+    Retry10874() {
+        f.ledger.set_clock_for_test([n = now] { return *n; });
+        f.open_full();
+    }
+    /// `ids` queued behind one hung head on `path`, expired: each ends CongestionExpired.
+    std::vector<RT::ArmReceipt> expired(const std::vector<std::string>& ids, const std::string& path) {
+        f.hang("head@" + path, path);
+        std::vector<RT::ArmReceipt> out;
+        for (const auto& id : ids)
+            out.push_back(accept(*f.rt, id, path));
+        f.age_out();
+        for (const auto& r : out)
+            REQUIRE(f.rt->receipt_status(r) == RT::ReceiptStatus::CongestionExpired);
+        return out;
+    }
+    /// Register `ids` as expired arms of this application and observe them (one tick).
+    void observe(const std::vector<std::string>& ids, const std::string& path) {
+        auto receipts = expired(ids, path);
+        for (std::size_t i = 0; i < ids.size(); ++i)
+            f.ledger.add_pending(ids[i], receipts[i]);
+        tick();
+    }
+    void tick() { f.ledger.drain_locked(*f.rt, 1000); }
+    /// One tick, the clock well past the floor, then what is due.
+    std::vector<std::string> next(std::size_t max = kArmRetryMaxPerTick) {
+        tick();
+        *now += 60s;
+        return f.ledger.take_due_retries(max);
+    }
+    [[nodiscard]] std::optional<std::size_t> attempts(const std::string& id) const {
+        return f.ledger.retry_attempts_for_test(id);
+    }
+};
+
+const std::vector<std::string> kR1{"r1"};
+
+} // namespace
+
+TEST_CASE("#10874 retry_scope_admits: only CongestionExpired", "[spark][ack][10874]") {
+    using S = RT::ReceiptStatus;
+    static_assert(retry_scope_admits(S::CongestionExpired));
+    for (const S s : {S::Pending, S::Committed, S::Failed, S::Wedged, S::Withdrawn, S::Stopped})
+        CHECK_FALSE(retry_scope_admits(s));
+    CHECK(retry_scope_admits(S::CongestionExpired));
+}
+
+TEST_CASE("#10874 ledger: retry state is created for a CongestionExpired failure only",
+          "[spark][ack][10874]") {
+    Retry10874 r;
+    r.observe(kR1, "/a");
+    CHECK(r.attempts("r1") == std::size_t{0});
+
+    auto failed = r.f.failed_sibling("r2", "/f");
+    auto wedged = r.f.wedge("r3", "/w");
+    auto boot = r.expired({"r4", "r5"}, "/b"); // one head: the File quota is 4
+    auto withdrawn = r.f.hang("r6", "/d");
+    r.f.rt->detach_rule("r6");
+    r.f.ledger.add_pending("r2", failed);
+    r.f.ledger.add_pending("r3", wedged);
+    r.f.ledger.add_pending("r4", boot[0], /*boot_origin=*/true);
+    r.f.ledger.note_sync_failure("r5", false);
+    r.f.ledger.add_pending("r5", boot[1]);
+    r.f.ledger.add_pending("r6", withdrawn);
+    r.tick();
+
+    for (const char* id : {"r2", "r3", "r4", "r5", "r6"}) {
+        INFO(id);
+        CHECK_FALSE(r.attempts(id).has_value());
+    }
+    for (int i = 0; i < 3; ++i) {
+        const auto due = r.next();
+        CHECK((due.empty() || due == kR1));
+    }
+}
+
+TEST_CASE("#10874 ledger: attempts fall 1, 2, 4, 8 and 16 ticks after the observation, five "
+          "of them, and the failure stays counted",
+          "[spark][ack][10874]") {
+    static_assert(kArmRetryMaxAttempts == 5);
+    static_assert(kArmRetryFloor == 10s);
+    Retry10874 r;
+    r.observe(kR1, "/a"); // tick 1
+    std::vector<int> due_at;
+    for (int tick = 2; tick <= 60; ++tick) {
+        if (r.next() == kR1)
+            due_at.push_back(tick);
+    }
+    CHECK(due_at == std::vector<int>{2, 3, 5, 9, 17});
+    CHECK(r.attempts("r1") == std::size_t{5});
+    CHECK(r.f.failed_gauge() == 1);
+    CHECK_FALSE(r.f.ledger.can_advance());
+    CHECK(r.f.counts_consistent());
+}
+
+TEST_CASE("#10874 ledger: the 10 s floor starts at the observation and holds between attempts",
+          "[spark][ack][10874]") {
+    Retry10874 r;
+    r.observe(kR1, "/a");
+    for (int i = 0; i < 6; ++i) { // ticks enough, no time
+        r.tick();
+        CHECK(r.f.ledger.take_due_retries(32).empty());
+    }
+    *r.now += 9s;
+    r.tick();
+    CHECK(r.f.ledger.take_due_retries(32).empty());
+    *r.now += 1s;
+    CHECK(r.f.ledger.take_due_retries(32) == kR1);
+    r.tick(); // due by ticks, not by time
+    *r.now += 9s;
+    CHECK(r.f.ledger.take_due_retries(32).empty());
+    *r.now += 1s;
+    CHECK(r.f.ledger.take_due_retries(32) == kR1);
+}
+
+TEST_CASE("#10874 ledger: a slipped rule is never attempted twice in one tick",
+          "[spark][ack][10874]") {
+    Retry10874 r;
+    r.observe(kR1, "/a");
+    for (int i = 0; i < 6; ++i)
+        CHECK(r.next(/*max=*/0).empty());
+    CHECK(r.next() == kR1);
+    *r.now += 600s;
+    CHECK(r.f.ledger.take_due_retries(32).empty()); // same tick
+    CHECK(r.next() == kR1);                         // the next one
+}
+
+TEST_CASE("#10874 ledger: at most 32 are taken per tick, earliest due first, the rest slip",
+          "[spark][ack][10874]") {
+    static_assert(kArmRetryMaxPerTick == 32);
+    Retry10874 r;
+    std::vector<std::string> ids;
+    for (int i = 10; i < 50; ++i)
+        ids.push_back("r" + std::to_string(i));
+    r.observe(ids, "/a");
+    const auto first = r.next();
+    REQUIRE(first.size() == 32);
+    const auto second = r.next();
+    REQUIRE(second.size() == 32);
+    // The eight that slipped are the oldest due now.
+    const std::set<std::string> taken(first.begin(), first.end());
+    for (std::size_t i = 0; i < 8; ++i)
+        CHECK_FALSE(taken.contains(second[i]));
+    CHECK(taken.contains(second[8]));
+}
+
+TEST_CASE("#10874 ledger: the older observation goes first", "[spark][ack][10874]") {
+    Retry10874 r;
+    r.observe({"z-old"}, "/a");
+    r.observe({"a-new"}, "/b");
+    for (int i = 0; i < 4; ++i)
+        CHECK(r.next(0).empty());
+    CHECK(r.next(1) == std::vector<std::string>{"z-old"});
+}
+
+TEST_CASE("#10874 ledger: a committed retry removes the counted failure; a synchronous Armed "
+          "does the same",
+          "[spark][ack][10874]") {
+    Retry10874 r;
+    r.observe(kR1, "/a");
+    REQUIRE(r.next() == kR1);
+    SECTION("drained commit") {
+        r.f.ledger.add_pending("r1", r.f.committed_sibling("r1", "/b"));
+        r.tick();
+    }
+    SECTION("synchronous Armed") {
+        r.f.ledger.note_retry_result("r1", RR::Armed);
+    }
+    CHECK(r.f.failed_gauge() == 0);
+    CHECK(r.f.ledger.failed_id_count_for_test() == 0);
+    CHECK(r.f.counts_consistent());
+    CHECK_FALSE(r.attempts("r1").has_value());
+    CHECK(r.f.ledger.can_advance());
+}
+
+TEST_CASE("#10874 ledger: a committed retry of a boot-tagged receipt leaves no boot tag",
+          "[spark][ack][10874]") {
+    Retry10874 r;
+    r.observe(kR1, "/a");
+    REQUIRE(r.next() == kR1);
+    r.f.ledger.add_pending("r1", r.f.committed_sibling("r1", "/b"), /*boot_origin=*/true);
+    r.tick();
+    CHECK(r.f.failed_gauge() == 0);
+    CHECK(r.f.ledger.boot_origin_count_for_test() == 0);
+}
+
+TEST_CASE("#10874 ledger: a retry that expires again is not a second failure",
+          "[spark][ack][10874]") {
+    Retry10874 r;
+    r.observe(kR1, "/a");
+    REQUIRE(r.next() == kR1);
+    r.f.ledger.add_pending("r1", r.expired(kR1, "/e")[0]);
+    r.tick();
+    CHECK(r.f.failed_gauge() == 1);
+    CHECK(r.f.counts_consistent());
+    CHECK(r.attempts("r1") == std::size_t{1});
+}
+
+TEST_CASE("#10874 ledger: nothing is due while an arm of the rule is pending",
+          "[spark][ack][10874]") {
+    Retry10874 r;
+    r.observe(kR1, "/a");
+    REQUIRE(r.next() == kR1);
+    r.f.ledger.add_pending("r1", r.f.hang("r1", "/p"));
+    for (int i = 0; i < 6; ++i)
+        CHECK(r.next().empty());
+    CHECK(r.attempts("r1") == std::size_t{1});
+}
+
+TEST_CASE("#10874 ledger: a delta carries the retry state and drops the pending copy; a full "
+          "application and retire() drop the state",
+          "[spark][ack][10874]") {
+    Retry10874 r;
+    r.observe(kR1, "/a");
+    REQUIRE(r.next() == kR1);
+    r.f.ledger.add_pending("r1", r.f.hang("r1", "/p"));
+    SECTION("delta omitting the rule") {
+        r.f.open_delta({"other"});
+        CHECK(r.attempts("r1") == std::size_t{1});
+        CHECK(r.f.ledger.pending_count_for_test() == 0);
+        CHECK(r.f.failed_gauge() == 1);
+        std::size_t due = 0;
+        for (int i = 0; i < 40; ++i)
+            due += r.next().size();
+        CHECK(due == 4); // the remaining attempts only
+    }
+    SECTION("delta naming the rule") {
+        r.f.open_delta({"r1"});
+        CHECK_FALSE(r.attempts("r1").has_value());
+    }
+    SECTION("full application") {
+        r.f.open_full();
+        CHECK_FALSE(r.attempts("r1").has_value());
+        CHECK(r.next().empty());
+    }
+    SECTION("retire") {
+        r.f.ledger.retire();
+        CHECK_FALSE(r.attempts("r1").has_value());
+        CHECK(r.next().empty());
+    }
+}
+
+TEST_CASE("#10874 ledger: a retried arm that wedges moves the failure, counts it once and "
+          "keeps the attempt count",
+          "[spark][ack][10874]") {
+    Retry10874 r;
+    r.observe(kR1, "/a");
+    REQUIRE(r.next() == kR1);
+    auto wedge = r.f.wedge("r1", "/w");
+    r.f.ledger.add_pending("r1", wedge);
+    bool throw_once = false;
+    r.f.ledger.set_drain_fault_hook_for_test(
+        [&](GuardianArmAckLedger::DrainFaultSite site, std::string_view) {
+            if (throw_once && site == GuardianArmAckLedger::DrainFaultSite::AfterAccounting) {
+                throw_once = false;
+                throw std::runtime_error("injected");
+            }
+        });
+    std::size_t failed_out = 0;
+    // Whether the drain is disturbed: a throw after the move, then a re-drain.
+    const bool disturbed = GENERATE(false, true);
+    if (disturbed) {
+        throw_once = true;
+        CHECK_THROWS(r.f.ledger.drain_locked(*r.f.rt, 10, &failed_out));
+    }
+    r.f.ledger.drain_locked(*r.f.rt, 10, &failed_out);
+    CHECK(failed_out == 0);
+    CHECK(r.f.failed_gauge() == 1);
+    CHECK(r.f.ledger.failed_receipt_count_for_test() == 1);
+    CHECK(r.f.ledger.failed_id_count_for_test() == 0);
+    CHECK(r.attempts("r1") == std::size_t{1});
+    CHECK(r.next().empty()); // a retained wedge is not retried
+    r.f.open_delta({"other"});
+    CHECK(r.attempts("r1") == std::size_t{1}); // carried with the wedge
+    SECTION("late success is adopted") {
+        r.f.b->release_path("/w");
+        REQUIRE(yuzu::test::spin_until(
+            [&] { return r.f.rt->claim_queue_depth_for_test(Rig5459::key_of("/w")) == 0; },
+            std::chrono::seconds(10)));
+        r.tick();
+        CHECK(r.f.failed_gauge() == 0);
+        CHECK_FALSE(r.attempts("r1").has_value());
+    }
+    SECTION("late refusal settles it back with no fresh budget") {
+        r.f.late_failure("/w");
+        r.tick();
+        CHECK(r.f.ledger.failed_id_count_for_test() == 1);
+        CHECK(r.f.failed_gauge() == 1);
+        std::size_t due = 0;
+        for (int i = 0; i < 40; ++i)
+            due += r.next().size();
+        CHECK(due == 4);
+    }
+}
+
+TEST_CASE("#10874 ledger: a retry that ends Failed stops retrying and stays counted",
+          "[spark][ack][10874]") {
+    Retry10874 r;
+    r.observe(kR1, "/a");
+    REQUIRE(r.next() == kR1);
+    SECTION("drained") {
+        r.f.ledger.add_pending("r1", r.f.failed_sibling("r1", "/f"));
+        r.tick();
+    }
+    SECTION("synchronous") { r.f.ledger.note_retry_result("r1", RR::Failed); }
+    SECTION("no rule") { r.f.ledger.note_retry_result("r1", RR::NoRule); }
+    SECTION("inert") { r.f.ledger.note_retry_result("r1", RR::Inert); }
+    CHECK_FALSE(r.attempts("r1").has_value());
+    CHECK(r.f.failed_gauge() == 1);
+    CHECK(r.f.counts_consistent());
+    CHECK(r.next().empty());
+}
+
+TEST_CASE("#10874 ledger: a wedged-key refusal keeps the retry state", "[spark][ack][10874]") {
+    Retry10874 r;
+    r.observe(kR1, "/a");
+    REQUIRE(r.next() == kR1);
+    r.f.ledger.note_retry_result("r1", RR::KeyWedged);
+    CHECK(r.attempts("r1") == std::size_t{1});
+    CHECK(r.next() == kR1);
+    CHECK(r.f.failed_gauge() == 1);
+}

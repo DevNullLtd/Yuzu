@@ -134,6 +134,7 @@ TEST_CASE("#10874: the retained-disarm and capacity-refusal gauge names are pinn
                                "_rejected_capacity") == 1);
     CHECK(gauges.count("yuzu_fleet_guardian_disarms_retained") == 1);
     CHECK(gauges.count("yuzu_fleet_guardian_arms_expired_behind_retained_disarm") == 1);
+    CHECK(gauges.count("yuzu_fleet_guardian_arm_retries") == 1);
 }
 
 TEST_CASE("guardian io ceiling: a zero count binds to nothing (sparse writer)",

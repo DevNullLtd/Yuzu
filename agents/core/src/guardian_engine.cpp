@@ -1970,6 +1970,11 @@ void GuardianEngine::journal_maintenance_tick() {
         }
         if (drain_threw)
             return; // the pre-#5547 posture: a throwing drain ends this tick's ack work
+        // #10874: re-arm rules whose arm expired behind congestion, before the advance
+        // check so a synchronous success is acknowledged on this tick. Not while the boot
+        // application is open: an arm added then would be tagged boot-origin.
+        if (!boot_app_open_)
+            retry_expired_arms_locked();
         if (ack_ledger_->can_advance()) {
             // #5513: any application that can advance is a clean one, the boot application
             // included (a latched or failed one cannot reach here), so the boot re-arm is
@@ -2014,6 +2019,69 @@ void GuardianEngine::journal_maintenance_tick() {
     } catch (...) {
         ack_maint_exceptions_.fetch_add(1, std::memory_order_relaxed);
     }
+}
+
+void GuardianEngine::retry_expired_arms_locked() {
+    std::vector<std::string> due;
+    try {
+        due = ack_ledger_->take_due_retries(kArmRetryMaxPerTick);
+    } catch (...) {
+        ack_maint_exceptions_.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    if (due.empty())
+        return;
+    // A retry is the agent's own, like a server retry of an unchanged push: it must not
+    // restart a given-up fix policy, and it carries no forced rebuild cause of a past push.
+    forced_rebuilds_.clear();
+    const bool was_retry = repush_is_retry_;
+    GuardianRollback restore;
+    restore.fn = [this, was_retry] { repush_is_retry_ = was_retry; };
+    repush_is_retry_ = true;
+    for (const auto& rule_id : due) {
+        try {
+            retry_one_arm_locked(rule_id);
+        } catch (...) {
+            ack_maint_exceptions_.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+}
+
+void GuardianEngine::retry_one_arm_locked(const std::string& rule_id) {
+    using Result = GuardianArmAckLedger::RetryResult;
+    gpb::GuaranteedStateRule rule;
+    bool have_rule = false;
+    if (const auto raw = kv_->get(kKvNamespace, make_rule_key(rule_id))) {
+        try {
+            have_rule = json_to_rule(nlohmann::json::parse(*raw), rule) && rule.enabled();
+        } catch (const nlohmann::json::exception&) {
+        }
+    }
+    if (!have_rule) {
+        ack_ledger_->note_retry_result(rule_id, Result::NoRule);
+        return;
+    }
+    // A refusal behind another rule's retained wedge is temporary; only the runtime's own
+    // count tells it apart from every other refusal. Both reads are under mtx_, which every
+    // attach is made under.
+    const auto wedged_before = spark_runtime_->wedged_refusals();
+    arm_retries_.fetch_add(1, std::memory_order_relaxed);
+    Result result{Result::Inert};
+    switch (reconcile_rule_locked(rule, /*emit_verdicts=*/false)) {
+    case ReconcileOutcome::Armed:
+        result = Result::Armed;
+        break;
+    case ReconcileOutcome::Accepted:
+        result = Result::Accepted;
+        break;
+    case ReconcileOutcome::Failed:
+        result = spark_runtime_->wedged_refusals() > wedged_before ? Result::KeyWedged
+                                                                    : Result::Failed;
+        break;
+    case ReconcileOutcome::Inert:
+        break;
+    }
+    ack_ledger_->note_retry_result(rule_id, result);
 }
 
 void GuardianEngine::page_journal() {
@@ -2137,6 +2205,17 @@ std::size_t GuardianEngine::ack_pending_count_for_test() const {
 std::size_t GuardianEngine::ack_failed_receipt_count_for_test() const {
     std::lock_guard lock(mtx_);
     return ack_ledger_->failed_receipt_count_for_test();
+}
+
+std::optional<std::size_t>
+GuardianEngine::ack_retry_attempts_for_test(const std::string& rule_id) const {
+    std::lock_guard lock(mtx_);
+    return ack_ledger_->retry_attempts_for_test(rule_id);
+}
+
+std::size_t GuardianEngine::ack_sync_failed_count_for_test() const {
+    std::lock_guard lock(mtx_);
+    return ack_ledger_->sync_failed_count_for_test();
 }
 
 bool GuardianEngine::ack_boot_origin_for_test(const std::string& rule_id) const {
@@ -2318,6 +2397,7 @@ GuardianHealthStats GuardianEngine::spark_claim_health_stats() const { // #5404
     s.rules_skipped = rules_skipped();
     s.rules_rebuilt_unhealthy = rules_rebuilt_unhealthy();
     s.valve_forced_reapplies = valve_forced_reapplies();
+    s.arm_retries = arm_retries();
     return s;
 }
 
