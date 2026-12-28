@@ -78,6 +78,8 @@ descriptor_kind_token(yuzu::shared::DescriptorKind kind) noexcept {
         return "device";
     case other:
         return "other";
+    case mapped:
+        return "mapped";
     }
     return "other";
 }
