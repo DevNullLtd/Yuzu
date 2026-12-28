@@ -27097,12 +27097,14 @@ TEST_CASE("Registry chain (real mechanism): no at-once re-arm is earned while th
                    c.synthetic_fires > rsyn_before_fourth;
         },
         kDeafBound));
-    // Premise of the fourth being refused: no refill period passed since the first spend. On a
-    // box too slow for that a token is free and either outcome is correct, so nothing is asserted.
-    if (std::chrono::steady_clock::now() - first_move >= kBase) {
+    // Premise of the fourth being refused: no refill period passed since the first spend. A
+    // refusal is judged at any speed. An at-once re-arm seen after that period is not judged,
+    // because a token may have been free.
+    if (h.counters().probe_backend_failed == failed_before_fourth &&
+        std::chrono::steady_clock::now() - first_move >= kBase) {
         h.engine.stop();
         chain_inconclusive_skip("#10167 hold: a refill period passed before the fourth move "
-                                "was seen to be decided");
+                                "was seen to be decided, with no refusal");
     }
     REQUIRE(h.counters().probe_backend_failed > failed_before_fourth);
     // The failure count can rise before the fault reaches the engine, so healthy() alone could
@@ -27124,11 +27126,13 @@ TEST_CASE("Registry chain (real mechanism): no at-once re-arm is earned while th
         kDeafBound));
     // Premise of the fifth: under two periods since the first spend. The retry delay held one of
     // them, so less than one period has accrued (the part period before the delay counts towards
-    // it) and no token is free. On a box too slow for that, nothing is asserted.
-    if (std::chrono::steady_clock::now() - first_move >= 2 * kBase) {
+    // it) and no token is free. A refusal is judged at any speed; an at-once re-arm seen after two
+    // periods is not judged.
+    if (h.counters().probe_backend_failed == failed_before_fifth &&
+        std::chrono::steady_clock::now() - first_move >= 2 * kBase) {
         h.engine.stop();
         chain_inconclusive_skip("#10167 hold: two refill periods passed before the fifth move "
-                                "was seen to be decided");
+                                "was seen to be decided, with no refusal");
     }
     CHECK(h.counters().probe_backend_failed > failed_before_fifth);
     h.engine.stop();
