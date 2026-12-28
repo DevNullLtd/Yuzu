@@ -1974,7 +1974,9 @@
       "changelog.d/2026-12-17-processes-query-cut-names.fixed.md",
       "changelog.d/2026-12-20-processes-failed-listing.fixed.md",
       "changelog.d/2026-12-22-processes-filter-judging.fixed.md",
-      "changelog.d/2026-12-22-processes-open-descriptors-action.added.md"
+      "changelog.d/2026-12-22-processes-open-descriptors-action.added.md",
+      "changelog.d/2026-12-28-processes-mapped-kind.added.md",
+      "changelog.d/2026-12-28-processes-open-descriptors-gaps.fixed.md"
     ],
     "definitions": [
       "content/definitions/processes.yaml"
