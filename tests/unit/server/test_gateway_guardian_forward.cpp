@@ -335,6 +335,8 @@ TEST_CASE("ForwardGuardianMessage: a pool wait that times out is acknowledged=fa
     CHECK(ok2);
     CHECK(acked2);
     CHECK(store.event_count() == 1);
+    CHECK(h.answers("acknowledged") == 1.0);
+    CHECK(h.answers("unacknowledged_store_fault") == 1.0);
 }
 
 TEST_CASE("ForwardGuardianMessage: a fault in the repair of a stored event is acknowledged (N2)",
@@ -359,6 +361,7 @@ TEST_CASE("ForwardGuardianMessage: a fault in the repair of a stored event is ac
                        "FUNCTION guaranteed_state_store.yuzu_test_fwd_fail()");
     REQUIRE(h.forward(req).second);
     REQUIRE(store.event_count() == 1);
+    CHECK(store.events_ingest_errors_total() == 0); // the failed census write is no ingest error
     exec_sql(db.dsn(), "DROP TRIGGER yuzu_test_fwd_fail ON "
                        "guaranteed_state_store.guardian_agent_rule_status");
 
