@@ -318,6 +318,11 @@ SRC_REQUIRED: list[tuple[str, str, str, str]] = [
      "if (const std::string given_up = fs_plugin::given_up_log_text(action, r); !given_up.empty())\n"
      "spdlog::info(\"{}\", given_up);",
      "a slice that gave up on a busy or abandoned read says so"),
+    ("firmlink-probe-question", POSIX_CPP,
+     "auto mounts = yuzu::shared::file_search::firmlink_probe_for(root, table);\nif (!mounts)\n"
+     "return std::nullopt;\nauto answer = yuzu::agent::read_macos_firmlinks(std::move(*mounts),",
+     "the macOS firmlink read takes its mount paths from the probe question, and there is no read when the question "
+     "answers none"),
 ]
 
 # (id, a part of the real source, what replaces it): the form a required statement exists to rule out.
@@ -326,6 +331,8 @@ SRC_SWAPS: list[tuple[str, str, str]] = [
     ("win-named-root-stop", "depth_limited);\n}, stop);", "depth_limited);\n}, [] { return false; });"),
     ("log-slice-source", "spdlog::warn(\"{}\", failed);",
      "spdlog::warn(\"files: {} {} slice failed: {}\", action, r.query, r.reason);"),
+    ("firmlink-probe-question", "read_macos_firmlinks(std::move(*mounts),",
+     "read_macos_firmlinks(yuzu::shared::file_search::firmlink_probe_mounts(table),"),
 ]
 
 
@@ -611,7 +618,7 @@ def selftest() -> int:
     src, srv, agents, binding = load_sources(), load_server(), load_agents(), load_binding()
     base = problems(src, srv, agents, binding)
     expect(base == [], "the real tree must pass the gate: " + "; ".join(m for _, m in base))
-    expect(len(SRC_FORBIDDEN) >= 16 and len(SRC_REQUIRED) >= 17, "the rule lists must not shrink silently")
+    expect(len(SRC_FORBIDDEN) >= 16 and len(SRC_REQUIRED) >= 18, "the rule lists must not shrink silently")
 
     def src_ids(extra_path: str, spelling: str, replace: dict[str, str] | None = None) -> set[str]:
         texts = dict(src, **(replace or {}))
@@ -989,7 +996,7 @@ def selftest() -> int:
     for rid, old, new in SRC_SWAPS:
         path = next(p for r, p, _snippet, _why in SRC_REQUIRED if r == rid)
         text, old = src.get(path, ""), canonical(old).strip()
-        expect(old in text, f"{rid}: the swap no longer matches the real source (stale snippet)")
+        expect(old in text, f"{rid}: the swap does not match the real source (stale snippet)")
         expect(rid in {r for r, _ in source_problems(dict(src, **{path: text.replace(old, canonical(new).strip(), 1)}))},
                f"{rid}: `{new}` in place of `{old}` was NOT detected")
 
