@@ -464,6 +464,7 @@ agent_test_exe = executable(
     'unit/test_enrollment_token_file.cpp', # --enrollment-token-file: shared token shape + text parser (common/include/yuzu/enrollment_token_shape.hpp), the no-follow reader and source precedence (agents/core/include/yuzu/agent/enrollment_token_file.hpp)
     'unit/test_protective_actions.cpp', # shared protective-action predicate (common/include/yuzu/protective_actions.hpp), pure
     'unit/test_status_tag_digest.cpp', # ADR-0073 D1/D3: shared tag classes, caps and v1 state digest (common/include/yuzu/status_tag_{classes,digest}.hpp), pure; ALSO compiled into yuzu_server_tests so both suites read the same golden vectors (tests/unit/fixtures/status-tags/)
+    'unit/test_status_tag_cost.cpp', # ADR-0073 U2: would-be tag cost per wire policy (agents/core/src/status_tag_cost.hpp), proto3 size arithmetic checked against the generated encoder
     'unit/test_cert_discovery.cpp',
     'unit/test_env_util.cpp',
     'unit/test_inventory_sync.cpp',
@@ -492,6 +493,7 @@ agent_test_exe = executable(
     'unit/test_wifi_corewlan.cpp',
     'unit/test_wifi_parsers.cpp',           # PKG-WIFI: pure nmcli/iw/iwlist/iwconfig/airport/
                                               # system_profiler text parsers + NM D-Bus AP-tuple helpers
+    'unit/test_wifi_win.cpp',               # PR14.6: pure Windows list_networks / connected decisions over an injected WLAN read
     'unit/test_wifi_local_dispatcher.cpp',  # PKG-WIFI remediation: real wifi.dylib/.so driven
                                               # end to end via LocalDispatcher (POSIX-only; a no-op
                                               # TU on Windows via the file's own #ifndef _WIN32 guard),
@@ -747,6 +749,7 @@ agent_test_exe = executable(
     'unit/test_win_directory_read.cpp',         # agent-core bounded computer-DN and directory-site reads (injected readers, own test slots)
     'unit/test_device_identity_win.cpp',        # device_identity Windows decisions
     'unit/test_win_adapter_list.cpp',           # agent-core bounded network adapter list
+    'unit/test_win_wlan.cpp',                   # agent-core bounded WLAN network and connection reads
     'unit/test_win_etw_sessions.cpp',           # agent-core bounded ETW session read
     'unit/test_win_physical_drives.cpp',        # agent-core bounded physical-drive bus and seek-penalty read
     'unit/test_win_file_hash.cpp',              # agent-core bounded, cancellable SHA-256 of a held file handle
@@ -2450,6 +2453,8 @@ if build_server
       'unit/server/test_api_token_store.cpp',
       'unit/server/test_token_issuance_hardening.cpp', # token issuance hardening: cross-replica recheck under the principal lock, lineage lifetime, degraded paths, v5 migration
       'unit/server/test_token_issuance_gate.cpp', # pre-lock principal-state gate + IssuanceCaller (pure + [pg][scim])
+      'unit/server/test_service_minter_authority.cpp', # a service-scoped token's minting account: active and holding the pair (pure + [pg][authz])
+      'unit/server/test_exec_visible_facts.cpp', # the reads behind a session's Execution:Execute visible set ([pg][authz])
       'unit/server/test_token_lifetime_policy.cpp', # pure lineage-lifetime decision code
       'unit/server/test_rotation_sweep_naming.cpp', # P2 #11: sweep-driver metric/audit family discrimination by principal_kind
       'unit/server/test_rotation_warn_dedup.cpp', # P2 #11: successor-unused log/count/audit cadence (audit is once per state, never per tick)
@@ -2745,6 +2750,7 @@ if build_server
       'unit/server/test_mcp_stream.cpp',
       'unit/server/test_mcp_stream_bridge.cpp',
       'unit/server/test_sse_saturation.cpp',
+      'unit/server/test_stream_budget.cpp',
       'unit/server/test_mcp_transport.cpp',
       'unit/server/test_process_health.cpp',
       'unit/server/test_patch_manager.cpp',
@@ -4997,6 +5003,15 @@ test('components definition columns',
 test('middleware definition columns',
   _python3_test,
   args: [files('test_middleware_definition.py')],
+  suite: 'docs',
+  timeout: 30,
+)
+
+# device.wifi.connected (content/definitions/wifi.yaml): row_kind first with the discriminator, then the seven cells
+# format_connected_row writes.
+test('wifi definition columns',
+  _python3_test,
+  args: [files('test_wifi_definition.py')],
   suite: 'docs',
   timeout: 30,
 )
@@ -7422,6 +7437,23 @@ test('forensics tier wiring lexical selftest',
   args: [files('test_forensics_tier_wiring_lexical_selftest.py')],
   suite: 'docs',
   timeout: 30,
+)
+# A service-scoped token stays bounded by the account that minted it: the admit gates and the
+# dispatch-reach code keep asking the one minter check. The ServerImpl half has no behavioural unit
+# test. Lexical gate + a selftest that mutates the sources in memory and requires every requirement
+# id to go red; both also run in .github/workflows/docs-lint.yml.
+test('service minter authority wiring lexical',
+  _python3_test,
+  args: [files('test_service_minter_authority_wiring_lexical.py')],
+  suite: 'docs',
+  timeout: 30,
+)
+test('service minter authority wiring lexical selftest',
+  _python3_test,
+  args: [files('test_service_minter_authority_wiring_lexical_selftest.py')],
+  suite: 'docs',
+  # About eighty mutations, each re-reading only the file it changed.
+  timeout: 180,
 )
 # G01: policy evaluation keeps applying the execute gate before it dispatches. server.cpp must hand
 # the PolicyEvaluator its capability registry (an evaluator without one refuses every dispatch, so a
