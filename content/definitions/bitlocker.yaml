@@ -82,7 +82,7 @@ spec:
     # value-substring extractor on the engine, tracked under issue #626.
     type: pie
     processor: single_series
-    title: Encrypted volumes seen across the fleet
+    title: Volumes by encryption state across the fleet
     whereField: 0
     whereEquals: encryption
     labelField: 1
