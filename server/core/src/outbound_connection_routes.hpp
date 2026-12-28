@@ -34,8 +34,9 @@
 /// REPLY of a stage, promote or discard: the connection as read back after the commit when that
 /// read succeeded and holds both committed numbers; otherwise `id`, `revision` and `next_revision`
 /// alone, with the committed numbers. A reply never carries the numbers of another call's write.
-/// Every error carries `error.reason`, the closed token that names its cause, except the unwired
-/// 503.
+/// Every error a handler here answers itself carries `error.reason`, the closed token that names its
+/// cause, except the unwired 503. The answers of the gates (authentication, permission, MCP tier,
+/// same-site, step-up) and of a lost attempted row are written elsewhere and carry none from here.
 ///
 /// Every response is `Cache-Control: no-store, private`. Errors are the A4 envelope.
 

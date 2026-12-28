@@ -114,7 +114,7 @@ TEST_CASE("step-up policy: the table's total and per-class row counts are pinned
     // pack rows, the per-group collection settings added its PUT row, the lifecycle rule import
     // added its POST and DELETE rows, ADR-0070 R1 added four revocation-source rows, the outbound
     // connection routes added five rows (create, replace, delete, pause, resume), the outbound
-    // credential routes added three required rows (stage, promote, discard), the outbound
+    // credential routes are three required rows (stage, promote, discard), the outbound
     // request submit added one required row, the outbound cancel and resolve routes added two more,
     // the outbound replay route added one, the DEX Scoring tab added its save, preview and reset
     // rows, the removals feed epoch bump added its POST row, the query-parameter form of the RBAC

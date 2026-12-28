@@ -456,7 +456,7 @@ MUTANTS = [
          '    if (false)\n        return std::unexpected(Error::Changed);\n\n    // The staged blob with the numbers it was read at'),
         ('if (int_at(res, 0, 2) != revision || int_at(res, 0, 3) != next_revision)',
          'if (static_cast<void>(revision), int_at(res, 0, 3) != next_revision)')]),
-    # --- the current credential must open for the row's destination before a stage (fix round).
+    # --- the current credential must open for the row's destination before a stage.
     # "a stage is refused when the current credential is not sealed for the row's destination"
     ("109-stage-without-the-current-credential-check", "outbound_connection_store.cpp", [
         ("    if (const auto opened = open_sealed_credential(*stored, false); !opened) {\n"

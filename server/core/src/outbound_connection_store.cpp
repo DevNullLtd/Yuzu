@@ -179,15 +179,16 @@ bool statement_failed(const pg::PgResult& res, const char* step, std::int64_t id
 }
 
 /// The numbers of `UPDATE ... RETURNING revision, next_revision`, read from the one row it must
-/// return. Returns false (logged) when the statement failed or did not return exactly one row, so
-/// the transaction is rolled back; `fault` is as statement_failed leaves it, DbError otherwise.
+/// return. Returns false (logged) when the statement failed or did not return one row of two
+/// columns, so the transaction is rolled back; `fault` is as statement_failed leaves it, DbError
+/// otherwise.
 bool returned_numbers(const pg::PgResult& res, const char* step, std::int64_t id, Error& fault,
                       CredentialNumbers& numbers) {
     if (res.status() != PGRES_TUPLES_OK)
         return statement_failed(res, step, id, fault);
     if (PQntuples(res.get()) != 1 || PQnfields(res.get()) != 2) {
-        spdlog::error("outbound_connection_store: connection {}: {} returned {} rows", id, step,
-                      PQntuples(res.get()));
+        spdlog::error("outbound_connection_store: connection {}: {} returned {} rows of {} columns",
+                      id, step, PQntuples(res.get()), PQnfields(res.get()));
         return false;
     }
     numbers = CredentialNumbers{int_at(res, 0, 0), int_at(res, 0, 1)};
@@ -977,9 +978,10 @@ OutboundConnectionStore::stage(std::int64_t id, std::int64_t revision, std::int6
     // the proof that this destination is the one an administrator stored it for: it must open and
     // be sealed for it. A row whose destination was changed outside the API fails here, so a stage
     // never binds a credential to a destination nobody checked. The opened value is wiped when this
-    // statement ends, and no database connection is held while the codec works. The row may still
-    // change between this check and the row lock below; the stage then commits, and a promote
-    // checks the staged value against the row it finds.
+    // statement ends, and no database connection is held while the codec works. A write that moves
+    // a number between this check and the row lock below is Changed. One that moves none (a row
+    // edited in the database) is not seen: the stage then commits, and a promote checks the staged
+    // value against the row it finds.
     if (const auto opened = open_sealed_credential(*stored, false); !opened) {
         switch (opened.error()) {
         case Error::CredentialMissing:
