@@ -234,6 +234,28 @@ TEST_CASE("package changes: a status.d directory with no entry is a dpkg databas
     CHECK(got.packages.empty());
 }
 
+TEST_CASE("package changes: an unreadable rpm database beside dpkg fails the whole read",
+          "[pkgdb][changes]") {
+    Root root;
+    fill_deb_root(root, false);
+    root.put_text("var/lib/rpm/rpmdb.sqlite", "not a database");
+    const auto got = pkgdb::read_package_changes(root.str(), pkgdb::Limits{}, {});
+    CHECK(got.failure.starts_with("rpm_sqlite:"));
+    CHECK(got.packages.empty());
+}
+
+TEST_CASE("package changes: a status.d tree with no status file lists its packages", "[pkgdb][changes]") {
+    Root root;
+    root.put_text("var/lib/dpkg/status.d/base",
+                  "Package: base\nStatus: install ok installed\nArchitecture: all\nVersion: 1.0\n\n");
+    const auto got = pkgdb::read_package_changes(root.str(), pkgdb::Limits{}, {});
+    REQUIRE(got.failure.empty());
+    CHECK(got.database_found);
+    CHECK(got.degraded == "dpkg_list:unreadable"); // no info directory: the row is undated
+    REQUIRE(got.packages.size() == 1);
+    CHECK(got.packages[0].name == "base");
+}
+
 TEST_CASE("package changes: read_host_packages failures pass through verbatim with no packages",
           "[pkgdb][changes]") {
     Root root;
