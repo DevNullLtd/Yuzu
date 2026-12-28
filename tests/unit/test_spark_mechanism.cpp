@@ -26982,12 +26982,17 @@ TEST_CASE("Registry chain (real mechanism): no at-once re-arm is earned while th
         REQUIRE(::RegDeleteTreeA(HKEY_CURRENT_USER, rig.renamed_sub.c_str()) == ERROR_SUCCESS);
     }
     const auto failed_before_fourth = h.counters().probe_backend_failed;
+    const auto rsyn_before_fourth = h.counters().synthetic_fires;
     const auto fourth_move = std::chrono::steady_clock::now();
     move();
     REQUIRE(eventually([&] { return h.counters().probe_backend_failed > failed_before_fourth; },
                        kDeafBound));
     // Premise of the fourth being refused: no refill period passed since the first spend.
     REQUIRE(std::chrono::steady_clock::now() - first_move < kBase);
+    // The failure count can rise before the fault reaches the engine, so healthy() alone could
+    // pass before the delayed retry ran. Its commit pushes the resync the refused move owes.
+    REQUIRE(eventually([&] { return h.counters().synthetic_fires > rsyn_before_fourth; },
+                       kBase + kDeafBound));
     REQUIRE(eventually(healthy, kBase + kDeafBound)); // the delayed retry committed
     REQUIRE(::RegDeleteTreeA(HKEY_CURRENT_USER, rig.renamed_sub.c_str()) == ERROR_SUCCESS);
 
