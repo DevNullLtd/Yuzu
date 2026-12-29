@@ -1773,10 +1773,10 @@ OutboundRequestStore::record_send_intent(std::string_view id, std::string_view t
         // the request row is then left as it was. The request row changes in this statement only
         // when the attempt row was inserted: a send claim stores the settle delay of a definition
         // that finds its record by its key (so a claim lost after this point can still open its
-        // check), and the claim of a check counts itself among the checks sent. A delay given on
-        // a check claim is not stored. A send claim with a delay also counts itself among the
-        // sends that may have reached the vendor (`effect_sends`); a check claim, and a send
-        // with no delay (any class but C), count nothing.
+        // check), and the claim of a check counts itself among the checks sent. A delay given on a
+        // check claim is not stored. A send claim with a delay also adds itself to `effect_sends`
+        // (settle takes a send that ended as not sent back); a check claim, and a send with no
+        // delay (any class but C), count nothing.
         const std::string sql =
             "WITH locked AS (SELECT id, attempt_token, attempt_no FROM "
             "outbound_request_store.request WHERE id = $1::uuid AND attempt_token = $2::uuid AND "

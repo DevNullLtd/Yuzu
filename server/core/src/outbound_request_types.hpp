@@ -97,7 +97,7 @@ struct RequestHead {
     std::optional<std::string> outcome_reason;
     bool audit_owed = false;      ///< the sender's outcome audit row for `attempt_no` is still owed
     bool check_open = false;      ///< a check of an unclear send is open (waiting or being sent)
-    bool duplicate_found = false; ///< a check found more than one row for the request's key
+    bool duplicate_found = false; ///< a check or a duplicate look found more than one record
 };
 
 /// One send attempt of a request, as evidence for an operator. Times are milliseconds since the

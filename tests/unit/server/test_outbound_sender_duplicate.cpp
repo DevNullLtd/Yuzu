@@ -1382,7 +1382,7 @@ TEST_CASE("duplicate look: the access token of an OAuth connection is fetched, o
     }
 }
 
-TEST_CASE("duplicate look: the series are seeded at zero and no look touches a request metric",
+TEST_CASE("duplicate look: the series are seeded at zero and count what each look came to",
           "[outbound_sender][outbound_duplicate][metrics]") {
     Rig rig;
     const std::string text = rig.metrics.serialize();

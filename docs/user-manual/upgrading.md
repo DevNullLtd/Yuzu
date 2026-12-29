@@ -592,8 +592,8 @@ below occurs. There is nothing to configure and no switch. See [outbound
 sender](../outbound-sender.md#the-automatic-check-of-a-class-c-request) and the [operator
 runbook](../outbound-runbook.md#a-request-waits-for-its-check). What this build does:
 
-- **Schema:** the `outbound_request_store` schema is created at version 6 at the first start (migration 6,
-  in one transaction, after migration 5). It adds six columns to `request` (`probe_deadline`,
+- **Schema:** the `outbound_request_store` schema gets the check's columns from migration 6, in one
+  transaction at the first start. It adds six columns to `request` (`probe_deadline`,
   `probe_next_at`, `probe_checks`, `probe_delay_s`, `duplicate_found` and `claim_is_probe`), four named
   checks (`request_probe_times_together`, `request_probe_open_state`, `request_probe_claim_state` and
   `request_probe_delay_state`) and one partial index (`request_probe_idx`). The migration holds a lock on
@@ -616,14 +616,14 @@ runbook](../outbound-runbook.md#a-request-waits-for-its-check). What this build 
 - **API:** `send_again` and its preview are refused `409` `check_open` while a check is open and `409`
   `duplicate_found` after a check found more than one row, on REST and MCP; a `replay` of a `dead` request and
   its preview are refused `409` `duplicate_found` for the same finding. The single get carries a
-  `check` object while a check is open or after it found more than one row. A request's `outcome_reason` can
+  `check` object while a check is open or after it found more than one row (the duplicate look below also sets it). A request's `outcome_reason` can
   be `probe_found`, `probe_found_reference_unknown`, `probe_found_none`, `probe_found_many`, `probe_retry`,
   `probe_timed_out`, `probe_lost`, `probe_credential_problem` or `probe_` and the name of a refusal. No route
   or tool is added, and a field a client does not read is ignored.
 - **Panel and audit:** the Outbound connections panel shows "N held" and "N checking" apart. The audit rows
   of a check carry ` probe=true`, and an outcome row ` finding=<none|one|many>`.
 
-## Additive: the outbound sender looks again for a duplicate of a delivered class C request
+## The outbound sender looks again for a duplicate of a delivered class C request
 
 A class C request (a pack that declares guarantee class `probe_reconcile`) that was sent more than once
 (an operator's `send_again` or `replay` after an unclear send gives each send its own key) and ends
@@ -636,20 +636,20 @@ and the [operator runbook](../outbound-runbook.md#a-delivered-request-is-flagged
 What this build does:
 
 - **Schema:** the `outbound_request_store` schema is created at version 7 at the first start (migration 7,
-  in one transaction, after migration 6). It adds five columns to `request` (`effect_sends`, `dup_next_at`,
+  in one transaction). It adds five columns to `request` (`effect_sends`, `dup_next_at`,
   `dup_generation`, `dup_rows` and `dup_result`), four named checks (`request_effect_sends_nonneg`,
   `request_dup_generation_positive`, `request_dup_rows_nonneg` and `request_dup_result_known`) and one
   partial index (`request_duplicate_look_idx`, on `updated_at`, for delivered requests sent at least twice
   with no look finished). Each `ALTER TABLE` takes a lock on `request` and the index is a plain build, so
   reads and writes to `request` wait until the migration commits; this release supports fresh databases only
   (see "Deployment contract (hard cutover)" in the Forensics section of this page), where the table is small.
-  A request with no look has a send count of 0 and no result. The server checks at start that the columns, the
+  A new request has a send count of 0, generation 1 to read, no rows and no result. The server checks at start that the columns, the
   four checks (validated) and the index exist and refuses to start without them.
 - **Metrics and alerts:** this build exports `yuzu_server_outbound_duplicate_checks_total{result}` (`clear`,
   `duplicate`, `undecided` and `not_checked`). No alert rule is added. See [metrics](metrics.md).
 - **API:** the single get of a `delivered` request carries the `check` object `{"open": false,
-  "duplicate_found": true}` after a look found more than one record, on REST and MCP, and no `check`
-  otherwise. The state, reason and reference of the request are unchanged. No route, tool, field, state or
+  "duplicate_found": true}` after a look found more than one record, on REST and MCP, and a
+  delivered request with no such finding carries no `check`. The state, reason and reference of the request are unchanged. No route, tool, field, state or
   reason is added, and the descriptions of `check` and `duplicate_found` say that a look can set the flag.
 - **Audit:** `outbound.request.duplicate_check` rows, `attempted` before each read and `success` or
   `recorded` at the end of the look (see [audit log](audit-log.md)).

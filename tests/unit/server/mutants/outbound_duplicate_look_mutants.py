@@ -26,9 +26,7 @@ filter, so a mutant's case count is compared with the baseline's count for the S
     least one case fails. A build failure, a timeout, a crash or a patch whose anchor is not found
     exactly once is an ERROR, never a kill. The test case each mutant is expected to be killed by
     is named in the list below and printed with its verdict; a mutant killed by another case is
-    still killed, and the name is then the one to fix. A name that starts with "NONE" is a mutant
-    no case is known to kill: it is a gap in the tests, kept so that it is not forgotten, and it
-    is expected to SURVIVE until a case is added.
+    still killed, and the name is then the one to fix.
 
 The store cases need Postgres: YUZU_TEST_POSTGRES_DSN must be set whenever a selected mutant (or
 the baseline) runs the store suite (docs/postgres-store-playbook.md step 7); without it those
@@ -84,8 +82,8 @@ Build = SIBLING.Build  # the compile and link commands of an existing build dire
 
 SOURCES = tuple(f"{SRC}/{n}.cpp" for n in ("outbound_request_store", "outbound_sender"))
 
-# suite name -> (test file, case filter). Every filter selects the cases of one file only: no other
-# file of the binary carries these tag pairs.
+# suite name -> (test file, case filter). The sender's filter selects the cases of its file
+# only; the store's also selects one case of test_outbound_request.cpp (see TESTS).
 SUITES = {
     "store": ("test_outbound_request_store_duplicate", "[outbound_request][outbound_duplicate]"),
     "sender": ("test_outbound_sender_duplicate", "[outbound_sender][outbound_duplicate]"),
@@ -107,8 +105,8 @@ T_S_MIGRATION = ("request store[pg]: migration v7 adds the duplicate look column
                  "the partial index")
 T_S_CHECKS = ("request store[pg]: the table refuses a send count below zero, a generation below one, "
               "rows below zero and a result outside the three")
-T_S_V6 = ("request store[pg]: a store of version 6 is migrated to 7 and keeps its rows, with no "
-          "send count, and the look gives none of them")
+T_S_V6 = ("request store[pg]: migration 7 on a table with rows keeps them, with no send count, and "
+          "the look gives none of them")
 T_S_SOUND = ("request store[pg]: a store that lost the look's index or one of its checks stays "
              "closed")
 T_S_COUNT1 = ("request store[pg]: a send claim that stores a check delay counts one send, once, "
@@ -165,10 +163,28 @@ T_D_RELEASE = ("duplicate look: a quota unit and a breaker permit are given back
 T_D_AUDIT = ("duplicate look: a failed audit row before the read means no read, after it no "
              "result")
 T_D_STEP = "duplicate look: a step that is refused, fails or loses leadership counts nothing"
-T_D_METRICS = ("duplicate look: the series are seeded at zero and no look touches a request "
-               "metric")
+T_D_METRICS = ("duplicate look: the series are seeded at zero and count what each look "
+               "came to")
 T_D_SECURITY = ("duplicate look[security]: no key, credential or vendor text reaches a log line, a "
                 "row or a metric; a duplicate is one error line with ids only")
+T_S_COLUMN = "request store[pg]: a store that lost the column of the next step stays closed"
+T_S_OVERDUE_FIRST = ("request store[pg]: an overdue look comes before a look that is due and not "
+                     "overdue")
+T_S_KEEPS_ROWS = ("request store[pg]: a defer or a finish keeps the row seen in the earlier "
+                  "generations")
+T_D_NO_EFFECT = ("duplicate look: the pass ends after an exit that read nothing when its step did "
+                 "not take effect")
+T_D_BEFORE_ROW = ("duplicate look: a stop, lost leadership or no time left before the attempt row "
+                  "means no attempt row and no read")
+T_D_QUOTA_HELD = ("duplicate look: a quota group that is held defers the look at admission and "
+                  "counts no quota deferral")
+T_D_GONE = "duplicate look: a connection that is gone drops its cached access token"
+T_D_TOKEN = "duplicate look: a refused access token, or a token the vendor rejects"
+T_D_STATUS = "duplicate look: a read counts its status class and moves no series of requests"
+T_D_PACED = ("duplicate look: a look held by the pacer waits the rest of the spacing, rounded up, "
+             "and a read starts the spacing")
+T_D_SPENT = "duplicate look: a quota unit of a read that was not answered stays spent"
+T_D_ERROR_LINE = "duplicate look: only a duplicate is an error line"
 
 
 # --- patch helpers: each returns a function text -> text that raises ValueError on a bad anchor ---
@@ -243,8 +259,7 @@ MUTANTS = [
     # wait is the longer of this and a quarter of the age, and a look is first due an hour after the
     # delivery, when a quarter is already fifteen minutes)
     ("03-constant-retry-is-a-minute", ("store", "sender"),
-     T_R_CONSTANTS + "; NONE in the store and sender cases: no case defers a request younger than "
-     "an hour, or reads the delay of a hold", [
+     T_R_CONSTANTS, [
         (REQUEST_HPP, replace_once("kDuplicateLookRetry{15 * 60};", "kDuplicateLookRetry{60};"))]),
     # 04 one vendor read in a second
     ("04-constant-interval-is-a-second", ("store", "sender"), T_R_CONSTANTS + "; " + T_D_INTERVAL, [
@@ -299,8 +314,7 @@ MUTANTS = [
                               '"SELECT count(*) FROM pg_index i JOIN',
                               '"SELECT 1 + 0 * count(*) FROM pg_index i JOIN'))]),
     # 16 the column check does not know the time of the next step
-    ("16-schema-probe-does-not-check-the-next-step-column", ("store",),
-     "NONE: no case drops dup_next_at (the case drops dup_rows, whose check goes with it)", [
+    ("16-schema-probe-does-not-check-the-next-step-column", ("store",), T_S_COLUMN, [
         (STORE_CPP, replace_once("constexpr std::array<ColumnSpec, 59> kColumns{{",
                                  "constexpr std::array<ColumnSpec, 58> kColumns{{")),
         (STORE_CPP, replace_once('    {"request", "dup_next_at", "timestamp with time zone"},\n', ""))]),
@@ -373,8 +387,7 @@ MUTANTS = [
         (STORE_CPP, replace_once('"), r.id LIMIT 1"', '") DESC, r.id LIMIT 1"'))]),
     # 34 the end of the limit is not in the order: an overdue look with a later step time waits
     # behind the looks that are due (no case holds both)
-    ("34-pick-orders-by-the-step-time-alone", ("store",),
-     "NONE: no case picks between an overdue look and a due one", [
+    ("34-pick-orders-by-the-step-time-alone", ("store",), T_S_OVERDUE_FIRST, [
         (STORE_CPP, replace_once('" ORDER BY LEAST(" + due + ", " + ends + "), r.id LIMIT 1"',
                                  '" ORDER BY (" + due + "), r.id LIMIT 1"'))]),
     # 35 more than one look is read
@@ -475,8 +488,7 @@ MUTANTS = [
                                  "THEN r.dup_rows + 0 * $4::integer ELSE r.dup_rows END, \""))]),
     # 53 a defer or a finish writes the rows of its own step over those seen (a defer after an
     # advance forgets the row seen in the earlier generations)
-    ("53-defer-and-finish-overwrite-the-rows-seen", ("store",),
-     "NONE: no case defers or finishes a look that holds a row seen", [
+    ("53-defer-and-finish-overwrite-the-rows-seen", ("store",), T_S_KEEPS_ROWS, [
         (STORE_CPP, replace_once("THEN $4::integer ELSE r.dup_rows END, \"",
                                  "THEN $4::integer ELSE $4::integer END, \""))]),
     # 54 a finish does not store its result
@@ -648,8 +660,7 @@ MUTANTS = [
     ("97-denial-counts-as-a-refusal-of-a-request", ("sender",), T_D_CHECKS, [
         (SENDER_CPP, replace_once("            // denial ends the look.\n", "            // denial ends the look.\n            count_refusal(r);\n"))]),
     # 98 a look of a connection that is gone leaves its access token in the cache
-    ("98-look-does-not-forget-a-removed-connection", ("sender",),
-     "NONE: no case reads the token cache after a look of a removed connection", [
+    ("98-look-does-not-forget-a-removed-connection", ("sender",), T_D_GONE, [
         (SENDER_CPP, replace_once("            if (r == SendRefusal::ConnectionRemoved)\n"
                                   "                tokens_.forget(rec_.connection_id);\n"
                                   "            if (send_refusal_is_hold(r))",
@@ -660,8 +671,7 @@ MUTANTS = [
                                "        if (looking()) {\n            look_defer(look_wait(wait));\n"
                                "            return;\n        }\n", ""))]),
     # 100 a quota hold counts as a deferred request
-    ("100-quota-held-look-counts-as-a-deferred-request", ("sender",),
-     "NONE: no case reaches the quota release of a look (the list leaves a held connection out)", [
+    ("100-quota-held-look-counts-as-a-deferred-request", ("sender",), T_D_QUOTA_HELD, [
         (SENDER_CPP, in_region("void release_quota(std::chrono::milliseconds wait, QuotaWhy why) {", FN_END,
                                "        if (looking()) {\n            look_defer(look_wait(wait));\n"
                                "            return;\n        }\n", ""))]),
@@ -671,21 +681,18 @@ MUTANTS = [
                                "        if (looking()) {\n            look_defer(look_wait(wait));\n"
                                "            return;\n        }\n", ""))]),
     # 102 a held look waits less than a second, or for a rounded-down wait
-    ("102-held-look-waits-a-rounded-down-wait", ("sender",),
-     "NONE: no case reads the delay of a look held by the pacer or the circuit", [
+    ("102-held-look-waits-a-rounded-down-wait", ("sender",), T_D_PACED, [
         (SENDER_CPP, replace_once("return std::max(std::chrono::seconds{1}, std::chrono::ceil<std::chrono::seconds>(wait));",
                                   "return std::chrono::duration_cast<std::chrono::seconds>(wait);"))]),
     # --- the look: before the read ---
     # 103 the attempt row is written with no leadership to look under
-    ("103-look-writes-its-attempt-row-without-the-fence", ("sender",),
-     "NONE: no case loses the fence between the start of the pass and the attempt row", [
+    ("103-look-writes-its-attempt-row-without-the-fence", ("sender",), T_D_BEFORE_ROW, [
         (SENDER_CPP, replace_once("        if (!deps_.fence || !fence()) {\n"
                                   "            spdlog::warn(\"outbound_sender: request {}: leadership lost before a duplicate look\",",
                                   "        if (false) {\n"
                                   "            spdlog::warn(\"outbound_sender: request {}: leadership lost before a duplicate look\","))]),
     # 104 a look that has no time left before its attempt row writes the row
-    ("104-look-checks-its-time-only-after-the-attempt-row", ("sender",),
-     "NONE: no case runs out of time before the attempt row (only after it)", [
+    ("104-look-checks-its-time-only-after-the-attempt-row", ("sender",), T_D_BEFORE_ROW, [
         (SENDER_CPP, in_region("BeforeSend before_look_send() {", FN_END, "if (!claim_has_room()) {", "if (false) {"))]),
     # 105 the failed attempt row does not stop the look
     ("105-look-reads-without-its-attempt-row", ("sender",), T_D_AUDIT, [
@@ -711,8 +718,7 @@ MUTANTS = [
                                   "        const bool stopping = deps_.stop_requested && deps_.stop_requested();\n"
                                   "        if (!leading || stopping) {\n            spdlog::warn(\"outbound_sender: request {}: a duplicate look is not read"))]),
     # 109 the last look at a stop is dropped
-    ("109-look-is-read-after-a-stop", ("sender",),
-     "NONE: no case asks for a stop between the attempt row and the read", [
+    ("109-look-is-read-after-a-stop", ("sender",), T_D_BEFORE_ROW, [
         (SENDER_CPP, replace_once("        const bool stopping = deps_.stop_requested && deps_.stop_requested();\n"
                                   "        if (!leading || stopping) {",
                                   "        const bool stopping = false;\n"
@@ -722,8 +728,7 @@ MUTANTS = [
         (SENDER_CPP, in_region("void send_look() {", FN_END, "if (!claim_has_room()) {", "if (false) {"))]),
     # --- the look: the read ---
     # 111 the quota unit is not marked as spent
-    ("111-look-does-not-mark-its-quota-unit-spent", ("sender",),
-     "NONE: no case reads the quota's count after a look", [
+    ("111-look-does-not-mark-its-quota-unit-spent", ("sender",), T_D_SPENT, [
         (SENDER_CPP, replace_once("        // From here the quota unit counts as spent, as for a check.\n"
                                   "        if (ticket_)\n            quota_.mark_sent(*ticket_);\n",
                                   "        // From here the quota unit counts as spent, as for a check.\n"))]),
@@ -740,8 +745,7 @@ MUTANTS = [
     ("115-thrown-read-is-not-counted", ("sender",), T_D_THROW, [
         (SENDER_CPP, in_region("void send_look() {", FN_END, '            count_duplicate("undecided");\n', ""))]),
     # 116 the end of the read is not noted for the pacer
-    ("116-read-does-not-note-its-end-for-the-pacer", ("sender",),
-     "NONE: no case spaces the sends of a connection and then looks", [
+    ("116-read-does-not-note-its-end-for-the-pacer", ("sender",), T_D_PACED, [
         (SENDER_CPP, replace_once("        pacer_.note_send_end(rec_.connection_id, now());\n"
                                   "        wipe_.wipe();\n"
                                   "        // The rows this generation holds",
@@ -755,13 +759,11 @@ MUTANTS = [
         (SENDER_CPP, in_region("void send_look() {", FN_END, "apply_holds(settled, observed, result.core.outcome);",
                                "static_cast<void>(settled);"))]),
     # 119 the breaker is not told after the read
-    ("119-read-does-not-report-the-breaker", ("sender",),
-     "NONE: no case reads the circuit's signal counter after a read that did not throw", [
+    ("119-read-does-not-report-the-breaker", ("sender",), T_D_STATUS, [
         (SENDER_CPP, replace_once("        finish_read(added, delay);\n        report_circuit();",
                                   "        finish_read(added, delay);"))]),
     # 120 a refused token is not fed back: the look does not wait for the new token
-    ("120-look-does-not-wait-for-a-new-token", ("sender",),
-     "NONE: no case answers a look of an OAuth connection with a refusal", [
+    ("120-look-does-not-wait-for-a-new-token", ("sender",), T_D_TOKEN, [
         (SENDER_CPP, replace_once("            if (rec_.claim_is_probe || looking())\n"
                                   "                mapped.spec.probe_delay = kTokenRefreshDelay;",
                                   "            if (rec_.claim_is_probe)\n"
@@ -835,22 +837,19 @@ MUTANTS = [
                                   "        const bool took = store_look_step(step);\n        count_duplicate(name);\n"
                                   "        if (!took)\n            return;"))]),
     # 136 a step that does not apply holds the look in the pass, instead of ending the pass
-    ("136-refused-step-does-not-end-the-pass", ("sender",),
-     "NONE: no case has a step refused before the read", [
+    ("136-refused-step-does-not-end-the-pass", ("sender",), T_D_NO_EFFECT, [
         (SENDER_CPP, replace_once('"outbound_sender: request {}: a duplicate look step no longer applies",\n'
                                   "                         rec_.id);\n            look_exit_ = LookExit::Halt;",
                                   '"outbound_sender: request {}: a duplicate look step no longer applies",\n'
                                   "                         rec_.id);\n            look_exit_ = LookExit::Moved;"))]),
     # 137 a failed store call holds the look in the pass, instead of ending the pass
-    ("137-failed-step-does-not-end-the-pass", ("sender",),
-     "NONE: no case has a store call fail before the read", [
+    ("137-failed-step-does-not-end-the-pass", ("sender",), T_D_NO_EFFECT, [
         (SENDER_CPP, replace_once("                         rec_.id, request_error_name(stored.error()));\n"
                                   "            look_exit_ = LookExit::Halt;",
                                   "                         rec_.id, request_error_name(stored.error()));\n"
                                   "            look_exit_ = LookExit::Moved;"))]),
     # 138 an error line for a result that is not a duplicate
-    ("138-error-line-for-every-result", ("sender",),
-     "NONE: no case asserts that a look that found nothing writes no error line", [
+    ("138-error-line-for-every-result", ("sender",), T_D_ERROR_LINE, [
         (SENDER_CPP, replace_once("        if (result == DuplicateResult::Duplicate)\n"
                                   "            spdlog::error(\"outbound_sender: request {} on connection {}: the duplicate look found \"",
                                   "        if (true)\n"

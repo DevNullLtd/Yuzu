@@ -94,7 +94,7 @@ single get adds the submitter, the generation, the pack version, whether a calle
 whether an ordering key was given (`has_ordering_key`), the id of the request that holds this one back
 (`blocked_by`, present only while an earlier request of the same ordering key keeps this one from
 being sent), the first 16 characters of the payload digest, the `audit_pending` flag, the `check` object
-(below, present only while a check is open or after it found more than one row) and the vendor reference
+(below, present only while a check is open, or after a check or a duplicate look found more than one record) and the vendor reference
 (`external_ref`, which is untrusted vendor data: show it as text only). It never shows the
 variables, the caller key, the ordering key, the attempt token or vendor text. The credential reasons (unavailable,
 mismatch, missing) are all shown as one neutral reason, `credential_problem`; a check that was refused for
@@ -394,7 +394,7 @@ more than one record:
 |---|---|
 | `open` | a check is open: the request is in `needs_resolution` and the check waits for its time or for its next try. While the check is being sent the request's state is `sending` and the `check` object shows `open` as true |
 | `deadline_ms` | present while the check is open: when it ends if it has no usable answer, in milliseconds since the epoch. Fixed when the unclear send is recorded (the settle delay plus one hour) and never moved |
-| `duplicate_found` | an earlier check found more than one row for the request's key, or the duplicate look of a delivered request found more than one record across its generations; `send_again` and `replay` are then refused (`409` `duplicate_found`) |
+| `duplicate_found` | an earlier check found more than one row for the request's key, or the duplicate look of a delivered request found more than one record across its generations; `send_again` and `replay` are then refused: `409` `duplicate_found` for a request in `needs_resolution` or `dead`, `409` `wrong_state` for a delivered one |
 
 An open check can be read on the single get (REST and MCP), on the `yuzu_server_outbound_probes_open`
 gauge and on the Outbound connections panel (the "checking" count and the mark on a held row). It cannot be

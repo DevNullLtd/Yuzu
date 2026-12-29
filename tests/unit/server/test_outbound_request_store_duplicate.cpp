@@ -399,12 +399,12 @@ TEST_CASE("request store[pg]: the table refuses a send count below zero, a gener
         sql_refused(f.dsn(), head + "effect_sends = 0, dup_generation = 1, dup_rows = 0" + tail));
 }
 
-TEST_CASE("request store[pg]: a store of version 6 is migrated to 7 and keeps its rows, with no "
-          "send count, and the look gives none of them",
+TEST_CASE("request store[pg]: migration 7 on a table with rows keeps them, with no send count, and "
+          "the look gives none of them",
           "[pg][outbound_request][outbound_duplicate]") {
     Fixture f;
     // Take migration 7 out (its columns, with the checks and the index that name them) and its
-    // recorded version and hash, so the next open applies it to a store of version 6.
+    // recorded version and hash, so the next open applies it to a table that has rows.
     f.sql("ALTER TABLE outbound_request_store.request DROP COLUMN effect_sends, DROP COLUMN "
           "dup_next_at, DROP COLUMN dup_generation, DROP COLUMN dup_rows, DROP COLUMN dup_result;"
           "UPDATE public.schema_meta SET version = 6 WHERE store = 'outbound_request_store';"
@@ -412,7 +412,7 @@ TEST_CASE("request store[pg]: a store of version 6 is migrated to 7 and keeps it
           "version = 7");
     CHECK(f.value("SELECT count(*) FROM pg_indexes WHERE schemaname = 'outbound_request_store' "
                   "AND indexname = 'request_duplicate_look_idx'") == "0");
-    // Requests delivered long ago, as that version left them.
+    // Requests delivered three hours ago.
     f.sql("INSERT INTO outbound_request_store.request (connection_id, pack, pack_version, "
           "pack_digest, definition_id, submitter, namespace_key, payload_digest, variables, "
           "body_bytes, state, outcome_reason, expires_at, caller_key, updated_at) SELECT 1, 'p', "
@@ -424,10 +424,10 @@ TEST_CASE("request store[pg]: a store of version 6 is migrated to 7 and keeps it
                                       "store = 'outbound_request_store' AND version = 6");
     CHECK(hash6 == kMigration6Sha256);
     {
-        OutboundRequestStore upgraded{*f.pool};
-        REQUIRE(upgraded.is_open());
-        // Nothing that was sent before migration 7 is looked at.
-        const auto look = upgraded.next_duplicate_look(fence(), {});
+        OutboundRequestStore reopened{*f.pool};
+        REQUIRE(reopened.is_open());
+        // A request with no send count is not looked at.
+        const auto look = reopened.next_duplicate_look(fence(), {});
         REQUIRE(look.has_value());
         CHECK_FALSE(look->has_value());
     }

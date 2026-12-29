@@ -323,16 +323,16 @@ finding is audited before it is stored.
 ### Who is looked at, and when
 
 The store gives the sender the delivered request whose look is due first (`next_duplicate_look`): the
-request is `delivered`, its definition is class C, its mutation was sent at least twice in a way that
-may have reached the vendor (the store counts a send when it records the intent for a mutation, and
-takes it back when the result is `not_sent`; a check does not count, and neither does a send of
-another guarantee class), no duplicate is recorded and no look has finished. The look is due one hour
+request is `delivered`, its definition is class C, its mutation was sent at least twice (the
+store counts a send when it records the intent for a mutation, and takes it back when the result is
+`not_sent`; an automatic retry after any other result counts, a check does not, and neither does a
+send of another guarantee class), no duplicate is recorded and no look has finished. The look is due one hour
 after the delivery (`kDuplicateLookDelay`), or at the time a step set. It is ended without a read
 seven days after the delivery (`kDuplicateLookLimit`). The row is chosen and read under the epoch
 fence, on the database's clock, and nothing is claimed: each write is guarded by its own statement.
 
 The housekeeping worker makes the look. In each pass it expires requests, reclaims expired claims
-and ends overdue checks as before, then claims. Only when the claim loop attempted nothing does it
+and ends overdue checks, then claims. Only when the claim loop attempted nothing does it
 make one duplicate pass; the workers that send never look, and the pass's return value does not count
 looks. So a look never delays a request that is due.
 
@@ -355,14 +355,16 @@ the submitter's permission, the connection, paused, the allow list, the pack dig
 the connection's re-validation, the quota group, the credential or the token, and the render. The
 check request is rendered with **no variables** and the wire key of the look's generation. Then it
 takes the fence and the time check, writes an `attempted` audit row, and sends the check request. If
-the `attempted` row cannot be stored, nothing is read. The quota ticket, the circuit permit and the
-pacing slot are given back on every exit, an exception included. A look does not count in the
+the `attempted` row cannot be stored, nothing is read. On every exit before the
+read, an exception included, the quota ticket, the circuit permit and the pacing slot are given back.
+Once the read starts, its quota unit is spent, its result goes to the breaker and the spacing of the
+connection runs from its end. A look's read counts in the status class and circuit signal metrics. A look does not count in the
 refusal, release or outcome metrics of requests.
 
 | Exit | What the look does |
 |---|---|
 | A hold of "What is checked at send time" (spacing, quota or circuit wait, a paused connection, a token endpoint that is down, an authority that cannot be decided, a credential that is unavailable) | nothing is read; the step is deferred, and the look is tried again after at least 15 minutes (the store waits a quarter of the time since the delivery once that is longer, and never past the seven days) |
-| An exception | the quota ticket and the permit are returned; deferred as a hold |
+| An exception | before the read, the quota ticket and the permit are returned; in the read, the unit stays spent and the breaker counts a failure. Deferred as a hold |
 | A denial of "What is checked at send time" (the submitter refused, the connection or the definition gone, the pack changed, a key that cannot be derived) | an `outbound.request.duplicate_check` row (result `recorded`, detail ` result=not_checked` and ` reason=` the refusal's name), then the look ends as `not_checked` |
 | The look is past its end | the same row with ` reason=timed_out`, then it ends as `not_checked`, with no read |
 | A lost fence, or a failed store call | nothing further is done; the next leader or the next pass repeats the step |
@@ -373,7 +375,7 @@ read is the request's current one, it ends as `clear`; otherwise it goes on to t
 at once. An answer that decided nothing defers the step as above. The final row is audited **before**
 the store step; when the audit row cannot be stored, nothing is stored and the look is repeated.
 After a crash between the audit row and the store step the step is repeated: possibly one more
-audit row and one more read, never a lost finding. A step names its generation, and the store ignores
+read with its `attempted` row, and a second final row, never a lost finding. A step names its generation, and the store ignores
 a step for another generation, so a repeat does no harm.
 
 The store step changes only the look's own columns and, for `duplicate`, sets `duplicate_found`. It
@@ -384,7 +386,8 @@ not extended and the reconciler never rebuilds a row for a look.
 
 - Audit: the action `outbound.request.duplicate_check`. The result is `attempted` before a read,
   `success` when the look ends `clear`, and `recorded` when it ends `duplicate` or `not_checked`. The
-  detail is the base detail of the other rows of the sender plus ` result=<clear|duplicate|not_checked>`
+  detail is the base detail of the other rows of the sender plus ` result=<clear|duplicate|not_checked>` (`none` on the
+  `attempted` row)
   ` generations=<n>` (the generations read) ` rows=<n>` (the rows seen in them) ` reason=<name>` (`none` when clear, `duplicate_found`, `timed_out` or a refusal's name). It never holds a key, a body, a reference or a token.
   `audit_owed` is not used.
 - Metric: `yuzu_server_outbound_duplicate_checks_total{result}`, with `result` one of `clear`,

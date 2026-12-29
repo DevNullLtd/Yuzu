@@ -55,9 +55,9 @@ for each. After such a request is `delivered`, the sender reads once more, an ho
 delivery, for every generation, with the same check request (a `GET` with no variables), each time
 rendered with that generation's wire key. It only reads.
 
-A request is looked at when it is `delivered`, its definition is class C, its mutation was sent at
-least twice in a way that may have reached the vendor (a send the sender gave back as not sent is
-taken back), and no duplicate is recorded. The rows of every generation are added up:
+A request is looked at when it is `delivered`, its definition is class C, its mutation was sent more
+than once, and no duplicate is recorded. A send that ended as not sent does not count. An automatic
+retry after an answer that had no effect does, so such a request is read too, for its one generation. The rows of every generation are added up:
 
 | The look finds | What happens |
 |---|---|

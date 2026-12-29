@@ -27,16 +27,15 @@
 /// and `resolve_send_again` is refused while a check is open. Once a check found more than one row
 /// `resolve_send_again` and `replay_dead` are both refused, whatever state the request is in.
 ///
-/// The duplicate look (migration 7): a class C request is sent again only by an operator
-/// (`send_again`, `replay`), and each send carries a key of its own, so a request sent more than
-/// once may leave more than one record at the vendor. `effect_sends` counts the sends that may have
-/// reached it (a send claim that stored a check delay with its intent, less the ones that ended as
-/// not sent). A `delivered` request with two or more is read once more, an hour after its last
-/// change, once for each generation, by next_duplicate_look and record_duplicate_step. The look's
-/// own columns (`dup_next_at`, `dup_generation`, `dup_rows`, `dup_result`) are the only ones a step
-/// writes: never the state, the reason, the reference, `updated_at` or `audit_owed`, so the
-/// retention windows run from the delivery. A look that finds more than one record sets
-/// `duplicate_found`.
+/// The duplicate look (migration 7): after an unclear send a class C request is sent again only by
+/// an operator (`send_again`, `replay`), and each generation carries a key of its own, so the
+/// vendor may hold more than one record. `effect_sends` counts the send claims that stored a check
+/// delay with their intent, less the ones that ended as not sent; an automatic retry counts too. A
+/// `delivered` request with two or more is read once more, an hour after its last change, once for
+/// each generation, by next_duplicate_look and record_duplicate_step. The look's own columns
+/// (`dup_next_at`, `dup_generation`, `dup_rows`, `dup_result`) are the only ones a step writes:
+/// never the state, the reason, the reference, `updated_at` or `audit_owed`, so the retention
+/// windows run from the delivery. A look that finds more than one record sets `duplicate_found`.
 ///
 /// Writes here: enqueue (a new `pending` request, deduplicated by caller key, under a global queue
 /// cap), expire_due (a `pending` or `retry_wait` request past its expiry becomes `expired`) and,
@@ -365,7 +364,7 @@ public:
     [[nodiscard]] Result<std::size_t> end_overdue_probes(std::size_t limit,
                                                          const LeaderFence& fence);
     /// The delivered request whose duplicate look is due first, or nullopt. Due: `delivered`, a
-    /// class C mutation sent at least twice in a way that may have reached the vendor
+    /// class C mutation sent at least twice (a send that ended as not sent is not counted)
     /// (`effect_sends`), no duplicate recorded, no look finished, and kDuplicateLookDelay past the
     /// delivery (or past the time a step set). A connection in `excluded_connections`, or with a
     /// `sending` request, is left out, except that an `overdue` look is given whatever its

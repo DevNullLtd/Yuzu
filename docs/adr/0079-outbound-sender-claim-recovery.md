@@ -269,9 +269,9 @@ the request is `delivered`, the sender reads once more, for every generation, an
 the vendor lists more than one record in all.
 
 24. **One look, once, an hour after the delivery, for a request sent more than once.** A look is made
-    for a `delivered` class C request whose mutation was sent at least twice in a way that may have
-    reached the vendor (the store counts a send when it records the intent of a mutation, and takes it
-    back when the result is `not_sent`; a check and the sends of other classes do not count), with no
+    for a `delivered` class C request whose mutation was sent at least twice (the store counts a
+    send when it records the intent of a mutation, and takes it back when the result is `not_sent`; an
+    automatic retry after any other result counts, a check and the sends of other classes do not), with no
     duplicate recorded and no look finished. It is due `kDuplicateLookDelay` (one hour) after the
     delivery. A request with one send is not looked at, so that a delivery does not cost a vendor
     read.
@@ -295,8 +295,8 @@ the vendor lists more than one record in all.
     `recorded` for `duplicate` and `not_checked`), and only then the store step, which is one guarded
     statement under the epoch fence. It sets `dup_result`, and `duplicate_found` for a duplicate, and
     never changes the request's state, reason, reference, `updated_at` or `audit_owed`. A crash between
-    the row and the store step repeats the step: at worst one more row and one more read, never a lost
-    finding. `yuzu_server_outbound_duplicate_checks_total{result}` counts the outcomes, and one error log
+    the row and the store step repeats the step: at worst one more read with its `attempted` row,
+    and a second final row, never a lost finding. `yuzu_server_outbound_duplicate_checks_total{result}` counts the outcomes, and one error log
     line names a duplicate by ids.
 
 ### Consequences of the duplicate look
