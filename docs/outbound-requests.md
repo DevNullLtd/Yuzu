@@ -433,7 +433,7 @@ effect. When the settle is stale (leadership was lost) or fails, the answer is k
 result. A late `probe_found_many` also sets `duplicate_found` on the request and changes nothing else on
 it: its state, reason and times stay as the sweep or the reclaim left them, so a request can show
 `probe_timed_out` with `duplicate_found` true, and `send_again` is refused as above. The refusal holds for
-a finding that was recorded. A `send_again` accepted before the late result arrived, and the resend it
+a finding that was recorded. A `send_again` or a `replay` accepted before the late result arrived, and the resend it
 queued, are not withdrawn; if that resend ends `dead`, a `replay` of it is refused `409`
 `duplicate_found` and the vendor can hold two records, so search it first. If the late write itself fails,
 nothing records the finding. A late
@@ -838,7 +838,8 @@ system row marked `reconciled=true`) before the change. The outcome row follows,
 
 - `success` when the change was applied;
 - `denied` when the request is refused because of what it is or what the caller sent: `wrong_state`,
-  `attempt_mismatch`, `in_flight`, `check_open` and `duplicate_found` (for a `send_again` or a replay refused on its second read, below), and, for a replay, `payload_expired`, `effect_unknown`,
+  `attempt_mismatch`, `in_flight`, `check_open` (a `send_again`) and `duplicate_found` (a `send_again` or a replay), each when refused on the
+  second read (below), and, for a replay, `payload_expired`, `effect_unknown`,
   `not_replayable` (with the fixed refusal token) and `preview_stale`, with the reason (a `send_again`
   that carries a preview token can be refused `preview_stale` or `not_replayable` too);
 - `failure` when the store fails, when the sender's owed row could not be written (nothing changed), or

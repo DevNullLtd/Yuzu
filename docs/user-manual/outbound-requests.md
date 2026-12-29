@@ -121,7 +121,7 @@ was given, never its value.
   vendor's records and mark a request in `needs_resolution` `delivered` or `abandon` it. Each check raises the attempt number, so a resolve that names
   an attempt read before a check ran is answered `attempt_mismatch`: read the request again. The steps
   are in the [operator runbook](../outbound-runbook.md#a-request-waits-for-its-check). A late answer that
-  found more than one row also sets `duplicate_found` (a `send_again` accepted before it arrived is not
+  found more than one row also sets `duplicate_found` (a `send_again` or a `replay` accepted before it arrived is not
   withdrawn, and a `replay` of that resend is refused if it ends `dead`); a late single match stays on the attempt, so after
   `probe_timed_out` read the attempts and search the vendor before you send again. No shipped pack uses
   class C today, so the ServiceNow pack's requests wait for you after an unclear send.
@@ -192,7 +192,8 @@ metrics, and the reference is not written to the audit row.
   `OutboundRequest:Write`, because it shows rendered values the read views never show.
 - **What a replay refuses.** A request that is not `dead` (`wrong_state`); one whose variables were removed
   30 days after it ended (`payload_expired`); one whose latest claim's attempt may have reached the vendor
-  (`effect_unknown`; earlier attempts are not checked); one that fails a check the preview runs, for example because its connection was removed or
+  (`effect_unknown`; earlier attempts are not checked); one for which a check found more than one row
+  (`duplicate_found`); one that fails a check the preview runs, for example because its connection was removed or
   its pack changed (`not_replayable`, naming the cause); a full queue (`queue_full`).
 - A replay sends the stored variables: it cannot correct them. To send different values, submit a new
   request with a new caller key (cancel a keyed `dead` request first, because a new request on its key

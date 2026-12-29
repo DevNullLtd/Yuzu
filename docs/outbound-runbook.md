@@ -33,7 +33,7 @@ earlier generation: if an operator sent the request again before, read the earli
 | `retry_wait` | not sent or not delivered; the sender will try again | `cancel` if it should not be tried again. Otherwise wait, and fix the cause (a paused connection, a refused credential, a token endpoint that is down or refuses the client, a vendor that keeps failing: see "When a connection's breaker is open"). A vendor throttle or a quota group hold needs no fix: see "When the vendor throttles". A `pending` or `retry_wait` request behind an open breaker keeps its state until the breaker closes |
 | `needs_resolution` | the outcome is unknown: the request may or may not have reached the vendor | decide, then `resolve` (below). The one thing that moves it on without you is the sender's check of a class C request, which marks it `delivered` when it finds one row; every other request in this state waits for you. If it has an ordering key, the later requests of the key wait until it is resolved. A request that shows a `check` object (class C) is waiting for the sender's check: see [a request waits for its check](#a-request-waits-for-its-check). `send_again` is refused for it until the check ends |
 | `delivered` | finished: sent, or marked delivered by an operator | none |
-| `dead` | finished: refused by the vendor or ended by a send-time check | `preview`, then `replay` it to send it again as the same request ([A `dead` request is to be sent again](#a-dead-request-is-to-be-sent-again)), or leave it. Or submit a new request with a new caller key. A `dead` request that has an ordering key still holds its key: `replay` it (it is then sent in its place and holds the key until it ends), or `cancel` it to release the key and let the later requests be sent ([A key is blocked](#a-key-is-blocked)) |
+| `dead` | finished: refused by the vendor or ended by a send-time check | `preview`, then `replay` it to send it again as the same request ([A `dead` request is to be sent again](#a-dead-request-is-to-be-sent-again)), or leave it. A `replay` is refused `409` `duplicate_found` when a check found more than one row for the request ([a request waits for its check](#a-request-waits-for-its-check)). Or submit a new request with a new caller key. A `dead` request that has an ordering key still holds its key: `replay` it (it is then sent in its place and holds the key until it ends), or `cancel` it to release the key and let the later requests be sent ([A key is blocked](#a-key-is-blocked)) |
 | `expired` | finished undelivered: it ran out of life before it was delivered | none. Submit again with a new caller key |
 | `cancelled` | finished: an operator cancelled it while it was queued and not being sent, or released it from `dead` with an ordering key | none |
 | `abandoned` | finished: an operator decided it was not delivered and should not be sent again | none |
@@ -271,7 +271,7 @@ operator, runs from the end of its check, or from its deadline while the sweep h
 If leadership was lost or the write failed, the answer is kept on the attempt as a late result. A late
 `probe_found_many` also sets `duplicate_found` on the request (nothing else on it changes), so
 `send_again` is refused even when the request shows `probe_timed_out`. That refusal holds for a
-finding that was recorded: a `send_again` accepted before the late result arrived, and the resend it queued,
+finding that was recorded: a `send_again` or a `replay` accepted before the late result arrived, and the resend it queued,
 are not withdrawn. If that resend ends `dead`, a `replay` of it is refused `409` `duplicate_found` too, so
 search the vendor for the extra record. If the late write itself fails nothing records the finding. A late single match
 stays on the attempt and does not mark the request `delivered`: after `probe_timed_out`, read the attempts
@@ -334,11 +334,11 @@ only after every earlier request of the same connection, submitter and key has e
    | `pending`, `retry_wait` | it is not being sent now: it is waiting its turn, or out a backoff, a hold or an open breaker (a `retry_wait` request has been tried before) | nothing to do: it is sent first (see the other sections for what holds a connection; a `retry_wait` request with `audit_pending` set waits for its audit row, see [An owed audit row is holding retries](#an-owed-audit-row-is-holding-retries)), or `cancel` it if it should not be sent |
    | `sending` | being sent now | nothing: wait for the attempt to finish |
    | `needs_resolution` | the outcome is unknown | decide and `resolve` it (`delivered` or `abandon` releases the key; `send_again` keeps its place and is sent before the requests behind it) |
-   | `dead` | it was refused or ended by a check, and the order cannot skip it | `cancel` it (below), or `replay` it to send it again in its place: the key stays held until the replayed request ends |
+   | `dead` | it was refused or ended by a check, and the order cannot skip it | `cancel` it (below), or `replay` it to send it again in its place (refused `409` `duplicate_found` when a check found more than one row for it): the key stays held until the replayed request ends |
 
 3. To find keyed `dead` requests that may be blocking, list `GET /api/v1/outbound/requests?state=dead`
    and read each one: only the single get shows `has_ordering_key`, and `accepted_actions` is `["cancel", "replay"]` for
-   a keyed `dead` request (and `["replay"]` for an unkeyed one). A request that is waiting past its due
+   a keyed `dead` request (and `["replay"]` for an unkeyed one); when a check found more than one row for it, `replay` is not listed. A request that is waiting past its due
    time with nothing else wrong is usually this. A blocked request is still due, so it counts in
    `yuzu_server_outbound_oldest_due_age_seconds`, and `YuzuOutboundSenderStalled` can fire when nothing else
    is being claimed. No metric or alert names a blocked key in this release.
@@ -466,7 +466,7 @@ the requests behind it are sent without it. Resume the connection first, then re
 | Answer | What to do |
 |---|---|
 | `effect_unknown` | the attempt of the latest claim may have reached the vendor. Do not replay: look at the vendor, then submit a new request if it is needed (cancel a keyed `dead` request first) |
-| `duplicate_found` | a check found more than one row for the request, and a `send_again` was accepted before the finding arrived. Do not replay: look at the vendor, close the extra records, then submit a new request if it is needed (cancel a keyed `dead` request first). The request lists no `replay` among its `accepted_actions` |
+| `duplicate_found` | a check found more than one row for the request, and a `send_again` was accepted before the finding arrived. Do not replay: look at the vendor, close the extra records, then submit a new request with a new caller key if it is needed (cancel a keyed `dead` request first). The request lists no `replay` among its `accepted_actions` |
 | `preview_stale` | the request or its connection's revision changed since the preview. Preview again and use the new token. A pack that changed is `not_replayable` (`pack_changed`), not this answer |
 | `attempt_mismatch` | the request moved on. Read it again |
 | `queue_full` | a queue cap would be passed. Retry after the wait given, or free capacity ([The queue is filling](#the-queue-is-filling)). For a keyed `dead` request whose followers fill the cap, waiting does not help: cancel one of the waiting requests |

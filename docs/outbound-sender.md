@@ -224,7 +224,7 @@ result, and the request is left as it is (reclaimed or swept, usually `probe_tim
 `probe_found_many` also sets `duplicate_found` on the request, in the same transaction and only when the
 attempt took the late result, and changes nothing else on it: no state, reason, time or audit flag.
 `send_again` and `replay` are then refused, as for a finding that settled. The refusal holds for a
-recorded finding: a `send_again` accepted before the late result arrived, and the resend it queued, are
+recorded finding: a `send_again` or a `replay` accepted before the late result arrived, and the resend it queued, are
 not withdrawn (the sender sends it as any queued request; if it ends `dead`, a `replay` of it is refused
 `duplicate_found`), and if the late write itself fails, nothing records the finding. A late single match stays on
 the attempt only: it does not mark the request `delivered`, so an operator who finds `probe_timed_out`
@@ -618,7 +618,9 @@ A request never goes back to `pending`, and a claim is never extended. A check's
 to `retry_wait`. If a settle arrives after
 the claim was lost, or the sender knows it is no longer the leader, or the settle statement fails,
 the sender stores the result on the `attempt` row as a late result (insert-only). A late finding of more
-than one row also sets `duplicate_found` on the request and changes nothing else on it. The request is left to expire and is reclaimed as ambiguous. A stale or leaderless settle is
+than one row also sets `duplicate_found` on the request and changes nothing else on it. The request is
+left to expire and be reclaimed: a send whose intent was written as `claim_lost_after_intent`, a check as
+`probe_lost` (or with its reason kept, when the check had no intent). A stale or leaderless settle is
 counted in `stale_settlements_total`; a settle that failed with a store error is not.
 
 ## Audit

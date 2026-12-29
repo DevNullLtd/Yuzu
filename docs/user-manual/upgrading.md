@@ -551,7 +551,7 @@ runbook](../outbound-runbook.md#a-request-waits-for-its-check). What this build 
 - **Rollback:** the schema change is one-way: migration 6 has no down-migration, and a build without it is
   not supported on a version 6 database (see "Deployment contract (hard cutover)" in the Forensics section
   of this page). Before such a build runs on a database, no row may have `claim_is_probe`, `probe_delay_s`
-  or `probe_deadline` set; otherwise expired claims are not recovered. To get there, let every open check end
+  or `probe_deadline` set. To get there, let every open check end
   (resolve it as `delivered` or `abandon`, or wait for its deadline) and let every claim finish. A mixed fleet
   is not supported either.
 - **Metrics and alerts:** this build exports `yuzu_server_outbound_probes_total{finding}`, the gauge

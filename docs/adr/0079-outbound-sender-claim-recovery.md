@@ -30,7 +30,7 @@ may already have started to be sent again.
 3. **A stale settle changes no state.** It stores the result on the `attempt` row as a late result,
    insert-only, and counts. A sender that knows it has lost leadership takes the same path: the
    settle cannot run, so the late result is recorded and counted, and the request is left to expire
-   as ambiguous. One mark is the exception (Decision 19 to 23): a late `probe_found_many` also sets
+   and be reclaimed. One mark is the exception (Decision 19 to 23): a late `probe_found_many` also sets
    `duplicate_found` on the request, in the same transaction, only when the attempt took the late
    result, and changes nothing else on the request.
 4. **Send-time checks are repeated on the claimed row**, on one snapshot of the connection. A pause
