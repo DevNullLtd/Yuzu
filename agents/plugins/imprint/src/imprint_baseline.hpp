@@ -531,6 +531,10 @@ inline constexpr std::chrono::hours kNotifyPersistInterval{1};
 /// Lost change records start a pass of a volume at most this often.
 inline constexpr std::chrono::hours kNotifyGapPassInterval{1};
 
+/// How far a change listing counts each directory it has partway, by the walker's path of it: the names up to and
+/// including the one held, every name with none held, no name with an empty one.
+using CountedThrough = std::map<std::string, std::optional<std::string>>;
+
 /// One directory the batch in hand still has to list.
 struct NotifyListing {
     NotifyScope scope;
@@ -540,6 +544,7 @@ struct NotifyListing {
     yuzu::shared::file_search::GapCause child_cause{}; ///< why `child` could not be listed
     bool child_seen{false};
     std::optional<std::size_t> gone_from{}; ///< where this listing's held names begin in NotifyState::gone
+    CountedThrough counts_to{};             ///< set by the page that replaces a directory's counts
 };
 
 /// A volume's change notifications between steps, in memory only: after a restart the stored position is read again
@@ -614,10 +619,13 @@ enum class SliceOutcome {
 /// Walks one slice of `unit`, from the position the store holds, and stores its entries, coverage rows
 /// and next position in ONE transaction after the filesystem work is done (the scope guard is released
 /// first, so no store write runs at throttled priority). `whole` is the sync's answer that the operator's list holds
-/// the unit whole: it is never opened, listed or stamped, and its pass ends over an empty walk.
+/// the unit whole: it is never opened, listed or stamped, and its pass ends over an empty walk. `notify` is the
+/// volume's change notifications: a stored slice takes the counts of the directories it listed from their start over
+/// from the change listings partway through them.
 [[nodiscard]] SliceOutcome enumerate_slice(const StepCtx& ctx, int64_t volume_id, const ImprintUnit& unit,
                                            const ExclusionPolicy& policy,
-                                           yuzu::shared::file_search::SliceGovernor& governor, bool whole);
+                                           yuzu::shared::file_search::SliceGovernor& governor, bool whole,
+                                           NotifyState& notify);
 
 // ---- keeping the volumes ----
 

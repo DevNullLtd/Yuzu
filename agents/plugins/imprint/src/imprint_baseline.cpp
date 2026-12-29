@@ -54,6 +54,7 @@ struct WalkFrom {
     bool building; ///< each stamp also reads the file's tag
     const fsr::Position* walking{nullptr}; ///< a walk in hand beside this listing, at this position
     bool alone{false}; ///< the directory is listed alone: what is below it is not asked for, and no gap says so
+    CountedThrough* counts_to{nullptr}; ///< a change listing: how far it counts each directory; null counts all
 };
 
 /// What one walk collected: what a caller stores in one transaction, and how the walk ended.
@@ -96,6 +97,11 @@ void note_counts(WalkedRows& rows) {
             rows.notes.add(dir, CoverageKind::excluded, std::string{kReasonPlaceholder}, count);
 }
 
+bool at_or_under(const std::string& path, const std::string& scope) {
+    return path == scope || (path.size() > scope.size() && path.starts_with(scope) &&
+                             (scope.ends_with('/') || path[scope.size()] == '/'));
+}
+
 /// The name through which a walk at `at` has counted the directory `rel` below its root; nullopt when the walk is not
 /// inside it. A listing beside that walk counts no name after it: the walk counts those.
 std::optional<std::string_view> counted_through(const fsr::Position& at, std::string_view rel) {
@@ -107,6 +113,15 @@ std::optional<std::string_view> counted_through(const fsr::Position& at, std::st
         from = cut + 1;
     }
     return level < at.dirs.size() ? std::string_view{at.dirs[level].name} : std::string_view{at.after};
+}
+
+/// The walk stored its own counts of each of `scopes` from the start of the directory: a change listing partway
+/// through one at or under it counts no more of it.
+void walk_counts_on(NotifyState& state, std::span<const std::string> scopes) {
+    for (NotifyListing& listing : state.pending)
+        for (auto& [dir, to] : listing.counts_to)
+            if (std::ranges::any_of(scopes, [&](const std::string& scope) { return at_or_under(dir, scope); }))
+                to = std::string{};
 }
 
 /// A listing's row for what it could not enter. A cloud directory's row is a count, so it is replaced, not added to.
@@ -129,9 +144,19 @@ void walk_rows(const StepCtx& ctx, int64_t volume_id, const ImprintUnit& unit, c
                   }),
         governor, ctx.boundary.now, time_listings);
     if (ops.list_page)
-        ops.list_page = [page = std::move(ops.list_page), &from, &out](const std::string& dir,
-                                                                      const fsw::ListFloor& floor, std::size_t cap,
-                                                                      const std::function<bool()>& stop) {
+        ops.list_page = [page = std::move(ops.list_page), &from, &out, &unit](const std::string& dir,
+                                                                             const fsw::ListFloor& floor,
+                                                                             std::size_t cap,
+                                                                             const std::function<bool()>& stop) {
+            // A first page replaces the directory's counts, so how far this listing counts them is fixed here, by
+            // where the walk stands now: a walk that moves on while the listing is cut counts the rest itself.
+            if (from.counts_to && floor.name.empty()) {
+                std::optional<std::string> to;
+                if (from.walking)
+                    if (const auto through = counted_through(*from.walking, relative_dir(dir, unit.walk_root)))
+                        to.emplace(*through);
+                from.counts_to->insert_or_assign(dir, std::move(to));
+            }
             fsw::ListResult listing = page(dir, floor, cap, stop);
             if (dir == from.root && !listing.error)
                 out.root_dev = listing.dev;
@@ -159,12 +184,11 @@ void walk_rows(const StepCtx& ctx, int64_t volume_id, const ImprintUnit& unit, c
         const StampAnswer answer = fs.stamp(dir, e);
         const std::string rel = relative_dir(dir, unit.mount_path);
         EnumeratedFile file{rel, e.name, {}, {}};
-        // ponytail: a directory listed across slices while the walk moves through it can count a name twice, never
-        // fewer; a boundary kept with the listing would close that.
         const auto counted = [&] {
-            const auto through = from.walking ? counted_through(*from.walking, relative_dir(dir, unit.walk_root))
-                                              : std::nullopt;
-            return !through || e.name <= *through;
+            if (!from.counts_to)
+                return true;
+            const auto to = from.counts_to->find(dir);
+            return to == from.counts_to->end() || !to->second || e.name <= *to->second;
         };
         if (answer.kind == StampAnswer::Kind::stamped && answer.stamp.id != 0) {
             file.file = file_info_of(volume_id, answer.stamp);
@@ -189,10 +213,6 @@ void walk_rows(const StepCtx& ctx, int64_t volume_id, const ImprintUnit& unit, c
     // name; a directory that begins again drops what the slice collected at or under it. One past a batch
     // ends the slice: that batch is removed and the same range is listed again.
     fsw::OrderedPageHooks page_hooks;
-    const auto at_or_under = [](const std::string& path, const std::string& scope) {
-        return path == scope || (path.size() > scope.size() && path.starts_with(scope) &&
-                                 (scope.ends_with('/') || path[scope.size()] == '/'));
-    };
     page_hooks.before = [&](const std::string& dir, bool begins_again) {
         if (!begins_again)
             return;
@@ -207,6 +227,8 @@ void walk_rows(const StepCtx& ctx, int64_t volume_id, const ImprintUnit& unit, c
     page_hooks.after = [&](const fsw::OrderedPage& page) {
         if (page.floor.name.empty())
             out.listed.push_back(page.dir);
+        if (from.counts_to && page.whole && page.last) // done with this directory
+            from.counts_to->erase(page.dir);
         if (over_batch(out) || out.removals_unread)
             return;
         NameRange range{page.floor.name, page.floor.inclusive, std::nullopt};
@@ -279,7 +301,8 @@ std::string capture_position(const StepCtx& ctx, const ImprintUnit& unit, int64_
 } // namespace
 
 SliceOutcome enumerate_slice(const StepCtx& ctx, int64_t volume_id, const ImprintUnit& unit,
-                             const ExclusionPolicy& policy, fsr::SliceGovernor& governor, bool whole) {
+                             const ExclusionPolicy& policy, fsr::SliceGovernor& governor, bool whole,
+                             NotifyState& notify) {
     if (ctx.stop())
         return SliceOutcome::more;
     const auto stored = ctx.db.progress(volume_id);
@@ -441,6 +464,8 @@ SliceOutcome enumerate_slice(const StepCtx& ctx, int64_t volume_id, const Imprin
     }
     switch (*result) {
     case EnumerationStore::stored:
+        walk_counts_on(notify, rows.recount);
+        walk_counts_on(notify, rows.listed);
         return outcome;
     case EnumerationStore::stale:
         return SliceOutcome::stale;
@@ -1358,9 +1383,10 @@ Drained list_pending(const StepCtx& ctx, const SyncedUnit& volume, const Baselin
     if (held.phase == BaselinePhase::enumerating && !held.walk_cursor.empty())
         if (auto decoded = fsr::decode_cursor(held.walk_cursor, fsr::QueryHash{}))
             walking = std::move(*decoded);
+    CountedThrough counts_to = listing.counts_to; // kept only once this call's counts are stored
     walk_rows(ctx, volume.volume_id, unit, policy, governor,
               {root, listing.resume, subtree ? fsr::kMaxPositionDepth - depth : 0, building,
-               walking ? &walking->position : nullptr, !subtree},
+               walking ? &walking->position : nullptr, !subtree, &counts_to},
               rows);
     if (rows.refused || rows.removals_unread)
         return Drained::store_error;
@@ -1410,6 +1436,7 @@ Drained list_pending(const StepCtx& ctx, const SyncedUnit& volume, const Baselin
     const Drained stored = store_batch(ctx, volume.volume_id, rows, gone, held, write, state);
     if (stored != Drained::idle)
         return stored;
+    listing.counts_to = std::move(counts_to);
     if (hold)
         state.gone.insert(state.gone.end(), own.begin(), own.end());
     else if (last)
@@ -1520,7 +1547,8 @@ TickOutcome walk_or_digest(const StepCtx& ctx, StepState& state, fsr::LoadTracke
         if (ctx.stop())
             return TickOutcome::more;
         fsr::SliceGovernor governor(limits, {ctx.boundary.now, ctx.boundary.nap}, &load);
-        switch (enumerate_slice(ctx, unit->volume_id, *unit->unit, policy, governor, unit->whole)) {
+        switch (enumerate_slice(ctx, unit->volume_id, *unit->unit, policy, governor, unit->whole,
+                                state.notify[unit->unit->volume_key])) {
         case SliceOutcome::more:
         case SliceOutcome::removing:
         case SliceOutcome::finished:

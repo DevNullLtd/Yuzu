@@ -568,7 +568,7 @@ struct Rig {
     StepCtx ctx() const { return StepCtx{*db, boundary, fence, now, stop}; }
     SliceOutcome slice() {
         auto gov = governor();
-        return enumerate_slice(ctx(), volume_id, unit, policy, gov, false);
+        return enumerate_slice(ctx(), volume_id, unit, policy, gov, false, step_state.notify[unit.volume_key]);
     }
     SyncResult sync() { return sync_volumes(ctx(), plan, excluded, fold_for(Os::linux_os)); }
     std::string volume_state(const std::string& key) {
@@ -1164,7 +1164,8 @@ TEST_CASE("imprint baseline: a walk that cannot move is ended with a gap row aft
     for (int attempt = 1; attempt <= 3; ++attempt) {
         auto gov = r.governor();
         r.tree.clock += 10ms; // the slice's whole time is gone before the first listing
-        const SliceOutcome out = enumerate_slice(r.ctx(), r.volume_id, r.unit, r.policy, gov, false);
+        const SliceOutcome out = enumerate_slice(r.ctx(), r.volume_id, r.unit, r.policy, gov, false,
+                                                 r.step_state.notify[r.unit.volume_key]);
         INFO(attempt);
         CHECK(out == (attempt < 3 ? SliceOutcome::more : SliceOutcome::stalled));
         CHECK(r.progress().idle_slices == attempt); // slices that moved nothing, apart from deadline stalls
@@ -1188,7 +1189,8 @@ TEST_CASE("imprint baseline: two deadline stalls and one idle slice do not end t
     r.limits.slice = 1ms;
     auto gov = r.governor();
     r.tree.clock += 10ms;
-    CHECK(enumerate_slice(r.ctx(), r.volume_id, r.unit, r.policy, gov, false) == SliceOutcome::more);
+    CHECK(enumerate_slice(r.ctx(), r.volume_id, r.unit, r.policy, gov, false,
+                          r.step_state.notify[r.unit.volume_key]) == SliceOutcome::more);
     CHECK(r.progress().stalls == 2);
     CHECK(r.progress().idle_slices == 1);
     CHECK(r.progress().phase == BaselinePhase::enumerating);
@@ -4700,6 +4702,59 @@ TEST_CASE("imprint baseline: a change in the directory the walk is inside counts
     REQUIRE(r.progress().phase == BaselinePhase::enumerated);
     CHECK(position_of(r, r.unit.volume_key) == "p1");
     CHECK(counted(r, "entry_unreadable", "/r/d") == "2");
+}
+
+TEST_CASE("imprint baseline: a change listing cut while the walk moves in the same directory counts each name once",
+          "[imprint][baseline][notify]") {
+    Rig r;
+    r.listing_ids["/r"] = 77;
+    for (std::uint64_t i = 0; i < 2 * kSliceEntries + 200; ++i)
+        r.add_file("/r/f" + std::to_string(1000 + i), 100 + i);
+    for (const char* bad : {"/r/f1100_bad", "/r/f1500_bad", "/r/f1900_bad"}) // no stamp: entry_unreadable
+        r.tree.add_file(bad, "");
+    Journal journal{r};
+    REQUIRE(r.db->begin_pass(r.fence, r.volume_id, "", r.now, "p0").value() == FencedWrite::stored);
+    (void)r.step(); // the walk stops inside the directory, past the first
+    REQUIRE(counted(r, "entry_unreadable", "/r") == "1");
+    journal.queue({{"", false}}, "p1");
+    for (int i = 0; i < 20 && r.progress().phase != BaselinePhase::enumerated; ++i) {
+        cut_after(r, kSliceEntries); // the listing's slice; the walk's has its own
+        (void)r.step();
+    }
+    r.on_stamp = {};
+    for (int i = 0; i < 20 && position_of(r, r.unit.volume_key) != "p1"; ++i)
+        (void)r.step();
+    CHECK(position_of(r, r.unit.volume_key) == "p1");
+    CHECK(counted(r, "entry_unreadable", "/r") == "3");
+}
+
+TEST_CASE("imprint baseline: a directory the walk reaches after a change listing began is counted once",
+          "[imprint][baseline][notify]") {
+    Rig r;
+    r.listing_ids["/r"] = 77;
+    for (std::uint64_t i = 0; i < kSliceEntries; ++i)
+        r.add_file("/r/top/a/f" + std::to_string(1000 + i), 100 + i);
+    for (std::uint64_t i = 0; i < 2 * kSliceEntries + 200; ++i)
+        r.add_file("/r/top/d/f" + std::to_string(1000 + i), 1000 + i);
+    for (const char* bad : {"/r/top/d/f1100_bad", "/r/top/d/f1500_bad", "/r/top/d/f1900_bad"})
+        r.tree.add_file(bad, "");
+    Journal journal{r};
+    REQUIRE(r.db->begin_pass(r.fence, r.volume_id, "", r.now, "p0").value() == FencedWrite::stored);
+    (void)r.step(); // the walk stops after top/a
+    REQUIRE(counted(r, "entry_unreadable", "/r/top/d") == "none");
+    // The directory alone: its listing begins, then the walk enters it. The subtree: the listing is still in top/a when
+    // the walk enters d, and reaches d a step later.
+    const bool subtree = GENERATE(false, true);
+    journal.queue({{subtree ? "top" : "top/d", subtree}}, "p1");
+    for (int i = 0; i < 20 && r.progress().phase != BaselinePhase::enumerated; ++i) {
+        cut_after(r, kSliceEntries);
+        (void)r.step();
+    }
+    r.on_stamp = {};
+    for (int i = 0; i < 20 && position_of(r, r.unit.volume_key) != "p1"; ++i)
+        (void)r.step();
+    CHECK(position_of(r, r.unit.volume_key) == "p1");
+    CHECK(counted(r, "entry_unreadable", "/r/top/d") == "3");
 }
 
 TEST_CASE("imprint baseline: a directory the journal names is listed again and the position moves past it",
