@@ -9851,7 +9851,7 @@ Inventory data is structured per-plugin telemetry collected from agents and stor
 
 On a stock deployment the generic store is empty (see [Installed-software inventory](inventory.md#generic-inventory-blobs-and-why-the-store-is-usually-empty)), so `data` is an empty list there; that is normal and is not a fault.
 
-The generic store never returns the typed daily-sync sources (`installed_software`, `app_perf`, `device_ci`, `software_licensing`, `app_usage`, `protection` and the reserved `certificate_inventory`; ADR-0070 D12). They are absent from the table list and from query results, and a `GET` of one for an agent is **404**, as for any source the agent has not reported. Each has its own typed route and gate, for example the software inventory and app-usage routes; `certificate_inventory` is reserved, and its route arrives with its store.
+The generic store never returns the typed daily-sync sources (`installed_software`, `app_perf`, `device_ci`, `software_licensing`, `app_usage`, `protection`, `os_support` and the reserved `certificate_inventory`; ADR-0070 D12). They are absent from the table list and from query results, and a `GET` of one for an agent is **404**, as for any source the agent has not reported. Each has its own typed route and gate, for example the software inventory and app-usage routes; no route reads the `os_support` facts in this build; `certificate_inventory` is reserved, and its route arrives with its store.
 
 #### `GET /api/v1/inventory/tables`
 
