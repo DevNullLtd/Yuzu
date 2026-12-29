@@ -82,6 +82,11 @@ SEND_AGAIN_TAIL = (
 ABANDON_TAIL = (
     "AND NOT audit_owed AND state = 'needs_resolution' AND attempt_no = $2::integer \"")
 
+# The supervised tier's one rule in mcp_policy.hpp: a ticket for every pair that is not a Read and not
+# exempt. The pair mutants make one pair exempt.
+SUPERVISED_RULE = ("        if (operation == \"Read\") return false;\n"
+                   "        return !approval_exempt_pair(securable_type, operation);")
+
 # name, file, [(old, new)]
 MUTANTS = [
     ("01-cancel-allowed-on-sending", STORE, [
@@ -142,7 +147,10 @@ MUTANTS = [
         ('    {"POST",   R"(/api/v1/outbound/requests/([0-9A-Za-z-]{1,64})/resolve)",      '
          'StepUpClass::kRequired, step_up_detail::kNoReason, "POST /api/v1/outbound/requests/{id}/resolve"},\n', "")]),
     ("22-supervised-write-pair-removed", "mcp_policy.hpp", [
-        ('        if (securable_type == "OutboundRequest" && operation == "Write") return true;\n', "")]),
+        (SUPERVISED_RULE,
+         '        if (operation == "Read") return false;\n'
+         '        if (securable_type == "OutboundRequest" && operation == "Write") return false;\n'
+         '        return !approval_exempt_pair(securable_type, operation);')]),
     ("23-operator-tier-allowed-write", "mcp_policy.hpp", [
         ('    if (mcp_tier == "operator") {\n        if (operation == "Read") return true;\n',
          '    if (mcp_tier == "operator") {\n        if (operation == "Read") return true;\n'
