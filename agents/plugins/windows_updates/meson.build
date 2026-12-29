@@ -1,4 +1,4 @@
-windows_updates_deps = [yuzu_sdk_dep, yuzu_agent_core_dep, spdlog_dep]
+windows_updates_deps = [yuzu_sdk_dep, yuzu_agent_core_dep, spdlog_dep, nlohmann_dep]
 if host_machine.system() == 'windows'
   # Header-only wmi_bounded.hpp (bounded WMI query) + the WUA COM search API
   # used directly from windows_updates_plugin.cpp -- wuapi.h needs no import

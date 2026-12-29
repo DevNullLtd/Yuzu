@@ -28,6 +28,7 @@
 ///     in `guards` or the operation is `Invalid` with `unknown_rule_ids` set.
 
 #include "guardian_baseline_ops_types.hpp"
+#include "guardian_types.hpp" // GuaranteedStateRuleRow
 
 #include <nlohmann/json_fwd.hpp>
 
@@ -64,6 +65,12 @@ struct BaselineOpsDeps {
     /// The dashboard leaves it false: its form carries the token itself when it has one. Ignored
     /// by a create.
     bool members_need_precondition{false};
+    /// Told, once per `deploy_baseline` or `delete_baseline` call, the one result that attempt is
+    /// counted under (`classify_baseline_lifecycle_result`). The caller binds the surface it serves
+    /// into the closure; empty means no counting. It runs after the call has its answer and never
+    /// changes it: an exception it throws is swallowed. A create, an update and the read-only
+    /// probes never call it.
+    std::function<void(BaselineLifecycleAction, BaselineLifecycleResult)> lifecycle_result_fn;
 };
 
 /// Create a draft Baseline. The name is required; it is trimmed and checked by
@@ -90,14 +97,54 @@ BaselineOpResult create_baseline(const BaselineOpsDeps& deps, const BaselineWrit
 BaselineOpResult update_baseline(const BaselineOpsDeps& deps, const std::string& baseline_id,
                                  const BaselineWriteInput& input);
 
+/// True when an agent can arm the member this Guard row represents: the full-sync push would send
+/// it (`push_row_is_deliverable`: enabled, a valid rule id, a spec within the depth cap) and it
+/// carries a structured spec with a recognised spark and assertion that fit together
+/// (`push_row_has_armable_spec`). The ONE test behind `BaselineDeployProbe::effective_rules` and the
+/// dashboard's wording of its deploy confirmation.
+[[nodiscard]] bool baseline_member_is_armable(const GuaranteedStateRuleRow& row);
+
+/// The reads of a deploy, no write: the Baseline, its members (degrade-distinguishable) and the Guard
+/// rows those members resolve against. A refusal carries `StoreUnavailable`, `ReadDegraded`,
+/// `NotFound` or `MemberReadDegraded` exactly as `deploy_baseline` would. With members to resolve
+/// and no open Guard store the status is `StoreUnavailable` ("Guard store unavailable."); with no
+/// member nothing is read from it.
+std::expected<BaselineDeployProbe, BaselineOpResult>
+probe_baseline_deploy(const BaselineOpsDeps& deps, const std::string& baseline_id);
+
+/// Every refusal `deploy_baseline` or `delete_baseline` gives BEFORE its hooks and its first write
+/// (the reads, the version token, the digest and observe-only checks, and the empty-rule-set
+/// interlock), run without writing anything. Returns the figures when the action would pass them
+/// and the refusal otherwise. A twin's approval gate calls it to refuse before it mints or spends
+/// a ticket, and the two operations run the same checks, so the answers cannot differ. A pass here
+/// is no promise the write succeeds: the operation repeats every check against fresh reads.
+std::expected<BaselineLifecyclePrecheck, BaselineOpResult>
+precheck_baseline_lifecycle(const BaselineOpsDeps& deps, BaselineLifecycleAction action,
+                            const std::string& baseline_id, const BaselineLifecycleInput& input);
+
 /// Deploy a Baseline fleet-wide: snapshot the live members as the enforced set, mark it
 /// deployed, bump the policy generation and run a full-sync push. The push result is in
-/// `push_result`; a deploy whose push did not run or failed is still `Ok`.
-BaselineOpResult deploy_baseline(const BaselineOpsDeps& deps, const std::string& baseline_id);
+/// `push_result`; a deploy whose push did not run or failed is still `Ok`. Every caller is held to
+/// the same interlock: a Baseline with no enabled member an agent can arm (`effective_rules` 0, an
+/// empty member set included) is `EmptyRuleSetNotAcknowledged` unless
+/// `input.acknowledge_empty_rule_set`. The checks run in this order, all before the hooks and the
+/// first write: the reads, the version token (`PreconditionFailed`), the digest
+/// (`MemberSetChanged`) and observe-only (`ApprovalNowRequired`) conditions, then the interlock.
+/// The write always carries the version compare inside its own statement: the caller's
+/// `input.expected_updated_at` when it sent one, otherwise the `updated_at` of the row the operation
+/// read, so a Baseline that changed after that read is `PreconditionFailed` (a removed row is a
+/// `StoreFailure` starting `kBaselineRowGonePrefix`). The result carries the `updated_at` the write
+/// produced.
+BaselineOpResult deploy_baseline(const BaselineOpsDeps& deps, const std::string& baseline_id,
+                                 const BaselineLifecycleInput& input = {});
 
 /// Delete a Baseline. When it was deployed, also bump the policy generation and run a full-sync
-/// push (`was_deployed`, `push_result`).
-BaselineOpResult delete_baseline(const BaselineOpsDeps& deps, const std::string& baseline_id);
+/// push (`was_deployed`, `push_result`). A DEPLOYED Baseline is `EmptyRuleSetNotAcknowledged`
+/// unless `input.acknowledge_empty_rule_set` (Guards only this Baseline delivers stop being
+/// enforced once the fleet converges); a draft needs no acknowledgement. `expected_updated_at`
+/// behaves as for a deploy; the digest and observe-only fields are ignored.
+BaselineOpResult delete_baseline(const BaselineOpsDeps& deps, const std::string& baseline_id,
+                                 const BaselineLifecycleInput& input = {});
 
 /// Read one Baseline back as a `BaselineView` (the row, then its members with the degrade-
 /// distinguishable member read). The inner optional is empty when no such Baseline exists; the
@@ -157,8 +204,9 @@ enum class BaselineSurface { Rest, Mcp };
 /// Conflict, PreconditionFailed and PreconditionRequired refuse the request (REST 400, 404, 409,
 /// 412, 428; MCP -32602). StoreFault (REST 503), ActorUnavailable (the dashboard's session gone:
 /// the twins always have an actor) and OutcomeUnconfirmed (REST 503) are faults (MCP -32603). Only
-/// a failure with `retryable` set carries retry advice (`retry_after_ms`): a StoreFault, where
-/// repeating the request as sent can succeed. OutcomeUnconfirmed carries none: the caller reads the
+/// a failure with `retryable` set carries retry advice (`retry_after_ms`): a StoreFault where
+/// nothing was written, so repeating the request as sent can succeed. A deploy's or delete's
+/// StoreFault for a refused write, and OutcomeUnconfirmed, carry none: the caller reads the
 /// Baseline first.
 enum class BaselineFailureKind {
     InvalidInput,
@@ -226,5 +274,64 @@ std::string baseline_success_detail(BaselineWriteMode mode, const BaselineOpResu
 std::optional<BaselineFailure> baseline_failure(BaselineSurface surface, BaselineWriteMode mode,
                                                 const std::string& request_target,
                                                 const BaselineOpResult& result);
+
+/// What the `attempted` audit row of a deploy or a delete says was asked for, as fixed tokens with
+/// no caller text: `if_match=<n>` when a version token was sent and `ack_empty_rule_set=true` when
+/// the acknowledgement was sent, space separated, each only when present (empty when neither was).
+/// It never carries the Baseline's name: the closing row does.
+std::string baseline_lifecycle_request_summary(const BaselineLifecycleInput& input);
+
+/// The `result` and `detail` of a deploy's or a delete's closing audit row once the operation
+/// returned `Ok`. The detail is the dashboard's own text (`<name> deployed fleet-wide (agents=N,
+/// members=M)` and its degraded and push-not-wired variants; for a delete `<name> (draft)` or
+/// `<name> (was deployed; ...)`), so one audit query reads every surface. `result` is "degraded"
+/// when the fan-out was deferred to the reconcile (push result -2), else "success". With
+/// `with_member_digest` a deploy's detail ends ` members_sha256=<hex>` when the operation produced
+/// one, then ` dropped=<n>` for a redeploy (the previous members it drops); a delete of a deployed
+/// Baseline adds ` members=<n> members_sha256=<hex>` of the snapshot it withdrew, or
+/// ` members_sha256=unavailable` when that snapshot could not be read. The Baseline name in a
+/// detail is passed through `audit_token`.
+struct BaselineLifecycleAudit {
+    std::string result;
+    std::string detail;
+};
+BaselineLifecycleAudit baseline_deploy_audit(const BaselineOpResult& result,
+                                             bool with_member_digest = false);
+
+/// The `rules=` figure of an empty-rule-set refusal: the Guard rows the store holds, or the word
+/// `unread` when the call had no member to resolve and so never read the Guard store (a bare 0
+/// would read as "the store holds none").
+std::string baseline_rules_figure(const BaselineOpResult& result);
+BaselineLifecycleAudit baseline_delete_audit(const BaselineOpResult& result,
+                                             bool with_member_digest = false);
+
+/// How a twin reports what became of the fleet push after a deploy or a delete. `token` is one of
+/// `dispatched` (agents = the count), `not_dispatched` (no push was wired, it failed, or the
+/// policy generation was not raised; agents absent), `deferred` (a store read degraded; agents
+/// absent) and, for the delete of a draft, `not_applicable` (nothing to converge; agents absent).
+/// For `not_dispatched` and `deferred` an agent that was offline converges only once the policy
+/// generation was raised.
+struct BaselineFanOut {
+    std::string_view token;
+    std::optional<int> agents;
+};
+BaselineFanOut baseline_fan_out(BaselineLifecycleAction action, const BaselineOpResult& result);
+
+/// The deploy and delete counterpart of `baseline_failure`: the one description of a refused or
+/// failed deploy or delete that both twins render, for EVERY status the two operations return
+/// (`Ok` and `AuditRefused` give nullopt, as there). REST: InvalidInput 400, NotFound 404,
+/// PreconditionFailed 412, PreconditionRequired 428, StoreFault 503 (retryable when nothing was
+/// written), ActorUnavailable 500, OutcomeUnconfirmed 503; MCP -32602 for the refusals and -32603
+/// for the faults. `EmptyRuleSetNotAcknowledged`, `MemberSetChanged` and `ApprovalNowRequired` are
+/// InvalidInput. A `StoreFailure` whose text starts `kBaselineRowGonePrefix` is NotFound (the
+/// Baseline was removed during the request); any other `StoreFailure` is a StoreFault that is NOT
+/// retryable (its write was sent: the caller reads the Baseline first). A read that faulted before
+/// any write (`StoreUnavailable`, `ReadDegraded`, `MemberReadDegraded`) is a retryable StoreFault:
+/// nothing was changed. A store's own text is never echoed. Texts are fixed literals (the refusal
+/// counts are numbers the server computed).
+std::optional<BaselineFailure> baseline_lifecycle_failure(BaselineSurface surface,
+                                                          BaselineLifecycleAction action,
+                                                          const std::string& request_target,
+                                                          const BaselineOpResult& result);
 
 } // namespace yuzu::server::guardian
