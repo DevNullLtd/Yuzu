@@ -56,8 +56,12 @@ LuksScan scan(const LuksScanOps& ops, std::chrono::steady_clock::time_point unti
     // Judged after every probe: the array answers for its member only when this scan's own probe
     // found it running. One that was not listed, or showed nothing then, leaves the member.
     for (const auto& [name, probe] : probed) {
+        // A device that has left the list is not a device this host has.
+        if (probe.result == LuksProbeResult::not_luks || !ops.listed(name))
+            continue;
         if (!probe.md_holder.empty() &&
-            std::ranges::find(running, probe.md_holder) != running.end())
+            std::ranges::find(running, probe.md_holder) != running.end() &&
+            ops.listed(probe.md_holder))
             continue;
         if (probe.result == LuksProbeResult::luks)
             out.devices.push_back(name);
@@ -65,8 +69,7 @@ LuksScan scan(const LuksScanOps& ops, std::chrono::steady_clock::time_point unti
             spdlog::warn("luks scan: {} has a LUKS signature but no valid primary header", name);
             out.damaged.push_back(name);
         }
-        // A device that left the list while it was being probed is not a device this host has.
-        else if (probe.result == LuksProbeResult::unread && ops.listed(name)) {
+        else {
             spdlog::warn("luks scan: {} not probed (errno {})", name, probe.error);
             out.unread.push_back(probe.error);
         }

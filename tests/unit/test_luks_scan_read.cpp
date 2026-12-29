@@ -246,9 +246,12 @@ TEST_CASE("luks scan: an empty drive and a running array's member hold nothing",
 TEST_CASE("luks scan: every listed device is probed, and each one not probed is reported",
           "[luks_scan_read][agent]") {
     REQUIRE(slot_recovers());
-    auto ops = ops_over({"sda", "sda1", "sdb", "sdc", "gone", "sdd", "dm-0"});
+    auto ops = ops_over({"sda", "sda1", "sdb", "sdc", "gone", "sdd", "dm-0", "gone-luks",
+                         "gone-damaged"});
     ops.probe = [](const std::string& name) {
-        if (name == "sda1" || name == "dm-0")
+        if (name == "gone-damaged")
+            return LuksProbe{LuksProbeResult::damaged, 0};
+        if (name == "sda1" || name == "dm-0" || name == "gone-luks")
             return LuksProbe{LuksProbeResult::luks, 0};
         if (name == "sdb")
             return LuksProbe{LuksProbeResult::unread, ENOENT}; // listed, but no /dev node
@@ -260,21 +263,23 @@ TEST_CASE("luks scan: every listed device is probed, and each one not probed is 
             return LuksProbe{LuksProbeResult::damaged, 0};
         return LuksProbe{LuksProbeResult::not_luks, 0};
     };
-    ops.listed = [](const std::string& name) { return name != "gone"; };
+    ops.listed = [](const std::string& name) { return !name.starts_with("gone"); };
     const auto r = read_luks_devices_bounded_for_test(5000ms, ops);
     REQUIRE(r.status == BoundedStatus::Completed);
     CHECK(r.failure.empty());
     CHECK_FALSE(r.listing_failed);
     CHECK(r.devices == std::vector<std::string>{"sda1", "dm-0"});
     CHECK(r.damaged == std::vector<std::string>{"sdd"});
-    CHECK(r.unread == std::vector<int>{ENOENT, 0}); // "gone" left the list, so it is not counted
+    CHECK(r.unread == std::vector<int>{ENOENT, 0}); // the "gone" ones left the list: not counted
 }
 
 TEST_CASE("luks scan: a member is dropped only when the scan's probe found its array running",
           "[luks_scan_read][agent]") {
     REQUIRE(slot_recovers());
-    // md0 runs; md1 is listed but showed nothing when probed; md2 is not listed
-    auto ops = ops_over({"sda1", "sdb1", "sdc1", "sdd1", "md0", "md1"});
+    // md0 runs; md1 is listed but showed nothing when probed; md2 is not listed; md3 ran when
+    // probed and has left the list since
+    auto ops = ops_over({"sda1", "sdb1", "sdc1", "sdd1", "sde1", "md0", "md1", "md3"});
+    ops.listed = [](const std::string& name) { return name != "md3"; };
     ops.probe = [](const std::string& name) {
         if (name == "sda1")
             return LuksProbe{LuksProbeResult::luks, 0, "md0", true};
@@ -284,13 +289,15 @@ TEST_CASE("luks scan: a member is dropped only when the scan's probe found its a
             return LuksProbe{LuksProbeResult::damaged, 0, "md0", true};
         if (name == "sdd1")
             return LuksProbe{LuksProbeResult::luks, 0, "md2", true};
-        if (name == "md0")
+        if (name == "sde1")
+            return LuksProbe{LuksProbeResult::luks, 0, "md3", true};
+        if (name == "md0" || name == "md3")
             return LuksProbe{LuksProbeResult::not_luks, 0, {}, true}; // running, not LUKS
         return LuksProbe{LuksProbeResult::not_luks, 0};
     };
     const auto r = read_luks_devices_bounded_for_test(5000ms, ops);
     REQUIRE(r.status == BoundedStatus::Completed);
-    CHECK(r.devices == std::vector<std::string>{"sdb1", "sdd1"});
+    CHECK(r.devices == std::vector<std::string>{"sdb1", "sdd1", "sde1"});
     CHECK(r.damaged.empty());
 }
 
