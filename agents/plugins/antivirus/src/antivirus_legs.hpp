@@ -104,9 +104,9 @@ struct Host {
     RunFn run;
     std::function<FileStat(const std::string& path)> probe_file;
     std::string pgrep; ///< pgrep's path
-    /// The /proc/<pid>/stat text of a process, empty when it cannot be read. Unset on macOS, where
-    /// pgrep lists no defunct process.
-    std::function<std::string(const std::string& pid)> read_stat;
+    /// The /proc/<pid>/stat text of a process: empty when the process has exited, nullopt when the
+    /// file could not be read. Unset on macOS, where pgrep lists no defunct process.
+    std::function<std::optional<std::string>(const std::string& pid)> read_stat;
 };
 
 inline constexpr std::chrono::seconds kToolDeadline{5};
@@ -230,9 +230,9 @@ public:
     }
 
 private:
-    /// True when a listed pid is neither defunct (Z) nor dead (X); a pid whose stat cannot be read
-    /// has exited.
-    [[nodiscard]] bool any_alive(std::string_view pids) const {
+    /// True when a listed pid is neither defunct (Z) nor dead (X). A pid that has exited is not
+    /// alive; a stat that could not be read is a failed read.
+    [[nodiscard]] bool any_alive(std::string_view pids) {
         if (!h_.read_stat)
             return true;
         while (!pids.empty()) {
@@ -241,7 +241,12 @@ private:
             pids.remove_prefix(nl == std::string_view::npos ? pids.size() : nl + 1);
             if (pid.empty() || pid.find_first_not_of("0123456789") != std::string::npos)
                 continue;
-            const auto state = yuzu::shared::parse_stat_state(h_.read_stat(pid));
+            const auto stat = h_.read_stat(pid);
+            if (!stat) {
+                fail();
+                continue;
+            }
+            const auto state = yuzu::shared::parse_stat_state(*stat);
             if (state && *state != 'Z' && *state != 'X')
                 return true;
         }

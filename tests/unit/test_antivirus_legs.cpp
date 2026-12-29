@@ -32,11 +32,14 @@ struct Rig {
     std::map<std::string, yuzu::agent::BoundedStatus> unanswered; // path -> a stat that did not answer
     std::vector<std::string> calls;                               // every joined argv, in order
     std::map<std::string, std::string> stats;                     // pid -> /proc stat text
+    std::set<std::string> stat_failures;                          // pids whose stat cannot be read
 
     Host host() {
         Host h;
         h.pgrep = kPgrep;
-        h.read_stat = [this](const std::string& pid) {
+        h.read_stat = [this](const std::string& pid) -> std::optional<std::string> {
+            if (stat_failures.count(pid) > 0)
+                return std::nullopt;
             const auto it = stats.find(pid);
             return it != stats.end() ? it->second : pid + " (vendor) S 1";
         };
@@ -225,6 +228,17 @@ TEST_CASE("linux products: a defunct process is not a running product", "[antivi
     rig.stats["4243"] = "4243 (falcon-sensor) S 1";
     CHECK(linux_products(rig.host()).rows ==
           std::vector<std::string>{"av_product|CrowdStrike Falcon|active"});
+}
+
+TEST_CASE("linux products: a process stat that cannot be read is a failed read, not an exit",
+          "[antivirus][legs]") {
+    Rig rig;
+    rig.runs(std::string(kPgrep) + " -x falcon-sensor", Rig::exited("4242\n"));
+    rig.present.insert("/opt/CrowdStrike");
+    rig.stat_failures.insert("4242");
+    const auto a = linux_products(rig.host());
+    CHECK(a.level == StatusLevel::constrained);
+    CHECK(a.token == "antivirus:probe_failed");
 }
 
 TEST_CASE("linux products: pgrep answers 0 or 1, any other exit is a failed read",

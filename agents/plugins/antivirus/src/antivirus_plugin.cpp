@@ -37,7 +37,9 @@
 #include <inventory_status_row.hpp>
 
 #include <algorithm>
+#include <cerrno>
 #include <format>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -230,8 +232,13 @@ yuzu::antivirus::Host posix_host() {
 #if defined(__linux__)
     h.pgrep = yuzu::agent::probe_tool_path({"/usr/bin/pgrep", "/bin/pgrep"});
     // A kernel file, which ADR-3008 D7 lets a plugin read itself.
-    h.read_stat = [](const std::string& pid) {
-        return yuzu::shared::read_file_no_follow("/proc/" + pid + "/stat", 4096).data;
+    h.read_stat = [](const std::string& pid) -> std::optional<std::string> {
+        auto r = yuzu::shared::read_file_no_follow("/proc/" + pid + "/stat", 4096);
+        if (r.ok())
+            return std::move(r.data);
+        if (r.err == ENOENT || r.err == ESRCH) // the process exited since pgrep listed it
+            return std::string{};
+        return std::nullopt;
     };
 #else
     h.pgrep = "/usr/bin/pgrep";
