@@ -796,9 +796,9 @@ public:
     /// before the breaker, exactly as for `check_permission`. A real role-query failure is counted
     /// under `yuzu_server_rbac_read_degrade_total{reason="query_error"}` and booked as a breaker
     /// FAILURE; a healthy empty role set is neither. Only a caller that can act on "unavailable"
-    /// differently from "denied" (the Forensics-tier resolver, the software collection settings
-    /// per-group routes and the outbound request read scope, through
-    /// `AuthRoutes::probe_permission_unavailable_aware`, and the approval read tier, through
+    /// differently from "denied" (the Forensics-tier resolver and the software collection settings
+    /// per-group routes, through `AuthRoutes::probe_permission_unavailable_aware`, and the
+    /// approval read tier and the outbound request read scope, through
     /// `AuthRoutes::probe_permission_for_read_tier`) should use this; every other caller uses the
     /// Boolean wrapper. Those two probes use `check_permission_confirmed` instead in the ordinary
     /// RBAC branch of `require_permission_impl`. The list-read gates (`authorize_list_read`, via

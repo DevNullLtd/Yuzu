@@ -231,9 +231,9 @@ struct AuditProbeScope {
     bool stream_recheck = false;                   ///< stream recheck only: see above
     /// When true, `audit_log` writes NOTHING while this scope is the innermost one, for every
     /// credential class. Used only by `probe_permission_for_read_tier` (#4654 owner ruling R6,
-    /// 2026-12-12): a tier answer is not an access attempt, so even a token or engine caller's
-    /// denial row is withheld there. Every other probe leaves it false and keeps the
-    /// cookie-only rule above.
+    /// 2026-12-12; the outbound request read scope asks it too): a tier or scope answer is not an
+    /// access attempt, so even a token or engine caller's denial row is withheld there. Every other
+    /// probe leaves it false and keeps the cookie-only rule above.
     bool withhold_all{false};
     AuditProbeScope* prev;
     AuditProbeScope() : prev(g_probe_scope) { g_probe_scope = this; }
@@ -1273,9 +1273,9 @@ bool AuthRoutes::require_permission(const httplib::Request& req, httplib::Respon
                                     const std::string& operation) {
     // Every route keeps ADR-0041's documented answer: an RBAC read that could not be completed
     // is a 403 (deny-on-degrade). Only the callers of probe_permission_unavailable_aware (the
-    // Forensics-tier resolver, the software collection settings per-group routes, the outbound
-    // request read scope) and of probe_permission_for_read_tier (the approval read tier and
-    // owner admission) opt into the 503 mapping.
+    // Forensics-tier resolver, the software collection settings per-group routes) and of
+    // probe_permission_for_read_tier (the approval read tier and owner admission, the outbound
+    // request read scope) opt into the 503 mapping.
     return require_permission_impl(req, res, securable_type, operation,
                                    RbacDegradeMapping::DenyAs403);
 }
@@ -1527,7 +1527,7 @@ bool AuthRoutes::require_permission_impl(const httplib::Request& req, httplib::R
         // stored RBAC setting, read in the same statement as the grant
         // (`RbacStore::check_permission_confirmed`), is on. A setting that is off, missing or
         // unreadable is the retryable answer, never a refusal. The default mapping reads
-        // the permission exactly as it always has.
+        // the permission with `check_permission_checked`.
         const auto checked = opt_in ? rbac_store_->check_permission_confirmed(
                                           session->username, securable_type, operation)
                                     : rbac_store_->check_permission_checked(

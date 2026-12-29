@@ -286,13 +286,14 @@ struct ToolDeps {
     GuardianBaselineReadFn guardian_baseline_read_fn;
     // Replay and preview of an outbound request (PR 2.4; mcp_tools_outbound.cpp): the two closures
     // of the same ResolutionService that REST POST .../replay and GET .../preview use. The preview
-    // opens no credential and sends nothing. Unset means "not wired", as above.
+    // opens no credential and sends nothing, and reads with the caller's read scope
+    // (`outbound_request_ports.read_scope`). Unset means "not wired", as above.
     using OutboundReplayFn =
         std::function<outbound::ResolutionService::Result<outbound::ResolutionResult>(
             const outbound::Actor&, const outbound::ReplayCommand&)>;
     using OutboundPreviewFn =
         std::function<outbound::ResolutionService::Result<outbound::ReplayPreview>(
-            const outbound::Actor&, std::string_view id)>;
+            const outbound::Actor&, std::string_view id, const outbound::RequestReadScope&)>;
     OutboundReplayFn outbound_replay_fn;
     OutboundPreviewFn outbound_preview_fn;
 };

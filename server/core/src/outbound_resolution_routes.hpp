@@ -19,7 +19,17 @@
 /// step_up_policy.hpp); the service is open (503 when not); the body is read (413 over
 /// kResolutionBodyMaxBytes, 400 when it is not the shape below). The preview is a read: it has
 /// no same-site check and no step-up, but it holds the same permission, because it shows rendered
-/// values that the read views never show. An unwired `auth_fn` or `perm_fn` answers 503.
+/// values that the read views never show. After the gate and the store check, the preview decides
+/// the caller's read scope (`read_scope_fn`, outbound_request_visibility.hpp): without
+/// `OutboundRequestAll:Read` the caller previews the requests they submitted, and another
+/// submitter's id answers exactly as an unknown id does (404 `not_found`). A scope that cannot be
+/// decided answers the 503 `unavailable` of a store that is down, and the service is not asked.
+/// An unwired `auth_fn`, `perm_fn`, `preview_fn` or `read_scope_fn` answers 503.
+///
+/// WHAT THE OTHER THREE SHOW. Cancel, resolve and replay work on any submitter's request for a
+/// holder of `OutboundRequest:Write`: the caller can learn from the answer whether an id exists,
+/// its state and the refusal reason, but no rendered value. A replay needs the preview token of a
+/// request the caller can preview.
 ///
 /// CANCEL OF A KEYED HEAD. Cancel also accepts a `dead` request that has an ordering key: it ends
 /// as `cancelled`, its first outcome stays on the record, and the later requests of its ordering
@@ -76,6 +86,8 @@
 #include "http_route_sink.hpp"
 #include "outbound_replay_preview.hpp" // ReplayPreview, PreviewRefusal
 #include "outbound_request.hpp"
+#include "outbound_request_read_scope.hpp"
+#include "outbound_request_visibility.hpp" // ReadScopeFn
 #include "outbound_resolution_service.hpp"
 
 namespace yuzu::server {
@@ -263,7 +275,7 @@ public:
     using ReplayFn = std::function<outbound::ResolutionService::Result<outbound::ResolutionResult>(
         const outbound::Actor&, const outbound::ReplayCommand&)>;
     using PreviewFn = std::function<outbound::ResolutionService::Result<outbound::ReplayPreview>(
-        const outbound::Actor&, std::string_view id)>;
+        const outbound::Actor&, std::string_view id, const outbound::RequestReadScope&)>;
 
     struct Deps {
         AuthFn auth_fn;
@@ -279,6 +291,9 @@ public:
         ResolveFn resolve_fn;
         ReplayFn replay_fn;
         PreviewFn preview_fn;
+        /// Whose requests the caller may preview (outbound_request_visibility.hpp); the username
+        /// is the session's. Empty, like an empty `preview_fn`, answers the preview 503.
+        outbound::ReadScopeFn read_scope_fn;
         /// Answers whether the service and the request store are open. Empty = not ready (503).
         std::function<bool()> ready_fn;
     };

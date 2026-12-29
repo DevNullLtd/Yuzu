@@ -93,14 +93,15 @@ struct Built {
 
 /// The preview of request `id` as it is now. `required` is the one state the request must be in
 /// (nullopt: `dead` or `needs_resolution`); `expected_attempt`, when set, must be its attempt
-/// number; `payload_dropped` is what the store said about the payload. Failures, in order: NotFound
-/// or Unavailable, WrongState, AttemptMismatch, then PayloadExpired or NotReplayable when the
+/// number; `payload_dropped` is what the store said about the payload; `scope` is whose requests
+/// the read admits. Failures, in order: NotFound (also a request `scope` does not admit) or
+/// Unavailable, WrongState, AttemptMismatch, then PayloadExpired or NotReplayable when the
 /// preview refuses, and Unavailable when the token cannot be made (an empty token never matches).
 std::expected<Built, ResolutionFailure> build(const ResolutionBackend& backend, std::string_view id,
                                               std::optional<RequestState> required,
                                               std::optional<std::int32_t> expected_attempt,
-                                              bool payload_dropped) {
-    const auto record = backend.record_with_variables_of(id);
+                                              bool payload_dropped, const RequestReadScope& scope) {
+    const auto record = backend.record_with_variables_of(id, scope);
     if (!record)
         return std::unexpected(read_fault(record.error()));
     const bool state_ok = required ? record->state == *required
@@ -183,8 +184,8 @@ bool valid_external_ref(std::string_view ref) noexcept {
 bool StoreResolutionBackend::open() const {
     return requests_.is_open();
 }
-// The operator routes and tools are gated by OutboundRequest:Write, so these reads take every
-// submitter's request, by name.
+// Cancel, resolve and replay are gated by OutboundRequest:Write alone, so their reads (head_of,
+// record_of, attempts_for) take every submitter's request, by name. The preview is scoped.
 ResolutionBackend::Result<RequestHead> StoreResolutionBackend::head_of(std::string_view id) const {
     return requests_.head_of(id, RequestReadScope::all());
 }
@@ -215,8 +216,9 @@ StoreResolutionBackend::resolve_abandon(std::string_view id, std::int32_t attemp
 }
 
 ResolutionBackend::Result<RequestRecord>
-StoreResolutionBackend::record_with_variables_of(std::string_view id) const {
-    return requests_.get(id, RequestReadScope::all(), true);
+StoreResolutionBackend::record_with_variables_of(std::string_view id,
+                                                 const RequestReadScope& scope) const {
+    return requests_.get(id, scope, true);
 }
 ResolutionBackend::Result<TransitionOutcome>
 StoreResolutionBackend::replay_dead(std::string_view id, std::int32_t attempt_no,
@@ -228,7 +230,8 @@ ResolutionBackend::Result<bool> StoreResolutionBackend::payload_dropped(std::str
 }
 ResolutionBackend::Result<std::vector<AttemptEvidence>>
 StoreResolutionBackend::attempts_for(std::string_view id) const {
-    return requests_.attempts_for(id);
+    // The replay's own check, behind the Write gate: every submitter's attempts, by name.
+    return requests_.attempts_for(id, RequestReadScope::all());
 }
 ResolutionBackend::ConnectionResult StoreResolutionBackend::connection_of(std::int64_t id) const {
     if (connections_ == nullptr)
@@ -376,7 +379,8 @@ ResolutionService::replay(const Actor& actor, const ReplayCommand& command) {
 }
 
 ResolutionService::Result<ReplayPreview> ResolutionService::preview(const Actor& actor,
-                                                                    std::string_view id) {
+                                                                    std::string_view id,
+                                                                    const RequestReadScope& scope) {
     const auto refuse = [&](ResolutionFailure failure) -> Result<ReplayPreview> {
         count("preview", failure.error == ResolutionError::Unavailable ? "failed" : "refused");
         return std::unexpected(failure);
@@ -386,10 +390,13 @@ ResolutionService::Result<ReplayPreview> ResolutionService::preview(const Actor&
     if (!backend_.open())
         return refuse({ResolutionError::Unavailable, std::nullopt, std::nullopt});
     // The store's word on the payload, so a dropped payload is told from a record that has none.
+    // It reads one column and answers for any submitter's id; the scoped read in `build` then
+    // answers NotFound for a request the scope does not admit, as for an unknown id, so nothing
+    // of another submitter's request is told before it.
     const auto dropped = backend_.payload_dropped(id);
     if (!dropped)
         return refuse(read_fault(dropped.error()));
-    auto built = build(backend_, id, std::nullopt, std::nullopt, *dropped);
+    auto built = build(backend_, id, std::nullopt, std::nullopt, *dropped, scope);
     if (!built)
         return refuse(built.error());
     count("preview", "applied");
@@ -419,7 +426,9 @@ std::optional<ResolutionFailure> ResolutionService::precheck(const Plan& plan,
         if (effect_unknown(*attempts, head.attempt_no))
             return ResolutionFailure{ResolutionError::EffectUnknown, head.state, std::nullopt};
     }
-    const auto built = build(backend_, plan.id, required, plan.expected_attempt_no, *dropped);
+    // A replay and a `send_again` are gated by OutboundRequest:Write alone: every submitter's.
+    const auto built = build(backend_, plan.id, required, plan.expected_attempt_no, *dropped,
+                             RequestReadScope::all());
     if (!built)
         return built.error();
     if (!tokens_equal(built->token, plan.token))

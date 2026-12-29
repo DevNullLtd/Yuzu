@@ -24449,12 +24449,12 @@ private:
                                outbound_request_store_->is_open();
                     },
                 .attempts_fn =
-                    [this](std::string_view id)
+                    [this](std::string_view id, const outbound::RequestReadScope& scope)
                     -> std::expected<std::vector<outbound::AttemptEvidence>,
                                      outbound::RequestError> {
                     if (!outbound_request_store_)
                         return std::unexpected(outbound::RequestError::Unavailable);
-                    return outbound_request_store_->attempts_for(id);
+                    return outbound_request_store_->attempts_for(id, scope);
                 },
                 .head_fn = [this](std::string_view id, const outbound::RequestReadScope& scope)
                     -> std::expected<outbound::RequestHead, outbound::RequestError> {
@@ -24467,7 +24467,9 @@ private:
         // OutboundResolutionRoutes - POST /api/v1/outbound/requests/{id}/cancel and /resolve
         // (PR 1.9). perm_fn gates OutboundRequest:Write (Administrator only by default); both
         // routes are step-up kRequired. The service writes the audit rows and makes the change;
-        // it is read at call time, so a store that did not open answers 503.
+        // it is read at call time, so a store that did not open answers 503. The preview also
+        // takes the caller's read scope (read_scope_fn), so it shows another submitter's request
+        // only to a caller who holds OutboundRequestAll:Read.
         outbound_resolution_routes_ = std::make_unique<OutboundResolutionRoutes>();
         outbound_resolution_routes_->register_routes(
             *web_server_,
@@ -24504,13 +24506,15 @@ private:
                             outbound::ResolutionError::Unavailable, std::nullopt});
                     return outbound_resolution_service_->replay(actor, command);
                 },
-                .preview_fn = [this](const outbound::Actor& actor, std::string_view id)
+                .preview_fn = [this](const outbound::Actor& actor, std::string_view id,
+                                     const outbound::RequestReadScope& scope)
                     -> outbound::ResolutionService::Result<outbound::ReplayPreview> {
                     if (!outbound_resolution_service_)
                         return std::unexpected(outbound::ResolutionFailure{
                             outbound::ResolutionError::Unavailable, std::nullopt});
-                    return outbound_resolution_service_->preview(actor, id);
+                    return outbound_resolution_service_->preview(actor, id, scope);
                 },
+                .read_scope_fn = outbound_read_scope_fn,
                 .ready_fn =
                     [this] {
                         return outbound_resolution_service_ && outbound_request_store_ &&
@@ -28008,12 +28012,13 @@ private:
                 return outbound_resolution_service_->replay(actor, command);
             };
             tool_deps.outbound_preview_fn = [this](const outbound::Actor& actor,
-                                                   std::string_view id)
+                                                   std::string_view id,
+                                                   const outbound::RequestReadScope& scope)
                 -> outbound::ResolutionService::Result<outbound::ReplayPreview> {
                 if (!outbound_resolution_service_)
                     return std::unexpected(outbound::ResolutionFailure{
                         outbound::ResolutionError::Unavailable, std::nullopt});
-                return outbound_resolution_service_->preview(actor, id);
+                return outbound_resolution_service_->preview(actor, id, scope);
             };
             // /crypto widgets: list_crypto_widgets' availability, get_crypto_ca_stats' R2
             // withhold and list_issued_certs' filtered form use the SAME callback as the REST

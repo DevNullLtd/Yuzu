@@ -33,11 +33,10 @@
 /// and `audit_persisted: false`). This route writes one row of its own only for what it refuses
 /// itself before the service runs: a federated principal, an engine principal and a body that does
 /// not parse (result `denied`); the permission and tier gates write their own. A read writes no
-/// `outbound.request.*` row. The scope check of a list or get (`resolve_request_read_scope`) writes
-/// one `auth.permission_required` row with result `denied`, naming `OutboundRequestAll:Read`, when
-/// an API token, an MCP token or an engine principal lacks that permission; the read still succeeds
-/// with the caller's own requests. This is expected, and polling writes one row per call. A cookie
-/// session writes none.
+/// `outbound.request.*` row. The scope check of a list or get (`resolve_request_read_scope`)
+/// writes no audit row, for every credential class: the scope is a projection choice, not an
+/// access attempt. A refused `OutboundRequest:Read` still writes its denied
+/// `auth.permission_required` row. The caller whose scope is own reads the caller's own requests.
 ///
 /// READ OF A REQUEST THE STORE CANNOT PARSE (PR 1.9). When the checked read of one request
 /// fetches a row that fails the checked parse (`RequestError::UnreadableRow`), the route reads the
@@ -53,8 +52,8 @@
 /// caller who also holds `OutboundRequestAll:Read` reads every submitter's. Only the
 /// Administrator role holds either by default, so the default is administrator-only. The scope is
 /// applied in the store's own statements, before ordering and paging, so a page and its cursor
-/// hold only the caller's rows. The attempts of a request are read only after a scoped read
-/// admitted it. Ownership is the account name stored when the request was submitted.
+/// hold only the caller's rows. The attempts of a request are read after a scoped read admitted
+/// it, with the same scope. Ownership is the account name stored when the request was submitted.
 ///
 /// Every response is `Cache-Control: no-store, private`. Errors are the A4 envelope.
 
@@ -216,9 +215,11 @@ public:
     /// The slug of a connection id, or nullopt when it is gone or could not be read. Opens no
     /// credential.
     using SlugFn = std::function<std::optional<std::string>(std::int64_t connection_id)>;
-    /// The attempts of a request (evidence of a needs_resolution request; PR 1.9).
+    /// The attempts of a request (evidence of a needs_resolution request; PR 1.9), read with the
+    /// scope the get resolved for itself.
     using AttemptsFn = std::function<std::expected<std::vector<outbound::AttemptEvidence>,
-                                                   outbound::RequestError>(std::string_view id)>;
+                                                   outbound::RequestError>(
+        std::string_view id, const outbound::RequestReadScope&)>;
     /// The classifying columns of a request, read without parsing the rest of the row: answers
     /// whether a request the checked read refused exists (PR 1.9).
     using HeadFn = std::function<std::expected<outbound::RequestHead, outbound::RequestError>(

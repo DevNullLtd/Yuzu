@@ -27,20 +27,20 @@ resolve_request_read_scope(AuthRoutes* auth, const httplib::Request& req,
                            const std::string& username) {
     if (auth == nullptr)
         return unavailable("unwired");
-    // The gate's own decision with its response kept in a scratch object. Only a definitive
-    // refusal (403) reads as own. The route has already authenticated the caller, so a 401 here
-    // means this second session lookup could not confirm the caller (a session store fault, or a
-    // session or token that ended between the two lookups), and a 503 means the authorization
-    // read could not be completed. Neither says what the caller may read, so both are
-    // `Unavailable`, as is any other status.
-    httplib::Response gate_response;
-    if (auth->probe_permission_unavailable_aware(req, gate_response, "OutboundRequestAll", "Read"))
+    // The gate's own decision, asked as a projection choice: `probe_permission_for_read_tier`
+    // writes no audit row. Only a definitive refusal reads as own. The route has already
+    // authenticated the caller, so an answer that could not be completed (an authorization read
+    // that failed, or a second session lookup that could not confirm the caller) says nothing about
+    // what the caller may read: it is `Unavailable`.
+    switch (auth->probe_permission_for_read_tier(req, "OutboundRequestAll", "Read")) {
+    case AuthRoutes::TierProbe::kAllowed:
         return RequestReadScope::all();
-    if (gate_response.status == 403)
+    case AuthRoutes::TierProbe::kDenied:
         return RequestReadScope::own(username);
-    if (gate_response.status == 503)
-        return unavailable("rbac_unavailable");
-    return unavailable("session_unconfirmed");
+    case AuthRoutes::TierProbe::kUnavailable:
+        break;
+    }
+    return unavailable("authority_unconfirmed");
 }
 
 } // namespace yuzu::server::outbound

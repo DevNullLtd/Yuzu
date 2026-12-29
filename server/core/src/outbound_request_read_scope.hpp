@@ -5,8 +5,10 @@
 ///
 /// The store applies the scope inside its read statements (`submitter = $n` before ordering and
 /// limiting), so a request of another submitter is never fetched or parsed, and a read of its id
-/// answers as an unknown id does. A scope is made by `all()` or `own()` and nowhere else: there is
-/// no default scope, so a read cannot take one by omission.
+/// answers as an unknown id does. The reads that take one are the request list, the single read,
+/// the head read, the attempts read and the preview's read. A scope is made by `all()` or `own()`
+/// and nowhere else: there is no default scope, so a read cannot take one by omission. The cancel,
+/// resolve and replay of an operator, gated by `OutboundRequest:Write`, pass `all()` by name.
 ///
 /// `own("")` keeps the empty name. No stored request has an empty submitter, so it matches no row;
 /// it never widens to `all()`. The comparison is exact (case is significant), the same as the

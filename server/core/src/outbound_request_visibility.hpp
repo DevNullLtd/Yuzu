@@ -3,34 +3,32 @@
 /// @file outbound_request_visibility.hpp
 /// Which outbound requests a caller reads: every submitter's, or only their own.
 ///
-/// A caller who passed the `OutboundRequest:Read` gate of a request read reads the requests they
-/// submitted. A caller who also holds `OutboundRequestAll:Read` reads every submitter's. The
-/// Administrator role holds both by default, so the default stays administrator-only. With RBAC
-/// enforcement off `OutboundRequestAll:Read` is floored to administrators
-/// (`authz_topology_floor.hpp`), who then read every submitter's requests.
+/// A caller who passed the gate of a request read (`OutboundRequest:Read`, or
+/// `OutboundRequest:Write` for the preview) reads the requests they submitted. A caller who also holds
+/// `OutboundRequestAll:Read` reads every submitter's. The Administrator role holds both by
+/// default, so the default stays administrator-only. With RBAC enforcement off
+/// `OutboundRequestAll:Read` is floored to administrators (`authz_topology_floor.hpp`), who then
+/// read every submitter's requests.
 ///
 /// `resolve_request_read_scope` is the ONE resolver behind the REST reads and the MCP reads. The
-/// grant is read through `AuthRoutes::probe_permission_unavailable_aware`, the gate's own decision
-/// with its answer kept in a scratch response (the same use as `resolve_forensics_visible`): an
-/// authorization read that could not be completed answers 503 there, and here it is `Unavailable`,
+/// grant is read through `AuthRoutes::probe_permission_for_read_tier`, the gate's own decision
+/// kept as an answer: an authorization read that could not be completed is `Unavailable` here,
 /// never a narrower or wider scope. A service-scoped token never holds the grant, an MCP-tier
 /// token holds it only as the tier policy allows, and an engine principal holds it only by an
 /// RBAC grant, all decided inside that gate. An API token reads as the account that owns it: the
 /// username passed is the session's.
 ///
-/// The answer is `all` when the grant is held, `own(username)` only when the gate answers a
-/// definitive refusal (403), and `Unavailable` for everything else: an authorization read that
-/// could not be completed (503), and a second session lookup that could not confirm the caller
-/// (401, because the route has already authenticated the caller). A null `AuthRoutes` is
-/// `Unavailable`. The resolver counts nothing and logs one throttled warning that holds no
-/// principal and no path.
+/// The answer is `all` when the grant is held, `own(username)` only when the probe answers a
+/// definitive refusal, and `Unavailable` for everything else: an authorization read that could
+/// not be completed, and a second session lookup that could not confirm the caller (the route has
+/// already authenticated the caller). A null `AuthRoutes` is `Unavailable`. The resolver counts
+/// nothing and logs one throttled warning, with a closed reason (`unwired` or
+/// `authority_unconfirmed`), that holds no principal and no path.
 ///
-/// Audit rows: the check is the gate's own, so it writes what the gate writes. For an API token,
-/// an MCP token or an engine principal that lacks `OutboundRequestAll:Read` under RBAC
-/// enforcement, each resolve writes one `auth.permission_required` row with result `denied`,
-/// naming `OutboundRequestAll:Read`, and the read itself succeeds with the caller's own requests.
-/// This is expected, and a client that polls writes one such row per call. An interactive
-/// cookie session writes no row for this check, and neither does a caller who holds the grant.
+/// Audit rows: the scope check writes no audit row, for every credential class, because the scope
+/// is a projection choice and not an access attempt. The gate of the read itself is separate: a
+/// refused `OutboundRequest:Read` (or `OutboundRequest:Write`) still writes its denied
+/// `auth.permission_required` row.
 
 #include <expected>
 #include <functional>

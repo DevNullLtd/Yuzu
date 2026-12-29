@@ -119,6 +119,7 @@
 #include "outbound_enqueue_service.hpp"
 #include "outbound_replay_preview.hpp"
 #include "outbound_request.hpp"
+#include "outbound_request_read_scope.hpp"
 #include "outbound_request_types.hpp"
 
 namespace yuzu {
@@ -370,9 +371,10 @@ public:
     resolve_send_again(std::string_view id, std::int32_t attempt_no, std::chrono::seconds ttl) = 0;
     [[nodiscard]] virtual Result<TransitionOutcome> resolve_abandon(std::string_view id,
                                                                     std::int32_t attempt_no) = 0;
-    /// The whole stored request WITH its variables (what a preview renders).
+    /// The whole stored request WITH its variables (what a preview renders), when `scope` admits
+    /// it; a request it does not admit is NotFound, as an unknown id is.
     [[nodiscard]] virtual Result<RequestRecord>
-    record_with_variables_of(std::string_view id) const = 0;
+    record_with_variables_of(std::string_view id, const RequestReadScope& scope) const = 0;
     /// `dead` -> `pending` as a new generation; QueueFull when a queue cap would be passed.
     [[nodiscard]] virtual Result<TransitionOutcome>
     replay_dead(std::string_view id, std::int32_t attempt_no, std::chrono::seconds ttl) = 0;
@@ -412,7 +414,7 @@ public:
     [[nodiscard]] Result<TransitionOutcome> resolve_abandon(std::string_view id,
                                                             std::int32_t attempt_no) override;
     [[nodiscard]] Result<RequestRecord>
-    record_with_variables_of(std::string_view id) const override;
+    record_with_variables_of(std::string_view id, const RequestReadScope& scope) const override;
     [[nodiscard]] Result<TransitionOutcome>
     replay_dead(std::string_view id, std::int32_t attempt_no, std::chrono::seconds ttl) override;
     [[nodiscard]] Result<bool> payload_dropped(std::string_view id) const override;
@@ -472,9 +474,12 @@ public:
     /// What the next send of request `id` would be, with personal values masked, and the token a
     /// replay or `send_again` must carry. Works on a `dead` or `needs_resolution` request (any
     /// other state is WrongState). A request that could not be sent as it stands is NotReplayable
-    /// (PayloadExpired when its payload is gone); a paused connection is not a refusal. The service
-    /// writes no audit row and counts the action `preview`.
-    [[nodiscard]] Result<ReplayPreview> preview(const Actor& actor, std::string_view id);
+    /// (PayloadExpired when its payload is gone); a paused connection is not a refusal. `scope` is
+    /// whose requests the caller may preview: a request it does not admit answers NotFound, as an
+    /// unknown id does, with the same count. The service writes no audit row and counts the action
+    /// `preview`.
+    [[nodiscard]] Result<ReplayPreview> preview(const Actor& actor, std::string_view id,
+                                                const RequestReadScope& scope);
 
 private:
     struct Plan;

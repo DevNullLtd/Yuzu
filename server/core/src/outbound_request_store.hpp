@@ -10,12 +10,13 @@
 /// Every timestamp is authored by Postgres (`now()`); no process clock value is bound into any
 /// statement, and the interface has no parameter that could carry one.
 ///
-/// Read scope: `get`, `list` and `head_of` take a RequestReadScope
+/// Read scope: `get`, `list`, `head_of` and `attempts_for` take a RequestReadScope
 /// (outbound_request_read_scope.hpp) with no default. It is a condition of the statement itself, so
-/// a request of another submitter is never fetched, and `NotFound` is the answer for it, as for an
-/// unknown id. An internal caller that needs every submitter's request (the resolution service,
-/// whose routes and tools are gated by `OutboundRequest:Write`) passes `RequestReadScope::all()` by
-/// name.
+/// a request of another submitter is never fetched, and `NotFound` (an empty list for
+/// `attempts_for`) is the answer for it, as for an unknown id. An internal caller that needs every
+/// submitter's request (the resolution service's cancel, resolve and replay, gated by
+/// `OutboundRequest:Write`) passes `RequestReadScope::all()` by name. `payload_dropped` takes no
+/// scope: it reads one column and a caller reads the request with a scope as well.
 ///
 /// Operator writes (PR 1.9): cancel, resolve_delivered, resolve_send_again, resolve_abandon, each
 /// one guarded UPDATE, plus head_of, attempts_for and needs_resolution_stats reads. replay_dead
@@ -414,10 +415,11 @@ public:
                                                             std::int32_t attempt_no);
 
     /// The attempts of a request, oldest first: evidence for an operator, never vendor text. An
-    /// unknown id gives an empty list; the caller reads the request to tell NotFound. It takes no
-    /// scope: a caller reads the attempts of a request only after a scoped `get` or `head_of`
-    /// admitted that request.
-    [[nodiscard]] Result<std::vector<AttemptEvidence>> attempts_for(std::string_view id) const;
+    /// unknown id gives an empty list; the caller reads the request to tell NotFound. `scope` is a
+    /// condition of the SELECT, on the submitter of the request: a request it does not admit gives
+    /// the empty list, as an unknown id does.
+    [[nodiscard]] Result<std::vector<AttemptEvidence>> attempts_for(std::string_view id,
+                                                                    const RequestReadScope& scope) const;
 
     /// How many requests wait in `needs_resolution` and how long the oldest has waited.
     [[nodiscard]] Result<NeedsResolutionStats> needs_resolution_stats() const;

@@ -2529,7 +2529,7 @@ OutboundRequestStore::resolve_abandon(std::string_view id, std::int32_t attempt_
 }
 
 OutboundRequestStore::Result<std::vector<AttemptEvidence>>
-OutboundRequestStore::attempts_for(std::string_view id) const {
+OutboundRequestStore::attempts_for(std::string_view id, const RequestReadScope& scope) const {
     if (!open_) {
         count_degrade(metrics_, kReasonStoreNotOpen);
         return std::unexpected(Error::Unavailable);
@@ -2541,12 +2541,17 @@ OutboundRequestStore::attempts_for(std::string_view id) const {
         count_degrade(metrics_, kReasonPoolTimeout);
         return std::unexpected(Error::Unavailable);
     }
+    // The scope is a condition of the statement, on the submitter of the attempts' request: a
+    // request the scope does not admit gives no row, the answer for an unknown id.
     const std::string sql = "SELECT attempt_no, " + ms("send_intent_at") + ", result, " +
                             ms("settled_at") +
                             ", late_result FROM outbound_request_store.attempt WHERE "
-                            "request_id = $1::uuid ORDER BY attempt_no, send_intent_at";
-    const pg::PgResult res =
-        pg::exec_params(lease.get(), sql.c_str(), std::vector<std::string>{std::string{id}});
+                            "request_id = $1::uuid AND ($2::text IS NULL OR EXISTS (SELECT 1 FROM "
+                            "outbound_request_store.request r WHERE r.id = attempt.request_id AND "
+                            "r.submitter = $2)) ORDER BY attempt_no, send_intent_at";
+    const pg::PgResult res = pg::exec_params(
+        lease.get(), sql.c_str(),
+        std::vector<std::optional<std::string>>{std::string{id}, scope.submitter()});
     if (res.status() != PGRES_TUPLES_OK) {
         spdlog::error("outbound_request_store: {}", failure(res, "attempts read failed"));
         count_degrade(metrics_, kReasonQueryError);

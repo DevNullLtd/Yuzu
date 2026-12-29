@@ -569,9 +569,8 @@ public:
     /// (`global_authority` in `software_collection_settings_routes.cpp`), which writes its own
     /// audited refusal and re-checks the write grant behind its `requested` audit row, where a
     /// collapsed answer would record an RBAC outage as a refused or withdrawn grant instead of
-    /// answering 503, and the outbound request read scope (`resolve_request_read_scope`), where a
-    /// collapsed answer would narrow whose requests a read returns.
-    /// `probe_permission_for_read_tier` below is the fourth opt-in caller of the same path. A new
+    /// answering 503.
+    /// `probe_permission_for_read_tier` below is the third opt-in caller of the same path. A new
     /// caller needs the same justification; do not switch `require_permission` itself (about a
     /// hundred routes document the 403).
     [[nodiscard]] bool probe_permission_unavailable_aware(const httplib::Request& req,
@@ -585,8 +584,9 @@ public:
     enum class TierProbe : std::uint8_t { kAllowed, kDenied, kUnavailable };
 
     /// Whether the CALLER'S CURRENT CREDENTIAL passes `securable_type:operation`, for choosing the
-    /// approval read tier (`approval_read_tier.hpp`, #4654) and for deciding whether the approval
-    /// reads fall to OWNER ADMISSION (`approval_read_admission.hpp`, R8) and for nothing else. It is
+    /// approval read tier (`approval_read_tier.hpp`, #4654), for deciding whether the approval
+    /// reads fall to OWNER ADMISSION (`approval_read_admission.hpp`, R8), and for choosing whose
+    /// outbound requests a read returns (`resolve_request_read_scope`), and for nothing else. It is
     /// `probe_permission_unavailable_aware`'s decision path (`require_permission_impl` with
     /// `RbacDegradeMapping::UnavailableAs503`) with the response discarded: a 503 is `kUnavailable`,
     /// and so is a 401 (the probe's own session lookup, a second one after the route's, found no
@@ -598,8 +598,8 @@ public:
     /// `Approval:Approve` even when its owner holds the grant.
     ///
     /// NOT a gate: never use it to admit a request or an action. The route must still pass its own
-    /// gate; this only decides how much of a row a permitted reader sees. The one place it leads to
-    /// an admission is `admit_approval_read`, where a definitive `kDenied` for `Approval:Read` lets
+    /// gate; this only decides how much of a row a permitted reader sees, or whose rows. The one
+    /// place it leads to an admission is `admit_approval_read`, where a definitive `kDenied` for `Approval:Read` lets
     /// a non-empty-username, non-service-scoped, non-engine session read only its OWN tickets;
     /// `kUnavailable` never admits anyone.
     ///
@@ -608,8 +608,9 @@ public:
     /// caller keeps its probe denial row (`denial_row_may_be_withheld`, and `probe_permission`
     /// above, which still keeps it): #4654 owner ruling R6, 2026-12-12. A tier answer is a
     /// projection choice, not an access attempt, so a refusal here is not a refused attempt and a
-    /// row per list view would bury the real denials. The read itself is audited by the route, with
-    /// the tier recorded.
+    /// row per list view would bury the real denials. The outbound request read scope is the same
+    /// kind of answer and writes no row either; its read's own gate still writes its denied row.
+    /// An approval read is audited by the route, with the tier recorded.
     [[nodiscard]] TierProbe probe_permission_for_read_tier(const httplib::Request& req,
                                                            const std::string& securable_type,
                                                            const std::string& operation);

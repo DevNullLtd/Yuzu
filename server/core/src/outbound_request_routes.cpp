@@ -561,7 +561,7 @@ void OutboundRequestRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                  // The evidence an operator decides on. Without it the read fails rather than
                  // showing a request that looks undecidable.
                  if (found->state == ob::RequestState::NeedsResolution && deps_.attempts_fn) {
-                     const auto attempts = deps_.attempts_fn(id);
+                     const auto attempts = deps_.attempts_fn(id, *scope);
                      if (!attempts) {
                          refuse_read(res, attempts.error());
                          return;

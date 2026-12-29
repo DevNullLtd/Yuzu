@@ -42,7 +42,9 @@
 // /api/v1/outbound/requests/{id}/replay and GET .../preview. The replay is OutboundRequest:Write
 // and approval-gated like cancel and resolve; its ticket subject binds the preview token. The
 // preview holds the same permission because it shows rendered values the read tools never show
-// (personal values masked, the credential header named without a value); it changes nothing,
+// (personal values masked, the credential header named without a value); it reads with the
+// caller's read scope, so another submitter's request answers as an unknown id unless the caller
+// also holds OutboundRequestAll:Read; it changes nothing,
 // opens no credential and sends nothing, but it needs an approval ticket at the supervised tier
 // like the other OutboundRequest:Write tools. Its record is not marked read-only because the
 // registry derives that mark from the Read operation. The handlers adapt arguments and answers;
@@ -284,19 +286,24 @@ void refuse_request(const ToolCallContext& ctx, outbound::RequestError error) {
 /// (the resolver the REST reads use), given the session's own username. Without a session, or when
 /// the closure cannot decide, the read is refused as an unavailable store is, with its retry hint,
 /// and nothing is read. nullopt = the call is answered.
-std::optional<outbound::RequestReadScope> read_scope_of(const ToolCallContext& ctx) {
-    const ToolDeps* deps = ctx.deps;
-    const auto session = deps->session_fn(ctx.req);
-    if (!session) {
-        refuse_request(ctx, outbound::RequestError::Unavailable);
-        return std::nullopt;
-    }
-    auto scope = deps->outbound_request_ports.read_scope(ctx.req, session->username);
+std::optional<outbound::RequestReadScope> read_scope_of(const ToolCallContext& ctx,
+                                                        const auth::Session& session) {
+    auto scope = ctx.deps->outbound_request_ports.read_scope(ctx.req, session.username);
     if (!scope) {
         refuse_request(ctx, outbound::RequestError::Unavailable);
         return std::nullopt;
     }
     return std::move(*scope);
+}
+
+/// As above, for a handler that has not looked the session up itself.
+std::optional<outbound::RequestReadScope> read_scope_of(const ToolCallContext& ctx) {
+    const auto session = ctx.deps->session_fn(ctx.req);
+    if (!session) {
+        refuse_request(ctx, outbound::RequestError::Unavailable);
+        return std::nullopt;
+    }
+    return read_scope_of(ctx, *session);
 }
 
 /// A federated principal cannot submit: terminal, whatever the caller does.
@@ -787,7 +794,8 @@ void handle_replay_outbound_request(const ToolCallContext& ctx) {
 
 void handle_preview_outbound_request(const ToolCallContext& ctx) {
     const ToolDeps* deps = ctx.deps;
-    if (deps == nullptr || !deps->outbound_preview_fn || !deps->session_fn) {
+    if (deps == nullptr || !deps->outbound_preview_fn || !deps->session_fn ||
+        !deps->outbound_request_ports.read_scope) {
         answer_unwired(ctx, "service unavailable", "dependency unwired; failing closed", {},
                        "preview_outbound_request: ToolDeps or its closure unwired - misconfigured "
                        "call site; failing closed");
@@ -810,8 +818,12 @@ void handle_preview_outbound_request(const ToolCallContext& ctx) {
                               "128 characters; no other argument");
         return;
     }
+    // The scope is decided for the session that passed the checks above, not a second lookup.
+    const auto scope = read_scope_of(ctx, *session);
+    if (!scope)
+        return;
     const auto preview =
-        deps->outbound_preview_fn(actor_of(ctx, *session, split->approval_id), split->id);
+        deps->outbound_preview_fn(actor_of(ctx, *session, split->approval_id), split->id, *scope);
     if (!preview) {
         refuse_resolution(ctx, preview.error());
         return;
@@ -961,6 +973,8 @@ constexpr ToolRecord kToolRecords[] = {
      "same arguments, or mints a new one. Operator "
      "and readonly tokens and service-scoped tokens are refused. "
      "Idempotent: repeating the call is safe. Optional note goes to the audit trail only. "
+     "A holder of OutboundRequest:Write without OutboundRequestAll:Read can learn from the "
+     "answers whether an id exists, its state and the refusal reason, but no rendered value. "
      "Errors: a bad argument, an unknown id, wrong_state or in_flight is invalid params with "
      "no retry hint (the state names the remedy); a store or audit fault changed nothing and "
      "carries retry_after_ms 5000; outcome_unknown (the change was sent but its commit is not "
@@ -979,8 +993,9 @@ constexpr ToolRecord kToolRecords[] = {
      "vendor may or may not have acted). Check the vendor first, then choose: delivered "
      "(the effect is there; optional external_ref records the vendor's reference), send_again "
      "(it is not there; the request goes back to pending under a new wire key; an optional "
-     "preview_token from preview_outbound_request makes the call refused as preview_stale if the "
-     "request or its connection's settings (revision) changed since that preview, or as "
+     "preview_token from preview_outbound_request, which shows another submitter's request only "
+     "to a caller who holds OutboundRequestAll:Read, makes the call refused as preview_stale if "
+     "the request or its connection's settings (revision) changed since that preview, or as "
      "not_replayable if the request now fails a check the preview runs), or "
      "abandon "
      "(stop: nothing more is sent). Yuzu cannot verify your answer; the request is marked as "
@@ -997,7 +1012,9 @@ constexpr ToolRecord kToolRecords[] = {
      "approval_id; a call without approval_id returns the pending ticket for the same "
      "arguments, or mints a new one. Operator and readonly "
      "tokens and service-scoped tokens are refused. Optional note goes to the audit trail "
-     "only. Errors: a bad argument, an unknown id, wrong_state, attempt_mismatch, "
+     "only. A holder of OutboundRequest:Write without OutboundRequestAll:Read can learn from "
+     "the answers whether an id exists, its state and the refusal reason, but no rendered "
+     "value. Errors: a bad argument, an unknown id, wrong_state, attempt_mismatch, "
      "duplicate_risk_unconfirmed, or with a preview_token preview_stale or not_replayable is "
      "invalid params with no retry hint (read the request and "
      "decide again); a store or audit fault changed nothing and carries retry_after_ms 5000; "
@@ -1016,7 +1033,10 @@ constexpr ToolRecord kToolRecords[] = {
      "delivery guarantee class, whether the connection is paused and a preview_token. The "
      "request must be dead (read this before replay_outbound_request, which needs the token) "
      "or in needs_resolution (the token is optional for resolve_outbound_request with "
-     "send_again); another state is refused as wrong_state. Personal values are replaced by a "
+     "send_again); another state is refused as wrong_state. It previews the requests the caller "
+     "submitted; another submitter's request is previewed only by a caller who also holds "
+     "OutboundRequestAll:Read, and for any other caller its id is refused exactly as an unknown "
+     "id is. Personal values are replaced by a "
      "stand-in, with no way to show them, and masked lists their names; the credential header "
      "is listed by name with the value [credential], never the credential. body_shown false "
      "means the body could not be shown that way. The preview_token changes when the request's "
@@ -1036,7 +1056,8 @@ constexpr ToolRecord kToolRecords[] = {
      "Errors: a bad argument, an unknown id, wrong_state, payload_expired (the request's data was "
      "removed when its retention period ended; submit a new request) or not_replayable (it "
      "fails a check the preview runs; the remediation names the refusal) is invalid params with no "
-     "retry hint; a store fault carries retry_after_ms 5000. Requires OutboundRequest:Write.",
+     "retry hint; a store fault, or a read scope that cannot be decided, carries retry_after_ms "
+     "5000. Requires OutboundRequest:Write.",
      kPreviewInputSchema, kPreviewOutputSchema, "OutboundRequest", "Write",
      ServiceScopeClass::denied, ToolEffect::Additive, true, "Preview outbound request",
      &handle_preview_outbound_request},
@@ -1046,7 +1067,9 @@ constexpr ToolRecord kToolRecords[] = {
      "there is no duplicate-risk confirmation: the request goes back to pending with a new "
      "generation, so the vendor sees a new idempotency key, and a full default lifetime. It "
      "keeps its submitter and its ordering key, so it stays first in line for its key. First "
-     "call preview_outbound_request and pass its preview_token: the call is refused as "
+     "call preview_outbound_request and pass its preview_token (it previews another "
+     "submitter's request only for a caller who holds OutboundRequestAll:Read, so a caller "
+     "without it can replay only requests they submitted): the call is refused as "
      "preview_stale when the request or its connection's settings (revision) changed since the "
      "preview. On a paused connection the replay is accepted and the request waits, at most its "
      "24 hour lifetime: if the connection is still paused then, the request ends expired, "
@@ -1068,7 +1091,9 @@ constexpr ToolRecord kToolRecords[] = {
      "arguments plus approval_id; a call without approval_id returns the pending ticket for the "
      "same arguments, or mints a new one. Operator and "
      "readonly tokens and service-scoped tokens are refused. Optional note goes to the audit "
-     "trail only. Errors: a bad argument, an unknown id, wrong_state, attempt_mismatch, "
+     "trail only. A holder of OutboundRequest:Write without OutboundRequestAll:Read can learn "
+     "from the answers whether an id exists, its state and the refusal reason, but no rendered "
+     "value. Errors: a bad argument, an unknown id, wrong_state, attempt_mismatch, "
      "preview_stale, payload_expired, effect_unknown or not_replayable is invalid params with "
      "no retry hint (read the request and its preview, then decide again); a store or audit "
      "fault changed nothing and carries retry_after_ms 5000; outcome_unknown (the change was "
