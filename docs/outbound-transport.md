@@ -64,18 +64,21 @@ are all the reasons the transport reports it for:
   (see "One total deadline").
 
 The second condition is the rule that matters. The header writer is the httplib hook that runs
-when the request starts to be written. The transport sets a flag on entry to it. If the flag is
-set, some request bytes may have left, so the outcome cannot be `not_sent`, whatever the error
-says. The spike calls this signal C5. Across all three spike stages, C5 never said `not_sent` when
-the packet capture showed request bytes.
+when the request starts to be written. The transport sets a flag on entry to it, after the writer's
+deadline check (see "One total deadline") and before any byte is written. If the flag is set, some
+request bytes may have left, so the outcome cannot be `not_sent`, whatever the error says. The spike
+calls this signal C5. Across all three spike stages, C5 never said `not_sent` when the packet capture
+showed request bytes.
 
 The allow-list of pre-write errors is closed. A change to it needs review. It is exactly these
 `httplib::Error` values: `Connection`, `ConnectionTimeout`, `BindIPAddress`, `SSLConnection`,
 `SSLServerVerification`, `SSLServerHostnameVerification`, `SSLLoadingCerts`, `InvalidHeaders`.
-An error outside the list is never `not_sent`; what it becomes depends on the rest of the call (see
-the tables below). An allow-listed error that does not meet the `pre_write_error` conditions, for
-example because the header writer fired, is `ambiguous` (`error_after_header_writer`) unless an
-earlier rule in the tables below matches.
+An error outside the list never makes a call `not_sent` under this rule; what it becomes depends on
+the rest of the call (see the tables below). One case is decided outside this rule: when the header
+writer finds the deadline reached, httplib reports `Write`, which is not on the list, and the outcome
+is `not_sent` (`deadline_during_connect`), because no request byte was written. An allow-listed error
+that does not meet the `pre_write_error` conditions, for example because the header writer fired, is
+`ambiguous` (`error_after_header_writer`) unless an earlier rule in the tables below matches.
 
 A bare `Connection` or `ConnectionTimeout` error is not enough on its own. httplib can reconnect
 inside one `send`, and the second connect can fail with a connect-class error after the first

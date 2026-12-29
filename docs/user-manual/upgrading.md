@@ -224,7 +224,7 @@ and `get_outbound_request`. See [outbound requests](outbound-requests.md). What 
   the pending submit-audit repair). The migration is additive.
 - **The sender's submitter check changes.** It no longer asks for the Administrator role: a queued
   request is sent only while its submitter still holds `OutboundRequest:Execute` (with RBAC
-  enforcement off, while the account's role is still admin, the role submit admission reads) and,
+  enforcement off, while the account's stored role, not an `Administrator` grant, is still admin) and,
   for a local user, an active account. With enforcement on, removing the account's grant or
   deactivating it stops its queued requests, and changing the role alone does not; with
   enforcement off, demoting or deactivating it does. A request whose submitter is a federated

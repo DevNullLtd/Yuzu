@@ -350,10 +350,10 @@ A name is 1 to 64 bytes of `A-Z a-z 0-9 . _ -`, with no repeat (two names that d
 ASCII and spaces. These names are refused: `grant_type`, `client_id`, `client_secret`, `scope`,
 `refresh_token`, `code`, `username`, `password`, `assertion`, `client_assertion`,
 `client_assertion_type` and `redirect_uri`, and any name that contains `secret`, `password`,
-`token`, `authorization`, `bearer`, `api_key` or `apikey` in any letter case. A value of 8 bytes or
-more that equals or contains the client secret is refused when the request carries the credential
-(a replace that keeps the stored credential does not read it, so it makes no such check). Settings sent with another
-authentication scheme, or missing with this one, are refused.
+`token`, `authorization`, `bearer`, `api_key` or `apikey` in any letter case. When the client
+secret is 8 bytes or longer, a value that equals or contains it is refused if the request carries
+the credential; a shorter secret is not compared (a replace that keeps the stored credential does
+not read it, so it makes no such check). Settings sent with another authentication scheme, or missing with this one, are refused.
 
 **The token request** is `POST` to `https://<token host>:<token port><token path>` with
 `Content-Type: application/x-www-form-urlencoded` and `Accept: application/json`. The body is

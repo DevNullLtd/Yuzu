@@ -97,9 +97,9 @@ The submit surface never stores such a row; the rule covers one that reached the
 The check fails closed: when the grant or the account state cannot be read, the request is held
 (`authority_unavailable`), not sent. With RBAC enforcement on, the grant is the error-aware
 permission read of `OutboundRequest:Execute`. With enforcement off, nothing grants the securable, so
-the check falls back to the local account's admin role, the same role record that submit admission
-reads with enforcement off (not the `Administrator` grant row); a role read that fails holds the
-request. When the enforcement state itself cannot be confirmed (a degraded view), the request is
+the check falls back to the local account's stored role, which must be admin and which
+`AuthManager::get_user_role` reads (not the `Administrator` grant row); a role read that fails holds
+the request. When the enforcement state itself cannot be confirmed (a degraded view), the request is
 held. Removing the grant (enforcement on) or demoting the account from admin (enforcement off)
 while a request is queued stops its send: it ends `dead`. The
 principal is looked up byte for byte as a `user` principal id. The decision is in
@@ -199,9 +199,9 @@ request, it adds no new kind of repeat. A response that was not complete never r
 ## Backoff and Retry-After
 
 The wait before the next attempt of a request that was not sent is capped exponential backoff with
-full jitter: a random whole number of seconds from 0 up to
-`min(15 minutes, 5 seconds * 2^(attempt - 1))`, and never less than one second. The attempt number
-is the request's attempt counter, which counts every claim: a claim given back for spacing or held
+full jitter: a random whole number of seconds from 0 to
+`min(15 minutes, 5 seconds * 2^(attempt - 1))`, where a draw of 0 is raised to one second, so the
+wait is at least one second. The attempt number is the request's attempt counter, which counts every claim: a claim given back for spacing or held
 by a send-time check counts too, so the ceiling can grow a little faster than the number of sends.
 There is no attempt cap: a request that keeps failing before it is sent is ended by its own expiry
 (24 hours by default), never by a count.

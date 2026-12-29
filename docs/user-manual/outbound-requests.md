@@ -25,7 +25,7 @@ the queue are described for developers in [`docs/outbound-requests.md`](../outbo
 
 - **The send-time check.** The sender repeats the submitter check just before it sends. With RBAC
   enforcement on, the submitter must still hold `OutboundRequest:Execute`. With RBAC enforcement
-  off, the account's role must still be admin, the role submit admission reads. Either way
+  off, the account's stored role (not an `Administrator` grant) must still be admin. Either way
   the account must be active. A submitter who no longer passes ends the queued request `dead`
   (`submitter_not_permitted`). With enforcement on, removing the account's
   `OutboundRequest:Execute` grant (its `Administrator` assignment) or deactivating the account
