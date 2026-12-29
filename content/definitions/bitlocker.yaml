@@ -24,8 +24,9 @@ metadata:
     status row (status|state|<supported, constrained or unsupported>|<reason>)
     that says whether the read completed. A policy check reads the whole
     answer as result.output (no result.state field is bound; see the
-    bitlocker plugin README). Essential for compliance verification that
-    endpoint storage is encrypted at rest.
+    bitlocker plugin README). On Linux the rows cover LUKS devices only,
+    so neither a policy check nor the chart can establish that a Linux
+    host's storage is encrypted at rest.
   tags: [security, encryption, bitlocker, luks, filevault, compliance]
 
 spec:
@@ -67,8 +68,9 @@ spec:
           The volume's encryption state. On Windows, from the conversion
           status and the protection status of Win32_EncryptableVolume
           (a fully encrypted volume with protection off is suspended). On
-          Linux, every LUKS device is encrypted. On macOS, from the
-          volume's FileVault line.
+          Linux, every LUKS device is encrypted and no other device has a
+          row. On macOS, from the volume's FileVault line, or its
+          conversion progress line.
         values: [encrypted, suspended, encrypting, decrypting, not_encrypted, unknown]
         example: "encrypted"
         platforms: [windows, linux, darwin]
@@ -92,7 +94,7 @@ spec:
     # whose answer is partial still contributes the volume rows it returned.
     type: pie
     processor: single_series
-    title: Volumes by encryption state across the fleet (partial answers included)
+    title: Volumes by encryption state across the fleet (partial answers included; Linux counts LUKS devices only)
     whereField: 0
     whereEquals: encryption
     labelField: 2
