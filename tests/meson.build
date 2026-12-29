@@ -1589,10 +1589,10 @@ endif
 # SHARD J (the certificates plugin's heaviest pieces cases): tag [pieces_heavy], a DEDICATED shard
 # (agent_shard_j_tags), carved after H and ahead of I, G, E, F, D, A and B, which all carry ~[pieces_heavy], so
 # a [pieces_heavy] case runs in J only, whatever else it is tagged (each also carries [pieces], which I would
-# otherwise take). It holds the six cases that each read an object of exactly 16 MiB, one per ceiling (the file
-# leg, the scan, the keyed store, the PEM list, the Windows store page and the row rule), and the cases that
+# otherwise take). It holds the five cases that each read an object of exactly 16 MiB, one per ceiling (the file
+# leg, the scan, the keyed store, the Windows store page and the row rule), and the cases that
 # read a file through the file leg (tests/unit/test_certificates_discover_legs.cpp and the [file] cases of
-# tests/unit/test_certificates_discover.cpp): 24 cases. A new case that reads an object of 16 MiB, or that
+# tests/unit/test_certificates_discover.cpp): 23 cases. A new case that reads an object of 16 MiB, or that
 # reads a file in pieces, MUST carry [pieces_heavy] beside [pieces]. J is non-empty on every platform. The
 # per-leg figures, with their case counts and the commit they were measured at, belong in
 # docs/ci-architecture.md (paragraph on shard J) because they rot. Budget: at most 120 s standalone on the
