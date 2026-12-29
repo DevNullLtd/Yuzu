@@ -1195,7 +1195,8 @@ bool gap_pass_allowed(const StepCtx& ctx, const NotifyState& state) {
 }
 
 /// The volume's change records were lost: its coverage says so, no position is kept, and the volume is walked again from
-/// a fresh one. Inside the interval of the last such pass it waits (`pass_owed`).
+/// a fresh one. The pass waits (`pass_owed`) while a walk is in hand, which is not begun again (lost records can arrive
+/// faster than a large volume is walked), and inside the interval of the last such pass.
 Drained notify_gap(const StepCtx& ctx, const SyncedUnit& volume, const BaselineProgress& held, std::string_view cause,
                    NotifyState& state) {
     const auto lost = ctx.db.record_notify_gap(ctx.fence, volume.volume_id, volume.unit->mount_path, ctx.now);
@@ -1210,7 +1211,7 @@ Drained notify_gap(const StepCtx& ctx, const SyncedUnit& volume, const BaselineP
     state.stored.clear();
     state.stuck = 0;
     state.pass_owed = true;
-    if (!gap_pass_allowed(ctx, state))
+    if (held.phase == BaselinePhase::enumerating || !gap_pass_allowed(ctx, state))
         return Drained::idle;
     const std::string position = capture_position(ctx, *volume.unit);
     const auto begun =
@@ -1224,6 +1225,19 @@ Drained notify_gap(const StepCtx& ctx, const SyncedUnit& volume, const BaselineP
     state.gap_pass_at = ctx.boundary.now();
     state.pass_owed = false;
     return Drained::busy;
+}
+
+/// Whether an ended pass left a pass owed for lost records: it holds no position and the row is its own. The debt is
+/// kept in memory (`pass_owed`); this reads it back after a restart.
+std::expected<bool, std::string> gap_left_unserved(const StepCtx& ctx, const VolumeRecord& volume, int64_t pass) {
+    if (volume.notify_position_set)
+        return false;
+    const auto rows = ctx.db.coverage(volume.volume_id);
+    if (!rows)
+        return std::unexpected(rows.error());
+    return std::ranges::any_of(*rows, [pass](const CoverageRow& row) {
+        return row.reason == kReasonNotifyGap && row.pass == pass;
+    });
 }
 
 /// A drain step that ended unanswered or stalled. kNotifyStuckSteps of them in a row give the records up.
@@ -1529,8 +1543,17 @@ TickOutcome step_with_load(const StepCtx& ctx, StepState& state, fsr::LoadTracke
             continue;
         if ((*progress)->phase == BaselinePhase::enumerated) {
             NotifyState& journal = state.notify[unit.unit->volume_key];
-            const bool owed = journal.pass_owed && gap_pass_allowed(ctx, journal);
             const auto ended = std::ranges::find(*volumes, unit.volume_id, &VolumeRecord::volume_id);
+            if (!journal.debt_read && ended != volumes->end()) {
+                const auto unserved = gap_left_unserved(ctx, *ended, (*progress)->pass);
+                if (!unserved) {
+                    spdlog::warn("Imprint: a volume's coverage could not be read: {}", unserved.error());
+                    return TickOutcome::store_error;
+                }
+                journal.pass_owed = journal.pass_owed || *unserved;
+                journal.debt_read = true;
+            }
+            const bool owed = journal.pass_owed && gap_pass_allowed(ctx, journal);
             if (!owed && (ended == volumes->end() ||
                           !reconcile_due(ctx.now, ended->last_reconcile_at, kReconcileIntervalSeconds)))
                 continue;

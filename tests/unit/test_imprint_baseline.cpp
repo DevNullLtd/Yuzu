@@ -4641,6 +4641,42 @@ TEST_CASE("imprint baseline: lost change records are one coverage row and one pa
     CHECK(r.volume_state(r.unit.volume_key) == "current");
 }
 
+TEST_CASE("imprint baseline: records lost during a walk do not begin it again, and the pass for them starts when it "
+          "ends",
+          "[imprint][baseline][notify]") {
+    Rig r;
+    r.listing_ids["/r"] = 77;
+    for (std::uint64_t i = 0; i < 2 * kSliceEntries + 100; ++i) // three slices
+        r.add_file("/r/f" + std::to_string(1000 + i), 100 + i);
+    Journal journal{r};
+    REQUIRE(r.db->begin_pass(r.fence, r.volume_id, "", r.now, "p0").value() == FencedWrite::stored);
+    (void)r.step(); // the first slice
+    const int64_t pass = r.progress().pass;
+    const std::string cursor = r.progress().walk_cursor;
+    REQUIRE_FALSE(cursor.empty());
+
+    journal.queue(NotifyBatch::Kind::gap, "entry_deleted");
+    (void)r.step(); // the gap, then the second slice from where the walk stood
+    CHECK(r.progress().pass == pass);
+    CHECK(r.progress().phase == BaselinePhase::enumerating);
+    CHECK_FALSE(r.progress().walk_cursor.empty());
+    CHECK(r.progress().walk_cursor != cursor);
+    CHECK(*r.db->entry_count() == static_cast<int64_t>(2 * kSliceEntries));
+    CHECK(position_of(r, r.unit.volume_key) == "none");
+    CHECK(has(r.coverage_of_volume(), "gap notify_gap /r"));
+
+    const bool restarted = GENERATE(false, true);
+    if (restarted)
+        r.step_state = StepState{}; // the debt is read back from the row
+    (void)r.step();                 // the walk ends
+    REQUIRE(r.progress().phase == BaselinePhase::enumerated);
+    CHECK(r.progress().pass == pass);
+    CHECK(r.volume_state(r.unit.volume_key) == "reconciling");
+    (void)r.step(); // the owed pass
+    CHECK(r.progress().pass == pass + 1);
+    CHECK(position_of(r, r.unit.volume_key) == "c1");
+}
+
 TEST_CASE("imprint baseline: a journal that cannot be read from the stored position is a gap, and a volume with none "
           "is reconciled only",
           "[imprint][baseline][notify]") {

@@ -552,7 +552,8 @@ struct NotifyState {
     bool more{false};                   ///< the journal held records past the batch in hand
     std::optional<yuzu::shared::file_search::Clock::time_point> persisted_at;
     int stuck{0};           ///< drain steps in a row that ended unanswered or stalled
-    bool pass_owed{false};  ///< records were lost and the pass for it waits for the interval
+    bool pass_owed{false};  ///< records were lost and the pass for it waits for a walk or for the interval
+    bool debt_read{false};  ///< `pass_owed` was read back from the store once
     std::optional<yuzu::shared::file_search::Clock::time_point> gap_pass_at; ///< when lost records last started a pass
 };
 using NotifyStates = std::map<std::string /*volume_key*/, NotifyState>;
