@@ -8,6 +8,8 @@
 #include "outbound_request_routes.hpp"
 
 #include "body_cap_policy.hpp"
+#include "outbound_enqueue_service.hpp"
+#include "outbound_request_support.hpp"
 #include "step_up_policy.hpp"
 #include "test_route_sink.hpp"
 
@@ -15,6 +17,7 @@
 #include <nlohmann/json.hpp>
 #include <yuzu/metrics.hpp>
 
+#include <functional>
 #include <map>
 #include <memory>
 #include <optional>
@@ -83,6 +86,8 @@ struct Harness {
 
     // The service and the stores.
     std::vector<SubmitRequest> submitted;
+    /// When set, a submit goes to it and `submit_answer` is not used.
+    std::function<std::expected<Accepted, RequestError>(const SubmitRequest&)> submit_override;
     std::expected<Accepted, RequestError> submit_answer{
         Accepted{"11111111-2222-3333-4444-555555555555", RequestState::Pending, false, true}};
     std::expected<RequestRecord, RequestError> get_answer{sample_record()};
@@ -149,6 +154,8 @@ struct Harness {
         };
         deps.submit_fn = [this](const SubmitRequest& request) {
             submitted.push_back(request);
+            if (submit_override)
+                return submit_override(request);
             return submit_answer;
         };
         deps.get_fn = [this](std::string_view) {
@@ -223,6 +230,42 @@ bool has(const std::string& text, std::string_view needle) {
     return text.find(needle) != std::string::npos;
 }
 
+/// A class ProbeReconcile mutation and the read that finds its record: the read is a check
+/// request, which no submitter queues.
+const char* const kCheckRequestPack =
+    R"({"pack_format":1,"registry_version":6,"name":"example_api","version":1,"definitions":[)"
+    R"({"id":"create_ticket","effect":"mutation","method":"post","path_segments":["records"],)"
+    R"("variables":[{"name":"title","type":"string","data_class":"operational","max_len":64}],)"
+    R"("body_template":{"ref":{"$wire_key":true},"title":{"$var":"title"}},)"
+    R"("guarantee":{"class":"probe_reconcile","body_pointer":"/ref","probe":"find_record",)"
+    R"("settle_delay_seconds":30,"on_absent":"hold"}},)"
+    R"({"id":"find_record","effect":"read","method":"get","path_segments":["records"],)"
+    R"("query":[{"name":"filter","value":{"$key_filter":"ref"}},{"name":"limit","value":"2"}],)"
+    R"("matches":{"result_pointer":"/result","key_pointer":"/ref","reference_pointer":"/id"}}]})";
+
+/// The store seam of the real enqueue service with nothing behind it: it holds a connection that
+/// allows both definitions of the pack above and counts what the service asks of it.
+class CountingBackend final : public SubmitBackend {
+public:
+    Connection conn = yuzu::test::request_connection();
+    mutable int connection_reads = 0;
+    int enqueues = 0;
+
+    CountingBackend() {
+        conn.spec.allowed = {{"example_api", "create_ticket"}, {"example_api", "find_record"}};
+    }
+
+    bool open() const override { return true; }
+    std::expected<Connection, ConnectionError> connection(std::int64_t) const override {
+        ++connection_reads;
+        return conn;
+    }
+    std::expected<EnqueueOutcome, RequestError> enqueue(const NewRequest&) override {
+        ++enqueues;
+        return std::unexpected(RequestError::Unavailable);
+    }
+};
+
 } // namespace
 
 // --- the shared predicate and refusal table ---------------------------------------------------
@@ -270,6 +313,12 @@ TEST_CASE("submit_refusal_of: every error has a fixed answer and the hints are t
     CHECK(submit_refusal_of(RequestError::KeyConflict).status == 409);
     CHECK(submit_refusal_of(RequestError::ConnectionPaused).status == 409);
     CHECK(submit_refusal_of(RequestError::DefinitionNotAllowed).status == 409);
+    // Its remediation names the connection's allowed definitions and says a check request cannot be
+    // submitted.
+    const auto not_allowed =
+        std::string{submit_refusal_of(RequestError::DefinitionNotAllowed).remediation};
+    CHECK(has(not_allowed, "allowed definitions"));
+    CHECK(has(not_allowed, "a check request (a read with `matches`) cannot be submitted"));
     for (const auto e :
          {RequestError::BadSubmitter, RequestError::BadCallerKey, RequestError::BadOrderingKey,
           RequestError::BadTtl, RequestError::UnknownDefinition, RequestError::UnknownConnection,
@@ -285,6 +334,22 @@ TEST_CASE("neutral_outcome_reason: the three credential reasons become one, othe
         CHECK(neutral_outcome_reason(r) == kNeutralCredentialReason);
     CHECK(neutral_outcome_reason("rejected_by_vendor") == "rejected_by_vendor");
     CHECK(neutral_outcome_reason("connection_paused") == "connection_paused");
+}
+
+TEST_CASE("neutral_outcome_reason: the three credential reasons of a check become one, others stay",
+          "[outbound_request_routes][common][outbound_probe]") {
+    for (const auto* r :
+         {"probe_credential_unavailable", "probe_credential_mismatch", "probe_credential_missing"})
+        CHECK(neutral_outcome_reason(r) == kNeutralProbeCredentialReason);
+    CHECK(kNeutralProbeCredentialReason == "probe_credential_problem");
+    // The neutral reason of a check still starts with the check prefix, so its operator text is
+    // the one for a check that ended before it was sent.
+    CHECK(kNeutralProbeCredentialReason.starts_with(reason::kProbePrefix));
+    CHECK(check_reason_text(kNeutralProbeCredentialReason) == "the check ended before it was sent");
+    // The reasons of a check that name no credential fault are shown as stored.
+    CHECK(neutral_outcome_reason("probe_retry") == "probe_retry");
+    CHECK(neutral_outcome_reason("probe_rejected_by_vendor") == "probe_rejected_by_vendor");
+    CHECK(neutral_outcome_reason("probe_credential_other") == "probe_credential_other");
 }
 
 // --- the pinned limits ------------------------------------------------------------------------
@@ -894,6 +959,59 @@ TEST_CASE("submit: the named statuses of the answers", "[outbound_request_routes
     CHECK(has(body_of(*res)["error"]["remediation"].get<std::string>(), "same caller key"));
 }
 
+TEST_CASE("submit: a check request is 409 definition_not_allowed through the real service, and "
+          "nothing is read or stored",
+          "[outbound_request_routes][submit]") {
+    Harness h;
+    CountingBackend backend;
+    const auto catalogue = yuzu::test::request_catalogue(kCheckRequestPack);
+    std::vector<SubmitAuditRow> audit_rows;
+    OutboundEnqueueService service{backend, catalogue, [&audit_rows](const SubmitAuditRow& row) {
+                                       audit_rows.push_back(row);
+                                       return true;
+                                   }};
+    service.set_metrics(&h.metrics);
+    h.submit_override = [&service](const SubmitRequest& request) {
+        return service.submit(request);
+    };
+    h.start();
+
+    auto body = valid_body();
+    body["definition_id"] = "find_record";
+    body["variables"] = json::object();
+    const auto res = h.post(body.dump());
+
+    CHECK(res->status == 409);
+    const auto j = body_of(*res);
+    REQUIRE(j.contains("error"));
+    CHECK(j["error"]["reason"] == "definition_not_allowed");
+    CHECK(j["error"]["message"] ==
+          std::string{request_error_message(RequestError::DefinitionNotAllowed)});
+    REQUIRE(j["error"].contains("remediation"));
+    const auto remediation = j["error"]["remediation"].get<std::string>();
+    CHECK(has(remediation, "a check request (a read with `matches`) cannot be submitted"));
+    CHECK(has(remediation, "allowed definitions"));
+    CHECK_FALSE(res->has_header("Retry-After"));
+
+    // The service refused it before it read the connection, queued it or wrote an audit row.
+    REQUIRE(h.submitted.size() == 1);
+    CHECK(h.submitted[0].definition_id == "find_record");
+    CHECK(backend.connection_reads == 0);
+    CHECK(backend.enqueues == 0);
+    CHECK(audit_rows.empty());
+    CHECK(has(h.counters(),
+              "yuzu_server_outbound_submit_refused_total{reason=\"definition_not_allowed\"} 1"));
+
+    // The mutation that names the check is submittable on the same rig: the refusal is the
+    // definition's own, not the pack's or the connection's.
+    body["definition_id"] = "create_ticket";
+    body["variables"] = {{"title", "hello"}};
+    const auto other = h.post(body.dump());
+    CHECK(other->status != 409);
+    CHECK(backend.connection_reads > 0);
+    CHECK(backend.enqueues == 1);
+}
+
 // --- the reads --------------------------------------------------------------------------------
 
 TEST_CASE("list: filters, cursor and limit reach the store; a page names its next cursor",
@@ -1168,6 +1286,34 @@ TEST_CASE("views: a dead request accepts replay, and cancel as well when it has 
     CHECK(j["accepted_actions"] == json::array({"replay"}));
 }
 
+TEST_CASE("views: a dead request on which a check found more than one row offers no replay, and "
+          "keeps cancel only when it holds an ordering key",
+          "[outbound_request_routes][views][resolution][outbound_probe]") {
+    Harness h;
+    h.start();
+    auto r = sample_record();
+    r.state = RequestState::Dead;
+    r.outcome_reason = "rejected_by_vendor";
+    // Without the finding: replay.
+    h.get_answer = r;
+    auto j = body_of(*h.call("GET", std::string{kBase} + "/abc"))["data"];
+    CHECK(j["accepted_actions"] == json::array({"replay"}));
+    CHECK_FALSE(j.contains("check"));
+
+    // The finding arrived after the resend ended dead: unkeyed, nothing; keyed, cancel only.
+    r.duplicate_found = true;
+    h.get_answer = r;
+    j = body_of(*h.call("GET", std::string{kBase} + "/abc"))["data"];
+    CHECK(j["accepted_actions"] == json::array());
+    REQUIRE(j.contains("check"));
+    CHECK(j["check"] == json{{"open", false}, {"duplicate_found", true}});
+    r.ordering_key = "k";
+    r.ordering_seq = 1;
+    h.get_answer = r;
+    j = body_of(*h.call("GET", std::string{kBase} + "/abc"))["data"];
+    CHECK(j["accepted_actions"] == json::array({"cancel"}));
+}
+
 TEST_CASE("views: accepted actions follow the state, and an operator's reason is marked",
           "[outbound_request_routes][views][resolution]") {
     using std::string_view;
@@ -1204,6 +1350,90 @@ TEST_CASE("views: accepted actions follow the state, and an operator's reason is
     // The list view carries neither marker.
     CHECK_FALSE(request_item_view(r, "records").contains("accepted_actions"));
     CHECK_FALSE(request_item_view(r, "records").contains("resolved_by_operator"));
+}
+
+TEST_CASE("views: the check is shown only while it is open or found more than one row, and then "
+          "send_again is not an action",
+          "[outbound_request_routes][views][resolution][outbound_probe]") {
+    using std::string_view;
+    CHECK(accepted_actions(RequestState::NeedsResolution, false, true) ==
+          std::vector<string_view>{"delivered", "abandon"});
+    CHECK(accepted_actions(RequestState::NeedsResolution, false, false) ==
+          std::vector<string_view>{"delivered", "send_again", "abandon"});
+    // The flag changes nothing for another state, except that a dead request is not replayed
+    // (it can still release its key).
+    CHECK(accepted_actions(RequestState::Dead, false, true).empty());
+    CHECK(accepted_actions(RequestState::Dead, true, true) == std::vector<string_view>{"cancel"});
+    CHECK(accepted_actions(RequestState::Dead, false, false) == std::vector<string_view>{"replay"});
+    CHECK(accepted_actions(RequestState::Pending, false, true) ==
+          std::vector<string_view>{"cancel"});
+
+    Harness h;
+    h.start();
+    auto r = sample_record();
+    r.state = RequestState::NeedsResolution;
+    r.outcome_reason = "ambiguous_send";
+    h.get_answer = r;
+    auto j = body_of(*h.call("GET", std::string{kBase} + "/abc"))["data"];
+    CHECK_FALSE(j.contains("check"));
+
+    r.probe_deadline_ms = 1'800'000'000'000;
+    h.get_answer = r;
+    j = body_of(*h.call("GET", std::string{kBase} + "/abc"))["data"];
+    REQUIRE(j.contains("check"));
+    CHECK(j["check"] ==
+          json{{"open", true}, {"deadline_ms", 1'800'000'000'000}, {"duplicate_found", false}});
+    CHECK(j["accepted_actions"] == json::array({"delivered", "abandon"}));
+
+    // The check ended with more than one row: closed, no deadline.
+    r.probe_deadline_ms.reset();
+    r.duplicate_found = true;
+    r.outcome_reason = "probe_found_many";
+    h.get_answer = r;
+    j = body_of(*h.call("GET", std::string{kBase} + "/abc"))["data"];
+    REQUIRE(j.contains("check"));
+    CHECK(j["check"] == json{{"open", false}, {"duplicate_found", true}});
+    CHECK(j["accepted_actions"] == json::array({"delivered", "abandon"}));
+
+    // A check that ended with none: nothing to show, and send_again is allowed.
+    r.duplicate_found = false;
+    r.outcome_reason = "probe_found_none";
+    h.get_answer = r;
+    j = body_of(*h.call("GET", std::string{kBase} + "/abc"))["data"];
+    CHECK_FALSE(j.contains("check"));
+    CHECK(j["accepted_actions"] == json::array({"delivered", "send_again", "abandon"}));
+
+    // The list view carries no check.
+    r.probe_deadline_ms = 1'800'000'000'000;
+    CHECK_FALSE(request_item_view(r, "records").contains("check"));
+}
+
+TEST_CASE("check reasons: each has a sentence, none says the record does not exist, others have "
+          "none",
+          "[outbound_request_routes][views][outbound_probe]") {
+    CHECK(check_reason_text(reason::kProbeFoundNone) ==
+          "the check did not find a record this account can see");
+    CHECK(check_reason_text(reason::kProbeFoundMany) == "the check found more than one row");
+    // A check that ran out of time says where a late result is read, and that no check may have
+    // been sent; it never says that no record exists.
+    CHECK(check_reason_text(reason::kProbeTimedOut) ==
+          "the check ended at its time limit without an answer: the attempts may hold a late "
+          "result, and it can also mean that no check was sent");
+    for (const auto token :
+         {reason::kProbeFound, reason::kProbeFoundReferenceUnknown, reason::kProbeFoundNone,
+          reason::kProbeFoundMany, reason::kProbeRetry, reason::kProbeTimedOut, reason::kProbeLost,
+          std::string_view{"probe_not_permitted"}}) {
+        INFO(token);
+        const auto text = check_reason_text(token);
+        CHECK_FALSE(text.empty());
+        CHECK(text.find("does not exist") == std::string_view::npos);
+        CHECK(text.find("no record") == std::string_view::npos);
+    }
+    // A reason of the engine that is not the check's has no check sentence.
+    for (const auto token :
+         {reason::kAmbiguousSend, reason::kClaimLostAfterIntent, reason::kOperatorDelivered,
+          std::string_view{""}, std::string_view{"probe"}})
+        CHECK(check_reason_text(token).empty());
 }
 
 TEST_CASE("get: a needs_resolution request lists its attempts as evidence, and no other state does",
@@ -1289,6 +1519,29 @@ TEST_CASE("views: the credential reasons are one neutral reason",
     r.outcome_reason = "credential_mismatch";
     CHECK(request_item_view(r, "records")["outcome_reason"] ==
           std::string{kNeutralCredentialReason});
+}
+
+TEST_CASE("views: the credential reasons of a check are one neutral reason",
+          "[outbound_request_routes][views][outbound_probe][security]") {
+    Harness h;
+    h.start();
+    for (const char* reason : {"probe_credential_unavailable", "probe_credential_mismatch",
+                               "probe_credential_missing"}) {
+        auto r = sample_record();
+        r.state = RequestState::NeedsResolution;
+        r.outcome_reason = reason;
+        h.get_answer = r;
+        const auto res = h.call("GET", std::string{kBase} + "/abc");
+        INFO(reason);
+        const auto body = body_of(*res);
+        REQUIRE(body.contains("data"));
+        REQUIRE(body["data"].contains("outcome_reason"));
+        CHECK(body["data"]["outcome_reason"] == std::string{kNeutralProbeCredentialReason});
+        CHECK_FALSE(has(res->body, reason));
+        // The list view builder is the one the single view builds on.
+        CHECK(request_item_view(r, "records")["outcome_reason"] ==
+              std::string{kNeutralProbeCredentialReason});
+    }
 }
 
 TEST_CASE("views: a hostile vendor reference is data, escaped in the body",

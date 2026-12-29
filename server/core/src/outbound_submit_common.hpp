@@ -75,13 +75,48 @@ inline constexpr std::string_view kFederatedRemediation =
 /// mismatch or missing), so a read never tells what is wrong with a sealed credential.
 inline constexpr std::string_view kNeutralCredentialReason = "credential_problem";
 
-/// `reason` as a read may show it: the three credential reasons become one neutral reason, every
-/// other reason is shown as stored.
+/// The same for a check. The sender's check stores the refusal's name behind `probe_`
+/// (`probe_credential_unavailable`, `probe_credential_mismatch`, `probe_credential_missing`); a
+/// read shows them as this one reason, which still starts `probe_`, so `check_reason_text` answers
+/// it.
+inline constexpr std::string_view kNeutralProbeCredentialReason = "probe_credential_problem";
+
+/// `reason` as a read may show it: the three credential reasons become one neutral reason, and
+/// the three of a check become one neutral reason of a check. Every other reason is shown as
+/// stored.
 [[nodiscard]] constexpr std::string_view neutral_outcome_reason(std::string_view reason) noexcept {
     if (reason == "credential_unavailable" || reason == "credential_mismatch" ||
         reason == "credential_missing")
         return kNeutralCredentialReason;
+    if (reason == "probe_credential_unavailable" || reason == "probe_credential_mismatch" ||
+        reason == "probe_credential_missing")
+        return kNeutralProbeCredentialReason;
     return reason;
+}
+
+/// The sentence an operator reads beside a request's reason when the reason is one of the sender's
+/// check (a reason starting `probe_`), or empty for any other reason. The wording never says the
+/// vendor has no such record: a check that finds nothing only found nothing this account can see.
+[[nodiscard]] constexpr std::string_view
+check_reason_text(std::string_view outcome_reason) noexcept {
+    if (outcome_reason == reason::kProbeFound)
+        return "the check found the record";
+    if (outcome_reason == reason::kProbeFoundReferenceUnknown)
+        return "the check found the record, but its reference could not be read";
+    if (outcome_reason == reason::kProbeFoundNone)
+        return "the check did not find a record this account can see";
+    if (outcome_reason == reason::kProbeFoundMany)
+        return "the check found more than one row";
+    if (outcome_reason == reason::kProbeRetry)
+        return "the check is asking again";
+    if (outcome_reason == reason::kProbeTimedOut)
+        return "the check ended at its time limit without an answer: the attempts may hold a late "
+               "result, and it can also mean that no check was sent";
+    if (outcome_reason == reason::kProbeLost)
+        return "a check was lost before it ended";
+    if (outcome_reason.starts_with(reason::kProbePrefix))
+        return "the check ended before it was sent";
+    return {};
 }
 
 /// The wording of `audit_pending` (the sender's `audit_owed` flag). A read carries the flag only;
@@ -133,8 +168,11 @@ struct SubmitRefusal {
     case RequestError::ConnectionPaused:
         return fault(409, "resume the connection, then submit again");
     case RequestError::DefinitionNotAllowed:
-        return fault(409, "add the definition to the connection's allowed definitions, then "
-                          "submit again");
+        // Also the answer for a check request (a read with `matches`), which no connection setting
+        // makes submittable.
+        return fault(409, "a check request (a read with `matches`) cannot be submitted; "
+                          "otherwise add the definition to the connection's allowed "
+                          "definitions, then submit again");
     case RequestError::KeyConflict:
         return fault(409, "use a new caller key for a different request");
     case RequestError::NotFound:

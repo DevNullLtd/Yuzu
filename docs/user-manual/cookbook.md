@@ -1009,7 +1009,7 @@ Every plugin and action at a glance. Use Part 1 walkthroughs for detailed exampl
 | `device.software_actions.installed_count` | count | Q | WLM | *(none)* | count:int32 |
 | `windows.software.msi.list` | msi list | Q | W | *(none)* | product_code:guid, name:string, version:string |
 | `windows.software.msi.product_codes` | msi codes | Q | W | *(none)* | product_code:guid, name:string |
-| `device.windows_updates.installed` | installed updates | Q | WLM | *(none)* | identifier:string, description:string, install_date:string |
+| `device.windows_updates.installed` | installed updates | Q | WLM | *(none)* | row_kind:string, identifier:string, description:string, install_date:string, source:string |
 | `device.windows_updates.missing` | missing updates | Q | WLM | *(none)* | title:string, severity:string |
 | `device.windows_updates.pending_reboot` | pending reboot | Q | WLM | *(none)* | source:string, pending:bool, detail:string |
 
@@ -1022,9 +1022,7 @@ Every plugin and action at a glance. Use Part 1 walkthroughs for detailed exampl
 | `security.antivirus.xprotect_status` | status | Q | M | *(none)* | definition_version:string, last_update:string, remediator_version:string, mrt_version:string |
 | `security.firewall.state` | state | Q | WLM | *(none)* | profile_or_backend:string, state:string |
 | `security.firewall.rules` | rules | Q | WLM | *(none)* | rule_name:string, enabled:string, direction:string, action:string |
-| `security.certificates.list` | list | Q | WLM | store:string, expiring_within_days:int32 | subject:string, issuer:string, thumbprint:string, not_after:string |
-| `security.certificates.details` | details | Q | WLM | thumbprint:string (req) | subject:string, issuer:string, thumbprint:string, serial:string |
-| `security.certificates.delete` | delete | A | WLM | thumbprint:string (req), store:string | status:string |
+| `security.certificates.delete` | delete | A | WLM | occurrence:string (req) | row_kind:string, field_1:string (status), field_2:string (reason), field_3 to field_8:string |
 | `device.event_logs.errors` | errors | Q | WLM | log:string, hours:int32 | timestamp:string, event_id:string, source:string, message:string |
 | `device.event_logs.query` | query | Q | WLM | log:string (req), filter:string (req), count:int32 | timestamp:string, level:string, event_id:string, message:string |
 | `security.ioc.check` | ioc check | Q | WLM | ip_addresses:string, domains:string, file_hashes:string | type:string, value:string, matched:string, detail:string |

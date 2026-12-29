@@ -39,6 +39,7 @@ class ResponseStore;
 class ManagementGroupStore;
 class TagStore;
 class InstructionStore;
+struct InstructionDefinition; // instruction_store.hpp
 class HttpRouteSink; // http_route_sink.hpp — the in-process-testable seam (#438)
 struct FacetFilter;
 struct StoredResponse; // response_store.hpp
@@ -423,6 +424,15 @@ private:
     std::vector<std::string> resolve_render_columns(const std::string& plugin,
                                                      const std::string& definition_id) const;
 
+    /// One read of a definition. An empty value is no definition (none asked for, none found, no
+    /// open store); an error is a store that could not be read.
+    using DefinitionRead = std::expected<std::optional<InstructionDefinition>, std::string>;
+    DefinitionRead read_definition(const std::string& definition_id) const;
+
+    /// @ref resolve_render_columns over an already-made read.
+    static std::vector<std::string> columns_of(const std::string& plugin,
+                                               const DefinitionRead& definition);
+
     /// Phase-1 read shared by @ref render_results and @ref agents_matching_text: the stored
     /// responses behind the column filters (all of them when @p filters is empty).
     struct MatchingResponses {
@@ -476,21 +486,16 @@ private:
     /// @p served - #4990: when non-null, filled with the Forensics-tier rows the rendered PAGE
     /// shows (the stored rows behind the page's lines, not the whole filtered set), so the route can
     /// write the `response.forensics.read` row. Null = the caller discards it (the test seam).
-    /// @p view_filters - @p filters are the saved View's `equals` defaults, whose `col_idx` counts
-    /// the definition's declared columns; with a row discriminator they are matched per stored
-    /// line, without the facet index.
     std::string render_results(const std::string& command_id, const ResponseTierFilter& tier,
-                               const std::string& plugin,
-                               const std::string& sort_col, const std::string& sort_dir,
-                               int page, int per_page,
+                               const std::string& plugin, const std::string& sort_col,
+                               const std::string& sort_dir, int page, int per_page,
                                const std::vector<FacetFilter>& filters,
-                               const std::string& text_query,
-                               const std::string& definition_id = {},
+                               const std::string& text_query, const std::string& definition_id = {},
                                const std::string& template_id = {},
                                const std::vector<std::string>& visible_columns = {},
                                const authz::VisibleSet& scope = std::nullopt,
-                               ForensicsServed* served = nullptr,
-                               bool rows_omitted = false, bool view_filters = false);
+                               ForensicsServed* served = nullptr, bool rows_omitted = false,
+                               const DefinitionRead* definition_read = nullptr);
 
     /// Render filter controls for a plugin schema. Every control carries
     /// @ref kResultsSyncScope; the form itself is `hx-sync="this:drop"` so the SSE-driven summary
@@ -545,9 +550,18 @@ private:
                                             const authz::VisibleSet& gate_scope = std::nullopt,
                                             bool scope_is_authoritative = false) const;
 
-    /// Parse f_* filter params from request into FacetFilter vector.
-    std::vector<FacetFilter> parse_filters(const httplib::Request& req,
-                                            const std::string& plugin) const;
+    /// Parse f_* filter params from request into FacetFilter vector. @p cols starts with "Agent";
+    /// a filter's `col_idx` counts the columns after it.
+    static std::vector<FacetFilter> parse_filters(const httplib::Request& req,
+                                                  const std::vector<std::string>& cols);
+
+    /// True when @p definition declares a row discriminator column.
+    static bool has_row_discriminator(const DefinitionRead& definition);
+
+    /// The columns the filter bar offers: the definition's declared columns when it declares a row
+    /// discriminator, else the plugin's.
+    static std::vector<std::string> filter_columns(const std::string& plugin,
+                                                   const DefinitionRead& definition);
 
     // -- Echo retention scan tracking (Phase 15.A) -----------------------------
     //

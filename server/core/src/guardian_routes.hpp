@@ -222,6 +222,19 @@ private:
     void delete_guard_action(const httplib::Request& req, httplib::Response& res,
                              const std::string& rule_id);
 
+    /// The dashboard Baseline deploy and delete routes refuse a session an MCP token
+    /// authenticated (`mcp_tier` non-empty), as the REST twins do (`deny_mcp_token_session`): the
+    /// approval ticket and the waiver check live on the MCP tool, so the session is pointed at it.
+    /// 403 + a `denied` audit row + the dashboard toast, before any store read or push. Same
+    /// call/return contract as `deny_cross_origin_` (true means the response is written).
+    /// `verb` and `mcp_tool` only word the message.
+    [[nodiscard]] bool deny_mcp_tier_baseline_lifecycle_(const httplib::Request& req,
+                                                          httplib::Response& res,
+                                                          const std::string& audit_action,
+                                                          const std::string& target_id,
+                                                          const char* verb,
+                                                          const char* mcp_tool) const;
+
     /// Cross-origin gate for the two step-up'd Guard mutators: 403 + a
     /// `csrf_denied` denied audit row when the request is not same-site.
     [[nodiscard]] bool deny_cross_origin_(const httplib::Request& req, httplib::Response& res,

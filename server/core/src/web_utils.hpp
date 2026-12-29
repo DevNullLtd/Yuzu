@@ -1281,13 +1281,26 @@ template <typename Req>
 /// The answer an UNAUTHENTICATED request gets from server.cpp's pre-routing handler (one copy;
 /// extend, never fork). Machine clients (`/api`, `/api/*`, `/events`, `/mcp`, `/mcp/*`, and the
 /// Prometheus scrape of `/metrics`) get a 401 JSON body: a scraper that is sent a 302 to the HTML
-/// sign-in page follows it and parses HTML. An htmx panel request gets a 401 with `HX-Redirect`, and
-/// everything else is redirected to the sign-in page. The 401 branch is tested BEFORE the htmx
+/// sign-in page follows it and parses HTML. An htmx panel request gets a 401 with `HX-Redirect`,
+/// and everything else is redirected to the sign-in page. The 401 branch is tested BEFORE the htmx
 /// branch, so a request that carries `HX-Request` to a machine path still reads as a 401 JSON.
-enum class UnauthenticatedAnswer { Json401, HtmxRedirect401, SignInRedirect };
+/// Ahead of all three: a request whose session could not be read
+/// (`AuthRoutes::session_unreadable`: one the dashboard made by itself, or `POST /logout`) is not
+/// known to be signed out, and gets a retryable 503; for the sign-out it says it did not happen.
+enum class UnauthenticatedAnswer {
+    Json401,
+    HtmxRedirect401,
+    SignInRedirect,
+    SessionUnreadable503,
+    SignOutUnreadable503
+};
 
 [[nodiscard]] inline UnauthenticatedAnswer
-unauthenticated_answer(std::string_view path, bool has_hx_request) noexcept {
+unauthenticated_answer(std::string_view path, bool has_hx_request,
+                       bool session_unreadable) noexcept {
+    if (session_unreadable)
+        return path == "/logout" ? UnauthenticatedAnswer::SignOutUnreadable503
+                                 : UnauthenticatedAnswer::SessionUnreadable503;
     // `/api` and `/mcp` are named exactly as well: without the trailing slash they miss the
     // prefix tests, and a machine caller must not be sent to the HTML sign-in page.
     if (path.starts_with("/api/") || path == "/api" || path == "/events" ||
