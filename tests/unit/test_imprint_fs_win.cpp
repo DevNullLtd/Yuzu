@@ -15,6 +15,8 @@
  *    fails the listing-device case: the row would read volume_mismatch and no file would be hashed.
  *  - scope: not ending background mode on release fails the scope case (a second BEGIN is refused while
  *    the first is in force).
+ *  - change journal: reading a volume that is not an NTFS drive root fails the no-journal case; a journal page and a
+ *    names answer decoded into anything but that one directory fails the seam case.
  *  - tags: dropping the key or the read flag between Boundary::open_unit and the WalkVolume fails the
  *    production-chain case (no attribute is written, or the stamp carries no lead); a tag leg that runs on
  *    an empty UnitTags fails its last two checks.
@@ -28,6 +30,9 @@
 #include <win_upcase.hpp>
 
 #include <yuzu/agent/win_file_hash.hpp>
+#include <yuzu/agent/win_ntfs_enum.hpp>
+
+#include <ntfs_usn_parsers.hpp>
 
 #include <algorithm>
 #include <atomic>
@@ -233,9 +238,78 @@ TEST_CASE("imprint fs win: the scope enters background mode and leaves it", "[im
     CHECK(::SetThreadPriority(::GetCurrentThread(), THREAD_MODE_BACKGROUND_END) != 0);
 }
 
+TEST_CASE("imprint fs win: a volume that is not an NTFS drive root has no journal read", "[imprint][fs][notify]") {
+    const ImprintUnit refs{"refs", "R:/", "ReFS", "R:/", {}};
+    const NotifyCapture none = notify_capture_of_unit(refs);
+    CHECK(none.kind == NotifyCapture::Kind::unavailable);
+    CHECK(none.cause == kNotifyCauseVolume);
+    const NotifyBatch read = notify_read_of_unit(
+        refs, encode_notify_position({7, 100}), [](std::string_view) { return false; }, [] { return false; });
+    CHECK(read.kind == NotifyBatch::Kind::gap);
+    CHECK(read.cause == kNotifyCauseVolume);
+}
+
+TEST_CASE("imprint fs win: a journal page and a names answer through agent core's seams give the directory to list",
+          "[imprint][fs][notify]") {
+    namespace win = yuzu::agent::win;
+    namespace ntfs = yuzu::shared::ntfs;
+    // One USN_RECORD_V2 of a created file "a" (USN 150, parent 5), after the next USN 400.
+    std::vector<std::byte> page(8 + 64);
+    const auto put = [&page](std::size_t at, std::uint64_t value, std::size_t bytes) {
+        for (std::size_t i = 0; i < bytes; ++i)
+            page[at + i] = static_cast<std::byte>(value >> (8 * i));
+    };
+    put(0, 400, 8);
+    put(8 + ntfs::kUsnLengthOffset, 64, 4);
+    put(8 + ntfs::kUsnMajorOffset, 2, 2);
+    put(8 + ntfs::kUsnV2FrnOffset, 41, 8);
+    put(8 + ntfs::kUsnV2ParentOffset, 5, 8);
+    put(8 + ntfs::kUsnV2UsnOffset, 150, 8);
+    put(8 + ntfs::kUsnV2ReasonOffset, ntfs::kUsnReasonFileCreate, 4);
+    put(8 + ntfs::kUsnV2NameLengthOffset, 2, 2);
+    put(8 + ntfs::kUsnV2NameOffsetOffset, ntfs::kUsnV2HeaderSize, 2);
+    put(8 + ntfs::kUsnV2HeaderSize, u'a', 2);
+    const NotifyBatch batch = notify_read_of(
+        encode_notify_position({7, 100}),
+        [&](std::uint64_t journal, std::uint64_t usn) {
+            return win::read_usn_journal_for_test(
+                "C:", journal, usn, std::chrono::seconds{10},
+                [](const std::string&, win::UsnJournalPosition& at) -> std::uint32_t {
+                    at.journal_id = 7;
+                    at.next_usn = 400;
+                    return 0;
+                },
+                [page](std::uint64_t, std::uint64_t, std::span<std::byte> out, std::uint32_t& got) -> std::uint32_t {
+                    std::copy(page.begin(), page.end(), out.begin());
+                    got = static_cast<std::uint32_t>(page.size());
+                    return 0;
+                });
+        },
+        [](const std::vector<win::NtfsFileId>& ids) {
+            return win::read_file_names_by_id_for_test(
+                "C:", ids, std::chrono::seconds{10},
+                [](const std::string&, const std::vector<win::NtfsFileId>& asked) {
+                    win::FileNames out;
+                    out.processed = static_cast<std::uint32_t>(asked.size());
+                    out.entries.resize(asked.size());
+                    for (auto& e : out.entries)
+                        e.paths.emplace_back(u"\\dir");
+                    return out;
+                });
+        },
+        [](std::string_view) { return false; }, [] { return false; });
+    REQUIRE(batch.kind == NotifyBatch::Kind::changes);
+    CHECK(batch.scopes == std::vector<NotifyScope>{{"dir", false}});
+    CHECK(decode_notify_position(batch.next_position) == NotifyPosition{7, 400});
+}
+
 TEST_CASE("imprint fs win: the boundary plans this device", "[imprint][fs]") {
     const ImprintPlan plan = plan_of_host();
     CHECK(plan.ok);
+    const Boundary boundary = make_boundary({}, {}, [](std::chrono::milliseconds) {}, [] { return std::optional<int64_t>{}; },
+                                            std::make_shared<std::atomic<bool>>(false));
+    CHECK(boundary.notify_capture);
+    CHECK(boundary.notify_read);
     for (const auto& u : plan.units) { // a unit is walked from a drive root, in the walk's spelling
         CHECK(fsw::is_drive_root_walk_path(u.walk_root));
         CHECK_FALSE(u.volume_key.empty());
