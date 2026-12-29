@@ -425,10 +425,13 @@ TEST_CASE("read_volume_names lists this host's volumes by name and mount point a
         });
         // A host may hold a lettered volume whose device query fails: it is reported, and the
         // case needs one lettered volume that does name its device.
-        if (has_letter && v.device_error)
+        if (has_letter && v.device_error) {
             UNSCOPED_INFO(v.name << ": device query failed with " << *v.device_error);
-        else if (has_letter)
-            named_letter = named_letter || v.device_name.starts_with("\\Device\\");
+        } else if (has_letter) {
+            INFO(v.name);
+            CHECK(v.device_name.starts_with("\\Device\\"));
+            named_letter = true;
+        }
     }
     CHECK(named_letter);
 }
