@@ -2430,6 +2430,18 @@ TEST_CASE("resolution service: a check that opened after the first read is refus
     CHECK(d.backend.changes == 1);
 }
 
+TEST_CASE("resolution service: a delivered request that a duplicate look flagged is wrong_state for "
+          "a send again and a replay",
+          "[outbound_resolution][outbound_duplicate]") {
+    Harness h;
+    h.backend.head.state = S::Delivered;
+    h.backend.head.duplicate_found = true;
+    CHECK(error_of(h.service.resolve(h.actor, h.command(ResolveAction::SendAgain))) ==
+          Err::WrongState);
+    CHECK(error_of(h.service.replay(h.actor, h.replay_command())) == Err::WrongState);
+    CHECK(h.backend.head.state == S::Delivered);
+}
+
 TEST_CASE("resolution service: a preview of a request whose check is open or found more than one "
           "row is refused",
           "[outbound_resolution][outbound_probe]") {
