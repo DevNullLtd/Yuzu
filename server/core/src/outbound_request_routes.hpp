@@ -34,9 +34,9 @@
 /// itself before the service runs: a federated principal, an engine principal and a body that does
 /// not parse (result `denied`); the permission and tier gates write their own. A read writes no
 /// `outbound.request.*` row. The scope check of a list or get (`resolve_request_read_scope`)
-/// writes no audit row, for every credential class: the scope is a projection choice, not an
-/// access attempt. A refused `OutboundRequest:Read` writes its denied
-/// `auth.permission_required` row. The caller whose scope is own reads the caller's own requests.
+/// writes no row for the permission decision, for every credential class: the scope is a
+/// projection choice, not an access attempt. A refused `OutboundRequest:Read` writes its denied
+/// `auth.permission_required` row. A caller with own scope reads only their own requests.
 ///
 /// READ OF A REQUEST THE STORE CANNOT PARSE (PR 1.9). When the checked read of one request
 /// fetches a row that fails the checked parse (`RequestError::UnreadableRow`), the route reads the

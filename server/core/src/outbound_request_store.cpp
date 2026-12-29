@@ -2859,7 +2859,7 @@ OutboundRequestStore::attempts_for(std::string_view id, const RequestReadScope& 
                             ms("settled_at") +
                             ", late_result FROM outbound_request_store.attempt WHERE "
                             "request_id = $1::uuid AND ($2::text IS NULL OR EXISTS (SELECT 1 FROM "
-                            "outbound_request_store.request r WHERE r.id = attempt.request_id AND "
+                            "outbound_request_store.request r WHERE r.id = $1::uuid AND "
                             "r.submitter = $2)) ORDER BY attempt_no, send_intent_at";
     const pg::PgResult res = pg::exec_params(
         lease.get(), sql.c_str(),

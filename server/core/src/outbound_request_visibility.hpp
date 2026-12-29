@@ -25,10 +25,10 @@
 /// nothing and logs one throttled warning, with a closed reason (`unwired` or
 /// `authority_unconfirmed`), that holds no principal and no path.
 ///
-/// Audit rows: the scope check writes no audit row, for every credential class, because the scope
-/// is a projection choice and not an access attempt. The gate of the read itself is separate: a
-/// refused `OutboundRequest:Read` (or `OutboundRequest:Write`) writes its denied
-/// `auth.permission_required` row.
+/// Audit rows: the scope check writes no row for the permission decision, for every credential
+/// class, because the scope is a projection choice and not an access attempt. The gate of the
+/// read itself is separate: a refused `OutboundRequest:Read` (or `OutboundRequest:Write`) writes
+/// its denied `auth.permission_required` row.
 
 #include <expected>
 #include <functional>

@@ -219,8 +219,9 @@ bool StoreResolutionBackend::open() const {
     return requests_.is_open();
 }
 // Cancel, resolve and replay are gated by OutboundRequest:Write alone, so their reads (head_of,
-// record_of, attempts_for) pass every submitter's scope, by name. The preview's reads (head_of,
-// record_with_variables_of) pass its caller's scope.
+// record_of, attempts_for) pass every submitter's scope, by name; so does the read of
+// record_with_variables_of that a replay, and a send_again with a preview token, make. The
+// preview's reads (head_of, record_with_variables_of) pass its caller's scope.
 ResolutionBackend::Result<RequestHead>
 StoreResolutionBackend::head_of(std::string_view id, const RequestReadScope& scope) const {
     return requests_.head_of(id, scope);

@@ -595,7 +595,8 @@ public:
                                                           const std::string& operation);
 
     /// The answer of `probe_permission_for_read_tier`: the credential holds the pair, is refused
-    /// it, or the decision could not be made (an RBAC read that failed, or the probe's own session
+    /// it, or the decision could not be made (an RBAC read that failed, an enforcement state that
+    /// could not be confirmed, an account role that could not be read, or the probe's own session
     /// lookup found no session; the caller answers 503).
     enum class TierProbe : std::uint8_t { kAllowed, kDenied, kUnavailable };
 
@@ -620,13 +621,15 @@ public:
     /// a non-empty-username, non-service-scoped, non-engine session read only its OWN tickets;
     /// `kUnavailable` never admits anyone.
     ///
-    /// It writes NO audit row of any kind, for EVERY credential class (cookie, API token, MCP
-    /// token, engine). This is a deliberate exception to the PR #5859 stance that a token or engine
-    /// caller keeps its probe denial row (`denial_row_may_be_withheld`, and `probe_permission`
-    /// above, which still keeps it): #4654 owner ruling R6, 2026-12-12. A tier answer is a
-    /// projection choice, not an access attempt, so a refusal here is not a refused attempt and a
-    /// row per list view would bury the real denials. The outbound request read scope is the same
-    /// kind of answer and writes no row either; its read's own gate writes its denied row.
+    /// It writes no row for the permission decision, for EVERY credential class (cookie, API
+    /// token, MCP token, engine). (The cookie lookup the gate runs can still write the row that
+    /// records a lapsed elevation window.) This is a deliberate exception to the PR #5859 stance
+    /// that a token or engine caller keeps its probe denial row (`denial_row_may_be_withheld`, and
+    /// `probe_permission` above, which still keeps it): #4654 owner ruling R6, 2026-12-12. A tier
+    /// answer is a projection choice, not an access attempt, so a refusal here is not a refused
+    /// attempt and a row per list view would bury the real denials. The outbound request read
+    /// scope is the same kind of answer and writes no row for it either; its read's own gate
+    /// writes its denied row.
     /// An approval read is audited by the route, with the tier recorded.
     [[nodiscard]] TierProbe probe_permission_for_read_tier(const httplib::Request& req,
                                                            const std::string& securable_type,

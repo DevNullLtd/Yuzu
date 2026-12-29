@@ -214,7 +214,10 @@ static std::string oidc_bind_cookie_clear(bool https) {
 // a request start to finish on one thread and the gates are synchronous, so a probe never leaks
 // into another request's audit writes.
 //
-// ONE exception to "a token caller's row is never withheld", and it is not a probe: a stream
+// TWO production exceptions to "a token caller's row is never withheld". The first is the
+// read-tier probe, `AuthRoutes::probe_permission_for_read_tier` (#4654 R6): it sets
+// `withhold_all`, and `audit_log` withholds EVERY row for every credential class, because a tier
+// or scope answer is not an access attempt. The second is not a probe: a stream
 // recheck (#7815). `AuthRoutes::fleet_read_for_stream_recheck` sets `stream_recheck` and an
 // `injected_session`; while the marker is set, `require_auth` returns the injected session
 // instead of resolving the request (so the recheck does not slide a cookie session's idle window
@@ -1139,7 +1142,9 @@ AuthRoutes::TierProbe AuthRoutes::probe_permission_for_read_tier(const httplib::
     if (require_permission_impl(req, discarded, securable_type, operation,
                                 RbacDegradeMapping::UnavailableAs503))
         return TierProbe::kAllowed;
-    // 503: the RBAC read failed. 401: the probe's OWN session lookup (`require_auth`, a second
+    // 503: the answer could not be completed: an RBAC read failed, the enforcement state could
+    // not be confirmed, or the account's role could not be read. 401: the probe's OWN session
+    // lookup (`require_auth`, a second
     // lookup after the route's) found no session: a SessionStore degrade or a session or token
     // that expired between the two. Every caller of this probe has ALREADY authenticated, so a 401
     // here means "could not confirm", not "lacks the permission"; reading it as kDenied would send
@@ -1381,10 +1386,11 @@ bool AuthRoutes::require_permission_impl(const httplib::Request& req, httplib::R
             return false;
         }
         // The engine decision is `engine_grant_checked`, the same chokepoint the list-read and
-        // fleet-read engine gates use. It reads the grant only on a view proven fresh and
-        // enforced; a view proven fresh and disabled admits nothing; a degraded view, whose
-        // enforcement state cannot be confirmed, is refused without reading a grant, because
-        // RBAC may be genuinely off and an engine has no legacy fallback to land on. Engine
+        // fleet-read engine gates use. It reads the grant whenever the cached enforcement flag
+        // is on, whether or not the view is fresh; a view proven fresh with the flag off admits
+        // nothing; a stale view with the flag off, whose enforcement state cannot be confirmed,
+        // is refused without reading a grant, because RBAC may be genuinely off and an engine
+        // has no legacy fallback to land on. Engine
         // authority stays RBAC-only: an engine is admitted solely through that check, never
         // through a legacy or service-scoped path. `engine_unavailable` is set when the answer
         // could not be completed (a failed grant read or an unconfirmed state), so the opt-in

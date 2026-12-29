@@ -28,10 +28,10 @@ resolve_request_read_scope(AuthRoutes* auth, const httplib::Request& req,
     if (auth == nullptr)
         return unavailable("unwired");
     // The gate's own decision, asked as a projection choice: `probe_permission_for_read_tier`
-    // writes no audit row. Only a definitive refusal reads as own. The route has already
-    // authenticated the caller, so an answer that could not be completed (an authorization read
-    // that failed, or a second session lookup that could not confirm the caller) says nothing about
-    // what the caller may read: it is `Unavailable`.
+    // writes no row for the permission decision. Only a definitive refusal reads as own. The route
+    // has already authenticated the caller, so an answer that could not be completed (an
+    // authorization read that failed, or a second session lookup that could not confirm the
+    // caller) says nothing about what the caller may read: it is `Unavailable`.
     switch (auth->probe_permission_for_read_tier(req, "OutboundRequestAll", "Read")) {
     case AuthRoutes::TierProbe::kAllowed:
         return RequestReadScope::all();

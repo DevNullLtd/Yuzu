@@ -282,28 +282,22 @@ void refuse_request(const ToolCallContext& ctx, outbound::RequestError error) {
                              /*retry_after_ms=*/retry_ms, {}, audit_ok));
 }
 
-/// The scope of a read of requests, for the session behind the call. The scope closure decides it
-/// (the resolver the REST reads use), given the session's own username. Without a session, or when
-/// the closure cannot decide, the read is refused as an unavailable store is, with its retry hint,
-/// and nothing is read. nullopt = the call is answered.
-std::optional<outbound::RequestReadScope> read_scope_of(const ToolCallContext& ctx,
-                                                        const auth::Session& session) {
-    auto scope = ctx.deps->outbound_request_ports.read_scope(ctx.req, session.username);
-    if (!scope) {
-        refuse_request(ctx, outbound::RequestError::Unavailable);
-        return std::nullopt;
-    }
-    return std::move(*scope);
-}
-
-/// As above, for a handler that has not looked the session up itself.
+/// The scope of a read of requests, for the session behind the call, which this function looks up.
+/// The scope closure decides it (the resolver the REST reads use), given the session's own
+/// username. Without a session, or when the closure cannot decide, the read is refused as an
+/// unavailable store is, with its retry hint, and nothing is read. nullopt = the call is answered.
 std::optional<outbound::RequestReadScope> read_scope_of(const ToolCallContext& ctx) {
     const auto session = ctx.deps->session_fn(ctx.req);
     if (!session) {
         refuse_request(ctx, outbound::RequestError::Unavailable);
         return std::nullopt;
     }
-    return read_scope_of(ctx, *session);
+    auto scope = ctx.deps->outbound_request_ports.read_scope(ctx.req, session->username);
+    if (!scope) {
+        refuse_request(ctx, outbound::RequestError::Unavailable);
+        return std::nullopt;
+    }
+    return std::move(*scope);
 }
 
 /// A federated principal cannot submit: terminal, whatever the caller does.
@@ -820,10 +814,14 @@ void handle_preview_outbound_request(const ToolCallContext& ctx) {
                               "128 characters; no other argument");
         return;
     }
-    // The scope is decided for the session that passed the checks above, not a second lookup.
-    const auto scope = read_scope_of(ctx, *session);
-    if (!scope)
+    // The scope is decided for the session that passed the checks above, not a second lookup. A
+    // scope that cannot be decided is the answer of a store that is unavailable, as on REST.
+    const auto scope = deps->outbound_request_ports.read_scope(ctx.req, session->username);
+    if (!scope) {
+        refuse_resolution(ctx, outbound::ResolutionFailure{outbound::ResolutionError::Unavailable,
+                                                           std::nullopt, std::nullopt});
         return;
+    }
     const auto preview =
         deps->outbound_preview_fn(actor_of(ctx, *session, split->approval_id), split->id, *scope);
     if (!preview) {
@@ -983,7 +981,7 @@ constexpr ToolRecord kToolRecords[] = {
      "and readonly tokens and service-scoped tokens are refused. "
      "Idempotent: repeating the call is safe. Optional note goes to the audit trail only. "
      "A holder of OutboundRequest:Write without OutboundRequestAll:Read can learn from the "
-     "answers whether an id exists, its state, its "
+     "answers whether an id exists, its state, its attempt number, its "
      "generation and why an action was refused, but no variable, URL, header or body. "
      "Errors: a bad argument, an unknown id, wrong_state or in_flight is invalid params with "
      "no retry hint (the state names the remedy); a store or audit fault changed nothing and "
@@ -991,7 +989,8 @@ constexpr ToolRecord kToolRecords[] = {
      "confirmed, so it is not known whether the request was cancelled) is an internal error with "
      "retry_after_ms null: read the request, whose state, reason and generation show whether it "
      "was, and the same call can then be made again, with a new approval because the first call "
-     "used its ticket. Requires OutboundRequest:Write.",
+     "used its ticket. A call made with an approval_id that failed as unavailable used its "
+     "ticket too, so repeating it needs a new approval. Requires OutboundRequest:Write.",
      kCancelInputSchema, kResolutionOutputSchema, "OutboundRequest", "Write",
      ServiceScopeClass::denied, ToolEffect::Destructive, true, "Cancel outbound request",
      &handle_cancel_outbound_request},
@@ -1027,7 +1026,7 @@ constexpr ToolRecord kToolRecords[] = {
      "arguments, or mints a new one. Operator and readonly "
      "tokens and service-scoped tokens are refused. Optional note goes to the audit trail "
      "only. A holder of OutboundRequest:Write without OutboundRequestAll:Read can learn from "
-     "the answers whether an id exists, its state, its "
+     "the answers whether an id exists, its state, its attempt number, its "
      "generation and why an action was refused, but no variable, URL, header or body. "
      "Errors: a bad argument, an unknown id, wrong_state, attempt_mismatch, "
      "duplicate_risk_unconfirmed, check_open (only for send_again), duplicate_found (for "
@@ -1041,8 +1040,9 @@ constexpr ToolRecord kToolRecords[] = {
      "outcome_unknown (the change was sent but its commit is not confirmed, so it is not known "
      "whether the change was made) is an internal error with retry_after_ms null: read the "
      "request, whose state, reason and generation show whether it was, and the same call can "
-     "then be made again, with a new approval because the first call used its ticket. Requires "
-     "OutboundRequest:Write.",
+     "then be made again, with a new approval because the first call used its ticket. A call made "
+     "with an approval_id that failed as unavailable used its ticket too, so repeating it needs a "
+     "new approval. Requires OutboundRequest:Write.",
      kResolveInputSchema, kResolutionOutputSchema, "OutboundRequest", "Write",
      ServiceScopeClass::denied, ToolEffect::Destructive, true, "Resolve outbound request",
      &handle_resolve_outbound_request},
@@ -1081,7 +1081,8 @@ constexpr ToolRecord kToolRecords[] = {
      "removed when its retention period ended; submit a new request) or not_replayable (it "
      "fails a check the preview runs; the remediation names the refusal) is invalid params with no "
      "retry hint; a store fault, or a read scope that cannot be decided, carries retry_after_ms "
-     "5000. Requires OutboundRequest:Write.",
+     "5000. A call made with an approval_id that failed as unavailable used its ticket, so "
+     "repeating it needs a new approval. Requires OutboundRequest:Write.",
      kPreviewInputSchema, kPreviewOutputSchema, "OutboundRequest", "Write",
      ServiceScopeClass::denied, ToolEffect::Additive, true, "Preview outbound request",
      &handle_preview_outbound_request},
@@ -1119,7 +1120,7 @@ constexpr ToolRecord kToolRecords[] = {
      "same arguments, or mints a new one. Operator and "
      "readonly tokens and service-scoped tokens are refused. Optional note goes to the audit "
      "trail only. A holder of OutboundRequest:Write without OutboundRequestAll:Read can learn "
-     "from the answers whether an id exists, its state, its "
+     "from the answers whether an id exists, its state, its attempt number, its "
      "generation and why an action was refused, but no variable, URL, header or body. "
      "Errors: a bad argument, an unknown id, wrong_state, attempt_mismatch, "
      "preview_stale, payload_expired, effect_unknown, duplicate_found or not_replayable is "
@@ -1129,7 +1130,9 @@ constexpr ToolRecord kToolRecords[] = {
      "sent but its commit is not confirmed, so it is not known whether the replay was made) is "
      "an internal error with retry_after_ms null: read the request, whose state, reason and "
      "generation show whether it was, and the same call can then be made again, with a new "
-     "approval because the first call used its ticket. Requires OutboundRequest:Write.",
+     "approval because the first call used its ticket. A call made with an approval_id that failed "
+     "as unavailable used its ticket too, so repeating it needs a new approval. Requires "
+     "OutboundRequest:Write.",
      kReplayInputSchema, kResolutionOutputSchema, "OutboundRequest", "Write",
      ServiceScopeClass::denied, ToolEffect::Destructive, true, "Replay outbound request",
      &handle_replay_outbound_request},
