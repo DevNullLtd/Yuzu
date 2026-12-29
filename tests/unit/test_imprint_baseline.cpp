@@ -4534,7 +4534,7 @@ TEST_CASE("imprint baseline: a change listing from another device stores nothing
                                                      std::size_t cap, const std::function<bool()>& stop) {
             fsw::ListResult listing = page(dir, floor, cap, stop);
             if (dir == "/r/d")
-                listing.dev = 99; // the drive letter now names another volume
+                listing.dev = 99; // another volume answers at the drive letter
             return listing;
         };
         return fs;
