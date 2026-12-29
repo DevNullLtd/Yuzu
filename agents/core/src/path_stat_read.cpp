@@ -45,7 +45,7 @@ PathStat read_path_stat(const std::string& path, std::chrono::milliseconds deadl
 PathStat read_path_stat_for_test(const std::string& path, std::chrono::milliseconds deadline,
                                  const std::function<PathStat(const std::string&)>& reader) {
     return bounded_run::run_bounded_read<PathStat>(g_path_stat_test_slot, deadline, "path stat",
-                                                   [p = path, reader] { return reader(p); });
+                                                   [p = path, r = reader] { return r(p); });
 }
 
 } // namespace yuzu::agent

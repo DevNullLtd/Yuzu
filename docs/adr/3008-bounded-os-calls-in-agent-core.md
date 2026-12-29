@@ -187,7 +187,7 @@ call together.
 ### D5. The plugin boundary
 
 - Of the headers this decision adds, a plugin includes `bounded_status.hpp`, `binary_version_read.hpp`,
-  `process_detail_read.hpp`, `account_name_read.hpp`, `open_descriptor_read.hpp` and `macos_firmlinks_read.hpp` (each of which itself includes only `bounded_status.hpp` of this decision's headers),
+  `process_detail_read.hpp`, `account_name_read.hpp`, `open_descriptor_read.hpp`, `macos_firmlinks_read.hpp` and `path_stat_read.hpp` (each of which itself includes only `bounded_status.hpp` of this decision's headers),
   `file_content_read.hpp`, `file_content_write.hpp`, `efi_variable_read.hpp`, `walk_read.hpp`, `action_slot.hpp` and the `win_*.hpp` headers only (among them
   `win_profile_list_read.hpp`, read by the certificates `discover` and `scan` Windows shells). It does not include
   `bounded_single_flight.hpp`. `action_slot.hpp` is not a bounded read: it keeps one process-wide slot per certificates
@@ -311,6 +311,7 @@ One macOS read of the file search (`yuzu::agent`, `macos_firmlinks_read.hpp`, th
 | Function (`yuzu::agent`) | Header | Constant | Deadline | Slot | One deadline covers |
 |---|---|---|---|---|---|
 | `read_macos_firmlinks` | `macos_firmlinks_read.hpp` | `kFirmlinksReadDeadline` | 2000 ms | `g_firmlinks_slot` | one no-follow read of `/usr/share/firmlinks` and an open of both sides of each probeable pair as directories, with no link at any hop |
+| `read_path_stat` | `path_stat_read.hpp` | `kPathStatDeadline` | 2000 ms | `g_path_stat_slot` | one `stat()` of one path, links followed; a second call waits behind a healthy one inside its own deadline, and a stat that never returns makes every later path read answer `Abandoned` until it does |
 
 Measurement for `read_macos_firmlinks` (2026-12-14, one macOS 27.2.1 arm64 host under a build load, a debug build of agent-core, a list of 19 pairs of which 18 verified; a throwaway program with the same call, not committed): 96 calls in eight processes, the first call of each included, every one answered `Completed` with a verified list. The calls took 0.111 ms at the fastest, about 0.12 ms at the median and 1.742 ms at the slowest, the first call of one process. `kFirmlinksReadDeadline` holds only if the worst healthy time is 500 ms or less (4x, D6): it is, by a factor of about 290, so the constant stays at 2000 ms. Not covered: a host whose root volume is slow or network-backed, and a cold boot.
 
