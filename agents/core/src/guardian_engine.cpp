@@ -4161,9 +4161,10 @@ GuardianEngine::reconcile_rule_locked(const gpb::GuaranteedStateRule& rule, bool
             boot_unreadable_.fetch_add(1, std::memory_order_relaxed);
         if (seed_read_hook_for_test_)
             seed_read_hook_for_test_(rule.rule_id());
-        // #10874: the agent's own retry does not arm without the stored baseline, which would
-        // accept whatever the file holds now. Nothing has been armed or withdrawn yet. A push
-        // and the boot walk arm as before.
+        // #10874: the agent's own retry does not arm when reading the stored baseline fails,
+        // which would accept whatever the file holds now. Nothing has been armed or withdrawn
+        // yet. An absent or malformed record still arms and captures, and a push and the boot
+        // walk arm as before, a read error included.
         if (tick_retry_ && seed_outcome == BaselineReadOutcome::ReadError) {
             retry_seed_unread_ = true;
             return ReconcileOutcome::Inert;
