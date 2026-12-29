@@ -15219,8 +15219,10 @@ token, an engine principal and an MCP-tier token are refused with `403`. A previ
 
 Send a `dead` request again. **Permission:** `OutboundRequest:Write` (Administrator by default), MFA step-up on a
 browser session. A token of the supervised tier or lower is refused with `403`; use `replay_outbound_request`.
-A `dead` request had no effect in its current generation (it was refused before a send, or the vendor rejected it),
-so a replay needs no duplicate-risk confirmation. The `effect_unknown` check reads only the attempt of the
+Yuzu treats a `dead` request as having had no effect in its current generation (it was refused before a send, or the
+vendor's answer is read as a rejection or a throttle), so a replay needs no duplicate-risk confirmation. When the
+vendor's answer ended the request (`rejected_by_vendor` or `throttle_beyond_horizon`), search the vendor for the
+record before you replay: Yuzu does not check that the vendor created nothing before it answered. The `effect_unknown` check reads only the attempt of the
 latest claim: when an operator sent the request again earlier (`generation` above 1 after a `send_again`),
 read the earlier attempts in the audit rows of the request and search the vendor before you replay. The request goes back to `pending` with the generation raised by
 one (so the vendor sees a new idempotency key) and a full default lifetime. It keeps its submitter, its caller key,

@@ -10914,10 +10914,13 @@ groups:
             /api/v1/outbound/requests/{id}/preview) and replay it, or cancel one that has an
             ordering key, or submit a new request when it cannot be replayed (its payload is
             gone, the attempt of its latest claim may have reached the vendor, or the payload
-            itself must change). The replay checks only that attempt: when an operator sent the
-            request again earlier, read its earlier attempts and search the vendor first. A dead
-            request that has an ordering key holds its key until it is cancelled, or replayed and
-            then ends: a new request on that key queues behind it.
+            itself must change). Before a replay or a new request, search the vendor for the
+            record when the reason is rejected_by_vendor or throttle_beyond_horizon: the vendor
+            answered, and Yuzu does not check that it created nothing before that. The replay checks
+            only the attempt of the latest claim: when an operator sent the request again earlier,
+            read its earlier attempts and search the vendor first. A dead request that has an
+            ordering key holds its key until it is cancelled, or replayed and then ends: a new
+            request on that key queues behind it.
           runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/outbound-runbook.md#alerts-and-what-to-do"
 
       - alert: YuzuOutboundRequestExpiredUnsent

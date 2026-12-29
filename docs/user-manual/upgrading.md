@@ -224,7 +224,7 @@ and `get_outbound_request`. See [outbound requests](outbound-requests.md). What 
   the pending submit-audit repair). The migration is additive.
 - **The sender's submitter check changes.** It no longer asks for the Administrator role: a queued
   request is sent only while its submitter still holds `OutboundRequest:Execute` (with RBAC
-  enforcement off, while the account's role is still admin, the role submit admission reads) and,
+  enforcement off, while the account's stored role, not an `Administrator` grant, is still admin) and,
   for a local user, an active account. With enforcement on, removing the account's grant or
   deactivating it stops its queued requests, and changing the role alone does not; with
   enforcement off, demoting or deactivating it does. A request whose submitter is a federated
@@ -275,8 +275,9 @@ This build is supported in a fresh deployment only, where every writer runs it (
 - **Nothing is sent unless an operator calls them.** The routes and tools act only when called, and they use
   the existing `OutboundRequest:Write` grant: no new securable, role or setting.
 - **A replay needs MFA step-up on a browser session** and a supervised MCP token needs an approval ticket
-  (for the preview as well). It needs no duplicate-risk confirmation, because a `dead` request had no effect
-  in its current generation; it sends with a new idempotency key. Its `effect_unknown` check covers only
+  (for the preview as well). It needs no duplicate-risk confirmation, because Yuzu treats a `dead` request as
+  having had no effect in its current generation (when the vendor's answer ended the request, search the
+  vendor for the record before you replay); it sends with a new idempotency key. Its `effect_unknown` check covers only
   the attempt of the request's latest claim: if an operator sent the request again earlier, read the
   earlier attempts in the audit rows and search the vendor before you replay.
 - **A replay on a paused connection waits at most its 24 hour lifetime**, then the request ends
