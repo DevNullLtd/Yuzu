@@ -298,7 +298,7 @@ def list_result_problems(plugin_src):
     live = lexh.live_text(plugin_src)
     out = [f"do_list pin broken: {name}" for name, rx in _LIST_PINS.items() if not re.search(rx, live)]
     if len(re.findall(r"if \(degraded\)\s*return 1;", live)) != 2:
-        out.append("do_list: a degraded systemctl or launchctl read no longer returns 1 on both legs")
+        out.append("do_list: a degraded systemctl or launchctl read does not return 1 on both legs")
     return out
 
 
