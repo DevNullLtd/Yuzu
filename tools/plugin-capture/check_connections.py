@@ -72,3 +72,30 @@ with ExitStack() as stack:
     require(not empty and any(m.startswith("coverage|partial|") for m in messages),
             "missing empty coverage")
     print(platform, "owner, parent, SHA-256, IPv4/IPv6 TCP+UDP and invalid parameters passed")
+
+    for args in (("history_seconds=0",), ("history_seconds=301",),
+                 ("history_seconds=1", "window_ms=1")):
+        _, messages = capture(*args)
+        require("error|filter_invalid|history_seconds" in messages, "invalid history accepted")
+    _, messages = capture("history_seconds=10")
+    require("coverage|partial|history+disabled+partial" in messages, "monitor enabled by a read")
+
+    if "--monitor" in sys.argv:
+        import time
+        probe = str(build / "tools/plugin-capture/check-connection-monitor")
+        if platform == "windows":
+            probe += ".exe"
+        with use(socket.socket()) as server:
+            server.bind(("127.0.0.1", 0))
+            server.listen()
+            server.settimeout(2)
+            with subprocess.Popen([probe, command[1], str(server.getsockname()[1])]) as process:
+                try:
+                    for _ in range(25):
+                        time.sleep(0.1)
+                        with socket.create_connection(server.getsockname(), timeout=2):
+                            server.accept()[0].close()
+                    require(process.wait(timeout=20) == 0, "live monitor fixture failed")
+                finally:
+                    if process.poll() is None:
+                        process.kill()

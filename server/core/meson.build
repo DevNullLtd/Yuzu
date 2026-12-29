@@ -730,6 +730,7 @@ yuzu_server_core_lib = static_library(
     'src/runtime_config_store.cpp',
     'src/runtime_config_view.cpp',
     'src/agent_registry.cpp',
+    'src/connection_fleet_tags.hpp',
     'src/agent_service_impl.cpp',
     'src/gateway_service_impl.cpp',
     'src/gateway_forward_executor.cpp', # batched, bounded, joined gateway command forwarding (one SendCommand per batch)

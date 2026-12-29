@@ -6,9 +6,13 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #endif
-// Short, on-demand collection only. No persistent service or permission changes.
+// On-demand queries and an opt-in daemon monitor share the native event decoders.
 #include <yuzu/agent/connection_evidence.hpp>
 #include "bounded_run.hpp"
+#include "connection_batches.hpp"
+
+#include <stop_token>
+#include <mutex>
 #include "../../plugins/echo/src/echo_collectors.hpp"
 #include <algorithm>
 #include <atomic>
@@ -67,6 +71,14 @@ void Capture::add(Observation row) {
     rows.push_back(std::move(row));
 }
 namespace {
+using namespace std::chrono_literals;
+bool pause_for(std::stop_token stop, std::chrono::milliseconds duration) noexcept {
+    // No allocation on the retry path, including after a low-memory failure.
+    const auto until = Clock::now() + duration;
+    while (!stop.stop_requested() && Clock::now() < until)
+        std::this_thread::sleep_until(std::min(until, Clock::now() + 100ms));
+    return stop.stop_requested();
+}
 #if defined(__APPLE__)
 void events(Capture& out, std::chrono::milliseconds window, std::uint32_t pid) {
     echo::NstatClient client(kMaxRows);
@@ -85,6 +97,25 @@ void events(Capture& out, std::chrono::milliseconds window, std::uint32_t pid) {
                  std::move(e.local_addr), e.local_port, std::move(e.remote_addr), e.remote_port,
                  std::move(e.state), e.pid, e.ts_unix * 1000});
 }
+void stream(Batches& batches, std::stop_token stop) {
+    echo::NstatClient client(Batches::capacity);
+    if (!client.start())
+        return;
+    batches.source(true, false, !client.system_wide());
+    while (!stop.stop_requested() && client.running() && !client.layout_mismatch()) {
+        pause_for(stop, 250ms);
+        for (auto& e : client.drain())
+            batches.add({"nstat", e.is_open ? "observed" : "close", std::move(e.proto),
+                         std::move(e.local_addr), e.local_port, std::move(e.remote_addr),
+                         e.remote_port, std::move(e.state), e.pid, e.ts_unix * 1000});
+        if (client.stalled()) {
+            batches.source(false, true);
+            break;
+        }
+        batches.source(true, client.dropped() || client.kernel_dropped() || client.flow_reaped());
+    }
+    client.stop();
+}
 #elif defined(_WIN32)
 // Microsoft-Windows-Kernel-Network v0. The payload PID identifies the TCP
 // process. The header PID may belong to the kernel worker delivering the event.
@@ -100,9 +131,17 @@ class Session {
     std::thread reader;
     ULONG result{ERROR_CANCELLED};
     Capture& out;
-    // The core single-flight slot serializes all sessions. Keep the unique
-    // name across requests so a failed stop cannot accumulate sessions.
-    inline static wchar_t pending[128]{};
+    Batches* live;
+    std::atomic_bool finished{false}, callback_loss{false};
+    void dropped() noexcept {
+        if (live)
+            callback_loss.store(true);
+        else
+            out.truncated = true;
+    }
+    // Separate retry ownership for the singleton stream and the single-flight query.
+    inline static wchar_t retry[2][128]{};
+    wchar_t (&pending)[128];
     wchar_t name[128]{};
     static bool stop(const wchar_t* target) noexcept {
         Properties buffer{};
@@ -112,7 +151,8 @@ class Session {
         return rc == ERROR_SUCCESS || rc == ERROR_WMI_INSTANCE_NOT_FOUND || rc == ERROR_MORE_DATA;
     }
     static void WINAPI receive(PEVENT_RECORD r) noexcept {
-        auto& dst = *static_cast<Capture*>(r->UserContext);
+        auto& self = *static_cast<Session*>(r->UserContext);
+        auto& dst = self.out;
         try {
             const auto& h = r->EventHeader;
             if (!IsEqualGUID(h.ProviderId, provider))
@@ -126,11 +166,11 @@ class Session {
             const auto* d = static_cast<const unsigned char*>(r->UserData);
             const int n = v6 ? 16 : 4, off = 8 + 2 * n;
             if (h.EventDescriptor.Version || !d || r->UserDataLength < off + 4) {
-                dst.truncated = true;
+                self.dropped();
                 return;
             }
-            if (dst.rows.size() >= kMaxRows) {
-                dst.truncated = true;
+            if (!self.live && dst.rows.size() >= kMaxRows) {
+                self.dropped();
                 return;
             }
             std::uint32_t pid{};
@@ -139,22 +179,42 @@ class Session {
             const int af = v6 ? AF_INET6 : AF_INET;
             if (!inet_ntop(af, d + 8 + n, local, sizeof(local)) ||
                 !inet_ntop(af, d + 8, remote, sizeof(remote))) {
-                dst.truncated = true;
+                self.dropped();
                 return;
             }
-            dst.add({"etw",
-                     id == 12   ? "connect"
-                     : id == 15 ? "accept"
-                                : "close",
-                     v6 ? "tcp6" : "tcp", local, d[off + 2] * 256 + d[off + 3], remote,
-                     d[off] * 256 + d[off + 1], "", pid});
+            Observation event{"etw",
+                              id == 12   ? "connect"
+                              : id == 15 ? "accept"
+                                         : "close",
+                              v6 ? "tcp6" : "tcp",
+                              local,
+                              d[off + 2] * 256 + d[off + 3],
+                              remote,
+                              d[off] * 256 + d[off + 1],
+                              "",
+                              pid};
+            if (self.live)
+                self.live->add(std::move(event));
+            else
+                dst.add(std::move(event));
         } catch (...) {
-            dst.truncated = true;
+            self.dropped();
         }
     }
 
 public:
-    explicit Session(Capture& c) : out(c) {}
+    explicit Session(Capture& c, Batches* sink = nullptr)
+        : out(c), live(sink), pending(retry[sink ? 1 : 0]) {}
+    bool running() const { return !finished.load(); }
+    bool loss() {
+        Properties stats{};
+        stats.p.Wnode.BufferSize = sizeof(stats);
+        stats.p.LoggerNameOffset = offsetof(Properties, logger);
+        return callback_loss.load() ||
+               ControlTraceW(session, nullptr, &stats.p, EVENT_TRACE_CONTROL_QUERY) !=
+                   ERROR_SUCCESS ||
+               stats.p.EventsLost || stats.p.RealTimeBuffersLost;
+    }
     ~Session() {
         if (!session)
             return;
@@ -192,11 +252,14 @@ public:
         log.LoggerName = props.logger;
         log.ProcessTraceMode = PROCESS_TRACE_MODE_REAL_TIME | PROCESS_TRACE_MODE_EVENT_RECORD;
         log.EventRecordCallback = receive;
-        log.Context = &out;
+        log.Context = this;
         consumer = OpenTraceW(&log);
         if (consumer == INVALID_PROCESSTRACE_HANDLE)
             return false;
-        reader = std::thread([this] { result = ProcessTrace(&consumer, 1, nullptr, nullptr); });
+        reader = std::thread([this] {
+            result = ProcessTrace(&consumer, 1, nullptr, nullptr);
+            finished.store(true);
+        });
         return EnableTraceEx2(session, &provider, EVENT_CONTROL_CODE_ENABLE_PROVIDER,
                               TRACE_LEVEL_VERBOSE, 0, 0, 2000, nullptr) == ERROR_SUCCESS;
     }
@@ -209,6 +272,15 @@ void events(Capture& out, std::chrono::milliseconds window, std::uint32_t) {
     }
     out.coverage = "etw";
     std::this_thread::sleep_for(window);
+}
+void stream(Batches& batches, std::stop_token stop) {
+    Capture out;
+    Session session(out, &batches);
+    if (!session.start())
+        return;
+    batches.source(true);
+    while (session.running() && !pause_for(stop, 1s))
+        batches.source(true, session.loss());
 }
 #elif defined(__linux__)
 using agent::ScopedFd;
@@ -385,7 +457,8 @@ public:
         __atomic_store_n(&meta->data_tail, head, __ATOMIC_RELEASE);
     }
 };
-void events(Capture& out, std::chrono::milliseconds window, std::uint32_t pid) {
+void events(Capture& out, std::chrono::milliseconds window, std::uint32_t pid,
+            Batches* live = nullptr, std::stop_token stop = {}) {
     ScopedFd sock{socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC | SOCK_NONBLOCK, NETLINK_SOCK_DIAG)};
     sockaddr_nl addr{};
     addr.nl_family = AF_NETLINK;
@@ -393,6 +466,11 @@ void events(Capture& out, std::chrono::milliseconds window, std::uint32_t pid) {
         (1u << (SKNLGRP_INET_TCP_DESTROY - 1)) | (1u << (SKNLGRP_INET6_TCP_DESTROY - 1));
     bool net =
         sock.get() >= 0 && bind(sock.get(), reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0;
+    if (live) {
+        if (!net)
+            return;
+        live->source(true);
+    }
     Perf perf;
     bool traced = perf.start(pid);
     out.coverage = net ? "netlink" : "netlink_unavailable";
@@ -407,9 +485,10 @@ void events(Capture& out, std::chrono::milliseconds window, std::uint32_t pid) {
     bool overflow = false;
     auto until = Clock::now() + window;
     pollfd pfd{net ? sock.get() : -1, POLLIN, 0};
-    while ((net || traced) && Clock::now() < until && !out.truncated) {
+    while ((net || traced) && (live ? !stop.stop_requested() : Clock::now() < until) &&
+           !out.truncated) {
         perf.drain(out);
-        const int ready = poll(&pfd, 1, 5);
+        const int ready = poll(&pfd, 1, live ? 100 : 5);
         if (ready < 0 && errno != EINTR) {
             out.truncated = true;
             break;
@@ -458,7 +537,9 @@ void events(Capture& out, std::chrono::milliseconds window, std::uint32_t pid) {
                                     ntohs(m.id.idiag_dport),
                                     "",
                                     0};
-                if (!pid)
+                if (live)
+                    live->add(std::move(destroy));
+                else if (!pid)
                     out.add(std::move(destroy));
                 else if (destroys.size() < kMaxRows / 4)
                     destroys.push_back(std::move(destroy));
@@ -476,7 +557,12 @@ void events(Capture& out, std::chrono::milliseconds window, std::uint32_t pid) {
         mark_peer_matches(out.rows);
     }
 }
+void stream(Batches& batches, std::stop_token stop) {
+    Capture out;
+    events(out, 0ms, 0, &batches, stop);
+}
 #else
+void stream(Batches&, std::stop_token) {}
 void events(Capture& out, std::chrono::milliseconds, std::uint32_t) {
     out.coverage = "unavailable";
 }
@@ -592,5 +678,89 @@ Capture collect(std::chrono::milliseconds window, std::uint32_t pid,
         }
         return read_window(window, pid, deadline);
     });
+}
+namespace {
+struct ActiveSample {
+    agent::BoundedStatus status{agent::BoundedStatus::Rejected};
+    std::optional<std::size_t> active;
+};
+agent::SingleFlightSlot& sample_slot = agent::bounded_run::new_slot();
+constexpr auto kSampleDeadline = 8s;
+ActiveSample sample_active() {
+    return agent::bounded_run::run_bounded_read<ActiveSample>(
+        sample_slot, kSampleDeadline, "connections_active", [] {
+            ActiveSample sample;
+            const auto rows = echo::enumerate_connections(echo::SocketView::tcp_counts);
+            // The walker cannot distinguish a refused read from an empty table.
+            if (!rows.empty() && rows.size() < kMaxRows)
+                sample.active = static_cast<std::size_t>(
+                    std::count_if(rows.begin(), rows.end(),
+                                  [](const auto& row) { return row.state == "ESTABLISHED"; }));
+            return sample;
+        });
+}
+struct Monitor {
+    Batches batches;
+    std::jthread events_thread, sample_thread;
+    Monitor() {
+        events_thread = std::jthread([this](std::stop_token stop) {
+            while (!stop.stop_requested()) {
+                try {
+                    stream(batches, stop);
+                } catch (...) {}
+                batches.source(false, true);
+                if (pause_for(stop, 10s))
+                    break;
+            }
+        });
+        sample_thread = std::jthread([this](std::stop_token stop) {
+            while (!stop.stop_requested()) {
+                auto next = Clock::now() + 10s;
+                try {
+                    batches.sample(sample_active().active);
+                } catch (...) {
+                    batches.sample(std::nullopt);
+                }
+                if (pause_for(stop, std::chrono::duration_cast<std::chrono::milliseconds>(
+                                        next - Clock::now())))
+                    break;
+            }
+        });
+    }
+    ~Monitor() {
+        events_thread.request_stop();
+        sample_thread.request_stop();
+        // jthread joins both readers before batches is destroyed.
+    }
+};
+std::mutex lifecycle;
+std::unique_ptr<Monitor> monitor;
+} // namespace
+bool start_monitor() noexcept {
+    try {
+        std::lock_guard lock(lifecycle);
+        if (monitor)
+            return false;
+        monitor = std::make_unique<Monitor>();
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+void stop_monitor() noexcept {
+    std::lock_guard lock(lifecycle);
+    monitor.reset();
+}
+std::string monitor_heartbeat() {
+    std::lock_guard lock(lifecycle);
+    return monitor ? monitor->batches.heartbeat() : std::string{};
+}
+Capture recent(std::chrono::seconds span, std::uint32_t pid) {
+    std::lock_guard lock(lifecycle);
+    if (monitor && span > 0s && span <= 300s)
+        return monitor->batches.history(span, pid);
+    Capture out;
+    out.coverage = "history+disabled+partial";
+    return out;
 }
 } // namespace yuzu::connections

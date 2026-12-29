@@ -966,7 +966,7 @@ metadata:
   description: >
     Returns local TCP and UDP sockets, the observed PID and verified process
     details when available. An optional TCP event window precedes the snapshot.
-    All observations are partial. Empty results carry a short coverage record. A close or attempt alone cannot prove establishment.
+    Use history_seconds for buffered events instead. All observations are partial. Empty results carry a short coverage record. A close or attempt alone cannot prove establishment.
   tags: [processes, network, security]
 
 spec:
@@ -988,12 +988,21 @@ spec:
         validation:
           minimum: 1
           maximum: 2147483647
+      history_seconds:
+        type: int64
+        displayName: Recent TCP event history in seconds
+        description: >
+          Read up to 1024 recent events from the opt-in monitor without consuming them.
+          Omit window_ms or set it to zero. Historical PIDs have no image enrichment.
+        validation:
+          minimum: 1
+          maximum: 300
       window_ms:
         type: int64
         displayName: TCP observation window in milliseconds
         description: >
           Observe TCP events for up to 5000 ms before sampling current sockets.
-          Zero or omitted requests a snapshot only.
+          Without history_seconds, zero or omitted requests a snapshot only.
         validation:
           minimum: 0
           maximum: 5000

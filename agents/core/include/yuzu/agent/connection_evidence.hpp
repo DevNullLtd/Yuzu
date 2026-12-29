@@ -77,4 +77,9 @@ inline constexpr std::chrono::milliseconds kConnectionDeadline{30000};
 inline constexpr std::size_t kMaxRows = 4096;
 YUZU_EXPORT Capture collect(std::chrono::milliseconds window, std::uint32_t pid,
                             std::chrono::milliseconds budget);
+// Owned by Agent::run, independent of the processes plugin lifetime.
+YUZU_EXPORT bool start_monitor() noexcept;
+YUZU_EXPORT void stop_monitor() noexcept;
+YUZU_EXPORT std::string monitor_heartbeat();
+YUZU_EXPORT Capture recent(std::chrono::seconds span, std::uint32_t pid);
 } // namespace yuzu::connections

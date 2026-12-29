@@ -359,7 +359,7 @@ void parse_proc_net_file(const char* path, std::string_view proto,
         nc.pid = pid;
         if (filter && nc.pid != filter)
             continue;
-        if (view == SocketView::attribution && out.size() >= 4096)
+        if (view != SocketView::echo && out.size() >= 4096)
             return;
         out.push_back(std::move(nc));
     }
@@ -369,10 +369,14 @@ void parse_proc_net_file(const char* path, std::string_view proto,
 
 std::vector<NetConnection> enumerate_connections([[maybe_unused]] SocketView view, [[maybe_unused]] uint32_t filter) {
     std::vector<NetConnection> result;
-    auto inode_map = build_inode_to_pid_map(view == SocketView::attribution);
+    std::unordered_map<uint64_t, uint32_t> inode_map;
+    if (view != SocketView::tcp_counts)
+        inode_map = build_inode_to_pid_map(view == SocketView::attribution);
 
     parse_proc_net_file("/proc/net/tcp",  "tcp",  inode_map, result, true,  false, view, filter);
     parse_proc_net_file("/proc/net/tcp6", "tcp6", inode_map, result, true,  true, view, filter);
+    if (view == SocketView::tcp_counts)
+        return result;
     parse_proc_net_file("/proc/net/udp",  "udp",  inode_map, result, false, false, view, filter);
     parse_proc_net_file("/proc/net/udp6", "udp6", inode_map, result, false, true, view, filter);
 
@@ -587,7 +591,8 @@ void netqual_nstat_register_client(NstatClient* client) {
 // fleet_snapshot reads directly.
 std::vector<NetConnection> enumerate_connections([[maybe_unused]] SocketView view, [[maybe_unused]] uint32_t filter) {
     std::vector<NetConnection> result;
-    for (auto& s : yuzu::shared::walk_sockets(/*dedup=*/view == SocketView::echo, view == SocketView::attribution ? 4096 : 0, filter)) {
+    for (auto& s : yuzu::shared::walk_sockets(/*dedup=*/view != SocketView::attribution,
+                                                 view == SocketView::echo ? 0 : 4096, filter)) {
         NetConnection nc;
         nc.proto = std::move(s.proto);
         nc.local_addr = std::move(s.local_addr);
@@ -663,7 +668,7 @@ std::string format_win_addr6(const void* addr) {
 void collect_tcp4(std::vector<NetConnection>& out, SocketView view, uint32_t filter) {
     DWORD size = 0;
     GetExtendedTcpTable(nullptr, &size, FALSE, AF_INET, TCP_TABLE_OWNER_PID_ALL, 0);
-    if (!size || (view == SocketView::attribution && size > 16 * 1024 * 1024))
+    if (!size || (view != SocketView::echo && size > 16 * 1024 * 1024))
         return;
 
     std::vector<BYTE> buf(size);
@@ -673,7 +678,7 @@ void collect_tcp4(std::vector<NetConnection>& out, SocketView view, uint32_t fil
         if (ret == NO_ERROR)
             break;
         if (ret == ERROR_INSUFFICIENT_BUFFER) {
-            if (attempt == 2 || (view == SocketView::attribution && size > 16 * 1024 * 1024))
+            if (attempt == 2 || (view != SocketView::echo && size > 16 * 1024 * 1024))
                 return;
             buf.resize(size);
             continue;
@@ -694,7 +699,7 @@ void collect_tcp4(std::vector<NetConnection>& out, SocketView view, uint32_t fil
         nc.pid = static_cast<uint32_t>(row.dwOwningPid);
         if (filter && nc.pid != filter)
             continue;
-        if (view == SocketView::attribution && out.size() >= 4096)
+        if (view != SocketView::echo && out.size() >= 4096)
             return;
         out.push_back(std::move(nc));
     }
@@ -703,7 +708,7 @@ void collect_tcp4(std::vector<NetConnection>& out, SocketView view, uint32_t fil
 void collect_tcp6(std::vector<NetConnection>& out, SocketView view, uint32_t filter) {
     DWORD size = 0;
     GetExtendedTcpTable(nullptr, &size, FALSE, AF_INET6, TCP_TABLE_OWNER_PID_ALL, 0);
-    if (!size || (view == SocketView::attribution && size > 16 * 1024 * 1024))
+    if (!size || (view != SocketView::echo && size > 16 * 1024 * 1024))
         return;
 
     std::vector<BYTE> buf(size);
@@ -713,7 +718,7 @@ void collect_tcp6(std::vector<NetConnection>& out, SocketView view, uint32_t fil
         if (ret == NO_ERROR)
             break;
         if (ret == ERROR_INSUFFICIENT_BUFFER) {
-            if (attempt == 2 || (view == SocketView::attribution && size > 16 * 1024 * 1024))
+            if (attempt == 2 || (view != SocketView::echo && size > 16 * 1024 * 1024))
                 return;
             buf.resize(size);
             continue;
@@ -734,7 +739,7 @@ void collect_tcp6(std::vector<NetConnection>& out, SocketView view, uint32_t fil
         nc.pid = static_cast<uint32_t>(row.dwOwningPid);
         if (filter && nc.pid != filter)
             continue;
-        if (view == SocketView::attribution && out.size() >= 4096)
+        if (view != SocketView::echo && out.size() >= 4096)
             return;
         out.push_back(std::move(nc));
     }
@@ -743,7 +748,7 @@ void collect_tcp6(std::vector<NetConnection>& out, SocketView view, uint32_t fil
 void collect_udp4(std::vector<NetConnection>& out, SocketView view, uint32_t filter) {
     DWORD size = 0;
     GetExtendedUdpTable(nullptr, &size, FALSE, AF_INET, UDP_TABLE_OWNER_PID, 0);
-    if (!size || (view == SocketView::attribution && size > 16 * 1024 * 1024))
+    if (!size || (view != SocketView::echo && size > 16 * 1024 * 1024))
         return;
 
     std::vector<BYTE> buf(size);
@@ -753,7 +758,7 @@ void collect_udp4(std::vector<NetConnection>& out, SocketView view, uint32_t fil
         if (ret == NO_ERROR)
             break;
         if (ret == ERROR_INSUFFICIENT_BUFFER) {
-            if (attempt == 2 || (view == SocketView::attribution && size > 16 * 1024 * 1024))
+            if (attempt == 2 || (view != SocketView::echo && size > 16 * 1024 * 1024))
                 return;
             buf.resize(size);
             continue;
@@ -773,7 +778,7 @@ void collect_udp4(std::vector<NetConnection>& out, SocketView view, uint32_t fil
         nc.pid = static_cast<uint32_t>(row.dwOwningPid);
         if (filter && nc.pid != filter)
             continue;
-        if (view == SocketView::attribution && out.size() >= 4096)
+        if (view != SocketView::echo && out.size() >= 4096)
             return;
         out.push_back(std::move(nc));
     }
@@ -782,7 +787,7 @@ void collect_udp4(std::vector<NetConnection>& out, SocketView view, uint32_t fil
 void collect_udp6(std::vector<NetConnection>& out, SocketView view, uint32_t filter) {
     DWORD size = 0;
     GetExtendedUdpTable(nullptr, &size, FALSE, AF_INET6, UDP_TABLE_OWNER_PID, 0);
-    if (!size || (view == SocketView::attribution && size > 16 * 1024 * 1024))
+    if (!size || (view != SocketView::echo && size > 16 * 1024 * 1024))
         return;
 
     std::vector<BYTE> buf(size);
@@ -792,7 +797,7 @@ void collect_udp6(std::vector<NetConnection>& out, SocketView view, uint32_t fil
         if (ret == NO_ERROR)
             break;
         if (ret == ERROR_INSUFFICIENT_BUFFER) {
-            if (attempt == 2 || (view == SocketView::attribution && size > 16 * 1024 * 1024))
+            if (attempt == 2 || (view != SocketView::echo && size > 16 * 1024 * 1024))
                 return;
             buf.resize(size);
             continue;
@@ -812,7 +817,7 @@ void collect_udp6(std::vector<NetConnection>& out, SocketView view, uint32_t fil
         nc.pid = static_cast<uint32_t>(row.dwOwningPid);
         if (filter && nc.pid != filter)
             continue;
-        if (view == SocketView::attribution && out.size() >= 4096)
+        if (view != SocketView::echo && out.size() >= 4096)
             return;
         out.push_back(std::move(nc));
     }
@@ -1049,6 +1054,8 @@ std::vector<NetConnection> enumerate_connections([[maybe_unused]] SocketView vie
     std::vector<NetConnection> result;
     collect_tcp4(result, view, filter);
     collect_tcp6(result, view, filter);
+    if (view == SocketView::tcp_counts)
+        return result;
     collect_udp4(result, view, filter);
     collect_udp6(result, view, filter);
 

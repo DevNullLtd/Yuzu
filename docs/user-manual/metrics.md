@@ -74,6 +74,47 @@ All Yuzu metrics follow a consistent naming scheme.
 | `yuzu_agent_` | Agent process | `yuzu_agent_commands_executed_total`, `yuzu_agent_uptime_seconds` |
 | `yuzu_viz_` | Fleet visualization (`/api/v1/viz/fleet/topology` + heartbeat push ingestion) | `yuzu_viz_topology_request_seconds`, `yuzu_viz_topology_pushed_total`, `yuzu_viz_topology_push_rejected_total`, `yuzu_viz_pushed_cap_evictions_total`, `yuzu_viz_pushed_map_size` |
 
+## Connection monitor
+
+Enable `YUZU_CONNECTION_MONITOR=1` on the agent daemon and restart it.
+The agent continuously buffers TCP lifecycle events and samples visible
+established TCP sockets every 10 seconds. Heartbeats carry cumulative event
+counts and the latest sample without IPs, process IDs, paths or hashes.
+The server recomputes the fleet view every 15 seconds from non-stale agent
+reports. Scrape the existing authenticated `/metrics` endpoint as usual.
+A 15-second scrape interval is sufficient for that refresh cadence. A slower
+heartbeat can make successive scrapes identical.
+
+All series below are **gauges**. Event counts sum each reporting agent's
+latest totals since monitor startup. Agent restarts and membership changes
+can decrease the sum. Use these for trends, never as a complete audit trail
+or a source of exact rates. Only reporting and rejected are emitted with
+zero agents. A failed source retries after ten seconds.
+
+| Metric | Meaning |
+|---|---|
+| `yuzu_fleet_connections_reporting` | Valid monitor reports |
+| `yuzu_fleet_connections_rejected` | Malformed reports excluded from all totals |
+| `yuzu_fleet_connections_offline` | Reports without a live event source |
+| `yuzu_fleet_connections_limited_agents` | Agents reporting limited macOS nstat visibility |
+| `yuzu_fleet_connections_observed` | All received lifecycle observations |
+| `yuzu_fleet_connections_established` | ETW connects and accepts, absent without Windows reports |
+| `yuzu_fleet_connections_closed` | ETW and nstat closes plus Linux Netlink destroys |
+| `yuzu_fleet_connections_unattributed` | Events without a PID, including Linux destroys |
+| `yuzu_fleet_connections_dropped_agents` | Agents with evictions or suspected source loss since startup |
+| `yuzu_fleet_connections_evicted` | Events displaced before the five-minute expiry |
+| `yuzu_fleet_connections_buffer_utilisation_ratio_max` | Largest fraction of the 10,000-event buffer in use |
+| `yuzu_fleet_connections_active_reporting` | Agents with a usable socket sample at most 30 seconds old at heartbeat |
+| `yuzu_fleet_connections_active` | Visible established sockets across those samples |
+| `yuzu_fleet_connections_sample_age_seconds_max` | Largest age of a usable sample at heartbeat |
+
+Empty or capped socket walks omit the last two gauges when no usable sample
+remains. An OS can hide sockets even on a successful walk. The same flow can
+produce several events. For individual records schedule
+`crossplatform.process.connections` with `history_seconds=60` every minute.
+The ordinary Instruction response path stores the returned batch under its
+existing access and retention rules. A scrape cannot recover individual rows.
+
 ## Internal-CA / default-certificate metrics
 
 | Metric | Type | Description |

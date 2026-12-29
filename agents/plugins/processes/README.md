@@ -14,6 +14,30 @@
 
 ## How it works
 
+**Continuous TCP history**
+
+Set `YUZU_CONNECTION_MONITOR=1` in the agent daemon's environment and restart
+it to enable monitoring. Remove the setting and restart to stop and discard
+the in-memory history. The default is off. No service grants are changed.
+The agent keeps at most 10,000 events for five minutes, evicting the oldest
+on overflow. Windows uses ETW connect, accept and close. Linux uses Netlink
+destroy events without a PID. macOS uses nstat observations and closes within
+the account's visibility. This stream never enables perf or eBPF.
+
+Run `crossplatform.process.connections` with `history_seconds=60` for the
+latest minute. This can be a scheduled Instruction. Omit `window_ms` or use
+zero. The agent returns the newest 1,024 matching events in chronological
+receipt order. A PID filter excludes events without a PID, including Linux
+destroy records. Historical image and owner fields are blank because a PID
+may have been reused. Use a separate live query for current identity.
+History is always partial. Check that coverage starts with `history+`.
+An older plugin can ignore `history_seconds` and return a live snapshot.
+A `+nstat_limited` marker indicates restricted macOS visibility. Overlapping reads can return the same rows and
+scheduling gaps can lose rows. Neither reads nor scrapes consume the buffer.
+Look for `disabled`, `source_unavailable`, `loss` (since startup) or
+`page_limit` in coverage. See the [fleet metrics](../../../docs/user-manual/metrics.md#connection-monitor)
+for aggregated heartbeat data.
+
 `connections` combines Echo's numeric TCP/UDP socket walk (no reverse DNS)
 with the process detail reader and the image hashing policy of `list_hashed`.
 The optional `pid` selects one process. The default is a live snapshot. Set
@@ -133,7 +157,8 @@ Account-name lookups go through the OS resolver (`getpwuid_r`, `LookupAccountSid
 | Definition | Parameter | Type | Required | Default | Constraints | Description |
 |---|---|---|---|---|---|---|
 | `crossplatform.process.connections` | `pid` | int64 | no | - | minimum 1 · maximum 2147483647 | Limit output to this PID. On Linux a positive event window with a PID also requests perf tracing of that task when permitted. |
-| `crossplatform.process.connections` | `window_ms` | int64 | no | - | minimum 0 · maximum 5000 | Observe TCP events for up to 5000 ms before sampling current sockets. Zero or omitted requests a snapshot only. |
+| `crossplatform.process.connections` | `history_seconds` | int64 | no | - | minimum 1 · maximum 300 | Read up to 1024 recent events from the opt-in monitor without consuming them. Omit window_ms or set it to zero. Historical PIDs have no image enrichment. |
+| `crossplatform.process.connections` | `window_ms` | int64 | no | - | minimum 0 · maximum 5000 | Observe TCP events for up to 5000 ms before sampling current sockets. Without history_seconds, zero or omitted requests a snapshot only. |
 | `crossplatform.process.detail` | `pid` | int64 | no | - | minimum 0 · maximum 4294967295 | Only the process with this numeric identifier, e.g. 1936. |
 | `crossplatform.process.detail` | `name` | string | no | - | maxLength 256 | Only processes whose name contains this text, compared without regard to ASCII case, e.g. "sshd". On Linux and macOS the kernel cuts a long name (on Linux to 15 bytes), so the agent reads the whole name from the process's image path when it can and matches against that. A process whose name may have been cut and does not contain this text, and whose image path cannot be read or does not name it whole, is left out and counted as unevaluated. A Linux kernel thread has no image: it is left out that way only when its cut name ends with the start of this text, and text that lies wholly after its cut is not matched. On Windows the name is compared without regard to ASCII case by the OS's own ordinal comparison. |
 | `crossplatform.process.detail` | `user` | string | no | - | maxLength 512 | Only processes owned by this account: a decimal uid or an account name on Linux and macOS, a SID, DOMAIN\name or name on Windows. An id is compared by its value. A name is resolved once to the account's id, and processes are compared by that id (on Windows by its SID, for a bare name and for DOMAIN\name alike). A name that no account has is compared with each owner's name instead: exactly on Linux and macOS, without regard to ASCII case on Windows. A process whose owner has no name is then counted as unevaluated, so a host with owners that no account has reads partial. A value over 512 bytes is refused. |
@@ -157,7 +182,7 @@ Account-name lookups go through the OS resolver (`getpwuid_r`, `LookupAccountSid
 
 `list_hashed` and `list_tree` each have a definition (`crossplatform.process.list_hashed` and `crossplatform.process.list_tree`) with the `pid`, `name`, `path` and `sha256` filters. The two server callers, the device page's live `processes` and `process_tree` reads, send an empty parameter object, so each lists and hashes every process (see *Where the data goes*).
 
-**Filters.** Filters are optional and must all hold. Empty values are unset except on `connections`, where a supplied `pid` must be 1–2147483647 and `window_ms` must be 0–5000. Invalid values return `error|filter_invalid|<key>`.
+**Filters.** Filters are optional and must all hold. Empty values are unset except on `connections`, where a supplied `pid` must be 1–2147483647, `window_ms` must be 0–5000 and `history_seconds` must be 1–300. Invalid values return `error|filter_invalid|<key>`.
 
 | Parameter | Taken by | A process matches when |
 |---|---|---|
