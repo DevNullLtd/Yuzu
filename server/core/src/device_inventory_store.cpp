@@ -978,115 +978,68 @@ InventoryIngestOutcome DeviceInventoryStore::apply_device_ci(std::string_view ag
         // v2 -> v1 downgrade blanks them.
         pg::PgResult up = pg::exec_params(
             c,
-            ( // The statement is text-built (the DB-clock expression is spliced in, never a bound
-              // parameter, so the stamp is the database's own); the temporary lives to the end of
-              // this full expression.
-                "INSERT INTO device_inventory_store.device_ci ("
-                "agent_id, content_hash, manufacturer, model, serial, system_uuid, hostname, "
-                "domain, "
-                "ou, bios_vendor, bios_version, bios_date, cpu_model, cpu_cores, cpu_threads, "
-                "ram_bytes, disks_summary, primary_mac, macs_summary, nic_count, os_name, "
-                "os_version, "
-                "os_build, arch, first_seen, last_seen, blob_version, chassis_type, "
-                "chassis_serial, "
-                "chassis_asset_tag, chassis_source, board_vendor, board_product, board_serial, "
-                "board_source, machine_id_hash, machine_id_algorithm, machine_id_source, "
-                "os_display_version, timezone, last_boot, os_install_date, directory_site, "
-                "encryption_summary, mdm_enrolled, mdm_provider, vm_flag, hypervisor, changed_at) "
-                "VALUES ("
-                "$1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14::bigint, $15::bigint, "
-                "$16::bigint, $17, $18, $19, $20::bigint, $21, $22, $23, $24, $25::bigint, "
-                "$26::bigint, $27::smallint, $28, $29, $30, $31, $32, $33, $34, $35, $36, $37, "
-                "$38, "
-                "$39, $40, $41, $42, $43, $44, $45, $46, $47, $48, " +
+            (// The statement is text-built (the DB-clock expression is spliced in, never a bound
+             // parameter, so the stamp is the database's own); the temporary lives to the end of
+             // this full expression.
+             "INSERT INTO device_inventory_store.device_ci ("
+            "agent_id, content_hash, manufacturer, model, serial, system_uuid, hostname, domain, "
+            "ou, bios_vendor, bios_version, bios_date, cpu_model, cpu_cores, cpu_threads, "
+            "ram_bytes, disks_summary, primary_mac, macs_summary, nic_count, os_name, os_version, "
+            "os_build, arch, first_seen, last_seen, blob_version, chassis_type, chassis_serial, "
+            "chassis_asset_tag, chassis_source, board_vendor, board_product, board_serial, "
+            "board_source, machine_id_hash, machine_id_algorithm, machine_id_source, "
+            "os_display_version, timezone, last_boot, os_install_date, directory_site, "
+            "encryption_summary, mdm_enrolled, mdm_provider, vm_flag, hypervisor, changed_at) VALUES ("
+            "$1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14::bigint, $15::bigint, "
+            "$16::bigint, $17, $18, $19, $20::bigint, $21, $22, $23, $24, $25::bigint, "
+            "$26::bigint, $27::smallint, $28, $29, $30, $31, $32, $33, $34, $35, $36, $37, $38, "
+            "$39, $40, $41, $42, $43, $44, $45, $46, $47, $48, " +
                 std::string(kDbClockSecsExpr) +
                 ") "
-                "ON CONFLICT (agent_id) DO UPDATE SET "
-                "content_hash = EXCLUDED.content_hash, manufacturer = EXCLUDED.manufacturer, "
-                "model = EXCLUDED.model, serial = EXCLUDED.serial, system_uuid = "
-                "EXCLUDED.system_uuid, "
-                "hostname = EXCLUDED.hostname, domain = EXCLUDED.domain, ou = EXCLUDED.ou, "
-                "bios_vendor = EXCLUDED.bios_vendor, bios_version = EXCLUDED.bios_version, "
-                "bios_date = EXCLUDED.bios_date, cpu_model = EXCLUDED.cpu_model, "
-                "cpu_cores = EXCLUDED.cpu_cores, cpu_threads = EXCLUDED.cpu_threads, "
-                "ram_bytes = EXCLUDED.ram_bytes, disks_summary = EXCLUDED.disks_summary, "
-                "primary_mac = EXCLUDED.primary_mac, macs_summary = EXCLUDED.macs_summary, "
-                "nic_count = EXCLUDED.nic_count, os_name = EXCLUDED.os_name, "
-                "os_version = EXCLUDED.os_version, os_build = EXCLUDED.os_build, arch = "
-                "EXCLUDED.arch, "
-                "last_seen = EXCLUDED.last_seen, blob_version = EXCLUDED.blob_version, "
-                "chassis_type = EXCLUDED.chassis_type, chassis_serial = EXCLUDED.chassis_serial, "
-                "chassis_asset_tag = EXCLUDED.chassis_asset_tag, "
-                "chassis_source = EXCLUDED.chassis_source, board_vendor = EXCLUDED.board_vendor, "
-                "board_product = EXCLUDED.board_product, board_serial = EXCLUDED.board_serial, "
-                "board_source = EXCLUDED.board_source, machine_id_hash = EXCLUDED.machine_id_hash, "
-                "machine_id_algorithm = EXCLUDED.machine_id_algorithm, "
-                "machine_id_source = EXCLUDED.machine_id_source, "
-                "os_display_version = EXCLUDED.os_display_version, timezone = EXCLUDED.timezone, "
-                "last_boot = EXCLUDED.last_boot, os_install_date = EXCLUDED.os_install_date, "
-                "directory_site = EXCLUDED.directory_site, "
-                "encryption_summary = EXCLUDED.encryption_summary, "
-                "mdm_enrolled = EXCLUDED.mdm_enrolled, mdm_provider = EXCLUDED.mdm_provider, "
-                "vm_flag = EXCLUDED.vm_flag, hypervisor = EXCLUDED.hypervisor, "
-                // changed_at moves only when the stored content hash differs from the incoming one.
-                // The right-hand sides of a DO UPDATE read the OLD row, so `device_ci.content_hash`
-                // is the stored hash even though `content_hash = EXCLUDED.content_hash` sits
-                // earlier in the list. A full re-send of unchanged content therefore keeps it.
-                "changed_at = CASE WHEN device_ci.content_hash IS DISTINCT FROM "
-                "EXCLUDED.content_hash "
-                "THEN " +
-                std::string(kDbClockSecsExpr) +
-                " ELSE device_ci.changed_at END "
-                "RETURNING agent_id")
-                .c_str(),
-            std::vector<std::string>{agent_id_s,
-                                     server_hash,
-                                     r.manufacturer,
-                                     r.model,
-                                     r.serial,
-                                     r.system_uuid,
-                                     r.hostname,
-                                     r.domain,
-                                     r.ou,
-                                     r.bios_vendor,
-                                     r.bios_version,
-                                     r.bios_date,
-                                     r.cpu_model,
-                                     bigint_param(r.cpu_cores),
-                                     bigint_param(r.cpu_threads),
-                                     bigint_param(r.ram_bytes),
-                                     r.disks_summary,
-                                     r.primary_mac,
-                                     r.macs_summary,
-                                     bigint_param(r.nic_count),
-                                     r.os_name,
-                                     r.os_version,
-                                     r.os_build,
-                                     r.arch,
-                                     ts_s,
-                                     ts_s,
-                                     std::to_string(r.blob_version),
-                                     r.chassis_type,
-                                     r.chassis_serial,
-                                     r.chassis_asset_tag,
-                                     r.chassis_source,
-                                     r.board_vendor,
-                                     r.board_product,
-                                     r.board_serial,
-                                     r.board_source,
-                                     r.machine_id_hash,
-                                     r.machine_id_algorithm,
-                                     r.machine_id_source,
-                                     r.os_display_version,
-                                     r.timezone,
-                                     r.last_boot,
-                                     r.os_install_date,
-                                     r.directory_site,
-                                     r.encryption_summary,
-                                     r.mdm_enrolled,
-                                     r.mdm_provider,
-                                     r.vm_flag,
-                                     r.hypervisor});
+            "ON CONFLICT (agent_id) DO UPDATE SET "
+            "content_hash = EXCLUDED.content_hash, manufacturer = EXCLUDED.manufacturer, "
+            "model = EXCLUDED.model, serial = EXCLUDED.serial, system_uuid = EXCLUDED.system_uuid, "
+            "hostname = EXCLUDED.hostname, domain = EXCLUDED.domain, ou = EXCLUDED.ou, "
+            "bios_vendor = EXCLUDED.bios_vendor, bios_version = EXCLUDED.bios_version, "
+            "bios_date = EXCLUDED.bios_date, cpu_model = EXCLUDED.cpu_model, "
+            "cpu_cores = EXCLUDED.cpu_cores, cpu_threads = EXCLUDED.cpu_threads, "
+            "ram_bytes = EXCLUDED.ram_bytes, disks_summary = EXCLUDED.disks_summary, "
+            "primary_mac = EXCLUDED.primary_mac, macs_summary = EXCLUDED.macs_summary, "
+            "nic_count = EXCLUDED.nic_count, os_name = EXCLUDED.os_name, "
+            "os_version = EXCLUDED.os_version, os_build = EXCLUDED.os_build, arch = EXCLUDED.arch, "
+            "last_seen = EXCLUDED.last_seen, blob_version = EXCLUDED.blob_version, "
+            "chassis_type = EXCLUDED.chassis_type, chassis_serial = EXCLUDED.chassis_serial, "
+            "chassis_asset_tag = EXCLUDED.chassis_asset_tag, "
+            "chassis_source = EXCLUDED.chassis_source, board_vendor = EXCLUDED.board_vendor, "
+            "board_product = EXCLUDED.board_product, board_serial = EXCLUDED.board_serial, "
+            "board_source = EXCLUDED.board_source, machine_id_hash = EXCLUDED.machine_id_hash, "
+            "machine_id_algorithm = EXCLUDED.machine_id_algorithm, "
+            "machine_id_source = EXCLUDED.machine_id_source, "
+            "os_display_version = EXCLUDED.os_display_version, timezone = EXCLUDED.timezone, "
+            "last_boot = EXCLUDED.last_boot, os_install_date = EXCLUDED.os_install_date, "
+            "directory_site = EXCLUDED.directory_site, "
+            "encryption_summary = EXCLUDED.encryption_summary, "
+            "mdm_enrolled = EXCLUDED.mdm_enrolled, mdm_provider = EXCLUDED.mdm_provider, "
+            "vm_flag = EXCLUDED.vm_flag, hypervisor = EXCLUDED.hypervisor, "
+            // changed_at moves only when the stored content hash differs from the incoming one. The
+            // right-hand sides of a DO UPDATE read the OLD row, so `device_ci.content_hash` is the
+            // stored hash even though `content_hash = EXCLUDED.content_hash` sits earlier in the
+            // list. A full re-send of unchanged content therefore keeps it.
+            "changed_at = CASE WHEN device_ci.content_hash IS DISTINCT FROM EXCLUDED.content_hash "
+            "THEN " + std::string(kDbClockSecsExpr) + " ELSE device_ci.changed_at END "
+            "RETURNING agent_id").c_str(),
+            std::vector<std::string>{
+                agent_id_s, server_hash, r.manufacturer, r.model, r.serial, r.system_uuid,
+                r.hostname, r.domain, r.ou, r.bios_vendor, r.bios_version, r.bios_date,
+                r.cpu_model, bigint_param(r.cpu_cores), bigint_param(r.cpu_threads),
+                bigint_param(r.ram_bytes), r.disks_summary, r.primary_mac, r.macs_summary,
+                bigint_param(r.nic_count), r.os_name, r.os_version, r.os_build, r.arch, ts_s, ts_s,
+                std::to_string(r.blob_version), r.chassis_type, r.chassis_serial,
+                r.chassis_asset_tag, r.chassis_source, r.board_vendor, r.board_product,
+                r.board_serial, r.board_source, r.machine_id_hash, r.machine_id_algorithm,
+                r.machine_id_source, r.os_display_version, r.timezone, r.last_boot,
+                r.os_install_date, r.directory_site, r.encryption_summary, r.mdm_enrolled,
+                r.mdm_provider, r.vm_flag, r.hypervisor});
         if (up.status() != PGRES_TUPLES_OK)
             return fail("upsert");
 
