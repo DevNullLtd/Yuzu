@@ -67,6 +67,8 @@ TEST_CASE("imprint fs win: the body is Windows-only", "[imprint][fs]") {
 #endif
 #include <windows.h>
 
+#include "guard_win_handle.hpp" // agents/core/src
+
 namespace {
 
 using namespace yuzu::imprint;
@@ -112,6 +114,22 @@ struct WinTree : yuzu::test::TempDir {
         std::ofstream(root / rel, std::ios::binary) << bytes;
     }
 };
+
+/// Whether this process's token is elevated: the volume device open for the change journal needs it.
+bool process_is_elevated() {
+    HANDLE raw = nullptr;
+    REQUIRE(::OpenProcessToken(::GetCurrentProcess(), TOKEN_QUERY, &raw));
+    const yuzu::agent::detail::ScopedWinHandle<&yuzu::agent::detail::close_handle_> token{raw};
+    TOKEN_ELEVATION elevation{};
+    DWORD got = 0;
+    REQUIRE(::GetTokenInformation(token.get(), TokenElevation, &elevation, sizeof elevation, &got));
+    return elevation.TokenIsElevated != 0;
+}
+
+/// Reported with the case, never asserted on.
+long long milliseconds_since(std::chrono::steady_clock::time_point started) {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started).count();
+}
 
 fsw::DirEntry file_entry(std::string name, std::uint64_t leg_hint = 0) {
     fsw::DirEntry e;
@@ -247,6 +265,33 @@ TEST_CASE("imprint fs win: a volume that is not an NTFS drive root has no journa
         refs, encode_notify_position({7, 100}), [](std::string_view) { return false; }, [] { return false; });
     CHECK(read.kind == NotifyBatch::Kind::gap);
     CHECK(read.cause == kNotifyCauseVolume);
+}
+
+TEST_CASE("imprint fs win: the system drive's journal is captured and read by this process's elevation",
+          "[imprint][fs][notify]") {
+    char windows[MAX_PATH] = {};
+    REQUIRE(::GetWindowsDirectoryA(windows, MAX_PATH) >= 2);
+    const std::string drive = std::string(windows, 2) + "/";
+    const ImprintUnit system{"system", drive, "NTFS", drive, {}};
+    const bool elevated = process_is_elevated();
+
+    auto started = std::chrono::steady_clock::now();
+    const NotifyCapture capture = notify_capture_of_unit(system);
+    WARN("journal capture: " << milliseconds_since(started) << " ms");
+    if (!elevated) {
+        CHECK(capture.kind == NotifyCapture::Kind::unavailable);
+        CHECK(capture.cause == "access_denied");
+        return;
+    }
+    REQUIRE(capture.kind == NotifyCapture::Kind::captured);
+
+    started = std::chrono::steady_clock::now();
+    const NotifyBatch read = notify_read_of_unit(
+        system, capture.position, [](std::string_view) { return false; }, [] { return false; });
+    WARN("journal read with its names: " << milliseconds_since(started) << " ms");
+    CHECK(read.kind != NotifyBatch::Kind::unanswered); // changes, or an answer that names what is missing
+    if (read.kind == NotifyBatch::Kind::gap)
+        CHECK_FALSE(read.cause.empty());
 }
 
 TEST_CASE("imprint fs win: a journal page and a names answer through agent core's seams give the directory to list",
