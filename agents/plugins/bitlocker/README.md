@@ -4,7 +4,7 @@
 | | |
 |---|---|
 | **What it does** | Disk encryption status — BitLocker, LUKS, FileVault |
-| **Version** | 0.2.0 |
+| **Version** | 0.3.0 |
 | **Kind** | Collector · read-only · gathered (security.encryption.state) |
 | **Platforms** | Windows ✅ · macOS ✅ · Linux ✅ |
 | **Actions** | `state` (definition `security.encryption.state`) |
@@ -31,16 +31,16 @@ flowchart LR
 <!-- BEGIN GENERATED: plugin-doc-gen capability -->
 | Action | Windows | macOS | Linux |
 |---|---|---|---|
-| `state` | ✅ supported · rung 1 · wmi_encryptable_volume | ✅ supported · rung 2 · fdesetup+diskutil | ✅ supported · rung 1 · libblkid+sysfs |
+| `state` | ✅ supported · rung 1 · wmi_encryptable_volume | ✅ supported · rung 2 · fdesetup+diskutil | ✅ supported · rung 1 · libblkid |
 <!-- END GENERATED -->
 
 ## Privileges and prerequisites
 
 | OS | Runs as | Extra grant needed | Measured | If the read is refused |
 |---|---|---|---|---|
-| Windows | LocalSystem today (#1442; intended target is the virtual service account `NT SERVICE\YuzuAgent`) | The WMI namespace `root\CIMV2\Security\MicrosoftVolumeEncryption` is admin-only per Microsoft's docs; `docs/agent-privilege-model.md` names the `Administrators` group at its rows for `bitlocker.state`, matching that ACL | Sample output below (capture stamp) | typed `PERMISSION_DENIED` with provenance `bitlocker:access_denied`, a `status\|state\|constrained\|bitlocker:access_denied` row and no encryption row; `execute()` returns 0 |
-| macOS | root: the shipped LaunchDaemon has no `UserName` key (`docs/agent-privilege-model.md`) | none in this plugin's code: `fdesetup status` and `diskutil apfs list` are reads | Sample output below (capture stamp) | no distinct denial path: the answer carries the volumes `diskutil` lists for the calling account, and a listing that yields none is constrained (`diskutil:no_volumes_parsed`); a run as a non-root account reads only what that account may list |
-| Linux | `yuzu`, an unprivileged system account by design (`docs/agent-privilege-model.md`) | read access to the block devices: their nodes are normally readable by root and the `disk` group only | Sample output below (capture stamp) | a read-only open of a listed block device refused with `EACCES` or `EPERM` is typed `PERMISSION_DENIED` with provenance `bitlocker:block_devices_unreadable`, because a probe that found no LUKS device there has not shown there is none; the open reads nothing |
+| Windows | LocalSystem today (#1442; intended target is the virtual service account `NT SERVICE\YuzuAgent`) | The WMI namespace `root\CIMV2\Security\MicrosoftVolumeEncryption` is admin-only per Microsoft's docs; `docs/agent-privilege-model.md` names the `Administrators` group at its rows for `bitlocker.state`, matching that ACL | Read as `NT AUTHORITY\SYSTEM` on a Windows host; sample output below (capture stamp) | typed `PERMISSION_DENIED` with provenance `bitlocker:access_denied`, a `status\|state\|constrained\|bitlocker:access_denied` row and no encryption row; `execute()` returns 0 |
+| macOS | root: the shipped LaunchDaemon has no `UserName` key (`docs/agent-privilege-model.md`) | none in this plugin's code: `fdesetup status` and `diskutil apfs list` are reads | Read as a non-root interactive account on a Mac host (root not measured); sample output below (capture stamp) | no distinct denial path: the answer carries the volumes `diskutil` lists for the calling account, and a listing that yields none is constrained (`diskutil:no_volumes_parsed`); a run as a non-root account reads only what that account may list |
+| Linux | `yuzu-agent` with `CAP_DAC_READ_SEARCH` and `CAP_SYS_PTRACE` (`deploy/systemd/yuzu-agent.service`) | read access to the block devices: their nodes are normally readable by root and the `disk` group only, and `CAP_DAC_READ_SEARCH` grants it | Read in a container on an arm64 host with a loopback LUKS volume and block nodes set to `root:disk` mode 0660: an account with the two capabilities and root opened all 43 nodes and answered OK; an account with no capabilities was refused on all 43 and answered `PERMISSION_DENIED`; sample output below (capture stamp) | a read-only open of a listed block device refused with `EACCES` or `EPERM` is typed `PERMISSION_DENIED` with provenance `bitlocker:block_devices_unreadable`, because a probe that found no LUKS device there has not shown there is none; the open reads nothing |
 
 Binaries/subprocesses: macOS only, `/usr/bin/fdesetup status` and `/usr/sbin/diskutil apfs list`, both invoked as direct argv through the bounded subprocess runner (`run_bounded_subprocess`) with a 20-second deadline (`bitlocker_macos_leg.hpp`). Windows and Linux use no subprocess at all: in-process WMI/COM, libblkid and `open(2)` only. No network access on any OS.
 
@@ -63,15 +63,13 @@ Every OS answers the same shape, the AM-12 row schema (`agents/shared/protection
 The schema carries no percentage encrypted, recovery protector, TPM or LUKS detail, so none is reported. A host with no encryptable volume answers a supported status row and no encryption row. No `error|`, `volume|` or `filevault|` line is written; the detail of a failure goes to the agent log and never into the answer.
 
 <!-- BEGIN GENERATED: plugin-doc-gen outputs -->
-**`security.encryption.state` — `volume|conversion_status|percentage_encrypted|encryption_method|protection_status`**
+**`security.encryption.state` — `volume|state|method`**
 
 | Field | Type | Values | Available | Example | Description |
 |---|---|---|---|---|---|
-| `volume` | string | - | Windows, Linux, macOS | `C:` | Per-OS volume identifier: drive letter on Windows, block-device basename on Linux, or the APFS volume's display label on macOS. Values: free text. |
-| `conversion_status` | string | `Fully Decrypted` `Fully Encrypted` `Encryption In Progress` `Decryption In Progress` `Encryption Paused` `Decryption Paused` `Unknown` | Windows | `Fully Decrypted` | BitLocker's live conversion/encryption state for the volume, decoded from Win32_EncryptableVolume::GetConversionStatus(). Populated only on Windows; Linux and macOS rows do not carry this field. |
-| `percentage_encrypted` | string | - | Windows | `0%` | Percentage of the volume currently encrypted, from BitLocker's EncryptionPercentage out-parameter. Populated only on Windows. Values: `<integer>%` or `unknown`. |
-| `encryption_method` | string | `None` `AES 128 with Diffuser` `AES 256 with Diffuser` `AES 128` `AES 256` `Hardware Encryption` `XTS-AES 128` `XTS-AES 256` `Unknown` | Windows | `None` | The disk-encryption cipher/mode BitLocker is using for the volume, from GetEncryptionMethod(). Populated only on Windows. |
-| `protection_status` | string | `Protection On` `Protection Off` `Protection Unknown` | Windows | `Protection Off` | Whether BitLocker protection is currently on or off for the volume, from Win32_EncryptableVolume::ProtectionStatus. Populated only on Windows. |
+| `volume` | string | - | Windows, Linux, macOS | `C:` | The volume's identifier: the drive letter on Windows (the brace-less volume GUID for a volume without a letter), the block-device name on Linux (`sda3`, `dm-0`), or the APFS disk id on macOS (`disk3s5`). Values: an identifier of at most 64 characters, never a path or a label. |
+| `state` | string | `encrypted` `suspended` `encrypting` `decrypting` `not_encrypted` `unknown` | Windows, Linux, macOS | `encrypted` | The volume's encryption state. On Windows, from the conversion status and the protection status of Win32_EncryptableVolume (a fully encrypted volume with protection off is suspended). On Linux, every LUKS device is encrypted. On macOS, from the volume's FileVault line. |
+| `method` | string | `-` `aes_128_diffuser` `aes_256_diffuser` `aes_128` `aes_256` `hardware` `xts_aes_128` `xts_aes_256` | Windows, Linux, macOS | `xts_aes_128` | The disk-encryption cipher and mode as one lower-case token, from GetEncryptionMethod() on Windows. `-` when none is named, and always `-` on Linux and macOS. |
 <!-- END GENERATED -->
 
 ### Result status
@@ -114,29 +112,32 @@ Reasons join with commas when more than one applies. On macOS a tool cut short e
 ## Sample output
 
 <!-- BEGIN GENERATED: plugin-doc-gen samples -->
-**Windows** — captured: windows Microsoft Windows NT 10.0.26200.0 x64 · bare-metal · 2026-09-07 · SYSTEM · leg-hash ba3cbe6a5b56
+**Windows** — captured: windows Windows 10.0.26300 x86_64 · bare-metal · 2026-12-29 · SYSTEM · leg-hash aea28d92140a
 
 ```
 == action=state
-volume|C:|Fully Decrypted|0%|None|Protection Off
-volume|D:|Fully Decrypted|0%|None|Protection Off
-[result_status] UNDECLARED / UNKNOWN
+status|state|supported|-
+encryption|C:|suspended|xts_aes_128
+[result_status] OK / FULL
 ```
 
-**macOS** — captured: macos macOS 26.6.2 arm64 · bare-metal · 2026-09-07 · euid 501 (jsmith) · leg-hash ba3cbe6a5b56
-
-```
-== action=state
-filevault|enabled
-[result_status] UNDECLARED / UNKNOWN
-```
-
-**Linux** — captured: linux Debian GNU/Linux 13 (trixie) aarch64 · container · 2026-09-06 · euid 0 · leg-hash ba3cbe6a5b56
+**macOS** — captured: macos macOS 27.3.1 arm64 · bare-metal · 2026-12-29 · euid 501 (interactive user) · leg-hash aea28d92140a
 
 ```
 == action=state
-volume|none|no_encrypted_volumes
-[result_status] UNDECLARED / UNKNOWN
+status|state|supported|-
+encryption|disk3s1|encrypted|-
+encryption|disk3s5|encrypted|-
+[result_status] OK / FULL
+```
+
+**Linux** — captured: linux Ubuntu 26.04.1 LTS aarch64 · container · 2026-12-29 · packaged account (uid 12345, CAP_DAC_READ_SEARCH and CAP_SYS_PTRACE) · leg-hash aea28d92140a
+
+```
+== action=state
+status|state|supported|-
+encryption|loop0|encrypted|-
+[result_status] OK / FULL
 ```
 <!-- END GENERATED -->
 
@@ -151,9 +152,10 @@ volume|none|no_encrypted_volumes
 ## Source and tests
 
 <!-- BEGIN GENERATED: plugin-doc-gen source -->
-- Plugin: `agents/plugins/bitlocker/src/bitlocker_linux_parsers.hpp` · `agents/plugins/bitlocker/src/bitlocker_macos_apfs.hpp` · `agents/plugins/bitlocker/src/bitlocker_plugin.cpp` · `agents/plugins/bitlocker/src/bitlocker_windows_wmi.hpp`
+- Plugin: `agents/plugins/bitlocker/src/bitlocker_linux_parsers.hpp` · `agents/plugins/bitlocker/src/bitlocker_macos_apfs.hpp` · `agents/plugins/bitlocker/src/bitlocker_macos_leg.hpp` · `agents/plugins/bitlocker/src/bitlocker_plugin.cpp` · `agents/plugins/bitlocker/src/bitlocker_windows_wmi.hpp`
 - Definitions: `content/definitions/bitlocker.yaml`
 - Capability rows: `server/core/src/capability_decls/plugin_action_catalogue_d.hpp`
 - Tests: `tests/unit/agent/test_bitlocker_macos.cpp` · `tests/unit/test_bitlocker_linux_parsers.cpp` · `tests/unit/test_bitlocker_local_dispatcher.cpp` · `tests/unit/test_bitlocker_windows_wmi.cpp`
 - Privilege row: `docs/agent-privilege-model.md`
+- Changelog: `changelog.d/8314-bitlocker-filevault-exact-lines.fixed.md` · `changelog.d/978-bitlocker-row-schema.changed.md`
 <!-- END GENERATED -->
