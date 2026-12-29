@@ -33,9 +33,9 @@ constexpr const char* kSourceDeviceCi = "device_ci";
 
 // Caps. The field cap is kDeviceCiMaxFieldLen (device_ci_kinds.hpp); the agent source
 // (sync_source_device_ci.cpp) holds an equal constant, pinned by the dirty-input cross-pin test.
-// The blob ceiling is kDeviceCiMaxBlobBytes (device_ci_kinds.hpp): 96 KiB,
+// The blob ceiling is kDeviceCiMaxBlobBytes (device_ci_kinds.hpp): 100 KiB,
 // derived from the section registry (a p99 large host is about 25 KiB; every kind at its row
-// cap with a p99.9-wide row is about 75 KiB) and proved against it by a static_assert there. It
+// cap with a p99.9-wide row is about 78 KiB) and proved against it by a static_assert there. It
 // must stay >= the agent's (sync_source_device_ci.hpp), equal by contract. A conforming sender
 // trims its own rows to fit (ADR-0016 update "device_ci blob v2"), so a blob over the ceiling is
 // a non-conforming sender: dropped and nacked below, never parsed.
