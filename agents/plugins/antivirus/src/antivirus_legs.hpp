@@ -85,6 +85,7 @@ inline constexpr const char* kMrtAppInfoPlist =
     "/Library/Apple/System/Library/CoreServices/MRT.app/Contents/Info.plist";
 
 inline constexpr std::string_view kTokenProductsTruncated = "antivirus:products_truncated";
+inline constexpr std::string_view kTokenProductUnnamed = "antivirus:product_unnamed";
 inline constexpr std::string_view kTokenBundleUnreadable = "xprotect:bundle_unreadable";
 inline constexpr const char* kTokenProbeFailed = "antivirus:probe_failed";
 inline constexpr const char* kTokenSecurityCenterUnavailable =
@@ -255,6 +256,9 @@ inline void probe_vendors(Tools& tools, std::span<const Probe> table,
         a.rows.push_back(std::move(d));
     if (failure) {
         detail::constrain(a, *failure);
+    } else if (merged.unnamed) {
+        a.level = yuzu::shared::StatusLevel::constrained;
+        a.token = std::string(kTokenProductUnnamed);
     } else if (merged.truncated) {
         a.level = yuzu::shared::StatusLevel::constrained;
         a.token = std::string(kTokenProductsTruncated);

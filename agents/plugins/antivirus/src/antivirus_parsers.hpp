@@ -310,16 +310,20 @@ struct AvProduct {
 struct MergedProducts {
     std::vector<AvProduct> products; ///< de-duplicated, at most kProtectionMaxAvProducts
     bool truncated{false};           ///< more distinct products were found than the schema holds
+    bool unnamed{false};             ///< a product had no usable name, so the list is short
 };
 
 /// One entry per distinct name (as av_product_name writes it), keeping the strongest state seen,
-/// in first-seen order and cut at the schema's product cap. An empty name is dropped.
+/// in first-seen order and cut at the schema's product cap. A name that is empty or all spaces gets
+/// no row and sets `unnamed`.
 [[nodiscard]] inline MergedProducts merge_products(const std::vector<AvProduct>& found) {
     MergedProducts out;
     for (const auto& p : found) {
         std::string name = av_product_name(p.name);
-        if (name.empty())
+        if (name.find_first_not_of(' ') == std::string::npos) {
+            out.unnamed = true;
             continue;
+        }
         const std::string_view state =
             yuzu::shared::protection_in(yuzu::shared::kProtectionProductStates, p.state)
                 ? std::string_view{p.state}

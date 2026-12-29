@@ -259,6 +259,18 @@ TEST_CASE("merge_products: names equal after the clamp are one product", "[antiv
     CHECK(scrubbed.products[0].state == "snoozed");
 }
 
+TEST_CASE("merge_products: a product with no usable name is flagged, the others are kept",
+          "[antivirus]") {
+    for (const char* name : {"", "   ", "\t\n"}) {
+        CAPTURE(name);
+        const auto m = merge_products({{name, "active"}, {"Falcon", "installed"}});
+        CHECK(m.unnamed);
+        REQUIRE(m.products.size() == 1);
+        CHECK(m.products[0].name == "Falcon");
+    }
+    CHECK_FALSE(merge_products({{"Falcon", "installed"}}).unnamed);
+}
+
 TEST_CASE("merge_products: the cap is the schema's, at the cap and one past it", "[antivirus]") {
     std::vector<AvProduct> found;
     for (std::size_t i = 0; i < yuzu::shared::kProtectionMaxAvProducts; ++i)

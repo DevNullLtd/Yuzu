@@ -470,7 +470,8 @@ TEST_CASE("every state a leg can emit is in the schema vocabulary", "[antivirus]
 
 TEST_CASE("every reason token the legs write is one the reader accepts", "[antivirus][legs]") {
     for (const std::string_view token :
-         {kTokenProductsTruncated, kTokenBundleUnreadable, std::string_view(kTokenProbeFailed),
+         {kTokenProductsTruncated, kTokenProductUnnamed, kTokenBundleUnreadable,
+          std::string_view(kTokenProbeFailed),
           std::string_view(kTokenSecurityCenterUnavailable),
           std::string_view(kTokenSecurityCenterTruncated),
           std::string_view(kTokenDefenderUnavailable),
@@ -530,6 +531,21 @@ TEST_CASE("windows products: a complete result is one product per row, zero rows
     CHECK(none.level == StatusLevel::supported);
     CHECK(none.rows.empty());
     CHECK(read_back(none, "av_product", "products").level == "ok");
+}
+
+TEST_CASE("windows products: an instance with no name constrains the answer", "[antivirus][legs]") {
+    for (const bool alone : {true, false}) {
+        CAPTURE(alone);
+        WmiRows rows{{{"productState", "266240"}}};
+        if (!alone)
+            rows.push_back({{"displayName", "Other AV"}, {"productState", "262144"}});
+        const auto a = wsc_products_answer(false, false, rows);
+        CHECK(a.level == StatusLevel::constrained);
+        CHECK(a.token == "antivirus:product_unnamed");
+        const auto read = read_back(a, "av_product", "products");
+        CHECK(read.level == "constrained");
+        CHECK(read.reason == a.token);
+    }
 }
 
 TEST_CASE("windows status: a failed Defender query is UNAVAILABLE and status-only",
