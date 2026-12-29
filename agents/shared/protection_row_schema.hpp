@@ -36,6 +36,7 @@ inline constexpr int kProtectionSchemaVersion = 1;
 inline constexpr std::string_view kProtectionAvProductSection = "av_product";
 inline constexpr std::string_view kProtectionAvStatusSection = "av_status";
 inline constexpr std::string_view kProtectionEncryptionSection = "encryption";
+inline constexpr std::string_view kProtectionServiceSection = "service";
 
 /// The three sections of a report, in the fixed order the blob carries them.
 inline constexpr std::array<std::string_view, 3> kProtectionSections = {
@@ -50,6 +51,9 @@ inline constexpr std::size_t kProtectionMaxNameBytes = 128;   ///< av_product na
 inline constexpr std::size_t kProtectionMaxVolumeBytes = 64;  ///< encryption volume
 inline constexpr std::size_t kProtectionMaxMethodBytes = 32;  ///< encryption method
 inline constexpr std::size_t kProtectionMaxReasonBytes = 64;  ///< a section's reason token
+/// The admin's watch list. 16 names keep the worst-case report within 80 % of the blob cap.
+inline constexpr std::size_t kProtectionMaxWatchedServices = 16;
+inline constexpr std::size_t kProtectionMaxServiceNameBytes = 96;
 
 /// The closed level set of a section's status record. Only `ok` carries rows.
 inline constexpr std::array<std::string_view, 6> kProtectionLevels = {
@@ -61,6 +65,8 @@ inline constexpr std::array<std::string_view, 3> kProtectionRealtimeStates = {
     "enabled", "disabled", "unknown"};
 inline constexpr std::array<std::string_view, 6> kProtectionEncryptionStates = {
     "encrypted", "suspended", "encrypting", "decrypting", "not_encrypted", "unknown"};
+inline constexpr std::array<std::string_view, 3> kProtectionServiceStates = {"running", "stopped",
+                                                                             "not_found"};
 
 template <std::size_t N>
 [[nodiscard]] constexpr bool protection_in(const std::array<std::string_view, N>& vocabulary,
@@ -128,6 +134,20 @@ namespace protection_detail {
         return false;
     for (const char c : v)
         if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_'))
+            return false;
+    return true;
+}
+
+/// A watched service name: 1 to 96 bytes of `[A-Za-z0-9 ._@:$-]` with no space at either end. No
+/// `|`, `=`, control byte or non-ASCII byte, so a name is written to the settings document and to a
+/// report row as it is.
+[[nodiscard]] constexpr bool protection_service_name_ok(std::string_view v) noexcept {
+    if (v.empty() || v.size() > kProtectionMaxServiceNameBytes || v.front() == ' ' ||
+        v.back() == ' ')
+        return false;
+    for (const char c : v)
+        if (!protection_detail::is_alnum(c) &&
+            std::string_view{" ._@:$-"}.find(c) == std::string_view::npos)
             return false;
     return true;
 }

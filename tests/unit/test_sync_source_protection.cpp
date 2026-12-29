@@ -118,6 +118,30 @@ TEST_CASE("protection schema: the closed vocabularies", "[sync][protection][sche
         CHECK_FALSE(protection_in(kProtectionEncryptionStates, v));
 }
 
+TEST_CASE("protection schema: watched service names and states", "[sync][protection][schema]") {
+    for (const std::string& name :
+         {std::string("sshd"), std::string("sshd.service"), std::string("getty@tty1"),
+          std::string("com.example.agent"), std::string("SQL Server"),
+          std::string("MSSQL$SQLEXPRESS"), std::string("a:b_c-d"), std::string(96, 'n')}) {
+        CAPTURE(name);
+        CHECK(protection_service_name_ok(name));
+    }
+    for (const std::string& name : {std::string{}, std::string(97, 'n'), std::string(" sshd"),
+                                    std::string("sshd "), std::string("a|b"), std::string("a=b"),
+                                    std::string("a\\b"), std::string("a/b"), std::string("a\nb"),
+                                    std::string("a\x1f"
+                                                "b"),
+                                    std::string("a\0b", 3), std::string("caf\xc3\xa9")}) {
+        CAPTURE(name);
+        CHECK_FALSE(protection_service_name_ok(name));
+    }
+    for (const char* v : {"running", "stopped", "not_found"})
+        CHECK(protection_in(kProtectionServiceStates, v));
+    for (const char* v : {"active", "Running", ""})
+        CHECK_FALSE(protection_in(kProtectionServiceStates, v));
+    CHECK(kProtectionMaxWatchedServices == 16);
+}
+
 // ── antivirus answers ───────────────────────────────────────────────────────
 
 namespace {
