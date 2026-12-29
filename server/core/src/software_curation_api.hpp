@@ -20,9 +20,11 @@
 /// 503 / internal error first).
 
 #include "product_registry_store.hpp"
+#include "software_normalization_pack.hpp" // kMaxFieldBytes
 
 #include <nlohmann/json.hpp>
 
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <optional>
@@ -47,6 +49,9 @@ inline constexpr int kDefaultQueueLimit = 100;
 /// Ceiling, and default, of the product list. Below the store's own row cap, so the one extra row
 /// read to set `truncated` is never clamped away.
 inline constexpr int kProductListMaxLimit = 10000;
+/// Longest `norm_key` a caller may name: vendor, title and edition of kMaxFieldBytes each and the
+/// two separators. Checked before the key becomes the audit target.
+inline constexpr std::size_t kMaxNormKeyBytes = 3 * kMaxFieldBytes + 2;
 
 struct Reply {
     enum class Kind {
@@ -85,11 +90,12 @@ using AuditSink = std::function<bool(const char* verb, const char* result, const
 [[nodiscard]] Reply list_products(ProductRegistryStore* registry,
                                   const std::optional<std::string_view>& limit_text);
 
-/// Set the governance tags of the product named `norm_key` from a JSON object holding exactly
-/// `governance_status` ("approved" | "prohibited" | "evaluation" | "none") and `managed` (a
-/// boolean). Ok carries the updated product; NotFound when no product has that key.
-[[nodiscard]] Reply set_governance(ProductRegistryStore* registry, std::string_view norm_key,
-                                   const nlohmann::json& body, const AuditSink& audit);
+/// Set the governance tags of one product from a JSON object holding exactly `norm_key` (1 to
+/// kMaxNormKeyBytes bytes of UTF-8 with no control byte), `governance_status` ("approved" |
+/// "prohibited" | "evaluation" | "none") and `managed` (a boolean). Ok carries the updated product;
+/// NotFound when no product has that key.
+[[nodiscard]] Reply set_governance(ProductRegistryStore* registry, const nlohmann::json& body,
+                                   const AuditSink& audit);
 
 /// Curate one title from a JSON object of string fields: ecosystem, raw_name, raw_publisher,
 /// vendor, product, edition, category, cpe_product. Answers Created on success. A body that is

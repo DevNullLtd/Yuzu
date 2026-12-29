@@ -9,7 +9,7 @@
 ///   POST /api/v1/inventory/software/normalization/queue/{key}/reject
 ///   POST /api/v1/inventory/software/normalization/pack
 ///   GET  /api/v1/inventory/software/normalization/products?limit
-///   PUT  /api/v1/inventory/software/normalization/products/{norm_key}/governance
+///   PUT  /api/v1/inventory/software/normalization/products/governance-status
 ///
 /// The queue, the pack and the products are fleet-wide data with no per-device scope: every route needs
 /// a GLOBAL grant (`Inventory:Read` to read, `Inventory:Write` to change), so a management-group

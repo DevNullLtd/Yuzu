@@ -155,21 +155,25 @@ Reply list_products(ProductRegistryStore* registry,
                           {"truncated", truncated}}};
 }
 
-Reply set_governance(ProductRegistryStore* registry, std::string_view norm_key, const json& body,
-                     const AuditSink& audit) {
+Reply set_governance(ProductRegistryStore* registry, const json& body, const AuditSink& audit) {
     static constexpr const char* kVerb = kVerbGovernance;
-    // A NUL would truncate the bound parameter onto a different product, Postgres refuses invalid
-    // UTF-8, and the key is stored verbatim as the audit target.
-    if (norm_key.empty() || !valid_utf8(norm_key) ||
-        std::any_of(norm_key.begin(), norm_key.end(),
-                    [](unsigned char c) { return c < 0x20 || c == 0x7F; }))
-        return deny(audit, kVerb, "invalid product key");
     if (body.is_discarded() || !body.is_object())
         return deny(audit, kVerb, "body must be a JSON object");
     for (const auto& [name, value] : body.items()) {
-        if (name != "governance_status" && name != "managed")
-            return deny(audit, kVerb, "unknown field: only governance_status and managed");
+        if (name != "norm_key" && name != "governance_status" && name != "managed")
+            return deny(audit, kVerb,
+                        "unknown field: only norm_key, governance_status and managed");
     }
+    // The key is stored verbatim as the audit target, so it is bounded; a NUL would truncate the
+    // bound parameter onto a different product and Postgres refuses invalid UTF-8.
+    const auto key_it = body.find("norm_key");
+    const std::string norm_key = key_it != body.end() && key_it->is_string()
+                                     ? key_it->get<std::string>()
+                                     : std::string{};
+    if (norm_key.empty() || norm_key.size() > kMaxNormKeyBytes || !valid_utf8(norm_key) ||
+        std::any_of(norm_key.begin(), norm_key.end(),
+                    [](unsigned char c) { return c < 0x20 || c == 0x7F; }))
+        return deny(audit, kVerb, "invalid product key");
     const auto status_it = body.find("governance_status");
     const std::string status = status_it != body.end() && status_it->is_string()
                                    ? status_it->get<std::string>()
@@ -183,7 +187,7 @@ Reply set_governance(ProductRegistryStore* registry, std::string_view norm_key, 
         return deny(audit, kVerb, "managed must be true or false");
     const bool managed = managed_it->get<bool>();
     if (auto refused =
-            audit_first(audit, kVerb, std::string{norm_key},
+            audit_first(audit, kVerb, norm_key,
                         "governance_status=" + status + " managed=" + (managed ? "true" : "false")))
         return std::move(*refused);
     const auto row = registry->set_governance(norm_key, status, managed);

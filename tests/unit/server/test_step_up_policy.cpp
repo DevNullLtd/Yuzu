@@ -442,7 +442,7 @@ TEST_CASE("step-up policy: unclassified-route sweep names exactly the missing mu
 TEST_CASE("step-up policy: the product governance PUT is exempt reference data",
           "[stepup][policy][governance]") {
     const auto* e = step_up_policy_for(
-        "PUT", R"(/api/v1/inventory/software/normalization/products/(.+)/governance)");
+        "PUT", R"(/api/v1/inventory/software/normalization/products/governance-status)");
     REQUIRE(e != nullptr);
     CHECK(e->cls == StepUpClass::kExempt);
     CHECK(e->reason == step_up_detail::kReferenceDataReplace);
