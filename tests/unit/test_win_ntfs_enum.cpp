@@ -1022,7 +1022,51 @@ std::set<std::u16string> paths_of(const FileNameEntry& entry) {
 
 const std::vector<std::string> kThreeNames{"first.dat", "second.dat", "third.dat"};
 
+/// Whether this process's token is elevated: the volume device open for the change journal needs it.
+bool process_is_elevated() {
+    HANDLE raw = nullptr;
+    REQUIRE(::OpenProcessToken(::GetCurrentProcess(), TOKEN_QUERY, &raw));
+    const yuzu::agent::detail::ScopedWinHandle<&yuzu::agent::detail::close_handle_> token{raw};
+    TOKEN_ELEVATION elevation{};
+    DWORD got = 0;
+    REQUIRE(::GetTokenInformation(token.get(), TokenElevation, &elevation, sizeof elevation, &got));
+    return elevation.TokenIsElevated != 0;
+}
+
+/// Reported with the case, never asserted on.
+long long milliseconds_since(std::chrono::steady_clock::time_point started) {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started).count();
+}
+
 } // namespace
+
+TEST_CASE("the change journal reads of the system drive answer by this process's elevation",
+          "[bounded_os_call][agent]") {
+    const bool elevated = process_is_elevated();
+    auto started = std::chrono::steady_clock::now();
+    const auto at = win::read_usn_journal_position(system_drive(), win::kUsnJournalDeadline);
+    WARN("journal position read: " << milliseconds_since(started) << " ms");
+    REQUIRE(at.status == BoundedStatus::Completed);
+    if (!elevated) {
+        CHECK(at.end == win::UsnJournalEnd::access_denied);
+        CHECK(at.win_error == 5);
+        return;
+    }
+    REQUIRE(at.end == win::UsnJournalEnd::ok);
+    CHECK(at.journal_id != 0);
+    REQUIRE(at.first_usn < at.next_usn); // the system drive's journal holds records
+
+    started = std::chrono::steady_clock::now();
+    const auto batch = win::read_usn_journal(system_drive(), at.journal_id, at.first_usn, win::kUsnJournalDeadline);
+    WARN("journal batch read: " << milliseconds_since(started) << " ms");
+    REQUIRE(batch.status == BoundedStatus::Completed);
+    // The oldest records can be overwritten between the two calls: that is the one other answer.
+    CHECK((batch.end == win::UsnJournalEnd::ok || batch.end == win::UsnJournalEnd::entry_deleted));
+    if (batch.end == win::UsnJournalEnd::ok) {
+        CHECK(batch.next_usn > at.first_usn);
+        CHECK_FALSE(batch.records.empty());
+    }
+}
 
 TEST_CASE("read_ntfs_volume of the system drive answers with this host's rights",
           "[bounded_os_call][agent]") {
