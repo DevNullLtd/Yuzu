@@ -15132,3 +15132,77 @@ TEST_CASE("#10874 dormant (prefer_spark=true): a throw on the last attempt still
     cap.stop();
     CHECK(count_of_10874(cap.text(), "no retry attempts left for rule 'r2'") == 1);
 }
+
+// A throw after attach_rule() returned on the LAST attempt: no further attempt exists to
+// observe the arm, so what the attach returned must survive the throw.
+TEST_CASE("#10874 dormant (prefer_spark=true): a throw after the last retry armed inline "
+          "still clears the failure",
+          "[spark][guardian][reconcile][claim][10874]") {
+    using namespace std::chrono_literals;
+    constexpr auto kHeld = CongestedFollowerRig10874::kHeld;
+    CongestedFollowerRig10874 r;
+    r.use_fake_clock();
+    r.congest(kHeld + 1);
+    for (int i = 0; i < 40 && r.attempts("r2") != std::size_t{4}; ++i)
+        r.step(1);
+    REQUIRE(r.attempts("r2") == std::size_t{4});
+    // The hung head arms late, so the 5th attempt joins its committed key inline.
+    r.hung_workers = 0;
+    r.f.mechanism->release_hang();
+    REQUIRE(yuzu::test::spin_until(
+        [&] {
+            return r.f.engine->active_io_workers() == 0 &&
+                   r.runtime().claim_queue_depth_for_test(r.key) == 0;
+        },
+        10s));
+    r.f.engine->set_post_attach_hook_for_test([](const std::string& id) {
+        if (id == "r2")
+            throw std::runtime_error("injected"); // every time, never cleared
+    });
+    r.step(40);
+    REQUIRE(r.f.engine->spark_armed_rule_count() == 3);
+    CHECK(r.failed() == 0);
+    CHECK(r.f.engine->policy_generation() == kHeld + 1);
+    CHECK_FALSE(r.attempts("r2").has_value());
+    CHECK(r.f.engine->arm_retries() == 5);
+    CHECK(r.f.mechanism->watch_call_count() == 2);
+}
+
+TEST_CASE("#10874 dormant (prefer_spark=true): a throw after the last retry dispatched its "
+          "arm still observes the commit",
+          "[spark][guardian][reconcile][claim][10874]") {
+    using namespace std::chrono_literals;
+    std::optional<yuzu::test::LogCapture> cap; // outlives the rig's threads
+    CongestedFollowerRig10874 r;
+    r.use_fake_clock();
+    r.congest(CongestedFollowerRig10874::kHeld);
+    for (int i = 0; i < 40 && r.attempts("r2") != std::size_t{4}; ++i)
+        r.step(1);
+    REQUIRE(r.attempts("r2") == std::size_t{4});
+    r.refuse_head(); // r1's failure stays; the key is free, so r2 needs its own watch()
+    r.f.mechanism->set_park_all_watches();
+    r.hung_workers = 1;
+    r.f.engine->set_post_attach_hook_for_test([](const std::string& id) {
+        if (id == "r2")
+            throw std::runtime_error("injected");
+    });
+    cap.emplace();
+    r.step(40);
+    REQUIRE(yuzu::test::spin_until(
+        [&] { return r.f.mechanism->parked_watch_count() == 1; }, 10s));
+    CHECK(r.attempts("r2") == std::size_t{5});
+    CHECK(r.failed() == 2);
+    r.hung_workers = 0;
+    r.f.mechanism->release_park_all();
+    REQUIRE(yuzu::test::spin_until([&] { return r.f.engine->active_io_workers() == 0; }, 10s));
+    r.step(40);
+    REQUIRE(r.f.engine->spark_armed_rule_count() == 2);
+    CHECK(r.failed() == 1); // r1 only
+    CHECK_FALSE(r.attempts("r2").has_value());
+    CHECK(r.f.engine->arm_retries() == 5);
+    CHECK(r.f.mechanism->watch_call_count() == 3);
+    if (!sees_agent_core_logs_10874(*cap))
+        SKIP("the log capture cannot see the agent library");
+    cap->stop();
+    CHECK(count_of_10874(cap->text(), "no retry attempts left for rule 'r2'") == 0);
+}
