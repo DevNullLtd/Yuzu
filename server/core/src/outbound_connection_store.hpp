@@ -239,6 +239,28 @@ private:
     [[nodiscard]] Result<OpenedCredential> open_sealed_credential(const Connection& stored,
                                                                   bool count_unavailable) const;
 
+    /// A staged credential that passed the checks promote and open_next share: the connection as
+    /// it was read, the decrypted plaintext in its wiping buffer and where the user and the secret
+    /// lie in it.
+    struct StagedOpen {
+        Connection connection;
+        SecureBuffer plain;
+        std::size_t user_at;
+        std::size_t user_size;
+        std::size_t secret_at;
+        std::size_t secret_size;
+    };
+
+    /// The first half of promote: the row is read, the caller's numbers are compared with it, the
+    /// staged blob is read with the numbers it was read at (the lease goes back before the codec
+    /// works), decrypted, checked against the row's destination and judged by validate_credential.
+    /// Writes nothing and takes no KEK operation lock. Errors: `StoreUnavailable`, `DbError`,
+    /// `NotFound`, `Changed`, `NextMissing` and `NextUnusable` (one answer for a staged value that
+    /// is missing, does not decrypt, was sealed for another destination or is not valid for the
+    /// row).
+    [[nodiscard]] Result<StagedOpen> open_staged(std::int64_t id, std::int64_t revision,
+                                                 std::int64_t next_revision) const;
+
     pg::PgPool& pool_;
     pg::SecretCodec& codec_;
     const DefinitionCatalogue& catalogue_;

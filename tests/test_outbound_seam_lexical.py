@@ -481,6 +481,45 @@ def check15(server_text):
     return problems
 
 
+# --- the credential test's wiring and teardown order (check 16b) -------------------------------
+def check16b(server_text):
+    """Problems with the test of a staged credential in server.cpp: not made after the connection
+    store, not declared after it, made with the sender's transport or without one of its own,
+    without the stop flag, or not reset after the web listener's join and before the connection
+    store (request handlers use it until that join, and it borrows the store). A source scan: it
+    says nothing about what runs."""
+    code = _strip_comments(server_text)
+    problems = []
+
+    def first(pattern):
+        found = re.search(pattern, code)
+        return None if found is None else found.start()
+
+    store = first(r"make_unique\s*<\s*outbound::OutboundConnectionStore\s*>")
+    made = re.search(r"make_unique\s*<\s*outbound::CredentialTrial\s*>\s*\((.*?)\}\s*\}\s*\)\s*;",
+                     code, re.S)
+    if store is None or made is None or made.start() < store:
+        problems.append("the credential test is not made after the connection store")
+    body = made.group(1) if made else ""
+    if not re.search(r"\.transport\s*=\s*std::make_unique\s*<\s*outbound::HttplibOutboundTransport\s*>",
+                     body) or "outbound_transport_" in body:
+        problems.append("the credential test does not have a transport of its own")
+    if not re.search(r"\.stopping\s*=.*\bstop_requested_\s*\.\s*load", body, re.S):
+        problems.append("the credential test does not read the stop flag")
+    declared = [first(r"unique_ptr\s*<\s*outbound::" + name + r"\s*>\s*" + member + r"\s*;")
+                for name, member in (("OutboundConnectionStore", "outbound_connection_store_"),
+                                     ("CredentialTrial", "outbound_credential_trial_"))]
+    if None in declared or declared != sorted(declared):
+        problems.append("the credential test is not declared after the connection store")
+    order = [first(r"\bweb_thread_\.join\s*\(\s*\)"),
+             first(r"\boutbound_credential_trial_\.reset\s*\(\s*\)"),
+             first(r"\boutbound_connection_store_\.reset\s*\(\s*\)")]
+    if None in order or order != sorted(order):
+        problems.append("the credential test is not reset after the web listener's join and before "
+                        "the connection store")
+    return problems
+
+
 # --- the sender's wiring and the join-before-store order (check 16) --------------------------
 def check16(server_text):
     """Problems with the outbound sender in server.cpp: the sender not made after the request
@@ -853,6 +892,45 @@ class Check16(unittest.TestCase):
                                      "preflight_runner_thread_.join();")))
         self.assertTrue(check16(self.GOOD.replace("    preflight_runner_thread_.join();\n", "")))
         self.assertTrue(check16(""))
+
+
+class Check16b(unittest.TestCase):
+    GOOD = """
+    std::unique_ptr<outbound::OutboundConnectionStore> outbound_connection_store_;
+    std::unique_ptr<outbound::CredentialTrial> outbound_credential_trial_;
+    a = std::make_unique<outbound::OutboundConnectionStore>(*p, *c, *d);
+    b = std::make_unique<outbound::CredentialTrial>(outbound::CredentialTrial::Config{
+        .open = f,
+        .transport = std::make_unique<outbound::HttplibOutboundTransport>(x, nullptr),
+        .stopping = [this] { return stop_requested_.load(std::memory_order_acquire); }});
+    web_thread_.join();
+    outbound_credential_trial_.reset();
+    outbound_connection_store_.reset();
+"""
+
+    def test_the_credential_test_wiring_in_the_real_tree(self):
+        text = (ROOT / SERVER_CPP).read_text(encoding="utf-8", errors="replace")
+        self.assertEqual([], check16b(text))
+
+    def test_check16b_mutants(self):
+        self.assertEqual([], check16b(self.GOOD))
+        made = self.GOOD[self.GOOD.index("    b = "):self.GOOD.index("    web_thread_")]
+        store = "    a = std::make_unique<outbound::OutboundConnectionStore>(*p, *c, *d);\n"
+        member = "    std::unique_ptr<outbound::CredentialTrial> outbound_credential_trial_;\n"
+        reset = "    outbound_credential_trial_.reset();\n"
+        for old, new in (
+                (store + made, made + store),
+                ("std::make_unique<outbound::HttplibOutboundTransport>(x, nullptr)",
+                 "std::move(outbound_transport_)"),
+                ("return stop_requested_.load(std::memory_order_acquire);", "return false;"),
+                (member, ""),
+                (reset, ""),
+                ("    web_thread_.join();\n" + reset, reset + "    web_thread_.join();\n"),
+                (reset + "    outbound_connection_store_.reset();\n",
+                 "    outbound_connection_store_.reset();\n" + reset)):
+            self.assertIn(old, self.GOOD)
+            self.assertTrue(check16b(self.GOOD.replace(old, new)), old)
+        self.assertTrue(check16b(""))
 
 
 class Check17(unittest.TestCase):

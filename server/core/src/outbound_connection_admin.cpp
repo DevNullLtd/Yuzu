@@ -17,6 +17,7 @@
 #include <yuzu/secure_zero.hpp>
 
 #include "bounded_resolver.hpp"
+#include "outbound_credential_trial.hpp" // TrialResult
 #include "outbound_destination_guard.hpp"
 #include "outbound_pack.hpp"
 #include "outbound_strict_json.hpp"
@@ -519,6 +520,20 @@ Refusal refusal_of(ConnectionError error) noexcept {
                 "check the connection's host and token endpoint, then replace the connection with "
                 "its credential",
                 false, false};
+    case E::TestNotSupported:
+        return caller(
+            409, "the connection's auth_scheme has no token endpoint to test a credential against");
+    case E::TestTooSoon:
+        // The retry time is the denial's own, which the route sets; this answer carries none.
+        return {429,
+                "a credential test of this connection ran within the last minute or is running",
+                "wait for the time given, then test again", false, true};
+    case E::TestBusy:
+        return {503,
+                "the server is already running as many credential tests as it allows",
+                {},
+                true,
+                false};
     case E::NotFound:
         return caller(404, "no such outbound connection");
     case E::StoreUnavailable:
@@ -616,9 +631,10 @@ nlohmann::json connection_projection(const Connection& c) {
 
 std::string connection_audit_detail(std::string_view cid, const ConnectionSpec& spec,
                                     CredentialChange credential, const ConnectionSpec* before) {
-    const char* change = credential == CredentialChange::Set    ? "set"
-                         : credential == CredentialChange::Kept ? "kept"
-                                                                : "none";
+    const char* change = credential == CredentialChange::Set       ? "set"
+                         : credential == CredentialChange::Kept    ? "kept"
+                         : credential == CredentialChange::Removed ? "removed"
+                                                                   : "none";
     std::string out = "cid=" + std::string{cid} + " slug=" + audit_token(spec.slug) + " " +
                       url_audit_detail("https://" + host_port_of(spec) + spec.path_prefix) +
                       " auth=" + std::string{name(spec.auth)};
@@ -648,6 +664,24 @@ std::string credential_success_detail(std::string_view attempted,
                                       const CredentialNumbers& numbers) {
     return std::string{attempted} + " new_revision=" + std::to_string(numbers.revision) +
            " new_next_revision=" + std::to_string(numbers.next_revision);
+}
+
+std::string credential_test_detail(std::string_view attempted, const TrialResult& outcome) {
+    std::string out{attempted};
+    out += " test_result=";
+    out += outcome.result;
+    out += " status_class=";
+    out += outcome.status_class;
+    return out;
+}
+
+nlohmann::json credential_test_view(std::int64_t id, const CredentialNumbers& tested,
+                                    const TrialResult& outcome) {
+    return json{{"id", id},
+                {"revision", tested.revision},
+                {"next_revision", tested.next_revision},
+                {"result", std::string{outcome.result}},
+                {"status_class", std::string{outcome.status_class}}};
 }
 
 std::string refusal_audit_detail(std::string_view cid, std::string_view reason,

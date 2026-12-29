@@ -55,8 +55,8 @@ inline constexpr std::size_t kMaxOAuthExtraFields = 8;
 inline constexpr std::size_t kMaxOAuthFieldNameBytes = 64;
 /// Longest extra form field value, in bytes.
 inline constexpr std::size_t kMaxOAuthFieldValueBytes = 256;
-/// Fewest bytes of a client secret that the scope and an extra field value are compared against (a
-/// shorter secret would match by chance inside an ordinary value).
+/// Fewest bytes of a client secret that the token path, the scope and an extra field value are
+/// compared against (a shorter secret would match by chance inside an ordinary value).
 inline constexpr std::size_t kOAuthSecretEchoMinBytes = 8;
 
 /// One request definition, by the name of its pack and its id.
@@ -307,9 +307,10 @@ validate_credential(AuthScheme scheme, const std::optional<CredentialInput>& cre
 /// oauth2_client_credentials: with client authentication `basic` the client id and the secret are
 /// unreserved characters only (`A-Za-z0-9-._~`, so the form-encoded and the raw reading of them
 /// are the same bytes) and the Authorization header they make is within kMaxHeaderValueBytes;
-/// `form` takes any visible ASCII. A scope or an extra field value that holds the client secret (of
-/// at least kOAuthSecretEchoMinBytes bytes) is BadOAuth, checked only when `credential` is present.
-/// Any other scheme: the same answer as above.
+/// `form` takes any visible ASCII. A token path, a scope or an extra field value that holds the
+/// client secret (of at least kOAuthSecretEchoMinBytes bytes) is BadOAuth, checked only when
+/// `credential` is present. The client id is not compared. Any other scheme: the same answer as
+/// above.
 [[nodiscard]] std::optional<ConnectionError>
 validate_credential(const ConnectionSpec& spec, const std::optional<CredentialInput>& credential);
 

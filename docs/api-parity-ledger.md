@@ -255,12 +255,12 @@ raw route is tracked by `#5856` (revisit by 2026-11-14).
 | ota | 15 | 1 | 14 |
 | enrollment | 21 | 4 | 17 |
 | crypto | 5 | 5 | 0 |
-| other | 90 | 38 | 52 |
-| **Total** | **364** | **171** | **193** |
+| other | 91 | 38 | 53 |
+| **Total** | **365** | **171** | **194** |
 
-Registered `/api/vN/*` routes: 342. OpenAPI `paths` entries: 341. Missing from OpenAPI: 1 (1 carried in `check-api-parity.py`'s `ALLOWLIST_OPENAPI_MISSING` pending F2, 0 unallowlisted). MCP tools: 275.
+Registered `/api/vN/*` routes: 343. OpenAPI `paths` entries: 342. Missing from OpenAPI: 1 (1 carried in `check-api-parity.py`'s `ALLOWLIST_OPENAPI_MISSING` pending F2, 0 unallowlisted). MCP tools: 275.
 
-Ratchet baseline (untwinned rows; shrinks as routes are twinned, or rises only with a reviewed reason stated in the change that raises it): 193. Generic `planned:#2146` placeholder baseline (shrinks only; a new row names a specific issue): 59.
+Ratchet baseline (untwinned rows; shrinks as routes are twinned, or rises only with a reviewed reason stated in the change that raises it): 194. Generic `planned:#2146` placeholder baseline (shrinks only; a new row names a specific issue): 59.
 
 <!-- END GENERATED -->
 

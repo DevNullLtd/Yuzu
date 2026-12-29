@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Mutation suite for outbound connection administration (PR 1.4).
 
-It also covers the credential routes (stage, promote, discard): the numbers each reply and each
-success row carry, the `error.reason` token of every refusal, and the fixed refusal for a current
-credential that cannot be used.
+It also covers the credential routes (stage, promote, discard, test): the numbers each reply and
+each success row carry, the `error.reason` token of every refusal, the fixed refusal for a current
+credential that cannot be used, the retry time of a refused test in the header and the body, and the
+credential word of a delete.
 
 Each mutant is one text patch applied to a COPY of the server sources in a fresh temporary
 directory. The sources under test and the administration, REST, MCP, step-up, topology floor test
@@ -23,7 +24,10 @@ Not a meson test: it is run by hand, one C++ build at a time:
   nice -n 19 python3 <this file> --build DIR --report FILE
 
 usage: outbound_connection_admin_mutants.py --build DIR [--only SUBSTR] [--jobs N] [--report FILE]
+       outbound_connection_admin_mutants.py --check-anchors [--only SUBSTR]
 --build is a configured and built meson directory whose source tree is at the commit under test.
+--check-anchors builds nothing and needs no database: it resolves every patch against the real files
+and exits 0 only when every anchor is found exactly once and every patch changes its file.
 Exit 0 only when the baseline passes and every selected mutant is killed.
 """
 import argparse
@@ -44,7 +48,7 @@ SRC = "server/core/src"
 SOURCES = tuple(f"{SRC}/{n}.cpp" for n in (
     "outbound_connection_admin", "outbound_connection_routes"))
 TESTS = ("tests/unit/test_runner_main.cpp",) + tuple(f"tests/unit/server/{n}.cpp" for n in (
-    "test_outbound_connection_admin", "test_outbound_connection_routes",
+    "fake_vendor/fake_vendor", "test_outbound_connection_admin", "test_outbound_connection_routes",
     "test_mcp_tools_outbound", "test_step_up_policy", "test_authz_topology_floor"))
 
 # name, file, [(old, new)]
@@ -153,11 +157,13 @@ MUTANTS = [
     ("36-error-reason-not-set", "outbound_connection_routes.cpp", [
         ("    opts.reason = reason;\n", "")]),
     ("37-refusal-does-not-pass-its-token", "outbound_connection_routes.cpp", [
-        ("rest_error(res, status, message, retryable, remediation, reason);",
-         "rest_error(res, status, message, retryable, remediation);")]),
+        ("rest_error(res, status, message, retryable, remediation, reason, retry_after_ms);",
+         "rest_error(res, status, message, retryable, remediation, {}, retry_after_ms);")]),
     ("38-credential-body-413-without-reason", "outbound_connection_routes.cpp", [
-        ('"request body too large", false, {}, "body_too_large");\n            return;\n',
-         '"request body too large");\n            return;\n')]),
+        ('"request body too large", false, {}, "body_too_large");\n            return;\n'
+         '        }\n        // Known residual, as for a create',
+         '"request body too large");\n            return;\n'
+         '        }\n        // Known residual, as for a create')]),
     ("39-connection-body-413-without-reason", "outbound_connection_routes.cpp", [
         ('"request body too large", false, {}, "body_too_large");\n            return std::nullopt;',
          '"request body too large");\n            return std::nullopt;')]),
@@ -166,6 +172,100 @@ MUTANTS = [
         ('"its credential",\n                false, false};', '"its credential",\n                false, true};')]),
     ("41-unusable-current-credential-is-retryable", "outbound_connection_admin.cpp", [
         ('"its credential",\n                false, false};', '"its credential",\n                true, false};')]),
+    # The test of a staged credential: its body, its refusals, its answer and its audit rows.
+    ("42-test-body-takes-no-revision", "outbound_connection_admin.cpp", [
+        ("const bool has_revision = op != CredentialOp::Discard;",
+         "const bool has_revision = op == CredentialOp::Promote || op == CredentialOp::Stage;")]),
+    ("43-test-body-takes-a-credential", "outbound_connection_admin.cpp", [
+        ('!(stage && key == "credential")',
+         '!((stage || op == CredentialOp::Test) && key == "credential")')]),
+    ("44-unsupported-scheme-is-a-server-fault", "outbound_connection_admin.cpp", [
+        ('        return caller(\n            409, "the connection\'s auth_scheme has no token '
+         'endpoint to test a credential against");',
+         '        return Refusal{409, "the connection\'s auth_scheme has no token endpoint to test a '
+         'credential against", {}, false, false};')]),
+    ("45-too-soon-is-a-server-fault", "outbound_connection_admin.cpp", [
+        ('"wait for the time given, then test again", false, true};',
+         '"wait for the time given, then test again", false, false};')]),
+    ("46-too-soon-is-status-409", "outbound_connection_admin.cpp", [
+        ("        return {429,\n", "        return {409,\n")]),
+    ("47-busy-is-a-caller-fault", "outbound_connection_admin.cpp", [
+        ("                {},\n                true,\n                false};\n    case E::NotFound:",
+         "                {},\n                true,\n                true};\n    case E::NotFound:")]),
+    ("48-busy-is-not-retryable", "outbound_connection_admin.cpp", [
+        ("                {},\n                true,\n                false};\n    case E::NotFound:",
+         "                {},\n                false,\n                false};\n    case E::NotFound:")]),
+    ("49-test-detail-names-the-result-twice", "outbound_connection_admin.cpp", [
+        ("    out += outcome.status_class;\n    return out;",
+         "    out += outcome.result;\n    return out;")]),
+    ("50-test-view-swaps-the-numbers", "outbound_connection_admin.cpp", [
+        ('{"revision", tested.revision},\n                {"next_revision", tested.next_revision},',
+         '{"revision", tested.next_revision},\n                {"next_revision", tested.revision},')]),
+    ("51-removed-word-says-kept", "outbound_connection_admin.cpp", [
+        ('credential == CredentialChange::Removed ? "removed"',
+         'credential == CredentialChange::Removed ? "kept"')]),
+    ("52-delete-says-kept", "outbound_connection_routes.cpp", [
+        ("current->spec, removal_credential(current->spec));",
+         "current->spec, snapshot_credential(current->spec));")]),
+    ("53-delete-of-none-says-removed", "outbound_connection_routes.cpp", [
+        ("    return spec.auth == ob::AuthScheme::None ? ob::CredentialChange::None\n"
+         "                                             : ob::CredentialChange::Removed;",
+         "    static_cast<void>(spec);\n    return ob::CredentialChange::Removed;")]),
+    ("54-test-asks-read", "outbound_connection_routes.cpp", [
+        ('constexpr Action kTest{"outbound.connection.credential.test", "Write"};',
+         'constexpr Action kTest{"outbound.connection.credential.test", "Read"};')]),
+    ("55-unwired-trial-is-not-a-503", "outbound_connection_routes.cpp", [
+        ('                rest_error(res, 503, "service unavailable"); // a wiring fault lasts until a '
+         'restart\n                return;\n            }\n            const auto session = '
+         'write_gate(req, res, kTest',
+         '                rest_error(res, 500, "service unavailable"); // a wiring fault lasts until a '
+         'restart\n                return;\n            }\n            const auto session = '
+         'write_gate(req, res, kTest')]),
+    ("56-test-body-413-without-reason", "outbound_connection_routes.cpp", [
+        ('"request body too large", false, {}, "body_too_large");\n            return;\n'
+         '        }\n        const auto parsed = ob::parse_credential_body(req.body, '
+         'ob::CredentialOp::Test);',
+         '"request body too large");\n            return;\n'
+         '        }\n        const auto parsed = ob::parse_credential_body(req.body, '
+         'ob::CredentialOp::Test);')]),
+    ("57-scheme-not-judged", "outbound_connection_routes.cpp", [
+        ("if (current->spec.auth != ob::AuthScheme::OAuth2ClientCredentials) {", "if (false) {")]),
+    ("58-revision-not-compared", "outbound_connection_routes.cpp", [
+        ("if (current->revision != parsed->revision ||\n            current->next_revision != "
+         "parsed->next_revision) {",
+         "if (current->next_revision != parsed->next_revision) {")]),
+    ("59-next-revision-not-compared", "outbound_connection_routes.cpp", [
+        ("if (current->revision != parsed->revision ||\n            current->next_revision != "
+         "parsed->next_revision) {",
+         "if (current->revision != parsed->revision) {")]),
+    ("60-nothing-staged-not-judged", "outbound_connection_routes.cpp", [
+        ("if (!current->next_staged_at) {", "if (false) {")]),
+    ("61-failed-test-audited-as-success", "outbound_connection_routes.cpp", [
+        ('outcome->result == "ok" ? "success" : "failure"', '"success"')]),
+    ("62-retry-header-not-sent", "outbound_connection_routes.cpp", [
+        ('res.set_header("Retry-After", std::to_string((retry_after_ms + 999) / 1000));',
+         "static_cast<void>(0);")]),
+    ("63-retry-header-rounds-down", "outbound_connection_routes.cpp", [
+        ("(retry_after_ms + 999) / 1000", "retry_after_ms / 1000")]),
+    ("64-retry-time-ignored", "outbound_connection_routes.cpp", [
+        ("    if (retry_after_ms > 0) {\n", "    if (false) {\n")]),
+    ("65-denial-time-not-passed", "outbound_connection_routes.cpp", [
+        ("denied.retry_after.count());", "0);")]),
+    ("66-trial-exception-not-caught", "outbound_connection_routes.cpp", [
+        ("} catch (...) {\n            // The place is back",
+         "} catch (const std::logic_error&) {\n            // The place is back")]),
+    ("67-test-step-up-label-wrong", "outbound_connection_routes.cpp", [
+        ('"POST /api/v1/outbound/connections/{id}/credential/test"))',
+         '"POST /api/v1/outbound/connections/{id}/credential/promote"))')]),
+    ("68-test-step-up-row-removed", "step_up_policy.hpp", [
+        ('    {"POST",   R"(/api/v1/outbound/connections/([0-9]+)/credential/test)",       '
+         'StepUpClass::kRequired, step_up_detail::kNoReason, '
+         '"POST /api/v1/outbound/connections/{id}/credential/test"},\n', "")]),
+    ("69-test-reply-without-the-result", "outbound_connection_routes.cpp", [
+        ("ob::credential_test_view(current->id, tested, *outcome),", 'json{{"id", current->id}},')]),
+    ("70-test-reply-is-not-a-200", "outbound_connection_routes.cpp", [
+        ("ob::credential_test_detail(detail_text, *outcome), 200,",
+         "ob::credential_test_detail(detail_text, *outcome), 201,")]),
 ]
 
 
@@ -281,13 +381,36 @@ def build_and_run(build, args, work, name, target, patches, cache):
     raise RuntimeError(f"{name}: no usable test summary (rc {run.returncode}):\n{out[-2000:]}")
 
 
+def check_anchors(selected):
+    """Resolve every patch against the real files, with no build and no database. True when every
+    anchor is found exactly once and every patch changes its file."""
+    ok = True
+    for name, target, patches in selected:
+        try:
+            before = (REPO / SRC / target).read_text(encoding="utf-8")
+            if patch(before, patches, name) == before:
+                raise ValueError(f"{name}: the patch of {target} changed nothing")
+            print(f"{name}: anchors ok ({target})")
+        except ValueError as e:
+            ok = False
+            print(f"{name}: ERROR: {e}")
+    print("ANCHORS OK" if ok else "FAILED")
+    return ok
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--build", required=True, type=Path)
+    ap.add_argument("--build", type=Path)
     ap.add_argument("--only", default="")
     ap.add_argument("--jobs", type=int, default=4)
     ap.add_argument("--report")
+    ap.add_argument("--check-anchors", action="store_true",
+                    help="resolve every patch on the real files; no build, no database")
     args = ap.parse_args()
+    if args.check_anchors:
+        return 0 if check_anchors([m for m in MUTANTS if args.only in m[0]]) else 1
+    if not args.build:
+        ap.error("--build is required (except with --check-anchors)")
     if not os.environ.get("YUZU_TEST_POSTGRES_DSN"):
         print("YUZU_TEST_POSTGRES_DSN is not set: the store mutants would survive by skipping")
         return 2

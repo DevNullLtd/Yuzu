@@ -29,8 +29,8 @@ namespace yuzu::server::outbound {
 
 struct TrialResult; // outbound_credential_trial.hpp
 
-/// Largest body of any connection write (create, replace, stage, promote or discard), in bytes.
-/// body_cap_policy.hpp carries the same figure.
+/// Largest body of any connection write (create, replace, stage, test, promote or discard), in
+/// bytes. body_cap_policy.hpp carries the same figure.
 inline constexpr std::size_t kConnectionBodyMaxBytes = 96u * 1024;
 /// The audit target type of every connection row.
 inline constexpr std::string_view kConnectionTargetType = "OutboundConnection";
@@ -167,9 +167,9 @@ enum class CredentialChange : std::uint8_t { Set, Kept, Removed, None };
                                                   CredentialChange credential,
                                                   const ConnectionSpec* before = nullptr);
 
-/// The detail of a stage, promote or discard row: the correlation id, the slug, the scheme, the
-/// revision (when the body carries one) and the staged-credential counter. No user name, secret or
-/// sealed value.
+/// The detail of a stage, test, promote or discard row: the correlation id, the slug, the scheme,
+/// the revision (when the body carries one) and the staged-credential counter. No user name, secret
+/// or sealed value.
 [[nodiscard]] std::string credential_audit_detail(std::string_view cid, const ConnectionSpec& spec,
                                                   std::optional<std::int64_t> revision,
                                                   std::int64_t next_revision);

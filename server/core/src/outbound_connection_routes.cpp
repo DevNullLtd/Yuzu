@@ -18,6 +18,7 @@
 #include "body_cap_policy.hpp" // the pre-routing twin of kConnectionBodyMaxBytes
 #include "outbound_connection_health.hpp" // health_json
 #include "outbound_connection_store.hpp"
+#include "outbound_credential_trial.hpp"
 #include "outbound_pack.hpp"
 #include "rest_a4_envelope_http.hpp"
 #include "rest_admin_session_denials.hpp"
@@ -40,6 +41,9 @@ static_assert(resolve_body_cap("PUT", "/api/v1/outbound/connections/1").max_body
 static_assert(resolve_body_cap("POST", "/api/v1/outbound/connections/1/credential/stage")
                       .max_body_bytes == ob::kConnectionBodyMaxBytes,
               "the credential routes must resolve to the same row");
+static_assert(resolve_body_cap("POST", "/api/v1/outbound/connections/1/credential/test")
+                      .max_body_bytes == ob::kConnectionBodyMaxBytes,
+              "the credential test must resolve to the same row");
 
 constexpr std::int64_t kRetryAfterMs = 5000;
 const std::string kTargetType{ob::kConnectionTargetType};
@@ -58,6 +62,7 @@ constexpr Action kResume{"outbound.connection.resume", "Write"};
 constexpr Action kStage{"outbound.connection.credential.stage", "Write"};
 constexpr Action kPromote{"outbound.connection.credential.promote", "Write"};
 constexpr Action kDiscard{"outbound.connection.credential.discard", "Write"};
+constexpr Action kTest{"outbound.connection.credential.test", "Write"};
 
 std::string ok_json(json data) {
     json out;
@@ -74,14 +79,20 @@ std::string prepare(httplib::Response& res) {
 }
 
 /// An A4 error. `reason` is the closed machine token that names the cause (`error.reason`); empty
-/// for an answer that has none.
+/// for an answer that has none. `retry_after_ms` above zero is a retry time of the caller's own:
+/// it is the body's `retry_after_ms` and, in whole seconds rounded up, the `Retry-After` header.
+/// Otherwise a `retryable` answer carries the fixed kRetryAfterMs in the body only.
 void rest_error(httplib::Response& res, int status, std::string_view message,
                 bool retryable = false, std::string_view remediation = {},
-                std::string_view reason = {}) {
+                std::string_view reason = {}, std::int64_t retry_after_ms = 0) {
     res.status = status;
     detail::A4ErrorOpts opts;
-    if (retryable)
+    if (retry_after_ms > 0) {
+        opts.retry_after_ms = retry_after_ms;
+        res.set_header("Retry-After", std::to_string((retry_after_ms + 999) / 1000));
+    } else if (retryable) {
         opts.retry_after_ms = kRetryAfterMs;
+    }
     opts.remediation = remediation;
     opts.reason = reason;
     res.set_content(detail::a4_error(res, message, opts), "application/json");
@@ -113,6 +124,12 @@ std::string audit_target(std::string_view digits) {
 ob::CredentialChange snapshot_credential(const ob::ConnectionSpec& spec) {
     return spec.auth == ob::AuthScheme::None ? ob::CredentialChange::None
                                              : ob::CredentialChange::Kept;
+}
+
+/// What a delete did to the credential: it removed the one the connection held, if any.
+ob::CredentialChange removal_credential(const ob::ConnectionSpec& spec) {
+    return spec.auth == ob::AuthScheme::None ? ob::CredentialChange::None
+                                             : ob::CredentialChange::Removed;
 }
 
 } // namespace
@@ -181,11 +198,11 @@ void OutboundConnectionRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                                const Action& action, const std::string& target,
                                std::string_view reason, std::string_view slug, int status,
                                std::string_view message, bool caller_fault, bool retryable,
-                               std::string_view remediation) {
+                               std::string_view remediation, std::int64_t retry_after_ms = 0) {
         (void)detail::emit_behavioral_audit(
             deps_.audit_fn, req, res, action.verb, caller_fault ? "denied" : "failure", kTargetType,
             target, ob::refusal_audit_detail(detail::ensure_correlation_id(res), reason, slug));
-        rest_error(res, status, message, retryable, remediation, reason);
+        rest_error(res, status, message, retryable, remediation, reason, retry_after_ms);
     };
     const auto refuse_error = [refuse](const httplib::Request& req, httplib::Response& res,
                                        const Action& action, const std::string& target,
@@ -281,10 +298,13 @@ void OutboundConnectionRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
     };
 
     // The success row and the reply: the status stands even when the row is lost.
+    // The outcome row says `success` unless the caller names another result: a credential test
+    // that ran and did not pass is a `failure` row with the 200.
     const auto succeed = [this](const httplib::Request& req, httplib::Response& res,
                                 const Action& action, const std::string& target,
-                                const std::string& detail_text, int status, json data) {
-        if (!detail::emit_behavioral_audit(deps_.audit_fn, req, res, action.verb, "success",
+                                const std::string& detail_text, int status, json data,
+                                const char* result = "success") {
+        if (!detail::emit_behavioral_audit(deps_.audit_fn, req, res, action.verb, result,
                                            kTargetType, target, detail_text))
             data["audit_persisted"] = false;
         res.status = status;
@@ -507,7 +527,7 @@ void OutboundConnectionRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
         if (!current)
             return;
         const auto detail_text = ob::connection_audit_detail(
-            detail::ensure_correlation_id(res), current->spec, snapshot_credential(current->spec));
+            detail::ensure_correlation_id(res), current->spec, removal_credential(current->spec));
         if (!detail::audit_attempted(deps_.audit_fn, req, res, kDelete.verb, kTargetType, target,
                                      detail_text))
             return;
@@ -595,6 +615,9 @@ void OutboundConnectionRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                                           *credential);
             case ob::CredentialOp::Promote:
                 return deps_.store->promote(current->id, parsed->revision, parsed->next_revision);
+            case ob::CredentialOp::Test: // answered by credential_test, never by this handler
+                return ob::OutboundConnectionStore::Result<ob::CredentialNumbers>{
+                    std::unexpected(ob::ConnectionError::DbError)};
             case ob::CredentialOp::Discard:
                 break;
             }
@@ -607,6 +630,84 @@ void OutboundConnectionRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
         // The success row and the reply carry the numbers this call committed.
         succeed(req, res, action, target, ob::credential_success_detail(detail_text, *done), 200,
                 reply_of(current->id, *done));
+    };
+
+    // The test of a staged credential. The route asks for the store first. Checks here, in order:
+    // the body, the connection, the scheme, the two numbers, the staged value, the limits, the
+    // attempted row; then the one call and the outcome row. The numbers passed on are the BODY's,
+    // as for a promote. A test that ran answers 200 whatever the token endpoint said; its outcome
+    // row says `success` only for a pass.
+    const auto credential_test = [this, target_of, refuse, refuse_error,
+                                  succeed](const httplib::Request& req, httplib::Response& res,
+                                           const Action& action) {
+        const std::string raw = req.matches[1].str();
+        const std::string target = audit_target(raw);
+        if (req.body.size() > ob::kConnectionBodyMaxBytes) {
+            rest_error(res, 413, "request body too large", false, {}, "body_too_large");
+            return;
+        }
+        const auto parsed = ob::parse_credential_body(req.body, ob::CredentialOp::Test);
+        if (!parsed) {
+            refuse(req, res, action, target, "bad_body", {}, 400, parsed.error().message, true,
+                   false, {});
+            return;
+        }
+        const auto current = target_of(req, res, action, raw);
+        if (!current)
+            return;
+        const std::string& slug = current->spec.slug;
+        if (current->spec.auth != ob::AuthScheme::OAuth2ClientCredentials) {
+            refuse_error(req, res, action, target, ob::ConnectionError::TestNotSupported, slug);
+            return;
+        }
+        if (current->revision != parsed->revision ||
+            current->next_revision != parsed->next_revision) {
+            refuse_error(req, res, action, target, ob::ConnectionError::Changed, slug);
+            return;
+        }
+        if (!current->next_staged_at) {
+            refuse_error(req, res, action, target, ob::ConnectionError::NextMissing, slug);
+            return;
+        }
+        auto permit = deps_.trial->admit(current->id);
+        if (!permit) {
+            // The denial's own time is the hint, in the header and the body.
+            const auto& denied = permit.error();
+            const auto r = ob::refusal_of(denied.error);
+            refuse(req, res, action, target, ob::connection_error_name(denied.error), slug,
+                   r.status, r.message, r.caller_fault, r.retryable, r.remediation,
+                   denied.retry_after.count());
+            return;
+        }
+        const auto detail_text =
+            ob::credential_audit_detail(detail::ensure_correlation_id(res), current->spec,
+                                        parsed->revision, parsed->next_revision);
+        // No row, no call: the permit goes back when this returns.
+        if (!detail::audit_attempted(deps_.audit_fn, req, res, action.verb, kTargetType, target,
+                                     detail_text))
+            return;
+        std::expected<ob::TrialResult, ob::ConnectionError> outcome =
+            std::unexpected(ob::ConnectionError::DbError);
+        try {
+            outcome = deps_.trial->run(std::move(*permit), parsed->revision, parsed->next_revision);
+        } catch (...) {
+            // The place is back (the permit is the trial's parameter). The row and the answer
+            // carry no text of the exception.
+            (void)detail::emit_behavioral_audit(
+                deps_.audit_fn, req, res, action.verb, "failure", kTargetType, target,
+                ob::refusal_audit_detail(detail::ensure_correlation_id(res), "test_failed", slug));
+            rest_error(res, 503, "the credential test could not be completed", true, {},
+                       "test_failed");
+            return;
+        }
+        if (!outcome) {
+            refuse_error(req, res, action, target, outcome.error(), slug);
+            return;
+        }
+        const ob::CredentialNumbers tested{parsed->revision, parsed->next_revision};
+        succeed(req, res, action, target, ob::credential_test_detail(detail_text, *outcome), 200,
+                ob::credential_test_view(current->id, tested, *outcome),
+                outcome->result == "ok" ? "success" : "failure");
     };
 
     sink.Post(R"(/api/v1/outbound/connections/([0-9]+)/pause)",
@@ -681,6 +782,27 @@ void OutboundConnectionRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                 return;
             if (store_ready(res))
                 credential_op(req, res, kDiscard, ob::CredentialOp::Discard);
+        });
+    // The test of the staged credential: the same gates and step-up as a promote, then the
+    // trial. An unwired trial answers 503 before any gate, like an unwired auth or permission gate.
+    sink.Post(
+        R"(/api/v1/outbound/connections/([0-9]+)/credential/test)",
+        [this, write_gate, store_ready, credential_test](const httplib::Request& req,
+                                                         httplib::Response& res) {
+            if (deps_.trial == nullptr) {
+                (void)prepare(res);
+                rest_error(res, 503, "service unavailable"); // a wiring fault lasts until a restart
+                return;
+            }
+            const auto session = write_gate(req, res, kTest, audit_target(req.matches[1].str()));
+            if (!session)
+                return;
+            if (deps_.step_up_fn &&
+                !deps_.step_up_fn(req, res, *session,
+                                  "POST /api/v1/outbound/connections/{id}/credential/test"))
+                return;
+            if (store_ready(res))
+                credential_test(req, res, kTest);
         });
 }
 

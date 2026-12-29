@@ -3,10 +3,12 @@
 /// @file outbound_connection_routes.hpp
 /// `/api/v1/outbound/connections`: list, get, create, replace, delete, pause and resume of outbound
 /// connections, `POST .../{id}/credential/{stage,promote,discard}` (load a next credential, make
-/// it the current one, drop it) and the health read (`GET .../connections/health`: per-connection
-/// queue depth, circuit state, paused flag and a derived health word). MCP has the reads only
-/// (mcp_tools_outbound.cpp). Parsing, views, the destination check and the error and audit text
-/// are outbound_connection_admin.hpp; the health view is outbound_connection_health.hpp.
+/// it the current one, drop it), `POST .../{id}/credential/test` (ask the token endpoint for one
+/// token with the staged credential; it changes nothing stored) and the health read (`GET
+/// .../connections/health`: per-connection queue depth, circuit state, paused flag and a derived
+/// health word). MCP has the reads only (mcp_tools_outbound.cpp). Parsing, views, the destination
+/// check and the error and audit text are outbound_connection_admin.hpp; the health view is
+/// outbound_connection_health.hpp.
 ///
 /// GATE, in order, on a mutating route: `auth_fn`; an MCP-tier token is refused (MCP never writes
 /// a connection); `perm_fn` for `OutboundConnection:Write` (delete: `:Delete`); the same-site
@@ -18,8 +20,8 @@
 /// empty or failing `health_fn` answers 503.
 ///
 /// AUDIT: reads write no row. A mutation writes `outbound.connection.<create|update|delete|
-/// pause|resume>` or `outbound.connection.credential.<stage|promote|discard>`: an `attempted` row
-/// first (no row, no change: 503), then the outcome row
+/// pause|resume>` or `outbound.connection.credential.<stage|promote|discard|test>`: an `attempted`
+/// row first (no row, no change: 503), then the outcome row
 /// (`success`, `denied` for a caller fault, `failure` otherwise). A request refused for its body,
 /// values, destination or id before that writes one `denied` or `failure` row; the permission,
 /// same-site and step-up gates write their own; a 413 and a store that is not open write none. A
@@ -30,6 +32,22 @@
 /// discard next_revision only), never a user name or secret; those numbers are the ones the store
 /// compares. The success row of those three ends with ` new_revision=<n> new_next_revision=<n>`,
 /// the numbers the call committed.
+///
+/// TEST (`credential/test`; oauth2_client_credentials connections only, paused or not). An
+/// unwired `trial` answers 503 before any gate. After the gates and step-up the route asks for the
+/// store, then reads the body (`revision` and `next_revision`, as for a promote), the connection
+/// (404), the scheme (409 `test_not_supported`), the two numbers (409 `changed`) and the staged
+/// value (409 `next_missing`). The trial then admits it (429 `test_too_soon`, 503 `test_busy`;
+/// both carry the denial's own retry time in `Retry-After` and `retry_after_ms`), the `attempted`
+/// row is written (no row, no call: 503) and the trial makes the one call. A refusal before the
+/// `attempted` row writes one `denied` or `failure` row. An error from the trial after it
+/// (`changed`, `next_missing`, `next_unusable`, a store error) writes the outcome row `denied` or
+/// `failure` and answers as a promote does; an exception from the trial writes a `failure` row and
+/// answers 503 `test_failed`. A test that ran answers 200 with `id`, the two tested numbers,
+/// `result` (ok, refused, unavailable, invalid_response) and `status_class` (2xx, 3xx, 4xx, 5xx,
+/// none), whatever the token endpoint said. Its outcome row is `success` only for `ok`, otherwise
+/// `failure`, and ends with ` test_result=<result> status_class=<class>`. The numbers in the
+/// reply are the ones in the body, even when another call changed the connection meanwhile.
 ///
 /// REPLY of a stage, promote or discard: the connection as read back after the commit when that
 /// read succeeded and holds both committed numbers; otherwise `id`, `revision` and `next_revision`

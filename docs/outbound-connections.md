@@ -16,7 +16,7 @@ held for an operator.
 | Field | Rule |
 |---|---|
 | slug | `[a-z][a-z0-9_]{0,63}`; unique; cannot be changed |
-| host | a lower-case DNS name (labels of `a-z 0-9 - _`, no trailing dot) or an IP literal without brackets; at most 253 bytes |
+| host | a lower-case DNS name (labels of `a-z 0-9 - _`, each at most 63 bytes, no trailing dot) or an IP literal without brackets; at most 253 bytes |
 | port | 1 to 65535 (default 443) |
 | path prefix | empty, `/`, or a canonical path such as `/a/b`, a trailing `/` allowed (the rules of the path encoder); at most 1024 bytes |
 | authentication | `none`, `basic`, `bearer_static`, `api_key_header` or `oauth2_client_credentials` |
@@ -28,11 +28,12 @@ held for an operator.
 | paused | a pause flag (stored; nothing reads it yet) |
 
 A key header that equals, ignoring case, a header or the key carrier header of an allowed
-definition is refused. The store holds at most 1000 connections.
+definition is refused. The store holds at most 1000 connections; every write transaction of the store sets the
+isolation level READ COMMITTED first, so the cap does not depend on the database's default.
 
 Each connection has a revision. An update states the revision it read and is refused as `changed`
-when another update has committed since. Pausing does not move it, and neither does staging or
-discarding a credential; a promote does. A connection also has a staged-credential number,
+when another update has committed since. Pausing does not move it, and neither does staging,
+discarding or testing a credential; a promote does. A connection also has a staged-credential number,
 `next_revision` (see [Credential rotation](#credential-rotation)).
 
 The allowed list and the pause flag are stored data. The sender checks both on the claimed request,
@@ -109,7 +110,7 @@ token path), so that a sender can refuse a row that was changed directly in the
 database. The sender opens the credential for one send (`open_credential`) and refuses when the sealed
 destination is not the row's: that is audited as `outbound_connection.credential.binding_mismatch`
 (the connection id and the column, `credential` or `next_credential`) and counted, and the request ends
-`dead`. A stage opens the current credential and a promote the staged one by the same check, and report
+`dead`. A stage opens the current credential, and a promote and a test the staged one, by the same check, and report
 a mismatch the same way. So that the sealed destination
 is the row's own, **a change to any of those five, or to the token host, port or path of an
 OAuth connection, needs the credential again** (a change to `none` drops the credential). A change
@@ -118,16 +119,21 @@ scope or extra fields, and a change of its client authentication style to `form`
 the secret is sent and not where. A change of the client authentication style to `basic` needs the
 credential again, because `basic` takes only unreserved characters in the client id and the secret
 and the stored values are not judged against that rule without being sent.
+The scope is stored and returned in the clear and is checked against the secret, as is the token path (see
+[OAuth 2.0 client credentials](#oauth-20-client-credentials)).
 
 A credential is written under the same database lock a KEK rotation or re-wrap holds, whether it is
 created, replaced, staged or promoted (discarding a staged credential seals nothing and takes no
-part in it). A write that
+part in it, and neither does a test of it, which only opens it). A write that
 starts while one is running is refused at once with `store_unavailable`; nothing is stored, and it
 can be retried when the operation is over. A rotation or re-wrap asked for while a credential is
 being written is answered busy (`409`), and the KEK status shows the lock as held for that moment.
 A credential write that waits for another write (the lock that makes creates take turns, or the
 row it changes) gives up after 2 seconds with `store_unavailable`, so a waiting write cannot keep a
-rotation or re-wrap answered busy. A writer whose transaction goes idle is cut off after 15
+rotation or re-wrap answered busy. The same answer is given when the wait for a new id, or for the row of a
+pause, resume or delete, runs out. A replace that carries a credential reads the row first and refuses a
+missing connection, a stale revision or a changed slug before it seals anything; the check under the row lock
+still decides. A writer whose transaction goes idle is cut off after 15
 seconds, or after the connection's own idle-in-transaction setting when that is shorter; either
 releases the lock. This covers the server process that runs the rotation; another server process keeps its own view of the
 key versions, so after a rotation make sure every other server's keys directory holds the new key
@@ -145,7 +151,7 @@ A connection holds one current credential and may hold one staged credential bes
 loads the next secret while the current one keeps serving; promoting makes the staged one current in
 one step. The operator stages the new secret, has the vendor accept both, promotes, and only then
 revokes the old secret at the vendor. A vendor that does not accept both has its own procedure
-([user manual](user-manual/outbound-connections.md#rotating-a-credential)). Stage, promote and discard are REST calls under the
+([user manual](user-manual/outbound-connections.md#rotating-a-credential)). Stage, promote, discard and test are REST calls under the
 connection's path ([user manual](user-manual/outbound-connections.md#rotating-a-credential)); MCP has no
 tool for them and never handles a credential.
 
@@ -154,9 +160,10 @@ tool for them and never handles a credential.
 | `POST .../{id}/credential/stage` | `revision`, `next_revision`, `credential` | seals `credential` as the staged one; a staged credential that is already there is overwritten |
 | `POST .../{id}/credential/promote` | `revision`, `next_revision` | the staged credential becomes the current one, in one statement |
 | `POST .../{id}/credential/discard` | `next_revision` | removes the staged credential |
+| `POST .../{id}/credential/test` | `revision`, `next_revision` | asks the token endpoint for one token with the staged credential and answers with a fixed result; `oauth2_client_credentials` only; changes nothing that is stored |
 
 - **The caller's numbers are compared.** Each call states the `revision` and `next_revision` it read
-  (discard states only `next_revision`). A number that differs from the row's is refused `changed`
+  (discard states only `next_revision`; a test states both, as a promote does). A number that differs from the row's is refused `changed`
   (`409`), even when the row is otherwise as the caller expects. `next_revision` starts at 0 and
   moves on every stage, every discard, every promote and every update that clears a staged
   credential. No call moves it back, so a caller cannot act on a staged credential other than the one
@@ -212,12 +219,69 @@ tool for them and never handles a credential.
   is the one that `next_staged_at` shows, so one whose sealed value is missing from its column is
   `next_unusable`, audited like any other decrypt failure. The plaintext of
   the staged credential is held in a wiping buffer and wiped on every path.
+- **Test.** `POST .../{id}/credential/test` with `revision` and `next_revision` is for an administrator who
+  is about to promote a staged credential on an `oauth2_client_credentials` connection. It opens the staged
+  credential, asks the connection's token endpoint for one token, wipes the token and answers. The call is
+  the one a send makes: the same code builds the request, the same address check judges the destination at
+  call time, no redirect is followed, there is one call and no retry, and the deadline is 10 seconds. It
+  changes nothing that is stored: `revision`, `next_revision` and both credential columns stay as they were.
+  It does not hold an OAuth token source, so it reads and changes none of the sender's cached tokens,
+  failure memory, holds, quota group or circuit breaker, and it is not counted in the send or token-fetch
+  metrics (it writes no `outbound.request.token_fetch` row either; its own rows are in the
+  [audit](user-manual/outbound-connections.md#audit)).
+  - **Answers before the call.** Any other scheme: `409` `test_not_supported`. A number that differs from the
+    row's: `409` `changed`. Nothing staged: `409` `next_missing`. A staged credential that does not open, is
+    sealed for another destination than the row names, fails the write rules or cannot be sent under the
+    client authentication style: `409` `next_unusable`, one answer for every cause, as for a promote, with no
+    call made and no part of the minute used. The store is asked before the body is read, as for the other credential routes. A server that is stopping, an unavailable store or a lost
+    `attempted` audit row: `503` and no call.
+  - **The answer of a test that ran** is always `200`, whatever the token endpoint said. `data` holds
+    `id`, `revision` and `next_revision` (the numbers that were tested), `result` and `status_class`, and
+    nothing else.
+
+    | `result` | Meaning |
+    |---|---|
+    | `ok` | the token endpoint answered `200` with a token the sender would accept: `access_token`, `token_type` bearer and, when present, a valid `expires_in` |
+    | `refused` | a `4xx` other than `408`, `425` and `429` |
+    | `unavailable` | no definite answer (unreachable, slow, the destination refused at call time), or `408`, `425`, `429` or `5xx` |
+    | `invalid_response` | any other status, or a `200` the token rules refuse |
+
+    `status_class` is `2xx`, `3xx`, `4xx`, `5xx` or `none` (no answer). The reply never holds the token, its
+    lifetime or scope, the client id or secret, the exact status, any text or header from the endpoint, a
+    resolved address or which rule an answer failed.
+  - **What a pass shows.** The endpoint accepted this client id and secret and issued a token in the form the
+    sender uses. It does not show that the resource accepts the token, that the new client has the same
+    permissions or sees the same records, or that the secret stays valid. A promote does not need a pass and
+    does not look at any result.
+  - **Limits.** One call per connection in 60 seconds, counted from the start of the call, so staging again
+    does not reset it; and at most 2 tests at once in the server, because each holds an HTTP worker for up to
+    about 10.5 seconds. A test refused for either is `429` `test_too_soon` (this connection was tested in the
+    last minute or is being tested) or `503` `test_busy` (two are running), with a `Retry-After` header and
+    `error.retry_after_ms` that carry the time to wait (the time left of the minute, 10 seconds for a test of the
+    same connection that is running, and 10 seconds for `test_busy`). A test that ended before it made the call
+    (for example `next_unusable`) does not use up the minute. An unexpected error during a test answers `503`
+    `test_failed` (retry, no detail) with a `failure` audit row; the place is given back, and the minute is used
+    up when the call had been started. The limits are in the
+    memory of one server process: a restart clears them, a second server has its own, and deleting and
+    creating a connection again starts a new count.
+  - **At the vendor.** A test asks for a real token. Yuzu discards it and does not ask the vendor to revoke
+    it, so it stays valid there until it expires. A wrong secret is a failed login at the vendor, and in a
+    normal rotation the client id is the live one, so repeated failures can trip a lockout that also hits
+    live sends: that is why the limits exist. A vendor that cancels earlier tokens when it issues a new one
+    can disturb a live send: the test does not touch the token the sender holds, so the next send meets a
+    `401`. If the sender's token had been accepted before and a rule of the pack declares that `401` as
+    `auth_failed`, the request is tried again after about a second with a new token; otherwise the hold of up
+    to 15 minutes applies ([outbound sender](outbound-sender.md#a-rejected-token)). The first token call after
+    a promote has the same effect.
+  - **Paused connection.** A test runs on a paused connection. It calls the token endpoint; no request is sent
+    and the connection stays paused. This is the one exception to "a paused connection sends nothing", and it
+    is when a test is worth most (see the procedure for a vendor that allows one secret at a time below).
 - **The old credential is not kept.** The promote overwrites it in the same statement. To go back,
   stage the old secret and promote it. After a promote the sealed old value is not in the row, but dead row
   versions, the write-ahead log and database backups still hold it, sealed, until they are
   removed and for as long as the key version that sealed it exists; revoking it at the vendor is what ends its use. Keep the old secret
   in your own vault until the first sends on the new one have succeeded.
-- **Paused connections.** Stage, promote and discard work on a paused connection, as a replace does.
+- **Paused connections.** Stage, promote, discard and test work on a paused connection, as a replace does.
 - **No expiry.** A staged credential waits until it is promoted, discarded or dropped by an update;
   `next_staged_at` shows when it was staged.
 - **A replace.** A replace that keeps the stored credential keeps the staged one. A replace that
@@ -229,7 +293,7 @@ tool for them and never handles a credential.
   needs the credential again ([Credentials](#credentials)), so it takes the discarding form. A change
   to the allowed list, the quota group, an OAuth scope or extra fields, or a move of `client_auth` to
   `form` keeps the staged credential.
-- **No MCP tool and no approval.** Stage, promote and discard need `OutboundConnection:Write` and a
+- **No MCP tool and no approval.** Stage, promote, discard and test need `OutboundConnection:Write` and a
   fresh MFA proof on a session with an enrolled factor, as every connection write does; an API
   token is not asked for one. There is no second approver.
 
@@ -260,7 +324,8 @@ reused for the next send, which asks the token endpoint with the new client secr
 - A vendor that allows one secret at a time refuses every send between its own change and the promote. Pause
   the connection first, so nothing is sent in that time: a paused connection's requests are given back
   unsent and tried again every 60 seconds with no attempt row, and a hold already in place is not released
-  by the pause ([user manual](user-manual/outbound-connections.md#rotating-a-credential)).
+  by the pause ([user manual](user-manual/outbound-connections.md#rotating-a-credential)). A test of the
+  staged credential can be made in that time; it asks the token endpoint for a token and sends no request.
 - A request whose outcome is unknown (`needs_resolution`) is not sent again by a promote. `send_again`
   makes a new wire key and asks for the duplicate-risk confirmation.
 - Revoking a client secret at the vendor may not revoke tokens that vendor already issued; they
@@ -280,8 +345,9 @@ cannot be resolved) stops the re-wrap with an error, as it does for the current 
 the staged credential is discarded or staged again (neither opens it). To find the staged credential
 that stops a re-wrap, read the connections for `has_next_credential`, or take the column and the
 connection id (as hex) from the `secret.decrypt_failure` audit row for `outbound_connection_store`.
-The `secret.decrypt_failure` row also comes from a stage (the current credential) and from a promote (the
-staged one); its `column` says which.
+The `secret.decrypt_failure` row also comes from a stage (the current credential), from a promote and from a
+test (the staged one); its `column` says which. A test only opens a credential, so it is not refused while a
+KEK rotation or re-wrap runs.
 
 A server process loads its key versions when it starts and does not learn of a rotation made through
 another. After a rotation, first make sure that the keys directory of every other server that shares the
@@ -290,7 +356,7 @@ servers, before you create a connection, replace a credential, stage or promote.
 Until then: (a) a promote made on a server that knows the new version seals the current credential under
 it, and a server that has not seen the rotation cannot open it, so its sends are held; (b) a create, or a
 replace with a credential, made on a server that has not seen the rotation seals under the old version after
-the re-wrap finished, which keeps that version in use, while a stage or promote there is normally refused; (c) a stage made on one server and a promote made on the other
+the re-wrap finished, which keeps that version in use, while a stage or promote there is normally refused; (c) a stage made on one server and a promote or a test made on the other
 can answer `next_unusable` for a healthy staged credential, and a stage can answer `current_unusable`, and
 staging again does not help until both servers agree. This is the known gap tracked in #10580; this
 document makes no claim that it is closed.
@@ -304,8 +370,9 @@ the number tells. Staging again changes no send, but it replaces whatever is sta
 administrator's credential included. A promote that was applied and is sent again answers
 `409` `changed`.
 
-Design limits: a staged credential is not tried against the vendor before the switch, and there
-is no automatic promotion, expiry or fallback between the two credentials. The sealed staged
+Design limits: a staged credential is tried against the vendor only when an administrator tests it, a
+promote needs no pass and does not look at one, and a pass shows less than a working send does (see Test
+above). There is no automatic promotion, expiry or fallback between the two credentials. The sealed staged
 credential has the same backup and key-retention exposure as the current one (see
 [Credentials](#credentials)). A discarded staged credential, and one dropped by a replace, leave their
 sealed value in dead row versions, the write-ahead log and backups in the same way. After a restore, check
@@ -332,7 +399,7 @@ settings are:
 | token port | 1 to 65535 (default 443) |
 | token path | a canonical path that starts with `/`, with no query, at most 1024 bytes; independent of the path prefix |
 | client authentication | `basic` (the client id and secret in an `Authorization: Basic` header) or `form` (both in the request body) |
-| scope | empty, or space-separated scope tokens: visible ASCII, no `"` or `\`, at most 256 bytes. Sent as the `scope` form field when set |
+| scope | empty, or space-separated scope tokens: visible ASCII, no `"` or `\`, at most 256 bytes. Sent as the `scope` form field when set. Stored and returned in the clear: never put a secret in it |
 | extra fields | at most 8 name and value pairs, sent as extra form fields. Constants only (see below) |
 
 The token endpoint is always `https`. Its host is judged like the connection's host when the
@@ -350,16 +417,20 @@ A name is 1 to 64 bytes of `A-Z a-z 0-9 . _ -`, with no repeat (two names that d
 ASCII and spaces. These names are refused: `grant_type`, `client_id`, `client_secret`, `scope`,
 `refresh_token`, `code`, `username`, `password`, `assertion`, `client_assertion`,
 `client_assertion_type` and `redirect_uri`, and any name that contains `secret`, `password`,
-`token`, `authorization`, `bearer`, `api_key` or `apikey` in any letter case. A value of 8 bytes or
-more that equals or contains the client secret is refused when the request carries the credential
-(a replace that keeps the stored credential does not read it, so it makes no such check). Settings sent with another
+`token`, `authorization`, `bearer`, `api_key` or `apikey` in any letter case. A scope, a token path
+or an extra field value that equals or contains the client secret is refused (`bad_oauth`) when the
+request carries the credential and the secret is 8 bytes or longer (a replace that keeps the stored credential does not read it, so it makes no such check). The client id is not
+compared, so a token path that holds a tenant or client id is accepted. A staged
+credential whose secret is held in the stored scope, token path or an extra field value is refused by a promote and by
+a test as `next_unusable`. Settings sent with another
 authentication scheme, or missing with this one, are refused.
 
 **The token request** is `POST` to `https://<token host>:<token port><token path>` with
 `Content-Type: application/x-www-form-urlencoded` and `Accept: application/json`. The body is
 `grant_type=client_credentials`, then `scope` when set, then, for `form`, `client_id` and
 `client_secret`, then the extra fields in stored order. The access token is never put in a query
-string. A token call has a deadline of 10 seconds.
+string. A token call has a deadline of 10 seconds. The test of a staged credential makes this request
+([Credential rotation](#credential-rotation)).
 
 **The token answer** is accepted only when it is HTTP 200 with a body of at most 16 KiB that is
 strict JSON (no duplicate key) with an object at the top level, holding:
@@ -386,7 +457,9 @@ the connection is changed, when the row no longer matches what the cache saw (a 
 edit; the next send then opens the credential again and its destination check applies). When the
 connection is deleted, its token is dropped when the sender next meets a request for the removed
 connection, or when the cache bound evicts it; every drop wipes the token, and the process wipes
-every cached token when it stops.
+every cached token when it stops. Every string value of the parsed answer is zeroed
+as well, on success and on every refusal (a duplicate key and trailing bytes included); object keys and the working
+buffers of the JSON library are not.
 
 **What a failed token call does.** The request is held, nothing is sent to the destination, and no
 `attempt` row is written. The wait depends on the answer ([outbound sender](outbound-sender.md#a-token-call-that-fails)):

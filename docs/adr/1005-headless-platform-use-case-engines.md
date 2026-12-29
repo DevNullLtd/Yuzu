@@ -3002,9 +3002,11 @@ The binding rules above are prospective. Pre-existing surfaces that do not compl
      engine work on 2026-12-18, recorded on #6700.
 
    - **Outbound connection credential rotation, REST only (#9381).** `POST
-     /api/v1/outbound/connections/{id}/credential/stage`, `.../credential/promote` and
-     `.../credential/discard` have no MCP twin: MCP never stages, promotes or discards a credential
-     and never handles one, as for the five connection writes above. Ledgered as three v1-keyed
+     /api/v1/outbound/connections/{id}/credential/stage`, `.../credential/promote`,
+     `.../credential/discard` and `.../credential/test` have no MCP twin: MCP never stages, promotes,
+     discards or tests a credential and never handles one, as for the five connection writes above. The
+     test asks the connection's token endpoint for one token with the staged OAuth credential and
+     reports one of four fixed results. Ledgered as four v1-keyed
      `exception:#9381 revisit:2027-03-31` rows in `scripts/ci/api-parity/other.json`. Tracked as
      #9381, to be revisited by 2027-03-31. Approved by the owner of the outbound REST engine work.
 

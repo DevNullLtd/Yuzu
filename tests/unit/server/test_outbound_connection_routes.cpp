@@ -10,6 +10,9 @@
 #include "test_api_token_pg_helper.hpp" // ApiTokenStorePg
 #include "outbound_connection_pg_support.hpp"
 #include "outbound_credential_injection.hpp" // detail::append_base64 (leak scan)
+#include "outbound_credential_trial.hpp"
+#include "fake_vendor/fake_vendor.hpp"
+#include "outbound_transport.hpp"
 #include "test_route_sink.hpp"
 
 #include <catch2/catch_test_macros.hpp>
@@ -22,6 +25,9 @@
 #include <atomic>
 #include <cctype>
 #include <chrono>
+#include <condition_variable>
+#include <csignal>
+#include <functional>
 #include <expected>
 #include <shared_mutex>
 #include <map>
@@ -31,6 +37,7 @@
 #include <set>
 #include <span>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -52,8 +59,122 @@ struct AuditRow {
     }
 };
 
+namespace fv = yuzu::test::fake_vendor;
+
+/// A write to a connection the vendor has closed must not kill the test process (the transport's
+/// precondition).
+const bool kSigpipeIgnored = [] {
+    std::signal(SIGPIPE, SIG_IGN);
+    return true;
+}();
+
+/// The transport config of the credential test: short plain-http calls to the loopback listener.
+TransportConfig trial_transport_config() {
+    TransportConfig c;
+    c.connect_timeout = std::chrono::seconds(1);
+    c.read_timeout = std::chrono::seconds(5);
+    c.write_timeout = std::chrono::seconds(5);
+    c.d_drain = std::chrono::milliseconds(250);
+    c.tcp_nodelay = true;
+    c.ca_cert_path = fv::shared_test_pki().ca_path;
+    return c;
+}
+
+/// Every name resolves to the loopback listener.
+net::LookupFn loopback_lookup() {
+    return [](const std::string&) {
+        return net::ResolveResult{net::ResolveStatus::kOk, {"127.0.0.1"}};
+    };
+}
+
+/// A transport the test scripts for the credential test: it counts and records its calls, answers
+/// with `handler`, and can hold every call until `release()`.
+class ScriptedTransport final : public OutboundTransport {
+public:
+    std::function<SendResult(const PreparedRequest&)> handler;
+    std::atomic<int> calls{0};
+    std::atomic<bool> hold{false};
+    std::atomic<bool> timed_out{false}; ///< a held call gave up waiting for release()
+
+    SendResult send(const PreparedRequest& request, Deadline) override {
+        {
+            const std::lock_guard lock{mu_};
+            bodies_.push_back(request.body);
+            ++entered_;
+        }
+        ++calls;
+        cv_.notify_all();
+        if (hold) {
+            std::unique_lock lock{mu_};
+            if (!cv_.wait_for(lock, std::chrono::seconds(10), [&] { return open_; }))
+                timed_out = true;
+        }
+        return handler(request);
+    }
+    /// True once `n` calls have arrived.
+    [[nodiscard]] bool wait_entered(int n) {
+        std::unique_lock lock{mu_};
+        return cv_.wait_for(lock, std::chrono::seconds(10), [&] { return entered_ >= n; });
+    }
+    void release() {
+        {
+            const std::lock_guard lock{mu_};
+            open_ = true;
+        }
+        cv_.notify_all();
+    }
+    [[nodiscard]] std::vector<std::string> bodies() {
+        const std::lock_guard lock{mu_};
+        return bodies_;
+    }
+
+private:
+    std::mutex mu_;
+    std::condition_variable cv_;
+    int entered_ = 0;
+    bool open_ = false;
+    std::vector<std::string> bodies_;
+};
+
+/// Opens the hold of a ScriptedTransport when it goes out of scope, so a test that stops early
+/// never leaves a thread waiting.
+struct ReleaseOnExit {
+    ScriptedTransport& transport;
+    ~ReleaseOnExit() { transport.release(); }
+};
+
+SendResult scripted_answer(int status, std::string body = {}) {
+    SendResult r;
+    r.core.outcome = SendOutcome::Definite;
+    r.core.reason = OutcomeReason::Complete;
+    r.core.status = status;
+    r.core.response_body = std::move(body);
+    return r;
+}
+
+std::string token_body(std::string_view token) {
+    return R"({"access_token":")" + std::string{token} +
+           R"(","token_type":"Bearer","expires_in":1799})";
+}
+
 struct Harness {
     yuzu::test::AdminStoreFixture pg;
+
+    // The credential test. By default a trial over the real transport (no vendor listening), which
+    // the gate cases never reach; a test that sends calls use_scripted() or use_vendor() first.
+    bool wire_trial{true};
+    std::unique_ptr<OutboundTransport> next_transport;
+    ScriptedTransport* scripted{nullptr};
+    std::optional<fv::ListenerOptions> vendor_options;
+    std::unique_ptr<fv::Listener> vendor;
+    std::unique_ptr<CredentialTrial> trial;
+    std::atomic<std::int64_t> trial_ms{0}; ///< the trial's clock
+    std::atomic<bool> trial_stopping{false};
+    std::optional<std::chrono::milliseconds> trial_deadline;
+    std::mutex mu; ///< guards audit, perm_calls and step_up_labels: a test may call from threads
+    /// Runs once, inside the trial's open of the staged credential (after the attempted row). It
+    /// may change the store; an error it returns is the answer of the open.
+    std::function<std::optional<ConnectionError>()> before_open;
 
     // Session and gates.
     std::string mcp_tier;
@@ -86,8 +207,57 @@ struct Harness {
     OutboundConnectionRoutes routes;
     TestRouteSink sink; // after the route owner
 
+    ScriptedTransport& use_scripted() {
+        auto transport = std::make_unique<ScriptedTransport>();
+        transport->handler = [](const PreparedRequest&) {
+            return scripted_answer(200, token_body("scripted-token-1"));
+        };
+        scripted = transport.get();
+        next_transport = std::move(transport);
+        return *scripted;
+    }
+    void use_vendor(fv::ListenerOptions options) { vendor_options = std::move(options); }
+    /// The port of the token endpoint a connection of this harness names.
+    [[nodiscard]] int token_port() const { return vendor ? vendor->port() : 443; }
+
     void start() {
         OutboundConnectionRoutes::Deps deps;
+        if (wire_trial) {
+            std::unique_ptr<OutboundTransport> transport = std::move(next_transport);
+            if (!transport)
+                transport = std::make_unique<HttplibOutboundTransport>(
+                    trial_transport_config(), loopback_lookup(),
+                    std::make_shared<net::ResolverPool>());
+            if (vendor_options) {
+                vendor = std::make_unique<fv::Listener>(std::move(*vendor_options));
+                REQUIRE(vendor->ok());
+            }
+            CredentialTrial::Config config;
+            config.open =
+                [this](std::int64_t id, std::int64_t revision,
+                       std::int64_t next_revision) -> std::expected<OpenedNext, ConnectionError> {
+                if (before_open) {
+                    const auto hook = std::move(before_open);
+                    before_open = nullptr;
+                    if (const auto error = hook())
+                        return std::unexpected(*error);
+                }
+                return pg.store->open_next(id, revision, next_revision);
+            };
+            config.transport = std::move(transport);
+            config.stopping = [this] {
+                return trial_stopping.load();
+            };
+            config.now = [this] {
+                return CredentialTrial::Clock::time_point{} +
+                       std::chrono::milliseconds{trial_ms.load()};
+            };
+            config.url_scheme = "http";
+            config.policy = DestinationPolicy::legacy_delivery();
+            config.deadline = trial_deadline;
+            trial = std::make_unique<CredentialTrial>(std::move(config));
+            deps.trial = trial.get();
+        }
         if (wire_auth) {
             deps.auth_fn = [this](const httplib::Request&,
                                   httplib::Response& res) -> std::optional<auth::Session> {
@@ -99,7 +269,10 @@ struct Harness {
             };
             deps.perm_fn = [this](const httplib::Request&, httplib::Response& res,
                                   const std::string& type, const std::string& op) {
-                perm_calls.push_back(type + ":" + op);
+                {
+                    const std::lock_guard lock{mu};
+                    perm_calls.push_back(type + ":" + op);
+                }
                 if (denied_op && *denied_op == op) {
                     res.status = 403;
                     res.set_content(R"({"error":{"code":403,"message":"no"}})", "application/json");
@@ -111,6 +284,7 @@ struct Harness {
         deps.audit_fn = [this](const httplib::Request&, const std::string& action,
                                const std::string& result, const std::string& type,
                                const std::string& id, const std::string& detail) {
+            const std::lock_guard lock{mu};
             if (audit_fails.count(result))
                 return false;
             audit.push_back({action, result, type, id, detail});
@@ -121,7 +295,10 @@ struct Harness {
             {}};
         deps.step_up_fn = [this](const httplib::Request&, httplib::Response& res,
                                  const auth::Session&, const std::string& label) {
-            step_up_labels.push_back(label);
+            {
+                const std::lock_guard lock{mu};
+                step_up_labels.push_back(label);
+            }
             if (!step_up_ok) {
                 res.status = 401;
                 return false;
@@ -320,6 +497,8 @@ constexpr Mutation kMutations[] = {
      "POST /api/v1/outbound/connections/{id}/credential/promote"},
     {"POST", "/credential/discard", "Write", "outbound.connection.credential.discard",
      "POST /api/v1/outbound/connections/{id}/credential/discard"},
+    {"POST", "/credential/test", "Write", "outbound.connection.credential.test",
+     "POST /api/v1/outbound/connections/{id}/credential/test"},
 };
 
 /// The path and body of mutation `m` against the existing connection `id`.
@@ -332,7 +511,7 @@ std::pair<std::string, std::string> request_for(Harness& h, const Mutation& m, s
         body = replace_body(h.stored(id)).dump();
     else if (suffix == "/credential/stage")
         body = stage_body(h.stored(id), "next-tok-123456").dump();
-    else if (suffix == "/credential/promote")
+    else if (suffix == "/credential/promote" || suffix == "/credential/test")
         body = promote_body(h.stored(id)).dump();
     else if (suffix == "/credential/discard")
         body = discard_body(h.stored(id)).dump();
@@ -697,6 +876,10 @@ TEST_CASE("outbound connection routes[pg]: no attempted row, no change",
     h.audit_fails = {"attempted"};
     for (const auto& m : kMutations) {
         INFO(m.label);
+        // The test reaches its attempted row only for an oauth connection with a staged value: it
+        // has its own case.
+        if (m.suffix != nullptr && std::string_view{m.suffix} == "/credential/test")
+            continue;
         const auto [path, body] = request_for(h, m, id);
         const auto res = h.call(m.method, path, body);
         CHECK(res->status == 503);
@@ -2455,4 +2638,766 @@ TEST_CASE("outbound connection routes[pg]: T-LEAK no client id or secret in a re
         CHECK(audit.find(needle) == std::string::npos);
         CHECK(logs.text().find(needle) == std::string::npos);
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// POST /api/v1/outbound/connections/{id}/credential/test
+// ---------------------------------------------------------------------------------------------
+
+namespace {
+
+constexpr const char* kTestOp = "outbound.connection.credential.test";
+constexpr const char* kLiveUser = "live-client-id";
+constexpr const char* kLiveSecret = "Live-Secret_Value9";
+constexpr const char* kStagedUser = "trial-client-id";
+constexpr const char* kStagedSecret = "Staged-Secret_Value9";
+
+/// The create body of an oauth connection whose token endpoint is on `port`.
+json trial_create_body(std::string slug, int port, const std::string& client_auth = "basic") {
+    auto body = oauth_create_body(std::move(slug));
+    body["oauth"]["token_port"] = port;
+    body["oauth"]["client_auth"] = client_auth;
+    body["credential"] = {{"user", kLiveUser}, {"secret", kLiveSecret}};
+    return body;
+}
+
+/// An oauth connection of the harness's token endpoint, with a credential staged unless `stage` is
+/// false. Its numbers are then revision 1 and next_revision 1 (0 when nothing is staged).
+std::int64_t trial_connection(Harness& h, const std::string& slug, bool stage = true,
+                              const std::string& client_auth = "basic") {
+    const auto id = h.create(trial_create_body(slug, h.token_port(), client_auth));
+    if (stage) {
+        const auto staged = h.call("POST", credential_path_of(id, "stage"),
+                                   stage_body(h.stored(id), kStagedSecret, kStagedUser).dump());
+        REQUIRE(staged->status == 200);
+    }
+    return id;
+}
+
+std::unique_ptr<httplib::Response> run_test(Harness& h, std::int64_t id) {
+    return h.call("POST", credential_path_of(id, "test"), promote_body(h.stored(id)).dump());
+}
+
+json data_of(const httplib::Response& res) {
+    return json::parse(res.body).at("data");
+}
+
+/// `error.retry_after_ms` of an A4 error reply, or -1 when it is null or absent.
+std::int64_t retry_after_ms_of(const httplib::Response& res) {
+    const auto error = json::parse(res.body).at("error");
+    if (!error.contains("retry_after_ms") || !error.at("retry_after_ms").is_number_integer())
+        return -1;
+    return error.at("retry_after_ms").get<std::int64_t>();
+}
+
+/// The staged credential and both numbers are as they were: a test changes nothing stored.
+void check_stored_as(Harness& h, std::int64_t id, const Connection& before) {
+    const auto now = h.stored(id);
+    CHECK(now.revision == before.revision);
+    CHECK(now.next_revision == before.next_revision);
+    CHECK(now.next_staged_at == before.next_staged_at);
+    CHECK(now.paused == before.paused);
+    CHECK(current_secret(h, id) == kLiveSecret);
+}
+
+fv::Script status_script(int status, std::string body = {}) {
+    fv::Response r;
+    r.status = status;
+    r.body = std::move(body);
+    return fv::Script::respond(std::move(r));
+}
+
+} // namespace
+
+TEST_CASE("outbound connection routes[pg]: a credential test answers 200 with one result and one "
+          "status class, whatever the token endpoint said",
+          "[pg][outbound_connection_routes][outbound_trial]") {
+    struct Case {
+        fv::Script script;
+        const char* result;
+        const char* status_class;
+    };
+    std::vector<Case> cases;
+    cases.push_back({fv::Script::token_response("vendor-token-1", 1799), "ok", "2xx"});
+    cases.push_back({status_script(401), "refused", "4xx"});
+    cases.push_back({status_script(400), "refused", "4xx"});
+    cases.push_back({status_script(429), "unavailable", "4xx"});
+    cases.push_back({status_script(408), "unavailable", "4xx"});
+    cases.push_back({status_script(503), "unavailable", "5xx"});
+    cases.push_back(
+        {fv::Script::redirect(302, "https://elsewhere.example.com/x"), "invalid_response", "3xx"});
+    cases.push_back({status_script(200, "this is not a token"), "invalid_response", "2xx"});
+    cases.push_back({fv::Script::reset_after(fv::Read::Request), "unavailable", "none"});
+
+    Harness h;
+    std::int64_t first_id = 0;
+    fv::ListenerOptions options;
+    for (const auto& c : cases)
+        options.scripts.push_back(c.script);
+    h.use_vendor(std::move(options));
+    h.start();
+
+    for (std::size_t i = 0; i < cases.size(); ++i) {
+        const auto& c = cases[i];
+        INFO("case " << i << " " << c.result << " " << c.status_class);
+        const auto id = trial_connection(h, "trial_" + std::to_string(i));
+        // A paused connection is tested as well, and stays paused.
+        if (i == 0) {
+            first_id = id;
+            REQUIRE(h.call("POST", path_of(id, "/pause"))->status == 200);
+        }
+        const auto before = h.stored(id);
+        h.audit.clear();
+
+        const auto res = run_test(h, id);
+        INFO(res->body);
+        REQUIRE(res->status == 200);
+        CHECK(res->get_header_value("Cache-Control") == "no-store, private");
+        CHECK_FALSE(res->get_header_value("Sec-Audit-Failed") == "true");
+        // Exactly these five fields: no vendor text, no exact status, no token, nothing more.
+        CHECK(data_of(*res) == json{{"id", id},
+                                    {"revision", before.revision},
+                                    {"next_revision", before.next_revision},
+                                    {"result", c.result},
+                                    {"status_class", c.status_class}});
+        // One call, and nothing stored moved.
+        CHECK(h.vendor->accepted() == i + 1);
+        check_stored_as(h, id, before);
+
+        const bool passed = std::string_view{c.result} == "ok";
+        CHECK(h.results(kTestOp) ==
+              std::vector<std::string>{"attempted", passed ? "success" : "failure"});
+        REQUIRE(h.audit.size() == 2);
+        CHECK(h.audit[0].target_type == "OutboundConnection");
+        CHECK(h.audit[0].target_id == std::to_string(id));
+        CHECK(h.audit[0].detail.find("slug=trial_" + std::to_string(i)) != std::string::npos);
+        CHECK(h.audit[0].detail.find("revision=1 next_revision=1") != std::string::npos);
+        CHECK(h.audit[0].detail.find("test_result") == std::string::npos);
+        CHECK(h.audit[1].detail.starts_with(h.audit[0].detail));
+        CHECK(h.audit[1].detail.ends_with(std::string{" test_result="} + c.result +
+                                          " status_class=" + c.status_class));
+    }
+    CHECK(h.stored(first_id).paused);
+
+    // The staged credential, never the current one, went to the token endpoint.
+    REQUIRE(h.vendor->wait_for_finished(1, std::chrono::seconds(5)));
+    const auto first = h.vendor->connection(1);
+    REQUIRE(first.has_value());
+    CHECK(first->request_head.find(base64_of(std::string{kStagedUser} + ":" + kStagedSecret)) !=
+          std::string::npos);
+    CHECK(first->request_head.find(base64_of(std::string{kLiveUser} + ":" + kLiveSecret)) ==
+          std::string::npos);
+    CHECK(first->request_body.starts_with("grant_type=client_credentials"));
+}
+
+TEST_CASE("outbound connection routes[pg]: a credential test refused before the call sends "
+          "nothing and says why",
+          "[pg][outbound_connection_routes][outbound_trial]") {
+    Harness h;
+    auto& transport = h.use_scripted();
+    h.start();
+    const auto reply_is = [&](const httplib::Response& res, int status, std::string_view reason) {
+        INFO(res.body);
+        CHECK(res.status == status);
+        CHECK(reason_of(res) == reason);
+        CHECK(h.results(kTestOp) == std::vector<std::string>{"denied"});
+        REQUIRE(h.audit.size() == 1);
+        CHECK(h.audit[0].detail.find("reason=" + std::string{reason}) != std::string::npos);
+        CHECK(transport.calls == 0);
+        h.audit.clear();
+    };
+
+    SECTION("a body that is not exactly the two numbers") {
+        const auto id = trial_connection(h, "bad_body");
+        h.audit.clear();
+        for (const std::string& body :
+             {std::string{}, std::string{"not json"}, std::string{R"({"revision":1})"},
+              std::string{R"({"next_revision":1})"},
+              std::string{
+                  R"({"revision":1,"next_revision":1,"credential":{"secret":"zzz-marker"}})"},
+              std::string{R"({"revision":0,"next_revision":1})"},
+              std::string{R"({"revision":1,"next_revision":-1})"},
+              std::string{R"({"revision":"1","next_revision":1})"}}) {
+            INFO(body);
+            const auto res = h.call("POST", credential_path_of(id, "test"), body);
+            CHECK(res->body.find("zzz-marker") == std::string::npos);
+            reply_is(*res, 400, "bad_body");
+        }
+        // Over the cap: refused before it is read, with no row.
+        const auto huge = h.call("POST", credential_path_of(id, "test"),
+                                 std::string(kConnectionBodyMaxBytes + 1, 'a'));
+        CHECK(huge->status == 413);
+        CHECK(reason_of(*huge) == "body_too_large");
+        CHECK(h.audit.empty());
+    }
+
+    SECTION("an unknown or oversized id") {
+        for (const std::string bad : {"999999", "99999999999999999999999999"}) {
+            INFO(bad);
+            const auto res = h.call("POST", std::string{kBase} + "/" + bad + "/credential/test",
+                                    R"({"revision":1,"next_revision":0})");
+            reply_is(*res, 404, "not_found");
+        }
+    }
+
+    SECTION("a scheme with no token endpoint, each of the other four") {
+        for (const std::string scheme : {"none", "basic", "bearer_static", "api_key_header"}) {
+            INFO(scheme);
+            auto body = create_body("scheme_" + scheme);
+            body["auth_scheme"] = scheme;
+            if (scheme == "none")
+                body.erase("credential");
+            if (scheme == "basic")
+                body["credential"] = {{"user", "svc-user"}, {"secret", "svc-secret-1"}};
+            if (scheme == "api_key_header")
+                body["api_key_header"] = "X-Service-Key";
+            const auto id = h.create(body);
+            h.audit.clear();
+            const auto res = run_test(h, id);
+            reply_is(*res, 409, "test_not_supported");
+            // The scheme is judged before the numbers: with stale numbers the answer is the same.
+            const auto stale = h.call("POST", credential_path_of(id, "test"),
+                                      R"({"revision":9,"next_revision":9})");
+            reply_is(*stale, 409, "test_not_supported");
+        }
+    }
+
+    SECTION("stale numbers, then nothing staged") {
+        const auto id = trial_connection(h, "numbers", /*stage=*/false);
+        h.audit.clear();
+        // Nothing is staged: the numbers are judged first, so a stale one is `changed`.
+        const auto stale_revision =
+            h.call("POST", credential_path_of(id, "test"), R"({"revision":2,"next_revision":0})");
+        reply_is(*stale_revision, 409, "changed");
+        const auto stale_next =
+            h.call("POST", credential_path_of(id, "test"), R"({"revision":1,"next_revision":3})");
+        reply_is(*stale_next, 409, "changed");
+        const auto missing = run_test(h, id);
+        reply_is(*missing, 409, "next_missing");
+        CHECK(h.stored(id).next_revision == 0);
+
+        // Staged, then stale: still `changed`, and the right numbers are accepted.
+        REQUIRE(h.call("POST", credential_path_of(id, "stage"),
+                       stage_body(h.stored(id), kStagedSecret, kStagedUser).dump())
+                    ->status == 200);
+        h.audit.clear();
+        const auto old_numbers =
+            h.call("POST", credential_path_of(id, "test"), R"({"revision":1,"next_revision":0})");
+        reply_is(*old_numbers, 409, "changed");
+        CHECK(run_test(h, id)->status == 200);
+        CHECK(transport.calls == 1);
+    }
+
+    SECTION("a staged value that does not open, and the minute is not used up") {
+        const auto id = trial_connection(h, "unusable");
+        pg::PgConn conn{PQconnectdb(h.pg.db->dsn().c_str())};
+        REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
+        pg::PgResult flipped{
+            PQexec(conn.get(), "UPDATE outbound_connection_store.connection SET next_credential = "
+                               "set_byte(next_credential, length(next_credential) - 1, "
+                               "get_byte(next_credential, length(next_credential) - 1) # 255)")};
+        REQUIRE(flipped.ok());
+        h.audit.clear();
+        const auto res = run_test(h, id);
+        INFO(res->body);
+        CHECK(res->status == 409);
+        CHECK(reason_of(*res) == "next_unusable");
+        CHECK(message_of(*res) == "the staged credential cannot be used; stage it again");
+        CHECK(h.results(kTestOp) == std::vector<std::string>{"attempted", "failure"});
+        CHECK(transport.calls == 0);
+        // No call was made, so the same connection is tested again at once once it is staged anew.
+        REQUIRE(h.call("POST", credential_path_of(id, "discard"), discard_body(h.stored(id)).dump())
+                    ->status == 200);
+        REQUIRE(h.call("POST", credential_path_of(id, "stage"),
+                       stage_body(h.stored(id), kStagedSecret, kStagedUser).dump())
+                    ->status == 200);
+        CHECK(run_test(h, id)->status == 200);
+        CHECK(transport.calls == 1);
+    }
+}
+
+TEST_CASE("outbound connection routes[pg]: a credential test is limited per connection and in the "
+          "server, with the denial's own retry time",
+          "[pg][outbound_connection_routes][outbound_trial]") {
+    Harness h;
+    auto& transport = h.use_scripted();
+    h.start();
+    const auto retry_header = [](const httplib::Response& res) {
+        return res.get_header_value("Retry-After");
+    };
+
+    SECTION("one call per connection per minute, counted from the start of the call") {
+        const auto id = trial_connection(h, "limited");
+        REQUIRE(run_test(h, id)->status == 200);
+        CHECK(transport.calls == 1);
+        h.audit.clear();
+
+        const auto soon = run_test(h, id);
+        INFO(soon->body);
+        CHECK(soon->status == 429);
+        CHECK(reason_of(*soon) == "test_too_soon");
+        CHECK(retry_header(*soon) == "60");
+        CHECK(retry_after_ms_of(*soon) == 60000);
+        CHECK(h.results(kTestOp) == std::vector<std::string>{"denied"});
+        CHECK(transport.calls == 1);
+
+        h.trial_ms = 30000;
+        const auto half = run_test(h, id);
+        CHECK(half->status == 429);
+        CHECK(retry_header(*half) == "30");
+        CHECK(retry_after_ms_of(*half) == 30000);
+
+        // One millisecond short of the minute: the time left is rounded up to a whole second in the
+        // header and exact in the body.
+        h.trial_ms = 59999;
+        const auto edge = run_test(h, id);
+        CHECK(edge->status == 429);
+        CHECK(retry_header(*edge) == "1");
+        CHECK(retry_after_ms_of(*edge) == 1);
+        CHECK(transport.calls == 1);
+
+        h.trial_ms = 60000;
+        CHECK(run_test(h, id)->status == 200);
+        CHECK(transport.calls == 2);
+        // The new minute counts from this call, not from the first.
+        h.trial_ms = 60001;
+        const auto again = run_test(h, id);
+        CHECK(again->status == 429);
+        CHECK(retry_after_ms_of(*again) == 59999);
+        CHECK(retry_header(*again) == "60");
+
+        // Another connection has its own minute.
+        const auto other = trial_connection(h, "limited_two");
+        CHECK(run_test(h, other)->status == 200);
+    }
+
+    SECTION("two at once in the server, a third refused, a running one refused for the same "
+            "connection") {
+        transport.hold = true;
+        const auto a = trial_connection(h, "busy_a");
+        const auto b = trial_connection(h, "busy_b");
+        const auto c = trial_connection(h, "busy_c");
+        std::unique_ptr<httplib::Response> reply_a;
+        std::unique_ptr<httplib::Response> reply_b;
+        {
+            const auto body_a = promote_body(h.stored(a)).dump();
+            const auto body_b = promote_body(h.stored(b)).dump();
+            std::jthread thread_a{[&] {
+                reply_a = h.sink.dispatch("POST", credential_path_of(a, "test"), body_a);
+            }};
+            std::jthread thread_b{[&] {
+                reply_b = h.sink.dispatch("POST", credential_path_of(b, "test"), body_b);
+            }};
+            // Declared after the threads, so it opens the hold before they are joined.
+            const ReleaseOnExit release{transport};
+            REQUIRE(transport.wait_entered(2));
+            h.audit.clear();
+
+            const auto busy = run_test(h, c);
+            INFO(busy->body);
+            CHECK(busy->status == 503);
+            CHECK(reason_of(*busy) == "test_busy");
+            CHECK(retry_header(*busy) == "10");
+            CHECK(retry_after_ms_of(*busy) == 10000);
+            // The server's own limit is not a fault of the caller.
+            CHECK(h.results(kTestOp) == std::vector<std::string>{"failure"});
+
+            h.audit.clear();
+            const auto running = run_test(h, a);
+            CHECK(running->status == 429);
+            CHECK(reason_of(*running) == "test_too_soon");
+            CHECK(retry_header(*running) == "10");
+            CHECK(retry_after_ms_of(*running) == 10000);
+            CHECK(h.results(kTestOp) == std::vector<std::string>{"denied"});
+            CHECK(transport.calls == 2);
+
+            transport.release();
+        }
+        REQUIRE(reply_a);
+        REQUIRE(reply_b);
+        CHECK(reply_a->status == 200);
+        CHECK(reply_b->status == 200);
+        CHECK_FALSE(transport.timed_out);
+        // The places are back, and the refused one never used its minute.
+        CHECK(run_test(h, c)->status == 200);
+        // The two that ran have used theirs.
+        CHECK(run_test(h, a)->status == 429);
+    }
+
+    SECTION("a test after the server began to stop is refused and sends nothing") {
+        const auto id = trial_connection(h, "stopping");
+        h.trial_stopping = true;
+        h.audit.clear();
+        const auto res = run_test(h, id);
+        CHECK(res->status == 503);
+        CHECK(reason_of(*res) == "store_unavailable");
+        CHECK(transport.calls == 0);
+    }
+}
+
+TEST_CASE("outbound connection routes[pg]: a credential test without its attempted row makes no "
+          "call and keeps the place",
+          "[pg][outbound_connection_routes][outbound_trial]") {
+    Harness h;
+    auto& transport = h.use_scripted();
+    h.start();
+    const auto id = trial_connection(h, "no_row");
+    const auto before = h.stored(id);
+    h.audit_fails = {"attempted"};
+    const auto res = run_test(h, id);
+    CHECK(res->status == 503);
+    CHECK(res->get_header_value("Sec-Audit-Failed") == "true");
+    CHECK(transport.calls == 0);
+    check_stored_as(h, id, before);
+    // The attempted row failed before the call: the minute is not used and the place is back.
+    h.audit_fails.clear();
+    CHECK(run_test(h, id)->status == 200);
+    CHECK(transport.calls == 1);
+}
+
+TEST_CASE("outbound connection routes[pg]: a lost outcome row of a credential test keeps the 200 "
+          "and says so",
+          "[pg][outbound_connection_routes][outbound_trial]") {
+    Harness h;
+    auto& transport = h.use_scripted();
+    h.start();
+    const auto lost = [](const httplib::Response& res, std::string_view result) {
+        INFO(res.body);
+        CHECK(res.status == 200);
+        CHECK(res.get_header_value("Sec-Audit-Failed") == "true");
+        CHECK(data_of(res).at("audit_persisted") == false);
+        CHECK(data_of(res).at("result") == result);
+    };
+    SECTION("a pass") {
+        const auto id = trial_connection(h, "lost_ok");
+        h.audit_fails = {"success"};
+        lost(*run_test(h, id), "ok");
+    }
+    SECTION("a test that did not pass") {
+        transport.handler = [](const PreparedRequest&) {
+            return scripted_answer(401);
+        };
+        const auto id = trial_connection(h, "lost_refused");
+        h.audit_fails = {"failure"};
+        lost(*run_test(h, id), "refused");
+    }
+}
+
+TEST_CASE("outbound connection routes[pg]: a credential test that throws gives a fixed 503 and a "
+          "failure row",
+          "[pg][outbound_connection_routes][outbound_trial]") {
+    Harness h;
+    auto& transport = h.use_scripted();
+    std::atomic<bool> fail{true};
+    transport.handler = [&fail](const PreparedRequest&) -> SendResult {
+        if (fail)
+            throw std::runtime_error("boom-marker");
+        return scripted_answer(200, token_body("scripted-token-2"));
+    };
+    LogCapture logs;
+    h.start();
+    const auto id = trial_connection(h, "throws");
+    h.audit.clear();
+    const auto res = run_test(h, id);
+    INFO(res->body);
+    CHECK(res->status == 503);
+    CHECK(reason_of(*res) == "test_failed");
+    CHECK(message_of(*res) == "the credential test could not be completed");
+    CHECK(res->body.find("boom-marker") == std::string::npos);
+    CHECK(h.results(kTestOp) == std::vector<std::string>{"attempted", "failure"});
+    CHECK(h.audit.back().detail.find("reason=test_failed") != std::string::npos);
+    CHECK(h.audit.back().detail.find("boom-marker") == std::string::npos);
+    CHECK(logs.text().find("boom-marker") == std::string::npos);
+    // The call was made, so the minute is used; the place is back, so another connection runs.
+    CHECK(run_test(h, id)->status == 429);
+    fail = false;
+    const auto other = trial_connection(h, "throws_two");
+    CHECK(run_test(h, other)->status == 200);
+}
+
+TEST_CASE("outbound connection routes[pg]: a trial that is not wired answers 503 before any gate",
+          "[pg][outbound_connection_routes][outbound_trial]") {
+    Harness h;
+    h.wire_trial = false;
+    h.start();
+    const auto id = h.create(create_body());
+    h.audit.clear();
+    h.perm_calls.clear();
+    h.step_up_labels.clear();
+    const auto res =
+        h.call("POST", credential_path_of(id, "test"), R"({"revision":1,"next_revision":0})");
+    CHECK(res->status == 503);
+    CHECK(h.audit.empty());
+    CHECK(h.perm_calls.empty());
+    CHECK(h.step_up_labels.empty());
+    // The other credential routes do not need it.
+    CHECK(h.call("POST", credential_path_of(id, "discard"), R"({"next_revision":0})")->status ==
+          409);
+}
+
+TEST_CASE("outbound connection routes[pg]: the store is asked before the body is read",
+          "[pg][outbound_connection_routes][outbound_trial]") {
+    Harness h;
+    h.wire_store = false;
+    h.start();
+    h.audit.clear();
+    // A bad body and a good one get the same 503, and neither writes a row.
+    CHECK(h.call("POST", credential_path_of(1, "test"), "{}")->status == 503);
+    CHECK(h.call("POST", credential_path_of(1, "test"), R"({"revision":1,"next_revision":0})")
+              ->status == 503);
+    CHECK(h.audit.empty());
+}
+
+TEST_CASE("outbound connection routes[pg]: an error of the trial after the attempted row answers "
+          "as a promote does and keeps the minute",
+          "[pg][outbound_connection_routes][outbound_trial]") {
+    Harness h;
+    auto& transport = h.use_scripted();
+    h.start();
+    const auto id = trial_connection(h, "late_error");
+    // Each case fails the open of the staged credential, once, after the attempted row.
+    const auto fails = [&](std::function<std::optional<ConnectionError>()> hook, int status,
+                           std::string_view reason, std::string_view audit_result) {
+        INFO(reason);
+        h.before_open = std::move(hook);
+        h.audit.clear();
+        const auto res = run_test(h, id);
+        INFO(res->body);
+        CHECK(res->status == status);
+        CHECK(reason_of(*res) == reason);
+        CHECK(h.results(kTestOp) ==
+              std::vector<std::string>{"attempted", std::string{audit_result}});
+        CHECK(h.audit.back().detail.find("reason=" + std::string{reason}) != std::string::npos);
+        CHECK(transport.calls == 0);
+        // No call was made, so the minute is not used: once a credential is staged, the same
+        // connection runs at once.
+        if (!h.stored(id).next_staged_at)
+            REQUIRE(h.call("POST", credential_path_of(id, "stage"),
+                           stage_body(h.stored(id), kStagedSecret, kStagedUser).dump())
+                        ->status == 200);
+        h.audit.clear();
+        const auto again = run_test(h, id);
+        CHECK(again->status == 200);
+    };
+
+    SECTION("another call staged again between the row and the open") {
+        fails(
+            [&]() -> std::optional<ConnectionError> {
+                REQUIRE(h.call("POST", credential_path_of(id, "stage"),
+                               stage_body(h.stored(id), "Newer-Secret_Value9", kStagedUser).dump())
+                            ->status == 200);
+                return std::nullopt;
+            },
+            409, "changed", "denied");
+        CHECK(transport.calls == 1);
+    }
+    SECTION("another call discarded it between the row and the open") {
+        fails(
+            [&]() -> std::optional<ConnectionError> {
+                REQUIRE(h.call("POST", credential_path_of(id, "discard"),
+                               discard_body(h.stored(id)).dump())
+                            ->status == 200);
+                return std::nullopt;
+            },
+            // The discard moved next_revision, and the open compares both numbers with the row
+            // before it asks whether anything is staged: the body's numbers are stale, so
+            // `changed`.
+            409, "changed", "denied");
+        CHECK(transport.calls == 1);
+    }
+    SECTION("the store failed") {
+        fails([]() -> std::optional<ConnectionError> { return ConnectionError::DbError; }, 503,
+              "db_error", "failure");
+        CHECK(transport.calls == 1);
+    }
+    SECTION("the store is unavailable") {
+        fails([]() -> std::optional<ConnectionError> { return ConnectionError::StoreUnavailable; },
+              503, "store_unavailable", "failure");
+        CHECK(transport.calls == 1);
+    }
+}
+
+TEST_CASE("outbound connection routes[pg]: a promote needs no test and follows a refused or "
+          "unavailable one",
+          "[pg][outbound_connection_routes][outbound_trial]") {
+    Harness h;
+    auto& transport = h.use_scripted();
+    h.start();
+    const auto promote_after = [&](int vendor_status, std::string_view slug,
+                                   std::string_view result) {
+        INFO(slug);
+        transport.handler = [vendor_status](const PreparedRequest&) {
+            return scripted_answer(vendor_status);
+        };
+        const auto id = trial_connection(h, std::string{slug});
+        const auto res = run_test(h, id);
+        REQUIRE(res->status == 200);
+        CHECK(data_of(*res).at("result") == result);
+        const auto promoted =
+            h.call("POST", credential_path_of(id, "promote"), promote_body(h.stored(id)).dump());
+        INFO(promoted->body);
+        CHECK(promoted->status == 200);
+        CHECK(current_secret(h, id) == kStagedSecret);
+    };
+    promote_after(401, "after_refused", "refused");
+    promote_after(503, "after_unavailable", "unavailable");
+
+    const auto id = trial_connection(h, "no_test");
+    CHECK(h.call("POST", credential_path_of(id, "promote"), promote_body(h.stored(id)).dump())
+              ->status == 200);
+    CHECK(current_secret(h, id) == kStagedSecret);
+}
+
+TEST_CASE("outbound connection routes[pg]: a stage, promote or discard during a credential test "
+          "waits for nothing and the reply keeps the tested numbers",
+          "[pg][outbound_connection_routes][outbound_trial]") {
+    Harness h;
+    auto& transport = h.use_scripted();
+    transport.hold = true;
+    h.start();
+    const auto id = trial_connection(h, "race");
+    const auto tested = h.stored(id);
+    std::unique_ptr<httplib::Response> reply;
+    const auto body = promote_body(tested).dump();
+    {
+        std::jthread runner{[&] {
+            reply = h.sink.dispatch("POST", credential_path_of(id, "test"), body);
+        }};
+        const ReleaseOnExit release{transport}; // opens the hold before the thread is joined
+        REQUIRE(transport.wait_entered(1));
+
+        SECTION("stage") {
+            const auto res =
+                h.call("POST", credential_path_of(id, "stage"),
+                       stage_body(h.stored(id), "Newer-Secret_Value9", kStagedUser).dump());
+            CHECK(res->status == 200);
+        }
+        SECTION("promote") {
+            const auto res = h.call("POST", credential_path_of(id, "promote"),
+                                    promote_body(h.stored(id)).dump());
+            CHECK(res->status == 200);
+        }
+        SECTION("discard") {
+            const auto res = h.call("POST", credential_path_of(id, "discard"),
+                                    discard_body(h.stored(id)).dump());
+            CHECK(res->status == 200);
+        }
+        // The competing call was answered while the test still held its call.
+        CHECK_FALSE(transport.timed_out);
+        transport.release();
+    }
+    REQUIRE(reply);
+    INFO(reply->body);
+    CHECK(reply->status == 200);
+    CHECK_FALSE(transport.timed_out);
+    // The result belongs to the numbers that were tested.
+    CHECK(data_of(*reply) == json{{"id", id},
+                                  {"revision", tested.revision},
+                                  {"next_revision", tested.next_revision},
+                                  {"result", "ok"},
+                                  {"status_class", "2xx"}});
+    // And a promote with those numbers is refused: the connection has moved on.
+    const auto late = h.call("POST", credential_path_of(id, "promote"), body);
+    CHECK(late->status == 409);
+    CHECK(reason_of(*late) == "changed");
+}
+
+TEST_CASE("outbound connection routes[pg]: T-LEAK no client id, secret or token in a credential "
+          "test reply, row or log",
+          "[pg][outbound_connection_routes][security][outbound_trial]") {
+    LogCapture logs;
+    Harness h;
+    const std::string token = "Leak-Token_Value-77";
+    const auto pair_text = [](std::string_view user, std::string_view secret) {
+        return std::string{user} + ":" + std::string{secret};
+    };
+    // The token endpoint echoes every form of every value it could have seen.
+    std::string echo;
+    for (const std::string& value : {std::string{kStagedUser}, std::string{kStagedSecret},
+                                     std::string{kLiveUser}, std::string{kLiveSecret}, token}) {
+        echo += " " + value + " " + base64_of(value) + " " + url_encoded_of(value) + " " +
+                hex_of(value);
+    }
+    echo += " " + base64_of(pair_text(kStagedUser, kStagedSecret)) + " " +
+            base64_of(pair_text(kLiveUser, kLiveSecret));
+    fv::ListenerOptions options;
+    options.scripts.push_back(fv::Script::token_response(token, 1799, R"("scope":"echo")"));
+    options.scripts.push_back(status_script(401, echo));
+    options.scripts.push_back(status_script(200, "not json " + echo));
+    options.scripts.push_back(status_script(503, echo));
+    h.use_vendor(std::move(options));
+    h.start();
+
+    std::string replies;
+    for (int i = 0; i < 4; ++i) {
+        const auto id = trial_connection(h, "leak_trial_" + std::to_string(i));
+        const auto res = run_test(h, id);
+        REQUIRE(res->status == 200);
+        replies += res->body + "\n";
+        for (const auto& [name, value] : res->headers)
+            replies += name + ": " + value + "\n";
+    }
+    std::string audit;
+    for (const auto& row : h.audit)
+        audit += row.line() + "\n";
+    REQUIRE(replies.find("leak_trial_0") == std::string::npos); // the slug is in no reply
+    REQUIRE(audit.find("leak_trial_0") != std::string::npos);   // the scan reads the rows
+    REQUIRE(audit.find(kTestOp) != std::string::npos);
+    REQUIRE(h.vendor->accepted() == 4);
+
+    std::vector<std::string> needles;
+    for (const std::string& value : {std::string{kStagedUser}, std::string{kStagedSecret},
+                                     std::string{kLiveUser}, std::string{kLiveSecret}, token}) {
+        needles.push_back(value);
+        needles.push_back(base64_of(value));
+        needles.push_back(url_encoded_of(value));
+        needles.push_back(hex_of(value));
+    }
+    needles.push_back(base64_of(pair_text(kStagedUser, kStagedSecret)));
+    needles.push_back(base64_of(pair_text(kLiveUser, kLiveSecret)));
+    for (const auto& needle : needles) {
+        INFO("needle " << needle);
+        CHECK(replies.find(needle) == std::string::npos);
+        CHECK(audit.find(needle) == std::string::npos);
+        CHECK(logs.text().find(needle) == std::string::npos);
+    }
+}
+
+TEST_CASE("outbound connection routes[pg]: a delete says the credential was removed, and a "
+          "connection with none says none",
+          "[pg][outbound_connection_routes]") {
+    Harness h;
+    h.start();
+    const auto word_of = [](const AuditRow& row) {
+        const auto at = row.detail.find(" credential=");
+        REQUIRE(at != std::string::npos);
+        const auto start = at + std::string_view{" credential="}.size();
+        return row.detail.substr(start, row.detail.find(' ', start) - start);
+    };
+    const auto id = h.create(create_body());
+    h.audit.clear();
+    REQUIRE(h.call("DELETE", path_of(id))->status == 200);
+    REQUIRE(h.results("outbound.connection.delete") ==
+            std::vector<std::string>{"attempted", "success"});
+    for (const auto& row : h.audit)
+        CHECK(word_of(row) == "removed");
+
+    auto none = create_body("plain");
+    none["auth_scheme"] = "none";
+    none.erase("credential");
+    const auto none_id = h.create(none);
+    h.audit.clear();
+    REQUIRE(h.call("DELETE", path_of(none_id))->status == 200);
+    REQUIRE(h.audit.size() == 2);
+    for (const auto& row : h.audit)
+        CHECK(word_of(row) == "none");
+
+    // The other writes keep their words: a pause and a resume leave the credential in place.
+    const auto kept_id = h.create(create_body("kept"));
+    h.audit.clear();
+    REQUIRE(h.call("POST", path_of(kept_id, "/pause"))->status == 200);
+    REQUIRE(h.call("POST", path_of(kept_id, "/resume"))->status == 200);
+    REQUIRE(h.audit.size() == 4);
+    for (const auto& row : h.audit)
+        CHECK(word_of(row) == "kept");
 }
