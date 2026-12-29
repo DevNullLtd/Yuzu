@@ -175,6 +175,8 @@ constexpr std::size_t kBaseReasonMax = kMaxFieldLen - kCiAgentCapReserve;
 
 // Reasons the agent authors beyond the typed ones (the contract is in the header).
 constexpr std::string_view kReasonMountPointsRedacted = "agent:mount_points_redacted";
+constexpr std::string_view kReasonEncryptionUnknown = "agent:encryption_unknown";
+constexpr std::string_view kReasonEncryptionUnderivable = "agent:encryption_summary_not_derivable";
 
 struct SectionStatus {
     std::string level;
@@ -357,6 +359,21 @@ std::string device_ci_canonical_blob_v2(const CiRecord& rec, const CiSectionInpu
         {&in.topology, "topology", "topology", in.disk_actions_loaded},
         {&in.fc_hba, "fc_hba", "fc_hba", in.san_inventory_loaded},
         {&in.iscsi, "iscsi", "iscsi", in.san_inventory_loaded},
+        {&in.os_display_version, "os_display_version", "os_display_version", true},
+        {&in.timezone, "timezone", "timezone", true},
+        {&in.last_boot, "last_boot", "last_boot", true},
+        {&in.install_date, "install_date", "install_date", true},
+        {&in.site, "site", "site", true},
+        {&in.encryption, "state", "encryption", in.bitlocker_loaded},
+        {&in.mgmt, "posture", "mgmt", in.mgmt_posture_loaded},
+        {&in.virt, "host", "virt", in.virtualization_loaded},
+    };
+    const CiEncryption encryption =
+        ci_encryption_summary(in.encryption.captured, in.encryption.partial);
+    // A new reason leads the reason slot, so the clamp never drops it.
+    const auto lead_reason = [](SectionStatus& st, std::string_view token) {
+        st.reason = clamp_field(std::string(token) + (st.reason.empty() ? "" : ";" + st.reason),
+                                kBaseReasonMax);
     };
 
     std::vector<SectionBuild> sections(kCiV2SectionCount);
@@ -370,17 +387,22 @@ std::string device_ci_canonical_blob_v2(const CiRecord& rec, const CiSectionInpu
             bool redacted = false;
             b.rows = project_rows(def, def.token, srcs[i].res->captured, redacted);
             if (redacted) {
-                // The token leads, so the reason clamp can never be the thing that drops it.
                 b.st.level = std::string(kLevelConstrained);
-                b.st.reason = clamp_field(std::string(kReasonMountPointsRedacted) +
-                                              (b.st.reason.empty() ? "" : ";" + b.st.reason),
-                                          kBaseReasonMax);
+                lead_reason(b.st, kReasonMountPointsRedacted);
             }
             b.total = b.rows.size();
             if (b.rows.size() > static_cast<std::size_t>(def.row_cap)) {
                 b.rows.resize(static_cast<std::size_t>(def.row_cap));
                 b.set_cap();
             }
+        }
+        // A read that answered but yields no summary says so on its own section.
+        if (std::string_view(def.token) == "encryption" && rows_allowed(b.st) &&
+            !encryption.reason.empty()) {
+            b.st.level =
+                std::string(encryption.reason == kReasonEncryptionUnderivable ? kLevelUnavailable
+                                                                              : kLevelConstrained);
+            lead_reason(b.st, encryption.reason);
         }
         b.render(def.token);
     }
@@ -549,7 +571,7 @@ CiVmFacts ci_vm_facts(std::string_view captured) {
 }
 
 CiEncryption ci_encryption_summary(std::string_view captured, bool partial_answer) {
-    const CiEncryption unknown{{}, "agent:encryption_unknown"};
+    const CiEncryption unknown{{}, std::string(kReasonEncryptionUnknown)};
     std::size_t on = 0, off = 0, other = 0;
     bool containers = false, no_encrypted = false;
     for (auto line : split_lines(captured)) {
@@ -582,7 +604,7 @@ CiEncryption ci_encryption_summary(std::string_view captured, bool partial_answe
         return {off == 0 ? "full" : on == 0 ? "none" : "partial", {}};
     }
     if (containers)
-        return {{}, "agent:encryption_summary_not_derivable"};
+        return {{}, std::string(kReasonEncryptionUnderivable)};
     if (no_encrypted)
         return {"none", {}};
     return unknown;

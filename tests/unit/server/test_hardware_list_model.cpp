@@ -1468,10 +1468,10 @@ TEST_CASE("hardware_ci_json: a duplicated section kind is served once and the fi
     CHECK(section_of(j, "cpu")["rows"][0]["model"] == "First");
 }
 
-// Every registry kind either has a `*_source` mapping in ci_sections_json (status-only kinds) or
-// serves `source: null` (list kinds). A new status-only kind added to the registry without a
-// mapping serves null here and fails, instead of silently carrying a null source.
-TEST_CASE("hardware_ci_json: every status-only registry kind has a source mapping and list kinds serve null",
+// The chassis, board and machine-id kinds serve their `*_source` scalar; every other kind (list
+// kinds, and the status-only kinds whose values carry no source) serves `source: null`. A new kind
+// with a source scalar must be added to the list here.
+TEST_CASE("hardware_ci_json: the identity groups serve their source and every other kind null",
           "[hardware][model][json][sections]") {
     std::vector<DeviceCiSection> all;
     for (const auto& def : kDeviceCiSections)
@@ -1483,7 +1483,8 @@ TEST_CASE("hardware_ci_json: every status-only registry kind has a source mappin
         INFO(def.section);
         const auto& sec = section_of(j, def.section);
         REQUIRE(sec.is_object());
-        if (def.table == nullptr)
+        const std::string_view kind{def.section};
+        if (kind == "chassis" || kind == "baseboard" || kind == "machine_id")
             CHECK(sec["source"].is_string());
         else
             CHECK(sec["source"].is_null());

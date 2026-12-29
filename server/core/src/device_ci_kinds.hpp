@@ -34,13 +34,13 @@ inline constexpr std::size_t kDeviceCiScalarFields = 33;
 /// agent's equal constant (sync_source_device_ci.cpp) is pinned by the dirty-input cross-pin test.
 inline constexpr std::size_t kDeviceCiMaxFieldLen = 1024;
 
-/// The blob ceiling: 96 KiB (98,304 bytes), on the server and, equal by contract, on the agent
+/// The blob ceiling: 100 KiB (102,400 bytes), on the server and, equal by contract, on the agent
 /// (`yuzu::agent::kDeviceCiMaxBlobBytes`, agents/core/src/sync_source_device_ci.hpp). The two
-/// binaries share no header, so each side's test pins its own constant to the literal 98304.
+/// binaries share no header, so each side's test pins its own constant to the literal 102400.
 ///
 /// Derivation, not a transport figure. A p99 large host (every registered kind populated,
 /// ordinary row widths) is about 25 KiB. Filling every kind to its row cap with a p99.9-wide row
-/// is the registry-derived sum below, about 77 KiB; the 96 KiB ceiling leaves headroom over that
+/// is the registry-derived sum below, about 78 KiB; the 100 KiB ceiling leaves headroom over that
 /// figure, and the `static_assert` after the table fails the build when a cap or a row budget
 /// is changed without reconsidering the ceiling (the sum must stay within 80% of it).
 ///
@@ -48,22 +48,21 @@ inline constexpr std::size_t kDeviceCiMaxFieldLen = 1024;
 /// fixed sorted order (so the blob and its hash are stable day to day), marks the section
 /// `constrained` with kept-of-total counts, and, if the blob would still exceed the ceiling,
 /// trims whole sections' tail rows in this order, least valuable first: topology, partition,
-/// volume, iscsi, fc_hba, dimm, disk, cpu. The scalar record and the per-section status records are never
-/// trimmed; their clamp-bound worst case (device_ci_untrimmed_worst_case, below) is
+/// volume, iscsi, fc_hba, dimm, disk, cpu. The scalar record and the per-section status records are
+/// never trimmed; their clamp-bound worst case (device_ci_untrimmed_worst_case, below) is
 /// `static_assert`ed under the ceiling, so the base fields always land. Trimmed rows are not
 /// stored. The server drops and nacks a blob over the ceiling as a backstop for a non-conforming
 /// sender only. Contract recorded in ADR-0016 (update "device_ci blob v2").
-inline constexpr std::size_t kDeviceCiMaxBlobBytes = 96u * 1024;
+inline constexpr std::size_t kDeviceCiMaxBlobBytes = 100u * 1024;
 
 /// Typical-record budget, in wire bytes, for the scalar record plus every per-section status
 /// record (a p99.9 host with a long hostname, OU path and MAC list sits near 2 KiB; the status
-/// records add about 1 KiB). A budget, not a bound: the clamp-bound worst case is
+/// records add about 2 KiB). A budget, not a bound: the clamp-bound worst case is
 /// device_ci_untrimmed_worst_case below. Never trimmed by a sender.
-inline constexpr std::size_t kDeviceCiScalarStatusBudget = 3u * 1024;
+inline constexpr std::size_t kDeviceCiScalarStatusBudget = 4u * 1024;
 
 /// One registered section. `table == nullptr` marks a status-only section whose
-/// values are the appended scalars (chassis, baseboard, machine_id): it carries a
-/// level/reason but never rows.
+/// values are appended scalars: it carries a level/reason but never rows.
 struct DeviceCiSectionDef {
     const char* section;
     const char* table;   ///< unqualified child table, or nullptr (status-only)
@@ -130,6 +129,14 @@ inline constexpr DeviceCiSectionDef kDeviceCiSections[] = {
     {"topology", "device_ci_topology", "topo_kind,name,uuid,members,detail", 5, 96, 144, 110},
     {"fc_hba", "device_ci_fc_hba", "port_wwn,node_wwn,model,driver,source", 5, 8, 96, 56},
     {"iscsi", "device_ci_iscsi", "initiator_name,target,portal,source", 4, 6, 200, 65},
+    {"os_display_version", nullptr, "", 0, 0, 0, 0},
+    {"timezone", nullptr, "", 0, 0, 0, 0},
+    {"last_boot", nullptr, "", 0, 0, 0, 0},
+    {"install_date", nullptr, "", 0, 0, 0, 0},
+    {"site", nullptr, "", 0, 0, 0, 0},
+    {"encryption", nullptr, "", 0, 0, 0, 0},
+    {"mgmt", nullptr, "", 0, 0, 0, 0},
+    {"virt", nullptr, "", 0, 0, 0, 0},
 };
 
 inline constexpr std::size_t kDeviceCiSectionCount = std::size(kDeviceCiSections);

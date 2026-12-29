@@ -32,12 +32,12 @@
 
 namespace yuzu::agent {
 
-/// The device-CI blob ceiling: 96 KiB (98,304 bytes). MUST equal the server's
+/// The device-CI blob ceiling: 100 KiB (102,400 bytes). MUST equal the server's
 /// `yuzu::server::kDeviceCiMaxBlobBytes` (server/core/src/device_ci_kinds.hpp). The two binaries
-/// share no header, so each side's test pins its own constant to the literal 98304
+/// share no header, so each side's test pins its own constant to the literal 102400
 /// (tests/unit/test_device_ci_sync.cpp here). The derivation and the sender trim contract are
 /// recorded at the server constant and in ADR-0016 update "device_ci blob v2".
-inline constexpr std::size_t kDeviceCiMaxBlobBytes = 96u * 1024;
+inline constexpr std::size_t kDeviceCiMaxBlobBytes = 100u * 1024;
 
 /// One device-CI record — the canonical, ordered field set. The canonical blob is
 /// these fields in THIS exact order (positional), 0x1F-separated and 0x1E-terminated
@@ -118,19 +118,21 @@ YUZU_EXPORT std::string device_ci_canonical_blob(const CiRecord& rec);
 // its rows. The section id is the ROW-KIND token, never the plugin action name (the one rename is
 // the `partitions` action -> `partition`).
 //
-// Level vocabulary: `ok` | `constrained` | `unavailable` | `permission_denied`.
-// Reason tokens the agent authors: `agent:action_absent` (the plugin answered `unknown
-// action`), `agent:rc=<n>`, `agent:truncated`, `agent:plugin_not_loaded`,
+// Level vocabulary: `ok` | `constrained` | `unavailable` | `permission_denied` | `disabled`.
+// A section whose plugin the fleet settings switch off reads `disabled|switched_off`.
+// Reason tokens the agent authors: `agent:encryption_unknown`,
+// `agent:encryption_summary_not_derivable` (CiEncryption), `agent:action_absent` (the plugin
+// answered `unknown action`), `agent:rc=<n>`, `agent:truncated`, `agent:plugin_not_loaded`,
 // `agent:mount_points_redacted` (a mount point under a user profile, a /Volumes label or a
 // /media or /run/media removable-media mount was replaced), and the cap disclosure
 // `agent_cap:<kept>/<total>`; otherwise the plugin's own typed
 // provenance / status-row token passes through verbatim (e.g. `linux:planned`).
 //
 // PIPES IN A FIELD: the plugins write a literal `|` as `\|` (and fold a literal backslash to `/`),
-// so the v2 row and scalar projections split on an UNESCAPED pipe and unescape before the clamp, and
-// since #7040 so do the v1 cpu and dimm aggregations (cpu_model, cpu_cores, cpu_threads, ram_bytes).
-// The other v1 positions (disks, adapters, the key|value scalars) keep the raw split: their bytes are
-// frozen.
+// so the v2 row and scalar projections split on an UNESCAPED pipe and unescape before the clamp,
+// and since #7040 so do the v1 cpu and dimm aggregations (cpu_model, cpu_cores, cpu_threads,
+// ram_bytes). The other v1 positions (disks, adapters, the key|value scalars) keep the raw split:
+// their bytes are frozen.
 //
 // FAILURE PROVENANCE: a section whose level is `unavailable` or `permission_denied` carries its
 // status record and NO rows (and its scalar positions stay blank). Nothing from a failed,
@@ -141,7 +143,8 @@ YUZU_EXPORT std::string device_ci_canonical_blob(const CiRecord& rec);
 // hardware disk sentinel (`unknown|0`), the dimm sentinel (`dimm|unknown|0|...`) and the
 // disk_actions volume placeholder (volume `-`). The memory summary row (`dimm|total|<mb>|...`,
 // slot `total`) is NOT a placeholder: it is the hardware plugin's documented memory row on macOS
-// and its Linux /proc/meminfo fallback, carries the host's real capacity, and is kept as a dimm row.
+// and its Linux /proc/meminfo fallback, carries the host's real capacity, and is kept as a dimm
+// row.
 //
 // RESERVED REASON SLOT: the base reason is clamped to kMaxFieldLen - kCiAgentCapReserve bytes so
 // the single `agent_cap:` token (appended after `;` when the base is non-empty) always fits in the
@@ -173,7 +176,7 @@ struct CiActionResult {
 /// mount), drive roots, `/` and `/System/Volumes/*` itself pass through. Never clears `redacted`.
 YUZU_EXPORT std::string redact_mount_points(std::string_view csv, bool& redacted);
 
-/// The twelve section-bearing actions' outcomes (`processors`, `memory` and `disks` carry their
+/// The section-bearing actions' outcomes (`processors`, `memory` and `disks` carry their
 /// typed metadata too -- it is retained, never discarded).
 struct CiSectionInputs {
     CiActionResult processors; ///< -> cpu
@@ -208,14 +211,31 @@ struct CiSectionInputs {
 /// the agent test pins an independent literal of the same table.
 struct CiV2Section {
     const char* token;
-    int n_fields; ///< 0 for a status-only section (chassis, baseboard, machine_id)
+    int n_fields; ///< 0 for a status-only section (its values, if any, are scalars)
     int row_cap;
 };
 
 inline constexpr CiV2Section kCiV2Sections[] = {
-    {"chassis", 0, 0}, {"baseboard", 0, 0}, {"machine_id", 0, 0}, {"cpu", 7, 32},
-    {"dimm", 7, 64},   {"disk", 5, 128},    {"swap", 3, 16},      {"volume", 6, 128},
-    {"partition", 6, 192}, {"topology", 5, 96}, {"fc_hba", 5, 8},       {"iscsi", 4, 6},
+    {"chassis", 0, 0},
+    {"baseboard", 0, 0},
+    {"machine_id", 0, 0},
+    {"cpu", 7, 32},
+    {"dimm", 7, 64},
+    {"disk", 5, 128},
+    {"swap", 3, 16},
+    {"volume", 6, 128},
+    {"partition", 6, 192},
+    {"topology", 5, 96},
+    {"fc_hba", 5, 8},
+    {"iscsi", 4, 6},
+    {"os_display_version", 0, 0},
+    {"timezone", 0, 0},
+    {"last_boot", 0, 0},
+    {"install_date", 0, 0},
+    {"site", 0, 0},
+    {"encryption", 0, 0},
+    {"mgmt", 0, 0},
+    {"virt", 0, 0},
 };
 inline constexpr std::size_t kCiV2SectionCount = std::size(kCiV2Sections);
 

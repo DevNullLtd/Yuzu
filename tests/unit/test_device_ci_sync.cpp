@@ -123,7 +123,8 @@ CiRecord dirty() {
 // Placeholder serials only; the DIMM serial is '-'. The literals here MUST be
 // byte-identical to the server twin; this is the layout the agent-side
 // device_ci_canonical_blob_v2 must reproduce.
-constexpr const char* kCrossPinHashV2 = "603edbf62e2da09e5c5fa15a00a869a39e3e779dcaed3059ddfd3e6639e0f3ee";
+constexpr const char* kCrossPinHashV2 =
+    "48446c6d434da4be7a5d538a787a32740a3b466cfe4e2d66df50f1af82f74131";
 
 std::string rec_bytes(const std::vector<std::string>& f) {
     std::string b;
@@ -172,6 +173,14 @@ std::string v2_blob_by_hand() {
         {"status", "iscsi", "ok", ""},
         {"iscsi", "iqn.2001-04.com.example:host1", "iqn.2001-04.com.example:storage.disk1",
          "192.0.2.10:3260", "sysfs"},
+        {"status", "os_display_version", "ok", ""},
+        {"status", "timezone", "ok", ""},
+        {"status", "last_boot", "ok", ""},
+        {"status", "install_date", "ok", ""},
+        {"status", "site", "ok", ""},
+        {"status", "encryption", "ok", ""},
+        {"status", "mgmt", "ok", ""},
+        {"status", "virt", "ok", ""},
     };
     std::string b(1, '\x02');
     b += rec_bytes(scalars);
@@ -343,10 +352,26 @@ TEST_CASE("device_ci v2 section registry equals the independent literal table",
     };
     // The same numbers as the server's registry (device_ci_kinds.hpp), typed again here so a
     // one-sided edit of either table fails a test rather than silently drifting.
-    constexpr Lit lit[] = {{"chassis", 0, 0},  {"baseboard", 0, 0},   {"machine_id", 0, 0},
-                           {"cpu", 7, 32},     {"dimm", 7, 64},        {"disk", 5, 128},
-                           {"swap", 3, 16},    {"volume", 6, 128},     {"partition", 6, 192},
-                           {"topology", 5, 96}, {"fc_hba", 5, 8},      {"iscsi", 4, 6}};
+    constexpr Lit lit[] = {{"chassis", 0, 0},
+                           {"baseboard", 0, 0},
+                           {"machine_id", 0, 0},
+                           {"cpu", 7, 32},
+                           {"dimm", 7, 64},
+                           {"disk", 5, 128},
+                           {"swap", 3, 16},
+                           {"volume", 6, 128},
+                           {"partition", 6, 192},
+                           {"topology", 5, 96},
+                           {"fc_hba", 5, 8},
+                           {"iscsi", 4, 6},
+                           {"os_display_version", 0, 0},
+                           {"timezone", 0, 0},
+                           {"last_boot", 0, 0},
+                           {"install_date", 0, 0},
+                           {"site", 0, 0},
+                           {"encryption", 0, 0},
+                           {"mgmt", 0, 0},
+                           {"virt", 0, 0}};
     REQUIRE(std::size(kCiV2Sections) == std::size(lit));
     for (std::size_t i = 0; i < std::size(lit); ++i) {
         CHECK(std::string(kCiV2Sections[i].token) == lit[i].token);
@@ -836,7 +861,7 @@ TEST_CASE("device_ci v2: the cap token always fits the reason field", "[sync][de
 
 TEST_CASE("device_ci v2: the ceiling trim removes whole kinds in order and discloses it",
           "[sync][device_ci][v2]") {
-    // Every kind at (or just over) its cap with wide rows -> far over 96 KiB untrimmed.
+    // Every kind at (or just over) its cap with wide rows -> far over 100 KiB untrimmed.
     const auto fill = [](int width) {
         auto in = all_ok_inputs();
         in.processors = cap(wide_rows("cpu", 7, 32, width));
@@ -1333,12 +1358,12 @@ TEST_CASE("device_ci collect(): a plugin's own tool deadline skips the cycle",
     CHECK_FALSE(dispatched("posture")); // the cycle ended there
 }
 
-TEST_CASE("device_ci blob ceiling is the literal 96 KiB, equal to the server's",
+TEST_CASE("device_ci blob ceiling is the literal 100 KiB, equal to the server's",
           "[sync][device_ci][v2]") {
     // The agent and the server share no header, so each side pins its own constant to the SAME
     // literal (the server twin is in tests/unit/server/test_device_inventory_store.cpp). A
     // one-sided change fails one of the two; the server accepts everything the agent can send.
-    CHECK(yuzu::agent::kDeviceCiMaxBlobBytes == 98304u);
+    CHECK(yuzu::agent::kDeviceCiMaxBlobBytes == 102400u);
 }
 
 TEST_CASE("device_ci canonical hash matches the cross-pin", "[sync][device_ci][hash]") {

@@ -141,7 +141,8 @@ std::string sample_blob() { return build_blob(clean_fields()); }
 // (tests/unit/test_device_ci_sync.cpp) assembles the SAME bytes from the SAME literal
 // fields — the forward contract the agent-side device_ci_canonical_blob_v2 must reproduce.
 // Placeholder serials only; the DIMM serial is '-'.
-constexpr const char* kCrossPinHashV2 = "603edbf62e2da09e5c5fa15a00a869a39e3e779dcaed3059ddfd3e6639e0f3ee";
+constexpr const char* kCrossPinHashV2 =
+    "48446c6d434da4be7a5d538a787a32740a3b466cfe4e2d66df50f1af82f74131";
 
 // One 0x1F-joined, 0x1E-terminated record.
 std::string join_rec(const std::vector<std::string>& f) {
@@ -167,7 +168,7 @@ std::vector<std::string> v2_scalars() {
     return f;
 }
 
-// Status records for the three scalar sections + every list kind, and one row per list
+// Status records for every status-only section + every list kind, and one row per list
 // kind (the swap row has exactly 3 fields — no used_mb).
 std::vector<std::vector<std::string>> v2_records() {
     return {
@@ -194,6 +195,14 @@ std::vector<std::vector<std::string>> v2_records() {
         {"status", "iscsi", "ok", ""},
         {"iscsi", "iqn.2001-04.com.example:host1", "iqn.2001-04.com.example:storage.disk1",
          "192.0.2.10:3260", "sysfs"},
+        {"status", "os_display_version", "ok", ""},
+        {"status", "timezone", "ok", ""},
+        {"status", "last_boot", "ok", ""},
+        {"status", "install_date", "ok", ""},
+        {"status", "site", "ok", ""},
+        {"status", "encryption", "ok", ""},
+        {"status", "mgmt", "ok", ""},
+        {"status", "virt", "ok", ""},
     };
 }
 
@@ -267,11 +276,11 @@ void exec_stmt(PgPool& pool, const std::string& sql) {
     REQUIRE(res.status() == PGRES_COMMAND_OK);
 }
 
-// The server blob ceiling (ADR-0016 update "device_ci blob v2"): 96 KiB. An INDEPENDENT literal,
+// The server blob ceiling (ADR-0016 update "device_ci blob v2"): 100 KiB. An INDEPENDENT literal,
 // deliberately not read from device_ci_kinds.hpp (the kCrossPinHash pattern): the agent's
-// equal constant is pinned to the same 98304 in tests/unit/test_device_ci_sync.cpp, so a
+// equal constant is pinned to the same 102400 in tests/unit/test_device_ci_sync.cpp, so a
 // one-sided change to either ceiling fails one of the two tests.
-constexpr std::size_t kBlobCap = 98304;
+constexpr std::size_t kBlobCap = 102400;
 
 // The registry, restated as an independent literal table: per list kind the row cap, the wire
 // width (columns per row), the declared row budget (p99.9 row width in wire bytes) and the
@@ -291,15 +300,15 @@ constexpr KindExpect kKindExpect[] = {{"cpu", 32, 7, 96, 54},       {"dimm", 64,
                                       {"topology", 96, 5, 144, 110}, {"fc_hba", 8, 5, 96, 56},
                                       {"iscsi", 6, 4, 200, 65}};
 // The declared scalar record + status records budget, and the registry-derived total:
-// sum(cap x budget) = 75,568, plus 3,072 = 78,640 (just under 80% of the ceiling; the build holds
+// sum(cap x budget) = 75,568, plus 4,096 = 79,664 (under 80% of the ceiling; the build holds
 // <= 80%).
-constexpr std::size_t kScalarStatusBudget = 3072;
-constexpr std::size_t kRegistryTotal = 78640;
+constexpr std::size_t kScalarStatusBudget = 4096;
+constexpr std::size_t kRegistryTotal = 79664;
 // The clamp-bound worst case of the part a sender never trims: the version byte, a scalar record
 // of 33 fields at the 1,024-byte field clamp (33 x 1024 + 32 separators + 1E), and one status
-// record per section at the clamp (12 x ("status" 1F section 1F 1024 1F 1024 1E) + the 75 bytes
-// of section names): 1 + 33,825 + 24,771 = 58,597, comfortably under the ceiling.
-constexpr std::size_t kUntrimmedWorstCase = 58597;
+// record per section at the clamp (20 x ("status" 1F section 1F 1024 1F 1024 1E) + the 144 bytes
+// of section names): 1 + 33,825 + 41,304 = 75,130, under the ceiling.
+constexpr std::size_t kUntrimmedWorstCase = 75130;
 
 // Comma-separated registry column list -> names.
 std::vector<std::string> column_names(const char* columns) {
@@ -457,7 +466,7 @@ TEST_CASE("parse_device_ci_blob round-trips fields positionally", "[device_ci][p
         DeviceCiRecord p = parse_device_ci_blob(std::string(kBlobCap + 1, 'x'));
         CHECK(p.manufacturer.empty());
     }
-    SECTION("a blob exactly at the 96 KiB ceiling still parses") {
+    SECTION("a blob exactly at the 100 KiB ceiling still parses") {
         DeviceCiRecord p = parse_device_ci_blob(std::string(kBlobCap, 'x'));
         CHECK(p.manufacturer.size() == 1024); // one clamped field, not rejected
     }
@@ -565,7 +574,7 @@ TEST_CASE("v2 scalar-section statuses round-trip independently of any list kind"
 TEST_CASE("v2 list rows attach by kind; short rows pad; long rows truncate; unknown kinds drop",
           "[device_ci][parse][v2]") {
     DeviceCiRecord r = parse_device_ci_blob(fixture_blob_v2());
-    REQUIRE(r.sections.size() == 12);
+    REQUIRE(r.sections.size() == 20);
     // Registry order, deterministic.
     for (std::size_t i = 0; i < r.sections.size(); ++i)
         CHECK(r.sections[i].kind == yuzu::server::kDeviceCiSections[i].section);
@@ -680,8 +689,8 @@ TEST_CASE("v2 row caps hold for every list kind (independent literal table)",
 TEST_CASE("v2 registry budgets and the blob ceiling agree with the independent literal table",
           "[device_ci][parse][v2]") {
     using yuzu::server::kDeviceCiSections;
-    // The server ceiling is the literal 98304 (the agent twin pins the same number).
-    CHECK(yuzu::server::kDeviceCiMaxBlobBytes == 98304u);
+    // The server ceiling is the literal 102400 (the agent twin pins the same number).
+    CHECK(yuzu::server::kDeviceCiMaxBlobBytes == 102400u);
     CHECK(yuzu::server::kDeviceCiMaxBlobBytes == kBlobCap);
     CHECK(yuzu::server::kDeviceCiScalarStatusBudget == kScalarStatusBudget);
 
@@ -733,7 +742,7 @@ std::vector<std::string> row_at_budget(const char* kind, int width, int budget) 
 TEST_CASE("v2 blob at the registry-derived maximum fits the ceiling and parses in full",
           "[device_ci][parse][v2]") {
     // Every list kind at its cap, every row exactly its declared budget wide: the heaviest blob
-    // the registry plans for. It is past the old 64 KiB bound, under the 96 KiB ceiling, and
+    // the registry plans for. It is past the old 64 KiB bound, under the 100 KiB ceiling, and
     // nothing is dropped or disclosed. Expectations come from kKindExpect, not the registry.
     std::vector<std::vector<std::string>> recs = {
         {"status", "chassis", "ok", ""}, {"status", "baseboard", "ok", ""},
@@ -748,7 +757,7 @@ TEST_CASE("v2 blob at the registry-derived maximum fits the ceiling and parses i
     }
     REQUIRE(rows_bytes == 75568);
     const std::string blob = build_blob_v2(v2_scalars(), recs);
-    // The scalar record and the status records are far under their declared 3 KiB budget.
+    // The scalar record and the status records are far under their declared 4 KiB budget.
     REQUIRE(blob.size() > 64u * 1024);
     REQUIRE(blob.size() <= kRegistryTotal + 1); // +1: the version byte
     REQUIRE(blob.size() <= kBlobCap);
@@ -939,7 +948,7 @@ TEST_CASE("v2 parse names what it ignored in ONE debug line per blob, bounded an
               std::string::npos);
         CHECK(r.machine_id_source == "etc_machine_id"); // position 32 is the last one kept
         CHECK(r.arch == "x86_64");
-        REQUIRE(r.sections.size() == 12);
+        REQUIRE(r.sections.size() == 20);
         CHECK(find_section(r, "chassis")->level == "ok");
     }
     SECTION("extra fields on a status record alone are named, values unchanged") {
@@ -1005,7 +1014,7 @@ TEST_CASE("v2 parse names what it ignored in ONE debug line per blob, bounded an
 TEST_CASE("device_ci section registry self-check", "[device_ci][v2]") {
     using yuzu::server::kDeviceCiSectionCount;
     using yuzu::server::kDeviceCiSections;
-    CHECK(kDeviceCiSectionCount == 12);
+    CHECK(kDeviceCiSectionCount == 20);
     int status_only = 0;
     for (const auto& d : kDeviceCiSections) {
         if (d.table == nullptr) {
@@ -1023,7 +1032,7 @@ TEST_CASE("device_ci section registry self-check", "[device_ci][v2]") {
         CHECK(names == d.n_fields);
         CHECK(d.row_cap > 0);
     }
-    CHECK(status_only == 3);
+    CHECK(status_only == 11);
     CHECK(std::string(kDeviceCiSections[0].section) == "chassis");
 }
 
@@ -1459,7 +1468,7 @@ TEST_CASE("ingest_device_ci_report end-to-end (all wire shapes)", "[pg][device_c
         yuzu::test::LogCapture cap(spdlog::level::warn);
         agentpb::InventoryReport rpt;
         (*rpt.mutable_content_hashes())["device_ci"] = "somehash";
-        (*rpt.mutable_plugin_data())["device_ci"] = std::string(kBlobCap + 1, 'x'); // > 96 KiB
+        (*rpt.mutable_plugin_data())["device_ci"] = std::string(kBlobCap + 1, 'x'); // > 100 KiB
         agentpb::InventoryAck ack;
         yuzu::server::ingest_device_ci_report(store, "agent-big", rpt, ack, &metrics);
         cap.stop();
@@ -1514,7 +1523,7 @@ TEST_CASE("v2 full ingest stores the scalars and the rows of every section", "[p
 
     auto secs = store.get_device_ci_sections("agent-v2");
     REQUIRE(secs.has_value());
-    REQUIRE(secs->size() == 12);
+    REQUIRE(secs->size() == 20);
     for (std::size_t i = 0; i < secs->size(); ++i)
         CHECK((*secs)[i].kind == yuzu::server::kDeviceCiSections[i].section);
     const auto* ch = find_section(*secs, "chassis");
@@ -1579,7 +1588,7 @@ TEST_CASE("v2 round trip: every scalar and every list column reads back exactly;
     const DeviceCiRecord a = distinct_v2_record("A");
     const DeviceCiRecord b = distinct_v2_record("B");
     // The fixtures really exercise what this case claims to.
-    REQUIRE(a.sections.size() == 12);
+    REQUIRE(a.sections.size() == 20);
     REQUIRE(find_section(a, "swap")->level.empty());   // a cleared level is part of generation A
     REQUIRE(!find_section(b, "swap")->level.empty());
     REQUIRE(find_section(a, "dimm")->rows.size() == 2);
@@ -2229,7 +2238,7 @@ TEST_CASE("ingest seam: a full v2 report stores; the next hash-only report does 
     CHECK(ack.need_full_size() == 0);
     auto secs = store.get_device_ci_sections("agent-i2");
     REQUIRE(secs.has_value());
-    CHECK(secs->size() == 12);
+    CHECK(secs->size() == 20);
 
     agentpb::InventoryReport hashonly;
     (*hashonly.mutable_content_hashes())["device_ci"] = h;
@@ -2288,7 +2297,7 @@ TEST_CASE("mixed version: an old 22-field blob and a v2 blob for different agent
     CHECK(old_secs->empty());
     auto new_secs = store.get_device_ci_sections("agent-new");
     REQUIRE(new_secs.has_value());
-    CHECK(new_secs->size() == 12);
+    CHECK(new_secs->size() == 20);
 }
 
 // ── The persisted per-section row count (migration v3, up-2) ───────────────────────────────────
