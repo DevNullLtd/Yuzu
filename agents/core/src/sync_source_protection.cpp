@@ -4,6 +4,7 @@
 #include "sync_scheduler.hpp" // sanitize_skip_reason
 
 #include <yuzu/agent/bounded_status.hpp> // carries_bounded_cause
+#include <yuzu/agent/runner_status.hpp>  // classify_runner_failure
 
 #include <inventory_status_row.hpp>
 #include <pipe_rows.hpp>
@@ -76,6 +77,13 @@ std::optional<std::vector<std::string>> read_row(std::string_view section,
         return std::vector<std::string>{std::string(t[1]), std::string(t[2]), std::string(t[3])};
     }
     return std::nullopt;
+}
+
+// Whether a plugin's own subprocess hit its deadline: the provenance forward_runner_failure writes.
+bool is_runner_deadline(std::string_view provenance) {
+    SubprocessResult r;
+    r.termination_reason = TerminationReason::deadline;
+    return provenance == classify_runner_failure(r)->provenance;
 }
 
 // The identity of a row inside its section: the product name; the one av_status row shares a key.
@@ -276,10 +284,9 @@ SyncSource make_protection_source(ProtectionPlugins plugins,
                     outcome = "not_loaded";
                     break;
                 case CollectorCall::Outcome::completed:
-                    // A plugin's own subprocess that hit its deadline reads as "bounded" too:
-                    // forward_runner_failure writes exactly this token.
+                    // A plugin's own subprocess that hit its deadline reads as "bounded" too.
                     if (carries_bounded_cause(call.result.result_provenance) ||
-                        call.result.result_provenance == "subprocess_runner:deadline")
+                        is_runner_deadline(call.result.result_provenance))
                         outcome = "bounded";
                     break;
                 }
