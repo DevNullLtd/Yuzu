@@ -2776,7 +2776,7 @@ without reading anything, and its third-party checks grepped for the wrong
 process name. Visible after upgrading agents:
 
 1. **`av|XProtect|<state>` is now a real probe** of the XProtect definition
-   bundle: `active` comes with a new `xprotect_version|<n>|-` row; `unknown`
+   bundle: `active` comes with a new `xprotect_version|<n>` row; `unknown`
    means the bundle was unreadable (never assumed active). Third-party EDR/AV
    detected via endpoint-security system extensions emit an additional
    `edr|<bundle id>|<version>` row each. Integrations keying on the old
