@@ -993,6 +993,8 @@ TEST_CASE("request store[pg]: a finish leaves the store's own prune and payload-
     Fixture f;
     // No owed row, so both retention expressions have a value for a delivered request.
     const auto id = f.delivered("retention", 2, 0, 2, "40 days");
+    f.sql("UPDATE outbound_request_store.request SET submit_audit_owed = false WHERE id = '" + id +
+          "'");
     const std::string prune = "(" + std::string{kPrunableAtSql} + ")";
     const std::string drop = "(" + std::string{kPayloadDroppableAtSql} + ")";
     const std::string prune_before = f.column(id, prune);
