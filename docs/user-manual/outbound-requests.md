@@ -34,7 +34,7 @@ the queue are described for developers in [`docs/outbound-requests.md`](../outbo
   Turning enforcement on creates no grants: a queued request from an admin account that holds no
   `OutboundRequest:Execute` grant ends `dead` the next time the sender claims it. A check that
   cannot be completed holds the request instead of sending it, and so does a missing grant while
-  this server cannot confirm that RBAC enforcement is on.
+  the stored RBAC setting, read with the grant, is not on.
 
 ## Who can read
 

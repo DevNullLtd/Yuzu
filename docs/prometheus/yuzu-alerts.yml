@@ -2395,15 +2395,15 @@ groups:
         # generation_refresh_failed_within_bound are OBSERVE-ONLY — the read
         # still PROCEEDS (served from cache / the last-known-good enabled
         # value) and the read itself denies nobody. One consequence outlasts
-        # it: the enforcement flag is unconfirmed once the view has gone about
-        # 5 s without a confirmation, and stays so until its stored row reads
-        # as exactly true or false again. While it lasts, the four retryable
-        # checks (Forensics tier, approval reads, outbound request reads,
-        # software collection settings of one group) answer 503 to a caller
-        # without the grant. A missing or non-canonical row causes it with no
-        # refresh failing (rbac_enabled_non_canonical, not alerted); a refresh
-        # that keeps failing causes it too, and that one is
-        # generation_refresh_failed, which this alert covers.
+        # it: the four retryable checks (Forensics tier, approval reads,
+        # outbound request reads, software collection settings of one group)
+        # answer 503 to a caller without the grant only when the stored
+        # rbac_enabled row, read in the same statement as the grant, is not
+        # exactly true: off and not yet adopted here, or missing or
+        # non-canonical until repaired (rbac_enabled_non_canonical, not
+        # alerted). A stale cached view alone gives no 503 while the database
+        # answers; a refresh that keeps failing is generation_refresh_failed,
+        # which this alert covers.
         # generation_refresh_failed_within_bound in
         # particular exists BECAUSE of this exclusion rule: once the bounded
         # ~5s stale-serve window (ADR-0041 Update) let a failed refresh keep
@@ -5021,8 +5021,8 @@ groups:
             REST and legacy routes, a JSON-RPC internal error carrying retry_after_ms on MCP)
             or show a notice (dashboard); no Forensics row is served and no partial result is
             returned. rbac_unavailable: the authorization store answered
-            unavailable, this server could not confirm that RBAC enforcement is on
-            (the check found no grant), or, with RBAC off, the role of the token's
+            unavailable, the check found no grant while the stored RBAC setting, read in
+            the same statement, was not on, or, with RBAC off, the role of the token's
             owner could not be read. unwired: a dependency of the resolver was never wired, which a running
             server should not show. Usually PostgreSQL pool saturation or a store outage:
             correlate with yuzu_server_rbac_read_degrade_total, the pool metrics and the

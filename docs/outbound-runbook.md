@@ -1015,11 +1015,17 @@ and the rows of any attempt that was made).
   the logs name the request id. A get answers `503` with a retry hint when the store cannot be
   read, so repeat it. It answers `422` `unreadable_row` only for a stored row that cannot be
   parsed: cancel or abandon still reaches such a row by id.
-- **Repeated `503`s on a list or get that are not a store outage**: this server may be unable to confirm
-  that RBAC is on, or to read the token owner's role. Read `GET /api/v1/rbac/enforcement` (`unconfirmed`),
+- **Repeated `503`s on a list or get that are not a store outage**: the stored RBAC setting may not read
+  as on (turned off elsewhere and not yet adopted here, or missing or non-canonical), or the token owner's
+  role may not be readable. Read `GET /api/v1/rbac/enforcement` (`unconfirmed`),
   `yuzu_server_rbac_read_degrade_total` by `reason` and `yuzu_auth_get_user_role_store_error_total`. A token
   caller also leaves audit rows that begin `RBAC enforcement unconfirmed denied:` or
   `account role unread denied:`; a cookie session leaves none.
+- **A request that stays held with `authority_unavailable`** (counted under that reason in
+  `yuzu_server_outbound_authorization_refused_total`): the sender could not confirm that its submitter may
+  still send. Read `GET /api/v1/rbac/enforcement` (`unconfirmed`) and repair what it points to: the stored
+  `rbac_enabled` setting, or the store that holds the account and its grants. The request is tried again
+  once the check answers, and it still expires at its own expiry time, so a long hold ends it `expired`.
 
 ## Known limits
 
