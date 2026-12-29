@@ -1062,7 +1062,9 @@ std::string render_hardware_ci_fragment(const std::string& agent_id, const Hardw
         h += "<span class=\"os-tag\">" + os_label(os) + "</span>";
     h += "<span class=\"hw-mono\">" + esc(agent_id) + "</span>";
     h += "<span class=\"hw-lab\">last seen " + esc(last_seen.empty() ? "?" : last_seen) + "</span>";
-    h += unconfirmed_pill(detail.identity ? detail.identity->last_seen_ms : -1, now_secs * 1000);
+    // An unreadable roster says nothing about silence; its banner reports the failure.
+    if (!detail.identity_degraded)
+        h += unconfirmed_pill(detail.identity ? detail.identity->last_seen_ms : -1, now_secs * 1000);
     h += "<span style=\"flex:1\"></span>";
     h += sync_button(agent_id, "all", active_lens.c_str(), aff.sync, "Sync now");
     h += "</div>";

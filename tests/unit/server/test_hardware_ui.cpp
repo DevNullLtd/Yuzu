@@ -684,6 +684,8 @@ TEST_CASE("hardware CI fragment: header reads unconfirmed past 72 h of silence o
     CHECK(silent_for(73).find("last seen seen-then</span>" + pill) != std::string::npos);
     d.identity.reset();
     CHECK(render().find("last seen unknown</span>" + pill) != std::string::npos);
+    d.identity_degraded = true;
+    CHECK(render().find(pill) == std::string::npos);
 }
 
 // Kills: rendering the KPI strip (all zeros) above the roster-unavailable banner. The marker is
