@@ -518,11 +518,6 @@ agent_test_exe = executable(
     'unit/test_certificates_macos.cpp',  # A-1.11 (INT-2 handoff): existed unregistered on the branch;
                                           # macos_console_user.hpp already reachable via the agents/shared
                                           # include_directories entry below.
-    'unit/test_certificates_store_honesty.cpp',  # WS-A: pure Windows/Linux store-honesty + #3245 delete-recheck decision vectors (certificates_macos_parsers.hpp)
-    'unit/test_certificates_linux_store.cpp',  # WS-A a1: real syscall-level delete against a TempDir (certificates_linux_store.hpp; POSIX-guarded, runs on macOS too)
-    'unit/test_certificates_macos_actions.cpp',  # WS-B: action-level LocalDispatcher tests for the SecItem
-                                                  # sentinel + console-owner recheck orchestration (#4374 fix
-                                                  # shape 2 + 3); __APPLE__-guarded, empty TU elsewhere.
     'unit/test_passwd_lookup.cpp',       # #3406: bounded passwd resolution (agent-core seam). The
                                           # load-bearing case injects a NEVER-RETURNING lookup and asserts
                                           # the caller is released inside its budget -- the regression that
@@ -606,6 +601,7 @@ agent_test_exe = executable(
     'unit/test_certificates_profiles.cpp',     # cert discover: configuration and provisioning profile reader (certificates_profiles.hpp), certificate payloads only, pure
     'unit/test_certificates_container_layers.cpp',  # cert discover: container store layer roots from store metadata (certificates_container_layers.hpp), over an in-memory fake store, no temp tree
     'unit/test_win_cert_store_read.cpp',      # cert discover: the Windows system-store reads (agent-core), the property rule and the two-pass paging over an injected store walk
+    'unit/test_win_cert_store_delete.cpp',    # cert delete: the Windows system-store delete (agent-core), the walk over an injected store, the driver and the refused name or location
     'unit/test_win_profile_list_read.cpp',    # cert discover and scan: the bounded read of the ProfileList and the loaded user hive names (agent-core), over an injected reader on every OS
     'unit/test_certificates_discover.cpp',    # cert discover: the pure driver (request, keyed adapter, slices, paging inside a row group, sealed cursor) over fake sources
     'unit/test_cert_revocation.cpp',  # cert discover: CRL and OCSP response decode (agents/shared/cert_revocation.hpp), pure
@@ -626,6 +622,7 @@ agent_test_exe = executable(
     'unit/test_certificates_walk.cpp',        # cert walk: the pure plan (mount and drive rules, user directories, the Windows profile list), the leg wrappers, stages, slot and busy answers, and the acceptance cases over an in-memory tree
     'unit/test_certificates_governor.cpp',    # cert actions: the one admission rule (the family slot first, the device-load check second), pure
     'unit/test_certificates_pipeline_table.cpp', # cert actions: every source state through discover, scan, walk and protocols, one verdict column, pure
+    'unit/test_certificates_delete.cpp',       # cert delete: the request, the lookup of an occurrence, every refusal and answer of the acts over injected boundaries
     'unit/test_sealed_token.cpp',             # cert discover: the keyed mac, keystream and whole-token seal (agents/shared/sealed_token.hpp), pure
     'unit/test_certificates_cursor.cpp',      # cert actions: the sealed cursor (certificates_cursor.hpp), the body codec apart from the seal, pure
     'unit/test_certificates_resume_counting.cpp', # cert actions: what a resumed read does not pay again, counted at the listing, file, page and row boundaries (exact counts, pure)
@@ -2390,6 +2387,7 @@ if build_server
       'unit/server/test_execution_owner_legacy.cpp', # #5557: legacy /api/executions* exact-set cases under service-scoped credentials
       'unit/server/test_execution_owner_rest_v1.cpp', # #5557: REST v1 execution reads and /api/v1/events exact-set cases under service-scoped credentials
       'unit/server/test_execution_owner_dashboard.cpp', # #5557: dashboard execution fragments and /sse/executions exact-set cases under service-scoped credentials
+      'unit/server/test_session_sign_out_activity.cpp', # sign-out, idle timeout and ended sessions, as the event-stream recheck and /logout see them
       'unit/server/test_service_scope_refusal.cpp', # #5557: service-scoped refusal counter seed + plugin-config list-read consumer (corrupted engine row)
       'unit/server/test_stream_authority_watch.cpp', # #7815: StreamAuthorityWatch state machine (injected clock, no store, no sleeps)
       'unit/server/test_stream_authority.cpp', # #7815: AuthRoutes::stream_authority (credential + fleet-read scope of a held-open stream), no idle slide, no audit row, injection cannot leak
@@ -2427,6 +2425,7 @@ if build_server
       'unit/server/test_outbound_enqueue_service.cpp', # outbound REST engine (PR 1.5): enqueue service over a fake backend (no PG)
       'unit/server/test_outbound_sender.cpp', # outbound REST engine (PR 1.6): the sender over fakes (no PG)
       'unit/server/test_outbound_sender_token.cpp', # outbound REST engine (PR 3.1): the sender with an OAuth2 token source over fakes (no PG)
+      'unit/server/test_outbound_credential_rotation.cpp', # outbound REST engine: a credential switched while requests are sent
       'unit/server/test_outbound_submitter_authority.cpp', # outbound REST engine (PR 1.8): the send-time submitter check over fakes (no PG)
       'unit/server/test_outbound_submitter_authority_reads.cpp', # outbound REST engine (PR 1.8): the production reads behind that check over a real AuthDB + RbacStore, [pg][auth_db][outbound_authority_reads]
       'unit/server/test_outbound_backoff.cpp', # outbound REST engine (PR 1.7): retry delay (pure, no PG)
@@ -4720,6 +4719,15 @@ test('shell bell script behaviour',
   timeout: 60,
 )
 
+# Requests the dashboard makes by itself must not extend an idle session: the lexical tripwire
+# over server/core plus the shell's marking script run under node; skips (77) without node.
+test('session activity marker',
+  _python3_test,
+  args: [files('test_session_activity_marker.py')],
+  suite: ['server', 'docs'],
+  timeout: 60,
+)
+
 # Gateway kTLS fuzz script: no log it leaves carries a crashing input (redact()
 # cut out of scripts/ci/gateway-ktls-fuzz.sh and run against a synthetic
 # libFuzzer log, including the fail-closed path), plus lexical pins on the EXIT
@@ -4730,6 +4738,7 @@ test('gateway ktls fuzz redaction',
   suite: ['docs'],
   timeout: 60,
 )
+
 # Hardware Actions tab Run button: runs hwRunAction (cut from
 # server/core/src/guardian_page_ui.cpp) under node against a fake form and asserts the two
 # refusals (unreadable number, blank required field) and what is sent; skips (77) without node.
@@ -6389,6 +6398,19 @@ test('guardian baseline fleet signal drift gate (#5605)',
   timeout: 30,
 )
 
+# #10620: drift gate for the YuzuGuardianFixWritesStalled alert. promtool feeds a rule a hand-typed
+# series name, so a server-side rename of yuzu_fleet_guardian_fix_writes_stalled (or its heartbeat
+# tag) leaves every promtool case green while the alert can never fire. This gate binds the alert's
+# expr to the table row's gauge, pins "no for:", the severity, the runbook anchor and heading, the
+# metrics.md mention and a minimum promtool case count. Carries its own in-memory mutation
+# self-test. No build required.
+test('guardian fix writes stalled alert drift gate (#10620)',
+  _python3_test,
+  args: [files('test_guardian_fix_writes_stalled_alert_lexical.py')],
+  suite: 'docs',
+  timeout: 30,
+)
+
 # #7658: drift gate for the Guardian Spark fault-counter fleet signal. The agent's three catch-counter
 # tags (written by emit_guardian_spark_fault_tags) must equal the server's count-of-agents table in
 # both directions, the two routine tags must be SUM-table rows, server.cpp must register HELP by
@@ -7356,9 +7378,12 @@ test('certificates no key material lexical gate selftest',
   timeout: 60,
 )
 
-# The four certificate actions run through one pipeline: no run_protocols_slice, ProtoCursor, protocols_trailer_row
-# or cp1 spelling exists under agents/, and is_gap, trailer_row and status_source each have one definition in the
-# certificate sources. The self-test plants each forbidden spelling and each second definition and requires it be named.
+# The five certificate actions (discover, protocols, scan, walk, delete) run through one pipeline: no run_protocols_slice,
+# ProtoCursor, protocols_trailer_row or cp1 spelling and no name of a reader outside the driver's legs exists under agents/,
+# and is_gap, trailer_row and status_source each have one definition in the certificate sources. `delete` has one act per
+# place (one store delete call in agent core, one delete-certificate argv, one unlink_at call), never names discover_carry,
+# and actions() lists exactly the five. The self-test plants each forbidden spelling, each second definition and each
+# second act and requires it be named.
 test('certificates one pipeline lexical gate',
   _python3_test,
   args: [files('test_certificates_one_pipeline_lexical.py')],

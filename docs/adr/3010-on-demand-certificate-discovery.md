@@ -51,7 +51,7 @@ answer carries is the sealed token, stored like every other row of the plugin, i
 
 ### D2. Access: every certificates result is restricted
 
-Every row of the plugin (`list`, `details`, `delete`, `discover`, `protocols`, `scan`, `walk`) carries
+Every row of the plugin (`delete`, `discover`, `protocols`, `scan`, `walk`) carries
 `StoredRowTier::ForensicsRead`. The tier is per plugin because the response store records the
 plugin, not the action, and `derive_forensics_plugin_set` refuses a plugin whose rows disagree. No
 permission or audit verb is added. An operator reads a stored certificates result through the paths
@@ -65,7 +65,7 @@ What the tier means for a certificates action, stated once:
 
 - Nothing is published to the live output stream for any caller, and the text of a failure is reduced
   before it reaches a sink.
-- A policy check on a certificates read action (`list`, `details`, `discover` or `protocols`) is dispatched and the
+- A policy check on a certificates read action (`discover` or `protocols`) is dispatched and the
   policy evaluator reads its stored answer for one purpose, the verdict. `policy_status` stores `compliant`,
   `non_compliant` or `error` and the fixed token `{"reason":"restricted_answer"}`; no row, value or excerpt of the
   answer is copied to a policy result, a log line, an audit row or a metric label, so a reader without

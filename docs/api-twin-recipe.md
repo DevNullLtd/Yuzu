@@ -533,38 +533,52 @@ RBAC + test + docs steps a *twin* additionally needs (§7's full checklist folds
 ## 4. The per-surface audit fail-mode table
 
 **This is the section most likely to be gotten wrong, and getting it wrong breaks a SOC 2 control
-rather than failing a test.** `server/core/src/rest_audit.hpp:28-40` states the three postures
+rather than failing a test.** `server/core/src/rest_audit.hpp:28-41` states the postures
 explicitly:
 
 > "HTTP routes wrap it with `emit_behavioral_audit`, which sets the `Sec-Audit-Failed: true`
 > response header on failure. The caller then picks its posture from the returned bool — HTML
-> dashboard fragments PROCEED and render (a transient audit hiccup must not blank the operator's
-> lens; the header carries the signal), REST JSON integrations FAIL CLOSED (503) so a downstream
-> CMDB never records evidence-less PII as audited. MCP wraps the kernel itself (JSON-RPC has no
-> response-header channel) and surfaces the gap through its own body field."
+> dashboard fragments that render a lens PROCEED and render (a transient audit hiccup must not
+> blank the operator's lens; the header carries the signal), REST JSON integrations FAIL CLOSED
+> (503) so a downstream CMDB never records evidence-less PII as audited. A fragment that carries a
+> REST route's whole JSON document in a script tag, rather than rendered HTML, takes the REST
+> posture: the two viz topology fragments FAIL CLOSED (503, the same envelope as their REST
+> routes). MCP wraps the kernel itself (JSON-RPC has no response-header channel) and surfaces the
+> gap through its own body field, or, for the tools that take the fail-closed posture (the viz
+> topology tools among them), answers a retryable error with no data."
 
 | Surface | On audit-persist failure | Mechanism |
 |---|---|---|
 | **REST JSON** | Fails closed: `503` + `Sec-Audit-Failed: true` header, body never sent | `emit_behavioral_audit` return value checked; caller returns before reading the store |
-| **HTML dashboard fragment** | Proceeds anyway, renders the data | `emit_behavioral_audit` return value explicitly discarded with `(void)` |
-| **MCP** | Proceeds anyway, flags the gap in the body | `try_persist_audit` (the lower-level, header-free kernel) return value captured and surfaced as `"audit_persisted": false` in the JSON-RPC result payload |
+| **HTML dashboard fragment** (renders a lens) | Proceeds anyway, renders the data | `emit_behavioral_audit` return value explicitly discarded with `(void)` |
+| **Fragment that carries the REST route's whole JSON document** (the two viz topology fragments) | Fails closed like the REST route: `503` + `Sec-Audit-Failed: true`, JSON envelope, no data | `emit_behavioral_audit` return value checked before any body is set (see the exception paragraph below) |
+| **MCP** | Proceeds anyway, flags the gap in the body (a behavioural-PII twin may fail closed: see the footnote) | `try_persist_audit` (the lower-level, header-free kernel) return value captured and surfaced as `"audit_persisted": false` in the JSON-RPC result payload |
 
-**A twin PR must implement all three postures on its own surface — never pick one and apply it to
+**A twin PR must implement the posture of each of its own surfaces — never pick one and apply it to
 the others.** Concretely: a REST route must check the bool and fail closed; the same data's MCP
 twin must, by default, check the bool and add `audit_persisted:false` on failure rather than fail the
 whole call (a behavioural-PII twin may fail closed instead: see the footnote beneath this paragraph); and
-if a dashboard fragment already exists for the same data, its `(void)`-discard must not be
-"fixed" to also fail closed.
+if a dashboard fragment that renders a lens already exists for the same data, its `(void)`-discard must
+not be "fixed" to also fail closed (the two topology fragments, which carry the REST route's whole JSON
+document and not rendered HTML, are the stated exception: see the paragraph after the footnote).
 
 **Footnote: behavioural-PII MCP twins may fail closed.** The MCP row above is the default, not a
 rule for every tool. A twin whose data is behavioural PII (ADR-0016: serial, system UUID and MAC)
 and whose REST route already fails closed may do the same: it withholds the data when either audit
 row drops and answers a retryable `kInternalError`, with no `audit_persisted` key.
-`get_agent_app_usage`, the hardware CI twins (`list_hardware_ci`, `get_hardware_ci`, `list_hardware_ci_records`), `list_device_removals` (the removals feed; device identifiers tied to a decommission event) and `get_device_live` take this
-posture; `get_device_live`, `get_dex_device_perf_live` and `get_dex_device_procperf_live` take a narrower form of it (only the `requested` row is fail-closed, so no probe is sent without durable evidence, while their generic row stays set-and-proceed and no audit row withholds an answer), and a twin that dispatches a command to a device and stores the result is labelled not read-only and not idempotent (through the closed `kDispatchProbeTools` override) even when its security row is a read. `get_execution_targets` takes the full posture by owner ruling: its page names the
+`get_agent_app_usage`, `get_fleet_topology` and `get_host_topology` (the per-host process, user and connection data), the hardware CI twins (`list_hardware_ci`, `get_hardware_ci`, `list_hardware_ci_records`), `list_device_removals` (the removals feed; device identifiers tied to a decommission event) and `get_device_live` take this
+posture (for the two topology tools the gating row is the success row; the cache-invalidate row of `fresh:true` does not gate); `get_device_live`, `get_dex_device_perf_live` and `get_dex_device_procperf_live` take a narrower form of it (only the `requested` row is fail-closed, so no probe is sent without durable evidence, while their generic row stays set-and-proceed and no audit row withholds an answer), and a twin that dispatches a command to a device and stores the result is labelled not read-only and not idempotent (through the closed `kDispatchProbeTools` override) even when its security row is a read. `get_execution_targets` takes the full posture by owner ruling: its page names the
 devices an execution targeted, and its REST route fails closed on the same audit row. State the
 choice explicitly in the PR, and do not copy it onto a tool whose data is not behavioural PII without
 such a ruling.
+
+**Exception: a fragment that carries the REST route's whole JSON document fails closed.** The two topology
+fragments, `GET /fragments/viz/fleet/topology` and `GET /fragments/viz/host/{id}/topology`, are not a
+rendered lens: each returns the same JSON document as its REST route inside a
+`<script type="application/json">` tag, so a reader gets the full data from the fragment alone. They check the `emit_behavioral_audit` bool before any body is set and answer the REST route's
+503 A4 envelope (`retry_after_ms`, `Sec-Audit-Failed: true`) with no topology, so a refused fragment
+carries nothing a reader could use. A fragment that renders a lens and holds no copy of the REST body
+keeps the `(void)`-discard row above.
 
 ### The two functions involved
 
@@ -879,8 +893,9 @@ see §5 for which chokepoints apply.
    `test_mcp_server.cpp` (`docs/mcp-server.md`, "Adding a tool (checklist)").
 7. **Audit verb.** Pick (or reuse, if a REST/fragment twin already has one) a `noun.verb` action
    string per `docs/observability-conventions.md`'s audit envelope shape. Apply the correct posture
-   per surface (§4) — fail-closed REST, set-and-proceed fragment, `audit_persisted:false` MCP, with
-   the read-vs-mutate distinction from §4's closing note.
+   per surface (§4) — fail-closed REST, set-and-proceed fragment (fail-closed when the fragment carries the
+   REST route's whole JSON document), `audit_persisted:false` MCP (a behavioural-PII
+   twin may fail closed), with the read-vs-mutate distinction from §4's closing note.
 8. **`kExpectedTwins[]` test row.** Add one row per new tool (legacy or registry) to the shared table in
    `tests/unit/server/test_expected_twins.hpp` (§6); the twin-completeness test fails a registry tool
    that has no row or no ledger `mcp_twin`.
