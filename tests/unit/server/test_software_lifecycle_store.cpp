@@ -2,7 +2,7 @@
  * test_software_lifecycle_store.cpp - SoftwareLifecycleStore (born-on-Postgres, schema
  * `software_lifecycle_store`): migration, source-scoped idempotent rule replacement, one declared
  * fact per endpoint per event, authoritative reads (a degrade is never an empty
- * answer), the 500-lookup bound, the declared-read row cap and exact-pair selection, the
+ * answer), the 500-lookup bound, agent-scoped exact-pair selection, the
  * replace_rules rollback and advisory-lock serialisation, and agreement between evaluate_batch and
  * the pure evaluator.
  */
@@ -182,7 +182,7 @@ TEST_CASE("SoftwareLifecycleStore: upsert_declared keeps one fact per endpoint p
                                    fact("16", LifecycleEvent::end_of_support, "2026-06-01", 100)}));
     // An older report never replaces a newer one.
     REQUIRE(store.upsert_declared({fact("15", LifecycleEvent::end_of_life, "2029-01-01", 200)}));
-    const auto got = store.declared_for({{kKey, "16"}});
+    const auto got = store.declared_for({{kKey, "16", "agent-a"}});
     REQUIRE(got.has_value());
     REQUIRE(got->size() == 2);
     for (const auto& f : *got) {
@@ -202,7 +202,7 @@ TEST_CASE("SoftwareLifecycleStore: upsert_declared keeps one fact per endpoint p
         CHECK_FALSE(store.upsert_declared(
             {fact("17", LifecycleEvent::end_of_life, "2028-01-01", 500),
              fact("17", LifecycleEvent::end_of_support, "not-a-date", 500)}));
-        CHECK(store.declared_for({{kKey, "17"}})->empty());
+        CHECK(store.declared_for({{kKey, "17", "agent-a"}})->empty());
     }
     SECTION("a negative last_seen, an empty version or an empty agent_id is refused") {
         CHECK_FALSE(
@@ -302,7 +302,7 @@ TEST_CASE("SoftwareLifecycleStore: reads are empty VALUES on no rows and nullopt
                  "version, event, event_date, last_seen) VALUES "
                  "('agent-a', 'product:corrupt', '1', 'not_an_event', DATE '2030-01-01', 1)");
         CHECK_FALSE(store.rules_for({"product:corrupt"}).has_value());
-        CHECK_FALSE(store.declared_for({{"product:corrupt", "1"}}).has_value());
+        CHECK_FALSE(store.declared_for({{"product:corrupt", "1", "agent-a"}}).has_value());
         CHECK(metrics
                   .counter("yuzu_server_software_lifecycle_store_read_degrade_total",
                            {{"reason", "corrupt_row"}})
@@ -425,49 +425,21 @@ TEST_CASE("SoftwareLifecycleStore: declared_for selects exact (key, version) pai
                                    fact("2", LifecycleEvent::end_of_support, "2028-01-01", 100, b)}));
     // Each key is stored under the other's version only: a read by key alone, or by the two
     // lists as a cross product, would return both rows.
-    const auto crossed = store.declared_for({{a, "2"}, {b, "1"}});
+    const auto crossed = store.declared_for({{a, "2", "agent-a"}, {b, "1", "agent-a"}});
     REQUIRE(crossed.has_value());
     CHECK(crossed->empty());
-    const auto exact = store.declared_for({{a, "1"}, {b, "2"}});
+    const auto exact = store.declared_for({{a, "1", "agent-a"}, {b, "2", "agent-a"}});
     REQUIRE(exact.has_value());
     CHECK(exact->size() == 2);
 }
 
-TEST_CASE("SoftwareLifecycleStore: a declared read over the row cap is a degrade, never a truncated answer",
+TEST_CASE("SoftwareLifecycleStore: one endpoint's fact is not returned for another",
           "[pg][store][lifecycle]") {
     LIFECYCLE_STORE(store);
-    yuzu::MetricsRegistry metrics;
-    store.set_metrics(&metrics);
-    const auto row_cap = [&] {
-        return metrics
-            .counter("yuzu_server_software_lifecycle_store_read_degrade_total",
-                     {{"reason", "row_cap"}})
-            .value();
-    };
-    // 20,001 distinct dates for one (key, version, event): one row past the 20,000 cap, in one
-    // statement.
-    exec_sql(lifecycle_db_fx_.dsn(),
-             "INSERT INTO software_lifecycle_store.lifecycle_declared (agent_id, product_key, "
-             "version, event, event_date, last_seen) SELECT 'a' || g, '" +
-                 kKey + "', '16', 'end_of_life', DATE '2000-01-01' + g, 1 "
-                        "FROM generate_series(0, 20000) g");
-    REQUIRE(scalar(lifecycle_db_fx_.dsn(),
-                   "SELECT count(*) FROM software_lifecycle_store.lifecycle_declared") == "20001");
-
-    CHECK_FALSE(store.declared_for({{kKey, "16"}}).has_value());
-    CHECK(row_cap() == 1.0);
-    const auto ev = store.evaluate_batch({{kKey, "16"}}, kToday, kNow);
-    REQUIRE_FALSE(ev.has_value());
-    CHECK(ev.error().kind == Kind::Unavailable);
-    CHECK(row_cap() == 2.0); // evaluate_batch reads declared facts once
-
-    // Exactly at the cap is an answer.
-    exec_sql(lifecycle_db_fx_.dsn(), "DELETE FROM software_lifecycle_store.lifecycle_declared "
-                                     "WHERE event_date = DATE '2000-01-01'");
-    const auto at_cap = store.declared_for({{kKey, "16"}});
-    REQUIRE(at_cap.has_value());
-    CHECK(at_cap->size() == 20000);
-    CHECK(row_cap() == 2.0);
+    REQUIRE(store.upsert_declared({fact("16", LifecycleEvent::end_of_life, "2027-01-01", 100)}));
+    CHECK(store.declared_for({{kKey, "16", "agent-a"}})->size() == 1);
+    CHECK(store.declared_for({{kKey, "16", "agent-b"}})->empty());
+    CHECK(store.declared_for({{kKey, "16"}})->empty()); // no endpoint
 }
 
 TEST_CASE("SoftwareLifecycleStore: a failed replace_rules rolls back and leaves the stored rows alone",
@@ -629,8 +601,9 @@ TEST_CASE("SoftwareLifecycleStore: evaluate_batch equals the pure evaluator on t
                                    fact("16.1", LifecycleEvent::end_of_life, "2026-01-01",
                                         kNow - 200'000, kKey, "agent-b")}));
 
-    const std::vector<LifecycleLookup> lookups{{kKey, "14.2"}, {kKey, "14.9"}, {kKey, "16.1"},
-                                               {other, "22.04"}, {other, "99.1"}, {"product:none", "1"}};
+    const std::vector<LifecycleLookup> lookups{
+        {kKey, "14.2", "agent-a"}, {kKey, "14.9"},  {kKey, "16.1", "agent-b"},
+        {other, "22.04"},          {other, "99.1"}, {"product:none", "1"}};
     const auto batch = store.evaluate_batch(lookups, kToday, kNow);
     REQUIRE(batch.has_value());
     REQUIRE(batch->size() == lookups.size());

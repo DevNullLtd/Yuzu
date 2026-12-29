@@ -74,10 +74,11 @@ inline constexpr std::size_t kLifecycleBatchMax = 500;
 /// Most declared facts one `upsert_declared` call takes.
 inline constexpr std::size_t kLifecycleDeclaredBatchMax = 5000;
 
-/// One (product key, version) to resolve.
+/// One (product key, version) to resolve, for one endpoint.
 struct LifecycleLookup {
     std::string product_key;
     std::string version;
+    std::string agent_id{}; ///< the endpoint evaluated; empty means no endpoint: rules only
 };
 
 class SoftwareLifecycleStore {
@@ -127,9 +128,9 @@ public:
     /// no rows.
     [[nodiscard]] std::optional<std::vector<LifecycleRule>> rules_of(LifecycleSource source);
 
-    /// Every declared fact of the given exact (product_key, version) pairs (at most
-    /// `kLifecycleBatchMax`; more is refused). nullopt = degraded, refused, or more than 20,000
-    /// rows. An empty vector = no rows.
+    /// Every declared fact each lookup's endpoint reported for its exact (product_key, version)
+    /// (at most `kLifecycleBatchMax` lookups; more is refused). nullopt = degraded or refused; an
+    /// empty vector = no rows.
     [[nodiscard]] std::optional<std::vector<DeclaredFact>>
     declared_for(const std::vector<LifecycleLookup>& lookups);
 

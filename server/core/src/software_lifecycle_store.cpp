@@ -37,8 +37,6 @@ constexpr const char* kReasonCorruptRow = "corrupt_row";
 constexpr const char* kReasonRowCap = "row_cap";
 constexpr const char* kReasonTxnFailed = "txn_failed";
 
-/// Most declared rows one read returns; more is a degrade, never a truncated answer.
-constexpr int kDeclaredReadCap = 20000;
 /// Bound for the seed-load transaction (startup, one writer).
 constexpr std::chrono::milliseconds kWriteTimeout{5000};
 /// Log the first degrade of a log class (see note_degrade) and every 100th after it.
@@ -47,9 +45,9 @@ constexpr std::uint64_t kLogSample = 100;
 const std::vector<pg::PgMigration>& migrations() {
     // Unqualified DDL: the runner sets `search_path` to the store schema for the migration
     // transaction. Runtime statements below schema-qualify explicitly.
-    // ponytail: lifecycle_declared has no prune - a superseded date stays, a few rows per product
-    // version. Nothing writes it until the host support-end source lands; that change adds
-    // clock-guarded retention (docs/clock-guarded-retention.md).
+    // lifecycle_declared has no prune: the evaluator uses a stale declared fact when nothing else
+    // is known. Its primary key bounds it at one row per endpoint per event (migration 2), and a
+    // decommission erases an endpoint's rows (docs/clock-guarded-retention.md).
     static const std::vector<pg::PgMigration> kMigrations = {
         {1,
          "CREATE TABLE lifecycle_rule ("
@@ -431,8 +429,9 @@ SoftwareLifecycleStore::declared_for(const std::vector<LifecycleLookup>& lookups
     std::vector<DeclaredFact> out;
     if (lookups.empty())
         return out;
-    std::vector<std::string> keys, versions;
+    std::vector<std::string> agents, keys, versions;
     for (const auto& l : lookups) {
+        agents.push_back(l.agent_id);
         keys.push_back(l.product_key);
         versions.push_back(l.version);
     }
@@ -443,17 +442,19 @@ SoftwareLifecycleStore::declared_for(const std::vector<LifecycleLookup>& lookups
                          pool_.last_error());
         return std::nullopt;
     }
-    const std::string sql =
+    // Bounded without a LIMIT: the primary key allows two rows per lookup, one per event. An empty
+    // agent_id matches no row.
+    pg::PgResult res = pg::exec_params(
+        lease.get(),
         "SELECT d.agent_id, d.product_key, d.version, d.event, "
         "to_char(d.event_date, 'YYYY-MM-DD'), d.last_seen "
         "FROM software_lifecycle_store.lifecycle_declared d "
-        "JOIN (SELECT DISTINCT k, v FROM unnest($1::text[], $2::text[]) AS t(k, v)) q "
-        "  ON d.product_key = q.k AND d.version = q.v "
-        "ORDER BY d.product_key, d.version, d.event, d.event_date LIMIT " +
-        std::to_string(kDeclaredReadCap + 1);
-    pg::PgResult res = pg::exec_params(
-        lease.get(), sql.c_str(),
-        std::vector<std::string>{pg::to_text_array(views(keys)), pg::to_text_array(views(versions))});
+        "JOIN (SELECT DISTINCT a, k, v FROM unnest($1::text[], $2::text[], $3::text[]) "
+        "  AS t(a, k, v)) q "
+        "  ON d.agent_id = q.a AND d.product_key = q.k AND d.version = q.v "
+        "ORDER BY d.agent_id, d.event",
+        std::vector<std::string>{pg::to_text_array(views(agents)), pg::to_text_array(views(keys)),
+                                 pg::to_text_array(views(versions))});
     if (res.status() != PGRES_TUPLES_OK) {
         if (note_degrade(metrics_, kReadFamily, kReasonQueryError))
             spdlog::warn("SoftwareLifecycleStore: declared_for degraded - query failed "
@@ -462,12 +463,6 @@ SoftwareLifecycleStore::declared_for(const std::vector<LifecycleLookup>& lookups
         return std::nullopt;
     }
     const int n = PQntuples(res.get());
-    if (n > kDeclaredReadCap) {
-        if (note_degrade(metrics_, kReadFamily, kReasonRowCap))
-            spdlog::error("SoftwareLifecycleStore: declared_for found more than {} rows",
-                          kDeclaredReadCap);
-        return std::nullopt;
-    }
     out.reserve(static_cast<std::size_t>(n));
     for (int i = 0; i < n; ++i) {
         const auto ev = parse_lifecycle_event(PQgetvalue(res.get(), i, 3));
