@@ -11,7 +11,6 @@ Over agents/plugins/**/*.{cpp,hpp,mm}, with comments and string/char literals bl
   (b) no include of the agent-core driver bounded_single_flight.hpp, and no use of a *_for_test
       seam declared in agents/core/include/yuzu/agent/win_*.hpp, proc_snapshot_read.hpp,
       pkgdb_files_read.hpp, binary_version_read.hpp, efi_variable_read.hpp, macos_firmlinks_read.hpp,
-      added_time_read.hpp,
       walk_read.hpp or
       agents/core/src/device_load_read.hpp, agents/core/src/open_descriptor_hash_seam.hpp or
       agents/core/src/win_held_file.hpp (hash_file_handle_with_cache_for_test);
@@ -534,7 +533,7 @@ def seams():
                       headers / "pkgdb_files_read.hpp", headers / "binary_version_read.hpp", headers / "file_content_read.hpp",
                       headers / "file_content_write.hpp",
                       headers / "efi_variable_read.hpp", headers / "macos_firmlinks_read.hpp",
-                      headers / "walk_read.hpp", headers / "added_time_read.hpp",
+                      headers / "walk_read.hpp",
                       core / "src" / "device_load_read.hpp", core / "src" / "open_descriptor_hash_seam.hpp",
                       core / "src" / "win_held_file.hpp")
             for name in re.findall(r"\b(\w+_for_test)\s*\(", blank(p.read_text(encoding="utf-8")))}
@@ -914,7 +913,6 @@ class BoundedOsCall(unittest.TestCase):
         self.assertIn("set_efi_os_for_test", self.seams)
         self.assertIn("set_efi_syscalls_for_test", self.seams)
         self.assertIn("read_macos_firmlinks_for_test", self.seams)
-        self.assertIn("read_added_times_for_test", self.seams)
         self.assertIn("hash_file_handle_for_test", self.seams)
         self.assertIn("hash_open_descriptor_for_test", self.seams)
         self.assertIn("hash_pinned_source_for_test", self.seams)
