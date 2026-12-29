@@ -150,7 +150,7 @@
       "definition_id": "security.encryption.state"
     }
   ],
-  "outputs_note": "Rows are pipe-delimited, but the row shape is genuinely different per OS, not one schema with blanks. Windows emits `volume|<drive>|<conversion>|<pct>|<method>|<protection>` — six fields, one row per encryptable volume (`bitlocker_windows_wmi.hpp` `format_volume_row`). Linux emits `volume|<device>|crypto_LUKS|<active|inactive>` — four fields, one row per LUKS superblock (`bitlocker_linux_parsers.hpp` `format_volume_row`). macOS emits a single global `filevault|enabled` / `filevault|disabled` / `filevault|unknown|<diagnostic>` row, followed by zero or more `volume|<label>|<type>|<encrypted|not_encrypted|unknown>` rows, one per APFS volume `diskutil` reported (`bitlocker_plugin.cpp:300-333`). The YAML's five declared `result.columns` (`volume`, `conversion_status`, `percentage_encrypted`, `encryption_method`, `protection_status`) match the Windows row's five post-prefix fields exactly; Linux and macOS populate only the `volume` identifier field from that set — their other fields carry a type/role/state string, not a BitLocker-shaped value, so this table's `Platforms` column is genuinely narrow rather than a stylistic omission. A host that finds nothing still emits one row (`volume|none|no_encryptable_volumes` on Windows, `volume|none|no_encrypted_volumes` on Linux) rather than zero rows, so an empty result is never misread as \"the query didn't run\".",
+  "outputs_note": "Rows are pipe-delimited, but the row shape is genuinely different per OS, not one schema with blanks. Windows emits `volume|<drive>|<conversion>|<pct>|<method>|<protection>` — six fields, one row per encryptable volume (`bitlocker_windows_wmi.hpp` `format_volume_row`). Linux emits `volume|<device>|crypto_LUKS|<active|inactive>` — four fields, one row per LUKS superblock (`bitlocker_linux_parsers.hpp` `format_volume_row`). macOS emits a single global `filevault|enabled` / `filevault|disabled` / `filevault|unknown|<diagnostic>` row (`unknown` also while a conversion is in progress), followed by zero or more `volume|<label>|<type>|<encrypted|not_encrypted|unknown>` rows, one per APFS volume `diskutil` reported (`bitlocker_plugin.cpp:300-333`). The YAML's five declared `result.columns` (`volume`, `conversion_status`, `percentage_encrypted`, `encryption_method`, `protection_status`) match the Windows row's five post-prefix fields exactly; Linux and macOS populate only the `volume` identifier field from that set — their other fields carry a type/role/state string, not a BitLocker-shaped value, so this table's `Platforms` column is genuinely narrow rather than a stylistic omission. A host that finds nothing still emits one row (`volume|none|no_encryptable_volumes` on Windows, `volume|none|no_encrypted_volumes` on Linux) rather than zero rows, so an empty result is never misread as \"the query didn't run\".",
   "platforms": {
     "linux": "supported",
     "macos": "supported",
@@ -186,6 +186,12 @@
       "provenance": "`bitlocker:volume_enumeration_truncated`",
       "status": "`OK`",
       "when": "Windows only — the shared bounded-WMI-query row cap truncated the encryptable-volume list (`bitlocker_plugin.cpp:136-137`)"
+    },
+    {
+      "completeness": "`PARTIAL`",
+      "provenance": "`bitlocker:wmi:deadline_exceeded`",
+      "status": "`CONSTRAINED`",
+      "when": "Windows only — the encryptable-volume query hit the WMI helper's deadline; the row is `error|wmi_deadline_exceeded` and the action returns 1"
     },
     {
       "completeness": "`PARTIAL`",
