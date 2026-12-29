@@ -14894,67 +14894,69 @@ TEST_CASE("#10874 dormant (prefer_spark=true): stop() requested during a batch e
 TEST_CASE("#10874 dormant (prefer_spark=true): a stored rule that cannot be parsed is reported "
           "once and not retried",
           "[spark][guardian][reconcile][claim][10874]") {
+    std::optional<yuzu::test::LogCapture> cap; // outlives the rig's threads
     CongestedFollowerRig10874 r;
     r.use_fake_clock();
     r.congest(CongestedFollowerRig10874::kHeld);
     r.refuse_head();
     REQUIRE(r.f.kv->set("__guardian__", "rule:r2", "{not json"));
-    yuzu::test::LogCapture cap;
+    cap.emplace();
     r.step(10);
     CHECK(r.f.mechanism->watch_call_count() == 2);
     CHECK(r.f.engine->arm_retries() == 0);
     CHECK_FALSE(r.attempts("r2").has_value());
     CHECK(r.failed() == 2);
-    if (!sees_agent_core_logs_10874(cap))
+    if (!sees_agent_core_logs_10874(*cap))
         SKIP("the log capture cannot see the agent library");
-    cap.stop();
-    CHECK(count_of_10874(cap.text(), "cannot be parsed") == 1);
+    cap->stop();
+    CHECK(count_of_10874(cap->text(), "cannot be parsed") == 1);
 }
 
 TEST_CASE("#10874 dormant (prefer_spark=true): a retried arm that fails again, and attempts "
           "running out, are logged once",
           "[spark][guardian][reconcile][claim][10874]") {
+    std::optional<yuzu::test::LogCapture> cap; // outlives the rig's threads
     CongestedFollowerRig10874 r;
     r.use_fake_clock();
     r.congest(CongestedFollowerRig10874::kHeld);
     SECTION("the backend refuses the retried arm") {
         r.refuse_head();
         r.f.mechanism->set_fail_next_watch();
-        yuzu::test::LogCapture cap;
+        cap.emplace();
         r.step(10);
-        if (!sees_agent_core_logs_10874(cap))
+        if (!sees_agent_core_logs_10874(*cap))
             SKIP("the log capture cannot see the agent library");
-        cap.stop();
+        cap->stop();
         // The refusal can land before the attach returns (a synchronous refusal, logged by
         // the reconcile) or after it (logged by the drain). Exactly one of the two lines.
-        CHECK(count_of_10874(cap.text(),
+        CHECK(count_of_10874(cap->text(),
                              "retried spark arm of rule 'r2' failed again (status=Failed)") +
-                  count_of_10874(cap.text(), "spark arm failed for rule 'r2': ") ==
+                  count_of_10874(cap->text(), "spark arm failed for rule 'r2': ") ==
               1);
-        CHECK(count_of_10874(cap.text(), "no retry attempts left") == 0);
+        CHECK(count_of_10874(cap->text(), "no retry attempts left") == 0);
     }
     SECTION("every attempt is refused behind the wedge") {
-        yuzu::test::LogCapture cap;
+        cap.emplace();
         r.step(40);
         CHECK(r.attempts("r2") == std::size_t{5});
-        if (!sees_agent_core_logs_10874(cap))
+        if (!sees_agent_core_logs_10874(*cap))
             SKIP("the log capture cannot see the agent library");
-        cap.stop();
-        CHECK(count_of_10874(cap.text(), "no retry attempts left for rule 'r2'") == 1);
+        cap->stop();
+        CHECK(count_of_10874(cap->text(), "no retry attempts left for rule 'r2'") == 1);
     }
     SECTION("the last attempt cannot read the store") {
         for (int i = 0; i < 40 && r.attempts("r2") < std::size_t{4}; ++i)
             r.step(1);
         REQUIRE(r.attempts("r2") == std::size_t{4});
         exec_trigger_ddl_for_test(r.f.db_.path, "ALTER TABLE kv_store RENAME TO kv_store_away");
-        yuzu::test::LogCapture cap;
+        cap.emplace();
         r.step(20);
         exec_trigger_ddl_for_test(r.f.db_.path, "ALTER TABLE kv_store_away RENAME TO kv_store");
         CHECK(r.attempts("r2") == std::size_t{5});
-        if (!sees_agent_core_logs_10874(cap))
+        if (!sees_agent_core_logs_10874(*cap))
             SKIP("the log capture cannot see the agent library");
-        cap.stop();
-        CHECK(count_of_10874(cap.text(), "no retry attempts left for rule 'r2'") == 1);
+        cap->stop();
+        CHECK(count_of_10874(cap->text(), "no retry attempts left for rule 'r2'") == 1);
     }
 }
 
@@ -15064,6 +15066,7 @@ TEST_CASE("#10874 dormant (prefer_spark=true): a last retried arm that expires b
           "congestion reports that no attempts are left",
           "[spark][guardian][reconcile][claim][10874]") {
     using namespace std::chrono_literals;
+    std::optional<yuzu::test::LogCapture> cap; // outlives the rig's threads
     CongestedFollowerRig10874 r;
     r.use_fake_clock();
     r.congest(CongestedFollowerRig10874::kHeld);
@@ -15072,7 +15075,7 @@ TEST_CASE("#10874 dormant (prefer_spark=true): a last retried arm that expires b
     REQUIRE(r.attempts("r2") == std::size_t{4});
     r.refuse_head();
     // Installed before the workers below start: they log through it when released.
-    yuzu::test::LogCapture cap;
+    cap.emplace();
     // Fill the Service class's quota (3) with parked arms, so the fifth arm waits for a slot.
     r.f.mechanism->set_park_all_watches();
     gpb::GuaranteedStatePush delta;
@@ -15105,16 +15108,17 @@ TEST_CASE("#10874 dormant (prefer_spark=true): a last retried arm that expires b
         10s));
     r.f.mechanism->release_park_all();
     REQUIRE(yuzu::test::spin_until([&] { return r.f.engine->active_io_workers() == 0; }, 10s));
-    if (!sees_agent_core_logs_10874(cap))
+    if (!sees_agent_core_logs_10874(*cap))
         SKIP("the log capture cannot see the agent library");
-    cap.stop();
-    CHECK(count_of_10874(cap.text(), "failed again (status=CongestionExpired)") == 1);
-    CHECK(count_of_10874(cap.text(), "no retry attempts left for rule 'r2'") == 1);
+    cap->stop();
+    CHECK(count_of_10874(cap->text(), "failed again (status=CongestionExpired)") == 1);
+    CHECK(count_of_10874(cap->text(), "no retry attempts left for rule 'r2'") == 1);
 }
 
 TEST_CASE("#10874 dormant (prefer_spark=true): a throw on the last attempt still reports that "
           "no attempts are left",
           "[spark][guardian][reconcile][claim][10874]") {
+    std::optional<yuzu::test::LogCapture> cap; // outlives the rig's threads
     CongestedFollowerRig10874 r;
     r.use_fake_clock();
     r.congest(CongestedFollowerRig10874::kHeld); // the head stays wedged
@@ -15123,14 +15127,14 @@ TEST_CASE("#10874 dormant (prefer_spark=true): a throw on the last attempt still
     REQUIRE(r.attempts("r2") == std::size_t{4});
     r.f.engine->set_post_attach_hook_for_test(
         [](const std::string&) { throw std::runtime_error("injected"); });
-    yuzu::test::LogCapture cap;
+    cap.emplace();
     r.step(20);
     r.f.engine->set_post_attach_hook_for_test({});
     REQUIRE(r.attempts("r2") == std::size_t{5});
-    if (!sees_agent_core_logs_10874(cap))
+    if (!sees_agent_core_logs_10874(*cap))
         SKIP("the log capture cannot see the agent library");
-    cap.stop();
-    CHECK(count_of_10874(cap.text(), "no retry attempts left for rule 'r2'") == 1);
+    cap->stop();
+    CHECK(count_of_10874(cap->text(), "no retry attempts left for rule 'r2'") == 1);
 }
 
 // A throw after attach_rule() returned on the LAST attempt: no further attempt exists to
