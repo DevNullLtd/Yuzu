@@ -267,7 +267,8 @@ std::vector<ServiceInfo> enumerate_services_linux(bool running_only,
     std::vector<std::string> argv;
     if (!systemctl_path.empty()) {
         argv = {systemctl_path, "list-units", "--type=service",
-                running_only ? "--state=running" : "--all", "--no-pager", "--no-legend"};
+                running_only ? "--state=running" : "--all", "--no-pager", "--no-legend",
+                "--plain"};
     }
 
     // Bounded, fork-lock-covered, shell-free argv exec (ADR-3002 rung 2): no
