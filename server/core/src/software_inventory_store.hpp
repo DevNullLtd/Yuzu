@@ -70,7 +70,7 @@ struct SoftwareFleetRow {
     bool facet_enabled{true};
     std::int64_t last_confirmed_at{0}; ///< facet last_confirmed_at; 0 = never confirmed / no row
     /// TRUE when the device has sent no installed-software report within the window of
-    /// kRowStatusCaseSql (database clock).
+    /// kRowStatusCaseSql (database clock), or the row has no facet state.
     bool device_stale{false};
 };
 
@@ -436,17 +436,25 @@ struct SoftwareSummary {
     SoftwareChangeCounts changes_7d;
 };
 
-/// TRUE when the device behind the facet state joined as `fs` has sent an installed-software
-/// report within software_list::kRowUnconfirmedAfterS (259200 s), on the database clock; no
-/// state row is FALSE. A macro so kRowStatusCaseSql and the row reads share one literal. Every
-/// accepted report, hash-only included, moves inventory_state.last_seen.
+/// The report row of the device behind the facet state joined as `fs`, joined as `st`: at most
+/// one row (primary key (agent_id, source)). Every read that uses kRowStatusCaseSql or
+/// YUZU_SW_DEVICE_FRESH_SQL adds it after the `fs` join. A join and not a per-row subquery: a
+/// correlated subquery is parallel-restricted, and the status filter needs the parallel walk to
+/// stay inside its bound.
+#define YUZU_SW_DEVICE_STATE_JOIN_SQL                                                              \
+    "LEFT JOIN software_inventory_store.inventory_state st "                                       \
+    "ON st.agent_id = fs.agent_id AND st.source = 'installed_software'"
+
+/// TRUE when that device has sent an installed-software report within
+/// software_list::kRowUnconfirmedAfterS (259200 s), on the database clock; no state row is
+/// FALSE. A macro so kRowStatusCaseSql and the row reads share one literal. Every accepted
+/// report, hash-only included, moves inventory_state.last_seen.
 #define YUZU_SW_DEVICE_FRESH_SQL                                                                   \
-    "EXISTS (SELECT 1 FROM software_inventory_store.inventory_state st "                           \
-    "WHERE st.source = 'installed_software' AND st.agent_id = fs.agent_id "                        \
-    "AND st.last_seen >= (EXTRACT(EPOCH FROM now()))::bigint - 259200)"
+    "COALESCE(st.last_seen >= (EXTRACT(EPOCH FROM now()))::bigint - 259200, FALSE)"
 
 /// The row-status rule, ONE SQL fragment shared by every read and the rollup. Needs the facet
-/// state joined as `fs` (LEFT JOIN: a missing row is unconfirmed). Its C++ twin is
+/// state joined as `fs` (LEFT JOIN: a missing row is unconfirmed) followed by
+/// YUZU_SW_DEVICE_STATE_JOIN_SQL. Its C++ twin is
 /// software_list_model.hpp derive_status (derive_component_status for the component facet); a
 /// [pg] case runs one case table through both.
 /// A device that has not reported within the window is never `current` (its rows are the last

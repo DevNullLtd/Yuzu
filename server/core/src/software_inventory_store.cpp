@@ -1075,10 +1075,11 @@ void add_version_set(std::string& sql, std::vector<std::string>& params, int& p,
     params.push_back(pg::to_text_array(vs));
 }
 
-// The row-status filter over the shared derivation (kRowStatusCaseSql, facet joined as `fs`).
-// Returns true when a filter was added: the derived status is not indexable, so with no name the
-// predicate walks the whole index and must run under the 5 s bound (status=disabled over 2M
-// rows with no match: 2.65 s, linear).
+// The row-status filter over the shared derivation (kRowStatusCaseSql, facet joined as `fs`, the
+// report row as `st`). Returns true when a filter was added: the derived status is not indexable,
+// so with no name the predicate walks the whole index and must run under the 5 s bound
+// (status=disabled over 2M rows / 10,000 devices with no match, LIMIT 51: median 3.0 s on a
+// 10-core host with 2 parallel workers, linear).
 bool add_status_filter(std::string& sql, std::vector<std::string>& params, int& p,
                        const std::string& status) {
     if (status.empty())
@@ -2326,7 +2327,8 @@ SoftwareInventoryStore::query_software(const SoftwareFleetQuery& q) {
         "NOT " YUZU_SW_DEVICE_FRESH_SQL " "
         "FROM software_inventory_store.installed_software i "
         "LEFT JOIN software_inventory_store.software_facet_state fs "
-        "ON fs.agent_id = i.agent_id AND fs.facet = i.source WHERE 1=1";
+        "ON fs.agent_id = i.agent_id AND fs.facet = i.source " YUZU_SW_DEVICE_STATE_JOIN_SQL
+        " WHERE 1=1";
     std::vector<std::string> params;
     int p = 0;
     if (!q.agent_id.empty()) {
@@ -3464,7 +3466,7 @@ SoftwareInventoryStore::query_components(const SoftwareComponentQuery& q) {
         "FROM software_inventory_store.software_components c "
         "LEFT JOIN software_inventory_store.software_facet_state fs "
         "ON fs.agent_id = c.agent_id AND fs.facet = '" +
-        std::string(kComponentsFacet) + "' WHERE 1=1";
+        std::string(kComponentsFacet) + "' " YUZU_SW_DEVICE_STATE_JOIN_SQL " WHERE 1=1";
     std::vector<std::string> params;
     int p = 0;
     if (!q.agent_id.empty()) {
@@ -3722,7 +3724,7 @@ std::optional<SoftwareTotals> SoftwareInventoryStore::component_totals(
         ") <> 'current') FROM software_inventory_store.software_components c "
         "LEFT JOIN software_inventory_store.software_facet_state fs "
         "ON fs.agent_id = c.agent_id AND fs.facet = '" +
-        std::string(kComponentsFacet) + "' WHERE c.name = $1";
+        std::string(kComponentsFacet) + "' " YUZU_SW_DEVICE_STATE_JOIN_SQL " WHERE c.name = $1";
     std::vector<std::string> params{std::string(name)};
     int p = 1;
     if (!kind.empty()) {
@@ -3809,7 +3811,7 @@ bool SoftwareInventoryStore::refresh_component_rollup(const std::function<bool()
                  "LEFT JOIN software_inventory_store.software_facet_state fs "
                  "ON fs.agent_id = c.agent_id AND fs.facet = '" +
                  std::string(kComponentsFacet) +
-                 "' GROUP BY c.kind, c.name"))
+                 "' " YUZU_SW_DEVICE_STATE_JOIN_SQL " GROUP BY c.kind, c.name"))
             return false;
         if (abort_requested())
             return false;
@@ -4011,8 +4013,9 @@ SoftwareInventoryStore::query_hosts(const SoftwareHostQuery& q) {
     if (q.component_incomplete) {
         // No components row reads `current` (a missing row, a status-only or partial
         // section, a disabled collector), or, with a kind, the current row marks that kind.
-        sql += " AND NOT EXISTS (SELECT 1 FROM software_inventory_store.software_facet_state fs "
-               "WHERE fs.agent_id = inventory_state.agent_id AND fs.facet = '" +
+        sql += " AND NOT EXISTS (SELECT 1 FROM software_inventory_store.software_facet_state "
+               "fs " YUZU_SW_DEVICE_STATE_JOIN_SQL
+               " WHERE fs.agent_id = inventory_state.agent_id AND fs.facet = '" +
                std::string(kComponentsFacet) + "' AND (" + std::string(kRowStatusCaseSql) +
                ") = 'current'";
         if (!q.component_kind.empty()) {
@@ -4075,8 +4078,8 @@ SoftwareInventoryStore::query_hosts(const SoftwareHostQuery& q) {
         pool_, metrics_, "query_hosts (facets)", facet_samplers,
         "SELECT fs.agent_id, fs.facet, fs.status, fs.token, fs.enabled, fs.last_confirmed_at, "
         "fs.duration_ms, fs.bytes_read, NOT " YUZU_SW_DEVICE_FRESH_SQL " "
-        "FROM software_inventory_store.software_facet_state fs "
-        "WHERE fs.agent_id = ANY($1::text[]) ORDER BY fs.agent_id, fs.facet",
+        "FROM software_inventory_store.software_facet_state fs " YUZU_SW_DEVICE_STATE_JOIN_SQL
+        " WHERE fs.agent_id = ANY($1::text[]) ORDER BY fs.agent_id, fs.facet",
         std::vector<std::string>{pg::to_text_array(page_ids)}, parse_facets);
     if (!facets)
         return std::nullopt;

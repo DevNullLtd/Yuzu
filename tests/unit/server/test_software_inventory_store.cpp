@@ -7876,7 +7876,7 @@ TEST_CASE("query_software: selects the install_* columns and facet state; the st
         "SELECT i.agent_id, " + std::string(kRowStatusCaseSql) +
         " FROM software_inventory_store.installed_software i LEFT JOIN "
         "software_inventory_store.software_facet_state fs ON fs.agent_id = i.agent_id AND "
-        "fs.facet = i.source WHERE i.name = 'truth'";
+        "fs.facet = i.source " YUZU_SW_DEVICE_STATE_JOIN_SQL " WHERE i.name = 'truth'";
     std::map<std::string, std::string> sql_status;
     for (const auto& r : sql_rows(pool, derive_sql))
         sql_status[r[0]] = r[1];
@@ -7988,11 +7988,12 @@ TEST_CASE("kRowStatusCaseSql: the component facet reads its token; an installed 
     put_report(pool, "inst");
 
     std::map<std::string, std::string> sql_status;
-    for (const auto& r : sql_rows(pool,
-                                  "SELECT c.agent_id, " + std::string(kRowStatusCaseSql) +
-                                      " FROM software_inventory_store.software_components c LEFT "
-                                      "JOIN software_inventory_store.software_facet_state fs ON "
-                                      "fs.agent_id = c.agent_id AND fs.facet = 'components'"))
+    for (const auto& r :
+         sql_rows(pool, "SELECT c.agent_id, " + std::string(kRowStatusCaseSql) +
+                            " FROM software_inventory_store.software_components c LEFT "
+                            "JOIN software_inventory_store.software_facet_state fs ON "
+                            "fs.agent_id = c.agent_id AND fs.facet = "
+                            "'components' " YUZU_SW_DEVICE_STATE_JOIN_SQL))
         sql_status[r[0]] = r[1];
     REQUIRE(sql_status.size() == static_cast<std::size_t>(n));
 
@@ -8008,11 +8009,13 @@ TEST_CASE("kRowStatusCaseSql: the component facet reads its token; an installed 
               sql_status.at(r.agent_id));
     }
     // The installed facet: the SQL and derive_status agree, and the token is not read.
-    const auto inst = sql_rows(pool, "SELECT " + std::string(kRowStatusCaseSql) +
-                                         " FROM software_inventory_store.installed_software i "
-                                         "LEFT JOIN software_inventory_store.software_facet_state "
-                                         "fs ON fs.agent_id = i.agent_id AND fs.facet = i.source "
-                                         "WHERE i.agent_id = 'inst'");
+    const auto inst = sql_rows(
+        pool,
+        "SELECT " + std::string(kRowStatusCaseSql) +
+            " FROM software_inventory_store.installed_software i "
+            "LEFT JOIN software_inventory_store.software_facet_state "
+            "fs ON fs.agent_id = i.agent_id AND fs.facet = i.source " YUZU_SW_DEVICE_STATE_JOIN_SQL
+            " WHERE i.agent_id = 'inst'");
     REQUIRE(inst.size() == 1);
     CHECK(inst[0][0] == "current");
     CHECK(swl::derive_status("full", true, false) == "current");
@@ -8059,7 +8062,7 @@ TEST_CASE("kRowStatusCaseSql: the shared row-status table, the status filter and
                                 " FROM software_inventory_store." + table +
                                 " t LEFT JOIN software_inventory_store.software_facet_state fs ON "
                                 "fs.agent_id = t.agent_id AND fs.facet = " +
-                                facet_expr))
+                                facet_expr + " " YUZU_SW_DEVICE_STATE_JOIN_SQL))
             out[r[0]] = r[1];
         return out;
     };
@@ -8102,12 +8105,15 @@ TEST_CASE("kRowStatusCaseSql: the shared row-status table, the status filter and
     }
 
     REQUIRE(store.refresh_component_rollup());
-    const auto totals = store.component_totals("jar", "libfoo", std::nullopt);
-    REQUIRE(totals.has_value());
-    CHECK(totals->devices == static_cast<std::int64_t>(components.size()));
-    CHECK(totals->devices_unconfirmed ==
-          std::count_if(components.begin(), components.end(),
-                        [](const auto& e) { return e.second != "current"; }));
+    const auto not_current = std::count_if(components.begin(), components.end(),
+                                           [](const auto& e) { return e.second != "current"; });
+    for (const char* kind : {"jar", ""}) { // the rollup, then the live aggregate
+        CAPTURE(kind);
+        const auto totals = store.component_totals(kind, "libfoo", std::nullopt);
+        REQUIRE(totals.has_value());
+        CHECK(totals->devices == static_cast<std::int64_t>(components.size()));
+        CHECK(totals->devices_unconfirmed == not_current);
+    }
 }
 
 TEST_CASE("row reads age with the device: a hash-only report keeps a row current, silence does not",
@@ -8178,7 +8184,7 @@ TEST_CASE("query_hosts: component_incomplete lists the devices without a current
           "[pg][software_inventory][lookup]") {
     SWINV_SHARED(store, pool);
     namespace swl = yuzu::server::software_list;
-    // Ten devices that all report installed software; E has no component row at all.
+    // Eleven devices that all report installed software; E has no component row at all.
     struct Dev {
         const char* id;
         const char* status; // "" = no component facet row
@@ -8201,6 +8207,9 @@ TEST_CASE("query_hosts: component_incomplete lists the devices without a current
         if (*d.status != '\0')
             put_facet_token(pool, d.id, "components", d.status, d.enabled, d.token);
     }
+    // A full section from a device silent for 73 h does not count as coverage.
+    put_report(pool, "L", 262800);
+    put_facet_token(pool, "L", "components", "full", true, "");
     // A device that never reported installed software is on no list, filter or not.
     put_facet_token(pool, "K", "components", "constrained", true, "");
 
@@ -8216,17 +8225,17 @@ TEST_CASE("query_hosts: component_incomplete lists the devices without a current
     yuzu::server::SoftwareHostQuery q;
     q.component_incomplete = true;
     using V = std::vector<std::string>;
-    CHECK(ids(q) == V{"B", "C", "D", "E", "F", "I", "J"});
+    CHECK(ids(q) == V{"B", "C", "D", "E", "F", "I", "J", "L"});
     q.component_kind = "python";
-    CHECK(ids(q) == V{"B", "C", "D", "E", "F", "G", "I", "J"});
+    CHECK(ids(q) == V{"B", "C", "D", "E", "F", "G", "I", "J", "L"});
     q.component_kind = "native";
-    CHECK(ids(q) == V{"B", "C", "D", "E", "F", "H", "I", "J"});
+    CHECK(ids(q) == V{"B", "C", "D", "E", "F", "H", "I", "J", "L"});
     q.component_kind = "java";
-    CHECK(ids(q) == V{"B", "C", "D", "E", "F", "I", "J"});
+    CHECK(ids(q) == V{"B", "C", "D", "E", "F", "I", "J", "L"});
     q.component_kind = "node";
-    CHECK(ids(q) == V{"B", "C", "D", "E", "F", "G", "I", "J"});
-    // The unfiltered read still lists all ten.
-    CHECK(ids(yuzu::server::SoftwareHostQuery{}).size() == 10);
+    CHECK(ids(q) == V{"B", "C", "D", "E", "F", "G", "I", "J", "L"});
+    // The unfiltered read still lists every reporting device.
+    CHECK(ids(yuzu::server::SoftwareHostQuery{}).size() == 11);
 
     // The SQL and the C++ rule cannot drift: incomplete == no row, or derive != current.
     const auto all = store.query_hosts(yuzu::server::SoftwareHostQuery{});
