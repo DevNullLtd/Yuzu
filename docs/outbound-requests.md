@@ -97,7 +97,7 @@ hidden row is not read. A scope that cannot be decided answers `503` with a retr
 check that decides the scope writes no audit row. The per-connection health read and the
 Integrations panel show every submitter's queue counts, so they need `OutboundRequestAll:Read` as
 well as `OutboundConnection:Read`. An account deleted and created again under the same name reads the
-requests of the earlier account. 
+requests of the earlier account.
 
 **Acting.** The one permission that cancel, resolve and replay check is `OutboundRequest:Write`, whoever
 submitted the request. The preview checks `OutboundRequest:Write` too, and it has the scope of a read: a
