@@ -29,12 +29,13 @@
 // it lowers I/O priority, so under disk contention a healthy call would run past a deadline sized
 // at 4x the healthy normal-priority time (ADR-3008 D6); pacing between calls is the caller's.
 //
-// MEASURED ON NVMe ONLY, one Windows 11 build 26100 host. The two 5000 ms deadlines are over 4x
-// the worst time seen there (ADR-3008 D6): 1.32 ms for the volume facts and, warm, 115.8 ms for
-// 1,024 names. One enumeration page spanning 2,894,239 MFT record slots, few of them in use, ran
-// past 5000 ms twice under load, so kUsnEnumDeadline is 60000 ms: the header has the figures and
-// what stays unbounded. Not measured: HDD, SATA, USB, a gap above 2.9 million slots, ReFS, a cache
-// cold for the whole MFT, a journal that wraps between two pages.
+// MEASURED ON NVMe ONLY, one Windows 11 build 26100 host. The 5000 ms deadlines of the volume
+// facts and names reads are over 4x the worst time seen there (ADR-3008 D6): 1.32 ms and, warm,
+// 115.8 ms for 1,024 names. One enumeration page spanning 2,894,239 MFT record slots, few of them
+// in use, ran past 5000 ms twice under load, so kUsnEnumDeadline is 60000 ms: the header has the
+// figures and what stays unbounded. Not measured: the two journal reads (kUsnJournalDeadline), HDD,
+// SATA, USB, a gap above 2.9 million slots, ReFS, a cache cold for the whole MFT, a journal that
+// wraps between two pages.
 
 #include <yuzu/agent/win_ntfs_enum.hpp>
 

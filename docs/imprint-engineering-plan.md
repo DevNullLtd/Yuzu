@@ -114,13 +114,17 @@ The plan reads the mount table (Linux and macOS) or the volume list (Windows) at
 | Walk-read slots | 384 (read, root) pairs: 96 roots on Windows, 128 elsewhere | ADR-3008 D6 |
 | Excluded directories | 256 entries of at most 4096 bytes | `kMaxExcludedDirs`, `kMaxExcludedDirBytes` |
 | Names a directory loses per slice | 500 | `kPurgeBatchRows` |
+| Change-journal read deadline | 5 s for each of the two journal reads | `kUsnJournalDeadline`, `win_ntfs_enum.hpp` |
+| Change-journal drain steps with no progress | 4 in a row, then records are taken as lost | `kNotifyStuckSteps`, `imprint_notify.hpp` |
+| Passes started for lost change records | at most one a volume an hour | `kNotifyGapPassInterval`, `imprint_baseline.hpp` |
+| Position written with nothing to list | at most once a volume an hour | `kNotifyPersistInterval`, `imprint_baseline.hpp` |
 
 The slice, stall, load, duty and back-off values are reasoned defaults and are **unmeasured** on a saturated
 disk (`file_search_governor.hpp`). The handle-hash figures were measured on one Windows host as that header
 states; a release build, a rotating disk, a network share and ReFS are **unmeasured**. The walk and hash deadlines on
 a real rotating disk and on a Windows cold cache are **unmeasured** (owner ruling 2026-12-18, ADR-3008 D6).
 The store-call deadline on a store at the default budget and the length of a reconcile pass on a large volume
-are **unmeasured**.
+are **unmeasured**, and so are the two change-journal reads.
 
 ## 5. Fleet latency targets
 

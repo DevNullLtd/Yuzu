@@ -85,7 +85,7 @@ inline constexpr std::chrono::milliseconds kFileNamesDeadline{5000};
 /// does not pass this constant by default.
 inline constexpr std::chrono::milliseconds kUsnEnumDeadline{60000};
 
-/// One journal query.
+/// Each of the two journal reads: the position read (a query) and the batch read (a query and a read).
 inline constexpr std::chrono::milliseconds kUsnJournalDeadline{5000};
 
 /// How a journal read ended. The OS's answer is named here and ruled nowhere: what an end means
@@ -261,7 +261,7 @@ YUZU_EXPORT UsnJournalPosition read_usn_journal_position(std::string_view volume
 
 /// The records of `volume` from `start_usn` on, from the journal `journal_id` names: one
 /// FSCTL_QUERY_USN_JOURNAL and at most one FSCTL_READ_USN_JOURNAL. Another journal id is
-/// id_mismatch and a start below the first USN held is entry_deleted, both without a journal read.
+/// id_mismatch and a start outside what the journal holds is entry_deleted, both without a journal read.
 /// One read in flight per volume.
 YUZU_EXPORT UsnJournalBatch read_usn_journal(std::string_view volume, std::uint64_t journal_id,
                                              std::uint64_t start_usn,
