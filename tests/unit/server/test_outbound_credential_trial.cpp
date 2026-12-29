@@ -1086,7 +1086,8 @@ TEST_CASE("T-TRIAL threads: two tests run at once, a third and a repeat are refu
     CHECK(rig.transport->calls == 2);
     // Both places are back, and 3 never ran, so it is admitted.
     CHECK(rig.take(3).has_value());
-    CHECK(rig.refused(1).retry_after == 60000ms);
+    // The minute counts from the start of the call, so the 20 seconds inside it still count.
+    CHECK(rig.refused(1).retry_after == 40000ms);
 }
 
 namespace {
