@@ -83,6 +83,13 @@ std::string rel_time(std::int64_t now_secs, std::int64_t then_secs) {
     return std::to_string(d / 86400) + "d ago";
 }
 
+// The device-level `status` pill, empty while derive_device_status reads "current".
+std::string unconfirmed_pill(std::int64_t last_seen_ms, std::int64_t now_ms) {
+    if (derive_device_status(last_seen_ms, now_ms) == "current")
+        return {};
+    return "<span class=\"pill warn\" title=\"no report for 72 h\">unconfirmed</span>";
+}
+
 bool is_numeric_dec(const std::string& s) {
     if (s.empty() || s == "unknown") return false;
     unsigned long long v = 0;
@@ -1052,6 +1059,7 @@ std::string render_hardware_ci_fragment(const std::string& agent_id, const Hardw
         h += "<span class=\"os-tag\">" + os_label(os) + "</span>";
     h += "<span class=\"hw-mono\">" + esc(agent_id) + "</span>";
     h += "<span class=\"hw-lab\">last seen " + esc(last_seen.empty() ? "?" : last_seen) + "</span>";
+    h += unconfirmed_pill(detail.identity ? detail.identity->last_seen_ms : -1, now_secs * 1000);
     h += "<span style=\"flex:1\"></span>";
     h += sync_button(agent_id, "all", active_lens.c_str(), aff.sync, "Sync now");
     h += "</div>";

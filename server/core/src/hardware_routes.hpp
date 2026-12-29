@@ -106,7 +106,7 @@ struct HwCiAffordances {
 std::string render_hardware_lens_bar(const std::string& agent_id, const std::string& active, bool oob,
                                      bool containment_ui = kContainmentUi);
 
-/// The CI record: back link + header (hostname/OS/online/last-seen/agent id/Sync now)
+/// The CI record: back link + header (hostname/OS/online/last-seen/unconfirmed/agent id/Sync now)
 /// + lens tabs + the active lens's body. `lens` in {"overview","software","tags","actions"}.
 std::string render_hardware_ci_fragment(const std::string& agent_id, const HardwareCiDetail& detail,
                                         const std::string& lens, std::int64_t now_secs,

@@ -636,6 +636,33 @@ TEST_CASE("hardware CI fragment: header status pill — online ok and otherwise 
     CHECK(off.find("<span class=\"pill ok\">online</span>") == std::string::npos);
 }
 
+// Kills: dropping the header's unconfirmed pill, moving its 72 h window, reading a seconds clock as
+// milliseconds, or reading a record with no identity as current.
+TEST_CASE("hardware CI fragment: header reads unconfirmed past 72 h of silence or with no identity",
+          "[hardware][ui]") {
+    constexpr std::int64_t kNowS = 1'000'000;
+    const std::string pill =
+        "<span class=\"pill warn\" title=\"no report for 72 h\">unconfirmed</span>";
+    HardwareCiDetail d;
+    d.ci = std::expected<std::optional<DeviceCiRecord>, CiReadError>(
+        std::optional<DeviceCiRecord>(DeviceCiRecord{}));
+    const auto render = [&] {
+        return render_hardware_ci_fragment("agent-x", d, "", kNowS, HwCiAffordances{});
+    };
+    const auto silent_for = [&](std::int64_t hours) {
+        InventoryDeviceRow identity;
+        identity.last_seen = "seen-then";
+        identity.last_seen_ms = (kNowS - hours * 3600) * 1000;
+        d.identity = identity;
+        return render();
+    };
+
+    CHECK(silent_for(71).find(pill) == std::string::npos);
+    CHECK(silent_for(73).find("last seen seen-then</span>" + pill) != std::string::npos);
+    d.identity.reset();
+    CHECK(render().find("last seen unknown</span>" + pill) != std::string::npos);
+}
+
 // Kills: rendering the KPI strip (all zeros) above the roster-unavailable banner. The marker is
 // the class-use `<div class="gp-tiles">`.
 TEST_CASE("hardware list fragment: a degraded full-form list renders no KPI strip",
@@ -802,6 +829,7 @@ HardwareCiDetail record_detail(DeviceCiRecord r, std::optional<SectionsRead> sec
     id.os = "windows";
     id.online = true;
     id.last_seen = "now";
+    id.last_seen_ms = 1'000; // inside the 72 h window at the goldens' clock (now_secs = 3000)
     d.identity = id;
     d.ci = std::expected<std::optional<DeviceCiRecord>, CiReadError>(std::optional<DeviceCiRecord>(std::move(r)));
     d.ci_sections = std::move(sections);
