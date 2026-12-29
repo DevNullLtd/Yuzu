@@ -1643,6 +1643,11 @@ TEST_CASE("matcher: encryption columns bind on the rows the plugin writes",
     CHECK_FALSE(response_matches(encryption_matcher("volume", "state"), kOk, rows));
     CHECK_FALSE(response_matches(encryption_matcher("method", "-"), kOk,
                                  "status|state|supported|-\nencryption|C:|encrypted|xts_aes_128"));
+    for (const char* level : {"constrained", "unsupported"}) {
+        CAPTURE(level);
+        CHECK_FALSE(response_matches(encryption_matcher("state", level), kOk,
+                                     "status|state|" + std::string(level) + "|bitlocker:access_denied"));
+    }
     // a `status` row of another shape is data
     CHECK(response_matches(encryption_matcher("volume", "E:"), kOk, "status|E:|other|-"));
     CHECK(constrained_answer_is_unresolved(encryption_matcher("state", "not_encrypted"),

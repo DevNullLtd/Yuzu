@@ -42,7 +42,8 @@
 //   "declared_columns":[names in output order], "plugin":"<name>"
 // (written at admission by bind_declared_columns), C's index is its position in that list, each
 // output line is split with `split_fields(plugin, line)`, and a line is skipped unless its field
-// count equals the list's exactly and it is not the header row. When the definition's FIRST
+// count equals the list's exactly and it is not the header row (under the discriminator below, a
+// typed status row is also skipped for every column but the first). When the definition's FIRST
 // declared column carries `discriminator: true` (the columns are then the wire fields in order,
 // leading row-kind tag included), bind_declared_columns also stores "row_discriminator":true and
 // the line is split on every unescaped pipe instead; without the flag a key/value plugin's rows
