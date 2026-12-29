@@ -115,6 +115,12 @@ TEST_CASE("parse_diskutil_apfs_list reads the encryption values exactly", "[bitl
               std::pair{std::string("unknown"), true});
     }
     CHECK(record("|   Encrypted: Yes\n") == std::pair{std::string("encrypted"), false});
+    // A second `Encrypted:` line starts no record of its own: the first value stands, and a
+    // FileVault line after it is still this volume's.
+    CHECK(record("|   Encrypted: Yes\n|   Encrypted: No\n") ==
+          std::pair{std::string("encrypted"), true});
+    CHECK(record("|   Encrypted: No\n|   Encrypted: No\n|   FileVault: Yes\n") ==
+          std::pair{std::string("encrypted"), true});
     // punctuation in front of a known word is not that word
     for (const char* value : {"-Yes", "+No", "> Yes", "=No", "| Yes"}) {
         CAPTURE(value);

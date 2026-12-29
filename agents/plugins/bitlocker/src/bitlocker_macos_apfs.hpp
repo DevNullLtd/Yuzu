@@ -210,11 +210,11 @@ inline std::vector<ApfsVolumeStatus> parse_diskutil_apfs_list(const std::string&
                 : key == "Encryption Progress" ? "encrypting"
                                                : "decrypting";
         } else if (key == "Encrypted" && have_current) {
-            if (have_encrypted)
-                open_headerless();
-            have_encrypted = true;
-            if (!have_filevault)
+            // A second line makes the record unreadable; the first one's value stands.
+            current.unreadable |= have_encrypted;
+            if (!have_filevault && !have_encrypted)
                 current.encrypted_state = detail::classify_yes_no(value);
+            have_encrypted = true;
         }
     }
     flush();
