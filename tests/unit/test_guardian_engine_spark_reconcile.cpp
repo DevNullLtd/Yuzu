@@ -14424,7 +14424,7 @@ TEST_CASE("#10874 dormant (prefer_spark=true): five attempts, then none",
     CHECK(r.failed() == 2);
 }
 
-TEST_CASE("#10874 dormant (prefer_spark=true): a rule that is no longer stored, or is stored "
+TEST_CASE("#10874 dormant (prefer_spark=true): a rule that is not stored, or is stored "
           "disabled, is not retried",
           "[spark][guardian][reconcile][claim][10874]") {
     CongestedFollowerRig10874 r;

@@ -1481,7 +1481,8 @@ design is mentioned it is named as the earlier design.
   not push); an acknowledgment
   persisted by the old waiver is not revoked. A never-returning arm holds the
   generation forever (intended). A push whose unresolved set mixes a wedge with a
-  congestion or ordinary failure forces a Reapply every time. A delta push
+  congestion or ordinary failure forces a Reapply every time (a congestion expiry is also
+  retried by the agent, #10874, above). A delta push
   (`full_sync=false`) during a hold flips identity twice and resets the suppression
   budget (and, since #5547, restarts it on every replacement, delta or full). A delta push that OMITS a
   still-desired unresolved rule no longer drops that rule's retry obligation (#5547):
@@ -1615,7 +1616,8 @@ settled via Astra (codex opine) + Fable (advisor) review, both checked against
    `drain_locked()`'s own recovery scan (`GuardianSparkRuntime::receipt_recovered()`)
    and its contribution is cleared; every OTHER non-Committed status (Failed,
    CongestionExpired, Withdrawn, Stopped) still only ever increments it within one
-   application, exactly as before PR-5d. It also still resets to 0 whenever
+   application, exactly as before PR-5d (since #10874 a CongestionExpired
+   failure also clears when the agent's own retry commits, see R5.3). It also still resets to 0 whenever
    `decide_retry()` returns `Reapply` on a generation that previously failed, which
    begins a FRESH application - that Reapply path is driven by the existing ~25s
    `full_sync` retry cadence and predates PR-5d. Recovery is scoped to THIS
