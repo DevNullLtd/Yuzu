@@ -11,17 +11,16 @@ A statement elsewhere on this page that a rollback, a mixed fleet or an in-place
 
 Running `dev` between releases? Some entries below describe changes on `dev` that are not in a release yet. For what a `git pull` of `dev` changed, run the repository script `python3 scripts/whats-new.py` (`--versions` for the version bumps, rebuild notes and Docker image bumps); see `changelog.d/README.md`.
 
-## ⚠️ Breaking: installed-software `install_date` is `YYYY-MM-DD` or empty, and a macOS application reports the date it was added
+## ⚠️ Breaking: installed-software `install_date` is `YYYY-MM-DD` or empty, and a macOS application has no install date
 
 This describes the build in a fresh deployment (see "Deployment contract (hard cutover)" in the Forensics section of this page): every writer runs this build.
 
-**In short.** Affected: anything that reads `install_date` from the software inventory (REST, MCP, CSV and JSON Lines exports) or from the `installed_apps` results. To do: parse the inventory's value as `YYYY-MM-DD`, and treat empty as unknown.
+**In short.** Affected: anything that reads `install_date` from the software inventory (REST, MCP, and the CSV, XLSX and JSON Lines exports). To do: parse the inventory's value as `YYYY-MM-DD`, and treat empty as unknown.
 
 **What this build does.**
 
 - **Inventory rows.** `install_date` is `YYYY-MM-DD` or empty. Windows converts the registry `InstallDate`; rpm, macOS installer receipts and Homebrew formulae give the UTC date of the recorded install time; a device driver row gives the driver date; dpkg, apk, pacman and the other sources are empty. The agent and the server blank any other value.
-- **macOS applications.** The date is the UTC date the bundle was added to its folder, not the date `system_profiler` reports as Last Modified. An application on a volume that stores no added time has an empty date and the collection stays complete. A failed read of an added time, or a read of all of them that does not finish within 10 seconds, degrades the collection: the server keeps the stored rows, shown as unconfirmed.
-- **The `installed_apps` `list` and `list_per_user` actions.** Windows dates are `YYYY-MM-DD`; rpm-based Linux gives rpm's formatted install time and macOS gives Last Modified.
+- **macOS applications.** A macOS application row has an empty `install_date`: `system_profiler`'s Last Modified is a modification time, not an install time.
 
 **Who is affected.** Scripts, reports and integrations that read or compare `install_date`.
 

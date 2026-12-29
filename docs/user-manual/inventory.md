@@ -108,21 +108,18 @@ cadences.
   | `release` | ✓ | ✓ (empty for native pkgs) | ✓ (pkgrel) | ✓ | — | — | — | — | — | — | revision | commit | — | — | — | — | — | — | — | — | — |
   | `arch` | ✓ | ✓ | — | — | — | — | — | — | — | — | — | ✓ | — | — | — | — | — | — | — | ✓ | — |
   | `publisher` | VENDOR, else PACKAGER, else `via:rpm` | Maintainer, else `via:deb` | `via:apk` | `via:pacman` | Publisher, else `via:windows` | signing leaf CN, else `via:macos` | `via:macos_pkgutil` | `via:brew` | `via:brew` | `Microsoft` | `via:snap` | `via:flatpak` | `Publisher`, else `via:msi` | the `PythonCore` registry tag (Windows), else `via:python` (always on Linux and macOS) | `IBM` | `Microsoft` | the build's self-reported `IMPLEMENTOR`, else `via:jvm` | `via:chocolatey` | `via:winget` | `via:appx` | provider, else signer, else `via:windows`; Linux `via:kernel_module` |
-  | `install_date` | ✓ | — | — | — | ✓ | added date | ✓ (receipt's install time) | ✓ (receipt's install time; formulae only) | — | — | — | — | — | — | — | — | — | — | — | — | ✓ (Windows driver date) |
+  | `install_date` | ✓ | — | — | — | ✓ | — | ✓ (receipt's install time) | ✓ (receipt's install time; formulae only) | — | — | — | — | — | — | — | — | — | — | — | — | ✓ (Windows driver date) |
   | `signature_status` | `signed`/`unsigned` (stored header tags) | — | — | — | — | `signed`/`unsigned`; empty = not read | — | — | — | — | — | — | — | — | — | — | — | — | — | — | `signed`/`unsigned`; empty = unknown |
   | `distro_id` / `distro_version` | ✓ | ✓ | ✓ | ✓ | — | — | — | — | — | — | — | — | — | — | — | — | — | — | — | — | — |
 
   **`install_date` is `YYYY-MM-DD` or empty.** Windows converts the Uninstall key's
   `InstallDate` (eight digits). An rpm row, a macOS installer receipt and a Homebrew formula
   row give the UTC date of the recorded install time, so an install near midnight can read a
-  day earlier or later than the device's local calendar. A macOS application row gives the UTC
-  date the bundle was added to its folder, which an update that replaces the bundle moves; it
-  is not the date `system_profiler` reports as Last Modified. A device driver row gives the
-  driver date. dpkg, apk, pacman and every other source record none, and their rows are empty,
-  as is any value that is not a date: the agent and the server both blank it. A macOS
-  application on a volume that stores no added time has an empty date and the collection stays
-  complete. If reading an added time fails, or the read of all of them does not finish within 10
-  seconds, the `installed_apps` collection is degraded (below).
+  day earlier or later than the device's local calendar. A device driver row gives the
+  driver date. Every other row is empty, macOS application, dpkg, apk and pacman rows among
+  them, as is any value that is not a date: the agent and the server both blank it. A macOS
+  application row is empty because `system_profiler`'s Last Modified is a modification time,
+  not an install time.
 
   **`publisher` is never empty.** It is the vendor the source itself declares; when a
   source declares none, it is the label `via:<ecosystem>` (`via:brew`, `via:snap`,
@@ -359,8 +356,7 @@ cadences.
   any acquisition step does not complete on its own terms — a timeout, a spawn
   failure, a killed child, a capture truncation, a nonzero exit from a
   top-level enumerator, exhaustion of the 120-second whole-collection budget
-  mid-enrichment or mid-receipt-walk, either runaway guard above, (macOS
-  only) a failed or unfinished read of the applications' added times, or (macOS
+  mid-enrichment or mid-receipt-walk, either runaway guard above, or (macOS
   only) `system_profiler` or `pkgutil` running successfully and reporting
   nothing at all — the agent reports the whole collection as degraded (return code 1,
   result `CONSTRAINED`/`PARTIAL`, no rows) and the daily sync reports the
