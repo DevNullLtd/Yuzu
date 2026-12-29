@@ -797,7 +797,8 @@ spec:
           its drive letter when a volume maps it, and a value in device form
           does not match such a path. The text is matched against the path
           before and after the row rewrites it (CR, LF and NUL as a space, a
-          trailing `\` as `/`). A descriptor whose path could not be read is
+          trailing `\` as `/`). On Windows a file on a share also matches its
+          `\\server\share` spelling. A descriptor whose path could not be read is
           left out and makes the answer partial. A mapped file that was
           deleted reads on Linux with " (deleted)" after its path.
         validation:
