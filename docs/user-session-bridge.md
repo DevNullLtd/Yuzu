@@ -562,6 +562,17 @@ A call is a flagged action run now, with no `answer_window_minutes`.
   `not_reachable` (provenance `bridge:<phase>_timeout`); after the call is sent it is `status|timeout`
   and the helper is told to cancel. The time left is passed to the plugin as
   `yuzu_ctx_time_left_ms()` (see section 8).
+- **The session list is read once.** It decides who is asked. Whose session takes the call is decided
+  when the channel is bound, not by the list: on Windows the pipe admits the target SID and the
+  client's session id must equal the target (section 3.1); on macOS the listener takes only a peer
+  whose code meets the signing requirement, under the target's user id and the audit session id the
+  start waits for (section 3.2); on Linux the peer's user id, process and control group are checked and
+  the user's display session is read again through the same filter (sections 3.3 and 4). A held channel
+  is used only while its user key is the target's. So a change between the list and the call cannot move
+  a call to another account: the call reaches the account the list named, in the session it was started
+  for, or ends unreachable or timed out. The list can be out of date about which session is on the
+  console, which changes who sees a form, not who answers. `certificates.login_keychain` takes no
+  account from the list at all: it reads the login keychain of the account the helper runs as.
 - **At most 4 calls at once per helper**; a fifth answers `status|busy`. A helper that exits idle
   between the daemon's decision and the send is retried once on a fresh helper inside the same
   deadline; a helper that closes without a goodbye is not retried.
