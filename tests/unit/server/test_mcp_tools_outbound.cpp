@@ -3023,15 +3023,18 @@ bool has_text(const std::string& text, std::string_view needle) {
 // that depends on fields a cancel keeps. `outcome_reason` is not one of them.
 void check_search_before_new_submit(const std::string& text) {
     INFO(text);
-    CHECK(has_text(text, "search the vendor for the record if outcome is rejected or throttled"));
-    CHECK(has_text(text, "generation is above 1"));
+    CHECK(has_text(text, "search the vendor for the record unless the request shows that nothing "
+                         "was sent"));
+    CHECK(has_text(text, "attempt_no is 0 or 1"));
+    CHECK(has_text(text, "outcome is absent or not_sent"));
+    CHECK(has_text(text, "finds nothing is not proof"));
 }
 
 void check_cancel_text(const std::string& text) {
     check_search_before_new_submit(text);
     const auto replaced = text.find("replaces outcome_reason with " +
                                     std::string{ob::reason::kOperatorCancelled} +
-                                    " and keeps outcome and generation");
+                                    " and keeps outcome and attempt_no");
     const auto after = text.find("After the cancel and before that new");
     const auto search = text.find("search the vendor for the record");
     REQUIRE(replaced != std::string::npos);
@@ -3043,7 +3046,7 @@ void check_cancel_text(const std::string& text) {
     // The condition is not the reason, which the cancel has replaced.
     CHECK_FALSE(has_text(text, ob::reason::kRejectedByVendor));
     CHECK_FALSE(has_text(text, ob::reason::kThrottleBeyondHorizon));
-    CHECK(has_text(text, "finds nothing is not proof"));
+    CHECK(has_text(text, "If you cannot read the request, search"));
 }
 
 void check_replay_text(const std::string& text) {
@@ -3051,11 +3054,11 @@ void check_replay_text(const std::string& text) {
     CHECK(has_text(text, "Yuzu treats a dead request as having had no effect in its current "
                          "generation"));
     CHECK_FALSE(has_text(text, "ended without an effect"));
-    CHECK(has_text(text, ob::reason::kRejectedByVendor));
-    CHECK(has_text(text, ob::reason::kThrottleBeyondHorizon));
+    // An earlier attempt counts too: the last outcome alone does not show it.
+    CHECK(has_text(text, "this or an earlier attempt"));
+    CHECK(has_text(text, "outcome shows only the last settled attempt"));
     CHECK(has_text(text, "does not check that the vendor created nothing before it answered"));
     CHECK(has_text(text, "neither replay the request nor submit the work again"));
-    CHECK(has_text(text, "finds nothing is not proof"));
 }
 
 } // namespace

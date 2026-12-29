@@ -10915,8 +10915,9 @@ groups:
             ordering key, or submit a new request when it cannot be replayed (its payload is
             gone, the attempt of its latest claim may have reached the vendor, or the payload
             itself must change). Before a replay or a new request, search the vendor for the
-            record when the reason is rejected_by_vendor or throttle_beyond_horizon: the vendor
-            answered, and Yuzu does not check that it created nothing before that. The replay checks
+            record unless the request shows that nothing was sent (attempt_no is 0 or 1 and outcome
+            is absent or not_sent): Yuzu does not check that the vendor created nothing before it
+            answered. The replay checks
             only the attempt of the latest claim: when an operator sent the request again earlier,
             read its earlier attempts and search the vendor first. A dead request that has an
             ordering key holds its key until it is cancelled, or replayed and then ends: a new

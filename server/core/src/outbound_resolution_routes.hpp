@@ -41,10 +41,12 @@
 /// `retry_wait` request may have been attempted already.
 ///
 /// REPLAY AND PREVIEW. Yuzu treats a `dead` request as having had no effect in its current
-/// generation, so a replay needs no duplicate-risk confirmation. When the vendor's answer ended the
-/// request (`rejected_by_vendor` or `throttle_beyond_horizon`), Yuzu does not check that the vendor
-/// created nothing before it answered, so the texts tell the operator to search the vendor for the
-/// record before a replay or a new request. A replay needs the token of a preview the operator read
+/// generation, so a replay needs no duplicate-risk confirmation. The vendor may have answered this
+/// or an earlier attempt, and Yuzu does not check that it created nothing before it answered.
+/// `outcome` shows only the last settled attempt (a throttle can be followed by a send that did not
+/// go out), so the texts tell the operator to search the vendor for the record before a replay or a
+/// new request unless `attempt_no` is 0 or 1, `outcome` is absent or `not_sent` and the request was
+/// never in `needs_resolution` (a claim lost after the send intent writes no outcome). A replay needs the token of a preview the operator read
 /// (the service recomputes it and refuses a stale one) and the attempt number the operator saw. A
 /// replay sends with a new idempotency key. The preview shows the request as the next send would
 /// render it, with personal values masked, the credential header named without a value, and a
@@ -191,8 +193,9 @@ struct ResolutionRefusal {
     case ResolutionError::PayloadExpired:
         return fault(409, "the request's data was removed when its retention period ended, so it "
                           "cannot be sent again. Submit a new request, but first search the vendor "
-                          "for the record if this one's outcome is rejected or throttled, or if "
-                          "its generation is above 1. Do not submit if the record is there; a "
+                          "for the record unless this one shows that nothing was sent: attempt_no "
+                          "is 0 or 1, outcome is absent or not_sent, and it was never in "
+                          "needs_resolution. If you cannot read it, search. Do not submit if the record is there; a "
                           "search that finds nothing is not proof that it is not");
     case ResolutionError::PreviewStale:
         return fault(409, "the request or its connection's settings (revision) changed after the "
@@ -204,10 +207,10 @@ struct ResolutionRefusal {
                           "connection, a changed pack and stored data that does not render cannot "
                           "be corrected: submit a new request, after cancelling this one if it is "
                           "dead with an ordering key, which releases its key. Before the new "
-                          "request, search the vendor for the record if this one is in "
-                          "needs_resolution, if its outcome is rejected or throttled (a cancel "
-                          "keeps the outcome and replaces the reason), or if its generation is "
-                          "above 1. Do not submit if the record is there; a search that finds "
+                          "request, search the vendor for the record unless this one shows "
+                          "that nothing was sent: attempt_no is 0 or 1, outcome is absent or "
+                          "not_sent (a cancel keeps both and replaces the reason), and it was "
+                          "never in needs_resolution. If you cannot read it, search. Do not submit if the record is there; a search that finds "
                           "nothing is not proof that it is not");
     case ResolutionError::EffectUnknown:
         return fault(409, "the attempt of the request's latest claim may have reached the vendor, "

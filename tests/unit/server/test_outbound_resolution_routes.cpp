@@ -794,22 +794,23 @@ TEST_CASE("every refusal that advises a new request asks for the vendor search f
         }
         const std::string advice{refusal.remediation};
         CHECK(has(advice, "search the vendor for the record"));
-        // The condition uses the outcome, which a cancel keeps, not the reason, which it replaces.
-        CHECK(has(advice, "outcome is rejected or throttled"));
+        // The condition uses fields a cancel keeps, not the reason, which it replaces, and the
+        // attempt number, because the outcome shows only the last settled attempt.
+        CHECK(has(advice, "attempt_no is 0 or 1"));
+        CHECK(has(advice, "outcome is absent or not_sent"));
+        CHECK(has(advice, "never in needs_resolution"));
+        CHECK(has(advice, "If you cannot read it, search"));
         CHECK_FALSE(has(text, reason::kRejectedByVendor));
         CHECK_FALSE(has(text, reason::kThrottleBeyondHorizon));
-        CHECK(has(advice, "generation is above 1"));
         CHECK(has(advice, "Do not submit if the record is there"));
         CHECK(has(advice, "finds nothing is not proof"));
     }
     CHECK(advising == std::set<std::string>{"effect_unknown", "not_replayable", "payload_expired"});
     const std::string expired{resolution_refusal_of(ResolutionError::PayloadExpired).message};
-    CHECK(has(expired, "search of the vendor for the record if the outcome is rejected or "
-                       "throttled or the generation is above 1"));
-    // A preview or a send_again can meet not_replayable in needs_resolution, where the vendor may
-    // have acted whatever the outcome says. The search comes after the step that ends the request.
+    CHECK(has(expired, "search of the vendor for the record unless the request shows that "
+                       "nothing was sent"));
+    // The search comes after the step that ends the request.
     const std::string blocked{resolution_refusal_of(ResolutionError::NotReplayable).remediation};
-    CHECK(has(blocked, "if this one is in needs_resolution"));
     const auto ends = blocked.find("after cancelling this one");
     REQUIRE(ends != std::string::npos);
     CHECK(ends < blocked.find("search the vendor for the record"));

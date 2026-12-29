@@ -739,9 +739,8 @@ settled to `retry_wait` is sent again once its row is stored) and `audit_owed` s
 - **A delayed former leader can still finish an HTTP request.** The fence and the attempt token stop
   it from changing any state; they cannot stop a request it already sent.
 - A request that ends `dead` or `expired` keeps its caller key: to try again the submitter uses a new
-  key. When the vendor's answer ended the request (`rejected_by_vendor` or `throttle_beyond_horizon`),
-  search the vendor for the record first (see the
-  [operator runbook](outbound-runbook.md#a-dead-request-is-to-be-sent-again)).
+  key. Search the vendor for the record first, unless
+  [the request shows that nothing was sent](outbound-runbook.md#when-to-search-the-vendor-first).
 - Request variables are kept in plain text in the queue until they are removed. A request that has
   ended has its variable values removed 30 days after it ended and is deleted 180 days after it
   ended, with its `attempt` rows (one per send intent, including each retry of a not-sent answer); a
