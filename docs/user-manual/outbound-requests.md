@@ -27,8 +27,8 @@ the queue are described for developers in [`docs/outbound-requests.md`](../outbo
   enforcement on, the submitter must still hold `OutboundRequest:Execute`. With RBAC enforcement
   off, the account's stored role must still be admin: neither an `Administrator` grant nor a
   temporary elevation counts, so a request that was accepted only because of a temporary elevation
-  ends `dead`. Either way the account must be active. A submitter who no longer passes ends the queued request `dead`
-  (`submitter_not_permitted`). With enforcement on, removing the account's
+  ends `dead`. Either way the account must be active. A submitter who no longer passes ends the
+  queued request `dead` (`submitter_not_permitted`). With enforcement on, removing the account's
   `OutboundRequest:Execute` grant (its `Administrator` assignment) or deactivating the account
   stops its queued requests; changing the account role alone does not, because the check reads
   the grant. With enforcement off, demoting the account from admin or deactivating it stops them.

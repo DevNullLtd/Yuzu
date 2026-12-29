@@ -78,8 +78,8 @@ An error outside the list never makes a call `not_sent` under this rule; what it
 the rest of the call (see the tables below). The deadline refusal is decided outside this rule: when
 the header writer finds the deadline reached, httplib reports `Write`, which is not on the list, and
 the outcome is `not_sent` (`deadline_during_connect`), because no request byte was written.
-`local_resource_unavailable` is also decided outside it, without reading the httplib error. An allow-listed error
-that does not meet the `pre_write_error` conditions, for example because the header writer fired, is
+`local_resource_unavailable` is also decided outside it, without reading the httplib error. An
+allow-listed error that does not meet the `pre_write_error` conditions, for example because the header writer fired, is
 `ambiguous` (`error_after_header_writer`) unless an earlier rule in the tables below matches.
 
 A bare `Connection` or `ConnectionTimeout` error is not enough on its own. httplib can reconnect

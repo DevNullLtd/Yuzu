@@ -100,8 +100,8 @@ permission read of `OutboundRequest:Execute`. With enforcement off, nothing gran
 the check falls back to the local account's stored role, which must be admin and which
 `AuthManager::holds_local_admin_role` reads (not the `Administrator` grant row, and not a temporary
 elevation of the submitter's session); a role read that fails holds the request, and an account that
-does not exist ends it `dead`. When the enforcement state itself cannot be confirmed (a degraded view), the request is
-held. Removing the grant (enforcement on) or demoting the account from admin (enforcement off)
+does not exist ends it `dead`. When the enforcement state itself cannot be confirmed (a degraded
+view), the request is held. Removing the grant (enforcement on) or demoting the account from admin (enforcement off)
 while a request is queued stops its send: it ends `dead`. The
 principal is looked up byte for byte as a `user` principal id. The decision is in
 `outbound_submitter_authority.hpp`.

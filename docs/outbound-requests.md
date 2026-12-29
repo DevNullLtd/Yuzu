@@ -38,10 +38,10 @@ key](#ordering-key)); a `dead` request that has an ordering key is moved on by a
 Who can submit: a **local** administrator, that is a user with `OutboundRequest:Execute` (seeded to
 the Administrator role only, by `RbacStore::seed_defaults` in `server/core/src/rbac_store.cpp`). A
 user who signed in through SAML or OIDC (their id contains a colon) cannot submit over REST or MCP.
-Neither can a token owned by one, nor an engine principal. The sender also refuses to send a queued request whose submitter is such a
-principal: it ends it `dead` with the reason `submitter_not_permitted` and one audit row. The
-workaround is a separate local administrator account used for outbound requests. Service-scoped
-tokens are refused.
+Neither can a token owned by one, nor an engine principal. The sender also refuses to send a queued
+request whose submitter is such a principal: it ends it `dead` with the reason
+`submitter_not_permitted` and one audit row. The workaround is a separate local administrator account
+used for outbound requests. Service-scoped tokens are refused.
 
 **REST.** `POST /api/v1/outbound/requests` with a JSON body. Variable values are strings on the wire.
 
