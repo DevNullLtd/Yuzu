@@ -10566,7 +10566,7 @@ Sets both values on one product (`Inventory:Write`). The body is a JSON object w
 {"norm_key": "contoso:studio:standard", "governance_status": "prohibited", "managed": false}
 ```
 
-`200` returns the product in the shape of a list item. A missing, extra or wrongly typed field, a status outside the four words, or a `norm_key` outside those limits is a `400`; a `norm_key` no product has is a `404`. The write is audited as `inventory.software.curation.governance` BEFORE the store is touched; an audit row that cannot be stored is a `503` with `Sec-Audit-Failed: true` and nothing is written. The route is exempt from MFA step-up and dispatches no work to a device.
+`200` returns the product in the shape of a list item. A missing, extra or wrongly typed field, a status outside the four words, or a `norm_key` outside those limits is a `400`; a `norm_key` no product has is a `404`. The write is audited as `inventory.software.curation.governance` BEFORE the store is touched; an audit row that cannot be stored is a `503` with `Sec-Audit-Failed: true` and nothing is written. A store that fails the write is also a `503`, with `retry_after_ms`: the outcome is not known, so read the product before sending the request again. The route is exempt from MFA step-up and dispatches no work to a device.
 
 #### Software collection settings
 
