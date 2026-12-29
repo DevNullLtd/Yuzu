@@ -192,8 +192,7 @@ residual of ADR-0079), and two submitters' requests for one record are not order
    start time and can invert against commit order. That holds only while the sequence is created with `CACHE 1`
    (migration 5 does so): with a larger cache, sessions take blocks of numbers ahead and hand them out of commit
    order. The store checks the cache size when it opens and refuses to start if it has been changed. An
-   unkeyed request has neither a key nor a number (a check constraint ties the two columns together), so a
-   request submitted without a key behaves as before.
+   unkeyed request has neither a key nor a number (a check constraint ties the two columns together).
    The sequence is owned by the column `request.ordering_seq`, so a dump of the table can carry it. A
    restore of the request table alone, or a manual change of the sequence, can still leave the sequence behind
    the stored numbers: the next keyed submit would then collide with a stored number, or take a place before

@@ -24,8 +24,13 @@
  *     materialised count; 413 if over, with audit row. We do NOT serve
  *     a truncated snapshot -- truncation would mislead operators about
  *     which subset they're seeing.
- *  8. Serialise + ship. Per-request latency goes to the
- *     yuzu_viz_topology_request_seconds histogram.
+ *  8. Serialise, write the success audit row, then ship. The row is written
+ *     BEFORE any body is set: when it is not saved (the audit callback
+ *     returns false or throws) the reply is a 503 A4 envelope with
+ *     `Sec-Audit-Failed: true` and no topology; an empty callback is
+ *     audit-off and still serves (rest_audit.hpp). Per-request latency goes
+ *     to the yuzu_viz_topology_request_seconds histogram, on a served reply
+ *     only.
  *
  * Fragment vs JSON routes share the same body via handle_topology(). The
  * fragment wraps the JSON in `<script type="application/json"
@@ -48,12 +53,14 @@
 #include "offline_endpoint_store.hpp"
 #include "offline_endpoint_types.hpp" // kOfflineRosterRowCap (static_assert below)
 #include "rest_a4_envelope_http.hpp" // detail::a4_error
+#include "rest_audit.hpp"            // detail::emit_behavioral_audit
 
 #include <yuzu/metrics.hpp>
 
 #include <spdlog/spdlog.h>
 
 #include <chrono>
+#include <cstdint>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -77,6 +84,30 @@ namespace {
 /// inlining `detail::a4_error` at all 13 call sites.
 std::string error_envelope(httplib::Response& res, std::string_view message) {
     return detail::a4_error(res, message);
+}
+
+/// Retry hint of the 503 answered when the success row is not saved.
+constexpr std::int64_t kAuditRefusalRetryMs = 5000;
+
+/// Writes the success audit row of a topology reply and says whether the reply may be served.
+/// Returns true when the row is saved, or when no audit callback is registered (audit-off).
+/// Returns false after answering 503 with the A4 envelope and `Sec-Audit-Failed: true`
+/// (`emit_behavioral_audit` sets the header); the caller returns without setting any body, so a
+/// reply that is refused carries no topology. A callback that throws counts as not saved.
+[[nodiscard]] bool save_access_row_or_refuse(const VizRoutes::AuditFn& audit_fn,
+                                             const httplib::Request& req, httplib::Response& res,
+                                             const std::string& action,
+                                             const std::string& target_type,
+                                             const std::string& target_id,
+                                             const std::string& row_detail) {
+    if (detail::emit_behavioral_audit(audit_fn, req, res, action, "success", target_type, target_id,
+                                      row_detail))
+        return true;
+    res.status = 503;
+    res.set_content(detail::a4_error(res, "audit subsystem unavailable; request not served",
+                                     {.retry_after_ms = kAuditRefusalRetryMs}),
+                    "application/json");
+    return false;
 }
 
 bool parse_bool_param(const httplib::Request& req, std::string_view key, bool default_value) {
@@ -313,7 +344,7 @@ void VizRoutes::handle_topology(const httplib::Request& req, httplib::Response& 
         return;
     }
 
-    // ── 8. Serialise + respond ───────────────────────────────────────────
+    // ── 8. Serialise, write the access row, then respond ─────────────────
     nlohmann::json j = *snap;
     if (offline_degraded)
         j["offline_roster_degraded"] = true;
@@ -327,6 +358,17 @@ void VizRoutes::handle_topology(const httplib::Request& req, httplib::Response& 
     // internationalized agent data. Shared with the MCP twin so the fix
     // cannot drift between transports the way the original bug did.
     auto body = dump_topology_safe(j);
+
+    // The success row is saved BEFORE any body is set: a reply whose row is not saved is a 503
+    // with no topology, on the JSON route and the fragment alike.
+    if (!save_access_row_or_refuse(audit_fn_, req, res, "viz.fleet_topology", "FleetTopology", "",
+                                   "machines=" + std::to_string(snap->machines.size()) +
+                                       " include_vuln=" + (include_vuln ? "1" : "0") +
+                                       (fresh ? " fresh=1" : "") +
+                                       (as_fragment ? " fragment=1" : "") +
+                                       (offline_degraded ? " offline_roster_degraded=1" : "") +
+                                       (offline_truncated ? " offline_roster_truncated=1" : "")))
+        return;
 
     if (as_fragment) {
         // HTMX fragment: parser-recoverable script tag carrying the JSON.
@@ -345,15 +387,6 @@ void VizRoutes::handle_topology(const httplib::Request& req, httplib::Response& 
         res.set_content(std::move(fragment), "text/html; charset=utf-8");
     } else {
         res.set_content(std::move(body), "application/json");
-    }
-
-    if (audit_fn_) {
-        audit_fn_(req, "viz.fleet_topology", "success", "FleetTopology", "",
-                  "machines=" + std::to_string(snap->machines.size()) +
-                      " include_vuln=" + (include_vuln ? "1" : "0") + (fresh ? " fresh=1" : "") +
-                      (as_fragment ? " fragment=1" : "") +
-                      (offline_degraded ? " offline_roster_degraded=1" : "") +
-                      (offline_truncated ? " offline_roster_truncated=1" : ""));
     }
 
     if (metrics_) {
@@ -452,6 +485,11 @@ void VizRoutes::handle_host_topology(const httplib::Request& req, httplib::Respo
             // handle_topology's identical fix above.
             auto body = dump_topology_safe(j);
 
+            // The success row is saved BEFORE any body is set (see handle_topology).
+            if (!save_access_row_or_refuse(audit_fn_, req, res, "viz.host_topology", "HostTopology",
+                                           agent_id, as_fragment ? "fragment=1" : ""))
+                return;
+
             if (as_fragment) {
                 escape_json_for_script(body);
                 std::string fragment;
@@ -464,9 +502,6 @@ void VizRoutes::handle_host_topology(const httplib::Request& req, httplib::Respo
                 res.set_content(std::move(body), "application/json");
             }
 
-            if (audit_fn_)
-                audit_fn_(req, "viz.host_topology", "success", "HostTopology", agent_id,
-                          as_fragment ? "fragment=1" : "");
             if (metrics_) {
                 const auto elapsed = std::chrono::steady_clock::now() - t_start;
                 metrics_->histogram("yuzu_viz_topology_request_seconds")

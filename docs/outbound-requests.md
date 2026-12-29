@@ -194,7 +194,7 @@ body with an ordering key and no caller key is refused `400` `ordering_key_needs
 caller key is always required. Without the caller key a repeat of a submit whose answer was lost could not
 find the first request, and would queue a copy behind later requests of the key. Use one when requests about the same record must reach the
 vendor in the order they were queued, for example a create followed by an update of one record. A
-request without an ordering key is not ordered against anything and behaves as it always did.
+request without an ordering key is not ordered against anything.
 
 **The guarantee.** Yuzu does not start sending a keyed request until every earlier request with the same
 key, on the same connection and from the same submitter, has ended. A request has ended when it is

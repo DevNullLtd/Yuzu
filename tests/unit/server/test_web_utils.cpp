@@ -1577,15 +1577,15 @@ TEST_CASE("metrics_loopback_peer_exempt: remote, empty and lookalike addresses f
 TEST_CASE("unauthenticated_answer: /metrics is a 401 JSON for a scraper, with or without an "
           "htmx header",
           "[web_utils][metrics]") {
-    CHECK(unauthenticated_answer("/metrics", false) == UnauthenticatedAnswer::Json401);
+    CHECK(unauthenticated_answer("/metrics", false, false) == UnauthenticatedAnswer::Json401);
     // The 401 JSON branch is ahead of the htmx branch.
-    CHECK(unauthenticated_answer("/metrics", true) == UnauthenticatedAnswer::Json401);
+    CHECK(unauthenticated_answer("/metrics", true, false) == UnauthenticatedAnswer::Json401);
 }
 
 TEST_CASE("unauthenticated_answer: the other machine paths stay 401 JSON",
           "[web_utils][metrics]") {
     for (auto p : {"/api/v1/agents", "/api/", "/events", "/mcp/v1/", "/mcp/v1/sse"})
-        CHECK(unauthenticated_answer(p, false) == UnauthenticatedAnswer::Json401);
+        CHECK(unauthenticated_answer(p, false, false) == UnauthenticatedAnswer::Json401);
 }
 
 TEST_CASE("unauthenticated_answer: the bare machine prefixes are 401 JSON too (#8775)",
@@ -1594,32 +1594,35 @@ TEST_CASE("unauthenticated_answer: the bare machine prefixes are 401 JSON too (#
     // them. `/mcp/v1` starts with `/mcp/`, so the prefix test already covers it.
     for (auto p : {"/api", "/mcp", "/mcp/", "/mcp/v1"}) {
         INFO("path " << p);
-        CHECK(unauthenticated_answer(p, false) == UnauthenticatedAnswer::Json401);
+        CHECK(unauthenticated_answer(p, false, false) == UnauthenticatedAnswer::Json401);
         // The 401 JSON branch is ahead of the htmx branch.
-        CHECK(unauthenticated_answer(p, true) == UnauthenticatedAnswer::Json401);
+        CHECK(unauthenticated_answer(p, true, false) == UnauthenticatedAnswer::Json401);
     }
 }
 
 TEST_CASE("unauthenticated_answer: pages redirect, htmx panels get a 401 with HX-Redirect",
           "[web_utils][metrics]") {
-    CHECK(unauthenticated_answer("/fleet", false) == UnauthenticatedAnswer::SignInRedirect);
-    CHECK(unauthenticated_answer("/fleet", true) == UnauthenticatedAnswer::HtmxRedirect401);
+    CHECK(unauthenticated_answer("/fleet", false, false) == UnauthenticatedAnswer::SignInRedirect);
+    CHECK(unauthenticated_answer("/fleet", true, false) == UnauthenticatedAnswer::HtmxRedirect401);
 }
 
 TEST_CASE("unauthenticated_answer: lookalike paths are not machine paths", "[web_utils][metrics]") {
     // Matching is exact for /metrics, /events, /api and /mcp, and prefix-with-slash for /api/ and
     // /mcp/.
-    CHECK(unauthenticated_answer("/metrics/x", false) == UnauthenticatedAnswer::SignInRedirect);
-    CHECK(unauthenticated_answer("/metricsx", false) == UnauthenticatedAnswer::SignInRedirect);
-    CHECK(unauthenticated_answer("/apix", false) == UnauthenticatedAnswer::SignInRedirect);
-    CHECK(unauthenticated_answer("/mcpx", false) == UnauthenticatedAnswer::SignInRedirect);
-    CHECK(unauthenticated_answer("/api2", false) == UnauthenticatedAnswer::SignInRedirect);
+    CHECK(unauthenticated_answer("/metrics/x", false, false) ==
+          UnauthenticatedAnswer::SignInRedirect);
+    CHECK(unauthenticated_answer("/metricsx", false, false) ==
+          UnauthenticatedAnswer::SignInRedirect);
+    CHECK(unauthenticated_answer("/apix", false, false) == UnauthenticatedAnswer::SignInRedirect);
+    CHECK(unauthenticated_answer("/mcpx", false, false) == UnauthenticatedAnswer::SignInRedirect);
+    CHECK(unauthenticated_answer("/api2", false, false) == UnauthenticatedAnswer::SignInRedirect);
     // Matching is case-sensitive and exact: no folding, no dot or slash tolerance.
     for (auto p : {"/API", "/MCP", "//api", "/mcp."}) {
         INFO("path " << p);
-        CHECK(unauthenticated_answer(p, false) == UnauthenticatedAnswer::SignInRedirect);
+        CHECK(unauthenticated_answer(p, false, false) == UnauthenticatedAnswer::SignInRedirect);
     }
-    CHECK(unauthenticated_answer("/events/x", false) == UnauthenticatedAnswer::SignInRedirect);
+    CHECK(unauthenticated_answer("/events/x", false, false) ==
+          UnauthenticatedAnswer::SignInRedirect);
 }
 
 TEST_CASE("kForwardingEvidenceHeaders names the common proxy headers", "[web_utils][metrics]") {

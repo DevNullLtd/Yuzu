@@ -9450,9 +9450,9 @@ groups:
             that raises no alert while the latch is set.
       # The window gauge is the configured --mfa-step-up-window-secs. 0 or less
       # is the documented recovery lever (it disables the stale-proof requirement
-      # on the 55 ordinary step-up routes, and also lets SAML sessions through
+      # on the 57 ordinary step-up routes, and also lets SAML sessions through
       # them and skips the store read there; engine denials and the unwired-store
-      # 503 still apply; approve and reject are two of the 55, and the central
+      # 503 still apply; approve and reject are two of the 57, and the central
       # check passes them at 0 but the approver gate still refuses for them; the
       # two factor-credential rows and the JIT-elevation routes keep their own
       # windows); it must not be left on.
@@ -9466,11 +9466,11 @@ groups:
           summary: "MFA step-up stale-proof requirement is disabled (--mfa-step-up-window-secs <= 0)"
           description: >-
             The server was started with --mfa-step-up-window-secs 0 (or less),
-            so the stale-proof requirement is disabled on the 55 ordinary
+            so the stale-proof requirement is disabled on the 57 ordinary
             step-up routes: no stale proof is refused (so none is recorded),
             and SAML sessions and the authentication-store read are skipped
             too, while engine denials and unwired-store refusals still apply
-            and are recorded. Approval approve and reject are two of the 55:
+            and are recorded. Approval approve and reject are two of the 57:
             the central check passes them at 0, but the approver gate still
             refuses a stale proof, a SAML session and an unenrolled account.
             The two factor-credential rows and the JIT-elevation routes keep
@@ -10942,7 +10942,8 @@ groups:
           summary: "An outbound request has waited over 4 hours for an operator ({{ $labels.job }})"
           description: >-
             The oldest outbound request waiting for resolution is {{ $value | printf "%.0f" }}
-            seconds old. Its send outcome is unknown and no check is open before its deadline. Find it
+            seconds old. Its send outcome is unknown. A request whose automatic check is open and before
+            its deadline is not counted. Find it
             with GET /api/v1/outbound/requests?state=needs_resolution, check the vendor for the
             record, and resolve it. A finding of none by a check is not proof that no record exists.
           runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/outbound-runbook.md#alerts-and-what-to-do"
@@ -10988,8 +10989,9 @@ groups:
           summary: "100 or more outbound requests are waiting for an operator ({{ $labels.job }})"
           description: >-
             {{ $value | printf "%.0f" }} outbound requests are waiting for resolution. Many sends
-            ended with an unknown outcome at once and no check is open before its deadline: check the
-            vendor and the network path before resolving them one by one.
+            ended with an unknown outcome at once: check the vendor and the network path before
+            resolving them one by one. A request whose automatic check is open and before its deadline
+            is not counted.
           runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/outbound-runbook.md#alerts-and-what-to-do"
 
       - alert: YuzuOutboundQueueNearCap
