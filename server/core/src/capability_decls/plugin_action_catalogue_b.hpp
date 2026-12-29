@@ -495,6 +495,17 @@ inline constexpr std::array<CommandCapability, 69> kPluginActionCatalogueB{{
         .system_reserved = false,
         .execute_gate = ExecuteGate::None,
     },
+    {
+        .plugin = "os_info",
+        .action = "support_end",
+        .dispatch_class = DispatchClass::ReadOnly,
+        .mutability = Mutability::None,
+        .securable = "Inventory",
+        .operation = authz::Operation::Read,
+        .risk_tier = authz::RiskTier::Low,
+        .system_reserved = false,
+        .execute_gate = ExecuteGate::None,
+    },
 
     // ── storage (agents/plugins/storage/src/storage_plugin.cpp) ───────────
     // 5 actions over the agent's own local KV store. The only genuinely

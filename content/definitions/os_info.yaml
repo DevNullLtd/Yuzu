@@ -539,3 +539,73 @@ spec:
 
 status:
   phase: active
+
+---
+apiVersion: yuzu.io/v1alpha1
+kind: InstructionDefinition
+metadata:
+  id: device.os_info.support_end
+  displayName: OS Declared Support End
+  version: 1.0.0
+  description: >
+    Returns the end-of-support date the operating system itself declares,
+    with the OS id and version id it applies to. On Linux, reads ID,
+    VERSION_ID and SUPPORT_END from /etc/os-release; most distributions
+    declare no SUPPORT_END and answer "-". A SUPPORT_END that is not a
+    YYYY-MM-DD date, or a file that could not be read, answers "-" with a
+    constrained result status. Windows and macOS declare no such date and
+    answer unsupported.
+  tags: [os, inventory]
+
+spec:
+  type: question
+  platforms: [linux]
+
+  execution:
+    plugin: os_info
+    action: support_end
+    concurrency: per-device
+
+  parameters:
+    type: object
+    properties: {}
+
+  result:
+    columns:
+      - name: os_id
+        type: string
+        description: >-
+          ID from /etc/os-release. "-" when absent or unreadable. Values: free text, or "-".
+        example: "fedora"
+        platforms: [linux]
+      - name: os_version_id
+        type: string
+        description: >-
+          VERSION_ID from /etc/os-release. "-" when absent or unreadable. Values: free text, or "-".
+        example: "41"
+        platforms: [linux]
+      - name: support_end
+        type: string
+        description: >-
+          SUPPORT_END from /etc/os-release as YYYY-MM-DD. "-" when the distribution declares none or the value could not be read. Values: a date, or "-".
+        example: "2026-12-15"
+        platforms: [linux]
+
+  readablePayload: "Get the operating system's declared support-end date"
+
+  gather:
+    ttlSeconds: 3600
+
+  approval:
+    mode: auto
+
+  permissions:
+    executeRoles: [endpoint-admin, endpoint-operator]
+    authorRoles: [content-author]
+
+  compatibility:
+    minAgentVersion: 0.1.0
+    requiredPlugins: [os_info]
+
+status:
+  phase: active

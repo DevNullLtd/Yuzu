@@ -292,7 +292,9 @@ FRAGMENT_FILES = [
 # re-derived by running this test (parse_fragment_gate_rows over FRAGMENT_FILES). Ships enabled: no kill-switch seed.
 # processes.open_files (ReadOnly/None, Inventory:Read, Low, gate None): +1 on top of 283 = 284,
 # re-derived by running this test.
-EXPECTED_TOTAL_ROWS = 284
+# os_info.support_end (ReadOnly/None, Inventory:Read, Low, gate None): +1 on top of 284 = 285,
+# re-derived by running this test.
+EXPECTED_TOTAL_ROWS = 285
 
 # Decision 1 (#1398 design doc): the ONLY prefixes a content-declared pair
 # with no catalogue row may carry — server-side handlers with no

@@ -11,10 +11,11 @@
  *   "timezone"           — Returns the operating system's own time zone name.
  *   "last_boot"          — Returns the last boot as unix seconds.
  *   "install_date"       — Returns the install date as unix seconds.
+ *   "support_end"        — Returns the support-end date the OS itself declares (Linux only).
  *
  * Output is pipe-delimited, one field per line via write_output():
  *   key|value
- * The four last actions answer exactly one row and a typed result status. On Windows os_name and
+ * The four fact actions before support_end answer exactly one row and a typed result status. On Windows os_name and
  * os_build keep their fallback row for a registry value that failed and set a constrained status.
  */
 
@@ -22,6 +23,8 @@
 
 #include <yuzu/agent/bounded_status.hpp>
 #include <yuzu/plugin.hpp>
+
+#include <inventory_status_row.hpp> // format_status_row: the typed unsupported row
 
 #include <cstdint>
 #include <cstring>
@@ -440,6 +443,30 @@ int do_os_display_version(yuzu::CommandContext& ctx) {
     return 0;
 }
 
+// ── support_end action ──────────────────────────────────────────────────────
+// The end-of-support date the OS itself declares (os-release SUPPORT_END), with the ID and
+// VERSION_ID it applies to. Windows and macOS declare no such date.
+
+int do_support_end(yuzu::CommandContext& ctx) {
+#ifdef __linux__
+    yuzu::os_info::SupportEndFacts f;
+    const auto r = read_os_release();
+    if (r.ok())
+        f = yuzu::os_info::support_end_facts(r.data);
+    else if (!(r.error == yuzu::shared::ReadError::io && r.err == ENOENT))
+        f.support_end.cause = read_failure_cause(r);
+    ctx.write_output(yuzu::os_info::fact_row("os_id", f.os_id));
+    ctx.write_output(yuzu::os_info::fact_row("os_version_id", f.version_id));
+    emit_fact(ctx, "support_end", f.support_end);
+#else
+    const auto token = yuzu::os_info::fact_token(kOsLeg, "support_end", "unsupported");
+    ctx.write_output(yuzu::shared::format_status_row(
+        "support_end", yuzu::shared::StatusLevel::unsupported, token));
+    ctx.set_result_status(YUZU_RESULT_STATUS_UNAVAILABLE, YUZU_RESULT_COMPLETENESS_PARTIAL, token);
+#endif
+    return 0;
+}
+
 // ── timezone action ─────────────────────────────────────────────────────────
 // The operating system's own zone name (Europe/London on Linux and macOS, GMT Standard Time on
 // Windows), never an offset or an abbreviation: those change at a clock change on an unchanged host.
@@ -704,6 +731,14 @@ const YuzuActionDescriptor kActionDescriptors[] = {
         {YUZU_SUPPORT_SUPPORTED, 1, "bounded registry read: CurrentVersion InstallDate",
          "Windows rewrites the value at each feature update"},
     },
+    {
+        /* .action      = */ "support_end",
+        /* .linux_leg   = */
+        {YUZU_SUPPORT_SUPPORTED, 1, "/etc/os-release SUPPORT_END",
+         "a date only where the distribution declares one"},
+        /* .macos_leg   = */ {YUZU_SUPPORT_UNSUPPORTED, 0, nullptr, nullptr},
+        /* .windows_leg = */ {YUZU_SUPPORT_UNSUPPORTED, 0, nullptr, nullptr},
+    },
 };
 
 } // namespace
@@ -714,13 +749,13 @@ public:
     std::string_view version() const noexcept override { return "1.0.0"; }
     std::string_view description() const noexcept override {
         return "Reports OS name, version, build, architecture, system uptime, display version, time zone, "
-               "last boot and install date";
+               "last boot, install date and the declared support-end date";
     }
 
     const char* const* actions() const noexcept override {
         static const char* acts[] = {"os_name", "os_version", "os_build",
                                      "os_arch", "uptime",     "os_display_version", "timezone",
-                                     "last_boot", "install_date", nullptr};
+                                     "last_boot", "install_date", "support_end", nullptr};
         return acts;
     }
 
@@ -756,6 +791,8 @@ public:
             return do_last_boot(ctx);
         if (action == "install_date")
             return do_install_date(ctx);
+        if (action == "support_end")
+            return do_support_end(ctx);
 
         ctx.write_output(std::format("unknown action: {}", action));
         return 1;
