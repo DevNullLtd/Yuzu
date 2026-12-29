@@ -494,9 +494,9 @@ public:
     /// What the next send of request `id` would be, with personal values masked, and the token a
     /// replay or `send_again` must carry. Works on a `dead` or `needs_resolution` request (any
     /// other state is WrongState); a `needs_resolution` request whose check is open is CheckOpen,
-    /// and one whose check found more than one row DuplicateFound. A request that could not be sent as it stands is NotReplayable
-    /// (PayloadExpired when its payload is gone); a paused connection is not a refusal. The service
-    /// writes no audit row and counts the action `preview`.
+    /// and one whose check found more than one row DuplicateFound. A request that could not be sent
+    /// as it stands is NotReplayable (PayloadExpired when its payload is gone); a paused connection
+    /// is not a refusal. The service writes no audit row and counts the action `preview`.
     [[nodiscard]] Result<ReplayPreview> preview(const Actor& actor, std::string_view id);
 
 private:

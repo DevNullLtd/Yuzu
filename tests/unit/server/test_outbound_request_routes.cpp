@@ -1385,8 +1385,8 @@ TEST_CASE("check reasons: each has a sentence, none says the record does not exi
     CHECK(check_reason_text(reason::kProbeFoundMany) == "the check found more than one row");
     for (const auto token :
          {reason::kProbeFound, reason::kProbeFoundReferenceUnknown, reason::kProbeFoundNone,
-          reason::kProbeFoundMany, reason::kProbeRetry, reason::kProbeTimedOut,
-          reason::kProbeLost, std::string_view{"probe_not_permitted"}}) {
+          reason::kProbeFoundMany, reason::kProbeRetry, reason::kProbeTimedOut, reason::kProbeLost,
+          std::string_view{"probe_not_permitted"}}) {
         INFO(token);
         const auto text = check_reason_text(token);
         CHECK_FALSE(text.empty());
@@ -1394,9 +1394,9 @@ TEST_CASE("check reasons: each has a sentence, none says the record does not exi
         CHECK(text.find("no record") == std::string_view::npos);
     }
     // A reason of the engine that is not the check's has no check sentence.
-    for (const auto token : {reason::kAmbiguousSend, reason::kClaimLostAfterIntent,
-                             reason::kOperatorDelivered, std::string_view{""},
-                             std::string_view{"probe"}})
+    for (const auto token :
+         {reason::kAmbiguousSend, reason::kClaimLostAfterIntent, reason::kOperatorDelivered,
+          std::string_view{""}, std::string_view{"probe"}})
         CHECK(check_reason_text(token).empty());
 }
 

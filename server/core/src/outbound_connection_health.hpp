@@ -79,8 +79,8 @@ struct HealthReport {
 /// Builds the report. One row per connection, in input order. The counts of a connection id that
 /// is not in `connections` are ignored; a connection with no count row has all four counts 0
 /// (the store lists only connections that hold a queued request); several count rows of one
-/// connection are added up (`checking` too). `circuit_known` false means the breaker figures are not the
-/// replica's to give: `snapshot` is then not read. With it true, a connection absent from
+/// connection are added up (`checking` too). `circuit_known` false means the breaker figures are
+/// not the replica's to give: `snapshot` is then not read. With it true, a connection absent from
 /// `snapshot` has a closed circuit with no failures.
 [[nodiscard]] HealthReport build_health(std::span<const Connection> connections,
                                         std::span<const ConnectionQueueCounts> counts,
