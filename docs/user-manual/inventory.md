@@ -927,13 +927,14 @@ document and the plugin kill switches reach the machines.
 reads `current` only while its device keeps reporting. Once the device's last accepted
 installed-software report (a full one or a hash-only poll) is more than 72 hours old, measured
 on the database clock, every row of that device reads `unconfirmed` (a switched-off facet still
-reads `disabled`). This applies to the software lists and their `status` filter, the CSV and
-JSON exports, the component totals (`devices_unconfirmed`), each host facet's `row_status` and
-the `component_coverage=incomplete` filter. The 72 hours are fixed (three missed reports at the
-default daily interval), so a device whose group collects less often than every 72 hours reads
-`unconfirmed` between its reports. The last-confirmed time stays on the row
-(`last_confirmed_at`, or `component_last_confirmed_at`), next to `last_seen`. The hourly
-component totals pick a silent device up at their next refresh.
+reads `disabled`). This applies to the software lists and their `status` filter, every export
+format (CSV, JSON, JSONL and XLSX), the component totals (`devices_unconfirmed`), each host
+facet's `row_status` and the `component_coverage=incomplete` filter. The 72 hours are fixed
+(three missed reports at the default daily interval), so a device whose group collects every 72
+hours or less often reads `unconfirmed` between its reports. On a row, `last_seen` is the
+device's last accepted report, which the 72 hours count from; `last_confirmed_at` (or
+`component_last_confirmed_at`) is when the facet last sent its rows in a full or delta section.
+The hourly component totals pick a silent device up at their next refresh.
 
 The Hardware list and record (`/api/v1/hardware`, `list_hardware_ci`, `get_hardware_ci`) carry
 a `status` of `current` or `unconfirmed` with the same window, counted from when the device was
