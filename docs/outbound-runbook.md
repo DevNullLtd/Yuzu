@@ -235,10 +235,11 @@ answered an empty first page with a link to a later page. To judge the credentia
    not mark a check: a check's result text starts with `probe_` (after an exception it is `exception`, and
    a lost check has no result, as a lost send has none). The audit row `send_intent` of a check ends
    ` probe=true`; the intent row without it is the unclear send.
-2. A connection `updated_at` earlier than that send means it has not been replaced, paused or
-   resumed since, so the credential is the one that sent the request. Later than the send, or equal
-   to its second, means it may have changed: a replace (`outbound.connection.update` in the audit
-   log) can carry a new credential, or point the connection at another host or path prefix, where the
+2. A connection `updated_at` earlier than that send means it has not been replaced, promoted, paused
+   or resumed since, so the credential is the one that sent the request. Later than the send, or equal
+   to its second, means it may have changed: a promote (`outbound.connection.credential.promote` in the
+   audit log) puts a new credential in use; a replace (`outbound.connection.update`) can carry one too, or
+   point the connection at another host or path prefix, where the
    check looks and may find none; and a pause or resume (`outbound.connection.pause`,
    `outbound.connection.resume`) moves `updated_at` too, so the date alone does not say which.
 3. If the credential or the host may have changed, look in the vendor yourself, with an account that can read
@@ -594,7 +595,7 @@ What to expect and what to do when it goes wrong:
 | `409 next_unusable` or `current_unusable` for a healthy credential | another server did not see a KEK rotation (see below) | make sure that server's keys directory holds the new `secrets-kek-v<N>.key`, restart that server, then try again |
 | `409 changed` | another call moved `revision` or `next_revision`, or a replace dropped the staged credential | read the connection and decide again. If your own promote's reply was lost and nothing else changed the connection, `has_next_credential` is `false` and `revision` is one higher than the one you sent: the promote was applied, do not repeat it |
 | `503` | a KEK rotation or re-wrap is running, or the store or the audit log is unavailable. A lost commit reply is also a `503` and an audit `failure` row for a change that may have been applied | read the connection first. The call was not applied if the number it moves (`next_revision`, and `revision` for a promote) is still the one you sent; then retry |
-| A request in `needs_resolution` | a promote does not send it again; `send_again` makes a new wire key and still asks for the duplicate-risk confirmation | resolve it as usual ([How to decide](#how-to-decide-delivered-or-not-delivered)) |
+| A request in `needs_resolution` | a promote does not send it again; `send_again` makes a new wire key and still asks for the duplicate-risk confirmation. While its check is open `send_again` is refused (`check_open`), and a check held by a pause ends at its own time limit, not as `expired` | resolve it as usual ([How to decide](#how-to-decide-delivered-or-not-delivered)) |
 
 The reply of a stage, promote or discard holds the numbers that call committed. When another call changed
 the connection first, or it could not be read back, it holds only `id`, `revision` and `next_revision`. The success row of the audit log
@@ -620,8 +621,8 @@ database backups hold the removed sealed value until they are removed and for as
 exists. After you restore a backup, check each connection's current credential with the vendor: a restore
 to a point before a promote brings back the old secret, whose sends are refused `401` if the vendor has revoked it. Do not use a `revision`
 or `next_revision` read before the restore: read the connection again.
-Revoking a client secret at the vendor may not revoke the tokens the vendor already issued. No definition
-looks a record up today; a lookup made after a credential change would not prove that a request was not applied if
+Revoking a client secret at the vendor may not revoke the tokens the vendor already issued. No shipped definition
+looks a record up; a lookup made after a credential change would not prove that a request was not applied if
 an empty answer came back, because the new credential may belong to a vendor account that cannot see the first
 account's records.
 
@@ -891,7 +892,9 @@ when it began.
   a sealed credential could not be opened (its requests are tried again every minute until they
   expire), no sealed value was stored for a scheme that needs one (its requests end `dead`), or a
   sealed credential was sealed for a different destination than the connection now names. The
-  last is the one that can mean a tampered or mis-restored connection. For a send its requests end `dead`.
+  last is the one that can mean a tampered or mis-restored connection. For a send its requests end `dead`. The automatic check of an
+  unclear send that meets one of the last two ends instead, and its request waits in `needs_resolution` with
+  `probe_credential_problem`.
   The same mismatch is counted when a **stage** opens the current credential or a **promote** opens the
   staged one: no request is involved, the stage or promote answers `409` and nothing is changed. The
   `credential_unavailable` counter counts both the unopened and the missing case, for sends only; a stage

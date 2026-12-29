@@ -113,7 +113,8 @@ token path), so that a sender can refuse a row that was changed directly in the
 database. The sender opens the credential for one send (`open_credential`) and refuses when the sealed
 destination is not the row's: that is audited as `outbound_connection.credential.binding_mismatch`
 (the connection id and the column, `credential` or `next_credential`) and counted, and the request ends
-`dead`. A stage opens the current credential and a promote the staged one by the same check, and report
+`dead` (for the automatic check of an unclear send, the check ends and the request stays in
+`needs_resolution`). A stage opens the current credential and a promote the staged one by the same check, and report
 a mismatch the same way. So that the sealed destination
 is the row's own, **a change to any of those five, or to the token host, port or path of an
 OAuth connection, needs the credential again** (a change to `none` drops the credential). A change
@@ -269,7 +270,7 @@ reused for the next send, which asks the token endpoint with the new client secr
   makes a new wire key and asks for the duplicate-risk confirmation.
 - Revoking a client secret at the vendor may not revoke tokens that vendor already issued; they
   can stay valid until they expire.
-- No definition looks a record up today. When a lookup is made with a changed credential, it may be
+- No shipped definition looks a record up. When a lookup is made with a changed credential, it may be
   answered by a different vendor account that cannot see the first account's records, so an empty
   answer after a credential change is not proof that a request was not applied.
 
