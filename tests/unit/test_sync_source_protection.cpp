@@ -534,6 +534,68 @@ TEST_CASE("protection section: a provenance outside the reason grammar is saniti
     CHECK(protection_reason_ok(s.reason));
 }
 
+// ── watched services ────────────────────────────────────────────────────────
+
+namespace {
+using yuzu::agent::ServiceListOs;
+using yuzu::agent::watched_service_rows;
+const std::vector<std::string> kWatched = {"Spooler", "sshd"};
+} // namespace
+
+TEST_CASE("protection services: one row per watched name, listed or not",
+          "[sync][protection][services]") {
+    // Each text is in the services plugin's own line format for that OS.
+    const auto linux_rows = watched_service_rows(ServiceListOs::systemd,
+                                                 "svc|sshd.service|running|OpenSSH server|daemon\n"
+                                                 "svc|cron.service|running|Regular jobs\n",
+                                                 kWatched);
+    CHECK(linux_rows.level == "ok");
+    CHECK(linux_rows.rows == Rows{{"Spooler", "not_found"}, {"sshd", "running"}});
+
+    const auto windows_rows =
+        watched_service_rows(ServiceListOs::windows,
+                             "svc|spooler|Print | Spool\\|running|automatic\r\n"
+                             "svc|SSHD|OpenSSH|stopped|manual\r\n",
+                             kWatched);
+    CHECK(windows_rows.rows == Rows{{"Spooler", "running"}, {"sshd", "stopped"}});
+
+    const auto mac_rows = watched_service_rows(ServiceListOs::launchd,
+                                               "svc|sshd|412|0|automatic\n"
+                                               "svc|Spooler|-|78|disabled\n"
+                                               "svc|spooler|7|0|automatic\n",
+                                               kWatched);
+    CHECK(mac_rows.rows == Rows{{"Spooler", "stopped"}, {"sshd", "running"}});
+
+    const auto dead =
+        watched_service_rows(ServiceListOs::systemd, "svc|sshd.service|dead|x\n", kWatched);
+    CHECK(dead.rows == Rows{{"Spooler", "not_found"}, {"sshd", "stopped"}});
+}
+
+TEST_CASE("protection services: an answer that cannot be trusted carries no rows",
+          "[sync][protection][services]") {
+    const auto read = [](ServiceListOs os, const std::string& text) {
+        const auto s = watched_service_rows(os, text, kWatched);
+        CHECK(s.rows.empty());
+        return s.level + "|" + s.reason;
+    };
+    CHECK(read(ServiceListOs::launchd, "svc|sshd|1|0|automatic\nsvc|__truncated__|-|900|-\n") ==
+          "constrained|agent:truncated");
+    CHECK(read(ServiceListOs::launchd, "svc|sshd|1|0\n") == "unavailable|agent:rows_dropped=1");
+    CHECK(read(ServiceListOs::launchd, "svc|sshd|1|0|automatic|x\n") ==
+          "unavailable|agent:rows_dropped=1");
+    CHECK(read(ServiceListOs::windows, "svc|sshd|OpenSSH|running\n") ==
+          "unavailable|agent:rows_dropped=1");
+    CHECK(read(ServiceListOs::systemd, "svc|sshd.service|running\n") ==
+          "unavailable|agent:rows_dropped=1");
+    CHECK(read(ServiceListOs::systemd, "") == "unavailable|agent:empty_list");
+    CHECK(read(ServiceListOs::windows, "error|unsupported platform\n") ==
+          "unavailable|agent:empty_list");
+
+    const auto none = watched_service_rows(ServiceListOs::systemd, "", {});
+    CHECK(none.level == "ok");
+    CHECK(none.rows.empty());
+}
+
 // ── the report blob ─────────────────────────────────────────────────────────
 
 namespace {

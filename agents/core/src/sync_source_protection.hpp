@@ -21,6 +21,7 @@
 #include <chrono>
 #include <cstddef>
 #include <memory>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -83,6 +84,25 @@ YUZU_EXPORT ProtectionSection protection_section_of(bool loaded, bool enabled,
                                                     const LocalDispatcher::Result& result,
                                                     std::string_view section,
                                                     std::string_view action);
+
+/// Which `services.list` row format a text is in (the services plugin writes one per OS).
+enum class ServiceListOs { windows, systemd, launchd };
+
+/// The `service` section from the text of `services.list`: exactly one `{name as watched, state}`
+/// row per watched name, in `watched` order, with state `running`, `stopped` or `not_found`.
+///   windows  `svc|<name>|<display name>|<status>|<startup>`: the name compares ignoring ASCII
+///            case and the status is the second-to-last cell, so a `|` in the display name does
+///            not move it
+///   systemd  `svc|<unit>|<sub state>|<description>`: the unit is the watched name, or the watched
+///            name plus `.service`
+///   launchd  `svc|<label>|<pid or ->|<last exit>|<startup>`: a pid means running
+/// The launchd `svc|__truncated__|..` sentinel gives `constrained|agent:truncated`; a `svc` row of
+/// the wrong width gives `unavailable|agent:rows_dropped=<n>`; a list with no `svc` row gives
+/// `unavailable|agent:empty_list`, because a failed enumeration can answer that way and must not
+/// read as every watched service missing. None of those carries rows. An empty `watched` is `ok`
+/// with no rows. Pure.
+YUZU_EXPORT ProtectionSection watched_service_rows(ServiceListOs os, std::string_view text,
+                                                   std::span<const std::string> watched);
 
 /// The three sections in schema order (av_product, av_status, encryption) as the report blob:
 /// a `cfg` record, then per section a `st` record (`st|<section>|<level>|<reason or ->`) and, at

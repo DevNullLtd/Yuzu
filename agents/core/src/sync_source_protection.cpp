@@ -156,6 +156,84 @@ ProtectionSection parse_protection_rows(std::string_view section, std::string_vi
     return out;
 }
 
+ProtectionSection watched_service_rows(ServiceListOs os, std::string_view text,
+                                       std::span<const std::string> watched) {
+    ProtectionSection out;
+    out.level = "ok";
+    if (watched.empty())
+        return out;
+
+    struct Listed {
+        std::string_view name;
+        bool running;
+    };
+    std::vector<Listed> listed;
+    std::size_t dropped = 0;
+    std::size_t pos = 0;
+    while (pos < text.size()) {
+        std::size_t eol = text.find('\n', pos);
+        if (eol == std::string_view::npos)
+            eol = text.size();
+        std::string_view line = text.substr(pos, eol - pos);
+        pos = eol + 1;
+        while (!line.empty() && line.back() == '\r')
+            line.remove_suffix(1);
+        if (!line.starts_with("svc|"))
+            continue;
+        // The services plugin escapes nothing, so every '|' splits.
+        std::vector<std::string_view> t;
+        for (std::size_t from = 0;;) {
+            const std::size_t bar = line.find('|', from);
+            t.push_back(line.substr(from, bar - from));
+            if (bar == std::string_view::npos)
+                break;
+            from = bar + 1;
+        }
+        if (os == ServiceListOs::launchd && t[1] == "__truncated__")
+            return status_only("constrained", "agent:truncated");
+        // A Windows display name or a unit description may hold '|': those rows may be wider.
+        const bool shaped = os == ServiceListOs::launchd   ? t.size() == 5
+                            : os == ServiceListOs::windows ? t.size() >= 5
+                                                           : t.size() >= 4;
+        if (!shaped) {
+            ++dropped;
+            continue;
+        }
+        bool running = false;
+        if (os == ServiceListOs::launchd)
+            running = !t[2].empty() &&
+                      std::ranges::all_of(t[2], [](char c) { return c >= '0' && c <= '9'; });
+        else
+            running = t[os == ServiceListOs::windows ? t.size() - 2 : 2] == "running";
+        listed.push_back({t[1], running});
+    }
+    if (dropped > 0)
+        return status_only("unavailable", "agent:rows_dropped=" + std::to_string(dropped));
+    if (listed.empty())
+        return status_only("unavailable", "agent:empty_list");
+
+    const auto lower = [](char c) {
+        return c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c;
+    };
+    for (const std::string& name : watched) {
+        const std::string unit = name + ".service";
+        std::string_view state = "not_found";
+        for (const Listed& l : listed) {
+            const bool same =
+                os == ServiceListOs::windows
+                    ? std::ranges::equal(l.name, name, {}, lower, lower)
+                    : l.name == name || (os == ServiceListOs::systemd && l.name == unit);
+            if (!same)
+                continue;
+            state = l.running ? "running" : "stopped";
+            if (l.running)
+                break;
+        }
+        out.rows.push_back({name, std::string(state)});
+    }
+    return out;
+}
+
 ProtectionSection protection_section_of(bool loaded, bool enabled,
                                         const LocalDispatcher::Result& r, std::string_view section,
                                         std::string_view action) {
