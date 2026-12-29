@@ -507,3 +507,5 @@ switch and no other release condition. D8 sets the default byte budget at 4 GiB,
 to any size. D4 limits what is indexed to a file's default data stream under every name the file has.
 2026-12-13 (D8 item 3): the unit of eviction is the coldest directory, with a bounded coalescing rule and a
 ceiling on coverage rows, so a binding cap degrades by named subtrees.
+2026-12-29: D6 states that on Windows this build captures and replays the change journal of each NTFS volume it
+can open, and when such a volume reads `current`; on other platforms `current` rests on a reconcile pass.
