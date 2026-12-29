@@ -386,14 +386,15 @@ key) and reads the answer; the steps are in [the sender](outbound-sender.md#the-
 Nothing here sends the mutation again, and no state of a request with an open check is `pending`,
 `retry_wait` or `dead`.
 
-The single get (REST and MCP) carries a `check` object only while a check is open or after it found
-more than one row:
+The single get (REST and MCP) carries a `check` object only while a check is open, or after a check or
+the duplicate look of a delivered request ([below](#the-duplicate-look-of-a-delivered-request)) found
+more than one record:
 
 | Field | Meaning |
 |---|---|
 | `open` | a check is open: the request is in `needs_resolution` and the check waits for its time or for its next try. While the check is being sent the request's state is `sending` and the `check` object shows `open` as true |
 | `deadline_ms` | present while the check is open: when it ends if it has no usable answer, in milliseconds since the epoch. Fixed when the unclear send is recorded (the settle delay plus one hour) and never moved |
-| `duplicate_found` | an earlier check found more than one row for the request's key; `send_again` and `replay` are then refused (`409` `duplicate_found`) |
+| `duplicate_found` | an earlier check found more than one row for the request's key, or the duplicate look of a delivered request found more than one record across its generations; `send_again` and `replay` are then refused (`409` `duplicate_found`) |
 
 An open check can be read on the single get (REST and MCP), on the `yuzu_server_outbound_probes_open`
 gauge and on the Outbound connections panel (the "checking" count and the mark on a held row). It cannot be
@@ -450,6 +451,38 @@ request does, from its due time. The queue depth gauge
 `yuzu_server_outbound_queue_depth{state="needs_resolution"}` counts every request in the state. A check
 that is being sent is in the state `sending`: it is in neither `yuzu_server_outbound_probes_open` nor
 `yuzu_server_outbound_needs_resolution`, and the queue depth gauge counts it under `sending`.
+
+## The duplicate look of a delivered request
+
+An operator's `send_again` and `replay` raise the request's `generation`, and each generation sends
+its own wire key, so a request can leave one record at the vendor for each generation it was sent in.
+A check covers one generation. For a class C request that was sent more than once and ends `delivered`,
+the sender therefore reads the vendor once more, an hour after the delivery, once for each generation,
+and adds up the records. Two or more set `duplicate_found`. It only reads: the state, the reason, the
+reference, `updated_at` and the audit flag of the request do not change, and nothing is sent again,
+merged or deleted. The steps are in
+[the sender](outbound-sender.md#the-duplicate-look-of-a-delivered-class-c-request) and the rules of what
+it finds in [the delivery contract](outbound-delivery-contract.md#the-duplicate-look).
+
+What you see on the single get (REST and MCP) of a delivered request:
+
+- `check` is absent when no duplicate was found, whatever the look came to otherwise: a look that ended
+  `clear` (at most one record seen; not proof that no other exists) or `not_checked` (no usable answer
+  within seven days of the delivery, or a refusal) leaves nothing on the request. Its trace is the audit
+  row `outbound.request.duplicate_check` and the counter
+  `yuzu_server_outbound_duplicate_checks_total{result}`.
+- `check` is `{"open": false, "duplicate_found": true}` when it found more than one record. The request
+  stays `delivered`; no action is offered for it. There is no field that names the records: search the
+  vendor by the request's reference (when it has one) or by the record it was meant to create, keep one
+  record and close the other there. The runbook has the steps
+  ([a delivered request is flagged as a possible duplicate](outbound-runbook.md#a-delivered-request-is-flagged-as-a-possible-duplicate)).
+- The list rows carry no `check`.
+
+Limits: only `delivered` requests of class C whose mutation was sent at least twice are looked at, and
+there is one look for each request. Requests sent before the store's migration 7 have no send count and are not looked at.
+A look is made only on a sender pass that found nothing to send or check, so a server that is never
+idle neither looks nor ends a look until it is; a look past seven days then ends as `not_checked`.
+No shipped pack is class C.
 
 ## Replay and preview
 
@@ -877,7 +910,7 @@ The server refuses to start if it cannot migrate the schema or if a table, colum
 unique anchor, the `id` default, the `audit_owed` index, the dedup record table and its primary key,
 the retention index, the payload column, its constraint and its index, the ordering key columns, their
 constraints, their sequence and their indexes, the check columns, their four checks and their partial
-index, the cascade from a request to
+index, the five duplicate look columns, their four checks and their partial index, the cascade from a request to
 its attempt records or the trigger that writes the dedup record (present, enabled, before each delete
 of a row) is missing: a store opened without the
 trigger would delete requests without their dedup records. Metrics (no label names a

@@ -44,6 +44,19 @@
 /// decides nothing asks again until the check's deadline. A check never ends in `pending`,
 /// `retry_wait` or `dead`, and nothing here sends the mutation again.
 ///
+/// THE DUPLICATE LOOK: a delivered class C request whose mutation may have been sent more than once
+/// is read once more, an hour after it was delivered, for every generation (each has its own wire
+/// key), with the read its declaration names. The housekeeping worker makes it, only on a pass
+/// whose claim loop attempted nothing, and at most one vendor read per `kDuplicateLookInterval`.
+/// The look goes through the same steps as a check up to the send, then writes an `attempted` audit
+/// row and sends the read. Its answer is read with classify_probe_result and counted as 0, 1 or 2
+/// rows; two or more in all generations end the look as `duplicate`, the last generation read with
+/// fewer ends it as `clear`, an answer that decides nothing waits, and a look with no usable answer
+/// in `kDuplicateLookLimit` ends as `not_checked`. A look only reads: it never sends the mutation
+/// and never settles, releases or marks a request, never records a send intent or a late result,
+/// and never moves a request. The one store write it makes is its own step
+/// (`record_duplicate_step`), and a finished look is audited before that step is stored.
+///
 /// Vendor response text never reaches an audit row, a log line, a metric label or an error string:
 /// only fixed reason names and the numeric status class. A request's variables, its caller key,
 /// the credential and the wire key are never logged either.
@@ -96,7 +109,9 @@ inline constexpr std::size_t kSenderWorkers = 4;
 /// `yuzu_server_outbound_authorization_refused_total`) and is either a hold (the request goes back
 /// to retry_wait and is tried again) or a denial (the request ends `dead`). For a check of a class
 /// C mutation both stay in needs_resolution: a hold leaves its check open, a denial ends the check
-/// (reason `probe_` and the name); a check is never `dead`.
+/// (reason `probe_` and the name); a check is never `dead`. A duplicate look reads a hold as a
+/// wait (the look is tried again later) and a denial as the end of the look (`not_checked`, with
+/// the name in its audit row).
 enum class SendRefusal : std::uint8_t {
     SubmitterNotPermitted, ///< denial: the submitter is gone or no longer permitted
     AuthorityUnavailable,  ///< hold: the authority could not say
@@ -410,8 +425,9 @@ public:
     /// One pass: expire due requests, reclaim expired claims, end the checks past their deadline,
     /// then claim and attempt requests until
     /// none is due, `kMaxClaimsPerTick` were attempted, the stop flag is set or leadership is
-    /// lost. Returns the number of requests attempted. Catches nothing: a caller that must not
-    /// die on an exception wraps it.
+    /// lost. When that attempted nothing, one pass of duplicate looks follows (see the duplicate
+    /// look above). Returns the number of requests attempted; a look is not counted. Catches
+    /// nothing: a caller that must not die on an exception wraps it.
     std::size_t tick();
 
     /// The claiming half of tick(): no housekeeping. What the other workers run.
@@ -428,6 +444,16 @@ private:
     void worker_loop(bool housekeeping);
     void housekeeping(const LeaderFence& fence);
     std::size_t claim_loop();
+    /// The duplicate looks of one housekeeping pass: up to `kMaxLooksPerPass` due looks are
+    /// examined, and the pass ends after the first vendor read.
+    void duplicate_pass();
+    /// The connections neither a claim nor a look may use now: those whose quota group is held and
+    /// those whose circuit is open.
+    [[nodiscard]] std::vector<std::int64_t>
+    excluded_connections(const LeaderFence& fence, std::chrono::steady_clock::time_point at);
+    /// May a look read the vendor at `at`? At most one read per `kDuplicateLookInterval`.
+    [[nodiscard]] bool look_read_allowed(std::chrono::steady_clock::time_point at);
+    void note_look_read(std::chrono::steady_clock::time_point at);
     [[nodiscard]] bool stopping() const;
     void attempt_one(const RequestRecord& record, std::chrono::steady_clock::time_point claimed);
     [[nodiscard]] std::chrono::steady_clock::time_point now() const;
@@ -441,6 +467,9 @@ private:
     OAuthTokenSource tokens_;   ///< access tokens of the OAuth connections; memory only
     std::mutex in_flight_mutex_;
     std::int64_t in_flight_ = 0; ///< attempts in progress; guarded by in_flight_mutex_
+    std::mutex look_mutex_;
+    /// When the last look read the vendor (this sender's clock); guarded by look_mutex_.
+    std::optional<std::chrono::steady_clock::time_point> last_look_read_;
 };
 
 /// Everything the result table reads about one answer.

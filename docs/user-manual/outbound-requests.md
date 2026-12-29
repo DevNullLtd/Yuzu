@@ -125,6 +125,17 @@ was given, never its value.
   withdrawn, and a `replay` of that resend is refused if it ends `dead`); a late single match stays on the attempt, so after
   `probe_timed_out` read the attempts and search the vendor before you send again. No shipped pack uses
   class C today, so the ServiceNow pack's requests wait for you after an unclear send.
+- **A delivered class C request that was sent more than once is looked at again.** After a `send_again`
+  or a `replay` the request carries a new key for each generation, so the vendor can hold a record for
+  each. An hour after such a request is `delivered`, the server reads the vendor once more for every
+  generation and adds up the records. It only reads, and nothing else about the request changes. When it
+  finds more than one record the single get shows `check` with `open` false and `duplicate_found` true;
+  search the vendor by the reference or the record, keep one and close the other there (the steps are in
+  the [operator runbook](../outbound-runbook.md#a-delivered-request-is-flagged-as-a-possible-duplicate)).
+  A request with no such flag may still have a duplicate: a look that found at most one record, or that
+  got no usable answer in seven days, leaves nothing on the request, and a request sent once, or before
+  the store's migration 7, is not looked at. A look is made only when the sender has nothing else to
+  send or check.
 - **Sending again can deliver the request twice.** If the first attempt reached the vendor, the
   vendor may already have acted on it. You must confirm this (`confirm_duplicate_risk: true`), and a
   browser session needs MFA step-up. Over MCP the call is held for an approval ticket (supervised

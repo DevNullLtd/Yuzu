@@ -32,7 +32,7 @@ earlier generation: if an operator sent the request again before, read the earli
 | `sending` | the sender holds it and is sending now | none. `cancel` is refused (`in_flight`); wait for the attempt to finish |
 | `retry_wait` | not sent or not delivered; the sender will try again | `cancel` if it should not be tried again. Otherwise wait, and fix the cause (a paused connection, a refused credential, a token endpoint that is down or refuses the client, a vendor that keeps failing: see "When a connection's breaker is open"). A vendor throttle or a quota group hold needs no fix: see "When the vendor throttles". A `pending` or `retry_wait` request behind an open breaker keeps its state until the breaker closes |
 | `needs_resolution` | the outcome is unknown: the request may or may not have reached the vendor | decide, then `resolve` (below). The one thing that moves it on without you is the sender's check of a class C request, which marks it `delivered` when it finds one row; every other request in this state waits for you. If it has an ordering key, the later requests of the key wait until it is resolved. A request that shows a `check` object (class C) is waiting for the sender's check: see [a request waits for its check](#a-request-waits-for-its-check). `send_again` is refused for it until the check ends |
-| `delivered` | finished: sent, or marked delivered by an operator | none |
+| `delivered` | finished: sent, or marked delivered by an operator | none, unless the single get shows `check.duplicate_found` true: see [a delivered request is flagged as a possible duplicate](#a-delivered-request-is-flagged-as-a-possible-duplicate) |
 | `dead` | finished: refused by the vendor or ended by a send-time check | `preview`, then `replay` it to send it again as the same request ([A `dead` request is to be sent again](#a-dead-request-is-to-be-sent-again)), or leave it. A `replay` is refused `409` `duplicate_found` when a check found more than one row for the request ([a request waits for its check](#a-request-waits-for-its-check)). Or submit a new request with a new caller key. A `dead` request that has an ordering key still holds its key: `replay` it (it is then sent in its place and holds the key until it ends), or `cancel` it to release the key and let the later requests be sent ([A key is blocked](#a-key-is-blocked)) |
 | `expired` | finished undelivered: it ran out of life before it was delivered | none. Submit again with a new caller key |
 | `cancelled` | finished: an operator cancelled it while it was queued and not being sent, or released it from `dead` with an ordering key | none |
@@ -246,8 +246,10 @@ answered an empty first page with a link to a later page. To judge the credentia
    what the request would have created, before you send again.
 
 Then decide as in [How to decide](#how-to-decide-delivered-or-not-delivered). The check looks only at
-the current generation of the request: after an earlier `send_again`, a late record of an earlier
-generation is not looked for, so read the earlier attempts too.
+the current generation of the request: after an earlier `send_again`, a record of an earlier
+generation is not looked for by the check, so read the earlier attempts too. (A request that ends
+`delivered` after more than one send is read once more for every generation, see [a delivered request
+is flagged as a possible duplicate](#a-delivered-request-is-flagged-as-a-possible-duplicate).)
 
 **The attempt number.** Each check is a claim and raises the request's attempt number. A resolve
 that names the attempt you read before a check ran is answered `attempt_mismatch` and changes
@@ -295,6 +297,41 @@ for a late result and search the vendor before you send again.
 Every `resolve` needs `expected_attempt_no`, the attempt number you read in step 1. If the request
 has moved on since (another operator acted, or the sender made another attempt), the call is refused
 with `attempt_mismatch` and nothing changes; read the request again.
+
+## A delivered request is flagged as a possible duplicate
+
+A class C request can leave two records at the vendor when it was sent more than once: after an
+unclear send an operator's `send_again` (or a `replay`) sends it with a new generation, and so with a
+new key, and the first send may have taken effect after all. For such a request that ends `delivered`,
+the sender reads the vendor once more, an hour after the delivery and once for each generation, and
+adds up the records it sees. **It only reads.** Nothing is sent again, merged or deleted, and the
+request's state, reason and reference do not change.
+
+**How you find out.** The single get (REST and MCP) of the `delivered` request shows
+`check: {"open": false, "duplicate_found": true}`. A request that was not flagged shows no `check`,
+and the request lists never show it. The audit trail has the rows `outbound.request.duplicate_check`
+for the request (the result `recorded` and ` result=duplicate`, with the `generations` read and the
+`rows` seen), and the counter `yuzu_server_outbound_duplicate_checks_total{result="duplicate"}` rises.
+There is no alert for it. The server log has one error line with the request id and the connection id.
+The flag is set once and never cleared. No action is offered for the request: it is finished.
+
+**What to do.**
+
+1. Read the request: `GET /api/v1/outbound/requests/{id}`. Note the `generation` (above 1: it was sent
+   again) and the `external_ref` when it has one. The flag can also come from the late finding of a check (see "A finding that arrives late" above); only a look writes `outbound.request.duplicate_check` rows, so the audit trail tells which.
+2. Search the vendor, with an account that can see what the request would have created, by the
+   reference, or by the record the request describes. The vendor may hold two records for it.
+3. Keep one record, and close or delete the other at the vendor. Yuzu does not do it.
+4. If you cannot tell which to keep, ask the owner of the record in the vendor system.
+
+**What a look does not say.** A look that ended `clear` or `not_checked` leaves nothing on the request,
+and neither is proof that there is no duplicate: the account may not see a record, and the vendor may
+index slowly. The look is made once for each request, an hour or more after the delivery. It is made
+only for a request sent more than once (a request sent once is not looked at), only while it is
+`delivered`, and only on a sender pass that found nothing to send or check, so on a server that is never
+idle it waits until it is. A look that cannot get a usable answer is tried again, at least 15 minutes
+later each time, and ends as `not_checked` seven days after the delivery. A request sent before the
+request store's migration 7 has no send count and is not looked at. No shipped pack is class C.
 
 ## A key is blocked
 
@@ -964,10 +1001,12 @@ when it began.
   `request_payload_drop_idx` is missing, invalid or not partial, or one of the other objects of the
   store (the dedup record table, its trigger, the cascade, the retention index, the six check columns, the
   four checks `request_probe_times_together`, `request_probe_open_state`, `request_probe_claim_state` and
-  `request_probe_delay_state`, or the index `request_probe_idx`) is missing. Nothing is
+  `request_probe_delay_state`, the five duplicate look columns, their checks `request_effect_sends_nonneg`,
+  `request_dup_generation_positive`, `request_dup_rows_nonneg` and `request_dup_result_known`, or the indexes
+  `request_probe_idx` and `request_duplicate_look_idx`) is missing. Nothing is
   repaired for you. Restore the database from a backup, or recreate the named object with the
   definition its migration gives it (the migration texts are in the source,
-  `server/core/src/outbound_request_store.cpp`; migrations 4 to 6), then start the server again. No
+  `server/core/src/outbound_request_store.cpp`; migrations 4 to 7), then start the server again. No
   migration has a down-migration (see [upgrading](user-manual/upgrading.md)).
 - **Before a restore of the request table alone, or a manual change of the ordering sequence.** Stop every
   server replica first, restore, then start the replicas. The sequence `request_ordering_seq` is owned by
@@ -1070,7 +1109,7 @@ After the change it writes the outcome row. The rows name the
 action, the request id, the generation, the state before and after, the attempt number and the
 operator. The free-text `note` you may add goes to the audit row only. The vendor reference is never
 written to the audit row (only whether one was given and its length), and neither is the preview token of a
-replay. A `send_again` or replay refused as `check_open` or `duplicate_found` on the first read of the request writes no row; one refused only on the second read writes `attempted` and then a `denied` row. A replay refused as `wrong_state`, `attempt_mismatch`, `payload_expired`, `effect_unknown`,
+replay. A `send_again` or replay refused as `check_open` or `duplicate_found` on the first read of the request writes no row; one refused only on the second read writes `attempted` and then a `denied` row. The sender's duplicate look of a delivered request writes `outbound.request.duplicate_check` rows of its own (see [a delivered request is flagged as a possible duplicate](#a-delivered-request-is-flagged-as-a-possible-duplicate)). A replay refused as `wrong_state`, `attempt_mismatch`, `payload_expired`, `effect_unknown`,
 `not_replayable` (with the refusal) or `preview_stale` writes an `attempted` row and then a `denied`
 row with the reason. A replay refused as `queue_full` writes `attempted` and then a `failure` row
 (`reason=queue_full`). An action whose commit failed after its statement matched writes a `failure` row
@@ -1099,7 +1138,9 @@ and the rows of any attempt that was made).
 ## Known limits
 
 - Yuzu cannot verify an operator's "delivered" or "not delivered".
-- Sending again accepts a possible duplicate (class D).
+- Sending again accepts a possible duplicate (class D). For a class C request the sender's duplicate
+  look may flag one after the request is delivered; it is only a flag, and a clear look is not proof
+  (see [a delivered request is flagged as a possible duplicate](#a-delivered-request-is-flagged-as-a-possible-duplicate)).
 - A request that still owes the sender's outcome row when you cancel, resolve or replay it gets that
   row written first, so the owed row is written after your `attempted` row and before your outcome row.
   The sender itself (which may only just have settled the request and not yet stored its own row) or

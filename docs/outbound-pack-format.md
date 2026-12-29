@@ -18,8 +18,10 @@ the declaration, renders both requests, sends the check request itself after an 
 reads the answer, and it refuses the direct submission of a check request. A class C mutation whose
 outcome is unclear waits in `needs_resolution` with an open check ([outbound
 sender](outbound-sender.md#the-automatic-check-of-a-class-c-request)); a check that finds no record
-leaves the request for an operator, and nothing sends the mutation again by itself. No shipped pack
-uses the class.
+leaves the request for an operator, and nothing sends the mutation again by itself. The same check
+request is sent once more, for every generation, after a request that was sent more than once is
+`delivered` ([the duplicate look](outbound-sender.md#the-duplicate-look-of-a-delivered-class-c-request)).
+No shipped pack uses the class.
 
 ## Adding a pack
 
@@ -171,7 +173,8 @@ Five limits are documented and not enforced, because they depend on the vendor:
 
 A check request cannot be submitted (the submit refuses it as `definition_not_allowed`, whatever the
 connection allows), and a queued one is refused the same way when the sender reaches it. The sender
-sends it only as the check of its mutation. The check is a read with no variables, sent on the same
+sends it only as the check of its mutation and as the read of the duplicate look of a delivered request
+(each with the wire key of one generation). The check is a read with no variables, sent on the same
 connection. A connection that allows the mutation authorises its check: the allow check is made on the
 mutation's definition, and the connection's list need not name the `probe`. How the check settles is in the
 [sender](outbound-sender.md#the-automatic-check-of-a-class-c-request).

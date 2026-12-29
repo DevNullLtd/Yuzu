@@ -272,6 +272,30 @@ std::string migration_v6_sql() {
            "WHERE probe_deadline IS NOT NULL;";
 }
 
+/// Migration 7, unqualified DDL: the duplicate look of a delivered class C request. `effect_sends`
+/// counts the sends of a request that may have reached the vendor (a send claim that stored a check
+/// delay with its intent, less the ones that ended as not sent); `dup_next_at` is the time of the
+/// next step of the look (NULL: one hour after the last change); `dup_generation` is the next
+/// generation to read; `dup_rows` the rows seen in the generations before it; `dup_result` how the
+/// look ended. The partial index serves the pick of the look. A row from before this migration has
+/// 0 sends and is never looked at. The constraints are named so that the schema probe can find
+/// them. This text is frozen: it reads no constant and is never edited once released.
+std::string migration_v7_sql() {
+    return "ALTER TABLE request ADD COLUMN effect_sends INTEGER NOT NULL DEFAULT 0 "
+           "CONSTRAINT request_effect_sends_nonneg CHECK (effect_sends >= 0);"
+           "ALTER TABLE request ADD COLUMN dup_next_at TIMESTAMPTZ;"
+           "ALTER TABLE request ADD COLUMN dup_generation INTEGER NOT NULL DEFAULT 1 "
+           "CONSTRAINT request_dup_generation_positive CHECK (dup_generation >= 1);"
+           "ALTER TABLE request ADD COLUMN dup_rows INTEGER NOT NULL DEFAULT 0 "
+           "CONSTRAINT request_dup_rows_nonneg CHECK (dup_rows >= 0);"
+           "ALTER TABLE request ADD COLUMN dup_result TEXT "
+           "CONSTRAINT request_dup_result_known CHECK (dup_result IN "
+           "('clear','duplicate','not_checked'));"
+           "CREATE INDEX request_duplicate_look_idx ON request (updated_at) "
+           "WHERE state = 'delivered' AND effect_sends >= 2 AND dup_result IS NULL "
+           "AND NOT duplicate_found;";
+}
+
 const std::vector<pg::PgMigration>& migrations() {
     // Unqualified DDL: the runner sets search_path to the store schema for the migration txn.
     static const std::vector<pg::PgMigration> kMigrations = {
@@ -355,6 +379,9 @@ const std::vector<pg::PgMigration>& migrations() {
         // v6 (probe and reconcile): the open check of an unclear send, its claim mark, its delay
         // and its checks, and the partial index the claim reads.
         {6, migration_v6_sql()},
+        // v7 (duplicate look): the send count, the look's progress and result, and the partial
+        // index the look's pick reads.
+        {7, migration_v7_sql()},
     };
     return kMigrations;
 }
@@ -553,7 +580,7 @@ struct ColumnSpec {
     const char* column;
     const char* type;
 };
-constexpr std::array<ColumnSpec, 54> kColumns{{
+constexpr std::array<ColumnSpec, 59> kColumns{{
     {"request", "id", "uuid"},
     {"request", "connection_id", "bigint"},
     {"request", "pack", "text"},
@@ -590,6 +617,11 @@ constexpr std::array<ColumnSpec, 54> kColumns{{
     {"request", "probe_delay_s", "integer"},
     {"request", "duplicate_found", "boolean"},
     {"request", "claim_is_probe", "boolean"},
+    {"request", "effect_sends", "integer"},
+    {"request", "dup_next_at", "timestamp with time zone"},
+    {"request", "dup_generation", "integer"},
+    {"request", "dup_rows", "integer"},
+    {"request", "dup_result", "text"},
     {"attempt", "request_id", "uuid"},
     {"attempt", "attempt_token", "uuid"},
     {"attempt", "attempt_no", "integer"},
@@ -791,7 +823,26 @@ bool schema_sound(PGconn* conn) {
                      "WHERE n.nspname = 'outbound_request_store' AND t.relname = 'request' "
                      "AND x.relname = 'request_probe_idx' AND i.indisvalid "
                      "AND i.indnatts = 1 AND i.indpred IS NOT NULL AND "
-                     "pg_get_expr(i.indpred, i.indrelid) LIKE '%probe_deadline%'");
+                     "pg_get_expr(i.indpred, i.indrelid) LIKE '%probe_deadline%'") &&
+           // The same reasoning for migration 7. Without the four checks a send count below zero
+           // or a result outside the three could be stored, and the look would act on it; without
+           // the partial index the look's pick would scan every request.
+           probe_one(conn, "the duplicate look constraints are missing or not validated",
+                     "SELECT (count(*) = 4)::int FROM pg_constraint c JOIN pg_class t ON t.oid = "
+                     "c.conrelid "
+                     "JOIN pg_namespace n ON n.oid = t.relnamespace "
+                     "WHERE n.nspname = 'outbound_request_store' AND t.relname = 'request' "
+                     "AND c.contype = 'c' AND c.convalidated AND c.conname IN "
+                     "('request_effect_sends_nonneg', 'request_dup_generation_positive', "
+                     "'request_dup_rows_nonneg', 'request_dup_result_known')") &&
+           probe_one(conn, "the duplicate look index is missing",
+                     "SELECT count(*) FROM pg_index i JOIN pg_class x ON x.oid = i.indexrelid "
+                     "JOIN pg_class t ON t.oid = i.indrelid "
+                     "JOIN pg_namespace n ON n.oid = t.relnamespace "
+                     "WHERE n.nspname = 'outbound_request_store' AND t.relname = 'request' "
+                     "AND x.relname = 'request_duplicate_look_idx' AND i.indisvalid "
+                     "AND i.indnatts = 1 AND i.indpred IS NOT NULL AND "
+                     "pg_get_expr(i.indpred, i.indrelid) LIKE '%effect_sends%'");
 }
 
 /// The three bounds of one write transaction, each the stricter of the connection's own setting
@@ -1723,7 +1774,9 @@ OutboundRequestStore::record_send_intent(std::string_view id, std::string_view t
         // when the attempt row was inserted: a send claim stores the settle delay of a definition
         // that finds its record by its key (so a claim lost after this point can still open its
         // check), and the claim of a check counts itself among the checks sent. A delay given on
-        // a check claim is not stored.
+        // a check claim is not stored. A send claim with a delay also counts itself among the
+        // sends that may have reached the vendor (`effect_sends`); a check claim, and a send
+        // with no delay (any class but C), count nothing.
         const std::string sql =
             "WITH locked AS (SELECT id, attempt_token, attempt_no FROM "
             "outbound_request_store.request WHERE id = $1::uuid AND attempt_token = $2::uuid AND "
@@ -1734,7 +1787,9 @@ OutboundRequestStore::record_send_intent(std::string_view id, std::string_view t
             "ON CONFLICT DO NOTHING RETURNING request_id) "
             "UPDATE outbound_request_store.request r SET "
             "probe_delay_s = CASE WHEN r.claim_is_probe THEN NULL ELSE $3::integer END, "
-            "probe_checks = r.probe_checks + CASE WHEN r.claim_is_probe THEN 1 ELSE 0 END "
+            "probe_checks = r.probe_checks + CASE WHEN r.claim_is_probe THEN 1 ELSE 0 END, "
+            "effect_sends = r.effect_sends + CASE WHEN NOT r.claim_is_probe AND "
+            "$3::integer IS NOT NULL THEN 1 ELSE 0 END "
             "FROM made WHERE r.id = made.request_id RETURNING r.id";
         const pg::PgResult res = pg::exec_params(
             conn, sql.c_str(),
@@ -1790,7 +1845,10 @@ OutboundRequestStore::Result<bool> OutboundRequestStore::settle(std::string_view
         // `End` a check, so a settle of the wrong kind matches nothing. `Open` sets the next check
         // and the deadline once (the delay, then the limit after it) and counts no check yet;
         // `Again` moves the next check, never past the deadline, and keeps the deadline; `End`
-        // clears both. The claim marks are cleared in every case.
+        // clears both. The claim marks are cleared in every case. A send that ended as not sent
+        // (the attempt's result text is the reason `not_sent`) gives back the count its intent
+        // took, when it was a send claim that stored a check delay; the test reads the row as it
+        // was before this statement clears the delay.
         const std::string sql =
             "UPDATE outbound_request_store.request SET state = $3, outcome = $4, "
             "outcome_reason = $5, next_attempt_at = CASE WHEN $6::double precision IS NULL THEN "
@@ -1803,6 +1861,10 @@ OutboundRequestStore::Result<bool> OutboundRequestStore::settle(std::string_view
             "$10::double precision) WHEN 'end' THEN NULL ELSE probe_deadline END, "
             "probe_checks = CASE WHEN $8::text = 'open' THEN 0 ELSE probe_checks END, "
             "duplicate_found = duplicate_found OR $11::boolean, "
+            "effect_sends = effect_sends - CASE WHEN $4 = '" +
+            std::string{reason::kNotSent} +
+            "' AND NOT claim_is_probe AND probe_delay_s IS NOT NULL AND effect_sends > 0 THEN 1 "
+            "ELSE 0 END, "
             "claim_is_probe = false, probe_delay_s = NULL, "
             "audit_owed = true, attempt_token = NULL, claim_expires_at = NULL, updated_at = now() "
             "WHERE id = $1::uuid AND attempt_token = $2::uuid AND state = 'sending' AND "
@@ -2146,6 +2208,170 @@ OutboundRequestStore::end_overdue_probes(std::size_t limit, const LeaderFence& f
     if (ended > 0)
         refresh_queued_gauges();
     return ended;
+}
+
+namespace {
+
+/// The time a look next comes due, as SQL on alias `r`: the time a step set, or one hour after the
+/// request's last change. Written out as literals so no parameter is needed.
+std::string duplicate_due_sql() {
+    return "COALESCE(r.dup_next_at, r.updated_at + make_interval(secs => " +
+           std::to_string(kDuplicateLookDelay.count()) + "))";
+}
+
+/// The time a look with no usable answer ends: the limit after the last change of the request. The
+/// last change is the delivery: no step of a look moves `updated_at`.
+std::string duplicate_end_sql() {
+    return "(r.updated_at + make_interval(secs => " + std::to_string(kDuplicateLookLimit.count()) +
+           "))";
+}
+
+} // namespace
+
+OutboundRequestStore::Result<std::optional<DuplicateLook>>
+OutboundRequestStore::next_duplicate_look(
+    const LeaderFence& fence, std::span<const std::int64_t> excluded_connections) const {
+    if (!open_) {
+        count_degrade(metrics_, kReasonStoreNotOpen);
+        return std::unexpected(Error::Unavailable);
+    }
+    std::vector<std::string> excluded_text;
+    excluded_text.reserve(excluded_connections.size());
+    for (const std::int64_t id : excluded_connections)
+        excluded_text.push_back(std::to_string(id));
+    const std::vector<std::string_view> excluded_views(excluded_text.begin(), excluded_text.end());
+    const std::string excluded_array = pg::to_text_array(excluded_views);
+    auto lease = pool_.try_acquire_for(kReadTimeout);
+    if (!lease) {
+        count_degrade(metrics_, kReasonPoolTimeout);
+        return std::unexpected(Error::Unavailable);
+    }
+    // One SELECT, the epoch fence in its WHERE: a caller that is not the leader reads no row. It
+    // reads only; nothing is claimed or locked, and no step of a look moves `updated_at`, so the
+    // order is by the time the look comes due, the end of its limit counted. The first four tests
+    // of the WHERE are the index's predicate. A look past its limit (`overdue`) is given whatever
+    // its connection is doing: ending it reads nothing from the vendor. Any other look is given
+    // only for a connection that is not excluded and has no request in `sending`, as a claim
+    // would. The request is read without its variables. Columns 33 to 36: the end time in
+    // milliseconds, whether it has come, the generation to read next, the rows seen before it.
+    const std::string due = duplicate_due_sql();
+    const std::string ends = duplicate_end_sql();
+    const std::string sql =
+        "SELECT " + record_columns(false) + ", " + ms(ends.c_str()) + ", (" + ends +
+        " <= now()), r.dup_generation, r.dup_rows FROM outbound_request_store.request r WHERE "
+        "r.state = 'delivered' AND r.effect_sends >= 2 AND r.dup_result IS NULL AND NOT "
+        "r.duplicate_found AND (" +
+        due + " <= now() OR " + ends + " <= now()) AND (" + ends +
+        " <= now() OR (r.connection_id <> ALL($1::bigint[]) AND NOT EXISTS (SELECT 1 FROM "
+        "outbound_request_store.request s WHERE s.connection_id = r.connection_id AND s.state = "
+        "'sending'))) AND " +
+        fence_sql(fence) + " ORDER BY LEAST(" + due + ", " + ends + "), r.id LIMIT 1";
+    const pg::PgResult res =
+        pg::exec_params(lease.get(), sql.c_str(), std::vector<std::string>{excluded_array});
+    if (res.status() != PGRES_TUPLES_OK) {
+        spdlog::error("outbound_request_store: {}", failure(res, "duplicate look pick failed"));
+        count_degrade(metrics_, kReasonQueryError);
+        return std::unexpected(Error::DbError);
+    }
+    if (PQntuples(res.get()) == 0)
+        return std::optional<DuplicateLook>{};
+    auto record = PQntuples(res.get()) == 1 && PQnfields(res.get()) == 37 ? parse_record(res, 0)
+                                                                          : std::nullopt;
+    const auto ends_ms = record ? int_at(res, 0, 33) : std::nullopt;
+    const auto generation = record ? int_at(res, 0, 35) : std::nullopt;
+    const auto rows = record ? int_at(res, 0, 36) : std::nullopt;
+    if (!record || !ends_ms || !generation || !rows || record->state != RequestState::Delivered ||
+        (text_at(res, 0, 34) != "t" && text_at(res, 0, 34) != "f") || *generation < 1 ||
+        *generation > record->generation || *rows < 0 || *rows > 1) {
+        spdlog::error("outbound_request_store: a duplicate look row is not what the schema "
+                      "promises");
+        count_degrade(metrics_, kReasonQueryError);
+        return std::unexpected(Error::DbError);
+    }
+    DuplicateLook look;
+    look.request = std::move(*record);
+    look.generation = static_cast<std::int32_t>(*generation);
+    look.rows = static_cast<std::int32_t>(*rows);
+    look.ends_at_ms = *ends_ms;
+    look.overdue = text_at(res, 0, 34) == "t";
+    return std::optional<DuplicateLook>{std::move(look)};
+}
+
+OutboundRequestStore::Result<bool>
+OutboundRequestStore::record_duplicate_step(const LeaderFence& fence, std::string_view id,
+                                            const DuplicateStep& step) {
+    if (!open_)
+        return std::unexpected(Error::Unavailable);
+    if (!is_uuid_text(id))
+        return std::unexpected(Error::BadId);
+    // Each kind carries only its own fields: a Defer a delay, an Advance the rows seen so far (0 or
+    // 1), a Finish a result. Anything else is refused here, before any SQL.
+    bool fits = step.generation >= 1;
+    if (step.kind == DuplicateStep::Kind::Defer)
+        fits = fits && step.delay.count() >= 0 && step.delay <= kDuplicateLookLimit &&
+               step.rows == 0 && !step.result;
+    else if (step.kind == DuplicateStep::Kind::Advance)
+        fits = fits && step.delay.count() == 0 && step.rows >= 0 && step.rows <= 1 && !step.result;
+    else if (step.kind == DuplicateStep::Kind::Finish)
+        fits = fits && step.delay.count() == 0 && step.rows == 0 && step.result.has_value();
+    else
+        fits = false;
+    if (!fits)
+        return std::unexpected(Error::DbError);
+    const char* kind = "defer";
+    std::optional<std::string> result;
+    switch (step.kind) {
+    case DuplicateStep::Kind::Defer:
+        break;
+    case DuplicateStep::Kind::Advance:
+        kind = "advance";
+        break;
+    case DuplicateStep::Kind::Finish:
+        kind = "finish";
+        result = std::string{duplicate_result_name(*step.result)};
+        break;
+    }
+    bool stored = false;
+    const auto done = in_write_txn(pool_, [&](PGconn* conn, Error& fault) {
+        // One guarded UPDATE of the one row: still `delivered`, no result and no duplicate yet, and
+        // the generation the step was made for still the one to read next, under the epoch fence.
+        // Nothing but the look's own columns is written: not the state, the reason, the reference,
+        // `updated_at` (so retention is unmoved) or `audit_owed`.
+        //   defer:   the next try is the delay, at least the least wait and a quarter of the time
+        //            since the last change, never past the end of the limit;
+        //   advance: the next generation (never past the request's own), the rows seen so far, due
+        //            at once;
+        //   finish:  the result, and `duplicate_found` for a duplicate.
+        const std::string sql =
+            "UPDATE outbound_request_store.request r SET dup_next_at = CASE $2::text WHEN 'defer' "
+            "THEN LEAST(now() + make_interval(secs => GREATEST($3::double precision, " +
+            std::to_string(kDuplicateLookRetry.count()) +
+            "::double precision, (EXTRACT(EPOCH FROM (now() - r.updated_at)) / "
+            "4)::double precision)), " +
+            duplicate_end_sql() +
+            ") WHEN 'advance' THEN now() ELSE r.dup_next_at END, "
+            "dup_generation = CASE WHEN $2::text = 'advance' THEN LEAST(r.dup_generation + 1, "
+            "r.generation) ELSE r.dup_generation END, "
+            "dup_rows = CASE WHEN $2::text = 'advance' THEN $4::integer ELSE r.dup_rows END, "
+            "dup_result = CASE WHEN $2::text = 'finish' THEN $5::text ELSE r.dup_result END, "
+            "duplicate_found = r.duplicate_found OR ($2::text = 'finish' AND $5::text = "
+            "'duplicate') WHERE r.id = $1::uuid AND r.state = 'delivered' AND r.dup_result IS "
+            "NULL AND NOT r.duplicate_found AND r.dup_generation = $6::integer AND " +
+            fence_sql(fence) + " RETURNING r.id";
+        const pg::PgResult res = pg::exec_params(
+            conn, sql.c_str(),
+            std::vector<std::optional<std::string>>{
+                std::string{id}, std::string{kind}, std::to_string(step.delay.count()),
+                std::to_string(step.rows), result, std::to_string(step.generation)});
+        const auto rows = returning_rows(res, "duplicate step failed", fault);
+        if (!rows)
+            return false;
+        stored = *rows == 1;
+        return true;
+    });
+    if (!done)
+        return std::unexpected(done.error());
+    return stored;
 }
 
 OutboundRequestStore::Result<bool>

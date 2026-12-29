@@ -255,6 +255,55 @@ that finds the record carrying the request's wire key. The sender sends it.
   `delivered` and `abandon` stay allowed and close the check.
 - The check covers the current generation only, finds nothing after a vendor that indexes slowly, and
   is blind to a record the connection's account cannot see (above all after the credential changed).
-  Its finding of none is final for that check.
+  Its finding of none is final for that check. A delivered request that was sent more than once is read
+  once more for every generation by the duplicate look (below).
 - With no leader nothing ends an overdue check; the next leader's first pass does.
 - See `docs/outbound-sender.md` ("The automatic check of a class C request").
+
+## Update: the duplicate look of a delivered class C request
+
+An operator's `send_again` and `replay` each raise the generation by one, and the wire key is derived
+from the request id and the generation, so two sends of one request carry two different keys and the
+vendor can hold a record for each. A check covers one generation and stops at its first finding. After
+the request is `delivered`, the sender reads once more, for every generation, and flags the request when
+the vendor lists more than one record in all.
+
+24. **One look, once, an hour after the delivery, for a request sent more than once.** A look is made
+    for a `delivered` class C request whose mutation was sent at least twice in a way that may have
+    reached the vendor (the store counts a send when it records the intent of a mutation, and takes it
+    back when the result is `not_sent`; a check and the sends of other classes do not count), with no
+    duplicate recorded and no look finished. It is due `kDuplicateLookDelay` (one hour) after the
+    delivery. A request with one send is not looked at, so that a delivery does not cost a vendor
+    read. A request sent before the store's migration 7 has no count and is not looked at.
+25. **It only reads.** A look never sends a mutation, and it never calls `settle`, `release_unsent`,
+    `record_send_intent`, `record_late_result` or `mark_audit_written`, and never moves a request. It reads the
+    pack's check request, rendered with no variables and with the wire key of generation g for
+    g = 1 to the request's current generation, one read for each step, and passes the same send-time steps
+    as a check (the pacer, the circuit breaker, the quota group, the credential). It counts a row only when
+    every returned row carries exactly that key (`classify_probe_result`); none, one and many count as 0, 1
+    and 2 rows. Two rows in all end the look as `duplicate` and set `duplicate_found`; the last
+    generation read with fewer ends it as `clear`, which is not proof that no other record exists. An
+    answer that decided nothing asks again later, and seven days after the delivery (`kDuplicateLookLimit`)
+    the look ends as `not_checked`, as does a look the send-time steps refuse (a denial).
+26. **It runs where the sender already has a pass, and it is bounded.** The housekeeping worker makes
+    the look, only after a claim that attempted nothing, so work that is due always goes first, and the
+    sender makes at most one vendor read for looks every `kDuplicateLookInterval` (10 seconds) for the
+    whole server, examining at most `kMaxLooksPerPass` (20) due looks in a pass. No thread, job or
+    `server.cpp` wiring is added. The same leader gate and epoch fence apply.
+27. **The finding is audited before it is stored, and storing changes nothing else.** The sender writes
+    an `outbound.request.duplicate_check` row (`attempted` before each read, `success` for `clear`,
+    `recorded` for `duplicate` and `not_checked`), and only then the store step, which is one guarded
+    statement under the epoch fence. It sets `dup_result`, and `duplicate_found` for a duplicate, and
+    never changes the request's state, reason, reference, `updated_at` or `audit_owed`. A crash between
+    the row and the store step repeats the step: at worst one more row and one more read, never a lost
+    finding. `yuzu_server_outbound_duplicate_checks_total{result}` counts the outcomes, and one error log
+    line names a duplicate by ids.
+
+### Consequences of the duplicate look
+
+- A look is made only on a pass that found nothing to send or check. A server that is never idle neither
+  looks nor ends a look until it is; a look past seven days then ends as `not_checked` with no read.
+- Only `delivered` requests, and one look for each, so a record that appears later is not looked for.
+- A read that hangs holds the housekeeping worker for up to the send deadline, as a send holds its worker.
+- No alert rule ships with it. No shipped pack is class C.
+- See `docs/outbound-sender.md` ("The duplicate look of a delivered class C request").

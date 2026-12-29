@@ -289,7 +289,7 @@ TEST_CASE("request store[pg]: migration v6 adds the check columns, their constra
           "[pg][outbound_request][outbound_probe]") {
     Fixture f;
     CHECK(f.value("SELECT version FROM public.schema_meta WHERE store = "
-                  "'outbound_request_store'") == "6");
+                  "'outbound_request_store'") == "7");
     CHECK(f.value("SELECT length(sha256) FROM public.yuzu_schema_migrations WHERE store = "
                   "'outbound_request_store' AND version = 6") == "64");
     const std::vector<std::pair<std::string, std::string>> columns = {
@@ -1438,7 +1438,7 @@ namespace {
 
 /// The claim, expiry and reclaim statements of the send path with no arm for a check, as text (the
 /// parameters filled with the values the sender passes: a claim of 120 seconds, no excluded
-/// connection, one named request). They are run against a version 6 store to show that what such
+/// connection, one named request). They are run against a version 7 store to show that what such
 /// a statement does to a request with an open check is nothing, or is refused by the table.
 std::string send_only_claim_sql() {
     return "UPDATE outbound_request_store.request SET state = 'sending', "

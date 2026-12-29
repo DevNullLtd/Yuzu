@@ -46,6 +46,60 @@ on the attempt and also sets `duplicate_found`; a late single match stays on the
 late write fails nothing records the finding. See [outbound
 sender](outbound-sender.md#the-automatic-check-of-a-class-c-request) for the steps and the limits.
 
+### The duplicate look
+
+A check covers one generation: the one that was unclear. An operator's `send_again` and `replay`
+each raise the generation by one, and the wire key is derived from the request id and the
+generation, so two sends of one request carry two different keys, and the vendor can hold a record
+for each. After such a request is `delivered`, the sender reads once more, an hour after the
+delivery, for every generation, with the same check request (a `GET` with no variables), each time
+rendered with that generation's wire key. It only reads.
+
+A request is looked at when it is `delivered`, its definition is class C, its mutation was sent at
+least twice in a way that may have reached the vendor (a send the sender gave back as not sent is
+taken back), and no duplicate is recorded. The rows of every generation are added up:
+
+| The look finds | What happens |
+|---|---|
+| No row or one row in all generations together | the look ends as `clear`. It is not proof that no other record exists: the account may not see it |
+| Two rows or more in all generations together | the look ends as `duplicate`, `duplicate_found` is set, one audit row and one error log line (ids only) record it, and the count `yuzu_server_outbound_duplicate_checks_total{result="duplicate"}` rises. The look stops at the second row |
+| No usable answer (a failed read, a refused credential, a throttle, an answer that is not a complete list, a row without the key) | the look asks again later: after at least 15 minutes, and after a quarter of the time since the delivery once that is longer, never past the seven days |
+| No usable answer for seven days after the delivery | the look ends as `not_checked` |
+
+A look that cannot be made because the submitter is no longer permitted, the connection or the
+definition is gone, the pack changed or the key cannot be derived ends as `not_checked` with the
+refusal's name in its audit row. A hold (a paused connection, a quota, circuit or spacing wait, a
+credential or token that is unavailable) only delays it.
+
+Nothing in a look sends the mutation again, settles, releases or moves the request, or changes its
+state, reason, reference, `updated_at` or `audit_owed`. It sets only `duplicate_found` and the look's
+own columns. The answer's rows count only if every returned row carries exactly the generation's
+key, as for a check; a vendor that ignores the filter and answers other rows gives no usable answer.
+
+The look passes the same steps as a check (pacer, circuit breaker, submitter's permission, the
+connection, the allow list, the pack digest, the quota group and the credential) and is counted in
+the quota group's budget. The sender makes at most one vendor read for looks every 10 seconds for the
+whole server, and only on a pass that found no request to send or check.
+
+Limits:
+
+- `clear` and `not_checked` are not findings of no duplicate. Only requests sent more than once
+  are looked at: a single send that the vendor itself turned into two records is not looked for (a
+  check flags it if one ran).
+- Only `delivered` requests are looked at. A request that ends `dead`, `abandoned` or in another
+  state is not.
+- There is one look for each request. A record that appears after it is not looked for.
+- A server that is never idle never looks, and never ends a look either until it is idle: a look
+  past seven days then ends as `not_checked` with no read.
+- A request sent before the store's migration 7 has no send count and is not looked at.
+- A read that hangs holds the housekeeping worker for up to the 30 second send deadline, as a send
+  does. A request that arrives just after a look was chosen can overlap it by one read.
+- No shipped pack uses class C, so no look is made with a shipped pack.
+
+See [outbound sender](outbound-sender.md#the-duplicate-look-of-a-delivered-class-c-request) for the
+steps and [the runbook](outbound-runbook.md#a-delivered-request-is-flagged-as-a-possible-duplicate)
+for what to do with a flagged request.
+
 ## The rule
 
 Every caller must pass a variable through the encoder for the position it lands in. The renderer
@@ -689,9 +743,9 @@ secret; this is the one place a credential is put into a request.
   indexes slowly, or that lists a record only after the check, answers the same way. The sender
   holds such a request for an operator and sends nothing again.
 - The sender sends the check after an unclear send and asks again, until the deadline, only for an
-  answer that decided nothing. A check covers the generation of the request it belongs to: a late record of an earlier
-  generation is not looked for. A finding of `none` is final for that check; a later `one` does not
-  replace it.
+  answer that decided nothing. A check covers the generation of the request it belongs to; a later record of an earlier
+  generation is looked for only by the duplicate look of a delivered request (see "The duplicate
+  look" above). A finding of `none` is final for that check; a later `one` does not replace it.
 - A paged answer is read as one page. An empty first page with a next-page link, a filter the vendor
   ignored that happens to show no visible rows, and an error field beside an empty list all read
   as `none` unless the pack's rules say otherwise; none of them sends anything again.

@@ -44,10 +44,15 @@ constexpr const char* kCircuitSignalsMetric = "yuzu_server_outbound_circuit_sign
 constexpr const char* kCircuitDeferredMetric = "yuzu_server_outbound_circuit_deferred_total";
 constexpr const char* kCircuitConnectionsMetric = "yuzu_server_outbound_circuit_connections";
 constexpr const char* kProbesMetric = "yuzu_server_outbound_probes_total";
+constexpr const char* kDuplicateChecksMetric = "yuzu_server_outbound_duplicate_checks_total";
 
 /// The `finding` label values of the probes counter: what a check came to. `undecided` is an
 /// answer that decided nothing (the check asks again).
 constexpr std::string_view kProbeFindings[] = {"none", "one", "many", "undecided"};
+
+/// The `result` label values of the duplicate looks counter. `undecided` is a vendor read that
+/// decided nothing (the look is tried again later); the other three end a look.
+constexpr std::string_view kDuplicateResults[] = {"clear", "duplicate", "undecided", "not_checked"};
 
 // The breaker's table is never smaller than the number of connections the store allows.
 static_assert(OutboundCircuitBreaker::kMaxTracked >= kMaxConnections);
@@ -65,6 +70,7 @@ constexpr const char* kRevokedAction = "outbound.request.authorization_revoked";
 constexpr const char* kTokenFetchAction = "outbound.request.token_fetch";
 constexpr const char* kCircuitOpenedAction = "outbound.request.circuit_opened";
 constexpr const char* kCircuitClosedAction = "outbound.request.circuit_closed";
+constexpr const char* kDuplicateAction = "outbound.request.duplicate_check";
 
 constexpr std::string_view kStatusClasses[] = {"2xx", "3xx", "4xx", "5xx", "none"};
 
@@ -288,16 +294,28 @@ private:
     bool done_ = false;
 };
 
-/// One attempt at one claimed request. Everything it does is in run(); the order is the one
-/// outbound_sender.hpp states.
+/// How one duplicate look ended, for the pass that made it.
+enum class LookExit : std::uint8_t {
+    Halt,  ///< the pass ends: no step was stored (no leadership, a stop, a failed or refused store
+           ///< call, a failed audit row)
+    Moved, ///< a step was stored and the vendor was not read: the pass goes on to the next look
+    Read,  ///< the vendor was read: the pass ends
+};
+
+/// One attempt at one claimed request, or one duplicate look at a delivered one. A send or a check
+/// is run by run(); the order is the one outbound_sender.hpp states. A look is run by run_look()
+/// and goes through the same before_send, with the branches its `look_` pointer selects: it holds
+/// no claim, sends no mutation and never settles, releases or marks a request, records a send
+/// intent or a late result; its one store write is `record_duplicate_step`.
 class AttemptRun {
 public:
     AttemptRun(SenderDeps& deps, AuditThrottle& hold_throttle, OutboundSendPacer& pacer,
                OAuthTokenSource& tokens, const JitterFn& jitter, const RequestRecord& record,
-               Clock::time_point claimed_at, OutboundQuotaGroups& quota, ConnectionGroups& groups)
+               Clock::time_point claimed_at, OutboundQuotaGroups& quota, ConnectionGroups& groups,
+               const DuplicateLook* look = nullptr)
         : deps_(deps), throttle_(hold_throttle), pacer_(pacer), tokens_(tokens), jitter_(jitter),
           rec_(record), claimed_at_(claimed_at), wipe_(deps.wipe_observer), quota_(quota),
-          groups_(groups) {}
+          groups_(groups), look_(look) {}
 
     void run() {
         if (!rec_.attempt_token) {
@@ -335,7 +353,32 @@ public:
         }
     }
 
+    /// One duplicate look (the object was made with one): ends it or reads the vendor once, and
+    /// says which. An exception holds the look (it is tried again later) and is never rethrown.
+    [[nodiscard]] LookExit run_look() {
+        look_exit_ = LookExit::Halt;
+        try {
+            if (look_->overdue) {
+                // Seven days with no usable answer: the look ends, nothing is read.
+                look_not_checked("timed_out");
+                return look_exit_;
+            }
+            if (before_send() == BeforeSend::Stop)
+                return look_exit_;
+            send_look();
+        } catch (const std::exception& e) {
+            spdlog::error("outbound_sender: request {}: exception in a duplicate look: {}", rec_.id,
+                          e.what());
+            after_look_exception();
+        } catch (...) {
+            spdlog::error("outbound_sender: request {}: exception in a duplicate look", rec_.id);
+            after_look_exception();
+        }
+        return look_sent_ ? LookExit::Read : look_exit_;
+    }
+
 private:
+    [[nodiscard]] bool looking() const noexcept { return look_ != nullptr; }
     [[nodiscard]] Clock::time_point now() const { return deps_.now ? deps_.now() : Clock::now(); }
 
     /// What an exception after the intent settles. A send is unclear: needs_resolution, and the
@@ -433,6 +476,17 @@ private:
     /// needs_resolution, reason `probe_` and the refusal's name, never dead). `reason_text` is a
     /// fixed name.
     void finish_unsent(SendRefusal r, const std::string& reason_text) {
+        if (looking()) {
+            // A look has no claim to give back and adds to no refusal metric: a hold waits, a
+            // denial ends the look.
+            if (r == SendRefusal::ConnectionRemoved)
+                tokens_.forget(rec_.connection_id);
+            if (send_refusal_is_hold(r))
+                look_defer(kDuplicateLookRetry);
+            else
+                look_not_checked(reason_text);
+            return;
+        }
         count_refusal(r);
         if (r == SendRefusal::ConnectionRemoved)
             tokens_.forget(rec_.connection_id);
@@ -495,6 +549,10 @@ private:
     /// was refused, the request only waits. The delay is the remaining time rounded up to whole
     /// seconds, at least one.
     void release_paced(std::chrono::milliseconds wait) {
+        if (looking()) {
+            look_defer(look_wait(wait));
+            return;
+        }
         if (deps_.metrics)
             deps_.metrics->counter(kPacedMetric).increment();
         give_back_waiting(wait);
@@ -503,6 +561,10 @@ private:
     /// Give the claim back unsent because the quota group is held or out of budget: the twin of
     /// release_paced. The stored reason is the same (`paced`); the counter says which cause.
     void release_quota(std::chrono::milliseconds wait, QuotaWhy why) {
+        if (looking()) {
+            look_defer(look_wait(wait));
+            return;
+        }
         if (deps_.metrics)
             deps_.metrics
                 ->counter(OutboundQuotaGroups::kDeferredMetric,
@@ -514,6 +576,10 @@ private:
     /// The release both twins make: state retry_wait (a check: needs_resolution, check open),
     /// reason `paced`, the wait as the delay.
     void give_back_waiting(std::chrono::milliseconds wait) {
+        if (looking()) { // never reached by a look: its twins above branch first
+            look_defer(look_wait(wait));
+            return;
+        }
         const auto f = fence();
         if (!f) {
             spdlog::warn("outbound_sender: request {}: no leadership to release the claim",
@@ -534,6 +600,10 @@ private:
     /// in between). The twin of `release_paced`: the same reason, no audit row, the delay is the
     /// wait rounded up to whole seconds, at least one.
     void release_circuit(std::chrono::milliseconds wait) {
+        if (looking()) {
+            look_defer(look_wait(wait));
+            return;
+        }
         if (deps_.metrics)
             deps_.metrics->counter(kCircuitDeferredMetric).increment();
         const auto f = fence();
@@ -705,7 +775,8 @@ private:
     }
 
     /// True when the whole send (its deadline, the transport's drain wait and the margin) still
-    /// fits before the local claim deadline. Used before and after the send intent.
+    /// fits before the local claim deadline. Used before and after the send intent. A look holds no
+    /// claim: for it `claimed_at_` is the time the look started.
     [[nodiscard]] bool claim_has_room() const {
         return now() + kSendDeadline + kTransportDrainAllowance + kClaimMargin <=
                claimed_at_ + kClaimTtl;
@@ -714,6 +785,253 @@ private:
     /// What steps 3 to 8 of the attempt came to: Stop ends the attempt (a refusal was written, or
     /// no send is possible).
     enum class BeforeSend { Proceed, Stop };
+
+    // --- the duplicate look -------------------------------------------------------------------
+
+    /// The wait a held look asks for when the connection must still wait `wait`: whole seconds,
+    /// rounded up, at least one. The store waits longer when the request is old.
+    [[nodiscard]] static std::chrono::seconds look_wait(std::chrono::milliseconds wait) {
+        return std::max(std::chrono::seconds{1}, std::chrono::ceil<std::chrono::seconds>(wait));
+    }
+
+    /// The audit detail of a look's row: the request's base detail, then what the look came to.
+    /// `generations` and `rows` count the generations read and the rows seen in them; `why` is a
+    /// fixed name. Never a key, body, reference or token.
+    [[nodiscard]] std::string look_detail(std::string_view result, std::int32_t generations,
+                                          std::int32_t rows, std::string_view why) const {
+        return base_detail() + " result=" + std::string{result} +
+               " generations=" + std::to_string(generations) + " rows=" + std::to_string(rows) +
+               " reason=" + audit_token(why);
+    }
+
+    void count_duplicate(std::string_view label) const {
+        if (deps_.metrics)
+            deps_.metrics->counter(kDuplicateChecksMetric, {{"result", std::string{label}}})
+                .increment();
+    }
+
+    /// Stores one step of the look and says whether it took effect. Sets the look's exit: Moved
+    /// when it did, Halt when there is no leadership, the call failed or the step no longer
+    /// applies (the same look would be found again at once).
+    bool store_look_step(const DuplicateStep& step) {
+        const auto f = fence();
+        if (!f) {
+            spdlog::warn(
+                "outbound_sender: request {}: no leadership to store a duplicate look step",
+                rec_.id);
+            look_exit_ = LookExit::Halt;
+            return false;
+        }
+        const auto stored = deps_.backend.record_duplicate_step(*f, rec_.id, step);
+        if (!stored) {
+            spdlog::warn("outbound_sender: request {}: a duplicate look step was not stored ({})",
+                         rec_.id, request_error_name(stored.error()));
+            look_exit_ = LookExit::Halt;
+            return false;
+        }
+        if (!*stored) {
+            spdlog::info("outbound_sender: request {}: a duplicate look step no longer applies",
+                         rec_.id);
+            look_exit_ = LookExit::Halt;
+            return false;
+        }
+        look_exit_ = LookExit::Moved;
+        return true;
+    }
+
+    /// Nothing was decided: the same generation is looked at again later (at least `delay`; the
+    /// store waits longer for an old request).
+    void look_defer(std::chrono::seconds delay) {
+        DuplicateStep step;
+        step.kind = DuplicateStep::Kind::Defer;
+        step.generation = look_->generation;
+        step.delay = delay;
+        (void)store_look_step(step);
+    }
+
+    /// The look is over. The row is audited first; when it cannot be stored nothing is stored and
+    /// the look stays due. A step that took effect is counted, and a duplicate is also an error
+    /// line with ids only.
+    void finish_look(DuplicateResult result, std::string_view why, std::int32_t generations,
+                     std::int32_t rows) {
+        if (!fence()) {
+            spdlog::warn("outbound_sender: request {}: no leadership to end a duplicate look",
+                         rec_.id);
+            look_exit_ = LookExit::Halt;
+            return;
+        }
+        const std::string_view name = duplicate_result_name(result);
+        if (!audit(kDuplicateAction, result == DuplicateResult::Clear ? "success" : "recorded",
+                   look_detail(name, generations, rows, why))) {
+            spdlog::warn("outbound_sender: request {}: the duplicate look's audit row was not "
+                         "stored; the look stays due",
+                         rec_.id);
+            look_exit_ = LookExit::Halt;
+            return;
+        }
+        DuplicateStep step;
+        step.kind = DuplicateStep::Kind::Finish;
+        step.generation = look_->generation;
+        step.result = result;
+        if (!store_look_step(step))
+            return;
+        count_duplicate(name);
+        if (result == DuplicateResult::Duplicate)
+            spdlog::error("outbound_sender: request {} on connection {}: the duplicate look found "
+                          "more than one record",
+                          rec_.id, rec_.connection_id);
+    }
+
+    /// The look ends without an answer, for the fixed reason `why`.
+    void look_not_checked(std::string_view why) {
+        finish_look(DuplicateResult::NotChecked, why, look_->generation - 1, look_->rows);
+    }
+
+    /// An exception in a look: the look waits, and what the send did to the breaker is reported.
+    /// Never throws.
+    void after_look_exception() noexcept {
+        try {
+            wipe_.wipe();
+            look_defer(kDuplicateLookRetry);
+        } catch (...) { // the look stays due and is found again
+        }
+        report_circuit();
+    }
+
+    /// Step 8 of a look: the leadership and the time still hold, and the `attempted` audit row is
+    /// stored (failing closed: with no row, no read). Nothing is written to a request.
+    BeforeSend before_look_send() {
+        if (!deps_.fence || !fence()) {
+            spdlog::warn("outbound_sender: request {}: leadership lost before a duplicate look",
+                         rec_.id);
+            look_exit_ = LookExit::Halt;
+            return BeforeSend::Stop;
+        }
+        // The look's own start stands in for the claim: the whole read must fit in the same time.
+        if (!claim_has_room()) {
+            look_defer(kDuplicateLookRetry);
+            return BeforeSend::Stop;
+        }
+        if (!audit(kDuplicateAction, "attempted",
+                   look_detail("none", look_->generation - 1, look_->rows, "none"))) {
+            spdlog::warn("outbound_sender: request {}: the duplicate look's attempt row was not "
+                         "stored; nothing is read",
+                         rec_.id);
+            look_defer(kDuplicateLookRetry);
+            look_exit_ = LookExit::Halt;
+            return BeforeSend::Stop;
+        }
+        return BeforeSend::Proceed;
+    }
+
+    /// Steps 9 to 12 of a look: the last look at the leadership, the read, and what it came to.
+    void send_look() {
+        const bool leading = deps_.leader_ok && deps_.leader_ok();
+        const bool stopping = deps_.stop_requested && deps_.stop_requested();
+        if (!leading || stopping) {
+            spdlog::warn("outbound_sender: request {}: a duplicate look is not read (leader={} "
+                         "stop={})",
+                         rec_.id, leading, stopping);
+            look_exit_ = LookExit::Halt;
+            return;
+        }
+        if (!claim_has_room()) {
+            look_defer(kDuplicateLookRetry);
+            return;
+        }
+        // From here the quota unit counts as spent, as for a check.
+        if (ticket_)
+            quota_.mark_sent(*ticket_);
+        look_sent_ = true;
+        SendResult result;
+        try {
+            result = deps_.transport.send(prepared_->request, Deadline{now() + kSendDeadline});
+        } catch (...) {
+            pacer_.note_send_end(rec_.connection_id, now());
+            wipe_.wipe();
+            spdlog::error("outbound_sender: request {}: the transport threw in a duplicate look",
+                          rec_.id);
+            note_circuit(BreakerSignal::Failure);
+            count_duplicate("undecided");
+            look_defer(kDuplicateLookRetry);
+            report_circuit();
+            return;
+        }
+        pacer_.note_send_end(rec_.connection_id, now());
+        wipe_.wipe();
+        // The rows this generation holds, when the answer was usable; the wait otherwise.
+        std::optional<std::int32_t> added;
+        std::chrono::seconds delay = kDuplicateLookRetry;
+        try {
+            const EvalContext ctx{std::chrono::system_clock::now(),
+                                  std::chrono::system_clock::time_point{
+                                      std::chrono::milliseconds{look_->ends_at_ms}}};
+            const ProbeVerdict probe = classify_probe_result(*definition_, wire_key_, result, ctx);
+            const Evaluation& evaluation = probe.evaluation;
+            std::optional<BudgetObservation> observed;
+            if (pack_ != nullptr && pack_->throttle() &&
+                result.core.outcome == SendOutcome::Definite)
+                observed = observe_budget(*pack_->throttle(),
+                                          HeaderView{result.core.response_headers}, ctx);
+            ProbeResultInput in;
+            in.outcome = evaluation.outcome;
+            in.finding = probe.finding;
+            in.retry_after = retry_after_or_reset(evaluation.outcome, evaluation.retry_after,
+                                                  observed ? observed->reading : std::nullopt, ctx);
+            const MappedResult mapped = map_probe_result(in, jitter_);
+            note_circuit(breaker_signal(result.core.outcome, result.core.reason, result.core.status,
+                                        mapped.throttled));
+            const MappedResult settled =
+                token_generation_ ? token_feedback(mapped, evaluation, result.core.outcome)
+                                  : mapped;
+            delay = settled.spec.probe_delay;
+            apply_holds(settled, observed, result.core.outcome);
+            if (evaluation.outcome == ContractOutcome::Delivered && probe.finding) {
+                switch (*probe.finding) {
+                case ProbeFinding::None:
+                    added = 0;
+                    break;
+                case ProbeFinding::One:
+                    added = 1;
+                    break;
+                case ProbeFinding::Many:
+                    added = 2;
+                    break;
+                case ProbeFinding::kCount:
+                    break;
+                }
+            }
+        } catch (...) {
+            added.reset();
+            delay = kDuplicateLookRetry;
+        }
+        count_status(result.core.status);
+        finish_read(added, delay);
+        report_circuit();
+    }
+
+    /// What one read of one generation came to. Two rows or more in all generations read: a
+    /// duplicate. Fewer rows after the last generation: clear. Fewer rows with generations left:
+    /// on to the next one. No usable answer: the same generation later.
+    void finish_read(const std::optional<std::int32_t>& added, std::chrono::seconds delay) {
+        if (!added) {
+            count_duplicate("undecided");
+            look_defer(delay);
+            return;
+        }
+        const std::int32_t total = look_->rows + *added;
+        if (total >= 2) {
+            finish_look(DuplicateResult::Duplicate, "duplicate_found", look_->generation, total);
+        } else if (look_->generation >= rec_.generation) {
+            finish_look(DuplicateResult::Clear, "none", look_->generation, total);
+        } else {
+            DuplicateStep step;
+            step.kind = DuplicateStep::Kind::Advance;
+            step.generation = look_->generation;
+            step.rows = total;
+            (void)store_look_step(step);
+        }
+    }
 
     /// Steps 3 to 8 of the attempt. `intent_tried_` is set once the intent insert was tried: an
     /// exception from then on is ambiguous, never "not sent".
@@ -776,17 +1094,18 @@ private:
             return refuse(SendRefusal::PackChanged);
         mutation_ = definition;
         std::optional<DefinitionRef> check_ref;
-        if (rec_.claim_is_probe) {
-            // A check renders the read its mutation's declaration names. The mutation must still be
-            // a class C one, the read still in the pack and still a probe read, and the check must
-            // carry its deadline: otherwise there is nothing to send.
+        if (rec_.claim_is_probe || looking()) {
+            // A check, and a look, renders the read its mutation's declaration names. The mutation
+            // must still be a class C one, the read still in the pack and still a probe read, and a
+            // check must carry its deadline (a look has its own end): otherwise there is nothing to
+            // send.
             const ProbeReconcileDecl* decl = probe_decl(*definition);
             const RequestDefinition* read =
                 decl != nullptr ? deps_.catalogue.find(rec_.pack, decl->probe) : nullptr;
             if (definition->effect != Effect::Mutation || read == nullptr ||
                 read->effect != Effect::Read || !read->matches.has_value())
                 return refuse(SendRefusal::DefinitionNotShipped);
-            if (!rec_.probe_deadline_ms)
+            if (rec_.claim_is_probe && !rec_.probe_deadline_ms)
                 return refuse(SendRefusal::InternalError);
             check_ref = DefinitionRef{rec_.pack, read->id};
             definition = read;
@@ -850,14 +1169,22 @@ private:
         }
 
         // 6. Render from the stored variables, the snapshot's prefix and the derived wire key.
-        // A check is rendered with no variables: its one input is the wire key.
+        // A check, and a look, is rendered with no variables: its one input is the wire key (a
+        // look's is the one of the generation it reads).
         const auto values =
-            rec_.claim_is_probe
+            (rec_.claim_is_probe || looking())
                 ? std::optional<VariableValues>{VariableValues{}}
                 : decode_canonical_variables(rec_.variables.value_or(std::string{}));
-        const auto wire_key = derive_wire_key(rec_.id, rec_.generation);
-        if (!wire_key)
+        const auto wire_key =
+            derive_wire_key(rec_.id, looking() ? look_->generation : rec_.generation);
+        if (!wire_key) {
+            if (looking()) {
+                // No key, nothing to look for: the look ends, with the refusal's name.
+                look_not_checked(send_refusal_name(SendRefusal::InternalError));
+                return BeforeSend::Stop;
+            }
             return refuse(SendRefusal::InternalError);
+        }
         wire_key_ = *wire_key;
         if (!values) {
             finish_unsent(SendRefusal::RenderFault, "render_bad_variables");
@@ -900,6 +1227,10 @@ private:
         }
         opened.reset(); // the credential bytes are wiped here; only the header value remains
         lease.reset();  // the token copy is wiped here too
+
+        // 8. A look has no intent: it writes its own audit row and sends the read.
+        if (looking())
+            return before_look_send();
 
         // 8. The send intent: the audit row first (fail closed), then the durable attempt row.
         if (!deps_.fence || !fence()) {
@@ -988,7 +1319,7 @@ private:
         }
         if (evaluation.by_rule && tokens_.report_rejected(rec_.connection_id, *token_generation_) ==
                                       RejectAction::Refresh) {
-            if (rec_.claim_is_probe)
+            if (rec_.claim_is_probe || looking())
                 mapped.spec.probe_delay = kTokenRefreshDelay;
             else
                 mapped.spec.delay = kTokenRefreshDelay;
@@ -1233,6 +1564,9 @@ private:
     bool circuit_tracked_ = false; ///< permit_ is waiting for the send's result
     std::optional<BreakerSignal> circuit_signal_; ///< noted, not yet reported
     CircuitTransition circuit_transition_;        ///< noted, not yet reported
+    const DuplicateLook* look_ = nullptr;         ///< set for a look, null for a send or a check
+    LookExit look_exit_ = LookExit::Halt;         ///< what the look's last store step came to
+    bool look_sent_ = false;                      ///< the look's read was handed to the transport
 };
 
 } // namespace
@@ -1281,6 +1615,16 @@ SenderBackend::RequestResult<bool> StoreSenderBackend::record_late_result(std::s
                                                                           std::string_view token,
                                                                           std::string_view result) {
     return requests_.record_late_result(id, token, result);
+}
+SenderBackend::RequestResult<std::optional<DuplicateLook>>
+StoreSenderBackend::next_duplicate_look(const LeaderFence& fence,
+                                        std::span<const std::int64_t> excluded_connections) {
+    return requests_.next_duplicate_look(fence, excluded_connections);
+}
+SenderBackend::RequestResult<bool>
+StoreSenderBackend::record_duplicate_step(const LeaderFence& fence, std::string_view id,
+                                          const DuplicateStep& step) {
+    return requests_.record_duplicate_step(fence, id, step);
 }
 SenderBackend::RequestResult<bool>
 StoreSenderBackend::mark_audit_written(std::string_view id, std::int32_t attempt_no,
@@ -1565,6 +1909,12 @@ void OutboundSender::seed_metrics() {
                 "counter");
     for (const auto finding : kProbeFindings)
         m->counter(kProbesMetric, {{"finding", std::string{finding}}});
+    m->describe(kDuplicateChecksMetric,
+                "Outbound duplicate looks of delivered class C requests by result (undecided: a "
+                "vendor read that decided nothing, tried again later)",
+                "counter");
+    for (const auto label : kDuplicateResults)
+        m->counter(kDuplicateChecksMetric, {{"result", std::string{label}}});
     for (const auto label : kStatusClasses)
         m->counter(kStatusClassMetric, {{"class", std::string{label}}});
     m->gauge(kAuditOwedMetric);
@@ -1597,7 +1947,12 @@ std::size_t OutboundSender::tick() {
     if (!first)
         return 0;
     housekeeping(*first);
-    return claim_loop();
+    const std::size_t attempted = claim_loop();
+    // A pass that found nothing to send or check may look at a delivered request. Real work always
+    // goes first, and a look is not counted in what the pass returns.
+    if (attempted == 0)
+        duplicate_pass();
+    return attempted;
 }
 
 std::size_t OutboundSender::work() {
@@ -1669,12 +2024,7 @@ std::size_t OutboundSender::claim_loop() {
         // only be given back unsent, one claim and one release for each queued request. The
         // connections whose circuit is open are left out too, so their requests are neither
         // claimed nor given back.
-        std::vector<std::int64_t> excluded = groups_.held(quota_, claimed_at);
-        if (deps_.circuit) {
-            // A claim under a newer leader term empties the breaker before the list is read.
-            if (deps_.circuit->append_open(excluded, f->epoch, claimed_at).cleared)
-                refresh_circuit_gauge(*deps_.circuit, deps_.metrics);
-        }
+        const std::vector<std::int64_t> excluded = excluded_connections(*f, claimed_at);
         const auto claimed = deps_.backend.claim_next(*f, kClaimTtl, excluded);
         if (!claimed) {
             spdlog::warn("outbound_sender: claiming failed ({})",
@@ -1687,6 +2037,65 @@ std::size_t OutboundSender::claim_loop() {
         attempt_one(**claimed, claimed_at);
     }
     return attempted;
+}
+
+std::vector<std::int64_t> OutboundSender::excluded_connections(const LeaderFence& f,
+                                                               Clock::time_point at) {
+    std::vector<std::int64_t> excluded = groups_.held(quota_, at);
+    if (deps_.circuit) {
+        // A claim or a look under a newer leader term empties the breaker before the list is read.
+        if (deps_.circuit->append_open(excluded, f.epoch, at).cleared)
+            refresh_circuit_gauge(*deps_.circuit, deps_.metrics);
+    }
+    return excluded;
+}
+
+bool OutboundSender::look_read_allowed(Clock::time_point at) {
+    const std::lock_guard<std::mutex> lock{look_mutex_};
+    return !last_look_read_ || at - *last_look_read_ >= kDuplicateLookInterval;
+}
+
+void OutboundSender::note_look_read(Clock::time_point at) {
+    const std::lock_guard<std::mutex> lock{look_mutex_};
+    last_look_read_ = at;
+}
+
+void OutboundSender::duplicate_pass() {
+    // Up to kMaxLooksPerPass due looks are examined and the pass ends after the first vendor read,
+    // at a stop, when leadership is lost, when a store call fails or a step does not take effect,
+    // and when an audit row cannot be stored. While the least time between two reads has not passed
+    // an overdue look still ends (it reads nothing), but the first look that is not overdue ends
+    // the pass.
+    for (std::size_t examined = 0; examined < kMaxLooksPerPass; ++examined) {
+        if ((deps_.stop_requested && deps_.stop_requested()) ||
+            !(deps_.leader_ok && deps_.leader_ok()))
+            return;
+        const auto f = deps_.fence ? deps_.fence() : std::nullopt;
+        if (!f)
+            return;
+        const auto started = now();
+        const std::vector<std::int64_t> excluded = excluded_connections(*f, started);
+        const auto next = deps_.backend.next_duplicate_look(*f, excluded);
+        if (!next) {
+            spdlog::warn("outbound_sender: finding a duplicate look failed ({})",
+                         request_error_name(next.error()));
+            return;
+        }
+        if (!next->has_value())
+            return;
+        const DuplicateLook& look = **next;
+        if (!look.overdue && !look_read_allowed(started))
+            return;
+        AttemptRun run{deps_,        hold_throttle_, pacer_, tokens_, jitter_fn_,
+                       look.request, started,        quota_, groups_, &look};
+        const LookExit exit = run.run_look();
+        if (exit == LookExit::Read) {
+            note_look_read(now());
+            return;
+        }
+        if (exit == LookExit::Halt)
+            return;
+    }
 }
 
 bool OutboundSender::stopping() const {

@@ -1078,6 +1078,51 @@ TEST_CASE("outbound request tools: get shows the check only while it is open or 
         CHECK_FALSE(item.contains("check"));
 }
 
+TEST_CASE("outbound request tools: get shows the check of a delivered request that the duplicate "
+          "look flagged, and offers no action",
+          "[mcp][outbound_request][outbound_duplicate]") {
+    Harness h;
+    auto plain = make_record(kRequestId, ob::RequestState::Delivered);
+    auto flagged = make_record("0b0c4f60-1111-4222-8333-000000000006", ob::RequestState::Delivered);
+    flagged.duplicate_found = true;
+    h.records = {plain, flagged};
+    const auto schema = h.served_tool(kGet)["outputSchema"];
+
+    // The schema's own text says where a delivered request's flag comes from.
+    REQUIRE(schema["properties"].contains("check"));
+    const auto& check_schema = schema["properties"]["check"];
+    REQUIRE(check_schema.contains("description"));
+    CHECK(check_schema["description"].get<std::string>().find("duplicate look") !=
+          std::string::npos);
+    CHECK(check_schema["properties"]["duplicate_found"]["description"].get<std::string>().find(
+              "duplicate look") != std::string::npos);
+
+    const std::string get_text = h.served_tool(kGet)["description"].get<std::string>();
+    CHECK(get_text.find("delivered request with check.duplicate_found true") != std::string::npos);
+
+    const auto a = structured_of(h.call(kGet, {{"id", plain.id}}));
+    CHECK(yuzu::test::schema_violation(schema, a) == "");
+    CHECK_FALSE(a.contains("check"));
+    CHECK(a["state"] == "delivered");
+    CHECK(a["accepted_actions"] == json::array());
+
+    const auto b = structured_of(h.call(kGet, {{"id", flagged.id}}));
+    CHECK(yuzu::test::schema_violation(schema, b) == "");
+    REQUIRE(b.contains("check"));
+    CHECK(b["check"] == json{{"open", false}, {"duplicate_found", true}});
+    CHECK_FALSE(b["check"].contains("deadline_ms"));
+    CHECK(b["state"] == a["state"]);
+    CHECK(b["outcome_reason"] == a["outcome_reason"]);
+    CHECK(b["external_ref"] == a["external_ref"]);
+    CHECK(b["updated_at_ms"] == a["updated_at_ms"]);
+    CHECK(b["accepted_actions"] == json::array());
+
+    // The list rows carry no check.
+    const auto listed = structured_of(h.call(kList, json::object()));
+    for (const auto& item : listed["requests"])
+        CHECK_FALSE(item.contains("check"));
+}
+
 TEST_CASE("outbound request tools: operator and readonly tokens are refused a submit",
           "[mcp][outbound_request]") {
     for (const std::string tier : {"readonly", "operator"}) {

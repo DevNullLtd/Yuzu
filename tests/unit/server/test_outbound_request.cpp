@@ -10,6 +10,7 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <chrono>
 #include <cstddef>
 #include <optional>
 #include <set>
@@ -277,4 +278,27 @@ TEST_CASE("sender constants: the claim outlasts a send, its drain and the margin
     CHECK(kClaimTtl == std::chrono::seconds{120});
     CHECK(kSendDeadline == std::chrono::seconds{30});
     CHECK(kHeldCheckDelay == std::chrono::seconds{60});
+}
+
+TEST_CASE("duplicate look: the result names are closed and the constants fit together",
+          "[outbound_request][outbound_duplicate]") {
+    CHECK(duplicate_result_name(DuplicateResult::Clear) == "clear");
+    CHECK(duplicate_result_name(DuplicateResult::Duplicate) == "duplicate");
+    CHECK(duplicate_result_name(DuplicateResult::NotChecked) == "not_checked");
+    // A look is due after its delay, ends at its limit, and a deferred look waits at least its
+    // retry; the delay and the retry both fit inside the limit, or the look could never be read.
+    CHECK(kDuplicateLookDelay == std::chrono::seconds{3600});
+    CHECK(kDuplicateLookLimit == std::chrono::seconds{7 * 24 * 60 * 60});
+    CHECK(kDuplicateLookRetry == std::chrono::seconds{15 * 60});
+    CHECK(kDuplicateLookInterval == std::chrono::seconds{10});
+    CHECK(kMaxLooksPerPass == 20);
+    CHECK(kDuplicateLookDelay < kDuplicateLookLimit);
+    CHECK(kDuplicateLookRetry < kDuplicateLookLimit);
+    // A fresh step carries nothing but a Defer with no wait and no result.
+    const DuplicateStep step;
+    CHECK(step.kind == DuplicateStep::Kind::Defer);
+    CHECK(step.generation == 1);
+    CHECK(step.rows == 0);
+    CHECK(step.delay.count() == 0);
+    CHECK_FALSE(step.result.has_value());
 }

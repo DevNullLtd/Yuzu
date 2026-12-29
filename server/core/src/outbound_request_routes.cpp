@@ -249,7 +249,9 @@ json request_view(const RequestRecord& r, std::string_view connection_slug) {
     v["accepted_actions"] = std::move(actions);
     v["resolved_by_operator"] =
         r.outcome_reason.has_value() && r.outcome_reason->starts_with(kOperatorReasonPrefix);
-    // Only while the check is open or found more than one row.
+    // Only while the check is open, or after a check or a duplicate look found more than one
+    // record. A delivered request that a look flagged shows `open: false, duplicate_found: true`;
+    // a look that found none or ended unchecked leaves nothing to show.
     if (check_open || r.duplicate_found) {
         json check{{"open", check_open}, {"duplicate_found", r.duplicate_found}};
         if (check_open)
