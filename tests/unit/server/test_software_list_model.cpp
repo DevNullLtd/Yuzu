@@ -437,18 +437,6 @@ TEST_CASE("the shared row-status table holds through derive_status and derive_co
     }
 }
 
-TEST_CASE("a stale device beats full and delta; disabled beats stale",
-          "[server][software_list_model]") {
-    for (const char* status : {"full", "delta"}) {
-        CAPTURE(status);
-        CHECK(derive_status(status, true, true) == "unconfirmed");
-        CHECK(derive_component_status(status, true, "", true) == "unconfirmed");
-    }
-    CHECK(derive_status("disabled", true, true) == "disabled");
-    CHECK(derive_status("full", false, true) == "disabled");
-    CHECK(derive_component_status("full", false, "", true) == "disabled");
-}
-
 TEST_CASE("list_row_json carries the lookup keys and leaves device_row_json untouched",
           "[server][software_list_model]") {
     auto r = fleet_row("git", "a1", 7);
