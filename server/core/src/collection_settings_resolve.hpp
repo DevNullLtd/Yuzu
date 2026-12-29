@@ -28,7 +28,8 @@
 ///   - `document_version` covers the stored fields INCLUDING priority, so a priority-only edit
 ///     changes it and a concurrent edit is caught by `expected_version`;
 ///   - `effective_version` covers the resolved fields only (interval, window, zone, sorted
-///     per-plugin switches with the overlay applied): no priority, source group or timestamps.
+///     per-plugin switches with the overlay applied, the watched services): no priority, source
+///     group or timestamps.
 
 #include "sha256_hex.hpp"
 
@@ -112,6 +113,10 @@ inline constexpr int kDayS = 86400;
 inline constexpr int kMaxPriority = 1000;
 inline constexpr int kMaxTimezoneBytes = 64;
 inline constexpr int kMinutesPerDay = 1440;
+/// The watch list's caps and name grammar, mirrored from agents/shared/protection_row_schema.hpp
+/// (the server does not include the agent's headers).
+inline constexpr std::size_t kMaxWatchedServices = 16;
+inline constexpr std::size_t kMaxServiceNameBytes = 96;
 
 /// Minutes past local midnight; 0 <= start_min < end_min <= 1440.
 struct Window {
@@ -126,6 +131,7 @@ struct EffectiveSettings {
     std::optional<Window> window;
     std::string timezone; ///< '' = machine-local, else an IANA name the store validated
     std::map<std::string, bool> plugins;
+    std::vector<std::string> watched_services; ///< ascending, each name once
     bool operator==(const EffectiveSettings&) const = default;
 };
 
@@ -136,10 +142,11 @@ struct CollectionSettings {
     std::string timezone;
     std::map<std::string, bool> plugins;
     int priority{0};
+    std::vector<std::string> watched_services; ///< ascending, each name once
     bool operator==(const CollectionSettings&) const = default;
 
     [[nodiscard]] EffectiveSettings effective() const {
-        return EffectiveSettings{interval_s, window, timezone, plugins};
+        return EffectiveSettings{interval_s, window, timezone, plugins, watched_services};
     }
 };
 
@@ -189,6 +196,16 @@ inline const CollectionSettings kFleetDefault = [] {
     return std::ranges::find(kCollectionPlugins, name) != kCollectionPlugins.end();
 }
 
+/// A watched service name: 1 to 96 bytes of `[A-Za-z0-9 ._@:$-]` with no space at either end.
+[[nodiscard]] inline bool service_name_ok(std::string_view v) {
+    if (v.empty() || v.size() > kMaxServiceNameBytes || v.front() == ' ' || v.back() == ' ')
+        return false;
+    return std::ranges::all_of(v, [](char c) {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+               std::string_view{" ._@:$-"}.find(c) != std::string_view::npos;
+    });
+}
+
 /// Bounds and shape. `is_root` = the document belongs to the root group. The timezone check is
 /// shape plus the refused names below; the store checks existence against the database's zone
 /// table.
@@ -229,6 +246,14 @@ inline const CollectionSettings kFleetDefault = [] {
     }
     if (!s.plugins.at(std::string{kRegisteredAppsPlugin}))
         return std::unexpected("registered apps collection cannot be turned off");
+    if (s.watched_services.size() > kMaxWatchedServices)
+        return std::unexpected("watched_services holds at most 16 names");
+    for (std::size_t i = 0; i < s.watched_services.size(); ++i) {
+        if (!service_name_ok(s.watched_services[i]))
+            return std::unexpected("watched_services holds an invalid service name");
+        if (i > 0 && s.watched_services[i] <= s.watched_services[i - 1])
+            return std::unexpected("watched_services must be ascending, each name once");
+    }
     if (s.priority < 0 || s.priority > kMaxPriority)
         return std::unexpected("priority must be between 0 and 1000");
     if (is_root && s.priority != 0)
@@ -252,6 +277,11 @@ inline std::string canonical_fields(const EffectiveSettings& e, std::optional<in
     out += sep;
     for (const auto& [name, on] : e.plugins) {
         out += "plugin." + name + "=" + (on ? "1" : "0");
+        out += sep;
+    }
+    // Only a non-empty list adds lines: with none, the text and both versions have no watch line.
+    for (const auto& name : e.watched_services) {
+        out += "watch.service=" + name;
         out += sep;
     }
     if (priority) {
