@@ -200,6 +200,18 @@ struct ToolCallContext {
     // approval is used, worked out by the approval gate BEFORE it consumed the ticket. Empty for
     // every other call, and for a call that carried no approval.
     std::optional<std::chrono::seconds> submit_remaining_ttl{};
+    // The Guardian Baseline lifecycle tools only (deploy_guardian_baseline, delete_guardian_baseline):
+    // what the approval gate settled before the handler ran. `approval_effect_digest` is the
+    // member-state digest (guardian_baseline_ops.hpp, BaselineDeployProbe::member_state_sha256)
+    // the call is allowed to deploy: the digest the consumed ticket was bound to, or the digest the
+    // gate read when it waived the ticket because the deploy is observe-only. Empty for
+    // every other call, and for a delete (which has no digest). `approval_ticket_consumed` is true
+    // only after the gate consumed an approved ticket for this call.
+    std::string approval_effect_digest{};
+    bool approval_ticket_consumed{false};
+    // The Baseline's version token (`updated_at`) the gate read when it bound the ticket. Set only
+    // with `approval_ticket_consumed`; the handler holds the call to it.
+    std::optional<std::int64_t> approval_baseline_updated_at{};
 };
 
 /// One registry-resident tool. A literal type, so a domain file can hold its
