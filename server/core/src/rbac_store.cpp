@@ -1663,9 +1663,9 @@ bool RbacStore::rbac_enabled_view_degraded() const {
 }
 
 RbacStore::EnforcementView RbacStore::enforcement_view() const {
-    // One hold of cache_mtx_ for both values. The clock advances when a refresh read the flag
-    // (adopting it under this same mutex) or a toggle published its own flag; a local write does
-    // not advance it. It reads only; it never starts a refresh.
+    // One hold of cache_mtx_ for both values. The clock advances when a refresh read the flag or a
+    // toggle published its own flag; a local write does not advance it. It reads only; it never
+    // starts a refresh.
     std::lock_guard lock(cache_mtx_);
     return EnforcementView{rbac_enabled_.load(std::memory_order_relaxed),
                            generation_view_stale_locked()};

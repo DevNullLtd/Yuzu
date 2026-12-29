@@ -1268,11 +1268,11 @@ private:
 /// `rbac_enforcement_in_effect()` makes, so no input that admits changes). The permission check
 /// itself is `RbacStore::check_permission_confirmed`: a missing grant is definitive only when the
 /// stored RBAC setting, read in the same statement as the grant, is on; otherwise the retryable
-/// 503 `respond_rbac_unavailable` writes is the answer. A stale cached view alone causes no 503
-/// when the database answers. Both outcomes are refusals, so the choice is between two
-/// non-admitting answers; a grant that is found still admits and a failed check keeps its own
-/// 503. Under the default `DenyAs403` mapping the label only routes the branch, the check is
-/// `check_permission_checked`, and every status, body and audit text is the one
+/// 503 `respond_rbac_unavailable` writes is the answer. While that setting is on, a stale cached
+/// view alone causes no 503 when the database answers. Both outcomes are refusals, so the choice is
+/// between two non-admitting answers; a grant that is found still admits and a failed check keeps
+/// its own 503. Under the default `DenyAs403` mapping the label only routes the branch, the check
+/// is `check_permission_checked`, and every status, body and audit text is the one
 /// `require_permission` gives.
 enum class RbacEnforcementLabel {
     kEnabled,  ///< store open, `is_rbac_enabled() == true` (or, for a first read of false, the

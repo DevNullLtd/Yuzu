@@ -1064,17 +1064,19 @@ TEST_CASE("a missing stored RBAC setting is Unavailable at every opt-in consumer
 
 namespace {
 
-// The cached flag is off and its view is stale, while the stored setting reads `stored`. A first
-// refresh finds no setting and claims the one-second refresh interval; the setting is then stored
-// without moving a generation, so the next read in that interval is gated and the view stays
-// stale, which the label REQUIRE pins (the case cannot pass in another state).
-void cached_off_stale_with_stored(VisibilityRig& rig, const char* stored) {
+// The cached flag is off and its view is stale: the setting is missing, so no refresh can read it
+// and the view stays stale however long the case takes. The confirmed check's test hook stores
+// `stored` right before its one statement, so that statement alone reads it. Call this before each
+// resolve; `statements` counts the statements that ran.
+void cached_off_stale_with_stored(VisibilityRig& rig, const char* stored, int& statements) {
     const std::string dsn = rig.rbac_bundle.dsn();
     make_enforcement_view_unconfirmed(rig.rbac, dsn);
-    (void)rig.rbac.is_rbac_enabled();
-    raw_sql(dsn, std::string{"INSERT INTO rbac_store.rbac_meta (key, value) VALUES "
-                             "('rbac_enabled', '"} +
-                     stored + "') ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value");
+    rig.rbac.set_confirmed_check_hook_for_test([dsn, stored, &statements] {
+        ++statements;
+        raw_sql(dsn, std::string{"INSERT INTO rbac_store.rbac_meta (key, value) VALUES "
+                                 "('rbac_enabled', '"} +
+                         stored + "') ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value");
+    });
     REQUIRE(rbac_enforcement_label(&rig.rbac) == RbacEnforcementLabel::kDegraded);
     REQUIRE(rig.rbac.rbac_enabled_view_degraded());
 }
@@ -1083,27 +1085,32 @@ void cached_off_stale_with_stored(VisibilityRig& rig, const char* stored) {
 
 TEST_CASE("request read scope: a stale cached RBAC-off view is decided by the stored setting",
           "[pg][outbound_request_visibility][unconfirmed_view][confirmed]") {
+    int statements = 0; // outlives the rig, whose store holds the hook
     VisibilityRig rig;
     auto plain = token_of(rig, "plain_s1", auth::Role::user);
     auto admin = token_of(rig, "admin_s1", auth::Role::admin);
 
     SECTION("stored off, no grant: Unavailable, for a plain account and a legacy administrator") {
-        cached_off_stale_with_stored(rig, "false");
+        cached_off_stale_with_stored(rig, "false", statements);
         CHECK(is_unavailable(rig.resolve(plain, "plain_s1")));
+        cached_off_stale_with_stored(rig, "false", statements);
         CHECK(is_unavailable(rig.resolve(admin, "admin_s1")));
+        CHECK(statements == 2);
         CHECK(permission_row_details(*rig.audit) ==
               std::vector<std::string>{kUnconfirmedRow, kUnconfirmedRow});
     }
 
     SECTION("stored on, no grant: own, with the plain refusal row") {
-        cached_off_stale_with_stored(rig, "true");
+        cached_off_stale_with_stored(rig, "true", statements);
         CHECK(is_own(rig.resolve(plain, "plain_s1"), "plain_s1"));
+        cached_off_stale_with_stored(rig, "true", statements);
         CHECK(is_own(rig.resolve(admin, "admin_s1"), "admin_s1"));
+        CHECK(statements == 2);
         CHECK(permission_row_details(*rig.audit) ==
               std::vector<std::string>{kPlainRbacRow, kPlainRbacRow});
     }
 
-    SECTION("an engine principal on that view is Unavailable whatever the stored setting is") {
+    SECTION("an engine principal on that view is Unavailable, and no confirmed check runs") {
         REQUIRE(rig.auth_mgr.upsert_user("owner_s1", "password1234", auth::Role::admin));
         REQUIRE(rig.engines
                     ->create("Outbound Vis S1", "owner_s1", "stale view test", "internal", "admin",
@@ -1116,8 +1123,9 @@ TEST_CASE("request read scope: a stale cached RBAC-off view is decided by the st
         const auto session = rig.ar->resolve_session(engine);
         REQUIRE(session.has_value());
         REQUIRE(session->is_engine());
-        cached_off_stale_with_stored(rig, "true");
+        cached_off_stale_with_stored(rig, "true", statements);
         CHECK(is_unavailable(rig.resolve(engine, session->username)));
+        CHECK(statements == 0);
     }
 }
 

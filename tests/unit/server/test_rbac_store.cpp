@@ -1383,9 +1383,8 @@ TEST_CASE("RbacStore: two confirmed checks on an exhausted pool open the shared 
     CHECK(std::string_view{again.error()} == kRbacErrCircuitBreakerOpen);
 }
 
-// A stored write_generation that is LOWER than the cached one (a database restore that lost
-// writes) is adopted by the next local write, so that a later change made through another store
-// is seen again once a refresh is due.
+// A stored write_generation that is LOWER than the cached one is adopted by the next local write,
+// so that a later change made through another store is seen once a refresh is due.
 TEST_CASE("RbacStore: a local write adopts a stored generation lower than the cached one, so a "
           "later revoke elsewhere is seen",
           "[rbac_store][pg][generation]") {
@@ -1409,7 +1408,7 @@ TEST_CASE("RbacStore: a local write adopts a stored generation lower than the ca
     REQUIRE(store.check_permission("bob", "Infrastructure", "Read")); // cached again
 
     // A second store revokes: the stored generation moves up to the value the first store cached
-    // before the restore. Once a refresh is due, this store sees it and denies.
+    // at the start. Once a refresh is due, this store sees it and denies.
     REQUIRE(other.remove_permission("gen_role", "Infrastructure", "Read").has_value());
     store.age_refresh_state_for_test(std::chrono::milliseconds(1100));
     CHECK_FALSE(store.check_permission("bob", "Infrastructure", "Read"));
