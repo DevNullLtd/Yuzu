@@ -309,7 +309,7 @@ SessionListing console_and_background() {
     SessionListing l;
     l.state = ListingState::usable;
     l.targets = {{1, "kim", "uid:501"}};
-    l.background = {{3, "sam", "uid:502"}};
+    l.background.add({3, "sam", "uid:502"});
     return l;
 }
 
@@ -630,6 +630,19 @@ TEST_CASE("session bridge: a call that names nobody never reaches a background s
     CHECK(reply.lines == std::vector<std::string>{"user|kim", "session|1", "response|ok"});
     REQUIRE(h.backend->starts() == 1);
     CHECK(h.backend->started[0].user_key == "uid:501");
+}
+
+TEST_CASE("session bridge: a named background user is reached when the console has no session",
+          "[session_bridge][call]") {
+    SessionListing l;
+    l.state = ListingState::usable;
+    l.background.add({3, "sam", "uid:502"});
+    Harness h{l};
+    const auto reply = h.call({{"session_user", "sam"}});
+    CHECK(reply.rc == 0);
+    CHECK(reply.lines == std::vector<std::string>{"user|sam", "session|3", "response|ok"});
+    REQUIRE(h.backend->starts() == 1);
+    CHECK(h.backend->started[0].user_key == "uid:502");
 }
 
 TEST_CASE("session bridge: a background user whose helper cannot start is reported, never left out",
