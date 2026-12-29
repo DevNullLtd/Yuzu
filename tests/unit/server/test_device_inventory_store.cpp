@@ -796,8 +796,8 @@ std::vector<std::string> row_at_budget(const char* kind, int width, int budget) 
 TEST_CASE("v2 blob at the registry-derived maximum fits the ceiling and parses in full",
           "[device_ci][parse][v2]") {
     // Every list kind at its cap, every row exactly its declared budget wide: the heaviest blob
-    // the registry plans for. It is past the old 64 KiB bound, under the 100 KiB ceiling, and
-    // nothing is dropped or disclosed. Expectations come from kKindExpect, not the registry.
+    // the registry plans for. It is under the 100 KiB ceiling, and nothing is dropped or disclosed.
+    // Expectations come from kKindExpect, not the registry.
     std::vector<std::vector<std::string>> recs = {
         {"status", "chassis", "ok", ""}, {"status", "baseboard", "ok", ""},
         {"status", "machine_id", "ok", ""}};

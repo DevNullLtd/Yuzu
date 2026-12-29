@@ -1481,8 +1481,9 @@ TEST_CASE("device_ci dirty-input canonical hash matches the cross-pin",
     CHECK(sha256_hex(device_ci_canonical_blob(dirty())) == kDirtyCrossPinHash);
 }
 
-// Fixtures are the bytes the plugin formatters write (fact_row, site_answer, posture_row,
-// format_host_row, the bitlocker rows).
+// Fixtures are the plugin formatters' row shapes (fact_row, site_answer, posture_row,
+// format_host_row, the bitlocker rows) plus malformed rows, such as `mdm_enrolled|yes` and
+// `status|site|constrained|x`, that are negative cases.
 TEST_CASE("device_ci value rules: fact rows", "[sync][device_ci][values]") {
     using yuzu::agent::ci_epoch_value;
     using yuzu::agent::ci_fact_value;

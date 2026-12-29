@@ -974,8 +974,7 @@ InventoryIngestOutcome DeviceInventoryStore::apply_device_ci(std::string_view ag
             return fail("lock");
 
         // Parent upsert. first_seen is preserved on conflict; last_seen is the server
-        // receipt time. blob_version + the appended scalars are replaced wholesale, so a
-        // v2 -> v1 downgrade blanks them.
+        // receipt time. blob_version + the appended scalars are replaced wholesale.
         pg::PgResult up = pg::exec_params(
             c,
             (// The statement is text-built (the DB-clock expression is spliced in, never a bound

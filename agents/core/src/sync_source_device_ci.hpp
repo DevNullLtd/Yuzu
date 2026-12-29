@@ -324,8 +324,8 @@ YUZU_EXPORT bool core_identity_unavailable(const CiRecord& rec);
 YUZU_EXPORT std::string ci_fact_value(std::string_view captured, std::string_view key);
 
 /// A decimal unix-seconds fact, floored to a multiple of `step_seconds` (at least 1). "" unless the
-/// whole value is a non-negative decimal number. `last_boot` uses 60, so a one-second clock
-/// adjustment does not change the record.
+/// whole value is a non-negative decimal number. `last_boot` uses 60, so a clock adjustment changes
+/// the record only when it crosses a minute boundary.
 YUZU_EXPORT std::string ci_epoch_value(std::string_view captured, std::string_view key,
                                        std::int64_t step_seconds);
 
@@ -368,7 +368,8 @@ inline constexpr std::chrono::seconds kDeviceCiSectionLimit{60};
 }
 
 /// The optional plugins behind the posture scalars. Each one the fleet settings switch off is not
-/// dispatched and its section reads `disabled`; a null descriptor reads `plugin_not_loaded`.
+/// dispatched and its section reads `disabled`; a null descriptor reads `plugin_not_loaded` unless
+/// switched off.
 struct DeviceCiPosturePlugins {
     const YuzuPluginDescriptor* mgmt_posture{nullptr};
     const YuzuPluginDescriptor* virtualization{nullptr};
