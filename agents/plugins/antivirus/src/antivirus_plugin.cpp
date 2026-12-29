@@ -91,7 +91,8 @@ void defender_status_win(yuzu::CommandContext& ctx) {
         L"SELECT RealTimeProtectionEnabled, AntivirusSignatureVersion, "
         L"AntivirusSignatureLastUpdated, QuickScanEndTime FROM MSFT_MpComputerStatus");
     emit(ctx, "status",
-         yuzu::antivirus::defender_status_answer(result.error.has_value(), result.rows));
+         yuzu::antivirus::defender_status_answer(result.error.has_value(), result.truncated,
+                                                 result.rows));
 }
 
 // Ordered worst-to-best so a plain `std::max` across all six subkey reads

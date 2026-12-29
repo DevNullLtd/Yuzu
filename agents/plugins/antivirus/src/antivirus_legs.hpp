@@ -19,8 +19,8 @@
  * parsed), or listing other than as many rows as its `N extension(s)` line announces. Such a read is
  * never "nothing installed", because an `ok` answer with fewer rows clears the stored rows, and a
  * product is `active` only when pgrep exited 0. A stat that did not answer inside its deadline is
- * forwarded ahead of all of them, as `antivirus:<cause>`.A PlistBuddy run that did
- * not exit 0 is not a failed read: it is the answer for an unreadable bundle, which leaves the
+ * forwarded ahead of all of them, as `antivirus:<cause>`. A PlistBuddy run
+ * that did not exit 0 is not a failed read: it is the answer for an unreadable bundle, which leaves the
  * version off.
  */
 
@@ -123,6 +123,8 @@ inline constexpr const char* kTokenSecurityCenterTruncated = "antivirus:security
 inline constexpr const char* kTokenDefenderUnavailable =
     "antivirus:defender_namespace_unavailable";
 inline constexpr const char* kTokenNoStatusInstance = "defender:no_status_instance";
+inline constexpr const char* kTokenDefenderTruncated = "antivirus:defender_status_truncated";
+inline constexpr const char* kTokenRealtimeUnreadable = "defender:realtime_unreadable";
 
 namespace detail {
 
@@ -413,8 +415,10 @@ using WmiRows = std::vector<std::map<std::string, std::string>>;
 /// Windows `antivirus.status` from the Defender query. A failed query is UNAVAILABLE (the namespace
 /// is absent when Defender is not the active engine, and the helper does not tell that from a
 /// broken query); a namespace with no status instance is `constrained`; otherwise the schema row
-/// from the first instance, then its detail lines.
-[[nodiscard]] inline Answer defender_status_answer(bool query_failed, const WmiRows& rows) {
+/// from the first instance, then its detail lines. Those rows are `constrained` when the result was
+/// truncated (OK/PARTIAL) or the instance has no readable realtime property.
+[[nodiscard]] inline Answer defender_status_answer(bool query_failed, bool truncated,
+                                                   const WmiRows& rows) {
     Answer a;
     if (query_failed) {
         detail::constrain(a, {YUZU_RESULT_STATUS_UNAVAILABLE, YUZU_RESULT_COMPLETENESS_PARTIAL,
@@ -426,6 +430,13 @@ using WmiRows = std::vector<std::map<std::string, std::string>>;
         a.rows.push_back(defender_av_status_row(rows.front()));
         for (auto& line : render_defender_status(rows.front()))
             a.rows.push_back(std::move(line));
+        if (truncated) {
+            detail::constrain(a, {YUZU_RESULT_STATUS_OK, YUZU_RESULT_COMPLETENESS_PARTIAL,
+                                  kTokenDefenderTruncated});
+        } else if (defender_realtime(rows.front()) == "unknown") {
+            a.level = yuzu::shared::StatusLevel::constrained;
+            a.token = kTokenRealtimeUnreadable;
+        }
     }
     return a;
 }

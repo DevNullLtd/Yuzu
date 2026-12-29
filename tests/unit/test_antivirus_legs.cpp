@@ -533,7 +533,9 @@ TEST_CASE("every reason token the legs write is one the reader accepts", "[antiv
           std::string_view(kTokenSecurityCenterUnavailable),
           std::string_view(kTokenSecurityCenterTruncated),
           std::string_view(kTokenDefenderUnavailable),
-          std::string_view(kTokenNoStatusInstance)}) {
+          std::string_view(kTokenNoStatusInstance),
+          std::string_view(kTokenDefenderTruncated),
+          std::string_view(kTokenRealtimeUnreadable)}) {
         CAPTURE(token);
         CHECK(yuzu::shared::protection_reason_ok(token));
     }
@@ -608,7 +610,7 @@ TEST_CASE("windows products: an instance with no name constrains the answer", "[
 
 TEST_CASE("windows status: a failed Defender query is UNAVAILABLE and status-only",
           "[antivirus][legs]") {
-    const auto a = defender_status_answer(true, {});
+    const auto a = defender_status_answer(true, false, {});
     CHECK(a.level == StatusLevel::constrained);
     CHECK(a.token == "antivirus:defender_namespace_unavailable");
     REQUIRE(a.typed.has_value());
@@ -622,7 +624,7 @@ TEST_CASE("windows status: a failed Defender query is UNAVAILABLE and status-onl
 }
 
 TEST_CASE("windows status: no status instance is constrained, not a row", "[antivirus][legs]") {
-    const auto a = defender_status_answer(false, {});
+    const auto a = defender_status_answer(false, false, {});
     CHECK(a.level == StatusLevel::constrained);
     CHECK(a.token == "defender:no_status_instance");
     CHECK_FALSE(a.typed.has_value());
@@ -635,7 +637,7 @@ TEST_CASE("windows status: no status instance is constrained, not a row", "[anti
 TEST_CASE("windows status: the schema row first, then the detail lines of the first instance",
           "[antivirus][legs]") {
     const auto a = defender_status_answer(
-        false, {{{"RealTimeProtectionEnabled", "true"},
+        false, false, {{{"RealTimeProtectionEnabled", "true"},
                  {"AntivirusSignatureVersion", "1.417.123.0"},
                  {"AntivirusSignatureLastUpdated", "20260817120000.000000+000"},
                  {"QuickScanEndTime", "20260816083000.000000+000"}}});
@@ -648,4 +650,24 @@ TEST_CASE("windows status: the schema row first, then the detail lines of the fi
     CHECK(read.level == "ok");
     REQUIRE(read.rows.size() == 1);
     CHECK(read.rows[0][0] == "enabled");
+}
+
+TEST_CASE("windows status: a truncated result or an unreadable realtime property is constrained",
+          "[antivirus][legs]") {
+    const std::map<std::string, std::string> on{{"RealTimeProtectionEnabled", "true"}};
+    const auto capped = defender_status_answer(false, true, {on});
+    CHECK(capped.token == "antivirus:defender_status_truncated");
+    REQUIRE(capped.typed.has_value());
+    CHECK(capped.typed->status == YUZU_RESULT_STATUS_OK);
+    CHECK(capped.typed->completeness == YUZU_RESULT_COMPLETENESS_PARTIAL);
+    CHECK(capped.rows == std::vector<std::string>{"av_status|enabled|-"});
+
+    for (const auto& row : {std::map<std::string, std::string>{},
+                            std::map<std::string, std::string>{{"RealTimeProtectionEnabled", ""}}}) {
+        const auto a = defender_status_answer(false, false, {row});
+        CHECK(a.level == StatusLevel::constrained);
+        CHECK(a.token == "defender:realtime_unreadable");
+        CHECK(a.rows == std::vector<std::string>{"av_status|unknown|-"});
+        CHECK(read_back(a, "av_status", "status").reason == a.token);
+    }
 }

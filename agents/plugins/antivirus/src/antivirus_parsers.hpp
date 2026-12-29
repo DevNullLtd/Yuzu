@@ -399,20 +399,25 @@ struct MergedProducts {
     return "av_status|" + std::string(realtime) + "|" + std::string(date);
 }
 
-/// The av_status row of one MSFT_MpComputerStatus row: realtime from RealTimeProtectionEnabled,
-/// which the WMI helper renders as exactly `true` or `false` (absent or any other text ->
-/// unknown), date from AntivirusSignatureLastUpdated.
-[[nodiscard]] inline std::string defender_av_status_row(
+/// The realtime state of one MSFT_MpComputerStatus row, from RealTimeProtectionEnabled, which the
+/// WMI helper renders as exactly `true` or `false` (absent or any other text -> "unknown").
+[[nodiscard]] inline std::string_view defender_realtime(
     const std::map<std::string, std::string>& row) {
-    std::string_view realtime = "unknown";
     if (const auto it = row.find("RealTimeProtectionEnabled"); it != row.end()) {
         if (it->second == "true")
-            realtime = "enabled";
-        else if (it->second == "false")
-            realtime = "disabled";
+            return "enabled";
+        if (it->second == "false")
+            return "disabled";
     }
+    return "unknown";
+}
+
+/// The av_status row of one MSFT_MpComputerStatus row: its realtime state, and the date from
+/// AntivirusSignatureLastUpdated.
+[[nodiscard]] inline std::string defender_av_status_row(
+    const std::map<std::string, std::string>& row) {
     const auto date = row.find("AntivirusSignatureLastUpdated");
-    return format_av_status_row(realtime,
+    return format_av_status_row(defender_realtime(row),
                                 date == row.end() ? "-" : cim_datetime_to_date(date->second));
 }
 
