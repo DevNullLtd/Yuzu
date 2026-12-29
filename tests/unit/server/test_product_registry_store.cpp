@@ -983,10 +983,19 @@ TEST_CASE("set_governance writes both tags, leaves the dimension alone, and a pa
         CHECK((*row)->managed);
     };
     kept();
+    // next_pack drops the last row: that product's row and values must survive too.
+    const std::string omitted = pack.rows.back().norm_key;
+    REQUIRE(omitted != key);
+    REQUIRE(store.set_governance(omitted, "approved", true).has_value());
     const auto replaced = store.replace_pack(next_pack("2099.12.1"), "tester");
     REQUIRE(replaced.has_value());
     CHECK(*replaced == yuzu::server::PackReplaceOutcome::replaced);
     kept();
+    const auto left = store.get_product(omitted);
+    REQUIRE(left.has_value());
+    REQUIRE(left->has_value());
+    CHECK((*left)->governance_status == "approved");
+    CHECK((*left)->managed);
     REQUIRE(store.upsert_product(key, "v", "t", "", "linux").has_value());
     kept();
 }
