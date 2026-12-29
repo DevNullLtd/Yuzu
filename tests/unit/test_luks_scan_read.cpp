@@ -75,8 +75,10 @@ LuksProbe probe_device(std::size_t size, const Header& block, std::uint64_t at =
             if (offset >= size)
                 return 0;
             const std::size_t got = std::min<std::size_t>(n, size - offset);
-            const Header held = offset == at ? block : Header{};
-            std::memcpy(out, held.data(), got);
+            std::memset(out, 0, got);
+            if (at >= offset && at - offset < got)
+                std::memcpy(out + (at - offset), block.data(),
+                            std::min<std::size_t>(block.size(), got - (at - offset)));
             return static_cast<long>(got);
         });
 }
@@ -153,41 +155,84 @@ TEST_CASE("luks signature: a LUKS2 second header with no primary is damaged, nev
 
 TEST_CASE("luks signature: a header beside another filesystem's signature is damaged",
           "[luks_scan_read][agent]") {
-    // a device of `size` bytes: `header` at 0, `magic` at `at`, the sector of `at` failing on demand
+    using std::literals::string_view_literals::operator""sv;
+    // libblkid's places and magics, written out again so that a slip in the table shows
+    const std::pair<std::vector<std::uint64_t>, std::vector<std::string_view>> others[] = {
+        {{512, 1024, 1536}, {"LABELONE"}},
+        {{512, 4096}, {"EFI PART"}},
+        {{516, 4612}, {"!Stra0tis\x86\xff\x02^\x41rh"}},
+        {{544}, {"BFS1", "1SFB"}},
+        {{1016, 10232, 16376, 19448}, {"\x20\x7e\x18\xfd", "\xfd\x18\x7e\x20"}},
+        {{1024}, {"BD", "H+", "HX", "\x10\x20\xf5\xf2", "\xe2\xe1\xf5\xe0", "\xf5\xfc\x01\xa5"}},
+        {{1030}, {"\x34\x34"}},
+        {{1040}, {"\x7f\x13", "\x8f\x13", "\x13\x7f", "\x13\x8f", "\x68\x24", "\x78\x24",
+                  "\x24\x68", "\x24\x78"}},
+        {{1048}, {"\x5a\x4d", "\x4d\x5a"}},
+        {{1080}, {"\x53\xef"}},
+        {{1372, 9564, 66908, 263516},
+         {"\x54\x19\x01\x00"sv, "\x00\x01\x19\x54"sv, "\x19\x01\x54\x19"sv, "\x19\x54\x01\x19"sv,
+          "\x12\x56\x19\x00"sv, "\x00\x19\x56\x12"sv, "\x14\x50\x09\x00"sv, "\x00\x09\x50\x14"sv,
+          "\x95\x21\x61\x00"sv, "\x00\x61\x21\x95"sv, "\x94\x19\x23\x05"sv, "\x05\x23\x19\x94"sv}},
+        {{2048}, {"\x2b\x55\x44", "\x44\x55\x2b"}},
+        {{8192}, {"\xa5\x01\xfc\xf5", "OracleCFS", "\x49\xe8\x95\xf9"}},
+        {{1024, 2048, 4096, 8192}, {"OCFSV2"}},
+        {{4096}, {"\xfc\x4e\x2b\xa9", "SPB5"}},
+        {{4120, 2097176},
+         {"\xc6\x85\x73\xf6\x4e\x1a\x45\xca\x82\x65\xf5\x7f\x48\xba\x6d\x81",
+          "\xc6\x85\x73\xf6\x66\xce\x90\xa9\xd9\x6a\x60\xcf\x80\x3d\xf7\xef"}},
+        {{4640}, {"\xf0\x16\x78\x5a", "\xfd\x16\x78\x5a"}},
+        {{8212, 8244, 65536, 65588}, {"ReIsEr"}},
+        {{4086, 8182, 16374, 32758, 65526},
+         {"SWAPSPACE2", "SWAP-SPACE", "S1SUSPEND", "S2SUSPEND", "ULSUSPEND", "LINHIB0001"}},
+        {{32768}, {"JFS1"}},
+        {{32769}, {"CD001", "BEA01", "BOOT2", "CDW02", "NSR02", "NSR03", "TEA01"}},
+        {{32777}, {"CDROM"}},
+        {{65536}, {"\x01\x16\x19\x70"}},
+        {{65600}, {"_BHRfS_M"}},
+        {{1048576}, {"\x0d\xd0\x01\xc0"}},
+        {{2097152}, {"\x5e\xf1\xab\x2f"}}};
+
+    // a device of `size` bytes: `header` at 0, `magic` at `at`, at most 64 KiB to a read, and a
+    // read that reaches `bad` failing
     const auto probe = [](const Header& header, std::uint64_t at, std::string_view magic,
-                          std::size_t size, bool fails = false) {
+                          std::size_t size, std::uint64_t bad = 0) {
         return yuzu::agent::detail::probe_luks_signature(
             [&](std::uint64_t offset, unsigned char* out, std::size_t n) -> long {
-                if (fails && offset != 0)
-                    return -EIO;
                 if (offset >= size)
                     return 0;
-                const std::size_t got = std::min<std::size_t>(n, size - offset);
+                const std::size_t got = std::min<std::size_t>({n, size - static_cast<std::size_t>(offset), 0x10000});
+                if (bad != 0 && offset + got > bad)
+                    return -EIO;
                 std::memset(out, 0, got);
                 if (offset == 0)
-                    std::memcpy(out, header.data(), got);
-                if (at >= offset && at + magic.size() <= offset + got)
-                    std::memcpy(out + (at - offset), magic.data(), magic.size());
+                    std::memcpy(out, header.data(), std::min(got, header.size()));
+                for (std::size_t i = 0; i < magic.size(); ++i)
+                    if (at + i >= offset && at + i < offset + got)
+                        out[at + i - offset] = static_cast<unsigned char>(magic[i]);
                 return static_cast<long>(got);
             });
     };
-    const std::pair<std::uint64_t, std::string_view> others[] = {
-        {1024, "\x10\x20\xf5\xf2"}, {1080, "\x53\xef"}, {4086, "SWAPSPACE2"}};
+    constexpr std::size_t kDevice = 0x420000;
+    CHECK(probe(luks_header(1, 0), 0, {}, kDevice).result == LuksProbeResult::luks);
     for (const unsigned char version : {1, 2}) {
-        for (const auto& [at, magic] : others) {
-            CAPTURE(int{version}, at);
-            const LuksProbe found = probe(luks_header(version, 0), at, magic, 8192);
-            CHECK(found.result == LuksProbeResult::damaged);
-            CHECK(found.full_header);
-            // the same bytes one place along are not that signature
-            CHECK(probe(luks_header(version, 0), at - 1, magic, 8192).result ==
-                  LuksProbeResult::luks);
+        for (const auto& [places, magics] : others) {
+            for (const std::uint64_t at : places) {
+                for (const std::string_view magic : magics) {
+                    CAPTURE(int{version}, at, magic);
+                    const LuksProbe found = probe(luks_header(version, 0), at, magic, kDevice);
+                    REQUIRE(found.result == LuksProbeResult::damaged);
+                    REQUIRE(found.full_header);
+                    // the same bytes one place along are not that signature
+                    REQUIRE(probe(luks_header(version, 0), at + 1, magic, kDevice).result ==
+                            LuksProbeResult::luks);
+                }
+            }
         }
     }
     // a device that ends before the signature's place is a LUKS device still
     CHECK(probe(luks_header(1, 0), 1080, "\x53\xef", 1024).result == LuksProbeResult::luks);
     // a place that cannot be read is not an absence of another filesystem
-    const LuksProbe failed = probe(luks_header(1, 0), 1080, "\x53\xef", 8192, true);
+    const LuksProbe failed = probe(luks_header(1, 0), 1080, "\x53\xef", kDevice, 0x100000);
     CHECK(failed.result == LuksProbeResult::unread);
     CHECK(failed.error == EIO);
 }
@@ -254,9 +299,10 @@ TEST_CASE("luks scan: an empty drive and a running array's member hold nothing",
     const auto judge = [](long read_result, bool empty, bool member) {
         const Header header = luks_header(1, 0);
         return yuzu::agent::detail::judge_device(
-            [&](std::uint64_t, unsigned char* out, std::size_t n) -> long {
-                if (read_result > 0)
-                    std::memcpy(out, header.data(), n);
+            [&](std::uint64_t offset, unsigned char* out, std::size_t n) -> long {
+                if (read_result <= 0 || offset != 0)
+                    return offset != 0 && read_result > 0 ? 0 : read_result;
+                std::memcpy(out, header.data(), std::min(n, header.size()));
                 return read_result;
             },
             [empty](int) { return empty; },

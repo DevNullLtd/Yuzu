@@ -122,25 +122,91 @@ inline bool is_luks2_secondary(const std::array<unsigned char, kLuksHeaderBytes>
     return named == offset;
 }
 
-/// A signature written past the first 512 bytes by a filesystem that can leave offset 0 as it was.
+/// The signature of a format that can sit on a device without writing over offset 0: any of
+/// `magics` at any of `places` (byte offsets; a zero ends the list).
 struct OtherSignature {
-    std::uint64_t at;
-    std::string_view magic;
+    std::array<std::uint32_t, 5> places{};
+    std::array<std::string_view, 12> magics{};
 };
 
-/// The signatures looked for beside a valid LUKS header. A LUKS header's own bytes at these places
-/// are zero: a LUKS1 header ends at byte 592 and its first key slot starts at 4096, and a LUKS2
-/// binary header is zero from 512 to 4096.
-inline constexpr std::array<OtherSignature, 3> kOtherSignatures{{
-    {1024, "\x10\x20\xf5\xf2"}, // F2FS
-    {1080, "\x53\xef"},         // ext2, ext3, ext4
-    {4086, "SWAPSPACE2"},       // swap made with 4 KiB pages
-}};
+using std::literals::string_view_literals::operator""sv;
+
+/// libblkid's superblock places past the first 512 bytes, and a GPT header. A genuine LUKS header
+/// matches none: below 4096 it holds only its own fields, key slot salts and zeros there, and from
+/// 4096 on every magic is four bytes or more, against key material or JSON.
+inline constexpr OtherSignature kOtherSignatures[]{
+    {{512, 1024, 1536}, {"LABELONE"}},                                  // LVM2
+    {{512, 4096}, {"EFI PART"}},                                        // GPT
+    {{516, 4612}, {"!Stra0tis\x86\xff\x02^\x41rh"}},                    // Stratis
+    {{544}, {"BFS1", "1SFB"}},                                          // BeFS
+    {{1016, 10232, 16376, 19448}, {"\x20\x7e\x18\xfd", "\xfd\x18\x7e\x20"}}, // SysV
+    {{1024}, {"BD", "H+", "HX"}},                                       // HFS, HFS+
+    {{1024}, {"\x10\x20\xf5\xf2", "\xe2\xe1\xf5\xe0"}},                // F2FS, EROFS
+    {{1030}, {"\x34\x34"}},                                             // NILFS2
+    {{1040}, {"\x7f\x13", "\x8f\x13", "\x13\x7f", "\x13\x8f", "\x68\x24", "\x78\x24", "\x24\x68",
+              "\x24\x78"}},                                             // minix 1, 2
+    {{1048}, {"\x5a\x4d", "\x4d\x5a"}},                                 // minix 3
+    {{1080}, {"\x53\xef"}},                                             // ext2, ext3, ext4
+    {{1372, 9564, 66908, 263516}, // UFS, both byte orders
+     {"\x54\x19\x01\x00"sv, "\x00\x01\x19\x54"sv, "\x19\x01\x54\x19"sv, "\x19\x54\x01\x19"sv,
+      "\x12\x56\x19\x00"sv, "\x00\x19\x56\x12"sv, "\x14\x50\x09\x00"sv, "\x00\x09\x50\x14"sv,
+      "\x95\x21\x61\x00"sv, "\x00\x61\x21\x95"sv, "\x94\x19\x23\x05"sv, "\x05\x23\x19\x94"sv}},
+    {{2048}, {"\x2b\x55\x44", "\x44\x55\x2b"}},                         // Xenix
+    {{1024}, {"\xf5\xfc\x01\xa5"}},                                     // VxFS
+    {{8192}, {"\xa5\x01\xfc\xf5", "OracleCFS", "\x49\xe8\x95\xf9"}},   // VxFS, OCFS, HPFS
+    {{1024, 2048, 4096, 8192}, {"OCFSV2"}},                             // OCFS2
+    {{4096}, {"\xfc\x4e\x2b\xa9", "SPB5"}},                             // md 1.2 member, NetWare
+    {{4120, 2097176},                                                   // bcache, bcachefs
+     {"\xc6\x85\x73\xf6\x4e\x1a\x45\xca\x82\x65\xf5\x7f\x48\xba\x6d\x81",
+      "\xc6\x85\x73\xf6\x66\xce\x90\xa9\xd9\x6a\x60\xcf\x80\x3d\xf7\xef"}},
+    {{4640}, {"\xf0\x16\x78\x5a", "\xfd\x16\x78\x5a"}},                 // HighPoint RAID
+    {{8212, 8244, 65536, 65588}, {"ReIsEr"}},                           // ReiserFS, Reiser4
+    {{4086, 8182, 16374, 32758, 65526}, // swap and hibernation, 4 KiB to 64 KiB pages
+     {"SWAPSPACE2", "SWAP-SPACE", "S1SUSPEND", "S2SUSPEND", "ULSUSPEND", "LINHIB0001"}},
+    {{32768}, {"JFS1"}},                                                // JFS
+    {{32769}, {"CD001", "BEA01", "BOOT2", "CDW02", "NSR02", "NSR03", "TEA01"}}, // ISO 9660, UDF
+    {{32777}, {"CDROM"}},                                               // High Sierra
+    {{65536}, {"\x01\x16\x19\x70"}},                                    // GFS, GFS2
+    {{65600}, {"_BHRfS_M"}},                                            // btrfs
+    {{1048576}, {"\x0d\xd0\x01\xc0"}},                                  // VMFS volume
+    {{2097152}, {"\x5e\xf1\xab\x2f"}},                                  // VMFS
+};
+
+/// The bytes read from the front of a device with a valid header: past every place above.
+inline constexpr std::size_t kLuksFrontBytes = 0x200000 + 512;
+
+/// Whether @p front, the first bytes of a device, holds a signature of kOtherSignatures.
+inline bool shows_another_format(std::string_view front) {
+    for (const auto& [places, magics] : kOtherSignatures)
+        for (const std::size_t at : places)
+            for (const auto magic : magics)
+                if (at != 0 && !magic.empty() && at < front.size() &&
+                    front.substr(at).starts_with(magic))
+                    return true;
+    return false;
+}
+
+/// Fills @p out from @p offset, over as many reads as it takes: the bytes read, short only at the
+/// end of the device, or -errno.
+template <class Read>
+long read_full(Read& read, std::uint64_t offset, unsigned char* out, std::size_t size) {
+    std::size_t done = 0;
+    while (done < size) {
+        const long got = read(offset + done, out + done, size - done);
+        if (got < 0)
+            return got;
+        if (got == 0)
+            break;
+        done += static_cast<std::size_t>(got);
+    }
+    return static_cast<long>(done);
+}
 
 /// Reads the LUKS header at offset 0 and, where there is none, the places a LUKS2 second header can
-/// sit; where there is a valid one, the places of kOtherSignatures. @p read(offset, buffer, size) is
-/// pread-shaped: the bytes read, or -errno. A short read is past the end of the device, so nothing
-/// is there; a failed read is `unread` with its errno.
+/// sit; where there is a valid one, the front of the device for kOtherSignatures.
+/// @p read(offset, buffer, size) is pread-shaped: the bytes read, or -errno. A short read of the
+/// header is past the end of the device, so nothing is there; a failed read is `unread` with its
+/// errno.
 template <class Read> LuksProbe probe_luks_signature(Read&& read) {
     std::array<unsigned char, kLuksHeaderBytes> header{};
     long got = read(std::uint64_t{0}, header.data(), header.size());
@@ -151,14 +217,13 @@ template <class Read> LuksProbe probe_luks_signature(Read&& read) {
     if (has_luks_magic(header)) {
         if (!is_luks_header(header))
             return {LuksProbeResult::damaged, 0, {}, true};
-        for (const auto& [at, magic] : kOtherSignatures) {
-            got = read(at - at % header.size(), header.data(), header.size());
-            if (got < 0)
-                return {LuksProbeResult::unread, static_cast<int>(-got)};
-            if (static_cast<std::size_t>(got) == header.size() &&
-                std::memcmp(header.data() + at % header.size(), magic.data(), magic.size()) == 0)
-                return {LuksProbeResult::damaged, 0, {}, true};
-        }
+        std::vector<unsigned char> front(kLuksFrontBytes);
+        got = read_full(read, 0, front.data(), front.size());
+        if (got < 0)
+            return {LuksProbeResult::unread, static_cast<int>(-got)};
+        if (shows_another_format({reinterpret_cast<const char*>(front.data()),
+                                  static_cast<std::size_t>(got)}))
+            return {LuksProbeResult::damaged, 0, {}, true};
         return {LuksProbeResult::luks, 0, {}, true};
     }
     for (const std::uint64_t offset : kLuks2SecondaryOffsets) {
