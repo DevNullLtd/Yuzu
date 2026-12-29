@@ -237,8 +237,8 @@
           "values": null
         },
         {
-          "description": "Install date. Windows: the registry InstallDate as YYYY-MM-DD, \"-\" when the value is not a date. rpm-based Linux: rpm's formatted install time. macOS: the date system_profiler reports as Last Modified. \"-\" when the source reports none, which dpkg-based Linux hosts always do. Values: free text or \"-\".",
-          "example": "2026-06-17",
+          "description": "Install date in the OS's native format (Windows registry InstallDate, rpm's formatted install time); \"-\" when the source reports none, which dpkg-based Linux hosts always do. Values: free text or \"-\".",
+          "example": "20260617",
           "name": "install_date",
           "platforms": [
             "windows",
@@ -321,8 +321,8 @@
           "values": null
         },
         {
-          "description": "Install date. Windows: the registry InstallDate as YYYY-MM-DD, \"-\" when the value is not a date. rpm-based Linux: rpm's formatted install time. macOS: the date system_profiler reports as Last Modified. \"-\" when the source reports none, which dpkg-based Linux hosts always do. Values: free text or \"-\".",
-          "example": "2026-07-14",
+          "description": "Install date in the OS's native format; \"-\" when the source reports none, which dpkg-based Linux hosts always do. Values: free text or \"-\".",
+          "example": "20260714",
           "name": "install_date",
           "platforms": [
             "windows",
