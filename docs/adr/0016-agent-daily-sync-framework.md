@@ -2385,9 +2385,10 @@ adds them to `device_ci` as `TEXT NOT NULL DEFAULT ''` columns.
 `bitlocker` `state`, `mgmt_posture` `posture` and `virtualization` `host`. Each read has one
 status-only section (`os_display_version`, `timezone`, `last_boot`, `install_date`, `site`,
 `encryption`, `mgmt`, `virt`), so the registry has 20 sections. None of the eight is a required
-action: a read that answers with a failure, a truncation or an absent plugin sends the record with
-that value blank and a typed section status. The server stores what the report says, so the blank
-replaces the stored value. A read that did not complete (timed out, busy, rejected, a bounded cause,
+action: a read that answers with a failure or a truncation, or whose posture plugin (`bitlocker`,
+`mgmt_posture` or `virtualization`) is absent, sends the record with that value blank and a typed
+section status. Without `os_info` or `device_identity`, which also carry required actions, nothing is
+collected. The server stores what the report says, so the blank replaces the stored value. A read that did not complete (timed out, busy, rejected, a bounded cause,
 or `subprocess_runner:deadline`) skips the cycle and the stored record stands.
 
 **Value rules.** A value the answer does not hold is blank. `last_boot` and `os_install_date` are
