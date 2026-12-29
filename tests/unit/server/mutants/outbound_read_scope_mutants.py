@@ -480,7 +480,8 @@ MUTANTS = [
             "    const auto preview =",
             "    auto scope = read_scope_of(ctx, *session);\n    if (!scope)\n"
             "        scope = outbound::RequestReadScope::all();\n"
-            "    const auto preview ="))]),    # --- the preview reads the head of the request with the caller's scope, before anything else:
+            "    const auto preview ="))]),
+    # --- the preview reads the head of the request with the caller's scope, before anything else:
     # a check state or a fault of another submitter's request is never told
     ("55-service-preview-head-reads-all", ("resolution",), [
         ("outbound_resolution_service.cpp", in_region(
