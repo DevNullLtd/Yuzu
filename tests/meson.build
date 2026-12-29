@@ -6635,9 +6635,23 @@ test('agent reserved path keys lexical gate',
 )
 # WP03: both second-factor code verifiers are called only from the two budgeted handlers
 # (source-text only, so Python; suite 'docs').
-test('mfa failure budget wiring lexical gate',
+# Three entries: each runs the real check plus a third of the mutation selftest (the script fails if
+# a shard is missing here).
+test('mfa failure budget wiring lexical gate 1 of 3',
   _python3_test,
-  args: [files('test_mfa_budget_wiring_lexical.py')],
+  args: [files('test_mfa_budget_wiring_lexical.py'), '--selftest-shard', '1/3'],
+  suite: 'docs',
+  timeout: 30,
+)
+test('mfa failure budget wiring lexical gate 2 of 3',
+  _python3_test,
+  args: [files('test_mfa_budget_wiring_lexical.py'), '--selftest-shard', '2/3'],
+  suite: 'docs',
+  timeout: 30,
+)
+test('mfa failure budget wiring lexical gate 3 of 3',
+  _python3_test,
+  args: [files('test_mfa_budget_wiring_lexical.py'), '--selftest-shard', '3/3'],
   suite: 'docs',
   timeout: 30,
 )
