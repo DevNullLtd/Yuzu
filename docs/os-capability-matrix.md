@@ -739,6 +739,9 @@ implementation is.
 | os_info | install_date | linux | constrained | 1 | statx(2) birth time of / | root filesystem creation time, not an installer record: an image-deployed host reports when the image filesystem was made and a container when its root layer was made; no value where the filesystem keeps no birth time |
 | os_info | install_date | macos | constrained | 1 | stat(2) birth time of /var/db/.AppleSetupDone | when Setup Assistant last completed (first setup or the last erase); an OS update does not move it |
 | os_info | install_date | windows | supported | 1 | bounded registry read: CurrentVersion InstallDate | Windows rewrites the value at each feature update |
+| os_info | support_end | linux | supported | 1 | /etc/os-release SUPPORT_END | a date only where the distribution declares one |
+| os_info | support_end | macos | unsupported | - | - | - |
+| os_info | support_end | windows | unsupported | - | - | - |
 | peripherals | usb | linux | supported | 1 | /sys/bus/usb/devices sysfs attribute reads | - |
 | peripherals | usb | macos | supported | 1 | IOKit IOServiceMatching(IOUSBHostDevice) | - |
 | peripherals | usb | windows | supported | 1 | SetupAPI SetupDiGetClassDevsW(USB enumerator) + SPDRP_HARDWAREID/COMPATIBLEIDS | - |
