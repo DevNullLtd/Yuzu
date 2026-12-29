@@ -474,6 +474,10 @@ TEST_CASE("request store[pg]: cancel does not match a request that still owes th
     f.sql("UPDATE outbound_request_store.request SET state = 'retry_wait', "
           "outcome_reason = 'upstream_unavailable' WHERE id = '" +
           waiting + "'");
+    // The flag is cleared by the reason its row names, so the pending request needs one too.
+    f.sql("UPDATE outbound_request_store.request SET outcome_reason = 'upstream_unavailable' "
+          "WHERE id = '" +
+          pending + "'");
     // A dead request that carries an ordering key, as the sender leaves it before its own outcome
     // row is stored.
     f.sql("UPDATE outbound_request_store.request SET state = 'dead', outcome = 'rejected', "
