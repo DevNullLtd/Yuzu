@@ -26,13 +26,18 @@ namespace {
 // Process-wide: one scan in flight.
 SingleFlightSlot& g_luks_scan_slot = bounded_run::new_slot();
 
+// `luks:<cause>` of a scan that did not complete (ADR-3008 D4): the daily sync skips on the cause.
+std::string cause_token(BoundedStatus status) {
+    return std::string("luks:").append(bounded_cause(status));
+}
+
 LuksScan scan(const LuksScanOps& ops, std::chrono::steady_clock::time_point until) {
     LuksScan out;
     std::vector<std::string> names;
     out.listing_failed = !ops.list(names);
     for (const auto& name : names) {
         if (std::chrono::steady_clock::now() >= until) {
-            out.failure = "luks:timeout";
+            out.failure = cause_token(BoundedStatus::TimedOut);
             break;
         }
         const LuksProbe probe = ops.probe(name);
@@ -60,10 +65,8 @@ LuksScan bounded_scan(std::chrono::milliseconds deadline, LuksScanOps ops) {
                 return failed;
             }
         });
-    if (out.status == BoundedStatus::TimedOut)
-        out.failure = "luks:timeout";
-    else if (out.status != BoundedStatus::Completed)
-        out.failure = "luks:busy";
+    if (out.status != BoundedStatus::Completed)
+        out.failure = cause_token(out.status);
     return out;
 }
 

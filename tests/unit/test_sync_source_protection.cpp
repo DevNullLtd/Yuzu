@@ -942,14 +942,20 @@ TEST_CASE("protection collect: a plugin busy on another dispatch reads busy; the
 
 TEST_CASE("protection collect: a plugin read that did not complete skips the cycle",
           "[sync][protection][skip]") {
-    reset_protection_fakes();
-    g_pa[1]["state"].provenance = "bitlocker:deadline_exceeded";
-    g_pa[1]["state"].status = YUZU_RESULT_STATUS_CONSTRAINED;
-    g_pa[1]["state"].completeness = YUZU_RESULT_COMPLETENESS_PARTIAL;
-    Rig rig;
-    auto src = rig.source();
-    CHECK_FALSE(src.collect().has_value());
-    CHECK(src.skip_reason() == "bitlocker.state:bounded");
+    // The provenance strings the bitlocker legs write: the Linux scan's three and a Windows reason.
+    for (const char* provenance :
+         {"luks:deadline_exceeded", "luks:call_in_progress", "luks:abandoned_call_pending",
+          "bitlocker:volume_method_failed,bitlocker:deadline_exceeded"}) {
+        CAPTURE(provenance);
+        reset_protection_fakes();
+        g_pa[1]["state"].provenance = provenance;
+        g_pa[1]["state"].status = YUZU_RESULT_STATUS_CONSTRAINED;
+        g_pa[1]["state"].completeness = YUZU_RESULT_COMPLETENESS_PARTIAL;
+        Rig rig;
+        auto src = rig.source();
+        CHECK_FALSE(src.collect().has_value());
+        CHECK(src.skip_reason() == "bitlocker.state:bounded");
+    }
 }
 
 TEST_CASE("protection collect: a plugin subprocess that hit its deadline skips the cycle",

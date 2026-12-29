@@ -87,8 +87,9 @@ The schema carries no percentage encrypted, recovery protector, TPM or LUKS deta
 | `PERMISSION_DENIED` | `PARTIAL` | `bitlocker:block_devices_unreadable` | Linux: the OS refused a read-only open of a block device |
 | `CONSTRAINED` | `PARTIAL` | `bitlocker:block_listing_failed` | Linux: opening or walking `/sys/class/block` failed (a missing directory included), so the device list may be short |
 | `CONSTRAINED` | `PARTIAL` | `bitlocker:device_open_failed` | Linux: a listed block device could not be opened or read (an error other than `EACCES` or `EPERM`, a missing `/dev` node included), so it was not probed |
-| `CONSTRAINED` | `PARTIAL` | `luks:timeout` | Linux: the scan did not end within 9.5 seconds; no row |
-| `CONSTRAINED` | `PARTIAL` | `luks:busy` | Linux: an earlier scan still holds the one scan slot, or no scan could be started; no row |
+| `CONSTRAINED` | `PARTIAL` | `luks:deadline_exceeded` | Linux: the scan did not end within 9.5 seconds, or could not be started; no row |
+| `CONSTRAINED` | `PARTIAL` | `luks:call_in_progress` | Linux: another scan held the one scan slot past the deadline; no row |
+| `CONSTRAINED` | `PARTIAL` | `luks:abandoned_call_pending` | Linux: an earlier scan is still blocked on a device; no row. It lasts until that device answers or the agent restarts |
 | `CONSTRAINED` | `PARTIAL` | `luks:unreadable` | Linux: the scan failed part way; no row |
 | `CONSTRAINED` | `PARTIAL` | `filevault:change_in_progress` | macOS: `fdesetup status` reports a pending restart or an encryption or decryption in progress; the volumes are still read |
 | `CONSTRAINED` | `PARTIAL` | `filevault:status_unreadable` | macOS: `fdesetup status` printed an error or a line this plugin does not know; the volumes are still read |

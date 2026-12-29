@@ -12,11 +12,13 @@
  * One scan in flight, process-wide (bounded_single_flight.hpp). A second caller waits for it inside
  * its own deadline. The answer is plain copied data and is never an empty success: whenever no scan
  * completed, `failure` is set, to one of
- *   luks:timeout       the deadline passed before the scan ended
- *   luks:busy          no scan was started: another one held the slot past this deadline, an earlier
- *                      one is still blocked, or the outstanding-call ceiling refused
- *   luks:unreadable    the scan threw
- *   luks:unsupported   this build has no scan (not Linux)
+ *   luks:deadline_exceeded       the deadline passed before the scan ended, or the outstanding-call
+ *                                ceiling refused to start one
+ *   luks:call_in_progress        another scan held the slot past this deadline; none was started
+ *   luks:abandoned_call_pending  an earlier scan is still blocked; none was started
+ *   luks:unreadable              the scan threw
+ *   luks:unsupported             this build has no scan (not Linux)
+ * The first three end in a bounded_cause() token, on which the daily sync skips its cycle.
  * With `failure` set, `devices` says nothing about the host.
  */
 

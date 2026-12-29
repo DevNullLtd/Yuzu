@@ -193,13 +193,13 @@ TEST_CASE("luks scan: a probe that outlives the deadline is TimedOut, the next c
         const yuzu::test::ScopeExit release{[gate] { gate->set_value(); }};
         const auto first = read_luks_devices_bounded_for_test(100ms, ops);
         CHECK(first.status == BoundedStatus::TimedOut);
-        CHECK(first.failure == "luks:timeout");
+        CHECK(first.failure == "luks:deadline_exceeded");
         CHECK(first.devices.empty());
 
         const auto second = read_luks_devices_bounded_for_test(100ms, ops_over({}));
         CHECK(second.status == BoundedStatus::Abandoned);
-        CHECK(second.failure == "luks:busy");
+        CHECK(second.failure == "luks:abandoned_call_pending");
     }
     CHECK(slot_recovers());
-    CHECK(probes->load() == 1);
+    CHECK(probes->load() <= 1); // 0 when the worker was not scheduled inside the deadline
 }
