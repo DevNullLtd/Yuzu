@@ -21,10 +21,10 @@ namespace {
 
 constexpr std::uint32_t kPid = 4242;
 
-std::string stat_line(std::uint64_t start = 987654, char state = 'S') {
+std::string stat_line(std::uint64_t start = 987654, char state = 'S', int threads = 1) {
     return "4242 (bash) " + std::string(1, state) +
-           " 4200 4242 4100 34816 4242 4194304 100 0 0 0 250 50 0 0 20 0 1 0 " +
-           std::to_string(start) + " 12345678 100 18446744073709551615 1 1\n";
+           " 4200 4242 4100 34816 4242 4194304 100 0 0 0 250 50 0 0 20 0 " + std::to_string(threads) +
+           " 0 " + std::to_string(start) + " 12345678 100 18446744073709551615 1 1\n";
 }
 
 /// A stat line that also holds fields 26 to 28, where the image is loaded.
@@ -195,6 +195,21 @@ TEST_CASE("linux mapped: an exec during the walk gives no rows", "[mapped_files]
     const auto kept = run(same);
     CHECK(kept.outcome == ProcessOutcome::complete);
     CHECK(kept.rows.size() == 1);
+}
+
+TEST_CASE("linux mapped: a leader that left while other threads run reads leader_exited",
+          "[mapped_files][agent]") {
+    FakeProc opening;
+    opening.stats = {ok(stat_line(987654, 'Z', 3))};
+    CHECK(run(opening).outcome == ProcessOutcome::leader_exited);
+
+    FakeProc closing;
+    closing.stats = {ok(stat_line()), ok(stat_line(987654, 'Z', 3))};
+    DescriptorBudget budget;
+    const auto p = run(closing, budget);
+    CHECK(p.outcome == ProcessOutcome::leader_exited);
+    CHECK(p.rows.empty());
+    CHECK(budget.rows_left == kMaxDescriptorRows);
 }
 
 TEST_CASE("linux mapped: an oversized file and a malformed or cut line are partial",
