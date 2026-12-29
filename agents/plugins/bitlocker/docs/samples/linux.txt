@@ -1,4 +1,4 @@
-captured: linux Ubuntu 26.04.1 LTS aarch64 · container · 2026-12-29 · packaged account (uid 12345, CAP_DAC_READ_SEARCH and CAP_SYS_PTRACE) · leg-hash aea28d92140a
+captured: linux Ubuntu 26.04.1 LTS aarch64 · container · 2026-12-29 · packaged account (uid 12345, CAP_DAC_READ_SEARCH and CAP_SYS_PTRACE) · leg-hash c7f0965e7efe
 == action=state
 status|state|supported|-
 encryption|loop0|encrypted|-

@@ -63,10 +63,11 @@ Every OS answers the same shape, the AM-12 row schema (`agents/shared/protection
 The schema carries no percentage encrypted, recovery protector, TPM or LUKS detail, so none is reported. A host with no encryptable volume answers a supported status row and no encryption row. No `error|`, `volume|` or `filevault|` line is written; the detail of a failure goes to the agent log and never into the answer.
 
 <!-- BEGIN GENERATED: plugin-doc-gen outputs -->
-**`security.encryption.state` — `volume|state|method`**
+**`security.encryption.state` — `row_kind|volume|state|method`**
 
 | Field | Type | Values | Available | Example | Description |
 |---|---|---|---|---|---|
+| `row_kind` | string | `status` `encryption` | Windows, Linux, macOS | `encryption` | `encryption` for a volume row, `status` for the leading status row. The status row is as wide as a volume row, so a column matcher reads it too: there `volume` is `state`, `state` is the level (`supported`, `constrained` or `unsupported`) and `method` is the reason tokens, `-` when there are none. |
 | `volume` | string | - | Windows, Linux, macOS | `C:` | The volume's identifier: the drive letter on Windows (the brace-less volume GUID for a volume without a letter), the block-device name on Linux (`sda3`, `dm-0`), or the APFS disk id on macOS (`disk3s5`). Values: an identifier of at most 64 characters, never a path or a label. |
 | `state` | string | `encrypted` `suspended` `encrypting` `decrypting` `not_encrypted` `unknown` | Windows, Linux, macOS | `encrypted` | The volume's encryption state. On Windows, from the conversion status and the protection status of Win32_EncryptableVolume (a fully encrypted volume with protection off is suspended). On Linux, every LUKS device is encrypted. On macOS, from the volume's FileVault line. |
 | `method` | string | `-` `aes_128_diffuser` `aes_256_diffuser` `aes_128` `aes_256` `hardware` `xts_aes_128` `xts_aes_256` | Windows, Linux, macOS | `xts_aes_128` | The disk-encryption cipher and mode as one lower-case token, from GetEncryptionMethod() on Windows. `-` when none is named, and always `-` on Linux and macOS. |
@@ -112,7 +113,7 @@ Reasons join with commas when more than one applies. On macOS a tool cut short e
 ## Sample output
 
 <!-- BEGIN GENERATED: plugin-doc-gen samples -->
-**Windows** — captured: windows Windows 10.0.26300 x86_64 · bare-metal · 2026-12-29 · SYSTEM · leg-hash aea28d92140a
+**Windows** — captured: windows Windows 10.0.26300 x86_64 · bare-metal · 2026-12-29 · SYSTEM · leg-hash c7f0965e7efe
 
 ```
 == action=state
@@ -121,7 +122,7 @@ encryption|C:|suspended|xts_aes_128
 [result_status] OK / FULL
 ```
 
-**macOS** — captured: macos macOS 27.3.1 arm64 · bare-metal · 2026-12-29 · euid 501 (interactive user) · leg-hash aea28d92140a
+**macOS** — captured: macos macOS 27.3.1 arm64 · bare-metal · 2026-12-29 · euid 501 (interactive user) · leg-hash c7f0965e7efe
 
 ```
 == action=state
@@ -131,7 +132,7 @@ encryption|disk3s5|encrypted|-
 [result_status] OK / FULL
 ```
 
-**Linux** — captured: linux Ubuntu 26.04.1 LTS aarch64 · container · 2026-12-29 · packaged account (uid 12345, CAP_DAC_READ_SEARCH and CAP_SYS_PTRACE) · leg-hash aea28d92140a
+**Linux** — captured: linux Ubuntu 26.04.1 LTS aarch64 · container · 2026-12-29 · packaged account (uid 12345, CAP_DAC_READ_SEARCH and CAP_SYS_PTRACE) · leg-hash c7f0965e7efe
 
 ```
 == action=state
@@ -155,7 +156,7 @@ encryption|loop0|encrypted|-
 - Plugin: `agents/plugins/bitlocker/src/bitlocker_linux_parsers.hpp` · `agents/plugins/bitlocker/src/bitlocker_macos_apfs.hpp` · `agents/plugins/bitlocker/src/bitlocker_macos_leg.hpp` · `agents/plugins/bitlocker/src/bitlocker_plugin.cpp` · `agents/plugins/bitlocker/src/bitlocker_windows_wmi.hpp`
 - Definitions: `content/definitions/bitlocker.yaml`
 - Capability rows: `server/core/src/capability_decls/plugin_action_catalogue_d.hpp`
-- Tests: `tests/unit/agent/test_bitlocker_macos.cpp` · `tests/unit/test_bitlocker_linux_parsers.cpp` · `tests/unit/test_bitlocker_local_dispatcher.cpp` · `tests/unit/test_bitlocker_windows_wmi.cpp`
+- Tests: `tests/test_bitlocker_definition.py` · `tests/unit/agent/test_bitlocker_macos.cpp` · `tests/unit/test_bitlocker_linux_parsers.cpp` · `tests/unit/test_bitlocker_local_dispatcher.cpp` · `tests/unit/test_bitlocker_windows_wmi.cpp`
 - Privilege row: `docs/agent-privilege-model.md`
 - Changelog: `changelog.d/8314-bitlocker-filevault-exact-lines.fixed.md` · `changelog.d/978-bitlocker-row-schema.changed.md`
 <!-- END GENERATED -->

@@ -1,4 +1,4 @@
-captured: windows Windows 10.0.26300 x86_64 · bare-metal · 2026-12-29 · SYSTEM · leg-hash aea28d92140a
+captured: windows Windows 10.0.26300 x86_64 · bare-metal · 2026-12-29 · SYSTEM · leg-hash c7f0965e7efe
 == action=state
 status|state|supported|-
 encryption|C:|suspended|xts_aes_128
