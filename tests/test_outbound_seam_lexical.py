@@ -409,8 +409,8 @@ _CODEC = "outbound_secret_codec_"
 def check14(server_text):
     """Problems with the connection store's wiring in server.cpp: its codec not enrolled in
     kek_enrolled_codecs(), `init` not called after the store is made, the codec not reset before
-    `auth_key_provider_.reset()`, or the destination-mismatch sink not set. A source scan: it says
-    nothing about what runs."""
+    `auth_key_provider_.reset()`, the destination-mismatch sink not set, or its throttle key or row
+    without the column. A source scan: it says nothing about what runs."""
     code = _strip_comments(server_text)
     problems = []
     enrolled = _ENROL_RE.search(code)
@@ -418,6 +418,10 @@ def check14(server_text):
         problems.append(_CODEC + " is not in kek_enrolled_codecs()")
     if not re.search(r"\boutbound_connection_store_->set_binding_mismatch_sink\s*\(\s*\[", code):
         problems.append("the destination-mismatch sink is not wired")
+    if not re.search(r'"mismatch:"\s*\+\s*std::string\s*\{\s*column\s*\}', code):
+        problems.append("the destination-mismatch throttle key does not carry the column")
+    if not re.search(r'column="\s*\+\s*std::string\s*\{\s*column\s*\}', code):
+        problems.append("the destination-mismatch row does not name the column")
     made = re.search(r"make_unique\s*<\s*outbound::OutboundConnectionStore\s*>", code)
     init = re.search(r"\b" + _CODEC + r"->init\s*\(", code)
     if made is None or init is None or init.start() < made.start():
@@ -681,6 +685,8 @@ class Check14Mutants(unittest.TestCase):
         out.push_back(outbound_secret_codec_.get());
     }
     outbound_connection_store_->set_binding_mismatch_sink([&](int) {});
+    admit("mismatch:" + std::string{column} + ":" + id);
+    detail = "not sealed column=" + std::string{column};
 """
 
     def test_check14(self):
@@ -688,6 +694,8 @@ class Check14Mutants(unittest.TestCase):
         for old, new in (
                 ("out.push_back(outbound_secret_codec_.get());", ""),
                 ("outbound_connection_store_->set_binding_mismatch_sink([&](int) {});", ""),
+                ('"mismatch:" + std::string{column} + ":" + id', '"mismatch:" + id'),
+                ('"not sealed column=" + std::string{column}', '"not sealed"'),
                 ("auto r = outbound_secret_codec_->init(lease.get());", ""),
                 ("outbound_secret_codec_.reset();\n", ""),
                 ("    outbound_secret_codec_.reset();\n    auth_key_provider_.reset();",
