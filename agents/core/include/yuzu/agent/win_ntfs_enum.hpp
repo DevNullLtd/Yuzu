@@ -2,14 +2,15 @@
 
 /**
  * win_ntfs_enum.hpp -- bounded NTFS metadata reads: the facts of one volume, one page of its file
- * records, and every name of a batch of files by id.
+ * records, every name of a batch of files by id, and the change journal's current position.
  *
  * WHY THIS LIVES IN AGENT-CORE
  * ----------------------------
  * Each read is a DeviceIoControl or an open-by-id with no deadline of its own. Bounding the wait
  * needs a detached worker, whose code must not live in a plugin the agent can unload (ADR-3008,
  * bounded_single_flight.hpp). A plugin calls the exported functions below and spells no volume
- * open and no control code. Every function has its own process-wide slot: one read in flight, a
+ * open and no control code. Every function has its own process-wide slot (the journal position
+ * read one per volume): one read in flight, a
  * second caller waits for a healthy read inside its own deadline, and after a deadline hit callers
  * are answered Abandoned until the blocked worker returns. Every field of a result other than
  * `status` is meaningful only when status == Completed.
@@ -19,9 +20,9 @@
  * tests; the sharing mode of the opens is pinned by neither.
  *   - The volume argument must pass ntfs::valid_volume_name ("C:" or "Volume{guid}") or the answer
  *     is win_error 87 with no call. 87 is not reserved to that refusal (see OTHER VOLUMES).
- *   - read_ntfs_volume and read_usn_enum_page open the volume device GENERIC_READ with full
- *     sharing and use it for FSCTL_GET_NTFS_VOLUME_DATA, FSCTL_QUERY_USN_JOURNAL,
- *     IOCTL_STORAGE_QUERY_PROPERTY and FSCTL_ENUM_USN_DATA only. They never read file data from
+ *   - read_ntfs_volume, read_usn_enum_page and read_usn_journal_position open the volume device
+ *     GENERIC_READ with full sharing and use it for FSCTL_GET_NTFS_VOLUME_DATA,
+ *     FSCTL_QUERY_USN_JOURNAL, IOCTL_STORAGE_QUERY_PROPERTY and FSCTL_ENUM_USN_DATA only. They never read file data from
  *     it. That open needs an administrator: an unprivileged caller is answered Completed with
  *     win_error 5 and decides for itself what that means.
  *   - read_file_names_by_id never opens the volume device. It opens the volume root directory as
@@ -238,6 +239,11 @@ YUZU_EXPORT FileNames read_file_names_by_id(std::string_view volume,
                                             const std::vector<NtfsFileId>& ids,
                                             std::chrono::milliseconds deadline);
 
+/// Where the change journal of `volume` stands, from one FSCTL_QUERY_USN_JOURNAL. One read in
+/// flight per volume.
+YUZU_EXPORT UsnJournalPosition read_usn_journal_position(std::string_view volume,
+                                                         std::chrono::milliseconds deadline);
+
 /// Test seams: same driver, same slot, injected reader (it receives the validated name and the
 /// copied arguments, and must own everything it touches). The name and id count are validated
 /// before the reader is called. No default arguments (see keychain_read.hpp).
@@ -253,5 +259,11 @@ YUZU_EXPORT FileNames read_file_names_by_id_for_test(
     std::string_view volume, const std::vector<NtfsFileId>& ids,
     std::chrono::milliseconds deadline,
     const std::function<FileNames(const std::string&, const std::vector<NtfsFileId>&)>& reader);
+
+/// The journal seam injects the OS call, not the answer, so the rules around it are what a test sees:
+/// `query` fills the position's id, first and next and returns the call's win_error (0 success).
+YUZU_EXPORT UsnJournalPosition read_usn_journal_position_for_test(
+    std::string_view volume, std::chrono::milliseconds deadline,
+    const std::function<std::uint32_t(const std::string&, UsnJournalPosition&)>& query);
 
 } // namespace yuzu::agent::win

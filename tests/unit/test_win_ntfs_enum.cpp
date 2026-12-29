@@ -1,6 +1,7 @@
 /**
- * test_win_ntfs_enum.cpp -- yuzu::agent::win::read_ntfs_volume, read_usn_enum_page and
- * read_file_names_by_id (agent-core), and the portable per-id loop of the names call.
+ * test_win_ntfs_enum.cpp -- yuzu::agent::win::read_ntfs_volume, read_usn_enum_page,
+ * read_file_names_by_id and the change-journal reads (agent-core), and the portable per-id loop of
+ * the names call. The journal seams inject the OS call, so its rules run on every OS.
  *
  * The injected-reader cases run on every OS and share the production process-wide slots, so each
  * one that blocks a reader opens its gate with a ScopeExit and waits for the slot to recover.
@@ -31,7 +32,9 @@
 #include <functional>
 #include <future>
 #include <memory>
+#include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 #ifdef _WIN32
@@ -607,6 +610,112 @@ TEST_CASE("link paths: another file named \".\" joins as parent, separator and n
     CHECK(entry.paths[0] == u"\\dir\\.");
 }
 
+// ---- the change journal ----------------------------------------------------------------------
+
+namespace {
+
+/// A query that answers `code` and, on success, a journal at id 7, first 100, next 900.
+std::function<std::uint32_t(const std::string&, win::UsnJournalPosition&)>
+journal_query(std::uint32_t code = 0) {
+    return [code](const std::string&, win::UsnJournalPosition& at) -> std::uint32_t {
+        if (code == 0) {
+            at.journal_id = 7;
+            at.first_usn = 100;
+            at.next_usn = 900;
+        }
+        return code;
+    };
+}
+
+/// A callable that std::function moves into place and then refuses to copy.
+struct ThrowsOnCopy {
+    ThrowsOnCopy() = default;
+    ThrowsOnCopy(const ThrowsOnCopy&) { throw std::runtime_error("no copy"); }
+    ThrowsOnCopy(ThrowsOnCopy&&) noexcept = default;
+    std::uint32_t operator()(const std::string&, win::UsnJournalPosition&) const { return 0; }
+};
+
+} // namespace
+
+TEST_CASE("journal position: the answer carries the id, first and next USN", "[bounded_os_call][agent]") {
+    const auto r = win::read_usn_journal_position_for_test(kVolume, 5000ms, journal_query());
+    CHECK(r.status == BoundedStatus::Completed);
+    CHECK(r.end == win::UsnJournalEnd::ok);
+    CHECK(r.win_error == 0);
+    CHECK(r.journal_id == 7);
+    CHECK(r.first_usn == 100);
+    CHECK(r.next_usn == 900);
+}
+
+TEST_CASE("journal position: each journal code names its own end", "[bounded_os_call][agent]") {
+    using End = win::UsnJournalEnd;
+    const std::vector<std::pair<std::uint32_t, End>> cases{
+        {1181, End::entry_deleted}, {1178, End::delete_in_progress}, {1179, End::not_active},
+        {5, End::access_denied},    {1, End::failed},                {87, End::failed}};
+    for (const auto& [code, end] : cases) {
+        INFO("code " << code);
+        const auto r = win::read_usn_journal_position_for_test(kVolume, 5000ms, journal_query(code));
+        CHECK(r.status == BoundedStatus::Completed);
+        CHECK(r.end == end);
+        CHECK(r.win_error == code);
+    }
+}
+
+TEST_CASE("journal position: a parked read holds its own volume's slot and no other's",
+          "[bounded_os_call][agent]") {
+    std::promise<void> gate;
+    auto entered = std::make_shared<std::promise<void>>();
+    auto entered_f = entered->get_future();
+    const auto parked = [entered, opened = gate.get_future().share()](
+                            const std::string&, win::UsnJournalPosition&) -> std::uint32_t {
+        entered->set_value();
+        opened.wait();
+        return 0;
+    };
+    auto first = std::async(std::launch::async, [&] {
+        return win::read_usn_journal_position_for_test("Q:", 60s, parked);
+    });
+    // Declared after `first` so it opens the gate before `first` waits for its thread.
+    bool open = false;
+    const auto release = [&] {
+        if (!open) {
+            open = true;
+            gate.set_value();
+        }
+    };
+    yuzu::test::ScopeExit opener{release};
+    REQUIRE(entered_f.wait_for(5s) == std::future_status::ready);
+
+    CHECK(win::read_usn_journal_position_for_test("Q:", 0ms, journal_query()).status ==
+          BoundedStatus::Busy);
+    CHECK(win::read_usn_journal_position_for_test("R:", 5000ms, journal_query()).status ==
+          BoundedStatus::Completed);
+    release();
+    CHECK(first.get().status == BoundedStatus::Completed);
+}
+
+TEST_CASE("journal position: a setup that throws answers Rejected", "[bounded_os_call][agent]") {
+    const std::function<std::uint32_t(const std::string&, win::UsnJournalPosition&)> query{
+        ThrowsOnCopy{}};
+    CHECK(win::read_usn_journal_position_for_test("S:", 5000ms, query).status ==
+          BoundedStatus::Rejected);
+}
+
+TEST_CASE("journal position: a refused volume name is win_error 87 with no call",
+          "[bounded_os_call][agent]") {
+    auto calls = std::make_shared<std::atomic<int>>(0);
+    const auto r = win::read_usn_journal_position_for_test(
+        "C:\\", 5000ms, [calls](const std::string&, win::UsnJournalPosition&) -> std::uint32_t {
+            ++*calls;
+            return 0;
+        });
+    CHECK(r.status == BoundedStatus::Completed);
+    CHECK(r.end == win::UsnJournalEnd::failed);
+    CHECK(r.win_error == 87);
+    CHECK(win::read_usn_journal_position("C", 5000ms).win_error == 87);
+    CHECK(calls->load() == 0);
+}
+
 // ---- this OS's answer ----------------------------------------------------------------------
 
 #ifndef _WIN32
@@ -631,6 +740,11 @@ TEST_CASE("non-Windows: each function completes with win_error 120", "[bounded_o
         CHECK(entry.win_error == 120);
         CHECK(entry.paths.empty());
     }
+
+    const auto at = win::read_usn_journal_position(kVolume, win::kUsnJournalDeadline);
+    REQUIRE(at.status == BoundedStatus::Completed);
+    CHECK(at.win_error == 120);
+    CHECK(at.end == win::UsnJournalEnd::failed);
 }
 
 #else
