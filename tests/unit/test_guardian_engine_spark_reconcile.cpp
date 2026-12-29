@@ -14186,8 +14186,11 @@ struct CongestedFollowerRig10874 {
     std::string key;         // the key shared by r1 and r2
     int hung_workers = 0;    // backend calls a test is deliberately holding
 
+    // A long claim deadline by default: a case that parks an arm must not depend on the
+    // production 5 s. congest() expires claims on a synthetic deadline far past it.
     explicit CongestedFollowerRig10874(
-        std::optional<std::chrono::milliseconds> backend_op_deadline = std::nullopt)
+        std::optional<std::chrono::milliseconds> backend_op_deadline =
+            std::chrono::milliseconds{60'000})
         : f(0, backend_op_deadline) {}
 
     /// Freezes the ack clock (the retry time floor reads it) until a step moves it.
@@ -14566,27 +14569,41 @@ TEST_CASE("#10874 dormant (prefer_spark=true): stop() with a retried arm parked 
 
 TEST_CASE("#10874 dormant (prefer_spark=true): ticks racing pushes",
           "[spark][guardian][reconcile][claim][10874]") {
+    using namespace std::chrono_literals;
+    constexpr auto kHeld = CongestedFollowerRig10874::kHeld;
     CongestedFollowerRig10874 r;
     r.use_fake_clock();
-    r.congest(CongestedFollowerRig10874::kHeld);
-    r.refuse_head();
+    r.congest(kHeld);
+    // A clock the ticker can move while the engine reads it: an offset in seconds.
+    const auto base = *r.ack_now;
+    auto offset = std::make_shared<std::atomic<std::int64_t>>(0);
+    r.f.engine->set_ack_clock_for_test(
+        [base, offset] { return base + std::chrono::seconds{offset->load()}; });
     std::atomic<bool> done{false};
     std::thread ticker([&] {
-        // The ack clock is not moved here (it is read under the engine lock), so the pushes
-        // and ticks race over a retry that is already due.
-        while (!done.load())
+        // Each tick is past the retry time floor, so retries run while the pushes do. The
+        // head stays wedged, so each attempt is refused and the rule stays eligible.
+        while (!done.load()) {
+            offset->fetch_add(11);
             r.f.engine->journal_maintenance_tick();
+        }
     });
     yuzu::test::ScopeExit join_ticker{[&] {
         done.store(true);
         if (ticker.joinable())
             ticker.join();
     }};
+    // Deltas that omit both rules, so their failures and retry state are carried.
     for (int i = 0; i < 25; ++i)
-        r.push(CongestedFollowerRig10874::kHeld + 1 + static_cast<std::uint64_t>(i),
-               /*with_pair=*/true);
+        r.push(kHeld + 1 + static_cast<std::uint64_t>(i), /*with_pair=*/false,
+               /*full_sync=*/false);
+    CHECK(yuzu::test::spin_until([&] { return r.f.engine->arm_retries() > 0; }, 10s));
     done.store(true);
     ticker.join();
+    *r.ack_now = base + std::chrono::seconds{offset->load()};
+    r.use_fake_clock();
+    r.refuse_head();
+    r.push(kHeld + 26, /*with_pair=*/true);
     r.step(3);
     CHECK(r.f.mechanism->is_watching(r.key));
     CHECK(r.f.engine->spark_armed_rule_count() == 3);
