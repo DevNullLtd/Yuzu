@@ -22,8 +22,10 @@ metadata:
     libblkid. On macOS, reads the APFS volumes with diskutil, with the
     FileVault verdict from fdesetup. The first line of the answer is a
     status row (status|state|<supported, constrained or unsupported>|<reason>)
-    that says whether the read completed. Essential for compliance
-    verification that endpoint storage is encrypted at rest.
+    that says whether the read completed. A policy check reads the whole
+    answer as result.output (no result.state field is bound; see the
+    bitlocker plugin README). Essential for compliance verification that
+    endpoint storage is encrypted at rest.
   tags: [security, encryption, bitlocker, luks, filevault, compliance]
 
 spec:
