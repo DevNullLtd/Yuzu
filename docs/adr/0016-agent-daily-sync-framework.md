@@ -2395,11 +2395,12 @@ decimal unix seconds as text, and `last_boot` is floored to a whole minute befor
 `mdm_enrolled` is `true`, `false` or blank. `vm_flag` is `yes`, `no` or blank. `hypervisor` is taken
 from a `guest` or `host_with_hypervisor` row only, because on other rows that cell is the hardware
 maker. `encryption_summary` is `full`, `partial` or `none`: FileVault on or off gives `full` or
-`none`, Windows volumes give `full` when every volume reads `Protection On`, `none` when every volume
-reads `Protection Off` and `partial` otherwise, and a listing with no encrypted volume gives `none`.
-An answer that does not say leaves it blank and the `encryption` section reads
-`constrained|agent:encryption_unknown`; a listing of encrypted containers only (Linux) leaves it
-blank and the section reads `unavailable|agent:encryption_summary_not_derivable`.
+`none`, and Windows volumes give `full` when every volume reads `Protection On`, `none` when every
+volume reads `Protection Off` and `partial` otherwise. An answer that does not say (a FileVault
+conversion in progress included) leaves it blank and the `encryption` section reads
+`constrained|agent:encryption_unknown`. A Linux listing names encrypted containers only, an empty one
+included, so it leaves it blank and the section reads
+`unavailable|agent:encryption_summary_not_derivable`.
 
 **Fleet switches.** `mgmt_posture`, `virtualization` and `bitlocker`, on by default, gate their
 reads: a switched-off plugin is not dispatched and its section reads `disabled|switched_off`. The
