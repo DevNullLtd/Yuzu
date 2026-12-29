@@ -175,8 +175,7 @@ GET = "OutboundRequestStore::get(std::string_view id,"
 LIST = "OutboundRequestStore::list(const RequestReadScope& scope, const ListFilter& filter,"
 HEAD = "OutboundRequestStore::head_of(std::string_view id, const RequestReadScope& scope) const {"
 RESOLVE = "resolve_request_read_scope(AuthRoutes* auth, const httplib::Request& req,"
-READ_SCOPE_OF = ("std::optional<outbound::RequestReadScope> read_scope_of(const ToolCallContext& ctx,\n"
-                 "                                                        const auth::Session& session) {")
+READ_SCOPE_OF = "std::optional<outbound::RequestReadScope> read_scope_of(const ToolCallContext& ctx) {"
 ATTEMPTS = "OutboundRequestStore::attempts_for(std::string_view id, const RequestReadScope& scope) const {"
 SERVICE_PREVIEW = "ResolutionService::Result<ReplayPreview> ResolutionService::preview(const Actor& actor,"
 SERVICE_BUILD = "std::expected<Built, ResolutionFailure> build(const ResolutionBackend& backend,"
@@ -188,6 +187,13 @@ PREVIEW_SCOPE_BLOCK = (
     "                           refusal.remediation, refusal.retry_after_seconds);\n"
     "                return;\n"
     "            }\n")
+MCP_PREVIEW_SCOPE_BLOCK = (
+    "    const auto scope = deps->outbound_request_ports.read_scope(ctx.req, session->username);\n"
+    "    if (!scope) {\n"
+    "        refuse_resolution(ctx, outbound::ResolutionFailure{outbound::ResolutionError::Unavailable,\n"
+    "                                                           std::nullopt, std::nullopt});\n"
+    "        return;\n"
+    "    }\n")
 PROBE_SWITCH = (
     '    switch (auth->probe_permission_for_read_tier(req, "OutboundRequestAll", "Read")) {\n'
     "    case AuthRoutes::TierProbe::kAllowed:\n"
@@ -469,18 +475,15 @@ MUTANTS = [
             "split->id, *scope)", "split->id, outbound::RequestReadScope::all())"))]),
     ("52-mcp-preview-skips-the-resolver", ("mcp",), [
         ("mcp_tools_outbound.cpp", replace_once(
-            "    const auto scope = read_scope_of(ctx, *session);\n    if (!scope)\n        return;\n"
-            "    const auto preview =",
+            MCP_PREVIEW_SCOPE_BLOCK,
             "    const std::optional<outbound::RequestReadScope> scope =\n"
-            "        outbound::RequestReadScope::own(session->username);\n"
-            "    const auto preview ="))]),
+            "        outbound::RequestReadScope::own(session->username);\n"))]),
     ("53-mcp-preview-reads-all-when-the-scope-is-undecided", ("mcp",), [
         ("mcp_tools_outbound.cpp", replace_once(
-            "    const auto scope = read_scope_of(ctx, *session);\n    if (!scope)\n        return;\n"
-            "    const auto preview =",
-            "    auto scope = read_scope_of(ctx, *session);\n    if (!scope)\n"
-            "        scope = outbound::RequestReadScope::all();\n"
-            "    const auto preview ="))]),
+            MCP_PREVIEW_SCOPE_BLOCK,
+            "    auto scope = deps->outbound_request_ports.read_scope(ctx.req, session->username);\n"
+            "    if (!scope)\n"
+            "        scope = outbound::RequestReadScope::all();\n"))]),
     # --- the preview reads the head of the request with the caller's scope, before anything else:
     # a check state or a fault of another submitter's request is never told
     ("55-service-preview-head-reads-all", ("resolution",), [

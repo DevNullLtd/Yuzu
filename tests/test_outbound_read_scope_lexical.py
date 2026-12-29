@@ -25,7 +25,7 @@ tests/unit/server/mutants/outbound_read_scope_mutants.py.
      `($N::text IS NULL OR [r.]submitter = $N)` with one N, and the statement of `list` holds it
      before `ORDER BY`, so it narrows the rows before the order and the limit. The statement of
      `attempts_for` holds `($N::text IS NULL OR EXISTS (SELECT 1 FROM <request table> r WHERE
-     r.id = attempt.request_id AND r.submitter = $N))` with one N. Each of the four binds
+     r.id = $1::uuid AND r.submitter = $N))` with one N. Each of the four binds
      `scope.submitter()`.
   4. One resolver, one wiring. server.cpp calls `resolve_request_read_scope` once, in the closure
      `outbound_read_scope_fn`; that closure is the value of `read_scope_fn` in the deps of the
@@ -36,7 +36,8 @@ tests/unit/server/mutants/outbound_read_scope_mutants.py.
      writes no audit row, and through no other probe.
   5. Order of the REST reads: in the request routes, the read gate runs `auth_fn`, `perm_fn`, the
      readiness check and then `read_scope_fn`, and each of the two reads takes the gate's scope
-     before its store closure. In the MCP tools, `read_scope_of` calls `read_scope` and each of
+     before its store closure. In the MCP tools, `read_scope_of` looks the session up and calls
+     `read_scope`, and each of
      `list_outbound_requests` and `get_outbound_request` calls `read_scope_of` before `ports.list`
      or `ports.get`.
   6. The three reads that cover every submitter's requests name `OutboundRequestAll`: the panel
@@ -52,8 +53,9 @@ tests/unit/server/mutants/outbound_read_scope_mutants.py.
   9. The preview reads under the caller's scope, end to end. The REST preview route decides the
      scope with `read_scope_fn` before it calls `preview_fn` and passes it (`*scope`); both
      `preview` closures of server.cpp (REST and MCP) pass their `scope` parameter to the service;
-     the MCP preview handler calls `read_scope_of` before `outbound_preview_fn` and passes
-     `*scope`; `ResolutionService::preview`, the internal `build` and
+     the MCP preview handler calls the ports' `read_scope` for the session it checked, answers an
+     undecided scope as `ResolutionError::Unavailable` (the REST twin's answer), all before
+     `outbound_preview_fn`, and passes `*scope`; `ResolutionService::preview`, the internal `build` and
      `StoreResolutionBackend::record_with_variables_of` and `StoreResolutionBackend::head_of` never
      call `RequestReadScope::all(`, and pass the scope they were given on. The preview reads the
      head of the request with that scope (`head_of(id, scope)`) before any other read of the
@@ -108,7 +110,7 @@ PREDICATE_RE = re.compile(r"\(\$(\d+)::text IS NULL OR (?:r\.)?submitter = \$(\d
 # The attempts of a request are narrowed through the request they belong to.
 ATTEMPTS_PREDICATE_RE = re.compile(
     r"\(\$(\d+)::text IS NULL OR EXISTS \(SELECT 1 FROM [\w.]+ r WHERE "
-    r"r\.id = attempt\.request_id AND r\.submitter = \$(\d+)\)\)")
+    r"r\.id = \$1::uuid AND r\.submitter = \$(\d+)\)\)")
 # function -> (the scope goes before ORDER BY and LIMIT, the predicate)
 SCOPED_STORE_FNS = {
     "OutboundRequestStore::get": (False, PREDICATE_RE),
@@ -594,11 +596,15 @@ def check9(files):
     if span is None:
         probs.append(f"{MCP_CPP}: handle_preview_outbound_request is not defined")
     else:
-        scope_at = call_index(mtoks, *span, "read_scope_of")
+        scope_at = call_index(mtoks, *span, "read_scope")
         use_at = call_index(mtoks, *span, "outbound_preview_fn")
+        refuse_at = first_index(mtoks, *span, "Unavailable")
         if scope_at is None or use_at is None or scope_at > use_at:
-            probs.append(f"{MCP_CPP}: the preview handler does not call read_scope_of before "
+            probs.append(f"{MCP_CPP}: the preview handler does not call read_scope before "
                          "outbound_preview_fn")
+        elif refuse_at is None or not scope_at < refuse_at < use_at:
+            probs.append(f"{MCP_CPP}: the preview handler does not answer an undecided scope as "
+                         "Unavailable before outbound_preview_fn")
         elif last_arg(mtoks, use_at + 1) != ["*", "scope"]:
             probs.append(f"{MCP_CPP}: the preview handler does not pass the resolver's scope "
                          "(*scope) to outbound_preview_fn")
@@ -989,10 +995,16 @@ class SelfTest(unittest.TestCase):
 
     def test_an_mcp_preview_that_skips_the_resolver_is_flagged(self):
         got = self.mutate(MCP_CPP, lambda t: replace_once(
-            t, "const auto scope = read_scope_of(ctx, *session);",
+            t, "const auto scope = deps->outbound_request_ports.read_scope(ctx.req, session->username);",
             "const std::optional<outbound::RequestReadScope> scope = std::nullopt;"))
-        self.flagged(got, "the preview handler does not call read_scope_of before "
+        self.flagged(got, "the preview handler does not call read_scope before "
                           "outbound_preview_fn")
+
+    def test_an_mcp_preview_that_does_not_answer_an_undecided_scope_is_flagged(self):
+        got = self.mutate(MCP_CPP, lambda t: replace_once(
+            t, "outbound::ResolutionError::Unavailable,", "outbound::ResolutionError::NotFound,"))
+        self.flagged(got, "the preview handler does not answer an undecided scope as Unavailable "
+                          "before outbound_preview_fn")
 
     def test_a_rest_preview_that_passes_its_own_scope_is_flagged(self):
         got = self.mutate(RESOLUTION_ROUTES_CPP, lambda t: replace_once(

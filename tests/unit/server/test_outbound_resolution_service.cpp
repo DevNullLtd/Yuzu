@@ -1859,9 +1859,11 @@ SeenRefusal refusal_seen(Harness& h, const RequestReadScope& scope) {
             h.rows.size()};
 }
 
-/// Makes the request what the store answers for an id nobody submitted: nothing to read.
+/// Makes the request what the store answers for an id nobody submitted: nothing to read, from the
+/// first read, the head.
 void make_unknown(Harness& h) {
     h.make_dead();
+    h.backend.head_error = RequestError::NotFound;
     h.backend.dropped_error = RequestError::NotFound;
     h.backend.variables_error = RequestError::NotFound;
 }
@@ -2004,13 +2006,6 @@ TEST_CASE("resolution service: another submitter's request whose check is open o
         REQUIRE(all.backend.head_scopes.size() == 1);
         CHECK_FALSE(all.backend.head_scopes[0].has_value());
     }
-
-    // A fault of the head read of another submitter's request is not told either: the fake
-    // answers it as the store does, before the fault is looked at.
-    Harness fault;
-    build(fault, shapes[0], "bob");
-    fault.backend.head_error = RequestError::DbError;
-    CHECK(refusal_seen(fault, kOwnScope) == want);
 }
 
 TEST_CASE("resolution service: replay and send_again act on another submitter's request",

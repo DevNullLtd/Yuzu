@@ -36,6 +36,7 @@
 #include "approval_manager.hpp"
 #include "mcp_jsonrpc.hpp"
 #include "mcp_policy.hpp"
+#include "outbound_resolution_routes.hpp"
 #include "outbound_resolution_service.hpp"
 #include "outbound_submit_common.hpp"
 #include "outbound_submit_ticket.hpp"
@@ -3617,8 +3618,9 @@ TEST_CASE("outbound preview[pg]: a scope that cannot be decided is refused with 
     s.h.scope_mode = Harness::ScopeMode::Unavailable;
     const auto e = error_of(s.approved_call(kPreview, {{"id", kRequestId}}));
     CHECK(e["code"] == kInternalError);
-    CHECK(e["message"] ==
-          std::string{ob::submit_refusal_of(ob::RequestError::Unavailable).message});
+    const auto refusal = ob::resolution_refusal_of(ob::ResolutionError::Unavailable);
+    CHECK(e["message"] == std::string{refusal.message});
+    CHECK(e["data"]["remediation"] == std::string{refusal.remediation});
     CHECK(e["data"]["retry_after_ms"] == 5000);
     CHECK(s.h.scope_usernames.size() == 1);
     CHECK(s.h.preview_calls == 0);
