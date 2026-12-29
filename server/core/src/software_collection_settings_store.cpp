@@ -24,7 +24,8 @@ using Error = SoftwareCollectionSettingsStore::Error;
 constexpr const char* kStoreName = "software_collection_settings_store";
 
 constexpr const char* kCols = "group_id, interval_s, window_start_min, window_end_min, timezone, "
-                              "plugins_json, priority, version, updated_at, updated_by";
+                              "plugins_json, priority, version, updated_at, updated_by, "
+                              "watched_services_json";
 
 const std::vector<pg::PgMigration>& migrations() {
     // Unqualified DDL: the runner sets `search_path` to the store schema for the migration
@@ -51,6 +52,8 @@ const std::vector<pg::PgMigration>& migrations() {
          "  actor       TEXT NOT NULL DEFAULT '',"
          "  at          BIGINT NOT NULL);"
          "CREATE INDEX settings_history_group_idx ON settings_history (group_id, id DESC);"},
+        // The history rows carry the list inside before_json/after_json.
+        {2, "ALTER TABLE settings ADD COLUMN watched_services_json TEXT NOT NULL DEFAULT '[]';"},
     };
     return kMigrations;
 }
@@ -91,6 +94,7 @@ std::string settings_text(const cs::CollectionSettings& s) {
     j["timezone"] = s.timezone;
     j["plugins"] = s.plugins;
     j["priority"] = s.priority;
+    j["watched_services"] = s.watched_services;
     return j.dump();
 }
 
@@ -137,6 +141,15 @@ std::optional<cs::StoredDocument> parse_row(const pg::PgResult& res, int row) {
         return std::nullopt;
     d.updated_at = cell_i64(res, row, 8);
     d.updated_by = PQgetvalue(res.get(), row, 9);
+    const auto watched = nlohmann::json::parse(PQgetvalue(res.get(), row, 10), nullptr,
+                                               /*allow_exceptions=*/false);
+    if (watched.is_discarded() || !watched.is_array())
+        return std::nullopt;
+    for (const auto& name : watched) {
+        if (!name.is_string())
+            return std::nullopt;
+        d.settings.watched_services.push_back(name.get<std::string>());
+    }
     if (!cs::validate(d.settings, d.group_id == cs::kRootGroupId))
         return std::nullopt;
     return d;
@@ -257,6 +270,7 @@ SoftwareCollectionSettingsStore::put(const std::string& group_id,
         std::to_string(settings.priority),
         *version,
         std::string(actor),
+        nlohmann::json(settings.watched_services).dump(),
     };
 
     auto lease = pool_.try_acquire_for(timeout_);
@@ -315,8 +329,9 @@ SoftwareCollectionSettingsStore::put(const std::string& group_id,
             const std::string sql =
                 "INSERT INTO software_collection_settings_store.settings (group_id, interval_s, "
                 "window_start_min, window_end_min, timezone, plugins_json, priority, version, "
-                "updated_at, updated_by) VALUES ($1, $2::int, $3::int, $4::int, $5, $6, $7::int, "
-                "$8, EXTRACT(EPOCH FROM now())::bigint, $9) ON CONFLICT (group_id) DO NOTHING "
+                "updated_at, updated_by, watched_services_json) VALUES ($1, $2::int, $3::int, "
+                "$4::int, $5, $6, $7::int, $8, EXTRACT(EPOCH FROM now())::bigint, $9, $10) "
+                "ON CONFLICT (group_id) DO NOTHING "
                 "RETURNING " +
                 cols;
             written = pg::exec_params(c, sql.c_str(), write_params);
@@ -373,8 +388,8 @@ SoftwareCollectionSettingsStore::put(const std::string& group_id,
                 "UPDATE software_collection_settings_store.settings SET interval_s = $2::int, "
                 "window_start_min = $3::int, window_end_min = $4::int, timezone = $5, "
                 "plugins_json = $6, priority = $7::int, version = $8, "
-                "updated_at = EXTRACT(EPOCH FROM now())::bigint, updated_by = $9 "
-                "WHERE group_id = $1 AND version = $10 RETURNING " +
+                "updated_at = EXTRACT(EPOCH FROM now())::bigint, updated_by = $9, "
+                "watched_services_json = $10 WHERE group_id = $1 AND version = $11 RETURNING " +
                 cols;
             written = pg::exec_params(c, sql.c_str(), params);
             if (written.status() != PGRES_TUPLES_OK)

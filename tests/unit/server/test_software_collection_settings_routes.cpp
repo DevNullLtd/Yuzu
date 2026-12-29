@@ -497,6 +497,21 @@ TEST_CASE("collection settings PUT: audit ordering, success body, conflict body"
     }
 }
 
+TEST_CASE("collection settings PUT: the watch list is stored sorted and read back",
+          "[pg][routes][collection_settings]") {
+    RoutesRig rig;
+    const auto boss = rig.global_admin();
+    const auto path = rig.doc_path(rig.group_p);
+    auto body = json::parse(put_body());
+    body["watched_services"] = json::array({"sshd", "Spooler"});
+    auto created = rig.call("PUT", path, boss, body.dump());
+    REQUIRE(created->status == 200);
+    const json want = json::array({"Spooler", "sshd"});
+    CHECK(rig.parse(*created)["data"]["watched_services"] == want);
+    CHECK(rig.parse(*rig.call("GET", path, boss))["data"]["watched_services"] == want);
+    CHECK(rig.audit[1].detail.find("watch.service=sshd;") != std::string::npos);
+}
+
 TEST_CASE("collection settings PUT: a COMMIT that does not confirm is a 503 outcome unknown",
           "[pg][routes][collection_settings]") {
     RoutesRig rig;
@@ -1085,13 +1100,25 @@ TEST_CASE("collection settings PUT: every body shape check answers 400",
     for (int i = 0; i < 200; ++i)
         deep += "]";
     for (const std::string& body :
-         {no_interval.dump(), with("interval_s", "86400"), with("interval_s", 1.5),
-          with("interval_s", json(std::uint64_t{1} << 40)), with("window", json::array({60, 300})),
+         {no_interval.dump(),
+          with("interval_s", "86400"),
+          with("interval_s", 1.5),
+          with("interval_s", json(std::uint64_t{1} << 40)),
+          with("window", json::array({60, 300})),
           with("window", json{{"start_min", 60}}),
           with("window", json{{"start_min", "60"}, {"end_min", 300}}),
-          with("window", json{{"start_min", 60}, {"end_min", 300}, {"x", 1}}), with("timezone", 1),
-          no_plugins.dump(), with("plugins", json::array()), plugin_not_bool.dump(),
-          with("priority", "5"), with("priority", 1.5), with("expected_version", 7),
+          with("window", json{{"start_min", 60}, {"end_min", 300}, {"x", 1}}),
+          with("timezone", 1),
+          no_plugins.dump(),
+          with("plugins", json::array()),
+          plugin_not_bool.dump(),
+          with("priority", "5"),
+          with("priority", 1.5),
+          with("expected_version", 7),
+          with("watched_services", "sshd"),
+          with("watched_services", json::array({1})),
+          with("watched_services", json::array({"sshd", "sshd"})),
+          with("watched_services", json::array({"a|b"})),
           std::string(R"({"interval_s":86400,"plugins":)") + deep + "}"}) {
         INFO(body.substr(0, 120));
         CHECK(rig.call("PUT", path, boss, body)->status == 400);
