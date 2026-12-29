@@ -356,11 +356,12 @@ private:
             db->request_stop(); // the store's statements and lock waits end before the join
         // The worker's destructor signals its thread and joins it. A nap ends on the stop request and a step
         // between its batches. A listing, stamp, hash or mount table read is a bounded agent-core call that the
-        // cancel flag ends within the give-up grace, stalled in the kernel or not; the Windows volume list and
-        // the load reading return at their own deadlines, and the free-space probe is a bounded call too. A
-        // store statement or lock wait ends on request_stop; a system call that itself blocks inside SQLite or
-        // the file system holds the worker and this join until it returns, or until the agent's shutdown deadline
-        // ends the process (ADR-3019 D6). The store closes after.
+        // cancel flag ends within the give-up grace, stalled in the kernel or not; the Windows volume list, the
+        // load reading and the change journal and file names reads are bounded calls that end at their own
+        // deadlines, and the free-space probe is a bounded call too. A store statement or lock wait ends on
+        // request_stop; a system call that itself blocks inside SQLite or the file system holds the worker and this
+        // join until it returns, or until the agent's shutdown deadline ends the process (ADR-3019 D6). The store
+        // closes after.
         worker.reset();
         db.reset();
     }
