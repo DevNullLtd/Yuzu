@@ -2380,7 +2380,10 @@ and levels the agent sends.
   are different strings. `encryption_summary` is `null` with `agent:encryption_unknown` when a
   volume's protection reads unknown or the listing is partial, and on Linux, where the listing
   names encrypted containers only (an empty listing included), with
-  `agent:encryption_summary_not_derivable`. A failed read
+  `agent:encryption_summary_not_derivable`. The Windows value is the protection status, so an
+  encrypted volume with protection suspended counts as off, and a Windows host that lists no
+  encryptable volume reads `null` with `agent:encryption_unknown`, not `none`. A Mac reads `null`
+  with the same reason while a FileVault conversion is in progress. A failed read
   replaces the stored value with `null`; a read that does not complete keeps the stored record.
   `vm_role` is derived by the server when the record is served: `physical`, `vm`, `cloud_pc` (a
   virtual machine whose model contains `Cloud PC` or `Windows 365`) or `unknown` (no `vm_flag`).
