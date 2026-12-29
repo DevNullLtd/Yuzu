@@ -94,7 +94,7 @@ CEL expressions are used in PolicyFragment compliance checks to evaluate instruc
 
 ### 1.1 OS Information (`os_info`)
 
-Query operating system name, version, build, architecture, uptime, display version, time zone, last boot and install date. The simplest plugin — no parameters, read-only, all platforms.
+Query operating system name, version, build, architecture, uptime, display version, time zone, last boot, install date and declared support-end date. The simplest plugin — no parameters, read-only, all platforms (`support_end` answers a date on Linux only).
 
 #### Actions
 
@@ -109,6 +109,7 @@ Query operating system name, version, build, architecture, uptime, display versi
 | `timezone` | `device.os_info.timezone` | The operating system's own time zone name (e.g., "Europe/London", "GMT Standard Time") |
 | `last_boot` | `device.os_info.last_boot` | Last boot as unix seconds |
 | `install_date` | `device.os_info.install_date` | Install date as unix seconds (the Linux and macOS values are not installer records) |
+| `support_end` | `device.os_info.support_end` | End-of-support date the OS itself declares, with the OS id and version id (Linux; most distributions declare none) |
 
 #### YAML Definition
 
@@ -940,6 +941,7 @@ Every plugin and action at a glance. Use Part 1 walkthroughs for detailed exampl
 | `device.os_info.timezone` | timezone | Q | WLM | *(none)* | timezone:string |
 | `device.os_info.last_boot` | last_boot | Q | WLM | *(none)* | last_boot_epoch:int64 |
 | `device.os_info.install_date` | install_date | Q | WLM | *(none)* | install_date_epoch:int64 |
+| `device.os_info.support_end` | support_end | Q | L | *(none)* | os_id:string, os_version_id:string, support_end:string |
 | `device.hardware.manufacturer` | manufacturer | Q | WLM | *(none)* | manufacturer:string |
 | `device.hardware.model` | model | Q | WLM | *(none)* | model:string |
 | `device.hardware.model_name` | model_name | Q | WLM | *(none)* | name:string, source:string |
