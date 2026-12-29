@@ -2276,12 +2276,12 @@ The server turns every distinct installed-software title into a stable identity 
 
 ### Product governance status
 
-Each catalogue product carries two labels an operator sets through the [REST API](rest-api.md#catalogue-product-governance-status):
+Each catalogue product carries two labels an operator sets through the [REST API](rest-api.md#catalogue-product-governance-status) or MCP:
 
 - **`governance_status`**: `approved`, `prohibited`, `evaluation` or `none` (the default).
 - **`managed`**: whether the product is a managed application (default `false`).
 
-No rule acts on either value: marking a product `prohibited` blocks, removes and alerts on nothing. Setting them does not change how titles resolve to products, and replacing the alias pack keeps them. There is no page and no MCP tool for them; `GET /api/v1/inventory/software/normalization/products` lists them.
+No rule acts on either value: marking a product `prohibited` blocks, removes and alerts on nothing. Setting them does not change how titles resolve to products, and replacing the alias pack keeps them. There is no page for them. `GET /api/v1/inventory/software/normalization/products` lists them, and the MCP tools `list_software_products` and `set_software_product_governance` list and set them (see [MCP tools](mcp.md)).
 
 ### Software lifecycle (server store)
 

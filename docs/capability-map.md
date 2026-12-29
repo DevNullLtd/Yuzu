@@ -1330,7 +1330,7 @@ Not implemented (the `software_licensing` sync parser explicitly skips entitleme
 
 ### 27.4 Software Tags :large_orange_diamond: `T2`
 
-Partial. Each catalogue product carries a governance status (`approved`, `prohibited`, `evaluation` or `none`) and a managed-application flag, set and listed over REST (`GET /api/v1/inventory/software/normalization/products`, `PUT .../products/{norm_key}/governance`). No rule acts on either value. **Missing:** free-form tags, use in Management Group rules, and MCP twins.
+Partial. Each catalogue product carries a governance status (`approved`, `prohibited`, `evaluation` or `none`) and a managed-application flag, set and listed over REST (`GET /api/v1/inventory/software/normalization/products`, `PUT .../products/governance-status`) and MCP (`list_software_products`, `set_software_product_governance`). No rule acts on either value. **Missing:** free-form tags and use in Management Group rules.
 
 ### 27.5 License Compliance Dashboard :x: `T2`
 
