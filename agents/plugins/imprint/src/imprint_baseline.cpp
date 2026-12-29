@@ -1364,12 +1364,25 @@ Drained list_pending(const StepCtx& ctx, const SyncedUnit& volume, const Baselin
     const bool done = rows.walked.stop == fsw::Stop::complete;
     if (done && listing.child_seen)
         note_gap(rows, fsw::walk_detail::join(root, listing.child), listing.child_cause);
-    if (done && state.pending.size() == 1)
+    // The names the batch's listings lack go with its last write, so each new path is stored before an old one goes.
+    // ponytail: at most kPurgeBatchRows names are held; a listing past that removes its own in its own write.
+    if (rows.walked.restarted)
+        state.gone.clear(); // the listing starts again, and a held name may be one of its own
+    const std::vector<AbsentName> own = absent_names(rows);
+    const bool last = done && state.pending.size() == 1;
+    const bool hold = !last && state.gone.size() + own.size() <= static_cast<std::size_t>(kPurgeBatchRows);
+    std::vector<AbsentName> gone = hold ? std::vector<AbsentName>{} : own;
+    if (last) {
         write.position = state.pending_position;
-    const Drained stored =
-        store_batch(ctx, volume.volume_id, rows, absent_names(rows), held, write, state);
+        gone.insert(gone.end(), state.gone.begin(), state.gone.end());
+    }
+    const Drained stored = store_batch(ctx, volume.volume_id, rows, gone, held, write, state);
     if (stored != Drained::idle)
         return stored;
+    if (hold)
+        state.gone.insert(state.gone.end(), own.begin(), own.end());
+    else if (last)
+        state.gone.clear();
     entries = entries || !rows.entries.empty();
     if (done) {
         state.stuck = 0;
@@ -1422,6 +1435,7 @@ Drained drain_volume(const StepCtx& ctx, const SyncedUnit& volume, const Exclusi
                               : notify_stuck(ctx, volume, **progress, kNotifyCauseStalled, state);
         }
         state.more = batch.more;
+        state.gone.clear(); // a batch is read anew: whatever was held is found again by its listings
         for (const auto& scope : batch.scopes)
             state.pending.push_back({scope, {}, {}, {}, false});
         state.pending_position = batch.next_position;
@@ -1448,10 +1462,10 @@ Drained drain_volume(const StepCtx& ctx, const SyncedUnit& volume, const Exclusi
         if (listed != Drained::busy)
             return listed;
     }
-    if (state.stored != state.pending_position) { // the last directory was passed over, not listed
+    if (state.stored != state.pending_position || !state.gone.empty()) { // the last directory was passed over
         NotifyWrite write;
         write.position = state.pending_position;
-        const Drained wrote = store_batch(ctx, volume.volume_id, WalkedRows{}, {}, **progress, write, state);
+        const Drained wrote = store_batch(ctx, volume.volume_id, WalkedRows{}, state.gone, **progress, write, state);
         if (wrote != Drained::idle)
             return wrote;
     }

@@ -213,8 +213,18 @@ template <typename Excluded>
         const NotifyScope scope = notify_scope_of(r, p->dir);
         dirs[scope.dir] |= scope.subtree;
     }
-    for (const auto& [dir, subtree] : dirs)
-        out.scopes.push_back({dir, subtree});
+    for (const auto& [dir, subtree] : dirs) {
+        // A directory under one listed with its subtree is listed by that one: never twice in a batch.
+        bool under = false;
+        for (std::string_view up = dir; !under && !up.empty();) {
+            const std::size_t cut = up.rfind('/');
+            up = up.substr(0, cut == std::string_view::npos ? 0 : cut);
+            const auto above = dirs.find(std::string{up});
+            under = above != dirs.end() && above->second;
+        }
+        if (!under)
+            out.scopes.push_back({dir, subtree});
+    }
     return out;
 }
 

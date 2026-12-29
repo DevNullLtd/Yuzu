@@ -222,6 +222,14 @@ TEST_CASE("notify: a directory listed both ways is listed once, as a subtree", "
     CHECK(d.scopes == std::vector<NotifyScope>{{"new", true}, {"x", false}});
 }
 
+TEST_CASE("notify: nothing under a directory listed with its subtree is listed again", "[imprint][notify]") {
+    const std::vector<ntfs::UsnJournalRecord> batch{
+        at(100, record(5, 2, u"new", ntfs::kUsnReasonFileCreate, kDir)), at(200, record(11, 6, u"h", 2)),
+        at(300, record(12, 7, u"i", 2))};
+    const auto d = dispose_notify(batch, 900, parents({{2, ""}, {6, "new/a/b"}, {7, "newer"}}), kKeep);
+    CHECK(d.scopes == std::vector<NotifyScope>{{"new", true}, {"newer", false}});
+}
+
 
 // ---- the reads -----------------------------------------------------------------------------------
 

@@ -4388,6 +4388,42 @@ std::string counted(Rig& r, std::string_view reason, std::string_view path) {
 
 } // namespace
 
+TEST_CASE("imprint baseline: a move to a directory listed later keeps the file's row and digest",
+          "[imprint][baseline][notify]") {
+    Rig r;
+    r.listing_ids["/r"] = 77;
+    r.add_file("/r/a/k", 12);
+    r.add_file("/r/z/f", 11);
+    Journal journal{r};
+    walked_from(r);
+    for (int i = 0; i < 20 && r.step() == TickOutcome::more; ++i) {
+    }
+    REQUIRE(r.db->pending_batch(-1, 0, 100)->empty());
+    const std::string row = r.text("SELECT file_row FROM paths WHERE name = 'f'");
+    const fsd::FileStamp stamp = r.stamps.at("/r/z/f");
+    r.remove("/r/z/f");
+    r.tree.add_file("/r/a/f", "");
+    r.stamps["/r/a/f"] = stamp;
+    journal.queue({{"a", false}, {"z", false}}, "p1"); // z is listed first: the file is gone before it is found
+
+    const bool stopped = GENERATE(false, true);
+    if (stopped) { // the slice ends after the first listing, and the process starts again
+        r.tree.list_step = std::chrono::seconds{10};
+        (void)r.step();
+        CHECK(position_of(r, r.unit.volume_key) == "p0");
+        CHECK(*r.db->entry_count() == 2); // the removal is held
+        r.tree.list_step = {};
+        r.step_state = StepState{};
+        journal.queue({{"a", false}, {"z", false}}, "p1");
+    }
+    (void)r.step();
+    CHECK(journal.asked.back() == "p0");
+    CHECK(position_of(r, r.unit.volume_key) == "p1");
+    CHECK(r.text("SELECT file_row FROM paths WHERE name = 'f'") == row);
+    CHECK(r.text("SELECT group_concat(name) FROM (SELECT name FROM paths ORDER BY name)") == "f,k");
+    CHECK(r.db->pending_batch(-1, 0, 100)->empty()); // the digest is kept: nothing waits for a hash
+}
+
 TEST_CASE("imprint baseline: a directory listed by the walk and again for a change is counted once",
           "[imprint][baseline][notify]") {
     Rig r;
