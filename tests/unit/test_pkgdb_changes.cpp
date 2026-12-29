@@ -13,7 +13,8 @@
  *     packages, and a clock that lapses after the dpkg and rpm detection is pkgdb:timeout with none.
  *   - dpkg bracket: a status file rewritten, a journal record written, or a status.d directory created
  *     between the status read and the last list file refuses the read with its token and no packages
- *     (the test acts on the first clock poll after the host read, so nothing waits or races).
+ *     (the test acts on the first clock poll after the host read, so nothing waits or races), and so
+ *     does a status file written while the rpm database is read on a host with no dpkg package.
  *
  * Fixtures: the rpm databases are the real captures of tests/unit/fixtures/software-estate/pkgdb, copied
  * into a yuzu_test_ scratch root first. No test spawns a process, sleeps or touches the network.
@@ -398,6 +399,34 @@ TEST_CASE("package changes, dpkg: a journal record written after the host read i
         root, [&root] { root.put_text("var/lib/dpkg/updates/0001", ""); });
     CHECK(got.failure == "dpkg_updates:locked");
     CHECK(got.packages.empty());
+}
+
+TEST_CASE("package changes: a dpkg install committing while rpm is read is refused, with no dpkg "
+          "package installed before it",
+          "[pkgdb][changes]") {
+    const Root root;
+    root.put_text("var/lib/dpkg/status", "");
+    install(root, kRpm[0]);
+    // The last clock poll of the host read is inside the rpm read, after the status read.
+    std::size_t host_polls = 0;
+    const auto counted = pkgdb::read_host_packages(root.str(), pkgdb::Limits{}, [&host_polls] {
+        ++host_polls;
+        return false;
+    });
+    REQUIRE(counted.failure.empty());
+    REQUIRE(counted.ecosystem == Eco::rpm);
+    std::size_t seen = 0;
+    const auto got =
+        pkgdb::read_package_changes(root.str(), pkgdb::Limits{}, [&seen, host_polls, &root] {
+            if (++seen == host_polls)
+                root.put_text(
+                    "var/lib/dpkg/status",
+                    "Package: late\nStatus: install ok installed\nArchitecture: all\nVersion: 1\n\n");
+            return false;
+        });
+    CHECK(got.failure == "dpkg_status:changed_during_read");
+    CHECK(got.packages.empty());
+    CHECK_FALSE(got.database_found);
 }
 
 TEST_CASE("package changes, dpkg: a status.d directory created after the host read is refused",

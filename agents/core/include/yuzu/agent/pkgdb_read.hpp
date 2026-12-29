@@ -1388,9 +1388,9 @@ inline constexpr std::size_t kChangesPollEvery = 256;
 /// host that holds packages in both lists both; a failure of either passes through verbatim and
 /// nothing is returned. `expired` is polled every kChangesPollEvery packages and a lapse is
 /// pkgdb:timeout. dpkg's version comes from the status text and its time from a separate list file,
-/// which can disagree while dpkg runs, so the dpkg read is bracketed as read_package_files is (see
-/// the file comment): the roster identity is taken before the status read and again after the last
-/// list file, and a journal record at the end is dpkg_updates:locked, a different status identity
+/// which can disagree while dpkg runs, so the whole read is bracketed (see the file comment): the
+/// roster identity is taken before the status read and again after the rpm read, on every host,
+/// and a journal record at the end is dpkg_updates:locked, a different status identity
 /// dpkg_status:changed_during_read and a different status.d identity
 /// dpkg_status_d:changed_during_read, with no packages on any of them. Not bounded by a wall clock on
 /// its own: reach it through read_package_changes_bounded.
@@ -1462,25 +1462,25 @@ inline constexpr std::size_t kChangesPollEvery = 256;
         // kept, with its empty version, and the answer says so.
         if (versionless)
             note(detail::failure_token("dpkg_status", PkgDbCause::corrupt));
-
-        // The closing half of the bracket: a journal record, or a different roster identity, means
-        // dpkg ran since the status read, so a version above may not belong to the list time beside it.
-        PkgDbBudget clock{.expired = expired};
-        if (auto journal = detail::dpkg_updates_failure(root, lim, clock); !journal.empty())
-            return failed(std::move(journal));
-        const auto after = detail::stamp_dpkg_roster(root, lim, expired);
-        if (!after)
-            return failed(after.error());
-        if (after->status != before->status)
-            return failed(detail::failure_token("dpkg_status", PkgDbCause::changed_during_read));
-        if (after->status_d_dir != before->status_d_dir || after->status_d != before->status_d)
-            return failed(detail::failure_token("dpkg_status_d", PkgDbCause::changed_during_read));
     }
 
     std::vector<RpmPackage> packages;
     const auto rpm = detail::read_rpm_packages(root, lim, expired, packages);
     if (!rpm.failure.empty())
         return failed(rpm.failure);
+    // The closing half of the bracket, after both databases and whatever dpkg listed: a journal
+    // record, or a different roster identity, means dpkg ran since the status read, so the dpkg
+    // rows (or their absence) may not stand beside the rows read after them.
+    PkgDbBudget clock{.expired = expired};
+    if (auto journal = detail::dpkg_updates_failure(root, lim, clock); !journal.empty())
+        return failed(std::move(journal));
+    const auto after = detail::stamp_dpkg_roster(root, lim, expired);
+    if (!after)
+        return failed(after.error());
+    if (after->status != before->status)
+        return failed(detail::failure_token("dpkg_status", PkgDbCause::changed_during_read));
+    if (after->status_d_dir != before->status_d_dir || after->status_d != before->status_d)
+        return failed(detail::failure_token("dpkg_status_d", PkgDbCause::changed_during_read));
     out.database_found = out.database_found || rpm.found;
     if (!rpm.has_packages)
         return out;
