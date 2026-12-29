@@ -3779,9 +3779,10 @@ void AgentHealthStore::recompute_metrics(yuzu::MetricsRegistry& metrics,
     int plugin_reject_unknown = 0;
     int plugin_reject_malformed = 0;
     int plugin_reject_over_cap = 0;
-    // #5332: agents whose daily sync of a source is skipping, one series per source. Only
-    // `protection` sets a skip reason in this build, so `installed_software` publishes 0. The tag
-    // keys are std::string because get_view below takes const std::string&.
+    // #5332: agents whose daily sync of a source is skipping, one series for each of the two
+    // sources in `kSyncSkip`. `protection` and `os_support` set a skip reason; `installed_software`
+    // sets none, so it publishes 0, and `os_support` has no series. The tag keys are std::string
+    // because get_view below takes const std::string&.
     struct SyncSkipSource {
         std::string source;
         std::string key;

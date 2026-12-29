@@ -88,8 +88,10 @@ SyncSource make_os_support_source(const YuzuPluginDescriptor* os_info,
             return std::nullopt;
         }
         auto blob = render_os_support_blob(call.result.captured);
+        // Nothing declared: there is no fact to send. The scheduler records the empty answer as a
+        // skip with no reason (so no skip tag) and retries it on the skip backoff.
         if (!blob)
-            return std::nullopt; // nothing declared: there is no fact to send
+            return std::nullopt;
         std::string hash = sha256_hex(*blob);
         return std::make_pair(std::move(*blob), std::move(hash));
     };
