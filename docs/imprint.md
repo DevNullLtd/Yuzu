@@ -187,7 +187,8 @@ overtook is refused.
 
 **Reconciliation.** A volume whose pass has ended is walked again once a day: when 24 hours have passed
 since the pass ended (`kReconcileIntervalSeconds`, a choice of this build, not ADR text), or at once when the
-clock reads behind that time. The wall clock only schedules a pass. What is current is decided by counters the
+clock reads behind that time. Lost change records (below) also start a pass, at most one a volume an hour. The wall
+clock only schedules a pass. What is current is decided by counters the
 store holds (below). A pass is the same walk as the baseline, started again at the volume's root as pass N+1.
 It takes the same slices, is fenced on the same settings, makes room under the same budget and resumes at its
 last commit after a stop. Each entry a listing returns is judged against the stored row by the evidence
@@ -206,8 +207,9 @@ below:
   fact that caused it in one transaction, so a stop between batches resumes the removal.
 
 A walk that stalls (its position would not move) ends its pass with a gap row, and the gap keeps the volume
-from reading `current`. A pass keeps its own coverage rows, stamped with its number. Counts add within a pass and are replaced across
-passes, and a pass that is begun again drops the rows it wrote. When a pass reaches its end, the walk rows
+from reading `current`. A pass keeps its own coverage rows, stamped with its number. A directory's counts add across the pages
+of one listing and are replaced when the directory is listed again from its start, by a pass or by a change batch;
+a pass that is begun again drops the rows it wrote. When a pass reaches its end, the walk rows
 and the budget's `evicted` and `unadmitted` rows of every earlier pass are retired; a row the settings or
 the plan wrote (pass 0) stands until the change that disproves it.
 
@@ -217,7 +219,8 @@ Linux capture no notifications.
 
 - **Capture.** The journal's position is read before the volume is walked, when the volume is first seen and
   again as each pass begins, and is stored in that transaction, so a change made during a walk is read after
-  it.
+  it. A capture that fails as a reconcile pass begins leaves the stored position; one that fails as a walk
+  begins again from the volume's root stores none.
 - **A record is a lead.** The directory it names is listed again through the one walker (a directory that was
   created or renamed into place with everything under it), under the same exclusions, budget, fence and pace as
   a pass, and its entries are judged by the evidence below. A record that changes only extended attributes (the
@@ -308,7 +311,8 @@ reader writes eight reasons, each as a `coverage` row that keeps an answer parti
 
 **Volume states.** A volume's state is decided from counts the store holds, never from a clock, and is settled
 in the transaction that changes one of them: the end of a pass, the mark of a directory for removal, the
-removal of the last mark, the store admitting entries again and the end of a digest pass.
+removal of the last mark, a change batch, the write that records lost change records, the store admitting entries
+again and the end of a digest pass.
 
 | State | When |
 |---|---|
@@ -319,8 +323,8 @@ removal of the last mark, the store admitting entries again and the end of a dig
 | `unsupported` | the volume can be named and cannot be indexed |
 | `detached` | the plan listed every volume of the device and this one is not among them |
 
-A volume reads `reconciling` for the length of every pass, so a device answers partial for each pass,
-once a day. `current` says the last pass ended with nothing left out. It does not say the index holds a name
+A volume reads `reconciling` for the length of every pass, so a device answers partial for each pass:
+once a day, and after lost change records. `current` says the last pass ended with nothing left out. It does not say the index holds a name
 created after the pass listed its directory; on Windows a volume with a journal position lists such a name as
 its records are read (section 4, "Change notifications"). A volume whose root answers with another identity than the one
 stored (another filesystem mounted at the same place) has its old entries marked for removal and removed in
