@@ -19,8 +19,9 @@
  * parsed), or listing other than as many rows as its `N extension(s)` line announces. Such a read is
  * never "nothing installed", because an `ok` answer with fewer rows clears the stored rows, and a
  * product is `active` only when pgrep exited 0. A stat that did not answer inside its deadline is
- * forwarded ahead of all of them, as `antivirus:<cause>`. PlistBuddy's exit is not read: its non-zero exit
- * is the answer for an unreadable bundle, which leaves the version off.
+ * forwarded ahead of all of them, as `antivirus:<cause>`.A PlistBuddy run that did
+ * not exit 0 is not a failed read: it is the answer for an unreadable bundle, which leaves the
+ * version off.
  */
 
 #include "antivirus_parsers.hpp"
@@ -193,10 +194,13 @@ public:
         return f;
     }
 
-    /// The version token of a bundle's Info.plist, empty when unreadable.
+    /// The version token of a bundle's Info.plist, empty when unreadable: only a whole answer of a
+    /// run that exited 0 is read.
     std::string plist_version(const char* plist) {
         const auto res =
             run({"/usr/libexec/PlistBuddy", "-c", "Print :CFBundleShortVersionString", plist});
+        if (exit_code(res) != 0 || res.output_truncated)
+            return {};
         return std::string(parse_plist_version(res.output));
     }
 

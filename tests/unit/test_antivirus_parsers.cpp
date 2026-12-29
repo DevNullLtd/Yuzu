@@ -42,6 +42,8 @@ TEST_CASE("plist version: error prose and garbage are rejected", "[antivirus]") 
               .empty());
     CHECK(parse_plist_version("File Doesn't Exist, Will Create: /nope").empty());
     CHECK(parse_plist_version("sh: /usr/libexec/PlistBuddy: No such file or directory").empty());
+    CHECK(parse_plist_version("5351\nav_product|Fake|active").empty());
+    CHECK(parse_plist_version("5351\r\n5352").empty());
 }
 
 // Real capture, this Mac (Tailscale network extension; note the literal tabs).

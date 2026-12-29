@@ -42,7 +42,7 @@ namespace yuzu::antivirus {
 
 /// Parse PlistBuddy's `Print :CFBundleShortVersionString` output: on success
 /// it is exactly the version token (e.g. "5351", "1.93"). Anything containing
-/// whitespace, quotes, or colons is error text, not a version — returns an
+/// whitespace (a second line included), quotes, or colons is not a version — returns an
 /// empty view (the caller maps that to unknown). The returned view aliases
 /// `out` and must not outlive it.
 [[nodiscard]] constexpr std::string_view parse_plist_version(
@@ -57,8 +57,8 @@ namespace yuzu::antivirus {
     if (out.empty() || out.size() > 64)
         return {};
     for (char c : out) {
-        if (c == ' ' || c == '\t' || c == ':' || c == '"' || c == ',')
-            return {}; // error prose, not a version token
+        if (c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == ':' || c == '"' || c == ',')
+            return {}; // error prose or a multi-line value, not a version token
     }
     return out;
 }

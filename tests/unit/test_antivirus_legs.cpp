@@ -429,6 +429,20 @@ TEST_CASE("macos products: XProtect version readable is active, unreadable is un
     CHECK(a.rows == std::vector<std::string>{"av_product|XProtect|unknown"});
 }
 
+TEST_CASE("macos products: a version from a failed or multi-line bundle read is not used",
+          "[antivirus][legs]") {
+    auto capped = Rig::exited("5351\n");
+    capped.output_truncated = true;
+    for (const auto& reply : {Rig::exited("5351\n", 1), capped,
+                              Rig::exited("5351\nav_product|Fake|active\n")}) {
+        CAPTURE(reply.output, reply.exit_code, reply.output_truncated);
+        Rig rig;
+        rig.runs(kPlistBuddy + kXProtectPlist, reply);
+        const auto a = macos_products(rig.host());
+        CHECK(a.rows == std::vector<std::string>{"av_product|XProtect|unknown"});
+    }
+}
+
 TEST_CASE("macos products: endpoint-security extensions, their detail lines and a path-only vendor",
           "[antivirus][legs]") {
     Rig rig;
