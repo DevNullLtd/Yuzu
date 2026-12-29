@@ -76,6 +76,11 @@ struct WalkedRows {
     bool refused{false}; ///< the filesystem scope could not be set: nothing was read
 };
 
+/// Another volume came to the drive letter after the sync listed it as `dev` (0 on either side: not listed).
+bool another_volume(const WalkedRows& rows, std::uint64_t dev) {
+    return rows.root_dev != 0 && dev != 0 && rows.root_dev != dev;
+}
+
 /// A walk that lacks more stored names than one batch ends: those are removed and the range is listed again.
 bool over_batch(const WalkedRows& rows) { return rows.removals.size() > static_cast<std::size_t>(kPurgeBatchRows); }
 
@@ -302,7 +307,7 @@ std::string capture_position(const StepCtx& ctx, const ImprintUnit& unit, int64_
 
 SliceOutcome enumerate_slice(const StepCtx& ctx, int64_t volume_id, const ImprintUnit& unit,
                              const ExclusionPolicy& policy, fsr::SliceGovernor& governor, bool whole,
-                             NotifyState& notify) {
+                             std::uint64_t dev, NotifyState& notify) {
     if (ctx.stop())
         return SliceOutcome::more;
     const auto stored = ctx.db.progress(volume_id);
@@ -362,6 +367,10 @@ SliceOutcome enumerate_slice(const StepCtx& ctx, int64_t volume_id, const Imprin
               {unit.walk_root, previous.position, fsr::kMaxPositionDepth, record->state == VolumeState::building}, rows);
     if (rows.refused || rows.removals_unread)
         return SliceOutcome::store_error;
+    if (another_volume(rows, dev)) { // before any write: the next sync reads the root again
+        spdlog::warn("Imprint: another volume answered a walk; the slice was not stored");
+        return SliceOutcome::stale;
+    }
     const fsw::OrderedResult& walked = rows.walked;
     // A read that never started says nothing: nothing is recorded and the position stands. One past its deadline
     // is a deadline stall of this position, counted in `stalls`; at kMaxStalls the slice is kept, its gap with
@@ -1392,8 +1401,7 @@ Drained list_pending(const StepCtx& ctx, const SyncedUnit& volume, const Baselin
         return Drained::store_error;
     if (rows.missed != Unanswered::none) // nothing is stored; the listing is tried again
         return ctx.stop() ? Drained::busy : notify_stuck(ctx, volume, held, kNotifyCauseUnanswered, state);
-    // Another volume came to the drive letter after the sync: nothing of it is stored under this one.
-    if (rows.root_dev != 0 && volume.dev != 0 && rows.root_dev != volume.dev)
+    if (another_volume(rows, volume.dev)) // nothing of it is stored under this one
         return notify_gap(ctx, volume, held, kNotifyCauseReplaced, state);
     if (over_batch(rows)) {
         std::vector<AbsentName> batch = absent_names(rows);
@@ -1547,7 +1555,7 @@ TickOutcome walk_or_digest(const StepCtx& ctx, StepState& state, fsr::LoadTracke
         if (ctx.stop())
             return TickOutcome::more;
         fsr::SliceGovernor governor(limits, {ctx.boundary.now, ctx.boundary.nap}, &load);
-        switch (enumerate_slice(ctx, unit->volume_id, *unit->unit, policy, governor, unit->whole,
+        switch (enumerate_slice(ctx, unit->volume_id, *unit->unit, policy, governor, unit->whole, unit->dev,
                                 state.notify[unit->unit->volume_key])) {
         case SliceOutcome::more:
         case SliceOutcome::removing:

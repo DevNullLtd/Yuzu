@@ -568,7 +568,8 @@ struct Rig {
     StepCtx ctx() const { return StepCtx{*db, boundary, fence, now, stop}; }
     SliceOutcome slice() {
         auto gov = governor();
-        return enumerate_slice(ctx(), volume_id, unit, policy, gov, false, step_state.notify[unit.volume_key]);
+        return enumerate_slice(ctx(), volume_id, unit, policy, gov, false, listing_dev,
+                               step_state.notify[unit.volume_key]);
     }
     SyncResult sync() { return sync_volumes(ctx(), plan, excluded, fold_for(Os::linux_os)); }
     std::string volume_state(const std::string& key) {
@@ -1164,7 +1165,7 @@ TEST_CASE("imprint baseline: a walk that cannot move is ended with a gap row aft
     for (int attempt = 1; attempt <= 3; ++attempt) {
         auto gov = r.governor();
         r.tree.clock += 10ms; // the slice's whole time is gone before the first listing
-        const SliceOutcome out = enumerate_slice(r.ctx(), r.volume_id, r.unit, r.policy, gov, false,
+        const SliceOutcome out = enumerate_slice(r.ctx(), r.volume_id, r.unit, r.policy, gov, false, r.listing_dev,
                                                  r.step_state.notify[r.unit.volume_key]);
         INFO(attempt);
         CHECK(out == (attempt < 3 ? SliceOutcome::more : SliceOutcome::stalled));
@@ -1189,7 +1190,7 @@ TEST_CASE("imprint baseline: two deadline stalls and one idle slice do not end t
     r.limits.slice = 1ms;
     auto gov = r.governor();
     r.tree.clock += 10ms;
-    CHECK(enumerate_slice(r.ctx(), r.volume_id, r.unit, r.policy, gov, false,
+    CHECK(enumerate_slice(r.ctx(), r.volume_id, r.unit, r.policy, gov, false, r.listing_dev,
                           r.step_state.notify[r.unit.volume_key]) == SliceOutcome::more);
     CHECK(r.progress().stalls == 2);
     CHECK(r.progress().idle_slices == 1);
@@ -1232,6 +1233,26 @@ TEST_CASE("imprint baseline: a stop that ends a slice before it moves is not a s
     CHECK(r.stamp_calls == 0);
     CHECK(r.progress().stalls == 0);
     CHECK(*r.db->entry_count() == 0);
+}
+
+TEST_CASE("imprint baseline: a walk slice another volume answers stores nothing and leaves the position",
+          "[imprint][baseline]") {
+    Rig r;
+    r.listing_ids["/r"] = 77;
+    for (std::uint64_t i = 0; i < kSliceEntries + 50; ++i)
+        r.add_file("/r/f" + std::to_string(1000 + i), 100 + i);
+    const bool resumed = GENERATE(false, true);
+    if (resumed)
+        REQUIRE(r.slice() == SliceOutcome::more);
+    const std::string cursor = r.progress().walk_cursor;
+    const int64_t entries = *r.db->entry_count();
+    const auto coverage = r.coverage_of_volume();
+    r.listing_devs["/r"] = 9; // another volume answers the root
+    CHECK(r.slice() == SliceOutcome::stale);
+    CHECK(r.progress().walk_cursor == cursor);
+    CHECK(r.progress().phase == BaselinePhase::enumerating);
+    CHECK(*r.db->entry_count() == entries);
+    CHECK(r.coverage_of_volume() == coverage);
 }
 
 TEST_CASE("imprint baseline: a directory replaced between slices restarts and says so", "[imprint][baseline]") {
