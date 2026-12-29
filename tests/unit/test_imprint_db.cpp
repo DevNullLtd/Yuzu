@@ -4523,6 +4523,49 @@ TEST_CASE("imprint db: a notification gap is a row only a later clean pass retir
     CHECK(s.db->volume(s.volume)->state == VolumeState::current);
 }
 
+TEST_CASE("imprint db: a refused change batch write keeps the position, the entries and the counts",
+          "[imprint][db][notify]") {
+    Store s{"yuzu_test_imprint_notify_refused_"};
+    const auto stale = fence_now(*s.db);
+    SettingsChange list;
+    list.excluded_dirs = std::vector<std::string>{host_dir("/srv/x")};
+    REQUIRE(s.db->update_settings(list).has_value());
+    const auto fence = fence_now(*s.db);
+    REQUIRE(*s.db->begin_pass(fence, s.volume, "ident", 5, "at") == FencedWrite::stored);
+    const std::vector<CoverageNote> counts{{"d", CoverageKind::failed, "entry_unreadable", 3}};
+    REQUIRE(*s.db->apply_enumeration(fence, s.volume, std::vector{enumerated("d", "a", 1, 1)}, counts,
+                                     position(fence, "p1"), 10) == EnumerationStore::stored);
+    const auto held = [&] {
+        return s.db->volume(s.volume)->notify_position + " " +
+               count_of(s, "SELECT group_concat(name) FROM paths") + " " +
+               count_of(s, "SELECT group_concat(entries) FROM coverage");
+    };
+    REQUIRE(held() == "at a 3");
+    // A batch that would remove the name, drop the count and move the position.
+    const auto removals = s.db->absent_in_range(s.volume, "d", {}, {}, 10);
+    REQUIRE(removals.has_value());
+    REQUIRE(removals->size() == 1);
+    const std::vector<std::string> listed{"d"};
+    const NotifyWrite batch{"next"};
+    const auto write = [&](const WriteFence& under, std::span<const EnumeratedFile> entries) {
+        return *s.db->apply_enumeration(under, s.volume, entries, {}, position(under, "p2"), 20, *removals, {},
+                                        listed, &batch);
+    };
+
+    SECTION("a fence the settings have passed") {
+        CHECK(write(stale, {}) == EnumerationStore::stale);
+    }
+    SECTION("a full store") {
+        REQUIRE(s.db->apply_budget(kMiB).has_value());
+        std::vector<EnumeratedFile> many;
+        for (int i = 0; i < 400; ++i)
+            many.push_back(enumerated("big/" + std::string(200, 'x') + std::to_string(i), std::string(240, 'n'),
+                                      static_cast<uint8_t>(i % 200 + 10), i + 1));
+        CHECK(write(fence, many) == EnumerationStore::no_space);
+    }
+    CHECK(held() == "at a 3");
+}
+
 TEST_CASE("imprint db: a write replaces the counts of each directory it names as listed, and no other",
           "[imprint][db][notify]") {
     Store s{"yuzu_test_imprint_notify_counts_"};
