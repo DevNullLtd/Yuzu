@@ -427,10 +427,13 @@ A replay moves the request from `dead` back to `pending`, reason `operator_repla
 - **The same request.** It keeps its submitter (whose permission is checked at send time, as for any
   request), its caller key, its payload and its ordering key. It keeps its place in the order of its key, so
   it is sent before the requests queued after it.
-- **No duplicate-risk confirmation.** A `dead` request had no effect in its current generation: the sender
-  ends a request `dead` when a check refused it before a send, when the vendor definitely rejected it, or
-  when a throttle outlasted its life, and every send whose outcome is unknown goes to
-  `needs_resolution`, which has its own action (`send_again`, with `confirm_duplicate_risk`). The preview token is the confirmation. As a second
+- **No duplicate-risk confirmation.** Yuzu treats a `dead` request as having had no effect in its current
+  generation: the sender ends a request `dead` when a check refused it before a send, when it reads the
+  vendor's answer as a rejection, or when a throttle outlasted its life, and every send whose outcome it
+  reads as unknown goes to `needs_resolution`, which has its own action (`send_again`, with
+  `confirm_duplicate_risk`). When the vendor's answer ended the request (`rejected_by_vendor` or
+  `throttle_beyond_horizon`), Yuzu cannot check that the vendor created nothing before it answered, so
+  search the vendor for the record before the replay. The preview token is the confirmation. As a second
   guard, a replay is refused as `effect_unknown` when the attempt of the request's latest claim (the attempt
   row whose number is the request's own attempt number) has no settled result, arrived late, or ended
   `ambiguous` or by an exception. A claim that a check refused before the send writes no attempt row, so an
@@ -710,7 +713,9 @@ Every timestamp is written by Postgres (`now()`). No server clock value is bound
   `abandoned` request is tried again by a new submit with a new caller key. A `dead` request without an
   ordering key loses its variables 30 days after it ended and can then no longer be replayed
   (`payload_expired`). A replay sends with a new idempotency key and never asks for a duplicate-risk
-  confirmation, because a `dead` request had no effect in its current generation; a vendor that may have
+  confirmation, because Yuzu treats a `dead` request as having had no effect in its current generation (a
+  reading of the vendor's answer when the reason is `rejected_by_vendor` or `throttle_beyond_horizon`, so
+  search the vendor first); a vendor that may have
   acted on an earlier send is the case of `needs_resolution` and `send_again`, and a request whose latest
   claim's attempt may have had an effect is refused as `effect_unknown`. That check does not look at the
   attempts of earlier claims: when an operator sent the request again earlier, an earlier attempt may have

@@ -25,9 +25,9 @@ the queue are described for developers in [`docs/outbound-requests.md`](../outbo
 
 - **The send-time check.** The sender repeats the submitter check just before it sends. With RBAC
   enforcement on, the submitter must still hold `OutboundRequest:Execute`. With RBAC enforcement
-  off, the account's stored role must still be admin: neither an `Administrator` grant nor a
-  temporary elevation counts, so a request that was accepted only because of a temporary elevation
-  ends `dead`. Either way the account must be active. A submitter who no longer passes ends the
+  off, the account's stored role must still be admin (an `Administrator` grant does not count). A
+  temporary elevation counts in neither case, so a request that was accepted only because of one ends
+  `dead`. Either way the account must be active. A submitter who no longer passes ends the
   queued request `dead` (`submitter_not_permitted`). With enforcement on, removing the account's
   `OutboundRequest:Execute` grant (its `Administrator` assignment) or deactivating the account
   stops its queued requests; changing the account role alone does not, because the check reads
@@ -148,8 +148,11 @@ metrics, and the reference is not written to the audit row.
 - **Replay** sends a request in `dead` again, as the same request. It goes back to `pending` with a new
   generation, so the vendor sees a new idempotency key, and a full default lifetime (24 hours). It keeps
   its submitter, its caller key, its variables and, if it has one, its ordering key and its place in the
-  key's order. It needs no duplicate-risk confirmation, because a `dead` request had no effect in its
-  current generation, but it needs MFA step-up on a browser session and, over MCP, an approval ticket
+  key's order. It needs no duplicate-risk confirmation, because Yuzu treats a `dead` request as
+  having had no effect in its current generation. When the vendor's answer ended the request
+  (`rejected_by_vendor` or `throttle_beyond_horizon`), Yuzu cannot check that the vendor created nothing
+  before it answered: search the vendor for the record before you replay, or before you submit the work
+  again. A replay needs MFA step-up on a browser session and, over MCP, an approval ticket
   (supervised tier). It counts toward the queue limits as a submit does. The check that refuses a replay
   as `effect_unknown` covers only the attempt of the latest claim. If an operator sent the request again
   before (its `generation` is above 1 after a `send_again`), read the earlier attempts in the audit rows of

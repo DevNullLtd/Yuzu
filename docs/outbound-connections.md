@@ -392,11 +392,11 @@ every cached token when it stops.
 
 **What a failed token call does.** The request is held, nothing is sent to the destination, and no
 `attempt` row is written. The wait depends on the answer ([outbound sender](outbound-sender.md#a-token-call-that-fails)):
-a transport failure, a timeout, a `5xx`, `408`, `425` or `429` waits for a backoff (and for
-`Retry-After` when the endpoint gave one); an answer the rules above refuse waits for the backoff
-alone; a `401`, `403` or any other
-`4xx` is a refused client and waits 15 minutes. The decision uses the status only, never the
-`error` text or description the endpoint sent, and none of that text is logged or audited.
+a transport failure, a timeout, an answer that was cut short, a `5xx`, `408`, `425` or `429` waits for a
+backoff (and for `Retry-After` when a complete answer gave one); an answer the rules above refuse waits
+for the backoff alone; a complete `401`, `403` or any other `4xx` is a refused client and waits 15
+minutes. The decision never uses the `error` text or description the endpoint sent, and none of that
+text is logged or audited.
 
 **A `401` from the destination.** A rule of the pack that declares the connection's `401` as
 `auth_failed` lets Yuzu drop a token the destination had accepted before and retry with a new one

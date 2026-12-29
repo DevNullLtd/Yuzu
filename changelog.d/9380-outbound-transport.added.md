@@ -1,4 +1,4 @@
-- **An internal outbound HTTP transport for the server, not yet used by any feature (#9380).**
+- **An internal outbound HTTP transport for the server (#9380).**
   `OutboundTransport` sends one prepared HTTP or HTTPS request and reports one of four
   outcomes: `not_sent`, `ambiguous`, `definite` or `effect_assumed`. It says `not_sent` only
   when no request byte could have left, so a caller can retry safely on that outcome and on no
@@ -14,9 +14,9 @@
   for them, so that check does not apply). The transport vets the
   destination with the existing outbound destination guard, connects only to the vetted
   address, never follows a redirect, and verifies the server certificate with TLS 1.2 as the
-  lowest version. It is Linux only, like the rest of the server (ADR-0035). No existing
-  delivery path uses it yet and operators cannot configure it. A new counter,
+  lowest version. It is Linux only, like the rest of the server (ADR-0035). The outbound
+  request sender and the OAuth token source send through it; the webhook and offload deliveries do not,
+  and operators cannot configure it. A new counter,
   `yuzu_server_outbound_send_outcomes_total{outcome}`, is created at 0 for all four outcomes
-  when an `OutboundTransport` is constructed with a metrics registry. Nothing in the server
-  constructs one yet, so a running server does not expose this metric today. The design and its
+  when the server constructs its `OutboundTransport`. The design and its
   known limits are in `docs/outbound-transport.md`.

@@ -18,9 +18,12 @@ Background: [outbound requests](outbound-requests.md), [outbound sender](outboun
 vendor may already have acted on it, and a second send is a second effect (a second ticket, a second
 record). Yuzu cannot tell. The vendor in this release gives the server no way to check, so the
 decision is yours, and the server asks you to confirm it each time. This is the case of a request in
-`needs_resolution`. A `dead` request had no effect in its current generation, so sending it again
-([replay](#a-dead-request-is-to-be-sent-again)) asks for no such confirmation. That does not cover an
-earlier generation: if an operator sent the request again before, read the earlier attempts first.
+`needs_resolution`. Yuzu treats a `dead` request as having had no effect in its current generation, so
+sending it again ([replay](#a-dead-request-is-to-be-sent-again)) asks for no such confirmation. When the
+vendor's answer ended the request (reason `rejected_by_vendor` or `throttle_beyond_horizon`), that rests
+on how Yuzu reads the answer: search the vendor for the record before you replay the request or submit
+the work again. It does not cover an earlier generation either: if an operator sent the request again
+before, read the earlier attempts first.
 
 ## What each state means, and what you can do
 
@@ -324,7 +327,8 @@ and its place in the key's order.
 2. Fix the cause first. The reason says what it was: a pack or definition that is no longer allowed or
    shipped, a pack that changed, a removed or invalid connection, a submitter who is no longer permitted, a credential
    that is missing or was sealed for another destination, a vendor that rejected the payload (a
-   replay sends the same variables: it cannot correct them, so submit a new request for that).
+   replay sends the same variables: it cannot correct them, so submit a new request for that, after you
+   have searched the vendor for the record).
 3. Preview it: `GET /api/v1/outbound/requests/{id}/preview` (or `preview_outbound_request`). Read what the
    next send would be: the method, URL, headers and body, with personal values replaced by a stand-in
    (`masked` names them) and the credential header named as `[credential]`. `next_generation` is the
@@ -343,8 +347,11 @@ and its place in the key's order.
    administrator. The request is `pending` with the generation raised by one and a full default
    lifetime (24 hours).
 
-There is no duplicate-risk confirmation, because a `dead` request had no effect in its current
-generation. The server refuses the replay when the attempt of the latest claim may have had an effect.
+There is no duplicate-risk confirmation, because Yuzu treats a `dead` request as having had no effect in
+its current generation. If the reason is `rejected_by_vendor` or `throttle_beyond_horizon`, the vendor
+answered the request, and Yuzu cannot check that the vendor created nothing before it answered: search
+the vendor for the record before you replay. The server refuses the replay when the attempt of the latest
+claim is recorded as one that may have had an effect.
 **It does not look at the attempts of earlier claims.** If an operator sent the request again before
 (`generation` above 1, and `outbound.request.resolve` rows with `send_again` in the audit trail for the
 request), an attempt of an earlier claim may have reached the vendor, and a late result may show that the
@@ -431,7 +438,7 @@ to the destination**, the request is not ambiguous, and it has no `attempt` row:
 | Hold | What it means | What to do |
 |---|---|---|
 | `token_unavailable` | the token endpoint was unreachable, timed out, answered `5xx`, `408`, `425` or `429`, or answered `200` with something that is not a usable token (not JSON, no `access_token`, a `token_type` other than bearer, a bad `expires_in`), a `2xx` other than `200`, or a redirect | Check that the endpoint is up and the token host, port and path are right. Yuzu retries after a random backoff wait whose ceiling starts at 5 seconds and doubles up to 15 minutes; when the endpoint answered `5xx`, `408`, `425` or `429` with a `Retry-After`, the wait is at least that long. Nothing to resolve |
-| `token_refused` | the token endpoint answered `401`, `403` or another `4xx` to the client | The client id, the client secret, the client authentication style (`basic` or `form`), the scope or an extra field is wrong, or the vendor's policy refuses this client. Fix the connection (replace it with the right credential or settings). Replacing the connection does not clear the hold the sender placed on it for this fault, so the fixed connection is used once that hold ends, up to 15 minutes later. A hold that a `Retry-After` set on `token_unavailable` is not cleared by a replace either. Yuzu waits 15 minutes between calls while the endpoint keeps refusing. A stored credential that the connection's `client_auth` cannot send (for example a client id or secret with a character `basic` does not allow) gives `token_refused` and the same 15-minute hold with no token call, so it adds nothing to `token_fetches_total` |
+| `token_refused` | the token endpoint answered `401`, `403` or another `4xx` (except `408`, `425` and `429`) to the client, and the answer was complete | The client id, the client secret, the client authentication style (`basic` or `form`), the scope or an extra field is wrong, or the vendor's policy refuses this client. Fix the connection (replace it with the right credential or settings). Replacing the connection does not clear the hold the sender placed on it for this fault, so the fixed connection is used once that hold ends, up to 15 minutes later. A hold that a `Retry-After` set on `token_unavailable` is not cleared by a replace either. Yuzu waits 15 minutes between calls while the endpoint keeps refusing. A stored credential that the connection's `client_auth` cannot send (for example a client id or secret with a character `basic` does not allow) gives `token_refused` and the same 15-minute hold with no token call, so it adds nothing to `token_fetches_total` |
 
 **A `401` can be a policy and not a wrong password.** Some vendors answer `401` with the same body
 for a wrong password and for an access policy that blocks the client, so Yuzu decides on the status
