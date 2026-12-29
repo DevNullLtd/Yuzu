@@ -238,6 +238,20 @@ TEST_CASE("Windows mapped: a spent deadline opens no file", "[mapped_files][agen
     CHECK(budget.stopped == ListOutcome::cut_time_budget);
 }
 
+TEST_CASE("Windows mapped: a name of 4,096 bytes is cut, one of 4,095 is not",
+          "[mapped_files][agent]") {
+    for (const std::size_t bytes : {kDescriptorNameCap - 1, kDescriptorNameCap}) {
+        INFO(bytes);
+        const bool cut = bytes == kDescriptorNameCap;
+        FakeProc fake;
+        fake.names = {{0x1000, {on_disk(std::string(bytes - kVolume.size(), 'a'))}}};
+        const auto p = run(fake);
+        CHECK(p.outcome == (cut ? ProcessOutcome::partial_name_cap : ProcessOutcome::complete));
+        REQUIRE(p.rows.size() == 1);
+        CHECK(p.rows[0].name.has_value() != cut);
+    }
+}
+
 TEST_CASE("Windows mapped: refused, exited and the creation-time bracket",
           "[mapped_files][agent]") {
     FakeProc denied;
