@@ -8,7 +8,7 @@ process. What the units may call is pinned in source text:
       no stream type and no open, read or readlink is spelled. The /proc files of the Linux leg are
       `stat` and `maps`, and no other, and /proc and each process directory are opened by the
       no-follow openers only. Each OS binding asks time_budget_spent for its time check;
-  (b) mapped_file_read_win.cpp: one OpenProcess with PROCESS_QUERY_INFORMATION and no other process
+  (b) mapped_file_read_win.cpp: one OpenProcess with PROCESS_QUERY_LIMITED_INFORMATION and no other process
       right; no memory read or write, handle duplicate, module snapshot, Nt call, remote thread or
       privilege call; one VirtualQueryEx and one GetMappedFileNameW call site;
   (c) mapped_file_hash.cpp: one checked open per OS leg; no libproc, no process call, no write, seek
@@ -53,7 +53,7 @@ FILE_CALL = re.compile(r"(?<![\w.>])(?:::\s*)?\b(open|openat|fopen|read|pread|re
 SOURCE_READ = re.compile(r"\bsource\s*\.\s*read\s*\(([^,)]*)")
 PROC_LITERALS = re.compile(rf'"(?:[^"\n]*/)?({"|".join(e for e in descriptors.PROC_ENTRIES if e != "maps")})"')
 
-WIN_OPEN = re.compile(r"::\s*OpenProcess\s*\(\s*PROCESS_QUERY_INFORMATION\s*,\s*FALSE\s*,\s*pid\s*\)")
+WIN_OPEN = re.compile(r"::\s*OpenProcess\s*\(\s*PROCESS_QUERY_LIMITED_INFORMATION\s*,\s*FALSE\s*,\s*pid\s*\)")
 WIN_BANNED = re.compile(
     r"\b(ReadProcessMemory|WriteProcessMemory|DuplicateHandle|CreateToolhelp32Snapshot|"
     r"EnumProcessModules\w*|GetModuleFileNameEx\w*|(?:Nt|Zw)[A-Z]\w*|CreateRemoteThread\w*|"
@@ -139,9 +139,9 @@ def findings(srcs: dict[str, str], plugins: dict[str, str]) -> list[str]:
     # (b)
     win = lex(srcs[WIN_TU], keep_strings=False)
     once(WIN_TU, win, re.compile(r"\bOpenProcess\b"), "OpenProcess")
-    once(WIN_TU, win, WIN_OPEN, "OpenProcess with PROCESS_QUERY_INFORMATION")
+    once(WIN_TU, win, WIN_OPEN, "OpenProcess with PROCESS_QUERY_LIMITED_INFORMATION")
     for m in re.finditer(r"\bPROCESS_\w+", win):
-        if m[0] != "PROCESS_QUERY_INFORMATION":
+        if m[0] != "PROCESS_QUERY_LIMITED_INFORMATION":
             flag(WIN_TU, f"asks the right {m[0]}")
     for m in WIN_BANNED.finditer(win):
         flag(WIN_TU, f"names {m[1]}")

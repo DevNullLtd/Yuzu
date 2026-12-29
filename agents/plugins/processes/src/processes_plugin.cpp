@@ -795,7 +795,7 @@ const YuzuActionDescriptor kActionDescriptors[] = {
         {YUZU_SUPPORT_SUPPORTED, 1,
          "the handle snapshot (File-object handles only) and the volume names through agent core's "
          "bounded reads + the bounded descriptor hash; kind=mapped opens each process with "
-         "PROCESS_QUERY_INFORMATION, names its image mappings (VirtualQueryEx, "
+         "PROCESS_QUERY_LIMITED_INFORMATION, names its image mappings (VirtualQueryEx, "
          "GetMappedFileNameW) and opens each file by that name for its attributes",
          "CONSTRAINED/PARTIAL when a listing, process, handle, hash or filter could not be read or "
          "judged, or the answer is cut: processes:open_files:<list_causes>; when the OS gave no "

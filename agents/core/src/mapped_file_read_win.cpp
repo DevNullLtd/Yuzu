@@ -59,7 +59,7 @@ struct MappedBinding {
     std::u16string name_units = std::u16string(kMaxMappedNameUnits, u'\0');
 
     std::uint32_t open(std::uint32_t pid) {
-        ScopedWinHandle<&close_handle_> opened{::OpenProcess(PROCESS_QUERY_INFORMATION, FALSE, pid)};
+        ScopedWinHandle<&close_handle_> opened{::OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid)};
         const DWORD err = opened ? 0 : ::GetLastError();
         process = std::move(opened);
         return err;
