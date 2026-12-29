@@ -251,8 +251,7 @@ in a clear field or a name that DNS cannot serve. They apply to the connection r
   when the secret is 8 bytes or longer: `400` `bad_oauth`. The client id is not compared, so a token path with a
   tenant or client id is accepted. A replace that keeps the stored credential makes no such check.
 - **A DNS label of more than 63 bytes.** A create or a replace whose host or token host has such a label is
-  refused: `400` `bad_host`. The same rule applies when a stored connection is sent on: a request queued for a
-  connection whose stored host has such a label ends `dead`.
+  refused: `400` `bad_host`.
 
 To do: keep the secret out of the scope, the token path and the extra fields, and use host names whose labels
 are at most 63 bytes, then send the call again. Automation that provisions connections should expect these two

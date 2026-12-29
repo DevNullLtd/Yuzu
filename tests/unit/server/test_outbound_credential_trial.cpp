@@ -7,12 +7,11 @@
  * every way out, and the stop checks. The same limiter is then driven by real threads, over the
  * scripted transport and over a held fake vendor. The wire cases send the test's request through
  * the real transport to the fake vendor on loopback and check what arrives and what comes back.
- * The last group runs the test beside a live token source and checks that the source's cached
- * token and failure memory are as they were.
+ * That the trial has no token source is a source check (tests/test_outbound_seam_lexical.py).
  *
- * The leak case looks for the client secret, the client id and the access token in raw, Base64,
- * URL-encoded and hex form (and the Basic `id:secret` form) in the result, the error and every
- * captured log line, with a vendor that echoes them.
+ * The last group, the leak cases, looks for the client secret, the client id and the access token
+ * in raw, Base64, URL-encoded and hex form (and the Basic `id:secret` form) in the result, the
+ * error and every captured log line, with a vendor that echoes them.
  */
 #include "outbound_credential_trial.hpp"
 

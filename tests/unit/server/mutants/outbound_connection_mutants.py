@@ -598,7 +598,8 @@ MUTANTS = [
         ("        if (!head)\n            return std::unexpected(head.error());\n        if (head->revision",
          "        if (!head)\n            return std::unexpected(Error::StoreUnavailable);\n"
          "        if (head->revision")]),
-    # "an update with a credential holds no connection of the pool while it seals"
+    # "an update with a credential gives back the connection of its early read before the write
+    # takes one"
     ("134-update-holds-a-lease-over-the-early-read", "outbound_connection_store.cpp", [
         ("    if (credential) {\n        const auto head = read_row_head(pool_, open_, metrics_, id);",
          "    auto held = pool_.try_acquire_for(kReadTimeout);\n"

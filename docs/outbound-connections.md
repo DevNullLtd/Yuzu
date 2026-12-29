@@ -246,7 +246,7 @@ tool for them and never handles a credential.
     | `unavailable` | no definite answer (unreachable, slow, the destination refused at call time), `408`, `425`, `429` or `5xx`, or a `200` that came with a content encoding or was over the size cap |
     | `invalid_response` | any other status, or a `200` the token rules refuse |
 
-    `status_class` is `2xx`, `3xx`, `4xx`, `5xx` or `none` (no answer). The reply never holds the token, its
+    `status_class` is `2xx`, `3xx`, `4xx`, `5xx` or `none` (no answer, or a status outside 200 to 599). The reply never holds the token, its
     lifetime or scope, the client id or secret, the exact status, any text or header from the endpoint, a
     resolved address or which rule an answer failed.
   - **What a pass shows.** The endpoint accepted this client id and secret and issued a token in the form the
@@ -256,7 +256,7 @@ tool for them and never handles a credential.
     look at any result.
   - **Limits.** One call per connection in 60 seconds, counted from the start of the call, so staging again
     does not reset it; and at most 2 tests at once in the server, because each holds an HTTP worker for up to
-    about 10.5 seconds. A test refused for either is `429` `test_too_soon` (this connection was tested in the
+    about 10 seconds. A test refused for either is `429` `test_too_soon` (this connection was tested in the
     last minute or is being tested) or `503` `test_busy` (two are running), with a `Retry-After` header and
     `error.retry_after_ms` that carry the time to wait: for `test_too_soon` the time left of the minute once the
     earlier call has started, and 10 seconds before that; for `test_busy` 10 seconds. A test that ended before it
@@ -271,7 +271,7 @@ tool for them and never handles a credential.
     normal rotation the client id is the live one, so repeated failures can trip a lockout that also hits
     live sends: that is why the limits exist. A vendor that cancels earlier tokens when it issues a new one
     can disturb a live send: the test does not touch the token the sender holds, so the next send meets a
-    `401`. Pausing does not avoid it: the sender keeps its cached token while the connection is paused, so promote
+    `401`. A pause alone does not avoid it: the sender keeps a cached token, until it expires, while the connection is paused, so promote
     before you resume. If the sender's token had been accepted before and a rule of the pack declares that `401` as
     `auth_failed`, the request is tried again after about a second with a new token; otherwise the hold of up
     to 15 minutes applies ([outbound sender](outbound-sender.md#a-rejected-token)). The first token call after

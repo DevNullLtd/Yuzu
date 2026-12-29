@@ -334,7 +334,7 @@ A test that ran always answers `200`, whatever the token endpoint said:
 | `unavailable` | no definite answer (unreachable, slow, the destination refused at call time), `408`, `425`, `429` or `5xx`, or a `200` that came with a content encoding or was over the size cap |
 | `invalid_response` | any other status, or a `200` whose body the token rules refuse. A vendor that answers `200` with an error body for a refused secret reads this way too |
 
-`status_class` is `2xx`, `3xx`, `4xx`, `5xx` or `none` when there was no answer. The reply holds the numbers that
+`status_class` is `2xx`, `3xx`, `4xx`, `5xx` or `none` (no answer, or a status outside 200 to 599). The reply holds the numbers that
 were tested and nothing the endpoint said: no token, lifetime, scope, exact status, text or header.
 
 **What a pass shows, and what it does not.** `ok` shows that the endpoint accepted this client id and secret and
@@ -354,7 +354,8 @@ sign-in only: it does not check that the connection's other settings let a send 
 - After a `429` from the vendor, wait for the vendor's own time before you test again. The reply shows only the
   class (`status_class`), not the vendor's wait time, and a test inside it can extend the throttle.
 - A vendor that cancels earlier tokens when it issues a new one can disturb a live send. The test does not touch
-  the token the sender holds, so the next send meets a `401`. Pausing does not avoid it: pause, wait until
+  the token the sender holds, so the next send meets a `401`. A pause alone does not avoid it while that token is
+  cached: pause, wait until
   `sending` is 0, test, then promote before you resume, because a resume without a promote still meets the
   `401` while the old token is cached. If that token had been accepted before and a rule
   of the pack declares the `401` as `auth_failed`, the request is tried again after about a second with a new
@@ -543,14 +544,17 @@ call writes its `mcp.<tool>` row.
 A test of a staged credential writes `outbound.connection.credential.test` rows with the detail of a promote
 (correlation id, slug, scheme, the two numbers the caller stated). A test refused before the `attempted` row (a body or an
 id that does not fit, a scheme with no token endpoint, a stale number, nothing staged, or a limit) writes that
-one row alone: `denied`, or `failure` for `test_busy`, which is not a caller fault. Otherwise the `attempted`
+one row alone: `denied`, or `failure` for `test_busy` or a store error, which are not caller faults. An
+oversized body (`413`) and a store that is not open write none. Otherwise the `attempted`
 row comes first (if it cannot be stored, `503` and no call) and an outcome row follows: `success` only for the
 result `ok`, and `failure` for `refused`, `unavailable` and `invalid_response`, for `test_failed`, and for a
 store error or a stopping server; a number that changed after the route read the connection is a `denied` row.
 The outcome row of a test that ran adds ` test_result=<result> status_class=<class>`, both fixed names, never a
 status code or any text from the token endpoint. A staged credential that cannot be used writes a `failure` row
 with `reason=next_unusable` and uses up no part of the minute. The row names the connection and the two numbers,
-not the endpoint: the token endpoint is in the detail of the connection's latest `create` or `update` row. If the outcome row is lost the reply keeps its `200`, with
+not the endpoint: the scheme and host of the token endpoint and a fingerprint of its full URL are in the
+`attempted` and `success` rows of the connection's latest `create` or `update`. If the outcome row is lost the reply
+keeps its `200`, with
 `Sec-Audit-Failed: true` and `audit_persisted: false`.
 
 ## Known limits
