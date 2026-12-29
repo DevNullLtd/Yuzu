@@ -1255,7 +1255,8 @@ session needs root, `docs/agent-privilege-model.md`); a form can be spoofed by a
 look-alike; whether `launchctl kickstart` starts the helper in the graphical session of a user who is
 not on the console, and whether the helper's Mach dial from there is accepted, are not measured:
 no real-Mac run with a second signed-in user has been taken, and the unit tests do not decide them
-(section 15).
+(section 15). A plugin file that root rewrites in place between the hash and the map is not stopped,
+by the daemon's scan or by the helper's load (#10073, open: `docs/darwin-compat.md`).
 
 **Linux, stated separately.**
 
@@ -1611,8 +1612,8 @@ agent library's own wait driven by a small program in place of the daemon, and a
   requirement, message and reply classification, the `launchctl` command lines and exit codes, the
   closed provenance set), the channel state (inbox, acknowledgement, wait slots, containment) with
   bounded waits that fail on expiry, the bounded session read through its test seam, the listed load
-  through the held descriptor (a file renamed over the listed one after the hash check is not loaded)
-  and the form run's settle-once state. Route-gate rules pin the macOS primitives to their files, and the
+  and the daemon's scan through the held descriptor (a file renamed over the hashed one after the hash
+  check is not loaded) and the form run's settle-once state. Route-gate rules pin the macOS primitives to their files, and the
   packaging, release-requirement and deployment-target tests run on the macOS leg.
 - **macOS, compiled and exercised only on macOS.** The XPC listener and channel, the `launchctl` start,
   the SystemConfiguration read, the AppKit shell and the helper's event loop; the unit suites cover
@@ -1655,8 +1656,7 @@ agent library's own wait driven by a small program in place of the daemon, and a
   the unit and the tools; `hidepid=2` on `/proc` without `CAP_SYS_PTRACE`; the helper's memory and wake-ups
   (section 14); and a user whose manager is not reachable at install (served at the next sign-in, unmeasured).
 - **Not built:** answer-later surveys on Linux (no stream collector, so `answer_window_minutes` is refused);
-  the daemon's own plugin scan on macOS
-  loads by path (only the helper loads by descriptor); a scoped (per management group) `Forensics:Read` for
+  a scoped (per management group) `Forensics:Read` for
   interaction results; any provision for a Windows agent whose files come only from self-update (which
   replaces only `yuzu-agent.exe` and places neither the task nor the helper, #8934; a supported agent
   runs the runtime and plugins of its own release's installer or archive); the server half of the
