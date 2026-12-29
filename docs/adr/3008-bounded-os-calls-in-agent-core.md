@@ -322,7 +322,7 @@ One Linux scan of the block devices (`yuzu::agent`, the `bitlocker` plugin) runs
 |---|---|---|---|---|---|
 | `read_luks_devices_bounded` | `luks_scan_read.hpp` | `kLuksScanDeadline` | 9500 ms | `g_luks_scan_slot` | the wait for the slot, the listing of `/sys/class/block` and, per listed device, a read-only open and a read of the LUKS header on that descriptor; the scan checks the deadline between two devices |
 
-`kLuksScanDeadline` is the value of `kPackageFilesDeadline`, the nearest bounded read of a Linux database; no scan time is measured against it.
+`kLuksScanDeadline` is the value of `kPackageFilesDeadline`, the nearest bounded read of a Linux database. Measured 2026-12-29 on a local WSL Linux host (kernel 6.18, a privileged container, 29 listed block devices: virtual disks, loop, RAM and device-mapper devices, one of them an open LUKS volume; a debug build; the whole `bitlocker` capture run as an account with the two capabilities of the packaged unit; ten runs each): at most 58 ms with the page cache warm and 153 ms with it dropped before each run, so the deadline is more than 60 times the worst of these. A host with slow, failing or many more block devices was not measured.
 
 One macOS read of the file search (`yuzu::agent`, `macos_firmlinks_read.hpp`, the all-volumes root and the root `/`) runs on the driver on its own slot:
 
