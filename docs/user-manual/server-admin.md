@@ -3038,7 +3038,7 @@ The fleet-visualization feature ladder lands across the `feat/viz-engine` branch
 
 **Sizing and capacity.** Push-based ingestion holds one `RawAgentSnapshot` per agent in an in-memory `pushed_` map. Per-agent footprint is bounded by the parser caps (4096 processes + 4096 connections per snapshot, ~1–2 MB worst case, typically 5–20 KB). The map is hard-capped at **100 000 agents** (`kPushedMapHardCap`); at the cap, a new agent's push evicts the least-recently-seen entry (LRU by server receipt time) and emits a `topology.push.evicted_for_cap` audit event. Watch `yuzu_viz_pushed_map_size` and alert before it approaches the cap. The store is **in-memory only** — on server restart it is empty until agents re-push (recovery window ≈ one agent push cycle, ~30–60 s); the pull-based dispatch fetcher serves as the cold-start fallback during that window.
 
-**Permission model.** The page route is auth-gated only (`require_auth`); the data fetch at `GET /api/v1/viz/fleet/topology` enforces `Response:Read`. An operator with a session but without `Response:Read` can land on the page (sees the grid and the "Access denied" overlay when the JS fetch fires) but every JSON fetch returns 403. The `viz.fleet_topology` audit row is emitted on the API path, not the page path — auditors querying "who accessed fleet visualization?" should filter on the `FleetTopology` `target_type` (covered in detail in `audit-log.md`).
+**Permission model.** The page route is auth-gated only (`require_auth`); the data fetch at `GET /api/v1/viz/fleet/topology` enforces `Response:Read`. An operator with a session but without `Response:Read` can land on the page (sees the grid and the "Access denied" overlay when the JS fetch fires) but every JSON fetch returns 403. The `viz.fleet_topology` audit row is emitted on the API path, not the page path — auditors querying "who accessed fleet visualization?" should filter on the `FleetTopology` `target_type` (covered in detail in `audit-log.md`). The topology (processes, users and connections) is returned only after that row is saved: when the audit store cannot save it the data fetch answers `503` with `Sec-Audit-Failed: true` and no topology, the page shows that the access could not be recorded, and a retry shortly afterwards succeeds once the audit store is writable. The same rule holds for the per-host drill-down and for the MCP tools `get_fleet_topology` and `get_host_topology`.
 
 **Browser-side errors are not server-logged.** WebGL context loss, module-fetch 503, and importmap-resolution failures surface only in the operator's browser console. A future polish PR will add a client-error beacon; today, support engineers diagnosing "viz is blank" reports should ask for a screenshot of the browser console.
 
@@ -3048,7 +3048,9 @@ Cytoscape `cose` layout) above the existing Echo process tree, with
 cross-pane select-to-highlight and a resizable splitter. The page route
 is auth-gated only; the data fetch (`GET /api/v1/viz/host/<agent_id>/topology`)
 enforces `Response:Read` and honours the `--viz-disable` kill switch.
-Audit rows are emitted as `viz.host_topology` (`target_type = HostTopology`).
+Audit rows are emitted as `viz.host_topology` (`target_type = HostTopology`);
+the success row is saved before the host's topology is returned, and a row that
+cannot be saved answers `503` with `Sec-Audit-Failed: true` and no topology.
 The `agent_id` path segment is allow-listed to `[A-Za-z0-9._-]` before
 templating; any other character returns `400`.
 
