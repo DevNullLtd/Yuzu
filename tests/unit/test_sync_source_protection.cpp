@@ -7,6 +7,7 @@
 #include <catch2/generators/catch_generators.hpp>
 
 #include "bounded_collectors.hpp"
+#include "services_parsers.hpp" // the services plugin's `svc|` row writers
 #include "sync_canonical.hpp" // sha256_hex
 #include "sync_scheduler.hpp"
 #include "sync_source_protection.hpp"
@@ -569,6 +570,25 @@ TEST_CASE("protection services: one row per watched name, listed or not",
     const auto dead =
         watched_service_rows(ServiceListOs::systemd, "svc|sshd.service|dead|x\n", kWatched);
     CHECK(dead.rows == Rows{{"Spooler", "not_found"}, {"sshd", "stopped"}});
+}
+
+TEST_CASE("protection services: the rows the services plugin writes read back on each OS",
+          "[sync][protection][services]") {
+    namespace svc = yuzu::services;
+    const auto read = [](ServiceListOs os, const std::string& up, const std::string& down) {
+        return watched_service_rows(os, up + "\n" + down + "\n", kWatched).rows;
+    };
+    const Rows expected{{"Spooler", "stopped"}, {"sshd", "running"}};
+
+    CHECK(read(ServiceListOs::windows,
+               svc::windows_service_row("sshd", "OpenSSH", "running", "automatic"),
+               svc::windows_service_row("Spooler", "Print Spooler", "stopped", "manual")) ==
+          expected);
+    CHECK(read(ServiceListOs::systemd,
+               svc::systemd_service_row("sshd.service", "running", "OpenSSH | server"),
+               svc::systemd_service_row("Spooler.service", "dead", "")) == expected);
+    CHECK(read(ServiceListOs::launchd, svc::launchd_service_row("sshd", "412", "0", "automatic"),
+               svc::launchd_service_row("Spooler", "-", "78", "disabled")) == expected);
 }
 
 TEST_CASE("protection services: an answer that cannot be trusted carries no rows",

@@ -195,6 +195,31 @@ inline bool is_safe_service_name(std::string_view name) {
     return start_mode_needs_unmask(mode) && was_masked && !change_succeeded;
 }
 
+// The `svc|` row of `list` and `running`, one function per OS. The reader on the other side is
+// watched_service_rows (agents/core/src/sync_source_protection.cpp), the `protection` daily-sync
+// source: it splits at every '|', takes the name from column 1 (the `svc` tag is column 0) and
+// whether the service runs from the column before the last (Windows, status), column 2 (systemd,
+// SUB state) or column 2 (launchd, pid).
+
+[[nodiscard]] inline std::string windows_service_row(std::string_view name,
+                                                     std::string_view display_name,
+                                                     std::string_view status,
+                                                     std::string_view startup_type) {
+    return std::format("svc|{}|{}|{}|{}", name, display_name, status, startup_type);
+}
+
+[[nodiscard]] inline std::string systemd_service_row(std::string_view unit,
+                                                     std::string_view sub_state,
+                                                     std::string_view description) {
+    return std::format("svc|{}|{}|{}", unit, sub_state, description);
+}
+
+[[nodiscard]] inline std::string launchd_service_row(std::string_view label, std::string_view pid,
+                                                     std::string_view status,
+                                                     std::string_view startup_type) {
+    return std::format("svc|{}|{}|{}|{}", label, pid, status, startup_type);
+}
+
 /// One row of `systemctl list-units --type=service [--all|--state=running]
 /// --no-pager --no-legend` output: "UNIT LOAD ACTIVE SUB DESCRIPTION...".
 struct SystemdUnitEntry {

@@ -696,8 +696,8 @@ private:
 #ifdef _WIN32
         auto services = enumerate_services_win(running_only);
         for (const auto& s : services) {
-            ctx.write_output(
-                std::format("svc|{}|{}|{}|{}", s.name, s.display_name, s.status, s.startup_type));
+            ctx.write_output(yuzu::services::windows_service_row(s.name, s.display_name, s.status,
+                                                                 s.startup_type));
         }
 #elif defined(__linux__)
         yuzu::agent::SubprocessResult list_res;
@@ -707,7 +707,8 @@ private:
         // degrade status before writing whatever rows were parsed.
         bool degraded = forward_list_degrade(ctx, list_res);
         for (const auto& s : services) {
-            ctx.write_output(std::format("svc|{}|{}|{}", s.name, s.status, s.description));
+            ctx.write_output(
+                yuzu::services::systemd_service_row(s.name, s.status, s.description));
         }
         if (degraded)
             return 1;
@@ -735,14 +736,15 @@ private:
             degraded = forward_list_degrade(ctx, disabled_res);
         for (const auto& s : services) {
             ctx.write_output(
-                std::format("svc|{}|{}|{}|{}", s.label, s.pid, s.status, s.startup_type));
+                yuzu::services::launchd_service_row(s.label, s.pid, s.status, s.startup_type));
         }
         if (total_seen > yuzu::services::kMaxServiceRows) {
             // Honest truncation sentinel: more services qualified than the row
             // cap kept, so the list above is incomplete. "__truncated__" in the
             // label slot cannot collide with a real (allowlisted) launchd label,
             // and total_seen rides in the status slot.
-            ctx.write_output(std::format("svc|__truncated__|-|{}|-", total_seen));
+            ctx.write_output(yuzu::services::launchd_service_row("__truncated__", "-",
+                                                                 std::to_string(total_seen), "-"));
         }
         if (degraded)
             return 1;
