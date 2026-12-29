@@ -204,8 +204,8 @@ struct SysExtension {
 ///
 ///   mid byte 0x10 -> protection on
 ///   mid byte 0x11 -> protection on, temporarily snoozed by the user
-///   anything else -> protection off (0x00/0x01 are the common "off" codes;
-///                    vendors are not required to use only those two)
+///   mid byte 0x00 or 0x01 -> protection off
+///   anything else -> not a recognised code: the state is unknown
 ///   low byte 0x00 -> definitions up to date
 ///   anything else -> definitions stale
 ///
@@ -216,6 +216,7 @@ struct WscProductState {
     bool enabled = false;
     bool snoozed = false; // enabled, but the user has temporarily paused it
     bool definitions_up_to_date = false;
+    bool recognised = false; // the protection byte is one of the four codes above
 };
 
 [[nodiscard]] constexpr WscProductState decode_wsc_product_state(std::uint32_t state) noexcept {
@@ -224,6 +225,7 @@ struct WscProductState {
     const std::uint32_t definitions_byte = state & 0xFFu;
     out.enabled = (rtp_byte == 0x10u || rtp_byte == 0x11u);
     out.snoozed = (rtp_byte == 0x11u);
+    out.recognised = out.enabled || rtp_byte == 0x00u || rtp_byte == 0x01u;
     out.definitions_up_to_date = (definitions_byte == 0x00u);
     return out;
 }
@@ -231,14 +233,16 @@ struct WscProductState {
 // ── Product and status rows in the protection schema ────────────────────────
 
 /// The av_product state of a WSC `productState` given as the WMI row's decimal text: protection
-/// on -> "active", on but snoozed -> "snoozed", off -> "inactive". A missing or non-numeric value
-/// is "unknown", never a guess.
+/// on -> "active", on but snoozed -> "snoozed", off -> "inactive". A missing or non-numeric value,
+/// or an unrecognised protection code, is "unknown", never a guess.
 [[nodiscard]] inline std::string_view wsc_product_state(std::string_view text) noexcept {
     std::uint32_t state = 0;
     const auto [ptr, ec] = std::from_chars(text.data(), text.data() + text.size(), state);
     if (text.empty() || ec != std::errc{} || ptr != text.data() + text.size())
         return "unknown";
     const auto decoded = decode_wsc_product_state(state);
+    if (!decoded.recognised)
+        return "unknown";
     return decoded.enabled ? (decoded.snoozed ? "snoozed" : "active") : "inactive";
 }
 

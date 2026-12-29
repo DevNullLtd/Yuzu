@@ -194,6 +194,9 @@ TEST_CASE("wsc_product_state: on, snoozed, off and unparsable", "[antivirus]") {
     CHECK(wsc_product_state("") == "unknown");
     CHECK(wsc_product_state("not-a-number") == "unknown");
     CHECK(wsc_product_state("266240x") == "unknown");
+    CHECK(wsc_product_state("262400") == "inactive"); // 0x040100
+    CHECK(wsc_product_state("270336") == "unknown");  // 0x042000: not a recognised code
+    CHECK(wsc_product_state("262656") == "unknown");  // 0x040200
 }
 
 TEST_CASE("wsc_products: one entry per row, a missing name stays empty", "[antivirus]") {
