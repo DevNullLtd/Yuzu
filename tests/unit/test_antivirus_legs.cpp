@@ -43,7 +43,9 @@ struct Rig {
                 return it->second;
             // An unscripted pgrep finds nothing and an unscripted PlistBuddy cannot read a bundle
             // (both exit 1); an unscripted systemextensionsctl lists nothing (exit 0).
-            return exited("", argv[0] == kSysextCtl ? 0 : 1);
+            if (argv[0] == kSysextCtl)
+                return exited("0 extension(s)\n");
+            return exited("", 1);
         };
         h.probe_file = [this](const std::string& p) {
             FileStat f;
@@ -197,6 +199,26 @@ TEST_CASE("macos products: a systemextensionsctl that exits non-zero is a failed
     const auto a = macos_products(rig.host());
     check_failed_read(a, "av_product", "products");
     CHECK(a.rows == std::vector<std::string>{"av_product|XProtect|unknown"});
+}
+
+TEST_CASE("macos products: a listing that was not read whole is a failed read", "[antivirus][legs]") {
+    auto capped = Rig::exited(kEdrSysextList);
+    capped.output_truncated = true;
+    const std::string edr = kEdrSysextList;
+    const std::string short_row = edr.substr(0, edr.rfind("\t\t2107VB2A4L")) + "\t\t2107VB2A4L\tcut\n";
+    for (const auto& listing : {capped, Rig::exited(short_row), Rig::exited("")}) {
+        CAPTURE(listing.output, listing.output_truncated);
+        Rig rig;
+        rig.runs(std::string(kSysextCtl) + " list", listing);
+        check_failed_read(macos_products(rig.host()), "av_product", "products");
+    }
+}
+
+TEST_CASE("macos products: a listing of no extensions is an answer", "[antivirus][legs]") {
+    Rig rig;
+    const auto a = macos_products(rig.host());
+    CHECK(a.level == StatusLevel::supported);
+    CHECK(a.token.empty());
 }
 
 TEST_CASE("macos products: a pgrep exit that is not an answer is a failed read", "[antivirus][legs]") {

@@ -152,6 +152,21 @@ struct SysExtension {
     return exts;
 }
 
+/// The number on the listing's `N extension(s)` line, nullopt when it has none. A listing whose
+/// parsed rows do not number this was not read whole.
+[[nodiscard]] inline std::optional<std::size_t> announced_sysext_count(std::string_view out) {
+    const auto at = out.find(" extension(s)");
+    if (at == std::string_view::npos)
+        return std::nullopt;
+    const auto nl = out.rfind('\n', at);
+    const auto first = nl == std::string_view::npos ? 0 : nl + 1;
+    std::size_t n = 0;
+    const auto [ptr, ec] = std::from_chars(out.data() + first, out.data() + at, n);
+    if (ec != std::errc{} || ptr != out.data() + at)
+        return std::nullopt;
+    return n;
+}
+
 /// EDR/AV products register endpoint-security system extensions.
 [[nodiscard]] inline bool is_endpoint_security(const SysExtension& ext) {
     return ext.category == "endpoint_security";

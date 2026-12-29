@@ -118,6 +118,17 @@ TEST_CASE("sysext: malformed rows are skipped without throwing", "[antivirus]") 
     CHECK(sysext_av_state(no_ver[0]) == "installed"); // enabled but not active
 }
 
+TEST_CASE("sysext: the announced count is read from the listing's count line", "[antivirus]") {
+    CHECK(announced_sysext_count(kRealSysextList) == 1);
+    CHECK(announced_sysext_count(kEdrSysextList) == 2);
+    CHECK(announced_sysext_count("0 extension(s)\n") == 0);
+    for (const char* text : {"", "--- com.apple.system_extension.endpoint_security\n",
+                             "two extension(s)\n", " extension(s)\n"}) {
+        CAPTURE(text);
+        CHECK_FALSE(announced_sysext_count(text).has_value());
+    }
+}
+
 TEST_CASE("sanitize_field: neutralises pipe/CR/LF that would shift wire-format fields",
           "[antivirus]") {
     CHECK(sanitize_field("normal name") == "normal name");

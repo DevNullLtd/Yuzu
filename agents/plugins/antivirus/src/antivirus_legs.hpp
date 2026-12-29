@@ -15,7 +15,8 @@
  * answer `constrained`; the worst one is forwarded, once, whatever order the tools failed in. So
  * does a read that did not answer, `antivirus:probe_failed`: a path that could not be examined (a
  * stat error other than not-found), pgrep exiting with anything but 0 (running) or 1 (not running),
- * and `systemextensionsctl list` exiting non-zero (its output is then not parsed). Such a read is
+ * and `systemextensionsctl list` exiting non-zero or with its output capped (the output is then not
+ * parsed), or listing other than as many rows as its `N extension(s)` line announces. Such a read is
  * never "nothing installed", because an `ok` answer with fewer rows clears the stored rows, and a
  * product is `active` only when pgrep exited 0. PlistBuddy's exit is not read: its non-zero exit
  * is the answer for an unreadable bundle, which leaves the version off.
@@ -141,13 +142,17 @@ public:
         return code == 0;
     }
 
-    /// The tool's output when it exited 0; any other outcome is a failed read, so none is used.
+    /// The tool's whole output when it exited 0; any other outcome, a capped output included, is a
+    /// failed read, so none is used.
     std::string_view output_if_ok(const yuzu::agent::SubprocessResult& res) {
-        if (exit_code(res) == 0)
+        if (exit_code(res) == 0 && !res.output_truncated)
             return res.output;
-        failed_ = true;
+        fail();
         return {};
     }
+
+    /// Records a read that answered with something that cannot be used.
+    void fail() { failed_ = true; }
 
     /// A path's presence and file time. A path that could not be examined is a failed read.
     FileStat file(const std::string& path) {
@@ -279,7 +284,11 @@ inline void probe_vendors(Tools& tools, std::span<const Probe> table,
 
     std::string registry_names;
     const auto res = tools.run({"/usr/bin/systemextensionsctl", "list"});
-    for (const auto& ext : parse_sysext_list(tools.output_if_ok(res))) {
+    const auto listing = tools.output_if_ok(res);
+    const auto extensions = parse_sysext_list(listing);
+    if (announced_sysext_count(listing) != extensions.size())
+        tools.fail();
+    for (const auto& ext : extensions) {
         if (!is_endpoint_security(ext))
             continue;
         found.push_back({ext.name, std::string(sysext_av_state(ext))});
