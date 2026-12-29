@@ -325,9 +325,14 @@ inline void probe_vendors(Tools& tools, std::span<const Probe> table,
     }
 }
 
-/// A failed WMI query: a refusal is PERMISSION_DENIED, anything else UNAVAILABLE.
+/// A failed WMI query: a deadline is `antivirus:deadline_exceeded` (the daily sync skips the
+/// cycle), a refusal is PERMISSION_DENIED, anything else UNAVAILABLE.
 [[nodiscard]] inline yuzu::agent::RunnerFailureStatus
 wmi_failure(std::string_view error, const char* unavailable, const char* denied) {
+    // wmi_bounded.hpp's kWmiDeadlineExceeded, spelled out: that header is Windows-only.
+    if (error == "wmi_deadline_exceeded")
+        return {YUZU_RESULT_STATUS_CONSTRAINED, YUZU_RESULT_COMPLETENESS_PARTIAL,
+                stat_cause_token(yuzu::agent::BoundedStatus::TimedOut)};
     const bool refused = yuzu::shared::wmi_token::classify_wmi_error_token(error, 0) ==
                          yuzu::shared::wmi_token::WmiReadOutcome::denied;
     return {refused ? YUZU_RESULT_STATUS_PERMISSION_DENIED : YUZU_RESULT_STATUS_UNAVAILABLE,

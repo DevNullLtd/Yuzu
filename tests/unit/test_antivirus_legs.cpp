@@ -755,6 +755,18 @@ TEST_CASE("windows status: a failed Defender query is UNAVAILABLE and status-onl
     CHECK(read.reason == a.token);
 }
 
+TEST_CASE("windows: a WMI deadline is the deadline cause, not a missing namespace",
+          "[antivirus][legs]") {
+    for (const auto& a : {wsc_products_answer("wmi_deadline_exceeded", false, {}),
+                          defender_status_answer("wmi_deadline_exceeded", false, {})}) {
+        CHECK(a.level == StatusLevel::constrained);
+        CHECK(a.token == "antivirus:deadline_exceeded");
+        REQUIRE(a.typed.has_value());
+        CHECK(a.typed->status == YUZU_RESULT_STATUS_CONSTRAINED);
+        CHECK(a.typed->completeness == YUZU_RESULT_COMPLETENESS_PARTIAL);
+    }
+}
+
 TEST_CASE("windows status: no status instance is constrained, not a row", "[antivirus][legs]") {
     const auto a = defender_status_answer(std::nullopt, false, {});
     CHECK(a.level == StatusLevel::constrained);
