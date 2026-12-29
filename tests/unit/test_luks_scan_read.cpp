@@ -137,6 +137,21 @@ TEST_CASE("luks scan: the node of a listed name", "[luks_scan_read][agent]") {
     CHECK(yuzu::agent::detail::device_node("cciss!c0d0") == "/dev/cciss/c0d0");
 }
 
+TEST_CASE("luks scan: which failed read is a drive with no medium", "[luks_scan_read][agent]") {
+    using yuzu::agent::detail::is_empty_drive;
+    using yuzu::agent::detail::kCdNoDisc;
+    using yuzu::agent::detail::kCdTrayOpen;
+    using yuzu::agent::detail::kNoMedium;
+    CHECK(is_empty_drive("sda", false, kNoMedium, -1));
+    CHECK(is_empty_drive("sr0", true, EIO, kCdNoDisc));
+    CHECK(is_empty_drive("sr0", true, EIO, kCdTrayOpen));
+    CHECK(is_empty_drive("fd0", true, EIO, -1));
+    CHECK_FALSE(is_empty_drive("sr0", true, EIO, 4)); // a disc is in the drive
+    CHECK_FALSE(is_empty_drive("sdb", true, EIO, -1)); // a failing removable disk
+    CHECK_FALSE(is_empty_drive("fd0", false, EIO, -1));
+    CHECK_FALSE(is_empty_drive("sr0", true, ENXIO, kCdNoDisc));
+}
+
 TEST_CASE("luks scan: an empty drive and a running array's member hold nothing",
           "[luks_scan_read][agent]") {
     const auto judge = [](long read_result, bool empty, bool member) {

@@ -10,6 +10,8 @@
 
 #ifdef __linux__
 #include <fcntl.h>
+#include <linux/cdrom.h>
+#include <sys/ioctl.h>
 #include <unistd.h>
 
 #include <cerrno>
@@ -82,6 +84,9 @@ bool block_device_listed(const std::string& name) {
     return std::filesystem::exists("/sys/class/block/" + name, ec) || ec;
 }
 
+static_assert(detail::kNoMedium == ENOMEDIUM && detail::kCdNoDisc == CDS_NO_DISC &&
+              detail::kCdTrayOpen == CDS_TRAY_OPEN);
+
 LuksProbe probe_block_device(const std::string& name) {
     const int raw = ::open(detail::device_node(name).c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
     const int open_error = raw < 0 ? errno : 0;
@@ -94,7 +99,11 @@ LuksProbe probe_block_device(const std::string& name) {
             const ssize_t got = ::pread(fd.get(), out, size, static_cast<off_t>(offset));
             return got >= 0 ? static_cast<long>(got) : -static_cast<long>(errno);
         },
-        [](int error) { return error == ENOMEDIUM; },
+        [&fd, &name](int error) {
+            std::ifstream removable("/sys/class/block/" + name + "/removable");
+            return detail::is_empty_drive(name, removable.get() == '1', error,
+                                          ::ioctl(fd.get(), CDROM_DRIVE_STATUS, CDSL_CURRENT));
+        },
         [&name] { return detail::held_by_md_array("/sys/class/block", name); });
 }
 

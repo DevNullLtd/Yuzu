@@ -24,6 +24,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -130,6 +131,22 @@ inline bool held_by_md_array(const std::filesystem::path& root, const std::strin
 inline std::string device_node(std::string name) {
     std::replace(name.begin(), name.end(), '!', '/');
     return "/dev/" + name;
+}
+
+// <errno.h> ENOMEDIUM and <linux/cdrom.h> CDS_*, asserted equal in luks_scan_read.cpp: those
+// names exist on Linux only, and the rule below is tested on every host.
+inline constexpr int kNoMedium = 123;
+inline constexpr int kCdNoDisc = 1;
+inline constexpr int kCdTrayOpen = 2;
+
+/// Whether a read of @p name that failed with @p error is a drive with no medium, which holds
+/// nothing. A CD drive with no disc or an open tray (@p drive_status, the CDROM_DRIVE_STATUS
+/// answer; -1 where the device is no CD drive) and a removable floppy drive fail the read with EIO.
+inline bool is_empty_drive(std::string_view name, bool removable, int error, int drive_status) {
+    if (error == kNoMedium)
+        return true;
+    return error == EIO && (drive_status == kCdNoDisc || drive_status == kCdTrayOpen ||
+                            (removable && name.starts_with("fd")));
 }
 
 /// The verdict on an opened device over its pread-shaped @p read. @p empty_drive(error) says
