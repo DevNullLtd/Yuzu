@@ -73,7 +73,8 @@ const YuzuActionDescriptor kActionDescriptors[] = {
         /* .windows_leg = */
         {YUZU_SUPPORT_SUPPORTED, 1, "sqlite",
          "the baseline reads the directories and files of the fixed NTFS drives through handle-relative opens "
-         "and hashes regular files under a held handle, never a cloud placeholder"},
+         "and hashes regular files under a held handle, never a cloud placeholder; where it can open a volume's "
+         "change journal, it lists again what the journal names"},
     },
     {
         /* .action      = */ "find",
@@ -95,15 +96,18 @@ const YuzuActionDescriptor kActionDescriptors[] = {
         /* .linux_leg   = */
         {YUZU_SUPPORT_SUPPORTED, 1, "sqlite",
          "answers from the store: the indexing state, the store's size, why the baseline is not indexing, the "
-         "excluded directories no walk has reached, and each local volume's state and coverage"},
+         "excluded directories no walk has reached, and each local volume's state and coverage; no change "
+         "notifications are read"},
         /* .macos_leg   = */
         {YUZU_SUPPORT_SUPPORTED, 1, "sqlite",
          "answers from the store: the indexing state, the store's size, why the baseline is not indexing, the "
-         "excluded directories no walk has reached, and each local volume's state and coverage"},
+         "excluded directories no walk has reached, and each local volume's state and coverage; no change "
+         "notifications are read"},
         /* .windows_leg = */
         {YUZU_SUPPORT_SUPPORTED, 1, "sqlite",
          "answers from the store: the indexing state, the store's size, why the baseline is not indexing, the "
-         "excluded directories no walk has reached, and each fixed NTFS volume's state and coverage"},
+         "excluded directories no walk has reached, and each fixed NTFS volume's state, coverage and whether its "
+         "change journal is read"},
     },
 };
 
