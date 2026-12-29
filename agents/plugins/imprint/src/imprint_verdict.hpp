@@ -198,6 +198,7 @@ inline constexpr std::string_view kReasonReadNotStarted = "read_not_started";
 inline constexpr std::string_view kReasonPlanPartial = "plan_partial";
 inline constexpr std::string_view kReasonRootUnreadable = "root_unreadable";
 inline constexpr std::string_view kReasonVolumeReplaced = "volume_replaced";
+inline constexpr std::string_view kReasonNotifyGap = "notify_gap"; ///< change records of the volume were lost
 
 /// The reason a stored coverage row has. A stalled walk is work that timed out; every other gap is a scope whose
 /// records a walk invalidated or has not yet written again.

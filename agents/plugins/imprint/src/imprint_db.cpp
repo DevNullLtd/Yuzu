@@ -893,6 +893,8 @@ std::expected<VolumeRecord, std::string> volume_from_row(sqlite3_stmt* stmt) {
     v.tag_hits = sqlite3_column_int64(stmt, 12);
     v.tag_misses = sqlite3_column_int64(stmt, 13);
     v.tag_refusals = sqlite3_column_int64(stmt, 14);
+    if (const auto* blob = sqlite3_column_blob(stmt, 15))
+        v.notify_position.assign(static_cast<const char*>(blob), static_cast<std::size_t>(sqlite3_column_bytes(stmt, 15)));
     return v;
 }
 
@@ -984,7 +986,7 @@ std::expected<std::vector<VolumeRecord>, std::string> ImprintDb::volumes_locked(
     auto stmt = prepare(db_.get(),
                         "SELECT volume_id, volume_key, mount_path, fs_type, tag_capable, state, "
                         "identity_established, notify_position_set, coverage_generation, "
-                        "last_reconcile_at, state_changed_at, tag_writes, tag_hits, tag_misses, tag_refusals "
+                        "last_reconcile_at, state_changed_at, tag_writes, tag_hits, tag_misses, tag_refusals, notify_position "
                         "FROM volumes ORDER BY volume_id");
     if (!stmt)
         return std::unexpected(std::move(stmt.error()));
@@ -1005,7 +1007,7 @@ std::expected<std::optional<VolumeRecord>, std::string> ImprintDb::find_volume_l
     auto stmt = prepare(db_.get(),
                         "SELECT volume_id, volume_key, mount_path, fs_type, tag_capable, state, "
                         "identity_established, notify_position_set, coverage_generation, "
-                        "last_reconcile_at, state_changed_at, tag_writes, tag_hits, tag_misses, tag_refusals "
+                        "last_reconcile_at, state_changed_at, tag_writes, tag_hits, tag_misses, tag_refusals, notify_position "
                         "FROM volumes WHERE volume_key = ?1");
     if (!stmt)
         return std::unexpected(std::move(stmt.error()));
@@ -1043,7 +1045,7 @@ std::expected<VolumeRecord, std::string> ImprintDb::volume_locked(int64_t volume
     auto stmt = prepare(db_.get(),
                         "SELECT volume_id, volume_key, mount_path, fs_type, tag_capable, state, "
                         "identity_established, notify_position_set, coverage_generation, "
-                        "last_reconcile_at, state_changed_at, tag_writes, tag_hits, tag_misses, tag_refusals "
+                        "last_reconcile_at, state_changed_at, tag_writes, tag_hits, tag_misses, tag_refusals, notify_position "
                         "FROM volumes WHERE volume_id = ?1");
     if (!stmt)
         return std::unexpected(std::move(stmt.error()));
@@ -1987,9 +1989,45 @@ std::expected<void, std::string> ImprintDb::write_progress_locked(int64_t volume
                      progress.idle_slices, now);
 }
 
+std::expected<void, std::string> ImprintDb::write_notify_position_locked(int64_t volume_id,
+                                                                        std::string_view position) {
+    // An empty span binds NULL: the column and its flag are cleared together.
+    return run_write(db_.get(),
+                     "UPDATE volumes SET notify_position = ?2, notify_position_set = (?2 IS NOT NULL) "
+                     "WHERE volume_id = ?1",
+                     volume_id,
+                     std::span<const std::uint8_t>{reinterpret_cast<const std::uint8_t*>(position.data()),
+                                                   position.size()});
+}
+
+std::expected<FencedWrite, std::string>
+ImprintDb::record_notify_gap(const WriteFence& fence, int64_t volume_id, std::string_view mount_path, int64_t now) {
+    return in_write_txn([&]() -> std::expected<FencedWrite, std::string> {
+        const auto holds = fence_holds_locked(fence);
+        if (!holds)
+            return std::unexpected(std::move(holds.error()));
+        if (!*holds)
+            return FencedWrite::stale;
+        const auto pass = select_pairs(db_.get(), "SELECT pass, 0 FROM baseline_progress WHERE volume_id = ?1",
+                                       volume_id);
+        if (!pass)
+            return std::unexpected(std::move(pass.error()));
+        // Stamped with the current pass, so the end of this pass keeps it and only a later clean one retires it.
+        if (auto r = record_coverage_locked(volume_id, mount_path, CoverageKind::gap, kReasonNotifyGap, 0, now,
+                                            pass->empty() ? 1 : pass->front().first);
+            !r)
+            return std::unexpected(std::move(r.error()));
+        if (auto r = write_notify_position_locked(volume_id, {}); !r)
+            return std::unexpected(std::move(r.error()));
+        if (auto r = settle_volume_locked(volume_id, now); !r)
+            return std::unexpected(std::move(r.error()));
+        return FencedWrite::stored;
+    });
+}
+
 std::expected<FencedWrite, std::string>
 ImprintDb::begin_pass(const WriteFence& fence, int64_t volume_id, std::string_view volume_identity,
-                      int64_t now) {
+                      int64_t now, std::string_view notify_position) {
     return in_write_txn([&]() -> std::expected<FencedWrite, std::string> {
         const auto holds = fence_holds_locked(fence);
         if (!holds)
@@ -2006,6 +2044,9 @@ ImprintDb::begin_pass(const WriteFence& fence, int64_t volume_id, std::string_vi
         fresh.pass = (last->empty() ? 0 : last->front().first) + 1;
         if (auto r = write_progress_locked(volume_id, fresh, now); !r)
             return std::unexpected(std::move(r.error()));
+        if (!notify_position.empty())
+            if (auto r = write_notify_position_locked(volume_id, notify_position); !r)
+                return std::unexpected(std::move(r.error()));
         if (auto r = run_write(db_.get(), "DELETE FROM coverage WHERE volume_id = ?1 AND pass = ?2", volume_id,
                                fresh.pass);
             !r)
@@ -2197,6 +2238,9 @@ std::expected<VolumeSynced, std::string> ImprintDb::apply_volume_sync(const Writ
                 !r)
                 return std::unexpected(std::move(r.error()));
         }
+        if (sync.notify_position)
+            if (auto r = write_notify_position_locked(id, *sync.notify_position); !r)
+                return std::unexpected(std::move(r.error()));
         if (sync.recount) { // the walk starts again: the notes below are the new walk's
             if (auto r = drop_walk_state(db_.get(), id); !r)
                 return std::unexpected(std::move(r.error()));
@@ -2349,7 +2393,7 @@ ImprintDb::apply_enumeration(const WriteFence& fence, int64_t volume_id,
                              std::span<const EnumeratedFile> entries,
                              std::span<const CoverageNote> notes, const BaselineProgress& next,
                              int64_t now, std::span<const AbsentName> removals,
-                             std::span<const std::string> recount) {
+                             std::span<const std::string> recount, const NotifyWrite* notify) {
     if (next.policy != fence.policy)
         return std::unexpected("the next position was planned under another policy than the fence");
     // Not in_write_txn: a store that is full must keep nothing and still answer `no_space`, not a
@@ -2453,6 +2497,19 @@ ImprintDb::apply_enumeration(const WriteFence& fence, int64_t volume_id,
             return fail(std::move(r.error()));
     }
 
+    if (notify) {
+        for (const auto& dir : notify->listed_dirs)
+            if (auto r = run_write(db_.get(),
+                                   "DELETE FROM coverage WHERE volume_id = ?1 AND pass = ?2 AND reason IN "
+                                   YUZU_IMPRINT_COUNT_REASONS " AND scope_path = ?3",
+                                   volume_id, next.pass, std::string_view{dir});
+                !r)
+                return fail(std::move(r.error()));
+        if (!notify->position.empty())
+            if (auto r = write_notify_position_locked(volume_id, notify->position); !r)
+                return fail(std::move(r.error()));
+    }
+
     auto held = select_pairs(db_.get(), "SELECT count(*), 0 FROM coverage WHERE volume_id = ?1", volume_id);
     if (!held)
         return fail(std::move(held.error()));
@@ -2489,7 +2546,8 @@ ImprintDb::apply_enumeration(const WriteFence& fence, int64_t volume_id,
     }
     if (auto r = write_progress_locked(volume_id, next, now); !r)
         return fail(std::move(r.error()));
-    if (next.phase == BaselinePhase::enumerated) {
+    const bool pass_ends = !notify && next.phase == BaselinePhase::enumerated;
+    if (pass_ends) {
         // The walk reached its end (or was ended with a gap): the pass ended now. A row an earlier pass
         // wrote and this pass did not write again is not true of the tree any more; a standing row
         // (pass 0) is left to the policy or plan change that disproves it.
@@ -2501,6 +2559,9 @@ ImprintDb::apply_enumeration(const WriteFence& fence, int64_t volume_id,
                                volume_id, next.pass);
             !r)
             return fail(std::move(r.error()));
+    }
+    // A change batch adds rows and marks on a volume that may have no pass walking, so its state is settled too.
+    if (pass_ends || notify) {
         if (auto r = settle_volume_locked(volume_id, now); !r)
             return fail(std::move(r.error()));
     }

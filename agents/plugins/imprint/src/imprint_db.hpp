@@ -166,6 +166,7 @@ struct VolumeRecord {
     /// value, says "unset".
     bool identity_established{false};
     bool notify_position_set{false};
+    std::string notify_position; ///< the change-journal position, opaque bytes here; empty when none is stored
     int64_t coverage_generation{0};
     int64_t last_reconcile_at{0};
     int64_t state_changed_at{0};
@@ -452,6 +453,7 @@ struct VolumeSync {
     bool recount{false};                 ///< the walk starts again from the root: per-directory counts go
     bool reset_tags{false};              ///< another volume answers to this key: what the tag work proved here goes
     std::vector<int64_t> doomed;         ///< directory rows marked as the top of a subtree to remove
+    std::optional<std::string> notify_position; ///< when set, replaces the stored position; empty clears it
 };
 
 /// What apply_volume_sync did: `stale` stored nothing; `volume_id` is 0 for a detached volume the
@@ -459,6 +461,13 @@ struct VolumeSync {
 struct VolumeSynced {
     bool stale{false};
     int64_t volume_id{0};
+};
+
+/// What makes a write a change batch's rather than a walk's: it ends no pass.
+struct NotifyWrite {
+    std::string position; ///< stored with the batch; empty leaves the stored one (more of the batch is to be listed)
+    /// Directories listed anew without what is below them: this pass's counts for each are written afresh.
+    std::vector<std::string> listed_dirs;
 };
 
 /// What apply_enumeration did. `no_space` is the store's own page ceiling (SQLITE_FULL): nothing was
@@ -670,7 +679,13 @@ public:
     /// cursor, no stall and no idle slice, under `fence.policy` and `volume_identity`, with the coverage rows the
     /// walk wrote under that pass number deleted. `stale` stores nothing and leaves the row as it was.
     [[nodiscard]] std::expected<FencedWrite, std::string>
-    begin_pass(const WriteFence& fence, int64_t volume_id, std::string_view volume_identity, int64_t now);
+    begin_pass(const WriteFence& fence, int64_t volume_id, std::string_view volume_identity, int64_t now,
+               std::string_view notify_position = {}); ///< empty leaves the stored position
+
+    /// Change records of one volume were lost, in one transaction behind the fence: a `notify_gap` row of the
+    /// volume's current pass on `mount_path`, and no stored position.
+    [[nodiscard]] std::expected<FencedWrite, std::string>
+    record_notify_gap(const WriteFence& fence, int64_t volume_id, std::string_view mount_path, int64_t now);
     /// Stores one slice in ONE transaction: the entries (each name a paths row, a hard link has
     /// several, its directories created as needed), the coverage notes and the volume's next walk
     /// position. `removals` (from `absent_in_range`) go in the same transaction: each absent name is deleted
@@ -683,7 +698,7 @@ public:
     apply_enumeration(const WriteFence& fence, int64_t volume_id,
                       std::span<const EnumeratedFile> entries, std::span<const CoverageNote> notes,
                       const BaselineProgress& next, int64_t now, std::span<const AbsentName> removals = {},
-                      std::span<const std::string> recount = {});
+                      std::span<const std::string> recount = {}, const NotifyWrite* notify = nullptr);
     /// Up to `limit` pending files after (`after_size`, `after_row`), smallest first. A file with
     /// several names answers one path. A pending row with no name is passed over.
     [[nodiscard]] std::expected<std::vector<PendingFile>, std::string>
@@ -864,6 +879,7 @@ private:
                                                                std::string_view reason,
                                                                SliceStmts& stmts);
     std::expected<void, std::string> write_digest_position_locked(const DigestPosition& next);
+    std::expected<void, std::string> write_notify_position_locked(int64_t volume_id, std::string_view position);
     std::expected<void, std::string> write_progress_locked(int64_t volume_id,
                                                            const BaselineProgress& progress,
                                                            int64_t now);
