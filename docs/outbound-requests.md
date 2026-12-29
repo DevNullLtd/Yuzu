@@ -514,11 +514,11 @@ A replay moves the request from `dead` back to `pending`, reason `operator_repla
   request), its caller key, its payload and its ordering key. It keeps its place in the order of its key, so
   it is sent before the requests queued after it.
 - **No duplicate-risk confirmation.** Yuzu treats a `dead` request as having had no effect in its current
-  generation: the sender ends a request `dead` when a check refused it before a send, when it reads the
+  generation: the sender ends a request `dead` when a send-time check refused it, when it reads the
   vendor's answer as a rejection, or when a throttle outlasted its life, and every send whose outcome it
   reads as unknown goes to `needs_resolution`, which has its own action (`send_again`, with
   `confirm_duplicate_risk`). When the vendor's answer ended the request (`rejected_by_vendor` or
-  `throttle_beyond_horizon`), Yuzu cannot check that the vendor created nothing before it answered, so
+  `throttle_beyond_horizon`), Yuzu does not check that the vendor created nothing before it answered, so
   search the vendor for the record before the replay. The preview token is the confirmation. As a second
   guard, a replay is refused as `effect_unknown` when the attempt of the request's latest claim (the attempt
   row whose number is the request's own attempt number) has no settled result, arrived late, or ended

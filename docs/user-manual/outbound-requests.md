@@ -171,7 +171,7 @@ metrics, and the reference is not written to the audit row.
   its submitter, its caller key, its variables and, if it has one, its ordering key and its place in the
   key's order. It needs no duplicate-risk confirmation, because Yuzu treats a `dead` request as
   having had no effect in its current generation. When the vendor's answer ended the request
-  (`rejected_by_vendor` or `throttle_beyond_horizon`), Yuzu cannot check that the vendor created nothing
+  (`rejected_by_vendor` or `throttle_beyond_horizon`), Yuzu does not check that the vendor created nothing
   before it answered: search the vendor for the record before you replay, or before you submit the work
   again. A replay needs MFA step-up on a browser session and, over MCP, an approval ticket
   (supervised tier). It counts toward the queue limits as a submit does. The check that refuses a replay

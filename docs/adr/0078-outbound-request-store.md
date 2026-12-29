@@ -312,7 +312,9 @@ decisions below hold for the replay and the preview.
 4. **No second confirmation.** Yuzu treats a `dead` request as having had no effect in its current
    generation: every send whose outcome it reads as unknown goes to `needs_resolution`, which keeps its own
    action and its duplicate-risk confirmation. A vendor's answer that ends a request `dead` is a reading,
-   not a proof, so the operator is told to search the vendor for the record before such a replay. The token is the confirmation of a replay. The one extra guard, `effect_unknown`, reads
+   not a proof, so the operator is told to search the vendor for the record before such a replay. The token is the confirmation of a replay. A
+   replay is also refused as `duplicate_found` when a check found more than one row for the request
+   (ADR-0079). The other guard, `effect_unknown`, reads
    the attempt of the request's latest claim only. It does not read the attempts of earlier claims: when an
    operator sent the request again earlier, that decision already carried the duplicate-risk confirmation,
    and refusing every older ambiguous attempt would send the operator to a new submit with the same risk
