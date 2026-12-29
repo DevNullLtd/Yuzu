@@ -61,12 +61,10 @@ struct UsnPage {
     std::vector<UsnRecord> records;
 };
 
-/// One record of the change journal: the file record plus what happened to it, and when.
+/// One record of the change journal: the file record plus what happened to it.
 struct UsnJournalRecord : UsnRecord {
-    std::uint64_t usn = 0;         ///< this record's position in the journal
-    std::uint32_t reason = 0;      ///< USN_REASON_*
-    std::uint32_t source_info = 0; ///< USN_SOURCE_*
-    std::uint64_t timestamp = 0;   ///< FILETIME
+    std::uint64_t usn = 0;    ///< this record's position in the journal
+    std::uint32_t reason = 0; ///< USN_REASON_*
 };
 
 struct UsnJournalPage {
@@ -114,13 +112,9 @@ inline constexpr std::size_t kUsnV3NameLengthOffset = 72;
 inline constexpr std::size_t kUsnV3NameOffsetOffset = 74;
 inline constexpr std::size_t kUsnV3HeaderSize = 76;
 inline constexpr std::size_t kUsnV2UsnOffset = 24;
-inline constexpr std::size_t kUsnV2TimeStampOffset = 32;
 inline constexpr std::size_t kUsnV2ReasonOffset = 40;
-inline constexpr std::size_t kUsnV2SourceInfoOffset = 44;
 inline constexpr std::size_t kUsnV3UsnOffset = 40;
-inline constexpr std::size_t kUsnV3TimeStampOffset = 48;
 inline constexpr std::size_t kUsnV3ReasonOffset = 56;
-inline constexpr std::size_t kUsnV3SourceInfoOffset = 60;
 inline constexpr std::size_t kUsnIdHalf = 8; // the high half of a 128-bit id follows the low half
 // FILE_LINKS_INFORMATION: { u32 BytesNeeded; u32 EntriesReturned; entry... }
 inline constexpr std::size_t kLinksHeaderSize = 8;
@@ -249,11 +243,7 @@ parse_usn_journal_output(std::span<const std::byte> bytes, const Limits& limits 
         // The record is at least its version's header long, so these loads are in range.
         const bool v3 = rec.major == 3;
         rec.usn = *load<std::uint64_t>(b, off + (v3 ? kUsnV3UsnOffset : kUsnV2UsnOffset), le);
-        rec.timestamp = *load<std::uint64_t>(
-            b, off + (v3 ? kUsnV3TimeStampOffset : kUsnV2TimeStampOffset), le);
         rec.reason = *load<std::uint32_t>(b, off + (v3 ? kUsnV3ReasonOffset : kUsnV2ReasonOffset), le);
-        rec.source_info = *load<std::uint32_t>(
-            b, off + (v3 ? kUsnV3SourceInfoOffset : kUsnV2SourceInfoOffset), le);
         page.records.push_back(std::move(rec));
         off += *len;
     }

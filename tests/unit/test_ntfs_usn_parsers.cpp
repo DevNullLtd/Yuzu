@@ -70,13 +70,10 @@ Bytes v3(std::uint64_t frn_lo, std::uint64_t frn_hi, std::uint64_t parent_lo,
 }
 
 /// Fills the change fields of a V2 or V3 record at the offsets the kernel documents.
-Bytes journalled(Bytes r, std::uint64_t usn, std::uint64_t timestamp, std::uint32_t reason,
-                 std::uint32_t source) {
+Bytes journalled(Bytes r, std::uint64_t usn, std::uint32_t reason) {
     const bool is_v3 = std::to_integer<int>(r[4]) == 3;
     put_at(r, is_v3 ? 40 : 24, usn, 8);
-    put_at(r, is_v3 ? 48 : 32, timestamp, 8);
     put_at(r, is_v3 ? 56 : 40, reason, 4);
-    put_at(r, is_v3 ? 60 : 44, source, 4);
     return r;
 }
 
@@ -305,8 +302,8 @@ TEST_CASE("a bad third record returns the error and no records", "[ntfs_usn]") {
 
 TEST_CASE("a journal page decodes the next USN and two chained V2 records", "[ntfs_usn]") {
     const auto r = ntfs::parse_usn_journal_output(as_span(page(
-        900, {journalled(v2(10, 5, kDirectory, u"new"), 100, 111, ntfs::kUsnReasonFileCreate, 7),
-              journalled(v2(11, 10, 0x20, u"a.txt"), 200, 222, ntfs::kUsnReasonClose, 0)})));
+        900, {journalled(v2(10, 5, kDirectory, u"new"), 100, ntfs::kUsnReasonFileCreate),
+              journalled(v2(11, 10, 0x20, u"a.txt"), 200, ntfs::kUsnReasonClose)})));
     REQUIRE(r.has_value());
     CHECK(r->next_usn == 900);
     REQUIRE(r->records.size() == 2);
@@ -315,12 +312,9 @@ TEST_CASE("a journal page decodes the next USN and two chained V2 records", "[nt
     CHECK(r->records[0].attributes == kDirectory);
     CHECK(r->records[0].name == u"new");
     CHECK(r->records[0].usn == 100);
-    CHECK(r->records[0].timestamp == 111);
     CHECK(r->records[0].reason == ntfs::kUsnReasonFileCreate);
-    CHECK(r->records[0].source_info == 7);
     CHECK(r->records[1].name == u"a.txt");
     CHECK(r->records[1].usn == 200);
-    CHECK(r->records[1].timestamp == 222);
     CHECK(r->records[1].reason == ntfs::kUsnReasonClose);
 }
 
@@ -328,7 +322,7 @@ TEST_CASE("a V3 journal record keeps both halves of each 128-bit id", "[ntfs_usn
     const auto r = ntfs::parse_usn_journal_output(as_span(page(
         1, {journalled(v3(0x1111111111111111ULL, 0x2222222222222222ULL, 0x3333333333333333ULL,
                           0x4444444444444444ULL, 0x20, u"b"),
-                       50, 60, ntfs::kUsnReasonFileDelete, 3)})));
+                       50, ntfs::kUsnReasonFileDelete)})));
     REQUIRE(r.has_value());
     REQUIRE(r->records.size() == 1);
     const auto& rec = r->records[0];
@@ -337,9 +331,7 @@ TEST_CASE("a V3 journal record keeps both halves of each 128-bit id", "[ntfs_usn
     CHECK(rec.parent_lo == 0x3333333333333333ULL);
     CHECK(rec.parent_hi == 0x4444444444444444ULL);
     CHECK(rec.usn == 50);
-    CHECK(rec.timestamp == 60);
     CHECK(rec.reason == ntfs::kUsnReasonFileDelete);
-    CHECK(rec.source_info == 3);
 }
 
 TEST_CASE("a journal page under 8 bytes is truncated and 8 bytes is no records", "[ntfs_usn]") {
@@ -354,7 +346,7 @@ TEST_CASE("a journal page under 8 bytes is truncated and 8 bytes is no records",
 }
 
 TEST_CASE("one bad journal record fails the whole page", "[ntfs_usn]") {
-    const Bytes good = journalled(v2(1, 5, 0, u"ab"), 1, 1, 0, 0);
+    const Bytes good = journalled(v2(1, 5, 0, u"ab"), 1, 0);
     struct Case {
         const char* what;
         std::size_t at; // offset inside the second record
@@ -367,7 +359,7 @@ TEST_CASE("one bad journal record fails the whole page", "[ntfs_usn]") {
                           Case{"length past the buffer", 0, 4096, 4, UsnParseError::truncated},
                           Case{"name past the record", 56, 8, 2, UsnParseError::malformed}}) {
         INFO(c.what);
-        Bytes second = journalled(v2(2, 5, 0, u"cd"), 2, 2, 0, 0);
+        Bytes second = journalled(v2(2, 5, 0, u"cd"), 2, 0);
         put_at(second, c.at, c.value, c.width);
         const auto r = ntfs::parse_usn_journal_output(as_span(page(9, {good, second})));
         REQUIRE_FALSE(r.has_value());

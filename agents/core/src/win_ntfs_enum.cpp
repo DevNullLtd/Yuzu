@@ -213,9 +213,7 @@ static_assert(offsetof(USN_RECORD, FileNameLength) == ntfs::kUsnV2NameLengthOffs
 static_assert(offsetof(USN_RECORD, FileNameOffset) == ntfs::kUsnV2NameOffsetOffset);
 static_assert(offsetof(USN_RECORD, FileName) == ntfs::kUsnV2HeaderSize);
 static_assert(offsetof(USN_RECORD, Usn) == ntfs::kUsnV2UsnOffset);
-static_assert(offsetof(USN_RECORD, TimeStamp) == ntfs::kUsnV2TimeStampOffset);
 static_assert(offsetof(USN_RECORD, Reason) == ntfs::kUsnV2ReasonOffset);
-static_assert(offsetof(USN_RECORD, SourceInfo) == ntfs::kUsnV2SourceInfoOffset);
 static_assert(sizeof(FILE_ID_128) == 2 * ntfs::kUsnIdHalf);
 #ifdef _MSC_VER
 static_assert(offsetof(USN_RECORD_V3, RecordLength) == ntfs::kUsnLengthOffset);
@@ -227,9 +225,7 @@ static_assert(offsetof(USN_RECORD_V3, FileNameLength) == ntfs::kUsnV3NameLengthO
 static_assert(offsetof(USN_RECORD_V3, FileNameOffset) == ntfs::kUsnV3NameOffsetOffset);
 static_assert(offsetof(USN_RECORD_V3, FileName) == ntfs::kUsnV3HeaderSize);
 static_assert(offsetof(USN_RECORD_V3, Usn) == ntfs::kUsnV3UsnOffset);
-static_assert(offsetof(USN_RECORD_V3, TimeStamp) == ntfs::kUsnV3TimeStampOffset);
 static_assert(offsetof(USN_RECORD_V3, Reason) == ntfs::kUsnV3ReasonOffset);
-static_assert(offsetof(USN_RECORD_V3, SourceInfo) == ntfs::kUsnV3SourceInfoOffset);
 #endif
 
 // MFT_ENUM_DATA_V1, which only newer SDK headers declare.
