@@ -518,11 +518,6 @@ agent_test_exe = executable(
     'unit/test_certificates_macos.cpp',  # A-1.11 (INT-2 handoff): existed unregistered on the branch;
                                           # macos_console_user.hpp already reachable via the agents/shared
                                           # include_directories entry below.
-    'unit/test_certificates_store_honesty.cpp',  # WS-A: pure Windows/Linux store-honesty + #3245 delete-recheck decision vectors (certificates_macos_parsers.hpp)
-    'unit/test_certificates_linux_store.cpp',  # WS-A a1: real syscall-level delete against a TempDir (certificates_linux_store.hpp; POSIX-guarded, runs on macOS too)
-    'unit/test_certificates_macos_actions.cpp',  # WS-B: action-level LocalDispatcher tests for the SecItem
-                                                  # sentinel + console-owner recheck orchestration (#4374 fix
-                                                  # shape 2 + 3); __APPLE__-guarded, empty TU elsewhere.
     'unit/test_passwd_lookup.cpp',       # #3406: bounded passwd resolution (agent-core seam). The
                                           # load-bearing case injects a NEVER-RETURNING lookup and asserts
                                           # the caller is released inside its budget -- the regression that
@@ -606,6 +601,7 @@ agent_test_exe = executable(
     'unit/test_certificates_profiles.cpp',     # cert discover: configuration and provisioning profile reader (certificates_profiles.hpp), certificate payloads only, pure
     'unit/test_certificates_container_layers.cpp',  # cert discover: container store layer roots from store metadata (certificates_container_layers.hpp), over an in-memory fake store, no temp tree
     'unit/test_win_cert_store_read.cpp',      # cert discover: the Windows system-store reads (agent-core), the property rule and the two-pass paging over an injected store walk
+    'unit/test_win_cert_store_delete.cpp',    # cert delete: the Windows system-store delete (agent-core), the walk over an injected store, the driver and the refused name or location
     'unit/test_win_profile_list_read.cpp',    # cert discover and scan: the bounded read of the ProfileList and the loaded user hive names (agent-core), over an injected reader on every OS
     'unit/test_certificates_discover.cpp',    # cert discover: the pure driver (request, keyed adapter, slices, paging inside a row group, sealed cursor) over fake sources
     'unit/test_cert_revocation.cpp',  # cert discover: CRL and OCSP response decode (agents/shared/cert_revocation.hpp), pure
@@ -626,6 +622,7 @@ agent_test_exe = executable(
     'unit/test_certificates_walk.cpp',        # cert walk: the pure plan (mount and drive rules, user directories, the Windows profile list), the leg wrappers, stages, slot and busy answers, and the acceptance cases over an in-memory tree
     'unit/test_certificates_governor.cpp',    # cert actions: the one admission rule (the family slot first, the device-load check second), pure
     'unit/test_certificates_pipeline_table.cpp', # cert actions: every source state through discover, scan, walk and protocols, one verdict column, pure
+    'unit/test_certificates_delete.cpp',       # cert delete: the request, the lookup of an occurrence, every refusal and answer of the acts over injected boundaries
     'unit/test_sealed_token.cpp',             # cert discover: the keyed mac, keystream and whole-token seal (agents/shared/sealed_token.hpp), pure
     'unit/test_certificates_cursor.cpp',      # cert actions: the sealed cursor (certificates_cursor.hpp), the body codec apart from the seal, pure
     'unit/test_certificates_resume_counting.cpp', # cert actions: what a resumed read does not pay again, counted at the listing, file, page and row boundaries (exact counts, pure)
@@ -2426,6 +2423,7 @@ if build_server
       'unit/server/test_outbound_enqueue_service.cpp', # outbound REST engine (PR 1.5): enqueue service over a fake backend (no PG)
       'unit/server/test_outbound_sender.cpp', # outbound REST engine (PR 1.6): the sender over fakes (no PG)
       'unit/server/test_outbound_sender_token.cpp', # outbound REST engine (PR 3.1): the sender with an OAuth2 token source over fakes (no PG)
+      'unit/server/test_outbound_credential_rotation.cpp', # outbound REST engine: a credential switched while requests are sent
       'unit/server/test_outbound_submitter_authority.cpp', # outbound REST engine (PR 1.8): the send-time submitter check over fakes (no PG)
       'unit/server/test_outbound_submitter_authority_reads.cpp', # outbound REST engine (PR 1.8): the production reads behind that check over a real AuthDB + RbacStore, [pg][auth_db][outbound_authority_reads]
       'unit/server/test_outbound_backoff.cpp', # outbound REST engine (PR 1.7): retry delay (pure, no PG)
@@ -7379,9 +7377,12 @@ test('certificates no key material lexical gate selftest',
   timeout: 60,
 )
 
-# The four certificate actions run through one pipeline: no run_protocols_slice, ProtoCursor, protocols_trailer_row
-# or cp1 spelling exists under agents/, and is_gap, trailer_row and status_source each have one definition in the
-# certificate sources. The self-test plants each forbidden spelling and each second definition and requires it be named.
+# The five certificate actions (discover, protocols, scan, walk, delete) run through one pipeline: no run_protocols_slice,
+# ProtoCursor, protocols_trailer_row or cp1 spelling and no name of a reader outside the driver's legs exists under agents/,
+# and is_gap, trailer_row and status_source each have one definition in the certificate sources. `delete` has one act per
+# place (one store delete call in agent core, one delete-certificate argv, one unlink_at call), never names discover_carry,
+# and actions() lists exactly the five. The self-test plants each forbidden spelling, each second definition and each
+# second act and requires it be named.
 test('certificates one pipeline lexical gate',
   _python3_test,
   args: [files('test_certificates_one_pipeline_lexical.py')],

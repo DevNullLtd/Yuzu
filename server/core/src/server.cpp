@@ -9694,8 +9694,8 @@ public:
 
         // OutboundConnectionStore (#9381, ADR-0077): born on Postgres, authoritative, fail-closed.
         // Same order as the block above: its own SecretCodec (constructed only), then the store
-        // (migrates `outbound_connection_store` and registers connection.credential), then
-        // SecretCodec::init(). Nothing sends a request yet.
+        // (migrates `outbound_connection_store` and registers connection.credential and
+        // connection.next_credential), then SecretCodec::init().
         if (pg_pool_ && !startup_failed_) {
             outbound_secret_codec_ = std::make_unique<pg::SecretCodec>(*auth_key_provider_);
             outbound_connection_store_ = std::make_unique<outbound::OutboundConnectionStore>(
@@ -9723,15 +9723,17 @@ public:
                     } else {
                         outbound_connection_store_->set_metrics(&metrics_);
                         // A credential sealed for another destination than the row's is the
-                        // sign of an edited row. The row carries the connection id only, and at
-                        // most one is written per connection every 5 minutes (the counter is not
-                        // throttled).
+                        // sign of an edited row. The row carries the connection id and the
+                        // column (`credential` or `next_credential`), and at most one is written
+                        // per connection and column every 5 minutes on each server process (the
+                        // counter is not throttled).
                         outbound_connection_store_->set_binding_mismatch_sink(
-                            [this](std::int64_t id) {
+                            [this](std::int64_t id, std::string_view column) {
                                 if (!audit_store_ || !audit_store_->is_open())
                                     return;
-                                if (!outbound_credential_audit_throttle_.admit("mismatch:" +
-                                                                               std::to_string(id)))
+                                if (!outbound_credential_audit_throttle_.admit(
+                                        "mismatch:" + std::string{column} + ":" +
+                                        std::to_string(id)))
                                     return;
                                 (void)audit_store_->log(
                                     {.timestamp = std::time(nullptr),
@@ -9740,14 +9742,17 @@ public:
                                      .action = "outbound_connection.credential.binding_mismatch",
                                      .target_type = "OutboundConnection",
                                      .target_id = std::to_string(id),
-                                     .detail = "credential not sealed for the stored destination",
+                                     .detail = "credential not sealed for the stored destination "
+                                               "column=" +
+                                               std::string{column},
                                      .result = "denied"});
                             });
                         // ADR-0010 §Decision 3: audit every decrypt failure, as the offload
                         // hook above. The lambda reads `audit_store_` at call time; stop()
                         // clears the hook before destroying the codec. A queue behind one
                         // broken credential would otherwise write a row per request, so a
-                        // failure row repeats at most once per distinct detail every 5 minutes.
+                        // failure row repeats at most once per distinct detail every 5 minutes in
+                        // this process.
                         outbound_secret_codec_->set_audit_hook(
                             [this](std::string_view verb, const std::string& detail_json) {
                                 if (!audit_store_ || !audit_store_->is_open())
@@ -29774,8 +29779,8 @@ private:
     std::unique_ptr<outbound::StoreReconcilerBackend> outbound_reconciler_backend_;
     std::unique_ptr<outbound::OutboundAuditReconciler> outbound_reconciler_;
     std::thread outbound_reconcile_thread_; // joined beside the sender thread
-    /// One audit row per connection and failure per 5 minutes for credential-open trouble; the
-    /// counters beside the rows are never throttled.
+    /// One audit row per distinct failure per 5 minutes in this process for credential-open
+    /// trouble; the counters beside the rows are never throttled.
     outbound::AuditThrottle outbound_credential_audit_throttle_{std::chrono::minutes{5}};
 
     // Phase 7: Inventory Store (Issue 7.17)

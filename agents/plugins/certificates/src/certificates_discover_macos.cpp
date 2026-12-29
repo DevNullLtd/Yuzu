@@ -7,6 +7,7 @@
 // Other users' login keychains and the user trust domain need a user session and are never attempted: one
 // coverage row each, `not_attempted: needs_user_session`.
 
+#include "certificates_delete.hpp"
 #include "certificates_discover.hpp"
 #include "certificates_file_leg.hpp"
 #include "certificates_firmware.hpp"
@@ -198,5 +199,32 @@ std::vector<Source> build_platform_plan(const PlatformCtx& ctx) {
 }
 
 } // namespace yuzu::certificates_discover
+
+namespace yuzu::certificates_delete {
+
+/// The one place `delete` acts on under macOS: the System keychain, the same source `discover` reads it through (so an
+/// occurrence id of `discover` is found here). The act removes the item by the SHA-1 of its bytes and proves the answer with
+/// a second lookup over a fresh source of the same keychain (presence_in).
+std::vector<DeleteTarget> build_delete_targets(const DeleteCtx& ctx) {
+    namespace cd = ::yuzu::certificates_discover;
+    const std::string path = yuzu::macos::system_keychain_path();
+    DeleteTarget target;
+    target.source = cd::keychain_source(path, "machine");
+    target.act = [path, run = ctx.run_keychain_delete](const cd::Item& item, const std::function<bool()>& stop) {
+        KeychainOps ops;
+        ops.run_delete = run;
+        ops.still_present = [&]() -> std::optional<bool> {
+            DeleteTarget fresh;
+            fresh.source = cd::keychain_source(path, "machine");
+            return presence_in(find_occurrence(std::span<const DeleteTarget>(&fresh, 1), sc::occ_id(item.id, item.occ), stop));
+        };
+        return delete_keychain_item(item, ops);
+    };
+    std::vector<DeleteTarget> targets;
+    targets.push_back(std::move(target));
+    return targets;
+}
+
+} // namespace yuzu::certificates_delete
 
 #endif // __APPLE__

@@ -1,7 +1,7 @@
 #pragma once
 
 // certificates_pem_fixtures.hpp -- real captured PEM certificate fixtures
-// shared between test_cert_x509.cpp and test_certificates_linux_store.cpp,
+// shared between test_cert_x509.cpp and test_certificates_delete.cpp,
 // so the two suites do not hand-copy the same bytes out of sync with each
 // other. Moved out of test_cert_x509.cpp's anonymous namespace,
 // where these two constants originated; see that file for the rest of its
