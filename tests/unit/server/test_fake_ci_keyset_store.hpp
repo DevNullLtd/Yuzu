@@ -47,7 +47,7 @@ inline DeviceCiRecord make_ci_record(std::string id) {
 
 /// The widest row the wire can carry: every free-text field at the 1024-byte ingest clamp and made
 /// of 0x01 bytes, which JSON escapes to the six-byte `\u0001` (the longest form per byte), so one
-/// row serves at roughly 180 KB. `fill` picks another byte (a `"` doubles in the row's own JSON and
+/// row serves at roughly 240 KB. `fill` picks another byte (a `"` doubles in the row's own JSON and
 /// doubles again in the MCP text copy, the worst case for that copy). The numeric fields stay plain
 /// decimals. `id` is the agent_id; the byte-bound tests walk and measure rows made with it.
 inline DeviceCiRecord make_worst_case_ci_record(std::string id, char fill = '\x01') {
