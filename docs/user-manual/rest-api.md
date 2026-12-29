@@ -10542,7 +10542,7 @@ Replaces the stored alias pack. The body is the alias-pack CSV (`Content-Type: t
 
 #### Catalogue product governance status
 
-Each catalogue product carries a governance status (`approved`, `prohibited`, `evaluation` or `none`, the default) and a `managed` flag (a managed application; default `false`). They are labels: no rule acts on either value. Both routes need a **global** grant; a management-group-confined caller gets `403`, and a service-scoped API token is denied. These two routes have no MCP tool.
+Each catalogue product carries a governance status (`approved`, `prohibited`, `evaluation` or `none`, the default) and a `managed` flag (a managed application; default `false`). They are labels: no rule acts on either value. Both routes need a **global** grant; a management-group-confined caller gets `403`, and a service-scoped API token is denied. Their MCP twins are `list_software_products` and `set_software_product_governance` (see [MCP tools](mcp.md)): each calls the same function as its route, and the write is approval-gated at the supervised tier.
 
 #### `GET /api/v1/inventory/software/normalization/products`
 
@@ -10558,15 +10558,15 @@ Lists the products in `norm_key` order (`Inventory:Read`). The query parameter `
 
 `truncated` is `true` when more products follow the limit. A degraded read is a `503` with `retry_after_ms`, never an empty list.
 
-#### `PUT /api/v1/inventory/software/normalization/products/{norm_key}/governance`
+#### `PUT /api/v1/inventory/software/normalization/products/governance-status`
 
-Sets both values on one product (`Inventory:Write`). Percent-encode `norm_key` as listed (it can hold spaces and `/`). The body is a JSON object with exactly these two fields, both required:
+Sets both values on one product (`Inventory:Write`). The body is a JSON object with exactly these three fields, all required; `norm_key` is the product's key as listed (it can hold spaces and `/`), 1 to 770 bytes of UTF-8 with no control byte:
 
 ```json
-{"governance_status": "prohibited", "managed": false}
+{"norm_key": "contoso:studio:standard", "governance_status": "prohibited", "managed": false}
 ```
 
-`200` returns the product in the shape of a list item. A missing, extra or wrongly typed field, a status outside the four words, or a key that is not valid text is a `400`; a `norm_key` no product has is a `404`. The write is audited as `inventory.software.curation.governance` BEFORE the store is touched; an audit row that cannot be stored is a `503` with `Sec-Audit-Failed: true` and nothing is written. The route is exempt from MFA step-up and dispatches no work to a device.
+`200` returns the product in the shape of a list item. A missing, extra or wrongly typed field, a status outside the four words, or a `norm_key` outside those limits is a `400`; a `norm_key` no product has is a `404`. The write is audited as `inventory.software.curation.governance` BEFORE the store is touched; an audit row that cannot be stored is a `503` with `Sec-Audit-Failed: true` and nothing is written. The route is exempt from MFA step-up and dispatches no work to a device.
 
 #### Software collection settings
 
