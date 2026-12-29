@@ -24,7 +24,7 @@
 #include <span>
 #include <utility>
 #elif defined(_WIN32)
-#include <mapped_files_win.hpp> // nt_name_on_local_disk
+#include <mapped_files_win.hpp> // nt_name_on_local_disk, win_refused_open_outcome
 #include <win_no_reparse_open.hpp>
 #include <win_str.hpp>
 #endif
@@ -109,7 +109,6 @@ namespace sh = yuzu::shared;
 [[nodiscard]] DescriptorHashRead hash_mapped_os(const MappedFileHashRequest& request,
                                                 std::uint64_t max_bytes,
                                                 std::chrono::steady_clock::time_point stop_at) {
-    constexpr NTSTATUS kAccessDenied = static_cast<NTSTATUS>(0xC0000022L);
     // The name first: a listing gives a name off the local disks no identity.
     if (!sh::nt_name_on_local_disk(request.path))
         return answer(sh::DescriptorHashOutcome::unverifiable_filesystem);
@@ -120,9 +119,7 @@ namespace sh = yuzu::shared;
     if (opened.status == yuzu::win::NoReparseOpen::unsupported)
         return answer(sh::DescriptorHashOutcome::unsupported);
     if (opened.status != yuzu::win::NoReparseOpen::ok)
-        return answer(opened.nt_status == kAccessDenied
-                          ? sh::DescriptorHashOutcome::permission_denied
-                          : sh::DescriptorHashOutcome::path_unavailable);
+        return answer(sh::win_refused_open_outcome(static_cast<std::uint32_t>(opened.nt_status)));
     DescriptorHashRequest own = driver_request(request);
     own.max_bytes = max_bytes;
     own.expected_object_id = request.expected_object_id;

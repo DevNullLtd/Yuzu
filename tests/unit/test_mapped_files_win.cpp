@@ -90,6 +90,14 @@ TEST_CASE("Windows mapped: only a HarddiskVolume name is on a local disk", "[map
     static_assert(!nt_name_on_local_disk(""));
 }
 
+TEST_CASE("Windows mapped: a refused attribute open is permission_denied, any other failure is not",
+          "[mapped_files][agent]") {
+    CHECK(win_refused_open_outcome(0xC0000022u) == DescriptorHashOutcome::permission_denied);
+    // Object name not found, and sharing violation.
+    CHECK(win_refused_open_outcome(0xC0000034u) == DescriptorHashOutcome::path_unavailable);
+    CHECK(win_refused_open_outcome(0xC0000043u) == DescriptorHashOutcome::path_unavailable);
+}
+
 TEST_CASE("Windows mapped: a name is decoded by the returned length", "[mapped_files][agent]") {
     const std::u16string buffer{u"\\a\u00e9\0zz", 6};
     CHECK(decode_mapped_name(buffer, 3) == "\\a\xc3\xa9");

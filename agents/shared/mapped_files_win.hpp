@@ -41,6 +41,14 @@ namespace yuzu::shared {
     return i > kPrefix.size() && i < name.size() && name[i] == '\\';
 }
 
+/// What the attribute-only open of a mapped file's name says when it did not open: STATUS_ACCESS_DENIED
+/// is a refusal, any other status a name that does not lead to the file.
+[[nodiscard]] constexpr DescriptorHashOutcome
+win_refused_open_outcome(std::uint32_t nt_status) noexcept {
+    return nt_status == 0xC0000022u ? DescriptorHashOutcome::permission_denied
+                                    : DescriptorHashOutcome::path_unavailable;
+}
+
 /// The name one GetMappedFileNameW call gave: `returned` units of `buffer`. Nothing for a failed
 /// call (0), an answer that filled the buffer (the name may be cut) or does not fit it, an embedded
 /// NUL or an unpaired surrogate. Never an empty name.
