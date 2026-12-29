@@ -475,6 +475,16 @@ TEST_CASE("request store[pg]: a store that lost the look's index or one of its c
     }
 }
 
+TEST_CASE("request store[pg]: a store that lost the column of the next step stays closed",
+          "[pg][outbound_request][outbound_duplicate]") {
+    Fixture f;
+    // The column is in no check and no index of migration 7, so only the column probe can refuse
+    // it.
+    f.sql("ALTER TABLE outbound_request_store.request DROP COLUMN dup_next_at");
+    OutboundRequestStore broken{*f.pool};
+    CHECK_FALSE(broken.is_open());
+}
+
 // --- the send count -----------------------------------------------------------------------------
 
 TEST_CASE("request store[pg]: a send claim that stores a check delay counts one send, once, and a "
@@ -785,6 +795,29 @@ TEST_CASE("request store[pg]: a connection that is excluded or has a request in 
     CHECK(f.column(short_busy, "dup_result IS NULL") == "true");
 }
 
+TEST_CASE("request store[pg]: an overdue look comes before a look that is due and not overdue, "
+          "even when a step set the overdue one's time far ahead",
+          "[pg][outbound_request][outbound_duplicate]") {
+    Fixture f;
+    // Due since two hours, not past its limit.
+    const auto due = f.delivered("order-due", 2, 0, 1, "3 hours");
+    // Past its limit since a day, but a step set its time a day ahead: by that time alone it would
+    // come after the one above; by the end of its limit it comes first.
+    const auto overdue = f.delivered("order-overdue", 2, 0, 1, "192 hours");
+    f.sql("UPDATE outbound_request_store.request SET dup_next_at = now() + interval '1 day' WHERE "
+          "id = '" +
+          overdue + "'");
+    const auto first = f.pick();
+    REQUIRE(first.has_value());
+    CHECK(first->request.id == overdue);
+    CHECK(first->overdue);
+    CHECK(f.stepped(overdue, finish_step(1, DuplicateResult::NotChecked)));
+    const auto second = f.pick();
+    REQUIRE(second.has_value());
+    CHECK(second->request.id == due);
+    CHECK_FALSE(second->overdue);
+}
+
 TEST_CASE("request store[pg]: a request with a look row the schema does not allow is an error, "
           "as an unreadable claim is",
           "[pg][outbound_request][outbound_duplicate]") {
@@ -875,6 +908,24 @@ TEST_CASE("request store[pg]: an advance moves to the next generation, never pas
     CHECK_FALSE(f.stepped(id, defer_step(2)));
     CHECK_FALSE(f.stepped(id, finish_step(2, DuplicateResult::Clear)));
     CHECK(f.whole(id) == before);
+}
+
+TEST_CASE("request store[pg]: a defer or a finish keeps the row seen in the earlier generations",
+          "[pg][outbound_request][outbound_duplicate]") {
+    Fixture f;
+    const auto deferred = f.delivered("rows-defer", 2, 0, 2);
+    const auto finished = f.delivered("rows-finish", 2, 0, 2);
+    for (const auto& id : {deferred, finished}) {
+        CHECK(f.stepped(id, advance_step(1, 1)));
+        CHECK(f.column(id, "dup_rows") == "1");
+        CHECK(f.column(id, "dup_generation") == "2");
+    }
+    CHECK(f.stepped(deferred, defer_step(2)));
+    CHECK(f.column(deferred, "dup_rows") == "1");
+    CHECK(f.column(deferred, "dup_generation") == "2");
+    CHECK(f.stepped(finished, finish_step(2, DuplicateResult::Clear)));
+    CHECK(f.column(finished, "dup_rows") == "1");
+    CHECK(f.column(finished, "dup_result") == "clear");
 }
 
 TEST_CASE("request store[pg]: a finish stores the result once, and a duplicate also sets "

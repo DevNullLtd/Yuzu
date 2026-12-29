@@ -48,6 +48,7 @@ constexpr const char* kCircuitSignals = "yuzu_server_outbound_circuit_signals_to
 constexpr const char* kCircuitDeferred = "yuzu_server_outbound_circuit_deferred_total";
 constexpr const char* kPaced = "yuzu_server_outbound_paced_total";
 constexpr const char* kStale = "yuzu_server_outbound_stale_settlements_total";
+constexpr const char* kCircuitTransitions = "yuzu_server_outbound_circuit_transitions_total";
 constexpr const char* kStatusClass = "yuzu_server_outbound_send_status_class_total";
 constexpr const char* kQuotaDeferred = "yuzu_server_outbound_quota_deferred_total";
 constexpr std::int64_t kYear2100Ms = 4'102'444'800'000;
@@ -144,6 +145,13 @@ std::string header_value(const PreparedRequest& request, std::string_view name) 
             return v;
     }
     return {};
+}
+
+/// Whole seconds since the epoch, now, as text plus `ahead`: what a vendor's reset header holds.
+std::string epoch_in(std::chrono::seconds ahead) {
+    const auto now = std::chrono::duration_cast<std::chrono::seconds>(
+        std::chrono::system_clock::now().time_since_epoch());
+    return std::to_string((now + ahead).count());
 }
 
 std::string id_n(int n) {
@@ -381,7 +389,8 @@ struct Rig {
     std::shared_ptr<OutboundCircuitBreaker> circuit = std::make_shared<OutboundCircuitBreaker>();
     std::unique_ptr<OutboundSender> sender;
 
-    explicit Rig(bool oauth = false) {
+    /// `interval`: the pacer's least time between two sends to one connection.
+    explicit Rig(bool oauth = false, std::chrono::milliseconds interval = 0ms) {
         backend.log = &log;
         transport.log = &log;
         backend.oauth = oauth;
@@ -436,7 +445,7 @@ struct Rig {
                         JitterFn{[](std::int64_t ceiling) {
                             return ceiling;
                         }},
-                        0ms,
+                        interval,
                         1,
                         circuit};
         sender = std::make_unique<OutboundSender>(std::move(deps));
@@ -1167,6 +1176,9 @@ TEST_CASE("duplicate look: five failed reads open the circuit, which then holds 
     }
     CHECK(rig.transport.sends == 5);
     CHECK(rig.circuit->counts().open == 1);
+    // Each read's result reached the breaker and was reported: five failures, one opening.
+    CHECK(rig.counter(kCircuitSignals, "signal", "failure") == 5.0);
+    CHECK(rig.counter(kCircuitTransitions, "to", "open") == 1.0);
     // The connection is listed for the next look and the store leaves it out.
     rig.tick();
     REQUIRE_FALSE(rig.backend.excluded_seen.empty());
@@ -1715,6 +1727,8 @@ TEST_CASE("duplicate look: a read counts its status class and moves no series of
         rig.tick();
         CHECK(rig.counter(kStatusClass, "class", "2xx") == 1.0);
         CHECK(rig.counter(kChecks, "result", "clear") == 1.0);
+        // The read's result was reported to the breaker.
+        CHECK(rig.counter(kCircuitSignals, "signal", "success") == 1.0);
         check_request_series_untouched(rig);
     }
     {
@@ -1804,4 +1818,72 @@ TEST_CASE("duplicate look: a newer leader term seen first by a look pass empties
     CHECK(rig.transport.sends == 6);
     CHECK(rig.metrics.serialize().find(
               "yuzu_server_outbound_circuit_connections{state=\"open\"} 0") != std::string::npos);
+}
+
+TEST_CASE("duplicate look: a look held by the pacer waits the rest of the spacing, rounded up, "
+          "and a read starts the spacing",
+          "[outbound_sender][outbound_duplicate]") {
+    Rig rig(false, 15500ms);
+    rig.set_looks({rig.look_of(3)});
+    rig.tick();
+    REQUIRE(rig.transport.sends == 1);
+    // Ten seconds on the connection has waited 10 s of the 15.5 s since the read ended.
+    rig.clock += 10s;
+    rig.tick();
+    CHECK(rig.transport.sends == 1);
+    REQUIRE(rig.backend.steps.size() == 2);
+    CHECK(rig.step(1).kind == DuplicateStep::Kind::Defer);
+    CHECK(rig.step(1).delay == 6s);
+    CHECK(rig.rows_with("attempted") == 1);
+    CHECK(rig.counter(kPaced) == 0.0);
+}
+
+TEST_CASE("duplicate look: a quota unit of a read that was not answered stays spent",
+          "[outbound_sender][outbound_duplicate]") {
+    Rig rig;
+    rig.backend.hide_on_defer = false;
+    rig.set_looks({rig.look_of(3, 1, 0, kId, "dup_budget_api")});
+    auto calls = std::make_shared<int>(0);
+    rig.transport.script = [calls](const PreparedRequest&) {
+        ++*calls;
+        if (*calls == 2)
+            return lost_response();
+        // One send left in a window of 120 s.
+        auto r = definite(200, rows_of({}));
+        r.core.response_headers = {{"X-RateLimit-Limit", "10"},
+                                   {"X-RateLimit-Remaining", "1"},
+                                   {"X-RateLimit-Reset", epoch_in(120s)}};
+        return r;
+    };
+    rig.tick(); // learns the budget: one send left
+    REQUIRE(rig.transport.sends == 1);
+    rig.clock += 10s;
+    rig.tick(); // uses it, and the vendor never answers
+    REQUIRE(rig.transport.sends == 2);
+    // The send may have reached the vendor: its unit stays spent, so the next look waits for the
+    // window and is not read.
+    const auto steps = rig.backend.steps.size();
+    rig.clock += 10s;
+    rig.tick();
+    CHECK(rig.transport.sends == 2);
+    REQUIRE(rig.backend.steps.size() > steps);
+    CHECK(rig.backend.steps[steps].second.kind == DuplicateStep::Kind::Defer);
+    CHECK(rig.rows_with("attempted") == 2);
+    CHECK(rig.backend.writes.empty());
+}
+
+TEST_CASE("duplicate look: only a duplicate is an error line",
+          "[outbound_sender][outbound_duplicate]") {
+    Rig rig;
+    LogCapture capture;
+    rig.vendor[key_of(kId, 1)] = 1;
+    auto overdue = rig.look_of(1, 1, 0, kIdB);
+    overdue.overdue = true;
+    rig.set_looks({rig.look_of(1), overdue});
+    rig.tick(); // clear
+    rig.tick(); // not checked
+    REQUIRE(rig.backend.steps.size() == 2);
+    CHECK(finished(rig, 0) == DuplicateResult::Clear);
+    CHECK(finished(rig, 1) == DuplicateResult::NotChecked);
+    CHECK(capture.text().find("found more than one record") == std::string::npos);
 }
