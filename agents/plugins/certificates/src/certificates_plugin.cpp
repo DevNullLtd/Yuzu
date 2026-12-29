@@ -43,9 +43,7 @@
 #include <spdlog/spdlog.h> // degraded-subprocess WARN (SRE S1 observability)
 
 #include <array>
-#include <charconv>
 #include <chrono>
-#include <cstdlib>
 #include <format>
 #include <mutex>
 #include <optional>
@@ -68,19 +66,11 @@
 #endif
 
 #ifdef __APPLE__
-// geteuid() -- privilege detection for the store-read sudo hop (the same
-// root-or-sudo idiom as agents/shared/sudo_argv.hpp). macos_console_user.hpp declares
-// `namespace yuzu::macos`, and subprocess_runner.hpp declares
-// `namespace yuzu::agent` -- ALL THREE headers below MUST be included
-// here, at global scope, before the anonymous namespace below opens:
-// including them inside `namespace { ... }` would nest `yuzu::macos`/
-// `yuzu::agent` under `(anonymous namespace)::yuzu`, shadowing the global
-// `::yuzu` namespace (from <yuzu/plugin.hpp> above) for every unqualified
-// `yuzu::` lookup in this file.
-#include <sys/stat.h>
-#include <unistd.h>
-#include <yuzu/agent/passwd_lookup.hpp>    // bounded passwd resolution -- replaces the shell's `~username` expansion (#3406)
-#include <macos_console_user.hpp>          // shared console-user + store/keychain mapping (#2277)
+// subprocess_runner.hpp declares `namespace yuzu::agent`, so it MUST be included
+// here, at global scope, before the anonymous namespace below opens: including it
+// inside `namespace { ... }` would nest `yuzu::agent` under
+// `(anonymous namespace)::yuzu`, shadowing the global `::yuzu` namespace (from
+// <yuzu/plugin.hpp> above) for every unqualified `yuzu::` lookup in this file.
 #include <macos_dataless_off.hpp>          // the walk never downloads a dataless file: off for the thread, for one slice
 #include <yuzu/agent/subprocess_runner.hpp> // yuzu::agent::run_bounded_subprocess (BR-03)
 #endif
@@ -122,25 +112,16 @@ namespace {
 // ── Bounded-execution bounds (BR-03) ────────────────────────────────────────
 //
 // Each call below takes its own deadline, clamped to what is left of the action's budget.
-constexpr std::chrono::milliseconds kCertParseDeadline{5000};     // one `stat` of the console device (local -- no network)
-// The console user's passwd lookup. Deliberately its OWN constant rather than
-// borrowing kCertParseDeadline: that one is documented "no network", whereas
-// this budget covers a Directory Services round trip that on a domain-joined
-// Mac may leave the host entirely (#3406). Same 5s value today, but the two
-// are tuned against different failure modes and must move independently -- a
-// WAN-latent AD lookup is the case that would justify raising THIS one.
-constexpr std::chrono::milliseconds kPasswdLookupDeadline{5000};
-constexpr std::chrono::milliseconds kKeychainReadDeadline{15000}; // one `security` call on a keychain (incl. the login-keychain launchctl/sudo hop)
+constexpr std::chrono::milliseconds kKeychainReadDeadline{15000}; // one `security delete-certificate` call
 
 /**
  * Run `argv` through the bounded subprocess runner and reduce it to the
- * {output, ok, exit_code} shape the macOS call sites below read. `ok`
+ * {ok, exit_code, termination} shape the delete call below reads. `ok`
  * requires a CLEAN, COMPLETE capture: the process actually ran, was not
  * killed at its deadline, was not cut off by the runner's internal capture
  * cap, and exited 0 (BR-03's "honest sentinel on truncation/timeout").
  */
 struct CheckedCommandResult {
-    std::string output;
     bool ok = false;
     // Populated whenever the child was spawned, independent of `ok`: the
     // `delete` answer reads this directly (not `ok`).
@@ -184,7 +165,6 @@ CheckedCommandResult run_bounded_checked(const std::vector<std::string>& argv,
                                          std::string_view operation) {
     auto result = yuzu::agent::run_bounded_subprocess(argv, opts);
     CheckedCommandResult out;
-    out.output = std::move(result.output);
     out.termination = result.termination_reason;
     if (result.tool_ran)
         out.exit_code = result.exit_code;
@@ -205,235 +185,6 @@ CheckedCommandResult run_bounded_checked(const std::vector<std::string>& argv,
         spdlog::warn("certificates: {} failed: {} (termination_reason={}, exit_code={})",
                      operation, out.failure_detail, name, result.exit_code);
     }
-    return out;
-}
-
-// Test-only fault-injection seam (#4374): lets a test prove a login-keychain
-// read spawn site was REACHED or SUPPRESSED without spawning anything and
-// without reading the host's real login keychain. Read per call (never
-// cached) so one test process can point successive dispatches at different
-// fixtures. When YUZU_CERTIFICATES_LOGIN_KEYCHAIN_READ_FAIL_OVERRIDE is set
-// and non-empty, returns a failed CheckedCommandResult carrying the env
-// value (truncated to 200 bytes) as failure_detail; otherwise nullopt, and
-// the caller spawns exactly as today.
-std::optional<CheckedCommandResult> injected_login_keychain_read_failure() {
-    const char* override_detail =
-        std::getenv("YUZU_CERTIFICATES_LOGIN_KEYCHAIN_READ_FAIL_OVERRIDE");
-    if (override_detail == nullptr || override_detail[0] == '\0')
-        return std::nullopt;
-    CheckedCommandResult injected;
-    injected.ok = false;
-    injected.failure_detail = std::string(override_detail).substr(0, 200);
-    return injected;
-}
-
-// Whether THIS process (the agent daemon) is already root. The same
-// root-or-sudo idiom as agents/shared/sudo_argv.hpp: the shipped macOS LaunchDaemon has
-// no `UserName` key today, so it runs as root (docs/agent-privilege-model.md's
-// TL;DR) and `launchctl asuser` -- which itself requires root privileges,
-// per `man launchctl` -- already succeeds with no escalation. The target
-// least-privilege `_yuzu` account (future hardening, #1455) is NOT root, so
-// build_login_keychain_read_argv() uses this to decide whether it needs
-// to add its own outer `sudo -n` hop first. Cached: EUID can't change during
-// the agent's lifetime.
-bool caller_is_root() {
-    static const bool is_root = (geteuid() == 0);
-    return is_root;
-}
-
-/// One passwd record, reduced to the two fields this plugin needs.
-/// `home_dir` is EMPTY when the record's pw_dir is not a usable absolute
-/// path -- see ConsoleUser::home_dir for what that means to the caller.
-struct PasswdEntry {
-    std::string uid;      // pw_uid, decimal-formatted
-    std::string home_dir; // pw_dir, "" if it failed is_valid_home_dir
-};
-
-/**
- * Resolve the current console (GUI) user via subprocess. SystemConfiguration
- * IS linkable from this LaunchDaemon (see agents/shared/macos_console_user.hpp's
- * SCDynamicStoreCopyConsoleUser, already used by the users plugin) -- this
- * shells out to `stat` by deliberate choice, not because the framework is
- * unavailable: `stat -f%Su /dev/console` reports the console DEVICE owner,
- * while SCDynamicStoreCopyConsoleUser reports the Aqua SESSION owner, and the
- * two diverge under fast user switching / screen sharing -- WHICH user's login
- * keychain this plugin reads is an operator-visible behavioural contract that
- * a rung-1 promotion would need to verify separately (tracked in #2380). See
- * docs/agent-spawn-sink-manifest.md's `resolve_console_user#1` row. Returns
- * std::nullopt when there is no interactive console session (login window /
- * headless -- stat reports the "root" sentinel, see
- * yuzu::macos::is_no_console_user) OR when the resolved username/uid fails
- * the shared allowlist/numeric validation: an unsafe value is never
- * interpolated into a command, so it is treated exactly like "no console
- * user" rather than risking a later step trusting it.
- *
- * `action_deadline` is the CALLER's whole-action budget (BR-03/
- * FP-CERTS-03): this is the FIRST subprocess work any action performs, so
- * both the `stat` spawn and the bounded passwd lookup below clamp to it via
- * clamp_to_action_budget rather than the raw kCertParseDeadline constant, and
- * bail out to std::nullopt (same as "no console session") if the budget is
- * already exhausted before either can even be attempted.
- */
-/// Why console-user resolution produced no user. The distinction is
-/// load-bearing and was added by an adversarial/governance finding: collapsing
-/// "nobody is logged in" together with "the lookup degraded" made a wedged
-/// Directory Service read as an EMPTY CONSOLE, which silently dropped the
-/// login-keychain leg and presented a truncated inventory as complete. Same defect class, and the
-/// same fix shape, as the Gate-6 SRE finding recorded at
-/// discovery_plugin.cpp:346-353 (a degraded reverse-DNS lookup that looked
-/// identical to a host with no PTR record).
-enum class ConsoleUserOutcome {
-    kResolved,  ///< a console user was identified and validated
-    kNoSession, ///< definitively nobody at the console (login window / headless)
-    kDegraded,  ///< the question could not be answered -- NEVER report as "no session"
-};
-
-struct ConsoleUserResolution {
-    ConsoleUserOutcome outcome = ConsoleUserOutcome::kNoSession;
-    std::optional<yuzu::macos::ConsoleUser> user;
-    /// Operator-facing reason, set iff kDegraded. A literal, so string_view-safe.
-    std::string_view degrade_reason;
-};
-
-ConsoleUserResolution resolve_console_user(
-        std::chrono::steady_clock::time_point action_deadline) {
-    ConsoleUserResolution out;
-    auto stat_deadline = clamp_to_action_budget(action_deadline, kCertParseDeadline);
-    if (stat_deadline <= std::chrono::milliseconds::zero()) {
-        out.outcome = ConsoleUserOutcome::kDegraded;
-        out.degrade_reason = "console-user lookup skipped: action deadline exceeded";
-        return out;
-    }
-    std::string username;
-    // Test-only seam (#4374): a substitute for the `stat` spawn's OUTPUT
-    // only, never a bypass of the validation below -- read per call (never
-    // cached), so a single test process can point successive dispatches at
-    // different fixtures.
-    if (const char* override_user = std::getenv("YUZU_CERTIFICATES_CONSOLE_USER_OVERRIDE");
-        override_user != nullptr && override_user[0] != '\0') {
-        username = override_user;
-    } else {
-        // sink: certificates/resolve_console_user#1 — rung-2 runner argv;
-        // SystemConfiguration IS linkable here, deliberately not used (device-
-        // vs session-owner semantics), see manifest
-        auto stat_result = run_bounded_checked({"/usr/bin/stat", "-f%Su", "/dev/console"},
-                                               yuzu::agent::SubprocessOptions{
-                                                   .deadline = stat_deadline},
-                                               "console-user stat /dev/console");
-        if (!stat_result.ok) {
-            // The `stat` spawn itself failed/timed out -- we do not KNOW whether
-            // anyone is at the console, so we must not answer as though we do.
-            out.outcome = ConsoleUserOutcome::kDegraded;
-            out.degrade_reason = "console-user lookup failed (stat /dev/console)";
-            return out;
-        }
-        username = yuzu::macos::parse_console_user_output(stat_result.output);
-    }
-    if (yuzu::macos::is_no_console_user(username)) {
-        out.outcome = ConsoleUserOutcome::kNoSession; // a real, definite answer
-        return out;
-    }
-    if (!yuzu::macos::is_valid_username(username)) {
-        // A console owner exists but its name failed the allowlist. Refusing to
-        // use it is correct; calling that "no session" is not.
-        out.outcome = ConsoleUserOutcome::kDegraded;
-        out.degrade_reason = "console user name failed validation";
-        return out;
-    }
-
-    // The uid and the home directory both come from ONE passwd read (#3406).
-    // This replaced a second `/usr/bin/id -u <username>` subprocess that asked
-    // the same database for the same uid: once the login-keychain leg needed
-    // pw_dir from here anyway, that spawn was pure redundancy, so it is gone
-    // and sink `certificates/resolve_console_user#2` is retired.
-    //
-    // It STILL clamps to the action budget. Losing the subprocess lost the
-    // runner's SIGKILL-at-deadline, so the bound has to be re-imposed on the
-    // lookup itself -- `getpwnam_r` can block on a wedged Directory Services
-    // with no timeout of its own (adversarial-review finding, #3406). Without
-    // this clamp a single directory-joined host with a sick DS could pin a
-    // plugin-host worker per request and starve unrelated commands.
-    auto pw_budget = clamp_to_action_budget(action_deadline, kPasswdLookupDeadline);
-    if (pw_budget <= std::chrono::milliseconds::zero()) {
-        out.outcome = ConsoleUserOutcome::kDegraded;
-        out.degrade_reason = "passwd lookup skipped: action deadline exceeded";
-        return out;
-    }
-    // Each status is reported as itself. kNotFound is the ONLY one that is a
-    // definite negative, and even it is not "no console session" -- somebody is
-    // at the console, their account just did not resolve.
-    auto pw_res = yuzu::agent::resolve_passwd_bounded(username, pw_budget);
-    switch (pw_res.status) {
-    case yuzu::agent::PasswdLookupStatus::kTimeout:
-        out.outcome = ConsoleUserOutcome::kDegraded;
-        out.degrade_reason = "console user's directory lookup timed out";
-        return out;
-    case yuzu::agent::PasswdLookupStatus::kError:
-        out.outcome = ConsoleUserOutcome::kDegraded;
-        out.degrade_reason = "console user's directory lookup failed";
-        return out;
-    case yuzu::agent::PasswdLookupStatus::kNotFound:
-        out.outcome = ConsoleUserOutcome::kDegraded;
-        out.degrade_reason = "console user has no passwd record";
-        return out;
-    case yuzu::agent::PasswdLookupStatus::kOk:
-        break;
-    }
-    PasswdEntry pw_entry;
-    pw_entry.uid = std::move(pw_res.record.uid);
-    if (yuzu::macos::is_valid_home_dir(pw_res.record.home_dir))
-        pw_entry.home_dir = std::move(pw_res.record.home_dir);
-    auto* pw = &pw_entry;
-    // Defensive: pw_uid is an integral uid_t, so a decimal format of it is
-    // digits by construction and this can't fail -- kept because every value
-    // this plugin carries into an argv passes its shared guard first, and a
-    // future change to how uid is sourced must not silently skip it.
-    if (!yuzu::macos::is_valid_uid(pw->uid)) {
-        out.outcome = ConsoleUserOutcome::kDegraded;
-        out.degrade_reason = "console user's uid failed validation";
-        return out;
-    }
-
-    out.outcome = ConsoleUserOutcome::kResolved;
-    out.user = yuzu::macos::ConsoleUser{std::move(username), std::move(pw->uid),
-                                        std::move(pw->home_dir)};
-    return out;
-}
-
-// #2318b: re-confirm the console session owner immediately before a
-// login-keychain spawn -- resolve_console_user() above ran a Directory
-// Services lookup that can itself take seconds; this in-process
-// ::stat("/dev/console") needs none, so the window between "who is logged
-// in" and "whose keychain are we about to read" -- a fast-user-switch could
-// change it in between -- shrinks from tens of seconds to microseconds. Not
-// eliminated: see classify_console_owner_recheck's own comment. No new spawn
-// is added by this check, so it adds no sink-manifest row. The single
-// ::stat("/dev/console") site of the login-keychain read.
-struct ConsoleOwnerSnapshot {
-    bool ok = false;
-    unsigned long long uid = 0;
-};
-
-ConsoleOwnerSnapshot snapshot_console_owner() {
-    // Test-only seam (#4374), read per call (never cached): a substitute for
-    // the ::stat() OUTPUT only. The whole value must be digits and fully
-    // consumed by std::from_chars -- any parse failure yields ok=false, the
-    // same "unknown" answer a failed ::stat produces.
-    if (const char* override_uid =
-            std::getenv("YUZU_CERTIFICATES_CONSOLE_OWNER_UID_OVERRIDE");
-        override_uid != nullptr && override_uid[0] != '\0') {
-        ConsoleOwnerSnapshot out;
-        std::string_view value(override_uid);
-        auto [ptr, ec] = std::from_chars(value.data(), value.data() + value.size(), out.uid);
-        out.ok = (ec == std::errc{} && ptr == value.data() + value.size());
-        if (!out.ok)
-            out.uid = 0;
-        return out;
-    }
-    struct stat console_st {};
-    ConsoleOwnerSnapshot out;
-    out.ok = ::stat("/dev/console", &console_st) == 0;
-    out.uid = static_cast<unsigned long long>(console_st.st_uid);
     return out;
 }
 

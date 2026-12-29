@@ -413,36 +413,8 @@ TEST_CASE("FP-CERTS-01 (historical): raw captured uid text with a trailing newli
     CHECK(parse_console_user_output(raw_id_output) == "501");
 }
 
-// ── classify_console_owner_recheck / capture_failure_detail ─────────────────
-// Pure mapping helpers, no keychain/process/console session required.
-
-TEST_CASE("classify_console_owner_recheck: same uid, resolved as decimal text -> kUnchanged",
-         "[certificates][macos]") {
-    using yuzu::certificates_macos::classify_console_owner_recheck;
-    using yuzu::certificates_macos::ConsoleOwnerRecheck;
-
-    CHECK(classify_console_owner_recheck(true, 501, "501") == ConsoleOwnerRecheck::kUnchanged);
-    CHECK(classify_console_owner_recheck(true, 0, "0") == ConsoleOwnerRecheck::kUnchanged);
-}
-
-TEST_CASE("classify_console_owner_recheck: a different resolved uid -> kChanged",
-         "[certificates][macos]") {
-    CHECK(yuzu::certificates_macos::classify_console_owner_recheck(true, 502, "501") ==
-          yuzu::certificates_macos::ConsoleOwnerRecheck::kChanged);
-}
-
-TEST_CASE("classify_console_owner_recheck: fails closed on a bad stat, empty, non-numeric, or "
-         "overflowing resolved uid -- never kUnchanged",
-         "[certificates][macos]") {
-    using yuzu::certificates_macos::classify_console_owner_recheck;
-    using yuzu::certificates_macos::ConsoleOwnerRecheck;
-
-    CHECK(classify_console_owner_recheck(false, 0, "501") == ConsoleOwnerRecheck::kUnknown);
-    CHECK(classify_console_owner_recheck(true, 501, "") == ConsoleOwnerRecheck::kUnknown);
-    CHECK(classify_console_owner_recheck(true, 501, "5o1") == ConsoleOwnerRecheck::kUnknown);
-    CHECK(classify_console_owner_recheck(true, 1, "99999999999999999999999") ==
-          ConsoleOwnerRecheck::kUnknown);
-}
+// ── capture_failure_detail ──────────────────────────────────────────────────
+// Pure mapping helper, no keychain or process required.
 
 TEST_CASE("capture_failure_detail: each termination reason and the spawn/output-truncation "
          "cases map to their own detail text",
