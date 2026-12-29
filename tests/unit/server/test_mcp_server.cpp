@@ -46223,7 +46223,7 @@ static std::map<std::string, nlohmann::json> gated_minimal_instances() {
         // write.
         {"set_software_collection_settings",
          nlohmann::json::parse(
-             R"({"group_id":"aaaa11112222","interval_s":86400,"plugins":{"installed_apps":true}})")},
+             R"({"group_id":"aaaa11112222","interval_s":86400,"plugins":{"installed_apps":true},"watched_services":[]})")},
         // PR 1.8: OutboundRequest:Execute is supervised-tier gated (requires_approval() in
         // mcp_policy.hpp); the ticket flow is covered by test_mcp_tools_outbound.cpp ("outbound
         // request tools: the supervised tier needs an approval ticket"). list_outbound_requests and
@@ -70017,7 +70017,7 @@ TEST_CASE("MCP SAM-35 tools: tools/list advertises all nine, classified and type
     for (const auto& t : tools)
         if (t["name"] == "set_software_collection_settings")
             CHECK(t["inputSchema"]["required"] ==
-                  nlohmann::json::array({"group_id", "interval_s", "plugins"}));
+                  nlohmann::json::array({"group_id", "interval_s", "plugins", "watched_services"}));
 }
 
 TEST_CASE("MCP SAM-35 tools: the orientation families cover all nine",
@@ -70048,7 +70048,7 @@ TEST_CASE("MCP SAM-35 tools: an unwired store is an internal error, never an emp
              {"list_software_collection_settings", "{}"},
              {"get_software_collection_settings", R"({"group_id":"aaaa11112222"})"},
              {"set_software_collection_settings",
-              R"({"group_id":"aaaa11112222","interval_s":86400,"plugins":{"installed_apps":true}})"},
+              R"({"group_id":"aaaa11112222","interval_s":86400,"plugins":{"installed_apps":true},"watched_services":[]})"},
              {"get_software_host_collection_settings", R"({"agent_id":"a1"})"}}) {
         auto body = mcp_tool_call(ts, tool, args);
         INFO(tool << " -> " << body.dump());
@@ -70072,7 +70072,7 @@ TEST_CASE("MCP SAM-35 tools: an unwired store is an internal error, never an emp
          std::vector<std::pair<const char*, const char*>>{
              {"get_software_collection_settings", R"({"group_id":"aaaa11112222"})"},
              {"set_software_collection_settings",
-              R"({"group_id":"aaaa11112222","interval_s":86400,"plugins":{"installed_apps":true}})"},
+              R"({"group_id":"aaaa11112222","interval_s":86400,"plugins":{"installed_apps":true},"watched_services":[]})"},
              {"get_software_host_collection_settings", R"({"agent_id":"a1"})"}}) {
         auto body = mcp_tool_call(gated, tool, args);
         INFO(tool << " -> " << body.dump());
@@ -70262,7 +70262,7 @@ TEST_CASE("MCP SAM-35 reads: a service-scoped token is denied the settings tools
              {"list_software_collection_settings", "{}"},
              {"get_software_collection_settings", R"({"group_id":"aaaa11112222"})"},
              {"set_software_collection_settings",
-              R"({"group_id":"aaaa11112222","interval_s":86400,"plugins":{"installed_apps":true}})"}}) {
+              R"({"group_id":"aaaa11112222","interval_s":86400,"plugins":{"installed_apps":true},"watched_services":[]})"}}) {
         auto body = mcp_tool_call(ts, tool, args);
         INFO(tool << " -> " << body.dump());
         REQUIRE(body.contains("error"));
@@ -70279,7 +70279,7 @@ TEST_CASE("MCP set_software_collection_settings: the readonly and operator tiers
         ts.start(tier);
         auto body = mcp_tool_call(
             ts, "set_software_collection_settings",
-            R"({"group_id":"aaaa11112222","interval_s":86400,"plugins":{"installed_apps":true}})");
+            R"({"group_id":"aaaa11112222","interval_s":86400,"plugins":{"installed_apps":true},"watched_services":[]})");
         REQUIRE(body.contains("error"));
         CHECK(body["error"]["code"] == yuzu::server::mcp::kTierDenied);
         CHECK(mcp_audits(ts, "software_estate.collection_settings.update|requested") == 0);
@@ -70314,7 +70314,8 @@ std::string sam35_put(int interval = 86400, const std::string& expected = "none"
            (window.empty() ? std::string{} : R"(,"window":)" + window) +
            R"(,"priority":3,"expected_version":")" + expected +
            R"(","plugins":{"installed_apps":true,"middleware":false,"msi_packages":true,)"
-           R"("pkg_inventory":true,"runtimes":true,"windows_optional_features":true}})";
+           R"("pkg_inventory":true,"runtimes":true,"windows_optional_features":true},)"
+           R"("watched_services":[]})";
 }
 
 // What the probe answers: 0 admits, anything else is the refusal status (403) or the outage (503).
@@ -70515,11 +70516,24 @@ TEST_CASE("MCP SAM-35 settings: the payloads equal the REST routes' data and err
         CHECK(mcp["error"]["data"]["current"]["version"] == rest_doc["version"]);
     }
 
+    // A set without the watch list is refused, in the REST route's words, and writes nothing.
+    {
+        const std::string body = R"({"interval_s":86400,"plugins":{"installed_apps":true}})";
+        auto mcp = rig.set(rig.group_b, body);
+        REQUIRE(mcp.contains("error"));
+        CHECK(mcp["error"]["code"] == yuzu::server::mcp::kInvalidParams);
+        CHECK(mcp["error"]["message"] ==
+              "watched_services is required and must be an array of strings");
+        CHECK(mcp["error"]["message"] == nlohmann::json::parse(
+                  rest("PUT", rig.path(rig.group_b), body)->body)["error"]["message"]);
+        CHECK_FALSE(rig.stored(rig.group_b));
+    }
+
     // The REST text for an invalid combination, a bad zone and an unknown field.
     for (const auto& body :
          {sam35_put(3600, "none", R"({"start_min":60,"end_min":120})"), // window needs whole days
-          std::string(R"({"interval_s":86400,"plugins":{"installed_apps":true},"bogus":1})"),
-          std::string(R"({"interval_s":"x","plugins":{"installed_apps":true}})")}) {
+          std::string(R"({"interval_s":86400,"plugins":{"installed_apps":true},"watched_services":[],"bogus":1})"),
+          std::string(R"({"interval_s":"x","plugins":{"installed_apps":true},"watched_services":[]})")}) {
         auto mcp = rig.set(rig.group_b, body);
         auto res = rest("PUT", rig.path(rig.group_b), body);
         INFO(body << " -> " << mcp.dump() << " | " << res->body);
@@ -70554,9 +70568,9 @@ TEST_CASE("MCP SAM-35 settings: the payloads equal the REST routes' data and err
              {"get_software_collection_settings",
               R"({"group_id":")" + rig.group_a + R"(","extra":1})"},
              {"set_software_collection_settings",
-              R"({"group_id":"NOT-HEX","interval_s":86400,"plugins":{"installed_apps":true}})"},
+              R"({"group_id":"NOT-HEX","interval_s":86400,"plugins":{"installed_apps":true},"watched_services":[]})"},
              {"set_software_collection_settings",
-              R"({"interval_s":86400,"plugins":{"installed_apps":true}})"}}) {
+              R"({"interval_s":86400,"plugins":{"installed_apps":true},"watched_services":[]})"}}) {
         auto body = mcp_tool_call(rig.ts, tool, args);
         INFO(tool << " " << args << " -> " << body.dump());
         REQUIRE(body.contains("error"));

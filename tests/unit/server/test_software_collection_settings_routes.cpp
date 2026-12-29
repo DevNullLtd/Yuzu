@@ -96,7 +96,8 @@ std::string put_body(int interval = 86400, int priority = 0,
            R"(,"timezone":")" + tz + R"(","priority":)" + std::to_string(priority) +
            R"(,"expected_version":")" + expected +
            R"(","plugins":{"installed_apps":true,"middleware":true,"msi_packages":true,)"
-           R"("pkg_inventory":true,"runtimes":true,"windows_optional_features":true}})";
+           R"("pkg_inventory":true,"runtimes":true,"windows_optional_features":true},)"
+           R"("watched_services":[]})";
 }
 
 struct AuditRow {
@@ -510,6 +511,19 @@ TEST_CASE("collection settings PUT: the watch list is stored sorted and read bac
     CHECK(rig.parse(*created)["data"]["watched_services"] == want);
     CHECK(rig.parse(*rig.call("GET", path, boss))["data"]["watched_services"] == want);
     CHECK(rig.audit[1].detail.find("watch.service=sshd;") != std::string::npos);
+
+    // Leaving the field out is refused and changes nothing; an empty array clears the list.
+    const std::string version = rig.parse(*created)["data"]["version"];
+    auto omitted = json::parse(put_body(86400, 0, version));
+    omitted.erase("watched_services");
+    auto refused = rig.call("PUT", path, boss, omitted.dump());
+    CHECK(refused->status == 400);
+    CHECK(rig.parse(*refused)["error"]["message"] ==
+          "watched_services is required and must be an array of strings");
+    CHECK(rig.parse(*rig.call("GET", path, boss))["data"]["watched_services"] == want);
+    auto cleared = rig.call("PUT", path, boss, put_body(86400, 0, version));
+    REQUIRE(cleared->status == 200);
+    CHECK(rig.parse(*cleared)["data"]["watched_services"] == json::array());
 }
 
 TEST_CASE("collection settings PUT: a COMMIT that does not confirm is a 503 outcome unknown",

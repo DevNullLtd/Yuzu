@@ -174,13 +174,14 @@ std::expected<ParsedPut, std::string> parse_put(const std::string& body) {
             return Bad("priority must be an integer");
         out.settings.priority = *priority;
     }
-    if (const auto w = j.find("watched_services"); w != j.end()) {
-        if (!w->is_array() || !std::ranges::all_of(*w, [](const json& n) { return n.is_string(); }))
-            return Bad("watched_services must be an array of strings");
-        out.settings.watched_services = w->get<std::vector<std::string>>();
-        // Order carries no meaning; validate() refuses a repeat, a bad name and an over-long list.
-        std::ranges::sort(out.settings.watched_services);
-    }
+    // Required: the document is replaced whole, so an omitted list would clear the stored one.
+    const auto w = j.find("watched_services");
+    if (w == j.end() || !w->is_array() ||
+        !std::ranges::all_of(*w, [](const json& n) { return n.is_string(); }))
+        return Bad("watched_services is required and must be an array of strings");
+    out.settings.watched_services = w->get<std::vector<std::string>>();
+    // Order carries no meaning; validate() refuses a repeat, a bad name and an over-long list.
+    std::ranges::sort(out.settings.watched_services);
     out.expected_text = "none";
     if (const auto ev = j.find("expected_version"); ev != j.end()) {
         if (!ev->is_string())

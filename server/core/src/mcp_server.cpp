@@ -6260,10 +6260,10 @@ static const ToolDef kTools[] = {
      R"j("timezone":{"type":"string","maxLength":64,"description":"IANA time zone name; empty or omitted for the default"},)j"
      R"j("plugins":{"type":"object","properties":{"installed_apps":{"type":"boolean"},"middleware":{"type":"boolean"},"msi_packages":{"type":"boolean"},"pkg_inventory":{"type":"boolean"},"runtimes":{"type":"boolean"},"windows_optional_features":{"type":"boolean"}},"additionalProperties":false,"description":"Which collectors run"},)j"
      R"j("priority":{"type":"integer","minimum":0,"maximum":1000,"description":"Higher wins between groups of equal depth"},)j"
-     R"j("watched_services":{"type":"array","maxItems":16,"items":{"type":"string","minLength":1,"maxLength":96},"description":"Service names to report the running state of (letters, digits, space and . _ @ : $ -, no space at either end), each once; omit for none"},)j"
+     R"j("watched_services":{"type":"array","maxItems":16,"items":{"type":"string","minLength":1,"maxLength":96},"description":"Service names to report the running state of (letters, digits, space and . _ @ : $ -, no space at either end), each once; an empty array names none"},)j"
      R"j("expected_version":{"type":"string","maxLength":64,"description":"The 64-hex version you read, or none to create"},)j"
      R"j("approval_id":{"type":"string","maxLength":128,"description":"SUPERVISED tier: the approval ticket id from a prior approval_required (-32006) response, supplied after an admin approves it. Re-send exactly the same other arguments as the call that minted it."})j"
-     R"j(},"required":["group_id","interval_s","plugins"],"additionalProperties":false})j",
+     R"j(},"required":["group_id","interval_s","plugins","watched_services"],"additionalProperties":false})j",
      R"j({"type":"object","properties":{"group_id":{"type":"string"},"interval_s":{"type":"integer"},"window":{"type":["object","null"]},"timezone":{"type":"string"},"plugins":{"type":"object"},"priority":{"type":"integer"},"watched_services":{"type":"array","items":{"type":"string"}},"version":{"type":"string"},"updated_at":{"type":"integer"},"updated_by":{"type":"string"},"previous_version":{"type":["string","null"]},"audit_persisted":{"type":"boolean","description":"Present and false only when the OUTCOME audit row failed to persist after the change was made"}},"required":["group_id","interval_s","window","timezone","plugins","priority","watched_services","version","updated_at","updated_by","previous_version"]})j"},
 
     {"get_software_host_collection_settings",
