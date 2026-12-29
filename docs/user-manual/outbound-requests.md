@@ -33,7 +33,8 @@ the queue are described for developers in [`docs/outbound-requests.md`](../outbo
   the grant. With enforcement off, demoting the account from admin or deactivating it stops them.
   Turning enforcement on creates no grants: a queued request from an admin account that holds no
   `OutboundRequest:Execute` grant ends `dead` the next time the sender claims it. A check that
-  cannot be completed holds the request instead of sending it.
+  cannot be completed holds the request instead of sending it, and so does a missing grant while
+  this server cannot confirm that RBAC enforcement is on.
 
 ## Who can read
 

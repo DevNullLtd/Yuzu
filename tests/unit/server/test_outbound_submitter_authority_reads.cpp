@@ -20,6 +20,7 @@
 
 #include "outbound_submitter_authority_reads.hpp"
 
+#include "pg/pg_raii.hpp"
 #include "rbac_store.hpp"
 #include "session_store.hpp"
 #include <yuzu/metrics.hpp>
@@ -29,7 +30,9 @@
 #include "test_auth_db_rbac_pg_template.hpp" // clone already carries the rbac_store schema
 
 #include <catch2/catch_test_macros.hpp>
+#include <libpq-fe.h>
 
+#include <chrono>
 #include <optional>
 #include <string>
 
@@ -83,6 +86,26 @@ struct Fx {
         return authority.check(name);
     }
 };
+
+// The stored enforcement flag changed behind the store's back, the way another server's toggle
+// would: `enabled` stored under a higher generation, or (std::nullopt) the row removed so that no
+// refresh can read it.
+void change_flag_elsewhere(const std::string& dsn, std::optional<bool> enabled) {
+    yuzu::server::pg::PgConn c{PQconnectdb(dsn.c_str())};
+    REQUIRE(PQstatus(c.get()) == CONNECTION_OK);
+    const std::string flag =
+        enabled ? std::string{"INSERT INTO rbac_store.rbac_meta (key, value) VALUES "
+                              "('rbac_enabled', '"} +
+                      (*enabled ? "true" : "false") +
+                      "') ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value"
+                : std::string{"DELETE FROM rbac_store.rbac_meta WHERE key = 'rbac_enabled'"};
+    yuzu::server::pg::PgResult put{PQexec(c.get(), flag.c_str())};
+    REQUIRE(put.ok());
+    yuzu::server::pg::PgResult gen{
+        PQexec(c.get(), "UPDATE rbac_store.rbac_meta SET value = (value::bigint + 5)::text "
+                        "WHERE key = 'write_generation'")};
+    REQUIRE(gen.ok());
+}
 
 } // namespace
 
@@ -154,4 +177,46 @@ TEST_CASE("submitter authority reads: RBAC enforced, OutboundRequest:Execute dec
     f.mode = RbacEnforcement::Off;
     CHECK(f.verdict("granted_user") == V::Denied);
     CHECK(f.verdict("column_admin") == V::Permitted);
+}
+
+TEST_CASE("submitter authority reads: RBAC enforced on a view this server cannot confirm, a "
+          "missing grant holds the request instead of ending it",
+          "[pg][auth_db][outbound_authority_reads][unconfirmed_view]") {
+    Fx f;
+    f.seed("keeper", Role::admin);
+    f.grant("keeper");
+    f.seed("column_admin", Role::admin); // a local administrator with no grant row
+    f.seed("granted_user", Role::user);
+    f.grant("granted_user");
+    REQUIRE(f.rbac.set_rbac_enabled(true).has_value());
+    f.mode = RbacEnforcement::Enforced;
+
+    // A confirmed view: the missing grant ends the request, a found grant sends it.
+    REQUIRE_FALSE(f.rbac.rbac_enabled_view_degraded());
+    CHECK(f.verdict("column_admin") == V::Denied);
+    CHECK(f.verdict("granted_user") == V::Permitted);
+
+    SECTION("RBAC was turned off elsewhere and this server's cached \"on\" has aged: Unknown, "
+            "then permitted once the sender reads the off state") {
+        change_flag_elsewhere(f.db.dsn(), false);
+        f.rbac.age_refresh_state_for_test(std::chrono::milliseconds(5200));
+        REQUIRE(f.rbac.enforcement_view().enabled);
+        REQUIRE(f.rbac.enforcement_view().stale);
+        // The sender still reads Enforced (the state its own enforcement read gave). The grant
+        // read refreshes the view, finds RBAC off, and a missing grant is then not a refusal.
+        CHECK(f.verdict("column_admin") == V::Unknown);
+        // The next evaluation of the held request reads the off state: the local admin role
+        // decides, and this account is an administrator.
+        f.mode = RbacEnforcement::Off;
+        CHECK(f.verdict("column_admin") == V::Permitted);
+    }
+
+    SECTION("the flag cannot be read: a missing grant is Unknown, a found grant still permits") {
+        change_flag_elsewhere(f.db.dsn(), std::nullopt);
+        f.rbac.age_refresh_state_for_test(std::chrono::milliseconds(5200));
+        REQUIRE(f.rbac.enforcement_view().stale);
+        CHECK(f.verdict("column_admin") == V::Unknown);
+        CHECK(f.verdict("granted_user") == V::Permitted);
+        REQUIRE(f.rbac.rbac_enabled_view_degraded());
+    }
 }

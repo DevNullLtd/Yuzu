@@ -39,7 +39,9 @@ Who can submit: a **local** administrator, that is a user with `OutboundRequest:
 the Administrator role only). A user who signed in through SAML or OIDC (their id contains a
 colon) cannot submit over REST or MCP, and neither can a token owned by one, and neither can an
 engine principal. The sender also refuses to send a queued request whose submitter is such a
-principal: it ends it `dead` with the reason `submitter_not_permitted` and one audit row. The
+principal: it ends it `dead` with the reason `submitter_not_permitted` and one audit row. A missing
+`OutboundRequest:Execute` grant that this server cannot confirm (RBAC enforcement not confirmed on)
+holds the request instead. The
 workaround is a separate local administrator account used for outbound requests. Service-scoped
 tokens are refused.
 

@@ -106,6 +106,9 @@ GROUPS = {
     # the one confirmed "no grant" rule of the store: its cases are the visibility test's
     "confirmed": (("rbac_store.cpp", "forensics_visibility.cpp"),
                   _tests("test_outbound_request_visibility.cpp")),
+    # the sender's submitter check: the production reads over a real database
+    "sender": (("outbound_submitter_authority_reads.cpp",),
+               _tests("test_outbound_submitter_authority_reads.cpp")),
 }
 RUNNER = "tests/unit/test_runner_main.cpp"
 # Postgres cases are left out of the filter when there is no database; with one, every case runs.
@@ -315,6 +318,9 @@ MUTANTS = [
     ("35-confirmed-check-drops-the-second-attempt", ("confirmed",), [
         ("rbac_store.cpp", replace_once(
             "constexpr int kAttempts = 2;", "constexpr int kAttempts = 1;"))]),
+    ("36-sender-uses-the-plain-check", ("sender",), [
+        ("outbound_submitter_authority_reads.cpp", replace_once(
+            "rbac->check_permission_confirmed(", "rbac->check_permission_checked("))]),
     ("37-gate-opt-in-uses-the-plain-check", ("gate",), [
         ("auth_routes.cpp", replace_once(
             "opt_in ? rbac_store_->check_permission_confirmed(",
