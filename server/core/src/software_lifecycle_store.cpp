@@ -36,8 +36,7 @@ constexpr const char* kReasonCorruptRow = "corrupt_row";
 constexpr const char* kReasonRowCap = "row_cap";
 constexpr const char* kReasonTxnFailed = "txn_failed";
 
-/// Most declared rows one read returns (more is a degrade, never a truncated answer), and the row
-/// count at which `upsert_declared` stops adding new facts.
+/// Most declared rows one read returns; more is a degrade, never a truncated answer.
 constexpr int kDeclaredReadCap = 20000;
 /// Bound for the seed-load transaction (startup, one writer).
 constexpr std::chrono::milliseconds kWriteTimeout{5000};
@@ -47,9 +46,9 @@ constexpr std::uint64_t kLogSample = 100;
 const std::vector<pg::PgMigration>& migrations() {
     // Unqualified DDL: the runner sets `search_path` to the store schema for the migration
     // transaction. Runtime statements below schema-qualify explicitly.
-    // lifecycle_declared has no prune: the evaluator uses a stale declared fact when nothing else
-    // is known. upsert_declared bounds it by kDeclaredReadCap rows instead
-    // (docs/clock-guarded-retention.md).
+    // ponytail: lifecycle_declared has no prune - a superseded date stays, a few rows per product
+    // version. Nothing writes it until the host support-end source lands; that change adds
+    // clock-guarded retention (docs/clock-guarded-retention.md).
     static const std::vector<pg::PgMigration> kMigrations = {
         {1,
          "CREATE TABLE lifecycle_rule ("
@@ -270,42 +269,21 @@ bool SoftwareLifecycleStore::upsert_declared(const std::vector<DeclaredFact>& fa
     }
     pg::PgResult res = pg::exec_params(
         lease.get(),
-        // The cap: a fact already stored is always touched; new ones only fill the room left.
-        // count(*) runs only when a fact is new.
-        // ponytail: concurrent writers can overshoot by the facts in flight; lock if it matters.
-        "WITH ranked AS ("
-        "  SELECT t.k, t.v, t.e, t.d::date AS d, t.s::bigint AS s, "
-        "         x.product_key IS NOT NULL AS known, "
-        "         row_number() OVER (PARTITION BY x.product_key IS NULL) AS n "
-        "  FROM unnest($1::text[], $2::text[], $3::text[], $4::text[], $5::text[]) "
-        "    AS t(k, v, e, d, s) "
-        "  LEFT JOIN software_lifecycle_store.lifecycle_declared x "
-        "    ON x.product_key = t.k AND x.version = t.v AND x.event = t.e "
-        "    AND x.event_date = t.d::date) "
         "INSERT INTO software_lifecycle_store.lifecycle_declared "
         "(product_key, version, event, event_date, last_seen) "
-        "SELECT k, v, e, d, s FROM ranked "
-        "WHERE known OR n <= $6::bigint - "
-        "  (SELECT count(*) FROM software_lifecycle_store.lifecycle_declared) "
+        "SELECT k, v, e, d::date, s::bigint "
+        "FROM unnest($1::text[], $2::text[], $3::text[], $4::text[], $5::text[]) "
+        "  AS t(k, v, e, d, s) "
         "ON CONFLICT (product_key, version, event, event_date) DO UPDATE SET "
         "  last_seen = GREATEST(lifecycle_declared.last_seen, EXCLUDED.last_seen)",
         std::vector<std::string>{pg::to_text_array(views(keys)), pg::to_text_array(views(versions)),
                                  pg::to_text_array(views(events)), pg::to_text_array(views(dates)),
-                                 pg::to_text_array(views(seens)),
-                                 std::to_string(kDeclaredReadCap)});
+                                 pg::to_text_array(views(seens))});
     if (res.status() != PGRES_COMMAND_OK) {
         if (note_degrade(metrics_, kWriteFamily, kReasonQueryError))
             spdlog::warn("SoftwareLifecycleStore: upsert_declared degraded - query failed "
                          "(SQLSTATE {})",
                          sqlstate(res));
-        return false;
-    }
-    const auto written = std::strtoull(PQcmdTuples(res.get()), nullptr, 10);
-    if (written < distinct.size()) {
-        if (note_degrade(metrics_, kWriteFamily, kReasonRowCap))
-            spdlog::error("SoftwareLifecycleStore: upsert_declared refused {} new facts - "
-                          "lifecycle_declared holds {} rows",
-                          distinct.size() - written, kDeclaredReadCap);
         return false;
     }
     return true;

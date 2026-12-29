@@ -766,7 +766,7 @@ public:
                           "counter");
         metrics_.describe("yuzu_server_software_lifecycle_store_write_degrade_total",
                           "Software lifecycle store writes that failed, by reason "
-                          "(store_not_open/pool_acquire_timeout/query_error/txn_failed/row_cap)",
+                          "(store_not_open/pool_acquire_timeout/query_error/txn_failed)",
                           "counter");
         // Pre-seed every reason so the first degrade reads as an increase from 0.
         for (const char* reason : {"store_not_open", "pool_acquire_timeout", "query_error",
@@ -774,7 +774,7 @@ public:
             metrics_.counter("yuzu_server_software_lifecycle_store_read_degrade_total",
                              {{"reason", reason}});
         for (const char* reason :
-             {"store_not_open", "pool_acquire_timeout", "query_error", "txn_failed", "row_cap"})
+             {"store_not_open", "pool_acquire_timeout", "query_error", "txn_failed"})
             metrics_.counter("yuzu_server_software_lifecycle_store_write_degrade_total",
                              {{"reason", reason}});
         // Streamed installed-software export (SAM-36): every format x result and every rejection
