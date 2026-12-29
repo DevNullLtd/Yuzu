@@ -1025,9 +1025,9 @@ and the rows of any attempt that was made).
   servers), `yuzu_server_rbac_read_degrade_total` by `reason`, `yuzu_server_rbac_breaker_open`, the
   `YuzuRbacReadDegraded` alert and `yuzu_auth_get_user_role_store_error_total`. If the `503`s continue after
   a database promotion or restore, follow "RBAC after a restore or promotion" in
-  [Server administration](user-manual/server-admin.md#backing-up-postgresql-state): it sets enforcement before the restart. A token
-  caller also leaves audit rows that begin `RBAC enforcement unconfirmed denied:` or
-  `account role unread denied:`; a cookie session leaves none.
+  [Server administration](user-manual/server-admin.md#backing-up-postgresql-state): it sets enforcement before the restart. The scope
+  check writes no audit row for any caller; the server log names `authority_unconfirmed`, at most one line in
+  60 seconds.
 - **A request that stays held with `authority_unavailable`** (counted under that reason in
   `yuzu_server_outbound_authorization_refused_total`): the sender could not confirm that its submitter may
   still send. Read `GET /api/v1/rbac/enforcement` on each server (`unconfirmed` reports that server's cached

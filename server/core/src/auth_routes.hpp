@@ -599,7 +599,8 @@ public:
     ///
     /// NOT a gate: never use it to admit a request or an action. The route must still pass its own
     /// gate; this only decides how much of a row a permitted reader sees, or whose rows. The one
-    /// place it leads to an admission is `admit_approval_read`, where a definitive `kDenied` for `Approval:Read` lets
+    /// place a refusal leads to an admission is `admit_approval_read`, where a definitive
+    /// `kDenied` for `Approval:Read` lets
     /// a non-empty-username, non-service-scoped, non-engine session read only its OWN tickets;
     /// `kUnavailable` never admits anyone.
     ///
@@ -609,7 +610,7 @@ public:
     /// above, which still keeps it): #4654 owner ruling R6, 2026-12-12. A tier answer is a
     /// projection choice, not an access attempt, so a refusal here is not a refused attempt and a
     /// row per list view would bury the real denials. The outbound request read scope is the same
-    /// kind of answer and writes no row either; its read's own gate still writes its denied row.
+    /// kind of answer and writes no row either; its read's own gate writes its denied row.
     /// An approval read is audited by the route, with the tier recorded.
     [[nodiscard]] TierProbe probe_permission_for_read_tier(const httplib::Request& req,
                                                            const std::string& securable_type,

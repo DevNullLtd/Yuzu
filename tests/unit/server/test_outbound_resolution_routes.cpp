@@ -1543,8 +1543,8 @@ TEST_CASE("preview: the scope is decided only after the gates, and the service o
     }
 }
 
-TEST_CASE("preview: another submitter's id answers byte for byte as an unknown id, apart from the "
-          "id and the correlation id",
+TEST_CASE("preview: another submitter's id answers the status, headers and body of an unknown id, "
+          "apart from the id and the correlation id",
           "[outbound_resolution_routes][preview][outbound_read_scope]") {
     constexpr const char* kForeign = "0b9b1f0e-6f0a-4c36-9f55-0f2f6f3a2222";
     constexpr const char* kUnknown = "0b9b1f0e-6f0a-4c36-9f55-0f2f6f3a3333";

@@ -605,7 +605,7 @@ both. There is no schema change, flag or configuration. See
 ## Behaviour change: outbound request reads cover the caller's own requests, and `OutboundRequestAll:Read` covers every submitter's
 
 `OutboundRequestAll` is a securable type (42 in all). Only its `Read` operation is used, and the
-Administrator role holds it, so the default stays administrator-only. See
+Administrator role holds it, so the default is administrator-only. See
 [outbound requests](outbound-requests.md#who-can-read) and [RBAC](rbac.md).
 
 - **`OutboundRequest:Read`** reads the outbound requests the caller submitted: `GET /api/v1/outbound/requests`,
@@ -635,7 +635,7 @@ Administrator role holds it, so the default stays administrator-only. See
 **Giving a role the wider read.** Only the Administrator role holds `OutboundRequestAll:Read` as shipped.
 No REST route, MCP tool or dashboard page edits the permissions of a custom role. Adding
 `OutboundRequestAll:Read` to one is a direct database write, followed by a restart of every server, and
-the write leaves no audit row. An added grant row shows at once for a list or get; the health read, the
+the write leaves no audit row. An added grant row shows at once for a list, a get or a preview; the health read, the
 panel and engine principals need the restart. The statement, its prerequisite and the check are under
 "Custom Roles" in [RBAC](rbac.md#custom-roles-planned).
 
@@ -649,7 +649,7 @@ read, the panel and engine principals until it restarts. A grant recorded as rev
 - The scope check of a list, a get or a preview, the other three reads that answer a retryable `503` (the Forensics
   tier, the approval reads and the software collection settings of one group) and the sender's check of
   the submitter read the grant and the stored RBAC setting in one database query and do not use the
-  permission cache. That is one query per check while RBAC is on; during a short database fault a busy pool
+  permission cache (an engine principal's check does use it). That is one query per check while RBAC is on; during a short database fault a busy pool
   answers `503` (or holds the request) after 250 ms per attempt, and the failure counts toward the shared breaker.
 - Ownership is the account name, so an account that is deleted and created again under the
   same name reads the earlier account's requests.

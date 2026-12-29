@@ -35,7 +35,7 @@
 /// not parse (result `denied`); the permission and tier gates write their own. A read writes no
 /// `outbound.request.*` row. The scope check of a list or get (`resolve_request_read_scope`)
 /// writes no audit row, for every credential class: the scope is a projection choice, not an
-/// access attempt. A refused `OutboundRequest:Read` still writes its denied
+/// access attempt. A refused `OutboundRequest:Read` writes its denied
 /// `auth.permission_required` row. The caller whose scope is own reads the caller's own requests.
 ///
 /// READ OF A REQUEST THE STORE CANNOT PARSE (PR 1.9). When the checked read of one request

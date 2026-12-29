@@ -92,7 +92,7 @@ they submitted; ownership is the account name stored at submit. A caller who als
 `OutboundRequestAll:Read` (Administrator only by default) reads every submitter's requests. With RBAC
 enforcement off, administrators read all. The get answers another submitter's id exactly as it
 answers an unknown id (`404`, not found), and the `422` unreadable-row answer is given only for a
-row the caller may read. The scope is part of the store's `get`, `list` and `head_of` queries, so a
+row the caller may read. The scope is part of the store's `get`, `list`, `head_of` and `attempts_for` queries, so a
 hidden row is not read. A scope that cannot be decided answers `503` with a retry hint and no row is read: the authorization store cannot be read, this server cannot confirm whether RBAC enforcement is on (the stored setting, read with the grant, is not on), or, with RBAC off, the role of the token's owner cannot be read. With RBAC off and the account store failing, the first permission check of the route can answer `403` before the scope is decided. The
 check that decides the scope writes no audit row. The per-connection health read and the
 Integrations panel show every submitter's queue counts, so they need `OutboundRequestAll:Read` as
@@ -803,7 +803,7 @@ success, the state, whether the request already existed, whether a caller key wa
 variable value or the caller key (only whether there was one).
 
 A list or get writes no `outbound.request.*` row. The check that decides whose requests a list, a get or
-a preview shows writes no audit row for any caller, because nothing was refused: a caller without
+a preview shows writes no audit row for any caller, because it only chooses whose requests are shown: a caller without
 `OutboundRequestAll:Read` gets their own requests. A caller refused `OutboundRequest:Read` (or, for a
 preview, `OutboundRequest:Write`) gets the standard `auth.permission_required` denied row.
 

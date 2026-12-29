@@ -5256,7 +5256,8 @@ found admits in every case. It exists for the consumers whose correctness depend
 answer would serve a `200` with the Forensics rows silently missing; the software collection
 settings per-group read and write (`software_collection_settings_routes.cpp`), where a collapsed
 answer would record an RBAC outage as a refused or withdrawn grant; and, through
-`probe_permission_for_read_tier`, the approval read tier and the outbound request read scope
+`probe_permission_for_read_tier`, the approval read tier, where a collapsed answer would show
+reduced rows as if that were all there is, and the outbound request read scope
 (`outbound_request_visibility.cpp`), where a collapsed answer would show a caller only their own
 requests as if that were all there is. A new caller needs the same
 justification, and `require_permission` itself stays a `403` on a degrade, ADR-0041), `probe_admin` (`require_admin`'s decision), `probe_fleet_read` (`require_fleet_read`'s decision and

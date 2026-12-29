@@ -28,8 +28,8 @@
 ///
 /// WHAT THE OTHER THREE SHOW. Cancel, resolve and replay work on any submitter's request for a
 /// holder of `OutboundRequest:Write`: the caller can learn from the answer whether an id exists,
-/// its state and the refusal reason, but no rendered value. A replay needs the preview token of a
-/// request the caller can preview.
+/// its state, its generation and why an action was refused, and no variable, URL, header or body. A
+/// replay needs a preview token, and the preview gives one only for a request the caller can preview.
 ///
 /// CANCEL OF A KEYED HEAD. Cancel also accepts a `dead` request that has an ordering key: it ends
 /// as `cancelled`, its first outcome stays on the record, and the later requests of its ordering

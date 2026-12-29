@@ -6,7 +6,7 @@
 /// A caller who passed the gate of a request read (`OutboundRequest:Read`, or
 /// `OutboundRequest:Write` for the preview) reads the requests they submitted. A caller who also holds
 /// `OutboundRequestAll:Read` reads every submitter's. The Administrator role holds both by
-/// default, so the default stays administrator-only. With RBAC enforcement off
+/// default, so the default is administrator-only. With RBAC enforcement off
 /// `OutboundRequestAll:Read` is floored to administrators (`authz_topology_floor.hpp`), who then
 /// read every submitter's requests.
 ///
@@ -27,7 +27,7 @@
 ///
 /// Audit rows: the scope check writes no audit row, for every credential class, because the scope
 /// is a projection choice and not an access attempt. The gate of the read itself is separate: a
-/// refused `OutboundRequest:Read` (or `OutboundRequest:Write`) still writes its denied
+/// refused `OutboundRequest:Read` (or `OutboundRequest:Write`) writes its denied
 /// `auth.permission_required` row.
 
 #include <expected>
