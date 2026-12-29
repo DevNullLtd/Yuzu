@@ -14,8 +14,9 @@
 ///    or federated: the first release is local administrators only), so the request ends dead;
 ///  - Unknown when any needed read could not be completed (the request is held, never sent).
 ///
-/// When RBAC enforcement is on, the grant is the confirmed permission read (a missing grant counts
-/// only on a confirmed enforcement state; otherwise the read is not completed). When it is off, the
+/// When RBAC enforcement is on, the grant is read together with the stored RBAC setting in one
+/// statement (a missing grant counts only while that setting is on; otherwise the read is not
+/// completed). When it is off, the
 /// securable is not consulted (nothing grants it) and the check falls back to the local account's
 /// admin role, the record submit admission reads under RBAC off (not the `Administrator` grant
 /// row). A view of the enforcement state that could not be confirmed is Unknown, never the off
@@ -45,9 +46,9 @@ enum class RbacEnforcement : std::uint8_t {
 /// The reads the check makes. An empty function is a read that cannot be made: Unknown.
 struct SubmitterAuthorityReads {
     std::function<RbacEnforcement()> enforcement;
-    /// `OutboundRequest:Execute` through the confirmed permission read: true granted, false
-    /// definitively denied with RBAC enforcement confirmed on, nullopt the read could not be
-    /// completed or the missing grant is not confirmed.
+    /// `OutboundRequest:Execute`, read together with the stored RBAC setting: true granted, false
+    /// definitively denied while that setting is on, nullopt the read could not be completed or the
+    /// missing grant is not confirmed.
     std::function<std::optional<bool>(const std::string& username)> holds_execute;
     /// The RBAC-off fallback: the local account's role is admin (the role column submit admission
     /// reads), true or false, nullopt the read could not be completed.

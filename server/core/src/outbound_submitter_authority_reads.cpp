@@ -16,9 +16,9 @@ make_submitter_authority_reads(const auth::AuthManager& auth, RbacStore* rbac,
     reads.holds_execute = [rbac](const std::string& username) -> std::optional<bool> {
         if (!rbac)
             return std::nullopt;
-        // A missing grant counts only while RBAC enforcement is confirmed on: with RBAC off the
-        // grant is not what decides, so a "no grant" that the enforcement state does not support
-        // is a read that could not be settled, and the request is held.
+        // A missing grant counts only while the stored RBAC setting, read in the same statement
+        // as the grant, is on: with RBAC off the grant is not what decides, so a missing grant
+        // on any other setting is a read that could not be settled, and the request is held.
         const auto held = rbac->check_permission_confirmed(username, "OutboundRequest", "Execute");
         if (!held)
             return std::nullopt;

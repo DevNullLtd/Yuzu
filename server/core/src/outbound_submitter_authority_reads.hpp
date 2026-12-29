@@ -6,9 +6,9 @@
 /// server uses.
 ///
 /// - `holds_execute` (RBAC enforced): `OutboundRequest:Execute` through
-///   `RbacStore::check_permission_confirmed`: a failed read, and a missing grant that the cached
-///   enforcement state does not confirm (not enabled, not fresh or still changing), are reads that
-///   could not be completed. No RBAC store is a read that cannot be made.
+///   `RbacStore::check_permission_confirmed`: a failed read, and a missing grant while the stored
+///   RBAC setting (read in the same statement as the grant) is not on, are reads that could not
+///   be completed. No RBAC store is a read that cannot be made.
 /// - `holds_local_admin_role` (RBAC off): the local account's role column, the record submit
 ///   admission reads under RBAC off, through `AuthManager::holds_local_admin_role`. The
 ///   `Administrator` grant row is not read on this path.
