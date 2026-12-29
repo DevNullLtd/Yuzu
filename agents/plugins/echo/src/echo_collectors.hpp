@@ -240,7 +240,7 @@ struct MapDriveHistory {
 // Echo keeps its existing DNS and deduplication semantics. For attribution,
 // skip DNS, retain each macOS holder and withhold disputed Linux inode owners.
 enum class SocketView { echo, attribution };
-std::vector<NetConnection> enumerate_connections(SocketView view = SocketView::echo);
+std::vector<NetConnection> enumerate_connections(SocketView view = SocketView::echo, uint32_t filter = 0);
 
 /**
  * Sample per-connection TCP quality (RTT + jitter + current loss + lifetime

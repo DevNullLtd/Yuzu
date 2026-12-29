@@ -55,6 +55,7 @@ class ProcessDetailDefinition(unittest.TestCase):
         source = MATCHER_TEST.read_text(encoding="utf-8")
         for definition_id, constant in (
             (DETAIL_ID, "kProcessDetailSchema"),
+            ("crossplatform.process.connections", "kConnectionsSchema"),
             (HASHED_ID, "kListHashedSchema"),
             (TREE_ID, "kListTreeSchema"),
             ("crossplatform.process.list", "kListSchema"),
@@ -210,7 +211,8 @@ class ProcessDetailDefinition(unittest.TestCase):
         self.assertEqual(spec["parameters"]["properties"]["window_ms"]["validation"],
                          {"minimum": 0, "maximum": 5000})
         columns = [c["name"] for c in spec["result"]["columns"]]
-        self.assertEqual(columns, ("observed_ms source event proto local_addr local_port remote_addr "
+        self.assertIs(spec["result"]["columns"][0]["discriminator"], True)
+        self.assertEqual(columns, ("event source observed_ms proto local_addr local_port remote_addr "
                                    "remote_port state pid identity start_token process_name ppid owner_id "
                                    "process_path sha256 coverage").split())
         for os_name in ("windows", "linux", "macos"):
@@ -221,6 +223,8 @@ class ProcessDetailDefinition(unittest.TestCase):
                 if line.startswith("[result_status]"):
                     break
                 row = dict(zip(columns, line.split("|"), strict=True))
+                self.assertEqual(row["event"], "observed")
+                self.assertEqual(row["coverage"], "snapshot+partial")
                 self.assertEqual(row["identity"], "stable")
                 self.assertRegex(row["sha256"], r"^[0-9a-f]{64}$")
 

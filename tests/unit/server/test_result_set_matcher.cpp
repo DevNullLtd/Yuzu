@@ -1641,3 +1641,21 @@ TEST_CASE("matcher: every cell of a windows_updates installed row binds its decl
         CHECK_FALSE(response_matches(m.dump(), kOk, failed));
     }
 }
+
+TEST_CASE("matcher: processes.connections binds evidence after a trailing backslash",
+          "[result_set][matcher][connections]") {
+    const char* kConnectionsSchema =
+        R"({"partialWhenConstrained":true,"columns":[{"name":"event","type":"string","discriminator":true},)"
+        R"({"name":"source"},{"name":"observed_ms"},{"name":"proto"},{"name":"local_addr"},)"
+        R"({"name":"local_port"},{"name":"remote_addr"},{"name":"remote_port"},{"name":"state"},)"
+        R"({"name":"pid"},{"name":"identity"},{"name":"start_token"},{"name":"process_name"},)"
+        R"({"name":"ppid"},{"name":"owner_id"},{"name":"process_path"},{"name":"sha256"},{"name":"coverage"}]})";
+    const auto image = yuzu::processes::sanitize_field("worker\\");
+    const std::string row = "observed|snapshot|123|tcp|127.0.0.1|42|0.0.0.0|0|LISTEN|23|stable|9|" +
+                            image + "|17|501|/bin/" + image + "|abc|snapshot+partial";
+    CHECK(hashed_matches(kConnectionsSchema, "pid", "23", row));
+    CHECK(hashed_matches(kConnectionsSchema, "owner_id", "501", row));
+    CHECK(hashed_matches(kConnectionsSchema, "sha256", "abc", row));
+    CHECK_FALSE(hashed_matches(kConnectionsSchema, "sha256", "other", row));
+    CHECK_FALSE(hashed_matches(kConnectionsSchema, "event", "coverage", "coverage|partial|busy"));
+}

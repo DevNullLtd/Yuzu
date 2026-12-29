@@ -53,7 +53,7 @@ namespace yuzu::server::capdecls {
 
 namespace detail {
 
-inline constexpr std::array<CommandCapability, 69> kPluginActionCatalogueB{{
+inline constexpr std::array<CommandCapability, 70> kPluginActionCatalogueB{{
     // ── hardware (agents/plugins/hardware/src/hardware_plugin.cpp) ────────
     // 14 actions, all pure fact-collection (manufacturer/model/BIOS/CPU/
     // memory/disks/drivers/drivers_inventory/serial+UUID, plus chassis/baseboard/swap/machine_id/
@@ -613,7 +613,7 @@ inline constexpr std::array<CommandCapability, 69> kPluginActionCatalogueB{{
     },
 
     // ── processes (agents/plugins/processes/src/processes_plugin.cpp) ─────
-    // 6 actions, all process-enumeration reads (list/hashed/tree/query/detail/open_files) —
+    // 7 read actions (list/hashed/tree/query/detail/open_files/connections) —
     // never sends a signal or otherwise touches a process.
     {
         .plugin = "processes",

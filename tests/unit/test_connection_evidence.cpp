@@ -1,5 +1,5 @@
 #include <catch2/catch_test_macros.hpp>
-#include "../../agents/plugins/processes/src/connection_evidence.hpp"
+#include <yuzu/agent/connection_evidence.hpp>
 #include <cstdint>
 #include <vector>
 

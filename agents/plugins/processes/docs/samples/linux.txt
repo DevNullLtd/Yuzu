@@ -1,4 +1,4 @@
-captured: linux Debian GNU/Linux 13 (trixie) aarch64 · container · 2026-09-06 · euid 0; the detail block: Ubuntu 26.04.1 LTS x86_64, vm, 2026-12-17, euid 0, with uids, account names, start times and start tokens replaced by placeholders; the open_files block: Ubuntu 26.04.1 LTS x86_64, vm, 2026-12-24, euid 0, with the lane's log and working paths replaced by placeholders; connections: Rocky Linux 9.8 (Blue Onyx) x86_64, vm, 2026-12-29, euid 1000, account and image directory redacted, two of three rows · leg-hash 4efc3dfe08f1
+captured: linux Debian GNU/Linux 13 (trixie) aarch64 · container · 2026-09-06 · euid 0; the detail block: Ubuntu 26.04.1 LTS x86_64, vm, 2026-12-17, euid 0, with uids, account names, start times and start tokens replaced by placeholders; the open_files block: Ubuntu 26.04.1 LTS x86_64, vm, 2026-12-24, euid 0, with the lane's log and working paths replaced by placeholders; connections: Rocky Linux 9.8 (Blue Onyx) x86_64, vm, 2026-12-29, euid 1000, account and image directory redacted, two of three rows · leg-hash b6dc7879ae3c
 == action=list
 proc|1|sh
 proc|8|plugin-capture
@@ -40,7 +40,7 @@ descriptor|8683|9|file|/root/lane.lock|linked|e3b0c44298fc1c149afbf4c8996fb92427
 summary||||||||||||||partial|hash_unavailable|1|0|10|0|4|0
 [result_status] CONSTRAINED / PARTIAL / processes:open_files:hash_unavailable
 
-== action=connections pid=990748
-1798553445116|snapshot|observed|tcp|127.0.0.1|38827|0.0.0.0|0|LISTEN|990748|stable|561527723|python3|990740|<account>|<image>/python3.9|a5a9db34e30b01a41e5d25f5672491a8727c05fd027134aaae6dc43a48191bf4|snapshot
-1798553445116|snapshot|observed|tcp|127.0.0.1|53204|127.0.0.1|38827|ESTABLISHED|990748|stable|561527723|python3|990740|<account>|<image>/python3.9|a5a9db34e30b01a41e5d25f5672491a8727c05fd027134aaae6dc43a48191bf4|snapshot
-[result_status] OK / FULL / processes:connections:snapshot
+== action=connections pid=1075276
+observed|snapshot|1798560067015|tcp|127.0.0.1|55325|0.0.0.0|0|LISTEN|1075276|stable|562189912|python3|1075268|<account>|<image>/python3.9|a5a9db34e30b01a41e5d25f5672491a8727c05fd027134aaae6dc43a48191bf4|snapshot+partial
+observed|snapshot|1798560067015|tcp|127.0.0.1|54294|127.0.0.1|55325|ESTABLISHED|1075276|stable|562189912|python3|1075268|<account>|<image>/python3.9|a5a9db34e30b01a41e5d25f5672491a8727c05fd027134aaae6dc43a48191bf4|snapshot+partial
+[result_status] CONSTRAINED / PARTIAL / processes:connections:snapshot+partial

@@ -1,6 +1,15 @@
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#endif
 // Short, on-demand collection only. No persistent service or permission changes.
-#include "connection_evidence.hpp"
-#include "../../echo/src/echo_collectors.hpp"
+#include <yuzu/agent/connection_evidence.hpp>
+#include "bounded_run.hpp"
+#include "../../plugins/echo/src/echo_collectors.hpp"
 #include <algorithm>
 #include <atomic>
 #include <array>
@@ -8,7 +17,7 @@
 #include <thread>
 #include <utility>
 #if defined(__APPLE__)
-#include "../../echo/src/echo_netqual_nstat.hpp"
+#include "../../plugins/echo/src/echo_netqual_nstat.hpp"
 #elif defined(_WIN32)
 #include <winsock2.h>
 #include <ws2tcpip.h>
@@ -36,8 +45,15 @@
 #include <sstream>
 #endif
 
+#include <process_image_hash.hpp>
+#include <proc_access.hpp>
+#if defined(__APPLE__)
+#include <libproc.h>
+#endif
 namespace yuzu::connections {
 void Capture::add(Observation row) {
+    if (filter && row.source != "netlink" && row.pid != filter)
+        return;
     // Reserve space for live evidence even during a burst of closes.
     const auto limit = row.source == "snapshot" ? kMaxRows : kMaxRows * 3 / 4;
     if (rows.size() >= limit) {
@@ -52,9 +68,9 @@ void Capture::add(Observation row) {
 }
 namespace {
 #if defined(__APPLE__)
-void events(Capture& out, std::chrono::milliseconds window, std::uint32_t) {
+void events(Capture& out, std::chrono::milliseconds window, std::uint32_t pid) {
     echo::NstatClient client(kMaxRows);
-    if (!client.start()) {
+    if (!client.start(pid)) {
         out.coverage = "nstat_unavailable";
         return;
     }
@@ -62,7 +78,7 @@ void events(Capture& out, std::chrono::milliseconds window, std::uint32_t) {
     auto rows = client.drain();
     out.coverage = client.system_wide() ? "nstat" : "nstat_limited";
     out.truncated = !client.running() || client.stalled() || client.layout_mismatch() ||
-                    client.dropped() || client.kernel_dropped();
+                    client.dropped() || client.kernel_dropped() || client.flow_reaped();
     client.stop();
     for (auto& e : rows)
         out.add({"nstat", e.is_open ? "observed" : "close", std::move(e.proto),
@@ -84,6 +100,17 @@ class Session {
     std::thread reader;
     ULONG result{ERROR_CANCELLED};
     Capture& out;
+    // The core single-flight slot serializes all sessions. Keep the unique
+    // name across requests so a failed stop cannot accumulate sessions.
+    inline static wchar_t pending[128]{};
+    wchar_t name[128]{};
+    static bool stop(const wchar_t* target) noexcept {
+        Properties buffer{};
+        buffer.p.Wnode.BufferSize = sizeof(buffer);
+        buffer.p.LoggerNameOffset = offsetof(Properties, logger);
+        const auto rc = ControlTraceW(0, target, &buffer.p, EVENT_TRACE_CONTROL_STOP);
+        return rc == ERROR_SUCCESS || rc == ERROR_WMI_INSTANCE_NOT_FOUND || rc == ERROR_MORE_DATA;
+    }
     static void WINAPI receive(PEVENT_RECORD r) noexcept {
         auto& dst = *static_cast<Capture*>(r->UserContext);
         try {
@@ -132,6 +159,9 @@ public:
         if (!session)
             return;
         auto stop = ControlTraceW(session, nullptr, &props.p, EVENT_TRACE_CONTROL_STOP);
+        if (stop && stop != ERROR_WMI_INSTANCE_NOT_FOUND && stop != ERROR_MORE_DATA &&
+            !Session::stop(name))
+            wcscpy_s(pending, name);
         if (consumer != INVALID_PROCESSTRACE_HANDLE)
             CloseTrace(consumer);
         if (reader.joinable())
@@ -140,9 +170,14 @@ public:
             out.truncated = true;
     }
     bool start() {
+        if (pending[0] && !stop(pending))
+            return false;
+        pending[0] = 0;
         static std::atomic<unsigned> nonce{};
-        swprintf_s(props.logger, L"YuzuConnections_%lu_%llu_%u", GetCurrentProcessId(),
-                   GetTickCount64(), nonce.fetch_add(1));
+        const auto label = std::format(L"YuzuConnections_{}_{}_{}", GetCurrentProcessId(),
+                                       GetTickCount64(), nonce.fetch_add(1));
+        wcscpy_s(props.logger, label.c_str());
+        wcscpy_s(name, props.logger);
         auto& p = props.p;
         p.Wnode.BufferSize = sizeof(props);
         p.Wnode.Flags = WNODE_FLAG_TRACED_GUID;
@@ -266,7 +301,9 @@ class Perf {
                 return;
             auto e = std::move(it->second);
             pending.erase(it);
-            if (e.pid != pid || !sport || e.remote_addr != remote || e.remote_port != dport ||
+            if (e.local_addr !=
+                    address(family, raw + fields.at(v6 ? "saddr_v6" : "saddr").offset) ||
+                e.pid != pid || !sport || e.remote_addr != remote || e.remote_port != dport ||
                 (e.local_port && e.local_port != sport)) {
                 out.truncated = true;
                 return;
@@ -324,7 +361,7 @@ public:
             out.truncated = true;
             tail = head;
         }
-        while (tail < head) {
+        while (tail < head && !out.truncated) {
             perf_event_header h{};
             std::array<unsigned char, 1024> buf{};
             if (head - tail < sizeof(h)) {
@@ -366,6 +403,8 @@ void events(Capture& out, std::chrono::milliseconds window, std::uint32_t pid) {
         out.coverage = "perf_unavailable";
         return;
     }
+    std::vector<Observation> destroys;
+    bool overflow = false;
     auto until = Clock::now() + window;
     pollfd pfd{net ? sock.get() : -1, POLLIN, 0};
     while ((net || traced) && Clock::now() < until && !out.truncated) {
@@ -410,15 +449,32 @@ void events(Capture& out, std::chrono::milliseconds window, std::uint32_t pid) {
                 int af = m.idiag_family;
                 if (af != AF_INET && af != AF_INET6)
                     continue;
-                out.add({"netlink", "destroy", af == AF_INET ? "tcp" : "tcp6",
-                         address(af, m.id.idiag_src), ntohs(m.id.idiag_sport),
-                         address(af, m.id.idiag_dst), ntohs(m.id.idiag_dport), "", 0});
+                Observation destroy{"netlink",
+                                    "destroy",
+                                    af == AF_INET ? "tcp" : "tcp6",
+                                    address(af, m.id.idiag_src),
+                                    ntohs(m.id.idiag_sport),
+                                    address(af, m.id.idiag_dst),
+                                    ntohs(m.id.idiag_dport),
+                                    "",
+                                    0};
+                if (!pid)
+                    out.add(std::move(destroy));
+                else if (destroys.size() < kMaxRows / 4)
+                    destroys.push_back(std::move(destroy));
+                else
+                    overflow = true;
             }
         }
     }
-    perf.drain(out);
-    if (pid && !out.truncated)
+    if (!out.truncated)
+        perf.drain(out);
+    out.truncated |= overflow;
+    if (pid && !out.truncated) {
+        for (auto& row : destroys)
+            out.rows.push_back(std::move(row));
         mark_peer_matches(out.rows);
+    }
 }
 #else
 void events(Capture& out, std::chrono::milliseconds, std::uint32_t) {
@@ -426,13 +482,42 @@ void events(Capture& out, std::chrono::milliseconds, std::uint32_t) {
 }
 #endif
 } // namespace
-Capture collect(std::chrono::milliseconds window, std::uint32_t pid) {
+namespace {
+agent::SingleFlightSlot& slot = agent::bounded_run::new_slot();
+std::string path_of(std::uint32_t pid, shared::ProcAccessTally& tally) {
+#ifdef __linux__
+    const auto link = "/proc/" + std::to_string(pid) + "/exe";
+    return shared::readlink_noting(tally, link.c_str());
+#elif defined(__APPLE__)
+    (void)tally;
+    std::array<char, PROC_PIDPATHINFO_MAXSIZE> path{};
+    int n =
+        proc_pidpath(static_cast<int>(pid), path.data(), static_cast<std::uint32_t>(path.size()));
+    return n > 0 ? std::string(path.data(), static_cast<std::size_t>(n)) : std::string{};
+#elif defined(_WIN32)
+    (void)tally;
+    std::unique_ptr<void, decltype(&::CloseHandle)> process{
+        OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid), &::CloseHandle};
+    std::wstring path(32768, L'\0');
+    DWORD n = static_cast<DWORD>(path.size());
+    if (!process || !QueryFullProcessImageNameW(process.get(), 0, path.data(), &n))
+        return {};
+    return win::from_wide(path.data(), static_cast<int>(n));
+#else
+    (void)pid;
+    (void)tally;
+    return {};
+#endif
+}
+Capture read_window(std::chrono::milliseconds window, std::uint32_t pid,
+                    Clock::time_point deadline) {
     Capture out;
+    out.filter = pid;
     if (window.count())
         events(out, window, pid);
     if (pid)
         std::erase_if(out.rows, [pid](const auto& e) { return e.pid != pid; });
-    for (auto& s : echo::enumerate_connections(echo::SocketView::attribution)) {
+    for (auto& s : echo::enumerate_connections(echo::SocketView::attribution, pid)) {
         if (pid && pid != s.pid)
             continue;
         if (s.state == "LISTEN") {
@@ -446,6 +531,66 @@ Capture collect(std::chrono::milliseconds window, std::uint32_t pid) {
             break;
         }
     }
+    // A host-wide scan can contain hundreds of distinct, large images.
+    // Preserve socket rows and leave time for the final process identity check.
+    constexpr auto kScanHashBudget = std::chrono::milliseconds{1500};
+    const auto hash_deadline = pid ? deadline : std::min(deadline, Clock::now() + kScanHashBudget);
+    shared::ProcAccessTally tally;
+#ifdef __linux__
+    auto cache = std::make_shared<shared::ImageHashCache>();
+#else
+    const shared::process_image::ImageGuard guard;
+#endif
+    for (const auto& row : out.rows) {
+        if (!row.pid || out.images.contains(row.pid))
+            continue;
+        if (Clock::now() >= hash_deadline) {
+            out.truncated = true;
+            break;
+        }
+        auto& image = out.images[row.pid];
+        auto path = path_of(row.pid, tally);
+        if (path.empty())
+            continue;
+#ifdef __linux__
+        auto digest = shared::process_image::hash_linux_image(row.pid, hash_deadline, cache).hash;
+#else
+        // Distinct processes can name different images at the same path.
+        auto digest = shared::process_image::hash_judged_image(path, guard, hash_deadline);
+#endif
+        if (path != path_of(row.pid, tally))
+            continue;
+        image.path = std::move(path);
+        if (digest.size() == 64)
+            image.hash = std::move(digest);
+    }
+    if (tally.constrained())
+        out.coverage += "+exe_unreadable";
+    if (Clock::now() >= deadline)
+        out.coverage += "+deadline";
+    else if (Clock::now() >= hash_deadline)
+        out.coverage += "+hash_budget";
+    else if (std::any_of(out.images.begin(), out.images.end(),
+                         [](const auto& pair) { return pair.second.hash.empty(); }))
+        out.coverage += "+image_unavailable";
     return out;
+}
+} // namespace
+Capture collect(std::chrono::milliseconds window, std::uint32_t pid,
+                std::chrono::milliseconds budget) {
+    using namespace std::chrono;
+    budget = std::min(budget, kConnectionDeadline);
+    if (window.count() < 0 || window > milliseconds(5000) || budget <= window)
+        return {};
+    const auto deadline = Clock::now() + budget;
+    return agent::bounded_run::run_bounded_read<Capture>(slot, budget, "process_connections", [=] {
+        if (Clock::now() + window >= deadline) {
+            Capture out;
+            out.truncated = true;
+            out.coverage = "deadline_exceeded";
+            return out;
+        }
+        return read_window(window, pid, deadline);
+    });
 }
 } // namespace yuzu::connections

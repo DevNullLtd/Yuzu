@@ -966,7 +966,7 @@ metadata:
   description: >
     Returns local TCP and UDP sockets, the observed PID and verified process
     details when available. An optional TCP event window precedes the snapshot.
-    Event windows are partial. A close or attempt alone cannot prove establishment.
+    All observations are partial. Empty results carry a short coverage record. A close or attempt alone cannot prove establishment.
   tags: [processes, network, security]
 
 spec:
@@ -1000,20 +1000,22 @@ spec:
   result:
     partialWhenConstrained: true
     columns:
-      - name: observed_ms
-        type: int64
-        description: "Collector observation time in Unix milliseconds. Source precision varies."
-        example: "1798553172280"
+      - name: event
+        type: string
+        discriminator: true
+        values: [observed, attempt, established, connect, accept, close, destroy]
+        description: "Observation kind. Values: observed, attempt, established, connect, accept, close or destroy."
+        example: "observed"
         platforms: [windows, linux, darwin]
       - name: source
         type: string
         description: "Observation source. Values: snapshot, perf, perf+netlink (unique tuple overlap), netlink, etw or nstat."
         example: "snapshot"
         platforms: [windows, linux, darwin]
-      - name: event
-        type: string
-        description: "Observation kind. Values: observed, attempt, established, connect, accept, close or destroy."
-        example: "observed"
+      - name: observed_ms
+        type: int64
+        description: "Collector observation time in Unix milliseconds. Source precision varies."
+        example: "1798553172280"
         platforms: [windows, linux, darwin]
       - name: proto
         type: string
@@ -1087,8 +1089,8 @@ spec:
         platforms: [windows, linux, darwin]
       - name: coverage
         type: string
-        description: "Capture method and limitations, including unavailable sources or incomplete collection."
-        example: "snapshot"
+        description: "Capture method and limitations. All observations have partial coverage."
+        example: "snapshot+partial"
         platforms: [windows, linux, darwin]
 
   readablePayload: "Show socket observations with process identity and executable SHA-256"

@@ -7,19 +7,19 @@
       ],
       "legs": {
         "linux": {
-          "fallback": "Event windows and missing identity evidence are partial",
+          "fallback": "All socket observations have partial coverage",
           "mechanism": "/proc + SOCK_DIAG + optional perf",
           "rung": "1",
           "support": "supported"
         },
         "macos": {
-          "fallback": "Event windows and missing identity evidence are partial",
+          "fallback": "All socket observations have partial coverage",
           "mechanism": "libproc + nstat",
           "rung": "1",
           "support": "supported"
         },
         "windows": {
-          "fallback": "Event windows and missing identity evidence are partial",
+          "fallback": "All socket observations have partial coverage",
           "mechanism": "IP Helper + ETW",
           "rung": "1",
           "support": "supported"
@@ -196,7 +196,7 @@
       "author_roles": [
         "content-author"
       ],
-      "description": "Returns local TCP and UDP sockets, the observed PID and verified process details when available. An optional TCP event window precedes the snapshot. Event windows are partial. A close or attempt alone cannot prove establishment.",
+      "description": "Returns local TCP and UDP sockets, the observed PID and verified process details when available. An optional TCP event window precedes the snapshot. All observations are partial. Empty results carry a short coverage record. A close or attempt alone cannot prove establishment.",
       "display_name": "Network Connections with Process Identity and SHA-256",
       "execute_roles": [
         "endpoint-admin",
@@ -338,7 +338,7 @@
     }
   ],
   "description": "Process listing — enumerate and query running processes",
-  "how_it_works": "`connections` combines Echo's numeric TCP/UDP socket walk (no reverse DNS)\nwith the process detail reader and the image hashing policy of `list_hashed`.\nThe optional `pid` selects one process. The default is a live snapshot. Set\n`window_ms` to 1–5000 for TCP events followed by the snapshot. Each row is\nan observation, so several rows can describe one connection. An observation\ntime records when evidence was collected, with second precision on nstat.\nThe action retains up to 4096 rows and uses a 15-second budget for process\nlookups and hashes. It never changes service permissions.\n\nA stable PID, start token and name before and after collection allow\nenrichment. Otherwise the original observation survives with blank identity\ndetails. A stable identity cannot prove exclusive socket ownership or exclude\nan in-place exec. The SHA-256 describes the on-disk file at inspection time.\nAn empty hash is missing evidence. A close or attempt alone cannot prove\nestablishment. All event windows report partial coverage.\n\nLinux reports Netlink destroy events without inferring a PID. A PID filter\nrequests the named task's TCP state tracepoint using perf when tracefs access\nand perf permissions allow it. Other threads can be missed. Windows uses the\nKernel-Network ETW payload PID when permitted. macOS uses a bounded nstat\nclient and reports limited visibility for non-root collection. Missing event\npermissions leave the snapshot available. Check coverage and result status\nbefore interpreting an empty answer.\n\n`list`, `list_hashed`, `list_tree` and `query` share one native, in-process enumerator (`enumerate_processes()`): `CreateToolhelp32Snapshot`/`Process32NextW` on Windows, an `/proc/<pid>/status` walk on Linux, and the agent-core `sysctl(KERN_PROC_ALL)` wrapper on macOS — no subprocess is ever spawned. `list` emits PID + name only. `query` filters that same list with the `name` filter of `list` (see *Filters*) and prefixes the rows with a `found|true`/`found|false` indicator, or answers `error|filter_unevaluated|name` when nothing matched and a process could not be judged; a missing `name` parameter is rejected before enumeration runs. When the OS gave no listing — the call that starts the enumeration failed (`os_error_<code>`: the errno, or the `GetLastError` of `CreateToolhelp32Snapshot`) or the enumeration held no process at all (`empty`; a real listing holds the agent itself) — each of the four answers the one row `error|not_listed|<cause>`, reports a typed status (see *Result status*) and returns 1; `query` writes `found|false` only over a listing. `list_hashed` additionally resolves each process's true on-disk executable path (`QueryFullProcessImageNameW` / `readlink(/proc/<pid>/exe)` / `proc_pidpath` — never argv[0], which is spoofable) and SHA-256-hashes the image, bounded to 512 MiB and cached within one action (Windows and macOS by the judged path text, Linux by the opened image's identity) so processes sharing one binary hash it once. On Linux only (Windows and macOS have no pid-reuse guard), a row is kept only when the process start time read before its name and the one read after its image was hashed agree; otherwise the path is empty and a real digest reads `hash_unavailable:pid_reused` (the pid belongs to another process), `hash_unavailable:pid_unverified` (the start time could not be read before the name, so a recycled pid cannot be told from the same process) or `hash_unavailable:pid_exited` (its `/proc/<pid>/stat` is unreadable). A `hash_unavailable:too_large` reading is converted the same way (it describes an image that may be another process's); only an empty hash or a `hash_unavailable:timeout` or `skipped` marker keeps its own reading. A process that replaces its image in place (`exec`) keeps its start time and is not detected. `list_tree` is `list_hashed` plus the parent PID, for server-side tree reconstruction. The plugin deliberately does NOT build the tree itself — it emits flat parent-PID edges and leaves reconstruction to the caller — and hashes nothing for `list`/`query`, keeping the cheap paths cheap. Their one image read belongs to the `name` filter (see *Filters*): on Linux, when a `name` filter is set and a process's kept name may have been cut and does not hold the value, that process's image path is resolved once to read its whole name; the path is judged and never returned. On macOS the listed name is the image path wherever the enumeration could read it.\n\n`detail` does not use that enumerator. It makes two calls into agent-core, each on a bounded worker with a deadline (ADR-3008): `read_process_details` returns every process with its owner id, times, memory, I/O and state, and `read_account_names` returns the account names behind the owner ids of the rows that can still pass the filters. The plugin then judges the filters, joins each name to its row by owner id and writes one `process` row per match and one closing `summary` row (see *The `detail` answer*). It hashes nothing and reads no command line. It reads an image path only under a `name` filter, to name a process whose name may have been cut (Linux and macOS); on macOS that read is agent-core's `read_process_image_path`, followed by a second `read_process_details` of the one pid that checks the start time.\n\n`open_files` also does not use that enumerator. It makes one call into agent-core's bounded descriptor read (`read_open_descriptors`, ADR-3012), for the one process named by `pid` or for every process, and then one call into its bounded descriptor hash (`hash_open_descriptor`) for each row of a regular file that passed the filters judged before hashing (ADR-3008). The plugin itself opens no process, descriptor or file. On Windows it first reads the volume names (`read_volume_names`, which opens no volume) so that a path that the OS names under `\\Device\\HarddiskVolumeN` is shown under its drive letter. One time budget, the one the image hashes of `list_hashed` share, covers the listing, the volume names and every hash. A hash has no deadline of its own: it asks for the largest file the time left covers, by the rule agent-core's constants set, and passes the deadline that rule gives that limit, so no hash starts once the time left is no more than that rule's base. The plugin writes one `descriptor` row per match and one closing `summary` row (see *The `open_files` answer*). One digest cache, scoped to this action by a token that agent-core allocates, serves the files that several descriptors name.\n\n**Image hashing does not re-open path text.** On Linux `list_hashed`/`list_tree` hash through an open of `/proc/<pid>/exe` itself (the kernel's own reference to the running image, so a `(deleted)` image is hashed from its inode and the readlink text is never opened), with `O_NONBLOCK`, an `fstat` regular-file check, the 512 MiB cap, on a bounded helper (30 s per image, 120 s for all images; a stalled filesystem cannot hold a command-pool worker, though the helper itself can stay blocked; a hash that timed out reads `hash_unavailable:timeout`, and after two helpers are left behind in one dispatch (or the 120 s are used) each further row reads `hash_unavailable:skipped` (including a row whose image was already hashed earlier in the same action: no row is answered from a cache once the cap is reached), never an empty hash), cached for the action by the opened image's identity (device, inode, size, mtime, ctime). The image is read only from a filesystem whose stamp every write moves (ext2/3/4, xfs, btrfs, f2fs, zfs): on any other (overlayfs, tmpfs, FAT, ReFS, a network or FUSE filesystem) the row reads `hash_unavailable:unverifiable_filesystem` and nothing is read. A digest is given only when the size, modification time and change time after the read are those before it and the bytes read equal the size; otherwise the row reads `hash_unavailable:changed`, as does an image whose stamp has no sub-second part and was set less than 2 s ago. **Linux makes no network-mount judgement** (the `path` column shows the readlink text with the `(deleted)` marker stripped). On Windows and macOS an image path that is a UNC/device/non-fixed-drive path or on (or symlinked into) a listed network mount is not opened and reads as an empty `sha256` (the same bounded helper and markers apply), so a process a standard user launched from a share cannot make the agent authenticate to that share; the mount table is read once per action. On Windows the judged path is then opened with no reparse point followed and the image's stamp is taken from that handle before and after the read: an image over the 512 MiB cap reads `hash_unavailable:too_large`, and one whose stamp moved or whose bytes read differ from its size reads `hash_unavailable:changed`; no filesystem list applies on Windows. On macOS the judged path is then opened with no link followed at any hop and the opened file's filesystem is judged, and the descriptor is hashed by the rule the Linux leg uses: an image over the 512 MiB cap reads `hash_unavailable:too_large`, one whose size or stamp moved during the read reads `hash_unavailable:changed`, and one on a filesystem whose stamp does not move with every write (every filesystem but APFS) reads `hash_unavailable:unverifiable_filesystem` and nothing is read.",
+  "how_it_works": "`connections` combines Echo's numeric TCP/UDP socket walk (no reverse DNS)\nwith the process detail reader and the image hashing policy of `list_hashed`.\nThe optional `pid` selects one process. The default is a live snapshot. Set\n`window_ms` to 1–5000 for TCP events followed by the snapshot. Each row is\nan observation, so several rows can describe one connection. An observation\ntime records when evidence was collected, with second precision on nstat.\nThe action retains up to 4096 rows and uses a 30-second budget for the window, process\nlookups and hashes, subject to the caller’s deadline. Without a PID, image enrichment has a separate\n1.5-second budget. A `+hash_budget` marker means that budget elapsed. Query a\nspecific PID for a longer image read. The action never changes service permissions.\n\nA stable PID, start token and name before and after collection allow\nenrichment. Otherwise the original observation survives with blank identity\ndetails. A stable identity cannot prove exclusive socket ownership or exclude\nan in-place exec. The SHA-256 describes the on-disk file at inspection time.\nAn empty hash is missing evidence. A close or attempt alone cannot prove\nestablishment. Snapshots and event windows always report partial coverage because OS visibility can omit sockets.\n\nLinux reports Netlink destroy events without inferring a PID. A PID filter\nrequests the named task's TCP state tracepoint using perf when tracefs access\nand perf permissions allow it. Other threads can be missed. Windows uses the\nKernel-Network ETW payload PID when permitted. macOS uses a bounded nstat\nclient and reports limited visibility for non-root collection. Missing event\npermissions leave the snapshot available. Check coverage and result status\nbefore interpreting an empty answer.\n\n`list`, `list_hashed`, `list_tree` and `query` share one native, in-process enumerator (`enumerate_processes()`): `CreateToolhelp32Snapshot`/`Process32NextW` on Windows, an `/proc/<pid>/status` walk on Linux, and the agent-core `sysctl(KERN_PROC_ALL)` wrapper on macOS — no subprocess is ever spawned. `list` emits PID + name only. `query` filters that same list with the `name` filter of `list` (see *Filters*) and prefixes the rows with a `found|true`/`found|false` indicator, or answers `error|filter_unevaluated|name` when nothing matched and a process could not be judged; a missing `name` parameter is rejected before enumeration runs. When the OS gave no listing — the call that starts the enumeration failed (`os_error_<code>`: the errno, or the `GetLastError` of `CreateToolhelp32Snapshot`) or the enumeration held no process at all (`empty`; a real listing holds the agent itself) — each of the four answers the one row `error|not_listed|<cause>`, reports a typed status (see *Result status*) and returns 1; `query` writes `found|false` only over a listing. `list_hashed` additionally resolves each process's true on-disk executable path (`QueryFullProcessImageNameW` / `readlink(/proc/<pid>/exe)` / `proc_pidpath` — never argv[0], which is spoofable) and SHA-256-hashes the image, bounded to 512 MiB and cached within one action (Windows and macOS by the judged path text, Linux by the opened image's identity) so processes sharing one binary hash it once. On Linux only (Windows and macOS have no pid-reuse guard), a row is kept only when the process start time read before its name and the one read after its image was hashed agree; otherwise the path is empty and a real digest reads `hash_unavailable:pid_reused` (the pid belongs to another process), `hash_unavailable:pid_unverified` (the start time could not be read before the name, so a recycled pid cannot be told from the same process) or `hash_unavailable:pid_exited` (its `/proc/<pid>/stat` is unreadable). A `hash_unavailable:too_large` reading is converted the same way (it describes an image that may be another process's); only an empty hash or a `hash_unavailable:timeout` or `skipped` marker keeps its own reading. A process that replaces its image in place (`exec`) keeps its start time and is not detected. `list_tree` is `list_hashed` plus the parent PID, for server-side tree reconstruction. The plugin deliberately does NOT build the tree itself — it emits flat parent-PID edges and leaves reconstruction to the caller — and hashes nothing for `list`/`query`, keeping the cheap paths cheap. Their one image read belongs to the `name` filter (see *Filters*): on Linux, when a `name` filter is set and a process's kept name may have been cut and does not hold the value, that process's image path is resolved once to read its whole name; the path is judged and never returned. On macOS the listed name is the image path wherever the enumeration could read it.\n\n`detail` does not use that enumerator. It makes two calls into agent-core, each on a bounded worker with a deadline (ADR-3008): `read_process_details` returns every process with its owner id, times, memory, I/O and state, and `read_account_names` returns the account names behind the owner ids of the rows that can still pass the filters. The plugin then judges the filters, joins each name to its row by owner id and writes one `process` row per match and one closing `summary` row (see *The `detail` answer*). It hashes nothing and reads no command line. It reads an image path only under a `name` filter, to name a process whose name may have been cut (Linux and macOS); on macOS that read is agent-core's `read_process_image_path`, followed by a second `read_process_details` of the one pid that checks the start time.\n\n`open_files` also does not use that enumerator. It makes one call into agent-core's bounded descriptor read (`read_open_descriptors`, ADR-3012), for the one process named by `pid` or for every process, and then one call into its bounded descriptor hash (`hash_open_descriptor`) for each row of a regular file that passed the filters judged before hashing (ADR-3008). The plugin itself opens no process, descriptor or file. On Windows it first reads the volume names (`read_volume_names`, which opens no volume) so that a path that the OS names under `\\Device\\HarddiskVolumeN` is shown under its drive letter. One time budget, the one the image hashes of `list_hashed` share, covers the listing, the volume names and every hash. A hash has no deadline of its own: it asks for the largest file the time left covers, by the rule agent-core's constants set, and passes the deadline that rule gives that limit, so no hash starts once the time left is no more than that rule's base. The plugin writes one `descriptor` row per match and one closing `summary` row (see *The `open_files` answer*). One digest cache, scoped to this action by a token that agent-core allocates, serves the files that several descriptors name.\n\n**Image hashing does not re-open path text.** On Linux `list_hashed`/`list_tree` hash through an open of `/proc/<pid>/exe` itself (the kernel's own reference to the running image, so a `(deleted)` image is hashed from its inode and the readlink text is never opened), with `O_NONBLOCK`, an `fstat` regular-file check, the 512 MiB cap, on a bounded helper (30 s per image, 120 s for all images; a stalled filesystem cannot hold a command-pool worker, though the helper itself can stay blocked; a hash that timed out reads `hash_unavailable:timeout`, and after two helpers are left behind in one dispatch (or the 120 s are used) each further row reads `hash_unavailable:skipped` (including a row whose image was already hashed earlier in the same action: no row is answered from a cache once the cap is reached), never an empty hash), cached for the action by the opened image's identity (device, inode, size, mtime, ctime). The image is read only from a filesystem whose stamp every write moves (ext2/3/4, xfs, btrfs, f2fs, zfs): on any other (overlayfs, tmpfs, FAT, ReFS, a network or FUSE filesystem) the row reads `hash_unavailable:unverifiable_filesystem` and nothing is read. A digest is given only when the size, modification time and change time after the read are those before it and the bytes read equal the size; otherwise the row reads `hash_unavailable:changed`, as does an image whose stamp has no sub-second part and was set less than 2 s ago. **Linux makes no network-mount judgement** (the `path` column shows the readlink text with the `(deleted)` marker stripped). On Windows and macOS an image path that is a UNC/device/non-fixed-drive path or on (or symlinked into) a listed network mount is not opened and reads as an empty `sha256` (the same bounded helper and markers apply), so a process a standard user launched from a share cannot make the agent authenticate to that share; the mount table is read once per action. On Windows the judged path is then opened with no reparse point followed and the image's stamp is taken from that handle before and after the read: an image over the 512 MiB cap reads `hash_unavailable:too_large`, and one whose stamp moved or whose bytes read differ from its size reads `hash_unavailable:changed`; no filesystem list applies on Windows. On macOS the judged path is then opened with no link followed at any hop and the opened file's filesystem is judged, and the descriptor is hashed by the rule the Linux leg uses: an image over the 512 MiB cap reads `hash_unavailable:too_large`, one whose size or stamp moved during the read reads `hash_unavailable:changed`, and one on a filesystem whose stamp does not move with every write (every filesystem but APFS) reads `hash_unavailable:unverifiable_filesystem` and nothing is read.",
   "inputs": [
     {
       "constraints": {
@@ -592,23 +592,31 @@
     "gathered": true,
     "mutating": false
   },
-  "leg_hash": "4efc3dfe08f1",
+  "leg_hash": "b6dc7879ae3c",
   "manifest_version": 1,
   "name": "processes",
   "outputs": [
     {
       "columns": [
         {
-          "description": "Collector observation time in Unix milliseconds. Source precision varies.",
-          "example": "1798553172280",
-          "name": "observed_ms",
+          "description": "Observation kind. Values: observed, attempt, established, connect, accept, close or destroy.",
+          "example": "observed",
+          "name": "event",
           "platforms": [
             "windows",
             "linux",
             "darwin"
           ],
-          "type": "int64",
-          "values": null
+          "type": "string",
+          "values": [
+            "observed",
+            "attempt",
+            "established",
+            "connect",
+            "accept",
+            "close",
+            "destroy"
+          ]
         },
         {
           "description": "Observation source. Values: snapshot, perf, perf+netlink (unique tuple overlap), netlink, etw or nstat.",
@@ -623,15 +631,15 @@
           "values": null
         },
         {
-          "description": "Observation kind. Values: observed, attempt, established, connect, accept, close or destroy.",
-          "example": "observed",
-          "name": "event",
+          "description": "Collector observation time in Unix milliseconds. Source precision varies.",
+          "example": "1798553172280",
+          "name": "observed_ms",
           "platforms": [
             "windows",
             "linux",
             "darwin"
           ],
-          "type": "string",
+          "type": "int64",
           "values": null
         },
         {
@@ -803,8 +811,8 @@
           "values": null
         },
         {
-          "description": "Capture method and limitations, including unavailable sources or incomplete collection.",
-          "example": "snapshot",
+          "description": "Capture method and limitations. All observations have partial coverage.",
+          "example": "snapshot+partial",
           "name": "coverage",
           "platforms": [
             "windows",
@@ -1752,22 +1760,22 @@
   },
   "privileges": [
     {
-      "grant": "**None** for `list`/`query` (`docs/agent-privilege-model.md`). `list_hashed`/`list_tree` open each process with `PROCESS_QUERY_LIMITED_INFORMATION` (`resolve_exe_path` in `processes_plugin.cpp`) — no explicit privilege-model row covers this pair; see Caveats.",
-      "if_refused": "no typed status; the OS pseudo-processes (PID 0, 4, \"Secure System\", \"Registry\", \"Memory Compression\") return empty hash/path — 5 of 184 rows in the capture — because they cannot be opened by any account, not because of a permission refusal",
+      "grant": "`connections` — IP Helper uses default visibility. TCP events require permission to control a real-time ETW session and enable Kernel-Network. **None** for `list`/`query` (`docs/agent-privilege-model.md`). `list_hashed`/`list_tree` open each process with `PROCESS_QUERY_LIMITED_INFORMATION` (`resolve_exe_path` in `processes_plugin.cpp`) — no explicit privilege-model row covers this pair; see Caveats.",
+      "if_refused": "`connections` — Missing event access leaves a partial snapshot. Unreadable images leave SHA-256 blank. For the original list actions, no typed status; the OS pseudo-processes (PID 0, 4, \"Secure System\", \"Registry\", \"Memory Compression\") return empty hash/path — 5 of 184 rows in the capture — because they cannot be opened by any account, not because of a permission refusal",
       "measured": "2026-09-07 on a local Windows host as `SYSTEM`",
       "os": "Windows",
       "runs_as": "agent service account (LocalSystem today, #1442 — `docs/agent-privilege-model.md`)"
     },
     {
-      "grant": "**None** for `list`/`query` (`docs/agent-privilege-model.md`); `list_hashed`/`list_tree`'s `proc_pidpath` resolved every one of 817 processes in the unprivileged capture, including root-owned system daemons",
-      "if_refused": "no typed status; PID 0 (`kernel_task`) is skipped by the enumerator itself (`enumerate_processes` in `processes_plugin.cpp`), so those four actions never emit it",
+      "grant": "`connections` — Default libproc access can omit other users’ sockets. Non-root nstat can have limited visibility. **None** for `list`/`query` (`docs/agent-privilege-model.md`); `list_hashed`/`list_tree`'s `proc_pidpath` resolved every one of 817 processes in the unprivileged capture, including root-owned system daemons",
+      "if_refused": "`connections` — Missing event access leaves a partial snapshot. Unreadable images leave SHA-256 blank. For the original list actions, no typed status; PID 0 (`kernel_task`) is skipped by the enumerator itself (`enumerate_processes` in `processes_plugin.cpp`), so those four actions never emit it",
       "measured": "2026-09-07 on macOS 26.6.2, Apple silicon, unprivileged (euid 501, jsmith)",
       "os": "macOS",
       "runs_as": "agent daemon, root by default (`docs/agent-privilege-model.md`) — this capture ran unprivileged at euid 501"
     },
     {
-      "grant": "**None** for `list`/`query` (`docs/agent-privilege-model.md`); `readlink(/proc/<pid>/exe)` needs same-UID or `CAP_SYS_PTRACE`/root to resolve another user's process (the packaged Linux unit grants `CAP_SYS_PTRACE`, ADR-3009) — untested at the production unprivileged account",
-      "if_refused": "no typed status; both processes in the (2-process container) capture resolved cleanly under root — an unprivileged production capture has not been taken",
+      "grant": "`connections` — Default visibility depends on /proc. PID-scoped TCP events require tracefs format and ID reads and permission for perf_event_open. Netlink destroy events alone have no PID. **None** for `list`/`query` (`docs/agent-privilege-model.md`); `readlink(/proc/<pid>/exe)` needs same-UID or `CAP_SYS_PTRACE`/root to resolve another user's process (the packaged Linux unit grants `CAP_SYS_PTRACE`, ADR-3009) — untested at the production unprivileged account",
+      "if_refused": "`connections` — Missing event access leaves a partial snapshot. Unreadable images leave SHA-256 blank. For the original list actions, no typed status; both processes in the (2-process container) capture resolved cleanly under root — an unprivileged production capture has not been taken",
       "measured": "2026-09-06, Debian 13 container, euid 0",
       "os": "Linux",
       "runs_as": "agent daemon, dedicated unprivileged `yuzu` account by design (`docs/agent-privilege-model.md`) — this capture ran as container root (euid 0)"
@@ -1931,17 +1939,17 @@
         {
           "action": "connections",
           "not_captured": null,
-          "params": "pid=990748",
+          "params": "pid=1075276",
           "rc": 0,
           "result_status": {
-            "completeness": "FULL",
-            "provenance": "processes:connections:snapshot",
-            "status": "OK"
+            "completeness": "PARTIAL",
+            "provenance": "processes:connections:snapshot+partial",
+            "status": "CONSTRAINED"
           },
           "row_count": 2,
           "rows": [
-            "1798553445116|snapshot|observed|tcp|127.0.0.1|38827|0.0.0.0|0|LISTEN|990748|stable|561527723|python3|990740|<account>|<image>/python3.9|a5a9db34e30b01a41e5d25f5672491a8727c05fd027134aaae6dc43a48191bf4|snapshot",
-            "1798553445116|snapshot|observed|tcp|127.0.0.1|53204|127.0.0.1|38827|ESTABLISHED|990748|stable|561527723|python3|990740|<account>|<image>/python3.9|a5a9db34e30b01a41e5d25f5672491a8727c05fd027134aaae6dc43a48191bf4|snapshot"
+            "observed|snapshot|1798560067015|tcp|127.0.0.1|55325|0.0.0.0|0|LISTEN|1075276|stable|562189912|python3|1075268|<account>|<image>/python3.9|a5a9db34e30b01a41e5d25f5672491a8727c05fd027134aaae6dc43a48191bf4|snapshot+partial",
+            "observed|snapshot|1798560067015|tcp|127.0.0.1|54294|127.0.0.1|55325|ESTABLISHED|1075276|stable|562189912|python3|1075268|<account>|<image>/python3.9|a5a9db34e30b01a41e5d25f5672491a8727c05fd027134aaae6dc43a48191bf4|snapshot+partial"
           ],
           "truncated": false
         }
@@ -1949,7 +1957,7 @@
       "stamp": {
         "date": "2026-09-06",
         "host_class": "container",
-        "leg_hash": "4efc3dfe08f1",
+        "leg_hash": "b6dc7879ae3c",
         "os": "linux",
         "os_version": "Debian GNU/Linux 13 (trixie) aarch64",
         "privilege": "euid 0; the detail block: Ubuntu 26.04.1 LTS x86_64, vm, 2026-12-17, euid 0, with uids, account names, start times and start tokens replaced by placeholders; the open_files block: Ubuntu 26.04.1 LTS x86_64, vm, 2026-12-24, euid 0, with the lane's log and working paths replaced by placeholders; connections: Rocky Linux 9.8 (Blue Onyx) x86_64, vm, 2026-12-29, euid 1000, account and image directory redacted, two of three rows"
@@ -2074,17 +2082,17 @@
         {
           "action": "connections",
           "not_captured": null,
-          "params": "pid=67593",
+          "params": "pid=60109",
           "rc": 0,
           "result_status": {
-            "completeness": "FULL",
-            "provenance": "processes:connections:snapshot",
-            "status": "OK"
+            "completeness": "PARTIAL",
+            "provenance": "processes:connections:snapshot+partial",
+            "status": "CONSTRAINED"
           },
           "row_count": 2,
           "rows": [
-            "1798553442991|snapshot|observed|tcp|127.0.0.1|53464|0.0.0.0|0|LISTEN|67593|stable|133888313863196|Python|67579|<account>|<image>/Python|d3c9b9f1e8ec2b80615e4d08e4f0dd401555d11d1d56a212a13365396feac2dc|snapshot",
-            "1798553442991|snapshot|observed|tcp|127.0.0.1|53465|127.0.0.1|53464|ESTABLISHED|67593|stable|133888313863196|Python|67579|<account>|<image>/Python|d3c9b9f1e8ec2b80615e4d08e4f0dd401555d11d1d56a212a13365396feac2dc|snapshot"
+            "observed|snapshot|1798560064666|tcp|127.0.0.1|56154|0.0.0.0|0|LISTEN|60109|stable|134047238816963|Python|60095|<account>|<image>/Python|d3c9b9f1e8ec2b80615e4d08e4f0dd401555d11d1d56a212a13365396feac2dc|snapshot+partial",
+            "observed|snapshot|1798560064666|tcp|127.0.0.1|56155|127.0.0.1|56154|ESTABLISHED|60109|stable|134047238816963|Python|60095|<account>|<image>/Python|d3c9b9f1e8ec2b80615e4d08e4f0dd401555d11d1d56a212a13365396feac2dc|snapshot+partial"
           ],
           "truncated": false
         }
@@ -2092,7 +2100,7 @@
       "stamp": {
         "date": "2026-09-07",
         "host_class": "bare-metal",
-        "leg_hash": "4efc3dfe08f1",
+        "leg_hash": "b6dc7879ae3c",
         "os": "macos",
         "os_version": "macOS 26.6.2 arm64",
         "privilege": "euid 501 (jsmith); the detail block: macOS 27.2.1 arm64, bare-metal, 2026-12-17, non-root, with the uid and account name replaced by placeholders; the open_files blocks: macOS 27.3.1 arm64, bare-metal, 2026-12-24, euid 501, with a home-directory path replaced by a placeholder; connections: macOS 26.5.2 arm64, bare-metal, 2026-12-29, euid 501, account and image directory redacted, two of three rows"
@@ -2220,17 +2228,17 @@
         {
           "action": "connections",
           "not_captured": null,
-          "params": "pid=36180",
+          "params": "pid=35260",
           "rc": 0,
           "result_status": {
-            "completeness": "FULL",
-            "provenance": "processes:connections:snapshot",
-            "status": "OK"
+            "completeness": "PARTIAL",
+            "provenance": "processes:connections:snapshot+partial",
+            "status": "CONSTRAINED"
           },
           "row_count": 2,
           "rows": [
-            "1798553445890|snapshot|observed|tcp|127.0.0.1|55809|127.0.0.1|55810|ESTABLISHED|36180|stable|134430270457925688|python.exe|38616|<account>|<image>/python.exe|03168c01b7b7491423350e82c26fee71f35b43694d1319d3c668bda6903a0c38|snapshot",
-            "1798553445890|snapshot|observed|tcp|127.0.0.1|55809|0.0.0.0|0|LISTEN|36180|stable|134430270457925688|python.exe|38616|<account>|<image>/python.exe|03168c01b7b7491423350e82c26fee71f35b43694d1319d3c668bda6903a0c38|snapshot"
+            "observed|snapshot|1798560068061|tcp|127.0.0.1|65135|127.0.0.1|65136|ESTABLISHED|35260|stable|134430336679904544|python.exe|31648|<account>|<image>/python.exe|03168c01b7b7491423350e82c26fee71f35b43694d1319d3c668bda6903a0c38|snapshot+partial",
+            "observed|snapshot|1798560068061|tcp|127.0.0.1|65135|0.0.0.0|0|LISTEN|35260|stable|134430336679904544|python.exe|31648|<account>|<image>/python.exe|03168c01b7b7491423350e82c26fee71f35b43694d1319d3c668bda6903a0c38|snapshot+partial"
           ],
           "truncated": false
         }
@@ -2238,7 +2246,7 @@
       "stamp": {
         "date": "2026-09-07",
         "host_class": "bare-metal",
-        "leg_hash": "4efc3dfe08f1",
+        "leg_hash": "b6dc7879ae3c",
         "os": "windows",
         "os_version": "Microsoft Windows NT 10.0.26200.0 x64",
         "privilege": "SYSTEM; the detail block: Windows 10.0.26300 x86_64, bare-metal, 2026-12-17, interactive user (elevated), filtered to a process of a well-known system account, so it holds no personal name or id; the open_files block: Windows 10.0.26300 x86_64, bare-metal, 2026-12-24, interactive user (elevated), one process of a system service, so it holds no personal name or id; connections: Windows 10.0.26300 x86_64, bare-metal, 2026-12-29, interactive user (elevated), account and image directory redacted, two of three rows"
@@ -2329,8 +2337,6 @@
       "content/definitions/processes.yaml"
     ],
     "plugin": [
-      "agents/plugins/processes/src/connection_evidence.cpp",
-      "agents/plugins/processes/src/connection_evidence.hpp",
       "agents/plugins/processes/src/processes_detail_answer.hpp",
       "agents/plugins/processes/src/processes_detail_rows.hpp",
       "agents/plugins/processes/src/processes_filters.hpp",

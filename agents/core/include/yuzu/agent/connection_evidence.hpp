@@ -1,5 +1,7 @@
 #pragma once
 #include <process_detail.hpp>
+#include <yuzu/agent/bounded_status.hpp>
+#include <yuzu/plugin.h>
 #include <chrono>
 #include <map>
 #include <tuple>
@@ -59,12 +61,20 @@ inline void mark_peer_matches(std::vector<Observation>& rows) {
             e.source = "perf+netlink";
     }
 }
+struct Image {
+    std::string path, hash;
+};
 struct Capture {
+    agent::BoundedStatus status{agent::BoundedStatus::Rejected};
+    std::map<std::uint32_t, Image> images;
+    std::uint32_t filter{};
     std::vector<Observation> rows;
     std::string coverage{"snapshot"};
     bool truncated{};
     void add(Observation row);
 };
+inline constexpr std::chrono::milliseconds kConnectionDeadline{30000};
 inline constexpr std::size_t kMaxRows = 4096;
-Capture collect(std::chrono::milliseconds window, std::uint32_t pid);
+YUZU_EXPORT Capture collect(std::chrono::milliseconds window, std::uint32_t pid,
+                            std::chrono::milliseconds budget);
 } // namespace yuzu::connections

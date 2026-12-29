@@ -17,9 +17,13 @@ command = [exe, str(build / f"agents/plugins/processes/processes.{extension}"), 
 
 def capture(*params):
     args = command + [item for value in params for item in ("--param",value)]
-    result = subprocess.run(args, capture_output=True, timeout=25)
+    result = subprocess.run(args, capture_output=True, timeout=25, check=True)
     output = result.stdout.decode("utf-8", "replace").splitlines()
-    return [r.split("|") for r in output if r[:1].isdigit() and "|" in r], output
+    return [r.split("|") for r in output if r.startswith("observed|") and "|" in r], output
+
+def require(condition, message):
+    if not condition:
+        raise RuntimeError(message)
 
 with ExitStack() as stack:
     use = stack.enter_context
@@ -32,19 +36,39 @@ with ExitStack() as stack:
         peer = use(listener.accept()[0])
         datagram = use(socket.socket(af,socket.SOCK_DGRAM))
         datagram.bind((host,0))
-        for sock in (listener,client,datagram):
-            expected.add((("udp" if sock is datagram else "tcp")+suffix,str(sock.getsockname()[1])))
-    rows, _ = capture(f"pid={os.getpid()}")
-    assert rows and all(len(r)==18 and int(r[9])==os.getpid() for r in rows)
-    actual={(r[3],r[5]) for r in rows}
-    print(platform, "snapshot rows",len(rows),"missing fixture sockets",len(expected-actual))
-    assert expected <= actual
-    assert all(r[7] == "0" for r in rows if r[8] == "LISTEN")
-    assert all(r[10]=="stable" and r[11] and r[12] and r[13]==str(os.getppid()) and r[14] for r in rows)
-    image=Path(rows[0][15])
+        expected.add(("tcp"+suffix,host,str(listener.getsockname()[1]),"0","LISTEN"))
+        for sock in (client,peer):
+            expected.add(("tcp"+suffix,host,str(sock.getsockname()[1]),
+                          str(sock.getpeername()[1]),"ESTABLISHED"))
+        expected.add(("udp"+suffix,host,str(datagram.getsockname()[1]),"0",""))
+    rows, messages = capture(f"pid={os.getpid()}")
+    require(any(m.startswith("[result_status] CONSTRAINED / PARTIAL / processes:connections:snapshot")
+                for m in messages), "missing partial status")
+    require(rows and all(len(r)==18 and int(r[9])==os.getpid() for r in rows), "PID or row width")
+    actual={(r[3],r[4],r[5],r[7],r[8] if r[3].startswith("tcp") else "") for r in rows
+            if r[7]=="0" or r[6]==r[4]}
+    require(expected <= actual, f"missing {expected-actual}")
+    image = Path(sys.executable)
+    if platform == "macos":
+        # Framework Python may re-exec Python.app after launching.
+        import ctypes
+        buf = ctypes.create_string_buffer(4096)
+        size = ctypes.c_uint32(len(buf))
+        require(ctypes.CDLL(None)._NSGetExecutablePath(buf, ctypes.byref(size)) == 0,
+                "cannot determine the active executable")
+        image = Path(os.fsdecode(buf.value))
     digest=hashlib.sha256(image.read_bytes()).hexdigest()
-    assert all(r[16]==digest and r[17]=="snapshot" for r in rows)
+    for r in rows:
+        require(r[1]=="snapshot" and r[10]=="stable" and r[11] and r[12] and
+                r[13]==str(os.getppid()) and r[14], "owner or parent mismatch")
+        require(os.path.samefile(image,r[15]) and r[16]==digest and
+                r[17]=="snapshot+partial", "image or coverage mismatch")
     for invalid in ("pid=0","pid=-1","window_ms=5001","window_ms=3ms"):
         bad, messages=capture(invalid)
-        assert not bad and any("invalid pid or window_ms" in m for m in messages),invalid
-    print("owner, parent, SHA-256, IPv4/IPv6 TCP+UDP and invalid parameters passed")
+        require(not bad and any("error|filter_invalid|" + invalid.split("=")[0] in m for m in messages),invalid)
+    bad, messages = capture("name=unsupported")
+    require(not bad and "error|filter_not_supported|name" in messages, "ignored name filter")
+    empty, messages = capture("pid=2147483647")
+    require(not empty and any(m.startswith("coverage|partial|") for m in messages),
+            "missing empty coverage")
+    print(platform, "owner, parent, SHA-256, IPv4/IPv6 TCP+UDP and invalid parameters passed")

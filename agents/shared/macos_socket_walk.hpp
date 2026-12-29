@@ -167,13 +167,15 @@ inline std::optional<SocketInfo> socket_info_of(pid_t pid, const struct socket_f
  * existing behaviour. When false, every (pid, fd) hit is emitted, including
  * duplicates. Empty on failure (no processes enumerable).
  */
-inline std::vector<SocketInfo> walk_sockets(bool dedup) {
+inline std::vector<SocketInfo> walk_sockets(bool dedup, size_t limit = 0, uint32_t filter = 0) {
     std::vector<SocketInfo> out;
 
     int pid_count = proc_listallpids(nullptr, 0);
     if (pid_count <= 0)
         return out;
 
+    if (limit && pid_count > 65536)
+        return out;
     std::vector<pid_t> pids(static_cast<size_t>(pid_count) * 2); // over-allocate
     pid_count = proc_listallpids(pids.data(), static_cast<int>(pids.size() * sizeof(pid_t)));
     if (pid_count <= 0)
@@ -183,11 +185,15 @@ inline std::vector<SocketInfo> walk_sockets(bool dedup) {
     std::unordered_map<std::string, bool> seen;
 
     for (pid_t pid : pids) {
+        if (filter && filter != static_cast<uint32_t>(pid))
+            continue;
         int buf_size = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, nullptr, 0);
         if (buf_size <= 0)
             continue;
 
         auto fd_count = static_cast<size_t>(buf_size) / sizeof(struct proc_fdinfo);
+        if (limit && fd_count > 65536)
+            continue;
         std::vector<struct proc_fdinfo> fds(fd_count);
         int actual = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, fds.data(),
                                   static_cast<int>(fds.size() * sizeof(struct proc_fdinfo)));
@@ -226,6 +232,8 @@ inline std::vector<SocketInfo> walk_sockets(bool dedup) {
             }
 
             out.push_back(std::move(info));
+            if (limit && out.size() >= limit)
+                return out;
         }
     }
 
