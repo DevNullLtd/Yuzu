@@ -253,8 +253,12 @@ implementation splits it, on the certificate path and the token path too:
    key provider therefore holds no connection and no lock; signing is bounded by its own timeout
    (5 s) and its own concurrency cap (64 per replica, so a renewal wave cannot hold every worker),
    and a timeout or a full cap is `LookupFailed` (`cause=ca_signer`). A leaf signed and never
-   recorded is never sent and is not valid: no row means `no_matching_leaf` on the key path, and
-   proof 1 and `is_revoked` read the row too.
+   recorded is never sent (the answer is built only after commit, pinned by a test), and on the key
+   path no row means `no_matching_leaf`. It is not, however, refused by TLS: `is_revoked` looks only
+   for revoked rows, so a CA-signed serial with no row reads as not revoked. That is harmless while
+   such a leaf never leaves the server (only the CSR's key holder could use it), and the
+   implementation makes the agent-leaf admission refuse an agent-purpose serial with no row, closing
+   it outright.
 2. **Record under the lock**, in the transaction above: re-check that the issuance decision still
    holds (the proving leaf is still the newest proven live leaf, and nothing else was recorded for
    the agent since the decision) and insert the row. If it no longer holds, the signed leaf is
