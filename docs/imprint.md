@@ -31,8 +31,8 @@ state, `imprint.status` (section 7.2); both read the store and start no walk. On
 tag on each NTFS file it hashes, and on macOS on each regular file on APFS, and uses a tag as a lead when it
 rebuilds (section 4, "The tag"); on Linux it writes none.
 
-**Proposed (ADR-3019 D1 and D6, not built):** the index is kept current from the operating system's change
-notifications.
+On Windows the index also follows each NTFS volume's change journal between passes (section 4, "Change
+notifications"). **Proposed (ADR-3019 D1 and D6, not built):** change notification on macOS and Linux.
 
 | It is | It is not |
 |---|---|
@@ -83,7 +83,7 @@ prose and gives no schema). The schema version is 3.
 | Table | Holds |
 |---|---|
 | `config` | the schema version and the five settings |
-| `volumes` | one row per local volume the baseline has named: its state, whether it can carry a tag, the notification position, the last pass that ended clean (the coverage generation) and when the last pass ended |
+| `volumes` | one row per local volume the baseline has named: its state, whether it can carry a tag, the notification position (on Windows the journal's id and the next record to read), the last pass that ended clean (the coverage generation) and when the last pass ended |
 | `dirs` | one row per directory that holds or held entries, so a subtree can be evicted whole and named in coverage, and a mark on the top of a subtree whose removal is under way |
 | `files` | one row per file content stream: a 16-byte file id, the incarnation, size, times, the SHA-256 and its state, and, on a file waiting for a hash, the digest its tag leads to |
 | `paths` | one row per name of a file, so a hard-linked file has several |
@@ -211,6 +211,30 @@ passes, and a pass that is begun again drops the rows it wrote. When a pass reac
 and the budget's `evicted` and `unadmitted` rows of every earlier pass are retired; a row the settings or
 the plan wrote (pass 0) stands until the change that disproves it.
 
+**Change notifications (Windows).** For a fixed NTFS volume whose journal the agent can read, the index also
+follows the change journal between passes, so a change is listed without waiting for the next pass. macOS and
+Linux capture no notifications.
+
+- **Capture.** The journal's position is read before the volume is walked, when the volume is first seen and
+  again as each pass begins, and is stored in that transaction, so a change made during a walk is read after
+  it.
+- **A record is a lead.** The directory it names is listed again through the one walker (a directory that was
+  created or renamed into place with everything under it), under the same exclusions, budget, fence and pace as
+  a pass, and its entries are judged by the evidence below. A record that changes only extended attributes (the
+  tag Imprint writes among them), or that lies under Imprint's own store or an excluded directory, lists
+  nothing; an excluded name is dropped in memory and is never stored or logged.
+- **Position.** The stored position moves only past records whose directories are stored. Records that ask for
+  nothing move it at most once an hour.
+- **Lost records.** A journal that was deleted, made again or wrapped past the position, one that is being
+  deleted or is not active, a refused read, names answered from another volume, a full read whose first record
+  cannot be placed, and four steps in a row that get no answer or cannot move are each lost records. The volume
+  gets a `gap` coverage row with the reason `notify_gap`, its position is dropped, and a pass is started at
+  once, at most one a volume an hour, from a new position. The volume reads `current` again only after a later
+  pass ends clean.
+- **Not available.** A volume whose journal cannot be read when its position is captured (it has none, or the
+  agent is not elevated) is kept by reconciliation only, and `status` says so (section 7.2). Imprint creates and
+  resizes no journal and enables no privilege.
+
 **Evidence that a file is unchanged.** One decision, `judge_unchanged`, is made by the walk, for each entry
 it lists, inside the slice's transaction, and by the digest batch, for the file it is about to hash, so the
 two cannot disagree. It compares the device the file was read from, its file id, its incarnation where the
@@ -294,7 +318,8 @@ removal of the last mark, the store admitting entries again and the end of a dig
 
 A volume reads `reconciling` for the length of every pass, so a device answers partial for each pass,
 once a day. `current` says the last pass ended with nothing left out. It does not say the index holds a name
-created after the pass listed its directory. A volume whose root answers with another identity than the one
+created after the pass listed its directory; on Windows a volume with a journal position lists such a name as
+its records are read (section 4, "Change notifications"). A volume whose root answers with another identity than the one
 stored (another filesystem mounted at the same place) has its old entries marked for removal and removed in
 batches, a `volume_replaced` gap row recorded and its walk begun again as the baseline.
 
@@ -706,7 +731,9 @@ runs, which is later when a tick first spends itself on budget eviction or fails
 excluded directory no walk has reached (32 at most, then `exclusions_dropped`), the `volume`, `gap`, `not_indexed`
 and `coverage` rows of section 7.1 with the same caps, and the trailer
 `status|<ok or failed>|<reason>|volumes=|gaps=|exclusions=|rows=`.
-An answer has at most 100 rows. Two more row kinds state the tag work: `tags|key|<state>`, the device tag key's
+An answer has at most 116 rows. One `notify|<mount>|<live or reconcile_only>` row for each volume shown says
+whether the volume's change records are read from a stored position (`live`, Windows) or the volume is current
+only after a reconcile pass (`reconcile_only`). Two more row kinds state the tag work: `tags|key|<state>`, the device tag key's
 state (`off` while `tags_enabled` is false, `pending` until the worker has tried to open it, then `ready`,
 `unsupported` (Linux), `timeout`, `busy` or `unavailable:<reason>`), and one `tags|<mount>|capable=<yes|unproven>|written=|hits=|misses=|refused=`
 row for each volume shown: `capable=yes` once a tag write has succeeded there, then the count of tags written, of
@@ -796,7 +823,8 @@ opened only when it can be made so. `find` and `status` answer from it; the answ
 `Forensics:Read` (every imprint catalogue row carries that tier, because the tier is per plugin), `find` needs
 `FileRetrieval:Read` and approval for anyone but an administrator, and nothing but those answers leaves the
 device. The digests of a lookup are never kept, and an answer's paths are written through the one name
-encoding. **Proposed (ADR-3019 D16, not built):** an audited search over the index.
+encoding. On Windows the change journal Imprint reads names every changed file on the volume, excluded ones
+included; an excluded name is dropped in memory and is never stored or logged. **Proposed (ADR-3019 D16, not built):** an audited search over the index.
 
 ## Routed-concern invariants
 
@@ -809,5 +837,5 @@ The full text behind the `imprint` row of `.claude/routed-concerns-security-post
 5. the baseline: a directory the operator excludes, the store's own directory and the four fixed categories (network mounts, cloud placeholders, pseudo-filesystems, the macOS system and data duplicates; no switch for any) are never entered and are always reported by their own `excluded` coverage row, and the entries stored under a directory are purged by row, in bounded batches, before a new list takes effect; a digest is recorded only from a hash taken on one held handle or descriptor whose stamp is equal before and after the read, only on the row that was hashed, and a file that changed under the read stays pending; a tag is a lead and never a proof: a digest is never stored or answered from a tag, a file whose tag was set is hashed again and only that hash is recorded, and a file whose change time moved since its row was recorded is hashed again; a cloud placeholder and a network mount are never read; on Windows the reads use `ReparseDirs::allow_populated_cloud` and attribute-only opens (`open_file_attributes_at`); device load is the only pace (no setting). EXTEND these, never add a second open path, thread, budget rule, walker or hasher.
 6. a volume's state and an answer's verdict come from counts the store holds, never from a clock: `volume_state_after` reads `current` only for a pass after the baseline that reached its end with no directory marked for removal and no gap, failed, evicted or unadmitted row written in it, and `reconcile_due` only schedules a pass (a clock set back starts a pass at once); a file waiting for a hash, unreadable, unstable or skipped makes an answer partial and never changes a state; ONE decision, `judge_unchanged`, says a file is unchanged, for the walk and the digest batch alike, and an answer that rests on `times_only` evidence is never described as resting on an incarnation
 7. a removal that takes several transactions (an exclusion change, a directory a pass found absent, a replaced volume) is a durable mark on the top of the subtree (`dirs.doomed`), stored in the one fenced transaction that records its cause and removed a bounded batch (`kPurgeBatchRows`) a step; a volume that holds a mark is not walked and cannot read `current`; a hash is recorded only for a file read from the device of the row's own volume
-8. `imprint.find` and `imprint.status` read the store and start no walk: a request is parsed and bounded before the store is read, its digests are never logged, echoed, stored or kept by the server (`digests` is in `kUnretainedInstructionParamKeys`), and a refusal names a closed token; the answer is built by pure code (`imprint_find.hpp`, `imprint_rows.hpp`: no log call, no filesystem call) from one store read, holds at most 245 rows (`find`) or 100 (`status`) under the store's 256, and ends with one trailer whose counts the reader checks, so a cut answer reads unknown, never "not found"; the remainder errs wide (a scope it cannot state is a larger one, a dropped volume is the whole device) and a stopped baseline never reads as complete coverage; `complete` means every default data stream is covered, and an `ok` answer from a device whose filesystems keep other content streams states them in one `not_indexed|other_streams` row, which is not a gap
+8. `imprint.find` and `imprint.status` read the store and start no walk: a request is parsed and bounded before the store is read, its digests are never logged, echoed, stored or kept by the server (`digests` is in `kUnretainedInstructionParamKeys`), and a refusal names a closed token; the answer is built by pure code (`imprint_find.hpp`, `imprint_rows.hpp`: no log call, no filesystem call), holds at most 245 rows (`find`) or 116 (`status`) under the store's 256, and ends with one trailer whose counts the reader checks, so a cut answer reads unknown, never "not found"; the remainder errs wide (a scope it cannot state is a larger one, a dropped volume is the whole device) and a stopped baseline never reads as complete coverage; `find` answers from one store snapshot, and `status` reads its volume, notify, gap and coverage rows from one snapshot and then the indexing state, the store's bytes and the entry count in three further calls, so those figures can be from a later moment than the rows; they are counters about the store and no verdict is derived from them; `complete` means every default data stream is covered, and an `ok` answer from a device whose filesystems keep other content streams states them in one `not_indexed|other_streams` row, which is not a gap
 9. the work a lookup hands the worker (`sizes`, `rehash`) goes through one bounded queue of four tickets served by the plugin's one worker thread, ahead of the digest pass and under the same admission, exclusions, pacing and fences as the pass; a lookup is held to one 60 s deadline (a wait of at most 30 s, then one store call of at most 30 s), a waiter that leaves abandons its ticket, and the queue is closed at shutdown; a file read again is re-armed only if it still matches the digest and fence it was found under, and its digest is recorded only from a stable hash of that file (clause 5)
