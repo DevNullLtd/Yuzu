@@ -169,6 +169,7 @@ constexpr std::string_view kLevelOk = "ok";
 constexpr std::string_view kLevelConstrained = "constrained";
 constexpr std::string_view kLevelUnavailable = "unavailable";
 constexpr std::string_view kLevelDenied = "permission_denied";
+constexpr std::string_view kLevelDisabled = "disabled";
 
 constexpr std::size_t kBaseReasonMax = kMaxFieldLen - kCiAgentCapReserve;
 
@@ -198,6 +199,8 @@ SectionStatus section_status_of(const CiActionResult& r, std::string_view action
     const auto make = [&](std::string_view level, std::string reason) {
         return SectionStatus{std::string(level), clamp_field(reason, kBaseReasonMax)};
     };
+    if (r.disabled)
+        return make(kLevelDisabled, "switched_off");
     if (!plugin_loaded)
         return make(kLevelUnavailable, "agent:plugin_not_loaded");
     if (r.rc != 0) {
@@ -684,21 +687,19 @@ CiRecord build_device_ci_record(const CiPluginOutputs& out) {
     return rec;
 }
 
-SyncSource make_device_ci_source(const YuzuPluginDescriptor* hardware,
-                                 const YuzuPluginDescriptor* device_identity,
-                                 const YuzuPluginDescriptor* os_info,
-                                 const YuzuPluginDescriptor* network_config,
-                                 const YuzuPluginDescriptor* disk_actions,
-                                 const YuzuPluginDescriptor* san_inventory,
-                                 std::shared_ptr<CollectorWorkers> workers,
-                                 CollectorRunner runner) {
+SyncSource make_device_ci_source(
+    const YuzuPluginDescriptor* hardware, const YuzuPluginDescriptor* device_identity,
+    const YuzuPluginDescriptor* os_info, const YuzuPluginDescriptor* network_config,
+    const YuzuPluginDescriptor* disk_actions, const YuzuPluginDescriptor* san_inventory,
+    DeviceCiPosturePlugins posture, std::shared_ptr<CollectorWorkers> workers,
+    std::shared_ptr<CollectorEnabledSet> enabled, CollectorRunner runner) {
     SyncSource src;
     src.name = "device_ci";
     src.interval = std::chrono::hours{24};
-    src.collect = [hardware, device_identity, os_info, network_config, disk_actions,
-                   san_inventory, workers = std::move(workers),
-                   runner = std::move(runner)]() -> std::optional<std::pair<std::string,
-                                                                          std::string>> {
+    src.collect = [hardware, device_identity, os_info, network_config, disk_actions, san_inventory,
+                   posture, workers = std::move(workers), enabled = std::move(enabled),
+                   runner =
+                       std::move(runner)]() -> std::optional<std::pair<std::string, std::string>> {
         if (hardware == nullptr || device_identity == nullptr || os_info == nullptr ||
             network_config == nullptr) {
             spdlog::debug("sync: a device_ci source plugin is not loaded — source idle "
@@ -719,6 +720,7 @@ SyncSource make_device_ci_source(const YuzuPluginDescriptor* hardware,
             a.truncated = r.truncated;
             a.status = r.result_status;
             a.provenance = std::move(r.result_provenance);
+            a.partial = r.result_completeness == YUZU_RESULT_COMPLETENESS_PARTIAL;
             a.captured = std::move(r.captured);
             return a;
         };
@@ -789,7 +791,7 @@ SyncSource make_device_ci_source(const YuzuPluginDescriptor* hardware,
             return std::nullopt;
         }
 
-        // The section actions added with v2 each run on a detached worker under
+        // The section actions each run on a detached worker under
         // kDeviceCiSectionLimit (single-flight per plugin, shared with installed_software). A
         // section that answers with a failure, a truncation or an absent plugin becomes a typed
         // section status in the blob; a planned leg is the norm until the legs land, so a degraded
@@ -811,7 +813,9 @@ SyncSource make_device_ci_source(const YuzuPluginDescriptor* hardware,
             dst = to_action_result(std::move(call.result));
             // The read did not complete (a bounded cause in the provenance): the cycle is skipped
             // and the stored record stands, as for a collector timeout (ADR-3008 D4).
-            if (carries_bounded_cause(dst.provenance)) {
+            // forward_runner_failure writes exactly this token for a plugin's own tool deadline.
+            if (carries_bounded_cause(dst.provenance) ||
+                dst.provenance == "subprocess_runner:deadline") {
                 spdlog::warn("sync: device_ci section action '{}' did not complete ({}) — "
                              "skipping this cycle",
                              action, dst.provenance);
@@ -846,6 +850,27 @@ SyncSource make_device_ci_source(const YuzuPluginDescriptor* hardware,
                 !run_section(san_inventory, "iscsi", inputs.iscsi))
                 return std::nullopt;
         }
+
+        // The OS and posture reads. A plugin the fleet settings switch off is not dispatched.
+        if (!run_section(os_info, "os_display_version", inputs.os_display_version) ||
+            !run_section(os_info, "timezone", inputs.timezone) ||
+            !run_section(os_info, "last_boot", inputs.last_boot) ||
+            !run_section(os_info, "install_date", inputs.install_date) ||
+            !run_section(device_identity, "site", inputs.site))
+            return std::nullopt;
+        auto run_posture = [&](const YuzuPluginDescriptor* d, const char* plugin,
+                               const char* action, CiActionResult& dst, bool& loaded) -> bool {
+            loaded = d != nullptr;
+            dst.disabled = !enabled->enabled(plugin);
+            return dst.disabled || d == nullptr || run_section(d, action, dst);
+        };
+        if (!run_posture(posture.bitlocker, "bitlocker", "state", inputs.encryption,
+                         inputs.bitlocker_loaded) ||
+            !run_posture(posture.mgmt_posture, "mgmt_posture", "posture", inputs.mgmt,
+                         inputs.mgmt_posture_loaded) ||
+            !run_posture(posture.virtualization, "virtualization", "host", inputs.virt,
+                         inputs.virtualization_loaded))
+            return std::nullopt;
 
         std::string blob = device_ci_canonical_blob_v2(rec, inputs);
         if (blob.size() > kDeviceCiMaxBlobBytes) {

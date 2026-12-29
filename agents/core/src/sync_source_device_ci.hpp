@@ -17,6 +17,7 @@
 
 #include "bounded_collectors.hpp"
 #include "sync_scheduler.hpp"
+#include "sync_source_installed_software.hpp" // CollectorEnabledSet
 
 #include <yuzu/agent/bounded_status.hpp> // carries_bounded_cause
 #include <yuzu/plugin.h> // YuzuPluginDescriptor (C ABI) — typedef, so include not fwd-decl
@@ -159,6 +160,8 @@ struct CiActionResult {
     YuzuResultStatus status{YUZU_RESULT_STATUS_UNDECLARED};
     std::string provenance; ///< typed provenance the plugin declared ("" when none)
     std::string captured;
+    bool partial{false};  ///< the plugin declared PARTIAL completeness
+    bool disabled{false}; ///< the fleet settings switch the plugin off: not dispatched
 };
 
 /// Replace every entry of a comma-separated mount-point list that sits under a user profile
@@ -185,8 +188,19 @@ struct CiSectionInputs {
     CiActionResult topology;   ///< disk_actions -> topology
     CiActionResult fc_hba;     ///< san_inventory -> fc_hba
     CiActionResult iscsi;      ///< san_inventory -> iscsi
+    CiActionResult os_display_version; ///< os_info -> os_display_version
+    CiActionResult timezone;           ///< os_info -> timezone
+    CiActionResult last_boot;          ///< os_info -> last_boot
+    CiActionResult install_date;       ///< os_info -> install_date
+    CiActionResult site;               ///< device_identity -> site
+    CiActionResult encryption;         ///< bitlocker state -> encryption
+    CiActionResult mgmt;               ///< mgmt_posture posture -> mgmt
+    CiActionResult virt;               ///< virtualization host -> virt
     bool disk_actions_loaded{false};
     bool san_inventory_loaded{false};
+    bool bitlocker_loaded{false};
+    bool mgmt_posture_loaded{false};
+    bool virtualization_loaded{false};
 };
 
 /// One registered section: row-kind token, wire columns per row, row cap. MUST mirror the server's
@@ -318,7 +332,8 @@ struct CiEncryption {
 YUZU_EXPORT CiEncryption ci_encryption_summary(std::string_view captured, bool partial_answer);
 
 /// The limit of one device_ci section action (chassis, baseboard, swap, machine_id, volumes,
-/// partitions, topology, fc_hba, iscsi). The 15 required actions have none.
+/// partitions, topology, fc_hba, iscsi and the OS and posture reads). The 15 required actions have
+/// none.
 inline constexpr std::chrono::seconds kDeviceCiSectionLimit{60};
 
 /// True when the required (abort-on-failure) `action` answered with a provenance ending in a bounded
@@ -330,17 +345,27 @@ inline constexpr std::chrono::seconds kDeviceCiSectionLimit{60};
     return action == "memory" && carries_bounded_cause(provenance);
 }
 
+/// The optional plugins behind the posture scalars. Each one the fleet settings switch off is not
+/// dispatched and its section reads `disabled`; a null descriptor reads `plugin_not_loaded`.
+struct DeviceCiPosturePlugins {
+    const YuzuPluginDescriptor* mgmt_posture{nullptr};
+    const YuzuPluginDescriptor* virtualization{nullptr};
+    const YuzuPluginDescriptor* bitlocker{nullptr};
+};
+
 /// Build the `device_ci` SyncSource. The first four arguments are loaded plugin descriptors; if
 /// ANY is null (not built/loaded — e.g. `build_agent=false`) the source's collect returns
 /// `std::nullopt` and the scheduler no-ops it (a partial CI record is never synced). The fifth,
 /// `disk_actions`, is optional: null reports the volume / partition / topology sections as
 /// `unavailable|agent:plugin_not_loaded` and the rest of the record is unaffected. The sixth,
-/// `san_inventory`, is optional in the same way for the fc_hba and iscsi sections.
+/// `san_inventory`, is optional in the same way for the fc_hba and iscsi sections, and so is each
+/// of `posture`, which `enabled` (keyed by plugin name; absent = on, must be non-null) can switch
+/// off.
 ///
 /// The agent always emits the v2 record: there is no capability negotiation or fallback flag. A
 /// host that cannot produce a section reports a typed section status instead, so the 22 base
-/// fields land whenever every action answers. The 15 original actions keep abort-on-failure and run on the sync thread;
-/// the nine section actions each run on a detached worker under
+/// fields land whenever every action answers. The 15 original actions keep abort-on-failure and run
+/// on the sync thread; the section actions each run on a detached worker under
 /// kDeviceCiSectionLimit through `workers`, the agent-lifetime CollectorWorkers the
 /// installed_software source shares (one single-flight flag per plugin). A section whose action
 /// answers with a failure keeps its typed status; a section whose worker timed out, found its
@@ -348,16 +373,15 @@ inline constexpr std::chrono::seconds kDeviceCiSectionLimit{60};
 /// server replaces a device's stored values with what a report says. So does a section whose
 /// answer's provenance ends in a bounded cause (`<source>:deadline_exceeded`, `:call_in_progress`
 /// or `:abandoned_call_pending`, as forward_bounded_failure writes it): the plugin's own bounded
-/// read did not complete, and the stored record stands (ADR-3008 D4). All nine section actions
-/// are dispatched on every OS. `runner`, when set, replaces the real bounded call (a test seam;
+/// read did not complete, and the stored record stands (ADR-3008 D4); `subprocess_runner:deadline`,
+/// a plugin's own tool at its deadline, is treated the same. All section actions are dispatched on
+/// every OS. `runner`, when set, replaces the real bounded call (a test seam;
 /// production passes none).
-YUZU_EXPORT SyncSource make_device_ci_source(const YuzuPluginDescriptor* hardware,
-                                             const YuzuPluginDescriptor* device_identity,
-                                             const YuzuPluginDescriptor* os_info,
-                                             const YuzuPluginDescriptor* network_config,
-                                             const YuzuPluginDescriptor* disk_actions,
-                                             const YuzuPluginDescriptor* san_inventory,
-                                             std::shared_ptr<CollectorWorkers> workers,
-                                             CollectorRunner runner = {});
+YUZU_EXPORT SyncSource make_device_ci_source(
+    const YuzuPluginDescriptor* hardware, const YuzuPluginDescriptor* device_identity,
+    const YuzuPluginDescriptor* os_info, const YuzuPluginDescriptor* network_config,
+    const YuzuPluginDescriptor* disk_actions, const YuzuPluginDescriptor* san_inventory,
+    DeviceCiPosturePlugins posture, std::shared_ptr<CollectorWorkers> workers,
+    std::shared_ptr<CollectorEnabledSet> enabled, CollectorRunner runner = {});
 
 } // namespace yuzu::agent

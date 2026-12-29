@@ -37,22 +37,24 @@
 #include <vector>
 
 using yuzu::agent::CiActionResult;
-using yuzu::agent::CollectorCallResult;
-using yuzu::agent::CollectorRunner;
-using yuzu::agent::CollectorWorkers;
-using yuzu::agent::drain_collector_workers;
-using yuzu::agent::required_action_skips_cycle;
-using yuzu::agent::SyncScheduler;
-using yuzu::agent::SyncSource;
 using yuzu::agent::CiRecord;
 using yuzu::agent::CiSectionInputs;
-using yuzu::agent::device_ci_canonical_blob_v2;
-using yuzu::agent::kCiV2Sections;
-using yuzu::agent::kCiV2TrimOrder;
+using yuzu::agent::CollectorCallResult;
+using yuzu::agent::CollectorEnabledSet;
+using yuzu::agent::CollectorRunner;
+using yuzu::agent::CollectorWorkers;
 using yuzu::agent::core_identity_unavailable;
 using yuzu::agent::device_ci_canonical_blob;
+using yuzu::agent::device_ci_canonical_blob_v2;
+using yuzu::agent::DeviceCiPosturePlugins;
+using yuzu::agent::drain_collector_workers;
+using yuzu::agent::kCiV2Sections;
+using yuzu::agent::kCiV2TrimOrder;
 using yuzu::agent::make_device_ci_source;
+using yuzu::agent::required_action_skips_cycle;
 using yuzu::agent::sha256_hex;
+using yuzu::agent::SyncScheduler;
+using yuzu::agent::SyncSource;
 
 namespace {
 // THE cross-side pins (ADR-0016 §4): the server computes the SAME hash for the SAME
@@ -217,8 +219,20 @@ CiSectionInputs all_ok_inputs() {
                     "16000|online");
     in.iscsi = cap("iscsi|iqn.2001-04.com.example:host1|iqn.2001-04.com.example:storage.disk1|"
                    "192.0.2.10:3260|sysfs|logged_in");
+    in.os_display_version = cap("os_display_version|23H2");
+    in.timezone = cap("timezone|GMT Standard Time");
+    in.last_boot = cap("last_boot_epoch|1700000041");
+    in.install_date = cap("install_date_epoch|1650000000");
+    in.site = cap("site|HQ");
+    in.encryption = cap("volume|C:|FullyEncrypted|100|XTS_AES_128|Protection On");
+    in.mgmt = cap("status|posture|supported|-\nplane|intune\nmdm_enrolled|true\n"
+                  "mdm_provider|MS DM Server\ntenant_id|-");
+    in.virt = cap("host|yes|guest|hyperv|Virtual Machine|cpuid|high");
     in.disk_actions_loaded = true;
     in.san_inventory_loaded = true;
+    in.bitlocker_loaded = true;
+    in.mgmt_posture_loaded = true;
+    in.virtualization_loaded = true;
     return in;
 }
 
@@ -940,13 +954,14 @@ TEST_CASE("device_ci v2 is deterministic in the plugin's row order", "[sync][dev
 
 namespace {
 // Scripted output / rc / typed result per action, one slot per plugin:
-// 0 hardware, 1 device_identity, 2 os_info, 3 network_config, 4 disk_actions, 5 san_inventory.
+// 0 hardware, 1 device_identity, 2 os_info, 3 network_config, 4 disk_actions, 5 san_inventory,
+// 6 mgmt_posture, 7 virtualization, 8 bitlocker.
 struct CiFake {
     std::map<std::string, std::string> out;
     std::map<std::string, int> rc;
     std::map<std::string, std::pair<YuzuResultStatus, std::string>> typed;
 };
-CiFake g_ci[6];
+CiFake g_ci[9];
 std::vector<std::string> g_dispatched;
 
 template <int I>
@@ -965,8 +980,13 @@ int ci_fake_execute(YuzuCommandContext* ctx, const char* action, const YuzuParam
 const char* const kCiHwActions[] = {"manufacturer", "model",     "system",    "bios",
                                     "processors",   "memory",    "disks",     "chassis",
                                     "baseboard",    "swap",      "machine_id", nullptr};
-const char* const kCiIdActions[] = {"device_name", "domain", "ou", nullptr};
-const char* const kCiOsActions[] = {"os_name", "os_version", "os_build", "os_arch", nullptr};
+const char* const kCiIdActions[] = {"device_name", "domain", "ou", "site", nullptr};
+const char* const kCiOsActions[] = {"os_name",   "os_version",         "os_build",
+                                    "os_arch",   "os_display_version", "timezone",
+                                    "last_boot", "install_date",       nullptr};
+const char* const kCiMgmtActions[] = {"posture", nullptr};
+const char* const kCiVirtActions[] = {"host", nullptr};
+const char* const kCiCryptActions[] = {"state", nullptr};
 const char* const kCiNetActions[] = {"adapters", nullptr};
 const char* const kCiDiskActions[] = {"volumes", "partitions", "topology", nullptr};
 const char* const kCiSanActions[] = {"fc_hba", "iscsi", nullptr};
@@ -981,6 +1001,9 @@ YUZU_CI_FAKE_DESC(kCiOs, "os_info", kCiOsActions, 2);
 YUZU_CI_FAKE_DESC(kCiNet, "network_config", kCiNetActions, 3);
 YUZU_CI_FAKE_DESC(kCiDisk, "disk_actions", kCiDiskActions, 4);
 YUZU_CI_FAKE_DESC(kCiSan, "san_inventory", kCiSanActions, 5);
+YUZU_CI_FAKE_DESC(kCiMgmt, "mgmt_posture", kCiMgmtActions, 6);
+YUZU_CI_FAKE_DESC(kCiVirt, "virtualization", kCiVirtActions, 7);
+YUZU_CI_FAKE_DESC(kCiCrypt, "bitlocker", kCiCryptActions, 8);
 #undef YUZU_CI_FAKE_DESC
 
 void reset_ci_fakes() {
@@ -1004,24 +1027,35 @@ void reset_ci_fakes() {
                    {"machine_id", in.machine_id.captured}};
     g_ci[1].out = {{"device_name", "device_name|WS-001"},
                    {"domain", "domain|corp.example"},
-                   {"ou", "ou|OU=Laptops"}};
+                   {"ou", "ou|OU=Laptops"},
+                   {"site", in.site.captured}};
     g_ci[2].out = {{"os_name", "os_name|Windows 11 Pro"},
                    {"os_version", "os_version|10.0.22631"},
                    {"os_build", "os_build|22631"},
-                   {"os_arch", "os_arch|x86_64"}};
+                   {"os_arch", "os_arch|x86_64"},
+                   {"os_display_version", in.os_display_version.captured},
+                   {"timezone", in.timezone.captured},
+                   {"last_boot", in.last_boot.captured},
+                   {"install_date", in.install_date.captured}};
     g_ci[3].out = {{"adapters", "adapter|eth0|aa:bb:cc:dd:ee:ff|1000|up"}};
     g_ci[4].out = {{"volumes", in.volumes.captured},
                    {"partitions", in.partitions.captured},
                    {"topology", in.topology.captured}};
     g_ci[5].out = {{"fc_hba", in.fc_hba.captured}, {"iscsi", in.iscsi.captured}};
+    g_ci[6].out = {{"posture", in.mgmt.captured}};
+    g_ci[7].out = {{"host", in.virt.captured}};
+    g_ci[8].out = {{"state", in.encryption.captured}};
 }
 
-SyncSource make_ci(const YuzuPluginDescriptor* hw, bool with_disk_actions,
-                   std::shared_ptr<CollectorWorkers> workers, CollectorRunner runner = {},
-                   const YuzuPluginDescriptor* disk = &kCiDisk,
-                   const YuzuPluginDescriptor* san = &kCiSan) {
+SyncSource
+make_ci(const YuzuPluginDescriptor* hw, bool with_disk_actions,
+        std::shared_ptr<CollectorWorkers> workers, CollectorRunner runner = {},
+        const YuzuPluginDescriptor* disk = &kCiDisk, const YuzuPluginDescriptor* san = &kCiSan,
+        std::shared_ptr<CollectorEnabledSet> enabled = std::make_shared<CollectorEnabledSet>(),
+        DeviceCiPosturePlugins posture = {&kCiMgmt, &kCiVirt, &kCiCrypt}) {
     return make_device_ci_source(hw, &kCiId, &kCiOs, &kCiNet, with_disk_actions ? disk : nullptr,
-                                 san, std::move(workers), std::move(runner));
+                                 san, posture, std::move(workers), std::move(enabled),
+                                 std::move(runner));
 }
 
 std::optional<std::pair<std::string, std::string>>
@@ -1271,6 +1305,32 @@ TEST_CASE("device_ci collect(): an unanswered san_inventory section skips the cy
         CHECK(dispatched("fc_hba") == (unanswered == 9));
         CHECK_FALSE(dispatched("iscsi"));
     }
+}
+
+TEST_CASE("device_ci collect(): a posture plugin the fleet settings switch off is not dispatched",
+          "[sync][device_ci][v2][collect]") {
+    for (const auto& [plugin, action] :
+         {std::pair{"mgmt_posture", "posture"}, std::pair{"virtualization", "host"},
+          std::pair{"bitlocker", "state"}}) {
+        CAPTURE(plugin);
+        reset_ci_fakes();
+        auto enabled = std::make_shared<CollectorEnabledSet>();
+        enabled->set({{plugin, false}});
+        const auto r = make_ci(&kCiHw, true, std::make_shared<CollectorWorkers>(), {}, &kCiDisk,
+                               &kCiSan, enabled)
+                           .collect();
+        CHECK(r.has_value());
+        CHECK_FALSE(dispatched(action));
+    }
+}
+
+TEST_CASE("device_ci collect(): a plugin's own tool deadline skips the cycle",
+          "[sync][device_ci][v2][collect]") {
+    reset_ci_fakes();
+    g_ci[8].typed["state"] = {YUZU_RESULT_STATUS_CONSTRAINED, "subprocess_runner:deadline"};
+    CHECK_FALSE(collect_ci().has_value());
+    CHECK(dispatched("state"));
+    CHECK_FALSE(dispatched("posture")); // the cycle ended there
 }
 
 TEST_CASE("device_ci blob ceiling is the literal 96 KiB, equal to the server's",
@@ -1564,7 +1624,7 @@ TEST_CASE("build_device_ci_record parses + aggregates plugin outputs", "[sync][d
 
 TEST_CASE("device_ci source idles when a required plugin is missing", "[sync][device_ci]") {
     SECTION("all descriptors null → collect returns nullopt (no partial CI record)") {
-        auto src = make_device_ci_source(nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+        auto src = make_device_ci_source(nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, {},
                                          std::make_shared<CollectorWorkers>());
         CHECK(src.name == "device_ci");
         CHECK(src.interval == std::chrono::hours{24});
@@ -1682,9 +1742,11 @@ struct CiRunner {
 };
 
 // The section actions in dispatch order.
-constexpr const char* kSectionActions[] = {"chassis", "baseboard",  "swap",
-                                           "machine_id", "volumes", "partitions",
-                                           "topology",   "fc_hba",  "iscsi"};
+constexpr const char* kSectionActions[] = {
+    "chassis",    "baseboard", "swap",         "machine_id", "volumes",
+    "partitions", "topology",  "fc_hba",       "iscsi",      "os_display_version",
+    "timezone",   "last_boot", "install_date", "site",       "state",
+    "posture",    "host"};
 } // namespace
 
 TEST_CASE("device_ci collect(): the section actions go through the shared bounded call at 60 s",
@@ -1697,7 +1759,7 @@ TEST_CASE("device_ci collect(): the section actions go through the shared bounde
     CiRunner run;
     const auto r = collect_ci(true, std::make_shared<CollectorWorkers>(), run.runner());
     REQUIRE(r.has_value());
-    CHECK(run.limits.size() == 9); // the 15 required actions never reach the runner
+    CHECK(run.limits.size() == 17); // the 15 required actions never reach the runner
     for (const auto& l : run.limits)
         CHECK(l == std::chrono::milliseconds{60000});
     CHECK(*r == *base);
