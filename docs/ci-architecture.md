@@ -4875,10 +4875,11 @@ agent-only (the `server` option is off for a non-Linux target), so a `build_serv
 
 Linux selects `--suite docs … --suite platform`; Windows selects `--suite agent
 --suite platform --suite proto --suite echo --suite gateway` (not `docs`) with `--exclude-suite docs` on its coverage guard; macOS runs
-everything but `--no-suite docs`. The six dual-labelled node tests
+everything but `--no-suite docs`. The seven dual-labelled node tests
 (`shell bell script behaviour`, `tokens page rotate behaviour`,
 `echo timeline script behaviour`, `mcp http adapter behaviour`,
-`swagger page behaviour` and `executions drawer script behaviour`; `['server', 'docs']`)
+`swagger page behaviour`, `executions drawer script behaviour` and
+`session activity marker`; `['server', 'docs']`)
 therefore no longer run on Windows or macOS, by intent. Like its siblings, the
 `mcp http adapter behaviour` test skips (exit 77) wherever `node` is absent.
 Before moving an entry, grep the docs-suite tests, Python and shell, for a
@@ -5489,9 +5490,9 @@ E under four overlapping test phases is an ESTIMATE, about 139 s (58% of 240 s),
 the agent shards degrade like the server suite, not a measurement.
 Shard F (#7877 R3 PR-A) is the dedicated `[r3chain]` shard for the Registry ancestor-chain
 cases, carved after E and before D. A new Registry chain case MUST carry `[r3chain]` (a case that
-does not runs in shard D, which has almost no headroom). F holds the 67 Windows chain cases of
-`test_spark_mechanism.cpp` and the 52 cross-platform pure model cases of
-`test_spark_registry_chain.cpp`, 119 cases in all, so it is non-empty on Linux and macOS (52
+does not runs in shard D, which has almost no headroom). F holds the 71 Windows chain cases of
+`test_spark_mechanism.cpp` and the 59 cross-platform pure model cases of
+`test_spark_registry_chain.cpp`, 130 cases in all, so it is non-empty on Linux and macOS (59
 cases) and the checker's `matched ZERO cases` guard holds there. The chain cases keep `[7877]`
 and every other tag; shards A, B, C and D carry `~[r3chain]`, so a `[r3chain]` case runs in F
 only, and F carries `~[f2sentinel]`, so E stays first. Shard D measured 118 s standalone on the
@@ -5555,6 +5556,10 @@ all four whole-suite runs were clean (the A-6a failures of the earlier four did 
 does not establish that the failures are fixed. F ran 122.39 to 122.95 s here against 120.17 to 121.19 s in the previous
 burst at the same case count; the cause of the difference is not established. The trigger above has fired on the rig in
 this burst as well.
+At 127 cases (commit d9dac21658, #10167; one Windows rig, weecolin; a release build, where a PR or `dev` push CI run
+builds Windows in debug), three serial runs of the shard alone took 134.8, 134.5 and 133.3 s wall, all
+passing, over the 120 s split trigger. The three model cases added after that commit (130 in all) are not
+in those timings.
 The rig figures are single-rig and author-run; the one CI sample (run 47676308782) is marked as
 such. The budget for each shard is at most 120 s, and past that the shard is split, never given a
 longer timeout.

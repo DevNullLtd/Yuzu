@@ -434,6 +434,25 @@ public:
     /// (`request_credential_pin.hpp`).
     std::optional<auth::Session> resolve_session(const httplib::Request& req);
 
+    /// For the pre-routing handler and nothing else: `resolve_session`, except that
+    /// `POST /logout` carrying a session cookie that this server admitted earlier and cannot
+    /// resolve now (store unreadable, signed out here with the row still stored, or ended) is
+    /// let through to its handler with a placeholder that names no principal. A cookie this
+    /// server never admitted is not let through; while the store cannot be read, a same-site
+    /// sign-out of one is recorded (`AuthManager::record_unadmitted_sign_out`). The
+    /// placeholder's empty
+    /// `auth_source` reads as a cookie session, so the same-site gate still applies to it.
+    /// Never call this from a route's own gate.
+    std::optional<auth::Session> resolve_session_or_sign_out(const httplib::Request& req);
+
+    /// True when the last `resolve_session` on this thread was for `req`, `req` is one the
+    /// dashboard made by itself (`session_touch_for_request` answers kNone) or `POST /logout`,
+    /// and its cookie's session or account could not be read. Ask straight after that call
+    /// returned no session. Such a request is answered with a retryable 503: the session is not
+    /// known to have ended, and a redirect to sign-in discards what the operator had typed, or
+    /// reads as a completed sign-out.
+    [[nodiscard]] static bool session_unreadable(const httplib::Request& req) noexcept;
+
     /// Re-validate the credential on a HELD-OPEN stream (MCP `GET /mcp/v1/`),
     /// against the principal that stream is bound to. Called once per heartbeat
     /// tick from the SSE pump, so a revoked credential cuts a LIVE stream — not
@@ -453,20 +472,17 @@ public:
     /// `mcp::revalidate_attached`), only that credential is accepted.
     ///
     /// NOTE (accepted, documented for security review): a cookie-authenticated
-    /// stream slides the session's INACTIVITY window on every tick, so a live
-    /// stream keeps its cookie session alive. The absolute session lifetime still
-    /// terminates it. MCP clients authenticate with API tokens in practice; if the
-    /// inactivity semantics matter for a future browser-side MCP client, the fix is
-    /// a non-touching `peek_session` on AuthManager. (That mode now exists as
-    /// `SessionTouch::kNone` on `AuthManager::validate_session`; `stream_authority` uses it for the
-    /// SSE execution streams, and this entry point does not yet.)
+    /// stream under `kCached` or `kAuthoritative` slides the session's INACTIVITY window on every
+    /// tick. MCP admission refuses cookie sessions, so no MCP stream pump holds one; a
+    /// synchronous workflow run does slide its caller's session. The SSE execution streams use
+    /// `stream_authority`, which reads with `SessionTouch::kNone`.
     ///
     /// `mode` has no default. `kCached` is the stream pump's question (the token and engine
     /// liveness caches may answer). `kAuthoritative` is the workflow run's per-step question:
     /// the API-token row (a human, MCP or engine token alike) and an engine token's backing
     /// principal are read from Postgres, so a revoke committed on any replica before the read is
     /// seen. It costs one indexed `api_tokens` read per call, plus one `engine_principals` read
-    /// for an engine token. A cookie session is adjudicated the same way in both modes
+    /// for an engine token. A cookie session is adjudicated the same way in these two modes
     /// (`AuthManager::validate_session`: the durable generation, polled at most once per second,
     /// and trusted for up to 30 s while that poll is failing).
     auth::CredentialCheck revalidate_stream(const httplib::Request& req,
@@ -1279,10 +1295,11 @@ public:
                                                                  const std::string& agent_id,
                                                                  const std::string& key);
 
-    /// Emit an analytics event with HTTP request context.
+    /// Emit an analytics event with HTTP request context. `known` names the principal when the
+    /// request can no longer be resolved (sign-out).
     void emit_event(const std::string& event_type, const httplib::Request& req,
                     const nlohmann::json& attrs = {}, const nlohmann::json& payload_data = {},
-                    Severity sev = Severity::kInfo);
+                    Severity sev = Severity::kInfo, const auth::Session* known = nullptr);
 
     /// #5342 Gate 8 (F4): the ONE refusal evidence for an MFA enrolment write
     /// that found the account's credential changed (`AuthDBError::

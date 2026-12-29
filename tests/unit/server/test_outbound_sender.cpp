@@ -40,7 +40,7 @@ namespace {
 
 const char* sender_pack_json() {
     return R"json({
-  "pack_format": 1, "registry_version": 5, "name": "example_api", "version": 1,
+  "pack_format": 1, "registry_version": 6, "name": "example_api", "version": 1,
   "evidence": {"receiver_dedup": {"source": "vendor_documentation",
       "reference": "Example API guide, section 4", "note": "One effect per key for 24 hours."}},
   "definitions": [
@@ -91,7 +91,7 @@ std::string budget_pack_json(const std::string& name, const std::string& scope) 
         return text;
     };
     return R"json({
-  "pack_format": 1, "registry_version": 5, "name": ")json" +
+  "pack_format": 1, "registry_version": 6, "name": ")json" +
            name + R"json(", "version": 1,
   "evidence": {"receiver_dedup": {"source": "vendor_documentation",
       "reference": "Example API guide, section 4", "note": "One effect per key for 24 hours."}},
@@ -103,11 +103,30 @@ std::string budget_pack_json(const std::string& name, const std::string& scope) 
            one("create_record") + "," + one("create_other") + "\n  ]\n}";
 }
 
+/// A pack with a class C mutation (it carries the wire key in its body) and its check request.
+const char* probe_pack_json() {
+    return R"json({
+  "pack_format": 1, "registry_version": 6, "name": "probe_api", "version": 1,
+  "definitions": [
+   {"id": "create_record", "effect": "mutation", "method": "post",
+    "path_segments": ["api", "records"],
+    "variables": [{"name": "title", "type": "string", "data_class": "operational", "max_len": 200}],
+    "body_template": {"title": {"$var": "title"}, "ref": {"$wire_key": true}},
+    "rules": [{"status_lo": 201, "status_hi": 201, "pointer": "/id", "outcome": "delivered"}],
+    "guarantee": {"class": "probe_reconcile", "body_pointer": "/ref", "probe": "find_record",
+                  "settle_delay_seconds": 30, "on_absent": "hold"}},
+   {"id": "find_record", "effect": "read", "method": "get", "path_segments": ["api", "records"],
+    "query": [{"name": "filter", "value": {"$key_filter": "ref"}},
+              {"name": "limit", "value": "2"}],
+    "matches": {"result_pointer": "/result", "key_pointer": "/ref"}}]
+})json";
+}
+
 DefinitionCatalogue make_catalogue() {
     std::vector<Pack> packs;
     for (const std::string& text :
          {std::string{sender_pack_json()}, budget_pack_json("budget_api", "group"),
-          budget_pack_json("budget_def_api", "definition")}) {
+          budget_pack_json("budget_def_api", "definition"), std::string{probe_pack_json()}}) {
         auto pack = parse_pack(text);
         if (!pack)
             throw std::runtime_error("fixture pack refused at " + pack.error().where);
@@ -341,7 +360,8 @@ struct Rig {
         c.spec.auth = AuthScheme::BearerStatic;
         c.spec.allowed = {{"example_api", "create_record"},    {"example_api", "ping"},
                           {"budget_api", "create_record"},     {"budget_api", "create_other"},
-                          {"budget_def_api", "create_record"}, {"budget_def_api", "create_other"}};
+                          {"budget_def_api", "create_record"}, {"budget_def_api", "create_other"},
+                          {"probe_api", "create_record"},      {"probe_api", "find_record"}};
         backend.conn = c;
         backend.queue.push_back(record());
         SenderDeps deps{backend,
@@ -1950,6 +1970,36 @@ TEST_CASE("sender: the quota series are seeded at zero", "[outbound_sender][metr
 }
 
 // --- the 30 s send deadline (sender level; the transport's own deadline has its own cases) -----
+
+TEST_CASE("sender: an unclear send of a class C mutation waits for an operator and nothing is sent "
+          "after it",
+          "[outbound_sender]") {
+    // A regression pin: the sender does not read the guarantee class, so a class D mutation gives
+    // the same result. It fails when the sender treats class C in its own way.
+    Rig rig;
+    rig.backend.queue = {rig.pack_record("probe_api", "create_record")};
+    SECTION("the response was lost") {
+        rig.transport.result = {};
+        rig.transport.result.core.outcome = SendOutcome::Ambiguous;
+        rig.transport.result.core.reason = OutcomeReason::DeadlineExceeded;
+    }
+    SECTION("a 503") {
+        rig.transport.result = definite(503, "{}");
+    }
+    CHECK(rig.tick() == 1);
+    CHECK(rig.tick() == 0);
+    // The one send is the mutation, with its key in the body: no check request follows it.
+    CHECK(rig.transport.sends == 1);
+    REQUIRE(rig.transport.seen.has_value());
+    const auto wire_key = derive_wire_key(kId, 1);
+    REQUIRE(wire_key.has_value());
+    CHECK(rig.transport.seen->method == "POST");
+    CHECK(rig.transport.seen->body.find(*wire_key) != std::string::npos);
+    REQUIRE(rig.backend.settles.size() == 1);
+    CHECK(rig.backend.settles[0].to == S::NeedsResolution);
+    CHECK(rig.backend.settles[0].reason == "ambiguous_send");
+    CHECK(rig.backend.releases.empty());
+}
 
 TEST_CASE("sender: a send that outlives the 30 s deadline is ambiguous and is never repeated",
           "[outbound_sender][outbound_deadline]") {
