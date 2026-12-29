@@ -2769,7 +2769,7 @@ for a global-permission, non-service-scoped caller on the happy path
 beyond `errored_rules` becoming a real, changing number instead of a
 constant `0`.
 
-### vNEXT — macOS antivirus posture is now probed, not asserted
+### vNEXT — macOS antivirus posture rows
 
 The `antivirus` plugin's macOS leg reads the XProtect definition bundle and the
 endpoint-security extension registry. Both actions start with a
