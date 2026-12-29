@@ -521,7 +521,7 @@ SoftwareLifecycleStore::evaluate_batch(const std::vector<LifecycleLookup>& looku
     for (const auto& l : lookups) {
         const auto r = rules_by_key.find(l.product_key);
         const auto d = declared_by_key.find(l.product_key);
-        out.push_back(evaluate_lifecycle(l.product_key, l.version,
+        out.push_back(evaluate_lifecycle(l.product_key, l.version, l.agent_id,
                                          r == rules_by_key.end() ? kNoRules : r->second,
                                          d == declared_by_key.end() ? kNoFacts : d->second, today,
                                          now_secs, software_catalogue::kStaleWindowSecs));

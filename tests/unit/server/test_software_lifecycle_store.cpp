@@ -440,6 +440,21 @@ TEST_CASE("SoftwareLifecycleStore: one endpoint's fact is not returned for anoth
     CHECK(store.declared_for({{kKey, "16", "agent-a"}})->size() == 1);
     CHECK(store.declared_for({{kKey, "16", "agent-b"}})->empty());
     CHECK(store.declared_for({{kKey, "16"}})->empty()); // no endpoint
+
+    // One batch over both endpoints: agent-a's fact decides only agent-a's answer.
+    auto batch =
+        store.evaluate_batch({{kKey, "16", "agent-a"}, {kKey, "16", "agent-b"}}, kToday, 100);
+    REQUIRE(batch.has_value());
+    CHECK((*batch)[0].end_of_life->source == LifecycleSource::declared);
+    CHECK((*batch)[1].state == LifecycleState::unknown);
+    CHECK_FALSE((*batch)[1].declared_collected);
+
+    REQUIRE(store.replace_rules(LifecycleSource::shipped,
+                                {rule(LifecycleSource::shipped, kKey, "16",
+                                      LifecycleEvent::end_of_life, "2028-11-09")}));
+    batch = store.evaluate_batch({{kKey, "16", "agent-b"}}, kToday, 100);
+    REQUIRE(batch.has_value());
+    CHECK((*batch)[0].end_of_life->source == LifecycleSource::shipped);
 }
 
 TEST_CASE("SoftwareLifecycleStore: a failed replace_rules rolls back and leaves the stored rows alone",
@@ -615,9 +630,9 @@ TEST_CASE("SoftwareLifecycleStore: evaluate_batch equals the pure evaluator on t
     REQUIRE(declared.has_value());
     for (std::size_t i = 0; i < lookups.size(); ++i) {
         CAPTURE(i, lookups[i].product_key, lookups[i].version);
-        CHECK((*batch)[i] == evaluate_lifecycle(lookups[i].product_key, lookups[i].version, *rules,
-                                                *declared, kToday, kNow,
-                                                software_catalogue::kStaleWindowSecs));
+        CHECK((*batch)[i] == evaluate_lifecycle(lookups[i].product_key, lookups[i].version,
+                                                lookups[i].agent_id, *rules, *declared, kToday,
+                                                kNow, software_catalogue::kStaleWindowSecs));
     }
     // Spot checks that the comparison is not vacuous.
     CHECK((*batch)[0].end_of_life->source == LifecycleSource::declared); // current declared wins

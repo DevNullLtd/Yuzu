@@ -10,20 +10,20 @@
 /// version = the distro version) or `os:windows` / `os:macos` (version = the OS version) for an
 /// operating system; see `product_lifecycle_key` and `os_lifecycle_key`.
 ///
-/// Sources and precedence (highest first): `declared` (a fact a host reported about itself),
-/// `external`, `imported`, `shipped` (the build-embedded seed). A declared fact counts in the top
-/// tier only while some host repeated it inside the stale window; it is global, never one row per
-/// host. Per event (`end_of_support`, `end_of_life`):
+/// Sources and precedence (highest first): `declared` (a fact an endpoint reported about itself),
+/// `external`, `imported`, `shipped` (the build-embedded seed). A declared fact is evidence about
+/// the endpoint that reported it and about no other: an evaluation for one endpoint never uses
+/// another's fact. A declared fact counts in the top tier only while that endpoint repeated it
+/// inside the stale window. Per event (`end_of_support`, `end_of_life`):
 ///   1. CURRENT declared facts (`last_seen >= now - stale_window`). The EARLIEST current date
-///      wins. More than one current date is a disagreement between hosts right now: `conflict`.
+///      wins. More than one current date is a disagreement: `conflict`.
 ///   2. Otherwise the best rule per source tier, `external` > `imported` > `shipped`. Inside a
 ///      tier the longest dot-component version prefix wins (`3.8` matches `3.8.10`, not `3.80`;
 ///      the empty prefix matches every version).
 ///   3. Otherwise the newest STALE declared fact (greatest `last_seen`, ties to the earliest
-///      date): a declaration no host repeats sits below every rule and, with no rule, wins as
-///      `unconfirmed`.
-/// A corrected date therefore replaces the old one once the old one is stale: the store keeps
-/// both rows and this evaluator decides. A lower tier that took part with a different date raises
+///      date): a declaration the endpoint no longer repeats sits below every rule and, with no
+///      rule, wins as `unconfirmed`.
+/// A lower tier that took part with a different date raises
 /// `conflict` and is listed in `conflicting_sources`; a superseded stale fact never does.
 ///
 /// State: `end_of_life` date <= today -> `end_of_life`; else `end_of_support` date <= today ->
@@ -58,8 +58,8 @@ enum class LifecycleSource { declared, external, imported, shipped };
 
 enum class LifecycleState { supported, end_of_support, end_of_life, unknown };
 
-/// `unconfirmed` = the winning date is a declared fact no host has repeated inside the stale
-/// window.
+/// `unconfirmed` = the winning date is a declared fact the endpoint has not repeated inside the
+/// stale window.
 enum class LifecycleStatus { current, unconfirmed };
 
 inline constexpr std::size_t kLifecycleCsvMaxBytes = 256 * 1024;
@@ -350,7 +350,8 @@ struct LifecycleEvaluation {
     /// when current declared facts disagree among themselves.
     std::vector<LifecycleSource> conflicting_sources;
     LifecycleStatus status{LifecycleStatus::current};
-    /// Always false until a collector reports host-declared dates (source (a) has none yet).
+    /// Observed collection: this endpoint reported a fact, current or stale, for this exact key and
+    /// version. False says nothing was reported, not that the OS declares no date.
     bool declared_collected{false};
     bool operator==(const LifecycleEvaluation&) const = default;
 };
@@ -364,8 +365,16 @@ struct EventOutcome {
     std::set<LifecycleSource> losers;
 };
 
+/// A fact counts only for the endpoint that reported it; an empty `agent_id` is no endpoint.
+[[nodiscard]] inline bool fact_applies(const DeclaredFact& f, std::string_view agent_id,
+                                       std::string_view key, std::string_view version) noexcept {
+    return !agent_id.empty() && f.agent_id == agent_id && f.product_key == key &&
+           f.version == version;
+}
+
 [[nodiscard]] inline EventOutcome resolve_event(LifecycleEvent ev, std::string_view key,
                                                 std::string_view version,
+                                                std::string_view agent_id,
                                                 std::span<const LifecycleRule> rules,
                                                 std::span<const DeclaredFact> declared,
                                                 std::int64_t now_secs,
@@ -374,7 +383,7 @@ struct EventOutcome {
     std::vector<const DeclaredFact*> current;
     const DeclaredFact* stale = nullptr;
     for (const auto& f : declared) {
-        if (f.event != ev || f.product_key != key || f.version != version)
+        if (f.event != ev || !fact_applies(f, agent_id, key, version))
             continue;
         if (f.last_seen >= cutoff)
             current.push_back(&f);
@@ -426,22 +435,28 @@ struct EventOutcome {
 
 } // namespace lifecycle_detail
 
-/// Resolve one (product_key, version) against the rules and declared facts the caller loaded.
-/// `today` is a valid `YYYY-MM-DD` (`is_lifecycle_date`); `now_secs` is the evaluation instant and
+/// Resolve one (product_key, version) for the endpoint `agent_id` against the rules and declared
+/// facts the caller loaded. A fact another endpoint reported is skipped, and an empty `agent_id`
+/// uses rules only. `today` is a valid `YYYY-MM-DD` (`is_lifecycle_date`); `now_secs` is the evaluation instant and
 /// `stale_window_secs` the window a declared fact stays current after `last_seen`, both
 /// non-negative. An input outside those bounds yields the default evaluation (`unknown`), never a
 /// `supported` for a date that cannot be compared.
 [[nodiscard]] inline LifecycleEvaluation
 evaluate_lifecycle(std::string_view product_key, std::string_view version,
-                   std::span<const LifecycleRule> rules, std::span<const DeclaredFact> declared,
+                   std::string_view agent_id, std::span<const LifecycleRule> rules, std::span<const DeclaredFact> declared,
                    std::string_view today, std::int64_t now_secs, std::int64_t stale_window_secs) {
     if (!is_lifecycle_date(today) || now_secs < 0 || stale_window_secs < 0)
         return {};
     auto eos = lifecycle_detail::resolve_event(LifecycleEvent::end_of_support, product_key, version,
-                                               rules, declared, now_secs, stale_window_secs);
+                                               agent_id, rules, declared, now_secs,
+                                               stale_window_secs);
     auto eol = lifecycle_detail::resolve_event(LifecycleEvent::end_of_life, product_key, version,
-                                               rules, declared, now_secs, stale_window_secs);
+                                               agent_id, rules, declared, now_secs,
+                                               stale_window_secs);
     LifecycleEvaluation out;
+    out.declared_collected = std::ranges::any_of(declared, [&](const DeclaredFact& f) {
+        return lifecycle_detail::fact_applies(f, agent_id, product_key, version);
+    });
     out.conflict = eos.conflict || eol.conflict;
     eos.losers.merge(eol.losers);
     out.conflicting_sources.assign(eos.losers.begin(), eos.losers.end());
