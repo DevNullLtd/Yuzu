@@ -213,13 +213,14 @@ rpc ProxyGetRegistrationChallenge(yuzu.agent.v1.RegistrationChallengeRequest)
 - `docs/pki-architecture.md`, `docs/user-manual/server-admin.md` (the re-registration section),
   `docs/user-manual/gateway.md` and the alert and metrics tables change with the code.
 
-## Open questions (for the owner)
+## Owner decisions (2026-12-29)
 
-1. Challenge lifetime: 60 s proposed. Shorter tightens replay, longer tolerates slow paths.
-2. Should `key_proves_identity` also let an agent over one-way TLS **renew** its leaf (CSR signed by
-   the old key and bound by D2) without a token? Proposed: yes, as for a caller
-   proven by its TLS certificate; the CSR signing path (`sign_agent_csr`) must be checked to agree.
-3. Is the spend insert on the registration path acceptable at the reconnect rates of ADR-0074 D14,
-   or should spent nonces live in a per-replica bounded cache, accepting a cross-replica replay window
-   of one lifetime?
-4. Non-exportable or hardware-held keys (TPM, smart card) on Windows: in scope later, or never?
+1. **Challenge lifetime: 60 s.** As D3 states.
+2. **Renewal: yes.** An agent proven by its key may renew its leaf over one-way TLS without a token,
+   as a caller proven by its TLS certificate can. The CSR must be bound by D2. The implementation
+   must check that `sign_agent_csr`'s guards agree, and must test it.
+3. **Spent challenges live in the shared database** (`registration_proof_spent`, D3), not in a
+   per-replica cache, so a challenge cannot be spent twice on two replicas. The insert's cost
+   during a reconnect storm is measured before `enforce` is recommended (Consequences).
+4. **Non-exportable or hardware-held keys (TPM, smart card): not yet.** Out of scope for this ADR.
+   An agent whose key cannot sign through `EVP_DigestSign` sends no proof and is judged as today.
