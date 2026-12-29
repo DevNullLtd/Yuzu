@@ -321,9 +321,11 @@ its `sweep` switch and the switch of each component kind are carried as extra
 `plugin.components`, `plugin.components_<java|python|node|native>` lines, one per
 switch that is set (see "How to opt out" under "Components in the daily sync"). A
 per-group switch is not carried either: a stored document holds the six collector
-switches and no component switch. The plugin-wide, all-OS switches of the `antivirus` and
-`bitlocker` plugins are carried as `plugin.antivirus` and `plugin.bitlocker` lines, one per switch
-that is set; they feed the `protection` source (see "Protection state (`protection`)").
+switches and no component switch. The plugin-wide, all-OS switches of the `antivirus`,
+`bitlocker`, `mgmt_posture` and `virtualization` plugins are carried as `plugin.<name>` lines, one
+per switch that is set. `antivirus` and `bitlocker` feed the `protection` source (see "Protection
+state (`protection`)"); `bitlocker`, `mgmt_posture` and `virtualization` also gate the `device_ci`
+reads of those plugins, plugin-wide and all-OS only.
 
 **Intervals of several days.** Without a window, a device syncs one interval after
 its last clean sync, at the agent's own offset. With a window (which needs a
