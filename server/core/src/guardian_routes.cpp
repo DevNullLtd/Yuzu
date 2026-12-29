@@ -14,6 +14,7 @@
 #include "baseline_store.hpp"
 #include "http_route_sink.hpp"
 #include "guardian_baseline_model.hpp" // shared drift rule + list summary
+#include "guardian_baseline_lifecycle_metric.hpp" // the lifecycle counter hook
 #include "guardian_baseline_ops.hpp"   // the Baseline write sequences shared with the twins
 #include "guardian_baseline_store_map.hpp"
 #include "guardian_form_render.hpp"
@@ -25,6 +26,7 @@
 #include "guardian_push_builder.hpp"  // guardian_guard_supported_on_platform / platform_display_name / os_target_matches
 #include "guardian_rule_spec.hpp"
 #include "mcp_jsonrpc.hpp" // mcp::json_exceeds_depth / kMcpMaxJsonDepth: shared #2437 depth guard
+#include "rest_admin_session_denials.hpp" // is_mcp_tier_session / mcp_token_denial_audit_detail
 #include "rest_audit.hpp" // detail::emit_behavioral_audit — audit-before-mutate, fail closed (ADR-0033 §9)
 #include "rest_a4_envelope_http.hpp" // detail::a4_denial — mints/reuses X-Correlation-Id so
                                      // header and body always agree
@@ -1669,15 +1671,96 @@ resolve_posted_guard_names(const httplib::Request& req, GuaranteedStateStore* st
 // The shared Baseline operations' dependencies for a dashboard action. The dashboard has no
 // attempt hook: its audit rows are written after the action, as they always were.
 guardian::BaselineOpsDeps dashboard_baseline_ops(BaselineStore* baselines, GuaranteedStateStore* guards,
-                                                 const GuardianRoutes::PushFn& push_fn) {
+                                                 const GuardianRoutes::PushFn& push_fn,
+                                                 yuzu::MetricsRegistry* metrics) {
     guardian::BaselineOpsDeps deps;
     deps.baselines = baselines;
     deps.guards = guards;
     deps.push_fn = push_fn;
+    deps.lifecycle_result_fn =
+        guardian::baseline_lifecycle_counter_hook(metrics, guardian::BaselineOpSurface::Dashboard);
     return deps;
 }
 
+// True when the request carries `acknowledge_empty_rule_set=true`, as a form field or a query
+// parameter. Any other value, or none, is not an acknowledgement.
+bool request_acknowledges_empty_rule_set(const httplib::Request& req) {
+    return req.has_param("acknowledge_empty_rule_set") &&
+           req.get_param_value("acknowledge_empty_rule_set") == "true";
+}
+
+// What a Baseline button adds to its confirmation text, and the query that carries the
+// acknowledgement, when the operation will need one. The text is appended to the button's usual
+// confirmation, which it leaves as it was (the Baseline buttons and the page quote it in an HTML
+// attribute and a single-quoted script string, so it holds no quote of either kind, no
+// apostrophe, no backslash and no line break; a unit test pins that on the rendered buttons).
+constexpr const char* kAckQuery = "?acknowledge_empty_rule_set=true";
+constexpr const char* kDeployAckConfirm =
+    " No Guard in this Baseline can be armed by an agent (it has no members, they are all "
+    "disabled, or they have no usable spec), so deploying it adds nothing and removes whatever "
+    "it delivered before. Confirming acknowledges this.";
+constexpr const char* kDeleteAckConfirm =
+    " This Baseline is deployed: confirming also acknowledges that every Guard only this "
+    "Baseline delivers stops being enforced on all in-scope agents.";
+
+// Whether a Baseline's deploy button carries the acknowledgement: the Guard rows and the
+// Baseline's members were both read (a read that failed leaves the button without it, and the
+// operation decides and refuses with its own message) and none of the Baseline's members is a
+// Guard an agent can arm. A successful read of an empty Guard store counts: it is a read, and the
+// operation then needs the acknowledgement. The Baseline list and the Baseline page both decide
+// through this one function.
+bool baseline_deploy_needs_ack(
+    bool guard_rows_read, bool members_read, const std::vector<std::string>& members,
+    const std::unordered_map<std::string, GuaranteedStateRuleRow>& rule_by_id) {
+    if (!guard_rows_read || !members_read)
+        return false;
+    for (const auto& m : members)
+        if (const auto it = rule_by_id.find(m);
+            it != rule_by_id.end() && guardian::baseline_member_is_armable(it->second))
+            return false;
+    return true;
+}
+
+// A deploy or a delete the shared operation refused for want of the acknowledgement (400), or
+// because the Baseline changed after the operation read it (409), or for the dashboard's own
+// MCP-tier refusal (403). The buttons that send the request are htmx (a swap that drops the body)
+// or a fetch that shows a failed request's short body as a toast, so the answer is a short
+// plain-text message with the same text as a toast trigger. Nothing was changed.
+void refuse_missing_acknowledgement(httplib::Response& res, const std::string& message,
+                                    int status = 400) {
+    res.status = status;
+    nlohmann::json toast;
+    toast["showToast"] = {{"message", message}, {"level", "warning"}};
+    res.set_header("HX-Trigger", toast.dump());
+    res.set_content(message, "text/plain; charset=utf-8");
+}
+
 } // namespace
+
+bool GuardianRoutes::deny_mcp_tier_baseline_lifecycle_(const httplib::Request& req,
+                                                        httplib::Response& res,
+                                                        const std::string& audit_action,
+                                                        const std::string& target_id,
+                                                        const char* verb,
+                                                        const char* mcp_tool) const {
+    const auto session = auth_fn_(req, res);
+    if (!session)
+        return true; // auth_fn_ already wrote 401/redirect; caller returns.
+    if (!detail::is_mcp_tier_session(*session))
+        return false;
+    // The `denied` row first (a lost row is carried by Sec-Audit-Failed; the refusal stands, it
+    // commits no mutation), then the toast the dashboard's other refusals use. Nothing has been
+    // read from the Baseline store and nothing is pushed.
+    (void)detail::emit_behavioral_audit(audit_fn_, req, res, audit_action, "denied",
+                                        "GuaranteedState", target_id,
+                                        detail::mcp_token_denial_audit_detail("dashboard",
+                                                                              session->mcp_tier));
+    refuse_missing_acknowledgement(
+        res, std::string("MCP tokens cannot ") + verb + " a Guardian Baseline from the dashboard; "
+                 "use the MCP tool " + mcp_tool + " instead",
+        403);
+    return true;
+}
 
 void GuardianRoutes::create_baseline_from_form(const httplib::Request& req,
                                                httplib::Response& res) {
@@ -1701,7 +1784,7 @@ void GuardianRoutes::create_baseline_from_form(const httplib::Request& req,
     };
     // The order of the checks is the shared operation's: store, name, member names, then the
     // acting session, then the writes.
-    auto deps = dashboard_baseline_ops(baseline_store_, store_, push_fn_);
+    auto deps = dashboard_baseline_ops(baseline_store_, store_, push_fn_, metrics_);
     deps.resolve_members = [&] { return resolve_posted_guard_names(req, store_, false); };
     // The session is resolved lazily, once the reads and checks are done; a gone credential means
     // nothing is created (the gate has written its 401).
@@ -1736,6 +1819,9 @@ void GuardianRoutes::create_baseline_from_form(const httplib::Request& req,
     case guardian::BaselineOpStatus::AuditRefused:
     case guardian::BaselineOpStatus::PreconditionFailed:
     case guardian::BaselineOpStatus::PreconditionRequired:
+    case guardian::BaselineOpStatus::EmptyRuleSetNotAcknowledged:
+    case guardian::BaselineOpStatus::MemberSetChanged:
+    case guardian::BaselineOpStatus::ApprovalNowRequired:
         return fail("Create failed: " + std::string(strip_conflict_prefix(op.error)));
     }
     // The stored name is the trimmed one: the audit row and the card say what was stored.
@@ -1780,7 +1866,7 @@ void GuardianRoutes::deploy_baseline(const httplib::Request& req, httplib::Respo
                msg + "</div></div><div class=\"gs-modal-footer\"><button type=\"button\" "
                "class=\"btn btn-secondary\" onclick=\"guardianCloseModal()\">Close</button></div></div>";
     };
-    auto deps = dashboard_baseline_ops(baseline_store_, store_, push_fn_);
+    auto deps = dashboard_baseline_ops(baseline_store_, store_, push_fn_, metrics_);
     // The acting session is resolved after the reads and before the write; a gone credential
     // means nothing is deployed (the gate has written its 401).
     deps.actor_fn = [&]() -> std::optional<std::string> {
@@ -1789,10 +1875,37 @@ void GuardianRoutes::deploy_baseline(const httplib::Request& req, httplib::Respo
             return std::nullopt;
         return session->username;
     };
-    const auto op = guardian::deploy_baseline(deps, baseline_id);
+    // The empty-rule-set acknowledgement rides on the request as the form field or query
+    // parameter `acknowledge_empty_rule_set=true`. The Baseline row and page render it into the
+    // button's URL only together with the confirmation text that says what it acknowledges.
+    guardian::BaselineLifecycleInput input;
+    input.acknowledge_empty_rule_set = request_acknowledges_empty_rule_set(req);
+    const auto op = guardian::deploy_baseline(deps, baseline_id, input);
     switch (op.status) {
     case guardian::BaselineOpStatus::Ok:
         break;
+    case guardian::BaselineOpStatus::EmptyRuleSetNotAcknowledged:
+        (void)detail::emit_behavioral_audit(
+            audit_fn_, req, res, "guaranteed_state.baseline.deploy", "denied", "GuaranteedState",
+            baseline_id,
+            "empty rule set not acknowledged rules=" + guardian::baseline_rules_figure(op) +
+                " members=" + std::to_string(op.member_count) +
+                " effective=" + std::to_string(op.effective_rules));
+        refuse_missing_acknowledgement(
+            res, "Deploy refused: none of this Baseline's Guards can be armed by an agent. "
+                 "Reload the page, then confirm the deploy again.");
+        return;
+    case guardian::BaselineOpStatus::PreconditionFailed:
+        // The write compares the version token of the row the deploy read, so a Baseline that
+        // changed after that read is refused and nothing is deployed.
+        (void)detail::emit_behavioral_audit(audit_fn_, req, res, "guaranteed_state.baseline.deploy",
+                                            "denied", "GuaranteedState", baseline_id,
+                                            "baseline changed since it was read");
+        refuse_missing_acknowledgement(
+            res, "Deploy refused: the Baseline changed while the deploy was being prepared. "
+                 "Nothing was deployed. Reload the page, review the Baseline, then deploy again.",
+            409);
+        return;
     case guardian::BaselineOpStatus::StoreUnavailable:
         (void)detail::emit_behavioral_audit(audit_fn_, req, res, "guaranteed_state.baseline.deploy",
                                             "denied", "GuaranteedState", baseline_id,
@@ -1828,16 +1941,31 @@ void GuardianRoutes::deploy_baseline(const httplib::Request& req, httplib::Respo
         return;
     case guardian::BaselineOpStatus::ActorUnavailable:
         return; // 401 written: the gate's credential is gone, so nothing is deployed
-    // The dashboard attaches no attempt hook, and a deploy has no input to refuse or collide, so
-    // the statuses after StoreFailure cannot occur here; they are named so a new status is a
-    // compile error rather than a silent fall-through.
+    case guardian::BaselineOpStatus::OutcomeUnconfirmed:
+        // The connection was lost after the write was sent, so the Baseline may or may not be
+        // deployed. The row says so with the same detail the REST and MCP twins write.
+        (void)detail::emit_behavioral_audit(
+            audit_fn_, req, res, "guaranteed_state.baseline.deploy", "failure", "GuaranteedState",
+            baseline_id,
+            guardian::baseline_lifecycle_failure(
+                guardian::BaselineSurface::Rest, guardian::BaselineLifecycleAction::Deploy,
+                baseline_id, op)
+                .value_or(guardian::BaselineFailure{})
+                .audit_detail);
+        res.set_content(panel("The outcome of the deploy is not confirmed: the connection was lost "
+                              "after the change was sent. Read the Baseline before repeating."),
+                        "text/html; charset=utf-8");
+        return;
+    // The dashboard attaches no attempt hook, sends no version token and has no input to refuse or
+    // collide, so the statuses after StoreFailure cannot occur here; they are named so a new
+    // status is a compile error rather than a silent fall-through.
     case guardian::BaselineOpStatus::StoreFailure:
     case guardian::BaselineOpStatus::Invalid:
     case guardian::BaselineOpStatus::Conflict:
     case guardian::BaselineOpStatus::AuditRefused:
-    case guardian::BaselineOpStatus::PreconditionFailed:
     case guardian::BaselineOpStatus::PreconditionRequired:
-    case guardian::BaselineOpStatus::OutcomeUnconfirmed:
+    case guardian::BaselineOpStatus::MemberSetChanged:
+    case guardian::BaselineOpStatus::ApprovalNowRequired:
         (void)detail::emit_behavioral_audit(audit_fn_, req, res, "guaranteed_state.baseline.deploy",
                                             "failure", "GuaranteedState", baseline_id,
                                             "update failed: " + op.error);
@@ -1847,21 +1975,24 @@ void GuardianRoutes::deploy_baseline(const httplib::Request& req, httplib::Respo
     const int pushed = op.push_result;
 
     // Gate 2 LOW2: -2 is "a store read degraded" (a rule, deployed-set, tag, property or
-    // group-membership read; distinct from -1 "not wired / other push failure"). The
-    // Baseline IS persisted and the generation bumped, so reconcile converges once the
-    // store heals, but the operator/SIEM must not be told "deployed" when the fan-out
-    // was refused. Branch the audit result + toast on the degraded case.
+    // group-membership read; distinct from -1 "not wired / other push failure"). The Baseline IS
+    // persisted, and reconcile converges once the store heals only when the policy generation was
+    // raised: when the raise failed (`generation_bump_failed`) an agent that was offline is not
+    // told until it is, so that case is answered first, whatever the push did. The operator/SIEM
+    // must not be told "deployed" when the fan-out was refused. Branch the audit result + toast
+    // on those cases. The row's text is the shared helper's, so every surface words a deploy the
+    // same way.
     const bool degraded = (pushed == -2);
-    const std::string deploy = pushed >= 0 ? ("agents=" + std::to_string(pushed))
-                               : degraded  ? "a store read degraded - fan-out deferred to reconcile"
-                                           : "push not wired/failed";
-    (void)detail::emit_behavioral_audit(
-        audit_fn_, req, res, "guaranteed_state.baseline.deploy", degraded ? "degraded" : "success",
-        "GuaranteedState", baseline_id,
-        op.name + " deployed fleet-wide (" + deploy +
-            ", members=" + std::to_string(op.member_count) + ")");
+    const auto closing = guardian::baseline_deploy_audit(op);
+    (void)detail::emit_behavioral_audit(audit_fn_, req, res, "guaranteed_state.baseline.deploy",
+                                        closing.result, "GuaranteedState", baseline_id,
+                                        closing.detail);
 
-    if (degraded)
+    if (op.generation_bump_failed)
+        res.set_header(
+            "HX-Trigger",
+            R"json({"showToast":{"message":"Baseline deployed, but the policy generation was not raised: agents that were offline are not told until it is raised. See When a deploy or delete does not finish in the Guaranteed State manual.","level":"warning"}})json");
+    else if (degraded)
         res.set_header(
             "HX-Trigger",
             R"json({"showToast":{"message":"Baseline saved; fleet fan-out deferred - a store read degraded, reconcile will converge","level":"warning"}})json");
@@ -1911,7 +2042,7 @@ void GuardianRoutes::update_baseline_from_form(const httplib::Request& req, http
     // the updater: lifecycle, the deploy stamps and the snapshot stay as they are, and the
     // description is left alone because the form has no description field) and replaces the
     // members (a form with no `guards` field clears them).
-    auto deps = dashboard_baseline_ops(baseline_store_, store_, push_fn_);
+    auto deps = dashboard_baseline_ops(baseline_store_, store_, push_fn_, metrics_);
     deps.resolve_members = [&] { return resolve_posted_guard_names(req, store_, true); };
     deps.actor_fn = [&]() -> std::optional<std::string> {
         const auto session = auth_fn_(req, res);
@@ -1952,6 +2083,9 @@ void GuardianRoutes::update_baseline_from_form(const httplib::Request& req, http
     case guardian::BaselineOpStatus::MemberReadDegraded:
     case guardian::BaselineOpStatus::AuditRefused:
     case guardian::BaselineOpStatus::PreconditionRequired:
+    case guardian::BaselineOpStatus::EmptyRuleSetNotAcknowledged:
+    case guardian::BaselineOpStatus::MemberSetChanged:
+    case guardian::BaselineOpStatus::ApprovalNowRequired:
         return fail("Save failed: " + std::string(strip_conflict_prefix(op.error)));
     }
 
@@ -1986,25 +2120,69 @@ void GuardianRoutes::delete_baseline_action(const httplib::Request& req, httplib
                msg + "</div></div><div class=\"gs-modal-footer\"><button type=\"button\" "
                "class=\"btn btn-secondary\" onclick=\"guardianCloseModal()\">Close</button></div></div>";
     };
-    // No actor hook: delete never resolves the session here.
-    const auto op = guardian::delete_baseline(dashboard_baseline_ops(baseline_store_, store_, push_fn_),
-                                              baseline_id);
+    // No actor hook: delete never resolves the session here. Deleting a DEPLOYED Baseline needs
+    // `acknowledge_empty_rule_set=true`, which the Baseline page renders into the button's URL
+    // together with the confirmation text that says what it acknowledges.
+    guardian::BaselineLifecycleInput input;
+    input.acknowledge_empty_rule_set = request_acknowledges_empty_rule_set(req);
+    const auto op = guardian::delete_baseline(
+        dashboard_baseline_ops(baseline_store_, store_, push_fn_, metrics_), baseline_id, input);
     switch (op.status) {
     case guardian::BaselineOpStatus::Ok:
         break;
+    case guardian::BaselineOpStatus::EmptyRuleSetNotAcknowledged:
+        (void)detail::emit_behavioral_audit(audit_fn_, req, res, "guaranteed_state.baseline.delete",
+                                            "denied", "GuaranteedState", baseline_id,
+                                            "deployed baseline delete not acknowledged");
+        refuse_missing_acknowledgement(
+            res, "Delete refused: the Baseline is deployed. Reload the page, then confirm the "
+                 "delete again.");
+        return;
+    case guardian::BaselineOpStatus::PreconditionFailed:
+        (void)detail::emit_behavioral_audit(audit_fn_, req, res, "guaranteed_state.baseline.delete",
+                                            "denied", "GuaranteedState", baseline_id,
+                                            "baseline changed since it was read");
+        refuse_missing_acknowledgement(
+            res, "Delete refused: the Baseline changed while the delete was being prepared. "
+                 "Nothing was deleted. Reload the page, review the Baseline, then delete again.",
+            409);
+        return;
     case guardian::BaselineOpStatus::StoreUnavailable:
         (void)detail::emit_behavioral_audit(audit_fn_, req, res, "guaranteed_state.baseline.delete",
                                             "denied", "GuaranteedState", baseline_id,
                                             "baseline store unavailable");
         res.set_content(panel("Baseline store unavailable."), "text/html; charset=utf-8");
         return;
-    case guardian::BaselineOpStatus::NotFound:
     case guardian::BaselineOpStatus::ReadDegraded:
-        // The dashboard does not tell a store fault from a missing Baseline here.
+        // A transient store fault is not a missing Baseline: it is answered and audited as the
+        // deploy action above answers it, and nothing was deleted.
+        (void)detail::emit_behavioral_audit(audit_fn_, req, res, "guaranteed_state.baseline.delete",
+                                            "degraded", "GuaranteedState", baseline_id,
+                                            "baseline read degraded");
+        res.set_content(
+            panel("Delete failed: baseline store degraded, could not read the baseline. Retry."),
+            "text/html; charset=utf-8");
+        return;
+    case guardian::BaselineOpStatus::NotFound:
         (void)detail::emit_behavioral_audit(audit_fn_, req, res, "guaranteed_state.baseline.delete",
                                             "denied", "GuaranteedState", baseline_id,
                                             "no such baseline");
         res.set_content(panel("Baseline not found."), "text/html; charset=utf-8");
+        return;
+    case guardian::BaselineOpStatus::OutcomeUnconfirmed:
+        // The connection was lost after the delete was sent, so the Baseline may or may not be
+        // gone. The row says so with the same detail the REST and MCP twins write.
+        (void)detail::emit_behavioral_audit(
+            audit_fn_, req, res, "guaranteed_state.baseline.delete", "failure", "GuaranteedState",
+            baseline_id,
+            guardian::baseline_lifecycle_failure(
+                guardian::BaselineSurface::Rest, guardian::BaselineLifecycleAction::Delete,
+                baseline_id, op)
+                .value_or(guardian::BaselineFailure{})
+                .audit_detail);
+        res.set_content(panel("The outcome of the delete is not confirmed: the connection was lost "
+                              "after the change was sent. Read the Baseline before repeating."),
+                        "text/html; charset=utf-8");
         return;
     // A delete reads one row and takes no input, no attempt hook and no actor: the statuses after
     // StoreFailure cannot occur here; they are named so a new status is a compile error.
@@ -2014,9 +2192,9 @@ void GuardianRoutes::delete_baseline_action(const httplib::Request& req, httplib
     case guardian::BaselineOpStatus::Conflict:
     case guardian::BaselineOpStatus::ActorUnavailable:
     case guardian::BaselineOpStatus::AuditRefused:
-    case guardian::BaselineOpStatus::PreconditionFailed:
     case guardian::BaselineOpStatus::PreconditionRequired:
-    case guardian::BaselineOpStatus::OutcomeUnconfirmed:
+    case guardian::BaselineOpStatus::MemberSetChanged:
+    case guardian::BaselineOpStatus::ApprovalNowRequired:
         (void)detail::emit_behavioral_audit(audit_fn_, req, res, "guaranteed_state.baseline.delete",
                                             "failure", "GuaranteedState", baseline_id,
                                             "delete failed: " + op.error);
@@ -2024,28 +2202,29 @@ void GuardianRoutes::delete_baseline_action(const httplib::Request& req, httplib
         return;
     }
     const bool was_deployed = op.was_deployed;
-    const std::string nm = op.name;
     const int pushed = op.push_result;
-    // -2 is "a store read degraded": the Baseline IS deleted and the generation bumped,
-    // so reconcile converges once the store heals, but the audit row must not claim a
-    // reconciled fleet (mirrors the deploy action above). -1 (push not wired or failed)
+    // -2 is "a store read degraded": the Baseline IS deleted, and reconcile converges once the
+    // store heals only when the policy generation was raised (`generation_bump_failed` is
+    // answered first, below), but the audit row must not claim a reconciled fleet (mirrors the
+    // deploy action above). -1 (push not wired or failed)
     // is a different outcome: the Baseline is deleted either way, so the audit result
-    // stays "success", but the detail and toast say the fleet was not re-converged.
+    // stays "success", but the detail and toast say the fleet was not re-converged. The row's
+    // text is the shared helper's, so every surface words a delete the same way.
     const bool degraded = was_deployed && pushed == -2;
     const bool not_pushed = was_deployed && pushed == -1;
-    const std::string outcome_detail =
-        nm + (!was_deployed ? " (draft)"
-              : degraded    ? " (was deployed; a store read degraded - fan-out deferred to reconcile)"
-              : not_pushed  ? " (was deployed; push not wired or failed; fleet not re-converged)"
-                            : " (was deployed; reconciled agents=" + std::to_string(pushed) + ")");
+    const auto closing = guardian::baseline_delete_audit(op);
     (void)detail::emit_behavioral_audit(audit_fn_, req, res, "guaranteed_state.baseline.delete",
-                                        degraded ? "degraded" : "success", "GuaranteedState",
-                                        baseline_id, outcome_detail);
+                                        closing.result, "GuaranteedState", baseline_id,
+                                        closing.detail);
 
     // Close the modal (its subject is gone) and refresh both lists out-of-band.
     // No main-target content → htmx clears #guardian-modal-content; guardianModalClose
     // then hides the overlay.
-    if (degraded)
+    if (op.generation_bump_failed)
+        res.set_header(
+            "HX-Trigger",
+            R"json({"guardianModalClose":true,"showToast":{"message":"Baseline deleted, but the policy generation was not raised: agents that were offline are not told until it is raised. See When a deploy or delete does not finish in the Guaranteed State manual.","level":"warning"}})json");
+    else if (degraded)
         res.set_header(
             "HX-Trigger",
             R"json({"guardianModalClose":true,"showToast":{"message":"Baseline deleted; fleet fan-out deferred - a store read degraded, reconcile will converge","level":"warning"}})json");
@@ -2115,15 +2294,51 @@ std::string GuardianRoutes::render_baselines_fragment() const {
                            "A Baseline is a deployable collection of Guards, targeted at "
                            "management groups. Create one to start deploying Guards to your fleet.");
 
+    // The Guard rows, read once, tell which Baselines hold no member an agent can arm: deploying
+    // one needs the acknowledgement, and its button says so. A rule read that fails leaves every
+    // button without it (the operation then decides, and refuses with its own message).
+    std::unordered_map<std::string, GuaranteedStateRuleRow> rule_rows;
+    bool rule_rows_ok = false;
+    if (store_ && store_->is_open()) {
+        if (auto listed = store_->list_rules()) {
+            for (auto& r : *listed) {
+                const std::string id = r.rule_id;
+                rule_rows.emplace(id, std::move(r));
+            }
+            rule_rows_ok = true;
+        } else {
+            spdlog::warn("guardian baseline list: the Guard rows could not be read ({}); the "
+                         "deploy buttons carry no acknowledgement",
+                         ::yuzu::log_key_token(listed.error()));
+        }
+    }
+
     std::string html;
+    // A member read that fails is counted, and the render logs it once with the first error: a
+    // store fault that hits every read would otherwise write one line per Baseline.
+    std::size_t member_read_faults = 0;
+    std::string first_member_read_error;
     for (const auto& b : baselines) {
         const bool deployed = b.lifecycle == kBaselineDeployed;
-        const auto live_members = baseline_store_->get_members(b.baseline_id); // ORDER BY rule_id
+        // ORDER BY rule_id. A member read that degraded shows no members and carries no
+        // acknowledgement: an empty list from a failed read must not read as "no armable member".
+        auto checked_members = baseline_store_->get_members_checked(b.baseline_id);
+        const bool members_ok = checked_members.has_value();
+        if (!members_ok) {
+            if (member_read_faults++ == 0)
+                first_member_read_error = ::yuzu::log_key_token(checked_members.error());
+        }
+        const std::vector<std::string> live_members =
+            members_ok ? std::move(*checked_members) : std::vector<std::string>{};
+        const bool deploy_needs_ack =
+            baseline_deploy_needs_ack(rule_rows_ok, members_ok, live_members, rule_rows);
         const auto assign = baseline_store_->get_assignment(b.baseline_id);
         const auto summary = build_baseline_summary(
             baseline_record_from_store(b), live_members,
             baseline_split_assignment(baseline_group_refs_from_store(assign)));
-        const bool drifted = summary.drifted;
+        // A member list that could not be read says nothing about drift: the empty list stands in
+        // for it, so the marker and the member count are withheld and the card says so.
+        const bool drifted = members_ok && summary.drifted;
         const std::size_t members = summary.member_count;
         const std::size_t inc = summary.include_group_count;
         const std::size_t exc = summary.exclude_group_count;
@@ -2148,7 +2363,10 @@ std::string GuardianRoutes::render_baselines_fragment() const {
                 "</div>"
                 "<div class=\"baseline-scope\">" + target + "</div>"
                 "<div class=\"guard-meta\">"
-                "<span>" + std::to_string(members) + " Guards</span>"
+                + std::string(members_ok ? "<span>" + std::to_string(members) + " Guards</span>"
+                                         : "<span class=\"baseline-members-unreadable\" "
+                                           "title=\"The members could not be read. Reload to "
+                                           "try again.\">members unreadable</span>") +
                 "<span class=\"gs-push gs-row-acts\">"
                 // Edit opens the authoring form (a modal); Deploy posts and lets the
                 // handler's out-of-band response refresh both lists in place (hx-swap
@@ -2157,13 +2375,20 @@ std::string GuardianRoutes::render_baselines_fragment() const {
                 "hx-get=\"/fragments/guardian/baseline/" + rid + "/edit\" "
                 "hx-target=\"#guardian-modal-content\" hx-swap=\"innerHTML\">Edit</button>"
                 "<button class=\"btn btn-secondary btn-sm\" "
-                "hx-post=\"/fragments/guardian/baseline/" + rid + "/deploy\" hx-swap=\"none\" "
+                "hx-post=\"/fragments/guardian/baseline/" + rid + "/deploy" +
+                std::string(deploy_needs_ack ? kAckQuery : "") + "\" hx-swap=\"none\" "
                 "hx-confirm=\"" + std::string(deployed ? "Re-deploy" : "Deploy") +
                 " this Baseline? This changes what every in-scope agent enforces: the fleet "
-                "enforces the union of all deployed Baselines.\">" +
+                "enforces the union of all deployed Baselines." +
+                std::string(deploy_needs_ack ? kDeployAckConfirm : "") + "\">" +
                 (deployed ? "Re-deploy" : "Deploy") + "</button></span>"
                 "</div></div>";
     }
+    if (member_read_faults > 0)
+        spdlog::warn("guardian baseline list: the members of {} of {} Baselines could not be read "
+                     "(first error: {}); their cards say so and their deploy buttons carry no "
+                     "acknowledgement",
+                     member_read_faults, baselines.size(), first_member_read_error);
     return html;
 }
 
@@ -2187,7 +2412,15 @@ std::string GuardianRoutes::render_baseline_page_fragment(const std::string& bas
         return stub("Baseline not found");
 
     const bool deployed = b->lifecycle == kBaselineDeployed;
-    const auto members = baseline_store_->get_members(baseline_id);
+    // A member read that degraded shows no members and carries no deploy acknowledgement.
+    auto checked_members = baseline_store_->get_members_checked(baseline_id);
+    const bool members_read = checked_members.has_value();
+    if (!members_read)
+        spdlog::warn("guardian baseline page: the members could not be read ({}); the deploy "
+                     "button carries no acknowledgement",
+                     ::yuzu::log_key_token(checked_members.error()));
+    const std::vector<std::string> members =
+        members_read ? std::move(*checked_members) : std::vector<std::string>{};
     const auto assign = baseline_store_->get_assignment(baseline_id);
     const std::string bid = html_escape(b->baseline_id);
 
@@ -2233,14 +2466,22 @@ std::string GuardianRoutes::render_baseline_page_fragment(const std::string& bas
 
     // One list_rules() into a rid->row map (reused for enforcement_mode + os_target +
     // the member labels below) so the page does not issue a get_rule() per member.
-    // .value_or({}) (ADR-0038): a degrade renders this baseline page with unresolved
-    // member labels (falls back to rule_id below), never a hard failure of the page.
+    // A degraded read (ADR-0038) renders this baseline page with unresolved member labels
+    // (falls back to rule_id below), never a hard failure of the page, and is logged.
     std::unordered_map<std::string, GuaranteedStateRuleRow> rule_by_id;
-    if (store_ && store_->is_open())
-        for (auto& r : store_->list_rules().value_or(std::vector<GuaranteedStateRuleRow>{})) {
-            const std::string id = r.rule_id;
-            rule_by_id.emplace(id, std::move(r));
+    bool guard_rows_read = false;
+    if (store_ && store_->is_open()) {
+        if (auto listed = store_->list_rules()) {
+            for (auto& r : *listed) {
+                const std::string id = r.rule_id;
+                rule_by_id.emplace(id, std::move(r));
+            }
+            guard_rows_read = true;
+        } else {
+            spdlog::warn("guardian baseline page: the Guard rows could not be read ({})",
+                         ::yuzu::log_key_token(listed.error()));
         }
+    }
     // Rules delivered by at least one DEPLOYED Baseline — the not-implemented count is
     // gated on this (the same deployment gate as the fleet census), so a draft member
     // never inflates the chip and this page can never disagree with the By-Baseline row.
@@ -2307,17 +2548,32 @@ std::string GuardianRoutes::render_baseline_page_fragment(const std::string& bas
         h += " &middot; deployed " + html_escape(format_iso_utc(b->deployed_at)) +
              (b->deployed_by.empty() ? "" : " by " + html_escape(b->deployed_by));
     // Actions use onclick + fetch (gpAction), not htmx hx-on: the page CSP forbids
-    // 'unsafe-eval' and htmx compiles hx-on handlers with new Function.
+    // 'unsafe-eval' and htmx compiles hx-on handlers with new Function. A deploy of a Baseline
+    // with no member an agent can arm, and the delete of a deployed Baseline, carry the
+    // acknowledgement in the URL together with confirmation text that says what it acknowledges.
+    // The deploy button carries the acknowledgement by the same rule as the list's button
+    // (`baseline_deploy_needs_ack`): when the Guard rows could not be read it carries none, and the
+    // operation decides and refuses with its own message.
+    const bool deploy_needs_ack =
+        baseline_deploy_needs_ack(guard_rows_read, members_read, members, rule_by_id);
     h += "</div></div><div class=\"gp-actions\">"
          "<button class=\"gp-btn accent\" onclick=\"gpAction('POST','/fragments/guardian/baseline/" + bid +
-         "/deploy',{confirm:'" + std::string(deployed ? "Re-deploy" : "Deploy") +
+         "/deploy" + std::string(deploy_needs_ack ? kAckQuery : "") + "',{confirm:'" +
+         std::string(deployed ? "Re-deploy" : "Deploy") +
          " this Baseline? This changes what every in-scope agent enforces: the fleet enforces the "
-         "union of all deployed Baselines.'})\">" + std::string(deployed ? "Re-deploy" : "Deploy") +
+         "union of all deployed Baselines." +
+         std::string(deploy_needs_ack ? kDeployAckConfirm : "") + "'})\">" +
+         std::string(deployed ? "Re-deploy" : "Deploy") +
          "</button><button class=\"gp-btn danger\" onclick=\"gpAction('POST','/fragments/guardian/baseline/" +
-         bid + "/delete',{confirm:'Delete this baseline? Guards it uniquely delivers will be removed from "
-         "agents on the next reconcile.',go:'/guardian'})\">Delete</button></div></div>";
+         bid + "/delete" + std::string(deployed ? kAckQuery : "") +
+         "',{confirm:'Delete this baseline? Guards it uniquely delivers will be removed from "
+         "agents on the next reconcile." + std::string(deployed ? kDeleteAckConfirm : "") +
+         "',go:'/guardian'})\">Delete</button></div></div>";
 
-    if (baseline_members_drifted(b->lifecycle, b->deployed_snapshot, members))
+    if (!members_read)
+        h += "<div class=\"gp-banner\">The members of this Baseline could not be read. Reload the "
+             "page to try again.</div>";
+    else if (baseline_members_drifted(b->lifecycle, b->deployed_snapshot, members))
         h += "<div class=\"gp-banner\">Member Guards changed since last deploy &mdash; "
              "<b>Re-deploy</b> to apply to agents.</div>";
 
@@ -2363,11 +2619,21 @@ std::string GuardianRoutes::render_baseline_page_fragment(const std::string& bas
                (sx.empty() ? "" : "<div class=\"sx\">" + sx + "</div>") + "</div>";
     };
     h += "<div class=\"gp-tiles\">";
-    h += tile(std::to_string(members.size()), "info", "Member guards",
-              std::to_string(guards_drifting) + " drifting &middot; " + std::to_string(guards_ok) + " clean");
-    h += tile(std::to_string(agents), "", "Agents", "reporting now");
-    h += tile(std::to_string(guards_drifting), guards_drifting ? "warn" : "good", "Guards drifting", "");
-    h += tile(std::to_string(det), det ? "warn" : "mute", "Drift detected", "7d");
+    h += tile(members_read ? std::to_string(members.size()) : std::string("unreadable"), "info",
+              "Member guards",
+              members_read ? std::to_string(guards_drifting) + " drifting &middot; " +
+                                 std::to_string(guards_ok) + " clean"
+                           : std::string());
+    if (members_read) {
+        h += tile(std::to_string(agents), "", "Agents", "reporting now");
+        h += tile(std::to_string(guards_drifting), guards_drifting ? "warn" : "good", "Guards drifting", "");
+        h += tile(std::to_string(det), det ? "warn" : "mute", "Drift detected", "7d");
+    } else {
+        // The figures below are computed from the member list; with it unread they would read 0.
+        h += tile("unreadable", "mute", "Agents", "");
+        h += tile("unreadable", "mute", "Guards drifting", "");
+        h += tile("unreadable", "mute", "Drift detected", "");
+    }
     if (enforce_members > 0) {
         const int success_pct = (rem + fail > 0) ? static_cast<int>((rem * 100) / (rem + fail)) : 100;
         h += tile(std::to_string(rem), "good", "Remediated", "7d");
@@ -2375,13 +2641,17 @@ std::string GuardianRoutes::render_baseline_page_fragment(const std::string& bas
         h += tile(std::to_string(success_pct) + "%", "good", "Enforcement success", "");
     }
     h += "</div>";
-    if (enforce_members == 0)
+    if (members_read && enforce_members == 0)
         h += "<div class=\"gp-note\"><b>Observe baseline</b> &mdash; no auto-remediation, so no "
              "enforcement-success tiles. Add an Enforce-mode Guard and a remediation block appears here.</div>";
 
     // Member guards — filterable table.
-    h += "<div class=\"gp-sech\">Member guards (" + std::to_string(members.size()) + ")</div>";
-    if (members.empty()) {
+    h += "<div class=\"gp-sech\">Member guards (" +
+         (members_read ? std::to_string(members.size()) : std::string("unreadable")) + ")</div>";
+    if (!members_read) {
+        h += "<div class=\"gp-placeholder\"><b>Members unreadable</b>"
+             "The members of this Baseline could not be read. Reload the page to try again.</div>";
+    } else if (members.empty()) {
         h += "<div class=\"gp-placeholder\"><b>No Guards in this Baseline</b>"
              "Add Guards from the Baselines list on the Guardian page.</div>";
     } else {
@@ -3295,6 +3565,11 @@ void GuardianRoutes::register_routes(HttpRouteSink& sink,
                                                    "guaranteed_state.baseline.deploy", id))
                      return;
                  if (deny_cross_origin_(req, res, "guaranteed_state.baseline.deploy", id)) return;
+                 // A session an MCP token authenticated deploys through the MCP tool, whose
+                 // approval ticket and waiver check this route does not carry.
+                 if (deny_mcp_tier_baseline_lifecycle_(req, res, "guaranteed_state.baseline.deploy",
+                                                       id, "deploy", "deploy_guardian_baseline"))
+                     return;
                  if (!perm_fn_(req, res, "GuaranteedState", "Push")) return;
                  deploy_baseline(req, res, id);
              });
@@ -3309,6 +3584,9 @@ void GuardianRoutes::register_routes(HttpRouteSink& sink,
                                                    "guaranteed_state.baseline.delete", id))
                      return;
                  if (deny_cross_origin_(req, res, "guaranteed_state.baseline.delete", id)) return;
+                 if (deny_mcp_tier_baseline_lifecycle_(req, res, "guaranteed_state.baseline.delete",
+                                                       id, "delete", "delete_guardian_baseline"))
+                     return;
                  if (!perm_fn_(req, res, "GuaranteedState", "Delete")) return;
                  delete_baseline_action(req, res, id);
              });

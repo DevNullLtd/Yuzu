@@ -761,9 +761,11 @@ public:
     std::optional<uint64_t> current_policy_generation() const;
 
     // Bump the persisted policy generation WITHOUT mutating any rule (the
-    // Baseline deploy path). Best-effort: logs on failure (mirrors the
-    // original SQLite contract — callers do not currently consume a result).
-    void bump_policy_generation();
+    // Baseline deploy and delete path). Logs on failure and answers whether the
+    // generation moved: false for a store that is not open, a lease that timed out,
+    // a failed statement or a missing generation row. A caller that must tell its
+    // own caller reads the answer; the rule writes bump inside their own transaction.
+    bool bump_policy_generation();
 
     /// Raise the persisted policy generation to `target`, never lowering it: the stored value
     /// becomes max(stored, target) in one transaction that holds the `guardian_meta` row lock

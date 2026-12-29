@@ -3,22 +3,18 @@
 // cert_x509.hpp -- pure, in-process X.509 certificate parsing via
 // libcrypto (OpenSSL). No filesystem access, no subprocess execution: every
 // function here operates only on already-in-memory PEM/DER bytes handed in
-// by the caller. certificates_plugin.cpp owns all the I/O (the Linux PEM
-// file read, the macOS SecItem DER fetch) and hands this header the raw
-// bytes; that split is what makes this header directly unit-testable
-// (tests/unit/test_cert_x509.cpp) without a filesystem or a
+// by the caller. The certificates plugin's readers own all the I/O (the file
+// legs, the macOS SecItem DER fetch, the Windows store walk) and hand this
+// header the raw bytes; that split is what makes this header directly
+// unit-testable (tests/unit/test_cert_x509.cpp) without a filesystem or a
 // keychain.
 //
-// This replaces the `openssl x509 ...` subprocess call on Linux and backs
-// the macOS SecItem DER decode path (certificates_plugin.cpp's list/details
-// for System.keychain and SystemRootCertificates.keychain -- see the plugin
-// file's own comments). It deliberately does NOT touch the macOS
-// login-keychain path, which stays on its existing `security
-// find-certificate` + certificates_macos_parsers.hpp combined-output parse
-// (a rung-2 pre-split argv through the bounded subprocess runner since
-// #3406 -- no shell; registered as Decision-1 sinks
-// `certificates/list_certs_macos#1` / `certificates/details_cert_macos#1` in
-// docs/agent-spawn-sink-manifest.md).
+// `discover` decodes every certificate it reads through this header, and `delete`
+// takes the SHA-1 it hands to `security delete-certificate` from it
+// (`digest_hex`). The macOS login-keychain read, which `discover` makes with
+// `security find-certificate` through the bounded subprocess runner (a rung-2
+// pre-split argv, no shell), is registered as the Decision-1 sink
+// `certificates/discover_macos#1` in docs/agent-spawn-sink-manifest.md.
 //
 // Every field-extraction recipe below is EMPIRICALLY PINNED against the
 // verified host OpenSSL 3.6.2 at /opt/homebrew/opt/openssl@3/bin/openssl
@@ -294,10 +290,7 @@ inline CertFields extract_all(X509* x) {
 /// empty string all yield an empty vector -- PEM_read_bio_X509 failing on
 /// its FIRST call ends the loop before anything is pushed -- never a thrown
 /// exception. Whether a caller must restrict itself to only the first
-/// returned certificate (cardinality parity with the replaced
-/// `openssl x509 -in <file>`, which reads only the first PEM block in a
-/// file) is the CALLER's decision, not this function's -- see
-/// certificates_plugin.cpp's first_cert_of_file() helper.
+/// returned certificate is the CALLER's decision, not this function's.
 inline std::vector<CertFields> parse_pem_certs(std::string_view pem) {
     std::vector<CertFields> out;
     if (pem.empty() || pem.size() > static_cast<std::size_t>(INT_MAX))

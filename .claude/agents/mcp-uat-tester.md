@@ -62,7 +62,7 @@ Use `execute_instruction` for each of these plugin/action pairs. After each disp
 - `installed_apps` / `list`
 - `firewall` / `state`
 - `antivirus` / `status`
-- `certificates` / `list`
+- `certificates` / `discover`
 - `diagnostics` / `log_level`
 - `diagnostics` / `connection_info`
 - `agent_logging` / `get_log` (params: `{"lines": "10"}`)
