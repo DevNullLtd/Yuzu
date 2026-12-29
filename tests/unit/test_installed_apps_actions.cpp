@@ -324,6 +324,7 @@ TEST_CASE("installed_apps plugin: list_inventory emits enriched macOS app rows a
     std::size_t signed_apps = 0, unsigned_apps = 0, apps_with_publisher = 0;
     std::size_t bad_prefix = 0, bad_field_count = 0, bad_sig_value = 0;
     std::size_t pkg_bad_ecosystem = 0, pkg_non_iso_date = 0;
+    std::size_t app_dated = 0, pkg_dated = 0;
     std::size_t publisher_without_signature = 0;
     std::size_t apps_with_location = 0;
     std::size_t relative_locations = 0;
@@ -365,6 +366,8 @@ TEST_CASE("installed_apps plugin: list_inventory emits enriched macOS app rows a
 
         if (kind == "app") {
             ++app_rows;
+            if (!install_date.empty())
+                ++app_dated;
             // A macOS app row carries its .app path as install_location when system_profiler
             // reported a Location (a pkgutil receipt has none).
             if (!f[13].empty()) {
@@ -388,8 +391,11 @@ TEST_CASE("installed_apps plugin: list_inventory emits enriched macOS app rows a
             if (ecosystem != "macos_pkgutil")
                 ++pkg_bad_ecosystem;
             // A receipt's install time is reported as its UTC day.
-            if (!install_date.empty() && !yuzu::shared::is_iso_date(install_date))
-                ++pkg_non_iso_date;
+            if (!install_date.empty()) {
+                ++pkg_dated;
+                if (!yuzu::shared::is_iso_date(install_date))
+                    ++pkg_non_iso_date;
+            }
         }
     }
 
@@ -419,6 +425,10 @@ TEST_CASE("installed_apps plugin: list_inventory emits enriched macOS app rows a
     CHECK(pkg_rows > 0);
     CHECK(pkg_bad_ecosystem == 0);
     CHECK(pkg_non_iso_date == 0);
+
+    // pkgutil always holds dated receipts; a macOS application row carries no install date.
+    CHECK(pkg_dated > 0);
+    CHECK(app_dated == 0);
 
     // Every classified app row is either signed or unsigned, and rows whose
     // bundle had no Location: line carry neither -- so the classified count can
