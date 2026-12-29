@@ -241,10 +241,10 @@ no rule matched ([sender: what a result does](outbound-sender.md#what-a-result-d
 | `201` with `result.number` | `delivered`, reference stored | |
 | `401` | `retry_wait`, reason `auth_failed` | the connection is held for 15 minutes; fix the credential (on a ServiceNow developer instance an unknown user gave `401`, one send, and this outcome). For an OAuth connection, a token that had been accepted before is dropped and the request is tried again after about a second with a new token; a new token's `401` waits the 15 minutes ([outbound sender](outbound-sender.md#a-rejected-token)) |
 | `429` | `retry_wait`, reason `throttled` | waits for the larger of the backoff and `Retry-After`; a wait longer than the request's life ends it `dead`, reason `throttle_beyond_horizon` |
-| `400` | `dead`, reason `rejected_by_vendor` | the vendor did not act on it |
+| `400` | `dead`, reason `rejected_by_vendor` | Yuzu reads it as "ServiceNow did not act on it", which is not confirmed (see [Known limits](#known-limits)) |
 | `403`, `404` | `needs_resolution`, reason `ambiguous_send` | waits for an operator: Yuzu cannot tell whether the record was created (whether a gateway or an access rule can answer this after the record exists is unconfirmed) |
 | other `2xx` or `3xx`, or a `201` with no number or an unreadable body | `delivered`, reason `delivered_reference_unknown` | the effect is assumed and flagged; no reference is stored |
-| `405`, `406`, `410`, `411`, `412`, `413`, `414`, `415`, `422`, `428`, `431` | `dead`, reason `rejected_by_vendor` | the engine's table for statuses that mean the vendor did not act |
+| `405`, `406`, `410`, `411`, `412`, `413`, `414`, `415`, `422`, `428`, `431` | `dead`, reason `rejected_by_vendor` | the engine's table for statuses that it reads as "the vendor did not act"; that is not confirmed for ServiceNow (see [Known limits](#known-limits)) |
 | any `1xx`, any other `4xx` (such as `408` or `409`), any `5xx`, a timeout or reset after the request was written and before a `2xx` status line was read | `needs_resolution`, reason `ambiguous_send` | waits for an operator; a timeout or reset after a `2xx` status line, with the whole request body written, ends `delivered`, reason `delivered_reference_unknown` |
 | not sent (connection refused, name not resolved) | `retry_wait`, reason `not_sent` | sent again after a backoff |
 
@@ -263,7 +263,7 @@ to ServiceNow, because a class D definition carries none.
 
 - Every ambiguous send waits for an operator, and a "send again" may create a duplicate. Mitigation:
   the runbook walk-through and the explicit duplicate confirmation.
-- There is no lookup or probe: this pack declares no check request, and the sender does not send one. The operator searches ServiceNow by hand.
+- There is no lookup or probe: this pack declares no check request, so the sender has none to send. The operator searches ServiceNow by hand.
 - Basic authentication with a static service-account password. The credential is sealed in the
   connection store and exists in a request header only while a send runs. To change the password,
   stage the new one and promote it; an account that accepts one password at a time needs the paused
@@ -313,7 +313,8 @@ to ServiceNow, because a class D definition carries none.
   life, at most 72 hours, or when it arrives after the request expired); `400` ends the request
   `dead`. A `403` or `404` is read as ambiguous and waits for an operator. Whether ServiceNow, or a
   gateway in front of it, can send any of these after the record was created is not confirmed
-  against a live instance.
+  against a live instance, so search ServiceNow by `correlation_id` before you replay, or submit again,
+  a request that such an answer ended.
 - Restoring a backup or promoting a lagging standby can bring back a request that was already sent
   (see [the sender's operator notes](outbound-sender.md#for-the-operator)); check ServiceNow before
   sending such a request again.

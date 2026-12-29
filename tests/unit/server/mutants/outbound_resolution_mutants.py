@@ -76,8 +76,8 @@ DELIVERED_TAIL = (
     "RETURNING state, generation\",\n        {std::string{id}, std::to_string(attempt_no), "
     "std::string{reason::kOperatorDelivered}")
 SEND_AGAIN_TAIL = (
-    "AND NOT audit_owed AND \"\n        \"state = 'needs_resolution' AND attempt_no = $2::integer "
-    "RETURNING state, generation\",\n        {std::string{id}, std::to_string(attempt_no), "
+    "AND NOT audit_owed AND \"\n        \"state = 'needs_resolution' AND attempt_no = $2::integer AND "
+    "probe_deadline IS NULL AND \"\n        \"NOT duplicate_found RETURNING state, generation\",\n        {std::string{id}, std::to_string(attempt_no), "
     "std::string{reason::kOperatorResend}")
 ABANDON_TAIL = (
     "AND NOT audit_owed AND state = 'needs_resolution' AND attempt_no = $2::integer \"")
@@ -164,8 +164,8 @@ MUTANTS = [
          "\"updated_at = now() WHERE id = $1::uuid AND \"\n        \"((state IN")]),
     # 29: after the owed row is stored the change is not made again
     ("29-change-not-made-again-after-the-owed-row", SERVICE, [
-        ("        if (step == Step::Refuse)\n            return deny(now->state, now->attempt_no);",
-         "        if (step != Step::Retry)\n            return deny(now->state, now->attempt_no);")]),
+        ("        if (step == Step::Refuse)\n            return deny(\n                now->state, now->attempt_no,",
+         "        if (step != Step::Retry)\n            return deny(\n                now->state, now->attempt_no,")]),
     # 30 to 32: a resolve statement takes a request that still owes the sender's outcome row
     ("30-delivered-takes-a-request-that-owes-its-row", STORE, [
         (DELIVERED_TAIL, DELIVERED_TAIL.replace("AND NOT audit_owed AND ", "AND ", 1))]),

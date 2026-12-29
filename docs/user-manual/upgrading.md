@@ -224,7 +224,7 @@ and `get_outbound_request`. See [outbound requests](outbound-requests.md). What 
   the pending submit-audit repair). The migration is additive.
 - **The sender's submitter check changes.** It no longer asks for the Administrator role: a queued
   request is sent only while its submitter still holds `OutboundRequest:Execute` (with RBAC
-  enforcement off, while the account's role is still admin, the role submit admission reads) and,
+  enforcement off, while the account's stored role, not an `Administrator` grant, is still admin) and,
   for a local user, an active account. With enforcement on, removing the account's grant or
   deactivating it stops its queued requests, and changing the role alone does not; with
   enforcement off, demoting or deactivating it does. A request whose submitter is a federated
@@ -275,8 +275,9 @@ This build is supported in a fresh deployment only, where every writer runs it (
 - **Nothing is sent unless an operator calls them.** The routes and tools act only when called, and they use
   the existing `OutboundRequest:Write` grant: no new securable, role or setting.
 - **A replay needs MFA step-up on a browser session** and a supervised MCP token needs an approval ticket
-  (for the preview as well). It needs no duplicate-risk confirmation, because a `dead` request had no effect
-  in its current generation; it sends with a new idempotency key. Its `effect_unknown` check covers only
+  (for the preview as well). It needs no duplicate-risk confirmation, because Yuzu treats a `dead` request as
+  having had no effect in its current generation (when the vendor's answer ended the request, search the
+  vendor for the record before you replay); it sends with a new idempotency key. Its `effect_unknown` check covers only
   the attempt of the request's latest claim: if an operator sent the request again earlier, read the
   earlier attempts in the audit rows and search the vendor before you replay.
 - **A replay on a paused connection waits at most its 24 hour lifetime**, then the request ends
@@ -500,7 +501,9 @@ A request can now be submitted with an optional `ordering_key` (REST and MCP `su
 Requests that share a key, on the same connection and from the same submitter, are sent in the order they
 were queued: Yuzu does not start sending a keyed request until every earlier request of its key has ended
 (`delivered`, `cancelled`, `expired` or `abandoned`). A request that ended `dead` and one in
-`needs_resolution` hold the key until an operator acts. A request submitted without an ordering key behaves as before.
+`needs_resolution` hold the key until an operator acts, or until the sender's check of a class C request finds
+the record and marks it `delivered`. A request submitted without an ordering key is not ordered against any
+other.
 There is nothing to configure and no switch. See [outbound requests](../outbound-requests.md#ordering-key)
 and the [operator runbook](../outbound-runbook.md#a-key-is-blocked). What this build does:
 
@@ -515,8 +518,8 @@ and the [operator runbook](../outbound-runbook.md#a-key-is-blocked). What this b
   rules (`request_prune_idx`, `request_payload_drop_idx` and the per-submitter queue index). The indexes are
   plain (not concurrent) builds, so writes to `request` wait until the migration commits; this release
   supports fresh databases only (see "Deployment contract (hard cutover)" in the Forensics section of this
-  page), where the table is small. A request submitted without a key has no key and no sequence number and
-  behaves as before. The server checks at start that the two columns, the sequence (and that it hands out one number at a time,
+  page), where the table is small. A request submitted without a key has no key and no sequence
+  number. The server checks at start that the two columns, the sequence (and that it hands out one number at a time,
   with a cache of 1), the check that either both or neither are set, and the indexes exist and refuses to
   start without them. The sequence is owned by the column `request.ordering_seq`. After that check the server
   also makes sure that the sequence's next number is greater than the highest stored `ordering_seq`, and moves
@@ -591,6 +594,44 @@ attempted and gets no `attempt` row. There is nothing to configure and no manual
   throttle answer (429) does not count as a failure. The breaker starts closed on every restart and
   every change of leader, so up to five more sends can go to a vendor that was already failing.
 - **Schema, flags and configuration:** none.
+
+## Behaviour change: the outbound sender checks an unclear class C send
+
+When the send of a class C mutation (a pack that declares guarantee class `probe_reconcile`) is unclear, the
+request waits in `needs_resolution` with an open check. After the pack's settle delay the sender sends the
+pack's check request, a `GET` that looks for the record, and one row found marks the request `delivered`.
+The sender never sends the mutation again. No shipped pack declares the class (the ServiceNow pack is class
+D), so with only that pack no check opens, none of the `409` reasons, `check` values or gauge changes
+below occurs. There is nothing to configure and no switch. See [outbound
+sender](../outbound-sender.md#the-automatic-check-of-a-class-c-request) and the [operator
+runbook](../outbound-runbook.md#a-request-waits-for-its-check). What this build does:
+
+- **Schema:** the `outbound_request_store` schema is created at version 6 at the first start (migration 6,
+  in one transaction, after migration 5). It adds six columns to `request` (`probe_deadline`,
+  `probe_next_at`, `probe_checks`, `probe_delay_s`, `duplicate_found` and `claim_is_probe`), four named
+  checks (`request_probe_times_together`, `request_probe_open_state`, `request_probe_claim_state` and
+  `request_probe_delay_state`) and one partial index (`request_probe_idx`). The migration holds a lock on
+  `request` and the index is a plain build, so reads and writes to `request` wait until the migration
+  commits; this release supports fresh databases only (see "Deployment contract (hard cutover)" in the
+  Forensics section of this page), where the table is small. A request with no check has empty check times
+  and delay, 0 checks and both flags false. The server checks at start that the columns, the four checks
+  (validated) and the index exist and refuses to start without them.
+- **Deployment:** migration 6 has no down-migration. This describes the build in a fresh deployment (see
+  "Deployment contract (hard cutover)" in the Forensics section of this page): every writer runs this build.
+- **Metrics and alerts:** this build exports `yuzu_server_outbound_probes_total{finding}`, the gauge
+  `yuzu_server_outbound_probes_open` and `check` on `yuzu_server_outbound_reclaimed_total{kind}`.
+  `yuzu_server_outbound_needs_resolution`, its oldest-age gauge and the three `YuzuOutboundNeedsResolution*`
+  alerts leave out a request whose check is open and before its deadline. The due-age gauge behind
+  `YuzuOutboundSenderStalled` also counts a check that is due. See [metrics](metrics.md).
+- **API:** `send_again` and its preview are refused `409` `check_open` while a check is open and `409`
+  `duplicate_found` after a check found more than one row, on REST and MCP; a `replay` of a `dead` request and
+  its preview are refused `409` `duplicate_found` for the same finding. The single get carries a
+  `check` object while a check is open or after it found more than one row. A request's `outcome_reason` can
+  be `probe_found`, `probe_found_reference_unknown`, `probe_found_none`, `probe_found_many`, `probe_retry`,
+  `probe_timed_out`, `probe_lost`, `probe_credential_problem` or `probe_` and the name of a refusal. No route
+  or tool is added, and a field a client does not read is ignored.
+- **Panel and audit:** the Outbound connections panel shows "N held" and "N checking" apart. The audit rows
+  of a check carry ` probe=true`, and an outcome row ` finding=<none|one|many>`.
 
 ## Additive: the Integrations page shows outbound connections, and a health read answers the same figures
 
