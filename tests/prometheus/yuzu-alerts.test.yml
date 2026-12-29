@@ -9241,6 +9241,339 @@ tests:
           - labels: 'ALERTS{alertname="YuzuGuardianBaselineUnpersisted", alertstate="firing", job="yuzu", severity="warning"}'
             value: 1
 
+  # ── YuzuGuardianFixWritesStalled (#10620, Ruling 139) ──────────────────────
+  #
+  # yuzu_fleet_guardian_fix_writes_stalled is the fleet SUM of Spark fix writes not finished past
+  # the 10 s write deadline: an unlabelled server-owned gauge, recomputed every sweep and exported
+  # PER core replica, so these cases feed it directly. The rule is
+  # `sum by (job) (max_over_time(<gauge>[5m])) > 0` with NO `for:`, severity=warning. The series is
+  # ABSENT when healthy or dormant, so the silent cases here always have a firing partner (FW4 has
+  # its own appear step).
+  #
+  # Mutation-checked: each case run alone against each mutant of the rule's own text, in the same
+  # digest-pinned promtool 3.13.1 image, against a scratch rules file holding only this rule. RED
+  # cases listed:
+  #   `> 0` changed to `>= 0`           -> FW3, FW5, FW9, FW12
+  #   `> 0` changed to `== 1`           -> FW2, FW7, FW8, FW11
+  #   `for: 1m` added                   -> FW1, FW5, FW12
+  #   `for: 5m` added                   -> FW1, FW4, FW5, FW6, FW11, FW12
+  #   max_over_time window dropped      -> FW5, FW6, FW9, FW11, FW12
+  #   window [1m]                       -> FW5, FW6, FW9, FW11, FW12
+  #   window [4m]                       -> FW5, FW11, FW12
+  #   window [6m]                       -> FW5, FW9, FW12
+  #   `[5m]` replaced by `[5m:1m]`      -> FW12 (only: every other case samples on the 1m grid)
+  #   max_over_time -> avg_over_time    -> FW11 (only)
+  #   `sum by (job)` -> `max by (job)` or `avg by (job)` -> FW11 (only: they render 3 or 2.5, not 5)
+  #   `{{ $value }}` in the summary replaced by a literal -> FW11 (only)
+  #   peak of the sum instead of the sum of the peaks, `max_over_time(sum by (job) (G)[5m:1m])` -> FW11, FW12
+  #   `sum by (job)` dropped            -> FW1, FW2, FW4-FW12 (the alert then carries an `instance`
+  #                                        label; FW7 and FW8 are the cases written for it)
+  #   gauge name mistyped               -> every case with a firing step (FW1, FW2, FW4-FW12)
+  #   severity changed                  -> FW1, FW2, FW4-FW12
+  #   alertname mistyped                -> FW1, FW2, FW4-FW12
+  # Must-fail-before (#2553): the same cases against a rules file without this rule are RED for
+  # FW1, FW2, FW4-FW12; FW3 expects silence and passes vacuously there, as does every silent step.
+  # FW3 is the only case that expects silence from a rule able to fire, so `>= 0` is the one mutant
+  # it alone catches (FW5 and FW9 also catch it by their tails).
+  #
+  # The dormant rule can only be shown to fire here: a live-rig firing check is a row of the flip
+  # evidence checklist (prefer_spark is off in every released agent).
+
+  # CASE FW1 -- a sustained stall fires at the first evaluation that sees it: there is no `for:` (Ruling 139: the
+  # first nonzero is the trigger). RED if any `for:` is added.
+  - interval: 1m
+    name: fix writes stalled - a sustained stall fires at once, with no hold
+    input_series:
+      - series: 'yuzu_fleet_guardian_fix_writes_stalled{job="yuzu",instance="s1"}'
+        values: "1x60"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuGuardianFixWritesStalled", alertstate="firing"}'
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuGuardianFixWritesStalled", alertstate="firing", job="yuzu", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuGuardianFixWritesStalled", alertstate="firing"}'
+        eval_time: 1m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuGuardianFixWritesStalled", alertstate="firing", job="yuzu", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuGuardianFixWritesStalled", alertstate="firing"}'
+        eval_time: 30m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuGuardianFixWritesStalled", alertstate="firing", job="yuzu", severity="warning"}'
+            value: 1
+
+  # CASE FW2 -- the gauge is a SUM of writes, so one agent can add more than 1: a value of 3 fires. RED if `> 0`
+  # becomes `== 1`.
+  - interval: 1m
+    name: fix writes stalled - a count above 1 fires
+    input_series:
+      - series: 'yuzu_fleet_guardian_fix_writes_stalled{job="yuzu",instance="s1"}'
+        values: "3x60"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuGuardianFixWritesStalled", alertstate="firing"}'
+        eval_time: 5m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuGuardianFixWritesStalled", alertstate="firing", job="yuzu", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuGuardianFixWritesStalled", alertstate="firing"}'
+        eval_time: 30m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuGuardianFixWritesStalled", alertstate="firing", job="yuzu", severity="warning"}'
+            value: 1
+
+  # CASE FW3 -- an explicit 0 is quiet (a non-conforming agent can publish one). RED if `> 0` becomes `>= 0`.
+  - interval: 1m
+    name: fix writes stalled - an explicit zero stays quiet
+    input_series:
+      - series: 'yuzu_fleet_guardian_fix_writes_stalled{job="yuzu",instance="s1"}'
+        values: "0x60"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuGuardianFixWritesStalled", alertstate="firing"}'
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuGuardianFixWritesStalled", alertstate="firing"}'
+        eval_time: 10m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuGuardianFixWritesStalled", alertstate="firing"}'
+        eval_time: 30m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuGuardianFixWritesStalled", alertstate="firing"}'
+        eval_time: 59m
+        exp_samples: []
+
+  # CASE FW4 -- the series is ABSENT for 30 minutes (the healthy and the dormant state: no alert, and no
+  # absent() rule exists), then appears and fires. The firing step is what stops this case passing
+  # against a rule with a mistyped gauge name.
+  - interval: 1m
+    name: fix writes stalled - an absent series is quiet and a later appearance fires
+    input_series:
+      - series: 'yuzu_fleet_guardian_fix_writes_stalled{job="yuzu",instance="s1"}'
+        values: "_x30 1x30"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuGuardianFixWritesStalled", alertstate="firing"}'
+        eval_time: 10m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuGuardianFixWritesStalled", alertstate="firing"}'
+        eval_time: 29m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuGuardianFixWritesStalled", alertstate="firing"}'
+        eval_time: 31m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuGuardianFixWritesStalled", alertstate="firing", job="yuzu", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuGuardianFixWritesStalled", alertstate="firing"}'
+        eval_time: 45m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuGuardianFixWritesStalled", alertstate="firing", job="yuzu", severity="warning"}'
+            value: 1
+
+  # CASE FW5 -- ONE nonzero sample fires, stays up through the 5m window, and is gone when the left-open window
+  # passes it (last 1 at minute 0: firing at 4m, gone at 5m). Pins the window width and the missing
+  # hold. RED if a `for:` is added, or the window is not [5m].
+  - interval: 1m
+    name: fix writes stalled - a one sample blip fires, then clears when the window passes it
+    input_series:
+      - series: 'yuzu_fleet_guardian_fix_writes_stalled{job="yuzu",instance="s1"}'
+        values: "1 0x59"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuGuardianFixWritesStalled", alertstate="firing"}'
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuGuardianFixWritesStalled", alertstate="firing", job="yuzu", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuGuardianFixWritesStalled", alertstate="firing"}'
+        eval_time: 4m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuGuardianFixWritesStalled", alertstate="firing", job="yuzu", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuGuardianFixWritesStalled", alertstate="firing"}'
+        eval_time: 5m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuGuardianFixWritesStalled", alertstate="firing"}'
+        eval_time: 30m
+        exp_samples: []
+
+  # CASE FW6 -- the series goes ABSENT for two scrapes at a time inside a persistent stall (a heartbeat missed
+  # past the 90 s staleness prune): the alert stays continuously firing. `stale`, not `_`: a `_` gap
+  # shorter than the lookback leaves the bare gauge readable and would not discriminate. RED if the
+  # max_over_time window is removed or shortened to 1m.
+  - interval: 1m
+    name: fix writes stalled - repeated two scrape gaps do not clear the alert
+    input_series:
+      - series: 'yuzu_fleet_guardian_fix_writes_stalled{job="yuzu",instance="s1"}'
+        values: "1 1 1 stale stale 1 1 1 stale stale 1 1 1 stale stale 1 1 1 stale stale 1 1 1 stale stale 1 1 1 stale stale 1 1 1 stale stale 1 1 1 stale stale 1 1 1 stale stale 1 1 1 stale stale 1 1 1 stale stale 1 1 1 stale stale"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuGuardianFixWritesStalled", alertstate="firing"}'
+        eval_time: 2m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuGuardianFixWritesStalled", alertstate="firing", job="yuzu", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuGuardianFixWritesStalled", alertstate="firing"}'
+        eval_time: 4m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuGuardianFixWritesStalled", alertstate="firing", job="yuzu", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuGuardianFixWritesStalled", alertstate="firing"}'
+        eval_time: 8m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuGuardianFixWritesStalled", alertstate="firing", job="yuzu", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuGuardianFixWritesStalled", alertstate="firing"}'
+        eval_time: 30m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuGuardianFixWritesStalled", alertstate="firing", job="yuzu", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuGuardianFixWritesStalled", alertstate="firing"}'
+        eval_time: 55m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuGuardianFixWritesStalled", alertstate="firing", job="yuzu", severity="warning"}'
+            value: 1
+
+  # CASE FW7 -- two core replicas export the same stall: ONE alert, with no `instance` label. RED if
+  # `sum by (job)` is dropped.
+  - interval: 1m
+    name: fix writes stalled - two replicas give one alert without an instance label
+    input_series:
+      - series: 'yuzu_fleet_guardian_fix_writes_stalled{job="yuzu",instance="s1"}'
+        values: "1x60"
+      - series: 'yuzu_fleet_guardian_fix_writes_stalled{job="yuzu",instance="s2"}'
+        values: "1x60"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuGuardianFixWritesStalled", alertstate="firing"}'
+        eval_time: 10m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuGuardianFixWritesStalled", alertstate="firing", job="yuzu", severity="warning"}'
+            value: 1
+
+  # CASE FW8 -- the stall moves from replica s1 to s2 (a failover, overlapping two minutes): one alert, never
+  # clearing. RED if `sum by (job)` is dropped (the replicas then alert separately) or `> 0` becomes `== 1`
+  # (the overlap sums to 2). The two series overlap, so no window width is tested here.
+  - interval: 1m
+    name: fix writes stalled - moving between replicas does not clear the alert
+    input_series:
+      - series: 'yuzu_fleet_guardian_fix_writes_stalled{job="yuzu",instance="s1"}'
+        values: "1x20 stale"
+      - series: 'yuzu_fleet_guardian_fix_writes_stalled{job="yuzu",instance="s2"}'
+        values: "_x18 1x42"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuGuardianFixWritesStalled", alertstate="firing"}'
+        eval_time: 10m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuGuardianFixWritesStalled", alertstate="firing", job="yuzu", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuGuardianFixWritesStalled", alertstate="firing"}'
+        eval_time: 19m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuGuardianFixWritesStalled", alertstate="firing", job="yuzu", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuGuardianFixWritesStalled", alertstate="firing"}'
+        eval_time: 21m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuGuardianFixWritesStalled", alertstate="firing", job="yuzu", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuGuardianFixWritesStalled", alertstate="firing"}'
+        eval_time: 30m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuGuardianFixWritesStalled", alertstate="firing", job="yuzu", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuGuardianFixWritesStalled", alertstate="firing"}'
+        eval_time: 40m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuGuardianFixWritesStalled", alertstate="firing", job="yuzu", severity="warning"}'
+            value: 1
+
+  # CASE FW9 -- CHARACTERISATION of a documented limit, NOT a requirement. A stream of brief stalls on
+  # different agents (one series stands for them here), one sample every 4 minutes, keep the 5m window non-empty, so the alert stays
+  # firing between them (the same limit as the baseline rule's CH-1). It pins today's behaviour so a
+  # change is deliberate.
+  - interval: 1m
+    name: fix writes stalled - a one sample blip every 4 minutes stays firing (documented limit of > 0)
+    input_series:
+      - series: 'yuzu_fleet_guardian_fix_writes_stalled{job="yuzu",instance="s1"}'
+        values: "1 0 0 0 1 0 0 0 1 0 0 0 1 0 0 0 1 0 0 0 1 0 0 0 1 0 0 0 1 0 0 0 1 0 0 0 1 0 0 0"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuGuardianFixWritesStalled", alertstate="firing"}'
+        eval_time: 15m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuGuardianFixWritesStalled", alertstate="firing", job="yuzu", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuGuardianFixWritesStalled", alertstate="firing"}'
+        eval_time: 20m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuGuardianFixWritesStalled", alertstate="firing", job="yuzu", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuGuardianFixWritesStalled", alertstate="firing"}'
+        eval_time: 36m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuGuardianFixWritesStalled", alertstate="firing", job="yuzu", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuGuardianFixWritesStalled", alertstate="firing"}'
+        eval_time: 41m
+        exp_samples: []
+
+  # CASE FW10 -- the alert's text and runbook link. RED if the "writes, not rules or agents" sentence, the
+  # absent-is-not-clean caveat or the runbook anchor is lost.
+  - interval: 1m
+    name: fix writes stalled - the text says what the figure counts and links the runbook
+    input_series:
+      - series: 'yuzu_fleet_guardian_fix_writes_stalled{job="yuzu",instance="s1"}'
+        values: "1x10"
+    alert_rule_test:
+      - alertname: YuzuGuardianFixWritesStalled
+        eval_time: 5m
+        exp_alerts:
+          - exp_labels: {job: yuzu, severity: warning}
+            exp_annotations:
+              summary: "About 1 Spark fix write(s) have not finished within their 10 s deadline"
+              description: "Across the fleet, about 1 Spark fix write(s) (a registry write or a service control call) were reported not finished past the 10 second write deadline in the last 5 minutes. The figure is the sum, over core replicas, of each replica's own highest count in that window, so peaks that did not coincide add up and a failover can count one agent twice for a few minutes. It counts WRITES, not rules or agents: one agent can add more than 1. The count can include a write that was queued behind a hung call and never started. It names no agent and carries no os label (Windows is the only platform with a fix path). Firing is the owner's revisit trigger from Ruling 107 (the first nonzero on any agent reopens the stalled-write items): record it on issue #10620 or in the incident record and re-decide those items rather than clearing it quietly. Find the agent and rule from the guard.unhealthy events (\"fix write has not finished\"), but treat them as candidates only: the agent can skip the event, so match one to the time this alert fired and confirm a current cause on that host (runbook step 2) before restarting it (step 3). The figure is agent-self-reported, hence a warning. If no event and no cause on a host explains it, record it as unverified: a nonzero yuzu_fleet_guardian_health_tag_rejected supports a forged or buggy agent, but zero does not rule one out. The alert stays up until about 5 minutes after the last nonzero sample, and it cannot see a read that hangs before any write, an evaluation pass stuck after its write returned, or a stall shorter than one heartbeat (30 s by default). It can also clear while the cause remains. An agent that stalls and then restarts, or that stalls and goes silent for 90 seconds, drops its series: read YuzuAgentDisconnected alongside, which may not cover a short silence. A server sweep that throws, or wedges between clearing and publishing its gauges, does the same: watch yuzu_fleet_health_sweep_last_success_timestamp_seconds and yuzu_server_health_sweep_failures_total. A genuine series exists only on an agent running prefer_spark (no released agent does; a forged or erroneous report can still raise this alert today), and an absent series is the healthy state, so a quiet alert does not show that fix writes are being measured: read sum by (job) (yuzu_fleet_agents_guardian_fix_reporting{os=\"windows\"} - yuzu_fleet_agents_guardian_fix_disabled{os=\"windows\"}), which counts Spark-path agents that can have a fix coordinator (subtract before summing: a replica caught in the middle of a sweep then drops out instead of skewing the figure, and a missing pair reads as no data). The 5 minute window and the absence of a hold are not tuned against fleet data; revisit them at the Spark flip."
+              runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/guaranteed-state.md#a-fix-write-that-does-not-finish"
+
+  # CASE FW11 -- the figure in the text is the SUM across replicas of each replica's MAXIMUM over the
+  # window, and the peaks need not coincide: s1 peaks at 3 (minute 1) and s2 at 2 (minute 5), never
+  # together (at most 3 at once), so the text reads "About 5". RED if the aggregation becomes max,
+  # avg or min (they render 3, 2.5 or less), if max_over_time becomes avg_over_time (neither series
+  # averages above 1), if the window shrinks to [1m] (only s2's peak is left: 2), if the rule takes
+  # the peak of the sum instead of the sum of the peaks (3), or if the template is replaced by a literal.
+  - interval: 1m
+    name: fix writes stalled - the text renders the summed peak figure
+    input_series:
+      - series: 'yuzu_fleet_guardian_fix_writes_stalled{job="yuzu",instance="s1"}'
+        values: "0 3 0 0 0 0 0 0 0 0"
+      - series: 'yuzu_fleet_guardian_fix_writes_stalled{job="yuzu",instance="s2"}'
+        values: "0 0 0 0 0 2 0 0 0 0"
+    alert_rule_test:
+      - alertname: YuzuGuardianFixWritesStalled
+        eval_time: 5m
+        exp_alerts:
+          - exp_labels: {job: yuzu, severity: warning}
+            exp_annotations:
+              summary: "About 5 Spark fix write(s) have not finished within their 10 s deadline"
+              description: "Across the fleet, about 5 Spark fix write(s) (a registry write or a service control call) were reported not finished past the 10 second write deadline in the last 5 minutes. The figure is the sum, over core replicas, of each replica's own highest count in that window, so peaks that did not coincide add up and a failover can count one agent twice for a few minutes. It counts WRITES, not rules or agents: one agent can add more than 1. The count can include a write that was queued behind a hung call and never started. It names no agent and carries no os label (Windows is the only platform with a fix path). Firing is the owner's revisit trigger from Ruling 107 (the first nonzero on any agent reopens the stalled-write items): record it on issue #10620 or in the incident record and re-decide those items rather than clearing it quietly. Find the agent and rule from the guard.unhealthy events (\"fix write has not finished\"), but treat them as candidates only: the agent can skip the event, so match one to the time this alert fired and confirm a current cause on that host (runbook step 2) before restarting it (step 3). The figure is agent-self-reported, hence a warning. If no event and no cause on a host explains it, record it as unverified: a nonzero yuzu_fleet_guardian_health_tag_rejected supports a forged or buggy agent, but zero does not rule one out. The alert stays up until about 5 minutes after the last nonzero sample, and it cannot see a read that hangs before any write, an evaluation pass stuck after its write returned, or a stall shorter than one heartbeat (30 s by default). It can also clear while the cause remains. An agent that stalls and then restarts, or that stalls and goes silent for 90 seconds, drops its series: read YuzuAgentDisconnected alongside, which may not cover a short silence. A server sweep that throws, or wedges between clearing and publishing its gauges, does the same: watch yuzu_fleet_health_sweep_last_success_timestamp_seconds and yuzu_server_health_sweep_failures_total. A genuine series exists only on an agent running prefer_spark (no released agent does; a forged or erroneous report can still raise this alert today), and an absent series is the healthy state, so a quiet alert does not show that fix writes are being measured: read sum by (job) (yuzu_fleet_agents_guardian_fix_reporting{os=\"windows\"} - yuzu_fleet_agents_guardian_fix_disabled{os=\"windows\"}), which counts Spark-path agents that can have a fix coordinator (subtract before summing: a replica caught in the middle of a sweep then drops out instead of skewing the figure, and a missing pair reads as no data). The 5 minute window and the absence of a hold are not tuned against fleet data; revisit them at the Spark flip."
+              runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/guaranteed-state.md#a-fix-write-that-does-not-finish"
+
+  # CASE FW12 -- a blip BETWEEN one-minute rule evaluations: a single 15 s sample of 1 at 1m45s (a stall
+  # shorter than a heartbeat can be seen this way when its sample lands off the evaluation grid). The
+  # rule evaluates the series at its own samples, so it fires at the 2m evaluation, still fires at 6m
+  # (the [5m] window still holds the 1m45s sample) and is gone at 7m. RED if the `[5m]` window is
+  # replaced by the subquery `[5m:1m]`, which samples only on the evaluation grid and never sees it.
+  - interval: 15s
+    name: fix writes stalled - a blip between evaluations is seen, then clears
+    input_series:
+      - series: 'yuzu_fleet_guardian_fix_writes_stalled{job="yuzu",instance="s1"}'
+        values: "0x6 1 0x200"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuGuardianFixWritesStalled", alertstate="firing"}'
+        eval_time: 2m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuGuardianFixWritesStalled", alertstate="firing", job="yuzu", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuGuardianFixWritesStalled", alertstate="firing"}'
+        eval_time: 6m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuGuardianFixWritesStalled", alertstate="firing", job="yuzu", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuGuardianFixWritesStalled", alertstate="firing"}'
+        eval_time: 7m
+        exp_samples: []
+
   # ── YuzuSparkFileMechanismInert / YuzuSparkRegistryMechanismInert (#2084) ──────
   #
   # yuzu_fleet_spark_reporting{os} and yuzu_fleet_spark_mechanisms{os,mechanism} are server-owned

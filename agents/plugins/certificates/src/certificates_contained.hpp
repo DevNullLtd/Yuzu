@@ -1,6 +1,6 @@
 #pragma once
 
-// certificates_contained.hpp -- the containment of the paged actions (`discover`, `scan`, `walk` and `protocols`) at
+// certificates_contained.hpp -- the containment of the paged actions (`discover`, `scan`, `walk`, `protocols` and `delete`) at
 // the plugin ABI seam: nothing leaves `execute` through the C boundary. An action parses its request before its
 // slice's own catch, and its slice writes coverage, cursor and trailer rows outside the source loop's catch, so
 // an allocation failure or a throwing output callback could otherwise cross. The recovery is itself no-throw, each step on its own: the
@@ -10,7 +10,7 @@
 // trailer cannot be written the call ends with exit code 1 and no row, which reads as a failure, never as an
 // empty sweep. Exit code 1 here (as for `invalid`) means the call did not produce an answer.
 //
-// All four actions run under this one route (`run_action_contained`, called by the plugin's `run_action`). The writer,
+// All five actions run under this one route (`run_action_contained`, called by the plugin's `run_action`). The writer,
 // the counter and the status setter are parameters, so a test can throw through it with a throwing writer and capture
 // its log line.
 

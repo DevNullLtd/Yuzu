@@ -133,8 +133,11 @@ struct SubmitRefusal {
     case RequestError::ConnectionPaused:
         return fault(409, "resume the connection, then submit again");
     case RequestError::DefinitionNotAllowed:
-        return fault(409, "add the definition to the connection's allowed definitions, then "
-                          "submit again");
+        // Also the answer for a check request (a read with `matches`), which no connection setting
+        // makes submittable.
+        return fault(409, "a check request (a read with `matches`) cannot be submitted; "
+                          "otherwise add the definition to the connection's allowed "
+                          "definitions, then submit again");
     case RequestError::KeyConflict:
         return fault(409, "use a new caller key for a different request");
     case RequestError::NotFound:

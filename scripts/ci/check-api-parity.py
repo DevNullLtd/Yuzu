@@ -571,7 +571,10 @@ VERBS = ("Get", "Post", "Put", "Delete", "Patch", "Options")
 # post.fragments-guardian-baseline-param are twinned (POST /api/v1/guaranteed-state/baselines and
 # PUT .../baselines/{baseline_id}; create_guardian_baseline, update_guardian_baseline). They were the generic
 # placeholder, so BASELINE_GENERIC_PLANNED moves by the same two.
-BASELINE_UNTWINNED = 190
+# 190 -> 193 (outbound connection credential rotation, ADR-1005 credential rotation entry): POST
+# .../{param}/credential/stage, /promote and /discard are three more v1-keyed
+# `exception:#9381 revisit:2027-03-31` rows. MCP never stages, promotes or discards a credential.
+BASELINE_UNTWINNED = 193
 
 # The generic "planned:#2146" placeholder means "tracked by nobody in particular". It may only
 # SHRINK (a row flipped to a specific issue, a twin, or an exception); a new row names a specific
@@ -609,12 +612,15 @@ REVISIT_WARN_DAYS = 14
 # recorded ruling, named in ADR-1005. The grandfather set below has no pins: a swap there stays
 # review-enforced.
 STRICT_EXCEPTION_PINS = {
-    # Outbound connection writes: MCP has the reads only (ADR-1005 2026-12-16 entry).
+    # Outbound connection writes and credential rotation: MCP has the reads only (ADR-1005).
     "post.api-v1-outbound-connections": (9381, "2027-03-31"),
     "put.api-v1-outbound-connections-param": (9381, "2027-03-31"),
     "delete.api-v1-outbound-connections-param": (9381, "2027-03-31"),
     "post.api-v1-outbound-connections-param-pause": (9381, "2027-03-31"),
     "post.api-v1-outbound-connections-param-resume": (9381, "2027-03-31"),
+    "post.api-v1-outbound-connections-param-credential-stage": (9381, "2027-03-31"),
+    "post.api-v1-outbound-connections-param-credential-promote": (9381, "2027-03-31"),
+    "post.api-v1-outbound-connections-param-credential-discard": (9381, "2027-03-31"),
     # #5955: temporary owner-accepted UI-only fragments (Dashboard, webhooks, General, Access).
     "get.fragments-access-principals-detail": (5955, "2026-11-30"),
     "get.fragments-access-principals-list": (5955, "2026-11-30"),

@@ -112,7 +112,7 @@ earlier attempts may be missing. It is advisory and is not a delivery state.
 | `413` | the body is over 1 MiB | |
 | `403` | the caller lacks `OutboundRequest:Execute`, is a federated principal (`federated_principal`), or is a lower-tier token | |
 | `404` | no such request (get); a request that was deleted by retention also answers `404` | |
-| `409` | the caller key was used with a different payload (an ordering key that differs counts as a different payload), the connection is paused, or the definition is not on the connection's list | change the key, or fix the connection |
+| `409` | the caller key was used with a different payload (an ordering key that differs counts as a different payload), the connection is paused, the definition is not on the connection's list, or it is a check request, which no connection setting makes submittable | change the key, or fix the connection; a check request cannot be submitted |
 | `429` | the queue is full | `Retry-After: 30` and `retry_after_ms: 30000`, a fixed value |
 | `503` | the audit store or the request store is unavailable, or the store is busy | `Retry-After: 5`, `retry_after_ms: 5000`, a fixed value |
 | `503` `outcome_unknown` | the commit was lost: the request may or may not be queued; the audit row is `failure` although the request may exist | no hint: repeat with the same caller key only |
@@ -136,12 +136,17 @@ The enqueue service refuses a submit, and stores nothing, when:
 1. the request store or the connection store is not open;
 2. the submitter is empty or over 256 bytes, the caller key or the ordering key is not 1 to 128
    characters of letters, digits and `. _ : -`, or the lifetime is not between one second and 7 days (default 24 hours);
-3. no loaded pack has the definition;
+3. no loaded pack has the definition (`unknown_definition`), or the definition is a check request, a
+   read that declares `matches` (the probe of a `probe_reconcile` mutation, see the [pack
+   format](outbound-pack-format.md#class-c-probe_reconcile-and-its-check-request)). A check request is
+   refused as `definition_not_allowed` before the connection is read, whatever the connection allows:
+   no submitter queues a check. The sender does not send checks either, so a `probe_reconcile`
+   mutation of unclear outcome waits in `needs_resolution` for an operator, as a class D one does;
 4. the connection does not exist (a connection store failure is an error, never "no such
    connection"), is paused, or does not allow the definition;
 5. the variables are refused by the definition, or the rendered request would be over the size
    limit. The request is rendered once to find out, with a placeholder in place of the key that a
-   receiver-dedup definition sends; the rendered bytes are discarded;
+   receiver-dedup or probe-reconcile definition sends; the rendered bytes are discarded;
 6. the audit store cannot store the `attempted` row. No row, no queued request.
 
 Every one of these checks is advisory. A connection can be paused, changed or deleted after the
@@ -692,7 +697,9 @@ Every timestamp is written by Postgres (`now()`). No server clock value is bound
 - **Revoking a token does not recall its queued requests.** The row records the id of the token
   that submitted it, for the audit trail only; the send-time check is on the submitting user.
 - **A pack change after a request is queued ends it `dead`** (`pack_changed`). A resubmit with the
-  same caller key is then a key conflict: use a new key.
+  same caller key is then a key conflict: read the first request's state before using a new key, or the
+  vendor can get a second record. If the list does not hold it (an ended request is kept for 180 days),
+  search the vendor for the record first.
 - **Local administrators only.** A federated principal cannot submit (see How to submit).
 - **A caller key is not a complete duplicate guard** (see above).
 - **A `dead`, `expired`, `cancelled` or `abandoned` request keeps its caller key** for the 210 days of
