@@ -25,6 +25,11 @@ removed first; tests/cpp_lex_helper.py) and that the plugin calls the body:
      false-green for 11 mutations (call moved after the branch, in an else, under `if (false)`,
      `return 1;`, an early `return 0;`, under getenv, in an uncalled lambda, in `while (0)`...).
 
+  5. `do_list` declares OK/FULL only after every read that is not the whole answer has left: the
+     failed Windows enumeration and the degraded `systemctl`/`launchctl` reads return 1, and the
+     macOS row cap returns with its own typed status. The agent reads a watched service as absent
+     only from a list declared this way, and do_list itself runs in no unit suite.
+
 The self-test mutates each pin (revert, hide in a block comment / string / `#if 0`) and requires
 a failure. Lexical only.
 """
@@ -279,10 +284,35 @@ def plugin_problems(plugin_src):
     return out
 
 
+_LIST_PINS = {
+    "a clean, complete list read is declared OK/FULL":
+        r'set_result_status\(\s*YUZU_RESULT_STATUS_OK,\s*YUZU_RESULT_COMPLETENESS_FULL,\s*""\s*\);\s*return 0;',
+    "a failed Windows enumeration returns 1 before any declaration":
+        r'"services:enumeration_failed"\);\s*return 1;\s*\}',
+    "the macOS row cap is typed and returns before the clean declaration":
+        r'"services:row_cap"\);\s*return 0;\s*\}',
+}
+
+
+def list_result_problems(plugin_src):
+    live = lexh.live_text(plugin_src)
+    out = [f"do_list pin broken: {name}" for name, rx in _LIST_PINS.items() if not re.search(rx, live)]
+    if len(re.findall(r"if \(degraded\)\s*return 1;", live)) != 2:
+        out.append("do_list: a degraded systemctl or launchctl read no longer returns 1 on both legs")
+    return out
+
+
 def main():
     src = SRC.read_text(encoding="utf-8")
     plug = PLUGIN.read_text(encoding="utf-8")
-    errs = problems(src) + plugin_problems(plug) + selftest(src)
+    errs = problems(src) + plugin_problems(plug) + list_result_problems(plug) + selftest(src)
+    for anchor in ('ctx.set_result_status(YUZU_RESULT_STATUS_OK, YUZU_RESULT_COMPLETENESS_FULL, "");',
+                   '"services:enumeration_failed");\n            return 1;',
+                   '"services:row_cap");\n            return 0;',
+                   "if (degraded)\n            return 1;"):
+        mutated = plug.replace(anchor, "", 1)
+        if mutated == plug or not list_result_problems(mutated):
+            errs.append(f"selftest: deleting {anchor[:40]!r} was NOT detected (or is stale)")
     hidden = plug.replace("return yuzu::services::set_start_mode_linux(", "return 0; // set_start_mode_linux(", 1)
     if hidden == plug or not plugin_problems(hidden):
         errs.append("selftest: the plugin no longer calling the seam body was NOT detected")
