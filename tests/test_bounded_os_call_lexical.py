@@ -3,14 +3,15 @@
 
 Over agents/plugins/**/*.{cpp,hpp,mm}, with comments and string/char literals blanked:
   (a) no direct call of a Windows API that agent-core reads for plugins (BANNED, the two WTS reads
-      in their unsuffixed, A, W and Ex spellings, every WLAN service call: Wlan[A-Z]*, and GetComputerObjectName and
+      in their unsuffixed, A, W and Ex spellings, every WLAN service call: Wlan[A-Z]*, the Windows Update Agent history
+      reads QueryHistory and GetTotalHistoryCount, and GetComputerObjectName and
       DsGetSiteName in their A and W spellings); GetAdaptersAddresses stays allowed in the firewall plugin only; and
       no spelling at all of the three NTFS-only control codes the NTFS reads use and of the
       volume-extents code read_volumes uses (BANNED_CODES: a code is an
       argument, so a call pattern would not see it);
   (b) no include of the agent-core driver bounded_single_flight.hpp, and no use of a *_for_test
       seam declared in agents/core/include/yuzu/agent/win_*.hpp, proc_snapshot_read.hpp,
-      pkgdb_files_read.hpp, binary_version_read.hpp, efi_variable_read.hpp, macos_firmlinks_read.hpp,
+      pkgdb_files_read.hpp, pkgdb_changes_read.hpp, binary_version_read.hpp, efi_variable_read.hpp, macos_firmlinks_read.hpp,
       path_stat_read.hpp, walk_read.hpp or
       agents/core/src/device_load_read.hpp, agents/core/src/open_descriptor_hash_seam.hpp or
       agents/core/src/win_held_file.hpp (hash_file_handle_with_cache_for_test);
@@ -24,7 +25,7 @@ Over agents/plugins/**/*.{cpp,hpp,mm}, with comments and string/char literals bl
       which hands read_volumes' answer to its portable half; and mgmt_posture's Windows leg, which
       hands the bounded join and registry answers to its portable decision;
   (e) no `.detach(`: a thread detached by plugin code can outlive the plugin;
-  (f) no spelling of `read_package_files` or `read_host_packages`
+  (f) no spelling of `read_package_files`, `read_host_packages` or `read_package_changes`
       (agents/core/include/yuzu/agent/pkgdb_read.hpp): neither reader has a wall-clock bound of its
       own, so a plugin reaches them only through a bounded agent-core function. The one spelling
       allowed is the HostReader default of read_host_packages_bounded in installed_apps, and a
@@ -146,6 +147,14 @@ Over agents/plugins/**/*.{cpp,hpp,mm}, with comments and string/char literals bl
       signatures of read_computer_dn and read_directory_site take no std::function and no default argument
       (ADR-3008 D5), and both files exist, so the exports cannot be moved out from under the gate.
 
+  (y) over agent-core's own src/pkgdb_changes_read.cpp (not plugins): the bounded read goes through
+      bounded_run::run_bounded_read, the shell that writes the late-return log line (ADR-3008 D2), and the file calls
+      no bounded_single_flight( of its own, so the read cannot drift back to a copy of that shell;
+  (z) over agent-core's own win_update_history.hpp and win_update_history.cpp, and pkgdb_changes_read.hpp and
+      pkgdb_changes_read.cpp (not plugins): the production signatures of read_update_history and
+      read_package_changes_bounded take no std::function and no default argument (ADR-3008 D5), and the files exist,
+      so the exports cannot be moved out from under the gate; each .cpp cuts a longer caller deadline to its constant.
+
 Stated limits: a wrapper whose name does not start with `bounded_call` is not seen, nor is a call
 with explicit template arguments (`bounded_call_ex<F>(`); (a) matches the listed spellings only
 (IOCTL_STORAGE_QUERY_PROPERTY stays allowed: disk_actions and echo use it); (b) sees a direct
@@ -176,7 +185,7 @@ BANNED = (
     "NetGetJoinInformation", "WTSEnumerateSessions(?:Ex)?[AW]?",
     "WTSQuerySessionInformation(?:Ex)?[AW]?", "CreateVssBackupComponents", "GetAdaptersAddresses",
     "QueryAllTraces[AW]?",
-    "OpenFileById",
+    "OpenFileById", "QueryHistory", "GetTotalHistoryCount",
     "Wlan[A-Z]\\w*",
     "GetComputerObjectName[AW]?", "DsGetSiteName[AW]?",
 )
@@ -288,6 +297,13 @@ WIRED = (
      r"\s*\)\s*;", 1),
     ("filesystem_posture/src/filesystem_posture_win.cpp", r"\bread_vss_snapshots\s*\(",
      r"[\s\S]*?\bprovenance\.append\s*\(\s*\)\s*\.append\s*\(\s*mark\.cause\s*\)\s*;", 1),
+    # The Windows update history read feeds the pure merge, which carries a call that did not answer into the status.
+    ("windows_updates/src/windows_updates_plugin.cpp", r"\bread_update_history\s*\(",
+     r"[^;]*;[\s\S]*?\binstalled_answer_windows\s*\(\s*history\s*,", 1),
+    # The Linux package read feeds the pure answer, which carries a failed or cut read into the status.
+    ("windows_updates/src/windows_updates_plugin.cpp", r"\bread_package_changes_bounded\s*\(",
+     r"[^;]*;\s*const\s+auto\s+answer\s*=\s*yuzu::windows_updates::installed_answer_linux\s*\(\s*read\s*\)",
+     1),
     # The ETW session read is the pure report's only input.
     ("system_hardening/src/system_hardening_win.cpp", r"\bread_etw_sessions\s*\(",
      r"[^;]*;\s*const\s+auto\s+report\s*=\s*trace::build_trace_report\s*\(\s*read\s*\)\s*;", 1),
@@ -338,7 +354,7 @@ SITE = re.compile(r"\bbounded_call\w*\s*\(")
 BANNED_CALL = re.compile(r"\b(" + "|".join(BANNED) + r")\s*\(")
 BANNED_CODE = re.compile(r"\b(" + "|".join(BANNED_CODES) + r")\b")
 DETACH = re.compile(r"\.\s*detach\s*\(")
-UNBOUNDED_PKGDB = re.compile(r"\b(read_package_files|read_host_packages)\b")
+UNBOUNDED_PKGDB = re.compile(r"\b(read_package_files|read_host_packages|read_package_changes)\b")
 CONTENT_READ = re.compile(r"\b(read_file_content_chunk)\b")
 CONTENT_WRITE = re.compile(r"\b(write_file_content)\b")
 # (o): the one file that writes, and the spellings of a write that would bypass the bounded function.
@@ -395,6 +411,19 @@ ACTION_SLOT_SIGNATURE = re.compile(r"\b(?:try_hold|acquire|release)_action_slot\
 DIRECTORY_READ_UNIT = ("include/yuzu/agent/win_directory_read.hpp", "src/win_directory_read.cpp")
 DIRECTORY_READ_SIGNATURE = re.compile(r"\b(?:read_computer_dn|read_directory_site)\s*\([^)]*(std::function|=)")
 KEYCHAIN_UNIT = ("src/keychain_read.cpp",)
+# (w): the package-changes read, relative to agents/core: one call of the shared shell, never the driver itself.
+CHANGES_READ_UNIT = ("src/pkgdb_changes_read.cpp",)
+CHANGES_SHELL_CALL = re.compile(r"\bbounded_run::run_bounded_read\s*<")
+CHANGES_DRIVER_CALL = re.compile(r"\bbounded_single_flight\s*[<(]")
+# (x): agent-core's update history read and package-changes read, relative to agents/core. The _for_test seams take a
+# std::function: each pattern ends the name at the open parenthesis, so it matches the production function only.
+UPDATE_HISTORY_UNIT = ("include/yuzu/agent/win_update_history.hpp", "src/win_update_history.cpp")
+UPDATE_HISTORY_SIGNATURE = re.compile(r"\bread_update_history\s*\([^)]*(std::function|=)")
+PACKAGE_CHANGES_UNIT = ("include/yuzu/agent/pkgdb_changes_read.hpp", "src/pkgdb_changes_read.cpp")
+# The production export of each cuts a longer caller deadline to its constant (ADR-3008 D6 table).
+DEADLINE_CLAMPS = {"src/win_update_history.cpp": "(std::min)(deadline, kUpdateHistoryDeadline)",
+                   "src/pkgdb_changes_read.cpp": "(std::min)(deadline, kPackageChangesDeadline)"}
+PACKAGE_CHANGES_SIGNATURE = re.compile(r"\bread_package_changes_bounded\s*\([^)]*(std::function|=)")
 # (t): the bounded driver, relative to agents/core. The late-return hook runs where the worker releases the slot.
 DRIVER_UNIT = ("include/yuzu/agent/bounded_single_flight.hpp",)
 ON_LATE_NOTHROW = re.compile(r"static_assert\s*\(\s*std::is_nothrow_move_constructible_v<OnLate>\s*&&\s*"
@@ -530,7 +559,8 @@ def seams():
     headers = core / "include" / "yuzu" / "agent"
     return {name
             for p in (*headers.glob("win_*.hpp"), headers / "proc_snapshot_read.hpp",
-                      headers / "pkgdb_files_read.hpp", headers / "binary_version_read.hpp", headers / "file_content_read.hpp",
+                      headers / "pkgdb_files_read.hpp", headers / "pkgdb_changes_read.hpp",
+                      headers / "binary_version_read.hpp", headers / "file_content_read.hpp",
                       headers / "file_content_write.hpp",
                       headers / "efi_variable_read.hpp", headers / "macos_firmlinks_read.hpp",
                       headers / "path_stat_read.hpp",
@@ -640,6 +670,7 @@ def core_sources():
     core = ROOT / "agents" / "core"
     return {rel: (core / rel).read_text(encoding="utf-8") for rel in (*HANDLE_HASH_UNIT, *FILE_EA_UNIT, *PROFILE_LIST_UNIT, *ACTION_SLOT_UNIT,
                         *KEYCHAIN_UNIT, *DRIVER_UNIT, *DESCRIPTOR_HASH_UNIT, *DIRECTORY_READ_UNIT, *WLAN_UNIT,
+                        *CHANGES_READ_UNIT, *UPDATE_HISTORY_UNIT, *PACKAGE_CHANGES_UNIT,
                         *WALK_TAG_FILES)}
 
 
@@ -779,10 +810,11 @@ def file_ea_problems(core_srcs):
 def core_problems(core_srcs):
     """(j) and (l): what the handle hash unit and the tag attribute unit in agent-core must not spell. (p): the profile
     list read's signature. (r): the action slot's signatures. (t): the driver's late-return hook. (u): the descriptor
-    hash's signature."""
+    hash's signature. (w): the package-changes read's shell. (x): the update history and package-changes signatures."""
     found = [f"{rel}: missing: the unit is gated here (ADR-3008)"
-             for rel in (*HANDLE_HASH_UNIT, *PROFILE_LIST_UNIT, *WLAN_UNIT, *ACTION_SLOT_UNIT, *KEYCHAIN_UNIT, *DRIVER_UNIT,
-                         *DESCRIPTOR_HASH_UNIT, *DIRECTORY_READ_UNIT)
+             for rel in dict.fromkeys((*HANDLE_HASH_UNIT, *PROFILE_LIST_UNIT, *WLAN_UNIT, *ACTION_SLOT_UNIT, *KEYCHAIN_UNIT,
+                                       *DRIVER_UNIT, *DESCRIPTOR_HASH_UNIT, *DIRECTORY_READ_UNIT,
+                                       *CHANGES_READ_UNIT, *UPDATE_HISTORY_UNIT, *PACKAGE_CHANGES_UNIT))
              if rel not in core_srcs]
     found += file_ea_problems(core_srcs)
     for rel in sorted(core_srcs):
@@ -851,8 +883,26 @@ def core_problems(core_srcs):
             for m in ACTION_SLOT_SIGNATURE.finditer(code):
                 found.append(f"{rel}: the action slot takes {m[1]!r}: an exported production function "
                              "takes no std::function and no default argument (ADR-3008 D5)")
+        if rel in UPDATE_HISTORY_UNIT:
+            for m in UPDATE_HISTORY_SIGNATURE.finditer(code):
+                found.append(f"{rel}: read_update_history takes {m[1]!r}: an exported production function "
+                             "takes no std::function and no default argument (ADR-3008 D5)")
+        if rel in PACKAGE_CHANGES_UNIT:
+            for m in PACKAGE_CHANGES_SIGNATURE.finditer(code):
+                found.append(f"{rel}: read_package_changes_bounded takes {m[1]!r}: an exported production function "
+                             "takes no std::function and no default argument (ADR-3008 D5)")
+        if rel in DEADLINE_CLAMPS and DEADLINE_CLAMPS[rel] not in code:
+            found.append(f"{rel}: a caller deadline is not cut to the constant: the call lacks "
+                         f"{DEADLINE_CLAMPS[rel]!r} (ADR-3008 D6)")
         if rel in KEYCHAIN_UNIT:
             found += keychain_problems(rel, code)
+        if rel in CHANGES_READ_UNIT:
+            if not CHANGES_SHELL_CALL.search(code):
+                found.append(f"{rel}: does not call bounded_run::run_bounded_read: the read goes through the shared "
+                             "shell, which writes the late-return log line (ADR-3008 D2)")
+            for m in CHANGES_DRIVER_CALL.finditer(code):
+                found.append(f"{rel}: calls bounded_single_flight itself: the shared shell bounded_run::run_bounded_read "
+                             "does, and writes the late-return log line (ADR-3008 D2)")
         if rel in DRIVER_UNIT and not ON_LATE_NOTHROW.search(code):
             found.append(f"{rel}: the late-return hook is not statically required to be nothrow: it runs where the "
                          "worker releases the slot, so it cannot throw (ADR-3008)")
@@ -884,6 +934,37 @@ def problems(srcs, table, seam_names):
     return found
 
 
+D5_ADR = ROOT / "docs" / "adr" / "3008-bounded-os-calls-in-agent-core.md"
+AGENT_HEADERS = ROOT / "agents" / "core" / "include" / "yuzu" / "agent"
+AGENT_INCLUDE = re.compile(r'[ \t]*[<"]yuzu/agent/(\w+\.hpp)[>"]')
+# Headers that cite ADR-3008 and that another decision adds, so D5's list is not theirs.
+OTHER_DECISIONS = {
+    "keychain_read.hpp",         # ADR-3010, the certificates `discover` reads
+    "open_descriptor_hash.hpp",  # ADR-3012, the hash of what a descriptor names
+    "pkgdb_read.hpp",            # the shared package database readers; ADR-3008 freezes one site of them
+}
+
+
+def d5_headers(adr):
+    """The headers D5 lets a plugin include; `win_*.hpp` is a clause of the same sentence."""
+    section = adr.split("### D5. The plugin boundary", 1)[1]
+    sentence = section.split("- Of the headers this decision adds", 1)[1].split("It does not include", 1)[0]
+    return set(re.findall(r"`(\w+\.hpp)`", sentence))
+
+
+def include_list_problems(srcs, listed, headers=AGENT_HEADERS):
+    found = []
+    for name, raw in srcs.items():
+        for m in INCLUDE.finditer(blank(raw)):
+            inc = AGENT_INCLUDE.match(raw, m.end())
+            if not inc or inc[1].startswith("win_") or inc[1] in listed | OTHER_DECISIONS:
+                continue
+            header = headers / inc[1]
+            if header.is_file() and "ADR-3008" in header.read_text(encoding="utf-8", errors="replace"):
+                found.append(f"{name}: includes {inc[1]}, which ADR-3008 D5 does not list")
+    return found
+
+
 class BoundedOsCall(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -904,9 +985,11 @@ class BoundedOsCall(unittest.TestCase):
 
     def test_tree(self):
         self.assertIn("read_vss_snapshots_for_test", self.seams)  # else (b) is vacuous
+        self.assertIn("read_update_history_for_test", self.seams)
         self.assertIn("read_binary_version_for_test", self.seams)  # the file_search header read's seam
         self.assertIn("set_device_load_for_test", self.seams)
         self.assertIn("read_package_files_bounded_for_test", self.seams)
+        self.assertIn("read_package_changes_bounded_for_test", self.seams)
         self.assertIn("set_file_content_for_test", self.seams)
         self.assertIn("set_dataless_guard_failure_for_test", self.seams)
         self.assertIn("set_file_write_for_test", self.seams)
@@ -928,6 +1011,15 @@ class BoundedOsCall(unittest.TestCase):
         self.assertEqual(walk_tag_problems(self.core, self.outside), [])
         self.assertEqual(mac_tag_problems(self.agents), [])
 
+    def test_plugins_include_only_the_headers_d5_lists(self):
+        listed = d5_headers(D5_ADR.read_text(encoding="utf-8"))
+        self.assertIn("pkgdb_changes_read.hpp", listed)  # else the parse found nothing
+        self.assertEqual(include_list_problems(self.srcs, listed), [])
+        planted = {"shares/src/planted.cpp": "#include <yuzu/agent/pkgdb_changes_read.hpp>\n"}
+        got = include_list_problems(planted, listed - {"pkgdb_changes_read.hpp"})
+        self.assertEqual(len(got), 1, got)
+        self.assertIn("does not list", got[0])
+
     def test_selftest_planted_violations_are_caught(self):
         new = "shares/src/planted.cpp"
         processes = "processes/src/processes_plugin.cpp"
@@ -948,10 +1040,16 @@ class BoundedOsCall(unittest.TestCase):
             (new, "#include <yuzu/agent/bounded_single_flight.hpp>", "agent-core only"),
             (new, '  #  include "bounded_single_flight.hpp"', "agent-core only"),
             (new, "auto r = read_vss_snapshots_for_test(d, f);", "seam for test binaries"),
+            (new, "auto r = read_update_history_for_test(d, f);", "seam for test binaries"),
+            (new, "void f() { searcher->QueryHistory(0, 5, &out); }", "calls QueryHistory"),
+            (new, "void f() { searcher->GetTotalHistoryCount(&n); }", "calls GetTotalHistoryCount"),
             (new, "auto r = read_proc_snapshot_bounded_for_test(p, d, f);", "seam for test binaries"),
             (new, "auto r = read_binary_version_for_test(q, d, f);", "seam for test binaries"),
             (new, "yuzu::agent::detail::set_device_load_for_test(f, true);", "seam for test binaries"),
             (new, "auto r = read_package_files_bounded_for_test(n, d, f);", "seam for test binaries"),
+            (new, "auto r = read_package_changes_bounded_for_test(d, f);", "seam for test binaries"),
+            (new, "auto r = yuzu::agent::pkgdb::read_package_changes(root, lim, {});",
+             "names read_package_changes"),
             (new, "yuzu::agent::detail::set_file_content_for_test(f, true);", "seam for test binaries"),
             (new, "yuzu::agent::detail::set_dataless_guard_failure_for_test(true);", "seam for test binaries"),
             (new, "void f(std::thread t) { t.detach(); }", "detaches a thread"),
@@ -1056,6 +1154,7 @@ class BoundedOsCall(unittest.TestCase):
         posture = "filesystem_posture/src/filesystem_posture_win.cpp"
         osinfo = "os_info/src/os_info_plugin.cpp"
         hardening = "system_hardening/src/system_hardening_win.cpp"
+        updates = "windows_updates/src/windows_updates_plugin.cpp"
         disks = "disk_actions/src/disk_actions_win.cpp"
         mgmt = "mgmt_posture/src/mgmt_posture_win.cpp"
         certs_discover = "certificates/src/certificates_discover_win.cpp"
@@ -1086,6 +1185,10 @@ class BoundedOsCall(unittest.TestCase):
             (network, r"if \(yuzu::network_config::emit_adapter_list_failure\(ctx, list\)\)", "if (false)", 1),
             (posture, r"provenance\.append\([^;]*mark\.cause\);", "", 1),
             (hardening, r"trace::build_trace_report\(read\)", "trace::build_trace_report(other)", 1),
+            (updates, r"installed_answer_windows\(history,", "installed_answer_windows(other,", 1),
+            (updates, r"installed_answer_linux\(read\)", "installed_answer_linux(other)", 1),
+            (updates, r"yuzu::agent::read_package_changes_bounded\(", "yuzu::agent::read_other(", 1),
+            (updates, r"yuzu::agent::win::read_update_history\(", "yuzu::agent::win::read_other(", 1),
             (disks, r"yuzu::agent::win::read_volumes\(", "yuzu::agent::win::read_other(", 1),
             (disks, r"yuzu::agent::win::kVolumesDeadline", "std::chrono::seconds{0}", 1),
             (mgmt, r"posture_windows\(os\)", "posture_windows(other)", 1),
@@ -1348,6 +1451,37 @@ class BoundedOsCall(unittest.TestCase):
         # a missing file is flagged
         self.assertEqual(len(core_problems({rel: t for rel, t in self.core.items() if rel != source})), 1)
 
+    def test_selftest_a_history_deadline_passed_through_unclamped_is_flagged(self):
+        for rel, clamp in DEADLINE_CLAMPS.items():
+            planted = {**self.core, rel: self.core[rel].replace(clamp, "deadline")}
+            self.assertEqual(len(core_problems(planted)), 1, rel)
+
+    def test_selftest_the_update_history_and_package_changes_reads_take_no_default_or_function(self):
+        for unit, name, seam in (
+            (UPDATE_HISTORY_UNIT, "read_update_history", "YUZU_EXPORT UpdateHistoryRead read_update_history_for_test("
+                                                         "int d, const std::function<int()>& r);"),
+            (PACKAGE_CHANGES_UNIT, "read_package_changes_bounded",
+             "YUZU_EXPORT PackageChangesRead read_package_changes_bounded_for_test(int d, "
+             "const std::function<int()>& r, int n = 1);"),
+        ):
+            header, source = unit
+            for rel, line, needle in (
+                (header, f"YUZU_EXPORT Read {name}(std::function<int()> f);", "std::function"),
+                (header, f"YUZU_EXPORT Read {name}(std::chrono::milliseconds d = 5s);", "'='"),
+                (source, f"Read {name}(std::chrono::milliseconds d, int n = 1) {{ return {{}}; }}", "'='"),
+            ):
+                with self.subTest(line=line):
+                    got = core_problems({**self.core, rel: self.core[rel] + "\n" + line + "\n"})
+                    self.assertEqual(len(got), 1, got)
+                    self.assertTrue(got[0].startswith(rel + ":") and needle in got[0], got)
+            # the seam may take a std::function and a default: it is not the production function
+            self.assertEqual(core_problems({**self.core, header: self.core[header] + "\n" + seam + "\n"}), [])
+            for rel in unit:  # a missing file is flagged
+                with self.subTest(missing=rel):
+                    got = core_problems({k: v for k, v in self.core.items() if k != rel})
+                    self.assertEqual(len(got), 1, got)
+                    self.assertTrue(got[0].startswith(rel + ":") and "missing" in got[0], got)
+
     def test_selftest_the_action_slot_takes_no_default_or_function(self):
         header, source = ACTION_SLOT_UNIT
         for rel, line, needle in (
@@ -1363,6 +1497,30 @@ class BoundedOsCall(unittest.TestCase):
                 self.assertTrue(got[0].startswith(rel + ":") and needle in got[0], got)
         # a missing file is flagged
         self.assertEqual(len(core_problems({rel: t for rel, t in self.core.items() if rel != source})), 1)
+
+    def test_selftest_the_package_changes_read_uses_the_shared_shell(self):
+        (source,) = CHANGES_READ_UNIT
+        real = self.core[source]
+        self.assertTrue(CHANGES_SHELL_CALL.search(blank_core(real)))
+        for what, mutated, needle in (
+            ("the shell is not called", real.replace("bounded_run::run_bounded_read", "bounded_run::other_read"),
+             "does not call bounded_run::run_bounded_read"),
+            ("the driver is called", real + "\nvoid f() { auto x = detail::bounded_single_flight(s, d, w, fn); }\n",
+             "calls bounded_single_flight itself"),
+        ):
+            with self.subTest(what):
+                self.assertNotEqual(mutated, real)
+                got = core_problems({**self.core, source: mutated})
+                self.assertEqual(len(got), 1, got)
+                self.assertTrue(got[0].startswith(source + ":") and needle in got[0], got)
+        # a comment or a literal that spells the driver is not a call, and its include is not one either
+        quiet = ('// detail::bounded_single_flight(slot, d, w, fn)\nauto s = "bounded_single_flight(x)";\n'
+                 "#include <yuzu/agent/bounded_single_flight.hpp>\n")
+        self.assertEqual(core_problems({**self.core, source: real + quiet}), [])
+        # a missing file is flagged
+        got = core_problems({rel: t for rel, t in self.core.items() if rel != source})
+        self.assertEqual(len(got), 1, got)
+        self.assertTrue(got[0].startswith(source + ":") and "missing" in got[0], got)
 
     def test_selftest_the_keychain_match_limit_and_string_buffer(self):
         (source,) = KEYCHAIN_UNIT
@@ -1715,6 +1873,8 @@ class BoundedOsCall(unittest.TestCase):
                 '// IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS\nauto x = "IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS";\n'
                 '// read_package_files(r, n, l, e)\nauto u = "read_package_files(";\n'
                 'void g() { read_package_files_bounded(); }\n'
+                '// read_package_changes(r, l, e)\nauto uc = "read_package_changes(";\n'
+                'void gc() { read_package_changes_bounded(); }\n'
                 '// read_host_packages(r, l, e)\nauto v = "read_host_packages(";\n'
                 'void h() { read_host_packages_bounded(); }\n'
                 '// read_file_content_chunk(p, {}, 0, 4, d)\nauto w = "read_file_content_chunk(";\n'

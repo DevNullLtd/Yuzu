@@ -1816,6 +1816,8 @@ Then dispatch any of the six from the dashboard "Send" panel — the chart deck 
 
 ### Response Templates (saved views)
 
+The results filter bar offers one control per column in the plugin's built-in column set. For a definition that declares a row discriminator it offers the definition's declared columns instead: each filter is matched exactly on each stored row, a column the response index does not hold is a text box, and **Create Group** is not offered while any column filter is applied to such a definition. If the definition cannot be read, the results and the filter bar say they are unavailable.
+
 A response template is a named bundle of *column subset + sort order + filter presets* attached to an `InstructionDefinition`. When the operator opens the execution results view for a definition, the filter bar's **View** dropdown lists every available template; selecting one re-renders the table with the chosen columns visible, the chosen sort applied, and any equals-op filters auto-populated.
 
 **Synthesised default.** Every definition has at least one template — the engine synthesises a `__default__` view from `spec.result.columns` (or, when omitted, from the plugin's hard-coded column schema) so the dropdown is never empty. The synthesised default lists all columns, applies no sort, and applies no filters — i.e. it matches the legacy "show everything" behaviour.
