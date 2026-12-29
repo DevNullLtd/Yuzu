@@ -184,7 +184,7 @@ restored from a backup, read the connection again: both numbers are the backup's
 
 ### Rotating a credential
 
-When the vendor accepts both secrets for a while, rotate in five steps, one of them optional, and no send fails. All
+When the vendor accepts both secrets for a while, rotate in five steps, with an optional test, and no send fails. All
 the calls need `OutboundConnection:Write` and a fresh MFA proof for a session with an enrolled factor, and
 they work on a paused connection. A stage, promote or discard answers with the numbers it committed (see the
 reply under [Fields](#fields)); a test answers with a result. A body that does not parse is refused `400` before the id is looked up; a body that
@@ -232,7 +232,8 @@ minutes; the promote does not release the hold. Keep sends off the vendor for th
 3. Make the change at the vendor.
 4. Optionally test the staged credential (OAuth only). It works on the paused connection: it asks the token
    endpoint for a token and sends no request.
-5. Promote, then resume. Resume only after the promote: a resume without a promote still meets the `401`
+5. Check that the value you staged is the new secret (step 4 above says how), promote, then resume. Resume only
+   after the promote: a resume without a promote still meets the `401`
    while the sender holds the old token.
 
 While the connection is paused its queued requests are held, not failed: each is looked at again every 60
@@ -281,8 +282,10 @@ What an operator should know:
   replaces whatever is staged, another administrator's credential included. A `503`
   can follow a commit whose reply was lost, and the audit log then shows `failure` for a change that was
   committed. A promote that was applied and is sent again answers `409` `changed`. A test changes nothing and
-  moves no number, so reading the connection does not show it: if its reply was lost, the `test_result` in the
-  `outbound.connection.credential.test` audit row holds the answer.
+  moves no number, so reading the connection does not show it: if its reply was lost, look for its
+  `outbound.connection.credential.test` rows in the audit log, by the time and the `next_revision` you sent in the
+  `attempted` row. The outcome row after it holds the answer in `test_result`. No such `attempted` row means that
+  no call was made.
 - **Linking a promote to its stage.** The success row of a stage carries `new_next_revision`; a promote that
   acts on that staged credential states the same number as `next_revision`.
 - **A wrong promote.** The vendor's `401` holds the connection for 15 minutes at a time, and requests
@@ -423,7 +426,7 @@ not configured.
 | `409` | slug taken, connection limit reached, a stale `revision` or `next_revision` (`changed`), no staged credential to promote, discard or test (`next_missing`), a staged credential that cannot be used (`next_unusable`), on a stage, a current credential that cannot be used (`current_unusable`), or, on a test, a scheme with no token endpoint (`test_not_supported`) |
 | `411` / `413` | no declared body length / body over 96 KiB |
 | `429` | a test of this connection ran in the last 60 seconds or is running (`test_too_soon`) |
-| `503` | store unavailable or failed, a KEK operation running during a credential write (create, replace with a credential, stage or promote), the audit log unavailable, too many host lookups in progress, two tests already running (`test_busy`), or a test that ended in an unexpected error (`test_failed`); retry after the time in `Retry-After` when the answer carries one. After a failed store write, read the connection to see whether it was applied |
+| `503` | store unavailable or failed, a KEK operation running during a credential write (create, replace with a credential, stage or promote), the audit log unavailable, too many host lookups in progress, two tests already running (`test_busy`), a test that ended in an unexpected error (`test_failed`), or a server that is stopping; retry after the time in `Retry-After` when the answer carries one. After a failed store write, read the connection to see whether it was applied |
 
 ### Health
 
@@ -566,13 +569,16 @@ oversized body (`413`) and a store that is not open write none. Otherwise the `a
 row comes first (if it cannot be stored, `503` and no call) and an outcome row follows: `success` only for the
 result `ok`, and `failure` for `refused`, `unavailable` and `invalid_response`, for `test_failed`, and for a
 store error or a stopping server; a number that changed after the route read the connection is a `denied` row.
-The outcome row of a test that ran adds ` test_result=<result> status_class=<class>`, both fixed names, never a
-status code or any text from the token endpoint. A staged credential that cannot be used writes a `failure` row
-with `reason=next_unusable` and uses up no part of the minute. The row names the connection and the two numbers,
-not the endpoint. To find the endpoint that was asked, read the `success` row of the last `create` or `update`
+The outcome row of a test that ran holds the same detail and adds ` test_result=<result> status_class=<class>`, both
+fixed names, never a status code or any text from the token endpoint; any other outcome row holds the correlation
+id, the `reason=` and the slug only. A staged credential that cannot be used writes a `failure` row
+with `reason=next_unusable` and uses up no part of the minute. The rows name the connection, not the
+endpoint. To find the endpoint that was asked, read the `success` row of the last `create` or `update`
 with the same `target_id` that was written before the test's `attempted` row (by audit id): it holds the scheme
-and host of the token endpoint and a fingerprint of its full URL. A later `update` can name another endpoint. The
-rows stay after a delete.
+and host of the token endpoint and a fingerprint of its full URL. The row
+stays after a delete, until the audit retention removes it. If an `update` between that row and the test has an
+`attempted` row but no `success` or `denied` row, or a `failure` row with `reason=db_error`, that change may have been
+applied: the test then asked either endpoint, and that `attempted` row names the other one.
 
 If the outcome row is lost the reply keeps its `200`, with `Sec-Audit-Failed: true` and `audit_persisted: false`;
 for a refusal after the `attempted` row only the header shows the loss. An `attempted` row with no outcome row
@@ -597,8 +603,8 @@ means that the result is not recorded and the call may have been made: treat the
   needs no pass. There is no expiry for a staged credential and no automatic promotion or fallback between the
   two credentials.
 - The limits of a test are in the memory of one server process; a restart clears them.
-- Yuzu wipes the buffers it holds an access token in at the end of a token call, for a test and for a send.
-  Working copies made on the way, in its transport and inside the HTTP, TLS and JSON libraries, are not wiped.
+- Yuzu holds an access token in a wiping buffer. A test wipes it at the end of the call; a send keeps its token in
+  memory for the next sends and wipes it when it is dropped. Working copies made on the way, in its transport and inside the HTTP, TLS and JSON libraries, are not wiped.
 - **The plaintext credential stays in memory after a write.** A create, replace or stage body arrives as
   the HTTP library's request buffer, which the server does not wipe, and the JSON parser may have
   copied it while reading. The server copies the user name and secret into wiping buffers and zeroes

@@ -429,8 +429,8 @@ ASCII and spaces. These names are refused: `grant_type`, `client_id`, `client_se
 `refresh_token`, `code`, `username`, `password`, `assertion`, `client_assertion`,
 `client_assertion_type` and `redirect_uri`, and any name that contains `secret`, `password`,
 `token`, `authorization`, `bearer`, `api_key` or `apikey` in any letter case. When the client
-secret is 8 bytes or longer, a value that equals or contains it is refused if the request carries
-the credential; a shorter secret is not compared (a replace that keeps the stored credential does
+secret is 8 bytes or longer, a scope, a token path or an extra field value that equals or contains it is refused
+(`400` `bad_oauth`) if the request carries the credential; a shorter secret is not compared (a replace that keeps the stored credential does
 not read it, so it makes no such check). The comparison is byte for byte, so an encoded copy of the
 secret is not caught: the check catches a mistake and guarantees nothing. The client id is not
 compared, so a token path that holds a tenant or client id is accepted. A staged

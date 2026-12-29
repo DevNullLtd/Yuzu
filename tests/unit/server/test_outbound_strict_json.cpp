@@ -644,7 +644,8 @@ TEST_CASE("strict json: zero_strings empties each string in place, short and lon
           "[outbound_strict_json]") {
     // A long string owns a heap block and a short one lives inside the string object. The data
     // pointers stay as they were, so no string was replaced, and each string is then empty. That
-    // the bytes are zero is checked by the freed-block test, which owns the memory it reads.
+    // the bytes of a long string are zero is checked by the freed-block test, which owns the memory
+    // it reads.
     json tree = json::array({std::string{kLongSecret}, std::string{"ab"}});
     auto& a = tree[0].get_ref<std::string&>();
     auto& b = tree[1].get_ref<std::string&>();

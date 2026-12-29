@@ -1334,7 +1334,7 @@ TEST_CASE("T-TRIAL wire: a refusal, a server error and an unparseable answer, on
 TEST_CASE("T-TRIAL wire: a slow endpoint ends at the deadline",
           "[outbound_credential_trial][outbound_contract]") {
     fv::Script slow = fv::Script::token_response("late", 600);
-    slow.pause = 6000ms;
+    slow.pause = 4500ms;
     WireRig rig{answering(slow), 500ms};
     const auto started = Clk::now();
     const auto out = rig.test();
@@ -1342,9 +1342,9 @@ TEST_CASE("T-TRIAL wire: a slow endpoint ends at the deadline",
     REQUIRE(out.has_value());
     CHECK(out->result == "unavailable");
     CHECK(out->status_class == "none");
-    // The deadline is 500 ms and the endpoint pauses for 6 s: the bound leaves room for a loaded
+    // The deadline is 500 ms and the endpoint pauses for 4.5 s: the bound leaves room for a loaded
     // machine and still tells the two apart.
-    CHECK(took < 5000ms);
+    CHECK(took < 4000ms);
     CHECK(rig.records(1).size() == 1);
     CHECK(rig.listener->accepted() == 1);
 }
