@@ -615,7 +615,7 @@ summary||||||||||||||partial|hash_unavailable|1|0|10|0|4|0
 
    On Linux, a file that is reachable only in another mount namespace (a container) or that sits on a btrfs subvolume reads `hash_unavailable:path_unavailable`, and one on an overlay reads `hash_unavailable:unverifiable_filesystem`; both make the answer partial. The kernel adds ` (deleted)` to a deleted file's path and the row reads `unlinked`; a file whose own name ends that way reads the same, and a newline is written by the kernel as `\012` and read back as a newline. On macOS a library served from the dyld shared cache has no row: on the measured host a listing held the executable and the libraries loaded from their own files.
 
-   Only executable mappings of a file are listed, never anonymous memory, `[vdso]` or data mappings. A process with more than 4,096 distinct mapped files is cut (`process_descriptor_cap`), as is a Linux process whose `maps` file is over 16 MiB, which then has no row.
+   On Linux and macOS only executable mappings of a file are listed, never anonymous memory, `[vdso]` or data mappings. On Windows the mappings the loader made as an image are listed, whatever their page protection; a data file mapped executable is not. A process with more than 4,096 distinct mapped files is cut (`process_descriptor_cap`), as is a Linux process whose `maps` file is over 16 MiB, which then has no row.
 
 ## Source and tests
 
