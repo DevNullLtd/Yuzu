@@ -98,8 +98,8 @@ PKGS=(
   # vcpkg port build prerequisites
   bison flex autoconf automake libtool
   perl perl-IPC-Cmd perl-FindBin perl-File-Compare perl-Pod-Html
-  # headers the build links against. libblkid-devel: the bitlocker plugin takes
-  # a required blkid dependency on Linux (agents/plugins/bitlocker/meson.build),
+  # headers the build links against. libblkid-devel: agent-core takes a required
+  # blkid dependency on Linux (agents/core/meson.build, the bitlocker LUKS scan),
   # CI installs libblkid-dev; it is not pulled in transitively.
   systemd-devel glibc-devel kernel-headers libblkid-devel
   # python + archive tools vcpkg needs. curl is deliberately NOT listed: stock
