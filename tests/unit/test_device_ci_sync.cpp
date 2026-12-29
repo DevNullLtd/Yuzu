@@ -1542,6 +1542,20 @@ TEST_CASE("device_ci value rules: encryption summary", "[sync][device_ci][values
     }
 }
 
+TEST_CASE("device_ci v2: an encryption answer with no summary says so on its section",
+          "[sync][device_ci][v2][values]") {
+    auto in = all_ok_inputs();
+    in.encryption = cap("volume|C:|FullyEncrypted|100|XTS_AES_128|Protection Unknown");
+    auto p = parse_blob(device_ci_canonical_blob_v2(sample(), in));
+    CHECK(p.status.at("encryption") == Rec{"constrained", "agent:encryption_unknown"});
+    CHECK(p.scalar.at(38).empty());
+
+    in.encryption = cap("volume|sda3|crypto_LUKS|active");
+    p = parse_blob(device_ci_canonical_blob_v2(sample(), in));
+    CHECK(p.status.at("encryption") ==
+          Rec{"unavailable", "agent:encryption_summary_not_derivable"});
+}
+
 TEST_CASE("core_identity_unavailable: AND of manufacturer+model unknown", "[sync][device_ci]") {
     CiRecord r = sample();
     CHECK(!core_identity_unavailable(r)); // both real
@@ -2295,6 +2309,14 @@ TEST_CASE("device_ci collect(): the section flags are shared with installed soft
             CAPTURE(k);
             CHECK_FALSE(dispatched(k));
         }
+    }
+
+    SECTION("a held bitlocker flag, the protection source's key, skips the cycle at encryption") {
+        auto held = CollectorWorkers::admit(workers, "bitlocker");
+        REQUIRE(static_cast<bool>(held));
+        CHECK_FALSE(collect_ci(true, workers).has_value());
+        CHECK(dispatched("site"));
+        CHECK_FALSE(dispatched("state"));
     }
 
     SECTION("a parked device_ci hardware worker holds the key installed software admits on") {
