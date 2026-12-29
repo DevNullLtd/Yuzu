@@ -47,6 +47,7 @@ struct LuksProbe {
     LuksProbeResult result = LuksProbeResult::unread;
     int error = 0; ///< errno of a failed open or read
     std::string md_holder{}; ///< the running md array that holds a device with a LUKS signature
+    bool full_header = false; ///< offset 0 gave a full header, so an md array is running
 };
 
 struct LuksScan {
@@ -130,7 +131,8 @@ template <class Read> LuksProbe probe_luks_signature(Read&& read) {
     if (static_cast<std::size_t>(got) != header.size())
         return {LuksProbeResult::not_luks, 0};
     if (has_luks_magic(header))
-        return {is_luks_header(header) ? LuksProbeResult::luks : LuksProbeResult::damaged, 0};
+        return {is_luks_header(header) ? LuksProbeResult::luks : LuksProbeResult::damaged, 0, {},
+                true};
     for (const std::uint64_t offset : kLuks2SecondaryOffsets) {
         got = read(offset, header.data(), header.size());
         if (got < 0)
@@ -138,16 +140,17 @@ template <class Read> LuksProbe probe_luks_signature(Read&& read) {
         if (static_cast<std::size_t>(got) != header.size())
             break;
         if (is_luks2_secondary(header, offset))
-            return {LuksProbeResult::damaged, 0};
+            return {LuksProbeResult::damaged, 0, {}, true};
     }
-    return {LuksProbeResult::not_luks, 0};
+    return {LuksProbeResult::not_luks, 0, {}, true};
 }
 
 /// The running md array that holds @p name under @p root (/sys/class/block), or empty. A RAID
 /// member whose superblock sits at its end shows the array's LUKS header at offset 0; the array is
-/// the volume, and the scan drops the member when it lists the array too. An array with size 0
-/// (assembled, not running) shows nothing, so its member answers. A dm holder (an opened LUKS
-/// mapping) does not count, and holders or a size that cannot be read leave the device a volume.
+/// the volume, and the scan drops the member when its probe of the array found it running. An
+/// array with size 0 (assembled, not running) shows nothing, so its member answers. A dm holder (an
+/// opened LUKS mapping) does not count, and holders or a size that cannot be read leave the device
+/// a volume.
 inline std::string md_array_holding(const std::filesystem::path& root, const std::string& name) {
     std::error_code ec;
     for (std::filesystem::directory_iterator it{root / name / "holders", ec}, end; !ec && it != end;

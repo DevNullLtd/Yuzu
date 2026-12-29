@@ -131,6 +131,10 @@ TEST_CASE("luks signature: a LUKS2 second header with no primary is damaged, nev
         CHECK(probe.error == 0);
     }
     // one that names another offset belongs to a volume that starts further along
+    CHECK(probe_device(kDevice, Header{}).full_header);
+    CHECK(probe_device(kDevice, luks_header(1, 0)).full_header);
+    CHECK(probe_device(kDevice, luks2_secondary(0x4000), 0x4000).full_header);
+    CHECK_FALSE(probe_device(100, Header{}).full_header); // an array that is not running reads short
     CHECK(probe_device(kDevice, luks2_secondary(0x4000), 0x104000).result ==
           LuksProbeResult::not_luks);
     CHECK(probe_device(kDevice, luks2_secondary(0x4000), 0x8000).result ==
@@ -266,22 +270,27 @@ TEST_CASE("luks scan: every listed device is probed, and each one not probed is 
     CHECK(r.unread == std::vector<int>{ENOENT, 0}); // "gone" left the list, so it is not counted
 }
 
-TEST_CASE("luks scan: a member is dropped only when the scan lists the array that holds it",
+TEST_CASE("luks scan: a member is dropped only when the scan's probe found its array running",
           "[luks_scan_read][agent]") {
     REQUIRE(slot_recovers());
-    auto ops = ops_over({"sda1", "sdb1", "sdc1", "md0"});
+    // md0 runs; md1 is listed but showed nothing when probed; md2 is not listed
+    auto ops = ops_over({"sda1", "sdb1", "sdc1", "sdd1", "md0", "md1"});
     ops.probe = [](const std::string& name) {
         if (name == "sda1")
-            return LuksProbe{LuksProbeResult::luks, 0, "md0"};
+            return LuksProbe{LuksProbeResult::luks, 0, "md0", true};
         if (name == "sdb1")
-            return LuksProbe{LuksProbeResult::luks, 0, "md1"}; // assembled after the listing
+            return LuksProbe{LuksProbeResult::luks, 0, "md1", true};
         if (name == "sdc1")
-            return LuksProbe{LuksProbeResult::damaged, 0, "md0"};
-        return LuksProbe{LuksProbeResult::luks, 0};
+            return LuksProbe{LuksProbeResult::damaged, 0, "md0", true};
+        if (name == "sdd1")
+            return LuksProbe{LuksProbeResult::luks, 0, "md2", true};
+        if (name == "md0")
+            return LuksProbe{LuksProbeResult::not_luks, 0, {}, true}; // running, not LUKS
+        return LuksProbe{LuksProbeResult::not_luks, 0};
     };
     const auto r = read_luks_devices_bounded_for_test(5000ms, ops);
     REQUIRE(r.status == BoundedStatus::Completed);
-    CHECK(r.devices == std::vector<std::string>{"sdb1", "md0"});
+    CHECK(r.devices == std::vector<std::string>{"sdb1", "sdd1"});
     CHECK(r.damaged.empty());
 }
 

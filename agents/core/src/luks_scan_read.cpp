@@ -41,16 +41,23 @@ LuksScan scan(const LuksScanOps& ops, std::chrono::steady_clock::time_point unti
     LuksScan out;
     std::vector<std::string> names;
     out.listing_failed = !ops.list(names);
+    std::vector<std::pair<std::string, LuksProbe>> probed;
+    std::vector<std::string> running; // the names whose own probe read a full header
     for (const auto& name : names) {
         if (std::chrono::steady_clock::now() >= until) {
             out.failure = cause_token(BoundedStatus::TimedOut);
             break;
         }
         spdlog::debug("luks scan: probing {}", name); // the last one names a device that hangs
-        const LuksProbe probe = ops.probe(name);
-        // The array answers for its member only when this scan probes the array too: one that
-        // started after the listing is not in it, and its member is then the volume.
-        if (!probe.md_holder.empty() && std::ranges::find(names, probe.md_holder) != names.end())
+        probed.emplace_back(name, ops.probe(name));
+        if (probed.back().second.full_header)
+            running.push_back(name);
+    }
+    // Judged after every probe: the array answers for its member only when this scan's own probe
+    // found it running. One that was not listed, or showed nothing then, leaves the member.
+    for (const auto& [name, probe] : probed) {
+        if (!probe.md_holder.empty() &&
+            std::ranges::find(running, probe.md_holder) != running.end())
             continue;
         if (probe.result == LuksProbeResult::luks)
             out.devices.push_back(name);
