@@ -805,7 +805,10 @@ TEST_CASE("PUT governance: 200 updates the product, 400, 404, 403 and a lost aud
     banned["governance_status"] = "banned";
     CHECK(h.sink.Put(path, banned.dump())->status == 400);
     h.perm_ok = false;
-    CHECK(h.sink.Put(path, body)->status == 403);
+    const auto refused = h.sink.Put(path, body);
+    CHECK(refused->status == 403);
+    CHECK(refused->body == R"({"error":"forbidden"})");
+    CHECK(h.perms.back() == "Inventory:Write");
     h.perm_ok = true;
     h.audit_ok = false;
     const auto lost = h.sink.Put(path, body);
