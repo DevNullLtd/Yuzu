@@ -226,11 +226,13 @@ Linux capture no notifications.
 - **Position.** The stored position moves only past records whose directories are stored. Records that ask for
   nothing move it at most once an hour.
 - **Lost records.** A journal that was deleted, made again or wrapped past the position, one that is being
-  deleted or is not active, a refused read, names answered from another volume, a full read whose first record
-  cannot be placed, and four steps in a row that get no answer or cannot move are each lost records. The volume
-  gets a `gap` coverage row with the reason `notify_gap`, its position is dropped, and a pass is started at
-  once, at most one a volume an hour, from a new position. The volume reads `current` again only after a later
-  pass ends clean.
+  deleted or is not active, a refused read, names answered from another volume, a stored position that cannot be
+  decoded (`position_unreadable`), one held for a volume that is not NTFS at a drive letter
+  (`unsupported_volume`), a full read whose first record cannot be placed, and four steps in a row that get no
+  answer or cannot move are each lost records. The volume gets a `gap` coverage row with the reason
+  `notify_gap`, its position is dropped, and a pass is started from a new position: at once when no pass is
+  walking, otherwise when the walking pass ends, and at most one a volume an hour. The volume reads `current`
+  again only after a later pass ends clean.
 - **Not available.** A volume whose journal cannot be read when its position is captured (it has none, or the
   agent is not elevated) is kept by reconciliation only, and `status` says so (section 7.2). Imprint creates and
   resizes no journal and enables no privilege.
@@ -290,8 +292,8 @@ beside the default data stream are not in the index and are not a gap in it: an 
 filesystems keep them states them in one standing `not_indexed` row, and the verdict reads `complete` all the
 same when the default data streams are covered.
 
-**Coverage reasons a walk writes.** Besides the exclusion reasons above, a walk or a plan writes seven reasons,
-each as a `coverage` row that keeps an answer partial:
+**Coverage reasons a walk writes.** Besides the exclusion reasons above, a walk, a plan or the change journal
+reader writes eight reasons, each as a `coverage` row that keeps an answer partial:
 
 | Reason | Kind | What it says |
 |---|---|---|
@@ -302,6 +304,7 @@ each as a `coverage` row that keeps an answer partial:
 | `walk_stalled` | `gap` | A volume's walk moved nothing for three slices in a row without the agent having stopped it, so the pass ended with that volume's work timed out. It is the one gap that reads as failed work; every other gap reads as reconciling. |
 | `no_stable_file_id` | `gap` | The volume's filesystem does not give a file an id that stays the same (the FAT family, or a Windows volume that is not NTFS), so the volume reads `unsupported` and nothing is indexed on it. The row is on the volume's mount. |
 | `coverage_full` | `gap` | The volume holds as many coverage rows as it may, so a scope that would add a row is not written; this one row on the mount says that more scopes went uncovered than the table keeps. |
+| `notify_gap` | `gap` | Change records of the volume were lost ("Change notifications" above), so a pass is owed. The row is on the volume's mount. |
 
 **Volume states.** A volume's state is decided from counts the store holds, never from a clock, and is settled
 in the transaction that changes one of them: the end of a pass, the mark of a directory for removal, the
