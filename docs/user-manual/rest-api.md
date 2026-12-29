@@ -10543,7 +10543,9 @@ Replaces the stored alias pack. The body is the alias-pack CSV (`Content-Type: t
 
 Each catalogue product carries a governance status (`approved`, `prohibited`, `evaluation` or `none`, the default) and a `managed` flag (a managed application; default `false`). They are labels: no rule acts on either value. Both routes need a **global** grant; a management-group-confined caller gets `403`, and a service-scoped API token is denied. These two routes have no MCP tool.
 
-**`GET /api/v1/inventory/software/normalization/products?limit=`** (`Inventory:Read`) lists the products in `norm_key` order. `limit` is 1-10000, default 10000; another value or a repeated parameter is a `400`.
+#### `GET /api/v1/inventory/software/normalization/products`
+
+Lists the products in `norm_key` order (`Inventory:Read`). The query parameter `limit` is 1-10000, default 10000; another value or a repeated parameter is a `400`.
 
 ```json
 {"data": {"items": [{"product_id": 7, "norm_key": "contoso:studio:standard", "vendor": "contoso",
@@ -10555,7 +10557,9 @@ Each catalogue product carries a governance status (`approved`, `prohibited`, `e
 
 `truncated` is `true` when more products follow the limit. A degraded read is a `503` with `retry_after_ms`, never an empty list.
 
-**`PUT /api/v1/inventory/software/normalization/products/{norm_key}/governance`** (`Inventory:Write`) sets both values on one product. Percent-encode `norm_key` as listed (it can hold spaces and `/`). The body is a JSON object with exactly these two fields, both required:
+#### `PUT /api/v1/inventory/software/normalization/products/{norm_key}/governance`
+
+Sets both values on one product (`Inventory:Write`). Percent-encode `norm_key` as listed (it can hold spaces and `/`). The body is a JSON object with exactly these two fields, both required:
 
 ```json
 {"governance_status": "prohibited", "managed": false}
