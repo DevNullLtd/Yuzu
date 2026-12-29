@@ -1,7 +1,8 @@
 /**
  * test_certificates_login_keychain.cpp -- the pure parts of certificates.login_keychain: the keychain page mapping
  * (certificates_keychain_page.hpp) over pages built by hand, the limits one slice runs under, the slices themselves
- * over a fake keychain (certificates_login_keychain.hpp). No OS call, no file, no process, no clock.
+ * over a fake keychain, and the plan of the one source (certificates_login_keychain.hpp). No OS call, no file, no
+ * process, no clock.
  */
 
 #include <catch2/catch_test_macros.hpp>
@@ -305,4 +306,36 @@ TEST_CASE("a cursor of another key or action reads nothing", "[certificates][log
     CHECK(foreign.status == "invalid");
     CHECK(foreign.reason == "bad_cursor");
     CHECK(reads == 0);
+}
+
+TEST_CASE("the login plan reads the account's own keychain or says why it does not", "[certificates][login_keychain]") {
+    using Kind = cd::LoginTarget::Kind;
+    std::vector<std::string> asked;
+    const auto make = [&asked](const std::string& path) {
+        asked.push_back(path);
+        return keychain_of({});
+    };
+    const auto plan = cd::login_plan({Kind::account, "/Users/sam"}, make);
+    REQUIRE(plan.size() == 1);
+    CHECK(plan[0].id == "mac:login");
+    CHECK(plan[0].kind == "user");
+    CHECK(asked == std::vector<std::string>{kPath});
+
+    const auto row_of = [&make](const cd::LoginTarget& target) {
+        const auto one = cd::login_plan(target, make);
+        REQUIRE(one.size() == 1);
+        CHECK(one[0].id == "mac:login");
+        CHECK(one[0].kind == "user");
+        const cd::Chunk chunk = one[0].read("", 1, 1);
+        CHECK_FALSE(chunk.ok);
+        return std::pair{chunk.failure.state, chunk.failure.reason.str()};
+    };
+    asked.clear();
+    const std::pair unresolved{cd::CoverageState::inaccessible, std::string{"read_failed"}};
+    CHECK(row_of({Kind::unresolved, "/Users/sam"}) == unresolved);
+    for (const char* home : {"", "Users/sam", "/Users/sa\nm", "/Users/sa|m", "/Users/sa\\m"})
+        CHECK(row_of({Kind::account, home}) == unresolved);
+    CHECK(row_of({Kind::superuser, ""}) == std::pair{cd::CoverageState::not_attempted, std::string{"needs_user_session"}});
+    CHECK(row_of({Kind::other_os, ""}) == std::pair{cd::CoverageState::unsupported, std::string{"not_supported_here"}});
+    CHECK(asked.empty());
 }

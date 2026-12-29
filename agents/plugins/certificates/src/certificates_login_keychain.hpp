@@ -1,19 +1,24 @@
 // certificates_login_keychain.hpp -- the pure parts of certificates.login_keychain (ADR-3010), the read of the
-// calling user's own login keychain inside that user's session: the limits one slice runs under. Nothing here
-// touches the OS.
+// calling user's own login keychain inside that user's session: the limits one slice runs under and the plan of one
+// source. The macOS shell resolves the account and reads the keychain; nothing here touches the OS.
 #pragma once
 
 #include "certificates_discover.hpp"
+#include "certificates_file_leg.hpp"
 
+#include <macos_console_user.hpp>  // login_keychain_path
 #include <session_bridge_wire.hpp> // the capture one session call has
 
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <string>
 #include <string_view>
+#include <vector>
 
 namespace yuzu::certificates_discover {
 
+inline constexpr std::string_view kLoginSourceId = "mac:login";
 inline constexpr CursorShape kLoginKeychainCursor{.label = "yuzu.certificates.login_keychain.cursor"};
 
 /// One slice's rows and the part of them kept for the cursor row and the trailer. A session call captures at most
@@ -34,6 +39,43 @@ static_assert(kLoginKeychainCursor.max_token + sc::kCoverageRowBytes <= kLoginTa
     if (time_left_ms >= 0)
         budget = std::clamp(std::chrono::milliseconds{time_left_ms} - kMargin, std::chrono::milliseconds{0}, kCeiling);
     return {budget, kLoginSliceBytes, kLoginTailReserve};
+}
+
+/// The account whose login keychain a call reads: the process's own, as the shell resolved it.
+struct LoginTarget {
+    enum class Kind { account, unresolved, superuser, other_os };
+    Kind kind = Kind::unresolved;
+    std::string home; ///< the account's home directory from the password database
+};
+
+/// The plan of one login_keychain slice: the account's login keychain (`make_source(path)`), or the one coverage row
+/// that says why it is not read. Root has no login keychain session of its own and is not read.
+template <class MakeSource>
+[[nodiscard]] std::vector<Source> login_plan(const LoginTarget& target, const MakeSource& make_source) {
+    const auto not_read = [](SourceStatus status) {
+        return std::vector<Source>{status_source(std::string(kLoginSourceId), "user", std::move(status))};
+    };
+    switch (target.kind) {
+    case LoginTarget::Kind::superuser:
+        return not_read({CoverageState::not_attempted, "needs_user_session"});
+    case LoginTarget::Kind::other_os:
+        return not_read({CoverageState::unsupported, "not_supported_here"});
+    case LoginTarget::Kind::account:
+        // the path is written into rows: a home that could forge one is not read
+        if (target.home.find_first_of("\n\r|\\") == std::string::npos)
+            if (const auto path = yuzu::macos::login_keychain_path(target.home))
+                return {make_source(*path)};
+        break;
+    case LoginTarget::Kind::unresolved:
+        break;
+    }
+    return not_read({CoverageState::inaccessible, "read_failed"});
+}
+
+/// The rest of the read a login_keychain slice ended inside of, for the slice that continues it.
+[[nodiscard]] inline CarryHolder& login_keychain_carry() {
+    static CarryHolder held{kWalkHeldIdleLimit};
+    return held;
 }
 
 } // namespace yuzu::certificates_discover
