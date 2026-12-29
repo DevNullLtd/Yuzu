@@ -192,7 +192,7 @@ std::vector<std::string> new_inv_rows(const pkgdb::HostPackages& h) {
         if (auto r = inv::inv_record_from_dpkg(p))
             out.push_back(inv::format_inv_row(*r));
     for (const auto& p : h.rpm)
-        out.push_back(inv::format_inv_row(inv::inv_record_from_rpm(p, utc_tm)));
+        out.push_back(inv::format_inv_row(inv::inv_record_from_rpm(p)));
     std::sort(out.begin(), out.end());
     return out;
 }
@@ -1800,11 +1800,11 @@ TEST_CASE("pkgdb mapping: rpm publisher, signature, epoch and date", "[installed
     SECTION("vendor, else packager, else empty; list shows the vendor or a dash") {
         p.vendor = "V";
         p.packager = "P";
-        CHECK(inv::inv_record_from_rpm(p, tm_of).publisher == "V");
+        CHECK(inv::inv_record_from_rpm(p).publisher == "V");
         p.vendor.clear();
-        CHECK(inv::inv_record_from_rpm(p, tm_of).publisher == "P");
+        CHECK(inv::inv_record_from_rpm(p).publisher == "P");
         p.packager.clear();
-        CHECK(inv::inv_record_from_rpm(p, tm_of).publisher.empty());
+        CHECK(inv::inv_record_from_rpm(p).publisher.empty());
         CHECK(parsers::app_record_from_rpm(p, tm_of).publisher == "-");
         p.vendor = "V";
         CHECK(parsers::app_record_from_rpm(p, tm_of).publisher == "V");
@@ -1826,11 +1826,11 @@ TEST_CASE("pkgdb mapping: rpm publisher, signature, epoch and date", "[installed
             INFO(vendor << " / " << packager);
             p.vendor = vendor;
             p.packager = packager;
-            CHECK(inv::inv_record_from_rpm(p, tm_of).publisher == oracle_publisher(vendor, packager));
+            CHECK(inv::inv_record_from_rpm(p).publisher == oracle_publisher(vendor, packager));
         }
         p.vendor = "%{vendor}";
         p.packager = "P";
-        CHECK(inv::inv_record_from_rpm(p, tm_of).publisher == "P"); // the packager, never the unexpanded macro
+        CHECK(inv::inv_record_from_rpm(p).publisher == "P"); // the packager, never the unexpanded macro
     }
     SECTION("a stored (none) vendor lists as a dash, as the old path's parse_rpm_list read it") {
         const auto old_rows = parsers::parse_rpm_list("pkg|1.0-2.el9|(none)|\n");
@@ -1842,33 +1842,33 @@ TEST_CASE("pkgdb mapping: rpm publisher, signature, epoch and date", "[installed
         CHECK(parsers::app_record_from_rpm(p, tm_of).publisher == "V");
     }
     SECTION("signed when either stored tag has bytes, unsigned when neither") {
-        CHECK(inv::inv_record_from_rpm(p, tm_of).signature_status == "unsigned");
+        CHECK(inv::inv_record_from_rpm(p).signature_status == "unsigned");
         p.sigpgp = true;
-        CHECK(inv::inv_record_from_rpm(p, tm_of).signature_status == "signed");
+        CHECK(inv::inv_record_from_rpm(p).signature_status == "signed");
         p.sigpgp = false;
         p.rsaheader = true;
-        CHECK(inv::inv_record_from_rpm(p, tm_of).signature_status == "signed");
+        CHECK(inv::inv_record_from_rpm(p).signature_status == "signed");
     }
     SECTION("an absent epoch reads empty; epoch 0 reads \"0\"") {
-        CHECK(inv::inv_record_from_rpm(p, tm_of).epoch.empty());
+        CHECK(inv::inv_record_from_rpm(p).epoch.empty());
         p.epoch = 0;
-        CHECK(inv::inv_record_from_rpm(p, tm_of).epoch == "0");
+        CHECK(inv::inv_record_from_rpm(p).epoch == "0");
         p.epoch = 4000000000u;
-        CHECK(inv::inv_record_from_rpm(p, tm_of).epoch == "4000000000");
+        CHECK(inv::inv_record_from_rpm(p).epoch == "4000000000");
     }
     SECTION("the date goes through the injected local-time function; absent reads empty") {
         p.install_time = 86400;
-        const auto r = inv::inv_record_from_rpm(p, tm_of);
+        const auto r = inv::inv_record_from_rpm(p);
         CHECK(asked == 86400);
         CHECK(r.install_date == "Fri Jan  2 00:00:00 1970");
         CHECK(parsers::app_record_from_rpm(p, tm_of).install_date == "Fri Jan  2 00:00:00 1970");
         p.install_time.reset();
-        CHECK(inv::inv_record_from_rpm(p, tm_of).install_date.empty());
+        CHECK(inv::inv_record_from_rpm(p).install_date.empty());
         CHECK(parsers::app_record_from_rpm(p, tm_of).install_date.empty());
     }
     SECTION("the list version is VERSION-RELEASE; the inventory splits them") {
         CHECK(parsers::app_record_from_rpm(p, tm_of).version == "1.0-2.el9");
-        const auto r = inv::inv_record_from_rpm(p, tm_of);
+        const auto r = inv::inv_record_from_rpm(p);
         CHECK(r.version == "1.0");
         CHECK(r.release == "2.el9");
         CHECK(r.arch == "x86_64");

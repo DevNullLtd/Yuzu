@@ -28,8 +28,6 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdint>
-#include <ctime>
-#include <functional>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -231,15 +229,14 @@ inline std::string parse_os_release(std::string_view content, std::string_view k
 }
 
 // One installed rpm package -> its `inv|` record. The date is the UTC calendar date of the stored
-// INSTALLTIME; the injected local-time function is not read.
+// INSTALLTIME.
 //
 //   epoch     the decimal EPOCH, or empty when the tag is absent (rpm printed "(none)")
 //   publisher the declared VENDOR, else PACKAGER (a person, kept only as the fallback), else empty
 //   signature "signed" when SIGPGP (payload) or RSAHEADER (header) holds bytes, else "unsigned" --
 //             the STORED tags only, never a live verification (modern RHEL/Fedora/SUSE packages are
 //             frequently header-signed only, so SIGPGP alone would mislabel them; PR #1804 parity)
-[[nodiscard]] inline InvRecord inv_record_from_rpm(const yuzu::shared::RpmPackage& p,
-                                     const std::function<std::tm(std::int64_t)>& /*to_local_tm*/) {
+[[nodiscard]] inline InvRecord inv_record_from_rpm(const yuzu::shared::RpmPackage& p) {
     InvRecord r;
     r.name = p.name;
     if (p.epoch)

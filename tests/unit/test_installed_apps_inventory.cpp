@@ -553,17 +553,7 @@ TEST_CASE("inv_record_from_rpm: the same fields the old rpm line parser produced
     p.packager = "Rocky Linux Build System (Peridot) <releng@rockylinux.org>";
     p.install_time = 1700432736; // Sun Nov 19 22:25:36 2023 UTC
     p.rsaheader = true;
-    const auto utc = [](std::int64_t t) {
-        std::tm out{};
-        const std::time_t tt = static_cast<std::time_t>(t);
-#ifdef _WIN32
-        gmtime_s(&out, &tt);
-#else
-        gmtime_r(&tt, &out);
-#endif
-        return out;
-    };
-    const auto r = inv_record_from_rpm(p, utc);
+    const auto r = inv_record_from_rpm(p);
     CHECK(r.name == "libgcc");
     CHECK(r.epoch.empty());
     CHECK(r.version == "11.4.1");

@@ -563,7 +563,7 @@ InvCollection get_inventory_linux() {
         // vuln_identity.hpp (PR #1804) does, so the two collectors agree on this field. The
         // publisher is the declared VENDOR, falling back to PACKAGER (a person) when VENDOR is unset.
         for (const auto& pkg : host.rpm)
-            recs.push_back(inv::inv_record_from_rpm(pkg, local_tm));
+            recs.push_back(inv::inv_record_from_rpm(pkg));
     } else if (auto path = yuzu::agent::probe_tool_path({"/usr/bin/pacman", "/bin/pacman", "/usr/local/bin/pacman"});
                !path.empty()) {
         // installed_apps/get_inventory_linux#3
