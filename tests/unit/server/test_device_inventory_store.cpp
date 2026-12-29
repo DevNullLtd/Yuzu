@@ -1690,9 +1690,9 @@ TEST_CASE("v2 round trip: every scalar and every list column reads back exactly;
 
     // A blank OS or posture value replaces the stored one.
     DeviceCiRecord c = b;
-    for (std::string* v : {&c.os_display_version, &c.timezone, &c.last_boot, &c.os_install_date,
-                           &c.directory_site, &c.encryption_summary, &c.mdm_enrolled,
-                           &c.mdm_provider, &c.vm_flag, &c.hypervisor})
+    for (std::string* v :
+         {&c.os_display_version, &c.timezone, &c.last_boot, &c.os_install_date, &c.directory_site,
+          &c.encryption_summary, &c.mdm_enrolled, &c.mdm_provider, &c.vm_flag, &c.hypervisor})
         v->clear();
     REQUIRE(put(c) == InventoryIngestOutcome::kStored);
     verify(c);
