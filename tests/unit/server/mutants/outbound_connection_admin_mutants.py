@@ -266,6 +266,61 @@ MUTANTS = [
     ("70-test-reply-is-not-a-200", "outbound_connection_routes.cpp", [
         ("ob::credential_test_detail(detail_text, *outcome), 200,",
          "ob::credential_test_detail(detail_text, *outcome), 201,")]),
+    # Killed by "a credential test without its attempted row makes no call and keeps the place".
+    ("71-attempted-row-result-ignored", "outbound_connection_routes.cpp", [
+        ("        if (!detail::audit_attempted(deps_.audit_fn, req, res, action.verb, kTargetType, "
+         "target,\n                                     detail_text))\n            return;\n"
+         "        std::expected<ob::TrialResult, ob::ConnectionError> outcome =",
+         "        static_cast<void>(detail::audit_attempted(deps_.audit_fn, req, res, action.verb, "
+         "kTargetType,\n                                                  target, detail_text));\n"
+         "        std::expected<ob::TrialResult, ob::ConnectionError> outcome =")]),
+    # Killed by "a credential test refused before the call sends nothing and says why", section
+    # "an unknown or oversized id" (a bad body for an id that does not exist is 400, not 404).
+    ("72-connection-read-before-the-body", "outbound_connection_routes.cpp", [
+        ("        const auto parsed = ob::parse_credential_body(req.body, ob::CredentialOp::Test);\n"
+         "        if (!parsed) {\n"
+         "            refuse(req, res, action, target, \"bad_body\", {}, 400, parsed.error().message, "
+         "true,\n                   false, {});\n            return;\n        }\n"
+         "        const auto current = target_of(req, res, action, raw);\n"
+         "        if (!current)\n            return;\n        const std::string& slug = "
+         "current->spec.slug;\n        if (current->spec.auth != ob::AuthScheme::OAuth2ClientCredentials) {",
+         "        const auto current = target_of(req, res, action, raw);\n"
+         "        if (!current)\n            return;\n"
+         "        const auto parsed = ob::parse_credential_body(req.body, ob::CredentialOp::Test);\n"
+         "        if (!parsed) {\n"
+         "            refuse(req, res, action, target, \"bad_body\", {}, 400, parsed.error().message, "
+         "true,\n                   false, {});\n            return;\n        }\n"
+         "        const std::string& slug = current->spec.slug;\n"
+         "        if (current->spec.auth != ob::AuthScheme::OAuth2ClientCredentials) {")]),
+    # Killed by "an error of the trial after the attempted row answers as a promote does and
+    # keeps the minute", section "the staged credential was gone when it was opened".
+    ("73-late-next-missing-answered-as-changed", "outbound_connection_routes.cpp", [
+        ("            refuse_error(req, res, action, target, outcome.error(), slug);",
+         "            refuse_error(req, res, action, target,\n"
+         "                         outcome.error() == ob::ConnectionError::NextMissing\n"
+         "                             ? ob::ConnectionError::Changed\n"
+         "                             : outcome.error(),\n                         slug);")]),
+    # Killed by "a credential test that throws gives a fixed 503 and a failure row" (the hint is
+    # a minute: body and Retry-After).
+    ("74-test-failed-retry-time-dropped", "outbound_connection_routes.cpp", [
+        ('                       "test_failed", kTestFailedRetryMs);', '                       "test_failed");')]),
+    ("75-test-failed-retry-time-short", "outbound_connection_routes.cpp", [
+        ("constexpr std::int64_t kTestFailedRetryMs =\n"
+         "    std::chrono::duration_cast<std::chrono::milliseconds>(ob::kTrialInterval).count();",
+         "constexpr std::int64_t kTestFailedRetryMs = 5000;")]),
+    # Killed by the same case (one warning line with the connection id).
+    ("76-test-failed-not-logged", "outbound_connection_routes.cpp", [
+        ("            log_test_failed(current->id);", "            static_cast<void>(current->id);")]),
+    # Killed by "a credential test that throws with its failure row lost still answers 503
+    # test_failed and says so".
+    ("77-test-failed-hides-the-lost-row", "outbound_connection_routes.cpp", [
+        ("            (void)detail::emit_behavioral_audit(\n"
+         "                deps_.audit_fn, req, res, action.verb, \"failure\", kTargetType, target,\n"
+         "                ob::refusal_audit_detail(detail::ensure_correlation_id(res), "
+         "\"test_failed\", slug));",
+         "            static_cast<void>(deps_.audit_fn(req, action.verb, \"failure\", kTargetType, "
+         "target,\n                                             ob::refusal_audit_detail(\n"
+         "                detail::ensure_correlation_id(res), \"test_failed\", slug)));")]),
 ]
 
 

@@ -4432,6 +4432,9 @@ TEST_CASE("openapi_spec_json(): the outbound credential routes name their 409 an
     CHECK(has(test["responses"]["429"]["description"], "test_too_soon"));
     CHECK(test["responses"]["429"]["headers"].contains("Retry-After"));
     CHECK(has(test["responses"]["503"]["description"], "test_busy"));
+    CHECK(
+        has(test["responses"]["503"]["description"], "test_failed; retry_after_ms is one minute"));
+    CHECK(has(test["responses"]["503"]["headers"]["Retry-After"]["description"], "test_failed"));
     CHECK(has(test["description"], "does not show that the resource accepts that token"));
     const json& reply =
         spec["components"]["schemas"]["OutboundCredentialTestResult"]["properties"]["data"];

@@ -171,6 +171,30 @@ MUTANTS = [
     ("42-log-line-adds-the-class", [
         ("    log_finished(id, out.result);\n    return out;",
          "    log_finished(id, std::string{out.result} + \" \" + std::string{out.status_class});\n    return out;")]),
+    # -- the hint of a running test, the null guard, the fixed result and the clock
+    # Killed by "T-TRIAL threads: two tests run at once, a third and a repeat are refused while
+    # they run" (the hint of a running connection whose call has started is the time left).
+    ("43-started-call-hint-only-when-not-running", [
+        ("        if (s.called_at.has_value()) {\n            // The call has started",
+         "        if (!s.running && s.called_at.has_value()) {\n            // The call has started")]),
+    # Killed by "T-TRIAL no call: a trial with no open function or no transport makes no test",
+    # section "no open function" (the call of an empty function throws).
+    ("44-null-open-guard-removed", [
+        ("held.trial_ != this || !cfg_.open || !cfg_.transport",
+         "held.trial_ != this || !cfg_.transport")]),
+    # Killed by the same case, section "no transport" (the open then answers NotFound).
+    ("45-null-transport-guard-removed", [
+        ("held.trial_ != this || !cfg_.open || !cfg_.transport",
+         "held.trial_ != this || !cfg_.open")]),
+    # Killed by "T-TRIAL result: each answer of the endpoint gives one result and one status
+    # class" (a 503 and a reset answer are `unavailable`).
+    ("46-failure-fallthrough-reported-refused", [
+        ("        break;\n    }\n    return \"unavailable\";",
+         "        break;\n    }\n    return \"refused\";")]),
+    # Killed by "T-TRIAL no call: a clock that throws in admit leaves the limiter as it was".
+    ("47-place-counted-before-the-clock-is-read", [
+        ("    const Clock::time_point now = now_();\n",
+         "    ++running_;\n    const Clock::time_point now = now_();\n")]),
 ]
 
 def hashes():

@@ -42,8 +42,10 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <expected>
 #include <initializer_list>
 #include <new>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>

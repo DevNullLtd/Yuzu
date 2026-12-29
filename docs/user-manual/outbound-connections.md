@@ -16,7 +16,7 @@ role may be granted it, and there is no further administrator check.
 | Operation | Allows |
 |---|---|
 | `Read` | list and read connections, and read their health (REST and MCP). With RBAC disabled this read needs an administrator session |
-| `Write` | create, replace, pause, resume, and stage, promote or discard a next credential |
+| `Write` | create, replace, pause, resume, and stage, promote, discard or test a next credential |
 | `Delete` | delete |
 
 The health read and the panel also need `OutboundRequest:Read`, because the queue counts cover every
@@ -114,8 +114,9 @@ names the token endpoint:
 Unknown keys inside `oauth` are refused, as is an `oauth` object on any other scheme or a missing
 one on this scheme. With `basic`, the client id and secret may hold only `A-Z a-z 0-9 - . _ ~`; use
 `form` for any other character. **The scope, the token path and the extra fields are stored and returned in the
-clear: never put a secret in one.** One that equals or contains the client secret is refused
-(`400`, `bad_oauth`) when the request carries the credential and the secret is 8 bytes or longer. The client id is not compared, so a token
+clear: never put a secret in one.** A scope, a token path or the value of an extra field that equals or
+contains the client secret is refused (`400`, `bad_oauth`) when the request carries the credential and the
+secret is 8 bytes or longer. The client id is not compared, so a token
 path that holds a tenant or client id is accepted. The names the server reserves are listed in
 [outbound-connections.md](../outbound-connections.md#oauth-20-client-credentials).
 
@@ -137,7 +138,8 @@ path that holds a tenant or client id is accepted. The names the server reserves
 A read and a write reply return the same `oauth` object (with explicit `token_host` and
 `token_port`) for this scheme. They never return the client id, the client secret or an access
 token. Yuzu makes no token call when a connection is created or changed; the first token call is
-made when a request for the connection is first sent, so a wrong client id or token path shows as a
+made when a request for the connection is first sent (or when an administrator tests a staged
+credential), so a wrong client id or token path shows as a
 held request ([runbook](../outbound-runbook.md#the-token-endpoint-refuses-or-is-down)), not as an
 error on the write.
 
@@ -168,12 +170,12 @@ staged), `next_revision` (an integer from 0), `paused`, `revision`,
 the epoch). No secret, user name or sealed value is returned. If a write was stored but cannot be
 read back, `data` holds only `id`.
 
-The reply of a stage, promote or discard holds the numbers that call committed. The reply of a test is
-different: see [Testing the staged credential](#testing-the-staged-credential). It is the connection as
+The reply of a stage, promote or discard holds the numbers that call committed. It is the connection as
 read after the call, when that read succeeded and both numbers in it are the ones the call committed.
 Otherwise (the read failed, or another call changed the connection between the commit and the read) `data`
 holds only `id`, `revision` and `next_revision`, with the numbers the call committed. A reply never carries
-another call's numbers.
+another call's numbers. The reply of a test is different: see
+[Testing the staged credential](#testing-the-staged-credential).
 
 `revision` moves with each replace and each promote. A replace that states a stale one is refused `409`; read the
 connection again. Pause, resume, stage, discard and test do not move it. `next_revision` moves with each stage, discard and
@@ -182,10 +184,10 @@ restored from a backup, read the connection again: both numbers are the backup's
 
 ### Rotating a credential
 
-When the vendor accepts both secrets for a while, rotate in four steps (five with the optional test) and no send fails. All
+When the vendor accepts both secrets for a while, rotate in five steps, one of them optional, and no send fails. All
 the calls need `OutboundConnection:Write` and a fresh MFA proof for a session with an enrolled factor, and
-they work on a paused connection. Each answers with the numbers it committed (see the reply under
-[Fields](#fields)). A body that does not parse is refused `400` before the id is looked up; a body that
+they work on a paused connection. A stage, promote or discard answers with the numbers it committed (see the
+reply under [Fields](#fields)); a test answers with a result. A body that does not parse is refused `400` before the id is looked up; a body that
 parses for an id that does not exist is `404`.
 
 1. **Read the connection.** Note `revision` and `next_revision`.
@@ -210,8 +212,11 @@ parses for an id that does not exist is `404`.
    written).
 5. **Watch the first sends, then revoke the old secret at the vendor.** The old secret is not kept in the
    row after the promote; keep it in your own vault until the first sends on the new one have succeeded,
-   because going back means staging it again and promoting it. Revoking a client secret may not revoke
-   tokens the vendor already issued.
+   because going back means staging it again and promoting it. A test also passes when the staged secret is
+   the one already in use, so check that the secret you staged is the new one before you revoke the old one.
+   Revoking a client secret may not revoke tokens the vendor already issued: sends can keep working for a
+   while on a cached token, so a send that works just after the revoke proves nothing. Promote before you
+   revoke.
 
 `POST .../credential/discard` with `{"next_revision": <number>}` removes a staged credential that
 should not be promoted.
@@ -226,7 +231,8 @@ minutes; the promote does not release the hold. Keep sends off the vendor for th
 3. Make the change at the vendor.
 4. Optionally test the staged credential (OAuth only). It works on the paused connection: it asks the token
    endpoint for a token and sends no request.
-5. Promote, then resume.
+5. Promote, then resume. Resume only after the promote: a resume without a promote still meets the `401`
+   while the sender holds the old token.
 
 While the connection is paused its queued requests are held, not failed: each is looked at again every 60
 seconds, no attempt row is written and nothing reaches the vendor, so no `401` is met. A request still ends
@@ -236,18 +242,19 @@ token endpoint with the new client secret, and a refusal there (`token_refused`)
 minutes too. A hold that is already in place is not released by a pause, a resume or a promote.
 
 **If the secret has leaked,** do not wait for the first sends: stage the new one, promote at once and revoke
-the old one at the vendor straight after. For a vendor that allows one secret at a time, use the pause steps
+the old one at the vendor straight after, once you have checked that the staged secret is the new one. For a
+vendor that allows one secret at a time, use the pause steps
 above ([runbook](../outbound-runbook.md#a-vendor-secret-is-to-be-changed)).
 
 | Answer | Meaning |
 |---|---|
 | `409` `changed` | the `revision` or `next_revision` stated is not the row's: another call moved it. Read the connection again |
 | `409` `next_missing` | nothing is staged ("no staged credential") |
-| `409` `next_unusable` | promote and test: the staged credential cannot be used ("the staged credential cannot be used; stage it again"): it is damaged, sealed for another destination, or fails the rules. One answer for every cause. If the encryption key was rotated on another server, first make sure this server's keys directory holds the new `secrets-kek-v<N>.key`, restart this server and promote again: a discard would drop a healthy staged credential. Otherwise check the connection's host and token endpoint, then stage the credential again or discard it |
+| `409` `next_unusable` | promote and test: the staged credential cannot be used ("the staged credential cannot be used; stage it again"): it is damaged, sealed for another destination, or fails the rules. One answer for every cause. If the encryption key was rotated on another server, first make sure this server's keys directory holds the new `secrets-kek-v<N>.key`, restart this server, then try again: a discard would drop a healthy staged credential. Otherwise check the connection's host and token endpoint, then stage the credential again or discard it |
 | `409` `test_not_supported` | test only: the connection's scheme is not `oauth2_client_credentials`, so there is no token endpoint to ask |
 | `429` `test_too_soon` | test only: this connection was tested in the last 60 seconds or is being tested; wait for the time in `Retry-After` |
-| `503` `test_busy` | test only: two tests are running; try again after the time in `Retry-After` |
-| `503` `test_failed` | test only: an unexpected error ended the test; no detail is given, and the audit log has a `failure` row |
+| `503` `test_busy` | test only: two tests are running; try again after the time in `Retry-After` (10 seconds) |
+| `503` `test_failed` | test only: an unexpected error ended the test; nothing stored changed. The call may have been made and the minute may be used, so wait 60 seconds (`Retry-After: 60`). No detail is given; the audit log has a `failure` row and the server log one warning line with the connection id |
 | `409` `current_unusable` | stage only: the current credential is missing, does not open, or was sealed for another destination than the connection names, so nothing was staged. One answer for the three causes. If the encryption key was rotated on another server, first make sure this server's keys directory holds the new `secrets-kek-v<N>.key`, restart this server and stage again: a replace would drop a healthy staged credential. Otherwise check the host and token endpoint, then replace the connection with its credential (`PUT`). A stage does not repair a damaged current credential; a promote of a credential staged earlier does when the current one is missing or does not open |
 | `400` | a body that does not parse, an unknown key, a `next_revision` that is not an integer from 0, a credential the scheme does not take or fails its rules |
 | `503` | a KEK rotation or re-wrap is running (stage and promote only: a discard and a test seal nothing), the store is unavailable or the audit log is unavailable: retry |
@@ -272,7 +279,9 @@ What an operator should know:
   `has_next_credential` is `true` either way, so only the number tells. Staging again changes no send, but it
   replaces whatever is staged, another administrator's credential included. A `503`
   can follow a commit whose reply was lost, and the audit log then shows `failure` for a change that was
-  committed. A promote that was applied and is sent again answers `409` `changed`.
+  committed. A promote that was applied and is sent again answers `409` `changed`. A test changes nothing and
+  moves no number, so reading the connection does not show it: if its reply was lost, the `test_result` in the
+  `outbound.connection.credential.test` audit row holds the answer.
 - **Linking a promote to its stage.** The success row of a stage carries `new_next_revision`; a promote that
   acts on that staged credential states the same number as `next_revision`.
 - **A wrong promote.** The vendor's `401` holds the connection for 15 minutes at a time, and requests
@@ -301,14 +310,15 @@ What an operator should know:
   the key version that sealed it exists. After you restore a backup, check each connection's current credential with the vendor: a
   restore to a point before a promote brings back a secret the vendor may have revoked, and its sends are
   refused `401`. Do not use a `revision` or `next_revision` read before the restore: read the connection again.
-- **No MCP tool.** MCP never stages, promotes, discards or tests.
+- **No MCP tool.** MCP never stages, promotes, discards or tests. From an MCP client, call these REST routes
+  with a token that holds `OutboundConnection:Write`; a service-scoped or MCP-tier token gets `403`.
 
 ### Testing the staged credential
 
 For an `oauth2_client_credentials` connection, `POST /api/v1/outbound/connections/{id}/credential/test` with
 `{"revision": <revision>, "next_revision": <next_revision>}` (the numbers you read, as for a promote) opens
-the staged credential, asks the connection's token endpoint for one token exactly as a send would, wipes the
-token and answers. Nothing stored changes, and a promote does not look at the result. Any other scheme is
+the staged credential, asks the connection's token endpoint for one token exactly as a send would, wipes
+Yuzu's own copies of the token and answers. Nothing stored changes, and a promote does not look at the result. Any other scheme is
 refused `409` `test_not_supported`.
 
 A test that ran always answers `200`, whatever the token endpoint said:
@@ -321,34 +331,44 @@ A test that ran always answers `200`, whatever the token endpoint said:
 |---|---|
 | `ok` | the token endpoint issued a token the sender would accept |
 | `refused` | a `4xx` other than `408`, `425` and `429`: the endpoint refused this client |
-| `unavailable` | no definite answer (unreachable, slow, the destination refused at call time), or `408`, `425`, `429` or `5xx` |
-| `invalid_response` | any other status, or a `200` whose body the token rules refuse |
+| `unavailable` | no definite answer (unreachable, slow, the destination refused at call time), `408`, `425`, `429` or `5xx`, or a `200` that came with a content encoding or was over the size cap |
+| `invalid_response` | any other status, or a `200` whose body the token rules refuse. A vendor that answers `200` with an error body for a refused secret reads this way too |
 
 `status_class` is `2xx`, `3xx`, `4xx`, `5xx` or `none` when there was no answer. The reply holds the numbers that
 were tested and nothing the endpoint said: no token, lifetime, scope, exact status, text or header.
 
 **What a pass shows, and what it does not.** `ok` shows that the endpoint accepted this client id and secret and
 answered in the form the sender uses. It does not show that the resource API accepts the token, that the new
-client has the same permissions or sees the same records, or that the secret stays valid.
+client has the same permissions or sees the same records, or that the secret stays valid. It covers the
+sign-in only: it does not check that the connection's other settings let a send go out.
 
 **What a test does at the vendor.**
 
 - It asks for a real token. Yuzu discards it and does not ask the vendor to revoke it, so it stays valid there
   until it expires.
 - A wrong secret is a failed login at the vendor. In a normal rotation the client id is the live one, so
-  repeated failures can trip a lockout that also hits live sends. That is why a test is limited.
+  repeated failures can trip a lockout that also hits live sends. That is why a test is limited. The vendor's
+  sign-in log shows the test as a client credentials sign-in from the server's address. Each server has its own
+  limit, so several servers can each make one call a minute, and all of them count against a lockout rule.
+- A new secret can be refused until the vendor has spread it. Wait and test again before you stage another.
+- After a `429` from the vendor, wait for the vendor's own time before you test again. The reply shows only the
+  class (`status_class`), not the vendor's wait time, and a test inside it can extend the throttle.
 - A vendor that cancels earlier tokens when it issues a new one can disturb a live send. The test does not touch
-  the token the sender holds, so the next send meets a `401`. If that token had been accepted before and a rule
+  the token the sender holds, so the next send meets a `401`. Pausing does not avoid it: pause, wait until
+  `sending` is 0, test, then promote before you resume, because a resume without a promote still meets the
+  `401` while the old token is cached. If that token had been accepted before and a rule
   of the pack declares the `401` as `auth_failed`, the request is tried again after about a second with a new
   token; otherwise the connection is held for up to 15 minutes ([runbook](../outbound-runbook.md#a-credential-was-refused)).
   The first token call after a promote does the same.
 
 **Limits.** One test per connection in 60 seconds, counted from the start of the call (staging again does not
 reset it), and two tests at once in the whole server. A test refused for the first is `429` `test_too_soon`, for
-the second `503` `test_busy`; both carry `Retry-After` and `error.retry_after_ms` with the time to wait (the time left of the minute, or 10
-seconds for a test that is running or for `test_busy`). A test that ended before the call was made (a
-`next_unusable` answer, for example) does not use up the minute. An unexpected error during a test answers `503`
-`test_failed` with no detail and a `failure` audit row; the minute is used up when the call had been started. The
+the second `503` `test_busy`; both carry `Retry-After` and `error.retry_after_ms` with the time to wait. For `test_too_soon` it is the time
+left of the minute once the earlier call has started, and 10 seconds before that; for `test_busy` it is 10
+seconds. A test that ended before the call was made (a `next_unusable` answer, for example) does not use up the
+minute. An unexpected error during a test answers `503` `test_failed` with no detail, a `failure` audit row and
+one warning line in the server log that holds the connection id and no error text; it carries
+`Retry-After: 60` and `error.retry_after_ms` of 60000, because the minute is used up when the call had been started. The
 limits are held in the memory of one server process: a restart clears them, another server has its own, and
 deleting a connection and creating it again starts a new count. A test is not counted in the send or token-fetch
 metrics, and it does not touch the sender's cached tokens, failure memory, holds or circuit breaker.
@@ -521,14 +541,16 @@ refused for its current credential writes a `failure` row with `reason=current_u
 call writes its `mcp.<tool>` row.
 
 A test of a staged credential writes `outbound.connection.credential.test` rows with the detail of a promote
-(correlation id, slug, scheme, the two numbers the caller stated). A test refused before the call (a body or an
-id that does not fit, a scheme with no token endpoint, a stale number, nothing staged, or a limit) writes one
-`denied` row, or a `failure` row for `test_busy`, which is not a caller fault, and no `attempted` row. Otherwise
-the `attempted` row comes first (if it cannot be stored, `503` and no call). The outcome row then follows:
-`success` only for the result `ok`, and `failure` for `refused`, `unavailable` and `invalid_response`; its
-detail adds ` test_result=<result> status_class=<class>`, both fixed names, never a status code or any text from
-the token endpoint. A staged credential that cannot be used writes a `failure` row with `reason=next_unusable`
-and uses up no part of the minute. If the outcome row is lost the reply keeps its `200`, with
+(correlation id, slug, scheme, the two numbers the caller stated). A test refused before the `attempted` row (a body or an
+id that does not fit, a scheme with no token endpoint, a stale number, nothing staged, or a limit) writes that
+one row alone: `denied`, or `failure` for `test_busy`, which is not a caller fault. Otherwise the `attempted`
+row comes first (if it cannot be stored, `503` and no call) and an outcome row follows: `success` only for the
+result `ok`, and `failure` for `refused`, `unavailable` and `invalid_response`, for `test_failed`, and for a
+store error or a stopping server; a number that changed after the route read the connection is a `denied` row.
+The outcome row of a test that ran adds ` test_result=<result> status_class=<class>`, both fixed names, never a
+status code or any text from the token endpoint. A staged credential that cannot be used writes a `failure` row
+with `reason=next_unusable` and uses up no part of the minute. The row names the connection and the two numbers,
+not the endpoint: the token endpoint is in the detail of the connection's latest `create` or `update` row. If the outcome row is lost the reply keeps its `200`, with
 `Sec-Audit-Failed: true` and `audit_persisted: false`.
 
 ## Known limits
@@ -550,6 +572,8 @@ and uses up no part of the minute. If the outcome row is lost the reply keeps it
   needs no pass. There is no expiry for a staged credential and no automatic promotion or fallback between the
   two credentials.
 - The limits of a test are in the memory of one server process; a restart clears them.
+- Yuzu wipes its own copies of an access token, for a test and for a send. Copies inside the HTTP, TLS and JSON
+  libraries are not wiped.
 - **The plaintext credential stays in memory after a write.** A create, replace or stage body arrives as
   the HTTP library's request buffer, which the server does not wipe, and the JSON parser may have
   copied it while reading. The server copies the user name and secret into wiping buffers and zeroes

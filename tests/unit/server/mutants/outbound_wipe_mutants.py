@@ -67,7 +67,8 @@ MUTANTS = [
     ("06-accepted-document-is-zeroed-too", "outbound_strict_json.cpp", [
         ("    wipe.keep();\n    return root;", "    zero_strings(root);\n    wipe.keep();\n    return root;")]),
     ("07-zeroing-writes-nothing", "outbound_strict_json.cpp", [
-        ("        p[i] = 0;", "        p[i] = static_cast<char>(p[i]);")]),
+        ("        ::yuzu::secure_zero(tree.get_ref<std::string&>());",
+         "        static_cast<void>(tree.get_ref<std::string&>());")]),
     ("08-bearer-value-always-fits", "outbound_credential_injection.hpp", [
         ("        return secret_bytes <= kMaxHeaderValueBytes - kBearerPrefixBytes;",
          "        return true;")]),

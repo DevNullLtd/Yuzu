@@ -25,7 +25,7 @@ held for an operator.
 | staged credential | optional, write-only, never returned: a second sealed credential that waits for a promote (see [Credential rotation](#credential-rotation)); the connection read shows only `has_next_credential`, `next_staged_at` and `next_revision` |
 | allowed definitions | (pack name, definition id) pairs from the shipped packs, each once, at most 256; an empty list allows nothing |
 | quota group | empty (the default), or `[a-z][a-z0-9_]{0,63}`; connections with the same non-empty group share one request budget and one throttle pause |
-| paused | a pause flag (stored; nothing reads it yet) |
+| paused | a pause flag (stored). While it is set the sender sends nothing for the connection |
 
 A key header that equals, ignoring case, a header or the key carrier header of an allowed
 definition is refused. The store holds at most 1000 connections; every write transaction of the store sets the
@@ -221,7 +221,7 @@ tool for them and never handles a credential.
   the staged credential is held in a wiping buffer and wiped on every path.
 - **Test.** `POST .../{id}/credential/test` with `revision` and `next_revision` is for an administrator who
   is about to promote a staged credential on an `oauth2_client_credentials` connection. It opens the staged
-  credential, asks the connection's token endpoint for one token, wipes the token and answers. The call is
+  credential, asks the connection's token endpoint for one token, wipes Yuzu's own copies of the token and answers. The call is
   the one a send makes: the same code builds the request, the same address check judges the destination at
   call time, no redirect is followed, there is one call and no retry, and the deadline is 10 seconds. It
   changes nothing that is stored: `revision`, `next_revision` and both credential columns stay as they were.
@@ -243,7 +243,7 @@ tool for them and never handles a credential.
     |---|---|
     | `ok` | the token endpoint answered `200` with a token the sender would accept: `access_token`, `token_type` bearer and, when present, a valid `expires_in` |
     | `refused` | a `4xx` other than `408`, `425` and `429` |
-    | `unavailable` | no definite answer (unreachable, slow, the destination refused at call time), or `408`, `425`, `429` or `5xx` |
+    | `unavailable` | no definite answer (unreachable, slow, the destination refused at call time), `408`, `425`, `429` or `5xx`, or a `200` that came with a content encoding or was over the size cap |
     | `invalid_response` | any other status, or a `200` the token rules refuse |
 
     `status_class` is `2xx`, `3xx`, `4xx`, `5xx` or `none` (no answer). The reply never holds the token, its
@@ -251,17 +251,19 @@ tool for them and never handles a credential.
     resolved address or which rule an answer failed.
   - **What a pass shows.** The endpoint accepted this client id and secret and issued a token in the form the
     sender uses. It does not show that the resource accepts the token, that the new client has the same
-    permissions or sees the same records, or that the secret stays valid. A promote does not need a pass and
-    does not look at any result.
+    permissions or sees the same records, or that the secret stays valid. It covers the sign-in only: it does not
+    check that the connection's other settings let a send go out. A promote does not need a pass and does not
+    look at any result.
   - **Limits.** One call per connection in 60 seconds, counted from the start of the call, so staging again
     does not reset it; and at most 2 tests at once in the server, because each holds an HTTP worker for up to
     about 10.5 seconds. A test refused for either is `429` `test_too_soon` (this connection was tested in the
     last minute or is being tested) or `503` `test_busy` (two are running), with a `Retry-After` header and
-    `error.retry_after_ms` that carry the time to wait (the time left of the minute, 10 seconds for a test of the
-    same connection that is running, and 10 seconds for `test_busy`). A test that ended before it made the call
-    (for example `next_unusable`) does not use up the minute. An unexpected error during a test answers `503`
-    `test_failed` (retry, no detail) with a `failure` audit row; the place is given back, and the minute is used
-    up when the call had been started. The limits are in the
+    `error.retry_after_ms` that carry the time to wait: for `test_too_soon` the time left of the minute once the
+    earlier call has started, and 10 seconds before that; for `test_busy` 10 seconds. A test that ended before it
+    made the call (for example `next_unusable`) does not use up the minute. An unexpected error during a test
+    answers `503` `test_failed` (no detail) with `Retry-After: 60` and `error.retry_after_ms` of 60000, a `failure`
+    audit row and one warning line in the server log with the connection id and no error text; the place is
+    given back, and the minute is used up when the call had been started. The limits are in the
     memory of one server process: a restart clears them, a second server has its own, and deleting and
     creating a connection again starts a new count.
   - **At the vendor.** A test asks for a real token. Yuzu discards it and does not ask the vendor to revoke
@@ -269,7 +271,8 @@ tool for them and never handles a credential.
     normal rotation the client id is the live one, so repeated failures can trip a lockout that also hits
     live sends: that is why the limits exist. A vendor that cancels earlier tokens when it issues a new one
     can disturb a live send: the test does not touch the token the sender holds, so the next send meets a
-    `401`. If the sender's token had been accepted before and a rule of the pack declares that `401` as
+    `401`. Pausing does not avoid it: the sender keeps its cached token while the connection is paused, so promote
+    before you resume. If the sender's token had been accepted before and a rule of the pack declares that `401` as
     `auth_failed`, the request is tried again after about a second with a new token; otherwise the hold of up
     to 15 minutes applies ([outbound sender](outbound-sender.md#a-rejected-token)). The first token call after
     a promote has the same effect.
@@ -295,7 +298,8 @@ tool for them and never handles a credential.
   `form` keeps the staged credential.
 - **No MCP tool and no approval.** Stage, promote, discard and test need `OutboundConnection:Write` and a
   fresh MFA proof on a session with an enrolled factor, as every connection write does; an API
-  token is not asked for one. There is no second approver.
+  token is not asked for one. There is no second approver. From an MCP client, call these REST routes with a
+  token that holds `OutboundConnection:Write`; a service-scoped or MCP-tier token gets `403`.
 
 **What the sender does.** The sender opens the credential per send, so a send that is already on the wire
 finishes on the credential it started with. A send that read the connection before a promote and opens
@@ -459,7 +463,8 @@ connection is deleted, its token is dropped when the sender next meets a request
 connection, or when the cache bound evicts it; every drop wipes the token, and the process wipes
 every cached token when it stops. Every string value of the parsed answer is zeroed
 as well, on success and on every refusal (a duplicate key and trailing bytes included); object keys and the working
-buffers of the JSON library are not.
+buffers of the JSON library are not, and neither are the copies the HTTP and TLS libraries make. The same holds
+for the token of a test.
 
 **What a failed token call does.** The request is held, nothing is sent to the destination, and no
 `attempt` row is written. The wait depends on the answer ([outbound sender](outbound-sender.md#a-token-call-that-fails)):

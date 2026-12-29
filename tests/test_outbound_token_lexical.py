@@ -16,7 +16,7 @@ rule. It is lexical: a floor under the unit tests, not a proof. Rules:
   4. the only members read from an answer are `access_token`, `token_type` and `expires_in`
      (every `->find("...")` / `.find("...")` literal on the parsed document); `refresh_token`,
      `instance_url` and every other member are never named.
-  5. one send, one open: exactly one `.send(` in the .cpp, inside `call_token_endpoint`, and
+  5. one send, one open: exactly one `.send(` or `->send(` in the .cpp, inside `call_token_endpoint`, and
      exactly one `cfg_.open(`, inside `OAuthTokenSource::fetch`. `call_token_endpoint(` is called
      once, from `fetch`. `fetch` is called only after `lock.unlock();`, so the call and the
      credential open never run under the cache's lock.
@@ -156,8 +156,8 @@ def check_all(files):
     if call_body is None:
         found.append(f"{CPP}: call_token_endpoint not found (rule 5)")
     else:
-        total = len(re.findall(r"\.\s*send\s*\(", cpp_code))
-        inside = len(re.findall(r"\.\s*send\s*\(", call_body))
+        total = len(re.findall(r"(?:\.|->)\s*send\s*\(", cpp_code))
+        inside = len(re.findall(r"(?:\.|->)\s*send\s*\(", call_body))
         if total != 1 or inside != 1:
             found.append(f"{CPP}: expected exactly one send( and inside call_token_endpoint, found "
                          f"{total} in the file and {inside} in it (rule 5)")
@@ -323,6 +323,13 @@ class SelfTest(unittest.TestCase):
                           "    (void)call_token_endpoint(cfg_.transport, snapshot.spec.oauth, "
                           "cfg_.url_scheme, policy, *opened, cfg_.fetch_deadline);\n"
                           "    out.token = std::move(call.token);"), 5)
+        # a send through a pointer counts too
+        self.fires(mutate(self.real, CPP, "OAuthTokenSource::~OAuthTokenSource() {",
+                          "OAuthTokenSource::~OAuthTokenSource() {\n    cfg_.transport->send(*x, d);"),
+                   5)
+        self.fires(mutate(self.real, CPP, "OAuthTokenSource::Fetched OAuthTokenSource::fetch(const Connection& snapshot) {",
+                          "OAuthTokenSource::Fetched OAuthTokenSource::fetch(const Connection& snapshot) {\n"
+                          "    p->send(*x, d);"), 5)
         # the helper is no longer called from fetch
         self.fires(mutate(self.real, CPP, "TokenCall call = call_token_endpoint(",
                           "TokenCall call = call_other("), 5)

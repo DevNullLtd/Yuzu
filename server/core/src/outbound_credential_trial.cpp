@@ -94,9 +94,12 @@ std::expected<CredentialTrial::Permit, TrialDenied> CredentialTrial::admit(std::
         const Slot& s = it->second;
         std::chrono::milliseconds retry =
             std::chrono::duration_cast<std::chrono::milliseconds>(kTrialBusyRetry);
-        if (!s.running && s.called_at.has_value()) {
-            // The time left of the interval, rounded up to a whole millisecond and never longer
-            // than the interval itself (the clock may be set back by a test).
+        if (s.called_at.has_value()) {
+            // The call has started, running or finished: the time left of the interval, rounded
+            // up to a whole millisecond and never longer than the interval itself (the clock may
+            // be set back by a test). A running call can be older than the interval, so the
+            // lower bound is one millisecond. A running slot whose call has not started keeps
+            // kTrialBusyRetry.
             const auto left = kTrialInterval - (now - *s.called_at);
             retry = std::clamp(
                 std::chrono::ceil<std::chrono::milliseconds>(left), std::chrono::milliseconds{1},

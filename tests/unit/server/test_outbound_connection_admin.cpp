@@ -272,7 +272,7 @@ TEST_CASE("refusal_of: every store error has a status, fixed text and an audit c
         CHECK(r.retryable == retry);
         CHECK(r.caller_fault == caller);
     }
-    CHECK(refusal_of(E::DbError).remediation.find("read the connection") != std::string_view::npos);
+    CHECK(refusal_of(E::DbError).remediation == "read the connection to see its current state");
     const auto group = refusal_of(E::BadQuotaGroup);
     CHECK(group.status == 400);
     CHECK(group.message.find("quota_group") != std::string_view::npos);
@@ -523,7 +523,7 @@ TEST_CASE("refusal_of: a missing or unusable staged credential is a fixed 409",
     CHECK(unusable.message != missing.message);
     CHECK(unusable.remediation ==
           "if the encryption key was rotated on another server, make sure this server's keys "
-          "directory holds the new key file, restart this server and promote again; otherwise "
+          "directory holds the new key file, restart this server, then try again; otherwise "
           "check the connection's host and token endpoint, then stage the credential again or "
           "discard it");
 }

@@ -2838,6 +2838,10 @@ TEST_CASE("outbound connection routes[pg]: a credential test refused before the 
                                     R"({"revision":1,"next_revision":0})");
             reply_is(*res, 404, "not_found");
         }
+        // The body is read before the connection: a bad body for an id that does not exist is
+        // answered as a bad body.
+        const auto bad = h.call("POST", std::string{kBase} + "/999999/credential/test", "not json");
+        reply_is(*bad, 400, "bad_body");
     }
 
     SECTION("a scheme with no token endpoint, each of the other four") {
@@ -3006,10 +3010,16 @@ TEST_CASE("outbound connection routes[pg]: a credential test is limited per conn
             const auto running = run_test(h, a);
             CHECK(running->status == 429);
             CHECK(reason_of(*running) == "test_too_soon");
-            CHECK(retry_header(*running) == "10");
-            CHECK(retry_after_ms_of(*running) == 10000);
+            // Its call has started: the hint is the time left of the minute, not the busy time.
+            CHECK(retry_header(*running) == "60");
+            CHECK(retry_after_ms_of(*running) == 60000);
             CHECK(h.results(kTestOp) == std::vector<std::string>{"denied"});
             CHECK(transport.calls == 2);
+            h.trial_ms = 20000;
+            const auto later = run_test(h, a);
+            CHECK(later->status == 429);
+            CHECK(retry_header(*later) == "40");
+            CHECK(retry_after_ms_of(*later) == 40000);
 
             transport.release();
         }
@@ -3108,11 +3118,43 @@ TEST_CASE("outbound connection routes[pg]: a credential test that throws gives a
     CHECK(h.audit.back().detail.find("reason=test_failed") != std::string::npos);
     CHECK(h.audit.back().detail.find("boom-marker") == std::string::npos);
     CHECK(logs.text().find("boom-marker") == std::string::npos);
+    // One warning line, with the connection id and fixed words only.
+    const std::string line =
+        "the credential test of connection " + std::to_string(id) + " ended in a fault";
+    const auto first_at = logs.text().find(line);
+    REQUIRE(first_at != std::string::npos);
+    CHECK(logs.text().find(line, first_at + 1) == std::string::npos);
+    // The call may have been made, so the answer says to wait the whole minute.
+    CHECK(retry_after_ms_of(*res) == 60000);
+    CHECK(res->get_header_value("Retry-After") == "60");
     // The call was made, so the minute is used; the place is back, so another connection runs.
     CHECK(run_test(h, id)->status == 429);
     fail = false;
     const auto other = trial_connection(h, "throws_two");
     CHECK(run_test(h, other)->status == 200);
+}
+
+TEST_CASE("outbound connection routes[pg]: a credential test that throws with its failure row "
+          "lost still answers 503 test_failed and says so",
+          "[pg][outbound_connection_routes][outbound_trial]") {
+    Harness h;
+    auto& transport = h.use_scripted();
+    transport.handler = [](const PreparedRequest&) -> SendResult {
+        throw std::runtime_error("boom-marker");
+    };
+    h.start();
+    const auto id = trial_connection(h, "throws_lost");
+    h.audit.clear();
+    h.audit_fails = {"failure"};
+    const auto res = run_test(h, id);
+    INFO(res->body);
+    CHECK(res->status == 503);
+    CHECK(reason_of(*res) == "test_failed");
+    CHECK(res->get_header_value("Sec-Audit-Failed") == "true");
+    CHECK(res->get_header_value("Retry-After") == "60");
+    CHECK(res->body.find("boom-marker") == std::string::npos);
+    // Only the attempted row is stored.
+    CHECK(h.results(kTestOp) == std::vector<std::string>{"attempted"});
 }
 
 TEST_CASE("outbound connection routes[pg]: a trial that is not wired answers 503 before any gate",
@@ -3203,6 +3245,13 @@ TEST_CASE("outbound connection routes[pg]: an error of the trial after the attem
             // before it asks whether anything is staged: the body's numbers are stale, so
             // `changed`.
             409, "changed", "denied");
+        CHECK(transport.calls == 1);
+    }
+    SECTION("the staged credential was gone when it was opened") {
+        // Not reachable through the routes, which compare the numbers first; the hook gives the
+        // open's answer directly.
+        fails([]() -> std::optional<ConnectionError> { return ConnectionError::NextMissing; }, 409,
+              "next_missing", "denied");
         CHECK(transport.calls == 1);
     }
     SECTION("the store failed") {

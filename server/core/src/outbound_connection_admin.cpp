@@ -504,7 +504,7 @@ Refusal refusal_of(ConnectionError error) noexcept {
         // comes first in the advice: a discard drops a healthy staged credential.
         return {409, "the staged credential cannot be used; stage it again",
                 "if the encryption key was rotated on another server, make sure this server's keys "
-                "directory holds the new key file, restart this server and promote again; "
+                "directory holds the new key file, restart this server, then try again; "
                 "otherwise check the connection's host and token endpoint, then stage the "
                 "credential again or discard it",
                 false, false};
@@ -543,7 +543,7 @@ Refusal refusal_of(ConnectionError error) noexcept {
         return store_unavailable;
     case E::DbError:
         return {503, "the outbound connection store failed",
-                "read the connection to see whether the change was applied", true, false};
+                "read the connection to see its current state", true, false};
     case E::kCount:
         break;
     }

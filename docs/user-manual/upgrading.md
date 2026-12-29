@@ -214,7 +214,9 @@ This build is supported in a fresh deployment only, where every writer runs it (
 An administrator can ask an `oauth2_client_credentials` connection's token endpoint for one token with the staged
 client id and secret, before a promote (`POST /api/v1/outbound/connections/{id}/credential/test`). See
 [testing the staged credential](outbound-connections.md#testing-the-staged-credential) and
-[the connection reference](../outbound-connections.md#credential-rotation). What it does:
+[the connection reference](../outbound-connections.md#credential-rotation).
+This describes the build in a fresh deployment (see "Deployment contract (hard cutover)" in the Forensics
+section of this page): every writer runs this build. What it does:
 
 - **Nothing stored changes.** A test changes no row, no `revision` and no `next_revision`, and a promote does not
   need a pass or look at one. It works on a paused connection: the token endpoint is called, no request is sent
@@ -227,7 +229,7 @@ client id and secret, before a promote (`POST /api/v1/outbound/connections/{id}/
   that the endpoint accepted the client and issued a token the sender would accept; it does not show that the
   resource accepts the token or what the client may do.
 - **Limits.** One test per connection in 60 seconds and two at once in a server process, held in memory (a
-  restart clears them). Refusals: `429` `test_too_soon`, `503` `test_busy`, both with `Retry-After`. Any other
+  restart clears them). Refusals: `429` `test_too_soon` and `503` `test_busy`, both with `Retry-After`; an unexpected error answers `503` `test_failed`, also with `Retry-After`. Any other
   scheme answers `409` `test_not_supported`.
 - **One more step-up row.** The step-up table classifies the route `kRequired`, so the central check gates 60
   routes (58 ordinary rows and the 2 factor-credential rows). `OutboundConnection:Write` and MFA step-up on a
@@ -237,10 +239,24 @@ client id and secret, before a promote (`POST /api/v1/outbound/connections/{id}/
   connection that held a credential writes `credential=removed` in its `attempted` and `success` rows.
 - **One new OpenAPI operation.** The document has `postOutboundConnectionsByIdCredentialTest`, typed. No other
   `operationId` differs, so a generated client has one more method.
-- **Stricter checks when a connection is written.** A scope or a token path that equals or contains the client secret (of 8 bytes
-  or more) is refused, as an extra field value is; the client id is not compared, so a token path with a tenant or
-  client id is accepted. The scope is stored and returned in the clear. A DNS name with
-  a label of more than 63 bytes is refused as `bad_host`.
+
+## Behaviour change: stricter input checks on outbound connections (REST)
+
+This describes the build in a fresh deployment (see "Deployment contract (hard cutover)" in the Forensics
+section of this page): every writer runs this build. Two checks refuse a connection that holds the client secret
+in a clear field or a name that DNS cannot serve. They apply to the connection routes in [outbound connections](outbound-connections.md#fields):
+
+- **A secret in a field that is stored in the clear.** A create, a replace that carries a credential and a
+  stage refuse a scope, a token path or the value of an extra field that equals or contains the client secret,
+  when the secret is 8 bytes or longer: `400` `bad_oauth`. The client id is not compared, so a token path with a
+  tenant or client id is accepted. A replace that keeps the stored credential makes no such check.
+- **A DNS label of more than 63 bytes.** A create or a replace whose host or token host has such a label is
+  refused: `400` `bad_host`. The same rule applies when a stored connection is sent on: a request queued for a
+  connection whose stored host has such a label ends `dead`.
+
+To do: keep the secret out of the scope, the token path and the extra fields, and use host names whose labels
+are at most 63 bytes, then send the call again. Automation that provisions connections should expect these two
+answers.
 
 ## Behaviour change: outbound requests can be submitted and read (REST and MCP)
 

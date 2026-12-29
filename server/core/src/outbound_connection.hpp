@@ -188,9 +188,10 @@ enum class ConnectionError : std::uint8_t {
     CredentialUnavailable, ///< the sealed credential could not be opened (decrypt failure)
     CredentialMismatch,    ///< opened, but sealed for another destination than the row names
     CredentialMissing,     ///< a scheme other than none, and no sealed credential in the row
-    NextMissing,           ///< promote or discard, and no next credential is staged
-    NextUnusable, ///< promote, and the staged credential does not open, is not sealed for the row's
-                  ///< destination, or is not valid for the row: one answer for every cause
+    NextMissing,           ///< promote, discard or test, and no next credential is staged
+    NextUnusable, ///< promote or test, and the staged credential does not open, is not sealed for
+                  ///< the row's destination, or is not valid for the row: one answer for every
+                  ///< cause
     CurrentUnusable, ///< stage, and the current credential is missing, does not open, or was sealed
                      ///< for another destination than the row names: one answer for the three
                      ///< causes

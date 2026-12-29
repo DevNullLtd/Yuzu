@@ -18,9 +18,10 @@
 /// start of the call, and kMaxConcurrentTrials at once. A test that ends before its call is made
 /// (the credential does not open, for example) does not use up the interval. A restart clears both.
 ///
-/// SECRETS. The opened credential, the request, the answer and the token live in wiping storage
-/// for the length of `run`. The module logs the connection id and the fixed result only, and no
-/// result carries text from the endpoint.
+/// SECRETS. In `run`, the opened credential, the request it builds, the returned body, the
+/// strings of the parsed answer and the token are in wiping storage and are wiped when `run`
+/// ends. Copies made inside the HTTP, TLS and JSON libraries are not wiped. The module logs the
+/// connection id and the fixed result only, and no result carries text from the endpoint.
 ///
 /// THREADS. Every member function may be called from several threads at once. The trial must
 /// outlive every Permit and every call in flight, and whatever `open` borrows must outlive the
@@ -50,7 +51,8 @@ class OutboundTransport;
 inline constexpr std::chrono::seconds kTrialInterval{60};
 /// Most tests at once: each holds an HTTP worker for the length of its token call.
 inline constexpr std::size_t kMaxConcurrentTrials = 2;
-/// The retry hint of a test refused because kMaxConcurrentTrials are running.
+/// The retry hint of a test refused because kMaxConcurrentTrials are running, and of a test
+/// refused because one of the same connection is running and has not yet made its call.
 inline constexpr std::chrono::seconds kTrialBusyRetry{10};
 
 /// What a test that ran came to. Both texts are fixed literals: `result` is one of ok, refused,
@@ -115,7 +117,9 @@ public:
     CredentialTrial& operator=(CredentialTrial&&) = delete;
 
     /// Admit one test of connection `id`. `TestTooSoon` when a test of it is running or its
-    /// interval is not over (the hint is the time left, or kTrialBusyRetry for a running one);
+    /// interval is not over. The hint is the time left of the interval once the call has started,
+    /// running or not (at least one millisecond), and kTrialBusyRetry for a running test whose
+    /// call has not started;
     /// `TestBusy` when kMaxConcurrentTrials are running; `StoreUnavailable` once the server is
     /// stopping. The caller writes its audit row between this and `run`.
     [[nodiscard]] std::expected<Permit, TrialDenied> admit(std::int64_t id);

@@ -699,7 +699,8 @@ TEST_CASE("resolve_body_cap: requires_measurable is ON for /mcp/ and upload_sess
     CHECK(resolve_body_cap("POST", "/api/v1/outbound/connections/7/credential/stage").requires_measurable);
     CHECK(resolve_body_cap("POST", "/api/v1/outbound/connections/7/credential/promote").requires_measurable);
     CHECK(resolve_body_cap("POST", "/api/v1/outbound/connections/7/credential/discard").requires_measurable);
-    CHECK(resolve_body_cap("POST", "/api/v1/outbound/connections/7/credential/test").requires_measurable);
+    CHECK(resolve_body_cap("POST", "/api/v1/outbound/connections/7/credential/test")
+              .requires_measurable);
     CHECK(resolve_body_cap("POST", "/api/v1/outbound/requests").requires_measurable);
     CHECK(resolve_body_cap("POST", "/api/v1/outbound/requests").max_json_values == 1'000);
     CHECK(resolve_body_cap("GET", "/api/v1/file-search/jobs/abc123").requires_measurable);

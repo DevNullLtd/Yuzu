@@ -14887,7 +14887,7 @@ authentication `basic` or `form`, and optionally token host, token port, scope a
 fields) and a `credential` whose `user` is the client id; the object is required for that scheme
 and refused for every other. The token host is checked like `host`: public addresses only, looked
 up on create and when it changes. The scope, the token path and the extra field values are stored and returned in
-the clear: one that equals or contains the client secret is refused `400` (`bad_oauth`) when the request carries
+the clear: a scope, a token path or an extra field value that equals or contains the client secret is refused `400` (`bad_oauth`) when the request carries
 the credential (a create, a replace with a credential, a stage) and the secret is 8 bytes or longer. The
 client id is not compared, so a token path that holds a tenant or client id is accepted. A staged credential whose
 secret is held there is `next_unusable` for a promote and a test. Fields and rules:
@@ -14980,23 +14980,29 @@ a damaged one.
 
 #### `POST /api/v1/outbound/connections/{id}/credential/test`
 
-Ask the connection's token endpoint for one token with the staged credential, as a send would, wipe the token and
-report a fixed result. `oauth2_client_credentials` only. Nothing stored changes, and a promote does not look at the
+Ask the connection's token endpoint for one token with the staged credential, as a send would, wipe Yuzu's own
+copies of the token and report a fixed result. `oauth2_client_credentials` only. Nothing stored changes, and a promote does not look at the
 result. **Permission:** `OutboundConnection:Write`, MFA step-up. Works on a paused connection: it calls the token
 endpoint and sends no request. Body (strict JSON, an unknown or repeated key refused): `revision` and
 `next_revision`, the numbers the caller read, as for a promote. A test that ran answers `200` whatever the token
 endpoint said; `data` is `{id, revision, next_revision, result, status_class}`, the numbers being the ones tested.
 `result` is `ok`, `refused` (a `4xx` other than `408`, `425` and `429`), `unavailable` (no definite answer, the
-destination refused at call time, `408`, `425`, `429` or `5xx`) or `invalid_response` (any other status, or a `200`
-whose body the token rules refuse). `status_class` is `2xx`, `3xx`, `4xx`, `5xx` or `none`. The reply holds no token,
-lifetime, scope, client id or secret, exact status, text from the endpoint or address. A pass (`ok`) does not show that
-the resource accepts the token or that the new client has the same permissions. Errors: `400`, `404`, `409`
+destination refused at call time, `408`, `425`, `429` or `5xx`, or a `200` that came with a content encoding or was
+over the size cap) or `invalid_response` (any other status, or a `200` whose body the token rules refuse). `status_class` is `2xx`, `3xx`, `4xx`, `5xx` or `none`. The reply holds no token,
+lifetime, scope, client id or secret, exact status, text from the endpoint or address. A pass (`ok`) covers the sign-in only: it does not show that
+the resource accepts the token, that the new client has the same permissions, or that the connection's other
+settings let a send go out. Errors: `400`, `404`, `409`
 (`changed`; `next_missing`; `next_unusable`, one answer for every cause, with no call made; `test_not_supported`,
 the scheme is not `oauth2_client_credentials`), `429` (`test_too_soon`: this connection was tested in the last 60
 seconds or is being tested), `503` (`test_busy`: two tests are running; or the store or the audit log is unavailable,
-or the server is stopping; `test_failed` for an unexpected error, with no detail). `429` and the `503` for `test_busy` carry `Retry-After` and `error.retry_after_ms` (the time left of the minute, or 10 seconds for a running test and for `test_busy`).
-`error.reason` holds the token. Audited as `outbound.connection.credential.test`: an `attempted` row, then `success` for
-`ok` and `failure` for the other three results, with ` test_result=` and ` status_class=` added to the detail. A test asks
+or the server is stopping; `test_failed` for an unexpected error, with no detail). The `429`, the `503` for
+`test_busy` and the `503` for `test_failed` carry `Retry-After` and `error.retry_after_ms`: for `test_too_soon` the
+time left of the minute once the earlier call has started and 10 seconds before that, 10 seconds for `test_busy`,
+and 60 seconds (`Retry-After: 60`, 60000) for `test_failed`. `error.reason` holds the token. Audited as `outbound.connection.credential.test`: an `attempted` row, then `success` for
+`ok` and `failure` for the other three results, with ` test_result=` and ` status_class=` added to the detail. If the outcome
+row cannot be stored, the reply stays `200`, with `audit_persisted: false` in `data` and `Sec-Audit-Failed: true`.
+From an MCP client, call this route with a token that holds `OutboundConnection:Write`; a service-scoped or MCP-tier
+token gets `403`. A test asks
 the vendor for a real token that stays valid there until it expires, and a wrong secret is a failed login at the
 vendor; a vendor that cancels earlier tokens can disturb a live send. Limits and effects:
 [Outbound connections](outbound-connections.md#testing-the-staged-credential).

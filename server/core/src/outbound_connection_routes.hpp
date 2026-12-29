@@ -42,12 +42,14 @@
 /// row is written (no row, no call: 503) and the trial makes the one call. A refusal before the
 /// `attempted` row writes one `denied` or `failure` row. An error from the trial after it
 /// (`changed`, `next_missing`, `next_unusable`, a store error) writes the outcome row `denied` or
-/// `failure` and answers as a promote does; an exception from the trial writes a `failure` row and
-/// answers 503 `test_failed`. A test that ran answers 200 with `id`, the two tested numbers,
-/// `result` (ok, refused, unavailable, invalid_response) and `status_class` (2xx, 3xx, 4xx, 5xx,
-/// none), whatever the token endpoint said. Its outcome row is `success` only for `ok`, otherwise
-/// `failure`, and ends with ` test_result=<result> status_class=<class>`. The numbers in the
-/// reply are the ones in the body, even when another call changed the connection meanwhile.
+/// `failure` and answers as a promote does; an exception from the trial writes a `failure` row,
+/// logs one warning with the connection id, and answers 503 `test_failed` with a retry time of one
+/// minute (`Retry-After` and `retry_after_ms`), because the call may have been made. A test that
+/// ran answers 200 with `id`, the two tested numbers, `result` (ok, refused, unavailable,
+/// invalid_response) and `status_class` (2xx, 3xx, 4xx, 5xx, none), whatever the token endpoint
+/// said. Its outcome row is `success` only for `ok`, otherwise `failure`, and ends with
+/// ` test_result=<result> status_class=<class>`. The numbers in the reply are the ones in the
+/// body, even when another call changed the connection meanwhile.
 ///
 /// REPLY of a stage, promote or discard: the connection as read back after the commit when that
 /// read succeeded and holds both committed numbers; otherwise `id`, `revision` and `next_revision`

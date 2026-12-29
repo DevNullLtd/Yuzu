@@ -583,11 +583,11 @@ TEST_CASE("strict json: no exception escapes on any single byte or any prefix",
 
 namespace {
 
-/// `tree` with every string value replaced by NUL bytes of the same length; keys, numbers, bools,
-/// nulls and the shape are as they were. Written out here, not taken from the code under test.
+/// `tree` with every string value replaced by an empty string; keys, numbers, bools, nulls and the
+/// shape are as they were. Written out here, not taken from the code under test.
 json with_blank_strings(const json& tree) {
     if (tree.is_string())
-        return json(std::string(tree.get_ref<const std::string&>().size(), '\0'));
+        return json(std::string{});
     if (tree.is_object()) {
         json out = json::object();
         for (auto it = tree.begin(); it != tree.end(); ++it)
@@ -631,24 +631,20 @@ TEST_CASE("strict json: zero_strings zeroes every string at any depth and keeps 
     // Keys are not zeroed.
     CHECK(parsed->contains("top"));
     CHECK(parsed->at("obj").contains("inner"));
-    // Lengths are kept, and every byte is zero.
-    const std::string& top = parsed->at("top").get_ref<const std::string&>();
-    CHECK(top.size() == kLongSecret.size());
-    CHECK(top == std::string(kLongSecret.size(), '\0'));
-    const std::string& deep = parsed->at("list").at(3).at(0).get_ref<const std::string&>();
-    CHECK(deep == std::string(deep.size(), '\0'));
-    CHECK_FALSE(deep.empty());
+    // Every string is left empty.
+    CHECK(parsed->at("top").get_ref<const std::string&>().empty());
+    CHECK(parsed->at("list").at(3).at(0).get_ref<const std::string&>().empty());
 
     // A second run changes nothing.
     zero_strings(*parsed);
     CHECK(*parsed == expected);
 }
 
-TEST_CASE("strict json: zero_strings clears the bytes in place, short and long strings alike",
+TEST_CASE("strict json: zero_strings zeroes the bytes in place, short and long strings alike",
           "[outbound_strict_json]") {
     // A long string owns a heap block and a short one lives inside the string object. The bytes
-    // are read back through the data pointers taken before the call, which stay as they were, so
-    // the strings were cleared in place and not replaced.
+    // are read back through the data pointers taken before the call. The pointers stay as they
+    // were, so the strings were zeroed in place and not replaced, and each string is then empty.
     json tree = json::array({std::string{kLongSecret}, std::string{"ab"}});
     auto& a = tree[0].get_ref<std::string&>();
     auto& b = tree[1].get_ref<std::string&>();
@@ -657,6 +653,8 @@ TEST_CASE("strict json: zero_strings clears the bytes in place, short and long s
     zero_strings(tree);
     REQUIRE(a.data() == a_data);
     REQUIRE(b.data() == b_data);
+    CHECK(a.empty());
+    CHECK(b.empty());
     for (std::size_t i = 0; i < kLongSecret.size(); ++i)
         CHECK(a_data[i] == '\0');
     CHECK(b_data[0] == '\0');
@@ -677,7 +675,7 @@ TEST_CASE("strict json: zero_strings reaches a string at the deepest accepted de
         at = &at->at(0);
     REQUIRE(at->at(0).is_string());
     REQUIRE_NOTHROW(zero_strings(*parsed));
-    CHECK(at->at(0).get_ref<const std::string&>() == std::string(kLongSecret.size(), '\0'));
+    CHECK(at->at(0).get_ref<const std::string&>().empty());
 
     // The same for objects, the other container.
     std::string objects;
@@ -692,7 +690,7 @@ TEST_CASE("strict json: zero_strings reaches a string at the deepest accepted de
         cur = &cur->at("k");
     REQUIRE(cur->at("k").is_string());
     REQUIRE_NOTHROW(zero_strings(*o));
-    CHECK(cur->at("k").get_ref<const std::string&>() == std::string(kLongSecret.size(), '\0'));
+    CHECK(cur->at("k").get_ref<const std::string&>().empty());
 }
 
 TEST_CASE("strict json: zero_strings leaves a scalar root and a tree without strings alone",
@@ -708,5 +706,5 @@ TEST_CASE("strict json: zero_strings leaves a scalar root and a tree without str
     auto root_string = parse_strict("\"abcdefghijklmnopqrstuvwxyz\"", kTestCap);
     REQUIRE(root_string.has_value());
     zero_strings(*root_string);
-    CHECK(*root_string == json(std::string(26, '\0')));
+    CHECK(*root_string == json(std::string{}));
 }

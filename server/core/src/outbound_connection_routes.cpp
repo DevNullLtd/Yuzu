@@ -5,6 +5,7 @@
 #include "outbound_connection_routes.hpp"
 
 #include <charconv>
+#include <chrono>
 #include <cstdint>
 #include <expected>
 #include <memory>
@@ -14,6 +15,7 @@
 #include <utility>
 
 #include <nlohmann/json.hpp>
+#include <spdlog/spdlog.h>
 
 #include "body_cap_policy.hpp" // the pre-routing twin of kConnectionBodyMaxBytes
 #include "outbound_connection_health.hpp" // health_json
@@ -46,6 +48,10 @@ static_assert(resolve_body_cap("POST", "/api/v1/outbound/connections/1/credentia
               "the credential test must resolve to the same row");
 
 constexpr std::int64_t kRetryAfterMs = 5000;
+/// The retry time of a test that ended in a fault: the call may have been made, which uses up the
+/// trial's interval, so asking sooner is refused.
+constexpr std::int64_t kTestFailedRetryMs =
+    std::chrono::duration_cast<std::chrono::milliseconds>(ob::kTrialInterval).count();
 const std::string kTargetType{ob::kConnectionTargetType};
 
 /// One mutating route: its audit verb and RBAC operation. Its step-up label is written at the
@@ -63,6 +69,17 @@ constexpr Action kStage{"outbound.connection.credential.stage", "Write"};
 constexpr Action kPromote{"outbound.connection.credential.promote", "Write"};
 constexpr Action kDiscard{"outbound.connection.credential.discard", "Write"};
 constexpr Action kTest{"outbound.connection.credential.test", "Write"};
+
+/// One warning line for a test that ended in a fault: fixed words and the connection id, never the
+/// text of the exception. A logging failure never changes the answer.
+void log_test_failed(std::int64_t id) noexcept {
+    try {
+        spdlog::warn("outbound_connection_routes: the credential test of connection {} ended in a "
+                     "fault",
+                     id);
+    } catch (...) { // NOLINT(bugprone-empty-catch): the answer matters more than its log line
+    }
+}
 
 std::string ok_json(json data) {
     json out;
@@ -691,13 +708,15 @@ void OutboundConnectionRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
         try {
             outcome = deps_.trial->run(std::move(*permit), parsed->revision, parsed->next_revision);
         } catch (...) {
-            // The place is back (the permit is the trial's parameter). The row and the answer
-            // carry no text of the exception.
+            // The place is back (the permit is the trial's parameter). The log line, the row and
+            // the answer carry no text of the exception. The call may have been made, so the
+            // retry time is the whole interval.
+            log_test_failed(current->id);
             (void)detail::emit_behavioral_audit(
                 deps_.audit_fn, req, res, action.verb, "failure", kTargetType, target,
                 ob::refusal_audit_detail(detail::ensure_correlation_id(res), "test_failed", slug));
             rest_error(res, 503, "the credential test could not be completed", true, {},
-                       "test_failed");
+                       "test_failed", kTestFailedRetryMs);
             return;
         }
         if (!outcome) {

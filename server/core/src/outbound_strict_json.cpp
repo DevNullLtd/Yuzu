@@ -4,6 +4,7 @@
 #include "mcp_jsonrpc.hpp" // mcp::json_exceeds_depth / kMcpMaxJsonDepth: shared #2437 depth guard
 
 #include <yuzu/log_token.hpp> // utf8_sequence_length: the one UTF-8 rule
+#include <yuzu/secure_zero.hpp> // the one string wipe
 
 #include <cstdint>
 #include <optional>
@@ -252,14 +253,6 @@ private:
     return out;
 }
 
-/// Overwrites the bytes of `s` with zeros and keeps its length. The writes go through a volatile
-/// pointer, so the compiler cannot drop them as dead stores before a destructor runs.
-void zero_bytes(std::string& s) noexcept {
-    volatile char* p = s.data();
-    for (std::size_t i = 0; i < s.size(); ++i)
-        p[i] = 0;
-}
-
 /// Zeroes the strings of `root` when it goes out of scope, unless `keep()` was called. `root` is
 /// the tree parse_strict is building, so this runs on every refusal and on an exception.
 class PartialTreeWipe {
@@ -310,7 +303,7 @@ void zero_strings(json& tree) noexcept {
     // allocates nothing and cannot throw: a container iterates its values directly, with no key
     // copy.
     if (tree.is_string()) {
-        zero_bytes(tree.get_ref<std::string&>());
+        ::yuzu::secure_zero(tree.get_ref<std::string&>());
         return;
     }
     if (tree.is_object() || tree.is_array()) {

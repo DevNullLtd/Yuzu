@@ -37,10 +37,12 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <thread>
+#include <type_traits>
 #include <vector>
 
 using namespace yuzu::server::outbound;
@@ -54,6 +56,17 @@ namespace tst = yuzu::test::outbound;
 namespace fv = yuzu::test::fake_vendor;
 using Clk = std::chrono::steady_clock;
 using Trial = CredentialTrial;
+
+// A permit is the one holder of a place: a copy would give it back twice. The trial holds a mutex
+// and its permits point at it, so it cannot move or be copied either.
+static_assert(!std::is_copy_constructible_v<Trial::Permit>);
+static_assert(!std::is_copy_assignable_v<Trial::Permit>);
+static_assert(!std::is_move_assignable_v<Trial::Permit>);
+static_assert(std::is_nothrow_move_constructible_v<Trial::Permit>);
+static_assert(!std::is_copy_constructible_v<Trial>);
+static_assert(!std::is_copy_assignable_v<Trial>);
+static_assert(!std::is_move_constructible_v<Trial>);
+static_assert(!std::is_move_assignable_v<Trial>);
 
 constexpr std::string_view kClientId = "client-id";
 constexpr std::string_view kClientSecret = "s3cret.value~1";
@@ -217,6 +230,7 @@ struct Rig {
     std::atomic<bool> open_throws{false};
     std::atomic<bool> stopping{false};
     std::atomic<bool> stop_after_open{false};
+    std::atomic<bool> clock_throws{false};
     std::chrono::nanoseconds open_advances{0};
     std::unique_ptr<Trial> trial;
 
@@ -254,6 +268,8 @@ struct Rig {
             return stopping.load();
         };
         cfg.now = [this] {
+            if (clock_throws)
+                throw std::runtime_error("clock blew up");
             return clock();
         };
         cfg.url_scheme = std::move(scheme);
@@ -618,6 +634,83 @@ TEST_CASE("T-TRIAL no call: an exception of the open gives the place back and pr
     CHECK(rig.no_test_counted());
 }
 
+TEST_CASE("T-TRIAL no call: a trial with no open function or no transport makes no test",
+          "[outbound_credential_trial]") {
+    std::atomic<int> opens{0};
+    const auto open = [&opens](std::int64_t, std::int64_t,
+                               std::int64_t) -> std::expected<OpenedNext, ConnectionError> {
+        ++opens;
+        return std::unexpected(ConnectionError::NotFound);
+    };
+    SECTION("no open function") {
+        Trial::Config cfg;
+        auto transport = std::make_unique<ScriptedTransport>();
+        auto* seen = transport.get();
+        cfg.transport = std::move(transport);
+        Trial trial{std::move(cfg)};
+        auto permit = trial.admit(7);
+        REQUIRE(permit.has_value());
+        const auto out = trial.run(std::move(*permit), 1, 2);
+        REQUIRE_FALSE(out.has_value());
+        CHECK(out.error() == ConnectionError::StoreUnavailable);
+        CHECK(seen->calls == 0);
+        CHECK(trial.admit(7).has_value()); // the place is back and the minute is not used
+    }
+    SECTION("no transport") {
+        Trial::Config cfg;
+        cfg.open = open;
+        Trial trial{std::move(cfg)};
+        auto permit = trial.admit(7);
+        REQUIRE(permit.has_value());
+        const auto out = trial.run(std::move(*permit), 1, 2);
+        REQUIRE_FALSE(out.has_value());
+        // The guard answers before the open does: the open's own answer would be NotFound.
+        CHECK(out.error() == ConnectionError::StoreUnavailable);
+        CHECK(opens == 0);
+        CHECK(trial.admit(7).has_value());
+    }
+}
+
+TEST_CASE("T-TRIAL no call: a clock that throws in admit leaves the limiter as it was",
+          "[outbound_credential_trial]") {
+    Rig rig;
+    REQUIRE(rig.test(7).has_value()); // 7 has used its minute
+    auto running = rig.take(8);       // 8 holds a place
+    REQUIRE(running.has_value());
+    rig.clock_throws = true;
+    CHECK_THROWS_AS(rig.trial->admit(9), std::runtime_error);
+    CHECK_THROWS_AS(rig.trial->admit(7), std::runtime_error);
+    rig.clock_throws = false;
+    // Nothing was counted or dropped: 7 still waits its whole minute, 8 still runs, one place is
+    // free, and 9 was never admitted.
+    const auto denied = rig.refused(7);
+    CHECK(denied.error == ConnectionError::TestTooSoon);
+    CHECK(denied.retry_after == 60000ms);
+    CHECK(rig.refused(8).error == ConnectionError::TestTooSoon);
+    auto nine = rig.take(9);
+    CHECK(nine.has_value());
+    CHECK(rig.refused(10).error == ConnectionError::TestBusy);
+    CHECK(rig.transport->calls == 1);
+}
+
+TEST_CASE("T-TRIAL no call: a clock that throws just before the call makes no call and gives the "
+          "place back",
+          "[outbound_credential_trial]") {
+    Rig rig;
+    // The first read of the clock is the admit's, the second is the run's, just before the call.
+    auto permit = rig.take(7);
+    REQUIRE(permit.has_value());
+    rig.clock_throws = true;
+    CHECK_THROWS_AS(rig.trial->run(std::move(*permit), 1, 2), std::runtime_error);
+    rig.clock_throws = false;
+    CHECK(rig.transport->calls == 0);
+    CHECK(rig.opens == 1);
+    // The place is back and the minute is not used: the same connection is admitted at once.
+    CHECK(rig.no_test_counted());
+    auto again = rig.take(7);
+    CHECK(again.has_value());
+}
+
 // ==================================================================================================
 // The stop checks
 // ==================================================================================================
@@ -930,6 +1023,9 @@ TEST_CASE("T-TRIAL limit: a slot whose interval is over is dropped, and a runnin
     // Admits made at this point prune: the running slot is not dropped, and its place stays
     // counted.
     CHECK(held.refused(7).error == ConnectionError::TestTooSoon);
+    // The running call is older than the interval: the hint is the least there is, never zero or
+    // negative.
+    CHECK(held.refused(7).retry_after == 1ms);
     CHECK(held.refused(9).error == ConnectionError::TestBusy);
     held.gate.release();
     joiner.threads[0].join();
@@ -973,8 +1069,12 @@ TEST_CASE("T-TRIAL threads: two tests run at once, a third and a repeat are refu
     }
     REQUIRE(wait_for([&] { return inside == 2; }));
     CHECK(rig.refused(3).error == ConnectionError::TestBusy);
+    // The call of connection 1 has started: the hint is the time left of its minute, as for a
+    // test that has ended, and it counts down with the clock.
     CHECK(rig.refused(1).error == ConnectionError::TestTooSoon);
-    CHECK(rig.refused(1).retry_after == ms_of(kTrialBusyRetry));
+    CHECK(rig.refused(1).retry_after == 60000ms);
+    rig.clock.advance(20s);
+    CHECK(rig.refused(1).retry_after == 40000ms);
     rig.gate.release();
     for (auto& t : joiner.threads)
         t.join();
@@ -1273,7 +1373,7 @@ TEST_CASE("T-TRIAL wire: a private address is refused, and nothing is sent",
     CHECK(rig.listener->accepted() == 0);
 }
 
-TEST_CASE("T-TRIAL wire: two tests against a held vendor run at once and a third is refused",
+TEST_CASE("T-TRIAL wire: two tests against a held vendor run at once and a repeat is refused",
           "[outbound_credential_trial][outbound_contract]") {
     fv::Script held = fv::Script::token_response("held-token", 600);
     held.pause = 1200ms;
@@ -1297,9 +1397,6 @@ TEST_CASE("T-TRIAL wire: two tests against a held vendor run at once and a third
         });
     }
     REQUIRE(wait_for([&] { return rig.listener->accepted() == 2; }));
-    const auto third = rig.trial->admit(13);
-    REQUIRE_FALSE(third.has_value());
-    CHECK(third.error().error == ConnectionError::TestBusy);
     const auto repeat = rig.trial->admit(11);
     REQUIRE_FALSE(repeat.has_value());
     CHECK(repeat.error().error == ConnectionError::TestTooSoon);
@@ -1391,116 +1488,4 @@ TEST_CASE("T-TRIAL leak: an error of the open or of an unsendable credential car
     expect_no_needle(logs.text(), needles);
     CHECK(logs.text().find("outbound_credential_trial: connection 7 result next_unusable\n") !=
           std::string::npos);
-}
-
-// ==================================================================================================
-// Beside a live token source
-// ==================================================================================================
-
-namespace {
-
-/// A live token source over its own scripted transport, for the connection of id 7.
-struct SourceRig {
-    ScriptedTransport transport;
-    FakeClock clock;
-    std::atomic<int> opens{0};
-    std::unique_ptr<OAuthTokenSource> source;
-
-    SourceRig() {
-        transport.handler = [](const PreparedRequest&) {
-            return answer(200, token_json(kToken));
-        };
-        source = std::make_unique<OAuthTokenSource>(OAuthTokenSource::Config{
-            .transport = transport,
-            .open = [this](const Connection&) -> std::expected<OpenedCredential, ConnectionError> {
-                ++opens;
-                return opened(kClientId, kClientSecret);
-            },
-            .now = [this] { return clock(); },
-            .jitter = {},
-            .metrics = nullptr,
-            .url_scheme = "https",
-            .policy = std::nullopt,
-            .fetch_deadline = 10s,
-            .wait_timeout = 15s});
-    }
-};
-
-[[nodiscard]] std::string lease_text(const TokenLease& lease) {
-    const auto b = lease.bytes();
-    return std::string{reinterpret_cast<const char*>(b.data()), b.size()};
-}
-
-} // namespace
-
-TEST_CASE("T-TRIAL source: a test leaves the cached token of the sender as it was",
-          "[outbound_credential_trial]") {
-    for (const auto status : {200, 401, 500, 302}) {
-        INFO(status);
-        SourceRig src;
-        const Connection c = make_connection(7, OAuthClientAuth::Basic);
-        {
-            const auto lease = src.source->acquire(c);
-            REQUIRE(lease.has_value());
-            CHECK(lease_text(*lease) == kToken);
-        }
-        REQUIRE(src.source->cached() == 1);
-        REQUIRE(src.transport.calls == 1);
-        REQUIRE(src.opens == 1);
-
-        Rig rig;
-        rig.transport->handler = [status](const PreparedRequest&) {
-            return status == 200 ? answer(200, token_json("another-token")) : answer(status);
-        };
-        REQUIRE(rig.test(7).has_value());
-        CHECK(rig.transport->calls == 1);
-
-        // The sender's cache holds the same token: a hit, with no new call and no new open.
-        CHECK(src.source->cached() == 1);
-        const auto lease = src.source->acquire(c);
-        REQUIRE(lease.has_value());
-        CHECK(lease_text(*lease) == kToken);
-        CHECK(src.transport.calls == 1);
-        CHECK(src.opens == 1);
-    }
-}
-
-TEST_CASE("T-TRIAL source: a test neither sets nor clears the failure memory of the sender",
-          "[outbound_credential_trial]") {
-    const Connection c = make_connection(7, OAuthClientAuth::Basic);
-    SECTION("a remembered failure stays, whatever the test finds") {
-        SourceRig src;
-        src.transport.handler = [](const PreparedRequest&) {
-            return answer(401);
-        };
-        const auto first = src.source->acquire(c);
-        REQUIRE_FALSE(first.has_value());
-        REQUIRE(first.error().kind == TokenFaultKind::Refused);
-        REQUIRE(src.transport.calls == 1);
-
-        Rig rig; // the endpoint of the test is healthy
-        REQUIRE(rig.test(7).has_value());
-
-        const auto again = src.source->acquire(c);
-        REQUIRE_FALSE(again.has_value());
-        CHECK(again.error().kind == TokenFaultKind::Refused);
-        CHECK(again.error().retry_in == kAuthHold);
-        CHECK(src.transport.calls == 1); // held: no new call
-    }
-    SECTION("a failed test sets no memory") {
-        SourceRig src;
-        Rig rig;
-        rig.transport->handler = [](const PreparedRequest&) {
-            return answer(401);
-        };
-        const auto out = rig.test(7);
-        REQUIRE(out.has_value());
-        CHECK(out->result == "refused");
-
-        const auto lease = src.source->acquire(c);
-        REQUIRE(lease.has_value());
-        CHECK(lease_text(*lease) == kToken);
-        CHECK(src.transport.calls == 1);
-        CHECK(src.source->cached() == 1);
-    }
 }

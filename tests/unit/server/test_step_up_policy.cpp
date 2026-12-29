@@ -137,8 +137,9 @@ TEST_CASE("step-up policy: the table's total and per-class row counts are pinned
     // role unassign added its DELETE row, and the policy fragment re-approve route added its POST
     // row, the DEX per-device perf and procperf reads added two read-shaped POST rows, the file
     // search job routes added the create and cancel POST rows, the v1 tag query added one
-    // read-shaped POST row, and the Guardian Baseline create, update, deploy and delete routes added
-    // four required rows). A row added or reclassified without these numbers moving together fails here.
+    // read-shaped POST row, and the Guardian Baseline create, update, deploy and delete routes
+    // added four required rows). A row added or reclassified without these numbers moving together
+    // fails here.
     CHECK(kStepUpPolicyCount == 286);
     CHECK(count_class(StepUpClass::kExempt) == 150);
     CHECK(count_class(StepUpClass::kPendingRuling) == 73);
