@@ -26,33 +26,42 @@
 
 namespace yuzu::bitlocker::linux_dm {
 
-/// The row of one LUKS block device (`sda3`, `dm-0`, `nvme0n1p3`): the device is encrypted, and
-/// the schema has no slot for a method, so it is `-`. nullopt when the name is not a volume id
+/// The row of one block device (`sda3`, `dm-0`, `nvme0n1p3`) with a LUKS signature: its state, and
+/// `-` for the method, which the schema has no slot for. nullopt when the name is not a volume id
 /// the schema accepts.
-[[nodiscard]] inline std::optional<std::string> format_state_row(std::string_view dev_name) {
+[[nodiscard]] inline std::optional<std::string> format_state_row(std::string_view dev_name,
+                                                                 std::string_view state) {
     if (!yuzu::shared::protection_volume_id_ok(dev_name))
         return std::nullopt;
-    return "encryption|" + std::string(dev_name) + "|encrypted|-";
+    return "encryption|" + std::string(dev_name) + "|" + std::string(state) + "|-";
 }
 
-/// The rows of every LUKS device the schema can carry. A name the schema refuses is skipped and
-/// a device past the row cap ends the walk; each records a closed token on `constraint`.
+/// The rows of every device the schema can carry: `encrypted` for each LUKS device, `unknown` for
+/// each with no valid primary header, which also constrains the answer. A name the schema refuses
+/// is skipped and a device past the row cap ends the walk; each records a closed token on
+/// `constraint`.
 [[nodiscard]] inline std::vector<std::string>
-luks_state_rows(const std::vector<std::string>& dev_names,
+luks_state_rows(const std::vector<std::string>& dev_names, const std::vector<std::string>& damaged,
                 yuzu::shared::ConstraintAccumulator& constraint) {
     std::vector<std::string> rows;
-    for (const auto& name : dev_names) {
-        if (rows.size() >= yuzu::shared::kProtectionMaxVolumes) {
-            constraint.add_failure("bitlocker:volume_rows_capped");
-            break;
+    const auto add = [&](const std::vector<std::string>& names, std::string_view state) {
+        for (const auto& name : names) {
+            if (rows.size() >= yuzu::shared::kProtectionMaxVolumes) {
+                constraint.add_failure("bitlocker:volume_rows_capped");
+                return;
+            }
+            auto row = format_state_row(name, state);
+            if (!row) {
+                constraint.add_failure("bitlocker:volume_id_unreadable");
+                continue;
+            }
+            rows.push_back(std::move(*row));
         }
-        auto row = format_state_row(name);
-        if (!row) {
-            constraint.add_failure("bitlocker:volume_id_unreadable");
-            continue;
-        }
-        rows.push_back(std::move(*row));
-    }
+    };
+    if (!damaged.empty())
+        constraint.add_failure("bitlocker:luks_primary_header_invalid");
+    add(dev_names, "encrypted");
+    add(damaged, "unknown");
     return rows;
 }
 

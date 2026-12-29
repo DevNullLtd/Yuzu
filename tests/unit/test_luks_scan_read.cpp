@@ -57,12 +57,24 @@ Header luks_header(unsigned char version, unsigned char named_offset) {
     return h;
 }
 
-/// A device that holds @p start at offset 0 and is @p size bytes long.
-LuksProbe probe_device(std::size_t size, const Header& start) {
+Header luks2_secondary(std::uint64_t named_offset) {
+    Header h{};
+    std::memcpy(h.data(), "SKUL\xba\xbe", 6);
+    h[7] = 2;
+    for (std::size_t i = 0; i < 8; ++i)
+        h[263 - i] = static_cast<unsigned char>(named_offset >> (8 * i));
+    return h;
+}
+
+/// A device of @p size bytes that holds @p block at @p at and zeros everywhere else.
+LuksProbe probe_device(std::size_t size, const Header& block, std::uint64_t at = 0) {
     return yuzu::agent::detail::probe_luks_signature(
-        [&](std::uint64_t, unsigned char* out, std::size_t n) -> long {
-            const std::size_t got = std::min(n, size);
-            std::memcpy(out, start.data(), got);
+        [&](std::uint64_t offset, unsigned char* out, std::size_t n) -> long {
+            if (offset >= size)
+                return 0;
+            const std::size_t got = std::min<std::size_t>(n, size - offset);
+            const Header held = offset == at ? block : Header{};
+            std::memcpy(out, held.data(), got);
             return static_cast<long>(got);
         });
 }
@@ -96,7 +108,7 @@ TEST_CASE("luks scan: the sysfs listing drops only an entry whose hidden attribu
     CHECK(none.empty());
 }
 
-TEST_CASE("luks signature: the header at offset 0, or nothing", "[luks_scan_read][agent]") {
+TEST_CASE("luks signature: the header at offset 0", "[luks_scan_read][agent]") {
     const auto is = [](LuksProbe p, LuksProbeResult want) { return p.result == want && p.error == 0; };
     CHECK(is(probe_device(4096, luks_header(1, 9)), LuksProbeResult::luks));
     CHECK(is(probe_device(4096, luks_header(2, 0)), LuksProbeResult::luks));
@@ -105,6 +117,31 @@ TEST_CASE("luks signature: the header at offset 0, or nothing", "[luks_scan_read
     CHECK(is(probe_device(4096, luks_header(2, 9)), LuksProbeResult::not_luks));
     // a short read is past the end of the device: nothing is there
     CHECK(is(probe_device(100, luks_header(1, 0)), LuksProbeResult::not_luks));
+}
+
+TEST_CASE("luks signature: a LUKS2 second header with no primary is damaged, never absent",
+          "[luks_scan_read][agent]") {
+    constexpr std::size_t kDevice = 0x500000;
+    for (const std::uint64_t at : {0x4000ull, 0x400000ull}) {
+        const LuksProbe probe = probe_device(kDevice, luks2_secondary(at), at);
+        CHECK(probe.result == LuksProbeResult::damaged);
+        CHECK(probe.error == 0);
+    }
+    // one that names another offset belongs to a volume that starts further along
+    CHECK(probe_device(kDevice, luks2_secondary(0x4000), 0x104000).result ==
+          LuksProbeResult::not_luks);
+    CHECK(probe_device(kDevice, luks2_secondary(0x4000), 0x8000).result ==
+          LuksProbeResult::not_luks);
+    // a failed read where the second header can sit is not an absence
+    const auto failed = yuzu::agent::detail::probe_luks_signature(
+        [](std::uint64_t offset, unsigned char* out, std::size_t n) -> long {
+            if (offset == 0x8000)
+                return -EIO;
+            std::memset(out, 0, n);
+            return static_cast<long>(n);
+        });
+    CHECK(failed.result == LuksProbeResult::unread);
+    CHECK(failed.error == EIO);
 }
 
 TEST_CASE("luks signature: a failed read is unread with its errno", "[luks_scan_read][agent]") {
@@ -166,6 +203,18 @@ TEST_CASE("luks scan: an empty drive and a running array's member hold nothing",
     CHECK(judge(kFull, false, false).result == LuksProbeResult::luks);
     CHECK(judge(kFull, false, true).result == LuksProbeResult::not_luks);
     CHECK(judge(-EIO, true, false).result == LuksProbeResult::not_luks);
+    const auto judge_damaged = [](bool member) {
+        return yuzu::agent::detail::judge_device(
+                   [](std::uint64_t offset, unsigned char* out, std::size_t n) -> long {
+                       const Header held = offset == 0x4000 ? luks2_secondary(0x4000) : Header{};
+                       std::memcpy(out, held.data(), n);
+                       return static_cast<long>(n);
+                   },
+                   [](int) { return false; }, [member] { return member; })
+            .result;
+    };
+    CHECK(judge_damaged(false) == LuksProbeResult::damaged);
+    CHECK(judge_damaged(true) == LuksProbeResult::not_luks);
     const LuksProbe failed = judge(-EIO, false, true);
     CHECK(failed.result == LuksProbeResult::unread);
     CHECK(failed.error == EIO);
@@ -174,7 +223,7 @@ TEST_CASE("luks scan: an empty drive and a running array's member hold nothing",
 TEST_CASE("luks scan: every listed device is probed, and each one not probed is reported",
           "[luks_scan_read][agent]") {
     REQUIRE(slot_recovers());
-    auto ops = ops_over({"sda", "sda1", "sdb", "sdc", "gone", "dm-0"});
+    auto ops = ops_over({"sda", "sda1", "sdb", "sdc", "gone", "sdd", "dm-0"});
     ops.probe = [](const std::string& name) {
         if (name == "sda1" || name == "dm-0")
             return LuksProbe{LuksProbeResult::luks, 0};
@@ -184,6 +233,8 @@ TEST_CASE("luks scan: every listed device is probed, and each one not probed is 
             return LuksProbe{LuksProbeResult::unread, 0};
         if (name == "gone")
             return LuksProbe{LuksProbeResult::unread, ENXIO};
+        if (name == "sdd")
+            return LuksProbe{LuksProbeResult::damaged, 0};
         return LuksProbe{LuksProbeResult::not_luks, 0};
     };
     ops.listed = [](const std::string& name) { return name != "gone"; };
@@ -192,6 +243,7 @@ TEST_CASE("luks scan: every listed device is probed, and each one not probed is 
     CHECK(r.failure.empty());
     CHECK_FALSE(r.listing_failed);
     CHECK(r.devices == std::vector<std::string>{"sda1", "dm-0"});
+    CHECK(r.damaged == std::vector<std::string>{"sdd"});
     CHECK(r.unread == std::vector<int>{ENOENT, 0}); // "gone" left the list, so it is not counted
 }
 

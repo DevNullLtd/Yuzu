@@ -40,8 +40,9 @@
 
 namespace yuzu::agent {
 
-/// What one probe of a listed device found.
-enum class LuksProbeResult { unread, not_luks, luks };
+/// What one probe of a listed device found. `damaged` is a LUKS signature with no valid primary
+/// header: a LUKS2 volume cryptsetup can still open from its second header, or a leftover of one.
+enum class LuksProbeResult { unread, not_luks, luks, damaged };
 
 struct LuksProbe {
     LuksProbeResult result = LuksProbeResult::unread;
@@ -53,6 +54,7 @@ struct LuksScan {
     std::string failure;
     bool listing_failed = false; ///< /sys/class/block could not be walked to its end
     std::vector<std::string> devices; ///< names (`sda3`, `dm-0`) that hold a LUKS superblock
+    std::vector<std::string> damaged; ///< names whose probe read `damaged`
     std::vector<int> unread; ///< one LuksProbe::error per device not probed and still listed
 };
 
@@ -95,17 +97,45 @@ inline bool is_luks_header(const std::array<unsigned char, kLuksHeaderBytes>& he
     return true;
 }
 
-/// Reads the LUKS header at offset 0. @p read(offset, buffer, size) is pread-shaped: the bytes
-/// read, or -errno. A short read is past the end of the device, so nothing is there; a failed read
-/// is `unread` with its errno.
+/// Where a LUKS2 second header can sit: after the first, at the header area sizes the format
+/// allows (libblkid's list).
+inline constexpr std::array<std::uint64_t, 9> kLuks2SecondaryOffsets{
+    0x4000, 0x8000, 0x10000, 0x20000, 0x40000, 0x80000, 0x100000, 0x200000, 0x400000};
+
+/// Whether @p header, read at @p offset, is a LUKS2 second header: its own magic, version 2, and
+/// it names the offset it was read at, so the copy inside a partition further along does not count.
+inline bool is_luks2_secondary(const std::array<unsigned char, kLuksHeaderBytes>& header,
+                               std::uint64_t offset) {
+    if (std::memcmp(header.data(), "SKUL\xba\xbe", 6) != 0 || header[6] != 0 || header[7] != 2)
+        return false;
+    std::uint64_t named = 0;
+    for (std::size_t i = 256; i < 264; ++i)
+        named = named << 8 | header[i];
+    return named == offset;
+}
+
+/// Reads the LUKS header at offset 0 and, where there is none, the places a LUKS2 second header can
+/// sit. @p read(offset, buffer, size) is pread-shaped: the bytes read, or -errno. A short read is
+/// past the end of the device, so nothing is there; a failed read is `unread` with its errno.
 template <class Read> LuksProbe probe_luks_signature(Read&& read) {
     std::array<unsigned char, kLuksHeaderBytes> header{};
-    const long got = read(std::uint64_t{0}, header.data(), header.size());
+    long got = read(std::uint64_t{0}, header.data(), header.size());
     if (got < 0)
         return {LuksProbeResult::unread, static_cast<int>(-got)};
-    const bool found =
-        static_cast<std::size_t>(got) == header.size() && is_luks_header(header);
-    return {found ? LuksProbeResult::luks : LuksProbeResult::not_luks, 0};
+    if (static_cast<std::size_t>(got) != header.size())
+        return {LuksProbeResult::not_luks, 0};
+    if (is_luks_header(header))
+        return {LuksProbeResult::luks, 0};
+    for (const std::uint64_t offset : kLuks2SecondaryOffsets) {
+        got = read(offset, header.data(), header.size());
+        if (got < 0)
+            return {LuksProbeResult::unread, static_cast<int>(-got)};
+        if (static_cast<std::size_t>(got) != header.size())
+            break;
+        if (is_luks2_secondary(header, offset))
+            return {LuksProbeResult::damaged, 0};
+    }
+    return {LuksProbeResult::not_luks, 0};
 }
 
 /// Whether a running md array holds @p name under @p root (/sys/class/block). A RAID member whose
@@ -154,7 +184,7 @@ template <class Read, class EmptyDrive, class MdMember>
 LuksProbe judge_device(Read&& read, EmptyDrive&& empty_drive, MdMember&& md_member) {
     const LuksProbe probe = probe_luks_signature(read);
     const bool nothing_here = probe.result == LuksProbeResult::unread ? empty_drive(probe.error)
-                              : probe.result == LuksProbeResult::luks && md_member();
+                              : probe.result != LuksProbeResult::not_luks && md_member();
     return nothing_here ? LuksProbe{LuksProbeResult::not_luks, 0} : probe;
 }
 

@@ -48,6 +48,10 @@ LuksScan scan(const LuksScanOps& ops, std::chrono::steady_clock::time_point unti
         const LuksProbe probe = ops.probe(name);
         if (probe.result == LuksProbeResult::luks)
             out.devices.push_back(name);
+        else if (probe.result == LuksProbeResult::damaged) {
+            spdlog::warn("luks scan: {} has a LUKS signature but no valid primary header", name);
+            out.damaged.push_back(name);
+        }
         // A device that left the list while it was being probed is not a device this host has.
         else if (probe.result == LuksProbeResult::unread && ops.listed(name)) {
             spdlog::warn("luks scan: {} not probed (errno {})", name, probe.error);
