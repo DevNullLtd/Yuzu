@@ -109,7 +109,9 @@ TEST_CASE("maps line: anything that is not a maps line is an error", "[mapped_fi
     for (const char* bad : {"", "garbage", "7f00-7f10 r-xp 00000000 08:02",
                             "7f00 r-xp 00000000 08:02 9 /a", "7f00-7f10 r-x 00000000 08:02 9 /a",
                             "7f00-7f10 r-xp zz 08:02 9 /a", "7f00-7f10 r-xp 00000000 0802 9 /a",
-                            "7f00-7f10 r-xp 00000000 08:02 x /a"}) {
+                            "7f00-7f10 r-xp 00000000 08:02 x /a",
+                            "7f00-7f10 r-xp 00000000 100000000:02 9 /a", // a major over 32 bits
+                            "7f00-7f10 r-xp 00000000 08:100000000 9 /a"}) {
         INFO(bad);
         CHECK_FALSE(parse_maps_line(bad));
     }

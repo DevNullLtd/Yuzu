@@ -12,7 +12,6 @@
 #include <mapped_files.hpp>
 #include <open_descriptors_linux.hpp>
 
-#include <charconv>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
@@ -32,18 +31,6 @@ namespace yuzu::shared {
 /// A line that is not one of /proc/<pid>/maps.
 struct MapsLineError {};
 
-namespace detail {
-
-template <typename T> std::optional<T> maps_number(std::string_view text, int base) {
-    T value{};
-    const auto [end, ec] = std::from_chars(text.data(), text.data() + text.size(), value, base);
-    if (text.empty() || ec != std::errc{} || end != text.data() + text.size())
-        return std::nullopt;
-    return value;
-}
-
-} // namespace detail
-
 /// One line without its newline: `address perms offset major:minor inode [path]`. No row for a line
 /// that is not executable, has inode 0 or names no path (`[heap]`, `[vdso]`, anonymous memory). The
 /// kernel writes a newline in a path as `\012`; a ` (deleted)` it adds stays in the text and marks
@@ -59,14 +46,14 @@ parse_maps_line(std::string_view line) {
     const auto dash = address.find('-');
     const auto colon = device.find(':');
     if (dash == std::string_view::npos || colon == std::string_view::npos || perms.size() != 4 ||
-        !detail::maps_number<std::uint64_t>(address.substr(0, dash), 16) ||
-        !detail::maps_number<std::uint64_t>(address.substr(dash + 1), 16) ||
-        !detail::maps_number<std::uint64_t>(offset, 16))
+        !detail::whole_number(address.substr(0, dash), 16) ||
+        !detail::whole_number(address.substr(dash + 1), 16) || !detail::whole_number(offset, 16))
         return std::unexpected(MapsLineError{});
-    const auto major = detail::maps_number<std::uint32_t>(device.substr(0, colon), 16);
-    const auto minor = detail::maps_number<std::uint32_t>(device.substr(colon + 1), 16);
-    const auto inode = detail::maps_number<std::uint64_t>(inode_text, 10);
-    if (!major || !minor || !inode)
+    const auto major = detail::whole_number(device.substr(0, colon), 16);
+    const auto minor = detail::whole_number(device.substr(colon + 1), 16);
+    const auto inode = detail::whole_number(inode_text, 10);
+    constexpr std::uint64_t kMaxDevice = 0xFFFFFFFFu;
+    if (!major || !minor || !inode || *major > kMaxDevice || *minor > kMaxDevice)
         return std::unexpected(MapsLineError{});
 
     const auto start = line.find_first_not_of(" \t"); // the path is the rest, spaces and all
@@ -84,7 +71,9 @@ parse_maps_line(std::string_view line) {
         }
     }
     const LinkState link = path.ends_with(" (deleted)") ? LinkState::unlinked : LinkState::linked;
-    return MappedFile{.path = std::move(path), .dev = linux_st_dev(*major, *minor), .ino = *inode,
+    return MappedFile{.path = std::move(path), .dev = linux_st_dev(static_cast<std::uint32_t>(*major),
+                                          static_cast<std::uint32_t>(*minor)),
+                      .ino = *inode,
                       .link = link};
 }
 
