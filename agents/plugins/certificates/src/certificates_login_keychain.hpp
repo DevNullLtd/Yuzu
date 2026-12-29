@@ -43,7 +43,7 @@ static_assert(kLoginKeychainCursor.max_token + sc::kCoverageRowBytes <= kLoginTa
 
 /// The account whose login keychain a call reads: the process's own, as the shell resolved it.
 struct LoginTarget {
-    enum class Kind { account, unresolved, superuser, other_os };
+    enum class Kind { account, unresolved, superuser };
     Kind kind = Kind::unresolved;
     std::string home; ///< the account's home directory from the password database
 };
@@ -58,8 +58,6 @@ template <class MakeSource>
     switch (target.kind) {
     case LoginTarget::Kind::superuser:
         return not_read({CoverageState::not_attempted, "needs_user_session"});
-    case LoginTarget::Kind::other_os:
-        return not_read({CoverageState::unsupported, "not_supported_here"});
     case LoginTarget::Kind::account:
         // the path is written into rows: a home that could forge one is not read
         if (target.home.find_first_of("\n\r|\\") == std::string::npos)
@@ -84,7 +82,7 @@ template <class MakeSource>
 [[nodiscard]] std::vector<Source> build_login_keychain_plan();
 #else
 [[nodiscard]] inline std::vector<Source> build_login_keychain_plan() {
-    return login_plan({LoginTarget::Kind::other_os, {}}, [](const std::string&) { return Source{}; });
+    return {status_source(std::string(kLoginSourceId), "user", {CoverageState::unsupported, "not_supported_here"})};
 }
 #endif
 

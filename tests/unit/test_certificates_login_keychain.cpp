@@ -336,6 +336,5 @@ TEST_CASE("the login plan reads the account's own keychain or says why it does n
     for (const char* home : {"", "Users/sam", "/Users/sam\nx", "/Users/sam|x", "/Users/sam\\x"})
         CHECK(row_of({Kind::account, home}) == unresolved);
     CHECK(row_of({Kind::superuser, ""}) == std::pair{cd::CoverageState::not_attempted, std::string{"needs_user_session"}});
-    CHECK(row_of({Kind::other_os, ""}) == std::pair{cd::CoverageState::unsupported, std::string{"not_supported_here"}});
     CHECK(asked.empty());
 }
