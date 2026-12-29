@@ -102,6 +102,19 @@ TEST_CASE("services: parse_systemctl_list_units trims the leading failed-unit ma
     CHECK(entries[0].status == "failed");
 }
 
+TEST_CASE("services: parse_systemctl_list_units leaves out a not-found, inactive unit",
+          "[services][linux]") {
+    const auto entries =
+        parse_systemctl_list_units("foo.service not-found inactive dead foo.service\n"
+                                   "* foo.service not-found inactive dead foo.service\n"
+                                   "bar.service not-found active running bar.service\n"
+                                   "baz.service masked inactive dead baz.service\n");
+    REQUIRE(entries.size() == 2);
+    CHECK(entries[0].name == "bar.service");
+    CHECK(entries[0].status == "running");
+    CHECK(entries[1].name == "baz.service");
+}
+
 TEST_CASE("services: parse_systemctl_list_units on empty input yields no entries",
           "[services][linux]") {
     CHECK(parse_systemctl_list_units("").empty());

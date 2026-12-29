@@ -590,6 +590,15 @@ TEST_CASE("protection services: the rows the services plugin writes read back on
     CHECK(read(ServiceListOs::launchd, svc::launchd_service_row("sshd", "412", "0", "automatic"),
                svc::launchd_service_row("Spooler", "-", "78", "disabled")) == expected);
 
+    // A unit the plugin leaves out (not installed, not running) reads not_found.
+    std::string text;
+    for (const auto& e : svc::parse_systemctl_list_units(
+             "sshd.service not-found inactive dead sshd.service\n"
+             "cron.service loaded active running Regular jobs\n"))
+        text += svc::systemd_service_row(e.name, e.status, e.description) + "\n";
+    CHECK(watched_service_rows(ServiceListOs::systemd, text, kWatched).rows ==
+          Rows{{"Spooler", "not_found"}, {"sshd", "not_found"}});
+
     // Another service's display name never reads as a row of its own.
     CHECK(watched_service_rows(
               ServiceListOs::windows,

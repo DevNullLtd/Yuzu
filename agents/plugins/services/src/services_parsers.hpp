@@ -230,7 +230,7 @@ inline bool is_safe_service_name(std::string_view name) {
 }
 
 /// One row of `systemctl list-units --type=service [--all|--state=running]
-/// --no-pager --no-legend` output: "UNIT LOAD ACTIVE SUB DESCRIPTION...".
+/// --no-pager --no-legend --plain` output: "UNIT LOAD ACTIVE SUB DESCRIPTION...".
 struct SystemdUnitEntry {
     std::string name;        // UNIT
     std::string status;      // SUB (e.g. "running", "dead", "exited")
@@ -240,7 +240,9 @@ struct SystemdUnitEntry {
 /// Parse the captured stdout of `systemctl list-units`. Tolerant of CRLF
 /// line endings, a leading whitespace/bullet column (systemctl marks a
 /// failed unit with "*"), and short/blank lines (skipped, never thrown).
-/// `--no-legend` means there is no header row to skip.
+/// `--no-legend` means there is no header row to skip. A row whose LOAD is `not-found` and whose
+/// ACTIVE is `inactive` is left out: `--all` lists a unit that another unit only names, which is
+/// not installed and not running.
 inline std::vector<SystemdUnitEntry> parse_systemctl_list_units(std::string_view output) {
     std::vector<SystemdUnitEntry> services;
 
@@ -276,8 +278,10 @@ inline std::vector<SystemdUnitEntry> parse_systemctl_list_units(std::string_view
         };
 
         entry.name = next_token();   // UNIT
-        next_token();                // LOAD
-        next_token();                // ACTIVE
+        const std::string load = next_token();
+        const std::string active = next_token();
+        if (load == "not-found" && active == "inactive")
+            continue;
         entry.status = next_token(); // SUB
         auto desc_start = line.find_first_not_of(' ', pos);
         if (desc_start != std::string::npos) {
