@@ -162,9 +162,11 @@ struct NotifyDisposal {
 /// changes nothing (an extended attribute write alone), when its parent is resolved, or when its
 /// parent is unresolved and a LATER record of the same batch is that parent's own disposed delete
 /// record, whose directory is then listed instead. advance_to is the USN of the first undisposed
-/// record, else next_usn, and only records before it are listed. `excluded(path)` says whether a
-/// path below the volume root is Imprint's own store or an operator's exclusion: such a record is
-/// listed nowhere.
+/// record, else next_usn. What is listed is what the records before it ask for; a covered one asks
+/// for its covering delete's directory, even where that delete lies past advance_to, so the
+/// position never passes a record ahead of its removal. `excluded(path)` says whether a path below
+/// the volume root is Imprint's own store or an operator's exclusion: such a record is listed
+/// nowhere.
 ///
 /// ponytail: the cover window is one batch. A directory deleted with more child records than one
 /// journal read holds before its own delete record is a gap and a reconcile, never a silent loss;
@@ -181,17 +183,23 @@ template <typename Excluded>
     };
     // Backwards, so a parent's later delete record is known when its children are judged.
     std::vector<bool> disposed(records.size());
-    std::set<NotifyId> deleted;
+    std::vector<std::size_t> cover(records.size()); // of a covered record: the later delete record that serves it
+    std::map<NotifyId, std::size_t> deleted;        // the disposed delete record of each id, later in the batch
     for (std::size_t i = records.size(); i-- > 0;) {
         const ntfs::UsnJournalRecord& r = records[i];
         bool done = ntfs::usn_reason_is_ea_only(r.reason);
         if (!done)
-            if (const NotifyParent* p = parent_of(r))
-                done = p->answer == ParentAnswer::resolved ||
-                       (p->answer == ParentAnswer::unresolved && deleted.contains({r.parent_lo, r.parent_hi}));
+            if (const NotifyParent* p = parent_of(r)) {
+                done = p->answer == ParentAnswer::resolved;
+                if (p->answer == ParentAnswer::unresolved)
+                    if (const auto by = deleted.find({r.parent_lo, r.parent_hi}); by != deleted.end()) {
+                        cover[i] = by->second;
+                        done = true;
+                    }
+            }
         disposed[i] = done;
         if (done && (r.reason & ntfs::kUsnReasonFileDelete) != 0)
-            deleted.insert({r.frn_lo, r.frn_hi});
+            deleted[{r.frn_lo, r.frn_hi}] = i;
     }
     NotifyDisposal out;
     out.advance_to = next_usn;
@@ -205,12 +213,13 @@ template <typename Excluded>
         }
         if (ntfs::usn_reason_is_ea_only(r.reason))
             continue;
-        const NotifyParent* p = parent_of(r);
-        if (p->answer != ParentAnswer::resolved) // covered: the parent's delete record serves it
+        std::size_t served = i; // up the chain of deletes to a record whose parent has a name
+        while (parent_of(records[served])->answer != ParentAnswer::resolved)
+            served = cover[served];
+        const NotifyParent* p = parent_of(records[served]);
+        if (excluded(notify_path_of(p->dir, records[served].name)))
             continue;
-        if (excluded(notify_path_of(p->dir, r.name)))
-            continue;
-        const NotifyScope scope = notify_scope_of(r, p->dir);
+        const NotifyScope scope = notify_scope_of(records[served], p->dir);
         dirs[scope.dir] |= scope.subtree;
     }
     for (const auto& [dir, subtree] : dirs) {

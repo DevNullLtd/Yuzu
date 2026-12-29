@@ -192,6 +192,18 @@ TEST_CASE("notify: a delete record before the child, or an undisposed one, cover
     CHECK(b.scopes.empty());
 }
 
+TEST_CASE("notify: a covered record passed by the position lists what its later delete names", "[imprint][notify]") {
+    // The records of 9 and of 7 are covered by deletes that lie past the first undisposed one.
+    const std::vector<ntfs::UsnJournalRecord> batch{
+        at(100, record(9, 7, u"f", ntfs::kUsnReasonFileDelete)),
+        at(150, record(7, 5, u"b", ntfs::kUsnReasonFileDelete, kDir)),
+        at(200, record(8, 3, u"g", 2)), // 3 was not asked
+        at(300, record(5, 2, u"a", ntfs::kUsnReasonFileDelete, kDir))};
+    const auto d = dispose_notify(batch, 900, parents({{2, "keep"}, {5, "?"}, {7, "?"}}), kKeep);
+    CHECK(d.advance_to == 200);
+    CHECK(d.scopes == std::vector<NotifyScope>{{"keep", false}});
+}
+
 TEST_CASE("notify: a first record that is undisposed is a stalled batch", "[imprint][notify]") {
     const std::vector<ntfs::UsnJournalRecord> batch{at(100, record(9, 5, u"f", 2)),
                                                     at(200, record(8, 1, u"g", 2))};
