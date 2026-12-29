@@ -2,11 +2,11 @@
 
 /// @file software_curation_api.hpp
 /// The software-title normalisation curation surface (SAM spec row 4.3) as transport-neutral
-/// functions: the ONE body behind the REST routes (software_curation_routes.cpp) and the five
+/// functions: the ONE body behind the REST routes (software_curation_routes.cpp) and the seven
 /// MCP twins (get_software_normalization_status, list_software_curation_queue,
-/// curate_software_alias, reject_software_curation, replace_software_normalization_pack), so the
-/// two surfaces cannot drift (docs/api-twin-recipe.md section 1). The product list has no MCP
-/// twin (docs/api-parity-ledger.md).
+/// curate_software_alias, reject_software_curation, replace_software_normalization_pack,
+/// list_software_products, set_software_product_governance), so the two surfaces cannot drift
+/// (docs/api-twin-recipe.md section 1).
 ///
 /// No httplib and no MCP types. A surface runs its own gate first (a GLOBAL `Inventory:Read` or
 /// `Inventory:Write`; a service-scoped token is refused by the surface), then calls a function

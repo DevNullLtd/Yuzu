@@ -6569,7 +6569,8 @@ static const ToolDef kTools[] = {
      R"j({"type":"object","properties":{"agent_id":{"type":"string"},"state":{"type":"string","enum":["ready","offline"]},"definition_parameters_included":{"type":"boolean"},"actions":{"type":"array","items":{"type":"object","properties":{"plugin":{"type":"string"},"plugin_version":{"type":"string"},"action":{"type":"string"},"description":{"type":"string"},"dispatchable":{"type":"boolean","description":"False when the pair would be refused as unclassified, ambiguous or a bad name"},"classification":{"type":["object","null"],"description":"null when the pair is not in the capability catalogue, is ambiguous or has a bad name","properties":{"dispatch_class":{"type":"string","enum":["ReadOnly","Mutating","Destructive"]},"mutability":{"type":"string","enum":["None","Reversible","Irreversible"]},"securable":{"type":"string"},"operation":{"type":"string"},"risk_tier":{"type":"string","enum":["Low","Medium","High","Critical"]},"execute_gate":{"type":"string","enum":["None","AdminOrApproval","AlwaysApproval","Unspecified"]}},"required":["dispatch_class","mutability","securable","operation","risk_tier","execute_gate"]},"parameters":{"type":"array","items":{"type":"object","properties":{"name":{"type":"string"},"type":{"type":"string","enum":["string","integer","number","boolean"]},"description":{"type":"string"},"required":{"type":"boolean"},"sensitive":{"type":"boolean"},"default":{"type":["string","null"]},"enum":{"type":"array","items":{"type":"string"}}},"required":["name","type","description","required","sensitive","default","enum"]}},"example":{"type":["string","null"],"description":"A captured key=value invocation"}},"required":["plugin","plugin_version","action","description","dispatchable","classification","parameters","example"]}},"audit_persisted":{"type":"boolean","description":"Present (false) only when an audit row of this call could not be stored"}},"required":["agent_id","state","definition_parameters_included","actions"]})j"},
     // ── AM-40: the catalogue product governance twins ──
     // list_software_products mirrors GET /api/v1/inventory/software/normalization/products and
-    // calls the SAME function (software_curation_api::list_products). Appended at the VERY END of
+    // set_software_product_governance mirrors PUT .../products/governance-status; each calls the
+    // SAME function its REST route calls (software_curation_api). Appended at the VERY END of
     // kTools[] per the standing governance note above.
     {"list_software_products",
      "The canonical software products of the product registry, in norm_key order, each with its "
@@ -6582,6 +6583,26 @@ static const ToolDef kTools[] = {
      "/api/v1/inventory/software/normalization/products. Requires Inventory:Read (global grant).",
      R"j({"type":"object","properties":{"limit":{"type":"integer","default":10000,"minimum":1,"maximum":10000,"description":"Most products to return"}},"additionalProperties":false})j",
      R"j({"type":"object","properties":{"items":{"type":"array","items":{"type":"object","properties":{)j" YUZU_MCP_PRODUCT_ROW_PROPS R"j(},"required":)j" YUZU_MCP_PRODUCT_ROW_REQUIRED R"j(}},"count":{"type":"integer"},"truncated":{"type":"boolean"},"audit_persisted":{"type":"boolean","description":"Present (false) only when the audit row for this read failed to persist"}},"required":["items","count","truncated"]})j"},
+    {"set_software_product_governance",
+     "Set the governance_status (approved, prohibited, evaluation or none) and managed flag of one "
+     "catalogue product, named by its norm_key as list_software_products shows it. All three "
+     "arguments are required. Both values are labels: no rule acts on them, neither changes how "
+     "titles resolve, and a pack replace keeps them. An unknown norm_key is refused and nothing "
+     "changes. SUPERVISED tier only (readonly and operator tokens are refused). Approval-gated: the "
+     "first call returns an approval_id (-32006) and changes nothing; once an administrator "
+     "approves it, repeat the identical call with that approval_id. Audited like the REST route: a "
+     "requested row is written BEFORE the change and the change is refused (retryable, nothing "
+     "changed) if that row cannot be stored. There is no outcome row, so after a failed store "
+     "write read the product with list_software_products before repeating. Mirrors PUT "
+     "/api/v1/inventory/software/normalization/products/governance-status. Requires "
+     "Inventory:Write (global grant).",
+     R"j({"type":"object","properties":{)j"
+     R"j("norm_key":{"type":"string","minLength":1,"maxLength":770,"description":"The product's norm_key as list_software_products shows it; at most 770 bytes of UTF-8 with no control byte"},)j"
+     R"j("governance_status":{"type":"string","enum":["approved","prohibited","evaluation","none"],"maxLength":16},)j"
+     R"j("managed":{"type":"boolean","description":"Whether the product is a managed application"},)j"
+     R"j("approval_id":{"type":"string","maxLength":128,"description":"SUPERVISED tier: the approval ticket id from a prior approval_required (-32006) response, supplied after an admin approves it. Re-send exactly the same other arguments as the call that minted it."})j"
+     R"j(},"required":["norm_key","governance_status","managed"],"additionalProperties":false})j",
+     R"j({"type":"object","properties":{)j" YUZU_MCP_PRODUCT_ROW_PROPS R"j(,"audit_persisted":{"type":"boolean","description":"Present and false only when an audit row failed to persist"}},"required":)j" YUZU_MCP_PRODUCT_ROW_REQUIRED R"j(})j"},
 };
 #undef YUZU_MCP_RESULT_SET_ROW_PROPS
 #undef YUZU_MCP_RESULT_SET_ROW_REQUIRED
@@ -6612,6 +6633,7 @@ static const char* const kWriteToolsRaw[] = {
     // SAM-29: lifecycle-rule import and delete, and the normalisation curation writes (Inventory:Write).
     "import_software_lifecycle_rules", "delete_software_lifecycle_rules", "curate_software_alias",
     "reject_software_curation", "replace_software_normalization_pack",
+    "set_software_product_governance",
     "set_tag",         "delete_tag",     "execute_instruction", "execute_instruction_definition",
     "execute_workflow",
     // #2146 batch C: instruction-definition and instruction-set authoring twins. The five
@@ -6826,6 +6848,7 @@ static const ToolSecurityEntry kToolSecurityRows[] = {
     {"reject_software_curation", {"Inventory", "Write"}},
     {"replace_software_normalization_pack", {"Inventory", "Write"}},
     {"list_software_products", {"Inventory", "Read"}},
+    {"set_software_product_governance", {"Inventory", "Write"}},
     // SAM-21: the components lookup is the second twin of the fleet-read admit-then-filter gate,
     // so `confined` like query_installed_software. The sync status row is {Execution, Read}, NOT
     // {Execution, Execute}: this row feeds the tier, the approval rule and the readOnlyHint
@@ -7822,6 +7845,8 @@ static const std::unordered_map<std::string, ToolAnnotation> kToolAnnotation = {
     {"replace_software_normalization_pack",
      {ToolEffect::Destructive, false, "Replace the software normalisation pack"}},
     {"list_software_products", {ToolEffect::ReadOnly, true, "List catalogue software products"}},
+    {"set_software_product_governance",
+     {ToolEffect::Destructive, true, "Set software product governance status"}},
     {"query_software_components", {ToolEffect::ReadOnly, true, "Query software components"}},
     {"get_software_sync_status", {ToolEffect::ReadOnly, true, "Get software sync status"}},
     // File search job twins: create is an Execute-class tool (the floor test treats every Execute
@@ -15503,7 +15528,7 @@ McpServer::HandlerFn McpServer::build_handler(
             // Each tool returns field for field what its REST route returns in `data`, because
             // both call the SAME function (software_lifecycle_api.cpp, software_curation_api.cpp):
             // the same gate, limits, refusals and audit rows. The gate is the GLOBAL Inventory
-            // pair the REST routes take (perm_fn: Read for the four reads, Write for the five
+            // pair the REST routes take (perm_fn: Read for the four reads, Write for the six
             // writes), after the tier check; a service-scoped token is refused by the generic C8
             // gate (every row is the default `denied` class), as REST refuses it. Handler order:
             // tier, permission, store wired, strict arguments, then the shared function. The domain
@@ -15516,7 +15541,8 @@ McpServer::HandlerFn McpServer::build_handler(
                 tool_name == "list_software_curation_queue" ||
                 tool_name == "curate_software_alias" || tool_name == "reject_software_curation" ||
                 tool_name == "replace_software_normalization_pack" ||
-                tool_name == "list_software_products") {
+                tool_name == "list_software_products" ||
+                tool_name == "set_software_product_governance") {
                 namespace sla = software_lifecycle_api;
                 namespace sua = software_curation_api;
                 namespace sra = software_read_api;
@@ -15528,6 +15554,7 @@ McpServer::HandlerFn McpServer::build_handler(
                                   kCurationQueueMaxLimit == 500 &&
                                   curation_keys::kMaxKeyBytes == 2402 &&
                                   sua::kProductListMaxLimit == 10000 &&
+                                  sua::kMaxNormKeyBytes == 770 &&
                                   (curation_keys::kMaxKeyBytes + 2) / 3 * 4 == 3204 &&
                                   (curation_keys::kMaxKeyBytes + 24 + 2) / 3 * 4 == 3236 &&
                                   kLifecycleImportFormatTokens.size() == 2 &&
@@ -15743,6 +15770,16 @@ McpServer::HandlerFn McpServer::build_handler(
                                            has_limit ? std::optional<std::string_view>{limit_text}
                                                      : std::nullopt),
                         std::string{});
+                } else if (tool_name == "set_software_product_governance") {
+                    // No strict() here: it knows no boolean, and the shared function refuses an
+                    // unknown or mistyped field itself, audited as REST is. The ticket id of an
+                    // approved recall is not one of its fields.
+                    nlohmann::json body = args;
+                    if (body.is_object())
+                        body.erase("approval_id");
+                    finish_curation(
+                        sua::set_governance(product_registry_store_, body, audit_sink),
+                        "norm_key=" + audit_token(param_str(args, "norm_key").substr(0, 64)));
                 } else {
                     // replace_software_normalization_pack
                     if (!strict(kPackArgs))

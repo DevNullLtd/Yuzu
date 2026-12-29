@@ -856,8 +856,8 @@ public:
     void set_software_lifecycle_store(SoftwareLifecycleStore* store) { software_lifecycle_store_ = store; }
 
     /// The product registry behind get_software_normalization_status, list_software_curation_queue,
-    /// curate_software_alias, reject_software_curation, replace_software_normalization_pack and
-    /// list_software_products: the SAME instance SoftwareCurationRoutes borrows. Wired once at construction; unset = those tools
+    /// curate_software_alias, reject_software_curation, replace_software_normalization_pack,
+    /// list_software_products and set_software_product_governance: the SAME instance SoftwareCurationRoutes borrows. Wired once at construction; unset = those tools
     /// answer an internal error with no retry hint.
     void set_product_registry_store(ProductRegistryStore* store) { product_registry_store_ = store; }
 

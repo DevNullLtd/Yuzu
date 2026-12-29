@@ -98,7 +98,7 @@ constexpr std::string_view kInventory[] = {"query_inventory", "list_inventory_ta
                                            "set_software_collection_settings",
                                            "get_software_host_collection_settings",
                                            // SAM-29: the lifecycle-rule and normalisation
-                                           // curation twins (four reads, five writes).
+                                           // curation twins (four reads, six writes).
                                            "list_software_lifecycle_rules",
                                            "import_software_lifecycle_rules",
                                            "delete_software_lifecycle_rules",
@@ -108,6 +108,7 @@ constexpr std::string_view kInventory[] = {"query_inventory", "list_inventory_ta
                                            "reject_software_curation",
                                            "replace_software_normalization_pack",
                                            "list_software_products",
+                                           "set_software_product_governance",
                                            // SAM-21: the components lookup twin.
                                            "query_software_components"};
 constexpr std::string_view kCompliance[] = {

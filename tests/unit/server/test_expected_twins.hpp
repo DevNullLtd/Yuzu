@@ -254,6 +254,7 @@ inline constexpr TwinRow kExpectedTwins[] = {
     {"reject_software_curation", "Inventory", "Write", false},
     {"replace_software_normalization_pack", "Inventory", "Write", false},
     {"list_software_products", "Inventory", "Read", true},
+    {"set_software_product_governance", "Inventory", "Write", false},
     // SAM-21: the components lookup twin, pinned against GET /api/v1/inventory/software/components
     // (rest_api_v1.cpp: fleet_read_fn Inventory:Read), and the sync status twin, pinned against
     // GET /api/v1/hardware/sync/{execution_id} (hardware_routes.cpp). The status row is a READ
