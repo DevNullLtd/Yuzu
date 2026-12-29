@@ -50,7 +50,7 @@ spec:
         discriminator: true
         values: [status, encryption]
         description: >-
-          `encryption` for a volume row, `status` for the leading status row. The status row is as wide as a volume row, so a column matcher reads it too: there `volume` is `state`, `state` is the level (`supported`, `constrained` or `unsupported`) and `method` is the reason tokens, `-` when there are none.
+          `encryption` for a volume row, `status` for the leading status row. The status row is as wide as a volume row: there `volume` is `state`, `state` is the level (`supported`, `constrained` or `unsupported`) and `method` is the reason tokens, `-` when there are none. Only a result-set matcher on `row_kind` reads the status row.
         example: "encryption"
         platforms: [windows, linux, darwin]
       - name: volume
@@ -84,7 +84,7 @@ spec:
       operations: [count]
 
   visualization:
-    # bitlocker is a key|value-schema plugin — `result_parsing.hpp` splits
+    # bitlocker is a key|value-schema plugin — the chart engine splits
     # every output line into exactly two fields: a key (the row kind,
     # `encryption` for a volume row and `status` for the leading status
     # row) and the whole pipe-delimited remainder as a single value
