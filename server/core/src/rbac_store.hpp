@@ -406,7 +406,7 @@ public:
     /// One snapshot of the cached flag and its staleness, taken under a single hold of
     /// `cache_mtx_`. It does NOT refresh: it reports the view as it is now, so a caller that
     /// wants a refreshed view calls `is_rbac_enabled()` (or any permission read, which refreshes
-    /// when due) first. It serves the label and the display reads; a missing grant is not settled
+    /// when due) first. It serves `rbac_enforcement_label`; a missing grant is not settled
     /// by it (see `check_permission_confirmed`).
     ///
     /// What the snapshot states: the flag and the staleness are read in one hold of `cache_mtx_`.

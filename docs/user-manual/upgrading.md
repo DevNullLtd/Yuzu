@@ -618,9 +618,10 @@ Administrator role holds it, so the default stays administrator-only. See
   (`GET /api/v1/outbound/connections/health`, the MCP tool `list_outbound_connection_health`) and the
   Integrations page's **Outbound connections** section need, because their counts and held requests
   cover every submitter's requests.
-- **A role that acts on other submitters' requests** needs `OutboundRequest:Read`,
-  `OutboundRequest:Write` and `OutboundRequestAll:Read`. Resolve and replay take the attempt number that
-  the get shows, and the get shows another submitter's request only with `OutboundRequestAll:Read`.
+- **A role that acts on other submitters' requests** holds `OutboundRequest:Write`, the only permission
+  that cancel, resolve, replay and preview check. To resolve or replay it also needs
+  `OutboundRequest:Read` and `OutboundRequestAll:Read`: both calls take the attempt number that the get
+  shows, and the get shows another submitter's request only with `OutboundRequestAll:Read`.
 - With RBAC enforcement off, only administrators read these, and they read all.
 - Cancel, resolve, replay, preview, submit, the approvals, the metrics and the sender are not changed
   by either read, and a list or get writes no `outbound.request.*` audit row. The scope check of a list

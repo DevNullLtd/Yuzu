@@ -101,9 +101,11 @@ expected, and polling writes one row per call. A cookie session writes none, and
 who holds the permission. The per-connection health read and the
 Integrations panel show every submitter's queue counts, so they need `OutboundRequestAll:Read` as
 well as `OutboundConnection:Read`. An account deleted and created again under the same name reads the
-requests of the earlier account. Run every server of a deployment on the same build. A role that
-resolves or replays another submitter's request needs `OutboundRequest:Read`, `OutboundRequest:Write` and
-`OutboundRequestAll:Read`, because both calls take the attempt number that the get shows.
+requests of the earlier account. Run every server of a deployment on the same build. The one
+permission that cancel, resolve, replay and preview check is `OutboundRequest:Write`, whoever submitted
+the request. A role that
+resolves or replays another submitter's request also needs `OutboundRequest:Read` and
+`OutboundRequestAll:Read` to read the attempt number that both calls take.
 
 What a list entry shows: id, connection id and slug, pack, definition, state, outcome, a neutral
 outcome reason, the attempt number, the created, updated, expiry and next-attempt times in

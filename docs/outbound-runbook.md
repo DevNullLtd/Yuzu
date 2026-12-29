@@ -23,7 +23,8 @@ Background: [outbound requests](outbound-requests.md), [outbound sender](outboun
   the Outbound connections panel of the Integrations page.
 - **Acting on another submitter's request.** `resolve` and `replay` take the `attempt_no` that
   the get shows, so a role that resolves or replays another submitter's request needs
-  `OutboundRequest:Read`, `OutboundRequest:Write` and `OutboundRequestAll:Read`.
+  `OutboundRequest:Read` and `OutboundRequestAll:Read` besides `OutboundRequest:Write`, the one
+  permission those calls check.
 - Only the Administrator role holds these as shipped. How to give them to another role is under
   [Who to ask](#who-to-ask).
 
@@ -1007,9 +1008,9 @@ and the rows of any attempt that was made).
   answer for the health read, the panel and engine principals until it restarts. A grant recorded as
   revoked is restored with the same statement, using `Administrator` as the role.
 - **Cannot act (`403`)**: you need `OutboundRequest:Write`, which only the Administrator role
-  holds by default. To resolve or replay another submitter's request you also need
-  `OutboundRequest:Read` and `OutboundRequestAll:Read`, because both calls take the `attempt_no`
-  the get shows. An engine principal, a service-scoped token and an MCP operator-tier or read-only
+  holds by default. No other permission is checked, but to resolve or replay another submitter's request
+  you also need `OutboundRequest:Read` and `OutboundRequestAll:Read` to read the `attempt_no` that both
+  calls take. An engine principal, a service-scoped token and an MCP operator-tier or read-only
   token cannot resolve or cancel. Ask the administrator who manages roles.
 - **Cannot decide**: ask the owner of the ticket or record in the vendor system.
 - **Rows that do not clear, repeated `503`s, `unreadable_row`**: ask the server administrator;

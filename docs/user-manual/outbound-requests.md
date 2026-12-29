@@ -47,9 +47,10 @@ the queue are described for developers in [`docs/outbound-requests.md`](../outbo
   every submitter's requests.
 - Only the Administrator role holds these as shipped. A role meant to see every submitter's
   requests, connection health or the outbound settings panel needs `OutboundRequestAll:Read`.
-- A role that resolves or replays another submitter's request needs `OutboundRequest:Read`,
-  `OutboundRequest:Write` and `OutboundRequestAll:Read`, because both calls take the attempt number
-  that the get shows.
+- The one permission that cancel, resolve, replay and preview check is `OutboundRequest:Write`, whoever
+  submitted the request.
+  A role that resolves or replays another submitter's request also needs `OutboundRequest:Read` and
+  `OutboundRequestAll:Read` to read the attempt number that both calls take.
 - A federated account or an engine principal cannot submit, so with the own read alone its list is
   empty. It needs `OutboundRequestAll:Read` to read other submitters' requests.
 - **Giving a custom role the wider read.** No route, tool or page edits a custom role's permissions.
