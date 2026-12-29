@@ -257,18 +257,22 @@ void walk_rows(const StepCtx& ctx, int64_t volume_id, const ImprintUnit& unit, c
     out.missed = unanswered();
 }
 
-/// The position to read a volume's journal from, captured before the volume is walked; empty when there is none. Why
-/// there is none is logged when it changes.
-std::string capture_position(const StepCtx& ctx, const ImprintUnit& unit) {
+/// Why a capture of a volume's journal answered no position is logged when it changes.
+void note_capture(const StepCtx& ctx, const ImprintUnit& unit, int64_t volume_id, const NotifyCapture& answer) {
+    if (ctx.notify == nullptr || answer.kind == NotifyCapture::Kind::unanswered)
+        return;
+    NotifyState& state = (*ctx.notify)[unit.volume_key];
+    if (answer.kind == NotifyCapture::Kind::unavailable && state.cause != answer.cause)
+        spdlog::info("Imprint: change notifications of volume {} are not available: {}", volume_id, answer.cause);
+    state.cause = answer.cause;
+}
+
+/// The position to read a stored volume's journal from, captured before the volume is walked; empty when there is none.
+std::string capture_position(const StepCtx& ctx, const ImprintUnit& unit, int64_t volume_id) {
     if (!ctx.boundary.notify_capture)
         return {};
     NotifyCapture answer = ctx.boundary.notify_capture(unit);
-    if (ctx.notify != nullptr && answer.kind != NotifyCapture::Kind::unanswered) {
-        NotifyState& state = (*ctx.notify)[unit.volume_key];
-        if (answer.kind == NotifyCapture::Kind::unavailable && state.cause != answer.cause)
-            spdlog::info("Imprint: change notifications of a volume are not available: {}", answer.cause);
-        state.cause = answer.cause;
-    }
+    note_capture(ctx, unit, volume_id, answer);
     return std::move(answer.position);
 }
 
@@ -1003,8 +1007,12 @@ SyncResult sync_volumes(const StepCtx& ctx, const ImprintPlan& plan, const std::
         // none: a list change began it, or the volume came back.
         const bool unlisted = held && held->phase == BaselinePhase::enumerating && held->walk_cursor.empty() &&
                               !known->notify_position_set;
-        if (ctx.boundary.notify_capture && (restart || whole || unlisted))
-            sync.notify_position = whole ? std::string{} : capture_position(ctx, unit);
+        std::optional<NotifyCapture> captured;
+        if (ctx.boundary.notify_capture && (restart || whole || unlisted)) {
+            if (!whole)
+                captured = ctx.boundary.notify_capture(unit);
+            sync.notify_position = captured ? captured->position : std::string{};
+        }
         const auto synced = ctx.db.apply_volume_sync(ctx.fence, sync, ctx.now);
         if (!synced)
             return failed(synced.error());
@@ -1012,6 +1020,8 @@ SyncResult sync_volumes(const StepCtx& ctx, const ImprintPlan& plan, const std::
             out.outcome = SyncOutcome::stale;
             return out;
         }
+        if (captured)
+            note_capture(ctx, unit, synced->volume_id, *captured); // a new volume has its id only now
         out.marked = out.marked || !sync.doomed.empty();
         out.units.push_back({&unit, synced->volume_id, dev, whole});
     }
@@ -1254,16 +1264,15 @@ Drained notify_gap(const StepCtx& ctx, const SyncedUnit& volume, const BaselineP
     }
     if (*lost == FencedWrite::stale)
         return Drained::stale;
-    spdlog::warn("Imprint: change records of a volume were lost ({}); it is walked again", cause);
+    spdlog::warn("Imprint: change records of volume {} were lost ({}); it is walked again", volume.volume_id, cause);
     state.pending.clear();
     state.stored.clear();
     state.stuck = 0;
     state.pass_owed = true;
     if (held.phase == BaselinePhase::enumerating || !gap_pass_allowed(ctx, state))
         return Drained::idle;
-    const std::string position = capture_position(ctx, *volume.unit);
-    const auto begun =
-        ctx.db.begin_pass(ctx.fence, volume.volume_id, held.volume_identity, ctx.now, position);
+    const std::string position = capture_position(ctx, *volume.unit, volume.volume_id);
+    const auto begun = ctx.db.begin_pass(ctx.fence, volume.volume_id, held.volume_identity, ctx.now, position);
     if (!begun) {
         spdlog::warn("Imprint: a pass after lost change records could not be started: {}", begun.error());
         return Drained::store_error;
@@ -1628,7 +1637,8 @@ TickOutcome step_with_load(const StepCtx& ctx, StepState& state, fsr::LoadTracke
             if (!owed && (ended == volumes->end() ||
                           !reconcile_due(ctx.now, ended->last_reconcile_at, kReconcileIntervalSeconds)))
                 continue;
-            const std::string position = unit.whole ? std::string{} : capture_position(ctx, *unit.unit);
+            const std::string position =
+                unit.whole ? std::string{} : capture_position(ctx, *unit.unit, unit.volume_id);
             const auto begun =
                 ctx.db.begin_pass(ctx.fence, unit.volume_id, (*progress)->volume_identity, ctx.now, position);
             if (!begun) {

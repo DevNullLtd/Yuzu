@@ -4321,7 +4321,8 @@ TEST_CASE("imprint baseline: a volume with no journal is walked, reads current a
     CHECK(position_of(r, r.unit.volume_key) == "none");
     CHECK(r.coverage_of_volume().empty());
     CHECK(r.volume_state(r.unit.volume_key) == "current");
-    const std::string said = "change notifications of a volume are not available: access_denied";
+    const std::string said =
+        "change notifications of volume " + std::to_string(r.volume_id) + " are not available: access_denied";
     const std::string text = log.text();
     REQUIRE(text.find(said) != std::string::npos);
     CHECK(text.find(said, text.find(said) + 1) == std::string::npos);
