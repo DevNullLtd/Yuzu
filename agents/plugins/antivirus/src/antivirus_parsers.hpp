@@ -44,24 +44,24 @@ namespace yuzu::antivirus {
 /// The first uid an ordinary account can have (login.defs SYS_UID_MAX + 1).
 inline constexpr unsigned kFirstOrdinaryUid = 1000;
 
-/// /proc/<pid>/status: true when the process is neither defunct (Z) nor dead (X) and its effective
-/// uid is root or a system account. nullopt when the State or Uid line is not there.
+/// /proc/<pid>/status: true when the process is neither defunct (Z) nor dead (X) and both its real
+/// and effective uid are root or a system account. Both, because a set-uid program an ordinary
+/// account starts has a system effective uid. nullopt when the State or Uid line is not there.
 [[nodiscard]] inline std::optional<bool> is_live_system_process(std::string_view status) {
     constexpr std::string_view kState = "\nState:\t", kUid = "\nUid:\t";
     const auto state = status.find(kState);
-    auto uid = status.find(kUid);
+    const auto uid = status.find(kUid);
     if (state == std::string_view::npos || state + kState.size() >= status.size() ||
         uid == std::string_view::npos)
         return std::nullopt;
-    uid = status.find('\t', uid + kUid.size()); // past the real uid, to the effective one
-    if (uid == std::string_view::npos)
-        return std::nullopt;
-    unsigned euid = 0;
     const char* const end = status.data() + status.size();
-    if (std::from_chars(status.data() + uid + 1, end, euid).ec != std::errc{})
+    unsigned ruid = 0, euid = 0;
+    const auto real = std::from_chars(status.data() + uid + kUid.size(), end, ruid);
+    if (real.ec != std::errc{} || real.ptr == end || *real.ptr != '\t' ||
+        std::from_chars(real.ptr + 1, end, euid).ec != std::errc{})
         return std::nullopt;
     const char letter = status[state + kState.size()];
-    return letter != 'Z' && letter != 'X' && euid < kFirstOrdinaryUid;
+    return letter != 'Z' && letter != 'X' && ruid < kFirstOrdinaryUid && euid < kFirstOrdinaryUid;
 }
 
 /// Parse PlistBuddy's `Print :CFBundleShortVersionString` output: on success

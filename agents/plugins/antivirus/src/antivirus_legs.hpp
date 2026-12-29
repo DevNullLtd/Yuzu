@@ -11,8 +11,9 @@
  * remote_access_audit_legs.hpp precedent). A leg never runs a vendor binary: a product is
  * `active` when its process runs and one of its install paths exists, `installed` when only the
  * files exist, and `unknown` when a process of that name runs with no install path there. A
- * process counts only when it runs as root or a system account (Linux, uid below 1000) or as root
- * (macOS). The process is not tied to the file: the name and the install are checked separately.
+ * process counts only when its real and effective uid are both root or a system account (Linux,
+ * below 1000) or both root (macOS). The process is not tied to the file: the name and the install
+ * are checked separately.
  *
  * A runner that did not finish (deadline, cancelled, signaled, spawn_error, line_limit) makes the
  * answer `constrained`; the worst one is forwarded, once, whatever order the tools failed in. So
@@ -179,13 +180,14 @@ public:
 
     /// True when a process named exactly `name` runs. pgrep exits 0 when one does and 1 when none
     /// does; any other outcome did not answer: the read failed and the product is not reported.
-    /// Any account can start a process with a vendor's name, so only a system process counts: on
-    /// macOS pgrep filters to root (the one process probed there runs as root), on Linux each
-    /// listed pid's status is read. Linux pgrep also lists defunct processes.
+    /// Any account can start a process with a vendor's name, a set-uid program included, so only a
+    /// process whose real and effective uid are a system account's counts: on macOS pgrep filters
+    /// to root (the one process probed there runs as root), on Linux each listed pid's status is
+    /// read. Linux pgrep also lists defunct processes.
     bool running(std::string_view name) {
         std::vector<std::string> argv{h_.pgrep, "-x"};
         if (!h_.read_status)
-            argv.insert(argv.end(), {"-u", "0"});
+            argv.insert(argv.end(), {"-u", "0", "-U", "0"});
         argv.emplace_back(name);
         const auto res = run(std::move(argv));
         const auto code = exit_code(res);

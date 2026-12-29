@@ -25,10 +25,10 @@ constexpr const char* kPgrep = "/usr/bin/pgrep";
 constexpr const char* kSysextCtl = "/usr/bin/systemextensionsctl";
 
 /// The lines of /proc/<pid>/status the leg reads.
-std::string proc_status(char state, unsigned euid = 0) {
-    const std::string uid = std::to_string(euid);
-    return std::string("Name:\tvendor\nState:\t") + state + " (x)\nUid:\t1000\t" + uid + "\t" + uid +
-           "\t" + uid + "\n";
+std::string proc_status(char state, unsigned ruid = 0, unsigned euid = 0) {
+    const std::string e = std::to_string(euid);
+    return std::string("Name:\tvendor\nState:\t") + state + " (x)\nUid:\t" + std::to_string(ruid) +
+           "\t" + e + "\t" + e + "\t" + e + "\n";
 }
 
 struct Rig {
@@ -242,15 +242,18 @@ TEST_CASE("linux products: only a root or system account's process is a vendor's
     Rig rig;
     rig.runs(std::string(kPgrep) + " -x falcon-sensor", Rig::exited("4242\n"));
     rig.present.insert("/opt/CrowdStrike");
-    const auto row = [&](unsigned euid) {
-        rig.stats["4242"] = proc_status('S', euid);
+    const auto row = [&](unsigned ruid, unsigned euid) {
+        rig.stats["4242"] = proc_status('S', ruid, euid);
         return linux_products(rig.host()).rows;
     };
-    CHECK(row(999) == std::vector<std::string>{"av_product|CrowdStrike Falcon|active"});
-    CHECK(row(1000) == std::vector<std::string>{"av_product|CrowdStrike Falcon|installed"});
+    const std::vector<std::string> installed{"av_product|CrowdStrike Falcon|installed"};
+    CHECK(row(999, 999) == std::vector<std::string>{"av_product|CrowdStrike Falcon|active"});
+    CHECK(row(1000, 1000) == installed);
+    CHECK(row(1001, 0) == installed); // a set-uid program an ordinary account started
+    CHECK(row(0, 1001) == installed);
 
     rig.present.clear();
-    CHECK(row(1000).empty());
+    CHECK(row(1001, 0).empty());
 }
 
 TEST_CASE("linux products: a process status without its lines is a failed read",
@@ -269,8 +272,12 @@ TEST_CASE("macos products: pgrep is asked for root's processes only", "[antiviru
     Rig rig;
     auto host = rig.host();
     host.read_status = nullptr; // as the plugin builds it on macOS
-    (void)macos_products(host);
-    const auto want = std::string(kPgrep) + " -x -u 0 falcond";
+    const auto want = std::string(kPgrep) + " -x -u 0 -U 0 falcond";
+    rig.runs(want, Rig::exited("4242\n"));
+    rig.present.insert("/Applications/Falcon.app");
+    const auto rows = macos_products(host).rows;
+    CHECK(std::find(rows.begin(), rows.end(), "av_product|CrowdStrike Falcon|active") !=
+          rows.end());
     CHECK(std::find(rig.calls.begin(), rig.calls.end(), want) != rig.calls.end());
 }
 
