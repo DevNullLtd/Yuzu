@@ -10755,7 +10755,7 @@ The settings that apply to one device, resolved across every management group it
 
 ```json
 {"data": {"agent_id": "agent-1",
-          "effective": {"interval_s": 7200, "window": null, "timezone": "", "plugins": {"installed_apps": true, "middleware": true, "msi_packages": true, "pkg_inventory": true, "runtimes": false, "windows_optional_features": true}, "watched_services": ["sshd"]},
+          "effective": {"interval_s": 7200, "window": null, "timezone": "", "plugins": {"installed_apps": true, "middleware": true, "msi_packages": true, "pkg_inventory": true, "runtimes": false, "windows_optional_features": true}, "watched_services": ["systemd-journald"]},
           "source_group_id": "a1b2c3d4e5f6", "version": "<64 hex>", "kill_switched": ["runtimes"]},
  "meta": {"api_version": "v1"}}
 ```
