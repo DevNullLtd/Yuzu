@@ -252,9 +252,13 @@ TEST_CASE("lifecycle: declared_collected means this endpoint reported a fact",
                {fact("16", kEol, "2027-01-01", kNow - kWindow - 1)})
               .declared_collected);
     CHECK_FALSE(eval("17", {}, {fact("16", kEos, "2027-01-01", kNow)}).declared_collected);
+    // This endpoint's fact for another key is not a report for these.
+    std::vector<DeclaredFact> other_key{fact("16", kEos, "2027-01-01", kNow)};
+    other_key.front().product_key = "product:other";
     for (const char* key : {"os:windows", "os:macos", "product:postgresql:postgresql"})
-        CHECK_FALSE(evaluate_lifecycle(key, "16", "agent-a", {}, {}, kToday, kNow, kWindow)
-                        .declared_collected);
+        CHECK_FALSE(
+            evaluate_lifecycle(key, "16", "agent-a", {}, other_key, kToday, kNow, kWindow)
+                .declared_collected);
 }
 
 TEST_CASE("lifecycle: an input that cannot be compared reads unknown, never supported",
