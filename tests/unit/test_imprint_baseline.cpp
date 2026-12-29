@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <deque>
 #include <filesystem>
 #include <map>
 #include <memory>
@@ -4323,4 +4324,271 @@ TEST_CASE("imprint baseline: a volume with no journal is walked, reads current a
     const std::string text = log.text();
     REQUIRE(text.find(said) != std::string::npos);
     CHECK(text.find(said, text.find(said) + 1) == std::string::npos);
+}
+
+namespace {
+
+/// A fake change journal on a rig: each capture answers a new position, each read the next queued batch, or an
+/// empty one at the position read from.
+struct Journal {
+    std::deque<NotifyBatch> batches;
+    std::vector<std::string> asked; // the positions read from
+    int captures{0};
+
+    explicit Journal(Rig& r) {
+        r.boundary.notify_capture = [this](const ImprintUnit&) {
+            return NotifyCapture{NotifyCapture::Kind::captured, "c" + std::to_string(++captures), {}};
+        };
+        r.boundary.notify_read = [this](const ImprintUnit&, const std::string& position, const NotifyExcluded&,
+                                        const std::function<bool()>&) {
+            asked.push_back(position);
+            NotifyBatch out;
+            out.kind = NotifyBatch::Kind::changes;
+            out.next_position = position;
+            if (!batches.empty()) {
+                out = std::move(batches.front());
+                batches.pop_front();
+            }
+            return out;
+        };
+    }
+    void queue(std::vector<NotifyScope> scopes, std::string next, bool more = false) {
+        NotifyBatch b;
+        b.kind = NotifyBatch::Kind::changes;
+        b.scopes = std::move(scopes);
+        b.next_position = std::move(next);
+        b.more = more;
+        batches.push_back(std::move(b));
+    }
+};
+
+/// A walked volume whose position is "p0": the rig's pass began with it, and the walk is over.
+void walked_from(Rig& r) {
+    REQUIRE(r.db->begin_pass(r.fence, r.volume_id, "", r.now, "p0").value() == FencedWrite::stored);
+    for (int i = 0; i < 20 && r.step() == TickOutcome::more; ++i) {
+    }
+    REQUIRE(r.progress().phase == BaselinePhase::enumerated);
+}
+
+} // namespace
+
+TEST_CASE("imprint baseline: a directory the journal names is listed again and the position moves past it",
+          "[imprint][baseline][notify]") {
+    Rig r;
+    r.listing_ids["/r"] = 77;
+    r.add_file("/r/d/a", 11);
+    r.add_file("/r/d/b", 12);
+    Journal journal{r};
+    walked_from(r);
+    REQUIRE(*r.db->entry_count() == 2);
+
+    r.add_file("/r/d/c", 13); // created after the walk
+    r.remove("/r/d/b");       // and one removed
+    journal.queue({{"d", false}}, "p1");
+    CHECK(r.step() == TickOutcome::more);
+    CHECK(journal.asked.back() == "p0");
+    CHECK(*r.db->entry_count() == 2);
+    CHECK(r.text("SELECT group_concat(name) FROM (SELECT name FROM paths ORDER BY name)") == "a,c");
+    CHECK(position_of(r, r.unit.volume_key) == "p1");
+    CHECK(r.coverage_of_volume().empty());
+}
+
+TEST_CASE("imprint baseline: a directory that arrived is listed with everything under it, and a deleted one goes "
+          "through its parent",
+          "[imprint][baseline][notify]") {
+    Rig r;
+    r.listing_ids["/r"] = 77;
+    r.add_file("/r/d/a", 11);
+    Journal journal{r};
+    walked_from(r);
+
+    r.add_file("/r/new/sub/f", 12);
+    journal.queue({{"new", true}}, "p1");
+    (void)r.step();
+    CHECK(*r.db->entry_count() == 2);
+    CHECK(position_of(r, r.unit.volume_key) == "p1");
+
+    r.remove("/r/d/a");
+    r.tree.dirs.erase("/r/d");
+    r.remove("/r/d");
+    journal.queue({{"d", false}}, "p2");
+    for (int i = 0; i < 20 && (position_of(r, r.unit.volume_key) != "p2" || r.removal_marked()); ++i)
+        (void)r.step();
+    CHECK(position_of(r, r.unit.volume_key) == "p2");
+    CHECK(*r.db->entry_count() == 1);
+    CHECK(r.coverage_of_volume().empty());
+}
+
+TEST_CASE("imprint baseline: a batch larger than a slice is finished later, and the position waits for it",
+          "[imprint][baseline][notify]") {
+    Rig r;
+    r.listing_ids["/r"] = 77;
+    Journal journal{r};
+    std::uint64_t id = 20;
+    for (const char* dir : {"/r/d1/x", "/r/d2/x", "/r/d3/x"})
+        r.add_file(dir, ++id);
+    walked_from(r);
+    r.add_file("/r/d1/y", 2);
+    r.add_file("/r/d2/y", 3);
+    r.add_file("/r/d3/y", 4);
+    journal.queue({{"d1", false}, {"d2", false}, {"d3", false}}, "p1");
+    r.tree.list_step = 4s; // two listings fit one slice of ten seconds, the third does not
+    CHECK(r.step() == TickOutcome::more);
+    CHECK(position_of(r, r.unit.volume_key) == "p0");
+    for (int i = 0; i < 6 && position_of(r, r.unit.volume_key) != "p1"; ++i)
+        (void)r.step();
+    CHECK(position_of(r, r.unit.volume_key) == "p1");
+    CHECK(r.text("SELECT count(*) FROM paths WHERE name = 'y'") == "3");
+}
+
+TEST_CASE("imprint baseline: the walk is served in the same step as the journal", "[imprint][baseline][notify]") {
+    Rig r;
+    r.listing_ids["/r"] = 77;
+    r.add_file("/r/d/a", 11);
+    Journal journal{r};
+    walked_from(r);
+    REQUIRE(r.db->begin_pass(r.fence, r.volume_id, "", r.now, "p5").value() == FencedWrite::stored);
+    r.add_file("/r/d/b", 12);
+    journal.queue({{"d", false}}, "p6");
+    (void)r.step();
+    CHECK(position_of(r, r.unit.volume_key) == "p6");
+    CHECK(r.progress().phase == BaselinePhase::enumerated); // the walk of the new pass ran too
+}
+
+TEST_CASE("imprint baseline: a change made after the capture is read from the captured position",
+          "[imprint][baseline][notify]") {
+    Rig r;
+    r.listing_ids["/r"] = 77;
+    r.add_file("/r/d/a", 11);
+    Journal journal{r};
+    walk_to_end(r);                     // the baseline of a volume the store already held
+    r.now += kReconcileIntervalSeconds; // the pass captures a position, then walks
+    walk_to_end(r);
+    REQUIRE(journal.captures == 1);
+    r.add_file("/r/d/b", 12);
+    journal.queue({{"d", false}}, "n1");
+    (void)r.step();
+    CHECK(journal.asked.back() == "c1");
+    CHECK(*r.db->entry_count() == 2);
+    CHECK(position_of(r, r.unit.volume_key) == "n1");
+}
+
+TEST_CASE("imprint baseline: with the switch off no journal is read and no position is written",
+          "[imprint][baseline][notify]") {
+    Rig r;
+    r.listing_ids["/r"] = 77;
+    r.add_file("/r/a", 11);
+    Journal journal{r};
+    walked_from(r);
+    const auto asked = journal.asked.size();
+    SettingsChange off;
+    off.enabled = false;
+    REQUIRE(r.db->update_settings(off).has_value());
+    journal.queue({{"a", false}}, "p1"); // a read would answer this
+    CHECK(r.step() == TickOutcome::idle);
+    CHECK(journal.asked.size() == asked);
+    CHECK(position_of(r, r.unit.volume_key) == "p0");
+    CHECK(r.coverage_of_volume().empty());
+}
+
+TEST_CASE("imprint baseline: a batch with an unplaced record stores what comes before it and stops the position there",
+          "[imprint][baseline][notify]") {
+    namespace win = yuzu::agent::win;
+    Rig r;
+    r.listing_ids["/r"] = 77;
+    r.add_file("/r/d/a", 11);
+    const std::string held = encode_notify_position({7, 100});
+    r.boundary.notify_capture = [&](const ImprintUnit&) {
+        return NotifyCapture{NotifyCapture::Kind::captured, held, {}};
+    };
+    r.boundary.notify_read = [](const ImprintUnit&, const std::string& position, const NotifyExcluded& excluded,
+                                const std::function<bool()>& out_of_time) {
+        return notify_read_of(
+            position,
+            [](std::uint64_t, std::uint64_t) {
+                win::UsnJournalBatch batch;
+                batch.status = yuzu::agent::BoundedStatus::Completed;
+                batch.end = win::UsnJournalEnd::ok;
+                batch.next_usn = 300;
+                for (const std::uint64_t n : {1u, 2u}) { // parent 5 has a place, parent 6 has none
+                    yuzu::shared::ntfs::UsnJournalRecord record;
+                    record.usn = 100 * n;
+                    record.parent_lo = 4 + n;
+                    record.name = u"b";
+                    record.reason = yuzu::shared::ntfs::kUsnReasonFileCreate;
+                    batch.records.push_back(record);
+                }
+                return batch;
+            },
+            [](const std::vector<win::NtfsFileId>& ids) {
+                win::FileNames names;
+                names.status = yuzu::agent::BoundedStatus::Completed;
+                names.processed = static_cast<std::uint32_t>(ids.size());
+                names.entries.resize(ids.size());
+                for (std::size_t i = 0; i < ids.size(); ++i) {
+                    if (ids[i].lo == 5)
+                        names.entries[i].paths.emplace_back(u"\\d");
+                    else
+                        names.entries[i].win_error = 5;
+                }
+                return names;
+            },
+            excluded, out_of_time);
+    };
+    REQUIRE(r.db->begin_pass(r.fence, r.volume_id, "", r.now, held).value() == FencedWrite::stored);
+    walk_to_end(r);
+    r.add_file("/r/d/b", 12);
+    (void)r.step();
+    CHECK(*r.db->entry_count() == 2);
+    CHECK(position_of(r, r.unit.volume_key) == encode_notify_position({7, 200}));
+}
+
+TEST_CASE("imprint baseline: records of the store's own directory leave the step idle and the position unwritten",
+          "[imprint][baseline][notify]") {
+    Rig r;
+    r.listing_ids["/r"] = 77;
+    r.add_file("/r/a", 11);
+    r.add_file("/r/data/imprint.db", 12);
+    r.boundary.store_dirs = {"/r/data"};
+    const std::string held = encode_notify_position({7, 100});
+    r.boundary.notify_capture = [&](const ImprintUnit&) {
+        return NotifyCapture{NotifyCapture::Kind::captured, held, {}};
+    };
+    r.boundary.notify_read = [](const ImprintUnit&, const std::string& position, const NotifyExcluded& excluded,
+                                const std::function<bool()>& out_of_time) {
+        namespace win = yuzu::agent::win;
+        return notify_read_of(
+            position,
+            [](std::uint64_t, std::uint64_t from) {
+                win::UsnJournalBatch batch;
+                batch.status = yuzu::agent::BoundedStatus::Completed;
+                batch.end = win::UsnJournalEnd::ok;
+                batch.next_usn = from + 100;
+                yuzu::shared::ntfs::UsnJournalRecord record;
+                record.usn = from;
+                record.parent_lo = 5;
+                record.name = u"imprint.db";
+                record.reason = yuzu::shared::ntfs::kUsnReasonFileCreate;
+                batch.records.push_back(record);
+                return batch;
+            },
+            [](const std::vector<win::NtfsFileId>& ids) {
+                win::FileNames names;
+                names.status = yuzu::agent::BoundedStatus::Completed;
+                names.processed = static_cast<std::uint32_t>(ids.size());
+                names.entries.resize(ids.size());
+                for (auto& e : names.entries)
+                    e.paths.emplace_back(u"\\data");
+                return names;
+            },
+            excluded, out_of_time);
+    };
+    REQUIRE(r.db->begin_pass(r.fence, r.volume_id, "", r.now, held).value() == FencedWrite::stored);
+    for (int i = 0; i < 20 && r.step() == TickOutcome::more; ++i) {
+    }
+    CHECK(r.step() == TickOutcome::idle);
+    CHECK(position_of(r, r.unit.volume_key) == held);
+    r.tree.clock += kNotifyPersistInterval;
+    CHECK(r.step() == TickOutcome::idle);
+    CHECK(position_of(r, r.unit.volume_key) != held); // noise is written, at most once an interval
 }

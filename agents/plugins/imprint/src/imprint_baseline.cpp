@@ -1289,6 +1289,70 @@ Drained list_pending(const StepCtx& ctx, const SyncedUnit& volume, const Baselin
     return Drained::busy;
 }
 
+/// One volume's turn: the next journal batch when none is in hand, then the directories it names, inside one slice.
+/// The position moves only past what is stored; a batch larger than a slice is finished in later steps.
+Drained drain_volume(const StepCtx& ctx, const SyncedUnit& volume, const ExclusionPolicy& policy,
+                     const fsr::GovernorLimits& limits, fsr::LoadTracker& load, NotifyState& state, bool& entries) {
+    const ImprintUnit& unit = *volume.unit;
+    const auto record = ctx.db.volume(volume.volume_id);
+    const auto progress = ctx.db.progress(volume.volume_id);
+    if (!record || !progress) {
+        spdlog::warn("Imprint: a volume could not be read for its change journal: {}",
+                     !record ? record.error() : progress.error());
+        return Drained::store_error;
+    }
+    if (!record->notify_position_set || !*progress || (*progress)->policy != ctx.fence.policy)
+        return Drained::idle;
+    if (state.stored != record->notify_position) { // a pass or a sync captured anew: what was in hand is dropped
+        state.stored = state.ahead = record->notify_position;
+        state.pending.clear();
+        state.persisted_at = ctx.boundary.now();
+    }
+    fsr::SliceGovernor governor(limits, {ctx.boundary.now, ctx.boundary.nap}, &load);
+    if (state.pending.empty()) {
+        const NotifyBatch batch = ctx.boundary.notify_read(
+            unit, state.ahead,
+            [&](std::string_view path) { return policy.reason_for(volume_path(unit, path)).has_value(); },
+            [&] { return ctx.stop() || governor.yield_due(); });
+        if (batch.kind != NotifyBatch::Kind::changes)
+            return Drained::idle;
+        state.more = batch.more;
+        for (const auto& scope : batch.scopes)
+            state.pending.push_back({scope, {}, {}, {}, false});
+        state.pending_position = batch.next_position;
+        if (state.pending.empty()) { // nothing to list: only the position moves, and not at every batch
+            state.ahead = batch.next_position;
+            if (state.ahead != state.stored && ctx.boundary.now() - *state.persisted_at >= kNotifyPersistInterval) {
+                NotifyWrite write;
+                write.position = state.ahead;
+                const Drained wrote = store_batch(ctx, volume.volume_id, WalkedRows{}, {}, **progress, write, state);
+                if (wrote != Drained::idle)
+                    return wrote;
+            }
+            return state.more ? Drained::busy : Drained::idle;
+        }
+    }
+    const bool building = record->state == VolumeState::building;
+    for (bool first = true; !state.pending.empty(); first = false) {
+        if (ctx.stop() || ctx.boundary.now() >= governor.deadline())
+            return Drained::busy;
+        if (governor.yield_due())
+            return Drained::idle; // the device is busy
+        const Drained listed =
+            list_pending(ctx, volume, **progress, policy, governor, building, first, state, entries);
+        if (listed != Drained::busy)
+            return listed;
+    }
+    if (state.stored != state.pending_position) { // the last directory was passed over, not listed
+        NotifyWrite write;
+        write.position = state.pending_position;
+        const Drained wrote = store_batch(ctx, volume.volume_id, WalkedRows{}, {}, **progress, write, state);
+        if (wrote != Drained::idle)
+            return wrote;
+    }
+    return Drained::busy; // what was listed is digested, and the journal read again, at once
+}
+
 /// Walk first: a walking volume that answers takes the whole step, and the digests wait for it. A volume whose read
 /// does not answer is passed over for this step, so it holds back no other volume; with no answering volume left to walk
 /// the step goes on to the digests, so it holds back not the digest pass either.
@@ -1431,7 +1495,12 @@ TickOutcome step_with_load(const StepCtx& ctx, StepState& state, fsr::LoadTracke
                             ctx.boundary.now() - *state.pass_ended_at >= kDigestRetryInterval;
     // A lookup waiting for the worker is a reason to go on whatever the pass is due for.
     const bool lookup_waiting = ctx.lookups != nullptr && ctx.lookups->next().has_value();
-    if (walking.empty() && !digest_due && !lookup_waiting && state.rehash_left.empty())
+    // A volume with a journal position is read every step: only the read says whether there is anything to do.
+    const bool journals = ctx.boundary.notify_read && std::ranges::any_of(synced.units, [&](const SyncedUnit& u) {
+        const auto held = std::ranges::find(*volumes, u.volume_id, &VolumeRecord::volume_id);
+        return !u.whole && held != volumes->end() && held->notify_position_set;
+    });
+    if (walking.empty() && !digest_due && !lookup_waiting && state.rehash_left.empty() && !journals)
         return TickOutcome::idle;
     const int64_t asking = walking.empty() ? synced.units.front().volume_id : walking.front()->volume_id;
 
@@ -1462,7 +1531,36 @@ TickOutcome step_with_load(const StepCtx& ctx, StepState& state, fsr::LoadTracke
     if (const auto drained = drain_rehash_left(ctx, synced.units, policy, limits, &load, state.rehash_left))
         return *drained;
 
-    return walk_or_digest(ctx, state, load, limits, walking, synced.units, policy, digest_due);
+    // Then what the journals name, one batch a volume, before any walk.
+    bool more_named = false;
+    for (const SyncedUnit& unit : synced.units) {
+        if (!ctx.boundary.notify_read || unit.whole || ctx.stop())
+            continue;
+        bool entries = false;
+        const Drained drained =
+            drain_volume(ctx, unit, policy, limits, load, state.notify[unit.unit->volume_key], entries);
+        state.entries_since_pass = state.entries_since_pass || entries;
+        switch (drained) {
+        case Drained::idle:
+            break;
+        case Drained::busy:
+            more_named = true;
+            break;
+        case Drained::stale:
+            return TickOutcome::more;
+        case Drained::no_space: {
+            const auto made = make_room_for(ctx);
+            if (made.ended)
+                return *made.ended;
+            break;
+        }
+        case Drained::store_error:
+            return TickOutcome::store_error;
+        }
+    }
+
+    const TickOutcome rest = walk_or_digest(ctx, state, load, limits, walking, synced.units, policy, digest_due);
+    return rest == TickOutcome::idle && more_named ? TickOutcome::more : rest;
 }
 
 } // namespace
