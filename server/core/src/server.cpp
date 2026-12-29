@@ -14171,9 +14171,9 @@ public:
         // SAM-34 collection settings store: its routes capture it and are served only until
         // web_server_->stop(); drop it ahead of the pool with the other born-on-PG stores.
         software_collection_settings_store_.reset();
-        // SAM-23 lifecycle store: /readyz borrows it (HealthRoutes deps) and McpServer holds a raw
-        // pointer for the SAM-29 lifecycle tools; both servers are stopped above; drop it ahead of
-        // the pool.
+        // SAM-23 lifecycle store: /readyz borrows it (HealthRoutes deps), McpServer holds a raw
+        // pointer for the SAM-29 lifecycle tools, and the two ingest services write declared dates
+        // to it; the servers are stopped above; drop it ahead of the pool.
         agent_service_.set_software_lifecycle_store(nullptr);
         if (gateway_service_)
             gateway_service_->set_software_lifecycle_store(nullptr);
@@ -29881,7 +29881,8 @@ private:
     std::unique_ptr<yuzu::server::collection_settings::CollectionSettingsPusher>
         inventory_settings_pusher_;
     // SAM-23 software lifecycle rules + host-declared facts. Declared after pg_pool_ so it
-    // destructs before the pool; no route or job reads it yet (only /readyz borrows it).
+    // destructs before the pool. Borrowed by /readyz, the lifecycle routes and MCP tools, the
+    // decommission cascade and the two ingest services (agent_service_, gateway_service_).
     std::unique_ptr<SoftwareLifecycleStore> software_lifecycle_store_;
     // SAM.4: declared AFTER the stores they borrow so they destruct first; stop() also
     // resets them explicitly before the stores and pool.
