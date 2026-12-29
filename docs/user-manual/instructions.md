@@ -1797,7 +1797,7 @@ See `docs/yaml-dsl-spec.md` § `spec.visualization` for the chart configuration 
 | `security.antivirus.defender_status` | pie — Defender real-time protection (the `av_status` row); pie — status reads, failed ones included (the status row) |
 | `security.encryption.state` | pie — volume protection (BitLocker / LUKS / FileVault) |
 | `security.firewall.state` | column (multi-series) — firewall state per profile |
-| `security.certificates.list` | pie — certificates by issuer (top-N + Other) |
+| `security.certificates.discover` | pie — certificates by issuer (top-N + Other) |
 | `device.os_info.os_name` | pie — OS distribution across the fleet |
 
 They are bundled as `InstructionSet demo.visualization.fleet-posture` (`content/definitions/visualization_demo_set.yaml`) and as `ProductPack pack.demo.visualization` (`content/packs/visualization-demo-pack.yaml`) and are **auto-imported on server startup** — no manual import step is required on a fresh install. The 217 InstructionDefinitions and 10 InstructionSets under `content/` are converted to JSON envelopes at build time by `server/core/scripts/embed_content.py` (PyYAML), embedded in the server binary as `kBundledDefinitions` / `kBundledSets`, and upserted on every startup via `import_definition_json` / `create_set`. Conflicts on already-existing IDs are silently skipped — operator-customised definitions are never overwritten by the auto-import. Each successful or errored import emits an `audit_events.action="content.bundled_import"` row with `principal=system` for SOC 2 traceability.

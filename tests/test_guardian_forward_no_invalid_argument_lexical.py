@@ -1,28 +1,40 @@
 #!/usr/bin/env python3
-"""Static lexical gate: the server's ForwardGuardianMessage handler never answers INVALID_ARGUMENT.
+"""Static lexical gate: the server's ForwardGuardianMessage handler never answers INVALID_ARGUMENT, and
+the ingest it calls carries no gRPC status back.
 
-docs/yuzu-guardian-design-v1.1.md section 7.4 ("The PR 3 gate", owner ruling 2026-12-20): the
-gateway ends a report as lost{rejected} on INVALID_ARGUMENT and has no defence against a mass of
-them, so the server may not send that status on ForwardGuardianMessage until a mass-rejection rule
-has shipped and been proven on the rig. Until then this gate fails if the handler can return it.
+docs/yuzu-guardian-design-v1.1.md section 7.4: the gateway ends a report as lost{rejected} on
+INVALID_ARGUMENT and has no defence against a mass of them, so the server does not send that status
+on ForwardGuardianMessage. The mass-rejection gate that section once required is SKIPPED by owner
+ruling 119 (2026-12-27 store-error fix, "Part of #10803"): the store-error fix answers
+`acknowledged=false` for a store fault no device can cause, and `acknowledged=true` for everything
+else, so INVALID_ARGUMENT is never sent at all and no status the gate protects changes.
 
-Pinned over server/core/src/gateway_service_impl.cpp (comments and string contents removed by
-tests/cpp_lex_helper.code_only, so a word in a comment or a log line neither trips nor satisfies it):
+Owner-recorded decision (cited in the commit): the earlier pin that `ingest_guardian_response`
+returns `void` is RELAXED, because the ingest now returns a typed `GuardianIngestOutcome` the
+handler maps to the one `acknowledged` field. It is replaced by a STRICTER pin: the ingest files
+name no gRPC status type at all, so the wire answer stays the handler's alone.
+
+Pinned over server/core/src/gateway_service_impl.cpp and guardian_ingest.{hpp,cpp} (comments and
+string contents removed by tests/cpp_lex_helper.code_only, so a word in a comment or a log line
+neither trips nor satisfies it):
 
   1. The ForwardGuardianMessage definition is found (a rename fails loudly, never passes vacuously).
   2. Its body names no INVALID_ARGUMENT in any spelling (`INVALID_ARGUMENT`, `InvalidArgument`,
      `invalid_argument`, or the numeric status code 3 cast to a grpc::StatusCode).
   3. Every `return` in the body is `return s;` (the on-behalf enforcement result, which is a
-     CANCELLED or OK status) or `return grpc::Status::OK;`. A new non-OK return is a change to the
-     contract of 7.4 and must be reviewed against it and this gate updated in the same change.
-  4. The ingest it calls, ingest_guardian_response (guardian_ingest.hpp / .cpp), returns void and
-     names no INVALID_ARGUMENT, so it cannot carry a status back to the handler.
+     CANCELLED or OK status) or `return grpc::Status::OK;`, and there is exactly ONE
+     `return grpc::Status::OK;`: the handler answers in one place.
+  4. `acknowledged=false` is the gateway's counted retry. The body assigns `acknowledged = false`
+     exactly twice (a store fault, no store wired), and `set_acknowledged(false)` appears at most
+     once (the handler names none today: it calls `set_acknowledged(acknowledged)` in its one
+     answer).
+  5. guardian_ingest.hpp and guardian_ingest.cpp name no `grpc::Status`, no `StatusCode`, and no
+     INVALID_ARGUMENT spelling, and `ingest_guardian_response` returns `GuardianIngestOutcome`.
 
-When the PR 3 gate is met (a mass-rejection rule shipped and proven), THIS FILE is what the change
-edits, with the evidence cited in the commit. Lexical only: a status built by a helper in another
-file that the handler returns is caught by point 3, a status smuggled through a member is not
-(review-enforced). Carries an in-memory mutation self-test; a mutation whose pattern no longer
-matches fails loudly (stale pattern) rather than passing vacuously.
+Lexical only: a status built by a helper in another file that the handler returns is caught by
+point 3, a status smuggled through a member is not (review-enforced). Carries an in-memory mutation
+self-test; a mutation whose pattern no longer matches fails loudly (stale pattern) rather than
+passing vacuously.
 
 Usage: python3 -I tests/test_guardian_forward_no_invalid_argument_lexical.py
 """
@@ -40,10 +52,10 @@ GATEWAY_IMPL = SRC / "gateway_service_impl.cpp"
 INGEST_HPP = SRC / "guardian_ingest.hpp"
 INGEST_CPP = SRC / "guardian_ingest.cpp"
 
-HINT = (" (docs/yuzu-guardian-design-v1.1.md section 7.4, the PR 3 gate: the server may not answer"
-        " INVALID_ARGUMENT on ForwardGuardianMessage until a mass-rejection rule has shipped and a rig"
-        " run has proven it; if that has happened, update this gate in the same change and cite the"
-        " evidence)")
+HINT = (" (docs/yuzu-guardian-design-v1.1.md section 7.4: the server answers `acknowledged` only,"
+        " never INVALID_ARGUMENT or any error status, on ForwardGuardianMessage; the ingest returns a"
+        " typed outcome and names no gRPC status. A change to that contract is an owner decision:"
+        " update this gate in the same change and cite it)")
 
 # Every spelling of the status that this gate refuses.
 INVALID = re.compile(
@@ -79,26 +91,44 @@ def problems(impl_src, ingest_hpp_src, ingest_cpp_src):
         return ["the ForwardGuardianMessage definition was not found in gateway_service_impl.cpp" + HINT]
     if INVALID.search(body):
         out.append("ForwardGuardianMessage can answer INVALID_ARGUMENT" + HINT)
-    for expr in re.findall(r"\breturn\b([^;]*);", body):
-        if expr.strip() not in ALLOWED_RETURNS:
+    returns = [expr.strip() for expr in re.findall(r"\breturn\b([^;]*);", body)]
+    for expr in returns:
+        if expr not in ALLOWED_RETURNS:
             out.append("ForwardGuardianMessage returns `%s`: only `s` (the on-behalf result) and "
-                       "grpc::Status::OK are allowed" % expr.strip() + HINT)
+                       "grpc::Status::OK are allowed" % expr + HINT)
+    if returns.count("grpc::Status::OK") != 1:
+        out.append("ForwardGuardianMessage has %d `return grpc::Status::OK;` (exactly one: it answers "
+                   "in one place)" % returns.count("grpc::Status::OK") + HINT)
+    falses = len(re.findall(r"set_acknowledged\(\s*false\s*\)", body))
+    if falses > 1:
+        out.append("ForwardGuardianMessage names set_acknowledged(false) %d times (the one reviewed "
+                   "site is the `acknowledged` variable assigned for a store fault or no store)" % falses
+                   + HINT)
+    # `acknowledged = false` is the reviewed way to ask for a retry: it is assigned in exactly the
+    # two cases ruled (store fault, no store) and nowhere else.
+    asks = len(re.findall(r"\backnowledged\s*=\s*false\s*;", body))
+    if asks != 2:
+        out.append("ForwardGuardianMessage assigns `acknowledged = false` %d times (exactly two: a "
+                   "store fault and no store wired)" % asks + HINT)
     hpp = lexh.code_only(ingest_hpp_src)
-    if not re.search(r"\bvoid ingest_guardian_response\(", hpp):
-        out.append("ingest_guardian_response (guardian_ingest.hpp) no longer returns void" + HINT)
     cpp = lexh.code_only(ingest_cpp_src)
-    if not re.search(r"\bvoid ingest_guardian_response\(", cpp):
-        out.append("ingest_guardian_response (guardian_ingest.cpp) no longer returns void" + HINT)
-    if INVALID.search(cpp) or INVALID.search(hpp):
-        out.append("guardian_ingest names INVALID_ARGUMENT" + HINT)
+    if not re.search(r"\bGuardianIngestOutcome\s+ingest_guardian_response\(", hpp):
+        out.append("ingest_guardian_response (guardian_ingest.hpp) no longer returns GuardianIngestOutcome" + HINT)
+    if not re.search(r"\bGuardianIngestOutcome\s+ingest_guardian_response\(", cpp):
+        out.append("ingest_guardian_response (guardian_ingest.cpp) no longer returns GuardianIngestOutcome" + HINT)
+    for name, src in (("guardian_ingest.hpp", hpp), ("guardian_ingest.cpp", cpp)):
+        if INVALID.search(src):
+            out.append("%s names INVALID_ARGUMENT" % name + HINT)
+        if re.search(r"\bgrpc\s*::\s*Status\b|\bStatusCode\b|\bgrpc\s*::\s*StatusCode\b", src):
+            out.append("%s names a gRPC status type: the wire answer is the handler's alone" % name + HINT)
     return out
 
 
 # (name, file key, old text, new text). Each old text must occur exactly once.
 MUTATIONS = [
     ("INVALID_ARGUMENT returned for a mislabelled frame", "impl",
-     'response->set_acknowledged(true);\n        return grpc::Status::OK;\n    }\n\n    if (guaranteed_state_store_)',
-     'return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "bad frame");\n    }\n\n    if (guaranteed_state_store_)'),
+     'answer = kGuardianAnswerAcknowledgedRefused;\n    } else if (guaranteed_state_store_) {',
+     'return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "bad frame");\n    } else if (guaranteed_state_store_) {'),
     ("INVALID_ARGUMENT held in a variable", "impl",
      'const auto& resp = request->response();',
      'const auto& resp = request->response(); const auto code = grpc::StatusCode::INVALID_ARGUMENT; (void)code;'),
@@ -108,12 +138,33 @@ MUTATIONS = [
     ("a status built by a helper", "impl",
      'if (!registry_.get_session(agent_id)) {',
      'if (agent_id.empty()) return make_status(agent_id);\n    if (!registry_.get_session(agent_id)) {'),
-    ("ingest returns a status", "hpp",
-     'void ingest_guardian_response(GuaranteedStateStore& store',
+    ("a second grpc::Status::OK return", "impl",
+     'answer = kGuardianAnswerNoStore;\n    }\n',
+     'answer = kGuardianAnswerNoStore;\n    }\n    if (agent_id.empty()) return grpc::Status::OK;\n'),
+    ("a third site asks for a retry", "impl",
+     'case GuardianIngestOutcome::Conflict:\n        case GuardianIngestOutcome::Refused:',
+     'case GuardianIngestOutcome::Conflict:\n            acknowledged = false;\n        case GuardianIngestOutcome::Refused:'),
+    ("a direct set_acknowledged(false) beside the variable", "impl",
+     'const auto& resp = request->response();',
+     'const auto& resp = request->response(); response->set_acknowledged(false); response->set_acknowledged(false);'),
+    ("the store-fault retry removed", "impl",
+     'acknowledged = false;\n            answer = kGuardianAnswerStoreFault;',
+     'answer = kGuardianAnswerStoreFault;'),
+    ("ingest goes back to void", "hpp",
+     'GuardianIngestOutcome ingest_guardian_response(GuaranteedStateStore& store',
+     'void ingest_guardian_response(GuaranteedStateStore& store'),
+    ("ingest returns a grpc status", "hpp",
+     'GuardianIngestOutcome ingest_guardian_response(GuaranteedStateStore& store',
      'grpc::Status ingest_guardian_response(GuaranteedStateStore& store'),
-    ("ingest names INVALID_ARGUMENT", "cpp",
-     'void ingest_guardian_response(GuaranteedStateStore& store',
-     'constexpr auto kBad = grpc::StatusCode::INVALID_ARGUMENT;\nvoid ingest_guardian_response(GuaranteedStateStore& store'),
+    ("ingest header names a StatusCode", "hpp",
+     'enum class GuardianIngestOutcome {',
+     'using Code = StatusCode;\nenum class GuardianIngestOutcome {'),
+    ("ingest source names INVALID_ARGUMENT", "cpp",
+     'GuardianIngestOutcome ingest_guardian_response(GuaranteedStateStore& store',
+     'constexpr auto kBad = grpc::StatusCode::INVALID_ARGUMENT;\nGuardianIngestOutcome ingest_guardian_response(GuaranteedStateStore& store'),
+    ("ingest source names grpc::Status", "cpp",
+     'GuardianIngestOutcome ingest_guardian_response(GuaranteedStateStore& store',
+     'grpc::Status g_unused;\nGuardianIngestOutcome ingest_guardian_response(GuaranteedStateStore& store'),
 ]
 
 # A word in a comment or a string must NOT trip the gate.

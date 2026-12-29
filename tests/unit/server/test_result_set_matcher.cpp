@@ -324,9 +324,8 @@ TEST_CASE("matcher: a JSON unsigned cell above INT64_MAX is not read as its int6
 }
 
 // ── declared-column matcher over plain pipe rows ─────────────────────────────
-// A plugin that is neither echo nor JSON (security.certificates.list) writes a header row
-// then pipe rows; the column is resolved from the definition's declared names, which admission
-// stores in the matcher (bind_declared_columns).
+// A plugin that is neither echo nor JSON writes a header row then pipe rows; the column is resolved from the
+// definition's declared names, which admission stores in the matcher (bind_declared_columns).
 namespace {
 const char* kCertSchema =
     R"([{"name":"subject","type":"string"},{"name":"issuer","type":"string"},)"

@@ -82,6 +82,12 @@ backoff below). A **denial** ends it
 | The intent audit row could not be stored | hold `audit_unavailable` |
 | An exception before the intent (nothing was sent) | hold `internal_error` |
 
+A promote, a replace or any other write that moves the connection's `revision` between the read and the
+credential open ends in the `connection_changed` hold: the request waits 60 seconds, is read again and
+opens the credential of the new revision. No attempt row is written. Staging or discarding a next credential
+does not move the revision and holds nothing; a send that already holds an OAuth token opens no credential and
+goes out with that token ([credential rotation](outbound-connections.md#credential-rotation)).
+
 The submitter check is "the submitter still holds `OutboundRequest:Execute` (with RBAC enforcement
 off, its account's role is still admin) and, for a local user, has an active account". A grant row survives a deactivation, so the local account must also still exist
 and be active. A submitter whose id contains a colon
@@ -103,7 +109,9 @@ principal is looked up byte for byte as a `user` principal id. The decision is i
 
 One table for every guarantee class. The MVP pack is class D (the effect cannot be looked up), and a
 class A (receiver dedup) request is handled the same way: there is no automatic re-send and no probe
-in this release.
+in this release. A class C (`probe_reconcile`) definition can be declared, but the sender does not
+know the class: it sends no check request, and a class C mutation with an unclear outcome goes to
+`needs_resolution` for an operator like any other.
 
 | Result | New state | Reason | Next attempt |
 |---|---|---|---|
@@ -445,7 +453,7 @@ counted in `stale_settlements_total`; a settle that failed with a store error is
 | `outbound.request.send_intent` | before the intent insert, once per send that gets that far (not for a `claim_too_short` hold) |
 | `outbound.request.outcome` | after a settle, by the sender, or later by the reconciler (`reconciled=true`). The result is `success` for a clean delivery and `recorded` for everything else, including a delivery whose reference could not be read. The detail carries `has_ref=true` or `has_ref=false`, never the reference. |
 | `outbound.request.authorization_revoked` | a send-time denial (`denied`) or a hold (`held`; held requests are audited too, throttled to at most one row per connection and reason every 5 minutes; the refusal counter is never throttled) |
-| `outbound_connection.credential.binding_mismatch` | a credential sealed for another destination (at most one row per connection every 5 minutes) |
+| `outbound_connection.credential.binding_mismatch` | a credential sealed for another destination (at most one row per connection and column every 5 minutes on each server process) |
 | `outbound.request.circuit_opened` | a connection's circuit breaker opened, including a re-open after a failed test (at most one row per connection every 5 minutes; see "Circuit breaker") |
 | `outbound.request.circuit_closed` | a test request succeeded and the circuit breaker closed (at most one row per connection every 5 minutes, counted apart from the opened rows) |
 | `outbound.request.token_fetch` | one row per token call of an OAuth connection, written best effort and never blocking a send. The detail is `connection=<id> result=<ok\|refused\|unavailable\|invalid_response> status_class=<2xx\|3xx\|4xx\|5xx\|none>`. A failure row is throttled like a held row (one per connection and result per window); a success is not, since it happens once per token life |
@@ -466,7 +474,8 @@ settled to `retry_wait` is sent again once its row is stored) and `audit_owed` s
   No metric or alert names a blocked key in this release.
 - **No re-send of a request that may have taken effect.** An ambiguous answer always waits for an
   operator, whatever the guarantee class: the class A re-send inside the vendor's dedup window and
-  the probes that class B and C need are not built, because the one pack in this release is class D.
+  the check that class C declares is not sent (the sender does not run a check request), and the lookup
+class B needs is not built, because the one pack in this release is class D.
   Resending after a lost reply on 404, 410 or 412 (a vendor that answers a repeat with those) is part
   of that later work. An operator resolves a `needs_resolution` request ([operator runbook](outbound-runbook.md)).
 - **A throttle holds a whole quota group for up to 72 hours.** The wait is the larger of the backoff and the
@@ -475,7 +484,9 @@ settled to `retry_wait` is sent again once its row is stored) and `audit_owed` s
 - **A refused credential holds the connection for 15 minutes.** A request that gets a 401 waits in
   `retry_wait` (its own expiry still bounds it) and the whole connection is held for the same time,
   so a wrong or rotated credential delays every request queued behind it until an operator fixes it
-  or the hold ends; see "Spacing".
+  or the hold ends; see "Spacing". The hold does not compare the revision the send used, so a `401` for the old
+  secret on a send that was on the wire at a promote holds the connection too, and a promote releases no hold
+  ([credential rotation](outbound-connections.md#credential-rotation)).
 - **A token is cached per process and per connection.** After a restart or a change of leader the
   first request of each OAuth connection makes one token call; a former leader's tokens stay in its
   memory until its cache drops or evicts them or it stops. Two connections with the same client credentials fetch
@@ -594,7 +605,7 @@ What the sender and its wiring borrow, and what is cleared or joined before the 
   request of that pack `dead` (a changed digest or a definition change is a denial), and the caller
   key of a dead request stays bound.
 - **Key trouble**: a credential that cannot be decrypted holds its requests (they are retried every
-  minute until they expire) and writes one audit row per connection every 5 minutes. A vendor that
+  minute until they expire) and writes one audit row per distinct failure every 5 minutes on each server process. A vendor that
   refuses the credential (401) holds the connection for 15 minutes. A stored key
   that no longer matches its connection (tamper) ends the request `dead`.
 - **OAuth token endpoint trouble**: requests wait with the holds `token_unavailable` or

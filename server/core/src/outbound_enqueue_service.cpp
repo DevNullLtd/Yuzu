@@ -17,8 +17,8 @@ namespace {
 
 constexpr const char* kRefusedMetric = "yuzu_server_outbound_submit_refused_total";
 constexpr const char* kSubmitAction = "outbound.request.submit";
-/// A fixed 32-character stand-in, in the dry render, for the key a receiver-dedup definition sends:
-/// the real key is not known at enqueue.
+/// A fixed 32-character stand-in, in the dry render, for the key a definition of class
+/// receiver_dedup or probe_reconcile sends: the real key is not known at enqueue.
 constexpr std::string_view kPlaceholderWireKey = "00000000000000000000000000000000";
 /// A fixed 36-character stand-in, in the dry render, for the request id a definition with the
 /// request id placeholder sends: the id is chosen by the store after this render. Same length as
@@ -123,6 +123,10 @@ OutboundEnqueueService::prepare(const SubmitRequest& request) const {
     if (out.definition == nullptr || out.pack == nullptr)
         return std::unexpected(E::UnknownDefinition);
     out.ttl = ttl;
+    // A check request (a read with `matches`) is never queued by a submitter, whatever the
+    // connection allows, so the connection is not read to say so.
+    if (out.definition->matches.has_value())
+        return std::unexpected(E::DefinitionNotAllowed);
 
     // 5. The connection exists, runs and allows the definition. A store error is never "not found".
     const auto connection = backend_.connection(request.connection_id);

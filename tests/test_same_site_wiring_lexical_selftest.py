@@ -39,7 +39,7 @@ _spec.loader.exec_module(gate)
 GATE_STMT = re.compile(
     r"^[ \t]*if \(detail::apply_same_site_write_gate\(.*?\)\) \{\s*"
     r"return httplib::Server::HandlerResponse::Handled;\s*\}\n", re.DOTALL | re.MULTILINE)
-RESOLVE_LINE = "auto session = auth_routes_->resolve_session(req);\n"
+RESOLVE_LINE = "auto session = auth_routes_->resolve_session_or_sign_out(req);\n"
 STASH_LINE = "detail::tls_engine_principal() = session->is_engine();\n"
 TOP_RESET = "detail::tls_engine_principal() = false;\n"
 PRE_ROUTING = "web_server_->set_pre_routing_handler("
@@ -505,7 +505,7 @@ def m_raw_string_splice_desync(s):
     while a splicing lexer sees it close early and takes the later comment line as code."""
     s = insert_before(s, RESOLVE_LINE, 'const char* z_ = R"x(abc)\\\nx";\n')
     m = gate_stmt(s)
-    return (s[:m.end()] + '// )x"; auto session = auth_routes_->resolve_session(req);\n' +
+    return (s[:m.end()] + '// )x"; auto session = auth_routes_->resolve_session_or_sign_out(req);\n' +
             s[m.end():])
 
 
@@ -1163,7 +1163,7 @@ class AnswerRendererSelftest(unittest.TestCase):
         self.assertEqual(self.problems(), [])
 
     def test_mutations_are_caught(self):
-        enum_old = "enum class UnauthenticatedAnswer { Json401, HtmxRedirect401, SignInRedirect };"
+        enum_old = "    SignInRedirect,\n    SessionUnreadable503,"
         case = "case UnauthenticatedAnswer::HtmxRedirect401:"
         rows = [
             ("a new enumerator with no case", None,
@@ -1187,6 +1187,8 @@ class AnswerRendererSelftest(unittest.TestCase):
             ("signature changed", self.hdr.replace("const httplib::Request& req,", "const httplib::Request& req [[maybe_unused]],", 1), None, "signature of respond_unauthenticated"),
             ("a trailing status assignment changed", self.hdr.replace("    res.status = 401;\n}", "    res.status = 200;\n}", 1), None, "not exactly the pinned rendering"),
             ("the closing 401 removed", self.hdr.replace("    res.status = 401;\n}", "}", 1), None, "not exactly the pinned rendering"),
+            ("unreadable session answered 401", self.hdr.replace("res.status = 503;", "res.status = 401;", 1), None, "body of respond_session_unreadable"),
+            ("unreadable session redirected", self.hdr.replace("res.status = 503;", 'res.status = 503;\n    res.set_header("HX-Redirect", "/home");', 1), None, "body of respond_session_unreadable"),
             ("the enum renamed away", None, self.utils.replace("UnauthenticatedAnswer {", "Other {"),
              "does not declare"),
         ]

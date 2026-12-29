@@ -5,6 +5,8 @@
 /// means for the request that drew it, under the rules of that request's definition. It also
 /// reads the values a definition asks to keep (extraction) and, with the Retry-After reader
 /// (outbound_retry_after.hpp), states the vendor's request to slow down as a fact.
+/// evaluate_probe reads the answer to a probe (a read that declares `matches`) as a finding: none,
+/// one or many records carrying a request's wire key.
 ///
 /// Pure: no I/O, no clock (`now` is passed in), no store, no transport and no secret type. The
 /// response is borrowed for one call. The evaluator keeps no state, so it may be called from
@@ -64,9 +66,17 @@
 /// the vendor did: a caller that catches it records the mutation as `Ambiguous` and never retries
 /// it.
 ///
-/// The two enum dispatches of this file, `to_contract` and `extract_one`, are exhaustive switches
-/// with no default: a new enumerator is a compiler warning (-Wswitch) and a failed static_assert
-/// on its kRows table.
+/// A read that declares `matches` (a probe of a probe-and-reconcile mutation) is not a plain read:
+/// evaluate_response never says `Delivered` for it, because the answer to such a read is a count
+/// of matching records and means nothing until evaluate_probe has checked every row. Where
+/// the rules or the table would say `Delivered`, evaluate_response says `ReadFailed` with
+/// `undecidable` set, `by_rule` false and no `rule_index`; every other outcome (AuthFailed,
+/// Throttled, Rejected, ReadFailed) is as it would be for any read. evaluate_probe is the entry
+/// point for such a read; see its comment.
+///
+/// The three enum dispatches of this file, `to_contract`, `extract_one` and `probe_finding_name`,
+/// are exhaustive switches with no default: a new enumerator is a compiler warning (-Wswitch) and
+/// a failed static_assert on its kRows table.
 
 #include <nlohmann/json.hpp>
 
@@ -193,6 +203,66 @@ struct ResponseVerdict {
 [[nodiscard]] std::expected<std::string, ExtractFault>
 extract_one(const ExtractionSpec& spec, const nlohmann::json* scope, HeaderView headers);
 
+/// What a probe found: no row for our key, exactly one, or more than one.
+enum class ProbeFinding : std::uint8_t { None, One, Many, kCount };
+
+[[nodiscard]] constexpr std::string_view probe_finding_name(ProbeFinding f) noexcept {
+    switch (f) {
+    case ProbeFinding::None:
+        return "none";
+    case ProbeFinding::One:
+        return "one";
+    case ProbeFinding::Many:
+        return "many";
+    case ProbeFinding::kCount:
+        break;
+    }
+    return "unknown";
+}
+/// The spelling rows_complete reads, as for every other enum of the engine.
+[[nodiscard]] constexpr std::string_view name(ProbeFinding f) noexcept {
+    return probe_finding_name(f);
+}
+
+/// The verdict on one probe response.
+///   evaluation: the verdict under the read's rules and table, as evaluate_response gives it for
+///               any read, except that a 2xx answer that is not a complete, checked list, and
+///               a refused definition or wire key at any status, is `ReadFailed` with
+///               `undecidable` set (and `by_rule` false, no `rule_index`).
+///   finding:    set exactly when `evaluation.outcome` is `Delivered`.
+///   reference:  set only for `One` and only when the definition declares a `reference_pointer`
+///               whose value could be read.
+///   reference_fault: set only for `One`, when a `reference_pointer` is declared and its value
+///               could not be read; the finding stays `One`, with no reference.
+struct ProbeVerdict {
+    Evaluation evaluation;
+    std::optional<ProbeFinding> finding;
+    std::optional<std::string> reference;
+    std::optional<ExtractFault> reference_fault;
+};
+
+/// The verdict on the answer to a probe: the read `def` declares with `matches`, sent to find the
+/// request that carried `wire_key`. The answer is a finding (`None`, `One` or `Many`) only when
+/// ALL of these hold; otherwise there is no finding, and the outcome is `ReadFailed`, undecidable,
+/// except where the second item passes another outcome through:
+///   - `def` passes validate_definition, declares `matches`, and `wire_key` is a wire key
+///     (is_wire_key);
+///   - the read's own rules and table say `Delivered` (any other outcome, `AuthFailed`,
+///     `Throttled`, `Rejected` or the table's `ReadFailed`, is passed through unchanged, and a rule
+///     that cannot be decided because the body is unusable is `ReadFailed`, undecidable);
+///   - the status is exactly 200 (another 2xx, 206 included, is not a complete list);
+///   - the body is usable (identity-encoded, non-empty, strict JSON) and `result_pointer` holds an
+///     array;
+///   - EVERY element of that array is an object whose `key_pointer` is a string equal to
+///     `wire_key`, byte for byte. A vendor that ignores a filter it does not know answers rows of
+///     other requests, and those must never read as "none", "one" or "many".
+/// An empty array is `None`, one element `One`, more than one `Many`. For `One` the
+/// `reference_pointer`, when declared, is read from that element by extract_one's rules for a
+/// reference. Retry-After is read from the headers whatever the outcome. Reads the response only;
+/// no I/O. Needs `ctx` for Retry-After as evaluate_response does.
+[[nodiscard]] ProbeVerdict evaluate_probe(const RequestDefinition& def, std::string_view wire_key,
+                                          const CompleteResponse& response, const EvalContext& ctx);
+
 // --- contract rows ---------------------------------------------------------------------------
 // One table per enum that this file dispatches on. rows_complete proves each enumerator has a row
 // at compile time; the two tests named in each row exercise every enumerator through
@@ -229,5 +299,18 @@ inline constexpr ContractRow kRowsExtractionSource[] = {
      "T-EXT extraction source: faults per source"},
 };
 static_assert(rows_complete<ExtractionSource>(kRowsExtractionSource));
+
+inline constexpr ContractRow kRowsProbeFinding[] = {
+    {static_cast<std::uint8_t>(ProbeFinding::None),
+     "T-SWEEP probe finding: every finding is reached",
+     "T-PROBE probe finding: answers that are no finding"},
+    {static_cast<std::uint8_t>(ProbeFinding::One),
+     "T-SWEEP probe finding: every finding is reached",
+     "T-PROBE probe finding: answers that are no finding"},
+    {static_cast<std::uint8_t>(ProbeFinding::Many),
+     "T-SWEEP probe finding: every finding is reached",
+     "T-PROBE probe finding: answers that are no finding"},
+};
+static_assert(rows_complete<ProbeFinding>(kRowsProbeFinding));
 
 } // namespace yuzu::server::outbound

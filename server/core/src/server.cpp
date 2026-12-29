@@ -5139,8 +5139,14 @@ public:
                           "insert/commit, or a redelivery compare that could not run). A sustained "
                           "rate means conflicts are going UNCLASSIFIED, so a genuine collision can "
                           "escape ..._events_dropped_total - this is itself alertable (sec-M2). "
-                          "Excludes malformed embedded-NUL input (attacker-drivable). Resets on "
-                          "server restart.",
+                          "Also counts a store fault met while repairing an already stored "
+                          "event, which is acknowledged. Excludes a PERMANENT store failure of "
+                          "one report (an embedded NUL byte, an indexed field too large, an "
+                          "invalid byte sequence: attacker-drivable; see "
+                          "yuzu_server_guardian_events_rejected_total{reason=\"permanent_store_"
+                          "error\"}). On the gateway path it counts per ATTEMPT: the gateway "
+                          "re-sends a report the server did not acknowledge. Resets on server "
+                          "restart.",
                           "counter");
         metrics_.describe(
             yuzu::server::detail::kGuardianEventStoreDurationMetric,
@@ -5150,7 +5156,11 @@ public:
             "projection+commit. A validation signal for the off-write-path compare work (#2298) - "
             "NOT the go/no-go (an aggregate histogram can't attribute compare-CPU vs lock-wait; "
             "that needs a concurrent benchmark). Covers the direct-Subscribe and gateway-proxied "
-            "paths. Buckets 0.1ms-10s.",
+            "paths. Buckets 0.1ms-10s. One sample per ATTEMPT: on the gateway path a report the "
+            "server did not acknowledge is sent again, so error counts each attempt. error "
+            "includes a permanent failure of one report; redelivered includes a repair of an "
+            "already stored event that met a store fault (counted on "
+            "yuzu_server_guardian_events_ingest_errors_total).",
             "histogram");
         // Birth the four status series with the custom ladder ONCE (boundaries fix at first
         // creation) so the hot observe path is a cheap name+label lookup and the series are on
@@ -5234,10 +5244,15 @@ public:
                           "counter");
         detail::preseed_guardian_repairs_shed_metric(metrics_);
         metrics_.describe(detail::kGuardianEventsRejectedMetric,
-                          "Guardian events refused at the ingest boundary before reaching the "
-                          "store, by reason. empty_rule_id: the event carried no rule id, so it "
-                          "could not be projected or matched, and it is not stored. Resets on "
-                          "server restart.",
+                          "Guardian frames the ingest does not store, by reason, one count per "
+                          "report. empty_rule_id: the event carried no rule id, so it could not "
+                          "be projected or matched. unparseable: the payload is not a Guardian "
+                          "event. permanent_store_error: the store failed in a way a re-send can "
+                          "never fix (an embedded NUL byte, an indexed field too large, an "
+                          "invalid byte sequence); a device can cause it, so it does NOT count on "
+                          "yuzu_server_guardian_events_ingest_errors_total. not_event_action: an "
+                          "action other than event. Every one is acknowledged to the gateway and "
+                          "never re-sent. Resets on server restart.",
                           "counter");
         for (const char* source : {"first_delivery", "repair", "batch"})
             for (const char* outcome : {"applied", "refused_flagged", "refused_noop",
@@ -5271,7 +5286,28 @@ public:
             "still counts. Resets on server restart.",
             "counter");
         detail::preseed_census_pair_decision_metric(metrics_);
-        metrics_.counter(detail::kGuardianEventsRejectedMetric, {{"reason", "empty_rule_id"}});
+        detail::preseed_guardian_events_rejected_metric(metrics_);
+        metrics_.describe(detail::kGuardianForwardAnswersMetric,
+                          "What this server answered to a gateway-forwarded Guardian report, per "
+                          "call (the gateway path only), per replica, by result. A call refused "
+                          "before the handler body (a peer-guard denial, an on-behalf rejection) "
+                          "is not counted here. acknowledged: stored or already stored. "
+                          "acknowledged_refused: acknowledged without being stored and never to "
+                          "be: a mislabelled frame (counted only here, with a warning in the "
+                          "log), or an unparseable report, an empty rule id, a permanently "
+                          "unstorable report or a non-event action (each counted on "
+                          "yuzu_server_guardian_events_rejected_total under its reason), or an "
+                          "event-id collision (counted on "
+                          "yuzu_server_guardian_events_dropped_total). "
+                          "unacknowledged_store_fault: acknowledged=false because of a store or "
+                          "pool fault no device can cause, so a gateway that carries the "
+                          "Guardian hold holds the report and sends it again; it under-reads the "
+                          "gateway's retried{unacknowledged} in a database outage, because a "
+                          "blackholed database can read at the gateway as a deadline, not as "
+                          "this answer. unacknowledged_no_store: acknowledged=false because no "
+                          "guaranteed-state store is wired. Resets on server restart.",
+                          "counter");
+        detail::preseed_guardian_forward_answers_metric(metrics_);
         metrics_.describe(detail::kGuardianPairRejectedMetric,
                           "Guardian events whose emit-order pair (boot_epoch, emit_seq) was "
                           "withheld at ingest, by reason. half_set: exactly one of the two was "
@@ -9657,8 +9693,8 @@ public:
 
         // OutboundConnectionStore (#9381, ADR-0077): born on Postgres, authoritative, fail-closed.
         // Same order as the block above: its own SecretCodec (constructed only), then the store
-        // (migrates `outbound_connection_store` and registers connection.credential), then
-        // SecretCodec::init(). Nothing sends a request yet.
+        // (migrates `outbound_connection_store` and registers connection.credential and
+        // connection.next_credential), then SecretCodec::init().
         if (pg_pool_ && !startup_failed_) {
             outbound_secret_codec_ = std::make_unique<pg::SecretCodec>(*auth_key_provider_);
             outbound_connection_store_ = std::make_unique<outbound::OutboundConnectionStore>(
@@ -9686,15 +9722,17 @@ public:
                     } else {
                         outbound_connection_store_->set_metrics(&metrics_);
                         // A credential sealed for another destination than the row's is the
-                        // sign of an edited row. The row carries the connection id only, and at
-                        // most one is written per connection every 5 minutes (the counter is not
-                        // throttled).
+                        // sign of an edited row. The row carries the connection id and the
+                        // column (`credential` or `next_credential`), and at most one is written
+                        // per connection and column every 5 minutes on each server process (the
+                        // counter is not throttled).
                         outbound_connection_store_->set_binding_mismatch_sink(
-                            [this](std::int64_t id) {
+                            [this](std::int64_t id, std::string_view column) {
                                 if (!audit_store_ || !audit_store_->is_open())
                                     return;
-                                if (!outbound_credential_audit_throttle_.admit("mismatch:" +
-                                                                               std::to_string(id)))
+                                if (!outbound_credential_audit_throttle_.admit(
+                                        "mismatch:" + std::string{column} + ":" +
+                                        std::to_string(id)))
                                     return;
                                 (void)audit_store_->log(
                                     {.timestamp = std::time(nullptr),
@@ -9703,14 +9741,17 @@ public:
                                      .action = "outbound_connection.credential.binding_mismatch",
                                      .target_type = "OutboundConnection",
                                      .target_id = std::to_string(id),
-                                     .detail = "credential not sealed for the stored destination",
+                                     .detail = "credential not sealed for the stored destination "
+                                               "column=" +
+                                               std::string{column},
                                      .result = "denied"});
                             });
                         // ADR-0010 §Decision 3: audit every decrypt failure, as the offload
                         // hook above. The lambda reads `audit_store_` at call time; stop()
                         // clears the hook before destroying the codec. A queue behind one
                         // broken credential would otherwise write a row per request, so a
-                        // failure row repeats at most once per distinct detail every 5 minutes.
+                        // failure row repeats at most once per distinct detail every 5 minutes in
+                        // this process.
                         outbound_secret_codec_->set_audit_hook(
                             [this](std::string_view verb, const std::string& detail_json) {
                                 if (!audit_store_ || !audit_store_->is_open())
@@ -19120,14 +19161,17 @@ private:
                 // Everyone else falls through to the normal auth check below
             }
 
-            auto session = auth_routes_->resolve_session(req);
+            // `POST /logout` with an admitted cookie that cannot be resolved passes with a
+            // placeholder session (see the declaration), still through the same-site gate below.
+            auto session = auth_routes_->resolve_session_or_sign_out(req);
 
             if (!session) {
                 // The answer is decided by web_utils.hpp `unauthenticated_answer` (one copy,
                 // which names the machine paths): they get 401 JSON, an htmx panel gets
                 // 401 + HX-Redirect, pages get the sign-in redirect.
                 const auto answer =
-                    unauthenticated_answer(req.path, !req.get_header_value("HX-Request").empty());
+                    unauthenticated_answer(req.path, !req.get_header_value("HX-Request").empty(),
+                                           AuthRoutes::session_unreadable(req));
                 // unauthenticated_response.hpp renders it: an exhaustive switch, no default.
                 respond_unauthenticated(answer, req, res);
                 return httplib::Server::HandlerResponse::Handled;
@@ -29723,8 +29767,8 @@ private:
     std::unique_ptr<outbound::StoreReconcilerBackend> outbound_reconciler_backend_;
     std::unique_ptr<outbound::OutboundAuditReconciler> outbound_reconciler_;
     std::thread outbound_reconcile_thread_; // joined beside the sender thread
-    /// One audit row per connection and failure per 5 minutes for credential-open trouble; the
-    /// counters beside the rows are never throttled.
+    /// One audit row per distinct failure per 5 minutes in this process for credential-open
+    /// trouble; the counters beside the rows are never throttled.
     outbound::AuditThrottle outbound_credential_audit_throttle_{std::chrono::minutes{5}};
 
     // Phase 7: Inventory Store (Issue 7.17)

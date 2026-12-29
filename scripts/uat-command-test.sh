@@ -305,7 +305,7 @@ dispatch_and_poll antivirus status
 dispatch_and_poll firewall state
 dispatch_and_poll firewall rules
 dispatch_and_poll bitlocker state
-dispatch_and_poll certificates list
+dispatch_and_poll certificates discover
 dispatch_and_poll firewall quarantine_status
 echo ""
 
@@ -508,7 +508,7 @@ echo ""
 
 # ── Group 35: Certificates Extended ───────────────────────────────────
 echo -e "${BOLD}[Certificates Extended]${NC}"
-dispatch_and_poll certificates list
+dispatch_and_poll certificates discover
 echo ""
 
 # ── Group 36: Windows-Specific Patches ────────────────────────────────

@@ -11,6 +11,18 @@ A statement elsewhere on this page that a rollback, a mixed fleet or an in-place
 
 Running `dev` between releases? Some entries below describe changes on `dev` that are not in a release yet. For what a `git pull` of `dev` changed, run the repository script `python3 scripts/whats-new.py` (`--versions` for the version bumps, rebuild notes and Docker image bumps); see `changelog.d/README.md`.
 
+## Behaviour change: fleet and host topology replies are returned only after their access row is saved
+
+**Not a Breaking lead:** no flag or route is added or removed. A server whose audit store is writable serves these routes.
+
+- **REST and fragments.** `GET /api/v1/viz/fleet/topology`, `GET /api/v1/viz/host/{id}/topology` and the two `/fragments/viz/...` twins write their `viz.fleet_topology` or `viz.host_topology` success row before the reply is handed over. When the row cannot be saved the answer is `503` with `Sec-Audit-Failed: true`, the A4 error envelope and `retry_after_ms: 5000`, and it carries no process, user or connection. A server running with audit off serves.
+- **MCP.** `get_fleet_topology` and `get_host_topology` answer the same condition with a retryable internal error (`-32603`, `retry_after_ms: 5000`) and no topology. Their output schemas list no `audit_persisted` key and no topology result carries one: the retryable error is the signal that no topology was returned.
+- **Dashboard.** The `/viz/fleet` and `/viz/host/<id>` pages read `Sec-Audit-Failed` on a `503` and show that the access could not be recorded, so nothing is shown, and to retry shortly. The kill-switch text is shown for any other `503`.
+- **Affected.** REST and MCP clients that read the topology, clients of the two fragments, and monitoring rules that look for `audit_persisted: false` on the two MCP tools.
+- **To do.** Treat a `503` with `Sec-Audit-Failed: true` as retry after `retry_after_ms`, never as an empty fleet. A rule that looks for `audit_persisted: false` never matches a topology result from these two tools: alert on the MCP error message `audit subsystem unavailable, request not served`, or on the server alert `YuzuAuditPersistFailures`, which counts the saves that the audit store reports as failed.
+
+No config or data migration is required.
+
 ## ⚠️ Breaking: `device_identity.ou` and `device_identity.domain` write no row and return 1 when their read fails, Linux `domain` is the directory join only, and `site` is a Windows action
 
 This describes the build in a fresh deployment (see "Deployment contract (hard cutover)" in the Forensics section of this page): every writer runs this build.
@@ -28,9 +40,24 @@ This describes the build in a fresh deployment (see "Deployment contract (hard c
 
 **What to do.** Treat a return code of 1 from `domain` or `ou` as no answer and run the command again once the directory is reachable; the daily sync tries again on its own schedule. Read `domain` on Linux as the directory domain, not the DNS domain.
 
+## Behaviour change: the server answers a gateway's Guardian forward `acknowledged=false` when its own store fails
+
+A gateway that carries the Guardian hold holds a report and sends it again when the server answers `acknowledged=false` (no tagged release through v0.16.0 has it; see the first bullet). Until this change the server answered `acknowledged=true` on every path, including a failed database write, so a report the server could not store was counted delivered and lost. Now the server answers `false` ONLY for a fault no device can cause (a pool wait that times out, a failed `BEGIN`, `SAVEPOINT`, `INSERT` or `COMMIT`, an aborted transaction, or no store wired), and `true` for everything else, including a report it can never store (an embedded NUL byte, an indexed field too large, an invalid byte sequence, an empty rule id), an event-id collision with different fields, an unparseable payload and a non-event action. The status is `OK` on every path past the on-behalf-of check; `INVALID_ARGUMENT` is never sent and no field of `gateway.proto` changes.
+
+- **Deploy the server and the gateway from the same build.** This section describes a fresh deployment (see "Deployment contract (hard cutover)"); it is not a procedure for a rolling or mixed-version upgrade. A gateway built before the Guardian hold (every tag through v0.16.0) forwards a report once and ignores the answer: it counts a report the server could not store as delivered, exactly as before this change. Nothing gets worse and nothing is recovered, and `yuzu_server_guardian_forward_answers_total{result="unacknowledged_store_fault"}` rises with no re-send behind it. A directly connected agent (no gateway) gets no recovery either: the server does not pass the outcome of its Guardian events back to it, so a report lost to a store fault there stays lost.
+- **What it recovers, exactly.** A held report survives a store outage up to the hold TTL (10 minutes) only when the failure is shared (two or more failing agents) or nothing upstream succeeded in the last 30 s; a lone failing report while the rest of the upstream is healthy ends as returned after 8 tries (backoff 500 ms doubling to 15 s), or lost for an agent that keeps no copy. A longer outage ends as returned or lost. See "A server store fault is recovered only within the hold's bounds" in the [Gateway guide](gateway.md#guardian-forward-hold) and "Reports lost to a server store fault" in the [Guaranteed State guide](guaranteed-state.md#reports-lost-to-a-server-store-fault).
+- **A collision is acknowledged, not retried.** The design document 7.4 table said `false` for an event-id collision; it now says `true` (a decision taken with this change), so `yuzu_server_guardian_events_dropped_total` is counted once per report.
+- **Counters change meaning.** On the gateway path `yuzu_server_guardian_events_ingest_errors_total` and the `error` series of `yuzu_server_guardian_event_store_duration_seconds` count per ATTEMPT: the gateway sends an unacknowledged report again and each send counts. A permanent store failure (SQLSTATE class 22, or 54000) no longer counts on `ingest_errors_total`; it counts on `yuzu_server_guardian_events_rejected_total{reason="permanent_store_error"}` and still shows as one `error` sample on the histogram. A store fault met while repairing an already stored event counts on `ingest_errors_total` and is acknowledged (histogram `redelivered`). New: `yuzu_server_guardian_forward_answers_total{result}` and the `unparseable`, `not_event_action` and `permanent_store_error` reasons, all present at 0 from boot. `YuzuGuardianIngestErrors` can now fire from one report re-sent several times, and does not fire for a permanent failure (no alert ships for that reason).
+
 ## Reserved sources keep login capacity during a flood (#10879)
 
 `--auth-reserved-source-cidr` (`YUZU_AUTH_RESERVED_SOURCE_CIDRS`) defaults to `127.0.0.0/8,::1/128`. A request from a listed address is rate limited by its own login and API limiter instances and may use 2 extra password-hash slots, so a break-glass sign-in from it is admitted when other addresses have filled the limiter. It skips no authentication, lockout, MFA or audit. A list replaces the default; `none` reserves nothing; a range wider than /16 (IPv4) or /48 (IPv6), outside `127.0.0.0/8`, stops the server from starting. With no trusted proxy configured, and a reserved list or the account lockout active, the server logs that posture as a WARNING: behind a proxy on the same host every client is loopback, so declare the proxy. Label values: `yuzu_auth_client_key_degraded_total{reason="no_claim_reserved_peer"}` and `yuzu_rate_limiter_overflow_total{limiter="login_reserved"|"api_reserved"}`. Container installs have no reservation for a remote operator unless the management range is listed and distinguishable; see [Authentication](authentication.md#reserved-sources-break-glass-during-a-login-flood).
+
+## Guardian Spark: refused disarms are retried when a slot frees, with eight new metrics (#10874)
+
+A Spark disarm that the agent refuses for lack of capacity is submitted again when a slot of its rule class frees. Spark is not enabled in production, so no production behaviour changes. An agent whose Guardian rules run on Spark (none in production) reports `yuzu.guardian_disarms_retained`, `yuzu.guardian_arms_expired_behind_retained_disarm` and six `yuzu.guardian_io_*_rejected_capacity` tags, and the server publishes the matching `yuzu_fleet_guardian_*` gauges (see `metrics.md`). No alert rule ships.
+
+`yuzu_fleet_guardian_io_ceiling_reporting` counts agents that sent any `yuzu.guardian_io_*` tag, and `yuzu_fleet_guardian_io_ceiling_tag_rejected` counts refused values of any of them, the six capacity tags included.
 
 ## ⚠️ Breaking: login rate limits and the password-hash budget key on the client; IPv6 clients in one /64 share them (#8307)
 
@@ -128,6 +155,60 @@ sends a request yet and there is no management API yet. A KEK rotate or re-wrap 
 of waiting for another write, so it cannot hold that up), and a connection credential write is
 refused while a rotation or re-wrap runs. See
 [outbound connections](../outbound-connections.md).
+
+## Behaviour change: an outbound connection can hold a staged credential (REST)
+
+Administrators can stage a next credential on an outbound connection and make it current in one step
+(`POST /api/v1/outbound/connections/{id}/credential/stage`, `.../credential/promote` and
+`.../credential/discard`). See [outbound connections](outbound-connections.md#rotating-a-credential) and
+[the connection reference](../outbound-connections.md#credential-rotation).
+This build is supported in a fresh deployment only, where every writer runs it (see "Deployment contract
+(hard cutover)" in the Forensics section of this page). What it does:
+
+- **Schema version 4 of `outbound_connection_store`.** The `connection` table has the columns
+  `next_credential` (sealed with the same envelope encryption as `credential`, in its own registered
+  column), `next_staged_at` and `next_revision`. The server refuses to start if it cannot register
+  `next_credential` with the secret codec. KEK rotation and re-wrap cover both columns, and a database
+  backup holds both sealed; restore a dump together with the matching KEK files, as for every secret
+  column.
+- **Nothing is staged until an operator calls a route.** Stage, promote and discard need
+  `OutboundConnection:Write` (no new securable, role or setting) and MFA step-up on a browser session. **An API
+  token is not asked for MFA**, so an administrator's API token can stage and promote a credential with no
+  second factor. There is no MCP tool and no second approver.
+- **Three step-up rows.** The step-up table classifies the three routes `kRequired`, so the central check gates 57
+  routes (55 ordinary rows and the 2 factor-credential rows).
+- **The connection view has three fields for it.** `has_next_credential`, `next_staged_at` (`null` when nothing is
+  staged) and `next_revision`. A client that checks these fields should tolerate fields it does not know. The MCP
+  reads do not change.
+- **A replace can drop a staged credential.** A `PUT` that carries a credential, or that moves the connection to `none`, discards the staged credential, moves `next_revision` and writes
+  `staged_credential=dropped` in its audit row; its reply does not say so. A `PUT` that keeps the stored credential keeps the staged one.
+- **A stage opens the current credential first.** It is refused `409` `current_unusable`, with nothing staged, when the
+  current credential is missing, does not open or was sealed for another destination than the connection names. Rule out a key rotation
+  that this server did not see, then replace the connection with its credential to recover; a stage does not repair a damaged current credential, and a promote of a credential staged
+  earlier does when the current one is missing or does not open.
+- **The reply and the audit row carry the numbers the call committed.** A stage, promote or discard answers with the
+  connection, or with only `id`, `revision` and `next_revision` when another call changed it first or it could not be read
+  back. Each success row adds `new_revision` and `new_next_revision`.
+- **`error.reason` on every outbound connection route.** A refusal that a connection route makes itself (create,
+  replace, delete, pause, resume and the reads as well as the three calls) holds a closed token for its cause, except the `503` for an unavailable audit log and the
+  `503` of a server whose connection routes are not set up. The field is additive: a client that checks the fields of an error body should tolerate it.
+- **Restart every other server after a KEK rotation,** before a create, a replace with a credential, a stage or a
+  promote. First make sure its keys directory holds the new `secrets-kek-v<N>.key`: a server that cannot find it does not
+  start. A server that did not see the rotation cannot open a credential sealed under the new version, and a create or a
+  replace on it seals under the old one.
+- **A promote overwrites the old credential.** It is not kept in the row; dead row versions, the write-ahead log and
+  backups still hold it, sealed, and a discarded staged credential or one dropped by a replace stays there in the same
+  way. Keep the old secret in your own vault until the first sends on the new one have succeeded, and revoke it at the
+  vendor afterwards. After you restore a backup, check each connection's current credential with the vendor, and do
+  not use a `revision` or `next_revision` read before the restore.
+- **A send that read the connection before a promote is held 60 seconds** and goes out on the new credential; it
+  is not failed. A send already on the wire finishes on the credential it started with. When the vendor has
+  already refused the old secret, the `401` holds the connection for up to 15 minutes, and a promote does not
+  release it.
+- **New audit actions** `outbound.connection.credential.stage`, `.promote` and `.discard`.
+- **Three new OpenAPI operations.** The document has `postOutboundConnectionsByIdCredentialStage`,
+  `postOutboundConnectionsByIdCredentialPromote` and `postOutboundConnectionsByIdCredentialDiscard`, all typed. No other
+  `operationId` differs, so a generated client has three more methods.
 
 ## Behaviour change: outbound requests can be submitted and read (REST and MCP)
 
@@ -266,7 +347,12 @@ The server now runs two extra background threads, on the leader only: the outbou
   connection's host and port. Allow the egress from every replica: only the current leader sends, so
   the source address changes on a failover.
 - **Deployment:** this describes the build in a fresh deployment (see "Deployment contract (hard cutover)" in the Forensics section of this page): every replica runs this build, and this page gives no procedure for an in-place, rolling or mixed-version upgrade.
-- **Pack changes:** a changed pack digest or definition ends queued requests `dead`.
+- **Pack changes:** a changed pack digest or definition ends queued requests `dead` (`pack_changed`), and
+  a repeat of a caller key first used under another digest answers `key_conflict` until at least
+  210 days after the first request ended: check what the first request did before using a new key, or the
+  vendor can get a second record. The shipped
+  ServiceNow pack states registry version 6, which is part of its digest: see
+  [the ServiceNow pack](../outbound-servicenow-pack.md).
 
 See [outbound sender](../outbound-sender.md).
 
@@ -1059,8 +1145,8 @@ This describes the build in a fresh deployment (see "Deployment contract (hard c
 - **What you need to do about the per-address share:** one source address may now hold at most a quarter of the hold (`guardian_hold_peer_divisor`, default 4, `1` turns it off); a frame over it is refused as `peer_full` and returned, and the agent is owed a replay. Agents behind one NAT address or an address-hiding balancer share that quarter, so set the divisor to 1 or configure the listener's origin to see real addresses if you run that way. See the Gateway guide, "Per-address share".
 - **What you need to do about `guardian_hold_max_per_agent`:** its lowest valid value is 384 (one replay tail). A value from 1 to 383 is raised to 384 at start, with a warning that names the key, the value and the tail (it is not replaced by the default 512), and an explicit `guardian_hold_max_bytes` below 8 MiB is raised to 8 MiB the same way; a value that is not a positive integer, or is above the top of the range, still falls back to the default. Reports given up on the gateway's own inference (the `poison` label) are returned and the agent is owed a replay, not lost: they appear on `yuzu_gw_guardian_forward_returned_total{reason="poison"}`.
 - **Memory:** at the defaults the hold can add about 390 MB resident to a gateway during a long server outage, and it counts toward the memory shedder's limit. Give the gateway container about 1.5 GiB as a starting point for a fleet of a few thousand agents (an estimate, with every buffer full at once; the assumptions are in the Gateway guide, and a larger fleet needs its own sizing). See "Memory" under [Guardian forward hold](gateway.md#guardian-forward-hold).
-- **A delivered event is not proof of storage:** `yuzu_gw_guardian_forward_delivered_total` counts events the server answered `acknowledged=true`. Until the server change that answers each of these honestly the server can acknowledge an event it did not store (a payload it cannot read, an empty rule id, a store error, an event id that collides with a stored event of different fields, a `__guard__` frame whose action is not `event`, or a server with no Guardian store wired). It never answers `INVALID_ARGUMENT` on this call, so `lost{rejected}` stays at 0 until then.
-- **Mass rejection and the replay path:** the gateway ends a report the server answers `INVALID_ARGUMENT` as `lost{rejected}`, counted, and has no defence against a server that rejects reports in bulk; the server never answers `INVALID_ARGUMENT` on this call today, and the server change that would may not do so until that defence has shipped (design document section 7.4). **A replay answered `done` or `busy` has not been run against a real device client** (only the hold, which today's agents answer with a failure, has), and a report that arrives while an agent's owner process restarts (up to 5 seconds) is discarded and not counted. See "Pilot residuals" in the Gateway guide.
+- **A delivered event is not proof of storage:** `yuzu_gw_guardian_forward_delivered_total` counts events the server answered `acknowledged=true`. The server acknowledges an event it did not store only when it can never store it (a payload it cannot read, an empty rule id, a permanent store failure, an event id that collides with a stored event of different fields, a `__guard__` frame whose action is not `event`); it answers `acknowledged=false` for a store fault, so the gateway retries (see "Behaviour change: the server answers a gateway's Guardian forward `acknowledged=false` when its own store fails" above). It never answers `INVALID_ARGUMENT` on this call, so `lost{rejected}` is only a request the gateway could not encode.
+- **Mass rejection and the replay path:** the gateway ends a report the server answers `INVALID_ARGUMENT` as `lost{rejected}`, counted, and has no defence against a server that rejects reports in bulk; the server never answers `INVALID_ARGUMENT` on this call and is not to (design document section 7.4). **A replay answered `done` or `busy` has not been run against a real device client** (only the hold, which today's agents answer with a failure, has), and a report that arrives while an agent's owner process restarts (up to 5 seconds) is discarded and not counted. See "Pilot residuals" in the Gateway guide.
 - **Breaking:** `yuzu_gw_guardian_forward_dropped_total` is kept but stays at 0, so an alert or dashboard on it goes quiet without an error; move it as described under alerts above. No key or flag is removed or renamed.
 
 ## New: a plugin secret reaches a plugin only with the command that names it, over a directly connected agent's own certificate (#9310)
@@ -1400,6 +1486,16 @@ Measured with that block, all three calls answered `EPERM` with `Seccomp` 2. A d
    ExecStartPre=
    ExecStartPre=-/bin/rm -rf /var/lib/yuzu-agent/dmi /var/lib/yuzu-agent/dmi.tmp
    ```
+
+## New: an alert for stalled Spark fix writes, dormant until the Spark fix path is on (#10620)
+
+This describes the build in a fresh deployment (see "Deployment contract (hard cutover)" in the Forensics section of this page): every writer runs this build, and this page is not a procedure for a rolling or mixed-version upgrade.
+
+**What changed.** Additive: the group `yuzu-fleet-spark-rung1` in `docs/prometheus/yuzu-alerts.yml` gains `YuzuGuardianFixWritesStalled`, severity warning, with no hold. It reads `yuzu_fleet_guardian_fix_writes_stalled`. No metric, agent or server behaviour changes.
+
+**What to do.** Nothing, unless you load `docs/prometheus/yuzu-alerts.yml` into Prometheus (no compose file the project ships loads it). If you do, route `severity=warning` in Alertmanager as for the other rules in the file, and load the file only from a build that includes the gauge: without the series the alert never fires and looks healthy.
+
+**What you may see.** Nothing today: a genuine gauge exists only for a Windows agent running `prefer_spark`, which no released agent does, so the alert cannot fire on genuine telemetry from a released fleet. A forged or erroneous heartbeat tag can still raise it (the server accepts any value up to 1000000000 from any agent), so route it and treat an unexplained firing as unverified. When it can, it fires on any observed nonzero (there is no hold) and stays up about 5 minutes after the last one. A quiet alert does not show that fix writes are being measured, because the series is absent both when nothing is stalled and when no agent runs the fix path; to tell "nothing stalled" from "no agent runs the fix path", read `sum by (job) (yuzu_fleet_agents_guardian_fix_reporting{os="windows"} - yuzu_fleet_agents_guardian_fix_disabled{os="windows"})` (subtract before summing; a missing pair reads as no data). That reading cannot show that the server exports the gauge, because the gauge is also absent when healthy, so load the file only from a build that includes it. The `HELP` text of the gauge on `/metrics` still says MONITOR-ONLY, which is stale; correcting that server string is a recorded follow-up. See [Guaranteed State](guaranteed-state.md#a-fix-write-that-does-not-finish) and [Metrics](metrics.md).
 
 ## New: two alerts for the Spark Service mechanism on Windows and Linux; the Linux one fires while containerised agents report (#8988)
 
@@ -2333,7 +2429,7 @@ A `GET` or streamed `POST` stream on `/mcp/v1/` ends with `credential_revoked` w
 - **Slow readers lose the oldest events.** The legacy `/events` and `GET /sse/executions/{id}` now queue at most 500 events and 8 MiB per connection; an `events-dropped` frame says how many were lost. Neither queue was capped before.
 - **The dashboard.** The executions drawer and the Executions page stop on `stream-closed` for a revoked credential. When the caller's authority changed (`authority_changed`) they read the run again and reattach if it is still admitted, waiting longer each time streams keep closing (up to 5 minutes). They retry a refused reconnect with a jittered backoff of 1 to 60 seconds; a `403` or `404` stops them, and after 30 tries with no successful open they give up and show "Live updates unavailable.". A session that has really expired can show "Reconnecting" until then. When the server reports dropped frames, the dashboard console shows "Live updates were missed", re-reads the agent list, and re-reads the current results page once output has been quiet for 2 seconds (after 15 seconds if it never pauses, which may duplicate or miss rows), and the groups page and Settings re-read the pending-agent queue. The pages that hold the legacy `/events` stream (the dashboard console, the groups page and the Settings pending-agents section) stop at `stream-closed` and reconnect by themselves otherwise. The dashboard console is the exception to stopping: its own heartbeat watchdog re-attaches, so after a grant is removed while the session stays valid it keeps retrying (refused with 403) until the page is closed. After a session revoke the page leaves for the sign-in page.
 - **Proxies and load balancers.** The server sends a heartbeat about every 3 seconds, so an idle timeout of a few seconds or more does not end a stream. A front end that caps a connection's total duration below 27 to 30 minutes ends the stream with no final frame; a client that treats every end as "reconnect" copes, and one that does not will stop receiving. Event ids are per replica, so reconnect with `Last-Event-ID` to the same replica (running more than one replica is not supported today).
-- **Idle sessions.** A recheck is not activity, but a reconnect is. With `--session-inactivity-secs` shorter than a stream's lifetime (27 to 30 minutes), one open stream alone no longer keeps a cookie session alive; with a longer timeout each renewal reconnect does, up to the 8 hour session lifetime.
+- **Idle sessions.** Neither a recheck, a stream reconnect nor a request the page makes by itself counts as activity. With `--session-inactivity-secs` set, an unattended page idles out and its stream closes as `credential_revoked`.
 
 **What an operator sees.**
 
@@ -2348,6 +2444,15 @@ A `GET` or streamed `POST` stream on `/mcp/v1/` ends with `credential_revoked` w
 **Not changed.** Frames are still projected for the caller's scope before they are written; the MCP streams already revalidated on their own pump and are untouched; there is no new flag and nothing to migrate.
 
 **Rollback.** There is no schema change and no stored state, and there is no flag for the stream bounds or for the one-credential rule below, so backing out is a binary swap that reverts both together; a client that cannot ride a periodic disconnect has no workaround short of that. Returning to a build without this change is outside the deployment contract (see "Deployment contract (hard cutover)").
+
+## ⚠️ Behaviour change: with `--session-inactivity-secs` set, an unattended dashboard tab is signed out
+
+This applies only when `--session-inactivity-secs` (`YUZU_SESSION_INACTIVITY_SECS`) is above `0`; the default is `0`. Only requests that follow the operator's input reset the idle window. The dashboard's own timer refreshes, result polls and live-update streams do not (see [Session lifetime](authentication.md#session-lifetime)).
+
+- A tab left open, including a read-only view or a wall display, is invalidated at the server once the window passes. Its next refresh, or the end of its live-update stream, goes to the sign-in page.
+- Typing into a form, reading and scrolling send no request, so they do not by themselves extend the session. If the session idles out first, unsent input is lost.
+- Work that a page's own polling drives stops at the sign-out. An `/auto` Deploy run advances only while its page polls it: after signing in again, open the deploy panel for the same pre-flight run and click **Deploy go-cohort**, which re-attaches to the run in progress (see [Pre-flight](preflight.md)).
+- A dashboard session that this server was itself told to sign out or revoke gets no unreadable-store grace on its open event streams: they close at the next check even though the store cannot be read. A sign-out or revoke made on another replica while this server cannot read the session store cannot be seen, so that stream gets the grace.
 
 ## Behaviour change: a request is held to one credential (#7815)
 
@@ -4229,7 +4334,7 @@ the session store it uses to end the account's sessions the same way.
 
 ## ⚠️ Breaking: the OpenAPI document is larger and typed, every operation has an `operationId`, and there is a `/swagger` page
 
-**What changed.** `GET /api/v1/openapi.json` now gives 336 of its 338 operations a success response with a content block (the previous release's document listed 241 operations and did so for 14), and every operation carries an `operationId` (the earlier document had none; the stored-definition execute route is `postInstructionsByIdExecute`). The document also lists 83 operations that the previous release's document did not, among them `GET /config`, `PUT /config/{key}`, `POST /workflows/{id}/execute` (`postWorkflowsByIdExecute`) and `GET`, `PUT` and `DELETE /dex/score-policy`; all 83 are typed. Five operations the previous release's document listed (`GET /tar/capture-sources`, `GET /tar/process-tree`, `GET /tar/retention-paused`, `POST /tar/retention-paused/purge` and `POST /result-sets/from-tar-query`) are no longer listed. The default form of the document, which is also what the MCP resource `yuzu://openapi` serves, grew from about 314 KB (the previous release, v0.14.1) to about 670 KB as served. A second form, `GET /api/v1/openapi.json?guides=true` (the value must be exactly `true` or `1`), adds a prose guide to each of the 50 tag groups. The MCP resource and the discover tools never serve the guide form, short of a build defect. A new dashboard page, `/swagger`, renders the guide form in the browser. Both the route and the page need `Infrastructure:Read`, and the page has no navigation entry. The default form is re-serialised by the server, so its key order and whitespace differ from the guide form. Making the document typed changes the description of the API, not a route, request or response (the routes this release adds and the behaviour it changes are described in their own sections of this document), so the version rule in `docs/api-versioning-policy.md`, which governs routes and fields, does not call for a new version on account of the typing. It is marked Breaking because a generated client, a byte-for-byte pin of the document or a size-limited context stops working as before. <!-- cutover-ok: the note of a released build; the edit moves the operation counts only -->
+**What changed.** `GET /api/v1/openapi.json` now gives 339 of its 341 operations a success response with a content block (the previous release's document listed 241 operations and did so for 14), and every operation carries an `operationId` (the earlier document had none; the stored-definition execute route is `postInstructionsByIdExecute`). The document also lists 83 operations that the previous release's document did not, among them `GET /config`, `PUT /config/{key}`, `POST /workflows/{id}/execute` (`postWorkflowsByIdExecute`) and `GET`, `PUT` and `DELETE /dex/score-policy`; all 83 are typed. Five operations the previous release's document listed (`GET /tar/capture-sources`, `GET /tar/process-tree`, `GET /tar/retention-paused`, `POST /tar/retention-paused/purge` and `POST /result-sets/from-tar-query`) are no longer listed. The default form of the document, which is also what the MCP resource `yuzu://openapi` serves, grew from about 314 KB (the previous release, v0.14.1) to about 670 KB as served. A second form, `GET /api/v1/openapi.json?guides=true` (the value must be exactly `true` or `1`), adds a prose guide to each of the 50 tag groups. The MCP resource and the discover tools never serve the guide form, short of a build defect. A new dashboard page, `/swagger`, renders the guide form in the browser. Both the route and the page need `Infrastructure:Read`, and the page has no navigation entry. The default form is re-serialised by the server, so its key order and whitespace differ from the guide form. Making the document typed changes the description of the API, not a route, request or response (the routes this release adds and the behaviour it changes are described in their own sections of this document), so the version rule in `docs/api-versioning-policy.md`, which governs routes and fields, does not call for a new version on account of the typing. It is marked Breaking because a generated client, a byte-for-byte pin of the document or a size-limited context stops working as before. <!-- cutover-ok: the note of a released build; the edit moves the operation counts only -->
 
 **Who is affected.** Anyone who generates a client from the document (typed return types, renamed methods and a changed security-scheme model can break generated code), anyone who compares or hash-pins the document byte for byte, and any agentic worker that reads `yuzu://openapi` into its context.
 
