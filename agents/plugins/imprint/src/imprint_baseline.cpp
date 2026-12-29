@@ -1477,7 +1477,7 @@ Drained drain_volume(const StepCtx& ctx, const SyncedUnit& volume, const Exclusi
         if (wrote != Drained::idle)
             return wrote;
     }
-    return Drained::busy; // what was listed is digested, and the journal read again, at once
+    return state.more ? Drained::busy : Drained::idle; // the step digests what was listed
 }
 
 /// Walk first: a walking volume that answers takes the whole step, and the digests wait for it. A volume whose read
@@ -1700,7 +1700,8 @@ TickOutcome step_with_load(const StepCtx& ctx, StepState& state, fsr::LoadTracke
         }
     }
 
-    const TickOutcome rest = walk_or_digest(ctx, state, load, limits, walking, synced.units, policy, digest_due);
+    const TickOutcome rest = walk_or_digest(ctx, state, load, limits, walking, synced.units, policy,
+                                            digest_due || state.entries_since_pass); // what a drain stored too
     return rest == TickOutcome::idle && more_named ? TickOutcome::more : rest;
 }
 

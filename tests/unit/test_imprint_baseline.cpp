@@ -4592,7 +4592,8 @@ TEST_CASE("imprint baseline: a directory the journal names is listed again and t
     r.add_file("/r/d/c", 13); // created after the walk
     r.remove("/r/d/b");       // and one removed
     journal.queue({{"d", false}}, "p1");
-    CHECK(r.step() == TickOutcome::more);
+    CHECK(r.step() == TickOutcome::idle); // nothing more is named: the worker waits
+    CHECK(r.db->pending_batch(-1, 0, 100)->empty()); // and what was listed is digested in this step
     CHECK(journal.asked.back() == "p0");
     CHECK(*r.db->entry_count() == 2);
     CHECK(r.text("SELECT group_concat(name) FROM (SELECT name FROM paths ORDER BY name)") == "a,c");
