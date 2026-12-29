@@ -552,15 +552,14 @@ public:
     /// retryable 503 (`retry_after_ms`, no `permission` field) instead of the fail-closed 403 that
     /// `require_permission` gives every route (ADR-0041). Three things count as not completed:
     /// an RBAC read that failed (store not open, circuit breaker open, pool acquire timeout, a
-    /// failed role or permission query); in the ordinary RBAC branch, a "no grant" read that
-    /// `RbacStore::check_permission_confirmed` cannot confirm (the cached flag, read right
-    /// after the check, is not enabled and fresh, or the cached generation kept moving across the
-    /// check): with RBAC off an administrator holds the permission without a grant row, so the
-    /// missing grant is not yet a refusal; and, when RBAC is off, a refusal for lack of the admin
-    /// role where the token owner's role could not be read (`Session::role_unread`). An engine
-    /// principal is not in the second case: its grant read is `engine_grant_checked`, and with the
-    /// flag cached on and a stale view it reads the grant, and its refusal is definitive (an engine
-    /// holds nothing with RBAC off).
+    /// failed role or permission query); in the ordinary RBAC branch of `require_permission_impl`,
+    /// a missing grant while the stored RBAC setting, read in the same statement as the grant
+    /// (`RbacStore::check_permission_confirmed`), is not on: with RBAC off an administrator holds
+    /// the permission without a grant row, so the missing grant is not yet a refusal; and, when
+    /// RBAC is off, a refusal for lack of the admin role where the token owner's role could not be
+    /// read (`Session::role_unread`). An engine principal is not in the second case: its grant
+    /// read is `engine_grant_checked`, and with the flag cached on and a stale view it reads the
+    /// grant, and its refusal is definitive (an engine holds nothing with RBAC off).
     /// A grant that is found still admits. Same decision path otherwise (elevation, engine
     /// principals, MCP tier, service scope, RBAC, legacy floor), same `AuditProbeScope`. NOT a
     /// parallel evaluator and NOT a gate: it exists for the consumers

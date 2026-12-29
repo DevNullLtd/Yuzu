@@ -103,9 +103,9 @@ GROUPS = {
     "seed": (("rbac_store.cpp",), _tests("test_rbac_store.cpp")),
     "gate": (("auth_routes.cpp", "forensics_visibility.cpp"),
              _tests("test_outbound_request_visibility.cpp")),
-    # the one confirmed "no grant" rule of the store: its cases are the visibility test's
+    # the one confirmed "no grant" rule of the store: its cases are in the visibility and store tests
     "confirmed": (("rbac_store.cpp", "forensics_visibility.cpp"),
-                  _tests("test_outbound_request_visibility.cpp")),
+                  _tests("test_outbound_request_visibility.cpp", "test_rbac_store.cpp")),
     # the sender's submitter check: the production reads over a real database
     "sender": (("outbound_submitter_authority_reads.cpp",),
                _tests("test_outbound_submitter_authority_reads.cpp")),
@@ -295,29 +295,40 @@ MUTANTS = [
             "        if (!scope)\n            return ob::RequestReadScope::all();"))]),
     # --- the one confirmed "no grant" (RbacStore::check_permission_confirmed) and the gate that
     # asks for it
-    ("25-confirmed-check-ignores-a-stale-view", ("confirmed",), [
+    ("25-confirmed-check-ignores-the-stored-setting", ("confirmed",), [
         ("rbac_store.cpp", replace_once(
-            "if (!after.enabled || after.stale)", "if (!after.enabled)"))]),
-    ("28-confirmed-check-ignores-the-enabled-flag", ("confirmed",), [
+            "if (stmt->stored_enabled != std::optional<bool>{true})", "if (false)"))]),
+    ("28-confirmed-check-ignores-a-deny", ("confirmed",), [
         ("rbac_store.cpp", replace_once(
-            "if (!after.enabled || after.stale)", "if (after.stale)"))]),
-    ("32-confirmed-check-second-view-is-the-first", ("confirmed",), [
+            "if (stmt->allow && !stmt->deny)", "if (stmt->allow)"))]),
+    ("32-confirmed-check-answers-a-grant-from-the-plain-check", ("confirmed",), [
         ("rbac_store.cpp", replace_once(
-            "const EnforcementView after = enforcement_view();",
-            "const EnforcementView after = before;"))]),
+            "    if (before_statement_for_test_)\n        before_statement_for_test_();\n",
+            "    if (const auto cached = check_permission_checked(username, securable_type, "
+            "operation);\n        cached && *cached)\n        return true;\n"
+            "    if (before_statement_for_test_)\n        before_statement_for_test_();\n"))]),
+    ("34-confirmed-check-takes-a-non-canonical-setting-as-on", ("confirmed",), [
+        ("rbac_store.cpp", replace_once(
+            "out.stored_enabled = parse_canonical_bool(text_col(r.get(), 0, 0));",
+            "out.stored_enabled = text_col(r.get(), 0, 0) != \"false\";"))]),
+    ("35-confirmed-check-returns-no-without-the-statement", ("confirmed",), [
+        ("rbac_store.cpp", replace_once(
+            "    if (before_statement_for_test_)\n        before_statement_for_test_();\n",
+            "    if (const auto cached = check_permission_checked(username, securable_type, "
+            "operation);\n        cached && !*cached)\n        return false;\n"
+            "    if (before_statement_for_test_)\n        before_statement_for_test_();\n"))]),
     ("33-local-write-advances-the-freshness-clock", ("confirmed",), [
         ("rbac_store.cpp", in_region(
             "void RbacStore::apply_local_generation(std::uint64_t new_gen) const {", FN_END,
             "    generation_valid_ = true;\n",
             "    generation_valid_ = true;\n"
             "    refresh_started_ms_ = last_successful_refresh_ms_ = now_ms();\n"))]),
-    ("34-confirmed-check-drops-the-generation-comparison", ("confirmed",), [
+    ("38-toggle-behind-the-flag-generation-advances-the-clock", ("confirmed",), [
         ("rbac_store.cpp", replace_once(
-            "if (after.generation == before.generation)\n            return false;",
-            "return false;"))]),
-    ("35-confirmed-check-drops-the-second-attempt", ("confirmed",), [
-        ("rbac_store.cpp", replace_once(
-            "constexpr int kAttempts = 2;", "constexpr int kAttempts = 1;"))]),
+            "    if (new_gen < flag_generation_.load(std::memory_order_relaxed))\n        return;\n",
+            "    if (new_gen < flag_generation_.load(std::memory_order_relaxed)) {\n"
+            "        refresh_started_ms_ = last_successful_refresh_ms_ = now_ms();\n"
+            "        return;\n    }\n"))]),
     ("36-sender-uses-the-plain-check", ("sender",), [
         ("outbound_submitter_authority_reads.cpp", replace_once(
             "rbac->check_permission_confirmed(", "rbac->check_permission_checked("))]),

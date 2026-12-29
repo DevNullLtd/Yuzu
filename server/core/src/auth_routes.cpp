@@ -1523,12 +1523,11 @@ bool AuthRoutes::require_permission_impl(const httplib::Request& req, httplib::R
     const RbacEnforcementLabel enforcement = rbac_enforcement_label(rbac_store_);
     if (rbac_store_ && enforcement != RbacEnforcementLabel::kDisabled) {
         const bool opt_in = degrade == RbacDegradeMapping::UnavailableAs503;
-        // Opt-in only: a definitive "no grant" is a missing grant only when the view read right
-        // after the check says RBAC enforcement is on and is fresh, and the cached generation did
-        // not move across the check (`RbacStore::check_permission_confirmed`). A view that is
-        // stale, that recovered to "disabled" while the request ran, or whose generation kept
-        // moving is the retryable outage it is, never a refusal. The default mapping reads the
-        // permission exactly as it always has.
+        // Opt-in only: a missing grant in `require_permission_impl` is definitive only when the
+        // stored RBAC setting, read in the same statement as the grant
+        // (`RbacStore::check_permission_confirmed`), is on. A setting that is off, missing or
+        // unreadable is the retryable outage it is, never a refusal. The default mapping reads
+        // the permission exactly as it always has.
         const auto checked = opt_in ? rbac_store_->check_permission_confirmed(
                                           session->username, securable_type, operation)
                                     : rbac_store_->check_permission_checked(

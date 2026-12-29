@@ -1136,7 +1136,6 @@ TEST_CASE("RbacStore::enforcement_view reports the flag and the staleness it hol
         const auto view = broken.enforcement_view();
         CHECK_FALSE(view.enabled);
         CHECK(view.stale);
-        CHECK(view.generation == 0);
     }
     SECTION("an open store reports its cached flag and the staleness of the same moment") {
         RBAC_STORE(store);
@@ -1156,7 +1155,7 @@ TEST_CASE("RbacStore::enforcement_view reports the flag and the staleness it hol
         CHECK(again.stale);
         CHECK(again.stale == store.rbac_enabled_view_degraded());
     }
-    SECTION("a local write moves the generation and leaves the flag and the staleness alone") {
+    SECTION("a local write leaves the flag and the staleness alone") {
         RBAC_STORE(store);
         store.set_rbac_enabled(true);
         store.age_refresh_state_for_test(std::chrono::milliseconds(5200));
@@ -1166,7 +1165,6 @@ TEST_CASE("RbacStore::enforcement_view reports the flag and the staleness it hol
         // read the flag, so the view is as stale as it was: the clock is not advanced.
         REQUIRE(store.create_role({"ev_local_write", "", false, 0}).has_value());
         const auto after = store.enforcement_view();
-        CHECK(after.generation > before.generation);
         CHECK(after.enabled == before.enabled);
         CHECK(after.stale);
         CHECK(store.rbac_enabled_view_degraded());
@@ -1174,18 +1172,29 @@ TEST_CASE("RbacStore::enforcement_view reports the flag and the staleness it hol
         // flag the view stands for.
         REQUIRE(store.set_rbac_enabled(true).has_value());
         const auto toggled = store.enforcement_view();
-        CHECK(toggled.generation > after.generation);
         CHECK(toggled.enabled);
         CHECK_FALSE(toggled.stale);
     }
 }
 
-// check_permission_confirmed returns a failed read and a found grant exactly as
-// check_permission_checked does, and a "no grant" only on a confirmed enforcement state.
-TEST_CASE("RbacStore::check_permission_confirmed: a missing grant needs a confirmed view, a "
-          "found grant and a failed read do not",
-          "[rbac_store][visibility][enforcement_view][pg]") {
-    SECTION("a not-open store is the same failed read") {
+namespace {
+// One statement on the test database, outside the store under test.
+void confirmed_test_sql(const std::string& dsn, const std::string& sql) {
+    pg::PgConn conn{PQconnectdb(dsn.c_str())};
+    REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
+    pg::PgResult r{PQexec(conn.get(), sql.c_str())};
+    INFO(PQerrorMessage(conn.get()));
+    REQUIRE(r.ok());
+}
+} // namespace
+
+// check_permission_confirmed answers from ONE statement that reads the stored RBAC setting
+// together with the caller's roles and their effects: a grant with no deny is true, a "no" is
+// false only while the stored setting is exactly "true", anything else is unconfirmed.
+TEST_CASE("RbacStore::check_permission_confirmed: the grant and the stored RBAC setting come "
+          "from one statement",
+          "[rbac_store][visibility][enforcement_view][pg][confirmed]") {
+    SECTION("a not-open store is a failed read") {
         PgPool bad{{.conninfo = "host=127.0.0.1 port=1 dbname=nope user=nope connect_timeout=1",
                     .size = 1}};
         RbacStore broken{bad};
@@ -1194,52 +1203,174 @@ TEST_CASE("RbacStore::check_permission_confirmed: a missing grant needs a confir
         REQUIRE_FALSE(got.has_value());
         CHECK(std::string_view{got.error()} == kRbacErrStoreNotOpen);
     }
-    SECTION("enabled and fresh: a grant is true, no grant is a definitive false") {
+    SECTION("stored on: a grant is true, no grant is false, also on a stale cached view") {
         RBAC_STORE(store);
         store.set_rbac_enabled(true);
         REQUIRE(store.assign_role({"user", "bob", "Administrator"}).has_value());
+        store.age_refresh_state_for_test(std::chrono::milliseconds(5200));
+        REQUIRE(store.rbac_enabled_view_degraded());
         const auto granted = store.check_permission_confirmed("bob", "Infrastructure", "Read");
         REQUIRE(granted.has_value());
         CHECK(*granted);
         const auto missing = store.check_permission_confirmed("nobody", "Infrastructure", "Read");
         REQUIRE(missing.has_value());
         CHECK_FALSE(*missing);
+        // The statement does not refresh: the cached view is as stale as it was.
+        CHECK(store.rbac_enabled_view_degraded());
     }
-    SECTION("RBAC off: a missing grant is unconfirmed, never a definitive false") {
+    SECTION("stored off: a grant is still true, a missing grant is unconfirmed") {
         RBAC_STORE(store);
+        REQUIRE(store.assign_role({"user", "bob", "Administrator"}).has_value());
         REQUIRE_FALSE(store.is_rbac_enabled());
+        const auto granted = store.check_permission_confirmed("bob", "Infrastructure", "Read");
+        REQUIRE(granted.has_value());
+        CHECK(*granted);
         const auto off = store.check_permission_confirmed("nobody", "Infrastructure", "Read");
         REQUIRE_FALSE(off.has_value());
         CHECK(std::string_view{off.error()} == kRbacErrEnforcementUnconfirmed);
     }
-    SECTION("the generation moves once: the check runs again and confirms; it moves on every "
-            "attempt: unconfirmed") {
+    SECTION("stored on: a deny wins over an allow, and a deny is unconfirmed when the setting "
+            "is not on") {
+        RBAC_STORE(store);
+        REQUIRE(store.create_role({"cc_allow", "", false, 0}).has_value());
+        REQUIRE(store.create_role({"cc_deny", "", false, 0}).has_value());
+        REQUIRE(store.set_permission({"cc_allow", "Infrastructure", "Read", "allow"}).has_value());
+        REQUIRE(store.set_permission({"cc_deny", "Infrastructure", "Read", "deny"}).has_value());
+        REQUIRE(store.assign_role({"user", "bob", "cc_allow"}).has_value());
+        REQUIRE(store.assign_role({"user", "bob", "cc_deny"}).has_value());
+        const auto off = store.check_permission_confirmed("bob", "Infrastructure", "Read");
+        REQUIRE_FALSE(off.has_value());
+        CHECK(std::string_view{off.error()} == kRbacErrEnforcementUnconfirmed);
+        store.set_rbac_enabled(true);
+        const auto on = store.check_permission_confirmed("bob", "Infrastructure", "Read");
+        REQUIRE(on.has_value());
+        CHECK_FALSE(*on);
+    }
+    SECTION("the stored setting missing or not canonical: a missing grant is unconfirmed, a "
+            "grant is true") {
         RBAC_STORE(store);
         store.set_rbac_enabled(true);
-        int writes = 0;
-        int names = 0; // role names stay unique across the two runs below
-        const auto write_role = [&] {
-            ++writes;
-            REQUIRE(store.create_role({"cc_moving_" + std::to_string(++names), "", false, 0})
-                        .has_value());
-        };
-        // Once.
-        store.set_confirmed_check_hooks_for_test({}, [&] {
-            if (writes == 0)
-                write_role();
-        });
-        const auto once = store.check_permission_confirmed("nobody", "Infrastructure", "Read");
-        REQUIRE(once.has_value());
-        CHECK_FALSE(*once);
-        CHECK(writes == 1);
-        // On every attempt.
-        writes = 0;
-        store.set_confirmed_check_hooks_for_test({}, write_role);
-        const auto always = store.check_permission_confirmed("nobody", "Infrastructure", "Read");
-        REQUIRE_FALSE(always.has_value());
-        CHECK(std::string_view{always.error()} == kRbacErrEnforcementUnconfirmed);
-        CHECK(writes == 2); // two attempts, never a third
+        REQUIRE(store.assign_role({"user", "bob", "Administrator"}).has_value());
+        // The schema refuses a value outside true/false; drop the constraint to reach that state.
+        confirmed_test_sql(
+            rbac_db_fx_.dsn(),
+            "ALTER TABLE rbac_store.rbac_meta DROP CONSTRAINT rbac_meta_enabled_canonical");
+        for (const char* stored : {"TRUE", "1", ""}) {
+            CAPTURE(stored);
+            confirmed_test_sql(rbac_db_fx_.dsn(),
+                               std::string{"UPDATE rbac_store.rbac_meta SET value = '"} + stored +
+                                   "' WHERE key = 'rbac_enabled'");
+            const auto missing =
+                store.check_permission_confirmed("nobody", "Infrastructure", "Read");
+            REQUIRE_FALSE(missing.has_value());
+            CHECK(std::string_view{missing.error()} == kRbacErrEnforcementUnconfirmed);
+        }
+        confirmed_test_sql(rbac_db_fx_.dsn(),
+                           "DELETE FROM rbac_store.rbac_meta WHERE key = 'rbac_enabled'");
+        const auto gone = store.check_permission_confirmed("nobody", "Infrastructure", "Read");
+        REQUIRE_FALSE(gone.has_value());
+        CHECK(std::string_view{gone.error()} == kRbacErrEnforcementUnconfirmed);
+        const auto granted = store.check_permission_confirmed("bob", "Infrastructure", "Read");
+        REQUIRE(granted.has_value());
+        CHECK(*granted);
     }
+    SECTION("a grant committed between the call and the statement is seen") {
+        RBAC_STORE(store);
+        store.set_rbac_enabled(true);
+        store.set_confirmed_check_hook_for_test([&] {
+            REQUIRE(store.assign_role({"user", "bob", "Administrator"}).has_value());
+        });
+        const auto got = store.check_permission_confirmed("bob", "Infrastructure", "Read");
+        REQUIRE(got.has_value());
+        CHECK(*got);
+    }
+    SECTION("a cached allow whose grant was removed since is answered by the statement, not the "
+            "cache") {
+        RBAC_STORE(store);
+        store.set_rbac_enabled(true);
+        REQUIRE(store.assign_role({"user", "bob", "Administrator"}).has_value());
+        REQUIRE(store.check_permission("bob", "Infrastructure", "Read")); // cached allow
+        // The grant is removed behind this store's back, with no generation bump.
+        confirmed_test_sql(rbac_db_fx_.dsn(),
+                           "DELETE FROM rbac_store.principal_roles WHERE principal_id = 'bob'");
+        REQUIRE(
+            store.check_permission("bob", "Infrastructure", "Read")); // the cache still says yes
+        const auto got = store.check_permission_confirmed("bob", "Infrastructure", "Read");
+        REQUIRE(got.has_value());
+        CHECK_FALSE(*got);
+    }
+    SECTION("a statement that fails is its own error") {
+        RBAC_STORE(store);
+        store.set_rbac_enabled(true);
+        confirmed_test_sql(
+            rbac_db_fx_.dsn(),
+            "ALTER TABLE rbac_store.role_permissions RENAME TO role_permissions_gone");
+        const auto got = store.check_permission_confirmed("nobody", "Infrastructure", "Read");
+        confirmed_test_sql(
+            rbac_db_fx_.dsn(),
+            "ALTER TABLE rbac_store.role_permissions_gone RENAME TO role_permissions");
+        REQUIRE_FALSE(got.has_value());
+        CHECK(got.error().starts_with("query failed: "));
+    }
+}
+
+// A stored write_generation that is LOWER than the cached one (a database restore that lost
+// writes) is adopted by the next local write, so that a later change made through another store
+// is seen again once a refresh is due.
+TEST_CASE("RbacStore: a local write adopts a stored generation lower than the cached one, so a "
+          "later revoke elsewhere is seen",
+          "[rbac_store][pg][generation]") {
+    RBAC_STORE(store);
+    store.set_rbac_enabled(true);
+    PgPool pool_b{{.conninfo = rbac_db_fx_.dsn(), .size = 2}};
+    REQUIRE(pool_b.valid());
+    RbacStore other{pool_b};
+    REQUIRE(other.is_open());
+    other.use_no_session_store_for_test();
+    REQUIRE(store.create_role({"gen_role", "", false, 0}).has_value());
+    REQUIRE(store.set_permission({"gen_role", "Infrastructure", "Read", "allow"}).has_value());
+    REQUIRE(store.assign_role({"user", "bob", "gen_role"}).has_value());
+    REQUIRE(store.check_permission("bob", "Infrastructure", "Read")); // an allow, cached
+
+    // The stored generation goes back by two, then a local write here adopts the lower value.
+    confirmed_test_sql(rbac_db_fx_.dsn(),
+                       "UPDATE rbac_store.rbac_meta SET value = "
+                       "(value::bigint - 2)::text WHERE key = 'write_generation'");
+    REQUIRE(store.create_role({"gen_role_2", "", false, 0}).has_value());
+    REQUIRE(store.check_permission("bob", "Infrastructure", "Read")); // cached again
+
+    // A second store revokes: the stored generation moves up to the value the first store cached
+    // before the restore. Once a refresh is due, this store sees it and denies.
+    REQUIRE(other.remove_permission("gen_role", "Infrastructure", "Read").has_value());
+    store.age_refresh_state_for_test(std::chrono::milliseconds(1100));
+    CHECK_FALSE(store.check_permission("bob", "Infrastructure", "Read"));
+}
+
+// A toggle whose generation is behind the flag generation this store already holds publishes
+// nothing, and so confirms nothing: it does not advance the freshness clock.
+TEST_CASE("RbacStore: a toggle behind the current flag generation does not advance the clock",
+          "[rbac_store][pg][enforcement_view]") {
+    RBAC_STORE(store);
+    store.set_rbac_enabled(true);
+    // Another server changes the flag under a higher generation, and a refresh here adopts it.
+    confirmed_test_sql(rbac_db_fx_.dsn(),
+                       "UPDATE rbac_store.rbac_meta SET value = (value::bigint + 5)::text "
+                       "WHERE key = 'write_generation'");
+    store.age_refresh_state_for_test(std::chrono::milliseconds(1100));
+    REQUIRE(store.is_rbac_enabled()); // the refresh
+    // The stored generation goes back, and a local write adopts it: the cached generation is now
+    // below the flag generation.
+    confirmed_test_sql(rbac_db_fx_.dsn(),
+                       "UPDATE rbac_store.rbac_meta SET value = "
+                       "(value::bigint - 4)::text WHERE key = 'write_generation'");
+    REQUIRE(store.create_role({"toggle_clock_role", "", false, 0}).has_value());
+    store.age_refresh_state_for_test(std::chrono::milliseconds(5200));
+    REQUIRE(store.enforcement_view().stale);
+    // The toggle commits at a generation below the flag generation: its flag is not published.
+    REQUIRE(store.set_rbac_enabled(false).has_value());
+    const auto view = store.enforcement_view();
+    CHECK(view.enabled); // the flag this store holds is the one it adopted
+    CHECK(view.stale);   // and nothing confirmed it
 }
 
 // The one asymmetry the header comment on rbac_enforcement_label() flags

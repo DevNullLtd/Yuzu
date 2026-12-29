@@ -209,6 +209,21 @@ using rbac_sql::parse_canonical_bool; // defined in rbac_store_sql_helpers.hpp
 
 using rbac_sql::text_col; // defined in rbac_store_sql_helpers.hpp
 
+// The roles of one principal, $1: a direct user grant, a grant through a group the user belongs
+// to, and (§4.1) a direct engine-principal grant. ONE text, used by `collect_roles` (which the
+// display read and `check_permission_checked` both use) and by the one-statement permission read
+// (`read_permission_statement`), never a second copy.
+constexpr const char* kPrincipalRolesUnion =
+    "SELECT role_name FROM rbac_store.principal_roles "
+    "WHERE principal_type = 'user' AND principal_id = $1 "
+    "UNION "
+    "SELECT pr.role_name FROM rbac_store.principal_roles pr "
+    "JOIN rbac_store.group_members gm ON pr.principal_type = 'group' AND "
+    "pr.principal_id = gm.group_name WHERE gm.username = $1 "
+    "UNION "
+    "SELECT role_name FROM rbac_store.principal_roles "
+    "WHERE principal_type = 'engine' AND principal_id = $1";
+
 // sanitize_utf8_strict scrubs invalid UTF-8 to U+FFFD but keeps embedded NUL (a
 // valid ASCII byte). PostgreSQL TEXT cannot store a NUL and libpq's text-format
 // bind C-string-truncates at the first one. So after the UTF-8 scrub, replace
@@ -1465,9 +1480,10 @@ void RbacStore::maybe_refresh_generation() const {
 void RbacStore::apply_local_generation(std::uint64_t new_gen) const {
     std::lock_guard lock(cache_mtx_);
     perm_cache_.clear();
-    // Never move the cached generation back: a refresh may already have adopted a later one.
-    if (new_gen > cached_generation_)
-        cached_generation_ = new_gen;
+    // Plain adoption, forward or back: after a database restore that lost writes the stored
+    // generation is lower than the cached one, and adopting it is what lets the next writes be
+    // seen again.
+    cached_generation_ = new_gen;
     generation_valid_ = true;
     // Neither timestamp is touched. A locally committed role, grant or group write changes what
     // the permission cache may hold; it does not read the enforcement flag, so it says nothing
@@ -1512,8 +1528,7 @@ void RbacStore::publish_local_toggle(std::uint64_t new_gen, bool enabled) const 
     bool advance_clock = false;
     if (!generation_valid_ || new_gen >= cached_generation_) {
         perm_cache_.clear();
-        if (new_gen > cached_generation_)
-            cached_generation_ = new_gen;
+        cached_generation_ = new_gen;
         generation_valid_ = true;
         advance_clock = true;
     }
@@ -1649,41 +1664,40 @@ bool RbacStore::rbac_enabled_view_degraded() const {
 }
 
 RbacStore::EnforcementView RbacStore::enforcement_view() const {
-    // One hold of cache_mtx_ for the three values. A refresh adopts the flag and advances the
+    // One hold of cache_mtx_ for both values. A refresh adopts the flag and advances the
     // freshness clock under this same mutex, and no other writer advances the clock without
     // publishing the flag it stands for, so a snapshot never pairs a flag with a freshness that
     // no single moment confirmed. It reads only; it never starts a refresh.
     std::lock_guard lock(cache_mtx_);
     return EnforcementView{rbac_enabled_.load(std::memory_order_relaxed),
-                           generation_view_stale_locked(), cached_generation_};
+                           generation_view_stale_locked()};
 }
 
 std::expected<bool, std::string>
 RbacStore::check_permission_confirmed(const std::string& username,
                                       const std::string& securable_type,
                                       const std::string& operation) const {
-    // At most two attempts: a generation that moves once is a write that landed during the check
-    // (the second attempt reads against it); one that moves again is not settled, and is reported
-    // as unconfirmed rather than waited out.
-    constexpr int kAttempts = 2;
-    for (int attempt = 0; attempt < kAttempts; ++attempt) {
-        if (before_first_view_for_test_)
-            before_first_view_for_test_();
-        const EnforcementView before = enforcement_view();
-        const auto held = check_permission_checked(username, securable_type, operation);
-        if (!held || *held)
-            return held; // a failed read, or a grant that was found: exactly as read
-        if (after_check_for_test_)
-            after_check_for_test_();
-        // The check refreshed the view when it was due, so this second snapshot is of the view
-        // the answer was read against, or a later one.
-        const EnforcementView after = enforcement_view();
-        if (!after.enabled || after.stale)
-            return std::unexpected(std::string(kRbacErrEnforcementUnconfirmed));
-        if (after.generation == before.generation)
-            return false;
-    }
-    return std::unexpected(std::string(kRbacErrEnforcementUnconfirmed));
+    if (!open_)
+        return std::unexpected(std::string(kRbacErrStoreNotOpen)); // fail-closed
+    ScopedLatencyObserver latency_obs(authz_check_seconds_hist_);
+
+    // Both the grant and the RBAC setting come from ONE statement: no permission cache read or
+    // write, no cached view and no refresh of its own (both callers, `require_permission_impl`
+    // and the sender's submitter check, have just read `rbac_enforcement_label()`, whose first
+    // read refreshes the view when it is due). The cost is one query per call by those callers.
+    if (before_statement_for_test_)
+        before_statement_for_test_();
+    const auto stmt = read_permission_statement(username, securable_type, operation);
+    if (!stmt)
+        return std::unexpected(stmt.error());
+    // A grant with no deny is a grant, whatever the stored flag says (a found grant admits).
+    if (stmt->allow && !stmt->deny)
+        return true;
+    // Anything else is a "no" only while the stored flag is exactly the canonical on value: off,
+    // missing or unreadable is a setting that is not confirmed.
+    if (stmt->stored_enabled != std::optional<bool>{true})
+        return std::unexpected(std::string(kRbacErrEnforcementUnconfirmed));
+    return false;
 }
 
 std::expected<void, std::string> RbacStore::set_rbac_enabled(bool enabled) {
@@ -2963,18 +2977,7 @@ RbacStore::collect_roles(void* conn, const std::string& username) const {
     auto* c = static_cast<PGconn*>(conn);
     // Three-way UNION: direct user grant, group-membership grant, and (§4.1)
     // direct engine-principal grant. $1 reused for all three arms.
-    pg::PgResult r = pg::exec_params(
-        c,
-        "SELECT role_name FROM rbac_store.principal_roles "
-        "WHERE principal_type = 'user' AND principal_id = $1 "
-        "UNION "
-        "SELECT pr.role_name FROM rbac_store.principal_roles pr "
-        "JOIN rbac_store.group_members gm ON pr.principal_type = 'group' AND "
-        "pr.principal_id = gm.group_name WHERE gm.username = $1 "
-        "UNION "
-        "SELECT role_name FROM rbac_store.principal_roles "
-        "WHERE principal_type = 'engine' AND principal_id = $1",
-        std::vector<std::string>{username});
+    pg::PgResult r = pg::exec_params(c, kPrincipalRolesUnion, std::vector<std::string>{username});
     // A failed read is an ERROR, never an empty role set: "this principal holds no role" (the
     // healthy, common least-privilege answer) and "the role query failed" must stay apart, or a
     // store fault reads as a definitive denial. The caller owns the accounting
@@ -3006,6 +3009,60 @@ RbacStore::collect_roles_accounted(void* conn, const std::string& username) cons
 std::string RbacStore::perm_cache_key(const std::string& user, const std::string& type,
                                       const std::string& op) const {
     return user + ":" + type + ":" + op;
+}
+
+std::expected<RbacStore::PermissionStatement, std::string>
+RbacStore::read_permission_statement(const std::string& username, const std::string& securable_type,
+                                     const std::string& operation) const {
+    // The guards of `check_permission_checked`: an open breaker denies without touching the pool,
+    // a pool timeout and a failed statement are counted and booked as breaker failures, a healthy
+    // answer is a breaker success.
+    if (!open_)
+        return std::unexpected(std::string(kRbacErrStoreNotOpen));
+    if (!breaker_admit()) {
+        static DegradeSampler sampler;
+        if (note_read_degrade(metrics_, kReasonPoolTimeout, sampler))
+            spdlog::warn("RbacStore::read_permission_statement: circuit breaker open — no read");
+        return std::unexpected(std::string(kRbacErrCircuitBreakerOpen));
+    }
+    auto lease = pool_.try_acquire_for(kAuthzAcquireTimeout);
+    if (!lease) {
+        breaker_note_result(false);
+        static DegradeSampler sampler;
+        if (note_read_degrade(metrics_, kReasonPoolTimeout, sampler))
+            spdlog::warn("RbacStore::read_permission_statement: pool acquire timed out");
+        return std::unexpected(std::string(kRbacErrPoolAcquireTimeout));
+    }
+    PGconn* conn = lease.get();
+
+    // ONE statement, so the stored enforcement flag, the principal's roles and the effects of
+    // those roles for this pair are read from one snapshot. The aggregate has no GROUP BY, so it
+    // always returns exactly one row; the flag is NULL when its row is missing.
+    const std::string sql =
+        std::string("WITH roles AS (") + kPrincipalRolesUnion +
+        ") SELECT (SELECT value FROM rbac_store.rbac_meta WHERE key = 'rbac_enabled'), "
+        "COALESCE(bool_or(rp.effect = 'deny'), false), "
+        "COALESCE(bool_or(rp.effect = 'allow'), false) "
+        "FROM rbac_store.role_permissions rp "
+        "WHERE rp.securable_type = $2 AND rp.operation = $3 "
+        "AND rp.role_name IN (SELECT role_name FROM roles)";
+    pg::PgResult r = pg::exec_params(conn, sql.c_str(),
+                                     std::vector<std::string>{username, securable_type, operation});
+    if (r.status() != PGRES_TUPLES_OK || PQntuples(r.get()) != 1 || PQnfields(r.get()) != 3) {
+        breaker_note_result(false);
+        static DegradeSampler sampler;
+        if (note_read_degrade(metrics_, kReasonQueryError, sampler))
+            spdlog::warn("RbacStore::read_permission_statement: query failed: {}",
+                         PQerrorMessage(conn));
+        return std::unexpected(std::string("query failed: ") + PQerrorMessage(conn));
+    }
+    breaker_note_result(true);
+    PermissionStatement out;
+    if (!PQgetisnull(r.get(), 0, 0))
+        out.stored_enabled = parse_canonical_bool(text_col(r.get(), 0, 0));
+    out.deny = to_bool(PQgetvalue(r.get(), 0, 1));
+    out.allow = to_bool(PQgetvalue(r.get(), 0, 2));
+    return out;
 }
 
 bool RbacStore::check_permission(const std::string& username, const std::string& securable_type,
