@@ -223,6 +223,12 @@ inline constexpr std::size_t kMaxCellBytes = 4096;
                        installed_cell(r.source));
 }
 
+/// True when one of the row's cells is over the cap, so format_installed_row writes it cut.
+[[nodiscard]] inline bool row_is_cut(const InstalledRow& r) {
+    return std::max({r.kind.size(), r.identifier.size(), r.description.size(),
+                     r.install_date.size(), r.source.size()}) > kMaxCellBytes;
+}
+
 /// The one row a failed or empty read writes in place of data: `status|none|<reason>`. Three cells,
 /// not five, so a result-set column matcher, which takes only a row of the declared width, never reads
 /// it as an item of the device; and a row kind of its own, so a dashboard filter on an item kind does
@@ -309,6 +315,16 @@ struct InstalledAnswer {
     std::vector<std::string> lines;
 };
 
+/// A cut cell no longer equals what the device holds, so an exact match on it can miss: the answer
+/// is CONSTRAINED and PARTIAL, with the token added to whatever it already names.
+inline void note_cut_cell(InstalledAnswer& out) {
+    out.status = YUZU_RESULT_STATUS_CONSTRAINED;
+    out.completeness = YUZU_RESULT_COMPLETENESS_PARTIAL;
+    if (!out.provenance.empty())
+        out.provenance += ',';
+    out.provenance += "windows_updates:installed:cell_cut";
+}
+
 /// Merges the two Windows sources: the history's rows first, then the QFE rows whose KB no
 /// history row carries. One source failed and the other answered: the answered rows, CONSTRAINED
 /// and PARTIAL naming the failed source. Both failed: one sentinel row, PARTIAL, UNAVAILABLE when
@@ -371,6 +387,8 @@ struct InstalledAnswer {
         out.lines.push_back(installed_sentinel("no update history reported"));
     for (const auto& r : rows)
         out.lines.push_back(format_installed_row(r));
+    if (std::ranges::any_of(rows, row_is_cut))
+        note_cut_cell(out);
     return out;
 }
 
@@ -458,6 +476,10 @@ struct UpdateRow {
         }
         if (out.lines.empty())
             out.lines.push_back(installed_sentinel("no packages reported"));
+        if (std::ranges::any_of(read.packages, [](const auto& p) {
+                return std::max({p.name.size(), p.version.size(), p.source.size()}) > kMaxCellBytes;
+            }))
+            note_cut_cell(out);
     }
     return out;
 }
@@ -552,6 +574,7 @@ struct AptListEntry {
 struct InstallHistory {
     std::vector<std::string> lines;
     bool truncated{false};
+    bool cell_cut{false};
     std::size_t unreadable{0};
 };
 
@@ -609,6 +632,7 @@ inline constexpr std::size_t kMaxInstallHistoryRows = 2000;
     out.truncated = rows.size() > kMaxInstallHistoryRows;
     if (out.truncated)
         rows.resize(kMaxInstallHistoryRows);
+    out.cell_cut = std::ranges::any_of(rows, row_is_cut);
     out.lines.reserve(rows.size());
     for (const auto& r : rows)
         out.lines.push_back(format_installed_row(r));
@@ -655,6 +679,8 @@ inline constexpr std::size_t kMaxInstallHistoryRows = 2000;
         out.provenance = parsed->unreadable != 0 ? std::string(kUnreadable)
                                                  : "windows_updates:install_history:row_cap";
     }
+    if (parsed->cell_cut)
+        note_cut_cell(out);
     out.lines = std::move(parsed->lines);
     if (out.lines.empty())
         out.lines.push_back(installed_sentinel("no update history reported"));

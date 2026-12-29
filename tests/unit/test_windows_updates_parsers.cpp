@@ -424,6 +424,47 @@ TEST_CASE("format_installed_row: a NUL becomes a space and a long cell is cut on
     CHECK(installed_cell(at_cap + "y") == at_cap + "...");
 }
 
+TEST_CASE("installed answers: a cut cell is CONSTRAINED and PARTIAL on every OS, a cell at the cap "
+          "is not",
+          "[windows_updates]") {
+    const std::string at_cap(kMaxCellBytes, 'x');
+    const std::string over = at_cap + "y";
+    const std::string token = "windows_updates:installed:cell_cut";
+    const auto check_cut = [](const InstalledAnswer& a, const std::string& provenance) {
+        CHECK(a.status == YUZU_RESULT_STATUS_CONSTRAINED);
+        CHECK(a.completeness == YUZU_RESULT_COMPLETENESS_PARTIAL);
+        CHECK(a.provenance == provenance);
+    };
+
+    const auto windows = [&](const std::string& title) {
+        return installed_answer_windows(history_of({entry(title, "id-1")}), qfe_of({}));
+    };
+    check_plain(windows(at_cap));
+    check_cut(windows(over), token);
+    // A source that already degraded the answer keeps its token ahead of this one.
+    auto capped = history_of({entry(over, "id-1")});
+    capped.truncated = true;
+    check_cut(installed_answer_windows(capped, qfe_of({})),
+              "windows_updates:wua_history:row_cap," + token);
+
+    const auto linux_read = [](const std::string& name) {
+        yuzu::agent::PackageChangesRead read;
+        read.status = yuzu::agent::BoundedStatus::Completed;
+        read.database_found = true;
+        read.packages = {{name, "1", "all", std::nullopt, "dpkg"}};
+        return installed_answer_linux(read);
+    };
+    check_plain(linux_read(at_cap));
+    check_cut(linux_read(over), token);
+
+    const auto macos = [](const std::string& name) {
+        return installed_answer_macos(
+            "", {R"({"SPInstallHistoryDataType":[{"_name":")" + name + R"("}]})"});
+    };
+    check_plain(macos(at_cap));
+    check_cut(macos(over), token);
+}
+
 // ── installed rows, Linux ───────────────────────────────────────────────────
 
 namespace {

@@ -41,7 +41,7 @@ What is a row: on Windows, a successful installation in the update history (a re
 aborted or unfinished attempt, is not a row) and each QFE hotfix whose KB the history does not carry;
 on macOS, each entry of the install history; on Linux, each installed package of the dpkg and of the
 rpm database. What is not a row: anything the source does not hold. A cell is cut at 4096 bytes and
-then ends in `...`, and a NUL byte is written as a space. Date rules: `install_date` is ISO 8601 UTC
+then ends in `...`, with the answer `CONSTRAINED`, and a NUL byte is written as a space. Date rules: `install_date` is ISO 8601 UTC
 (`YYYY-MM-DDTHH:MM:SSZ`), `YYYY-MM-DD` where the source holds only a date (a QFE hotfix), or `-` where
 the source holds none or holds one this plugin cannot read as a date. On Linux the rpm date is the
 package header's install time; the dpkg database holds no install time, so the date is the modification
@@ -203,6 +203,7 @@ placeholder.
 | `OK` | PARTIAL | (forwarded runner outcome, e.g. `subprocess_runner:line_limit`) | `missing`/Linux — `apt list --upgradable` output hit the runner's line cap |
 | `CONSTRAINED` | PARTIAL | `windows_updates:install_history:row_cap` | `installed`/macOS — the 2000-row cap was hit |
 | `CONSTRAINED` | PARTIAL | `windows_updates:install_history:unreadable_entry` | `installed`/macOS — an entry of the document has no readable name; the readable rows are kept, or one sentinel row when there is none |
+| `CONSTRAINED` | PARTIAL | `windows_updates:installed:cell_cut`, after any other token of the same answer | `installed`/every OS — a cell was over 4096 bytes and is written cut; every row is kept |
 | `UNAVAILABLE` | PARTIAL | `windows_updates:com_init_failed` / `windows_updates:cocreate_updatesession_failed` / `windows_updates:create_searcher_failed` / `windows_updates:begin_search_failed` / `windows_updates:end_search_failed` / `windows_updates:get_updates_failed` | `missing`/Windows — a WUA COM stage failed outright: COM init, update-session creation, searcher creation, `BeginSearch`, `EndSearch`, or enumerating the result's updates collection |
 | `CONSTRAINED` | PARTIAL | `windows_updates:search_deadline_exceeded` / `windows_updates:get_result_code_failed` / `windows_updates:search_result_failed` / `windows_updates:get_update_count_failed` | `missing`/Windows — the 120s search deadline elapsed before completion, or a result/count accessor itself failed, leaving the outcome unknown rather than confirmed-zero |
 | `OK` | PARTIAL | `windows_updates:search_result_partial` | `missing`/Windows — the search partially succeeded (`orcSucceededWithErrors` or a per-item read failure) |
