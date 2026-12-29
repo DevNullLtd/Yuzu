@@ -2044,9 +2044,10 @@ start_agent(AgentId, StreamPid) ->
     {ok, Pid} = yuzu_gw_agent:start_link(Args),
     unlink(Pid),
     %% Barrier: start_link/1 returns once the registration is decided, which is before the
-    %% state-enter of `streaming' runs in the agent's own process. Without this call a row the test marks next can
-    %% land before that entry, which then writes a hold to the stream (this test process) that
-    %% no test reads, and the next test's "nothing written" receive takes it.
+    %% state-enter of `streaming' runs in the agent's own process. Without this call a row
+    %% the test marks next can land before that entry, which then writes a hold to the stream
+    %% (this test process) that no test reads, and the next test's "nothing written" receive
+    %% takes it.
     {ok, _} = yuzu_gw_agent:get_info(Pid),
     {Pid, AgentId}.
 
