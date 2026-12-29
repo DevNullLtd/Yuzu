@@ -81,7 +81,8 @@ struct SysExtension {
 ///   enabled\tactive\tteamID\tbundleID (version)\tname\t[state]
 ///   *\t*\tTEAMID\tcom.vendor.product (1.2.3/4.5)\tProduct Name\t[activated enabled]
 /// Rows are tab-separated; the enabled/active cells hold '*' or are empty.
-/// Malformed rows are skipped; empty/garbage input yields an empty vector.
+/// Malformed rows, one with an empty team id, bundle id or state included, are skipped;
+/// empty/garbage input yields an empty vector.
 [[nodiscard]] inline std::vector<SysExtension> parse_sysext_list(std::string_view out) {
     std::vector<SysExtension> exts;
     std::string category;
@@ -147,6 +148,8 @@ struct SysExtension {
         if (!state.empty() && state.back() == ']')
             state.remove_suffix(1);
         ext.state.assign(state);
+        if (ext.team_id.empty() || ext.bundle_id.empty() || ext.state.empty())
+            continue; // a row with no identity or state was not read whole
         exts.push_back(std::move(ext));
     }
     return exts;

@@ -517,6 +517,26 @@ TEST_CASE("macos products: a version from a failed or multi-line bundle read is 
     }
 }
 
+TEST_CASE("macos products: a row with an empty team, bundle or state field is a failed read",
+          "[antivirus][legs]") {
+    for (const char* row : {"*\t*\t\tcom.vendor.edr (1/1)\tVendor EDR\t[activated enabled]\n",
+                            "*\t*\tTEAM\t\tVendor EDR\t[activated enabled]\n",
+                            "*\t*\tTEAM\tcom.vendor.edr (1/1)\tVendor EDR\t[]\n"}) {
+        CAPTURE(row);
+        Rig rig;
+        rig.runs(kPlistBuddy + kXProtectPlist, Rig::exited("5351\n"));
+        rig.runs(std::string(kSysextCtl) + " list",
+                 Rig::exited(std::string("1 extension(s)\n"
+                                         "--- com.apple.system_extension.endpoint_security\n") +
+                             row));
+        const auto a = macos_products(rig.host());
+        CHECK(a.token == "antivirus:probe_failed");
+        CHECK(a.rows == std::vector<std::string>{"av_product|XProtect|active",
+                                                 "xprotect_version|5351|-"});
+        CHECK(read_back(a, "av_product", "products").rows.empty());
+    }
+}
+
 TEST_CASE("macos products: endpoint-security extensions, their detail lines and a path-only vendor",
           "[antivirus][legs]") {
     Rig rig;
