@@ -5088,3 +5088,126 @@ TEST_CASE("imprint baseline: a full batch whose first record has no place is a g
     }
     CHECK(r.progress().pass == pass + 1);
 }
+
+TEST_CASE("imprint baseline: a directory a change cannot list and its parent still names gets its failed row",
+          "[imprint][baseline][notify]") {
+    Rig r;
+    r.listing_ids["/r"] = 77;
+    r.add_file("/r/d/a", 11);
+    Journal journal{r};
+    walked_from(r);
+    r.tree.dirs.erase("/r/d"); // the listing of /r/d now fails, and /r still names it
+    journal.queue({{"d", false}}, "p1");
+    (void)r.step();
+    CHECK(has(r.coverage_of_volume(), "failed dir_unreadable /r/d"));
+    CHECK(*r.db->entry_count() == 1);
+    CHECK(position_of(r, r.unit.volume_key) == "p1");
+}
+
+TEST_CASE("imprint baseline: a change listing that does not answer or move is held, and a fourth in a row is a gap",
+          "[imprint][baseline][notify]") {
+    Rig r;
+    r.listing_ids["/r"] = 77;
+    r.add_file("/r/d/a", 11);
+    Journal journal{r};
+    walked_from(r);
+    const auto asked = journal.asked.size();
+    const bool silent = GENERATE(true, false);
+    if (silent)
+        r.silent_dirs = {"/r/d"}; // the listing runs past its deadline
+    else
+        r.tree.list_step = std::chrono::seconds{10}; // the slice is spent before an entry is taken
+    journal.queue({{"d", false}}, "p1");
+    for (int step = 0; step + 1 < kNotifyStuckSteps; ++step)
+        (void)r.step();
+    CHECK(journal.asked.size() == asked + 1); // held, not read again
+    CHECK(position_of(r, r.unit.volume_key) == "p0");
+    CHECK(r.coverage_of_volume().empty());
+
+    SECTION("an answered listing moves the position") {
+        r.silent_dirs.clear();
+        r.tree.list_step = {};
+        (void)r.step();
+        CHECK(position_of(r, r.unit.volume_key) == "p1");
+        CHECK(r.coverage_of_volume().empty());
+    }
+    SECTION("the fourth gives the records up") {
+        (void)r.step();
+        CHECK(has(r.coverage_of_volume(), "gap notify_gap /r"));
+    }
+}
+
+TEST_CASE("imprint baseline: a change listing missing more names than one write holds removes them before the position",
+          "[imprint][baseline][notify]") {
+    Rig r;
+    r.listing_ids["/r"] = 77;
+    const auto files = static_cast<std::uint64_t>(kPurgeBatchRows) + 100;
+    for (std::uint64_t i = 0; i < files; ++i)
+        r.add_file("/r/d/f" + std::to_string(1000 + i), 100 + i);
+    Journal journal{r};
+    walked_from(r);
+    for (int i = 0; i < 20 && r.step() == TickOutcome::more; ++i) {
+    }
+    REQUIRE(r.db->pending_batch(-1, 0, 100)->empty());
+    for (std::uint64_t i = 0; i < files; ++i)
+        r.remove("/r/d/f" + std::to_string(1000 + i));
+    r.tree.list_step = std::chrono::seconds{10}; // one listing a step
+    journal.queue({{"d", false}}, "p1");
+    (void)r.step();
+    CHECK(*r.db->entry_count() == 100);
+    CHECK(position_of(r, r.unit.volume_key) == "p0");
+    r.tree.list_step = {};
+    (void)r.step();
+    CHECK(*r.db->entry_count() == 0);
+    CHECK(position_of(r, r.unit.volume_key) == "p1");
+}
+
+TEST_CASE("imprint baseline: a refused change write keeps the position and the listings in hand",
+          "[imprint][baseline][notify]") {
+    Rig r;
+    r.listing_ids["/r"] = 77;
+    r.add_file("/r/d/a", 11);
+    Journal journal{r};
+    walked_from(r);
+    const bool full = GENERATE(true, false);
+    sqlite3* raw = nullptr;
+    REQUIRE(sqlite3_open_v2(r.db_path().string().c_str(), &raw, SQLITE_OPEN_READWRITE, nullptr) == SQLITE_OK);
+    const auto exec = [&](const std::string& sql) {
+        REQUIRE(sqlite3_exec(raw, sql.c_str(), nullptr, nullptr, nullptr) == SQLITE_OK);
+    };
+    exec(std::string{"CREATE TRIGGER yuzu_test_refused BEFORE INSERT ON paths BEGIN SELECT RAISE(ABORT, '"} +
+         (full ? "database or disk is full" : "refused") + "'); END");
+    r.add_file("/r/d/b", 12);
+    journal.queue({{"d", false}}, "p1");
+    CHECK((r.step() == TickOutcome::store_error) != full);
+    CHECK(position_of(r, r.unit.volume_key) == "p0");
+    CHECK(*r.db->entry_count() == 1);
+
+    const auto asked = journal.asked.size();
+    exec("DROP TRIGGER yuzu_test_refused");
+    (void)r.step();
+    CHECK(journal.asked.size() == asked); // the listings were kept: nothing is read anew
+    CHECK(position_of(r, r.unit.volume_key) == "p1");
+    CHECK(*r.db->entry_count() == 2);
+    sqlite3_close(raw);
+}
+
+TEST_CASE("imprint baseline: a named directory the list covers or no walk reaches is passed over",
+          "[imprint][baseline][notify]") {
+    Rig r{rig_root()};
+    r.listing_ids[r.root] = 77;
+    r.add_file(r.at("/a"), 1);
+    r.tree.add_dir(r.at("/x"));
+    set_excluded(r, {r.at("/x")});
+    r.fence = r.db->fenced_settings()->fence;
+    Journal journal{r};
+    walked_from(r);
+    std::string deep = "d";
+    for (std::size_t i = 0; i < fsr::kMaxPositionDepth; ++i)
+        deep += "/d";
+    const auto listed = r.tree.page_calls.size();
+    journal.queue({{deep, false}, {"x", false}}, "p1");
+    (void)r.step();
+    CHECK(r.tree.page_calls.size() == listed);
+    CHECK(position_of(r, r.unit.volume_key) == "p1");
+}
