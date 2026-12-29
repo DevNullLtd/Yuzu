@@ -201,8 +201,14 @@ OpenDescriptorRead read_mapped_files(std::optional<std::uint32_t> pid,
     const auto deadline = clamped(requested);
     // Read here, before the driver and its slot wait, so the time budget counts that wait.
     const auto started = std::chrono::steady_clock::now();
-    return run(g_mapped_files_slot, deadline,
-               [pid, started, deadline] { return read_all(pid, started, deadline); });
+    // A reader that cannot be built answers Rejected (ADR-3008 D2).
+    auto reader = bounded_run::contained_setup([pid, started, deadline] {
+        return std::function<sh::OpenDescriptorList()>{
+            [pid, started, deadline] { return read_all(pid, started, deadline); }};
+    });
+    if (!reader)
+        return {}; // Rejected
+    return run(g_mapped_files_slot, deadline, std::move(*reader));
 }
 
 OpenDescriptorRead

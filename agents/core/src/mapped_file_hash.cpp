@@ -6,10 +6,12 @@
 
 #include <yuzu/agent/mapped_file_read.hpp>
 
+#include "bounded_run.hpp" // contained_setup
 #include "open_descriptor_hash_internal.hpp"
 
 #include <chrono>
 #include <string>
+#include <utility>
 
 #if defined(__linux__) || defined(__APPLE__)
 #include <fs_walk_posix.hpp>
@@ -146,12 +148,17 @@ DescriptorHashRead hash_mapped_file(const MappedFileHashRequest& request,
                                     std::chrono::milliseconds deadline) {
     // Read here, before the driver and its slot wait, so the deadline counts that wait.
     const auto started = std::chrono::steady_clock::now();
-    return detail::run_on_descriptor_hash_slot(
-        started, deadline, driver_request(request),
-        [request](const DescriptorHashRequest& clamped,
-                  std::chrono::steady_clock::time_point stop_at) {
+    // The body owns a copy of the path: a copy that fails answers Rejected (ADR-3008 D2).
+    auto body = bounded_run::contained_setup([&request] {
+        return DescriptorHashBody{[request](const DescriptorHashRequest& clamped,
+                                            std::chrono::steady_clock::time_point stop_at) {
             return hash_mapped_os(request, clamped.max_bytes, stop_at);
-        });
+        }};
+    });
+    if (!body)
+        return {}; // Rejected
+    return detail::run_on_descriptor_hash_slot(started, deadline, driver_request(request),
+                                               std::move(*body));
 }
 
 } // namespace yuzu::agent

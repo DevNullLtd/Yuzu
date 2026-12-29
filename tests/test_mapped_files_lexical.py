@@ -11,7 +11,7 @@ process. What the units may call is pinned in source text:
       right; no memory read or write, handle duplicate, module snapshot, Nt call, remote thread or
       privilege call; one VirtualQueryEx and one GetMappedFileNameW call site;
   (c) mapped_file_hash.cpp: one checked open per OS leg; no libproc, no process call, no write, seek
-      or map;
+      or map; this unit and mapped_file_read.cpp build their callable inside contained_setup, once;
   (d) the pure headers name no OS call and no Windows type;
   (e) no plugin names the test seams, and the exported functions take no std::function and no default
       argument.
@@ -130,6 +130,10 @@ def findings(srcs: dict[str, str], plugins: dict[str, str]) -> list[str]:
     for m in HASH_BANNED.finditer(hashing):
         flag(HASH_TU, f"names {m[1]}")
 
+    for path in (TU, HASH_TU):
+        once(path, lex(srcs[path], keep_strings=False), re.compile(r"\bcontained_setup\b"),
+             "contained_setup")
+
     # (d)
     for path in PURE:
         for m in PURE_BANNED.finditer(lex(srcs[path], keep_strings=False)):
@@ -177,6 +181,8 @@ def self_check(srcs: dict[str, str]) -> list[str]:
         (WIN_TU, "::VirtualQueryEx(h, a, &i, n);", "VirtualQueryEx: expected"),
         (WIN_TU, "::GetMappedFileNameW(h, a, b, n);", "GetMappedFileNameW: expected"),
         (HASH_TU, "auto f = fs.open_checked_detail(path);", "open_checked_detail: expected"),
+        (TU, "auto s = bounded_run::contained_setup(make);", "contained_setup: expected"),
+        (HASH_TU, "auto s = bounded_run::contained_setup(make);", "contained_setup: expected"),
         (HASH_TU, "int fd = ::open(path, 0);", "calls open"),
         (HASH_TU, "int n = proc_pidinfo(1, 2, 3, 0, 0);", "names proc_pidinfo"),
         (HASH_TU, "::write(fd, b, n);", "names write"),
