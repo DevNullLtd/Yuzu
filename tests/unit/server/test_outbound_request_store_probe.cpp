@@ -655,7 +655,7 @@ TEST_CASE("request store[pg]: the intent of a check counts the check and stores 
     CHECK(f.column(id, "probe_delay_s") == "");
     CHECK(f.attempt(id, "attempt_no") == "2");
     // The row the sender reads after the intent shows the count.
-    const auto read = f.store->get(id);
+    const auto read = f.store->get(id, RequestReadScope::all());
     REQUIRE(read.has_value());
     CHECK(read->probe_checks == 1);
     CHECK(read->claim_is_probe);
@@ -687,7 +687,7 @@ TEST_CASE("request store[pg]: an unclear send settled Open waits for its check w
     CHECK(f.near(rec.id, "probe_next_at", 120) == "true");
     CHECK(f.near(rec.id, "probe_deadline", 120 + kProbeLimit.count()) == "true");
     CHECK(f.attempt(rec.id, "result") == "ambiguous_send");
-    const auto head = f.store->head_of(rec.id);
+    const auto head = f.store->head_of(rec.id, RequestReadScope::all());
     REQUIRE(head.has_value());
     CHECK(head->check_open);
     CHECK_FALSE(head->duplicate_found);
@@ -772,7 +772,7 @@ TEST_CASE("request store[pg]: a check settled End closes the check: delivered, n
 
     // Nothing is left to claim: a closed check is never claimed again.
     CHECK_FALSE(f.try_claim().has_value());
-    const auto head = f.store->head_of(many);
+    const auto head = f.store->head_of(many, RequestReadScope::all());
     REQUIRE(head.has_value());
     CHECK_FALSE(head->check_open);
     CHECK(head->duplicate_found);
@@ -1080,7 +1080,7 @@ TEST_CASE("request store[pg]: an overdue check ends, whatever the request owes",
     REQUIRE(none.has_value());
     CHECK(*none == 0);
     CHECK_FALSE(f.try_claim().has_value());
-    const auto head = f.store->head_of(plain);
+    const auto head = f.store->head_of(plain, RequestReadScope::all());
     REQUIRE(head.has_value());
     CHECK_FALSE(head->check_open);
 }
@@ -1141,7 +1141,7 @@ TEST_CASE("request store[pg]: a check lost near its deadline is reclaimed and en
     CHECK(f.column(id, "outcome_reason") == "probe_timed_out");
     CHECK(f.column(id, "audit_owed") == "true");
     CHECK(f.column(id, "probe_deadline IS NULL AND probe_next_at IS NULL") == "true");
-    const auto head = f.store->head_of(id);
+    const auto head = f.store->head_of(id, RequestReadScope::all());
     REQUIRE(head.has_value());
     CHECK_FALSE(head->check_open);
 }
@@ -1327,25 +1327,25 @@ TEST_CASE("request store[pg]: the request and its head show the check",
           "[pg][outbound_request][outbound_probe]") {
     Fixture f;
     const auto id = f.unclear("k1");
-    const auto waiting = f.store->get(id);
+    const auto waiting = f.store->get(id, RequestReadScope::all());
     REQUIRE(waiting.has_value());
     CHECK(waiting->state == S::NeedsResolution);
     REQUIRE(waiting->probe_deadline_ms.has_value());
     CHECK(waiting->probe_checks == 0);
     CHECK_FALSE(waiting->duplicate_found);
     CHECK_FALSE(waiting->claim_is_probe);
-    const auto head = f.store->head_of(id);
+    const auto head = f.store->head_of(id, RequestReadScope::all());
     REQUIRE(head.has_value());
     CHECK(head->check_open);
     CHECK_FALSE(head->duplicate_found);
 
     const auto rec = f.claim_check_with_intent(id);
-    const auto sending = f.store->get(id);
+    const auto sending = f.store->get(id, RequestReadScope::all());
     REQUIRE(sending.has_value());
     CHECK(sending->claim_is_probe);
     CHECK(sending->probe_checks == 1);
     CHECK(sending->probe_deadline_ms == waiting->probe_deadline_ms);
-    const auto sending_head = f.store->head_of(id);
+    const auto sending_head = f.store->head_of(id, RequestReadScope::all());
     REQUIRE(sending_head.has_value());
     CHECK(sending_head->check_open);
 
@@ -1355,12 +1355,12 @@ TEST_CASE("request store[pg]: the request and its head show the check",
                                    std::chrono::seconds{0}, true),
                          fence())
                 .value());
-    const auto ended = f.store->get(id);
+    const auto ended = f.store->get(id, RequestReadScope::all());
     REQUIRE(ended.has_value());
     CHECK_FALSE(ended->probe_deadline_ms.has_value());
     CHECK(ended->duplicate_found);
     CHECK(ended->probe_checks == 1);
-    const auto ended_head = f.store->head_of(id);
+    const auto ended_head = f.store->head_of(id, RequestReadScope::all());
     REQUIRE(ended_head.has_value());
     CHECK_FALSE(ended_head->check_open);
     CHECK(ended_head->duplicate_found);
@@ -1743,7 +1743,7 @@ TEST_CASE("request store[pg]: after a late finding of more than one row, send ag
     CHECK(f.column(lost.id, "probe_deadline IS NULL") == "true");
     CHECK(f.column(lost.id, "duplicate_found") == "true");
 
-    const auto head = f.store->head_of(lost.id);
+    const auto head = f.store->head_of(lost.id, RequestReadScope::all());
     REQUIRE(head.has_value());
     CHECK(head->duplicate_found);
     CHECK_FALSE(head->check_open);
@@ -1769,7 +1769,7 @@ TEST_CASE("request store[pg]: after a late finding of more than one row, send ag
     const auto refused = service.resolve(actor, command);
     REQUIRE_FALSE(refused.has_value());
     CHECK(refused.error().error == ResolutionError::DuplicateFound);
-    const auto previewed = service.preview(actor, lost.id);
+    const auto previewed = service.preview(actor, lost.id, RequestReadScope::own("alice"));
     REQUIRE_FALSE(previewed.has_value());
     CHECK(previewed.error().error == ResolutionError::DuplicateFound);
     CHECK(f.column(lost.id, "state") == "needs_resolution");
@@ -1889,7 +1889,7 @@ TEST_CASE("request store[pg]: a replay is refused once a late finding of more th
     CHECK(snapshot() == before);
     CHECK(f.column(flagged.lost.id, "state") == "dead");
     CHECK(f.column(flagged.lost.id, "generation") == "2");
-    const auto head = f.store->head_of(flagged.lost.id);
+    const auto head = f.store->head_of(flagged.lost.id, RequestReadScope::all());
     REQUIRE(head.has_value());
     CHECK(head->duplicate_found);
 

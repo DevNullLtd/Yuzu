@@ -19,8 +19,9 @@ role may be granted it, and there is no further administrator check.
 | `Write` | create, replace, pause, resume, and stage, promote, discard or test a next credential |
 | `Delete` | delete |
 
-The health read and the panel also need `OutboundRequest:Read`, because the queue counts cover every
-submitter's requests; it too is held by `Administrator` by default.
+The health read and the panel also need `OutboundRequestAll:Read`, because the queue counts cover every
+submitter's requests; it too is held by `Administrator` by default. A role meant to see connection
+health or the panel needs both reads.
 
 A `Write` holder cannot read a stored credential (the current or the staged one), and cannot move one to
 another destination without supplying it again. A stage is refused unless the current credential opens and
@@ -434,7 +435,7 @@ not configured.
 `auth_scheme` (the scheme's name only), `paused`, `quota_group`, the queue depth (`pending`, `sending`,
 `retry_wait`, `needs_resolution` and their `total`; `needs_resolution` counts every request in that state, the ones whose check is open included), its circuit (`state`, `failures`,
 `retry_in_seconds`) and one `health` word, with the list's `total` and `circuit_known`. It needs
-`OutboundConnection:Read` and `OutboundRequest:Read`, writes no audit row and is a snapshot of the
+`OutboundConnection:Read` and `OutboundRequestAll:Read`, writes no audit row and is a snapshot of the
 moment it is read. The panel, this route and the MCP tool read the same figures. The number of requests
 whose check is open on each connection is shown on the panel only: this route, the MCP tool and the request
 list do not carry it. The gauge `yuzu_server_outbound_probes_open` counts them across all connections, and a
@@ -457,7 +458,7 @@ path prefix; no credential, key reference or header value is returned. How the f
 ## Panel
 
 The Integrations page has an **Outbound connections** section. It needs an administrator session and
-both `OutboundConnection:Read` and `OutboundRequest:Read`; without them the fragment is refused with
+both `OutboundConnection:Read` and `OutboundRequestAll:Read`; without them the fragment is refused with
 `403`, the section keeps showing "Loading..." and the page shows the server's error message once as a
 notice. It loads when the page opens and on **Refresh**, and it refreshes after an action that
 succeeded or whose outcome is left open (see below). It never refreshes on a timer: **it is a snapshot
@@ -482,7 +483,7 @@ change of leader the new leader starts with every circuit closed (see
 [the circuit breaker](../outbound-circuit-breaker.md#leadership-and-restarts)).
 
 **Held requests.** The requests waiting in `needs_resolution`, oldest first, at most 100 (a note says
-when more exist; list them with `GET /api/v1/outbound/requests?state=needs_resolution`). Each row
+when more exist; list them with `GET /api/v1/outbound/requests?state=needs_resolution`, which shows every submitter's requests only with `OutboundRequestAll:Read`). Each row
 shows its connection, pack and definition, request id, attempt number, the fixed reason, how long it
 has waited and a **Resolve** button. A request whose automatic check (class C) is open says
 "checking" beside its reason and the sentence for a check's reason (for example "the check did not
@@ -534,7 +535,7 @@ The first two return `id`, `slug`, `paused`, `auth_scheme` (which may be `oauth2
 name, `has_credential`, token endpoint or credential. `list_outbound_connection_health` takes no
 arguments and answers the same body as the health route: per connection the queue depth, the
 circuit and one health word (see [Health](#health)); it needs `OutboundConnection:Read` and
-`OutboundRequest:Read`, and the circuit is the leader's and reads `unavailable` on another replica.
+`OutboundRequestAll:Read`, and the circuit is the leader's and reads `unavailable` on another replica.
 MCP has no tool that creates, changes, pauses or deletes
 a connection, or stages, promotes, discards or tests a credential (recorded in the ADR-1005 exception ledger). The MCP
 projection does not show the staged credential.

@@ -16,7 +16,7 @@
 /// step_up_policy.hpp); then the store (503 when it is not open). A read is `auth_fn` then
 /// `perm_fn` for `OutboundConnection:Read`. An unwired `auth_fn` or `perm_fn` answers 503.
 /// The health read is `auth_fn`, then `perm_fn` for `OutboundConnection:Read` and for
-/// `OutboundRequest:Read` (its counts cover every submitter's requests), then `health_fn`; an
+/// `OutboundRequestAll:Read` (its counts cover every submitter's requests), then `health_fn`; an
 /// empty or failing `health_fn` answers 503.
 ///
 /// AUDIT: reads write no row. A mutation writes `outbound.connection.<create|update|delete|

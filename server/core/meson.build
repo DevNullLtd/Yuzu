@@ -1167,6 +1167,7 @@ yuzu_server_routes_lib = static_library(
     'src/revocation_source_routes.cpp',  # R1: /api/v1/crypto/revocation-sources REST twins
     'src/outbound_connection_routes.cpp', # outbound REST engine (PR 1.4): /api/v1/outbound/connections
     'src/outbound_request_routes.cpp', # outbound REST engine (PR 1.8): /api/v1/outbound/requests
+    'src/outbound_request_visibility.cpp', # outbound request reads: the one read-scope resolver
     'src/outbound_resolution_routes.cpp', # outbound REST engine (PR 1.9): /api/v1/outbound/requests/{id}/cancel and /resolve
     'src/preflight_routes.cpp',
     'src/preflight_ui.cpp',

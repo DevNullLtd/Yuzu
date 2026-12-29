@@ -672,7 +672,8 @@ runbook](../outbound-runbook.md#a-request-waits-for-its-check). What this build 
   `YuzuOutboundSenderStalled` also counts a check that is due. See [metrics](metrics.md).
 - **API:** `send_again` and its preview are refused `409` `check_open` while a check is open and `409`
   `duplicate_found` after a check found more than one row, on REST and MCP; a `replay` of a `dead` request and
-  its preview are refused `409` `duplicate_found` for the same finding. The single get carries a
+  its preview are refused `409` `duplicate_found` for the same finding. A preview of a request that the caller's
+  read scope does not admit is told it is not found, as for an unknown id, whatever its check. The single get carries a
   `check` object while a check is open or after it found more than one row. A request's `outcome_reason` can
   be `probe_found`, `probe_found_reference_unknown`, `probe_found_none`, `probe_found_many`, `probe_retry`,
   `probe_timed_out`, `probe_lost`, `probe_credential_problem` or `probe_` and the name of a refusal. No route
@@ -684,11 +685,65 @@ runbook](../outbound-runbook.md#a-request-waits-for-its-check). What this build 
 
 The Integrations page gains an **Outbound connections** section, and `GET /api/v1/outbound/connections/health`
 and the MCP tool `list_outbound_connection_health` answer the same figures. The route, the tool and
-the section need both `OutboundConnection:Read` and `OutboundRequest:Read`; a custom role that holds
-one of them does not gain the new surface. There is no schema change, flag or configuration. See
+the section need both `OutboundConnection:Read` and `OutboundRequestAll:Read`; a custom role needs
+both. There is no schema change, flag or configuration. See
 [outbound connections](outbound-connections.md#panel).
 
 - **One new OpenAPI operation.** The document gains `getOutboundConnectionsHealth`, typed. No existing `operationId` changed, so a generated client only gains one method.
+
+## Behaviour change: outbound request reads cover the caller's own requests, and `OutboundRequestAll:Read` covers every submitter's
+
+`OutboundRequestAll` is a securable type (42 in all). Only its `Read` operation is used, and the
+Administrator role holds it, so the default is administrator-only. See
+[outbound requests](outbound-requests.md#who-can-read) and [RBAC](rbac.md).
+
+- **`OutboundRequest:Read`** reads the outbound requests the caller submitted: `GET /api/v1/outbound/requests`,
+  `GET /api/v1/outbound/requests/{id}` and the MCP tools `list_outbound_requests` and
+  `get_outbound_request`. Ownership is the account name stored when the request was submitted. A request
+  id that belongs to another submitter answers exactly as an unknown id does (`404`; not found on MCP).
+- **`OutboundRequest:Read` with `OutboundRequestAll:Read`** reads every submitter's requests on the same
+  routes and tools.
+- **`OutboundRequestAll:Read` with `OutboundConnection:Read`** is what the connection health read
+  (`GET /api/v1/outbound/connections/health`, the MCP tool `list_outbound_connection_health`) and the
+  Integrations page's **Outbound connections** section need, because their counts and held requests
+  cover every submitter's requests.
+- **A role that acts on other submitters' requests** holds `OutboundRequest:Write`, the only permission
+  that cancel, resolve and replay check. To resolve or replay it also needs
+  `OutboundRequest:Read` and `OutboundRequestAll:Read`: both calls take the attempt number that the get
+  shows, and the get shows another submitter's request only with `OutboundRequestAll:Read`.
+- **A preview** needs `OutboundRequest:Write` and shows the requests the caller submitted; with
+  `OutboundRequestAll:Read` it shows every submitter's. Another submitter's id answers as an unknown id.
+- From the answers of cancel, resolve and replay, a holder of `OutboundRequest:Write` can learn whether another submitter's request exists, the state it is in, its attempt number, its generation and why an action was refused. They show no variable, URL, header or body.
+- With RBAC enforcement off, only administrators read these, and they read all.
+- A list or get writes no `outbound.request.*` audit row, and the check that decides whose requests a
+  list, a get or a preview shows writes no audit row for any caller. A caller refused
+  `OutboundRequest:Read` gets the standard `auth.permission_required` denied row.
+- A federated account or an engine principal cannot submit, so with the own read alone it lists
+  nothing. To read other submitters' requests it needs `OutboundRequestAll:Read`.
+
+**Giving a role the wider read.** Only the Administrator role holds `OutboundRequestAll:Read` as shipped.
+No REST route, MCP tool or dashboard page edits the permissions of a custom role. Adding
+`OutboundRequestAll:Read` to one is a direct database write, followed by a restart of every server, and
+the write leaves no audit row. An added grant row shows at once for a list, a get or a preview; the health read, the
+panel and engine principals need the restart. The statement, its prerequisite and the check are under
+"Custom Roles" in [RBAC](rbac.md#custom-roles-planned).
+
+**The Administrator grant.** The first start of this build adds it. If that start could not write it,
+restart that server, then restart every other server: the seed adds the row and does not bump the
+permission generation, so a server that has already answered "no grant" keeps that answer for the health
+read, the panel and engine principals until it restarts. A grant recorded as revoked (in `revoked_seed_defaults`) is not added again; write the same
+`role_permissions` row for `Administrator` with the statement under "Custom Roles".
+
+**Limits.**
+- The scope check of a list, a get or a preview, the other three reads that answer a retryable `503` (the Forensics
+  tier, the approval reads and the software collection settings of one group) and the sender's check of
+  the submitter read the grant and the stored RBAC setting in one database query and do not use the
+  permission cache (an engine principal's check does use it). That is one query per check while RBAC is on; during a short database fault a busy pool
+  answers `503` (or holds the request) after 250 ms per attempt, and the failure counts toward the shared breaker.
+- Ownership is the account name, so an account that is deleted and created again under the
+  same name reads the earlier account's requests.
+- The RBAC seed runs at every server start. It adds the securable and the Administrator grant when
+  they are missing (a grant recorded as revoked stays revoked) and leaves existing rows alone.
 
 ## ⚠️ Breaking: the files on the local disks are one plugin, `files`, and what it stores is read with `Response:Read` alone
 
@@ -844,7 +899,7 @@ This describes the build in a fresh deployment (see "Deployment contract (hard c
 - Every approval ticket is now returned at one of two read tiers. A **full** row goes to a caller whose credential passes `Approval:Approve`, and to the submitter of the ticket. Every other reader who passes `Approval:Read` gets a **reduced** row: `review_comment`, `scope_expression`, `request` and `excluded_roots` are absent and `redacted` is `true`; a bound ticket carries `request_digest` and `target_count` instead. Id, definition, status, submitter, reviewer and timestamps are unchanged, and the tier never removes a row from a list. This applies to `GET /api/approvals`, `GET /api/v1/approvals`, `GET /api/v1/approvals/{id}`, MCP `list_pending_approvals`, the Approvals page and the Instructions tab.
 - The tier follows the credential in use, not the account behind it: a readonly or operator-tier MCP token is reduced on other people's tickets even when its owner is an approver.
 - The Approvals page and the tab show `(redacted - confined view)` where a reduced row's scope would be, and offer no Approve or Reject on a reduced row.
-- If the permission store cannot be read, or the permission check cannot confirm the caller's session (it expired, or the session store is degraded, between authentication and the check), these routes answer `503` `approval read tier unavailable` (MCP: an internal error, `retry_after_ms` 5000) and return no rows, instead of picking a tier or admitting an owner view. The REST routes and the MCP tools each write an `approval.read` (MCP: `mcp.<tool>`) audit row with result `failure` for that refusal. The navigation badge polls `GET /api/approvals/pending/count` every 30 seconds in each open, visible browser tab, so during a long permission-store outage each tab adds about 120 such rows per hour.
+- If the permission store cannot be read, the permission check cannot confirm the caller's session (it expired, or the session store is degraded, between authentication and the check), this server cannot confirm whether RBAC enforcement is on (the stored setting, read with the grant, is not on), or, with RBAC off, the role of the token's owner cannot be read, these routes answer `503` `approval read tier unavailable` (MCP: an internal error, `retry_after_ms` 5000) and return no rows, instead of picking a tier or admitting an owner view. The REST routes and the MCP tools each write an `approval.read` (MCP: `mcp.<tool>`) audit row with result `failure` for that refusal. The navigation badge polls `GET /api/approvals/pending/count` every 30 seconds in each open, visible browser tab, so during a long permission-store outage each tab adds about 120 such rows per hour.
 - A caller who does not hold `Approval:Read` is no longer refused `403` on the list and count routes. They are served as the owner of their own tickets: `GET /api/v1/approvals/{id}` answers `200` for their own id, the legacy and v1 lists and MCP `list_pending_approvals` list only their own tickets, and the three pending-count routes answer their own pending count. A caller who has submitted nothing receives `200` with an empty list or a count of `0`. Every owner-admitted answer carries a top-level `"admission": "owner"` field (`structuredContent` only for `list_pending_approvals`, whose text stays the bare array; both channels for `get_pending_approval_count`), and an `Approval:Read` holder's answer never does, so a caller can tell their own tickets from the queue. Another caller's ticket id, and an id that does not exist, answer `403`. The Approvals page and the tab do not do this. An ordinary user API or MCP token is admitted this way; service-scoped tokens and engine principals are refused as before.
 - Audit: `approval.read` now records `full=` and `reduced=` counts on the lists, `tier=full` or `tier=reduced` on the single read, and ` admission=owner` for an owner-admitted read. The tier check writes no `auth.permission_required` row for any credential, so a token that reads reduced rows no longer leaves a denial row for it, and a caller without `Approval:Read` who is served as the owner is recorded as a successful read with `admission=owner`, not as a denial. The legacy `GET /api/approvals/pending/count` writes no row on a successful read.
 

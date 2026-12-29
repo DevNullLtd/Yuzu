@@ -382,7 +382,8 @@ void OutboundConnectionRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
     });
 
     // Per-connection queue depth, circuit state and health. Reads no connection store row itself:
-    // the closure builds the report. Two read permissions, the connection one first.
+    // the closure builds the report. Two read permissions, the connection one first; the second is
+    // the all-submitters read, because the counts cover every submitter's requests.
     sink.Get("/api/v1/outbound/connections/health",
              [this, unwired](const httplib::Request& req, httplib::Response& res) {
                  (void)prepare(res);
@@ -395,7 +396,7 @@ void OutboundConnectionRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                  if (!deps_.perm_fn(req, res, "OutboundConnection", "Read")) {
                      return;
                  }
-                 if (!deps_.perm_fn(req, res, "OutboundRequest", "Read")) {
+                 if (!deps_.perm_fn(req, res, "OutboundRequestAll", "Read")) {
                      return;
                  }
                  if (!deps_.health_fn) {

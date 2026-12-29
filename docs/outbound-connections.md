@@ -514,8 +514,9 @@ only a KEK re-wrap processes these values.
 ## Health and the panel
 
 The per-connection health read (`GET /api/v1/outbound/connections/health`, the MCP tool
-`list_outbound_connection_health` and the Integrations page's Outbound connections panel) is built by
-one function from three sources, so the three surfaces cannot disagree: the connection list, the
+`list_outbound_connection_health` and the Integrations page's Outbound connections panel) counts every
+submitter's requests, so each needs `OutboundConnection:Read` and `OutboundRequestAll:Read`. It is
+built by one function from three sources, so the three surfaces cannot disagree: the connection list, the
 queue counts and the circuit breaker's snapshot.
 
 - **Queue counts.** One grouped read of the queued states (`pending`, `sending`, `retry_wait`,

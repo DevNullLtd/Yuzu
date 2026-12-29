@@ -127,14 +127,15 @@ struct Built {
 
 /// The preview of request `id` as it is now. `required` is the one state the request must be in
 /// (nullopt: `dead` or `needs_resolution`); `expected_attempt`, when set, must be its attempt
-/// number; `payload_dropped` is what the store said about the payload. Failures, in order: NotFound
-/// or Unavailable, WrongState, AttemptMismatch, then PayloadExpired or NotReplayable when the
+/// number; `payload_dropped` is what the store said about the payload; `scope` is whose requests
+/// the read admits. Failures, in order: NotFound (also a request `scope` does not admit) or
+/// Unavailable, WrongState, AttemptMismatch, then PayloadExpired or NotReplayable when the
 /// preview refuses, and Unavailable when the token cannot be made (an empty token never matches).
 std::expected<Built, ResolutionFailure> build(const ResolutionBackend& backend, std::string_view id,
                                               std::optional<RequestState> required,
                                               std::optional<std::int32_t> expected_attempt,
-                                              bool payload_dropped) {
-    const auto record = backend.record_with_variables_of(id);
+                                              bool payload_dropped, const RequestReadScope& scope) {
+    const auto record = backend.record_with_variables_of(id, scope);
     if (!record)
         return std::unexpected(read_fault(record.error()));
     const bool state_ok = required ? record->state == *required
@@ -217,11 +218,16 @@ bool valid_external_ref(std::string_view ref) noexcept {
 bool StoreResolutionBackend::open() const {
     return requests_.is_open();
 }
-ResolutionBackend::Result<RequestHead> StoreResolutionBackend::head_of(std::string_view id) const {
-    return requests_.head_of(id);
+// Cancel, resolve and replay are gated by OutboundRequest:Write alone, so their reads (head_of,
+// record_of, attempts_for) pass every submitter's scope, by name; so does the read of
+// record_with_variables_of that a replay, and a send_again with a preview token, make. The
+// preview's reads (head_of, record_with_variables_of) pass its caller's scope.
+ResolutionBackend::Result<RequestHead>
+StoreResolutionBackend::head_of(std::string_view id, const RequestReadScope& scope) const {
+    return requests_.head_of(id, scope);
 }
 ResolutionBackend::Result<RequestRecord> StoreResolutionBackend::record_of(std::string_view id) const {
-    return requests_.get(id, false);
+    return requests_.get(id, RequestReadScope::all(), false);
 }
 ResolutionBackend::Result<bool>
 StoreResolutionBackend::mark_audit_written(std::string_view id, std::int32_t attempt_no,
@@ -248,8 +254,9 @@ StoreResolutionBackend::resolve_abandon(std::string_view id, std::int32_t attemp
 }
 
 ResolutionBackend::Result<RequestRecord>
-StoreResolutionBackend::record_with_variables_of(std::string_view id) const {
-    return requests_.get(id, true);
+StoreResolutionBackend::record_with_variables_of(std::string_view id,
+                                                 const RequestReadScope& scope) const {
+    return requests_.get(id, scope, true);
 }
 ResolutionBackend::Result<TransitionOutcome>
 StoreResolutionBackend::replay_dead(std::string_view id, std::int32_t attempt_no,
@@ -261,7 +268,8 @@ ResolutionBackend::Result<bool> StoreResolutionBackend::payload_dropped(std::str
 }
 ResolutionBackend::Result<std::vector<AttemptEvidence>>
 StoreResolutionBackend::attempts_for(std::string_view id) const {
-    return requests_.attempts_for(id);
+    // The replay's own check, behind the Write gate: every submitter's attempts, by name.
+    return requests_.attempts_for(id, RequestReadScope::all());
 }
 ResolutionBackend::ConnectionResult StoreResolutionBackend::connection_of(std::int64_t id) const {
     if (connections_ == nullptr)
@@ -409,7 +417,8 @@ ResolutionService::replay(const Actor& actor, const ReplayCommand& command) {
 }
 
 ResolutionService::Result<ReplayPreview> ResolutionService::preview(const Actor& actor,
-                                                                    std::string_view id) {
+                                                                    std::string_view id,
+                                                                    const RequestReadScope& scope) {
     const auto refuse = [&](ResolutionFailure failure) -> Result<ReplayPreview> {
         count("preview", failure.error == ResolutionError::Unavailable ? "failed" : "refused");
         return std::unexpected(failure);
@@ -418,9 +427,11 @@ ResolutionService::Result<ReplayPreview> ResolutionService::preview(const Actor&
         return refuse({ResolutionError::BadRequest, std::nullopt, std::nullopt});
     if (!backend_.open())
         return refuse({ResolutionError::Unavailable, std::nullopt, std::nullopt});
-    // A request whose check is open, or found more than one row, is not previewed: it cannot be
-    // sent again or replayed, so no token is made for it.
-    const auto head = backend_.head_of(id);
+    // The head is read with the caller's scope: a request it does not admit is NotFound here, as
+    // an unknown id is, before any state of that request is told. A request whose check is open,
+    // or found more than one row, is not previewed: it cannot be sent again or replayed, so no
+    // token is made for it.
+    const auto head = backend_.head_of(id, scope);
     if (!head)
         return refuse(read_fault(head.error()));
     if (const auto open_check = open_check_refusal(*head))
@@ -428,10 +439,12 @@ ResolutionService::Result<ReplayPreview> ResolutionService::preview(const Actor&
     if (const auto duplicate = dead_duplicate_refusal(*head))
         return refuse({*duplicate, head->state, std::nullopt});
     // The store's word on the payload, so a dropped payload is told from a record that has none.
+    // It reads one column and takes no scope, so it is reached only for a request the scoped head
+    // above admitted.
     const auto dropped = backend_.payload_dropped(id);
     if (!dropped)
         return refuse(read_fault(dropped.error()));
-    auto built = build(backend_, id, std::nullopt, std::nullopt, *dropped);
+    auto built = build(backend_, id, std::nullopt, std::nullopt, *dropped, scope);
     if (!built)
         return refuse(built.error());
     count("preview", "applied");
@@ -461,7 +474,9 @@ std::optional<ResolutionFailure> ResolutionService::precheck(const Plan& plan,
         if (effect_unknown(*attempts, head.attempt_no))
             return ResolutionFailure{ResolutionError::EffectUnknown, head.state, std::nullopt};
     }
-    const auto built = build(backend_, plan.id, required, plan.expected_attempt_no, *dropped);
+    // A replay and a `send_again` are gated by OutboundRequest:Write alone: every submitter's.
+    const auto built = build(backend_, plan.id, required, plan.expected_attempt_no, *dropped,
+                             RequestReadScope::all());
     if (!built)
         return built.error();
     if (!tokens_equal(built->token, plan.token))
@@ -522,7 +537,7 @@ ResolutionService::Result<ResolutionResult> ResolutionService::run(const Actor& 
         return fail(ResolutionError::Unavailable, std::nullopt, "failed");
     };
 
-    const auto head = backend_.head_of(plan.id);
+    const auto head = backend_.head_of(plan.id, RequestReadScope::all());
     if (!head)
         return read_failure(head.error());
     if (is_repeat(*head))
@@ -791,7 +806,7 @@ ResolutionService::Result<ResolutionResult> ResolutionService::run(const Actor& 
 
         // A guard failed: read the request again to say which. It can have moved since the first
         // read (another operator, the sender), so the first read is not reused.
-        const auto now = backend_.head_of(plan.id);
+        const auto now = backend_.head_of(plan.id, RequestReadScope::all());
         if (!now) {
             (void)write("failure", " reason=" + std::string{request_error_name(now.error())});
             return read_failure(now.error());
