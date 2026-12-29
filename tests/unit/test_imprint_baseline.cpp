@@ -4915,6 +4915,34 @@ TEST_CASE("imprint baseline: lost change records are one coverage row and one pa
     CHECK(r.volume_state(r.unit.volume_key) == "current");
 }
 
+TEST_CASE("imprint baseline: a refused write of lost records leaves the position and the volume as they were",
+          "[imprint][baseline][notify]") {
+    Rig r;
+    r.listing_ids["/r"] = 77;
+    r.add_file("/r/a", 11);
+    Journal journal{r};
+    walked_from(r);
+    const std::string position = position_of(r, r.unit.volume_key);
+    const std::string state = r.volume_state(r.unit.volume_key);
+    sqlite3* raw = nullptr;
+    REQUIRE(sqlite3_open_v2(r.db_path().string().c_str(), &raw, SQLITE_OPEN_READWRITE, nullptr) == SQLITE_OK);
+    const auto exec = [&](const char* sql) { REQUIRE(sqlite3_exec(raw, sql, nullptr, nullptr, nullptr) == SQLITE_OK); };
+    exec("CREATE TRIGGER yuzu_test_refused BEFORE INSERT ON coverage WHEN NEW.reason = 'notify_gap' BEGIN "
+         "SELECT RAISE(ABORT, 'refused'); END");
+    journal.queue(NotifyBatch::Kind::gap, "entry_deleted");
+    CHECK(r.step() == TickOutcome::store_error);
+    CHECK(position_of(r, r.unit.volume_key) == position);
+    CHECK(r.volume_state(r.unit.volume_key) == state);
+    CHECK(r.coverage_of_volume().empty());
+
+    exec("DROP TRIGGER yuzu_test_refused");
+    journal.queue(NotifyBatch::Kind::gap, "entry_deleted"); // the journal answers the same from the same position
+    CHECK(r.step() == TickOutcome::more);
+    CHECK(journal.asked.back() == position);
+    CHECK(has(r.coverage_of_volume(), "gap notify_gap /r"));
+    sqlite3_close(raw);
+}
+
 TEST_CASE("imprint baseline: records lost during a walk do not begin it again, and the pass for them starts when it "
           "ends",
           "[imprint][baseline][notify]") {
