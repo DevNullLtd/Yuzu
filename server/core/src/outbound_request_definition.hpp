@@ -33,9 +33,17 @@
 ///     pointer into the body to justify it: not the empty root pointer, unless the rule also
 ///     compares a literal.
 ///   - the wire key (the key a receiver-dedup mutation sends so the vendor can recognise a
-///     repeat) appears only in a receiver-dedup mutation whose key is carried in the body: as a
-///     whole path segment (at most one) and once in the body at the declared pointer. A
-///     header-carrier mutation may not put it in the path (refused until a pack needs it).
+///     repeat, and a probe-and-reconcile one so a check can find the record) appears only in a
+///     mutation of one of those two classes whose key is carried in the body: as a whole path
+///     segment (at most one) and once in the body at the declared pointer. A header-carrier
+///     mutation may not put it in the path (refused until a pack needs it).
+///   - a probe-and-reconcile mutation (class ProbeReconcile) carries its wire key once in the body
+///     at the declared pointer, and may also carry it as one path segment, as a body-carried dedup
+///     key may. Its `probe` names a read of the same set that declares `matches`, checked by
+///     validate_definitions. That read has method GET, no variables, no body and exactly one key
+///     filter, which is the whole value of one query parameter; a key filter anywhere else is
+///     refused. The filter field is a plain column name (is_key_filter_field). `matches` says where
+///     the answer's array, each element's key and the vendor's record reference sit.
 ///   - the request id placeholder {"$request_id":true} is a body leaf only: never a path segment, a
 ///     query value or a header part, and it is allowed in a definition of any guarantee class. It
 ///     stands for a value the server supplies for the vendor to store, and it is not a variable,
@@ -115,7 +123,7 @@ enum class DefinitionFaultCode : std::uint8_t {
                            ///< second path segment is a wire key
     DuplicateId,           ///< two definitions in a set share an id
     BoundOutOfRange,       ///< a numeric bound is outside what the registry allows
-    WireKeyWithoutClass,   ///< a wire key where no receiver-dedup mutation carries it
+    WireKeyWithoutClass,   ///< a wire key where no keyed mutation carries it
     RepeatSafeOnRead,      ///< repeat_safe on a read
     LiteralWithoutPointer, ///< a rule compares a literal but names no pointer
     RejectedOn2xxNeedsPointer, ///< "rejected" on a success status with no pointer, or the root one
@@ -128,6 +136,9 @@ enum class DefinitionFaultCode : std::uint8_t {
                                ///< kMaxHeaderValueParts parts in a header value, or
                                ///< kMaxDefinitionsPerPack definitions in one call
     UnusedVariable,            ///< a declared variable no path, query, header or body uses
+    ProbeMatchFault,           ///< `matches` off a GET read with no variables, or a bad pointer
+    KeyFilterFault,            ///< a key filter not in its one place, not once, or a bad field
+    ProbeReferenceFault,       ///< a class ProbeReconcile `probe` that is no id or no probe read
     Unimplemented,             ///< an enumerator with no validation case (the sweep catches this)
     kCount,
 };
@@ -212,6 +223,12 @@ enum class DefinitionFaultCode : std::uint8_t {
         return "too_many_entries";
     case C::UnusedVariable:
         return "unused_variable";
+    case C::ProbeMatchFault:
+        return "probe_match_fault";
+    case C::KeyFilterFault:
+        return "key_filter_fault";
+    case C::ProbeReferenceFault:
+        return "probe_reference_fault";
     case C::Unimplemented:
         return "unimplemented";
     case C::kCount:
@@ -249,7 +266,12 @@ struct VariableRef {
 };
 /// The wire key of the request (see the file comment for where it may appear).
 struct WireKeyRef {};
-using TemplatePart = std::variant<Constant, VariableRef, WireKeyRef>;
+/// The filter of a probe read: the whole value of one query parameter, rendered as `field=<wire
+/// key>` and then encoded as a query value. `field` is the vendor's column name for the key.
+struct KeyFilter {
+    std::string field;
+};
+using TemplatePart = std::variant<Constant, VariableRef, WireKeyRef, KeyFilter>;
 
 /// One variable a definition declares. The model has no optional variables. `max_len` bounds a
 /// String's bytes; `min` and `max` bound an Integer; a Boolean has no bound. Each ignores the
@@ -310,7 +332,17 @@ struct ReceiverDedupDecl {
 };
 /// Class None: nothing protects a repeat; an uncertain send waits for an operator.
 struct NoGuaranteeDecl {};
-using GuaranteeDecl = std::variant<ReceiverDedupDecl, NoGuaranteeDecl>;
+/// Class ProbeReconcile: the vendor keeps no dedup key, so after an uncertain send a read named by
+/// `probe` finds the record by the wire key, which the mutation carries in its body at
+/// `body_pointer`. `settle_delay` is the wait before that check; `on_absent` is what to do when the
+/// check finds nothing.
+struct ProbeReconcileDecl {
+    PackPointer body_pointer;
+    std::string probe; ///< the id of a read with `matches` in the same set
+    std::chrono::seconds settle_delay{kMinProbeSettleDelay};
+    OnAbsent on_absent = OnAbsent::Hold;
+};
+using GuaranteeDecl = std::variant<ReceiverDedupDecl, NoGuaranteeDecl, ProbeReconcileDecl>;
 
 static_assert(std::variant_size_v<GuaranteeDecl> ==
                   static_cast<std::size_t>(GuaranteeClass::kCount),
@@ -318,9 +350,22 @@ static_assert(std::variant_size_v<GuaranteeDecl> ==
 
 /// The class a declaration belongs to.
 [[nodiscard]] inline GuaranteeClass guarantee_class(const GuaranteeDecl& decl) noexcept {
-    return std::holds_alternative<ReceiverDedupDecl>(decl) ? GuaranteeClass::ReceiverDedup
-                                                           : GuaranteeClass::None;
+    if (std::holds_alternative<ReceiverDedupDecl>(decl))
+        return GuaranteeClass::ReceiverDedup;
+    if (std::holds_alternative<ProbeReconcileDecl>(decl))
+        return GuaranteeClass::ProbeReconcile;
+    return GuaranteeClass::None;
 }
+
+/// How a probe read's answer is matched to the key. The answer holds an array at `result_pointer`
+/// (the root pointer is allowed); every element is an object whose string at `key_pointer` is the
+/// key; `reference_pointer`, when set, reads the vendor's record reference out of the one matching
+/// element. Neither of the last two may be the root pointer.
+struct ProbeMatch {
+    PackPointer result_pointer;
+    PackPointer key_pointer;
+    std::optional<PackPointer> reference_pointer;
+};
 
 // --- the definition ---------------------------------------------------------------------------
 
@@ -344,6 +389,8 @@ struct RequestDefinition {
         not_processed;                      ///< statuses that mean "the vendor did not process it"
     std::vector<ExtractionSpec> extraction; ///< mutations only
     std::optional<GuaranteeDecl> guarantee; ///< mutations only
+    /// A probe read only: a GET with no variables, named by a class ProbeReconcile mutation.
+    std::optional<ProbeMatch> matches;
 };
 
 /// Where and why a definition was refused. `definition_id` is the id when it is a valid
@@ -421,8 +468,16 @@ inline constexpr ContractRow kRowsGuaranteeClass[] = {
      "T-SWEEP guarantee class: every class validates", "T-CLS guarantee class: refusals per class"},
     {static_cast<std::uint8_t>(GuaranteeClass::None),
      "T-SWEEP guarantee class: every class validates", "T-CLS guarantee class: refusals per class"},
+    {static_cast<std::uint8_t>(GuaranteeClass::ProbeReconcile),
+     "T-SWEEP guarantee class: every class validates", "T-CLS guarantee class: refusals per class"},
 };
 static_assert(rows_complete<GuaranteeClass>(kRowsGuaranteeClass));
+
+inline constexpr ContractRow kRowsOnAbsent[] = {
+    {static_cast<std::uint8_t>(OnAbsent::Hold), "T-SWEEP on absent: every value validates",
+     "T-ABS on absent: refusals per value"},
+};
+static_assert(rows_complete<OnAbsent>(kRowsOnAbsent));
 
 inline constexpr ContractRow kRowsVariableType[] = {
     {static_cast<std::uint8_t>(VariableType::String), "T-SWEEP variable type: every type validates",

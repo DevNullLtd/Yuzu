@@ -44,6 +44,7 @@
 #include "../test_helpers.hpp"
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include <libpq-fe.h>
 
 #include <algorithm>
@@ -1063,6 +1064,38 @@ TEST_CASE("AuthManager lifecycle guard: RemovedSessionWipeFailed says the row IS
     CHECK(f.mgr.remove_user_checked("wf_user") == RemoveUserOutcome::NotFound);
     CHECK(f.durable_sessions_of("wf_user") == 0);
     CHECK_FALSE(f.mgr.validate_session(token, SessionTouch::kSlide).has_value());
+}
+
+TEST_CASE("AuthManager lifecycle guard: a removed or demoted account gets no unreadable-store "
+          "grace even when the session wipe fails",
+          "[pg][auth_db][lifecycle_guard]") {
+    ManagerFx f;
+    seed(f.db, "gr_admin", Role::admin);
+    seed(f.db, "gr_other_admin", Role::admin);
+    seed(f.db, "gr_user", Role::user);
+    const bool remove = GENERATE(true, false);
+    CAPTURE(remove);
+    const auto ended = f.mgr.create_local_session_for_test("gr_admin", Role::admin, false);
+    const auto healthy = f.mgr.create_local_session_for_test("gr_user", Role::user, false);
+    REQUIRE_FALSE(ended.empty());
+    REQUIRE_FALSE(healthy.empty());
+
+    f.break_session_wipe(); // the session table is gone for reads and deletes alike
+    if (remove)
+        CHECK(f.mgr.remove_user_checked("gr_admin") == RemoveUserOutcome::RemovedSessionWipeFailed);
+    else
+        CHECK(f.mgr.update_role_checked("gr_admin", Role::user) ==
+              UpdateRoleOutcome::UpdatedSessionWipeFailed);
+    // Force the other session's next read to the store too.
+    exec_raw(f.db.pool(), "UPDATE session_store.session_meta SET value = (value::bigint + 1)::text "
+                          "WHERE key = 'write_generation'");
+    f.mgr.expire_session_generation_poll_for_test();
+
+    bool unreadable = false;
+    CHECK_FALSE(f.mgr.validate_session(ended, auth::SessionTouch::kNone, &unreadable).has_value());
+    CHECK_FALSE(unreadable); // a definite refusal
+    CHECK_FALSE(f.mgr.validate_session(healthy, auth::SessionTouch::kNone, &unreadable).has_value());
+    CHECK(unreadable);
 }
 
 TEST_CASE("AuthManager lifecycle guard: a store failure inside the guard is StoreFailure, and "

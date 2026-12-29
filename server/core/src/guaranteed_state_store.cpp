@@ -286,19 +286,26 @@ DegradeLog note_read_degrade(yuzu::MetricsRegistry* metrics, const char* reason,
 
 // Increment the persisted policy generation via one atomic UPDATE ...
 // RETURNING (no read-modify-write — the SQLite idiom does not port to
-// cross-process Postgres state). Best-effort: logs on failure, matching the
-// original SQLite contract (callers do not consume a result). No
-// sqlite3_changes()-style race (#1033): the RETURNING result is read on the
+// cross-process Postgres state). Logs on failure and answers whether exactly one
+// generation row was incremented, so a caller that must report a failed bump can.
+// No sqlite3_changes()-style race (#1033): the RETURNING result is read on the
 // exclusively-owned lease connection.
-void bump_policy_generation_on(PGconn* conn) {
+bool bump_policy_generation_on(PGconn* conn) {
     pg::PgResult r = pg::exec_params(
         conn,
         "UPDATE guaranteed_state_store.guardian_meta SET value = value + 1 "
         "WHERE key = 'policy_generation' RETURNING value",
         std::vector<std::string>{});
-    if (r.status() != PGRES_TUPLES_OK)
+    if (r.status() != PGRES_TUPLES_OK) {
         spdlog::warn("GuaranteedStateStore: policy_generation bump failed: {}",
                      PQerrorMessage(conn));
+        return false;
+    }
+    if (PQntuples(r.get()) != 1) {
+        spdlog::warn("GuaranteedStateStore: policy_generation bump found no generation row");
+        return false;
+    }
+    return true;
 }
 
 // `dex_read_faulted` is the fault-carrying core: the same open check, bounded lease and
@@ -1363,16 +1370,16 @@ void GuaranteedStateStore::notify_rule_mutation() noexcept {
     }
 }
 
-void GuaranteedStateStore::bump_policy_generation() {
+bool GuaranteedStateStore::bump_policy_generation() {
     if (!open_)
-        return;
+        return false;
     auto lease = pool_.try_acquire_for(kWriteTimeout);
     if (!lease) {
         spdlog::warn("GuaranteedStateStore::bump_policy_generation: no database connection: {}",
                      pool_.last_error());
-        return;
+        return false;
     }
-    bump_policy_generation_on(lease.get());
+    return bump_policy_generation_on(lease.get());
 }
 
 std::expected<PolicyGenerationRaise, PolicyGenerationRaiseError>
