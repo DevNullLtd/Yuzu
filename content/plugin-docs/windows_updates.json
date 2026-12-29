@@ -287,7 +287,7 @@
     {
       "columns": [
         {
-          "description": "Which kind of item the row is: update on Windows and macOS, package on Linux. Values: update, package.",
+          "description": "Which kind of item the row is: update on Windows and macOS, package on Linux; status marks the row a failed or empty read writes, which is not an item. Values: update, package, status.",
           "example": "update",
           "name": "row_kind",
           "platforms": [
@@ -298,7 +298,8 @@
           "type": "string",
           "values": [
             "update",
-            "package"
+            "package",
+            "status"
           ]
         },
         {
@@ -338,7 +339,7 @@
           "values": null
         },
         {
-          "description": "Where the row came from. Windows: wua_history or qfe. Linux: dpkg or rpm. macOS: install_history. A failed or empty read writes no such row: it writes the three-cell row `<kind>|none|<reason>` instead, which no column matcher reads. Values: wua_history, qfe, dpkg, rpm, install_history.",
+          "description": "Where the row came from. Windows: wua_history or qfe. Linux: dpkg or rpm. macOS: install_history. A failed or empty read writes no such row: it writes the three-cell row `status|none|<reason>` instead, which no column matcher reads. Values: wua_history, qfe, dpkg, rpm, install_history.",
           "example": "wua_history",
           "name": "source",
           "platforms": [
@@ -615,7 +616,7 @@
       "definition_id": "workflow.patch_connectivity_audit"
     }
   ],
-  "outputs_note": "Pipe-delimited rows, one `write_output()` call per line. An `installed` data row is one five-cell shape on every\nOS (`<kind>|identifier|description|install_date|source`; the kind is the `row_kind` column, `update`\non Windows and macOS and `package` on Linux; a failed or empty read writes the three-cell row `<kind>|none|<reason>`,\nwhich no result-set column matcher reads; a `|` inside a cell is\nwritten `\\|`). `missing` is **not** a single stable schema: the field count and the meaning of each\nfield vary by OS, and on Linux by which tool ran (`apt` vs its `yum` fallback). `pending_reboot`\nis a stable 3-field `source|pending|detail` shape for every row including the summary. `patch_connectivity`\nmultiplexes three distinct row shapes (DNS, TCP, summary) as `tag|value` pairs after a shared\n`target|<url>|` (or `summary|`) prefix — an unpopulated field is simply absent from that row, never a `-`\nplaceholder.",
+  "outputs_note": "Pipe-delimited rows, one `write_output()` call per line. An `installed` data row is one five-cell shape on every\nOS (`<kind>|identifier|description|install_date|source`; the kind is the `row_kind` column, `update`\non Windows and macOS and `package` on Linux; a failed or empty read writes the three-cell row `status|none|<reason>`,\nwhich no result-set column matcher reads; a `|` inside a cell is\nwritten `\\|`). `missing` is **not** a single stable schema: the field count and the meaning of each\nfield vary by OS, and on Linux by which tool ran (`apt` vs its `yum` fallback). `pending_reboot`\nis a stable 3-field `source|pending|detail` shape for every row including the summary. `patch_connectivity`\nmultiplexes three distinct row shapes (DNS, TCP, summary) as `tag|value` pairs after a shared\n`target|<url>|` (or `summary|`) prefix — an unpopulated field is simply absent from that row, never a `-`\nplaceholder.",
   "platforms": {
     "linux": "supported",
     "macos": "supported",

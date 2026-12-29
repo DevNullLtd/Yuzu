@@ -29,7 +29,7 @@ class InstalledDefinition(unittest.TestCase):
         self.assertEqual([c["name"] for c in columns],
                          ["row_kind", "identifier", "description", "install_date", "source"])
         self.assertIs(columns[0]["discriminator"], True)
-        self.assertEqual(columns[0]["values"], ["update", "package"])
+        self.assertEqual(columns[0]["values"], ["update", "package", "status"])
         row = re.search(r'format_installed_row\(const InstalledRow& r\) \{\s*return std::format\("([^"]*)"',
                         PARSERS.read_text(encoding="utf-8"))
         self.assertIsNotNone(row, "format_installed_row not found")

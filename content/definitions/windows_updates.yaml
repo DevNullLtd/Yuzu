@@ -43,8 +43,8 @@ spec:
         type: string
         discriminator: true
         description: >-
-          Which kind of item the row is: update on Windows and macOS, package on Linux. Values: update, package.
-        values: [update, package]
+          Which kind of item the row is: update on Windows and macOS, package on Linux; status marks the row a failed or empty read writes, which is not an item. Values: update, package, status.
+        values: [update, package, status]
         example: "update"
         platforms: [windows, linux, darwin]
       - name: identifier
@@ -68,7 +68,7 @@ spec:
       - name: source
         type: string
         description: >-
-          Where the row came from. Windows: wua_history or qfe. Linux: dpkg or rpm. macOS: install_history. A failed or empty read writes no such row: it writes the three-cell row `<kind>|none|<reason>` instead, which no column matcher reads. Values: wua_history, qfe, dpkg, rpm, install_history.
+          Where the row came from. Windows: wua_history or qfe. Linux: dpkg or rpm. macOS: install_history. A failed or empty read writes no such row: it writes the three-cell row `status|none|<reason>` instead, which no column matcher reads. Values: wua_history, qfe, dpkg, rpm, install_history.
         example: "wua_history"
         platforms: [windows, linux, darwin]
 

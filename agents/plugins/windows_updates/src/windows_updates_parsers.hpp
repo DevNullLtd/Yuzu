@@ -223,12 +223,12 @@ inline constexpr std::size_t kMaxCellBytes = 4096;
                        installed_cell(r.source));
 }
 
-/// The one row a failed or empty read writes in place of data: `<kind>|none|<reason>`. Three cells,
+/// The one row a failed or empty read writes in place of data: `status|none|<reason>`. Three cells,
 /// not five, so a result-set column matcher, which takes only a row of the declared width, never reads
-/// it as an item of the device.
-[[nodiscard]] inline std::string installed_sentinel(std::string_view kind,
-                                                    std::string_view description) {
-    return std::format("{}|none|{}", installed_cell(kind), installed_cell(description));
+/// it as an item of the device; and a row kind of its own, so a dashboard filter on an item kind does
+/// not count it either.
+[[nodiscard]] inline std::string installed_sentinel(std::string_view description) {
+    return std::format("status|none|{}", installed_cell(description));
 }
 
 // ── installed (Windows: WUA update history + WMI Win32_QuickFixEngineering) ────
@@ -334,8 +334,7 @@ struct InstalledAnswer {
                                      : YUZU_RESULT_STATUS_CONSTRAINED;
         out.completeness = YUZU_RESULT_COMPLETENESS_PARTIAL;
         out.provenance = history_error + "," + qfe_error;
-        out.lines.push_back(installed_sentinel(
-            "update", "update history unavailable: " + out.provenance));
+        out.lines.push_back(installed_sentinel("update history unavailable: " + out.provenance));
         return out;
     }
 
@@ -369,7 +368,7 @@ struct InstalledAnswer {
     }
 
     if (rows.empty())
-        out.lines.push_back(installed_sentinel("update", "no update history reported"));
+        out.lines.push_back(installed_sentinel("no update history reported"));
     for (const auto& r : rows)
         out.lines.push_back(format_installed_row(r));
     return out;
@@ -441,12 +440,12 @@ struct UpdateRow {
         out.status = YUZU_RESULT_STATUS_CONSTRAINED;
         out.completeness = YUZU_RESULT_COMPLETENESS_PARTIAL;
         out.provenance = "windows_updates:" + failure;
-        out.lines.push_back(installed_sentinel("package", "package database unavailable: " + failure));
+        out.lines.push_back(installed_sentinel("package database unavailable: " + failure));
     } else if (!read.database_found) {
         out.status = YUZU_RESULT_STATUS_UNAVAILABLE;
         out.completeness = YUZU_RESULT_COMPLETENESS_PARTIAL;
         out.provenance = "windows_updates:pkgdb:no_database";
-        out.lines.push_back(installed_sentinel("package", "no dpkg or rpm database found"));
+        out.lines.push_back(installed_sentinel("no dpkg or rpm database found"));
     } else {
         out.lines = package_change_rows(read.packages);
         // A database that lists no package says nothing about what the device holds (a host managed
@@ -458,7 +457,7 @@ struct UpdateRow {
             out.provenance = "windows_updates:" + degraded;
         }
         if (out.lines.empty())
-            out.lines.push_back(installed_sentinel("package", "no packages reported"));
+            out.lines.push_back(installed_sentinel("no packages reported"));
     }
     return out;
 }
@@ -628,7 +627,7 @@ inline constexpr std::size_t kMaxInstallHistoryRows = 2000;
     const auto fail = [&out](std::string provenance) {
         out.status = YUZU_RESULT_STATUS_CONSTRAINED;
         out.completeness = YUZU_RESULT_COMPLETENESS_PARTIAL;
-        out.lines.push_back(installed_sentinel("update", "install history unavailable: " + provenance));
+        out.lines.push_back(installed_sentinel("install history unavailable: " + provenance));
         out.provenance = std::move(provenance);
     };
     if (!run_failure.empty()) {
@@ -658,7 +657,7 @@ inline constexpr std::size_t kMaxInstallHistoryRows = 2000;
     }
     out.lines = std::move(parsed->lines);
     if (out.lines.empty())
-        out.lines.push_back(installed_sentinel("update", "no update history reported"));
+        out.lines.push_back(installed_sentinel("no update history reported"));
     return out;
 }
 

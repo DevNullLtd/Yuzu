@@ -371,14 +371,14 @@ TEST_CASE("/fragments/results: a windows_updates installed row shows one cell pe
     r.output = "package|bash|5.2-1|2026-09-01T10:22:31Z|dpkg";
     rs.store(r);
     r.agent_id = "agent-2";
-    r.output = "package|none|no packages reported";
+    r.output = "status|none|no packages reported";
     rs.store(r);
 
     DashboardResultsColumnsTestAccess acc;
     acc.set_stores(&is, &rs);
     const std::string body = acc.render("cmd-installed", "windows_updates", *id);
-    for (const char* cell : {"package", "bash", "5.2-1", "2026-09-01T10:22:31Z", "dpkg", "none",
-                             "no packages reported"}) {
+    for (const char* cell : {"package", "bash", "5.2-1", "2026-09-01T10:22:31Z", "dpkg", "status",
+                             "none", "no packages reported"}) {
         INFO(cell);
         CHECK(contains(body, std::string("<td title=\"") + cell + "\">" + cell + "</td>"));
     }
@@ -393,6 +393,11 @@ TEST_CASE("/fragments/results: a windows_updates installed row shows one cell pe
         acc.render_filtered("cmd-installed", "windows_updates", {FacetFilter{1, "bash"}}, *id);
     CHECK(contains(one, "1 result across 1 agent"));
     CHECK_FALSE(contains(one, "no packages reported"));
+    // A device whose read gave no list is not one of the devices holding a package.
+    const std::string kind =
+        acc.render_filtered("cmd-installed", "windows_updates", {FacetFilter{0, "package"}}, *id);
+    CHECK(contains(kind, "1 result across 1 agent"));
+    CHECK_FALSE(contains(kind, "no packages reported"));
 
     // A declared column name is definition content: it is escaped in the control's name.
     def.name = "Hostile Columns";

@@ -129,7 +129,7 @@ TEST_CASE("windows_updates plugin (Windows): installed reads the update history 
            result.result_provenance == "windows_updates:wua_history:row_cap" ||
            result.result_provenance == "windows_updates:wua_history:short_collection"));
 
-    // `update|identifier|description|install_date|source`, or the sentinel `update|none|<reason>`.
+    // `update|identifier|description|install_date|source`, or the sentinel `status|none|<reason>`.
     const auto cells = [](const std::string& line) {
         std::vector<std::string> out(1);
         for (std::size_t i = 0; i < line.size(); ++i) {
@@ -156,13 +156,14 @@ TEST_CASE("windows_updates plugin (Windows): installed reads the update history 
         const auto c = cells(line);
         INFO(line);
         REQUIRE(c.size() >= 3);
-        CHECK(c[0] == "update");
         ++rows;
         if (c.size() == 3) {
+            CHECK(c[0] == "status");
             CHECK(c[1] == "none");
             continue;
         }
         REQUIRE(c.size() == 5);
+        CHECK(c[0] == "update");
         CHECK(iso_or_dash(c[3]));
         CHECK((c[4] == "wua_history" || c[4] == "qfe"));
         ++sources;
