@@ -2370,7 +2370,7 @@ and levels the agent sends.
   | `last_boot` | unix seconds, floored to a minute | the same | the same | `last_boot` |
   | `os_install_date` | unix seconds, the registry `InstallDate` | the creation time of `/` | the Setup Assistant completion time | `install_date` |
   | `directory_site` | the directory site | `null` (not read) | `null` (not read) | `site` |
-  | `encryption_summary` | `full`, `partial` or `none` | `none` when no encrypted volume is listed, else `null` | `full` or `none` (FileVault) | `encryption` |
+  | `encryption_summary` | `full`, `partial` or `none` | `null` (not derivable) | `full` or `none` (FileVault) | `encryption` |
   | `mdm_enrolled` | `true` or `false` | `null` | `true` or `false` | `mgmt` |
   | `mdm_provider` | the host of the discovery URL | `null` | the management server host | `mgmt` |
   | `vm_flag` | `yes` or `no` | `yes` or `no` | `yes` or `no` | `virt` |
@@ -2379,7 +2379,8 @@ and levels the agent sends.
   `timezone` is the operating system's own name, so a Windows name and an IANA name for one place
   are different strings. `encryption_summary` is `null` with `agent:encryption_unknown` when a
   volume's protection reads unknown or the listing is partial, and on Linux, where the listing
-  names encrypted containers only, with `agent:encryption_summary_not_derivable`. A failed read
+  names encrypted containers only (an empty listing included), with
+  `agent:encryption_summary_not_derivable`. A failed read
   replaces the stored value with `null`; a read that does not complete keeps the stored record.
   `vm_role` is derived by the server when the record is served: `physical`, `vm`, `cloud_pc` (a
   virtual machine whose model contains `Cloud PC` or `Windows 365`) or `unknown` (no `vm_flag`).
