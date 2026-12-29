@@ -50,9 +50,13 @@
 #endif
 
 #if defined(__linux__)
-#include <posix_secure_read.hpp> // read_file_no_follow
+#include <yuzu/agent/scoped_fd.hpp>
+
+#include <open_descriptors_hash.hpp> // posix_fs_trusted
+#include <posix_secure_read.hpp>     // read_file_no_follow
 #include <proc_visibility.hpp>
 
+#include <fcntl.h>
 #include <sys/stat.h>
 #include <sys/vfs.h>
 #include <unistd.h>
@@ -82,8 +86,9 @@ sh::OpenDescriptorList listed_with_one_process() {
 
 #if defined(__linux__) || defined(__APPLE__)
 
-/// This test binary as the listing should name it. `identity` is empty on a filesystem whose Linux
-/// maps lines carry another device and inode than stat gives (overlayfs, a btrfs subvolume).
+/// This test binary as the listing should name it. `identity` is empty where the product itself
+/// vouches for no digest: a filesystem it does not trust (a maps line there can carry another device
+/// than stat gives, as on overlayfs) and btrfs, whose maps lines do.
 struct Executable {
     std::string path;
     std::optional<std::pair<std::uint64_t, std::uint64_t>> identity; ///< device, inode
@@ -97,10 +102,12 @@ Executable own_executable() {
     const ssize_t length = ::readlink("/proc/self/exe", path, sizeof path - 1);
     REQUIRE(length > 0);
     out.path.assign(path, static_cast<std::size_t>(length));
+    const yuzu::agent::ScopedFd fd{::open("/proc/self/exe", O_RDONLY | O_CLOEXEC)};
+    REQUIRE(fd.valid());
     struct statfs fs{};
-    REQUIRE(::statfs("/proc/self/exe", &fs) == 0);
-    const auto magic = static_cast<std::uint64_t>(fs.f_type) & 0xFFFFFFFFu;
-    comparable = magic != 0x794c7630u && magic != 0x9123683Eu; // overlayfs, btrfs
+    REQUIRE(::fstatfs(fd.get(), &fs) == 0);
+    comparable = sh::posix_fs_trusted(fd.get()) &&
+                 (static_cast<std::uint64_t>(fs.f_type) & 0xFFFFFFFFu) != 0x9123683Eu; // btrfs
 #else
     char raw[4096] = {};
     std::uint32_t size = sizeof raw;
