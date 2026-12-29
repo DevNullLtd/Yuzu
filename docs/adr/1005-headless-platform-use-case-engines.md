@@ -3001,6 +3001,13 @@ The binding rules above are prospective. Pre-existing surfaces that do not compl
      definitions by pack and id (tracked in #10490). Approved by the owner of the outbound REST
      engine work on 2026-12-18, recorded on #6700.
 
+   - **Outbound connection credential rotation, REST only (#9381).** `POST
+     /api/v1/outbound/connections/{id}/credential/stage`, `.../credential/promote` and
+     `.../credential/discard` have no MCP twin: MCP never stages, promotes or discards a credential
+     and never handles one, as for the five connection writes above. Ledgered as three v1-keyed
+     `exception:#9381 revisit:2027-03-31` rows in `scripts/ci/api-parity/other.json`. Tracked as
+     #9381, to be revisited by 2027-03-31. Approved by the owner of the outbound REST engine work.
+
    - **2026-12-26 (four-eyes link change history, no REST or MCP read, four-eyes P3).**
      `account_person_store.link_change_history` (every change a SCIM link makes to an identity's person,
      written by a database trigger, ADR-0012 Update of 2026-12-26) has no REST route and no MCP tool

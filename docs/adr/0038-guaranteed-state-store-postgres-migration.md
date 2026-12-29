@@ -426,8 +426,10 @@ row first).
   the event stays pending, and the shed is counted as a failed Repair on
   `census_projection_total{source="repair",outcome="failed"}` and `census_proj_failures_total`, with a
   sampled WARN (`repair shed`; the first after a quiet minute, then every 100th). Ingest outcomes never reach
-  the agent in this tree (`ingest_guardian_response` returns void and the Guardian RPC is acknowledged
-  unconditionally), so backpressure cannot be expressed, and a shed Repair is stranded evidence of the #7147
+  the agent in this tree: the gateway-forwarded path now answers `acknowledged=false` for a store fault (see
+  design document 7.4) and `ingest_guardian_response` returns a typed outcome, but a shed Repair answers
+  `Redelivered`, which is acknowledged, and the direct Subscribe path still gets no answer at all, so
+  backpressure cannot be expressed to the agent, and a shed Repair is stranded evidence of the #7147
   class: the agent does not resend it, and a later applying verdict on that (agent, rule), a rule delete, a
   decommission or, only when the agent's lifecycle journal is active (currently inert in production), a journal
   replay clears it. The shed has its own counter, `yuzu_server_guardian_repairs_shed_total` (no labels, present at

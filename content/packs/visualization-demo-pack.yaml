@@ -54,7 +54,7 @@ spec:
       - security.antivirus.defender_status
       - security.encryption.state
       - security.firewall.state
-      - security.certificates.list
+      - security.certificates.discover
       - device.os_info.os_name
   dependencies:
     plugins:

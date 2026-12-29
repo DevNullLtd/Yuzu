@@ -63,10 +63,10 @@ TEST_CASE("step-up policy: kExempt and kOwnGate rows carry a reason, kRequired a
     }
 }
 
-TEST_CASE("step-up policy: the gated set is exactly the 54 kRequired and 2 kFactorCredential "
+TEST_CASE("step-up policy: the gated set is exactly the 57 kRequired and 2 kFactorCredential "
           "routes with an in-handler call",
           "[stepup][policy]") {
-    CHECK(count_class(StepUpClass::kRequired) == 54);
+    CHECK(count_class(StepUpClass::kRequired) == 57);
     CHECK(count_class(StepUpClass::kFactorCredential) == 2);
     CHECK(count_class(StepUpClass::kOwnGate) == 3);
     CHECK(count_class(StepUpClass::kStrong) == 0);
@@ -105,7 +105,7 @@ TEST_CASE("step-up policy: kFactorCredential is exactly the two factor-credentia
 
 TEST_CASE("step-up policy: the table's total and per-class row counts are pinned",
           "[stepup][policy]") {
-    // Executable pins for the table counts (282 mutating REST routes: 54 required, 2
+    // Executable pins for the table counts (285 mutating REST routes: 57 required, 2
     // factor-credential, 3 own-gate, 150 exempt, 73 pending; #2146 batch C added the eight v1
     // instruction-definition and instruction-set authoring rows (create, update, delete, import,
     // yaml, validate-yaml, set create, set delete); #2146 batch B added the two v1 execution
@@ -114,6 +114,7 @@ TEST_CASE("step-up policy: the table's total and per-class row counts are pinned
     // pack rows, the per-group collection settings added its PUT row, the lifecycle rule import
     // added its POST and DELETE rows, ADR-0070 R1 added four revocation-source rows, the outbound
     // connection routes added five rows (create, replace, delete, pause, resume), the outbound
+    // credential routes are three required rows (stage, promote, discard), the outbound
     // request submit added one required row, the outbound cancel and resolve routes added two more,
     // the outbound replay route added one, the DEX Scoring tab added its save, preview and reset
     // rows, the removals feed epoch bump added its POST row, the query-parameter form of the RBAC
@@ -123,7 +124,7 @@ TEST_CASE("step-up policy: the table's total and per-class row counts are pinned
     // read-shaped POST row, the Guardian Baseline create and update routes added two required
     // rows, and the four-eyes P3 person mapping added its set PUT and clear POST rows). A row
     // added or reclassified without these numbers moving together fails here.
-    CHECK(kStepUpPolicyCount == 282);
+    CHECK(kStepUpPolicyCount == 285);
     CHECK(count_class(StepUpClass::kExempt) == 150);
     CHECK(count_class(StepUpClass::kPendingRuling) == 73);
     CHECK(count_class(StepUpClass::kRequired) + count_class(StepUpClass::kFactorCredential) +

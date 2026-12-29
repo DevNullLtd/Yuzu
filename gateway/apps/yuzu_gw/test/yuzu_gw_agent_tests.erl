@@ -70,6 +70,8 @@ agent_test_() ->
        fun completed_carries_dispatched_plugin/0},
       {"code_change upgrades a pending entry kept without its plugin",
        fun code_change_upgrades_legacy_pending/0},
+      {"code_change upgrades a one-waiter pending entry to a waiter list",
+       fun code_change_upgrades_single_waiter_pending/0},
       {"agent stops on stream_closed", fun stops_on_close/0},
       {"stream_home_id is identical on CONNECTED and DISCONNECTED (#4324)", fun stream_home_id_identical_on_connect_and_disconnect/0},
       {"agent stops on stream_error", fun stops_on_error/0},
@@ -338,7 +340,7 @@ code_change_upgrades_legacy_pending() ->
     receive {send_command, _} -> ok after 1000 -> ok end,
     %% Rewrite the entry to the old 3-tuple shape: the pending map is the
     %% only field of the data record holding the key <<"cmd-l1">>.
-    Downgrade = fun(#{<<"cmd-l1">> := {R, F, T, _Plugin}} = M) -> M#{<<"cmd-l1">> := {R, F, T}};
+    Downgrade = fun(#{<<"cmd-l1">> := {[{R, F}], T, _Plugin}} = M) -> M#{<<"cmd-l1">> := {R, F, T}};
                    (Other) -> Other
                 end,
     _ = sys:replace_state(Pid, fun({St, Data}) ->
@@ -356,6 +358,35 @@ code_change_upgrades_legacy_pending() ->
     _ = sys:get_state(Pid),
     ?assert(is_process_alive(Pid)),
     ?assertMatch([#{plugin := <<"unknown">>}],
+                 [Meta || {_, {telemetry, execute, [[yuzu, gw, command, completed], _, Meta]}, _}
+                              <- meck:history(telemetry)]),
+    stop_agent(Pid).
+
+%% A pending entry from before waiter lists (one waiter, with the plugin) is
+%% upgraded to a list of one and keeps its plugin.
+code_change_upgrades_single_waiter_pending() ->
+    {Pid, _} = start_agent(<<"ccl-2">>, self()),
+    FanoutRef = make_ref(),
+    yuzu_gw_agent:dispatch(Pid, #{command_id => <<"cmd-l2">>, plugin => <<"svc">>},
+                           {self(), FanoutRef}),
+    receive {send_command, _} -> ok after 1000 -> ok end,
+    Downgrade = fun(#{<<"cmd-l2">> := {[{R, F}], T, P}} = M) -> M#{<<"cmd-l2">> := {R, F, T, P}};
+                   (Other) -> Other
+                end,
+    _ = sys:replace_state(Pid, fun({St, Data}) ->
+                                       Fields = [Downgrade(E) || E <- tuple_to_list(Data)],
+                                       {St, list_to_tuple(Fields)}
+                               end),
+    ok = sys:suspend(Pid),
+    ok = sys:change_code(Pid, yuzu_gw_agent, old_vsn, []),
+    ok = sys:resume(Pid),
+    meck:reset(telemetry),
+    Pid ! {stream_data, #{command_id => <<"cmd-l2">>, status => 'SUCCESS'}},
+    receive {command_response, FanoutRef, _, _} -> ok
+    after 1000 -> ?assert(false, "Expected command_response")
+    end,
+    _ = sys:get_state(Pid),
+    ?assertMatch([#{plugin := <<"svc">>}],
                  [Meta || {_, {telemetry, execute, [[yuzu, gw, command, completed], _, Meta]}, _}
                               <- meck:history(telemetry)]),
     stop_agent(Pid).
@@ -1518,6 +1549,9 @@ start_session(AgentId, SessionId, StreamPid) ->
              peer_addr  => <<"127.0.0.1">>},
     {ok, Pid} = yuzu_gw_agent:start_link(Args),
     unlink(Pid),
+    %% The same barrier as start_agent/2: the session has run its state-enter before the test
+    %% marks a row.
+    {ok, _} = yuzu_gw_agent:get_info(Pid),
     Pid.
 
 mark_row_for(AgentId, SessionId) ->
@@ -2009,6 +2043,12 @@ start_agent(AgentId, StreamPid) ->
              peer_addr  => <<"127.0.0.1">>},
     {ok, Pid} = yuzu_gw_agent:start_link(Args),
     unlink(Pid),
+    %% Barrier: start_link/1 returns once the registration is decided, which is before the
+    %% state-enter of `streaming' runs in the agent's own process. Without this call a row
+    %% the test marks next can land before that entry, which then writes a hold to the stream
+    %% (this test process) that no test reads, and the next test's "nothing written" receive
+    %% takes it.
+    {ok, _} = yuzu_gw_agent:get_info(Pid),
     {Pid, AgentId}.
 
 %% Poll meck history until at least N notify_stream_status calls for AgentId

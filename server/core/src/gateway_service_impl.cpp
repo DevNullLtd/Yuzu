@@ -780,7 +780,7 @@ grpc::Status GatewayUpstreamServiceImpl::ProxyRegister(grpc::ServerContext* cont
                 .cert_proves_identity = cert_proves,
                 .token_presented = !request->enrollment_token().empty(),
                 .transport_can_prove = attests},
-            metrics_,
+            request->csr_pem(), metrics_,
             yuzu::server::make_reregistration_audit_sink(
                 audit_store_, "gateway_proxy", info.agent_id(), agent_source_ip,
                 [&](std::string& d) { append_origin_detail(d); /* #1064 */ },
@@ -823,6 +823,10 @@ grpc::Status GatewayUpstreamServiceImpl::ProxyRegister(grpc::ServerContext* cont
             const auto verdict = run_reregistration_gate();
             if (verdict.route == yuzu::server::ReregistrationVerdict::Route::Refuse)
                 return *verdict.refusal;
+            if (verdict.route == yuzu::server::ReregistrationVerdict::Route::Resend) {
+                yuzu::server::answer_with_recorded_leaf(*response, verdict);
+                return grpc::Status::OK;
+            }
             if (verdict.route == yuzu::server::ReregistrationVerdict::Route::TokenReenrol)
                 reenrol_via_token = true; // fall through to the token block
             else
@@ -834,6 +838,10 @@ grpc::Status GatewayUpstreamServiceImpl::ProxyRegister(grpc::ServerContext* cont
             const auto verdict = run_reregistration_gate();
             if (verdict.route == yuzu::server::ReregistrationVerdict::Route::Refuse)
                 return *verdict.refusal;
+            if (verdict.route == yuzu::server::ReregistrationVerdict::Route::Resend) {
+                yuzu::server::answer_with_recorded_leaf(*response, verdict);
+                return grpc::Status::OK;
+            }
             if (verdict.route == yuzu::server::ReregistrationVerdict::Route::TokenReenrol)
                 reenrol_via_token = true;
         }
@@ -2968,6 +2976,13 @@ GatewayUpstreamServiceImpl::ForwardGuardianMessage(grpc::ServerContext* context,
     }
 
     const auto& resp = request->response();
+    // The answer is decided in ONE place (the single return below). `acknowledged=false` is the
+    // gateway's counted retry, so it is sent ONLY for a fault no device can cause (a store or pool
+    // failure, no store wired): a frame a device can make unstorable is acknowledged, or the
+    // device could keep the gateway retrying it. No gRPC error status is ever returned for the
+    // frame, INVALID_ARGUMENT included (docs/yuzu-guardian-design-v1.1.md 7.4).
+    bool acknowledged = true;
+    const char* answer = kGuardianAnswerAcknowledged;
     if (resp.plugin() != "__guard__" || !resp.command_id().empty()) {
         // Defence-in-depth: the gateway only forwards UNSOLICITED "__guard__" events
         // (no command_id) here; a mislabelled frame, or a SOLICITED reply that should
@@ -2978,22 +2993,48 @@ GatewayUpstreamServiceImpl::ForwardGuardianMessage(grpc::ServerContext* context,
                      "(plugin='{}', command_id='{}') from agent {} — dropping",
                      ::yuzu::log_id_token(resp.plugin()), ::yuzu::log_id_token(resp.command_id()),
                      ::yuzu::log_id_token(agent_id));
-        response->set_acknowledged(true);
-        return grpc::Status::OK;
-    }
-
-    if (guaranteed_state_store_) {
+        answer = kGuardianAnswerAcknowledgedRefused;
+    } else if (guaranteed_state_store_) {
         // Shared one-true-path ingest (same fn the direct Subscribe loop uses).
-        ingest_guardian_response(*guaranteed_state_store_, agent_id, resp,
-                                 blast_radius_detector_, dex_alert_router_, metrics_);
+        // No `default:` on purpose, so -Wswitch flags a new GuardianIngestOutcome enumerator here.
+        // An out-of-range value falls through with the initial `acknowledged = true`, the safe
+        // direction: it never starts a retry loop.
+        switch (ingest_guardian_response(*guaranteed_state_store_, agent_id, resp,
+                                         blast_radius_detector_, dex_alert_router_, metrics_)) {
+        case GuardianIngestOutcome::Stored:
+        case GuardianIngestOutcome::Redelivered:
+            break;
+        case GuardianIngestOutcome::Conflict:
+        case GuardianIngestOutcome::Refused:
+        case GuardianIngestOutcome::Ignored:
+            answer = kGuardianAnswerAcknowledgedRefused;
+            break;
+        case GuardianIngestOutcome::StoreFault:
+            acknowledged = false;
+            answer = kGuardianAnswerStoreFault;
+            break;
+        }
     } else {
         spdlog::warn("[gateway] ForwardGuardianMessage: no guaranteed-state store wired — "
-                     "dropping event from agent {}",
+                     "not acknowledging the event from agent {}",
                      ::yuzu::log_id_token(agent_id));
+        acknowledged = false;
+        answer = kGuardianAnswerNoStore;
     }
 
-    response->set_acknowledged(true);
+    if (metrics_) {
+        try { // best-effort: never propagate onto the gRPC thread (no catch-all above it)
+            metrics_->counter(kGuardianForwardAnswersMetric, {{"result", answer}}).increment();
+        } catch (...) {
+        }
+    }
+    response->set_acknowledged(acknowledged);
     return grpc::Status::OK;
+}
+
+void preseed_guardian_forward_answers_metric(yuzu::MetricsRegistry& metrics) {
+    for (const char* answer : kGuardianForwardAnswers)
+        metrics.counter(kGuardianForwardAnswersMetric, {{"result", answer}});
 }
 
 // -- session_count ------------------------------------------------------------

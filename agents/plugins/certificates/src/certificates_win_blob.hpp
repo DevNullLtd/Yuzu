@@ -204,6 +204,32 @@ struct StoreIdentity {
     return std::nullopt;
 }
 
+/// What one store location's name listing makes of the plan: the status-only sources it adds (a failed or empty
+/// listing is one coverage row, a cut one a `:names` row beside its stores) and whether its stores are opened. The one
+/// rule the discover plan and the delete lookup share, so the two never read a location differently.
+struct LocationListing {
+    std::vector<cd::Source> status;
+    bool open_stores = false;
+};
+
+[[nodiscard]] inline LocationListing location_listing(const std::string& location_name, const std::string& kind,
+                                                      const wcs::CertStoreNames& names) {
+    LocationListing out;
+    const std::string id = "win:" + location_name;
+    if (const auto gap = cd::bounded_gap(names.status)) {
+        out.status.push_back(cd::status_source(id, kind, *gap));
+        return out;
+    }
+    if (const auto row = location_status(names.win_error, names.truncated, names.names.size())) {
+        out.status.push_back(cd::status_source(id, kind, *row));
+        return out;
+    }
+    if (names.truncated)
+        out.status.push_back(cd::status_source(id + ":names", kind, {cd::CoverageState::partial, "walk_budget"}));
+    out.open_stores = true;
+    return out;
+}
+
 // ---- the profile plan ----
 
 /// A ProfileList walk read every profile when it ended on ERROR_NO_MORE_ITEMS (259), or stopped at the cap

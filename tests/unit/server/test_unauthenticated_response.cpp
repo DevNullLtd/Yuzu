@@ -68,15 +68,29 @@ TEST_CASE("respond_unauthenticated: SignInRedirect redirects to the sign-in page
     CHECK(other.get_header_value("Location") == "/home");
 }
 
+TEST_CASE("respond_unauthenticated: an unreadable session on sign-out says it did not happen",
+          "[unauthenticated_response]") {
+    for (const bool hx : {false, true}) {
+        CHECK(unauthenticated_answer("/fleet", hx, true) ==
+              UnauthenticatedAnswer::SessionUnreadable503);
+        const auto res = render(unauthenticated_answer("/logout", hx, true), "/logout");
+        CHECK(res.status == 503);
+        CHECK(res.body.find("sign-out was not completed") != std::string::npos);
+        CHECK(res.body.find("\"retry_after_ms\":5000") != std::string::npos);
+        CHECK_FALSE(res.has_header("HX-Redirect"));
+        CHECK_FALSE(res.has_header("Location"));
+    }
+}
+
 TEST_CASE("respond_unauthenticated: the decision and the rendering agree end to end",
           "[unauthenticated_response]") {
     // A machine path is answered with 401 JSON whether or not it carries HX-Request.
     for (const bool hx : {false, true}) {
-        const auto res = render(unauthenticated_answer("/metrics", hx), "/metrics");
+        const auto res = render(unauthenticated_answer("/metrics", hx, false), "/metrics");
         CHECK(res.status == 401);
         CHECK(res.get_header_value("Content-Type") == "application/json");
     }
-    const auto page = render(unauthenticated_answer("/fleet", false), "/fleet");
+    const auto page = render(unauthenticated_answer("/fleet", false, false), "/fleet");
     CHECK(page.status == 302);
 }
 

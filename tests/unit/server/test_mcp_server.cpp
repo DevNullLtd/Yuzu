@@ -5432,7 +5432,8 @@ TEST_CASE("MCP rotate_api_token: token issuance hardening - a revoked or id-less
     REQUIRE(store.create_token("short", "alice", now + 30 * 86400, "", "operator").has_value());
     REQUIRE(store.create_token("long", "alice", now + 89 * 86400, "", "operator").has_value());
     std::string long_id, short_id;
-    for (const auto& t : store.list_tokens("alice").value()) {
+    auto range_src_5207 = store.list_tokens("alice");
+    for (const auto& t : range_src_5207.value()) {
         if (t.name == "long")
             long_id = t.token_id;
         if (t.name == "short")
@@ -5495,7 +5496,8 @@ TEST_CASE("MCP rotate_api_token: an issuance refusal is permission denied and a 
     const auto now = static_cast<int64_t>(std::time(nullptr));
     REQUIRE(store.create_token("bearer", "alice", now + 30 * 86400, "", "operator").has_value());
     std::string token_id;
-    for (const auto& t : store.list_tokens("alice").value())
+    auto range_src_5271 = store.list_tokens("alice");
+    for (const auto& t : range_src_5271.value())
         if (t.name == "bearer")
             token_id = t.token_id;
     REQUIRE_FALSE(token_id.empty());
@@ -13253,7 +13255,8 @@ namespace {
 nlohmann::json get_me_output_schema(McpTestServer& ts) {
     auto res = ts.call(R"({"jsonrpc":"2.0","method":"tools/list","id":7000})");
     nlohmann::json schema;
-    for (const auto& t : nlohmann::json::parse(res->body)["result"]["tools"])
+    auto range_src_12608 = nlohmann::json::parse(res->body);
+    for (const auto& t : range_src_12608["result"]["tools"])
         if (t["name"] == "get_me")
             schema = t["outputSchema"];
     // A missing schema must fail here, never let schema_violation pass vacuously.
@@ -18322,7 +18325,8 @@ TEST_CASE("MCP DEX: list_dex_apps returns the stability list, no audit (aggregat
         auto listed = ts.call(R"({"jsonrpc":"2.0","method":"tools/list","id":7504})");
         REQUIRE(listed);
         nlohmann::json schema;
-        for (const auto& t : nlohmann::json::parse(listed->body)["result"]["tools"])
+        auto range_src_17409 = nlohmann::json::parse(listed->body);
+        for (const auto& t : range_src_17409["result"]["tools"])
             if (t["name"] == "list_dex_apps")
                 schema = t["outputSchema"];
         REQUIRE(schema.is_object());
@@ -19205,7 +19209,8 @@ TEST_CASE("MCP list_pending_approvals: a bound ticket carries request/digest/roo
     // four fields a reduced row withholds included (#4654), and describes both reduced additions.
     auto list = ts.call(R"({"jsonrpc":"2.0","method":"tools/list","id":308})");
     REQUIRE(list);
-    for (const auto& tool : nlohmann::json::parse(list->body)["result"]["tools"]) {
+    auto range_src_18292 = nlohmann::json::parse(list->body);
+    for (const auto& tool : range_src_18292["result"]["tools"]) {
         if (tool["name"] != "list_pending_approvals")
             continue;
         const auto item = tool["outputSchema"]["properties"]["approvals"]["items"];
@@ -37347,7 +37352,8 @@ TEST_CASE("MCP export_crypto_cbom: success returns a CycloneDX 1.7 BOM, scoped b
 
     // The structured output matches its advertised outputSchema.
     auto listed = ts.call(R"({"jsonrpc":"2.0","method":"tools/list","id":2})");
-    for (const auto& t : nlohmann::json::parse(listed->body)["result"]["tools"]) {
+    auto range_src_34598 = nlohmann::json::parse(listed->body);
+    for (const auto& t : range_src_34598["result"]["tools"]) {
         if (t["name"] != "export_crypto_cbom")
             continue;
         for (const auto& req : t["outputSchema"]["required"])
@@ -51657,6 +51663,161 @@ TEST_CASE("MCP get_host_topology: denies without Response:Read",
     CHECK(res->status == 403);
 }
 
+// ── Topology replies need a saved access record ────────────────────────────
+//
+// get_fleet_topology and get_host_topology write their success row before the reply is
+// handed over. A row that is not saved (the sink returns false or throws) answers the
+// retryable internal error the hardware tools use and returns no topology; a served reply
+// therefore never carries audit_persisted.
+
+namespace {
+
+constexpr const char* kVizSeedHost = "sentinel-host-qz";
+constexpr const char* kVizSeedProc = "sentinel-proc-qz";
+constexpr const char* kVizSeedUser = "sentinel-user-qz";
+constexpr const char* kVizSeedLocalIp = "10.77.0.5";
+constexpr const char* kVizSeedRemoteIp = "198.51.100.77";
+
+constexpr std::array<const char*, 5> kVizSeedNeedles{kVizSeedHost, kVizSeedProc, kVizSeedUser,
+                                                     kVizSeedLocalIp, kVizSeedRemoteIp};
+
+/// An agent that reports a process, an established connection and a listening socket.
+RawAgentSnapshot viz_mk_rich_agent(std::string id) {
+    RawAgentSnapshot r = b3_mk_agent(std::move(id), kVizSeedHost);
+    r.local_ips = {kVizSeedLocalIp};
+    r.processes.push_back(
+        {4242, 1, kVizSeedProc, std::string(kVizSeedProc) + " --serve", kVizSeedUser});
+    r.connections.push_back({"tcp", kVizSeedLocalIp, 40000, kVizSeedRemoteIp, "", 443,
+                             "ESTABLISHED", 4242, kVizSeedProc});
+    r.connections.push_back({"tcp", "0.0.0.0", 8443, "", "", 0, "LISTEN", 4242, kVizSeedProc});
+    return r;
+}
+
+void expect_viz_audit_withheld(const std::unique_ptr<httplib::Response>& res,
+                               const McpTestServer& ts, const char* success_row) {
+    REQUIRE(res);
+    const auto body = nlohmann::json::parse(res->body);
+    REQUIRE(body.contains("error"));
+    CHECK_FALSE(body.contains("result"));
+    // Read by JSON pointer with a default: a missing field fails the check instead of aborting.
+    using ptr = nlohmann::json::json_pointer;
+    CHECK(body.value(ptr("/error/code"), 0) == kInternalError);
+    CHECK(body.value(ptr("/error/message"), std::string{}) ==
+          "audit subsystem unavailable, request not served");
+    CHECK(body.value(ptr("/error/data/retry_after_ms"), std::int64_t{-1}) ==
+          mcp::kMcpStoreFaultRetryMs);
+    CHECK(body.value(ptr("/error/data/remediation"), std::string{}) == "retry the request");
+    CHECK(res->body.find("audit_persisted") == std::string::npos);
+    for (const char* needle : kVizSeedNeedles)
+        CHECK(res->body.find(needle) == std::string::npos);
+    // One attempted success row, and nothing else is written on this path.
+    REQUIRE(ts.audit_log.size() == 1);
+    CHECK(ts.audit_log[0] == success_row);
+}
+
+} // namespace
+
+TEST_CASE("MCP get_fleet_topology: a success row that is not saved returns no topology and a "
+          "retryable internal error",
+          "[mcp][integration][viz][audit]") {
+    const bool throws = GENERATE(false, true);
+    INFO((throws ? "audit sink throws" : "audit row not saved"));
+    FleetTopologyStore store{b3_fixed_fetcher({viz_mk_rich_agent("agent-viz-1")}), /*nvd=*/nullptr,
+                             /*ttl=*/std::chrono::seconds(60),
+                             /*fetch_deadline=*/std::chrono::milliseconds(50),
+                             /*max_snapshot_bytes=*/0};
+    McpTestServer ts;
+    ts.fleet_topology_store_for_test = &store;
+    ts.audit_succeeds_ = false;
+    ts.audit_throws_ = throws;
+    ts.start();
+
+    auto res = ts.call(
+        R"({"jsonrpc":"2.0","method":"tools/call","id":10,"params":{"name":"get_fleet_topology",)"
+        R"("arguments":{}}})");
+    expect_viz_audit_withheld(res, ts, "viz.fleet_topology|success");
+}
+
+TEST_CASE("MCP get_host_topology: a success row that is not saved returns no topology and a "
+          "retryable internal error",
+          "[mcp][integration][viz][audit]") {
+    const bool throws = GENERATE(false, true);
+    INFO((throws ? "audit sink throws" : "audit row not saved"));
+    FleetTopologyStore store{b3_fixed_fetcher({viz_mk_rich_agent("agent-viz-1")}), /*nvd=*/nullptr,
+                             /*ttl=*/std::chrono::seconds(60),
+                             /*fetch_deadline=*/std::chrono::milliseconds(50),
+                             /*max_snapshot_bytes=*/0};
+    McpTestServer ts;
+    ts.fleet_topology_store_for_test = &store;
+    ts.audit_succeeds_ = false;
+    ts.audit_throws_ = throws;
+    ts.start();
+
+    auto res = ts.call(
+        R"({"jsonrpc":"2.0","method":"tools/call","id":14,"params":{"name":"get_host_topology",)"
+        R"("arguments":{"agent_id":"agent-viz-1"}}})");
+    expect_viz_audit_withheld(res, ts, "viz.host_topology|success");
+}
+
+TEST_CASE("MCP viz topology tools: a saved success row serves the topology with no "
+          "audit_persisted key",
+          "[mcp][integration][viz][audit]") {
+    FleetTopologyStore store{b3_fixed_fetcher({viz_mk_rich_agent("agent-viz-1")}), /*nvd=*/nullptr,
+                             /*ttl=*/std::chrono::seconds(60),
+                             /*fetch_deadline=*/std::chrono::milliseconds(50),
+                             /*max_snapshot_bytes=*/0};
+    McpTestServer ts;
+    ts.fleet_topology_store_for_test = &store;
+    ts.start();
+
+    auto fleet = ts.call(
+        R"({"jsonrpc":"2.0","method":"tools/call","id":10,"params":{"name":"get_fleet_topology",)"
+        R"("arguments":{}}})");
+    REQUIRE(fleet);
+    const auto fleet_payload = operator_surface_payload(fleet);
+    CHECK_FALSE(fleet_payload.contains("audit_persisted"));
+    for (const char* needle : kVizSeedNeedles)
+        CHECK(fleet->body.find(needle) != std::string::npos);
+
+    auto host = ts.call(
+        R"({"jsonrpc":"2.0","method":"tools/call","id":14,"params":{"name":"get_host_topology",)"
+        R"("arguments":{"agent_id":"agent-viz-1"}}})");
+    REQUIRE(host);
+    const auto host_payload = operator_surface_payload(host);
+    CHECK_FALSE(host_payload.contains("audit_persisted"));
+    for (const char* needle : kVizSeedNeedles)
+        CHECK(host->body.find(needle) != std::string::npos);
+
+    REQUIRE(ts.audit_log.size() == 2);
+    CHECK(ts.audit_log[0] == "viz.fleet_topology|success");
+    CHECK(ts.audit_log[1] == "viz.host_topology|success");
+}
+
+TEST_CASE("MCP viz topology tools: the output schema has no audit_persisted and the description "
+          "states the refusal",
+          "[mcp][viz][audit]") {
+    McpTestServer ts;
+    ts.start();
+    auto res = ts.call(R"({"jsonrpc":"2.0","method":"tools/list","id":1})");
+    REQUIRE(res);
+    const auto tools = nlohmann::json::parse(res->body)["result"]["tools"];
+    int seen = 0;
+    for (const auto& t : tools) {
+        const auto name = t["name"].get<std::string>();
+        if (name != "get_fleet_topology" && name != "get_host_topology")
+            continue;
+        ++seen;
+        INFO(name);
+        REQUIRE(t.contains("outputSchema"));
+        REQUIRE(t["outputSchema"].contains("properties"));
+        CHECK_FALSE(t["outputSchema"]["properties"].contains("audit_persisted"));
+        const auto desc = t["description"].get<std::string>();
+        CHECK(desc.find("access record cannot be saved") != std::string::npos);
+        CHECK(desc.find("retry_after_ms") != std::string::npos);
+    }
+    CHECK(seen == 2);
+}
+
 // ── #2146 Batch B2: result-set MCP twins ───────────────────────────────────
 //
 // REST's own test suite (test_rest_result_sets_async.cpp, test_result_set_
@@ -60096,7 +60257,8 @@ TEST_CASE("MCP runtime config: the set_runtime_config description names exactly 
     auto res = ts.call(R"({"jsonrpc":"2.0","method":"tools/list","id":1})");
     REQUIRE(res);
     std::string description;
-    for (const auto& tool : nlohmann::json::parse(res->body)["result"]["tools"])
+    auto range_src_55521 = nlohmann::json::parse(res->body);
+    for (const auto& tool : range_src_55521["result"]["tools"])
         if (tool["name"] == "set_runtime_config")
             description = tool["description"].get<std::string>();
     REQUIRE_FALSE(description.empty());
@@ -61172,7 +61334,8 @@ TEST_CASE("MCP cancel_execution / record_execution_rerun: registered with truthf
     auto res = ts.call(R"({"jsonrpc":"2.0","method":"tools/list","id":1})");
     REQUIRE(res);
     int found = 0;
-    for (const auto& t : nlohmann::json::parse(res->body)["result"]["tools"]) {
+    auto range_src_56597 = nlohmann::json::parse(res->body);
+    for (const auto& t : range_src_56597["result"]["tools"]) {
         const auto name = t["name"].get<std::string>();
         if (name != "cancel_execution" && name != "record_execution_rerun")
             continue;
@@ -62262,7 +62425,8 @@ TEST_CASE("MCP execute_instruction_definition: the description lists the machine
     auto res = ts.call(R"({"jsonrpc":"2.0","method":"tools/list","id":1})");
     REQUIRE(res);
     std::string desc;
-    for (const auto& t : nlohmann::json::parse(res->body)["result"]["tools"])
+    auto range_src_57665 = nlohmann::json::parse(res->body);
+    for (const auto& t : range_src_57665["result"]["tools"])
         if (t["name"] == "execute_instruction_definition")
             desc = t["description"].get<std::string>();
     REQUIRE_FALSE(desc.empty());
@@ -64508,7 +64672,8 @@ TEST_CASE("MCP execute_workflow: the served tool declares approval_id, is destru
     auto res = ts.call(R"({"jsonrpc":"2.0","method":"tools/list","id":1})");
     REQUIRE(res);
     bool found = false;
-    for (const auto& tool : nlohmann::json::parse(res->body)["result"]["tools"]) {
+    auto range_src_59912 = nlohmann::json::parse(res->body);
+    for (const auto& tool : range_src_59912["result"]["tools"]) {
         if (tool["name"] != "execute_workflow")
             continue;
         found = true;
@@ -66300,7 +66465,8 @@ TEST_CASE("MCP execute_workflow: a zero-reach status is always one of the closed
     auto res = ts.call(R"({"jsonrpc":"2.0","method":"tools/list","id":1})");
     REQUIRE(res);
     bool found = false;
-    for (const auto& tool : nlohmann::json::parse(res->body)["result"]["tools"]) {
+    auto range_src_61665 = nlohmann::json::parse(res->body);
+    for (const auto& tool : range_src_61665["result"]["tools"]) {
         if (tool["name"] != "execute_workflow")
             continue;
         found = true;
@@ -66608,7 +66774,8 @@ TEST_CASE("MCP execute_workflow: the served tool leads with the key, requires it
     auto res = ts.call(R"({"jsonrpc":"2.0","method":"tools/list","id":1})");
     REQUIRE(res);
     bool found = false;
-    for (const auto& tool : nlohmann::json::parse(res->body)["result"]["tools"]) {
+    auto range_src_61974 = nlohmann::json::parse(res->body);
+    for (const auto& tool : range_src_61974["result"]["tools"]) {
         if (tool["name"] != "execute_workflow")
             continue;
         found = true;
@@ -68562,7 +68729,8 @@ std::string replace_all(std::string text, const std::string& from, const std::st
 
 std::vector<std::string> mcp_children_ids(const std::unique_ptr<httplib::Response>& res) {
     std::vector<std::string> ids;
-    for (const auto& c : mcp_structured(res)["children"])
+    auto range_src_63893 = mcp_structured(res);
+    for (const auto& c : range_src_63893["children"])
         ids.push_back(c["id"].get<std::string>());
     std::sort(ids.begin(), ids.end());
     return ids;
@@ -70284,7 +70452,8 @@ TEST_CASE("MCP SAM-35 reads: a confined caller sees only its scope; out-of-scope
     const auto hosts = rig.mcp_data("list_software_hosts");
     REQUIRE(hosts["hosts"].size() == 1);
     CHECK(hosts["hosts"][0]["agent_id"] == "a1");
-    for (const auto& c : rig.mcp_data("list_software_changes")["changes"])
+    auto range_src_65471 = rig.mcp_data("list_software_changes");
+    for (const auto& c : range_src_65471["changes"])
         CHECK(c["agent_id"] == "a1");
 
     // An out-of-scope host (a2) and an unknown one (zz) are the same answer, and the first reads
@@ -71510,7 +71679,8 @@ std::map<std::string, nlohmann::json> sam29_output_schemas(McpTestServer& ts) {
     auto res = ts.call(R"({"jsonrpc":"2.0","method":"tools/list","id":7100})");
     REQUIRE(res != nullptr);
     std::map<std::string, nlohmann::json> schemas;
-    for (const auto& t : nlohmann::json::parse(res->body)["result"]["tools"]) {
+    auto range_src_66695 = nlohmann::json::parse(res->body);
+    for (const auto& t : range_src_66695["result"]["tools"]) {
         const auto name = t["name"].get<std::string>();
         if (sam29_is_write(name) ||
             std::ranges::find(kSam29Reads, name) != std::end(kSam29Reads)) {
@@ -72187,7 +72357,8 @@ yuzu::server::mcp::McpServer::FleetReadFn sam21_scoped_gate(std::unordered_set<s
 nlohmann::json sam21_output_schema(McpTestServer& ts, const std::string& tool) {
     auto res = ts.call(R"({"jsonrpc":"2.0","method":"tools/list","id":7100})");
     nlohmann::json schema;
-    for (const auto& t : nlohmann::json::parse(res->body)["result"]["tools"])
+    auto range_src_67373 = nlohmann::json::parse(res->body);
+    for (const auto& t : range_src_67373["result"]["tools"])
         if (t["name"] == tool)
             schema = t["outputSchema"];
     REQUIRE(schema.is_object()); // a missing schema must fail here, never pass schema_violation vacuously
