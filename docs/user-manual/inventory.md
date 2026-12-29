@@ -119,8 +119,10 @@ cadences.
   date the bundle was added to its folder, which an update that replaces the bundle moves; it
   is not the date `system_profiler` reports as Last Modified. A device driver row gives the
   driver date. dpkg, apk, pacman and every other source record none, and their rows are empty,
-  as is any value that is not a date: the agent and the server both blank it. If the added time
-  of a macOS application cannot be read, the `installed_apps` collection is degraded (below).
+  as is any value that is not a date: the agent and the server both blank it. A macOS
+  application on a volume that stores no added time has an empty date and the collection stays
+  complete. If reading an added time fails, or the read of all of them does not finish within 10
+  seconds, the `installed_apps` collection is degraded (below).
 
   **`publisher` is never empty.** It is the vendor the source itself declares; when a
   source declares none, it is the label `via:<ecosystem>` (`via:brew`, `via:snap`,
@@ -358,7 +360,7 @@ cadences.
   failure, a killed child, a capture truncation, a nonzero exit from a
   top-level enumerator, exhaustion of the 120-second whole-collection budget
   mid-enrichment or mid-receipt-walk, either runaway guard above, (macOS
-  only) an application whose added time cannot be read, or (macOS
+  only) a failed or unfinished read of the applications' added times, or (macOS
   only) `system_profiler` or `pkgutil` running successfully and reporting
   nothing at all — the agent reports the whole collection as degraded (return code 1,
   result `CONSTRAINED`/`PARTIAL`, no rows) and the daily sync reports the

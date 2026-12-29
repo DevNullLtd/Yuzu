@@ -2375,9 +2375,9 @@ A sixth sync source, **`protection`**, reports what the `antivirus` and `bitlock
 
 Every `install_date` in the `installed_software` report is a real calendar date written `YYYY-MM-DD`, with a year from 1970 to 2999, or empty.
 
-**Producers.** Windows converts the Uninstall key's eight-digit `InstallDate`. A Linux rpm row, a macOS installer receipt (`pkgutil`) and a Homebrew formula row give the UTC date of the recorded install time. A macOS application row gives the UTC date the bundle was added to its folder (`ATTR_CMN_ADDEDTIME`, one `getattrlist` that does not follow the final component), never the modification time. A driver row keeps the driver date the `hardware` plugin reports. Every other row is empty.
+**Producers.** Windows converts the Uninstall key's eight-digit `InstallDate`. A Linux rpm row, a macOS installer receipt (`pkgutil`) and a Homebrew formula row give the UTC date of the recorded install time. A macOS application row gives the UTC date the bundle was added to its folder (`ATTR_CMN_ADDEDTIME`, read by agent-core's `read_added_times` in one bounded pass, ADR-3008, without following the final component), never the modification time. A driver row keeps the driver date the `hardware` plugin reports. Every other row is empty.
 
-**An unread added time.** If the added time of any macOS application the enrichment pass reads is not answered, the `installed_apps.list_inventory` collection is degraded, so its section is status-only and the server keeps the stored rows, shown as unconfirmed.
+**An unread added time.** A volume that stores no added time gives an empty `install_date` and a complete collection. If reading the added time of any macOS application the enrichment pass reads fails, or the bounded pass does not complete, the `installed_apps.list_inventory` collection is degraded, so its section is status-only and the server keeps the stored rows, shown as unconfirmed.
 
 **Lockstep.** The agent's writer (`v3_normal_form`) and the server (`normalize` in `software_inventory_store.cpp`) both blank an `install_date` outside this form before they sort, deduplicate and hash, so the two section digests agree. The agent's `is_iso_date` (`agents/shared/iso_date.hpp`) and the server's `is_lifecycle_date` accept the same strings; change them together.
 
