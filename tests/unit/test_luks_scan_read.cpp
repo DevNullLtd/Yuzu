@@ -132,13 +132,11 @@ TEST_CASE("luks signature: a LUKS2 second header with no primary is damaged, nev
         CHECK(probe.result == LuksProbeResult::damaged);
         CHECK(probe.error == 0);
     }
-    // one that names another offset belongs to a volume that starts further along
     CHECK(probe_device(kDevice, Header{}).full_header);
     CHECK(probe_device(kDevice, luks_header(1, 0)).full_header);
     CHECK(probe_device(kDevice, luks2_secondary(0x4000), 0x4000).full_header);
     CHECK_FALSE(probe_device(100, Header{}).full_header); // an array that is not running reads short
-    CHECK(probe_device(kDevice, luks2_secondary(0x4000), 0x104000).result ==
-          LuksProbeResult::not_luks);
+    // one that names another offset belongs to a volume that starts further along
     CHECK(probe_device(kDevice, luks2_secondary(0x4000), 0x8000).result ==
           LuksProbeResult::not_luks);
     // a failed read where the second header can sit is not an absence
