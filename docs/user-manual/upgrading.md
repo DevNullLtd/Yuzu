@@ -619,17 +619,16 @@ Administrator role holds it, so the default stays administrator-only. See
   Integrations page's **Outbound connections** section need, because their counts and held requests
   cover every submitter's requests.
 - **A role that acts on other submitters' requests** holds `OutboundRequest:Write`, the only permission
-  that cancel, resolve, replay and preview check. To resolve or replay it also needs
+  that cancel, resolve and replay check. To resolve or replay it also needs
   `OutboundRequest:Read` and `OutboundRequestAll:Read`: both calls take the attempt number that the get
   shows, and the get shows another submitter's request only with `OutboundRequestAll:Read`.
+- **A preview** needs `OutboundRequest:Write` and shows the requests the caller submitted; with
+  `OutboundRequestAll:Read` it shows every submitter's. Another submitter's id answers as an unknown id.
+- From the answers of cancel, resolve and replay, a holder of `OutboundRequest:Write` can learn whether another submitter's request exists, the state it is in, its generation and why an action was refused. They show no variable, URL, header or body.
 - With RBAC enforcement off, only administrators read these, and they read all.
-- Cancel, resolve, replay, preview, submit, the approvals, the metrics and the sender are not changed
-  by either read, and a list or get writes no `outbound.request.*` audit row. The scope check of a list
-  or get writes one `auth.permission_required` row with result `denied`, naming
-  `OutboundRequestAll:Read`, when an API token, an MCP token or an engine principal lacks that
-  permission; the read still succeeds with the caller's own requests. This is expected, and a client
-  that polls writes one row per call. A cookie session writes no such row, and neither does a caller
-  who holds the permission.
+- A list or get writes no `outbound.request.*` audit row, and the check that decides whose requests a
+  list, a get or a preview shows writes no audit row for any caller. A caller refused
+  `OutboundRequest:Read` gets the standard `auth.permission_required` denied row.
 - A federated account or an engine principal cannot submit, so with the own read alone it lists
   nothing. To read other submitters' requests it needs `OutboundRequestAll:Read`.
 
@@ -647,7 +646,7 @@ read, the panel and engine principals until it restarts. A grant recorded as rev
 `role_permissions` row for `Administrator` with the statement under "Custom Roles".
 
 **Limits.**
-- The scope check of a list or get, the other three reads that answer a retryable `503` (the Forensics
+- The scope check of a list, a get or a preview, the other three reads that answer a retryable `503` (the Forensics
   tier, the approval reads and the software collection settings of one group) and the sender's check of
   the submitter read the grant and the stored RBAC setting in one database query and do not use the
   permission cache. That is one query per check while RBAC is on; during a short database fault a busy pool

@@ -24,7 +24,8 @@ Background: [outbound requests](outbound-requests.md), [outbound sender](outboun
 - **Acting on another submitter's request.** `resolve` and `replay` take the `attempt_no` that
   the get shows, so a role that resolves or replays another submitter's request needs
   `OutboundRequest:Read` and `OutboundRequestAll:Read` besides `OutboundRequest:Write`, the one
-  permission those calls check.
+  permission those calls check. A preview of another submitter's request needs `OutboundRequest:Write`
+  and `OutboundRequestAll:Read`; without the second it answers `404`.
 - Only the Administrator role holds these as shipped. How to give them to another role is under
   [Who to ask](#who-to-ask).
 

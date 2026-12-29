@@ -93,19 +93,19 @@ they submitted; ownership is the account name stored at submit. A caller who als
 enforcement off, administrators read all. The get answers another submitter's id exactly as it
 answers an unknown id (`404`, not found), and the `422` unreadable-row answer is given only for a
 row the caller may read. The scope is part of the store's `get`, `list` and `head_of` queries, so a
-hidden row is not read. A scope that cannot be decided answers `503` with a retry hint and no row is read: the authorization store cannot be read, this server cannot confirm whether RBAC enforcement is on (the stored setting, read with the grant, is not on), or, with RBAC off, the role of the token's owner cannot be read. With RBAC off and the account store failing, the first permission check of the route can answer `403` before the scope is decided. A scope
-that is decided as own by a token caller writes an audit row: an API token, an MCP token or an engine
-principal without `OutboundRequestAll:Read` leaves one `auth.permission_required` row with result
-`denied`, naming `OutboundRequestAll:Read`, on each list or get, and the read succeeds. This is
-expected, and polling writes one row per call. A cookie session writes none, and neither does a caller
-who holds the permission. The per-connection health read and the
+hidden row is not read. A scope that cannot be decided answers `503` with a retry hint and no row is read: the authorization store cannot be read, this server cannot confirm whether RBAC enforcement is on (the stored setting, read with the grant, is not on), or, with RBAC off, the role of the token's owner cannot be read. With RBAC off and the account store failing, the first permission check of the route can answer `403` before the scope is decided. The
+check that decides the scope writes no audit row. The per-connection health read and the
 Integrations panel show every submitter's queue counts, so they need `OutboundRequestAll:Read` as
 well as `OutboundConnection:Read`. An account deleted and created again under the same name reads the
-requests of the earlier account. The one
-permission that cancel, resolve, replay and preview check is `OutboundRequest:Write`, whoever submitted
-the request. A role that
+requests of the earlier account. 
+
+**Acting.** The one permission that cancel, resolve and replay check is `OutboundRequest:Write`, whoever
+submitted the request. The preview checks `OutboundRequest:Write` too, and it has the scope of a read: a
+caller previews the requests they submitted, and every submitter's with `OutboundRequestAll:Read`; another
+submitter's id answers as an unknown id, and a scope that cannot be decided answers `503`. A role that
 resolves or replays another submitter's request also needs `OutboundRequest:Read` and
-`OutboundRequestAll:Read` to read the attempt number that both calls take.
+`OutboundRequestAll:Read` to read the attempt number that both calls take, and a replay needs the token of
+a preview. From the answers of cancel, resolve and replay, a holder of `OutboundRequest:Write` can learn whether another submitter's request exists, the state it is in, its generation and why an action was refused. They show no variable, URL, header or body.
 
 What a list entry shows: id, connection id and slug, pack, definition, state, outcome, a neutral
 outcome reason, the attempt number, the created, updated, expiry and next-attempt times in
@@ -790,7 +790,7 @@ The detail names the request id, generation, the states before and after, the at
 and the note; it holds whether a reference was given and its length, never the reference. A replay's row
 names the same fields and never the preview token. A preview served over REST writes no audit row by design:
 the preview masks personal values and never opens the credential, and any other value is shown in clear to
-a `Write` holder. A preview writes no `outbound.request.*` audit row, except the `outbound.request.preview` denied row that an engine principal's refused call writes. The system also writes the rows it writes for any call: over MCP the generic `mcp.preview_outbound_request` row, and over REST the standard `auth.permission_required` denied row when the permission gate refuses the caller (`auth.approval_required` for a supervised MCP-tier token). A failure to store the outcome row after the change is counted in
+a `Write` holder who submitted the request or holds `OutboundRequestAll:Read`. A preview writes no `outbound.request.*` audit row, except the `outbound.request.preview` denied row that an engine principal's refused call writes. The system also writes the rows it writes for any call: over MCP the generic `mcp.preview_outbound_request` row, and over REST the standard `auth.permission_required` denied row when the permission gate refuses the caller (`auth.approval_required` for a supervised MCP-tier token). A failure to store the outcome row after the change is counted in
 `yuzu_server_outbound_audit_failures_total` and does not undo the change.
 
 The REST and MCP surfaces, not the service, refuse a federated principal (an id containing a
@@ -802,12 +802,10 @@ characters of the payload digest, the surface (`rest` or `mcp`), the id of the A
 success, the state, whether the request already existed, whether a caller key was given (`keyed`) and whether an ordering key was given (`ordered=true` or `ordered=false`, never the key). Only the live `success` row carries `ordered`: the `attempted` and `failure` rows and a row the reconciler writes later do not. The principal on the row is cut to 128 bytes. A submit refused before it is stored by the route (a federated principal, a malformed body) writes one `denied` row. It never holds a
 variable value or the caller key (only whether there was one).
 
-A list or get writes no `outbound.request.*` row. Its scope check can write one
-`auth.permission_required` row: when an API token, an MCP token or an engine principal lacks
-`OutboundRequestAll:Read`, the check leaves one row with result `denied`, naming
-`OutboundRequestAll:Read`, on each call, and the read succeeds with the caller's own requests. This is
-expected, and a client that polls writes one row per call. A cookie session writes no such row, and
-neither does a caller who holds the permission.
+A list or get writes no `outbound.request.*` row. The check that decides whose requests a list, a get or
+a preview shows writes no audit row for any caller, because nothing was refused: a caller without
+`OutboundRequestAll:Read` gets their own requests. A caller refused `OutboundRequest:Read` (or, for a
+preview, `OutboundRequest:Write`) gets the standard `auth.permission_required` denied row.
 
 ## Start-up and observability
 

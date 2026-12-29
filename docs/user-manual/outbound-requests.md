@@ -47,10 +47,13 @@ the queue are described for developers in [`docs/outbound-requests.md`](../outbo
   every submitter's requests.
 - Only the Administrator role holds these as shipped. A role meant to see every submitter's
   requests, connection health or the outbound settings panel needs `OutboundRequestAll:Read`.
-- The one permission that cancel, resolve, replay and preview check is `OutboundRequest:Write`, whoever
+- The one permission that cancel, resolve and replay check is `OutboundRequest:Write`, whoever
   submitted the request.
   A role that resolves or replays another submitter's request also needs `OutboundRequest:Read` and
   `OutboundRequestAll:Read` to read the attempt number that both calls take.
+- A preview needs `OutboundRequest:Write` and shows the requests the account submitted, or every
+  submitter's with `OutboundRequestAll:Read`. Another submitter's id answers as an unknown id does.
+- From the answers of cancel, resolve and replay, a holder of `OutboundRequest:Write` can learn whether another submitter's request exists, the state it is in, its generation and why an action was refused. They show no variable, URL, header or body.
 - A federated account or an engine principal cannot submit, so with the own read alone its list is
   empty. It needs `OutboundRequestAll:Read` to read other submitters' requests.
 - **Giving a custom role the wider read.** No route, tool or page edits a custom role's permissions.
@@ -63,11 +66,8 @@ the queue are described for developers in [`docs/outbound-requests.md`](../outbo
   authorization store cannot be read, this server cannot confirm whether RBAC enforcement is on, or, with
   RBAC off, the role of the token's owner cannot be read. With RBAC off and the account store failing, the first permission check of the route can answer `403` before the scope is decided.
 - With RBAC enforcement off, only administrators read, and they read all.
-- An API token, an MCP token or an engine principal without `OutboundRequestAll:Read` that lists or
-  gets requests leaves one `auth.permission_required` audit row with result `denied`, naming
-  `OutboundRequestAll:Read`, on each call. The read itself succeeds and returns the caller's own
-  requests. This is expected, and a client that polls writes one row per call. An interactive
-  browser sign-in writes no such row, and neither does a caller who holds the permission.
+- The check that decides whose requests are shown writes no audit row, for any caller. A caller refused
+  `OutboundRequest:Read` gets the standard `auth.permission_required` denied row.
 - An account that is deleted and created again under the same name reads the earlier account's
   requests.
 
@@ -205,7 +205,8 @@ metrics, and the reference is not written to the audit row.
   that an engine principal's refused call writes. Over MCP the generic `mcp.preview_outbound_request`
   row is written as for any MCP call, and over REST a refused permission writes the standard
   `auth.permission_required` row (`auth.approval_required` for a supervised MCP-tier token). It needs
-  `OutboundRequest:Write`, because it shows rendered values the read views never show.
+  `OutboundRequest:Write`, because it shows rendered values the read views never show, and
+  `OutboundRequestAll:Read` as well for a request that another account submitted.
 - **What a replay refuses.** A request that is not `dead` (`wrong_state`); one whose variables were removed
   30 days after it ended (`payload_expired`); one whose latest claim's attempt may have reached the vendor
   (`effect_unknown`; earlier attempts are not checked); one that fails a check the preview runs, for example because its connection was removed or
@@ -234,8 +235,7 @@ The steps are in the [operator runbook](../outbound-runbook.md#a-dead-request-is
   and the gauge `yuzu_server_outbound_retention_payloads_overdue` (ended requests that still hold
   their variable values more than 31 days after they ended; 0 when retention keeps up).
 - The audit actions `outbound.request.submit`, `outbound.request.cancel`, `outbound.request.resolve` and `outbound.request.replay` are written for each submit, cancel, resolve and replay (see [audit log](audit-log.md)).
-- Reads write no `outbound.request.*` row. The `auth.permission_required` row of a read by a token
-  caller is described under "Who can read".
+- Reads write no `outbound.request.*` row.
 - A read shows `audit_pending`: the audit row for the latest finished attempt is not yet confirmed.
   It is advisory, not a delivery state.
 

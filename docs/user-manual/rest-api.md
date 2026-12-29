@@ -14992,7 +14992,7 @@ service-scoped token are refused.
 | `GET /api/v1/outbound/requests/{id}` | `get_outbound_request` | `OutboundRequest:Read` (own requests; every submitter's with `OutboundRequestAll:Read`) |
 | `POST /api/v1/outbound/requests/{id}/cancel` | `cancel_outbound_request` | `OutboundRequest:Write` |
 | `POST /api/v1/outbound/requests/{id}/resolve` | `resolve_outbound_request` | `OutboundRequest:Write` |
-| `GET /api/v1/outbound/requests/{id}/preview` | `preview_outbound_request` | `OutboundRequest:Write` |
+| `GET /api/v1/outbound/requests/{id}/preview` | `preview_outbound_request` | `OutboundRequest:Write` (own requests; every submitter's with `OutboundRequestAll:Read`) |
 | `POST /api/v1/outbound/requests/{id}/replay` | `replay_outbound_request` | `OutboundRequest:Write` |
 
 #### `POST /api/v1/outbound/requests`
@@ -15045,7 +15045,7 @@ retry. Audited as `outbound.request.submit`.
 
 List requests, newest first. **Permission:** `OutboundRequest:Read`: a caller reads the requests they submitted, and a caller who also holds `OutboundRequestAll:Read` reads every submitter's. With RBAC off, administrators read all. A read scope that cannot be decided answers `503` with a retry hint and no request is read: the authorization store cannot be read, this server cannot confirm whether RBAC enforcement is on, or, with RBAC off, the role of the token's owner cannot be read. With RBAC off and the account store failing, the first permission check of the route can answer `403` before the scope is decided. Query: `state`, `connection_id`,
 `limit` (1 to 100, default 50) and `cursor` (opaque, from `next_cursor`, which is `null` on the last
-page); a bad or repeated parameter is `400` `bad_query`. `data` is `{requests, next_cursor}`. Writes no `outbound.request.*` row. For an API token, an MCP token or an engine principal without `OutboundRequestAll:Read`, the check of that permission writes one `auth.permission_required` audit row with result `denied`, naming `OutboundRequestAll:Read`, on each call, and the read still succeeds with the caller's own requests. This is expected, and a client that polls writes one row per call. A cookie session writes no such row, and neither does a caller who holds the permission. A snapshot, not live.
+page); a bad or repeated parameter is `400` `bad_query`. `data` is `{requests, next_cursor}`. Writes no `outbound.request.*` row. The check that decides whose requests are shown writes no audit row; a caller refused `OutboundRequest:Read` gets the standard `auth.permission_required` denied row. A snapshot, not live.
 
 #### `GET /api/v1/outbound/requests/{id}`
 
@@ -15054,7 +15054,7 @@ retention deleted: a request that has ended has its variable values removed 30 d
 and is deleted 180 days after it ended, with its attempt records, and a repeat submit with its
 caller key still returns the original id and final state for another 30 days. The exception is a `dead`
 request that has an ordering key: it is never removed or deleted until an operator cancels it, or replays it and it then ends, and its
-windows then run from the cancel or from that end. Writes no `outbound.request.*` row. For an API token, an MCP token or an engine principal without `OutboundRequestAll:Read`, the check of that permission writes one `auth.permission_required` audit row with result `denied`, naming `OutboundRequestAll:Read`, on each call, and the read still succeeds with the caller's own requests. This is expected, and a client that polls writes one row per call. A cookie session writes no such row, and neither does a caller who holds the permission.
+windows then run from the cancel or from that end. Writes no `outbound.request.*` row. The check that decides whose requests are shown writes no audit row; a caller refused `OutboundRequest:Read` gets the standard `auth.permission_required` denied row.
 
 Fields of a list entry: `id`, `connection_id`, `connection_slug`, `pack`, `definition_id`, `state`,
 `outcome`, `outcome_reason`, `attempt_no`, `created_at_ms`, `updated_at_ms`, `expires_at_ms`,
@@ -15149,7 +15149,7 @@ Audited as `outbound.request.resolve` (a `preview_stale` or `not_replayable` ref
 What the next send of a request would be, as the sender would build it now, without sending anything and
 without opening a credential. It runs the sender's connection and pack checks and renders the request; it does not run the submitter's re-authorisation, spacing, the circuit breaker, quota, the credential or the transport checks, so a send of a request that passes can still be refused or held. The request must be `dead` or `needs_resolution` (another state is `409`
 `wrong_state`). **Permission:** `OutboundRequest:Write` (not `Read`: the preview shows rendered values that
-the read views never show); no MFA step-up and no same-site check, because it changes nothing. A service-scoped
+the read views never show), for a request the caller submitted, or any request with `OutboundRequestAll:Read`; a scope that cannot be decided answers `503` with a retry hint and nothing is rendered; no MFA step-up and no same-site check, because it changes nothing. A service-scoped
 token, an engine principal and an MCP-tier token are refused with `403`. A preview writes no `outbound.request.*` audit row, except the `outbound.request.preview` denied row that an engine principal's refused call writes; a caller refused by the permission gate gets the standard `auth.permission_required` denied row (`auth.approval_required` for a supervised MCP-tier token) (over MCP the call writes the generic `mcp.preview_outbound_request` row). `data` is:
 
 | Field | Meaning |
