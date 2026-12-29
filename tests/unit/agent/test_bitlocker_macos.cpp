@@ -302,13 +302,14 @@ TEST_CASE("APFS rows: FileVault Yes is encrypted, No is not_encrypted",
 TEST_CASE("APFS rows: the system volume roles are support volumes in any case",
           "[bitlocker][macos][apfs]") {
     for (const char* role :
-         {"Preboot", "Recovery", "VM", "xART", "Hardware", "preboot", "RECOVERY", "vm", "XART"}) {
+         {"Preboot", "Recovery", "VM", "xART", "Hardware", "Update", "preboot", "RECOVERY", "vm",
+          "XART", "UPDATE"}) {
         ApfsVolumeStatus v;
         v.role = role;
         CAPTURE(role);
         CHECK(is_support_volume(v));
     }
-    for (const char* role : {"Data", "System", "No specific role", "", "Update"}) {
+    for (const char* role : {"Data", "System", "No specific role", ""}) {
         ApfsVolumeStatus v;
         v.role = role;
         CAPTURE(role);

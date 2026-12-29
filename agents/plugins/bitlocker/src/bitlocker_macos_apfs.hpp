@@ -210,13 +210,13 @@ inline std::vector<ApfsVolumeStatus> parse_diskutil_apfs_list(const std::string&
     return volumes;
 }
 
-/// Preboot, Recovery, VM, xART and Hardware volumes are the system's own, hold no user data and
+/// Preboot, Recovery, VM, xART, Hardware and Update volumes are the system's own, hold no user data and
 /// read `FileVault: No` on an encrypted Mac, so reporting them would show the device as partly
 /// unencrypted. Compared without case.
 [[nodiscard]] inline bool is_support_volume(const ApfsVolumeStatus& vol) {
     const std::string role = detail::to_lower(vol.role);
     return role == "preboot" || role == "recovery" || role == "vm" || role == "xart" ||
-           role == "hardware";
+           role == "hardware" || role == "update";
 }
 
 /// The AM-12 row of one APFS volume, keyed by its disk id (`disk3s5`); the schema has no slot for
