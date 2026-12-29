@@ -469,10 +469,9 @@ struct PluginLoader::LoadState {
     // reason as the Linux keepalive (a recycled fd number must not name a loaded file's path).
     std::vector<ScopedFd> held_fds;
 #endif
-    /// Set by load_listed only: a file is loaded through the descriptor its hash was taken from,
-    /// never through its path, and is never unmapped (macOS).
-    bool held_fd_only{false};
-    const std::function<void()>* after_hash{nullptr}; ///< load_listed_for_test: runs before the load
+    /// Set by load_listed only: the images it loads are never unmapped (macOS).
+    bool never_unmap{false};
+    const std::function<void()>* after_hash{nullptr}; ///< the _for_test entries: runs before the load
 
 #ifdef __linux__
     LoadState() = default;
@@ -501,9 +500,7 @@ void PluginLoader::load_file(const std::filesystem::path& file,
     // did three independent path resolutions, each racy against a writer
     // in the plugin directory. We now hash via the held fd, and on Linux
     // load via `/proc/self/fd/N` so dlopen sees the same inode the hash
-    // covered. On macOS a listed load goes through `/dev/fd/N` the same way;
-    // scan() there loads by path, so its race window narrows (no separate
-    // symlink stat) but is not fully eliminated. Documented residual on darwin.
+    // covered. On macOS the load goes through `/dev/fd/N` the same way.
     //
     // Windows (cross-platform-debt closure): CreateFileW with
     // FILE_SHARE_READ only (no SHARE_WRITE, no SHARE_DELETE) — while we
@@ -679,24 +676,17 @@ void PluginLoader::load_file(const std::filesystem::path& file,
 #else
     // macOS: no /proc/self/fd, but dyld loads `/dev/fd/N` from the held inode.
     //
-    // A listed load (the session helper's only load) goes through the descriptor the hash was
-    // taken from, so a swap of the path after the hash check loads nothing else; there is no
-    // fallback to the path, and a failed load is a LoadError. The image is never unmapped: the
-    // helper's plugin queues blocks to the main queue and owns AppKit objects that the main
-    // thread may run or release after the plugin's shutdown call.
-    //
-    // scan() keeps the path load: the residual race window runs from the held-fd hash through
-    // dlopen's own open (the fd keeps the original inode alive, so a writer can rotate the path
-    // entry but not remove our inode).
-    const auto load_by_descriptor = [&] {
-        std::filesystem::path fd_path{"/dev/fd/"};
-        fd_path += std::to_string(guard.fd);
-        auto held = PluginHandle::load_via(file, fd_path, /*never_unmap=*/true);
-        state.held_fds.emplace_back(guard.fd); // the pass owns it from here
-        guard.fd = -1;
-        return held;
-    };
-    auto loaded = state.held_fd_only ? load_by_descriptor() : PluginHandle::load(file);
+    // scan() and load_listed() both load through the descriptor the hash was taken from, so a
+    // swap of the path after the hash check loads nothing else; there is no fallback to the path,
+    // and a failed load is a LoadError. A rewrite of the held file in place is still seen by the
+    // load (docs/darwin-compat.md). A listed image is never unmapped: the session helper's plugin
+    // queues blocks to the main queue and owns AppKit objects that the main thread may run or
+    // release after the plugin's shutdown call.
+    std::filesystem::path fd_path{"/dev/fd/"};
+    fd_path += std::to_string(guard.fd);
+    auto loaded = PluginHandle::load_via(file, fd_path, state.never_unmap);
+    state.held_fds.emplace_back(guard.fd); // the pass owns it from here
+    guard.fd = -1;
 #endif
     if (loaded) {
         // The descriptor name is plugin-self-declared and crosses the C ABI
@@ -798,6 +788,21 @@ PluginLoader::ScanResult
 PluginLoader::scan(const std::filesystem::path& plugin_dir,
                    const std::unordered_map<std::string, std::string>& allowlist,
                    const PluginSigningPolicy& signing, bool allowlist_required) {
+    return scan_hooked(plugin_dir, allowlist, signing, allowlist_required, nullptr);
+}
+
+PluginLoader::ScanResult
+PluginLoader::scan_for_test(const std::filesystem::path& plugin_dir,
+                            const std::unordered_map<std::string, std::string>& allowlist,
+                            const std::function<void()>& after_hash) {
+    return scan_hooked(plugin_dir, allowlist, {}, false, &after_hash);
+}
+
+PluginLoader::ScanResult
+PluginLoader::scan_hooked(const std::filesystem::path& plugin_dir,
+                          const std::unordered_map<std::string, std::string>& allowlist,
+                          const PluginSigningPolicy& signing, bool allowlist_required,
+                          const std::function<void()>* after_hash) {
     ScanResult result;
 
     if (!std::filesystem::is_directory(plugin_dir)) {
@@ -815,6 +820,7 @@ PluginLoader::scan(const std::filesystem::path& plugin_dir,
     }
 
     LoadState state;
+    state.after_hash = after_hash;
     for (const auto& entry : std::filesystem::recursive_directory_iterator(plugin_dir)) {
         if (!entry.is_regular_file())
             continue;
@@ -841,7 +847,7 @@ PluginLoader::load_listed_hooked(std::span<const ListedPlugin> listed,
                                  const std::function<void()>* after_hash) {
     ScanResult result;
     LoadState state;
-    state.held_fd_only = true;
+    state.never_unmap = true;
     state.after_hash = after_hash;
     for (const auto& item : listed) {
         std::error_code ec;

@@ -965,6 +965,34 @@ TEST_CASE("PluginLoader::load_listed loads the file whose hash was checked, not 
     CHECK(result.loaded.front().sha256() == sha);
 }
 
+TEST_CASE("PluginLoader::scan loads the file whose hash was checked, not what the path names "
+          "afterwards",
+          "[plugin_loader][scan_held]") {
+    yuzu::test::TempDir tmp{"yuzu_test_scan_swap_plugin_"};
+    yuzu::test::TempDir aside{"yuzu_test_scan_swap_other_"};
+    fs::create_directories(tmp.path);
+    fs::create_directories(aside.path);
+    const auto scanned = stage_fixture("session_fixture_plugin", tmp.path);
+    const auto other = stage_fixture("abi3_fixture_plugin", aside.path); // outside the scanned directory
+    const auto sha = yuzu::agent::sha256_file(scanned);
+
+    // Another library renamed over the scanned path between the hash check and the load. Load by
+    // path instead of the held descriptor and the swapped library is the one loaded.
+    std::error_code swap_ec;
+    auto result = yuzu::agent::PluginLoader::scan_for_test(
+        tmp.path, {{scanned.filename().string(), sha}},
+        [&] { fs::rename(other, scanned, swap_ec); });
+
+#ifdef _WIN32
+    CHECK(swap_ec); // the held handle forbids the rename
+#else
+    CHECK_FALSE(swap_ec); // the path entry names the other library
+#endif
+    REQUIRE(result.errors.empty());
+    REQUIRE(result.loaded.size() == 1);
+    CHECK(std::string_view{result.loaded.front().descriptor()->name} == "session_fixture");
+}
+
 #ifdef __linux__
 TEST_CASE("PluginLoader::load_listed on Linux fails closed when the held file is not loadable, "
           "whatever the path names afterwards",
@@ -1014,6 +1042,26 @@ bool is_mapped(const void* address) {
 }
 
 } // namespace
+
+// Each file of a scan is loaded through its own descriptor's `/dev/fd/N` path: a pass that let a
+// number come round again would hand the second load the first library.
+TEST_CASE("PluginLoader::scan on macOS loads each file of a directory as itself",
+          "[plugin_loader][scan_held]") {
+    yuzu::test::TempDir tmp{"yuzu_test_scan_mac_pair_"};
+    fs::create_directories(tmp.path);
+    const auto session = stage_fixture("session_fixture_plugin", tmp.path);
+    const auto plain = stage_fixture("abi3_fixture_plugin", tmp.path);
+
+    auto result = yuzu::agent::PluginLoader::scan(tmp.path);
+
+    REQUIRE(result.errors.empty());
+    REQUIRE(result.loaded.size() == 2);
+    for (const auto& handle : result.loaded) {
+        const std::string_view name{handle.descriptor()->name};
+        CHECK(name == (handle.source_path() == session ? "session_fixture" : "abi3_fixture"));
+        CHECK(handle.path() == handle.source_path().string()); // never /dev/fd/N
+    }
+}
 
 TEST_CASE("PluginLoader::load_listed on macOS names the real path and never unmaps",
           "[plugin_loader][load_listed]") {

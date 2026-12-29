@@ -337,6 +337,13 @@ public:
         const PluginSigningPolicy& signing = {},
         bool allowlist_required = false);
 
+    /// scan with `after_hash` run once per file, after its hash check and before the library is
+    /// loaded: the window a swap of the path would have to hit.
+    [[nodiscard]] static ScanResult
+    scan_for_test(const std::filesystem::path& plugin_dir,
+                  const std::unordered_map<std::string, std::string>& allowlist,
+                  const std::function<void()>& after_hash);
+
     /// Load exactly the listed files and nothing else: no directory is read. Each path must be
     /// absolute with this platform's plugin extension; the file is hashed under the held handle
     /// and refused, before the library is mapped, unless it matches. The same symlink refusal and
@@ -354,6 +361,11 @@ private:
 
     [[nodiscard]] static ScanResult load_listed_hooked(std::span<const ListedPlugin> listed,
                                                        const std::function<void()>* after_hash);
+    [[nodiscard]] static ScanResult
+    scan_hooked(const std::filesystem::path& plugin_dir,
+                const std::unordered_map<std::string, std::string>& allowlist,
+                const PluginSigningPolicy& signing, bool allowlist_required,
+                const std::function<void()>* after_hash);
 
     /// Verify and load one file into `result`. `allowlist` is null when no hash check applies.
     static void load_file(const std::filesystem::path& file,
