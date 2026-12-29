@@ -11,6 +11,18 @@ A statement elsewhere on this page that a rollback, a mixed fleet or an in-place
 
 Running `dev` between releases? Some entries below describe changes on `dev` that are not in a release yet. For what a `git pull` of `dev` changed, run the repository script `python3 scripts/whats-new.py` (`--versions` for the version bumps, rebuild notes and Docker image bumps); see `changelog.d/README.md`.
 
+## Behaviour change: fleet and host topology replies are returned only after their access row is saved
+
+**Not a Breaking lead:** no flag or route is added or removed. A server whose audit store is writable serves these routes.
+
+- **REST and fragments.** `GET /api/v1/viz/fleet/topology`, `GET /api/v1/viz/host/{id}/topology` and the two `/fragments/viz/...` twins write their `viz.fleet_topology` or `viz.host_topology` success row before the reply is handed over. When the row cannot be saved the answer is `503` with `Sec-Audit-Failed: true`, the A4 error envelope and `retry_after_ms: 5000`, and it carries no process, user or connection. A server running with audit off serves.
+- **MCP.** `get_fleet_topology` and `get_host_topology` answer the same condition with a retryable internal error (`-32603`, `retry_after_ms: 5000`) and no topology. Their output schemas list no `audit_persisted` key and no topology result carries one: the retryable error is the signal that no topology was returned.
+- **Dashboard.** The `/viz/fleet` and `/viz/host/<id>` pages read `Sec-Audit-Failed` on a `503` and show that the access could not be recorded, so nothing is shown, and to retry shortly. The kill-switch text is shown for any other `503`.
+- **Affected.** REST and MCP clients that read the topology, clients of the two fragments, and monitoring rules that look for `audit_persisted: false` on the two MCP tools.
+- **To do.** Treat a `503` with `Sec-Audit-Failed: true` as retry after `retry_after_ms`, never as an empty fleet. A rule that looks for `audit_persisted: false` never matches a topology result from these two tools: alert on the MCP error message `audit subsystem unavailable, request not served`, or on the server alert `YuzuAuditPersistFailures`, which counts the saves that the audit store reports as failed.
+
+No config or data migration is required.
+
 ## ⚠️ Breaking: `device_identity.ou` and `device_identity.domain` write no row and return 1 when their read fails, Linux `domain` is the directory join only, and `site` is a Windows action
 
 This describes the build in a fresh deployment (see "Deployment contract (hard cutover)" in the Forensics section of this page): every writer runs this build.
@@ -143,6 +155,60 @@ sends a request yet and there is no management API yet. A KEK rotate or re-wrap 
 of waiting for another write, so it cannot hold that up), and a connection credential write is
 refused while a rotation or re-wrap runs. See
 [outbound connections](../outbound-connections.md).
+
+## Behaviour change: an outbound connection can hold a staged credential (REST)
+
+Administrators can stage a next credential on an outbound connection and make it current in one step
+(`POST /api/v1/outbound/connections/{id}/credential/stage`, `.../credential/promote` and
+`.../credential/discard`). See [outbound connections](outbound-connections.md#rotating-a-credential) and
+[the connection reference](../outbound-connections.md#credential-rotation).
+This build is supported in a fresh deployment only, where every writer runs it (see "Deployment contract
+(hard cutover)" in the Forensics section of this page). What it does:
+
+- **Schema version 4 of `outbound_connection_store`.** The `connection` table has the columns
+  `next_credential` (sealed with the same envelope encryption as `credential`, in its own registered
+  column), `next_staged_at` and `next_revision`. The server refuses to start if it cannot register
+  `next_credential` with the secret codec. KEK rotation and re-wrap cover both columns, and a database
+  backup holds both sealed; restore a dump together with the matching KEK files, as for every secret
+  column.
+- **Nothing is staged until an operator calls a route.** Stage, promote and discard need
+  `OutboundConnection:Write` (no new securable, role or setting) and MFA step-up on a browser session. **An API
+  token is not asked for MFA**, so an administrator's API token can stage and promote a credential with no
+  second factor. There is no MCP tool and no second approver.
+- **Three step-up rows.** The step-up table classifies the three routes `kRequired`, so the central check gates 57
+  routes (55 ordinary rows and the 2 factor-credential rows).
+- **The connection view has three fields for it.** `has_next_credential`, `next_staged_at` (`null` when nothing is
+  staged) and `next_revision`. A client that checks these fields should tolerate fields it does not know. The MCP
+  reads do not change.
+- **A replace can drop a staged credential.** A `PUT` that carries a credential, or that moves the connection to `none`, discards the staged credential, moves `next_revision` and writes
+  `staged_credential=dropped` in its audit row; its reply does not say so. A `PUT` that keeps the stored credential keeps the staged one.
+- **A stage opens the current credential first.** It is refused `409` `current_unusable`, with nothing staged, when the
+  current credential is missing, does not open or was sealed for another destination than the connection names. Rule out a key rotation
+  that this server did not see, then replace the connection with its credential to recover; a stage does not repair a damaged current credential, and a promote of a credential staged
+  earlier does when the current one is missing or does not open.
+- **The reply and the audit row carry the numbers the call committed.** A stage, promote or discard answers with the
+  connection, or with only `id`, `revision` and `next_revision` when another call changed it first or it could not be read
+  back. Each success row adds `new_revision` and `new_next_revision`.
+- **`error.reason` on every outbound connection route.** A refusal that a connection route makes itself (create,
+  replace, delete, pause, resume and the reads as well as the three calls) holds a closed token for its cause, except the `503` for an unavailable audit log and the
+  `503` of a server whose connection routes are not set up. The field is additive: a client that checks the fields of an error body should tolerate it.
+- **Restart every other server after a KEK rotation,** before a create, a replace with a credential, a stage or a
+  promote. First make sure its keys directory holds the new `secrets-kek-v<N>.key`: a server that cannot find it does not
+  start. A server that did not see the rotation cannot open a credential sealed under the new version, and a create or a
+  replace on it seals under the old one.
+- **A promote overwrites the old credential.** It is not kept in the row; dead row versions, the write-ahead log and
+  backups still hold it, sealed, and a discarded staged credential or one dropped by a replace stays there in the same
+  way. Keep the old secret in your own vault until the first sends on the new one have succeeded, and revoke it at the
+  vendor afterwards. After you restore a backup, check each connection's current credential with the vendor, and do
+  not use a `revision` or `next_revision` read before the restore.
+- **A send that read the connection before a promote is held 60 seconds** and goes out on the new credential; it
+  is not failed. A send already on the wire finishes on the credential it started with. When the vendor has
+  already refused the old secret, the `401` holds the connection for up to 15 minutes, and a promote does not
+  release it.
+- **New audit actions** `outbound.connection.credential.stage`, `.promote` and `.discard`.
+- **Three new OpenAPI operations.** The document has `postOutboundConnectionsByIdCredentialStage`,
+  `postOutboundConnectionsByIdCredentialPromote` and `postOutboundConnectionsByIdCredentialDiscard`, all typed. No other
+  `operationId` differs, so a generated client has three more methods.
 
 ## Behaviour change: outbound requests can be submitted and read (REST and MCP)
 
@@ -281,7 +347,12 @@ The server now runs two extra background threads, on the leader only: the outbou
   connection's host and port. Allow the egress from every replica: only the current leader sends, so
   the source address changes on a failover.
 - **Deployment:** this describes the build in a fresh deployment (see "Deployment contract (hard cutover)" in the Forensics section of this page): every replica runs this build, and this page gives no procedure for an in-place, rolling or mixed-version upgrade.
-- **Pack changes:** a changed pack digest or definition ends queued requests `dead`.
+- **Pack changes:** a changed pack digest or definition ends queued requests `dead` (`pack_changed`), and
+  a repeat of a caller key first used under another digest answers `key_conflict` until at least
+  210 days after the first request ended: check what the first request did before using a new key, or the
+  vendor can get a second record. The shipped
+  ServiceNow pack states registry version 6, which is part of its digest: see
+  [the ServiceNow pack](../outbound-servicenow-pack.md).
 
 See [outbound sender](../outbound-sender.md).
 
@@ -1416,6 +1487,16 @@ Measured with that block, all three calls answered `EPERM` with `Seccomp` 2. A d
    ExecStartPre=-/bin/rm -rf /var/lib/yuzu-agent/dmi /var/lib/yuzu-agent/dmi.tmp
    ```
 
+## New: an alert for stalled Spark fix writes, dormant until the Spark fix path is on (#10620)
+
+This describes the build in a fresh deployment (see "Deployment contract (hard cutover)" in the Forensics section of this page): every writer runs this build, and this page is not a procedure for a rolling or mixed-version upgrade.
+
+**What changed.** Additive: the group `yuzu-fleet-spark-rung1` in `docs/prometheus/yuzu-alerts.yml` gains `YuzuGuardianFixWritesStalled`, severity warning, with no hold. It reads `yuzu_fleet_guardian_fix_writes_stalled`. No metric, agent or server behaviour changes.
+
+**What to do.** Nothing, unless you load `docs/prometheus/yuzu-alerts.yml` into Prometheus (no compose file the project ships loads it). If you do, route `severity=warning` in Alertmanager as for the other rules in the file, and load the file only from a build that includes the gauge: without the series the alert never fires and looks healthy.
+
+**What you may see.** Nothing today: a genuine gauge exists only for a Windows agent running `prefer_spark`, which no released agent does, so the alert cannot fire on genuine telemetry from a released fleet. A forged or erroneous heartbeat tag can still raise it (the server accepts any value up to 1000000000 from any agent), so route it and treat an unexplained firing as unverified. When it can, it fires on any observed nonzero (there is no hold) and stays up about 5 minutes after the last one. A quiet alert does not show that fix writes are being measured, because the series is absent both when nothing is stalled and when no agent runs the fix path; to tell "nothing stalled" from "no agent runs the fix path", read `sum by (job) (yuzu_fleet_agents_guardian_fix_reporting{os="windows"} - yuzu_fleet_agents_guardian_fix_disabled{os="windows"})` (subtract before summing; a missing pair reads as no data). That reading cannot show that the server exports the gauge, because the gauge is also absent when healthy, so load the file only from a build that includes it. The `HELP` text of the gauge on `/metrics` still says MONITOR-ONLY, which is stale; correcting that server string is a recorded follow-up. See [Guaranteed State](guaranteed-state.md#a-fix-write-that-does-not-finish) and [Metrics](metrics.md).
+
 ## New: two alerts for the Spark Service mechanism on Windows and Linux; the Linux one fires while containerised agents report (#8988)
 
 This describes the build in a fresh deployment (see "Deployment contract (hard cutover)" in the Forensics section of this page): every writer runs this build, and this page is not a procedure for a rolling or mixed-version upgrade.
@@ -2348,7 +2429,7 @@ A `GET` or streamed `POST` stream on `/mcp/v1/` ends with `credential_revoked` w
 - **Slow readers lose the oldest events.** The legacy `/events` and `GET /sse/executions/{id}` now queue at most 500 events and 8 MiB per connection; an `events-dropped` frame says how many were lost. Neither queue was capped before.
 - **The dashboard.** The executions drawer and the Executions page stop on `stream-closed` for a revoked credential. When the caller's authority changed (`authority_changed`) they read the run again and reattach if it is still admitted, waiting longer each time streams keep closing (up to 5 minutes). They retry a refused reconnect with a jittered backoff of 1 to 60 seconds; a `403` or `404` stops them, and after 30 tries with no successful open they give up and show "Live updates unavailable.". A session that has really expired can show "Reconnecting" until then. When the server reports dropped frames, the dashboard console shows "Live updates were missed", re-reads the agent list, and re-reads the current results page once output has been quiet for 2 seconds (after 15 seconds if it never pauses, which may duplicate or miss rows), and the groups page and Settings re-read the pending-agent queue. The pages that hold the legacy `/events` stream (the dashboard console, the groups page and the Settings pending-agents section) stop at `stream-closed` and reconnect by themselves otherwise. The dashboard console is the exception to stopping: its own heartbeat watchdog re-attaches, so after a grant is removed while the session stays valid it keeps retrying (refused with 403) until the page is closed. After a session revoke the page leaves for the sign-in page.
 - **Proxies and load balancers.** The server sends a heartbeat about every 3 seconds, so an idle timeout of a few seconds or more does not end a stream. A front end that caps a connection's total duration below 27 to 30 minutes ends the stream with no final frame; a client that treats every end as "reconnect" copes, and one that does not will stop receiving. Event ids are per replica, so reconnect with `Last-Event-ID` to the same replica (running more than one replica is not supported today).
-- **Idle sessions.** A recheck is not activity, but a reconnect is. With `--session-inactivity-secs` shorter than a stream's lifetime (27 to 30 minutes), one open stream alone no longer keeps a cookie session alive; with a longer timeout each renewal reconnect does, up to the 8 hour session lifetime.
+- **Idle sessions.** Neither a recheck, a stream reconnect nor a request the page makes by itself counts as activity. With `--session-inactivity-secs` set, an unattended page idles out and its stream closes as `credential_revoked`.
 
 **What an operator sees.**
 
@@ -2363,6 +2444,15 @@ A `GET` or streamed `POST` stream on `/mcp/v1/` ends with `credential_revoked` w
 **Not changed.** Frames are still projected for the caller's scope before they are written; the MCP streams already revalidated on their own pump and are untouched; there is no new flag and nothing to migrate.
 
 **Rollback.** There is no schema change and no stored state, and there is no flag for the stream bounds or for the one-credential rule below, so backing out is a binary swap that reverts both together; a client that cannot ride a periodic disconnect has no workaround short of that. Returning to a build without this change is outside the deployment contract (see "Deployment contract (hard cutover)").
+
+## ⚠️ Behaviour change: with `--session-inactivity-secs` set, an unattended dashboard tab is signed out
+
+This applies only when `--session-inactivity-secs` (`YUZU_SESSION_INACTIVITY_SECS`) is above `0`; the default is `0`. Only requests that follow the operator's input reset the idle window. The dashboard's own timer refreshes, result polls and live-update streams do not (see [Session lifetime](authentication.md#session-lifetime)).
+
+- A tab left open, including a read-only view or a wall display, is invalidated at the server once the window passes. Its next refresh, or the end of its live-update stream, goes to the sign-in page.
+- Typing into a form, reading and scrolling send no request, so they do not by themselves extend the session. If the session idles out first, unsent input is lost.
+- Work that a page's own polling drives stops at the sign-out. An `/auto` Deploy run advances only while its page polls it: after signing in again, open the deploy panel for the same pre-flight run and click **Deploy go-cohort**, which re-attaches to the run in progress (see [Pre-flight](preflight.md)).
+- A dashboard session that this server was itself told to sign out or revoke gets no unreadable-store grace on its open event streams: they close at the next check even though the store cannot be read. A sign-out or revoke made on another replica while this server cannot read the session store cannot be seen, so that stream gets the grace.
 
 ## Behaviour change: a request is held to one credential (#7815)
 
@@ -4244,7 +4334,7 @@ the session store it uses to end the account's sessions the same way.
 
 ## ⚠️ Breaking: the OpenAPI document is larger and typed, every operation has an `operationId`, and there is a `/swagger` page
 
-**What changed.** `GET /api/v1/openapi.json` now gives 338 of its 340 operations a success response with a content block (the previous release's document listed 241 operations and did so for 14), and every operation carries an `operationId` (the earlier document had none; the stored-definition execute route is `postInstructionsByIdExecute`). The document also lists 85 operations that the previous release's document did not, among them `GET /config`, `PUT /config/{key}`, `POST /workflows/{id}/execute` (`postWorkflowsByIdExecute`) and `GET`, `PUT` and `DELETE /dex/score-policy`; all 85 are typed. Five operations the previous release's document listed (`GET /tar/capture-sources`, `GET /tar/process-tree`, `GET /tar/retention-paused`, `POST /tar/retention-paused/purge` and `POST /result-sets/from-tar-query`) are no longer listed. The default form of the document, which is also what the MCP resource `yuzu://openapi` serves, grew from about 314 KB (the previous release, v0.14.1) to about 670 KB as served. A second form, `GET /api/v1/openapi.json?guides=true` (the value must be exactly `true` or `1`), adds a prose guide to each of the 50 tag groups. The MCP resource and the discover tools never serve the guide form, short of a build defect. A new dashboard page, `/swagger`, renders the guide form in the browser. Both the route and the page need `Infrastructure:Read`, and the page has no navigation entry. The default form is re-serialised by the server, so its key order and whitespace differ from the guide form. Making the document typed changes the description of the API, not a route, request or response (the routes this release adds and the behaviour it changes are described in their own sections of this document), so the version rule in `docs/api-versioning-policy.md`, which governs routes and fields, does not call for a new version on account of the typing. It is marked Breaking because a generated client, a byte-for-byte pin of the document or a size-limited context stops working as before. <!-- cutover-ok: the note of a released build; the edit moves the operation counts only -->
+**What changed.** `GET /api/v1/openapi.json` now gives 341 of its 343 operations a success response with a content block (the previous release's document listed 241 operations and did so for 14), and every operation carries an `operationId` (the earlier document had none; the stored-definition execute route is `postInstructionsByIdExecute`). The document also lists 107 operations that the previous release's document did not, among them `GET /config`, `PUT /config/{key}`, `POST /workflows/{id}/execute` (`postWorkflowsByIdExecute`) and `GET`, `PUT` and `DELETE /dex/score-policy`; all 107 are typed. Five operations the previous release's document listed (`GET /tar/capture-sources`, `GET /tar/process-tree`, `GET /tar/retention-paused`, `POST /tar/retention-paused/purge` and `POST /result-sets/from-tar-query`) are no longer listed. The default form of the document, which is also what the MCP resource `yuzu://openapi` serves, grew from about 314 KB (the previous release, v0.14.1) to about 670 KB as served. A second form, `GET /api/v1/openapi.json?guides=true` (the value must be exactly `true` or `1`), adds a prose guide to each of the 50 tag groups. The MCP resource and the discover tools never serve the guide form, short of a build defect. A new dashboard page, `/swagger`, renders the guide form in the browser. Both the route and the page need `Infrastructure:Read`, and the page has no navigation entry. The default form is re-serialised by the server, so its key order and whitespace differ from the guide form. Making the document typed changes the description of the API, not a route, request or response (the routes this release adds and the behaviour it changes are described in their own sections of this document), so the version rule in `docs/api-versioning-policy.md`, which governs routes and fields, does not call for a new version on account of the typing. It is marked Breaking because a generated client, a byte-for-byte pin of the document or a size-limited context stops working as before. <!-- cutover-ok: the note of a released build; the edit moves the operation counts only -->
 
 **Who is affected.** Anyone who generates a client from the document (typed return types, renamed methods and a changed security-scheme model can break generated code), anyone who compares or hash-pins the document byte for byte, and any agentic worker that reads `yuzu://openapi` into its context.
 

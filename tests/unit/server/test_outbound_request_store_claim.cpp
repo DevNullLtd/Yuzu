@@ -877,7 +877,7 @@ public:
 };
 
 const char* kE2ePack = R"json({
-  "pack_format": 1, "registry_version": 5, "name": "example_api", "version": 1,
+  "pack_format": 1, "registry_version": 6, "name": "example_api", "version": 1,
   "evidence": {"receiver_dedup": {"source": "vendor_documentation",
       "reference": "Example API guide, section 4", "note": "One effect per key for 24 hours."}},
   "definitions": [

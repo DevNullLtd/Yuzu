@@ -169,8 +169,6 @@ inline constexpr auto kUnitOs = std::to_array<UnitOsRow>({
     {"browser_inventory", "browsers", kWin | kLin | kMac},
     {"browser_inventory", "profiles", kWin | kLin | kMac},
     {"browser_policy", "policies", kWin | kLin | kMac},
-    {"certificates", "list", kWin | kLin | kMac},
-    {"certificates", "details", kWin | kLin | kMac},
     {"certificates", "delete", kWin | kLin | kMac},
     {"certificates", "discover", kWin | kLin | kMac},
     {"certificates", "protocols", kWin | kLin | kMac},

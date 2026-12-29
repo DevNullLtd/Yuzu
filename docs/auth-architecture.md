@@ -762,6 +762,58 @@ previously-reserved `sessions.last_activity_at` column end-to-end.
   windows carrying the same treatment plus hard authored-width ceilings — see
   below.) `AuthManager::session_inactivity_` holds the configured window (set once
   at startup via `set_session_inactivity`).
+- **Only the operator's own requests slide the window.** `AuthRoutes::resolve_session`,
+  the cookie chokepoint, reads the session with `session_touch_for_request`
+  (`request_activity.hpp`): `SessionTouch::kNone` (same verdict, no slide, no
+  durable touch) for a request carrying `X-Yuzu-Automatic` and for the three
+  event-stream paths (a browser `EventSource` cannot set a header), else
+  `kSlide`. The header is client-supplied and never changes what is admitted:
+  it can only stop a session being extended and turn the refusal of an unreadable
+  session into a `503` (below). The one client-side place is the shell's `kActivityScript`
+  (`app_shell.cpp`): it wraps `XMLHttpRequest` and `fetch` and marks a
+  same-origin request made more than 5 s after the last trusted input event (or
+  accepted `confirm`/`prompt`). A marked `GET` answered `401` sends the page to
+  `/login`; htmx requests follow their `HX-Redirect` instead.
+- **An unreadable session is not a signed-out one.** When a request the page made
+  by itself (marked, or an event-stream path) carries a cookie whose session row
+  or account state cannot be read, the pre-routing handler and
+  `AuthRoutes::require_auth` answer a retryable `503` (`retry_after_ms` 5000), with
+  no `HX-Redirect`, so the page stays and typed input is kept
+  (`AuthRoutes::session_unreadable`, `respond_session_unreadable`). A session
+  known to have ended (absent, expired, idled out on a row that was read, account
+  inactive, or one this server was told to end: Open streams, item 5) is still `401`, and the operator's own requests are answered `401` in
+  both cases (`POST /logout` aside, below).
+  `tests/test_session_activity_marker.py` fails a page without the shell, a
+  request mechanism the script does not wrap, and an unlisted stream URL.
+- **Sign out reaches its handler.** The pre-routing handler resolves through
+  `AuthRoutes::resolve_session_or_sign_out`: `POST /logout` with a session cookie
+  that cannot be resolved, but is in this server's record of admitted sessions
+  (ended entries included), passes with a placeholder that names no principal and
+  has an empty `auth_source`, so the same-site gate treats it as a cookie
+  session. Any other unresolved cookie gets the ordinary unauthenticated answer:
+  no audit row and no store write; the only thing that can be kept is the
+  in-memory record described next. So while the store cannot be read, a
+  server that has not admitted the session (restart, another replica, record
+  full) cannot complete the sign-out: it answers a `503` that says so
+  (`SignOutUnreadable503`), not the sign-in redirect, and writes no audit row or
+  analytics event. If the request passes the same-site predicate
+  (`browser_write_is_cross_site`) it records the token hash in memory
+  (`AuthManager::record_unadmitted_sign_out`): at most 10,000 entries, each
+  expiring after 8 hours, the longest a session can live (an expired one is removed
+  only when room is needed), live ones never evicted, nothing
+  changed when full (one warning log), no session-cache epoch bump. Such a
+  session is then refused on every read but the sign-out's own, so once the store
+  answers a retry deletes the row and is audited. A restart forgets the record,
+  and no other server has it.
+  `AuthManager::sign_out_session` then deletes the
+  row. If the delete fails, a server with a record of the session refuses it
+  outright, readable store or not, until its absolute expiry or a restart, and
+  answers `503` with the cookie kept; a retry deletes the row. Only this explicit
+  sign-out refuses a session that way: a failed revoke-all, role change or the
+  undo of a refused sign-in does not. A cookie that names no row is not deleted, except
+  that a sign-out whose handler could not read the session or its account skips
+  that check and deletes regardless, so an absent row then reads as signed out and the
+  delete advances the store generation.
 - **Enforcement is in `validate_session`** (the same place the absolute
   `expires_at` is checked, and which already conditionally upgrades its shared
   lock for the opportunistic reap). When the feature is on: a session idle
@@ -777,6 +829,27 @@ previously-reserved `sessions.last_activity_at` column end-to-end.
   is never wrongly evicted — idle-out fires within `[window − granularity,
   window]`). The idle-*disabled* small-map read stays a pure shared-lock path (no
   behaviour change for deployments that leave it off).
+- **A stream re-check is not activity.** `AuthRoutes::stream_authority` reads the
+  cookie session with `SessionTouch::kNone`: the same verdict, with no slide, no
+  `touch_activity` write and no cached entry replaced. A synchronous workflow
+  run's per-step check still counts.
+- **Open streams.** The three event streams are re-checked by `stream_revalidate` (the bound and
+  the close reasons are in "SSE stream revalidation and lifetime" in
+  `docs/executions-history-ladder.md`). A cookie session this server was told to end (sign-out,
+  revoke-all, account removal, role or password change, MFA disable, deprovision), or has itself
+  read as absent, idled out on its row or belonging to an inactive account, gets no
+  unreadable-store grace: the next re-check closes it, whether or not the durable delete
+  succeeded. An elevation clear ends no session and keeps the grace. For this `AuthManager`
+  records each admitted session's token key and account until the session's absolute expiry, at
+  most 100,000 per server; an entry for a session that has ended (signed out, revoked) is kept
+  until that session's original expiry, so sign-in and sign-out churn consumes the bound for up to
+  8 hours; a session that does not fit is still admitted but not recorded (one warning per such
+  period, no metric), and until it would have expired a session without a record gets no grace. A
+  session whose admission overlapped a cache invalidation also gets none until a later undisturbed
+  read of its row. A sign-out or revoke made on another replica, or by `yuzu-server --mfa-reset`,
+  that this server has not read before the store stopped answering cannot be known, and that
+  session's stream gets the grace. An open stream does not keep an idle session alive, and closes
+  once it idles out.
 - **Scope: cookie sessions only.** API tokens and MCP tokens resolve through
   `synthesize_token_session` (their own store), never `validate_session`, so a
   long-lived automation token is **never** idle-timed-out. OIDC sessions are
@@ -831,16 +904,16 @@ Full design: `docs/auth-mfa-design.md`. Summary:
 - **Step-up on high-risk surfaces** — `cfg.mfa_step_up_window_secs` (300 s
   default) controls how long after a TOTP proof high-risk endpoints
   accept the session as "stepped up." PR 2 introduced the gate on 11
-  sites and the `/login/mfa/stepup` proof route; it covers 57 mutating
-  routes (54 enforced by the chokepoint plus the 3 JIT-elevation routes) (user delete and role change, token, session, engine-principal,
+  sites and the `/login/mfa/stepup` proof route; it covers 60 mutating
+  routes (57 enforced by the chokepoint plus the 3 JIT-elevation routes) (user delete and role change, token, session, engine-principal,
   RBAC-assignment and enforcement-toggle lifecycle, password reset and
   unlock, Guardian rule write / push / policy-generation raise and guard update / delete,
   Guardian Baseline create / update,
   removals-feed epoch bump, outbound request submit,
   software-package write, software-deploy start, approval approve and reject
   (`POST /api/approvals/{id}/approve|reject`), MFA recovery-code
-  regeneration and MFA disable, JIT elevation). 54 are enforced by the
-  central chokepoint described under "MFA step-up chokepoint" below (52
+  regeneration and MFA disable, JIT elevation). 57 are enforced by the
+  central chokepoint described under "MFA step-up chokepoint" below (55
   `kRequired` rows and the 2 `kFactorCredential` rows, MFA recovery-code
   regeneration and MFA disable); the three JIT-elevation routes apply their
   own stricter gate in the handler.
@@ -879,11 +952,11 @@ by each handler.
 - **One table.** `step_up_policy.hpp`'s `kStepUpPolicy` classifies every
   mutating (`POST`/`PUT`/`PATCH`/`DELETE`) route by its exact `(method,
   registered pattern)`; there are no prefixes or wildcards. The classes are
-  `kRequired` (a fresh proof is needed; 52 rows), `kFactorCredential` (the two
+  `kRequired` (a fresh proof is needed; 55 rows), `kFactorCredential` (the two
   rows that issue or retire a second factor, recovery-code regeneration and MFA
   disable: a fresh proof bound to the current factor, a local interactive
   session only, and never the window-0 hatch; a `static_assert` closes the class
-  to those two rows, which together with the 52 are the 54 enforced routes),
+  to those two rows, which together with the 55 are the 57 enforced routes),
   `kOwnGate` (the three JIT-elevation routes,
   whose handler applies a stricter gate that the chokepoint leaves alone),
   `kExempt` (a recorded reason: pre-session, self-service, read-shaped,
@@ -891,8 +964,8 @@ by each handler.
   class (`kPendingRuling`) for routes whose classification is still being
   decided, which the chokepoint treats as exempt: 73 REST rows today, a count
   pinned in a `static_assert` (`kPendingRulingMax`) that can only shrink. The
-  table has 280 mutating REST rows: 52 `kRequired`, 2 `kFactorCredential`, 3 `kOwnGate`,
-  150 `kExempt` and 73 `kPendingRuling`. Policy fragment create and re-approve, the two routes
+  table has 284 mutating REST rows: 55 `kRequired`, 2 `kFactorCredential`, 3 `kOwnGate`,
+  151 `kExempt` and 73 `kPendingRuling`. Policy fragment create and re-approve, the two routes
   that store a fragment's authorised-pair record, are exempt under their own class
   (`kPolicySnapshotApproval`, owner ruling 2026-12-02); the rest of the policy routes are
   `kPolicyLifecycle`.
@@ -965,10 +1038,10 @@ by each handler.
   (`result=denied`, detail `engine_session_denied`) and its older body text
   are no longer produced there, so SIEM rules keyed on them need updating.
   `--mfa-step-up-window-secs 0` (or less) disables the stale-proof requirement and
-  the binding check on the 52 `kRequired` rows, but neither the engine denial nor
+  the binding check on the 55 `kRequired` rows, but neither the engine denial nor
   the null-store check below. The escape hatch precedes the SAML denial and the
   store read in `decide_step_up`, so at a window of 0 or less SAML sessions pass
-  all 52 `kRequired` routes and the authentication store is not read; no stale
+  all 55 `kRequired` routes and the authentication store is not read; no stale
   proof is refused (so none is recorded), while engine denials and unwired-store
   refusals are still recorded. The two `kFactorCredential` rows ignore the hatch:
   they always use the approver window (`min(window, 300)`, and 300 when the
@@ -1062,7 +1135,7 @@ by each handler.
   calls may be deleted once handlers consume the centrally resolved session or the
   repeated resolves are removed (#6200); the pin stays until then. Until then
   the in-handler calls remain
-  as defence in depth (56 distinct labels: one per enforced row, 54 (52
+  as defence in depth (59 distinct labels: one per enforced row, 57 (55
   `kRequired` and 2 `kFactorCredential`), plus the two the elevation path uses).
 - **Audit.** Refusals written by the chokepoint go through
   `AuthRoutes::audit_log`, so the actor is the resolved session. Every row is
@@ -1152,13 +1225,13 @@ by each handler.
   server's route table is sealed: a later mutating registration through the
   route sink that has no row is not registered, is logged as critical and
   makes the sink throw. Adding a mutating route therefore means adding a row.
-- **Scope.** A fresh MFA proof is required on 54 named high-risk routes (plus
+- **Scope.** A fresh MFA proof is required on 57 named high-risk routes (plus
   the three JIT-elevation routes, whose handlers apply their own gate) for
   MFA-enrolled local accounts and OIDC sessions per `--mfa-enforcement`;
   un-enrolled accounts and API/MCP tokens pass (except on the two
   `kFactorCredential` rows, which refuse every non-local session); engine
   principals are denied.
-  "High-risk" names these 54 routes; it is not a completeness claim. Other
+  "High-risk" names these 57 routes; it is not a completeness claim. Other
   mutating routes and all MCP tools are not MFA-step-up gated in this release:
   73 REST rows are still `kPendingRuling` (among them CA revoke and
   issue-code-signing, and `PUT /api/config/*`), and MCP is governed by the MCP tier
@@ -1237,7 +1310,7 @@ gate applied.
   starts at `0` ("never assigned") and the trigger assigns a value from the next enrolment change, so an enrolled account in a database an earlier build
   wrote (unsupported) reads generation `0`, is refused `503` (audit `reason=mfa_proof_unavailable`), and
   must have its factor cleared with `yuzu-server --mfa-reset <user>` (under `--mfa-enforcement=required`, or `admin-only` for an administrator, the user enrols again at next sign-in).
-- **Decisions are not re-checked under the row lock.** The approve and reject decision, the 52 ordinary
+- **Decisions are not re-checked under the row lock.** The approve and reject decision, the 55 ordinary
   step-up routes and the JIT elevation routes compare the generation once, at the gate read; only the
   factor-changing operations (Settings disable, recovery-code regeneration, the sign-in stamp) compare it
   again under the `auth.users` row lock. A clear that commits between the gate read and the decision lets
@@ -1500,7 +1573,7 @@ Consequences, each deliberate:
   in #6098).
 - **`--mfa-step-up-window-secs=0` no longer lowers approval assurance.** The approver window is 300
   seconds when the setting is `0`, so approvals keep their enrolled-factor and fresh-proof requirement
-  while the 52 `kRequired` step-up endpoints are switched off (the two `kFactorCredential` rows keep the same 300-second
+  while the 55 `kRequired` step-up endpoints are switched off (the two `kFactorCredential` rows keep the same 300-second
   window and their binding check). Decisions recorded before this control existed (including
   any made with the setting at `0`) gain no retroactive assurance; see
   `docs/user-manual/upgrading.md`.
@@ -2951,18 +3024,18 @@ applies to these two flags).
 ### MFA enforcement with SAML
 
 **MFA step-up is not supported for SAML sessions in this release.** A SAML
-session hitting any step-up-gated route (the 54 listed in the REST API
+session hitting any step-up-gated route (the 57 listed in the REST API
 reference under "Step-up envelope on high-risk endpoints": token, session,
 engine-principal and RBAC lifecycle, Guardian rule and guard writes, software
 deploy, approval approve/reject, user delete/role change, MFA recovery-code regeneration and disable),
-or any of the three JIT-elevation routes (57 routes in all; the elevation routes apply the same check in their own handler),
+or any of the three JIT-elevation routes (60 routes in all; the elevation routes apply the same check in their own handler),
 receives a `403` with `"MFA step-up is not available for SAML sessions in this
 release"`, regardless of `--mfa-enforcement` mode (the one exception is a disabled window: with
-`--mfa-step-up-window-secs` at `0` or less, SAML sessions pass the 52 `kRequired` routes enforced by the
+`--mfa-step-up-window-secs` at `0` or less, SAML sessions pass the 55 `kRequired` routes enforced by the
 central check, but not the three JIT-elevation routes, which own their gate and substitute a
 300 s window, so those still deny SAML, and not the two `kFactorCredential` rows, which refuse every
 non-local session whatever the window, with their own `403` `managing an account's second factor
-requires a local interactive session`). Approval approve/reject are among the 52 `kRequired` central
+requires a local interactive session`). Approval approve/reject are among the 55 `kRequired` central
 routes, so with the window enabled the central check answers a SAML session first with this
 generic 403, and the handler never runs. They also carry their own, stricter approver gate
 (#6079), which refuses a SAML session in every configuration; the typed
@@ -4685,7 +4758,7 @@ ADR-0041, currently at v3).
 - The four mutations are `kRequired` rows in `step_up_policy.hpp` (and `pending` on the MCP side with a `kRequired` twin).
 ### Outbound connections
 
-`OutboundConnection` (`/api/v1/outbound/connections*`, the MCP reads `list_outbound_connections` and `get_outbound_connection`) is seeded to `Administrator` only and may be granted to a custom role; there is no second administrator check. `OutboundConnection:Read` is in the authorization topology floor (the list names egress targets). The five REST writes are `kRequired` step-up rows; an MCP-tier token is refused `403` on them by the route, and MCP has no write tool. API tokens are step-up exempt, as on every step-up route.
+`OutboundConnection` (`/api/v1/outbound/connections*`, the MCP reads `list_outbound_connections` and `get_outbound_connection`) is seeded to `Administrator` only and may be granted to a custom role; there is no second administrator check. `OutboundConnection:Read` is in the authorization topology floor (the list names egress targets). The eight REST writes (create, replace, delete, pause, resume, and stage, promote and discard of a next credential) are `kRequired` step-up rows; an MCP-tier token is refused `403` on them by the route, and MCP has no write tool. API tokens are step-up exempt, as on every step-up route.
 
 ### Outbound requests
 
