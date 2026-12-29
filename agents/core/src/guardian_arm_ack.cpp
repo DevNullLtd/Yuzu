@@ -72,6 +72,16 @@ bool is_sha256_hex(std::string_view s) {
 /// correcting an earlier overclaim in this comment), not a silent catch-all.
 /// Exported (see the header declaration's own comment) so its mapping stays
 /// directly unit-testable without LogCapture's cross-image hazard.
+namespace {
+/// #10874: said once per failure, when its last retry attempt did not arm it.
+void log_retries_exhausted(const std::string& rule_id) noexcept {
+    try {
+        spdlog::warn("Guardian: no retry attempts left for rule '{}' (still counted as failed)",
+                     log_id_token(rule_id));
+    } catch (...) {}
+}
+} // namespace
+
 const char* receipt_status_name(GuardianSparkRuntime::ReceiptStatus status) {
     using S = GuardianSparkRuntime::ReceiptStatus;
     switch (status) {
@@ -552,6 +562,20 @@ std::size_t GuardianArmAckLedger::drain_locked(GuardianSparkRuntime& runtime,
             } else {
                 added = current_->failed_ids.insert(id).second;
             }
+            // #10874: a retried arm that ended in the failure already counted for it.
+            if (!added && !moved && current_->failed_ids.contains(id)) {
+                if (const auto state = current_->retries.find(id);
+                    state != current_->retries.end() && state->second.attempts > 0) {
+                    try {
+                        spdlog::warn("Guardian: the retried spark arm of rule '{}' failed again "
+                                     "(status={})",
+                                     log_id_token(id), receipt_status_name(status));
+                    } catch (...) {}
+                    if (retry_scope_admits(status) &&
+                        state->second.attempts >= kArmRetryMaxAttempts)
+                        log_retries_exhausted(id);
+                }
+            }
             // #10874: state for a NEW in-scope failure; a retried rule that ends in a status
             // out of scope stops being retried. Best effort: a throw leaves the failure
             // counted and simply not retried.
@@ -833,8 +857,11 @@ void GuardianArmAckLedger::note_retry_result(const std::string& rule_id,
     state->second.last_attempt_at = clock_();
     switch (result) {
     case RetryResult::Accepted:
+        return; // the drain says how it ended
     case RetryResult::KeyWedged:
     case RetryResult::Unread:
+        if (state->second.attempts >= kArmRetryMaxAttempts)
+            log_retries_exhausted(rule_id);
         return;
     case RetryResult::Armed:
         if (app.failed_ids.erase(rule_id) != 0 && app.resolved_failed > 0)

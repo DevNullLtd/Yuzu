@@ -14907,7 +14907,7 @@ TEST_CASE("#10874 dormant (prefer_spark=true): a retried arm that fails again, a
         yuzu::test::LogCapture cap;
         r.step(10);
         CHECK(count_of_10874(cap.text(),
-                             "retried spark arm of rule 'r2' failed again (status=failed)") == 1);
+                             "retried spark arm of rule 'r2' failed again (status=Failed)") == 1);
         CHECK(count_of_10874(cap.text(), "no retry attempts left") == 0);
     }
     SECTION("every attempt is refused behind the wedge") {

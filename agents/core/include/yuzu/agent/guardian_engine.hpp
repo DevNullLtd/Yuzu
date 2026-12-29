@@ -1477,9 +1477,13 @@ private:
 
     /// #10874: the maintenance tick's own re-arm of the rules the ack ledger reports due
     /// (GuardianArmAckLedger::take_due_retries), through reconcile_rule_locked. mtx_ held.
-    /// Neither throws out of retry_expired_arms_locked: it runs on the bare heartbeat thread.
+    /// One rule at a time, at most kArmRetryMaxPerTick; the batch ends early after
+    /// kArmRetryMaxTickTime, after a rule or baseline read that fails, and once stop() has
+    /// been called. A rule it does not reach is not charged an attempt. It runs on the bare
+    /// heartbeat thread, so nothing is thrown out of it.
     void retry_expired_arms_locked();
-    void retry_one_arm_locked(const std::string& rule_id);
+    /// False when the store could not be read, which ends the batch.
+    bool retry_one_arm_locked(const std::string& rule_id);
 
     /// Unwind a partially-completed wire_spark_engine() attempt, in the
     /// reverse order construction attempted the steps (each step is
@@ -1810,6 +1814,13 @@ private:
     std::atomic<std::uint64_t> rules_rebuilt_unhealthy_{0};
     std::atomic<std::uint64_t> valve_forced_reapplies_{0}; // #10475: see valve_forced_reapplies()
     std::atomic<std::uint64_t> arm_retries_{0};               // #10874: see arm_retries()
+    /// #10874: set first thing by stop(), before it waits for mtx_, so that a retry batch
+    /// holding the lock ends. Never cleared (stop() is terminal).
+    std::atomic<bool> stop_requested_{false};
+    /// #10874, both under mtx_: a tick retry is in progress, and its baseline read failed (the
+    /// rule was left unarmed).
+    bool tick_retry_{false};
+    bool retry_seed_unread_{false};
     std::atomic<std::uint64_t> lower_generation_refusals_{0}; // #5611: refused lower-label full_sync
     /// Durable lifecycle-audit journal (item 7 PR-Ag). Engine-owned (NOT the runtime: the runtime
     /// must borrow no KvStore); borrows kv_ (the agent owns it and destroys it AFTER the engine).

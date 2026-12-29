@@ -124,6 +124,8 @@ inline constexpr std::chrono::seconds kWedgeSuppressMaxAge{270};
 inline constexpr std::size_t kArmRetryMaxAttempts = 5;
 inline constexpr std::chrono::seconds kArmRetryFloor{10};
 inline constexpr std::size_t kArmRetryMaxPerTick = 32;
+/// Once one tick's retries have taken this long on the ack clock, no further rule is taken.
+inline constexpr std::chrono::seconds kArmRetryMaxTickTime{1};
 
 /// #10874: the ONE statement of which failed arms the agent re-arms by itself. Only an arm
 /// whose claim expired while still queued (it never reached the backend) is in scope.
@@ -561,6 +563,9 @@ public:
     /// counted failure; Failed, NoRule and Inert drop the retry state (the failure stays
     /// counted); Accepted and KeyWedged keep it. A no-op for an id with no retry state.
     void note_retry_result(const std::string& rule_id, RetryResult result) noexcept;
+
+    /// #10874: the clock the retry schedule reads.
+    [[nodiscard]] std::chrono::steady_clock::time_point now() const { return clock_(); }
 
     /// TEST-ONLY (#10874): attempts taken for `rule_id`; nullopt when it has no retry state.
     [[nodiscard]] std::optional<std::size_t>
