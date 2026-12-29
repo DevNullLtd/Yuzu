@@ -118,6 +118,19 @@ TEST_CASE("the listed file is hashed, once per action until it is rewritten",
     CHECK_FALSE(rewritten.from_cache);
 }
 
+TEST_CASE("a zero or negative deadline hashes no mapped file",
+          "[mapped_files][bounded_os_call][agent]") {
+    const MappedFixture file;
+    const auto listed = file.request();
+    for (const auto deadline : {0ms, -5ms}) {
+        const auto read = yuzu::agent::hash_mapped_file(listed, deadline);
+        CHECK(read.status == BoundedStatus::TimedOut);
+        CHECK(read.outcome == DescriptorHashOutcome::failed);
+        CHECK(read.hex.empty());
+        CHECK(read.bytes == 0);
+    }
+}
+
 TEST_CASE("a path that does not name the listed file has no digest",
           "[mapped_files][bounded_os_call][agent]") {
     const MappedFixture file;
