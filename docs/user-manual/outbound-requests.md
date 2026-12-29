@@ -25,9 +25,10 @@ the queue are described for developers in [`docs/outbound-requests.md`](../outbo
 
 - **The send-time check.** The sender repeats the submitter check just before it sends. With RBAC
   enforcement on, the submitter must still hold `OutboundRequest:Execute`. With RBAC enforcement
-  off, the account's role must still be admin, the role submit admission reads. Either way
-  the account must be active. A submitter who no longer passes ends the queued request `dead`
-  (`submitter_not_permitted`). With enforcement on, removing the account's
+  off, the account's stored role must still be admin (an `Administrator` grant does not count). A
+  temporary elevation counts in neither case, so a request that was accepted only because of one ends
+  `dead`. Either way the account must be active. A submitter who no longer passes ends the
+  queued request `dead` (`submitter_not_permitted`). With enforcement on, removing the account's
   `OutboundRequest:Execute` grant (its `Administrator` assignment) or deactivating the account
   stops its queued requests; changing the account role alone does not, because the check reads
   the grant. With enforcement off, demoting the account from admin or deactivating it stops them.
@@ -100,7 +101,8 @@ was given, never its value.
   may already have received it: that releases the key, so the requests waiting behind it can be sent. A
   `dead` request without an ordering key cannot be cancelled. To resubmit work whose earlier request
   ended `dead` with an ordering key, cancel that request first (or replay it): a new request on the same
-  key queues behind it.
+  key queues behind it. When the vendor's answer ended it, search the vendor for the record first (see
+  [Preview and replay](#preview-and-replay)).
 - **Resolve** acts on a request in `needs_resolution` (the outcome is unknown). Choose `delivered`
   (you found the record in the vendor; give its reference if you have it), `send_again` or `abandon`.
   Every resolve names the attempt number you read (`expected_attempt_no`), so a request that has moved
@@ -167,8 +169,11 @@ metrics, and the reference is not written to the audit row.
 - **Replay** sends a request in `dead` again, as the same request. It goes back to `pending` with a new
   generation, so the vendor sees a new idempotency key, and a full default lifetime (24 hours). It keeps
   its submitter, its caller key, its variables and, if it has one, its ordering key and its place in the
-  key's order. It needs no duplicate-risk confirmation, because a `dead` request had no effect in its
-  current generation, but it needs MFA step-up on a browser session and, over MCP, an approval ticket
+  key's order. It needs no duplicate-risk confirmation, because Yuzu treats a `dead` request as
+  having had no effect in its current generation. When the vendor's answer ended the request
+  (`rejected_by_vendor` or `throttle_beyond_horizon`), Yuzu does not check that the vendor created nothing
+  before it answered: search the vendor for the record before you replay, or before you submit the work
+  again. A replay needs MFA step-up on a browser session and, over MCP, an approval ticket
   (supervised tier). It counts toward the queue limits as a submit does. The check that refuses a replay
   as `effect_unknown` covers only the attempt of the latest claim. If an operator sent the request again
   before (its `generation` is above 1 after a `send_again`), read the earlier attempts in the audit rows of

@@ -20,9 +20,13 @@ record). Yuzu cannot tell. For a request whose pack declares a way to look the r
 server asks the vendor itself ([a request waits for its check](#a-request-waits-for-its-check)), but it
 never sends the request again by itself, and a check that finds nothing is not proof that nothing
 exists. For every other pack the server has no way to look, so the decision is yours, and it asks you
-to confirm it each time. This is the case of a request in `needs_resolution`. A `dead` request had no effect in its current generation, so sending it again
-([replay](#a-dead-request-is-to-be-sent-again)) asks for no such confirmation. That does not cover an
-earlier generation: if an operator sent the request again before, read the earlier attempts first.
+to confirm it each time. This is the case of a request in `needs_resolution`. Yuzu treats a `dead`
+request as having had no effect in its current generation, so sending it again
+([replay](#a-dead-request-is-to-be-sent-again)) asks for no such confirmation. When the vendor's answer
+ended the request (reason `rejected_by_vendor` or `throttle_beyond_horizon`), that rests on how Yuzu
+reads the answer: search the vendor for the record before you replay the request or submit the work
+again. It does not cover an earlier generation either: if an operator sent the request again before,
+read the earlier attempts first.
 
 ## What each state means, and what you can do
 
@@ -33,7 +37,7 @@ earlier generation: if an operator sent the request again before, read the earli
 | `retry_wait` | not sent or not delivered; the sender will try again | `cancel` if it should not be tried again. Otherwise wait, and fix the cause (a paused connection, a refused credential, a token endpoint that is down or refuses the client, a vendor that keeps failing: see "When a connection's breaker is open"). A vendor throttle or a quota group hold needs no fix: see "When the vendor throttles". A `pending` or `retry_wait` request behind an open breaker keeps its state until the breaker closes |
 | `needs_resolution` | the outcome is unknown: the request may or may not have reached the vendor | decide, then `resolve` (below). The one thing that moves it on without you is the sender's check of a class C request, which marks it `delivered` when it finds one row; every other request in this state waits for you. If it has an ordering key, the later requests of the key wait until it is resolved. A request that shows a `check` object (class C) is waiting for the sender's check: see [a request waits for its check](#a-request-waits-for-its-check). `send_again` is refused for it until the check ends |
 | `delivered` | finished: sent, or marked delivered by an operator | none |
-| `dead` | finished: refused by the vendor or ended by a send-time check | `preview`, then `replay` it to send it again as the same request ([A `dead` request is to be sent again](#a-dead-request-is-to-be-sent-again)), or leave it. A `replay` is refused `409` `duplicate_found` when a check found more than one row for the request ([a request waits for its check](#a-request-waits-for-its-check)). Or submit a new request with a new caller key. A `dead` request that has an ordering key still holds its key: `replay` it (it is then sent in its place and holds the key until it ends), or `cancel` it to release the key and let the later requests be sent ([A key is blocked](#a-key-is-blocked)) |
+| `dead` | finished: refused by the vendor or ended by a send-time check | `preview`, then `replay` it to send it again as the same request ([A `dead` request is to be sent again](#a-dead-request-is-to-be-sent-again)), or leave it. A `replay` is refused `409` `duplicate_found` when a check found more than one row for the request ([a request waits for its check](#a-request-waits-for-its-check)). Or submit a new request with a new caller key. If the reason is `rejected_by_vendor` or `throttle_beyond_horizon`, search the vendor for the record before either. A `dead` request that has an ordering key still holds its key: `replay` it (it is then sent in its place and holds the key until it ends), or `cancel` it to release the key and let the later requests be sent ([A key is blocked](#a-key-is-blocked)) |
 | `expired` | finished undelivered: it ran out of life before it was delivered | none. Submit again with a new caller key |
 | `cancelled` | finished: an operator cancelled it while it was queued and not being sent, or released it from `dead` with an ordering key | none |
 | `abandoned` | finished: an operator decided it was not delivered and should not be sent again | none |
@@ -335,7 +339,7 @@ only after every earlier request of the same connection, submitter and key has e
    | `pending`, `retry_wait` | it is not being sent now: it is waiting its turn, or out a backoff, a hold or an open breaker (a `retry_wait` request has been tried before) | nothing to do: it is sent first (see the other sections for what holds a connection; a `retry_wait` request with `audit_pending` set waits for its audit row, see [An owed audit row is holding retries](#an-owed-audit-row-is-holding-retries)), or `cancel` it if it should not be sent |
    | `sending` | being sent now | nothing: wait for the attempt to finish |
    | `needs_resolution` | the outcome is unknown | decide and `resolve` it (`delivered` or `abandon` releases the key; `send_again` keeps its place and is sent before the requests behind it) |
-   | `dead` | it was refused or ended by a check, and the order cannot skip it | `cancel` it (below), or `replay` it to send it again in its place (refused `409` `duplicate_found` when a check found more than one row for it): the key stays held until the replayed request ends |
+   | `dead` | it was refused by the vendor or ended by a send-time check, and the order cannot skip it | `cancel` it (below), or `replay` it to send it again in its place, after the vendor search that [the replay steps](#a-dead-request-is-to-be-sent-again) ask for (refused `409` `duplicate_found` when a check found more than one row for it): the key stays held until the replayed request ends |
 
 3. To find keyed `dead` requests that may be blocking, list `GET /api/v1/outbound/requests?state=dead`
    and read each one: only the single get shows `has_ordering_key`, and `accepted_actions` is `["cancel", "replay"]` for
@@ -365,7 +369,9 @@ key stays blocked until the audit store is back. Restore the audit store first, 
 **What happens next.** The sender sends the next waiting request of the key at its next pass, in the order
 the requests were queued; each of them is sent only after the one before it has ended. A cancelled
 request is not sent and is not repeated, so decide first whether the work it asked for still matters: if
-it does, submit it again with a new caller key, and it will queue behind the requests already waiting.
+it does, submit it again with a new caller key, and it will queue behind the requests already waiting. If
+the request was `dead` with the reason `rejected_by_vendor` or `throttle_beyond_horizon`, or its
+`generation` is above 1, search the vendor for the record before you submit the work again.
 If you need the work done before the requests that waited, cancel those waiting requests too and submit
 them again in the order you want.
 
@@ -381,8 +387,9 @@ the cancel, the 30 and 180 day retention windows run from the cancel.
 
 **A new request does not clear a held key.** A request submitted with the same ordering key, from the
 same account and on the same connection, queues behind the `dead` head and waits for it. To make the
-work go out, replay the `dead` head or cancel it first. Submitting another request is not the fix for a keyed `dead`
-head.
+work go out, replay the `dead` head or cancel it first (search the vendor before you send the work again
+when [the replay steps](#a-dead-request-is-to-be-sent-again) ask for it). Submitting another request is
+not the fix for a keyed `dead` head.
 
 **A removed connection.** The sender ends a request for a removed connection as `dead` when it claims it.
 For each keyed request that is claimed this way the `dead` request holds its key, and the next waiting
@@ -416,10 +423,10 @@ sending as well; a partial or intermittent one may not). Restore the audit store
 
 ## A `dead` request is to be sent again
 
-A `dead` request ended without an effect in its current generation: a check refused it before a send,
-the vendor definitely rejected it, or a throttle outlasted its life. Once the cause is fixed you can send
-it again as the same request. It keeps its caller key, its submitter and, if it has one, its ordering key
-and its place in the key's order.
+Yuzu treats a `dead` request as having had no effect in its current generation: a send-time
+check refused it, the vendor's answer was read as a rejection, or a throttle outlasted its life. Once the cause is
+fixed you can send it again as the same request. It keeps its caller key, its submitter and, if it has
+one, its ordering key and its place in the key's order.
 
 1. Read the request: `GET /api/v1/outbound/requests/{id}`. Note `attempt_no`, the reason, `generation`
    and that `accepted_actions` lists `replay`. That list is by the request's state alone: it still lists
@@ -429,8 +436,12 @@ and its place in the key's order.
 2. Fix the cause first. The reason says what it was: a pack or definition that is no longer allowed or
    shipped, a pack that changed, a removed or invalid connection, a submitter who is no longer permitted, a credential
    that is missing or was sealed for another destination, a vendor that rejected the payload (a
-   replay sends the same variables: it cannot correct them, so submit a new request for that).
-3. Preview it: `GET /api/v1/outbound/requests/{id}/preview` (or `preview_outbound_request`). Read what the
+   replay sends the same variables: it cannot correct them, so submit a new request for that, after you
+   have searched the vendor for the record).
+3. Search the vendor for the record if the reason is `rejected_by_vendor` or `throttle_beyond_horizon`, or
+   if `generation` is above 1. If the record is there, do not replay the request and do not submit the work
+   again. The text after these steps says why.
+4. Preview it: `GET /api/v1/outbound/requests/{id}/preview` (or `preview_outbound_request`). Read what the
    next send would be: the method, URL, headers and body, with personal values replaced by a stand-in
    (`masked` names them) and the credential header named as `[credential]`. `next_generation` is the
    generation it would send with, so the vendor sees a new idempotency key. `paused: true` means the
@@ -442,14 +453,17 @@ and its place in the key's order.
    variables were removed 30 days after the request ended: submit a new request. Over MCP the preview
    needs `OutboundRequest:Write` and its own approval ticket, so one replay costs two approvals. If the
    connection is paused, resume it before the replay (see below).
-4. Replay it: `POST /api/v1/outbound/requests/{id}/replay` with `expected_attempt_no` (the `attempt_no`
+5. Replay it: `POST /api/v1/outbound/requests/{id}/replay` with `expected_attempt_no` (the `attempt_no`
    you read) and `preview_token` (from the preview), or `replay_outbound_request`. It needs
    `OutboundRequest:Write`, MFA step-up on a browser session and, over MCP, an approval ticket from a second
    administrator. The request is `pending` with the generation raised by one and a full default
    lifetime (24 hours).
 
-There is no duplicate-risk confirmation, because a `dead` request had no effect in its current
-generation. The server refuses the replay when the attempt of the latest claim may have had an effect.
+There is no duplicate-risk confirmation, because Yuzu treats a `dead` request as having had no effect in
+its current generation. If the reason is `rejected_by_vendor` or `throttle_beyond_horizon`, the vendor
+answered the request, and Yuzu does not check that the vendor created nothing before it answered: search
+the vendor for the record before you replay. The server refuses the replay when the attempt of the latest
+claim is recorded as one that may have had an effect.
 **It does not look at the attempts of earlier claims.** If an operator sent the request again before
 (`generation` above 1, and `outbound.request.resolve` rows with `send_again` in the audit trail for the
 request), an attempt of an earlier claim may have reached the vendor, and a late result may show that the
@@ -478,7 +492,7 @@ A repeat of a replay that already took effect answers `200` with `repeat: true` 
 the reply to a replay was lost, a retry can answer `wrong_state` or `attempt_mismatch` instead once the
 sender has claimed the request (for example the state is `sending`, `retry_wait` or `delivered`): the replay was made,
 so read the request before you decide. If the request ends `dead` again the cause was not fixed: read its
-reason, fix it and replay again. No count limit is set on replays; stop when the vendor's
+reason, fix it and follow the steps again from the first, the vendor search included. No count limit is set on replays; stop when the vendor's
 refusal is permanent. The rows `outbound.request.replay` in the audit trail show each replay and who made
 it.
 
@@ -538,7 +552,7 @@ to the destination**, the request is not ambiguous, and it has no `attempt` row:
 | Hold | What it means | What to do |
 |---|---|---|
 | `token_unavailable` | the token endpoint was unreachable, timed out, answered `5xx`, `408`, `425` or `429`, or answered `200` with something that is not a usable token (not JSON, no `access_token`, a `token_type` other than bearer, a bad `expires_in`), a `2xx` other than `200`, or a redirect | Check that the endpoint is up and the token host, port and path are right. Yuzu retries after a random backoff wait whose ceiling starts at 5 seconds and doubles up to 15 minutes; when the endpoint answered `5xx`, `408`, `425` or `429` with a `Retry-After`, the wait is at least that long. Nothing to resolve |
-| `token_refused` | the token endpoint answered `401`, `403` or another `4xx` to the client | The client id, the client secret, the client authentication style (`basic` or `form`), the scope or an extra field is wrong, or the vendor's policy refuses this client. Fix the connection (replace it with the right credential or settings). Replacing the connection does not clear the hold the sender placed on it for this fault, so the fixed connection is used once that hold ends, up to 15 minutes later. A hold that a `Retry-After` set on `token_unavailable` is not cleared by a replace either. Yuzu waits 15 minutes between calls while the endpoint keeps refusing. A stored credential that the connection's `client_auth` cannot send (for example a client id or secret with a character `basic` does not allow) gives `token_refused` and the same 15-minute hold with no token call, so it adds nothing to `token_fetches_total` |
+| `token_refused` | the token endpoint answered `401`, `403` or another `4xx` (except `408`, `425` and `429`) to the client, and the answer was complete | The client id, the client secret, the client authentication style (`basic` or `form`), the scope or an extra field is wrong, or the vendor's policy refuses this client. Fix the connection (replace it with the right credential or settings). Replacing the connection does not clear the hold the sender placed on it for this fault, so the fixed connection is used once that hold ends, up to 15 minutes later. A hold that a `Retry-After` set on `token_unavailable` is not cleared by a replace either. Yuzu waits 15 minutes between calls while the endpoint keeps refusing. A stored credential that the connection's `client_auth` cannot send (for example a client id or secret with a character `basic` does not allow) gives `token_refused` and the same 15-minute hold with no token call, so it adds nothing to `token_fetches_total` |
 
 **A `401` can be a policy and not a wrong password.** Some vendors answer `401` with the same body
 for a wrong password and for an access policy that blocks the client, so Yuzu decides on the status
@@ -636,8 +650,9 @@ starting points: change them in your copy of the file if your traffic differs.
 
 A request that ends `dead` is not sent again by itself: read it, decide, and either replay it (see
 [A `dead` request is to be sent again](#a-dead-request-is-to-be-sent-again)) or submit a new request with a new
-caller key if it should still happen. If the `dead` request has an ordering key, replay or cancel it first: a
-new request on the same key queues behind it ([A key is blocked](#a-key-is-blocked)). Every alert is a count or a gauge over all replicas of one
+caller key if it should still happen. When the reason is `rejected_by_vendor` or `throttle_beyond_horizon`,
+search the vendor for the record before either. If the `dead` request has an ordering key, replay or
+cancel it first: a new request on the same key queues behind it ([A key is blocked](#a-key-is-blocked)). Every alert is a count or a gauge over all replicas of one
 server job; none names a request, a connection or a submitter. Read the requests themselves for
 the detail: `GET /api/v1/outbound/requests?state=<state>` (or `list_outbound_requests`), then
 `GET /api/v1/outbound/requests/{id}`.
@@ -677,9 +692,11 @@ first scrape interval after a restart is therefore not seen by them; the alerts 
 - **Read.** `GET /api/v1/outbound/requests?state=dead` (or `state=expired`). The reason is on the
   request. The alert does not split by reason; the request read is where the reason is. An `expired` request writes no audit row of its own when it
   ends (see [What the audit trail records](#what-the-audit-trail-records)).
-- **Do.** Decide whether the action still matters. If it does, fix the cause (a missing
-  credential, a definition that is no longer allowed, a vendor that rejects the payload) and then
-  `replay` a `dead` request when its cause did not depend on the payload, or submit a new request with a
+- **Do.** Decide whether the action still matters. If it does and the reason is `rejected_by_vendor` or
+  `throttle_beyond_horizon`, search the vendor for the record first: the vendor answered the request, and
+  Yuzu does not check that it created nothing before it answered. If the record is there, do not send the
+  work again. Otherwise fix the cause (a missing credential, a definition that is no longer allowed, a
+  vendor that rejects the payload) and then `replay` a `dead` request when its cause did not depend on the payload, or submit a new request with a
   new caller key (for a `dead` request that has an ordering key, `cancel` it first: the new request
   would queue behind it). A request that expired usually means the sender could not
   send for its whole life: check [The sender is not claiming](#the-sender-is-not-claiming) and the
@@ -692,7 +709,7 @@ first scrape interval after a restart is therefore not seen by them; the alerts 
   (`outbound.request.resolve`, `outbound.request.replay`, `outbound.request.outcome`) show the earlier
   attempts. A replay of a `dead` request asks for no confirmation and checks only the attempt of the
   latest claim, so the same search applies before you replay a request whose `generation` is above 1 after
-  a `send_again`.
+  a `send_again`, and before you replay one that the vendor's answer ended (the two reasons above).
   A `dead` request can also be sent again as the same request: [A `dead` request is to be sent
   again](#a-dead-request-is-to-be-sent-again).
   If the `dead` request has an ordering key (`has_ordering_key` on the single get), it also holds the
@@ -1119,7 +1136,9 @@ and the rows of any attempt that was made).
   hint until the row is readable or the audit debt is cleared. Mitigation: contact the administrator
   of the platform.
 - A cancelled, abandoned, dead or expired request keeps its caller key; a retry as a new request needs
-  a new key (a `dead` request can instead be replayed as the same request).
+  a new key (a `dead` request can instead be replayed as the same request). When the vendor's answer ended
+  the request (`rejected_by_vendor` or `throttle_beyond_horizon`), search the vendor for the record before
+  either.
 - A `503` `outcome_unknown` from `cancel`, `resolve` or `replay` means the commit failed and it is not
   known whether the change was made. It has no `Retry-After`, the server does not retry it, and it is not
   the `503` of an audit or request store that is down (that one changed nothing). Read the request: its
@@ -1131,7 +1150,9 @@ and the rows of any attempt that was made).
   keeps them until an operator cancels it, or replays it and it then ends. A replay sends the stored variables, so it cannot correct
   them. A request whose latest claim's attempt may have reached the vendor is refused (`effect_unknown`);
   the check does not cover the attempts of earlier claims, so after an earlier `send_again` read those
-  attempts and search the vendor first. There is no bulk replay and no count limit on the replays of
+  attempts and search the vendor first. Search it first too when the reason is `rejected_by_vendor` or
+  `throttle_beyond_horizon`, for each request of a backlog: Yuzu does not check that the vendor created
+  nothing before it answered. There is no bulk replay and no count limit on the replays of
   one request. A replay on a paused connection waits at most the request's 24 hour lifetime, then the
   request ends `expired`: resume the connection first. After an outage, replay a large `dead` backlog
   in batches. Check that the connection is unpaused, then replay one request first: when nothing is queued
