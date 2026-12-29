@@ -3031,7 +3031,7 @@ session hitting any step-up-gated route (the 61 listed in the REST API
 reference under "Step-up envelope on high-risk endpoints": token, session,
 engine-principal and RBAC lifecycle, Guardian rule and guard writes, software
 deploy, approval approve/reject, user delete/role change, MFA recovery-code regeneration and disable),
-or any of the three JIT-elevation routes (62 routes in all; the elevation routes apply the same check in their own handler),
+or any of the three JIT-elevation routes (64 routes in all; the elevation routes apply the same check in their own handler),
 receives a `403` with `"MFA step-up is not available for SAML sessions in this
 release"`, regardless of `--mfa-enforcement` mode (the one exception is a disabled window: with
 `--mfa-step-up-window-secs` at `0` or less, SAML sessions pass the 59 `kRequired` routes enforced by the

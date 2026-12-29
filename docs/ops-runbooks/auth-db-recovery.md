@@ -2101,7 +2101,7 @@ keeps the [direct SQL fallback](#fallback-direct-sql) for a corrupt blob header.
 
 `--mfa-step-up-window-secs 0` (or less) makes the check pass without reading the
 enrollment, so one of the 59 ordinary gated routes runs again for a local session. It is a deliberate
-security reduction for those 57 routes and every account (see
+security reduction for those 59 routes and every account (see
 [Locked out by MFA enforcement misconfiguration](#locked-out-by-mfa-enforcement-misconfiguration)
 for the other recovery lever), so use it only when you cannot restore the
 authentication store or reset the affected account. Know its limits:
