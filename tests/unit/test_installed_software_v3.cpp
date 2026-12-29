@@ -46,6 +46,12 @@ const std::string kUpgradeCodeRecord =
                 "x64\x1f\x1f\x1f\x1f" "C:\\Program Files\\Alpha\x1f") +
     kUpgradeCodeAttr + "\x1f" "pkg-a\x1f" "installed_apps.list_inventory\x1e";
 
+// alpha() with `upgrade_code` and a date that is not YYYY-MM-DD: the date slot is empty. Pinned
+// identically in tests/unit/server/test_software_inventory_store.cpp; the ISO-date twin is
+// kUpgradeCodeRowHash above.
+constexpr const char* kBadDateRowHash =
+    "5cde754d81d61689db962bf75414bb05fbce677d282f371c96239ed66522b092";
+
 SwEntry alpha() {
     SwEntry a;
     a.name = "Alpha";
@@ -836,6 +842,21 @@ TEST_CASE("slot 14 attributes: the golden record bytes and hash are pinned, and 
         server_section(write_v3_blob({plan_section(kApps, {e}, std::nullopt, false)}).blob);
     REQUIRE(sec.rows.size() == 1);
     CHECK(sec.rows[0].attributes == kUpgradeCodeAttr);
+}
+
+TEST_CASE("v3: an install_date that is not YYYY-MM-DD is written and hashed as empty",
+          "[v3][writer][hash]") {
+    SwEntry e = alpha();
+    e.attributes = kUpgradeCodeAttr;
+    e.install_date = "Thu Jan  1 00:00:00 1970";
+    CHECK(v3_normal_form(e).install_date.empty());
+    CHECK(v3_row_hash(e) == kBadDateRowHash);
+    CHECK(v3_section_hash({e}) == kBadDateRowHash);
+    for (const char* bad : {"20260101", "2026-01-01 ", "2026-02-30", "3000-01-01", "1767225600"}) {
+        CAPTURE(bad);
+        e.install_date = bad;
+        CHECK(v3_row_hash(e) == kBadDateRowHash);
+    }
 }
 
 TEST_CASE("slot 14 attributes: a value that is not canonical is dropped and the row hashes as if "

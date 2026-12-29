@@ -3,6 +3,7 @@
 #include "sync_canonical.hpp" // clamp_field / sha256_hex
 #include "sync_scheduler.hpp" // sanitize_skip_reason
 
+#include <iso_date.hpp>           // yuzu::shared::is_iso_date
 #include <user_profile_model.hpp> // iequals_ascii
 #include <yuzu/install_row_attributes.hpp>
 
@@ -405,7 +406,10 @@ SwEntry v3_normal_form(const SwEntry& in) {
     e.name = clamp(in.name);
     e.version = clamp(in.version);
     e.publisher = clamp(in.publisher);
+    // Only YYYY-MM-DD is a date; the server applies the same rule (its normalize()).
     e.install_date = clamp(in.install_date);
+    if (!yuzu::shared::is_iso_date(e.install_date))
+        e.install_date.clear();
     e.kind = clamp(in.kind);
     e.ecosystem = clamp(in.ecosystem);
     e.epoch = canonical_epoch(clamp(in.epoch));
