@@ -397,8 +397,8 @@ void quiesce_pkgdb_calls() noexcept {
 
 // Re-reads the process time zone, once per collection and before any local_tm call. glibc caches the
 // zone for the life of the process, while every old-path collection ran a fresh `rpm` process in the
-// CURRENT zone; the install_date text is a hashed field, so without this a zone change would leave
-// rows rendered in the zone the agent started with until it restarts. One collection never straddles
+// CURRENT zone; without this a zone change would leave the `list` rows' install_date rendered in the
+// zone the agent started with until it restarts. One collection never straddles
 // a zone change (tzset is not called per package). Serialised with localtime_r by glibc.
 void refresh_local_zone() noexcept { ::tzset(); }
 
@@ -561,7 +561,6 @@ InvCollection get_inventory_linux() {
         // signature tags, never a live `rpm -K` verification, exactly as vuln_scan's
         // vuln_identity.hpp (PR #1804) does, so the two collectors agree on this field. The
         // publisher is the declared VENDOR, falling back to PACKAGER (a person) when VENDOR is unset.
-        refresh_local_zone();
         for (const auto& pkg : host.rpm)
             recs.push_back(inv::inv_record_from_rpm(pkg, local_tm));
     } else if (auto path = yuzu::agent::probe_tool_path({"/usr/bin/pacman", "/bin/pacman", "/usr/local/bin/pacman"});
