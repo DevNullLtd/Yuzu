@@ -588,7 +588,7 @@ implementation is.
 | imprint | find | windows | supported | 1 | sqlite | answers from the stored index of the device's fixed NTFS volumes: the files whose stored digest equals each digest asked for, with coverage |
 | imprint | status | linux | supported | 1 | sqlite | answers from the store: the indexing state, the store's size, why the baseline is not indexing, the excluded directories no walk has reached, and each local volume's state and coverage; no change notifications are read |
 | imprint | status | macos | supported | 1 | sqlite | answers from the store: the indexing state, the store's size, why the baseline is not indexing, the excluded directories no walk has reached, and each local volume's state and coverage; no change notifications are read |
-| imprint | status | windows | supported | 1 | sqlite | answers from the store: the indexing state, the store's size, why the baseline is not indexing, the excluded directories no walk has reached, and each fixed NTFS volume's state, coverage and whether its change journal is read |
+| imprint | status | windows | supported | 1 | sqlite | answers from the store: the indexing state, the store's size, why the baseline is not indexing, the excluded directories no walk has reached, and each fixed NTFS volume's state, coverage and whether a change-journal position is stored for it |
 | installed_apps | list | linux | supported | 2 | dpkg status and rpm database (sqlite, ndb, bdb) read in-process; pacman via bounded argv runner | - |
 | installed_apps | list | macos | supported | 2 | system_profiler via bounded argv runner + native CFBundle enrichment | - |
 | installed_apps | list | windows | supported | 1 | Reg*W enumeration of the Uninstall key(s) | - |

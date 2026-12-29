@@ -428,7 +428,7 @@ spec:
         platforms: [windows, linux, darwin]
       - name: field_2
         type: string
-        description: 'indexing: off, disabled_budget_too_small, measurement_failed, budget_reduction_pending, capped, paused_low_disk or active. store: the figure in whole bytes or entries, or unknown. tags: for key, the state of the tag key (off, pending, ready, unsupported, timeout, busy or unavailable:<reason>); for a mount, capable=yes once a tag write succeeded there, else capable=unproven. notify: live when the volume change records are read, else reconcile_only (it is current only after a reconcile pass). exclusion: not_seen. volume: the filesystem type. gap: the reason. coverage: the reasons with their counts, or "-". status: the reason, a closed token, or "-".'
+        description: 'indexing: off, disabled_budget_too_small, measurement_failed, budget_reduction_pending, capped, paused_low_disk or active. store: the figure in whole bytes or entries, or unknown. tags: for key, the state of the tag key (off, pending, ready, unsupported, timeout, busy or unavailable:<reason>); for a mount, capable=yes once a tag write succeeded there, else capable=unproven. notify: live when a change-journal position is stored for the volume (the indexing row and the volume state say whether it is being read), else reconcile_only (it is current only after a reconcile pass). exclusion: not_seen. volume: the filesystem type. gap: the reason. coverage: the reasons with their counts, or "-". status: the reason, a closed token, or "-".'
         example: active
         platforms: [windows, linux, darwin]
       - name: field_3

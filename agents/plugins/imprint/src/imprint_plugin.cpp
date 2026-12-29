@@ -106,8 +106,8 @@ const YuzuActionDescriptor kActionDescriptors[] = {
         /* .windows_leg = */
         {YUZU_SUPPORT_SUPPORTED, 1, "sqlite",
          "answers from the store: the indexing state, the store's size, why the baseline is not indexing, the "
-         "excluded directories no walk has reached, and each fixed NTFS volume's state, coverage and whether its "
-         "change journal is read"},
+         "excluded directories no walk has reached, and each fixed NTFS volume's state, coverage and whether a "
+         "change-journal position is stored for it"},
     },
 };
 

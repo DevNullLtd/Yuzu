@@ -732,8 +732,9 @@ excluded directory no walk has reached (32 at most, then `exclusions_dropped`), 
 and `coverage` rows of section 7.1 with the same caps, and the trailer
 `status|<ok or failed>|<reason>|volumes=|gaps=|exclusions=|rows=`.
 An answer has at most 116 rows. One `notify|<mount>|<live or reconcile_only>` row for each volume shown says
-whether the volume's change records are read from a stored position (`live`, Windows) or the volume is current
-only after a reconcile pass (`reconcile_only`). Two more row kinds state the tag work: `tags|key|<state>`, the device tag key's
+whether a change-journal position is stored for the volume (`live`, Windows) or the volume is current only after
+a reconcile pass (`reconcile_only`). `live` does not say the journal is being read now: the `indexing` row and
+the volume's state say that. Two more row kinds state the tag work: `tags|key|<state>`, the device tag key's
 state (`off` while `tags_enabled` is false, `pending` until the worker has tried to open it, then `ready`,
 `unsupported` (Linux), `timeout`, `busy` or `unavailable:<reason>`), and one `tags|<mount>|capable=<yes|unproven>|written=|hits=|misses=|refused=`
 row for each volume shown: `capable=yes` once a tag write has succeeded there, then the count of tags written, of
