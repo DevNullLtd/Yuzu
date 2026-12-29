@@ -1,7 +1,8 @@
 ## Windows Updates / OS Package Updates Definitions
 ## Provides queries for installed updates/packages and available (missing)
-## updates. Despite the name, works cross-platform: Windows (Get-HotFix,
-## WUA), Linux (rpm, apt), macOS (system_profiler, softwareupdate).
+## updates. Despite the name, works cross-platform: Windows (WUA history,
+## WMI), Linux (the dpkg and rpm databases), macOS (system_profiler,
+## softwareupdate).
 
 ---
 apiVersion: yuzu.io/v1alpha1
@@ -11,14 +12,17 @@ metadata:
   displayName: List Installed Updates
   version: 1.0.0
   description: >
-    Lists installed OS updates and packages on the endpoint. On Windows uses
-    a bounded WMI Win32_QuickFixEngineering query (KB ID, description,
-    install date; capped at 512 rows with no sort order -- not the 50
-    most-recent-first list the retired PowerShell Get-HotFix path returned).
-    On Linux tries rpm --last (capped 50 lines) then falls back to
-    apt list --installed (capped 50 lines) if rpm reports nothing.
-    On macOS uses system_profiler SPInstallHistoryDataType (capped to the
-    first 100 matched lines).
+    Lists the OS updates and packages installed on the endpoint, one row
+    per item, with the install date as ISO 8601 UTC. Windows: the Windows
+    Update Agent's install history (successful installations only, newest
+    first, capped at 2000 entries) plus the Win32_QuickFixEngineering rows
+    the history does not list; when one source fails the other's rows are
+    returned and the result status names the failed source. Linux: every
+    package of the dpkg and rpm databases with its rpm install time or the
+    modification time of its dpkg list file, newest first. macOS: the install history that
+    system_profiler reports, newest first, capped at 2000 entries. The
+    Windows and macOS rows are install history: an item removed later is
+    still listed.
   tags: [updates, patching, compliance, inventory]
 
 spec:
@@ -35,24 +39,39 @@ spec:
     properties: {}
 
   result:
+    partialWhenConstrained: true
     columns:
+      - name: row_kind
+        type: string
+        discriminator: true
+        description: >-
+          Which kind of item the row is: update on Windows and macOS, package on Linux; status marks the row a failed or empty read writes, which is not an item. Values: update, package, status.
+        values: [update, package, status]
+        example: "update"
+        platforms: [windows, linux, darwin]
       - name: identifier
         type: string
         description: >-
-          The updated item's identifier: a Windows KB number, an installed Linux package name, or a macOS update/app name. Values: free text.
+          The updated item's identifier: the KB number on Windows (the update's id when its title names none, or - when it has neither), the package name on Linux, the update or app name on macOS. Values: free text.
         example: "KB5122385"
         platforms: [windows, linux, darwin]
       - name: description
         type: string
         description: >-
-          A short human-readable label for the item. Populated only on Windows (the WMI Description field); Linux and macOS rows carry only two data fields (identifier + install_date), so this column is always empty there. Values: free text or empty.
-        example: "Update"
-        platforms: [windows]
+          What the item is: the update title on Windows, the package version on Linux (rpm: epoch:version-release), the installed version on macOS. Values: free text or empty.
+        example: "2026-09 Cumulative Update for Windows 11 (KB5122385)"
+        platforms: [windows, linux, darwin]
       - name: install_date
         type: string
         description: >-
-          The date or version string the source reports, verbatim: Windows WMI InstalledOn, macOS's "Install Date:" text, or Linux's rpm --last date -- but a package VERSION string (not a date) when the apt list --installed fallback ran instead of rpm, since apt has no install-date field. Values: free text (a date string, or a package version on Linux/apt).
-        example: "9/1/2026"
+          When the item was installed or last changed, as ISO 8601 UTC (YYYY-MM-DDTHH:MM:SSZ), a bare date (YYYY-MM-DD) where the source holds only a date, or - when the source gives none. Windows: the update history's date, or the QFE InstalledOn date. Linux: rpm's install time, or the modification time of dpkg's package list file (which may differ from the time of the install or upgrade; a restored or imaged system carries the image's times). macOS: the install history's date. Removals are not rows.
+        example: "2026-09-01T10:22:31Z"
+        platforms: [windows, linux, darwin]
+      - name: source
+        type: string
+        description: >-
+          Where the row came from. Windows: wua_history or qfe. Linux: dpkg or rpm. macOS: install_history. A failed or empty read writes no such row: it writes the three-cell row `status|none|<reason>` instead, which no column matcher reads. Values: wua_history, qfe, dpkg, rpm, install_history.
+        example: "wua_history"
         platforms: [windows, linux, darwin]
 
   readablePayload: "List installed OS updates and packages"
