@@ -322,7 +322,8 @@ collects serial + UUID (Windows WMI, Linux `/sys/class/dmi/id` via
 `cap_dac_read_search`, macOS `ioreg`). **Volatile telemetry — disk free space,
 uptime, IP addresses — is deliberately excluded** so the content hash is stable
 and hash-skip suppresses steady-state traffic (an IP that churns on DHCP renewal
-would flap the hash and force a daily full resend).
+would flap the hash and force a daily full resend). `last_boot` is carried (2026-12-29 entry), so a
+restart changes the content hash and `changed_at`; uptime itself is not sent.
 
 **No proto change and no gateway gpb regen.** A new source is a new KEY in the
 existing `plugin_data`/`content_hashes` maps, not a new proto FIELD — §6's regen
