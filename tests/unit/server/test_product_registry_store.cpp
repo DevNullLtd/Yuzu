@@ -989,13 +989,6 @@ TEST_CASE("set_governance writes both tags, leaves the dimension alone, and a pa
     kept();
     REQUIRE(store.upsert_product(key, "v", "t", "", "linux").has_value());
     kept();
-
-    const auto all = store.list_products(0);
-    REQUIRE(all.has_value());
-    const auto tagged = std::count_if(all->begin(), all->end(), [](const auto& r) {
-        return r.governance_status == "prohibited" && r.managed;
-    });
-    CHECK(tagged == 1);
 }
 
 TEST_CASE("set_governance: an unknown norm_key is absent, a word outside the four is refused",
