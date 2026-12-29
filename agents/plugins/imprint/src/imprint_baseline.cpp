@@ -1491,7 +1491,8 @@ Drained drain_volume(const StepCtx& ctx, const SyncedUnit& volume, const Exclusi
             return Drained::idle; // the device is busy
         const Drained listed =
             list_pending(ctx, volume, **progress, policy, governor, building, first, state, entries);
-        if (listed != Drained::busy)
+        // A gap gave the batch up (only notify_gap clears `stored`): its end position is never stored after it.
+        if (listed != Drained::busy || state.stored.empty())
             return listed;
     }
     if (state.stored != state.pending_position || !state.gone.empty()) { // the last directory was passed over
