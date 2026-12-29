@@ -437,6 +437,20 @@ TEST_CASE("the shared row-status table holds through derive_status and derive_co
     }
 }
 
+TEST_CASE("a row from a silent device reads unconfirmed through every row emitter",
+          "[server][software_list_model]") {
+    auto r = fleet_row("git", "a1", 7);
+    r.facet_status = "full";
+    r.device_stale = true;
+    CHECK(list_row_json(r, {})["status"] == "unconfirmed");
+    CHECK(list_row_cells(r, {})[16] == "unconfirmed"); // the CSV and XLSX status column
+    auto c = comp_row("libfoo", "a1", "01");
+    c.facet_status = "full";
+    c.device_stale = true;
+    CHECK(component_row_json(c, {})["status"] == "unconfirmed");
+    CHECK(components_csv({c}, {}).find(",unconfirmed,") != std::string::npos);
+}
+
 TEST_CASE("list_row_json carries the lookup keys and leaves device_row_json untouched",
           "[server][software_list_model]") {
     auto r = fleet_row("git", "a1", 7);

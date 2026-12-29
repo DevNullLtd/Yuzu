@@ -310,6 +310,17 @@ TEST_CASE("host_row_json: only the component facet's row_status follows its toke
     }
 }
 
+TEST_CASE("host_row_json: a silent device's facets read unconfirmed",
+          "[server][software_hosts_model]") {
+    auto r = host_row("a");
+    r.facets.push_back({.facet = "components", .status = "full", .device_stale = true});
+    r.facets.push_back(
+        {.facet = "installed_software.dpkg", .status = "full", .device_stale = true});
+    const auto j = host_row_json(r, {});
+    CHECK(j["facets"][0]["row_status"] == "unconfirmed");
+    CHECK(j["facets"][1]["row_status"] == "unconfirmed");
+}
+
 TEST_CASE("hosts_response_json and host_detail_json shapes", "[server][software_hosts_model]") {
     const std::vector<SoftwareHostRow> rows{host_row("a"), host_row("b")};
     auto j = hosts_response_json(rows, {}, "", 4, false);
