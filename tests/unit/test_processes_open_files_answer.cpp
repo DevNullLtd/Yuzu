@@ -860,6 +860,13 @@ TEST_CASE("open_files answer: a path filter finds a mapped file by the text its 
     Hashes hashes;
     CHECK(answer(list, filters_of({{"path", "/elsewhere"}}), hashes).rows.size() == 1);
     CHECK(hashes.asked.empty());
+    // A name that ends in a backslash is kept by either spelling of that last character.
+    const auto trailing = listing({process(4, {mapping(1, "/tmp/odd\\")})});
+    for (const char* wanted : {"odd\\", "odd/"}) {
+        Hashes either;
+        INFO(wanted);
+        CHECK(answer(trailing, filters_of({{"path", wanted}}), either).rows.size() == 2);
+    }
 }
 
 TEST_CASE("open_files answer: what a mapped listing could not read is never a complete answer",
@@ -903,17 +910,21 @@ TEST_CASE("open_files answer: a time budget with room hashes a mapped row", "[pr
     yuzu::shared::HelperBudget budget{2};
     const auto list = listing({process(10, {mapping(1, "/usr/lib/a.so")})});
     auto left = 120000ms; // a clock the fixture moves
+    std::chrono::milliseconds given{0}; // the deadline the hash was handed
     const auto run = [&] {
         return pr::build_open_files_answer(
             BoundedStatus::Completed, list, {}, true, as_is,
             [&](const ProcessDescriptors&, const OpenDescriptor&) {
-                return pr::hash_descriptor_within(budget, left, [](std::uint64_t, std::chrono::milliseconds) {
+                return pr::hash_descriptor_within(budget, left, [&](std::uint64_t, std::chrono::milliseconds d) {
+                    given = d;
                     return digest(std::string(64, 'e'));
                 });
             },
             pr::kOpenFilesMaxBytes);
     };
     CHECK(fields_of(run().rows[0])[6] == std::string(64, 'e'));
+    CHECK(given > 0ms);
+    CHECK(given <= left);
     left = 2000ms;
     CHECK(fields_of(run().rows[0])[6] == "hash_unavailable:skipped");
 }
