@@ -575,7 +575,8 @@ public:
     /// RBAC is off, a refusal for lack of the admin role where the token owner's role could not be
     /// read (`Session::role_unread`). An engine principal is not in the second case: its grant
     /// read is `engine_grant_checked`, and with the flag cached on and a stale view it reads the
-    /// grant, and its refusal is definitive (an engine holds nothing with RBAC off).
+    /// grant, and its refusal is definitive (an engine holds nothing with RBAC off); with the flag
+    /// cached off and a stale view no grant is read and its answer is the 503.
     /// A grant that is found still admits. Same decision path otherwise (elevation, engine
     /// principals, MCP tier, service scope, RBAC, legacy floor), same `AuditProbeScope`. NOT a
     /// parallel evaluator and NOT a gate: it exists for the consumers
