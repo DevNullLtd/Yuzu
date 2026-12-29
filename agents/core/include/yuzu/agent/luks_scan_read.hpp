@@ -22,6 +22,7 @@
  * With `failure` set, `devices` says nothing about the host.
  */
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstddef>
@@ -31,6 +32,7 @@
 #include <fstream>
 #include <functional>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <vector>
 
@@ -106,17 +108,39 @@ template <class Read> LuksProbe probe_luks_signature(Read&& read) {
     return {found ? LuksProbeResult::luks : LuksProbeResult::not_luks, 0};
 }
 
-/// Whether an md array holds @p name under @p root (/sys/class/block). A RAID member whose
+/// Whether a running md array holds @p name under @p root (/sys/class/block). A RAID member whose
 /// superblock sits at its end shows the array's LUKS header at offset 0; the array is the volume,
-/// and it is listed and probed itself. A dm holder (an opened LUKS mapping) does not count, and
-/// holders that cannot be listed leave the device a volume.
+/// and it is listed and probed itself. An array with size 0 (assembled, not running) shows nothing,
+/// so its member answers. A dm holder (an opened LUKS mapping) does not count, and holders or a
+/// size that cannot be read leave the device a volume.
 inline bool held_by_md_array(const std::filesystem::path& root, const std::string& name) {
     std::error_code ec;
     for (std::filesystem::directory_iterator it{root / name / "holders", ec}, end; !ec && it != end;
-         it.increment(ec))
-        if (it->path().filename().string().starts_with("md"))
+         it.increment(ec)) {
+        const std::string holder = it->path().filename().string();
+        std::ifstream size(root / holder / "size");
+        unsigned long long sectors = 0;
+        if (holder.starts_with("md") && size >> sectors && sectors != 0)
             return true;
+    }
     return false;
+}
+
+/// The /dev node of the sysfs name @p name: sysfs writes the '/' of a node name as '!'.
+inline std::string device_node(std::string name) {
+    std::replace(name.begin(), name.end(), '!', '/');
+    return "/dev/" + name;
+}
+
+/// The verdict on an opened device over its pread-shaped @p read. @p empty_drive(error) says
+/// whether a failed read is a drive with no medium, which holds nothing; @p md_member() whether a
+/// running md array holds the device, which then answers for it.
+template <class Read, class EmptyDrive, class MdMember>
+LuksProbe judge_device(Read&& read, EmptyDrive&& empty_drive, MdMember&& md_member) {
+    const LuksProbe probe = probe_luks_signature(read);
+    const bool nothing_here = probe.result == LuksProbeResult::unread ? empty_drive(probe.error)
+                              : probe.result == LuksProbeResult::luks && md_member();
+    return nothing_here ? LuksProbe{LuksProbeResult::not_luks, 0} : probe;
 }
 
 } // namespace detail

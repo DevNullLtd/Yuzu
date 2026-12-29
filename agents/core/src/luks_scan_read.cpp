@@ -83,26 +83,19 @@ bool block_device_listed(const std::string& name) {
 }
 
 LuksProbe probe_block_device(const std::string& name) {
-    std::string node = name;
-    std::replace(node.begin(), node.end(), '!', '/'); // sysfs writes the '/' of a node name as '!'
-    const int raw = ::open(("/dev/" + node).c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    const int raw = ::open(detail::device_node(name).c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
     const int open_error = raw < 0 ? errno : 0;
     const ScopedFd fd{raw};
     if (!fd)
         return {LuksProbeResult::unread, open_error};
 
-    const LuksProbe probe = detail::probe_luks_signature(
+    return detail::judge_device(
         [&fd](std::uint64_t offset, unsigned char* out, std::size_t size) -> long {
             const ssize_t got = ::pread(fd.get(), out, size, static_cast<off_t>(offset));
-            if (got >= 0)
-                return static_cast<long>(got);
-            // A drive with no medium holds nothing to read.
-            return errno == ENOMEDIUM ? 0 : -static_cast<long>(errno);
-        });
-    if (probe.result == LuksProbeResult::luks &&
-        detail::held_by_md_array("/sys/class/block", name))
-        return {LuksProbeResult::not_luks, 0};
-    return probe;
+            return got >= 0 ? static_cast<long>(got) : -static_cast<long>(errno);
+        },
+        [](int error) { return error == ENOMEDIUM; },
+        [&name] { return detail::held_by_md_array("/sys/class/block", name); });
 }
 
 #endif

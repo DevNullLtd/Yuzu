@@ -118,13 +118,44 @@ TEST_CASE("luks scan: only a device an md array holds is a RAID member", "[luks_
     const yuzu::test::TempDir sys{"yuzu_test_sys_holders_"};
     std::filesystem::create_directories(sys.path / "sda1" / "holders" / "md0");
     std::filesystem::create_directories(sys.path / "sdb1" / "holders" / "dm-0");
+    std::filesystem::create_directories(sys.path / "sdc1" / "holders" / "md1");
     std::filesystem::create_directories(sys.path / "md0" / "holders");
+    std::filesystem::create_directories(sys.path / "md1");
+    std::ofstream(sys.path / "md0" / "size") << "2048\n";
+    std::ofstream(sys.path / "md1" / "size") << "0\n"; // assembled, not running
 
     using yuzu::agent::detail::held_by_md_array;
     CHECK(held_by_md_array(sys.path, "sda1"));
     CHECK_FALSE(held_by_md_array(sys.path, "sdb1")); // an opened LUKS volume
+    CHECK_FALSE(held_by_md_array(sys.path, "sdc1")); // its array shows nothing
     CHECK_FALSE(held_by_md_array(sys.path, "md0"));
     CHECK_FALSE(held_by_md_array(sys.path, "absent"));
+}
+
+TEST_CASE("luks scan: the node of a listed name", "[luks_scan_read][agent]") {
+    CHECK(yuzu::agent::detail::device_node("sda1") == "/dev/sda1");
+    CHECK(yuzu::agent::detail::device_node("cciss!c0d0") == "/dev/cciss/c0d0");
+}
+
+TEST_CASE("luks scan: an empty drive and a running array's member hold nothing",
+          "[luks_scan_read][agent]") {
+    const auto judge = [](long read_result, bool empty, bool member) {
+        const Header header = luks_header(1, 0);
+        return yuzu::agent::detail::judge_device(
+            [&](std::uint64_t, unsigned char* out, std::size_t n) -> long {
+                if (read_result > 0)
+                    std::memcpy(out, header.data(), n);
+                return read_result;
+            },
+            [empty](int) { return empty; }, [member] { return member; });
+    };
+    constexpr long kFull = yuzu::agent::detail::kLuksHeaderBytes;
+    CHECK(judge(kFull, false, false).result == LuksProbeResult::luks);
+    CHECK(judge(kFull, false, true).result == LuksProbeResult::not_luks);
+    CHECK(judge(-EIO, true, false).result == LuksProbeResult::not_luks);
+    const LuksProbe failed = judge(-EIO, false, true);
+    CHECK(failed.result == LuksProbeResult::unread);
+    CHECK(failed.error == EIO);
 }
 
 TEST_CASE("luks scan: every listed device is probed, and each one not probed is reported",
