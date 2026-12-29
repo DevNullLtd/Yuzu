@@ -449,6 +449,16 @@ TEST_CASE("macos products: XProtect version readable is active, unreadable is un
     CHECK(a.rows == std::vector<std::string>{"av_product|XProtect|unknown"});
 }
 
+TEST_CASE("macos: a pipe in a bundle version cannot add a field", "[antivirus][legs]") {
+    Rig rig;
+    rig.present.insert(kXProtectPlist);
+    rig.runs(kPlistBuddy + kXProtectPlist, Rig::exited("53|51\n"));
+    const auto products = macos_products(rig.host());
+    CHECK(std::count(products.rows.begin(), products.rows.end(), "xprotect_version|53 51") == 1);
+    const auto status = macos_status(rig.host());
+    CHECK(std::count(status.rows.begin(), status.rows.end(), "definition_version|53 51") == 1);
+}
+
 TEST_CASE("macos products: a version from a failed or multi-line bundle read is not used",
           "[antivirus][legs]") {
     auto capped = Rig::exited("5351\n");
