@@ -592,6 +592,12 @@ Five classes that used to appear on this list no longer belong on it:
   configured target's credential without the matching keys directory — the
   target survives, but its credential must be re-entered.
 
+Outbound connection credentials (`outbound_connection_store.connection.credential` and the staged
+`connection.next_credential`, ADR-0077) are `SecretCodec`-encrypted and follow the same
+pairing rule: restore the database dump together with the matching keys directory. After a restore, check
+each connection's current credential with the vendor, because a backup taken before a promote holds the old
+secret ([outbound connections](../outbound-connections.md#credential-rotation)).
+
 ## Plugin Allowlist
 
 In production, verify plugin binaries against a SHA-256 allowlist to prevent loading of tampered or unauthorized code:
@@ -692,6 +698,54 @@ curl -s -X POST http://localhost:8080/api/v1/quarantine \
   -H "Content-Type: application/json" \
   -d '{"agent_id": "compromised-agent-id", "reason": "malware", "whitelist": "10.0.0.5"}'
 ```
+
+### Quarantining many devices at once
+
+The reconciler works through quarantine records one device at a time, so the time to contain a large
+group from records alone grows with its size and with the time of each database write. One
+`firewall.quarantine` command that names all the devices in `agent_ids` does not wait for it.
+
+Measured on 2026-12-17 with synthetic agents on one 16-core machine, while other commands were sent
+to the whole fleet:
+
+| How | Devices | Devices contained |
+|---|---|---|
+| One `firewall.quarantine` command | 1,000 | all in 0.2 s |
+| Quarantine records | 2,000 | half in 61 s, 90% in 119 s, all in 235 s |
+| Quarantine records, each database write delayed by 50 to 300 ms | 2,000 | 533 in 15 minutes |
+
+In an emergency, send the command first, then write a quarantine record for each device. The command
+needs an administrator or an approval. It calls its list **`exceptions`**, not `whitelist`, and takes
+two entries for each address, `<ip>/out` and `<ip>/in`. An unknown parameter such as `whitelist` is
+ignored without an error, and the devices are then contained without those addresses:
+
+```bash
+curl -s -X POST http://localhost:8080/api/command \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"plugin": "firewall", "action": "quarantine", "agent_ids": ["agent-1", "agent-2"],
+       "params": {"exceptions": "10.0.0.5/out,10.0.0.5/in"}}'
+```
+
+The record for each of these devices must then carry the matching whitelist, here `10.0.0.5`. If the two
+differ, the device keeps the exceptions of the command and the record is not confirmed. Try the
+command on one device before you send it to many. The record is still needed: without it the server does not contain the device again after
+it loses its containment, and does not block other commands to it. The answers to a large command are
+stored one after another, so check `firewall.quarantine_status` before you treat a device as not
+contained because its answer is missing. Until the server has stored the answers of the whole command, a
+further containment command to any device in it (a release, a changed exception, a status read) waits,
+for at most 225 s with 1,000 devices. These are synthetic agents that do not change a real
+firewall; on a real device, add the time of the firewall change itself.
+
+**Containment needs the database.** While the server cannot reach PostgreSQL it refuses a containment
+command, because it cannot check who may send it. In a test with the network to the database cut,
+`POST /api/command` answered after 21 s with `404` `destructive_no_visible_target` ("no reachable
+in-scope agent"). If you get that answer for devices that are connected, check the database first. Devices
+that are contained already are not released by an outage.
+
+A database that is frozen but still acknowledges network traffic is worse: the request gets no answer. In a
+test there was none after 60 s, and a server told to stop was still running after 180 s. The shipped systemd
+unit ends it after 210 s (`TimeoutStopSec`). Fail over or restart the database first.
 
 ### The whitelist (read this before quarantining a dual-stack host)
 
@@ -1163,10 +1217,6 @@ IOC checks run locally on each endpoint, querying active connections (Windows: `
 
 The `certificates` plugin enumerates certificates in system stores for compliance auditing, expiration monitoring, and security review.
 
-### Listing Certificates
-
-Execute the `certificates.list` action to get all certificates with subject, issuer, thumbprint, and expiry date. Use `certificates.details` with a thumbprint parameter for full certificate details including key usage, serial number, and chain information.
-
 ### Discovering Certificates
 
 Execute `certificates.discover` (the `security.certificates.discover` instruction) to read every certificate a device holds, from every store, keychain and trust directory the operating system has, instead of one store: the decoded data points of each certificate, every place it was found, the store's own properties and its exact bytes. It parses and returns no private key; a key is reported only as the store's metadata says (`present`, `none` or `unknown`). Beside X.509 certificates it reports SSH public keys and certificates and OpenPGP public keys, as the kinds `ssh_key`, `ssh_cert` and `openpgp`: it reads the machine's SSH directory on every OS (`/etc/ssh`, `/private/etc/ssh`, `ProgramData\ssh`; only `ssh_known_hosts` and the host `*.pub` files are opened, never a host private key) and, on Linux, the system OpenPGP keyring directories (`/etc/apt`, `/usr/share/keyrings`, `/etc/pki/rpm-gpg`). An SSH certificate's key id and principals and an OpenPGP key's user ids (a name and an e-mail address as the key's owner wrote them; a public keyring also holds those of other people) are rows, searchable by filter and personal data to the extent they name people; a key comment, an `authorized_keys` option value and a known_hosts host name are never reported, and a secret key packet in a public key block or a binary keyring means no object from that file. The certificates that a file carries inside it are not read by `discover`: the kind `jwk` (a JSON Web Key), the signer certificates of signed binaries and catalogues, the certificates of profile files and the files of container image layers belong to `scan` and `walk` (below). On Linux it also reads the certificates held in the UEFI Secure Boot variables (`PK`, `KEK`, `db`, `dbx`) and the shim's Machine Owner Key lists, as the source kind `firmware` (`source_kinds=firmware` selects them alone; each row names its variable and the owner GUID of its entry, and an owner-enrolled key's subject can name a person or a team); macOS and Windows report those sources `unsupported`, and the TPM endorsement certificate is read on no OS, which is not a gap, so an answer that reads the `firmware` kind can say `coverage=complete` (see "Firmware sources" in the [plugin README](../../agents/plugins/certificates/README.md)). Filters (`source_kinds`, `where` and the convenience parameters such as `issuer`, `key_bits_below` and `expires_within_days`) run on the device, and a long answer is continued with the `cursor` row. Every answer carries a `coverage` row per source and ends with a `discover` row, so an empty answer is never confusable with an unread one. The action is dispatched under `Security:Read` with no approval and ships on; an operator can turn it off with the plugin-config kill switch (`PUT /api/v1/plugin-config/certificates/kill-switch?action=discover {"enabled":false}`, `PluginConfig:Write`). See the [plugin README](../../agents/plugins/certificates/README.md) and [ADR-3010](../adr/3010-on-demand-certificate-discovery.md).
@@ -1183,12 +1233,12 @@ Execute `certificates.walk` (the `security.certificates.walk` instruction) to go
 
 ### Busy answers, limits and counters
 
-`discover`, `scan`, `walk` and `protocols` each run one call at a time on a device, and each is refused on a device whose load reads busy. A second call of the same action, or a call to such a device, is answered `busy` (`action_in_progress` or `device_busy`) with the cursor it was given and reads nothing. A call with a cursor is also answered `busy`, with `deadline_exceeded`, `call_in_progress` or `abandoned_call_pending`, when a read its list of sources needs did not answer and the list differs from the cursor's; it reads nothing either.
+`discover`, `scan`, `walk`, `protocols` and `delete` each run one call at a time on a device, and each is refused on a device whose load reads busy. `delete` holds the slot `discover` holds. A second call of the same action, or a call to such a device, is answered `busy` (`action_in_progress` or `device_busy`) with the cursor it was given and reads nothing. A call with a cursor is also answered `busy`, with `deadline_exceeded`, `call_in_progress` or `abandoned_call_pending`, when a read its list of sources needs did not answer and the list differs from the cursor's; it reads nothing either.
 
-- **Retry.** A `busy` answer exits 0, so a fleet run that succeeded can still hold devices that read nothing: filter it for `busy` rows and dispatch those devices again with the cursor. If a `busy` for a list read persists, start the run again with no cursor.
+- **Retry.** A `busy` answer of `discover`, `scan`, `walk` or `protocols` exits 0 (a `delete` answer other than `ok` exits 1), so a fleet run that succeeded can still hold devices that read nothing: filter it for `busy` rows and dispatch those devices again with the cursor. If a `busy` for a list read persists, start the run again with no cursor.
 - **A held slot.** The log line of a call the slot refused (`busy|action_in_progress`) carries `held_ms`, how long the holder has had the slot. A value past one slice (60000 for `discover`, `scan` and `walk`, 30000 for `protocols`) is expected while the holder finishes what it has in flight. When refused calls keep showing a rising value past twice the slice (120000 and 60000), the holder has not returned: restart the agent, which discards the running call's answer. See "Counters, the log line and a held slot" in the [plugin README](../../agents/plugins/certificates/README.md#discover-coverage-and-limits).
 - **`resource_exhausted`.** A source with this reason ran out of a count, of octets, of nested reads, of key derivations, of memory or of a reader's own time limit: the rows delivered before the limit are kept. A count, octet, nested-read or derivation limit gives the same cut on every read; a cut for memory or for a reader's own time limit can clear on a later read.
-- **Counters.** The agent sends eight totals since the plugin was loaded as heartbeat status tags `yuzu.plugin.certificates.<key>`: `ok`, `gapped`, `busy_slot`, `busy_device`, `invalid`, `secret_refused`, `failed` and `load_yields`. A tag is absent until its event happens. `list`, `details` and `delete` take no slot and no load check and are not counted.
+- **Counters.** The agent sends eight totals since the plugin was loaded as heartbeat status tags `yuzu.plugin.certificates.<key>`: `ok`, `gapped`, `busy_slot`, `busy_device`, `invalid`, `secret_refused`, `failed` and `load_yields`. A tag is absent until its event happens. A `delete` answer is counted by its status (`refused` as `invalid`, `failed` as `failed`).
 
 ### Who can read the results
 
@@ -1196,12 +1246,14 @@ The stored results of every `certificates` action are in the Forensics read tier
 
 ### Certificate Deletion
 
-Execute the `certificates.delete` action with a thumbprint parameter to remove a certificate from the system store. This is useful for revoking compromised certificates or cleaning up expired entries.
+Execute `certificates.delete` (the `security.certificates.delete` instruction) with one parameter, `occurrence`: the `occ_id` column (32 lowercase hex digits) of an `occ` row of a `certificates.discover` answer, which names one certificate in one place. The call reads the places of the device's operating system again from their first position, finds that occurrence in this call and removes it from that place only. It removes a certificate and nothing else: no key container, no other copy of the certificate and no link. It is destructive and needs an administrator or an approval for each dispatch.
 
-Platform implementations:
-- **Windows:** CryptoAPI (`CertOpenStore`, `CertEnumCertificatesInStore`)
-- **Linux:** PEM files in `/etc/ssl/certs/`
-- **macOS:** `security find-certificate` CLI
+Places it acts on:
+- **Windows:** every system store of the LocalMachine location, through one bounded agent-core call that opens only an existing store and certificate.
+- **Linux:** a file in one of the thirteen trust roots, removed only when it holds that one certificate and nothing else. A bundle, a file with another object and a file with any other content is refused with the file unchanged.
+- **macOS:** the System keychain, with `security delete-certificate` by the certificate's SHA-1. The answer is `ok` only when a second read of the keychain does not find the certificate.
+
+The answer is one trailer row: a status (`ok`, `refused`, `failed`, `invalid`, `busy` or `internal_error`) and a reason. The exit code is 0 for `ok` and 1 for every other status. See "Delete answers" in the [plugin README](../../agents/plugins/certificates/README.md) for each reason and the state of the place it leaves.
 
 ## OIDC Hardening
 
@@ -1236,7 +1288,7 @@ The alerts below belong to `--agent-reregistration-proof` (see [Upgrading: re-re
 
 ### YuzuAgentReregistrationWouldRefuse
 
-`audit` mode admitted a re-registration that `enforce` would refuse. For each `outcome` in `yuzu_register_reregistration_total{mode="audit"}`: `no_proof` (no certificate or token shown for a live-leaf id), `unattested_gateway` (a gateway that cannot witness certificates: set `witness_client_cert` on its agent listener; the gateway reads its configuration at boot), `revoked_identity`, `lookup_failed` (the CA store could not be read). Look at the `agent.reregistration_unproven` rows for the agent ids and addresses. Do not switch to `enforce` while real agents appear here.
+`audit` mode admitted a re-registration that `enforce` would refuse. For each `outcome` in `yuzu_register_reregistration_total{mode="audit"}`: `no_proof` (no certificate or token shown for a live-leaf id), `unattested_gateway` (a gateway that cannot witness certificates: set `witness_client_cert` on its agent listener; the gateway reads its configuration at boot), `revoked_identity`, `lookup_failed` (the CA store could not be read). Look at the `agent.reregistration_unproven` rows for the agent ids and addresses. Do not switch to `enforce` while real agents appear here. `certificate_resent` is not a refusal and does not block the switch: an agent lost its first answer and was sent its certificate again.
 
 ### YuzuAgentReregistrationUnattestedGateway
 

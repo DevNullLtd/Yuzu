@@ -793,5 +793,29 @@
     "rest_v1_twin": null,
     "mcp_twin": null,
     "status": "exception:#9381 revisit:2027-03-31 REST only by owner ruling: MCP never creates, changes, pauses or deletes an outbound connection or handles its credential (ADR-1005 2026-12-16 entry); MCP has list_outbound_connections and get_outbound_connection"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/outbound/connections/{param}/credential/stage",
+    "capability_id": "post.api-v1-outbound-connections-param-credential-stage",
+    "rest_v1_twin": null,
+    "mcp_twin": null,
+    "status": "exception:#9381 revisit:2027-03-31 REST only by owner ruling: MCP never stages, promotes or discards a connection credential or handles it (ADR-1005 credential rotation entry); MCP has list_outbound_connections and get_outbound_connection"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/outbound/connections/{param}/credential/promote",
+    "capability_id": "post.api-v1-outbound-connections-param-credential-promote",
+    "rest_v1_twin": null,
+    "mcp_twin": null,
+    "status": "exception:#9381 revisit:2027-03-31 REST only by owner ruling: MCP never stages, promotes or discards a connection credential or handles it (ADR-1005 credential rotation entry); MCP has list_outbound_connections and get_outbound_connection"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/outbound/connections/{param}/credential/discard",
+    "capability_id": "post.api-v1-outbound-connections-param-credential-discard",
+    "rest_v1_twin": null,
+    "mcp_twin": null,
+    "status": "exception:#9381 revisit:2027-03-31 REST only by owner ruling: MCP never stages, promotes or discards a connection credential or handles it (ADR-1005 credential rotation entry); MCP has list_outbound_connections and get_outbound_connection"
   }
 ]
