@@ -4470,6 +4470,36 @@ TEST_CASE("imprint baseline: a listing the device load cuts short counts toward 
     CHECK_FALSE(has(r.coverage_of_volume(), "gap notify_gap /r"));
 }
 
+TEST_CASE("imprint baseline: a change listing from another device stores nothing and records the records as lost",
+          "[imprint][baseline][notify]") {
+    Rig r;
+    r.listing_ids["/r"] = 77;
+    r.add_file("/r/d/a", 11);
+    Journal journal{r};
+    walked_from(r);
+    const bool empty = GENERATE(false, true); // another volume's directory that holds nothing removes nothing either
+    if (empty)
+        r.remove("/r/d/a");
+    else
+        r.add_file("/r/d/b", 12);
+    r.boundary.open_unit = [open = r.boundary.open_unit](const ImprintUnit& unit, const UnitTags& tags) {
+        UnitFs fs = open(unit, tags);
+        fs.ops.list_page = [page = fs.ops.list_page](const std::string& dir, const fsw::ListFloor& floor,
+                                                     std::size_t cap, const std::function<bool()>& stop) {
+            fsw::ListResult listing = page(dir, floor, cap, stop);
+            if (dir == "/r/d")
+                listing.dev = 99; // the drive letter now names another volume
+            return listing;
+        };
+        return fs;
+    };
+    journal.queue({{"d", false}}, "p1");
+    (void)r.step();
+    CHECK(position_of(r, r.unit.volume_key) == "none");
+    CHECK(r.text("SELECT group_concat(name) FROM paths") == "a");
+    CHECK(has(r.coverage_of_volume(), "gap notify_gap /r"));
+}
+
 TEST_CASE("imprint baseline: a directory replaced while a change lists it leaves a gap and no current volume",
           "[imprint][baseline][notify]") {
     Rig r;

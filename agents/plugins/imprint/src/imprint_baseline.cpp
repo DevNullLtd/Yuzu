@@ -66,6 +66,7 @@ struct WalkedRows {
     std::map<std::string, int64_t> placeholders; ///< cloud files per directory
     std::vector<Removal> removals;
     fsw::OrderedResult walked;
+    std::uint64_t root_dev{0}; ///< the device the walk's root listing named (0: not listed)
     Unanswered missed{Unanswered::none};
     std::string seek;    ///< a directory of the root to look for
     bool sought{false};  ///< the walk saw it
@@ -120,12 +121,21 @@ void walk_rows(const StepCtx& ctx, int64_t volume_id, const ImprintUnit& unit, c
                fsr::SliceGovernor& governor, const WalkFrom& from, WalkedRows& out) {
     const UnitFs fs = ctx.boundary.open_unit(unit, UnitTags{ctx.tag_key, from.building && ctx.tag_key != nullptr});
     bool time_listings = from.resume.dirs.empty() && from.resume.after.empty();
-    const fsw::FsOps ops = paced(
+    fsw::FsOps ops = paced(
         excluding(fs.ops, policy,
                   [&](std::string_view scope, std::string_view reason) {
                       out.notes.add(std::string{scope}, CoverageKind::excluded, std::string{reason}, 1);
                   }),
         governor, ctx.boundary.now, time_listings);
+    if (ops.list_page)
+        ops.list_page = [page = std::move(ops.list_page), &from, &out](const std::string& dir,
+                                                                      const fsw::ListFloor& floor, std::size_t cap,
+                                                                      const std::function<bool()>& stop) {
+            fsw::ListResult listing = page(dir, floor, cap, stop);
+            if (dir == from.root && !listing.error)
+                out.root_dev = listing.dev;
+            return listing;
+        };
 
     std::unordered_set<std::string> seen_dirs;
     int64_t cost = 0;
@@ -1338,6 +1348,9 @@ Drained list_pending(const StepCtx& ctx, const SyncedUnit& volume, const Baselin
         return Drained::store_error;
     if (rows.missed != Unanswered::none) // nothing is stored; the listing is tried again
         return ctx.stop() ? Drained::busy : notify_stuck(ctx, volume, held, kNotifyCauseUnanswered, state);
+    // Another volume came to the drive letter after the sync: nothing of it is stored under this one.
+    if (rows.root_dev != 0 && volume.dev != 0 && rows.root_dev != volume.dev)
+        return notify_gap(ctx, volume, held, kNotifyCauseReplaced, state);
     if (over_batch(rows)) {
         std::vector<AbsentName> batch = absent_names(rows);
         batch.resize(static_cast<std::size_t>(kPurgeBatchRows));
