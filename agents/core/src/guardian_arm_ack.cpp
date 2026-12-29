@@ -63,15 +63,6 @@ bool is_sha256_hex(std::string_view s) {
 
 } // namespace
 
-/// Governance finding SHOULD-1 (Gate 4, consistency-auditor): drain_locked()'s own
-/// async-failure warn previously logged no reason at all, unlike the sync-refusal
-/// warn in reconcile_rule_locked() which always names one. Exhaustive switch, no
-/// `default`, mirroring GuardianSparkRuntime::receipt_status()'s own convention -
-/// a future ReceiptStatus addition produces a missing-case WARNING here (this
-/// repo's meson.build sets werror=false repo-wide, so it is not a build failure -
-/// correcting an earlier overclaim in this comment), not a silent catch-all.
-/// Exported (see the header declaration's own comment) so its mapping stays
-/// directly unit-testable without LogCapture's cross-image hazard.
 namespace {
 /// #10874: said once per failure, when its last retry attempt did not arm it.
 void log_retries_exhausted(const std::string& rule_id) noexcept {
@@ -82,6 +73,15 @@ void log_retries_exhausted(const std::string& rule_id) noexcept {
 }
 } // namespace
 
+/// Governance finding SHOULD-1 (Gate 4, consistency-auditor): drain_locked()'s own
+/// async-failure warn previously logged no reason at all, unlike the sync-refusal
+/// warn in reconcile_rule_locked() which always names one. Exhaustive switch, no
+/// `default`, mirroring GuardianSparkRuntime::receipt_status()'s own convention -
+/// a future ReceiptStatus addition produces a missing-case WARNING here (this
+/// repo's meson.build sets werror=false repo-wide, so it is not a build failure -
+/// correcting an earlier overclaim in this comment), not a silent catch-all.
+/// Exported (see the header declaration's own comment) so its mapping stays
+/// directly unit-testable without LogCapture's cross-image hazard.
 const char* receipt_status_name(GuardianSparkRuntime::ReceiptStatus status) {
     using S = GuardianSparkRuntime::ReceiptStatus;
     switch (status) {

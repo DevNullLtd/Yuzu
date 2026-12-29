@@ -14181,6 +14181,15 @@ std::size_t count_of_10874(const std::string& text, std::string_view needle) {
     return n;
 }
 
+// A LogCapture swap does not reach code in a separate shared library on every toolchain
+// (test_log_capture.hpp, #3355). KvStore::open logs from the same library as the lines under
+// test: false means the capture cannot see them.
+bool sees_agent_core_logs_10874(const yuzu::test::LogCapture& cap) {
+    yuzu::test::TempDbFile probe;
+    REQUIRE(KvStore::open(probe.path).has_value());
+    return cap.text().find("KvStore opened") != std::string::npos;
+}
+
 /// Holds generation 5 with a clean seed rule, then pushes two rules on ONE watch key whose
 /// first watch() hangs, and expires both claims on a synthetic deadline: the head ends
 /// Wedged (retained, its backend call still running) and the follower, which never left
@@ -14599,10 +14608,10 @@ TEST_CASE("#10874 dormant (prefer_spark=true): ticks racing pushes",
     auto offset = std::make_shared<std::atomic<std::int64_t>>(0);
     r.f.engine->set_ack_clock_for_test(
         [base, offset] { return base + std::chrono::seconds{offset->load()}; });
+    REQUIRE(r.f.engine->arm_retries() == 0); // every retry below runs beside the pushes
     std::atomic<bool> done{false};
     std::thread ticker([&] {
-        // Each tick is past the retry time floor, so retries run while the pushes do. The
-        // head stays wedged, so each attempt is refused and the rule stays eligible.
+        // Each tick is past the retry time floor, so retries run while the pushes do.
         while (!done.load()) {
             offset->fetch_add(11);
             r.f.engine->journal_maintenance_tick();
@@ -14613,17 +14622,21 @@ TEST_CASE("#10874 dormant (prefer_spark=true): ticks racing pushes",
         if (ticker.joinable())
             ticker.join();
     }};
-    // Deltas that omit both rules, so their failures and retry state are carried.
+    std::uint64_t generation = kHeld;
+    // First, deltas that omit both rules, so their failures and retry state are carried: the
+    // head stays wedged, so each attempt is refused. Pushed until the attempts are spent.
+    for (int i = 0; i < 2000 && (i < 25 || r.attempts("r2") < std::size_t{5}); ++i)
+        r.push(++generation, /*with_pair=*/false, /*full_sync=*/false);
+    CHECK(r.attempts("r2") == std::size_t{5});
+    CHECK(r.f.engine->arm_retries() == 5);
+    // Then full pushes that replace the application under the running ticks.
+    r.refuse_head();
     for (int i = 0; i < 25; ++i)
-        r.push(kHeld + 1 + static_cast<std::uint64_t>(i), /*with_pair=*/false,
-               /*full_sync=*/false);
-    CHECK(yuzu::test::spin_until([&] { return r.f.engine->arm_retries() > 0; }, 10s));
+        r.push(++generation, /*with_pair=*/true);
     done.store(true);
     ticker.join();
     *r.ack_now = base + std::chrono::seconds{offset->load()};
     r.use_fake_clock();
-    r.refuse_head();
-    r.push(kHeld + 26, /*with_pair=*/true);
     r.step(3);
     CHECK(r.f.mechanism->is_watching(r.key));
     CHECK(r.f.engine->spark_armed_rule_count() == 3);
@@ -14892,6 +14905,9 @@ TEST_CASE("#10874 dormant (prefer_spark=true): a stored rule that cannot be pars
     CHECK(r.f.engine->arm_retries() == 0);
     CHECK_FALSE(r.attempts("r2").has_value());
     CHECK(r.failed() == 2);
+    if (!sees_agent_core_logs_10874(cap))
+        SKIP("the log capture cannot see the agent library");
+    cap.stop();
     CHECK(count_of_10874(cap.text(), "cannot be parsed") == 1);
 }
 
@@ -14906,6 +14922,9 @@ TEST_CASE("#10874 dormant (prefer_spark=true): a retried arm that fails again, a
         r.f.mechanism->set_fail_next_watch();
         yuzu::test::LogCapture cap;
         r.step(10);
+        if (!sees_agent_core_logs_10874(cap))
+            SKIP("the log capture cannot see the agent library");
+        cap.stop();
         CHECK(count_of_10874(cap.text(),
                              "retried spark arm of rule 'r2' failed again (status=Failed)") == 1);
         CHECK(count_of_10874(cap.text(), "no retry attempts left") == 0);
@@ -14914,6 +14933,9 @@ TEST_CASE("#10874 dormant (prefer_spark=true): a retried arm that fails again, a
         yuzu::test::LogCapture cap;
         r.step(40);
         CHECK(r.attempts("r2") == std::size_t{5});
+        if (!sees_agent_core_logs_10874(cap))
+            SKIP("the log capture cannot see the agent library");
+        cap.stop();
         CHECK(count_of_10874(cap.text(), "no retry attempts left for rule 'r2'") == 1);
     }
     SECTION("the last attempt cannot read the store") {
@@ -14925,6 +14947,9 @@ TEST_CASE("#10874 dormant (prefer_spark=true): a retried arm that fails again, a
         r.step(20);
         exec_trigger_ddl_for_test(r.f.db_.path, "ALTER TABLE kv_store_away RENAME TO kv_store");
         CHECK(r.attempts("r2") == std::size_t{5});
+        if (!sees_agent_core_logs_10874(cap))
+            SKIP("the log capture cannot see the agent library");
+        cap.stop();
         CHECK(count_of_10874(cap.text(), "no retry attempts left for rule 'r2'") == 1);
     }
 }

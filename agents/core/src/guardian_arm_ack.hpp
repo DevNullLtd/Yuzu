@@ -38,7 +38,8 @@
  *
  * Deliberately conservative: a receipt that resolves to anything other than
  * Committed holds its application's generation until a genuine recovery (a late
- * success the runtime adopts) or a fresh successful application replaces it,
+ * success the runtime adopts, or a commit of the agent's own retry of a congestion
+ * expiry, #10874) or a fresh successful application replaces it,
  * exactly like the pre-PR-2 synchronous behavior. There is no escape hatch: rung
  * 9c PR-5e's K-bound waiver (acknowledge a Wedged-only failure set after K
  * identical re-applies) was removed by #5459 because acknowledging a still-hung
@@ -401,7 +402,8 @@ public:
     std::vector<GuardianSparkRuntime::ReceiptStatus> resolved_statuses_for_test() const;
 
     /// TEST-ONLY (#5547): which of the per-rule sets (an id is meant to be in at most one of
-    /// them; a retried arm in flight, #10874, is in failed_ids and pending) the current application holds `rule_id` in; if an id is in several, the first
+    /// them; a retried arm in flight, #10874, is in failed_ids and pending) the current
+    /// application holds `rule_id` in; if an id is in several, the first
     /// match in the order SyncFailed, FailedId, FailedReceipt, Pending is reported. None when
     /// there is no current application or the id is in none of them.
     enum class ObligationForTest { None, Pending, FailedReceipt, FailedId, SyncFailed };
