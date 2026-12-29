@@ -441,7 +441,7 @@ TEST_CASE("macos products: XProtect version readable is active, unreadable is un
     Rig rig;
     rig.runs(kPlistBuddy + kXProtectPlist, Rig::exited("5351\n"));
     auto a = macos_products(rig.host());
-    CHECK(a.rows == std::vector<std::string>{"av_product|XProtect|active", "xprotect_version|5351"});
+    CHECK(a.rows == std::vector<std::string>{"av_product|XProtect|active", "xprotect_version|5351|-"});
 
     Rig bare;
     a = macos_products(bare.host());
@@ -454,9 +454,9 @@ TEST_CASE("macos: a pipe in a bundle version cannot add a field", "[antivirus][l
     rig.present.insert(kXProtectPlist);
     rig.runs(kPlistBuddy + kXProtectPlist, Rig::exited("53|51\n"));
     const auto products = macos_products(rig.host());
-    CHECK(std::count(products.rows.begin(), products.rows.end(), "xprotect_version|53 51") == 1);
+    CHECK(std::count(products.rows.begin(), products.rows.end(), "xprotect_version|53 51|-") == 1);
     const auto status = macos_status(rig.host());
-    CHECK(std::count(status.rows.begin(), status.rows.end(), "definition_version|53 51") == 1);
+    CHECK(std::count(status.rows.begin(), status.rows.end(), "definition_version|53 51|-") == 1);
 }
 
 TEST_CASE("macos products: a version from a failed or multi-line bundle read is not used",
@@ -487,7 +487,7 @@ TEST_CASE("macos products: endpoint-security extensions, their detail lines and 
                         "av_product|CrowdStrike Falcon|active",
                         "av_product|Sophos Scan Extension|installed",
                         "av_product|SentinelOne|installed",
-                        "xprotect_version|5351",
+                        "xprotect_version|5351|-",
                         "edr|com.crowdstrike.falcon.Agent|7.16.0/507.16.0",
                         "edr|com.sophos.endpoint.scanextension|10.7.8/1",
                     });
@@ -542,7 +542,7 @@ TEST_CASE("macos status: the bundle's file time gives the date, detail versions 
     rig.runs(kPlistBuddy + kXProtectPlist, Rig::exited("5351\n"));
     const auto a = macos_status(rig.host());
     CHECK(a.level == StatusLevel::supported);
-    CHECK(a.rows == std::vector<std::string>{"av_status|unknown|2026-09-06", "definition_version|5351"});
+    CHECK(a.rows == std::vector<std::string>{"av_status|unknown|2026-09-06", "definition_version|5351|-"});
     CHECK(read_back(a, "av_status", "status").level == "ok");
 }
 
@@ -693,8 +693,8 @@ TEST_CASE("windows status: the schema row first, then the detail lines of the fi
     CHECK(a.level == StatusLevel::supported);
     CHECK_FALSE(a.typed.has_value());
     CHECK(a.rows == std::vector<std::string>{"av_status|enabled|2026-08-17",
-                                             "definition_version|1.417.123.0",
-                                             "last_quick_scan|20260816083000.000000+000"});
+                                             "definition_version|1.417.123.0|-",
+                                             "last_quick_scan|20260816083000.000000+000|-"});
     const auto read = read_back(a, "av_status", "status");
     CHECK(read.level == "ok");
     REQUIRE(read.rows.size() == 1);

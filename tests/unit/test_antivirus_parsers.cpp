@@ -356,15 +356,15 @@ TEST_CASE("render_defender_status: the detail lines after the schema row", "[ant
             {"QuickScanEndTime", "20260816083000.000000+000"}};
     auto lines = render_defender_status(row);
     REQUIRE(lines.size() == 2);
-    CHECK(lines[0] == "definition_version|1.417.123.0");
-    CHECK(lines[1] == "last_quick_scan|20260816083000.000000+000");
+    CHECK(lines[0] == "definition_version|1.417.123.0|-");
+    CHECK(lines[1] == "last_quick_scan|20260816083000.000000+000|-");
 }
 
 TEST_CASE("render_defender_status: missing keys are omitted, not fabricated", "[antivirus]") {
     CHECK(render_defender_status({}).empty());
     auto lines = render_defender_status({{"AntivirusSignatureVersion", "1.0"}});
     REQUIRE(lines.size() == 1);
-    CHECK(lines[0] == "definition_version|1.0");
+    CHECK(lines[0] == "definition_version|1.0|-");
 }
 
 // ── merge_exclusion_sources / render_exclusion_lines ────────────────────────

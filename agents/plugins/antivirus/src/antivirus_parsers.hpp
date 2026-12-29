@@ -413,9 +413,9 @@ struct MergedProducts {
     const std::map<std::string, std::string>& row) {
     std::vector<std::string> lines;
     if (auto it = row.find("AntivirusSignatureVersion"); it != row.end() && !it->second.empty())
-        lines.push_back("definition_version|" + sanitize_field(it->second));
+        lines.push_back("definition_version|" + sanitize_field(it->second) + "|-");
     if (auto it = row.find("QuickScanEndTime"); it != row.end() && !it->second.empty())
-        lines.push_back("last_quick_scan|" + sanitize_field(it->second));
+        lines.push_back("last_quick_scan|" + sanitize_field(it->second) + "|-");
     return lines;
 }
 

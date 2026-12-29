@@ -76,7 +76,7 @@ spec:
         platforms: [windows, linux, darwin]
       - name: state
         type: string
-        description: 'av_product rows: the product state. Status rows: the completeness level. edr rows: the extension version. Values: active, snoozed, inactive, installed, unknown; supported, constrained, unsupported.'
+        description: 'av_product rows: the product state. Status rows: the completeness level. edr rows: the extension version. xprotect_version rows: "-". Values: active, snoozed, inactive, installed, unknown; supported, constrained, unsupported.'
         values: [active, snoozed, inactive, installed, unknown, supported, constrained, unsupported]
         example: "active"
         platforms: [windows, linux, darwin]
@@ -156,7 +156,7 @@ spec:
         platforms: [windows]
       - name: detail
         type: string
-        description: 'av_status rows: the date of the last signature update, YYYY-MM-DD, or "-". Status rows: the completeness level (supported, constrained, unsupported).'
+        description: 'av_status rows: the date of the last signature update, YYYY-MM-DD, or "-". Status rows: the completeness level (supported, constrained, unsupported). Detail rows: "-".'
         example: "2026-09-06"
         platforms: [windows]
 
@@ -253,7 +253,7 @@ spec:
         platforms: [darwin]
       - name: detail
         type: string
-        description: 'av_status rows: the XProtect bundle Info.plist modification date, YYYY-MM-DD, in UTC. Status rows: the completeness level (supported, constrained).'
+        description: 'av_status rows: the XProtect bundle Info.plist modification date, YYYY-MM-DD, in UTC. Status rows: the completeness level (supported, constrained). Detail rows: "-".'
         example: "2026-08-28"
         platforms: [darwin]
 

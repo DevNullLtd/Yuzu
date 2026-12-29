@@ -1652,6 +1652,9 @@ TEST_CASE("matcher: the shipped antivirus definitions bind the plugin's rows",
     for (const char* name : {"defender_status", "xprotect_status"}) {
         CAPTURE(name);
         const auto off = antivirus_matcher(id(name), "value", "disabled");
+        // Detail rows are as wide as the columns, so a column matcher reads them.
+        CHECK(response_matches(antivirus_matcher(id(name), "value", "5380"), kOk,
+                               "definition_version|5380|-"));
         CHECK(response_matches(off, kOk, status));
         CHECK_FALSE(response_matches(antivirus_matcher(id(name), "value", "enabled"), kOk, status));
         // A read that did not complete is unresolved, not a clean non-match.

@@ -355,7 +355,7 @@ inline void probe_vendors(Tools& tools, std::span<const Probe> table,
     const std::string xprotect = tools.plist_version(kXProtectInfoPlist);
     found.push_back({"XProtect", xprotect.empty() ? "unknown" : "active"});
     if (!xprotect.empty())
-        detail_rows.push_back("xprotect_version|" + xprotect);
+        detail_rows.push_back("xprotect_version|" + xprotect + "|-");
 
     std::vector<std::string> bundle_ids;
     const auto res = tools.run({"/usr/bin/systemextensionsctl", "list"});
@@ -415,7 +415,7 @@ inline void probe_vendors(Tools& tools, std::span<const Probe> table,
           {"remediator_version", kXProtectAppInfoPlist},
           {"mrt_version", kMrtAppInfoPlist}})
         if (const auto v = tools.plist_version(plist); !v.empty())
-            a.rows.push_back(std::string(key) + "|" + v);
+            a.rows.push_back(std::string(key) + "|" + v + "|-");
     if (const auto failure = tools.failure())
         detail::constrain(a, *failure);
     return a;

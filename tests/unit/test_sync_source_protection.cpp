@@ -286,7 +286,7 @@ TEST_CASE("protection parse: the antivirus plugin's own rows read back as av_pro
               {{"displayName", "Evil|AV"}, {"productState", "397568"}},
               {{"displayName", "Old AV"}, {"productState", "262144"}}})).products)
         text += *yuzu::antivirus::format_av_product_row(p.name, p.state) + "\n";
-    text += "xprotect_version|5351\nedr|com.vendor.agent|1.2\n";
+    text += "xprotect_version|5351|-\nedr|com.vendor.agent|1.2\n";
     const auto products = parse_products(text);
     CHECK(products.level == "ok");
     CHECK(products.rows == std::vector<std::vector<std::string>>{
@@ -299,7 +299,7 @@ TEST_CASE("protection parse: the antivirus plugin's own rows read back as av_pro
         yuzu::antivirus::defender_av_status_row({{"RealTimeProtectionEnabled", "true"},
                                                  {"AntivirusSignatureLastUpdated",
                                                   "20260906211522.000000+000"}}) +
-        "\ndefinition_version|1.417.123.0\n");
+        "\ndefinition_version|1.417.123.0|-\n");
     CHECK(status.level == "ok");
     CHECK(status.rows == std::vector<std::vector<std::string>>{{"enabled", "2026-09-06"}});
 
@@ -365,8 +365,8 @@ TEST_CASE("protection parse: constrained and unsupported answers are status-only
 TEST_CASE("protection parse: rows of a kind outside the schema are skipped",
           "[sync][protection][parse]") {
     const auto s = parse_status(std::string(kStatusOk) +
-                                "av_status|enabled|2026-12-01\ndefinition_version|9.9\n"
-                                "last_quick_scan|2026-12-02T01:00:00Z\n");
+                                "av_status|enabled|2026-12-01\ndefinition_version|9.9|-\n"
+                                "last_quick_scan|2026-12-02T01:00:00Z|-\n");
     REQUIRE(s.level == "ok");
     CHECK(s.rows == Rows{{"enabled", "2026-12-01"}});
 }
