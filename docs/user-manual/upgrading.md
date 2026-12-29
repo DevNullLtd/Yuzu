@@ -434,7 +434,8 @@ A request can now be submitted with an optional `ordering_key` (REST and MCP `su
 Requests that share a key, on the same connection and from the same submitter, are sent in the order they
 were queued: Yuzu does not start sending a keyed request until every earlier request of its key has ended
 (`delivered`, `cancelled`, `expired` or `abandoned`). A request that ended `dead` and one in
-`needs_resolution` hold the key until an operator acts. A request submitted without an ordering key behaves as before.
+`needs_resolution` hold the key until an operator acts, or until the sender's check of a class C request finds
+the record and marks it `delivered`. A request submitted without an ordering key behaves as before.
 There is nothing to configure and no switch. See [outbound requests](../outbound-requests.md#ordering-key)
 and the [operator runbook](../outbound-runbook.md#a-key-is-blocked). What this build does:
 

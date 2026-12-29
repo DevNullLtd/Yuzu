@@ -97,8 +97,8 @@ namespace yuzu::server::outbound {
 /// The states in which a request holds its ordering key: a later request of the same connection,
 /// submitter and ordering key is not claimed while an earlier one is in any of them. `dead` and
 /// `needs_resolution` are in the list because neither is final for ordering: an operator ends them
-/// (a release, a resolution or a replay), and until then the key is held. The one spelling
-/// of the list: the claim and the `blocked_by` read take it from here, as a comma-separated list of
+/// (a release, a resolution or a replay), or the check of a class C request finds the record and
+/// marks it `delivered`; until then the key is held. The one spelling of the list: the claim and the `blocked_by` read take it from here, as a comma-separated list of
 /// quoted state names to put between parentheses. Migration 5 built its partial index from a frozen
 /// copy of this text and does not read this constant, so a later change here cannot move the
 /// recorded hash of that migration; a later change needs a new migration that recreates the index.

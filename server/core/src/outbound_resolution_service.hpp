@@ -105,7 +105,7 @@
 /// is the authority, so a request whose check opened or whose duplicate was found after the first
 /// read is refused with the same answer from a fresh read. `delivered` and `abandon` are allowed
 /// while the check waits (the request is in `needs_resolution`); while a check is being sent the
-/// state is `sending` and every action is refused as WrongState.
+/// state is `sending`, a cancel is refused as InFlight and every other action as WrongState.
 ///
 /// The service opens no credential, resolves no name and sends nothing. The caller authorises the
 /// operator; the service records who it was told. A re-sent request keeps its original submitter:

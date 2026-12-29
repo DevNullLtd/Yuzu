@@ -200,7 +200,8 @@ request without an ordering key is not ordered against anything and behaves as i
 key, on the same connection and from the same submitter, has ended. A request has ended when it is
 `delivered`, `cancelled`, `expired` or `abandoned`. A request in `pending`, `sending`, `retry_wait`,
 `needs_resolution` or `dead` has not ended for this purpose: `dead` and `needs_resolution` hold the key
-until an operator acts (see below), so a later request is not sent ahead of an earlier one that failed or
+until an operator acts (see below) or the check of a class C request finds the record and marks it
+`delivered`, so a later request is not sent ahead of an earlier one that failed or
 whose outcome is unknown. An earlier request that passes its expiry unsent ends `expired` and releases the
 key, so the next request of the key is then sent: the expiry is the bound the submitter chose for how long
 a request may wait. "Earlier" means queued earlier: a request's place is taken when its submit is stored,

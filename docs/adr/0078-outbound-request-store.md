@@ -284,9 +284,9 @@ Alternatives rejected:
 - **Showing the key value in the view.** The caller key is never shown, and the ordering key is held to the
   same rule.
 
-Accepted limits: a key blocked by `dead` or `needs_resolution` stays blocked until an operator acts, and its
-later requests expire at their lifetime; an unreleased keyed `dead` request keeps its row and its variable
-values at any age and holds its submitter's share of the queue cap; no metric or alert names a blocked key; ordering is within one
+Accepted limits: a key blocked by `dead` or `needs_resolution` stays blocked until an operator acts or the
+check of a class C request finds the record and marks it `delivered`, and its later requests expire at
+their lifetime; an unreleased keyed `dead` request keeps its row and its variable values at any age and holds its submitter's share of the queue cap; no metric or alert names a blocked key; ordering is within one
 connection and one submitter only.
 
 ## Update (2026-12-26): replay and preview of a `dead` request
