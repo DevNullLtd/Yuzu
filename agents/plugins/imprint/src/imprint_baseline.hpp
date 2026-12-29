@@ -621,8 +621,8 @@ enum class SliceOutcome {
 /// first, so no store write runs at throttled priority). `whole` is the sync's answer that the operator's list holds
 /// the unit whole: it is never opened, listed or stamped, and its pass ends over an empty walk. `dev` is the device
 /// the sync's listing of the root named (0: none): a root listing that names another stores nothing and answers
-/// `stale`. `notify` is the volume's change notifications: a stored slice takes the counts of the directories it listed from their start over
-/// from the change listings partway through them.
+/// `stale`. `notify` is the volume's change notifications: a stored slice takes the counts of the directories it listed
+/// from their start over from the change listings partway through them.
 [[nodiscard]] SliceOutcome enumerate_slice(const StepCtx& ctx, int64_t volume_id, const ImprintUnit& unit,
                                            const ExclusionPolicy& policy,
                                            yuzu::shared::file_search::SliceGovernor& governor, bool whole,
