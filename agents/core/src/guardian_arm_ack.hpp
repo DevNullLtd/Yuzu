@@ -552,7 +552,9 @@ public:
         KeyWedged, ///< refused behind another rule's retained wedge: temporary, keep retrying
         NoRule,    ///< no enabled rule is stored under the id: stop retrying, keep the failure
         Inert,     ///< the rule arms on no backend: stop retrying, keep the failure
-        Unread,    ///< no outcome (a read of the rule or baseline failed, or a throw): keep retrying
+        Unread,    ///< no outcome (a read of the rule or baseline failed, or a throw): keep
+                   ///< retrying; a throw after note_retry_attach() held a receipt is not
+                   ///< reported as exhausted, the drain resolves it
     };
 
     /// #10874: the rule ids to re-arm on THIS tick (the tick is the number of drain_locked()
@@ -563,6 +565,13 @@ public:
     /// cannot then act on an id cannot loop on it. May throw (allocation), in which case
     /// nothing is counted.
     [[nodiscard]] std::vector<std::string> take_due_retries(std::size_t max);
+
+    /// #10874: what a retried rule's attach_rule() returned, recorded as soon as it returns, so
+    /// that a later throw (add_pending() included) cannot lose it on the last attempt. Armed
+    /// clears the counted failure; Accepted holds the receipt until the next drain_locked()
+    /// watches it. Never starts an attempt. A no-op for an id with no retry state.
+    void note_retry_attach(const std::string& rule_id,
+                           const GuardianSparkRuntime::ArmOutcome& outcome) noexcept;
 
     /// #10874: record the outcome of a retry taken by take_due_retries(). Armed clears the
     /// counted failure; Failed, NoRule and Inert drop the retry state (the failure stays
@@ -592,6 +601,8 @@ private:
         std::uint64_t next_due_tick{0};
         std::uint64_t last_attempt_tick{0};
         std::chrono::steady_clock::time_point last_attempt_at{};
+        /// The receipt of a retried arm not yet watched through `pending` (note_retry_attach).
+        std::optional<GuardianSparkRuntime::ArmReceipt> held_receipt{};
     };
 
     struct Application {

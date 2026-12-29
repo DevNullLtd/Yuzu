@@ -4250,6 +4250,9 @@ GuardianEngine::reconcile_rule_locked(const gpb::GuaranteedStateRule& rule, bool
                 /*emit_compliant_edge=*/true,
                 emit_verdicts ? GuardianSparkRuntime::VerdictResync::Yes
                               : GuardianSparkRuntime::VerdictResync::No);
+            // #10874: first thing, so that nothing that throws below can lose a retry's arm.
+            if (tick_retry_ && res)
+                ack_ledger_->note_retry_attach(rule.rule_id(), *res);
             // TEST-ONLY: the fence (baseline_fence) is still held here, after attach_core's
             // staged read; pins that it spans the whole attach, not just the seed read.
             if (post_attach_hook_for_test_)

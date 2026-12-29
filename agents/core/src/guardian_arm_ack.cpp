@@ -359,6 +359,15 @@ std::size_t GuardianArmAckLedger::drain_locked(GuardianSparkRuntime& runtime,
     if (!current_)
         return 0;
 
+    // #10874: watch a retried arm that add_pending() never registered (the retry threw in
+    // between). A no-op when it did. A throwing insert keeps the receipt for the next drain.
+    for (auto& [id, state] : current_->retries) {
+        if (!state.held_receipt)
+            continue;
+        current_->pending.try_emplace(id, *state.held_receipt);
+        state.held_receipt.reset();
+    }
+
     // rung 9c PR-5d (concern 2, arm-recovery): before scanning `pending`, check
     // whether any retained Wedged failure from an earlier drain has since been
     // ADOPTED by the runtime (concern 1's late-adoption path in on_arm_complete)
@@ -844,6 +853,19 @@ std::vector<std::string> GuardianArmAckLedger::take_due_retries(std::size_t max)
     return out;
 }
 
+void GuardianArmAckLedger::note_retry_attach(
+    const std::string& rule_id, const GuardianSparkRuntime::ArmOutcome& outcome) noexcept {
+    if (!current_)
+        return;
+    const auto state = current_->retries.find(rule_id);
+    if (state == current_->retries.end())
+        return;
+    if (outcome.kind == GuardianSparkRuntime::ArmOutcomeKind::Armed)
+        note_retry_result(rule_id, RetryResult::Armed); // no receipt to watch
+    else
+        state->second.held_receipt = outcome.receipt; // a shared_ptr copy: cannot throw
+}
+
 void GuardianArmAckLedger::note_retry_result(const std::string& rule_id,
                                              RetryResult result) noexcept {
     if (!current_)
@@ -860,7 +882,7 @@ void GuardianArmAckLedger::note_retry_result(const std::string& rule_id,
         return; // the drain says how it ended
     case RetryResult::KeyWedged:
     case RetryResult::Unread:
-        if (state->second.attempts >= kArmRetryMaxAttempts)
+        if (state->second.attempts >= kArmRetryMaxAttempts && !state->second.held_receipt)
             log_retries_exhausted(rule_id);
         return;
     case RetryResult::Armed:
