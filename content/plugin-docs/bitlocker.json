@@ -73,7 +73,7 @@
     {
       "columns": [
         {
-          "description": "`encryption` for a volume row, `status` for the leading status row. The status row is as wide as a volume row, so a column matcher reads it too: there `volume` is `state`, `state` is the level (`supported`, `constrained` or `unsupported`) and `method` is the reason tokens, `-` when there are none.",
+          "description": "`encryption` for a volume row, `status` for the leading status row. The status row is as wide as a volume row: there `volume` is `state`, `state` is the level (`supported`, `constrained` or `unsupported`) and `method` is the reason tokens, `-` when there are none. Only a result-set matcher on `row_kind` reads the status row.",
           "example": "encryption",
           "name": "row_kind",
           "platforms": [
