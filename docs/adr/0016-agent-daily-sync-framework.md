@@ -2383,7 +2383,7 @@ The server side is one seam, `os_support_ingestion`, called by both `ReportInven
 in `software_lifecycle_store.lifecycle_declared` under the authenticated `agent_id`, one row per
 endpoint per event, with the server receipt time as `last_seen` (ADR-0012: the store stays the one
 owner of its schema, and the write is fail-soft). A report that breaks the record grammar is
-acknowledged and counted as `rejected`, never asked for again. A hash-only report is answered
+acknowledged and counted as `dropped`, never asked for again. A hash-only report is answered
 `need_full`. There is no read surface; the authority rule for the date is in ADR-0070's update.
 
 ## Routed-concern invariants
