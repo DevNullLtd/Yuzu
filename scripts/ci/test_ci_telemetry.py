@@ -743,7 +743,8 @@ def main() -> int:
         finish_args = argparse.Namespace(
             job_name="Linux gcc-15 debug", triplet="x64-linux",
             builddir=str(builddir), conclusion="success",
-            logbase=["testlog-nonpg", "testlog-pg"],
+            # testlog-absent has no junit file: the import must skip it.
+            logbase=["testlog-nonpg", "testlog-absent", "testlog-pg"],
         )
         check(telemetry.finish(finish_args, env) == 0, "logbase finish failed", failures)
         with closing(sqlite3.connect(db)) as conn:

@@ -3211,18 +3211,15 @@ if build_server
   #     selected structurally via `--suite server-pg` — adding/splitting/
   #     rebalancing a shard needs only the right suite: kwarg here, ci.yml
   #     is untouched, and the partition invariant below proves the property.
-  #     ci.yml DOES still hardcode BY NAME: the 3 non-pg server test names
-  #     (A/B/C), 'mcp bridge teardown allocation budget', 'guardian cache
-  #     allocation-failure sweep', 'outbound credential injection freed blocks',
-  #     'server pg shard
-  #     partition invariant', and (Phase 2) 'server pg smoke' — renaming any
-  #     of those, or adding a new top-level `suite:`
-  #     anywhere in the build (tests/meson.build or the root meson.build —
-  #     see the 'gateway' suite, registered there, not here), still needs a
-  #     matching ci.yml update, and by-name selection fails LOUD on a
-  #     mismatch (meson errors on an unmatched positional test name) rather
-  #     than silently dropping coverage — verify with meson test --list
-  #     against each ci.yml invocation before trusting a change to either side.
+  #     ci.yml's Linux non-pg half selects by exclusion (--no-suite server-pg,
+  #     --no-suite server-pg-smoke), so a new entry or suite runs there with no
+  #     ci.yml edit. It still names 11 server entries in a `meson test --list`
+  #     preflight, and the pg smoke branch selects 'server pg smoke' by name:
+  #     renaming any of those needs a matching ci.yml edit (and, for the
+  #     preflight names, tests/shell/test_linux_concurrent_step.sh), and fails
+  #     loud otherwise (meson errors on an unmatched test name). The Windows leg
+  #     still selects by --suite, so a new top-level `suite:` label matters
+  #     there.
   # If a quiet leg pushes a shard past the #2093 80%-of-budget warning, the first
   # move is the concurrency gate / per-op cost (Defender TEMP exclusion, RAM disk),
   # then split or rebalance — raising the number is the last resort, not the first.
@@ -3303,6 +3300,7 @@ if build_server
   # filter edit: B 4783 -> 4493, C 1139 -> 1429 (+290 = the four tags), D 24, A
   # 786; the non-pg total (6732) is unchanged, no case lost or duplicated.
   # D's priority drops 48 -> 10 (now the lightest; A 20, C 45, B 50 stay distinct).
+  # (A and B have since moved to 140 and 150.)
   # 2026-10-23 (dev merge): dev's step-up route-inventory test brought one case that still ran
   # two std::regex passes over the source tree ('kRequired labels equal the in-handler
   # step_up_fn labels', test_step_up_route_inventory.cpp): 19.7 s of D's 25.2 s on braga (macOS
@@ -4130,11 +4128,12 @@ if build_server
   # `.obj` files and its runners ship no `nm`, so this test() entry does not
   # exist at all on that toolchain — the Windows leg adds nothing here. The
   # macOS leg ran it (no by-name filter, full `meson test`) until ADR-0035
-  # made that leg agent-only (it no longer builds the server); the Linux
-  # leg's own non-pg Test step selects `server-checks`-suite tests by an
+  # made that leg agent-only (it no longer builds the server). The Linux
+  # leg's non-pg Test step used to select `server-checks`-suite tests by an
   # explicit NAME list, which had never named this one (CI-2, 2026-09-28,
-  # WS-A4 PR-1 Gate 7 fix round build-ci review) — this test silently never
-  # ran on Linux despite existing in the build; fixed in ci.yml.
+  # WS-A4 PR-1 Gate 7 fix round build-ci review), so it silently never ran on
+  # Linux. It now selects by suite exclusion and lists this name in its
+  # preflight.
   if cxx.get_id() != 'msvc'
     test('dex link no presentation symbols',
       _pg_shard_python3,

@@ -1596,11 +1596,11 @@ jobs:
         #      its retry report (<logbase>-flake-retry.json) and its preserved
         #      enumeration junit + stale-file sweep (<logbase>-flake-retry-enum-*)
         #      on it; the duration summary and the 'Finish persistent CI telemetry'
-        #      import take the same names (--logbase). Giving the two non-pg
-        #      invocations distinct bases also ends the old loss where only the
-        #      LAST invocation's junit/flake report reached the telemetry DB.
-        #      All three bases' files (and the legacy default testlog.*) from an
-        #      earlier run in this persistent build dir are removed first thing in
+        #      import take the same names (--logbase). Distinct bases also end
+        #      the old loss where only the LAST invocation's junit/flake report
+        #      reached the telemetry DB. Both bases' files (plus the retired
+        #      testlog-nonpg-cheap and testlog-nonpg-server names and the legacy
+        #      default testlog.*) from an earlier run in this persistent build dir are removed first thing in
         #      the step, so a half (or an invocation) that never ran cannot
         #      upload or import stale ones.
         #   2. ninja — `meson test` runs `ninja` (regen check + meson-test-prereq)
@@ -1869,7 +1869,7 @@ jobs:
         #
         # Telemetry note — SUPERSEDED by the concurrency change: every
         # invocation now has its own --logbase, so each one's junit AND its
-        # flake-retry report survive and all three are imported by 'Finish
+        # flake-retry report survive and every one is imported by 'Finish
         # persistent CI telemetry' (--logbase, once per base). Kept for the record
         # (Linux, before this change) — each invocation overwrote meson's single
         # testlog.junit.xml, so only the LAST one's per-suite ci_test_suites
@@ -2046,10 +2046,12 @@ jobs:
             # above, so a run that selects no tests warns and skips). On a red
             # invocation bash -e stops before it; use the uploaded meson-logs
             # artifact locally (#4884).
-            # Selection is by exclusion, so a server entry that stops being
-            # registered would just not run. `meson test --list <name>` fails on
-            # an unknown name; assert the server entries exist first.
-            meson test -C "$BUILDDIR" --no-rebuild --list "server unit tests shard A" "server unit tests shard B" "server unit tests shard C" "server unit tests shard D" "mcp bridge teardown allocation budget" "guardian cache allocation-failure sweep" "outbound credential injection freed blocks" "server pg shard partition invariant" "dex link no presentation symbols"
+            # Selection is by exclusion, so an entry that stops being registered
+            # would just not run. `meson test --list <name>` fails on an unknown
+            # name, so list these first: the server-suite entries this run
+            # selects that carry no docs or platform suite label. The dual
+            # labelled ones are not listed.
+            meson test -C "$BUILDDIR" --no-rebuild --list "server unit tests shard A" "server unit tests shard B" "server unit tests shard C" "server unit tests shard D" "mcp bridge teardown allocation budget" "guardian cache allocation-failure sweep" "outbound credential injection freed blocks" "server pg shard partition invariant" "dex link no presentation symbols" "drogon build canary" "reregistration audit budget allocation failure"
             python3 scripts/ci/flake-retry.py --builddir "$BUILDDIR" -- --no-rebuild --logbase testlog-nonpg --print-errorlogs --num-processes 8 --no-suite server-pg --no-suite server-pg-smoke
             python3 scripts/ci/test-durations-summary.py --builddir "$BUILDDIR" --label "Linux non-pg" --logbase testlog-nonpg
           }
@@ -3547,9 +3549,11 @@ jobs:
           rm -f "$YUZU_TEST_PROGRESS_FILE"
           # docs suite is OS-independent and runs on the Linux leg only; OS-contract
           # entries carry suite platform (tests/meson.build) and keep running here.
-          # No server suite is registered (no server off Linux, ADR-0035), so
-          # this runs the agent, proto, echo, gateway and platform suites; the
-          # server and its Postgres suites run on Linux only.
+          # No server is built off Linux (ADR-0035). The server-suite entry
+          # 'reregistration audit budget allocation failure' is still registered
+          # here (its guard in tests/meson.build is not under build_server), so
+          # this runs it as well as the agent, proto, echo, gateway and platform
+          # suites; the Postgres suites run on Linux only.
           rm -f build-macos/meson-logs/testlog.json
           python3 scripts/ci/flake-retry.py --builddir build-macos -- --print-errorlogs --timeout-multiplier 2 --no-suite docs
           python3 scripts/ci/test-durations-summary.py --builddir build-macos --label "macOS"

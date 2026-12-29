@@ -18,7 +18,12 @@
 #   unknown pg_mode                  -> rc 1 before any half starts
 #   YUZU_CI_SEQUENTIAL_HALVES=1      -> non-pg runs first, then pg; pg skipped
 #                                       after a non-pg failure (rc 1)
-#   stale logbase files              -> removed before the halves start
+#   preflight                        -> `meson test --list` gets exactly the
+#                                       server entry names, in order; when it
+#                                       fails the non-pg run does not start and
+#                                       the pg half still completes
+#   stale logbase files              -> removed before the halves start (the
+#                                       retired testlog-nonpg-{cheap,server} too)
 #   YUZU_CI_SEQUENTIAL_HALVES=true   -> ::warning:: (only 1 enables it); the
 #                                       halves still run concurrently
 #   the pg half (full or smoke)      -> runs with YUZU_TEST_PG_CLONE_STRATEGY=
@@ -111,7 +116,7 @@ STUB
 # stands in for "a listed name is not registered".
 cat > "$TMP/bin/meson" <<'STUB'
 #!/usr/bin/env bash
-printf '%s\n' "$*" >> "$STUB_DIR/meson-args"
+{ printf '[%s]' "$@"; echo; } >> "$STUB_DIR/meson-args"
 exit "${STUB_MESON_RC:-0}"
 STUB
 chmod +x "$TMP/bin/ninja" "$TMP/bin/python3" "$TMP/bin/meson"
@@ -180,13 +185,15 @@ check "pg arguments, exactly" \
   "scripts/ci/flake-retry.py --builddir build -- --no-rebuild --logbase testlog-pg --print-errorlogs --num-processes 4 --suite server-pg" \
   "$(cat "$TMP/stub/args-testlog-pg")"
 check "pg slot width" "3" "$(cat "$TMP/stub/slot-width")"
-check "server entries listed before the run" "9" "$(grep -F 'meson test -C "$BUILDDIR" --no-rebuild --list' "$TMP/step.sh" | grep -oE '"(server|mcp|guardian|outbound|dex) [^"]*"' | sort -u | wc -l | tr -d ' ')"
-check "preflight ran" yes "$(yes_no grep -qF 'server unit tests shard D' "$TMP/stub/meson-args")"
+check "preflight arguments, exactly (all names, in order)" \
+  "[test][-C][build][--no-rebuild][--list][server unit tests shard A][server unit tests shard B][server unit tests shard C][server unit tests shard D][mcp bridge teardown allocation budget][guardian cache allocation-failure sweep][outbound credential injection freed blocks][server pg shard partition invariant][dex link no presentation symbols][drogon build canary][reregistration audit budget allocation failure]" \
+  "$(cat "$TMP/stub/meson-args")"
 
 echo "-- a server entry is not registered --"
 run_step STUB_MESON_RC=1
 check "rc 1" 1 "$rc"
 check "non-pg run not started" no "$(yes_no grep -q 'start testlog-nonpg' "$TMP/stub/order")"
+check "pg half still ran to completion" yes "$(yes_no grep -q 'end testlog-pg' "$TMP/stub/order")"
 
 echo "-- non-pg half fails while the pg half is still running --"
 run_step STUB_FAIL=testlog-nonpg STUB_SLEEP_testlog_pg=7
@@ -218,6 +225,8 @@ run_step_with_stale() { # run_step_with_stale [ENV=VAL ...]
   rm -rf "$TMP/stub"; mkdir -p "$TMP/stub"; : > "$TMP/stub/order"
   rm -rf "$TMP/work/build"; mkdir -p "$TMP/work/build/meson-logs"
   touch "$TMP/work/build/meson-logs/testlog-nonpg.junit.xml" \
+        "$TMP/work/build/meson-logs/testlog-nonpg-cheap.junit.xml" \
+        "$TMP/work/build/meson-logs/testlog-nonpg-server.junit.xml" \
         "$TMP/work/build/meson-logs/testlog-pg-flake-retry.json" \
         "$TMP/work/build/meson-logs/testlog-pg-flake-retry-enum-x.junit.xml" \
         "$TMP/work/build/meson-logs/testlog.junit.xml" \
@@ -229,6 +238,8 @@ run_step_with_stale() { # run_step_with_stale [ENV=VAL ...]
 run_step_with_stale STUB_FAIL=testlog-nonpg
 check "rc 1" 1 "$rc"
 check "never-run invocation's stale junit removed" no "$(yes_no test -e "$TMP/work/build/meson-logs/testlog-nonpg.junit.xml")"
+check "retired testlog-nonpg-cheap file removed" no "$(yes_no test -e "$TMP/work/build/meson-logs/testlog-nonpg-cheap.junit.xml")"
+check "retired testlog-nonpg-server file removed" no "$(yes_no test -e "$TMP/work/build/meson-logs/testlog-nonpg-server.junit.xml")"
 check "stale flake-retry files removed" "0" "$(ls "$TMP/work/build/meson-logs" | grep -c '^testlog-pg-flake-retry')"
 check "legacy default testlog.* removed" "0" "$(ls "$TMP/work/build/meson-logs" | grep -c '^testlog\.')"
 run_step_with_stale PG_MODE=bogus
