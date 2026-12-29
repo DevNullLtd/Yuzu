@@ -638,6 +638,11 @@ TEST_CASE("session bridge: a named background user is reached when the console h
     l.state = ListingState::usable;
     l.background.add({3, "sam", "uid:502"});
     Harness h{l};
+    // Naming nobody: the background session is never a fallback for the console.
+    const auto unnamed = h.call();
+    CHECK(has_line(unnamed, "status|not_reachable"));
+    CHECK(unnamed.provenance == "bridge:no_session");
+    CHECK(h.backend->starts() == 0);
     const auto reply = h.call({{"session_user", "sam"}});
     CHECK(reply.rc == 0);
     CHECK(reply.lines == std::vector<std::string>{"user|sam", "session|3", "response|ok"});
