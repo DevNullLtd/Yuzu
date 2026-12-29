@@ -89,6 +89,15 @@ TEST_CASE("bitlocker rows split into the four columns the facets index", "[resul
           Cells{"status", "state", "constrained", "bitlocker:volume_method_failed"});
 }
 
+TEST_CASE("the typed status row is told apart from a data row", "[result_parsing][bitlocker]") {
+    using yuzu::server::is_typed_status_row;
+    for (const char* level : {"supported", "constrained", "unsupported"})
+        CHECK(is_typed_status_row({"status", "state", level, "-"}));
+    CHECK_FALSE(is_typed_status_row({"encryption", "C:", "supported", "-"}));
+    CHECK_FALSE(is_typed_status_row({"status", "state", "encrypted", "-"}));
+    CHECK_FALSE(is_typed_status_row({"status", "not_found"}));
+}
+
 TEST_CASE("installed_apps rows split as key|remainder (pre-existing server decode; a "
           "definition-aware splitter is a tracked follow-up)",
           "[result_parsing]") {

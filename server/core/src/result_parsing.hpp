@@ -202,6 +202,14 @@ inline std::vector<std::string> split_fields(const std::string& plugin,
     return split_all_pipes(line);
 }
 
+/// The typed status row of a protection-style answer (`status|<action>|<level>|<tokens>`), split
+/// into cells. It says how the read went and can be exactly as wide as a data row, so only a
+/// matcher, filter or facet on the first column reads it.
+inline bool is_typed_status_row(const std::vector<std::string>& cells) {
+    return cells.size() == 4 && cells[0] == "status" &&
+           (cells[2] == "supported" || cells[2] == "constrained" || cells[2] == "unsupported");
+}
+
 // -- Output line iteration ----------------------------------------------------
 
 /// Split multi-line output into individual lines. Every \r is dropped (a CRLF

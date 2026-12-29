@@ -2648,6 +2648,29 @@ TEST_CASE("ResponseStore: a filter with a NUL or invalid UTF-8 byte finds the st
     CHECK(*none == 0);
 }
 
+TEST_CASE("ResponseStore: a typed status row is faceted on its first column only",
+          "[pg][response_store][facets]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    ResponseStore store(pool);
+
+    StoredResponse resp;
+    resp.instruction_id = "cmd-facet-statusrow";
+    resp.agent_id = "agent-1";
+    resp.status = 1;
+    resp.plugin = "bitlocker";
+    resp.output = "status|state|supported|-\n"; // no volume: only the status row
+    store.store(resp);
+
+    auto by_method = store.facet_agent_ids("cmd-facet-statusrow", kAllRows, {FacetFilter{3, "-"}});
+    REQUIRE(by_method.has_value());
+    CHECK(by_method->empty());
+    auto by_kind =
+        store.facet_agent_ids("cmd-facet-statusrow", kAllRows, {FacetFilter{0, "status"}});
+    REQUIRE(by_kind.has_value());
+    CHECK(*by_kind == std::vector<std::string>{"agent-1"});
+}
+
 // #2691 (Doomgoose finding #7): facet_agent_count/facet_line_count were a
 // plain int64_t degrading silently to 0 on a store/pool/query failure — the
 // SAME observable value as a genuine zero-match answer. The group-creation

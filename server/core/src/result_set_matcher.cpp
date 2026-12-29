@@ -205,8 +205,7 @@ bool declared_column_match(std::string_view output, const std::string& column, c
                                      : yuzu::server::split_fields(plugin, line);
         if (cells.size() != declared.size() || cells == declared)
             continue;
-        if (all_pipes && idx != 0 && cells.size() == 4 && cells[0] == "status" &&
-            (cells[2] == "supported" || cells[2] == "constrained" || cells[2] == "unsupported"))
+        if (all_pipes && idx != 0 && yuzu::server::is_typed_status_row(cells))
             continue;
         if (cell_satisfies(cells[idx], op, matcher, in_set))
             return true;

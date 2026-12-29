@@ -3179,6 +3179,9 @@ static bool result_line_matches(const std::vector<std::string>& fields,
                                 const std::string& text_query) {
     for (std::size_t fi = 0; fi < filters.size(); ++fi) {
         const auto& f = filters[fi];
+        // The typed status row answers only a filter on the first column.
+        if (f.col_idx > 0 && is_typed_status_row(fields))
+            return false;
         if (f.col_idx >= 0 && f.col_idx < static_cast<int>(fields.size())) {
             if (fields[f.col_idx] != filter_stored_values[fi])
                 return false;

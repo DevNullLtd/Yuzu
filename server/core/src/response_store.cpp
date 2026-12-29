@@ -710,7 +710,10 @@ StoreOutcome ResponseStore::store(const StoredResponse& resp) {
             std::unordered_map<int, std::unordered_map<std::string, int>> facets;
             for (const auto& line : lines) {
                 auto fields = split_fields(resp.plugin, line);
-                for (int i = 0; i < static_cast<int>(fields.size()); ++i) {
+                // A typed status row is faceted on its first column only, so a filter on another
+                // column never picks a device by it.
+                const int faceted = is_typed_status_row(fields) ? 1 : static_cast<int>(fields.size());
+                for (int i = 0; i < faceted; ++i) {
                     if (!fields[i].empty())
                         facets[i][fields[i]]++;
                 }
