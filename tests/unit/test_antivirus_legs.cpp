@@ -502,6 +502,17 @@ TEST_CASE("macos: a pipe in a bundle version cannot add a field", "[antivirus][l
     CHECK(std::count(status.rows.begin(), status.rows.end(), "definition_version|53 51|-") == 1);
 }
 
+TEST_CASE("macos: a trailing backslash in a bundle version cannot take the next separator",
+          "[antivirus][legs]") {
+    Rig rig;
+    rig.present.insert(kXProtectPlist);
+    rig.runs(kPlistBuddy + kXProtectPlist, Rig::exited("53\\\n"));
+    const auto products = macos_products(rig.host());
+    CHECK(std::count(products.rows.begin(), products.rows.end(), "xprotect_version|53/|-") == 1);
+    const auto status = macos_status(rig.host());
+    CHECK(std::count(status.rows.begin(), status.rows.end(), "definition_version|53/|-") == 1);
+}
+
 TEST_CASE("macos products: a version from a failed or multi-line bundle read is not used",
           "[antivirus][legs]") {
     auto capped = Rig::exited("5351\n");

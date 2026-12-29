@@ -28,6 +28,7 @@
 #include <wire_utf8.hpp>
 #include <yuzu/string_utils.hpp>
 
+#include <algorithm>
 #include <charconv>
 #include <chrono>
 #include <cstdint>
@@ -192,6 +193,13 @@ struct SysExtension {
         if (c == '|' || c == '\n' || c == '\r')
             c = ' ';
     return s;
+}
+
+/// sanitize_field for a field with another after it: the reader takes `\|` as a literal pipe, so a
+/// trailing backslash would swallow the separator. Backslashes fold to '/'.
+[[nodiscard]] inline std::string sanitize_inner_field(std::string s) {
+    std::ranges::replace(s, '\\', '/');
+    return sanitize_field(std::move(s));
 }
 
 // ── Windows Security Center productState decode ────────────────────────────
@@ -414,9 +422,9 @@ struct MergedProducts {
     const std::map<std::string, std::string>& row) {
     std::vector<std::string> lines;
     if (auto it = row.find("AntivirusSignatureVersion"); it != row.end() && !it->second.empty())
-        lines.push_back("definition_version|" + sanitize_field(it->second) + "|-");
+        lines.push_back("definition_version|" + sanitize_inner_field(it->second) + "|-");
     if (auto it = row.find("QuickScanEndTime"); it != row.end() && !it->second.empty())
-        lines.push_back("last_quick_scan|" + sanitize_field(it->second) + "|-");
+        lines.push_back("last_quick_scan|" + sanitize_inner_field(it->second) + "|-");
     return lines;
 }
 

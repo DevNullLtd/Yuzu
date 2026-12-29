@@ -220,7 +220,7 @@ public:
             run({"/usr/libexec/PlistBuddy", "-c", "Print :CFBundleShortVersionString", plist});
         if (exit_code(res) != 0 || res.output_truncated)
             return {};
-        return sanitize_field(std::string(parse_plist_version(res.output)));
+        return sanitize_inner_field(std::string(parse_plist_version(res.output)));
     }
 
     /// What constrains the answer: a stat that did not answer, else the worst runner failure, else
@@ -395,7 +395,8 @@ wmi_failure(std::string_view error, const char* unavailable, const char* denied)
         if (!is_endpoint_security(ext))
             continue;
         found.push_back({ext.name, std::string(sysext_av_state(ext))});
-        detail_rows.push_back("edr|" + sanitize_field(ext.bundle_id) + "|" + sanitize_field(ext.version));
+        detail_rows.push_back("edr|" + sanitize_inner_field(ext.bundle_id) + "|" +
+                              sanitize_field(ext.version));
         bundle_ids.push_back(ext.bundle_id);
     }
     detail::probe_vendors(tools, detail::kMacosProbes, bundle_ids, found);
