@@ -489,9 +489,10 @@ The mapped listing and `hash_mapped_file` add one right, on Windows:
 - **macOS:** `proc_listallpids`, `proc_pid_rusage` (V2) and `proc_pidinfo(PROC_PIDREGIONPATHINFO)`. No task port is taken.
 - **Windows:** one `OpenProcess` per process with `PROCESS_QUERY_LIMITED_INFORMATION` and nothing else, not inheritable,
   the limited query right of the other listings. Microsoft's page for `VirtualQueryEx` names the wider
-  `PROCESS_QUERY_INFORMATION`; the narrower right is relied on as measured on a Windows host, and a build that
-  refuses it reads `refused` or `failed`, never a shorter list. An endpoint-security product can log the open. No memory is read or written, no handle is duplicated and no privilege is
-  enabled. A file is opened by its kernel name for `FILE_READ_ATTRIBUTES` and `SYNCHRONIZE` only, with full sharing and
+  `PROCESS_QUERY_INFORMATION`; the narrower right is relied on as measured on a Windows host. A refused open reads
+  `refused`, and a refused region query ends the entry `partial_enumeration_error` with the failure counted in
+  `unlisted`, never an unmarked shorter list. An endpoint-security product can log the open. No memory is read or
+  written, no handle is duplicated and no privilege is enabled. A file is opened by its kernel name for `FILE_READ_ATTRIBUTES` and `SYNCHRONIZE` only, with full sharing and
   no reparse point followed.
 
 `hash_mapped_file` takes no process: nothing of the process is read after the listing. It opens the listed path and hashes

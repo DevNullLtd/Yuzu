@@ -320,7 +320,7 @@ What it does not defend against on macOS:
 - **Linux.** The agent's own account reads `/proc/<pid>/maps` and `stat`. Another account's `maps` needs the ptrace access check ADR-3009 describes, and a process the agent may not inspect reads `refused`.
 - **macOS.** `proc_pidinfo(PROC_PIDREGIONPATHINFO)` and `proc_pid_rusage`. No task port is taken. What the OS refuses for the agent's account reads `refused`.
 - **Windows.** One `OpenProcess` per process with `PROCESS_QUERY_LIMITED_INFORMATION` and nothing else. No memory read, no handle duplicate and no privilege. A mapped file on a local disk is opened by its kernel name for `FILE_READ_ATTRIBUTES` and `SYNCHRONIZE`, with full sharing and no reparse point followed. A process the account may not open reads `refused`.
-- **Endpoint-security products.** Opening every process with the full query right is visible to such products and some log or block it. An operator who runs one should allow-list the agent's own signed binary.
+- **Endpoint-security products.** Opening every process with the limited query right is visible to such products and some log or block it. An operator who runs one should allow-list the agent's own signed binary.
 
 ---
 
