@@ -7840,6 +7840,17 @@ TEST_CASE("catalog_title_totals counts install ROWS and distinct devices; versio
     CHECK(empty->installs == 0);
 }
 
+namespace {
+// The device's installed-software report, `silent_s` seconds old on the database clock.
+void put_report(PgPool& pool, const std::string& agent, std::int64_t silent_s = 0) {
+    REQUIRE(sql_ok(pool,
+                   "INSERT INTO software_inventory_store.inventory_state (agent_id, source, "
+                   "content_hash, first_seen, last_seen) VALUES ($1, 'installed_software', 'h', 1, "
+                   "EXTRACT(EPOCH FROM now())::bigint - $2::bigint)",
+                   {agent, std::to_string(silent_s)}));
+}
+} // namespace
+
 TEST_CASE("query_software: selects the install_* columns and facet state; the status predicate matches the shared CASE",
           "[pg][software_inventory][lookup]") {
     SWINV_SHARED(store, pool);
@@ -7861,11 +7872,7 @@ TEST_CASE("query_software: selects the install_* columns and facet state; the st
                            "facet, status, enabled, last_confirmed_at) VALUES ($1, 'src.x', $2, "
                            "$3::boolean, 77)",
                            {agent, st, enabled ? "true" : "false"}));
-            REQUIRE(sql_ok(pool,
-                           "INSERT INTO software_inventory_store.inventory_state (agent_id, "
-                           "source, content_hash, first_seen, last_seen) VALUES ($1, "
-                           "'installed_software', 'h', 1, EXTRACT(EPOCH FROM now())::bigint)",
-                           {agent}));
+            put_report(pool, agent);
         }
     REQUIRE(sql_ok(pool,
                    "INSERT INTO software_inventory_store.installed_software (agent_id, name, "
@@ -7935,14 +7942,6 @@ TEST_CASE("query_software: selects the install_* columns and facet state; the st
 }
 
 namespace {
-// The device's installed-software report, `silent_s` seconds old on the database clock.
-void put_report(PgPool& pool, const std::string& agent, std::int64_t silent_s = 0) {
-    REQUIRE(sql_ok(pool,
-                   "INSERT INTO software_inventory_store.inventory_state (agent_id, source, "
-                   "content_hash, first_seen, last_seen) VALUES ($1, 'installed_software', 'h', 1, "
-                   "EXTRACT(EPOCH FROM now())::bigint - $2::bigint)",
-                   {agent, std::to_string(silent_s)}));
-}
 // One software_facet_state row with a token, written straight to the table.
 void put_facet_token(PgPool& pool, const std::string& agent, const std::string& facet,
                      const std::string& status, bool enabled, const std::string& token) {
