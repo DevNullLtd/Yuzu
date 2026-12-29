@@ -39,13 +39,15 @@
 /// with the caller's own requests. This is expected, and polling writes one row per call. A cookie
 /// session writes none.
 ///
-/// READ OF A REQUEST THE STORE CANNOT PARSE (PR 1.9). When the checked read of one request fails
-/// with a store fault, the route reads the classifying columns with the same scope; when they
-/// read, the request exists and is the caller's to see but its row is not readable, and the
-/// answer is 422 `unreadable_row` (the id is logged), so an operator can still cancel or abandon
-/// it by id. When they do not read either, it is a store fault (503). A request the scope does not
-/// admit is never read in full or by its columns, so it answers 404 exactly as an unknown id does,
-/// whatever its state and even when its row is unreadable.
+/// READ OF A REQUEST THE STORE CANNOT PARSE (PR 1.9). When the checked read of one request
+/// fetches a row that fails the checked parse (`RequestError::UnreadableRow`), the route reads the
+/// classifying columns with the same scope; when they read, the request exists and is the
+/// caller's to see but its row is not readable, and the answer is 422 `unreadable_row` (the id is
+/// logged), so an operator can still cancel or abandon it by id. When they do not read either, it
+/// is a store fault (503). A failed query (`RequestError::DbError`) is a store fault (503) without
+/// that second read. A request the scope does not admit is never read in full or by its columns,
+/// so it answers 404 exactly as an unknown id does, whatever its state and even when its row is
+/// unreadable.
 ///
 /// WHO READS WHAT. A caller holding `OutboundRequest:Read` reads the requests they submitted. A
 /// caller who also holds `OutboundRequestAll:Read` reads every submitter's. Only the

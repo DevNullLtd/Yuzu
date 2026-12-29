@@ -223,6 +223,12 @@ enum class RequestError : std::uint8_t {
     /// statement matched and the commit then failed: the caller reads the request to see whether
     /// the change was made.
     OutcomeUnknown,
+    /// `get` fetched the row and it fails the checked parse (the record or its `blocked_by`). The
+    /// query worked and the stored row cannot be shown, so a caller that can read the row's
+    /// columns another way may say so; a failed query is `DbError`. Returned only by
+    /// `OutboundRequestStore::get`. Named and retried as `DbError` is: the wire form is
+    /// the same, and the enqueue service never returns it.
+    UnreadableRow,
     kCount,
 };
 
@@ -263,6 +269,7 @@ enum class RequestError : std::uint8_t {
     case RequestError::NotFound:
         return "not_found";
     case RequestError::DbError:
+    case RequestError::UnreadableRow:
         return "db_error";
     case RequestError::OutcomeUnknown:
         return "outcome_unknown";
@@ -309,6 +316,7 @@ enum class RequestError : std::uint8_t {
     case RequestError::NotFound:
         return "no request has that id";
     case RequestError::DbError:
+    case RequestError::UnreadableRow:
         return "the request store failed";
     case RequestError::OutcomeUnknown:
         return "it is not known whether the request was queued; retry only with the same caller "
@@ -332,6 +340,7 @@ enum class RequestError : std::uint8_t {
     case RequestError::AuditUnavailable:
     case RequestError::Unavailable:
     case RequestError::DbError:
+    case RequestError::UnreadableRow:
         return kStoreUnavailableRetrySeconds;
     default:
         return 0;

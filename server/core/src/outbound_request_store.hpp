@@ -196,11 +196,13 @@ public:
     /// The request with `id` (a uuid) that `scope` admits, or NotFound. A request of another
     /// submitter is NotFound, the same answer as an id nothing has: the scope is a condition of
     /// the SELECT, so a hidden row is never fetched or parsed (not even to learn that it cannot be
-    /// parsed). `with_variables` also reads the canonical variable bytes, which can hold
-    /// Personal-class values; they are empty once the request's payload has been dropped.
-    /// `blocked_by` is filled here and nowhere else: for a `pending` or `retry_wait` request that
-    /// carries an ordering key, the id of the earliest earlier request of its connection, submitter
-    /// and key that is in a blocking state; empty for any other request.
+    /// parsed). DbError when the query failed; UnreadableRow when it returned the row and the row
+    /// fails the checked parse (the only call that answers it). `with_variables` also reads the
+    /// canonical variable bytes, which can hold Personal-class values; they are empty once the
+    /// request's payload has been dropped. `blocked_by` is filled here and nowhere else: for a
+    /// `pending` or `retry_wait` request that carries an ordering key, the id of the earliest
+    /// earlier request of its connection, submitter and key that is in a blocking state; empty for
+    /// any other request.
     [[nodiscard]] Result<RequestRecord> get(std::string_view id, const RequestReadScope& scope,
                                             bool with_variables = false) const;
     /// Up to `limit` (at most kMaxRequestPage) requests in `state`, oldest first. Never variables.
@@ -221,7 +223,7 @@ public:
     /// one submitter is full whatever other submitters have queued, and the next cursor is that
     /// submitter's own last row. The rows and the cursor use the same millisecond-truncated
     /// creation time, so a page boundary never repeats or skips a row. An unreadable row fails
-    /// the whole call (DbError), as for `get`.
+    /// the whole call, as DbError (only `get` tells the two faults apart).
     [[nodiscard]] Result<ListPage> list(const RequestReadScope& scope, const ListFilter& filter,
                                         const std::optional<ListCursor>& after,
                                         std::size_t limit) const;

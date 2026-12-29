@@ -901,7 +901,9 @@ and the rows of any attempt that was made).
   token cannot resolve or cancel. Ask the administrator who manages roles.
 - **Cannot decide**: ask the owner of the ticket or record in the vendor system.
 - **Rows that do not clear, repeated `503`s, `unreadable_row`**: ask the server administrator;
-  the logs name the request id.
+  the logs name the request id. A get answers `503` with a retry hint when the store cannot be
+  read, so repeat it. It answers `422` `unreadable_row` only for a stored row that cannot be
+  parsed: cancel or abandon still reaches such a row by id.
 
 ## Known limits
 

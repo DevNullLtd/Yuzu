@@ -1188,8 +1188,8 @@ TEST_CASE("outbound request tools: a store fault on a read carries the fixed wai
           "[mcp][outbound_request]") {
     Harness h;
     h.records = {make_record(kRequestId, ob::RequestState::Pending)};
-    for (const auto error :
-         {ob::RequestError::DbError, ob::RequestError::Unavailable, ob::RequestError::Busy}) {
+    for (const auto error : {ob::RequestError::DbError, ob::RequestError::UnreadableRow,
+                             ob::RequestError::Unavailable, ob::RequestError::Busy}) {
         h.read_error = error;
         for (const char* tool : {kList, kGet}) {
             const auto e =

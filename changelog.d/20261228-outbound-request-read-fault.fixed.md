@@ -1,0 +1,1 @@
+- **A failed query on the get of an outbound request answers `503` with a retry hint.** `GET /api/v1/outbound/requests/{id}` answers `422` `unreadable_row` only for a stored row that cannot be parsed, and a get whose query fails, or whose row's classifying columns cannot be read, answers `503` and gives no advice to cancel or abandon the request.

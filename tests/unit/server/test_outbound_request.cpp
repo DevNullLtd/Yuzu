@@ -108,11 +108,17 @@ TEST_CASE("request errors: every code has a distinct name and a fixed message",
     std::set<std::string_view> messages;
     for (std::size_t i = 0; i < static_cast<std::size_t>(RequestError::kCount); ++i) {
         const auto e = static_cast<RequestError>(i);
+        if (e == RequestError::UnreadableRow)
+            continue; // the one alias: its wire form is DbError's, checked below
         CHECK(names.insert(request_error_name(e)).second);
         CHECK(messages.insert(request_error_message(e)).second);
         CHECK(request_error_name(e) != "unknown");
         CHECK(request_error_message(e) != "unknown");
     }
+    CHECK(request_error_name(RequestError::UnreadableRow) ==
+          request_error_name(RequestError::DbError));
+    CHECK(request_error_message(RequestError::UnreadableRow) ==
+          request_error_message(RequestError::DbError));
     CHECK(request_error_name(RequestError::kCount) == "unknown");
     CHECK(request_error_name(RequestError::KeyConflict) == "key_conflict");
     CHECK(retry_after_seconds(RequestError::QueueFull) == 30);

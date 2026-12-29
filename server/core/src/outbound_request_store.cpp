@@ -1275,17 +1275,20 @@ OutboundRequestStore::Result<RequestRecord> OutboundRequestStore::get(std::strin
     }
     if (PQntuples(res.get()) == 0)
         return std::unexpected(Error::NotFound);
+    // A row that was fetched and fails its checked parse is UnreadableRow, the one place that
+    // code is returned: the query worked and the stored row cannot be shown. A failed query is
+    // DbError, above.
     auto record = parse_record(res, 0);
     if (!record || PQnfields(res.get()) != 30) {
         spdlog::error("outbound_request_store: a request row is not what the schema promises");
         count_degrade(metrics_, kReasonQueryError);
-        return std::unexpected(Error::DbError);
+        return std::unexpected(Error::UnreadableRow);
     }
     record->blocked_by = optional_text(res, 0, 29);
     if (record->blocked_by && !is_uuid_text(*record->blocked_by)) {
         spdlog::error("outbound_request_store: a request row is not what the schema promises");
         count_degrade(metrics_, kReasonQueryError);
-        return std::unexpected(Error::DbError);
+        return std::unexpected(Error::UnreadableRow);
     }
     return std::move(*record);
 }

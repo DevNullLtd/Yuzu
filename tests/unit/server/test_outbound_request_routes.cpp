@@ -194,7 +194,7 @@ struct Harness {
             if (row == nullptr)
                 return std::unexpected(RequestError::NotFound);
             if (row->unreadable)
-                return std::unexpected(RequestError::DbError);
+                return std::unexpected(RequestError::UnreadableRow);
             return row->record;
         };
         deps.list_fn = [this](const RequestReadScope& scope, const ListFilter& filter,
@@ -371,10 +371,18 @@ TEST_CASE("submit_refusal_of: every error has a fixed answer and the hints are t
     CHECK(submit_refusal_of(RequestError::QueueFull).status == 429);
     CHECK(submit_refusal_of(RequestError::QueueFull).retry_after_seconds == 30);
     for (const auto e : {RequestError::AuditUnavailable, RequestError::Unavailable,
-                         RequestError::Busy, RequestError::DbError}) {
+                         RequestError::Busy, RequestError::DbError, RequestError::UnreadableRow}) {
         CHECK(submit_refusal_of(e).status == 503);
         CHECK(submit_refusal_of(e).retry_after_seconds == 5);
     }
+    // An unreadable stored row is answered, named and retried exactly as a failed query.
+    const auto unreadable = submit_refusal_of(RequestError::UnreadableRow);
+    const auto failed = submit_refusal_of(RequestError::DbError);
+    CHECK(unreadable.status == failed.status);
+    CHECK(unreadable.reason == failed.reason);
+    CHECK(unreadable.message == failed.message);
+    CHECK(unreadable.remediation == failed.remediation);
+    CHECK(unreadable.retry_after_seconds == failed.retry_after_seconds);
     // A lost commit: 503 with no hint, whose remediation names the key.
     const auto lost = submit_refusal_of(RequestError::OutcomeUnknown);
     CHECK(lost.status == 503);
@@ -1233,10 +1241,10 @@ TEST_CASE("views: the fields, in milliseconds, with the slug and the advisory au
         body_of(*h.call("GET", std::string{kBase} + "/abc"))["data"].contains("connection_slug"));
 }
 
-TEST_CASE("get: a request the checked read refuses but whose columns read is 422 unreadable_row",
+TEST_CASE("get: an unreadable stored row whose columns read is 422 unreadable_row",
           "[outbound_request_routes][get][resolution]") {
     Harness h;
-    h.get_answer = std::unexpected(RequestError::DbError);
+    h.get_answer = std::unexpected(RequestError::UnreadableRow);
     h.head_answer = RequestHead{};
     h.start();
     const auto res = h.call("GET", std::string{kBase} + "/0b9b1f0e-6f0a-4c36-9f55-0f2f6f3a1111");
@@ -1252,18 +1260,39 @@ TEST_CASE("get: a request the checked read refuses but whose columns read is 422
     CHECK_FALSE(has(res->body, "CALLERKEYMARKER"));
 }
 
-TEST_CASE("get: a store fault whose columns do not read either stays a 503; other faults do not "
-          "ask for the columns",
+TEST_CASE("get: a failed query is 503 with the retry hint and never asks for the columns",
           "[outbound_request_routes][get][resolution]") {
     Harness h;
     h.get_answer = std::unexpected(RequestError::DbError);
+    h.head_answer = RequestHead{}; // the columns would read, so only the error code keeps it a 503
+    h.start();
+    const auto res = h.call("GET", std::string{kBase} + "/0b9b1f0e-6f0a-4c36-9f55-0f2f6f3a1111");
+    CHECK(res->status == 503);
+    CHECK(res->get_header_value("Retry-After") == "5");
+    CHECK(body_of(*res)["error"]["retry_after_ms"] == 5000);
+    CHECK(h.head_calls == 0);
+    CHECK(body_of(*res)["error"]["reason"] == "db_error");
+    CHECK_FALSE(has(res->body, "unreadable"));
+    CHECK_FALSE(has(res->body, "cancel"));
+    CHECK_FALSE(has(res->body, "abandon"));
+}
+
+TEST_CASE("get: an unreadable stored row whose columns do not read either is a 503; other faults "
+          "do not ask for the columns",
+          "[outbound_request_routes][get][resolution]") {
+    Harness h;
+    h.get_answer = std::unexpected(RequestError::UnreadableRow);
     h.head_answer = std::unexpected(RequestError::DbError);
     h.start();
     const auto a = h.call("GET", std::string{kBase} + "/abc");
     CHECK(a->status == 503);
     CHECK(a->get_header_value("Retry-After") == "5");
+    CHECK(body_of(*a)["error"]["retry_after_ms"] == 5000);
     CHECK(h.head_calls == 1);
-    for (const auto e : {RequestError::NotFound, RequestError::Unavailable, RequestError::Busy}) {
+    CHECK_FALSE(has(a->body, "cancel"));
+    CHECK_FALSE(has(a->body, "abandon"));
+    for (const auto e : {RequestError::NotFound, RequestError::Unavailable, RequestError::Busy,
+                         RequestError::DbError}) {
         h.get_answer = std::unexpected(e);
         (void)h.call("GET", std::string{kBase} + "/abc");
     }

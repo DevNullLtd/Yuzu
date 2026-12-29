@@ -14995,8 +14995,10 @@ A single get also returns `accepted_actions`, by the request's state alone (`["c
 ordering key and `["replay"]` for one that has none, even when its variables were removed and a replay would be refused `payload_expired`; `["delivered", "send_again", "abandon"]` for `needs_resolution`; empty otherwise) and `resolved_by_operator` (true when
 an operator ended or moved the request). For a request in `needs_resolution` it returns `attempts`:
 each with `attempt_no`, `send_intent_at_ms`, `late_result` and, when set, `result` and `settled_at_ms`,
-so the operator can decide. A stored row the server cannot read answers `422` with the reason
-`unreadable_row`, not a server fault, and only to a caller who may read that row. Cancel and abandon read only the row's classifying columns and work on such a row, except when it still owes its sender audit row: the server must then read the whole record to write that row and answers `503` with a retry hint until the row is readable or the audit debt is cleared (a known limit; contact the administrator of the platform).
+so the operator can decide. A stored row the server cannot parse answers `422` with the reason
+`unreadable_row`, not a server fault, only to a caller who may read that row and only when the row's
+classifying columns still read. A get whose query fails, or whose classifying columns do not read either,
+answers `503` with `Retry-After: 5` and no `unreadable_row` text. Cancel and abandon read only the row's classifying columns and work on such a row, except when it still owes its sender audit row: the server must then read the whole record to write that row and answers `503` with a retry hint until the row is readable or the audit debt is cleared (a known limit; contact the administrator of the platform).
 
 #### `POST /api/v1/outbound/requests/{id}/cancel`
 

@@ -537,11 +537,14 @@ void OutboundRequestRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                  const std::string id = req.matches[1].str();
                  const auto found = deps_.get_fn(id, *scope);
                  if (!found) {
-                     // A store fault on a request whose classifying columns still read means the
-                     // row exists, is the caller's to see and cannot be parsed: say so, and keep
-                     // cancel and abandon (which never parse the row) reachable by id. A request
-                     // the scope does not admit is NotFound here and in the columns read too.
-                     if (found.error() == ob::RequestError::DbError && deps_.head_fn &&
+                     // A stored row that was fetched and fails the checked parse
+                     // (UnreadableRow), whose classifying columns still read, exists, is the
+                     // caller's to see and cannot be shown: say so, and keep cancel and abandon
+                     // (which never parse the row) reachable by id. A failed query (DbError), and
+                     // an UnreadableRow whose columns do not read, answer the 503 below, with
+                     // no cancel or abandon text. A request the scope does not admit is NotFound
+                     // here and in the columns read too.
+                     if (found.error() == ob::RequestError::UnreadableRow && deps_.head_fn &&
                          deps_.head_fn(id, *scope)) {
                          spdlog::warn("outbound request {} cannot be read by the checked parser", id);
                          rest_error(res, 422, ob::kUnreadableRowMessage, ob::kUnreadableRowReason,

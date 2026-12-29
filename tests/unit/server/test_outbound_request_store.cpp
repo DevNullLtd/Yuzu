@@ -2454,16 +2454,17 @@ TEST_CASE("request store[pg]: a row another submitter owns is not parsed; the ow
           bob_bad + "'");
     const auto own = RequestReadScope::own("alice");
 
-    // The unreadable row of its owner is a store fault, and its columns still read.
-    CHECK(error_of(f.store->get(alice_bad, own)) == Err::DbError);
-    CHECK(error_of(f.store->get(alice_bad, RequestReadScope::all())) == Err::DbError);
+    // The unreadable row of its owner is UnreadableRow (the query worked and the row fails the
+    // checked parse), and its columns still read.
+    CHECK(error_of(f.store->get(alice_bad, own)) == Err::UnreadableRow);
+    CHECK(error_of(f.store->get(alice_bad, RequestReadScope::all())) == Err::UnreadableRow);
     const auto head = f.store->head_of(alice_bad, own);
     REQUIRE(head.has_value());
     CHECK(head->state == S::Pending);
     // Another submitter's unreadable row is the unknown-id answer, for the read and the columns.
     CHECK(error_of(f.store->get(bob_bad, own)) == Err::NotFound);
     CHECK(error_of(f.store->head_of(bob_bad, own)) == Err::NotFound);
-    CHECK(error_of(f.store->get(bob_bad, RequestReadScope::all())) == Err::DbError);
+    CHECK(error_of(f.store->get(bob_bad, RequestReadScope::all())) == Err::UnreadableRow);
     CHECK(f.store->get(alice_ok, own).has_value());
 
     // A list fails on a row it would return and not on one it never reads. Alice's own list holds
@@ -2480,6 +2481,27 @@ TEST_CASE("request store[pg]: a row another submitter owns is not parsed; the ow
     CHECK(page->rows.size() == 2);
     for (const auto& r : page->rows)
         CHECK(r.submitter == "alice");
+}
+
+TEST_CASE("request store[pg]: get answers a failed query as DbError and a fetched row it cannot "
+          "parse as UnreadableRow",
+          "[pg][outbound_request][outbound_scope]") {
+    Fixture f;
+    const auto id = enqueue_at(f, "alice", "s1-a", 1);
+    const auto own = RequestReadScope::own("alice");
+    // A column the checked read selects and the columns read does not: the get's query fails.
+    f.sql("ALTER TABLE outbound_request_store.request RENAME COLUMN body_bytes TO body_bytes_x");
+    CHECK(error_of(f.store->get(id, own)) == Err::DbError);
+    CHECK(error_of(f.store->get(id, RequestReadScope::all())) == Err::DbError);
+    CHECK(f.store->head_of(id, own).has_value());
+    f.sql("ALTER TABLE outbound_request_store.request RENAME COLUMN body_bytes_x TO body_bytes");
+    CHECK(f.store->get(id, own).has_value());
+    // A row the query returns and the parser refuses.
+    make_unreadable(f, id);
+    CHECK(error_of(f.store->get(id, own)) == Err::UnreadableRow);
+    CHECK(f.store->head_of(id, own).has_value());
+    // The submitter's row stays NotFound to another reader, whatever its state.
+    CHECK(error_of(f.store->get(id, RequestReadScope::own("bob"))) == Err::NotFound);
 }
 
 TEST_CASE("request store[pg]: an empty username matches no row and never reads as all",
