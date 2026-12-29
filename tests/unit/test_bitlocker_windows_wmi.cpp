@@ -144,19 +144,17 @@ TEST_CASE("volume_id: the drive letter, else the brace-less GUID, else none",
     }
 }
 
-TEST_CASE("is_permission_denied recognizes the E_ACCESSDENIED phrasings",
+TEST_CASE("is_permission_denied reads the refusal HRESULTs of a wmi_bounded token",
           "[agent][bitlocker_windows_wmi]") {
-    CHECK(is_permission_denied(std::optional<std::string>{"Access is denied."}));
-    CHECK(is_permission_denied(std::optional<std::string>{"ACCESS DENIED"}));
-    CHECK(is_permission_denied(std::optional<std::string>{"WMI call failed: 0x80070005"}));
-    // wmi_bounded's own tokens: WBEM_E_ACCESS_DENIED at connect and at query.
+    // WBEM_E_ACCESS_DENIED at connect and at query, and E_ACCESSDENIED.
     CHECK(is_permission_denied(std::optional<std::string>{"wmi_connect_failed_0x80041003"}));
     CHECK(is_permission_denied(std::optional<std::string>{"wmi_query_failed_0x80041003"}));
+    CHECK(is_permission_denied(std::optional<std::string>{"wmi_next_failed_0x80070005"}));
 }
 
 TEST_CASE("is_permission_denied is false for an unrelated error or no error",
           "[agent][bitlocker_windows_wmi]") {
-    CHECK_FALSE(is_permission_denied(std::optional<std::string>{"RPC server unavailable"}));
+    CHECK_FALSE(is_permission_denied(std::optional<std::string>{"wmi_deadline_exceeded"}));
     CHECK_FALSE(is_permission_denied(std::optional<std::string>{"wmi_connect_failed_0x8004100E"}));
     CHECK_FALSE(is_permission_denied(std::nullopt));
 }

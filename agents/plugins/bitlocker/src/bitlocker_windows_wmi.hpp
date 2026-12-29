@@ -32,7 +32,6 @@
  */
 #pragma once
 
-#include <cctype>
 #include <map>
 #include <optional>
 #include <string>
@@ -239,30 +238,16 @@ acquire_state_rows(const std::vector<EncryptableVolume>& volumes, MethodExecutor
     return rows;
 }
 
-/// Whether a WMI query/method-call error string indicates the caller lacks
-/// the admin rights root\CIMV2\Security\MicrosoftVolumeEncryption requires
-/// (that namespace is access-controlled — MS docs), rather than some other
-/// failure (provider not registered, RPC server unavailable, etc).
-/// Matched on a wmi_bounded token's HRESULT (the shared WMI classifier:
-/// WBEM_E_ACCESS_DENIED and E_ACCESSDENIED), and case-insensitively against
-/// the handful of phrasings COM/WMI produce for a refusal, so an unprivileged run can be
-/// mapped to a typed "permission_denied" result instead of a generic
-/// error — an operator sees WHY an unprivileged agent gets no BitLocker
-/// data instead of a raw COM failure string.
+/// Whether a wmi_bounded error token carries an HRESULT the shared WMI classifier reads as a
+/// refusal (WBEM_E_ACCESS_DENIED, E_ACCESSDENIED): the caller lacks the admin rights
+/// root\CIMV2\Security\MicrosoftVolumeEncryption requires (that namespace is access-controlled —
+/// MS docs), so the answer is a typed permission_denied rather than a generic failure.
 inline bool is_permission_denied(const std::optional<std::string>& error) {
     if (!error.has_value())
         return false;
-    if (const auto hr = yuzu::shared::wmi_token::hresult_from_token(*error);
-        hr && yuzu::shared::wmi_token::classify_hresult(*hr) ==
-                  yuzu::shared::wmi_token::WmiReadOutcome::denied)
-        return true;
-    std::string lower;
-    lower.reserve(error->size());
-    for (char c : *error)
-        lower += static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    return lower.find("access is denied") != std::string::npos ||
-           lower.find("access denied") != std::string::npos ||
-           lower.find("0x80070005") != std::string::npos; // E_ACCESSDENIED
+    const auto hr = yuzu::shared::wmi_token::hresult_from_token(*error);
+    return hr && yuzu::shared::wmi_token::classify_hresult(*hr) ==
+                     yuzu::shared::wmi_token::WmiReadOutcome::denied;
 }
 
 /// The token wmi_bounded.hpp gives a call cut by its deadline (error_tokens::kWmiDeadlineExceeded,

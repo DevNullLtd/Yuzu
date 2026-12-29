@@ -238,22 +238,19 @@ enum class FdesetupStatus {
 
 namespace detail {
 
-[[nodiscard]] inline bool starts_with(std::string_view s, std::string_view prefix) {
-    return s.substr(0, prefix.size()) == prefix;
-}
-
 [[nodiscard]] inline bool fdesetup_in_progress(std::string_view line) {
-    return starts_with(line, "Encryption in progress:") || starts_with(line, "Decryption in progress:");
+    return line.starts_with("Encryption in progress:") ||
+           line.starts_with("Decryption in progress:");
 }
 
 /// `Deferred enablement appears to be active.` or the same with ` for user '<name>'`. The user
 /// name is matched, never kept.
 [[nodiscard]] inline bool fdesetup_deferred(std::string_view line) {
     constexpr std::string_view kBase = "Deferred enablement appears to be active";
-    if (!starts_with(line, kBase))
+    if (!line.starts_with(kBase))
         return false;
     line.remove_prefix(kBase.size());
-    return line == "." || (starts_with(line, " for user '") && line.size() > 13 &&
+    return line == "." || (line.starts_with(" for user '") && line.size() > 13 &&
                            line.substr(line.size() - 2) == "'.");
 }
 
