@@ -226,7 +226,7 @@ and `get_outbound_request`. See [outbound requests](outbound-requests.md). What 
   the pending submit-audit repair). The migration is additive.
 - **The sender's submitter check changes.** It no longer asks for the Administrator role: a queued
   request is sent only while its submitter still holds `OutboundRequest:Execute` (with RBAC
-  enforcement off, while the account's role is still admin, the role submit admission reads) and,
+  enforcement off, while the account's stored role, not an `Administrator` grant, is still admin) and,
   for a local user, an active account. With enforcement on, removing the account's grant or
   deactivating it stops its queued requests, and changing the role alone does not; with
   enforcement off, demoting or deactivating it does. A request whose submitter is a federated
@@ -277,8 +277,9 @@ This build is supported in a fresh deployment only, where every writer runs it (
 - **Nothing is sent unless an operator calls them.** The routes and tools act only when called, and they use
   the existing `OutboundRequest:Write` grant: no new securable, role or setting.
 - **A replay needs MFA step-up on a browser session** and a supervised MCP token needs an approval ticket
-  (for the preview as well). It needs no duplicate-risk confirmation, because a `dead` request had no effect
-  in its current generation; it sends with a new idempotency key. Its `effect_unknown` check covers only
+  (for the preview as well). It needs no duplicate-risk confirmation, because Yuzu treats a `dead` request as
+  having had no effect in its current generation (when the vendor's answer ended the request, search the
+  vendor for the record before you replay); it sends with a new idempotency key. Its `effect_unknown` check covers only
   the attempt of the request's latest claim: if an operator sent the request again earlier, read the
   earlier attempts in the audit rows and search the vendor before you replay.
 - **A replay on a paused connection waits at most its 24 hour lifetime**, then the request ends
@@ -502,7 +503,9 @@ A request can now be submitted with an optional `ordering_key` (REST and MCP `su
 Requests that share a key, on the same connection and from the same submitter, are sent in the order they
 were queued: Yuzu does not start sending a keyed request until every earlier request of its key has ended
 (`delivered`, `cancelled`, `expired` or `abandoned`). A request that ended `dead` and one in
-`needs_resolution` hold the key until an operator acts. A request submitted without an ordering key behaves as before.
+`needs_resolution` hold the key until an operator acts, or until the sender's check of a class C request finds
+the record and marks it `delivered`. A request submitted without an ordering key is not ordered against any
+other.
 There is nothing to configure and no switch. See [outbound requests](../outbound-requests.md#ordering-key)
 and the [operator runbook](../outbound-runbook.md#a-key-is-blocked). What this build does:
 
@@ -517,8 +520,8 @@ and the [operator runbook](../outbound-runbook.md#a-key-is-blocked). What this b
   rules (`request_prune_idx`, `request_payload_drop_idx` and the per-submitter queue index). The indexes are
   plain (not concurrent) builds, so writes to `request` wait until the migration commits; this release
   supports fresh databases only (see "Deployment contract (hard cutover)" in the Forensics section of this
-  page), where the table is small. A request submitted without a key has no key and no sequence number and
-  behaves as before. The server checks at start that the two columns, the sequence (and that it hands out one number at a time,
+  page), where the table is small. A request submitted without a key has no key and no sequence
+  number. The server checks at start that the two columns, the sequence (and that it hands out one number at a time,
   with a cache of 1), the check that either both or neither are set, and the indexes exist and refuses to
   start without them. The sequence is owned by the column `request.ordering_seq`. After that check the server
   also makes sure that the sequence's next number is greater than the highest stored `ordering_seq`, and moves
@@ -594,15 +597,108 @@ attempted and gets no `attempt` row. There is nothing to configure and no manual
   every change of leader, so up to five more sends can go to a vendor that was already failing.
 - **Schema, flags and configuration:** none.
 
+## Behaviour change: the outbound sender checks an unclear class C send
+
+When the send of a class C mutation (a pack that declares guarantee class `probe_reconcile`) is unclear, the
+request waits in `needs_resolution` with an open check. After the pack's settle delay the sender sends the
+pack's check request, a `GET` that looks for the record, and one row found marks the request `delivered`.
+The sender never sends the mutation again. No shipped pack declares the class (the ServiceNow pack is class
+D), so with only that pack no check opens, none of the `409` reasons, `check` values or gauge changes
+below occurs. There is nothing to configure and no switch. See [outbound
+sender](../outbound-sender.md#the-automatic-check-of-a-class-c-request) and the [operator
+runbook](../outbound-runbook.md#a-request-waits-for-its-check). What this build does:
+
+- **Schema:** the `outbound_request_store` schema is created at version 6 at the first start (migration 6,
+  in one transaction, after migration 5). It adds six columns to `request` (`probe_deadline`,
+  `probe_next_at`, `probe_checks`, `probe_delay_s`, `duplicate_found` and `claim_is_probe`), four named
+  checks (`request_probe_times_together`, `request_probe_open_state`, `request_probe_claim_state` and
+  `request_probe_delay_state`) and one partial index (`request_probe_idx`). The migration holds a lock on
+  `request` and the index is a plain build, so reads and writes to `request` wait until the migration
+  commits; this release supports fresh databases only (see "Deployment contract (hard cutover)" in the
+  Forensics section of this page), where the table is small. A request with no check has empty check times
+  and delay, 0 checks and both flags false. The server checks at start that the columns, the four checks
+  (validated) and the index exist and refuses to start without them.
+- **Deployment:** migration 6 has no down-migration. This describes the build in a fresh deployment (see
+  "Deployment contract (hard cutover)" in the Forensics section of this page): every writer runs this build.
+- **Metrics and alerts:** this build exports `yuzu_server_outbound_probes_total{finding}`, the gauge
+  `yuzu_server_outbound_probes_open` and `check` on `yuzu_server_outbound_reclaimed_total{kind}`.
+  `yuzu_server_outbound_needs_resolution`, its oldest-age gauge and the three `YuzuOutboundNeedsResolution*`
+  alerts leave out a request whose check is open and before its deadline. The due-age gauge behind
+  `YuzuOutboundSenderStalled` also counts a check that is due. See [metrics](metrics.md).
+- **API:** `send_again` and its preview are refused `409` `check_open` while a check is open and `409`
+  `duplicate_found` after a check found more than one row, on REST and MCP; a `replay` of a `dead` request and
+  its preview are refused `409` `duplicate_found` for the same finding. A preview of a request that the caller's
+  read scope does not admit is told it is not found, as for an unknown id, whatever its check. The single get carries a
+  `check` object while a check is open or after it found more than one row. A request's `outcome_reason` can
+  be `probe_found`, `probe_found_reference_unknown`, `probe_found_none`, `probe_found_many`, `probe_retry`,
+  `probe_timed_out`, `probe_lost`, `probe_credential_problem` or `probe_` and the name of a refusal. No route
+  or tool is added, and a field a client does not read is ignored.
+- **Panel and audit:** the Outbound connections panel shows "N held" and "N checking" apart. The audit rows
+  of a check carry ` probe=true`, and an outcome row ` finding=<none|one|many>`.
+
 ## Additive: the Integrations page shows outbound connections, and a health read answers the same figures
 
 The Integrations page gains an **Outbound connections** section, and `GET /api/v1/outbound/connections/health`
 and the MCP tool `list_outbound_connection_health` answer the same figures. The route, the tool and
-the section need both `OutboundConnection:Read` and `OutboundRequest:Read`; a custom role that holds
-one of them does not gain the new surface. There is no schema change, flag or configuration. See
+the section need both `OutboundConnection:Read` and `OutboundRequestAll:Read`; a custom role needs
+both. There is no schema change, flag or configuration. See
 [outbound connections](outbound-connections.md#panel).
 
 - **One new OpenAPI operation.** The document gains `getOutboundConnectionsHealth`, typed. No existing `operationId` changed, so a generated client only gains one method.
+
+## Behaviour change: outbound request reads cover the caller's own requests, and `OutboundRequestAll:Read` covers every submitter's
+
+`OutboundRequestAll` is a securable type (42 in all). Only its `Read` operation is used, and the
+Administrator role holds it, so the default is administrator-only. See
+[outbound requests](outbound-requests.md#who-can-read) and [RBAC](rbac.md).
+
+- **`OutboundRequest:Read`** reads the outbound requests the caller submitted: `GET /api/v1/outbound/requests`,
+  `GET /api/v1/outbound/requests/{id}` and the MCP tools `list_outbound_requests` and
+  `get_outbound_request`. Ownership is the account name stored when the request was submitted. A request
+  id that belongs to another submitter answers exactly as an unknown id does (`404`; not found on MCP).
+- **`OutboundRequest:Read` with `OutboundRequestAll:Read`** reads every submitter's requests on the same
+  routes and tools.
+- **`OutboundRequestAll:Read` with `OutboundConnection:Read`** is what the connection health read
+  (`GET /api/v1/outbound/connections/health`, the MCP tool `list_outbound_connection_health`) and the
+  Integrations page's **Outbound connections** section need, because their counts and held requests
+  cover every submitter's requests.
+- **A role that acts on other submitters' requests** holds `OutboundRequest:Write`, the only permission
+  that cancel, resolve and replay check. To resolve or replay it also needs
+  `OutboundRequest:Read` and `OutboundRequestAll:Read`: both calls take the attempt number that the get
+  shows, and the get shows another submitter's request only with `OutboundRequestAll:Read`.
+- **A preview** needs `OutboundRequest:Write` and shows the requests the caller submitted; with
+  `OutboundRequestAll:Read` it shows every submitter's. Another submitter's id answers as an unknown id.
+- From the answers of cancel, resolve and replay, a holder of `OutboundRequest:Write` can learn whether another submitter's request exists, the state it is in, its attempt number, its generation and why an action was refused. They show no variable, URL, header or body.
+- With RBAC enforcement off, only administrators read these, and they read all.
+- A list or get writes no `outbound.request.*` audit row, and the check that decides whose requests a
+  list, a get or a preview shows writes no audit row for any caller. A caller refused
+  `OutboundRequest:Read` gets the standard `auth.permission_required` denied row.
+- A federated account or an engine principal cannot submit, so with the own read alone it lists
+  nothing. To read other submitters' requests it needs `OutboundRequestAll:Read`.
+
+**Giving a role the wider read.** Only the Administrator role holds `OutboundRequestAll:Read` as shipped.
+No REST route, MCP tool or dashboard page edits the permissions of a custom role. Adding
+`OutboundRequestAll:Read` to one is a direct database write, followed by a restart of every server, and
+the write leaves no audit row. An added grant row shows at once for a list, a get or a preview; the health read, the
+panel and engine principals need the restart. The statement, its prerequisite and the check are under
+"Custom Roles" in [RBAC](rbac.md#custom-roles-planned).
+
+**The Administrator grant.** The first start of this build adds it. If that start could not write it,
+restart that server, then restart every other server: the seed adds the row and does not bump the
+permission generation, so a server that has already answered "no grant" keeps that answer for the health
+read, the panel and engine principals until it restarts. A grant recorded as revoked (in `revoked_seed_defaults`) is not added again; write the same
+`role_permissions` row for `Administrator` with the statement under "Custom Roles".
+
+**Limits.**
+- The scope check of a list, a get or a preview, the other three reads that answer a retryable `503` (the Forensics
+  tier, the approval reads and the software collection settings of one group) and the sender's check of
+  the submitter read the grant and the stored RBAC setting in one database query and do not use the
+  permission cache (an engine principal's check does use it). That is one query per check while RBAC is on; during a short database fault a busy pool
+  answers `503` (or holds the request) after 250 ms per attempt, and the failure counts toward the shared breaker.
+- Ownership is the account name, so an account that is deleted and created again under the
+  same name reads the earlier account's requests.
+- The RBAC seed runs at every server start. It adds the securable and the Administrator grant when
+  they are missing (a grant recorded as revoked stays revoked) and leaves existing rows alone.
 
 ## ⚠️ Breaking: the files on the local disks are one plugin, `files`, and what it stores is read with `Response:Read` alone
 
@@ -758,7 +854,7 @@ This describes the build in a fresh deployment (see "Deployment contract (hard c
 - Every approval ticket is now returned at one of two read tiers. A **full** row goes to a caller whose credential passes `Approval:Approve`, and to the submitter of the ticket. Every other reader who passes `Approval:Read` gets a **reduced** row: `review_comment`, `scope_expression`, `request` and `excluded_roots` are absent and `redacted` is `true`; a bound ticket carries `request_digest` and `target_count` instead. Id, definition, status, submitter, reviewer and timestamps are unchanged, and the tier never removes a row from a list. This applies to `GET /api/approvals`, `GET /api/v1/approvals`, `GET /api/v1/approvals/{id}`, MCP `list_pending_approvals`, the Approvals page and the Instructions tab.
 - The tier follows the credential in use, not the account behind it: a readonly or operator-tier MCP token is reduced on other people's tickets even when its owner is an approver.
 - The Approvals page and the tab show `(redacted - confined view)` where a reduced row's scope would be, and offer no Approve or Reject on a reduced row.
-- If the permission store cannot be read, or the permission check cannot confirm the caller's session (it expired, or the session store is degraded, between authentication and the check), these routes answer `503` `approval read tier unavailable` (MCP: an internal error, `retry_after_ms` 5000) and return no rows, instead of picking a tier or admitting an owner view. The REST routes and the MCP tools each write an `approval.read` (MCP: `mcp.<tool>`) audit row with result `failure` for that refusal. The navigation badge polls `GET /api/approvals/pending/count` every 30 seconds in each open, visible browser tab, so during a long permission-store outage each tab adds about 120 such rows per hour.
+- If the permission store cannot be read, the permission check cannot confirm the caller's session (it expired, or the session store is degraded, between authentication and the check), this server cannot confirm whether RBAC enforcement is on (the stored setting, read with the grant, is not on), or, with RBAC off, the role of the token's owner cannot be read, these routes answer `503` `approval read tier unavailable` (MCP: an internal error, `retry_after_ms` 5000) and return no rows, instead of picking a tier or admitting an owner view. The REST routes and the MCP tools each write an `approval.read` (MCP: `mcp.<tool>`) audit row with result `failure` for that refusal. The navigation badge polls `GET /api/approvals/pending/count` every 30 seconds in each open, visible browser tab, so during a long permission-store outage each tab adds about 120 such rows per hour.
 - A caller who does not hold `Approval:Read` is no longer refused `403` on the list and count routes. They are served as the owner of their own tickets: `GET /api/v1/approvals/{id}` answers `200` for their own id, the legacy and v1 lists and MCP `list_pending_approvals` list only their own tickets, and the three pending-count routes answer their own pending count. A caller who has submitted nothing receives `200` with an empty list or a count of `0`. Every owner-admitted answer carries a top-level `"admission": "owner"` field (`structuredContent` only for `list_pending_approvals`, whose text stays the bare array; both channels for `get_pending_approval_count`), and an `Approval:Read` holder's answer never does, so a caller can tell their own tickets from the queue. Another caller's ticket id, and an id that does not exist, answer `403`. The Approvals page and the tab do not do this. An ordinary user API or MCP token is admitted this way; service-scoped tokens and engine principals are refused as before.
 - Audit: `approval.read` now records `full=` and `reduced=` counts on the lists, `tier=full` or `tier=reduced` on the single read, and ` admission=owner` for an owner-admitted read. The tier check writes no `auth.permission_required` row for any credential, so a token that reads reduced rows no longer leaves a denial row for it, and a caller without `Approval:Read` who is served as the owner is recorded as a successful read with `admission=owner`, not as a denial. The legacy `GET /api/approvals/pending/count` writes no row on a successful read.
 

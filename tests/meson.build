@@ -2441,6 +2441,7 @@ if build_server
       'unit/server/test_outbound_replay_preview.cpp', # outbound REST engine (PR 2.4): the preview of a request's next send over a fixture catalogue (pure, no PG)
       'unit/server/test_outbound_request_store_resolution.cpp', # outbound REST engine (PR 1.9): cancel, resolve, attempts, gauges, [pg][outbound_resolution]
       'unit/server/test_outbound_request_store_claim.cpp', # outbound REST engine (PR 1.6): claim, intent, settle, reclaim, [pg][outbound_claim]
+      'unit/server/test_outbound_request_store_probe.cpp', # outbound REST engine: the check of an unclear send, [pg][outbound_request][outbound_probe]
       'unit/server/test_outbound_request_store_ordering.cpp', # outbound REST engine (PR 2.3): ordering key claim rule, release, caps, [pg][outbound_ordering]
       'unit/server/test_outbound_ordering_property.cpp', # outbound REST engine (PR 2.3): ordering rule under random fault schedules, [pg][outbound_ordering_property]
       'unit/server/test_outbound_request_store.cpp', # outbound REST engine (PR 1.5): request store, [pg][outbound_request] (some cases need no PG)
@@ -2448,6 +2449,7 @@ if build_server
       'unit/server/test_outbound_connection_admin.cpp', # outbound REST engine (PR 1.4): body reading, views, destination check, audit detail (pure, no PG)
       'unit/server/test_outbound_connection_routes.cpp', # outbound REST engine (PR 1.4): /api/v1/outbound/connections, [pg][outbound_connection_routes]
       'unit/server/test_outbound_request_routes.cpp', # outbound REST engine (PR 1.8): /api/v1/outbound/requests over fakes (no PG)
+      'unit/server/test_outbound_request_visibility.cpp', # outbound request reads: the read-scope resolver, own or every submitter's
       'unit/server/test_outbound_resolution_routes.cpp', # outbound REST engine (PR 1.9): cancel and resolve routes over a fake service (no PG)
       'unit/server/test_outbound_panel_render.cpp', # outbound REST engine (PR 2.7): the panel renderer (pure, no PG)
       'unit/server/test_outbound_panel_routes.cpp', # outbound REST engine (PR 2.7): the panel fragment, script route and script pins (TestRouteSink, no PG)
@@ -5867,6 +5869,16 @@ test('outbound REST engine circuit breaker lexical gate (PR 2.2)',
 test('outbound REST engine connections panel lexical gate (PR 2.7)',
   _python3_test,
   args: [files('test_outbound_panel_lexical.py')],
+  suite: 'docs',
+  timeout: 60,
+)
+# Whose outbound requests a read returns: the `RequestReadScope::all(` sites are frozen by file and
+# count, the scope has no default, the store applies it in SQL before the order and the limit, one
+# resolver is wired once for REST and MCP, and the health, panel and securable lists name
+# OutboundRequestAll. Lexical; carries its own self-tests.
+test('outbound REST engine request read scope lexical gate',
+  _python3_test,
+  args: [files('test_outbound_read_scope_lexical.py')],
   suite: 'docs',
   timeout: 60,
 )
