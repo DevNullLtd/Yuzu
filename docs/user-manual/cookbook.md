@@ -1030,7 +1030,7 @@ Every plugin and action at a glance. Use Part 1 walkthroughs for detailed exampl
 | `security.ioc.check` | ioc check | Q | WLM | ip_addresses:string, domains:string, file_hashes:string | type:string, value:string, matched:string, detail:string |
 | `security.vuln_scan.scan` | vuln scan | Q | WLM | *(none)* | severity:string, category:string, title:string, detail:string |
 | `security.vuln_scan.summary` | vuln summary | Q | WLM | *(none)* | severity:string, count:int32 |
-| `security.encryption.state` | bitlocker | Q | WLM | *(none)* | volume:string, state:string, method:string |
+| `security.encryption.state` | bitlocker | Q | WLM | *(none)* | row_kind:string, volume:string, state:string, method:string |
 | `security.firewall.quarantine_status` | quarantine status | Q | WLM | *(none)* | row:string, value:string |
 | `security.firewall.quarantine` | quarantine | A | WLM | exceptions:string, ttl_seconds:string, probe_target:string | row:string, value:string |
 | `security.firewall.release` | release | A | WLM | *(none)* | row:string, value:string |
