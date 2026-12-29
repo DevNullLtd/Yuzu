@@ -40,7 +40,19 @@ spec:
     properties: {}
 
   result:
+    # Read by the server (docs/yaml-dsl-spec.md, spec.result): a device whose answer is partial and
+    # satisfies no result-set column matcher on a declared column is counted in the set's
+    # agents_failed. A read that did not complete is not a clean non-match.
+    partialWhenConstrained: true
     columns:
+      - name: row_kind
+        type: string
+        discriminator: true
+        values: [status, encryption]
+        description: >-
+          `encryption` for a volume row, `status` for the leading status row. The status row is as wide as a volume row, so a column matcher reads it too: there `volume` is `state`, `state` is the level (`supported`, `constrained` or `unsupported`) and `method` is the reason tokens, `-` when there are none.
+        example: "encryption"
+        platforms: [windows, linux, darwin]
       - name: volume
         type: string
         description: >-

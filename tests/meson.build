@@ -5045,6 +5045,13 @@ test('middleware definition columns',
 
 # device.wifi.connected (content/definitions/wifi.yaml): row_kind first with the discriminator, then the seven cells
 # format_connected_row writes.
+test('bitlocker definition columns',
+  _python3_test,
+  args: [files('test_bitlocker_definition.py')],
+  suite: 'docs',
+  timeout: 30,
+)
+
 test('wifi definition columns',
   _python3_test,
   args: [files('test_wifi_definition.py')],
