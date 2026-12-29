@@ -70584,6 +70584,35 @@ TEST_CASE("MCP SAM-35 settings: the payloads equal the REST routes' data and err
     CHECK(rig.sync.dispatches == 0);
 }
 
+TEST_CASE("MCP set_software_collection_settings: the watch list is stored sorted and a repeated "
+          "name is refused",
+          "[mcp][pg][inventory][software]") {
+    YUZU_REQUIRE_PG_DB_TPL(sdb, sam35_settings_tpl);
+    YUZU_REQUIRE_PG_DB_TPL(mdb, mcp_mgmt_tpl);
+    YUZU_REQUIRE_PG_DB_TPL(pdb, sam35_plugincfg_tpl);
+    Sam35Settings rig{sdb.dsn(), mdb.dsn(), pdb.dsn()};
+    rig.start();
+    const auto with_names = [](const nlohmann::json& names) {
+        auto body = nlohmann::json::parse(sam35_put());
+        body["watched_services"] = names;
+        return body.dump();
+    };
+
+    auto repeated = rig.set(rig.group_a, with_names(nlohmann::json::array({"sshd", "sshd"})));
+    REQUIRE(repeated.contains("error"));
+    CHECK(repeated["error"]["code"] == yuzu::server::mcp::kInvalidParams);
+    CHECK(repeated["error"]["message"] == "watched_services must be ascending, each name once");
+    CHECK_FALSE(rig.stored(rig.group_a));
+
+    auto created = rig.set(rig.group_a, with_names(nlohmann::json::array({"sshd", "Spooler"})));
+    REQUIRE_FALSE(created.contains("error"));
+    auto read = mcp_tool_call(rig.ts, "get_software_collection_settings",
+                              R"({"group_id":")" + rig.group_a + R"("})");
+    REQUIRE_FALSE(read.contains("error"));
+    CHECK(read["result"]["structuredContent"]["watched_services"] ==
+          nlohmann::json::array({"Spooler", "sshd"}));
+}
+
 TEST_CASE("MCP set_software_collection_settings: the requested row precedes the store call and a "
           "lost row refuses the write",
           "[mcp][pg][inventory][software][audit]") {
