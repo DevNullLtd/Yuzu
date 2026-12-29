@@ -320,6 +320,7 @@ TEST_CASE("linux products: a running daemon is active, an install path alone is 
           "[antivirus][legs]") {
     Rig rig;
     rig.running("-x clamd");
+    rig.present.insert("/usr/sbin/clamd");
     rig.present.insert("/opt/CrowdStrike");
     const auto a = linux_products(rig.host());
     CHECK(a.level == StatusLevel::supported);
@@ -330,6 +331,20 @@ TEST_CASE("linux products: a running daemon is active, an install path alone is 
     const auto section = read_back(a, "av_product", "products");
     CHECK(section.level == "ok");
     CHECK(section.rows.size() == 2);
+}
+
+TEST_CASE("a process name with no vendor install is unknown, never active", "[antivirus][legs]") {
+    Rig linux_rig;
+    linux_rig.running("-x falcon-sensor");
+    const auto a = linux_products(linux_rig.host());
+    CHECK(a.level == StatusLevel::supported);
+    CHECK(a.rows == std::vector<std::string>{"av_product|CrowdStrike Falcon|unknown"});
+
+    Rig mac_rig;
+    mac_rig.runs(kPlistBuddy + kXProtectPlist, Rig::exited("5351\n"));
+    mac_rig.running("-x falcond");
+    const auto b = macos_products(mac_rig.host());
+    CHECK(std::count(b.rows.begin(), b.rows.end(), "av_product|CrowdStrike Falcon|unknown") == 1);
 }
 
 TEST_CASE("linux products: nothing found is supported with zero rows", "[antivirus][legs]") {
@@ -539,6 +554,7 @@ TEST_CASE("macos products: a vendor the registry does not name is probed by proc
           "[antivirus][legs]") {
     Rig rig;
     rig.running("-x falcond");
+    rig.present.insert("/Applications/Falcon.app");
     rig.present.insert("/Library/Sophos Anti-Virus");
     const auto a = macos_products(rig.host());
     CHECK(std::count(a.rows.begin(), a.rows.end(), "av_product|CrowdStrike Falcon|active") == 1);

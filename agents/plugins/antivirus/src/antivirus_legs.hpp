@@ -9,7 +9,9 @@
  * bounded runner and agent-core's bounded stat) and writes the Answer; this header owns what they
  * mean, so the POSIX legs run in the unit suites over fixture runners and file times (RunFn, the
  * remote_access_audit_legs.hpp precedent). A leg never runs a vendor binary: a product is
- * `active` when its process runs, `installed` when only its files exist.
+ * `active` when its process runs and one of its install paths exists, `installed` when only the
+ * files exist, and `unknown` when a process of that name runs with no install path there. The
+ * process is not tied to the file: the name and the install are checked separately.
  *
  * A runner that did not finish (deadline, cancelled, signaled, spawn_error, line_limit) makes the
  * answer `constrained`; the worst one is forwarded, once, whatever order the tools failed in. So
@@ -18,7 +20,7 @@
  * and `systemextensionsctl list` exiting non-zero or with its output capped (the output is then not
  * parsed), or listing other than as many rows as its `N extension(s)` line announces. Such a read
  * is never "nothing installed", because an `ok` answer with fewer rows clears the stored rows, and
- * a product is `active` only when pgrep exited 0. A stat that did not answer inside its deadline is
+ * a product is `active` only when pgrep exited 0 and an install path was found. A stat that did not answer inside its deadline is
  * forwarded ahead of all of them, as `antivirus:<cause>`. A PlistBuddy run that did not exit 0, was
  * capped or printed no version leaves the version off; for the XProtect bundle in `products` it
  * also makes the answer `constrained`, `xprotect:bundle_unreadable`, so `XProtect unknown` is never
@@ -308,15 +310,14 @@ inline void probe_vendors(Tools& tools, std::span<const Probe> table,
                 return id.starts_with(p.bundle_prefix);
             }))
             continue;
-        if (!p.process.empty() && tools.running(p.process)) {
-            found.push_back({std::string(p.name), "active"});
-            continue;
-        }
-        for (const auto path : p.paths)
-            if (!path.empty() && tools.file(std::string(path)).presence == Presence::present) {
-                found.push_back({std::string(p.name), "installed"});
-                break;
-            }
+        const bool installed = std::ranges::any_of(p.paths, [&](std::string_view path) {
+            return !path.empty() && tools.file(std::string(path)).presence == Presence::present;
+        });
+        // Any process can take a vendor's process name, so a name with no install is not `active`.
+        const bool running = !p.process.empty() && tools.running(p.process);
+        if (running || installed)
+            found.push_back({std::string(p.name),
+                             !installed ? "unknown" : running ? "active" : "installed"});
     }
 }
 
