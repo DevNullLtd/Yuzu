@@ -692,6 +692,8 @@ TEST_CASE("every refusal of the service has its fixed status, reason, text and h
         {ResolutionError::EffectUnknown, 409, "effect_unknown", 0},
         {ResolutionError::Unavailable, 503, "unavailable", 5},
         {ResolutionError::OutcomeUnknown, 503, "outcome_unknown", 0},
+        {ResolutionError::CheckOpen, 409, "check_open", 0},
+        {ResolutionError::DuplicateFound, 409, "duplicate_found", 0},
     };
     // The table covers every code of the enum.
     CHECK(std::size(rows) == static_cast<std::size_t>(ResolutionError::kCount));
@@ -730,8 +732,9 @@ TEST_CASE("every refusal of the service has its fixed status, reason, text and h
 
 TEST_CASE("a refusal that found the request in a state names that state in the remediation",
           "[outbound_resolution_routes][errors]") {
-    for (const auto error : {ResolutionError::WrongState, ResolutionError::AttemptMismatch,
-                             ResolutionError::InFlight}) {
+    for (const auto error :
+         {ResolutionError::WrongState, ResolutionError::AttemptMismatch, ResolutionError::InFlight,
+          ResolutionError::CheckOpen, ResolutionError::DuplicateFound}) {
         Harness h;
         h.resolve_answer = std::unexpected(ResolutionFailure{error, RequestState::Delivered});
         h.start();
@@ -1245,6 +1248,9 @@ TEST_CASE("replay and preview: every refusal of the service has the status of th
         {ResolutionError::QueueFull, 429, "queue_full", 30},
         {ResolutionError::Unavailable, 503, "unavailable", 5},
         {ResolutionError::OutcomeUnknown, 503, "outcome_unknown", 0},
+        // The preview of a request whose check is open, or found more than one row.
+        {ResolutionError::CheckOpen, 409, "check_open", 0},
+        {ResolutionError::DuplicateFound, 409, "duplicate_found", 0},
     };
     for (const auto& row : rows) {
         INFO(row.reason);

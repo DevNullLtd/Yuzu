@@ -319,14 +319,57 @@ inline constexpr std::array<std::string_view, 3> kApprovalExemptTools = {
     return false;
 }
 
-/// `requires_approval()` for a named tool: false for the tools on `kApprovalExemptTools`.
+/// MCP tools that need an approval ticket whatever `requires_approval()` says about their
+/// (securable, operation) pair: the supervised rule tickets every non-Read pair today, and an entry
+/// here keeps the tool's ticket independent of it (a later pair exemption cannot unticket the
+/// tool). CLOSED LIST, name-keyed for the reason `kApprovalExemptTools` is:
+/// `AuthRoutes::require_permission` mirrors the pair-keyed rule on every non-MCP transport, so a
+/// pair-level entry would also gate every REST route that shares the pair. The entry is read ONLY
+/// through `requires_approval_for_tool()`, so the REST mirror is untouched.
+///
+///   deploy_guardian_baseline (GuaranteedState:Push): a deploy replaces what every agent enforces,
+///     so the MCP tool needs a ticket bound to the exact member set, each member's enforcement
+///     mode and definition, and for a redeploy the dropped previous members. The tool's own gate
+///     waives the ticket for ONE call when every member Guard (enabled or not) and every dropped
+///     previous member is in audit (observe-only) mode, decided per call from a fresh read and
+///     re-checked inside the deploy at snapshot time (mcp_baseline_lifecycle_gate.hpp). The REST
+///     twin has no ticket; it refuses an MCP-tier credential instead.
+inline constexpr std::array<std::string_view, 1> kApprovalForcedTools = {"deploy_guardian_baseline"};
+
+/// A tool is exempt or forced, never both: `requires_approval_for_tool` reads the exempt list first,
+/// so a name on both would be silently exempt.
+[[nodiscard]] constexpr bool approval_lists_are_disjoint() {
+    for (const auto e : kApprovalExemptTools) {
+        for (const auto f : kApprovalForcedTools) {
+            if (e == f)
+                return false;
+        }
+    }
+    return true;
+}
+static_assert(approval_lists_are_disjoint(),
+              "kApprovalExemptTools and kApprovalForcedTools must share no tool name");
+
+[[nodiscard]] constexpr bool tool_forced_approval(std::string_view tool) {
+    for (const auto t : kApprovalForcedTools) {
+        if (t == tool)
+            return true;
+    }
+    return false;
+}
+
+/// `requires_approval()` for a named tool: false for the tools on `kApprovalExemptTools`, true for
+/// the tools on `kApprovalForcedTools` at every tier that reaches the gate.
 /// Every MCP-side consumer of the approval rule (the C8 gate, the boot validator, the metric
-/// pre-seeding list) goes through this one function so they cannot disagree about an exempt tool.
+/// pre-seeding list) goes through this one function so they cannot disagree about an exempt or a
+/// forced tool.
 [[nodiscard]] inline bool requires_approval_for_tool(std::string_view mcp_tier,
                                                      std::string_view tool,
                                                      std::string_view securable_type,
                                                      std::string_view operation) {
-    return !tool_exempt_from_approval(tool) && requires_approval(mcp_tier, securable_type, operation);
+    if (tool_exempt_from_approval(tool))
+        return false;
+    return tool_forced_approval(tool) || requires_approval(mcp_tier, securable_type, operation);
 }
 
 } // namespace yuzu::server::mcp

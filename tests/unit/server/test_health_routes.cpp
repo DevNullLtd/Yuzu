@@ -2215,12 +2215,38 @@ TEST_CASE("health_routes: resolve_session and request_carries_credential read th
     CHECK(resolve_reads == expected);
 
     // A helper that takes the request could read a header this pin cannot see. The only
-    // functions resolve_session may hand `req` to: extract_session_cookie (checked above) and
+    // functions resolve_session may hand `req` to: extract_session_cookie (checked above),
     // audit_log_for_principal (builds an audit row; reads User-Agent and, through
-    // extract_session_cookie, the session cookie, and no other credential header).
-    const std::set<std::string> req_callees_allowed{"extract_session_cookie",
-                                                    "audit_log_for_principal"};
-    const auto req_callees = req_argument_callees(*resolve);
+    // extract_session_cookie, the session cookie, and no other credential header),
+    // is_sign_out_request and session_touch_for_request (both checked below).
+    const std::set<std::string> req_callees_allowed{
+        "extract_session_cookie", "audit_log_for_principal", "is_sign_out_request",
+        "session_touch_for_request"};
+    const auto sign_out_fn =
+        function_body(auth_code, "is_sign_out_request(const httplib::Request& req)");
+    REQUIRE(sign_out_fn.has_value());
+    CHECK(header_names_read(*sign_out_fn).empty()); // method and path only
+    CHECK(req_argument_callees(*sign_out_fn).empty());
+    const auto activity_code = strip_comments(read_server_src("request_activity.hpp"));
+    const auto activity_fn =
+        function_body(activity_code, "session_touch_for_request(const httplib::Request& req)");
+    REQUIRE(activity_fn.has_value());
+    // Its one header read is the activity marker, which carries no credential.
+    CHECK(activity_fn->find("has_header(kAutomaticRequestHeader)") != std::string::npos);
+    CHECK(header_names_read(*activity_fn) ==
+          std::set<std::string>{"<non-literal argument to has_header>"});
+    // The set above collapses repeats: exactly one has_header call, and `req` goes no further.
+    CHECK(activity_fn->find("has_header") == activity_fn->rfind("has_header"));
+    CHECK(req_argument_callees(*activity_fn).empty());
+
+    // The one use of `req` that is not a call argument: remembering the request's address for
+    // `session_unreadable`. Remove exactly that statement, so any other such use still fails.
+    auto resolve_calls = *resolve;
+    const std::string_view remember = "g_unreadable_session_request = &req;";
+    const auto remembered = resolve_calls.find(remember);
+    REQUIRE(remembered != std::string::npos);
+    resolve_calls.erase(remembered, remember.size());
+    const auto req_callees = req_argument_callees(resolve_calls);
     INFO("resolve_session passes req to: " << join_names(req_callees) << ". " << how_to_fix);
     for (const auto& callee : req_callees)
         CHECK(req_callees_allowed.count(callee) == 1);

@@ -59,6 +59,8 @@ struct FakeBackend final : ResolutionBackend {
     std::chrono::seconds last_ttl{0};
     std::optional<RequestError> mark_error;
     std::vector<std::pair<std::string, std::int32_t>> marked;
+    std::vector<std::string> marked_reasons; ///< the reason each mark named
+    bool mark_keeps_flag = false;            ///< the mark answers false and leaves the flag set
     /// The state and attempt every cancel was made from, in order.
     std::vector<std::pair<S, std::int32_t>> cancels;
     /// Called at the start of every cancel with its number (1 for the first): lets a test move the
@@ -119,6 +121,9 @@ struct FakeBackend final : ResolutionBackend {
         r.generation = head.generation;
         r.outcome_reason = head.outcome_reason;
         r.audit_owed = head.audit_owed;
+        if (head.check_open)
+            r.probe_deadline_ms = 4'102'444'800'000;
+        r.duplicate_found = head.duplicate_found;
         return r;
     }
     Result<RequestRecord> record_of(std::string_view id) const override {
@@ -183,18 +188,22 @@ struct FakeBackend final : ResolutionBackend {
             log("change:replay");
             return std::unexpected(RequestError::QueueFull);
         }
-        // As the store's guarded change: a `dead` request at the attempt, whose payload is held
-        // and that does not owe the sender's row.
+        // As the store's guarded change: a `dead` request at the attempt, whose payload is held,
+        // that does not owe the sender's row and on which no check found more than one row.
         return finish("replay",
                       !head.audit_owed && head.state == S::Dead && head.attempt_no == attempt &&
-                          !dropped,
+                          !dropped && !head.duplicate_found,
                       S::Pending, reason::kOperatorReplayed, true);
     }
-    Result<bool> mark_audit_written(std::string_view id, std::int32_t attempt) override {
+    Result<bool> mark_audit_written(std::string_view id, std::int32_t attempt,
+                                    std::string_view outcome_reason) override {
         log("mark");
         if (mark_error)
             return std::unexpected(*mark_error);
         marked.emplace_back(std::string{id}, attempt);
+        marked_reasons.emplace_back(outcome_reason);
+        if (mark_keeps_flag)
+            return false;
         head.audit_owed = false;
         if (after_mark)
             after_mark(*this);
@@ -246,7 +255,11 @@ struct FakeBackend final : ResolutionBackend {
                                                  std::chrono::seconds ttl) override {
         last_attempt = attempt;
         last_ttl = ttl;
-        return finish("send_again", resolvable(attempt), S::Pending, reason::kOperatorResend, true);
+        // As the store's guard: a request whose check is open, or found more than one row, is not
+        // sent again.
+        return finish("send_again",
+                      resolvable(attempt) && !head.check_open && !head.duplicate_found, S::Pending,
+                      reason::kOperatorResend, true);
     }
     Result<TransitionOutcome> resolve_abandon(std::string_view, std::int32_t attempt) override {
         last_attempt = attempt;
@@ -889,7 +902,33 @@ TEST_CASE("resolution service: an owed sender row is written, and its flag clear
         CHECK(h.rows[1].detail.find("attempt=2") != std::string::npos);
         REQUIRE(h.backend.marked.size() == 1);
         CHECK(h.backend.marked[0].second == 2);
+        // The flag is cleared for the reason the row was built from.
+        REQUIRE(h.backend.marked_reasons.size() == 1);
+        CHECK(h.backend.marked_reasons[0] == "claim_lost_after_intent");
         CHECK_FALSE(h.backend.head.audit_owed);
+    }
+}
+
+TEST_CASE("resolution service: a flag the clear leaves set is never resolved over",
+          "[outbound_resolution][outbound_probe]") {
+    // The request holds another reason than the one the owed row was built from (the sweep of an
+    // overdue check changed it): the clear answers false and the flag stays. The change then
+    // matches nothing, the row is written once more for the reason now held, and a request that
+    // still owes is refused, never resolved.
+    for (const auto action :
+         {ResolveAction::Delivered, ResolveAction::SendAgain, ResolveAction::Abandon}) {
+        Harness h;
+        h.backend.head.audit_owed = true;
+        h.backend.mark_keeps_flag = true;
+        const auto r = h.service.resolve(h.actor, h.command(action));
+        REQUIRE_FALSE(r.has_value());
+        CHECK(r.error().error == Err::WrongState);
+        CHECK(h.backend.changes == 2);
+        CHECK(h.backend.marked_reasons.size() == 2);
+        CHECK(h.backend.head.state == S::NeedsResolution);
+        CHECK(h.backend.head.generation == 1);
+        CHECK(h.backend.head.audit_owed);
+        CHECK(h.rows.size() == 4); // attempted, the owed row twice, the refusal
     }
 }
 
@@ -2269,4 +2308,256 @@ TEST_CASE("resolution service: a request that is being sent is in_flight for a c
         CHECK(h.events ==
               std::vector<std::string>{"audit:attempted", "change:abandon", "audit:denied"});
     }
+}
+
+// --- the open check -----------------------------------------------------------------------------
+
+TEST_CASE("resolution service: send_again of a request whose check is open is check_open, before "
+          "anything is written",
+          "[outbound_resolution][outbound_probe]") {
+    Harness h;
+    h.backend.head.check_open = true;
+    const auto r = h.service.resolve(h.actor, h.command(ResolveAction::SendAgain));
+    REQUIRE_FALSE(r.has_value());
+    CHECK(r.error().error == Err::CheckOpen);
+    REQUIRE(r.error().current_state.has_value());
+    CHECK(*r.error().current_state == S::NeedsResolution);
+    CHECK(h.events.empty());
+    CHECK(h.rows.empty());
+    CHECK(h.backend.changes == 0);
+    CHECK(h.counter("send_again", "refused") == "1");
+    CHECK(h.counter("send_again", "failed") == "0");
+}
+
+TEST_CASE("resolution service: send_again of a request whose check found more than one row is "
+          "duplicate_found, for good",
+          "[outbound_resolution][outbound_probe]") {
+    Harness h;
+    h.backend.head.duplicate_found = true; // the check ended: check_open is false
+    h.backend.head.outcome_reason = std::string{reason::kProbeFoundMany};
+    const auto r = h.service.resolve(h.actor, h.command(ResolveAction::SendAgain));
+    REQUIRE_FALSE(r.has_value());
+    CHECK(r.error().error == Err::DuplicateFound);
+    CHECK(h.events.empty());
+    CHECK(h.backend.changes == 0);
+
+    // With a token too, and with the duplicate risk confirmed: still refused before any row.
+    auto command = h.command(ResolveAction::SendAgain);
+    command.preview_token = h.token();
+    CHECK(error_of(h.service.resolve(h.actor, command)) == Err::DuplicateFound);
+    CHECK(h.events.empty());
+
+    // Both set (a record that was read between two statements): the end of the check wins.
+    h.backend.head.check_open = true;
+    CHECK(error_of(h.service.resolve(h.actor, h.command(ResolveAction::SendAgain))) ==
+          Err::DuplicateFound);
+    CHECK(h.counter("send_again", "refused") == "3");
+}
+
+TEST_CASE("resolution service: an open check is refused whatever attempt number the caller saw",
+          "[outbound_resolution][outbound_probe]") {
+    Harness h;
+    h.backend.head.check_open = true;
+    auto command = h.command(ResolveAction::SendAgain);
+    command.expected_attempt_no = 1; // the request is at attempt 2
+    CHECK(error_of(h.service.resolve(h.actor, command)) == Err::CheckOpen);
+    CHECK(h.events.empty());
+}
+
+TEST_CASE("resolution service: delivered and abandon are allowed while a check is open and after "
+          "it found more than one row",
+          "[outbound_resolution][outbound_probe]") {
+    for (const auto action : {ResolveAction::Delivered, ResolveAction::Abandon}) {
+        for (const bool duplicate : {false, true}) {
+            Harness h;
+            h.backend.head.check_open = !duplicate;
+            h.backend.head.duplicate_found = duplicate;
+            const auto r = h.service.resolve(h.actor, h.command(action));
+            REQUIRE(r.has_value());
+            CHECK(r->state == (action == ResolveAction::Delivered ? S::Delivered : S::Abandoned));
+            CHECK(h.backend.changes == 1);
+        }
+    }
+}
+
+TEST_CASE("resolution service: send_again is allowed once the check ended with no row and "
+          "nothing was found twice",
+          "[outbound_resolution][outbound_probe]") {
+    Harness h;
+    h.backend.head.outcome_reason = std::string{reason::kProbeFoundNone};
+    const auto r = h.service.resolve(h.actor, h.command(ResolveAction::SendAgain));
+    REQUIRE(r.has_value());
+    CHECK(r->state == S::Pending);
+    CHECK(r->generation == 2);
+}
+
+TEST_CASE("resolution service: a request in another state is refused as wrong_state, check flags "
+          "or not",
+          "[outbound_resolution][outbound_probe]") {
+    // A check in progress is `sending`: the open-check refusal is for needs_resolution only, so an
+    // operator is told the request is being sent, as for any other attempt in flight.
+    Harness h;
+    h.backend.head.state = S::Sending;
+    h.backend.head.check_open = true;
+    CHECK(error_of(h.service.resolve(h.actor, h.command(ResolveAction::SendAgain))) ==
+          Err::WrongState);
+}
+
+TEST_CASE("resolution service: a check that opened after the first read is refused from the fresh "
+          "read, with the same answer",
+          "[outbound_resolution][outbound_probe]") {
+    Harness h;
+    h.backend.after_first_read = [](FakeBackend& b) {
+        b.head.check_open = true;
+    };
+    const auto r = h.service.resolve(h.actor, h.command(ResolveAction::SendAgain));
+    REQUIRE_FALSE(r.has_value());
+    CHECK(r.error().error == Err::CheckOpen);
+    // The store's guard was asked once (and did not match); the service did not try again.
+    CHECK(h.events ==
+          std::vector<std::string>{"audit:attempted", "change:send_again", "audit:denied"});
+    CHECK(h.backend.changes == 1);
+    CHECK(h.backend.head.state == S::NeedsResolution);
+    CHECK(h.counter("send_again", "refused") == "1");
+
+    // The same for a duplicate found since the first read.
+    Harness d;
+    d.backend.after_first_read = [](FakeBackend& b) {
+        b.head.duplicate_found = true;
+    };
+    CHECK(error_of(d.service.resolve(d.actor, d.command(ResolveAction::SendAgain))) ==
+          Err::DuplicateFound);
+    CHECK(d.backend.changes == 1);
+}
+
+TEST_CASE("resolution service: a preview of a request whose check is open or found more than one "
+          "row is refused",
+          "[outbound_resolution][outbound_probe]") {
+    {
+        Harness h;
+        h.backend.head.check_open = true;
+        const auto p = h.service.preview(h.actor, kId);
+        REQUIRE_FALSE(p.has_value());
+        CHECK(error_of_preview(p) == Err::CheckOpen);
+        REQUIRE(p.error().current_state.has_value());
+        CHECK(*p.error().current_state == S::NeedsResolution);
+        // No payload, variable or connection was read for it, and no row was written.
+        CHECK(h.events.empty());
+        CHECK(h.rows.empty());
+        CHECK(h.counter("preview", "refused") == "1");
+    }
+    {
+        Harness h;
+        h.backend.head.duplicate_found = true;
+        CHECK(error_of_preview(h.service.preview(h.actor, kId)) == Err::DuplicateFound);
+        CHECK(h.events.empty());
+    }
+    {
+        // After a check that found nothing the preview works.
+        Harness h;
+        h.backend.head.outcome_reason = std::string{reason::kProbeFoundNone};
+        CHECK(h.service.preview(h.actor, kId).has_value());
+    }
+    {
+        // A `dead` request carries no such refusal.
+        Harness h;
+        h.make_dead();
+        h.backend.head.check_open = true;
+        CHECK(h.service.preview(h.actor, kId).has_value());
+    }
+    {
+        // A request that cannot be read is not_found or unavailable.
+        Harness h;
+        h.backend.head_error = RequestError::NotFound;
+        CHECK(error_of_preview(h.service.preview(h.actor, kId)) == Err::NotFound);
+        h.backend.head_error = RequestError::Unavailable;
+        CHECK(error_of_preview(h.service.preview(h.actor, kId)) == Err::Unavailable);
+    }
+}
+
+TEST_CASE("resolution service: replay and preview of a dead request whose check found more than "
+          "one row are duplicate_found, before anything is written",
+          "[outbound_resolution][outbound_replay][outbound_probe]") {
+    // Control: the same dead request without the finding is previewed and replayed.
+    {
+        Harness h;
+        h.make_dead();
+        CHECK(h.service.preview(h.actor, kId).has_value());
+        CHECK(h.service.replay(h.actor, h.replay_command()).has_value());
+    }
+    Harness h;
+    h.make_dead();
+    h.backend.head.duplicate_found = true;
+    const auto command = h.replay_command();
+    h.events.clear();
+    const auto r = h.service.replay(h.actor, command);
+    REQUIRE_FALSE(r.has_value());
+    CHECK(r.error().error == Err::DuplicateFound);
+    REQUIRE(r.error().current_state.has_value());
+    CHECK(*r.error().current_state == S::Dead);
+    CHECK(h.events.empty());
+    CHECK(h.rows.empty());
+    CHECK(h.backend.changes == 0);
+    CHECK(h.counter("replay", "refused") == "1");
+    CHECK(h.counter("replay", "failed") == "0");
+
+    const auto p = h.service.preview(h.actor, kId);
+    REQUIRE_FALSE(p.has_value());
+    CHECK(error_of_preview(p) == Err::DuplicateFound);
+    CHECK(h.events.empty());
+    CHECK(h.rows.empty());
+    CHECK(h.counter("preview", "refused") == "1");
+    // The request stays as it was.
+    CHECK(h.backend.head.state == S::Dead);
+    CHECK(h.backend.head.generation == 1);
+}
+
+TEST_CASE("resolution service: a finding of more than one row that arrives between the first and "
+          "the second read refuses the replay from the fresh read",
+          "[outbound_resolution][outbound_replay][outbound_probe]") {
+    Harness h;
+    h.make_dead();
+    h.backend.after_first_read = [](FakeBackend& b) {
+        b.head.duplicate_found = true;
+    };
+    const auto r = h.service.replay(h.actor, h.replay_command());
+    REQUIRE_FALSE(r.has_value());
+    CHECK(r.error().error == Err::DuplicateFound);
+    REQUIRE(r.error().current_state.has_value());
+    CHECK(*r.error().current_state == S::Dead);
+    // The store's guard was asked once and matched nothing; the service did not try again.
+    CHECK(h.backend.changes == 1);
+    REQUIRE_FALSE(h.events.empty());
+    CHECK(h.events.back() == "audit:denied");
+    REQUIRE_FALSE(h.rows.empty());
+    CHECK(h.rows.back().result == "denied");
+    CHECK(h.rows.back().detail.find("reason=duplicate_found") != std::string::npos);
+    CHECK(h.backend.head.state == S::Dead);
+    CHECK(h.counter("replay", "refused") == "1");
+}
+
+TEST_CASE("resolution service: a replay already applied answers as a repeat even when a check "
+          "found more than one row since",
+          "[outbound_resolution][outbound_replay][outbound_probe]") {
+    Harness h;
+    h.make_dead();
+    const auto command = h.replay_command();
+    REQUIRE(h.service.replay(h.actor, command).has_value());
+    h.backend.head.duplicate_found = true; // the late finding arrives after the replay
+    const auto again = h.service.replay(h.actor, command);
+    REQUIRE(again.has_value());
+    CHECK(again->repeat);
+    CHECK(again->state == S::Pending);
+}
+
+TEST_CASE("resolution service: the two check refusals have fixed names, messages and no retry "
+          "hint",
+          "[outbound_resolution][outbound_probe]") {
+    CHECK(resolution_error_name(Err::CheckOpen) == "check_open");
+    CHECK(resolution_error_name(Err::DuplicateFound) == "duplicate_found");
+    CHECK(retry_after_seconds(Err::CheckOpen) == 0);
+    CHECK(retry_after_seconds(Err::DuplicateFound) == 0);
+    CHECK(resolution_error_message(Err::DuplicateFound) ==
+          "the check found more than one row, so the request cannot be sent again");
+    CHECK_FALSE(resolution_error_message(Err::CheckOpen).empty());
 }

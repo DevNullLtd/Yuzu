@@ -2427,8 +2427,8 @@ std::size_t BaselineStore::drop_stray_members() {
 }
 """),
     ("the delete statement is reflowed over two literals",
-     _sub('lease.get(), "DELETE FROM baseline_store.baselines WHERE baseline_id = $1 RETURNING baseline_id",',
-          'lease.get(), "DELETE FROM baseline_store.baselines "\n "WHERE baseline_id = $1 RETURNING baseline_id",')),
+     _sub('std::string sql = "DELETE FROM baseline_store.baselines WHERE baseline_id = $1";',
+          'std::string sql = "DELETE FROM baseline_store.baselines "\n "WHERE baseline_id = $1";')),
 ]
 
 

@@ -21,8 +21,8 @@
 /// `resolve_group_preview_filters` exists so the NEW REST/MCP surfaces share
 /// ONE column-name -> FacetFilter{col_idx,value} resolver with each other,
 /// using the SAME mangled-key convention (`mangle_column_key`) the fragment's
-/// `f_<column>` params already use, so a caller who has seen the dashboard's
-/// URLs recognises the REST/MCP filter keys immediately.
+/// `f_<column>` params use. These keys name the plugin's columns; the fragment
+/// names a row-discriminator definition's declared columns instead.
 
 #include "response_store.hpp" // FacetFilter
 

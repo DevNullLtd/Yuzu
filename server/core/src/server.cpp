@@ -177,6 +177,7 @@
 #include "guardian_rule_scope_preflight.hpp"
 #include "guardian_directory_route.hpp" // HA WS-5 (#5685) the route-directory decision for the reconcile send
 #include "guardian_reconcile_flow.hpp" // #5513 the heartbeat reconcile control flow (unit tested)
+#include "guardian_baseline_lifecycle_metric.hpp" // yuzu_server_guardian_baseline_lifecycle_total
 #include "guardian_generation_cache.hpp" // #5513 short-TTL generation read
 #include "guardian_reconcile_gate.hpp" // #5513 claim map + admission budget
 #include "guardian_rule_bundle.hpp" // #5513 per-generation rule bundle
@@ -2765,6 +2766,9 @@ public:
             for (const auto result : {"applied", "unchanged", "refused", "failed"})
                 metrics_.counter("yuzu_server_guardian_policy_generation_raise_total",
                                  {{"transport", transport}, {"result", result}});
+        // Guardian Baseline deploy and delete attempts (REST, MCP and dashboard): described and all
+        // 30 series zero-seeded by the one registration function the unit test also runs.
+        guardian::register_baseline_lifecycle_metric(metrics_);
         metrics_.describe("yuzu_inventory_read_degrade_total",
                           "Authoritative inventory reads that returned a degrade (no data) rather "
                           "than a result, by reason "
@@ -19161,14 +19165,17 @@ private:
                 // Everyone else falls through to the normal auth check below
             }
 
-            auto session = auth_routes_->resolve_session(req);
+            // `POST /logout` with an admitted cookie that cannot be resolved passes with a
+            // placeholder session (see the declaration), still through the same-site gate below.
+            auto session = auth_routes_->resolve_session_or_sign_out(req);
 
             if (!session) {
                 // The answer is decided by web_utils.hpp `unauthenticated_answer` (one copy,
                 // which names the machine paths): they get 401 JSON, an htmx panel gets
                 // 401 + HX-Redirect, pages get the sign-in redirect.
                 const auto answer =
-                    unauthenticated_answer(req.path, !req.get_header_value("HX-Request").empty());
+                    unauthenticated_answer(req.path, !req.get_header_value("HX-Request").empty(),
+                                           AuthRoutes::session_unreadable(req));
                 // unauthenticated_response.hpp renders it: an exhaustive switch, no default.
                 respond_unauthenticated(answer, req, res);
                 return httplib::Server::HandlerResponse::Handled;
@@ -28109,6 +28116,47 @@ private:
                     ops.guards = guaranteed_state_store_.get();
                     return guardian::read_baseline_view(ops, baseline_id);
                 };
+                // deploy_guardian_baseline / delete_guardian_baseline: the same operations the REST
+                // twins and the dashboard buttons run. The push is the REST route's own: the plain
+                // literal `false` for emit_verdicts (#5718), so a deploy or delete cannot ask an agent
+                // for verdicts. guardian_push_fn_ is read when called, never at registration.
+                const auto lifecycle_deps = [this]() {
+                    guardian::BaselineOpsDeps ops;
+                    ops.baselines = baseline_store_.get();
+                    ops.guards = guaranteed_state_store_.get();
+                    ops.lifecycle_result_fn = guardian::baseline_lifecycle_counter_hook(
+                        &metrics_, guardian::BaselineOpSurface::Mcp);
+                    ops.push_fn = [this](const std::string& push_scope, bool push_full_sync) -> int {
+                        return guardian_push_fn_ ? guardian_push_fn_(push_scope, push_full_sync, false, {})
+                                                 : -1;
+                    };
+                    return ops;
+                };
+                tool_deps.guardian_baseline_lifecycle_fn =
+                    [lifecycle_deps](guardian::BaselineLifecycleAction action,
+                                     const std::string& baseline_id,
+                                     const guardian::BaselineLifecycleInput& input,
+                                     const std::string& actor, std::function<bool()> attempt) {
+                        if (!attempt) {
+                            guardian::BaselineOpResult refused;
+                            refused.status = guardian::BaselineOpStatus::AuditRefused;
+                            refused.error = "attempt audit row not recorded";
+                            return refused;
+                        }
+                        auto ops = lifecycle_deps();
+                        ops.actor_fn = [&actor]() -> std::optional<std::string> { return actor; };
+                        ops.attempt_fn = std::move(attempt);
+                        return action == guardian::BaselineLifecycleAction::Deploy
+                                   ? guardian::deploy_baseline(ops, baseline_id, input)
+                                   : guardian::delete_baseline(ops, baseline_id, input);
+                    };
+                tool_deps.guardian_baseline_precheck_fn =
+                    [lifecycle_deps](guardian::BaselineLifecycleAction action,
+                                     const std::string& baseline_id,
+                                     const guardian::BaselineLifecycleInput& input) {
+                        return guardian::precheck_baseline_lifecycle(lifecycle_deps(), action,
+                                                                     baseline_id, input);
+                    };
             }
             // The registry path carries no session, and the two dashboard-layout tools key the
             // caller's OWN layout on the session username: re-resolve it from the request, the
