@@ -204,7 +204,8 @@ tool for them and never handles a credential.
   staged earlier does when the current one is missing or does not open, because it overwrites it. A binding
   mismatch is reported as for a send ([Credentials](#credentials)), a failure to decrypt writes the codec's
   own `secret.decrypt_failure` row, and the unavailable counter
-  `yuzu_server_outbound_credential_unavailable_total` counts sends only, so a stage does not move it. A stage
+  `yuzu_server_outbound_credential_unavailable_total` counts sends and the automatic check of an
+  unclear send only, so a stage does not move it. A stage
   on a server that has not seen a KEK rotation made through another can be refused the same way (see Key
   rotation below).
 - **Promote.** It reads the connection, opens the staged credential, checks that it is still sealed

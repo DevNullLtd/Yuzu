@@ -232,7 +232,7 @@ minutes; the promote does not release the hold. Keep sends off the vendor for th
 3. Make the change at the vendor.
 4. Optionally test the staged credential (OAuth only). It works on the paused connection: it asks the token
    endpoint for a token and sends no request.
-5. Check that the value you staged is the new secret (step 4 above says how), promote, then resume. Resume only
+5. Check that the value you staged is the new secret (step 4 of the rotation above says how), promote, then resume. Resume only
    after the promote: a resume without a promote still meets the `401`
    while the sender holds the old token.
 
@@ -284,8 +284,8 @@ What an operator should know:
   committed. A promote that was applied and is sent again answers `409` `changed`. A test changes nothing and
   moves no number, so reading the connection does not show it: if its reply was lost, look for its
   `outbound.connection.credential.test` rows in the audit log, by the time and the `next_revision` you sent in the
-  `attempted` row. The outcome row after it holds the answer in `test_result`. No such `attempted` row means that
-  no call was made.
+  `attempted` row. The outcome row with the same `cid` holds the answer in `test_result`. With auditing on, no
+  such `attempted` row means that no call was made.
 - **Linking a promote to its stage.** The success row of a stage carries `new_next_revision`; a promote that
   acts on that staged credential states the same number as `next_revision`.
 - **A wrong promote.** The vendor's `401` holds the connection for 15 minutes at a time, and requests
@@ -576,9 +576,10 @@ with `reason=next_unusable` and uses up no part of the minute. The rows name the
 endpoint. To find the endpoint that was asked, read the `success` row of the last `create` or `update`
 with the same `target_id` that was written before the test's `attempted` row (by audit id): it holds the scheme
 and host of the token endpoint and a fingerprint of its full URL. The row
-stays after a delete, until the audit retention removes it. If an `update` between that row and the test has an
-`attempted` row but no `success` or `denied` row, or a `failure` row with `reason=db_error`, that change may have been
-applied: the test then asked either endpoint, and that `attempted` row names the other one.
+stays after a delete, until the audit retention removes it. If a later `update` before the test has an `attempted` row
+but no `success` or `denied` row, or a `failure` row with `reason=db_error`, that change may have been applied, and
+its `attempted` row names the endpoint the test then asked. The `attempted` row of a `create` has the `target_id`
+`new` and holds the slug; use it when the `success` row of the `create` was not stored.
 
 If the outcome row is lost the reply keeps its `200`, with `Sec-Audit-Failed: true` and `audit_persisted: false`;
 for a refusal after the `attempted` row only the header shows the loss. An `attempted` row with no outcome row
