@@ -4388,6 +4388,28 @@ std::string counted(Rig& r, std::string_view reason, std::string_view path) {
 
 } // namespace
 
+TEST_CASE("imprint baseline: a directory replaced while a change lists it leaves a gap and no current volume",
+          "[imprint][baseline][notify]") {
+    Rig r;
+    r.listing_ids["/r"] = 77;
+    r.listing_ids["/r/d"] = 5;
+    for (std::uint64_t i = 0; i < kSliceEntries + 50; ++i)
+        r.add_file("/r/d/f" + std::to_string(1000 + i), 100 + i);
+    Journal journal{r};
+    walked_from(r);
+    REQUIRE(r.volume_state(r.unit.volume_key) == "current");
+    journal.queue({{"d", false}}, "p1");
+    const int walked = r.stamp_calls;
+    r.on_stamp = [&] {
+        if (r.stamp_calls == walked + 1)
+            r.listing_ids["/r/d"] = 6; // replaced after the first slice's page was read
+    };
+    (void)r.step();
+    CHECK(position_of(r, r.unit.volume_key) == "p1");
+    CHECK(has(r.coverage_of_volume(), "gap directory_replaced /r"));
+    CHECK(r.volume_state(r.unit.volume_key) != "current");
+}
+
 TEST_CASE("imprint baseline: a move to a directory listed later keeps the file's row and digest",
           "[imprint][baseline][notify]") {
     Rig r;

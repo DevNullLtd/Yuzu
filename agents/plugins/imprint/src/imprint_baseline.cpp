@@ -1366,8 +1366,10 @@ Drained list_pending(const StepCtx& ctx, const SyncedUnit& volume, const Baselin
         note_gap(rows, fsw::walk_detail::join(root, listing.child), listing.child_cause);
     // The names the batch's listings lack go with its last write, so each new path is stored before an old one goes.
     // ponytail: at most kPurgeBatchRows names are held; a listing past that removes its own in its own write.
-    if (rows.walked.restarted)
+    if (rows.walked.restarted) { // as the walk does: what was listed before is another directory's
+        rows.notes.add(unit.mount_path, CoverageKind::gap, std::string{kReasonDirectoryReplaced}, 0);
         state.gone.clear(); // the listing starts again, and a held name may be one of its own
+    }
     const std::vector<AbsentName> own = absent_names(rows);
     const bool last = done && state.pending.size() == 1;
     const bool hold = !last && state.gone.size() + own.size() <= static_cast<std::size_t>(kPurgeBatchRows);
