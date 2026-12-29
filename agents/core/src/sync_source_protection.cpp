@@ -86,6 +86,45 @@ bool is_runner_deadline(std::string_view provenance) {
     return provenance == classify_runner_failure(r)->provenance;
 }
 
+// The section of a call that gave no readable answer (switched off, not loaded, failed or typed as
+// degraded), or nullopt. `truncated_level` is the section's level for a cut capture.
+std::optional<ProtectionSection> unanswered_section(bool loaded, bool enabled,
+                                                    const LocalDispatcher::Result& r,
+                                                    std::string_view truncated_level) {
+    if (!enabled)
+        return status_only("disabled", "switched_off");
+    if (!loaded)
+        return status_only("unavailable", "agent:plugin_not_loaded");
+    if (r.rc != 0)
+        return status_only("unavailable", std::string_view(r.captured).starts_with("unknown action")
+                                              ? "agent:action_absent"
+                                              : "agent:rc=" + std::to_string(r.rc));
+    if (r.truncated)
+        return status_only(truncated_level, "agent:truncated");
+    switch (r.result_status) {
+    case YUZU_RESULT_STATUS_UNAVAILABLE:
+        return status_only("unavailable", r.result_provenance);
+    case YUZU_RESULT_STATUS_PERMISSION_DENIED:
+        return status_only("permission_denied", r.result_provenance);
+    case YUZU_RESULT_STATUS_CONSTRAINED:
+        return status_only("constrained", r.result_provenance);
+    default:
+        break;
+    }
+    if (r.result_completeness == YUZU_RESULT_COMPLETENESS_PARTIAL)
+        return status_only("constrained",
+                           r.result_provenance.empty() ? "agent:partial" : r.result_provenance);
+    return std::nullopt;
+}
+
+#if defined(_WIN32)
+constexpr ServiceListOs kServiceListOs = ServiceListOs::windows;
+#elif defined(__APPLE__)
+constexpr ServiceListOs kServiceListOs = ServiceListOs::launchd;
+#else
+constexpr ServiceListOs kServiceListOs = ServiceListOs::systemd;
+#endif
+
 // The identity of a row inside its section: the product name; the one av_status row shares a key.
 std::string key_of(std::string_view section, const std::vector<std::string>& row) {
     return section == schema::kProtectionAvStatusSection ? std::string{} : row.front();
@@ -237,36 +276,15 @@ ProtectionSection watched_service_rows(ServiceListOs os, std::string_view text,
 ProtectionSection protection_section_of(bool loaded, bool enabled,
                                         const LocalDispatcher::Result& r, std::string_view section,
                                         std::string_view action) {
-    if (!enabled)
-        return status_only("disabled", "switched_off");
-    if (!loaded)
-        return status_only("unavailable", "agent:plugin_not_loaded");
-    if (r.rc != 0)
-        return status_only("unavailable", std::string_view(r.captured).starts_with("unknown action")
-                                              ? "agent:action_absent"
-                                              : "agent:rc=" + std::to_string(r.rc));
-    if (r.truncated)
-        return status_only("unavailable", "agent:truncated");
-    switch (r.result_status) {
-    case YUZU_RESULT_STATUS_UNAVAILABLE:
-        return status_only("unavailable", r.result_provenance);
-    case YUZU_RESULT_STATUS_PERMISSION_DENIED:
-        return status_only("permission_denied", r.result_provenance);
-    case YUZU_RESULT_STATUS_CONSTRAINED:
-        return status_only("constrained", r.result_provenance);
-    default:
-        break;
-    }
-    if (r.result_completeness == YUZU_RESULT_COMPLETENESS_PARTIAL)
-        return status_only("constrained",
-                           r.result_provenance.empty() ? "agent:partial" : r.result_provenance);
+    if (auto s = unanswered_section(loaded, enabled, r, "unavailable"))
+        return std::move(*s);
     if (r.result_status != YUZU_RESULT_STATUS_OK ||
         r.result_completeness != YUZU_RESULT_COMPLETENESS_FULL)
         return status_only("unavailable", "agent:result_undeclared");
     return parse_protection_rows(section, action, r.captured);
 }
 
-std::string render_protection_blob(const std::array<ProtectionSection, 3>& sections) {
+std::string render_protection_blob(const std::array<ProtectionSection, 4>& sections) {
     constexpr char kUnit = '\x1f';
     constexpr char kRecord = '\x1e';
     const auto record = [](std::string& out, std::initializer_list<std::string_view> fields) {
@@ -308,34 +326,41 @@ std::string render_protection_blob(const std::array<ProtectionSection, 3>& secti
 SyncSource make_protection_source(ProtectionPlugins plugins,
                                   std::shared_ptr<CollectorWorkers> workers,
                                   std::shared_ptr<CollectorEnabledSet> enabled,
-                                  CollectorRunner runner) {
+                                  WatchedServices watched, CollectorRunner runner) {
     SyncSource src;
     src.name = "protection";
     src.interval = std::chrono::hours{24};
-    // Three in-process dispatches, so a skipped cycle is retried on the scheduler's bounded
+    // Up to four in-process dispatches, so a skipped cycle is retried on the scheduler's bounded
     // backoff rather than after a full day. collect() and skip_reason() both run on the ticking
     // thread; the scheduler reads the reason right after a collect that returned nothing.
     src.skip_backoff = true;
     auto last_skip = std::make_shared<std::string>();
     src.skip_reason = [last_skip]() { return *last_skip; };
     src.collect = [plugins, workers = std::move(workers), enabled = std::move(enabled),
-                   runner = std::move(runner), last_skip]() -> std::optional<std::pair<std::string,
-                                                                                    std::string>> {
+                   watched = std::move(watched), runner = std::move(runner),
+                   last_skip]() -> std::optional<std::pair<std::string, std::string>> {
         last_skip->clear();
+        const std::vector<std::string> names = watched();
         struct Leg {
             const YuzuPluginDescriptor* descriptor;
             std::string_view plugin;
             std::string_view section;
             std::string_view action;
         };
-        const std::array<Leg, 3> legs = {{
+        const std::array<Leg, 4> legs = {{
             {plugins.antivirus, "antivirus", yuzu::shared::kProtectionAvProductSection, "products"},
             {plugins.antivirus, "antivirus", yuzu::shared::kProtectionAvStatusSection, "status"},
             {plugins.bitlocker, "bitlocker", yuzu::shared::kProtectionEncryptionSection, "state"},
+            {plugins.services, "services", yuzu::shared::kProtectionServiceSection, "list"},
         }};
-        std::array<ProtectionSection, 3> sections;
+        std::array<ProtectionSection, 4> sections;
         for (std::size_t i = 0; i < legs.size(); ++i) {
             const Leg& leg = legs[i];
+            const bool services = leg.section == yuzu::shared::kProtectionServiceSection;
+            if (services && names.empty()) { // nothing to read: the stored rows clear
+                sections[i] = watched_service_rows(kServiceListOs, {}, names);
+                continue;
+            }
             const YuzuPluginDescriptor* d =
                 leg.descriptor != nullptr && leg.plugin == leg.descriptor->name ? leg.descriptor
                                                                                  : nullptr;
@@ -377,7 +402,14 @@ SyncSource make_protection_source(ProtectionPlugins plugins,
                 }
                 result = std::move(call.result);
             }
-            sections[i] = protection_section_of(d != nullptr, on, result, leg.section, leg.action);
+            if (!services) {
+                sections[i] =
+                    protection_section_of(d != nullptr, on, result, leg.section, leg.action);
+                continue;
+            }
+            auto failed = unanswered_section(d != nullptr, on, result, "constrained");
+            sections[i] = failed ? std::move(*failed)
+                                 : watched_service_rows(kServiceListOs, result.captured, names);
         }
         std::string blob = render_protection_blob(sections);
         std::string hash = sha256_hex(blob);

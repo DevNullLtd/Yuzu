@@ -2,10 +2,11 @@
 
 /// @file sync_source_protection.hpp
 /// The `protection` daily-sync source (ADR-0016): endpoint protection and disk encryption state,
-/// read from the `antivirus` (`products`, `status`) and `bitlocker` (`state`) plugins and stored
-/// by the server in `ProtectionStore`. The rows a plugin may answer with are the row schema v1 in
-/// agents/shared/protection_row_schema.hpp; this file turns one plugin answer into one section of
-/// the report and the three sections into the report blob.
+/// read from the `antivirus` (`products`, `status`) and `bitlocker` (`state`) plugins, and the
+/// running state of the admin's watched services, read from `services` (`list`); stored by the
+/// server in `ProtectionStore`. The row schema v2 is in agents/shared/protection_row_schema.hpp;
+/// this file turns one plugin answer into one section of the report and the four sections into the
+/// report blob.
 ///
 /// A section is `{level, reason, rows}`. Rows travel only at level `ok`, so a section that could
 /// not be read in full is status-only and the server keeps the rows it already holds.
@@ -20,6 +21,7 @@
 #include <array>
 #include <chrono>
 #include <cstddef>
+#include <functional>
 #include <memory>
 #include <span>
 #include <string>
@@ -31,7 +33,8 @@
 namespace yuzu::agent {
 
 /// One section of the report. `rows` holds validated field vectors (av_product: name, state;
-/// av_status: realtime, definitions date or `-`; encryption: volume, state, method) and is empty
+/// av_status: realtime, definitions date or `-`; encryption: volume, state, method; service: name,
+/// state) and is empty
 /// at every level but `ok`. `reason` is empty when there is none.
 struct ProtectionSection {
     std::string level{"unavailable"};
@@ -44,18 +47,20 @@ struct ProtectionSection {
 /// row: unit separator (0x1F) between fields, record separator (0x1E) after each record.
 inline constexpr std::size_t kProtectionMaxBlobBytes = 16u * 1024;
 
-/// The largest blob the schema's own caps allow: `cfg|schema|1`, three status records with a full
-/// section name, level and reason, 16 products and 64 volumes at their widest, one av_status row.
-/// Each record is its fields plus a separator after every field.
+/// The largest blob the schema's own caps allow: `cfg|schema|2`, four status records with a full
+/// section name, level and reason, 16 products and 64 volumes at their widest, one av_status row
+/// and 16 watched services. Each record is its fields plus a separator after every field.
 inline constexpr std::size_t kProtectionWorstCaseBlobBytes =
     (3 + 1 + 6 + 1 + 1 + 1) +
-    3 * (2 + 1 + 10 + 1 + 17 + 1 + yuzu::shared::kProtectionMaxReasonBytes + 1) +
+    yuzu::shared::kProtectionSections.size() *
+        (2 + 1 + 10 + 1 + 17 + 1 + yuzu::shared::kProtectionMaxReasonBytes + 1) +
     yuzu::shared::kProtectionMaxAvProducts *
         (10 + 1 + yuzu::shared::kProtectionMaxNameBytes + 1 + 9 + 1) +
     (9 + 1 + 8 + 1 + 10 + 1) +
-    yuzu::shared::kProtectionMaxVolumes *
-        (10 + 1 + yuzu::shared::kProtectionMaxVolumeBytes + 1 + 13 + 1 +
-         yuzu::shared::kProtectionMaxMethodBytes + 1);
+    yuzu::shared::kProtectionMaxVolumes * (10 + 1 + yuzu::shared::kProtectionMaxVolumeBytes + 1 +
+                                           13 + 1 + yuzu::shared::kProtectionMaxMethodBytes + 1) +
+    yuzu::shared::kProtectionMaxWatchedServices *
+        (7 + 1 + yuzu::shared::kProtectionMaxServiceNameBytes + 1 + 9 + 1);
 static_assert(kProtectionWorstCaseBlobBytes * 10 <= kProtectionMaxBlobBytes * 8,
               "the schema's worst-case report must stay within 80 % of the blob cap");
 
@@ -104,35 +109,45 @@ enum class ServiceListOs { windows, systemd, launchd };
 YUZU_EXPORT ProtectionSection watched_service_rows(ServiceListOs os, std::string_view text,
                                                    std::span<const std::string> watched);
 
-/// The three sections in schema order (av_product, av_status, encryption) as the report blob:
+/// The four sections in schema order (av_product, av_status, encryption, service) as the report
+/// blob:
 /// a `cfg` record, then per section a `st` record (`st|<section>|<level>|<reason or ->`) and, at
 /// level `ok` only, its rows sorted by key. Every reason goes through sanitize_skip_reason. Equal
 /// sections give equal bytes whatever order their rows arrived in, so the raw-byte hash is stable.
 /// Debug-logs the reason token of each section that is not `ok`.
-YUZU_EXPORT std::string render_protection_blob(const std::array<ProtectionSection, 3>& sections);
+YUZU_EXPORT std::string render_protection_blob(const std::array<ProtectionSection, 4>& sections);
 
-/// The limit of one plugin call of the source. The three actions run one after another, so a report
-/// whose calls each answer just inside it takes up to three times this on the sync thread.
+/// The limit of one plugin call of the source. The four actions run one after another, so a report
+/// whose calls each answer just inside it takes up to four times this on the sync thread.
 inline constexpr std::chrono::seconds kProtectionActionLimit{60};
 
-/// The two plugins the source reads. A descriptor whose name is not the plugin's own counts as not
-/// loaded, so two swapped arguments dispatch nothing.
+/// The three plugins the source reads. A descriptor whose name is not the plugin's own counts as
+/// not loaded, so two swapped arguments dispatch nothing.
 struct ProtectionPlugins {
     const YuzuPluginDescriptor* antivirus{nullptr};
     const YuzuPluginDescriptor* bitlocker{nullptr};
+    const YuzuPluginDescriptor* services{nullptr};
 };
 
-/// Build the `protection` SyncSource (24 h). Each of `antivirus.products`, `antivirus.status` and
-/// `bitlocker.state` runs on a detached worker under kProtectionActionLimit through `workers` (the
-/// agent-lifetime CollectorWorkers every collector shares: one single-flight flag per plugin), and
-/// answers one section through protection_section_of. A plugin the fleet settings switch off
+/// The watched service names now applied (ascending, each once), read once per cycle.
+using WatchedServices = std::function<std::vector<std::string>()>;
+
+/// Build the `protection` SyncSource (24 h). Each of `antivirus.products`, `antivirus.status`,
+/// `bitlocker.state` and, only while `watched` names a service, `services.list` runs on a detached
+/// worker under kProtectionActionLimit through `workers` (the agent-lifetime CollectorWorkers every
+/// collector shares: one single-flight flag per plugin), and answers one section: the first three
+/// through protection_section_of, `services.list` through watched_service_rows. The services plugin
+/// declares no typed result on success, so an undeclared one is an answer there; switched off, not
+/// loaded, rc != 0, a typed failure and PARTIAL read as for the others, and a truncated capture as
+/// `constrained|agent:truncated`. With no watched name the service section is `ok` with no rows,
+/// which clears the stored ones. A plugin the fleet settings switch off
 /// (`enabled`, keyed by plugin name; absent = on) is not dispatched and reads `disabled`; a plugin
 /// that is not loaded reads `unavailable|agent:plugin_not_loaded`, so a host without either plugin
 /// still sends a status-only report. `runner`, when set, replaces the real bounded call (a test
-/// seam). `workers` and `enabled` must be non-null.
+/// seam). `workers`, `enabled` and `watched` must be non-null.
 YUZU_EXPORT SyncSource make_protection_source(ProtectionPlugins plugins,
                                               std::shared_ptr<CollectorWorkers> workers,
                                               std::shared_ptr<CollectorEnabledSet> enabled,
-                                              CollectorRunner runner = {});
+                                              WatchedServices watched, CollectorRunner runner = {});
 
 } // namespace yuzu::agent

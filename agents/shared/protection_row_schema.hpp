@@ -1,8 +1,8 @@
-// protection_row_schema.hpp -- row schema v1 of the `protection` daily-sync source (ADR-0016).
+// protection_row_schema.hpp -- row schema v2 of the `protection` daily-sync source (ADR-0016).
 //
 // The contract between the antivirus and bitlocker plugins (the producers), agent core's
 // sync_source_protection (the consumer that renders the report) and the server's
-// protection_ingestion. Each action answers with exactly one leading
+// protection_ingestion. Each of their actions answers with exactly one leading
 //
 //   status|<action>|<supported|constrained|unsupported>|<tokens or ->
 //
@@ -17,6 +17,10 @@
 // scan times and the percentage encrypted are not stored. Rows reach the report only when the
 // plugin's typed result is OK with FULL completeness (sync_source_protection.hpp).
 //
+// The fourth section, `service`, is not a plugin row kind: agent core reads the services plugin's
+// `list` text for the admin's watched names (watched_service_rows, sync_source_protection.hpp) and
+// writes one `service|<watched name>|<state>` record per name.
+//
 // Pure and header-only: no OS call, no agent-core include.
 #pragma once
 
@@ -30,7 +34,7 @@
 namespace yuzu::shared {
 
 /// The schema version the report's `cfg` record carries.
-inline constexpr int kProtectionSchemaVersion = 1;
+inline constexpr int kProtectionSchemaVersion = 2;
 
 /// The section names, each also the kind of its schema rows.
 inline constexpr std::string_view kProtectionAvProductSection = "av_product";
@@ -38,9 +42,10 @@ inline constexpr std::string_view kProtectionAvStatusSection = "av_status";
 inline constexpr std::string_view kProtectionEncryptionSection = "encryption";
 inline constexpr std::string_view kProtectionServiceSection = "service";
 
-/// The three sections of a report, in the fixed order the blob carries them.
-inline constexpr std::array<std::string_view, 3> kProtectionSections = {
-    kProtectionAvProductSection, kProtectionAvStatusSection, kProtectionEncryptionSection};
+/// The four sections of a report, in the fixed order the blob carries them.
+inline constexpr std::array<std::string_view, 4> kProtectionSections = {
+    kProtectionAvProductSection, kProtectionAvStatusSection, kProtectionEncryptionSection,
+    kProtectionServiceSection};
 
 /// Rows per section and bytes per field. The blob cap (16 KiB, sync_source_protection.hpp) holds
 /// the worst case at or under 80 %.

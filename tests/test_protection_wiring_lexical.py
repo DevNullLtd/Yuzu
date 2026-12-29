@@ -17,8 +17,9 @@ and whitespace is normalised before matching, so prose cannot satisfy a check):
   3. server.cpp refuses to start (`startup_failed_ = true`) when the protection store does not open,
      and hands the store to both services; health_routes.cpp carries the `protection_store`
      readiness row.
-  4. agent.cpp looks the two plugins up by name into the ProtectionPlugins record and registers the
-     source once, with the shared collector workers and the fleet switch.
+  4. agent.cpp looks the three plugins up by name into the ProtectionPlugins record and registers
+     the source once, with the shared collector workers, the fleet switch and the callback that
+     reads the applied watch list under settings_mu_.
 
 WHAT THIS DOES NOT PROVE (a lexical gate is not a C++ parser): it does not see that a guard is the
 right store, a later branch that returns before the call, or a second ingest built elsewhere; the
@@ -131,9 +132,9 @@ def problems(files: dict) -> list:
             not in c["health_routes.cpp"]:
         found.append("health_routes.cpp: the protection_store readiness row is missing")
 
-    # 4. The agent looks both plugins up and registers the source once.
+    # 4. The agent looks the plugins up and registers the source once.
     agent = c["agent.cpp"]
-    for pname in ("antivirus", "bitlocker"):
+    for pname in ("antivirus", "bitlocker", "services"):
         if sq(f'pname == "{pname}") protection_plugins.{pname} = handle.descriptor();') not in agent:
             found.append(f"agent.cpp: the {pname} plugin descriptor is not stored in "
                          f"protection_plugins.{pname}")
@@ -141,9 +142,14 @@ def problems(files: dict) -> list:
     if len(registers) != 1:
         found.append(f"agent.cpp: expected one make_protection_source registration, found "
                      f"{len(registers)}")
-    elif registers[0].split(",") != ["protection_plugins", "collector_workers_", "collector_enabled_"]:
+    elif registers[0].split(",") != ["protection_plugins", "collector_workers_",
+                                     "collector_enabled_", "watched_services"]:
         found.append("agent.cpp: make_protection_source is not given the plugins, the shared "
-                     "collector workers and the fleet switch")
+                     "collector workers, the fleet switch and the watch list")
+    if sq("const auto watched_services = [this] { std::lock_guard<std::mutex> lk(settings_mu_); "
+          "return applied_settings_ ? applied_settings_->watched_services") not in agent:
+        found.append("agent.cpp: watched_services does not read the applied watch list under "
+                     "settings_mu_")
     return found
 
 
@@ -223,12 +229,16 @@ class ProtectionWiring(unittest.TestCase):
                 "agent.cpp", "protection_plugins.antivirus = handle.descriptor();", ""),
             "the bitlocker plugin is not looked up": mutated(
                 "agent.cpp", "protection_plugins.bitlocker = handle.descriptor();", ""),
+            "the services plugin is not looked up": mutated(
+                "agent.cpp", "protection_plugins.services = handle.descriptor();", ""),
+            "the watch list is not read": mutated(
+                "agent.cpp", "applied_settings_->watched_services", "std::vector<std::string>{}"),
             "the source is not registered": mutated(
                 "agent.cpp", "scheduler.add_source(make_protection_source(",
                 "(void)(make_protection_source("),
             "the source loses the fleet switch": mutated(
-                "agent.cpp", "protection_plugins, collector_workers_, collector_enabled_));",
-                "protection_plugins, collector_workers_, nullptr));"),
+                "agent.cpp", "protection_plugins, collector_workers_, collector_enabled_,",
+                "protection_plugins, collector_workers_, nullptr,"),
         }
         for label, files in cases.items():
             self.assertTrue(problems(files), f"mutation not reported: {label}")
