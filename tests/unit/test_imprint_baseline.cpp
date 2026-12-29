@@ -4388,6 +4388,43 @@ std::string counted(Rig& r, std::string_view reason, std::string_view path) {
 
 } // namespace
 
+TEST_CASE("imprint baseline: a listing the device load cuts short counts toward no stall",
+          "[imprint][baseline][notify][load]") {
+    Rig r;
+    r.listing_ids["/r"] = 77;
+    for (int i = 0; i < 3; ++i)
+        r.add_file("/r/f" + std::to_string(i), 100 + static_cast<std::uint64_t>(i));
+    Journal journal{r};
+    REQUIRE(r.db->begin_pass(r.fence, r.volume_id, "", r.now, "p0").value() == FencedWrite::stored);
+    (void)r.step(); // walked: the three files wait for a digest
+    std::vector<int64_t> waiting;
+    const auto pending = r.db->pending_batch(-1, 0, 100);
+    for (const auto& file : *pending)
+        waiting.push_back(file.file_row);
+    REQUIRE(waiting.size() == 3);
+
+    LoadKnob knob;
+    r.boundary.load = knob.reader();
+    r.boundary.fs_scope = [&r, scope = r.boundary.fs_scope] {
+        r.tree.clock += std::chrono::seconds{2}; // a load interval: the governor reads the device again
+        return scope();
+    };
+    r.hasher = [&knob](const std::string&, std::chrono::milliseconds) {
+        knob.busy = true;
+        HashAnswer changed;
+        changed.kind = HashKind::changed; // the files stay waiting
+        return changed;
+    };
+    for (int step = 0; step < kNotifyStuckSteps; ++step) {
+        knob.busy = false;
+        r.step_state.rehash_left = waiting; // two busy readings ahead of the journal; the listing's own is the third
+        journal.queue({{"", false}}, "p1");
+        CHECK(r.step() == TickOutcome::idle);
+    }
+    CHECK(position_of(r, r.unit.volume_key) == "p0");
+    CHECK_FALSE(has(r.coverage_of_volume(), "gap notify_gap /r"));
+}
+
 TEST_CASE("imprint baseline: a directory replaced while a change lists it leaves a gap and no current volume",
           "[imprint][baseline][notify]") {
     Rig r;

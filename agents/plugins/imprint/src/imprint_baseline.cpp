@@ -1391,9 +1391,15 @@ Drained list_pending(const StepCtx& ctx, const SyncedUnit& volume, const Baselin
         state.pending.pop_back();
         return Drained::busy;
     }
-    // A listing that did not move in a whole slice waits for the next step; one the slice ran out on goes on.
-    if (!rows.walked.advanced && !rows.walked.restarted)
+    // The step's first listing that did not move counts toward `stuck`; a later one is tried again while the slice
+    // lasts. One cut by a stop or by the device's load is no stall.
+    if (!rows.walked.advanced && !rows.walked.restarted) {
+        if (ctx.stop())
+            return Drained::busy;
+        if (governor.yield_due())
+            return Drained::idle;
         return first ? notify_stuck(ctx, volume, held, kNotifyCauseStalled, state) : Drained::busy;
+    }
     state.stuck = 0;
     listing.resume = rows.walked.position;
     return Drained::busy;
