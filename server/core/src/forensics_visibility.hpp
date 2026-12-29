@@ -112,9 +112,13 @@ note_forensics_unknown(yuzu::MetricsRegistry* metrics, ForensicsUnknown why);
 ///   object, so it decides the same things (JIT elevation, engine principals (RBAC-only), MCP
 ///   tier, service scope (a service-scoped token never proves Forensics), the RBAC-off legacy
 ///   floor) and writes no denial row for a cookie session. It differs from `probe_permission`
-///   in ONE way: an RBAC read that could not be completed (store not open, breaker open, pool
-///   acquire timeout, a failed role or permission query) answers 503 instead of the 403 of a
-///   definitive refusal, so the two can be told apart. A 503 => Unknown(RbacUnavailable) for
+///   in ONE way: a refusal that could not be settled answers 503 instead of the 403 of a
+///   definitive refusal, so the two can be told apart. Three things are not settled: an RBAC
+///   read that could not be completed (store not open, breaker open, pool acquire timeout, a
+///   failed role or permission query); a missing grant while this server cannot confirm that
+///   RBAC enforcement is on (enforcement unconfirmed); and, with RBAC off, a refusal for lack of
+///   the admin role where the role of the token's owner could not be read. A 503 =>
+///   Unknown(RbacUnavailable) for
 ///   sessions, API tokens, MCP tokens and engine principals. A service-scoped token never proves
 ///   Forensics and is default-denied (403) under a degraded store, so it stays Denied and does not
 ///   move the withheld counter. A definitive 401/403 => Denied (present-empty).

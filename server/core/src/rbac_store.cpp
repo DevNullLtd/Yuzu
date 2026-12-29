@@ -1637,6 +1637,15 @@ bool RbacStore::rbac_enabled_view_degraded() const {
     return generation_view_stale_locked();
 }
 
+RbacStore::EnforcementView RbacStore::enforcement_view() const {
+    // One hold of cache_mtx_ for both values. A refresh adopts the flag and advances the freshness
+    // clock under this same mutex, so a snapshot cannot pair a flag with a freshness that no
+    // single moment had. It reads only; it never starts a refresh.
+    std::lock_guard lock(cache_mtx_);
+    return EnforcementView{rbac_enabled_.load(std::memory_order_relaxed),
+                           generation_view_stale_locked()};
+}
+
 std::expected<void, std::string> RbacStore::set_rbac_enabled(bool enabled) {
     if (!open_)
         return std::unexpected("database not open");
@@ -1740,25 +1749,30 @@ RbacEnforcementLabel rbac_enforcement_label(const RbacStore* store) noexcept {
     // the header for the #1498 rationale.
     if (!store || !store->is_open())
         return RbacEnforcementLabel::kDegraded;
-    if (store->is_rbac_enabled())
+    const bool first_read_enabled = store->is_rbac_enabled();
+    if (first_read_enabled)
         return RbacEnforcementLabel::kEnabled;
-    // adversarial-review round (#2703): is_rbac_enabled()==false is not, on
-    // its own, proof RBAC is genuinely disabled — maybe_refresh_generation()
-    // (just invoked by the call above) deliberately never touches a stale
-    // cached rbac_enabled_ on a failed refresh, so a replica that has never
-    // itself observed a remote enable stays cached false indefinitely
-    // through an outage. A degraded view (the refresh did not land) reads as
-    // kDegraded here, never kDisabled — the one place this distinction is
-    // security-relevant, unlike the raw is_rbac_enabled() accessor other
-    // (non-confinement) callers use.
+    // A first read of `false` is not, on its own, proof RBAC is disabled: the refresh that
+    // `is_rbac_enabled()` just made may not have landed, and a failed refresh deliberately never
+    // touches a stale cached flag, so a replica that never observed a remote enable stays cached
+    // `false` through an outage. The disabled arm therefore takes ONE snapshot of the flag and
+    // its freshness and derives the label from that, so a refresh that lands after the first
+    // read still decides it (enabled, or a fresh disabled view), and a view that did not refresh
+    // reads as kDegraded and never as kDisabled. This is the one place the distinction is
+    // security-relevant, unlike the raw is_rbac_enabled() accessor that non-confinement callers
+    // use. The enabled path above takes no further lock.
     //
-    // (cpp-safety re-review, PR #4985 fix round, corrected by a security-
-    // guardian follow-up pass: `noexcept` here is honest only to the same
-    // degree as `is_rbac_enabled()`/`rbac_enabled_view_degraded()` not
-    // throwing in practice — `is_open()` IS itself `noexcept`, those two are
-    // not. Not a new risk this delegation introduces.)
-    return store->rbac_enabled_view_degraded() ? RbacEnforcementLabel::kDegraded
-                                                : RbacEnforcementLabel::kDisabled;
+    // `noexcept` is honest only to the degree that `is_rbac_enabled()` and `enforcement_view()`
+    // do not throw in practice; `is_open()` is itself `noexcept`.
+    return rbac_enforcement_label_of(first_read_enabled, store->enforcement_view());
+}
+
+RbacEnforcementLabel
+rbac_enforcement_label_of(bool first_read_enabled,
+                          const RbacStore::EnforcementView& snapshot) noexcept {
+    if (first_read_enabled || snapshot.enabled)
+        return RbacEnforcementLabel::kEnabled;
+    return snapshot.stale ? RbacEnforcementLabel::kDegraded : RbacEnforcementLabel::kDisabled;
 }
 
 bool rbac_enforcement_in_effect(const RbacStore* store) noexcept {

@@ -394,6 +394,21 @@ public:
     /// decision — do not reintroduce a second, divergent copy of this check.
     [[nodiscard]] bool rbac_enabled_view_degraded() const;
 
+    /// The cached enforcement flag and the staleness of the view it comes from, read together.
+    struct EnforcementView {
+        bool enabled = false; ///< the cached `rbac_enabled` flag.
+        bool stale = true;    ///< `generation_view_stale_locked()` at the same moment.
+    };
+
+    /// One snapshot of the cached flag and its staleness, taken under a single hold of
+    /// `cache_mtx_`. It does NOT refresh: it reports the view as it is now, so a caller that
+    /// wants a refreshed view calls `is_rbac_enabled()` (or any permission read, which refreshes
+    /// when due) first. Both writers of `rbac_enabled_` that run while readers do (the refresh's
+    /// adoption of the durable flag and `publish_local_toggle`) hold `cache_mtx_`, so a snapshot
+    /// never shows a flag from one moment with a freshness from another. The only other write is
+    /// the constructor's load, before any reader exists.
+    [[nodiscard]] EnforcementView enforcement_view() const;
+
     // ── Roles CRUD ───────────────────────────────────────────────────────
     /// LEGACY fail-soft: `list_roles_checked().value_or({})`. A degrade reads as
     /// an empty vector, indistinguishable from "no roles". Prefer the checked read.
@@ -1111,12 +1126,11 @@ private:
 /// enrolled fleet when RBAC enforcement is OFF. Returns true when RBAC
 /// enforcement is IN EFFECT (caller must use its role-scoped, fail-closed
 /// path); false only for a store that is loaded, explicitly disabled, AND
-/// whose disabled view is currently FRESH (`is_open() && !is_rbac_enabled()
-/// && !rbac_enabled_view_degraded()`). A null / load-failed store returns
-/// true and so fails CLOSED (#1498); a DEGRADED view (the last durable-
-/// generation refresh failed) also returns true — a failed refresh must not
-/// extend trust in a cached "disabled" any more than a cached permission
-/// verdict (adversarial-review round, #2703).
+/// whose disabled view is currently FRESH (`is_open()`, `!is_rbac_enabled()`
+/// and a snapshot taken after that read that is neither enabled nor stale). A null / load-failed
+/// store returns true and so fails CLOSED (#1498); a DEGRADED view (the last durable-generation
+/// refresh failed) also returns true — a failed refresh must not extend trust in a cached
+/// "disabled" any more than a cached permission verdict (adversarial-review round, #2703).
 [[nodiscard]] bool rbac_enforcement_in_effect(const RbacStore* store) noexcept;
 
 /// Three-way classification of RBAC enforcement state — strictly more
@@ -1181,39 +1195,48 @@ private:
 /// Neither read ever returns `kAdmin` by itself — an actual grant/role match
 /// is still required on every path.
 ///
-/// SECOND sanctioned non-export use, satisfying the same test:
+/// Other sanctioned non-export uses: `engine_grant_checked`, which refuses on a degraded label
+/// without reading a grant; `schedule_arming_permitted` (`schedule_arming_check.hpp`), where one
+/// label chooses the rule and only `kDisabled` chooses the legacy one; the outbound sender's
+/// submitter check in `server.cpp`, where the label only chooses which send-time check applies
+/// (the grant, or the local admin role with RBAC off) and a degraded label holds the request; and
 /// `AuthRoutes::require_permission_impl`, ordinary RBAC branch, under its opt-in
-/// `RbacDegradeMapping::UnavailableAs503` (`probe_permission_unavailable_aware`). It reads the
-/// label ONCE and chooses the branch from it (`!= kDisabled`, the routing decision
-/// `rbac_enforcement_in_effect()` makes, so no input that admits changes). It then reads
-/// `rbac_enabled_view_degraded()` ONCE, before the permission check. A definitive "no grant" is
-/// answered as the retryable 503 `respond_rbac_unavailable` writes when the label was `kDegraded`
-/// or that view read was degraded (the second covers a `kEnabled` label taken from a cached flag
-/// that could not be refreshed). Both outcomes are refusals, so the choice is between two
-/// non-admitting answers; a grant that is found still admits and a failed check keeps its own
-/// 503. Neither value is read again after the check: a view that recovers during it would turn
-/// that refusal into a definitive one. Under the default `DenyAs403` mapping the label only
-/// routes the branch and every status, body and audit text is the one `require_permission` gives.
+/// `RbacDegradeMapping::UnavailableAs503`. That opt-in mapping is reached through
+/// `probe_permission_unavailable_aware` and `probe_permission_for_read_tier`. It reads the label
+/// ONCE, and the label only chooses the branch (`!= kDisabled`, the routing decision
+/// `rbac_enforcement_in_effect()` makes, so no input that admits changes). After the permission
+/// check has answered a definitive "no grant" it takes ONE `enforcement_view()` snapshot: the
+/// refusal is definitive (403) only when that snapshot is enabled and its view is not stale, and
+/// any other snapshot answers the retryable 503 `respond_rbac_unavailable` writes. The check
+/// itself refreshes the view when it is due, so a healthy server whose refresh was in flight
+/// when the request began still gets its definitive answer, and a view that recovered to
+/// "disabled" is never taken for a refusal. Both outcomes are refusals, so the choice is between
+/// two non-admitting answers; a grant that is found still admits and a failed check keeps its own
+/// 503. Under the default `DenyAs403` mapping the label only routes the branch and every status,
+/// body and audit text is the one `require_permission` gives.
 enum class RbacEnforcementLabel {
-    kEnabled,  ///< store open, `is_rbac_enabled() == true`.
+    kEnabled,  ///< store open, `is_rbac_enabled() == true` (or, for a first read of false, the
+               ///< one snapshot taken after it says enabled).
     kDisabled, ///< store open, `is_rbac_enabled() == false`, view FRESH — the
                ///< one case `rbac_enforcement_in_effect()` returns `false` for.
     kDegraded, ///< everything else `rbac_enforcement_in_effect()` returns
                ///< `true` for WITHOUT a confirmed enable: a null/not-open
                ///< store, or an open-and-disabled store whose view is STALE
-               ///< (`rbac_enabled_view_degraded() == true`).
+               ///< (the snapshot's `stale`, as `rbac_enabled_view_degraded()` reads it).
 };
 
 /// Maps `store` to one of the three `RbacEnforcementLabel` states above.
-/// Deliberately mirrors `rbac_enforcement_in_effect`'s own branch order and
-/// short-circuiting EXACTLY (same three accessors, same precedence) so the
-/// two can never silently drift apart: `rbac_enforcement_in_effect(store) ==
-/// (rbac_enforcement_label(store) != RbacEnforcementLabel::kDisabled)` holds
-/// for every input. One asymmetry worth stating explicitly because a
-/// reviewer will ask: a store that is cached-ENABLED but whose generation
-/// view also happens to be stale classifies as `kEnabled`, not `kDegraded` —
-/// `is_rbac_enabled()` short-circuits before `rbac_enabled_view_degraded()`
-/// is ever consulted, exactly like `rbac_enforcement_in_effect()` itself;
+/// `rbac_enforcement_in_effect` is defined as this label `!= kDisabled`, so
+/// `rbac_enforcement_in_effect(store) == (rbac_enforcement_label(store) !=
+/// RbacEnforcementLabel::kDisabled)` holds for every input. When the first
+/// read (`is_rbac_enabled()`) answers `false`, the label is derived from ONE
+/// `RbacStore::enforcement_view()` snapshot, so a refresh that lands between
+/// the two reads cannot pair the flag of one moment with the freshness of
+/// another (`rbac_enforcement_label_of`). One asymmetry worth stating
+/// explicitly because a reviewer will ask: a store that is cached-ENABLED but
+/// whose generation view also happens to be stale classifies as `kEnabled`,
+/// not `kDegraded` — a first read of `true` returns before the view's
+/// staleness is consulted;
 /// gates still deny either way, so this is the same fail-closed answer, just
 /// a less granular label for that one case. `is_rbac_administrator` inherits
 /// this asymmetry unchanged (a cached-enabled+stale RBAC-off admin still
@@ -1222,6 +1245,16 @@ enum class RbacEnforcementLabel {
 /// (#2703 addressed the cached-*disabled* direction only), not a new gap
 /// this reconciliation introduces.
 [[nodiscard]] RbacEnforcementLabel rbac_enforcement_label(const RbacStore* store) noexcept;
+
+/// The pure derivation of the label of an open store, from the answer of the first read
+/// (`is_rbac_enabled()`) and, for a first read of `false`, one `RbacStore::enforcement_view()`
+/// snapshot: `kEnabled` when either says enabled, else `kDegraded` when the snapshot's view is
+/// stale, else `kDisabled`. A snapshot that is enabled and fresh after a first read of `false`
+/// (a refresh landed between the two) is `kEnabled`; it only ever moves an answer from
+/// `kDisabled` to an enforcing one. `snapshot` is not read when `first_read_enabled` is true.
+[[nodiscard]] RbacEnforcementLabel
+rbac_enforcement_label_of(bool first_read_enabled,
+                          const RbacStore::EnforcementView& snapshot) noexcept;
 
 /// The ONE grant decision of the checked-read engine arms: `AuthRoutes::require_list_read`,
 /// the fleet-read gate and (#4990) `AuthRoutes::require_permission`. An engine principal's only

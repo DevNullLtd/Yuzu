@@ -26,10 +26,6 @@ Every patch names an anchor that must occur exactly once in its region (a whole 
 function it names), or the mutant is an ERROR.
 
 Left out, and why:
-  * The arm of the gate's `enforcement_unconfirmed` that reads the enforcement label
-    (`enforcement == kDegraded`): while the store is open, a degraded label implies a degraded
-    view, which the other arm reads, so dropping it changes no answer unless the view recovers
-    between the two reads. No test can make that happen, so the mutant would be equivalent.
   * mcp_server.cpp (the `kRbacSecurables` mirror): too large to build standalone. The mirror is
     pinned by the securable-count case of test_mcp_server.cpp, by the case of
     test_rbac_store.cpp that holds the seeded catalogue equal to the mirror, and by
@@ -98,13 +94,15 @@ def _tests(*patterns):
 # request store test file, so a case added to any of them judges the store mutants.
 GROUPS = {
     "store": (("outbound_request_store.cpp",), _tests("test_outbound_request_store*.cpp")),
-    "resolver": (("outbound_request_visibility.cpp",), _tests("test_outbound_request_visibility.cpp")),
+    "resolver": (("outbound_request_visibility.cpp", "forensics_visibility.cpp"),
+                 _tests("test_outbound_request_visibility.cpp")),
     "rest": (("outbound_request_routes.cpp",), _tests("test_outbound_request_routes.cpp")),
     "mcp": (("mcp_tools_outbound.cpp",), _tests("test_mcp_tools_outbound.cpp")),
     "health": (("outbound_connection_routes.cpp",), _tests("test_outbound_connection_routes.cpp")),
     "floor": ((), _tests("test_authz_topology_floor.cpp")),
     "seed": (("rbac_store.cpp",), _tests("test_rbac_store.cpp")),
-    "gate": (("auth_routes.cpp",), _tests("test_outbound_request_visibility.cpp")),
+    "gate": (("auth_routes.cpp", "forensics_visibility.cpp"),
+             _tests("test_outbound_request_visibility.cpp")),
 }
 RUNNER = "tests/unit/test_runner_main.cpp"
 # Postgres cases are left out of the filter when there is no database; with one, every case runs.
@@ -290,12 +288,19 @@ MUTANTS = [
             "            return std::nullopt;\n        }",
             "        if (!scope)\n            return ob::RequestReadScope::all();"))]),
     # --- the permission gate's two Unavailable answers
-    ("25-gate-ignores-an-unconfirmed-enforcement-view", ("gate",), [
+    ("25-gate-snapshot-ignores-a-stale-view", ("gate",), [
         ("auth_routes.cpp", replace_once(
-            "(enforcement == RbacEnforcementLabel::kDegraded ||\n"
-            "                                              "
-            "rbac_store_->rbac_enabled_view_degraded());",
-            "(enforcement == RbacEnforcementLabel::kDegraded);"))]),
+            "if (!view.enabled || view.stale) {", "if (!view.enabled) {"))]),
+    ("28-gate-snapshot-ignores-the-enabled-flag", ("gate",), [
+        ("auth_routes.cpp", replace_once(
+            "if (!view.enabled || view.stale) {", "if (view.stale) {"))]),
+    ("32-gate-snapshot-taken-before-the-check", ("gate",), [
+        ("auth_routes.cpp", replace_once(
+            "        if (after_enforcement_label_for_test_)\n",
+            "        const auto view = rbac_store_->enforcement_view();\n"
+            "        if (after_enforcement_label_for_test_)\n")),
+        ("auth_routes.cpp", replace_once(
+            "            const auto view = rbac_store_->enforcement_view();\n", ""))]),
     ("26-gate-ignores-an-unread-account-role", ("gate",), [
         ("auth_routes.cpp", replace_once(
             "if (degrade == RbacDegradeMapping::UnavailableAs503 && session->role_unread) {",
@@ -306,6 +311,19 @@ MUTANTS = [
             "                !legacy_role && legacy_role.error() == "
             "auth::AuthManager::GetUserRoleError::DbError;",
             "            synth.role_unread = !legacy_role;"))]),
+    # --- the label's disabled arm derives from one snapshot, not from the first read alone
+    ("29-label-disabled-arm-from-the-first-read-alone", ("seed",), [
+        ("rbac_store.cpp", replace_once(
+            "return rbac_enforcement_label_of(first_read_enabled, store->enforcement_view());",
+            "return RbacEnforcementLabel::kDisabled;"))]),
+    ("30-label-derivation-ignores-an-enabled-snapshot", ("seed",), [
+        ("rbac_store.cpp", replace_once(
+            "if (first_read_enabled || snapshot.enabled)", "if (first_read_enabled)"))]),
+    ("31-label-derivation-ignores-a-stale-snapshot", ("seed",), [
+        ("rbac_store.cpp", replace_once(
+            "return snapshot.stale ? RbacEnforcementLabel::kDegraded : "
+            "RbacEnforcementLabel::kDisabled;",
+            "return RbacEnforcementLabel::kDisabled;"))]),
 ]
 ALL_GROUPS = tuple(GROUPS)
 

@@ -1130,6 +1130,8 @@ TEST_CASE("list: a bad query is 400 and never reaches the store, never the first
         CHECK(h.call("GET", std::string{kBase} + q)->status == 400);
     }
     CHECK(h.list_calls == 0);
+    // A list is not a submit: the bad queries are not counted as refused submits.
+    CHECK(has(h.counters(), "yuzu_server_outbound_submit_refused_total{reason=\"bad_request\"} 0"));
     // The page cap is 100.
     CHECK(h.call("GET", std::string{kBase} + "?limit=100")->status == 200);
     CHECK(h.last_limit == 100);

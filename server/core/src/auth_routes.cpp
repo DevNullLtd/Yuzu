@@ -1274,7 +1274,8 @@ bool AuthRoutes::require_permission(const httplib::Request& req, httplib::Respon
     // Every route keeps ADR-0041's documented answer: an RBAC read that could not be completed
     // is a 403 (deny-on-degrade). Only the callers of probe_permission_unavailable_aware (the
     // Forensics-tier resolver, the software collection settings per-group routes, the outbound
-    // request read scope) opt into the 503 mapping.
+    // request read scope) and of probe_permission_for_read_tier (the approval read tier and
+    // owner admission) opt into the 503 mapping.
     return require_permission_impl(req, res, securable_type, operation,
                                    RbacDegradeMapping::DenyAs403);
 }
@@ -1518,16 +1519,11 @@ bool AuthRoutes::require_permission_impl(const httplib::Request& req, httplib::R
     //
     // The branch is chosen from ONE read of the label: `rbac_enforcement_in_effect` is
     // `label != kDisabled`, so the branch is the one that predicate gives, for every caller.
+    // The label does nothing else here.
     const RbacEnforcementLabel enforcement = rbac_enforcement_label(rbac_store_);
     if (rbac_store_ && enforcement != RbacEnforcementLabel::kDisabled) {
-        // Only the opt-in 503 mapping reads the cached view's state, and it reads it ONCE, here,
-        // before the permission check. A view that recovers while the check runs must not turn a
-        // refusal that was unconfirmed into a definitive one, so neither the label nor the view
-        // is read again below. The view matters when the label is `kEnabled`: that label comes
-        // from the cached flag, which can stay `true` when the view could not be refreshed.
-        const bool enforcement_unconfirmed = degrade == RbacDegradeMapping::UnavailableAs503 &&
-                                             (enforcement == RbacEnforcementLabel::kDegraded ||
-                                              rbac_store_->rbac_enabled_view_degraded());
+        if (after_enforcement_label_for_test_)
+            after_enforcement_label_for_test_();
         const auto checked =
             rbac_store_->check_permission_checked(session->username, securable_type, operation);
         if (!checked && degrade == RbacDegradeMapping::UnavailableAs503) {
@@ -1536,13 +1532,19 @@ bool AuthRoutes::require_permission_impl(const httplib::Request& req, httplib::R
             respond_rbac_unavailable(req, res, securable_type, operation, "RBAC");
             return false;
         }
-        if (checked && !*checked && enforcement_unconfirmed) {
-            // A definitive "no grant" read while this server could not confirm that RBAC is on
-            // (or could not refresh its view of that flag): the refusal is the retryable outage
-            // it is, not a missing grant. A grant that is found admits, below. Opt-in only.
-            respond_rbac_unavailable(req, res, securable_type, operation,
-                                     "RBAC enforcement unconfirmed");
-            return false;
+        if (checked && !*checked && degrade == RbacDegradeMapping::UnavailableAs503) {
+            // Opt-in only. A definitive "no grant" read is a missing grant only when ONE snapshot
+            // of the cached flag and its freshness, taken now, after the check, says RBAC is on
+            // and the view is current. The check refreshes the view when it is due, so a healthy
+            // server gets its definitive answer here, and a view that did not refresh (stale), or
+            // that recovered to "disabled" while the request ran, is the retryable outage it is
+            // and never a refusal. A grant that is found admits, below.
+            const auto view = rbac_store_->enforcement_view();
+            if (!view.enabled || view.stale) {
+                respond_rbac_unavailable(req, res, securable_type, operation,
+                                         "RBAC enforcement unconfirmed");
+                return false;
+            }
         }
         if (!checked.value_or(false)) {
             audit_log(req, "auth.permission_required", "denied", "", "",

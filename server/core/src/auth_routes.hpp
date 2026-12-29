@@ -553,10 +553,10 @@ public:
     /// `require_permission` gives every route (ADR-0041). Three things count as not completed:
     /// an RBAC read that failed (store not open, circuit breaker open, pool acquire timeout, a
     /// failed role or permission query); a definitive "no grant" read while this server could
-    /// not confirm that RBAC is on (the enforcement label is degraded, or the cached enforcement
-    /// flag could not be refreshed): with RBAC off an administrator holds the permission without a
-    /// grant row, so the missing grant is not yet a refusal; and, when RBAC is off, a refusal for
-    /// lack of the admin role where the token owner's role could not be read
+    /// not confirm that RBAC is on (one snapshot of the cached flag and its freshness, taken after
+    /// the check, is not enabled-and-fresh): with RBAC off an administrator holds the permission
+    /// without a grant row, so the missing grant is not yet a refusal; and, when RBAC is off, a
+    /// refusal for lack of the admin role where the token owner's role could not be read
     /// (`Session::role_unread`).
     /// A grant that is found still admits. Same decision path otherwise (elevation, engine
     /// principals, MCP tier, service scope, RBAC, legacy floor), same `AuditProbeScope`. NOT a
@@ -568,9 +568,10 @@ public:
     /// audited refusal and re-checks the write grant behind its `requested` audit row, where a
     /// collapsed answer would record an RBAC outage as a refused or withdrawn grant instead of
     /// answering 503, and the outbound request read scope (`resolve_request_read_scope`), where a
-    /// collapsed answer would narrow whose requests a read returns. A new caller needs
-    /// the same justification;
-    /// do not switch `require_permission` itself (about a hundred routes document the 403).
+    /// collapsed answer would narrow whose requests a read returns.
+    /// `probe_permission_for_read_tier` below is the fourth opt-in caller of the same path. A new
+    /// caller needs the same justification; do not switch `require_permission` itself (about a
+    /// hundred routes document the 403).
     [[nodiscard]] bool probe_permission_unavailable_aware(const httplib::Request& req,
                                                           httplib::Response& res,
                                                           const std::string& securable_type,
@@ -1555,6 +1556,14 @@ public:
         after_recheck_gate_for_test_ = std::move(after);
     }
 
+    /// Run `fn` in `require_permission_impl`'s RBAC branch, after the label has chosen the branch
+    /// and before the permission check, so a test can change the enforcement view in the span the
+    /// single snapshot after the check covers. Test-only seam, same shape as
+    /// `set_after_first_provider_check_for_test`; never set in production.
+    void set_after_enforcement_label_for_test(std::function<void()> fn) {
+        after_enforcement_label_for_test_ = std::move(fn);
+    }
+
     /// Run `fn` each time a stream recheck has read its credential. Test-only seam; never set in
     /// production.
     void set_after_stream_credential_read_for_test(std::function<void()> fn) {
@@ -1588,7 +1597,8 @@ private:
     /// How `require_permission_impl` answers an RBAC read that could not be completed.
     enum class RbacDegradeMapping : std::uint8_t {
         DenyAs403,       ///< ADR-0041 default: fail closed with the 403 every route documents
-        UnavailableAs503 ///< opt-in (`probe_permission_unavailable_aware`): retryable 503
+        UnavailableAs503 ///< opt-in (`probe_permission_unavailable_aware`, and
+                         ///< `probe_permission_for_read_tier`): retryable 503
     };
 
     /// The body of `require_permission`. `degrade` only changes the answer for a read that could
@@ -1609,6 +1619,7 @@ private:
     std::function<void()> before_recheck_gate_for_test_;
     std::function<void()> after_recheck_gate_for_test_;
     std::function<void()> after_stream_credential_read_for_test_;
+    std::function<void()> after_enforcement_label_for_test_;
     /// The scope half of `stream_authorities`: the fleet-read gate on one pair, with the
     /// stale-view samples around it. Writes `out.scope` and `out.narrowed_on_stale_view`.
     void read_stream_scope(const httplib::Request& req, const auth::Session& session,

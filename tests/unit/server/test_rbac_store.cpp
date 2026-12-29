@@ -1084,6 +1084,71 @@ TEST_CASE("rbac_enforcement_label maps exactly onto rbac_enforcement_in_effect, 
     }
 }
 
+// The pure derivation of the label from the first read and one snapshot of the flag and its
+// freshness (`rbac_enforcement_label_of`). It needs no database: every input combination is
+// given. The row that matters is a first read of false with a snapshot that is enabled, or that
+// is disabled and fresh: a refresh landed between the two reads, and a derivation from the first
+// read alone would call the store disabled.
+TEST_CASE("rbac_enforcement_label_of derives the label from the first read and one snapshot",
+          "[rbac_store][visibility][enforcement_view]") {
+    using View = RbacStore::EnforcementView;
+    constexpr RbacEnforcementLabel kEn = RbacEnforcementLabel::kEnabled;
+    constexpr RbacEnforcementLabel kDis = RbacEnforcementLabel::kDisabled;
+    constexpr RbacEnforcementLabel kDeg = RbacEnforcementLabel::kDegraded;
+    for (const bool first : {false, true}) {
+        for (const bool enabled : {false, true}) {
+            for (const bool stale : {false, true}) {
+                INFO("first=" << first << " enabled=" << enabled << " stale=" << stale);
+                const auto got = rbac_enforcement_label_of(first, View{enabled, stale});
+                if (first || enabled)
+                    CHECK(got == kEn);
+                else if (stale)
+                    CHECK(got == kDeg);
+                else
+                    CHECK(got == kDis);
+            }
+        }
+    }
+    // The named case: the first read said false, and the snapshot is enabled and fresh.
+    CHECK(rbac_enforcement_label_of(false, View{true, false}) == kEn);
+    // A first read of false with a snapshot that is disabled and fresh is the one kDisabled.
+    CHECK(rbac_enforcement_label_of(false, View{false, false}) == kDis);
+    // A first read of false with a stale view never reads as disabled.
+    CHECK(rbac_enforcement_label_of(false, View{false, true}) == kDeg);
+}
+
+TEST_CASE("RbacStore::enforcement_view reports the flag and the staleness it holds, without "
+          "refreshing",
+          "[rbac_store][visibility][enforcement_view][pg]") {
+    SECTION("a not-open store is disabled and stale") {
+        PgPool bad{{.conninfo = "host=127.0.0.1 port=1 dbname=nope user=nope connect_timeout=1",
+                    .size = 1}};
+        RbacStore broken{bad};
+        REQUIRE_FALSE(broken.is_open());
+        const auto view = broken.enforcement_view();
+        CHECK_FALSE(view.enabled);
+        CHECK(view.stale);
+    }
+    SECTION("an open store reports its cached flag and the staleness of the same moment") {
+        RBAC_STORE(store);
+        store.set_rbac_enabled(true);
+        auto view = store.enforcement_view();
+        CHECK(view.enabled);
+        CHECK_FALSE(view.stale);
+        CHECK(view.stale == store.rbac_enabled_view_degraded());
+        // Aged past the bound with nothing to refresh it: the snapshot says stale and still shows
+        // the cached flag. It does not refresh, so asking again gives the same answer.
+        store.age_refresh_state_for_test(std::chrono::milliseconds(5200));
+        view = store.enforcement_view();
+        CHECK(view.enabled);
+        CHECK(view.stale);
+        const auto again = store.enforcement_view();
+        CHECK(again.enabled);
+        CHECK(again.stale);
+        CHECK(again.stale == store.rbac_enabled_view_degraded());
+    }
+}
+
 // The one asymmetry the header comment on rbac_enforcement_label() flags
 // explicitly: a store that is cached-ENABLED but whose generation view is
 // ALSO stale classifies as kEnabled, not kDegraded — is_rbac_enabled() short-

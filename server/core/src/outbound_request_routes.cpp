@@ -321,9 +321,9 @@ void OutboundRequestRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
     };
 
     // The answer of a store that is unavailable: 503 with the store wait. It counts under the
-    // submit-refused metric unless `counted` is false: a read whose scope could not be decided
-    // is not a refused submit, so it is answered and not counted.
-    const auto answer_unavailable = [count](httplib::Response& res, bool counted = true) {
+    // submit-refused metric only when `counted` is true: the metric counts refused submits, and a
+    // read (a list or a get, including one whose scope could not be decided) is never one.
+    const auto answer_unavailable = [count](httplib::Response& res, bool counted) {
         if (counted)
             count(ob::kRefusedUnavailable);
         rest_error(res, 503, ob::request_error_message(ob::RequestError::Unavailable),
@@ -477,13 +477,12 @@ void OutboundRequestRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
         res.set_content(ok_json(std::move(data)), "application/json");
     });
 
-    sink.Get("/api/v1/outbound/requests", [this, read_gate, slug_of, count](
-                                              const httplib::Request& req, httplib::Response& res) {
+    sink.Get("/api/v1/outbound/requests", [this, read_gate, slug_of](const httplib::Request& req,
+                                                                     httplib::Response& res) {
         const auto scope = read_gate(req, res);
         if (!scope)
             return;
         const auto bad = [&](std::string_view message) {
-            count(ob::kRefusedBadRequest);
             rest_error(res, 400, message, "bad_query");
         };
         ob::ListFilter filter;

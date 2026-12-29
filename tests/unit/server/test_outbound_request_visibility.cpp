@@ -15,6 +15,7 @@
 #include "audit_store.hpp"
 #include "auth_routes.hpp"
 #include "engine_principal_store.hpp"
+#include "forensics_visibility.hpp"
 #include "management_group_store.hpp"
 #include "oidc_provider.hpp"
 #include "outbound_request_read_scope.hpp"
@@ -48,6 +49,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 using namespace yuzu::server;
@@ -514,6 +516,30 @@ void make_enforcement_view_unconfirmed(RbacStore& rbac, const std::string& dsn) 
     rbac.age_refresh_state_for_test(std::chrono::milliseconds(5200));
 }
 
+// Stores the enforcement flag `enabled` under a higher generation (the row may have been deleted),
+// makes a refresh due and lets it complete: the view is fresh afterwards and has adopted the flag.
+// Run from the gate's test seam, it is a refresh that lands between the gate's branch choice and
+// its permission check.
+void heal_enforcement_view(RbacStore& rbac, const std::string& dsn, bool enabled) {
+    {
+        yuzu::server::pg::PgConn c{PQconnectdb(dsn.c_str())};
+        REQUIRE(PQstatus(c.get()) == CONNECTION_OK);
+        const std::string put = std::string{"INSERT INTO rbac_store.rbac_meta (key, value) VALUES "
+                                            "('rbac_enabled', '"} +
+                                (enabled ? "true" : "false") +
+                                "') ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value";
+        yuzu::server::pg::PgResult flag{PQexec(c.get(), put.c_str())};
+        REQUIRE(flag.ok());
+        yuzu::server::pg::PgResult gen{
+            PQexec(c.get(), "UPDATE rbac_store.rbac_meta SET value = (value::bigint + 5)::text "
+                            "WHERE key = 'write_generation'")};
+        REQUIRE(gen.ok());
+    }
+    rbac.age_refresh_state_for_test(std::chrono::milliseconds(5200));
+    REQUIRE(rbac.is_rbac_enabled() == enabled); // this read is the refresh
+    REQUIRE_FALSE(rbac.rbac_enabled_view_degraded());
+}
+
 // The details of every `auth.permission_required` row that names OutboundRequestAll:Read.
 std::vector<std::string> permission_row_details(AuditStore& audit) {
     AuditQuery q;
@@ -671,6 +697,99 @@ TEST_CASE("request read scope: RBAC on in the cached flag with a view that canno
     CHECK(is_unavailable(rig.resolve(plain, "plain_v2")));
     // A grant that is found still admits.
     CHECK(is_all(rig.resolve(wide, "wide_v2")));
+}
+
+TEST_CASE("request read scope: a refresh that lands between the label and the check decides the "
+          "answer from one snapshot",
+          "[pg][outbound_request_visibility][unconfirmed_view][race]") {
+    // The cached flag says RBAC is on and its view could not be refreshed, so the label chooses the
+    // RBAC branch. The gate's test seam runs between that choice and the permission check, and
+    // lets a refresh land there. The view is fresh when the check answers "no grant"; whether that
+    // answer is a refusal depends on the flag the refresh adopted. A gate that decides from the
+    // view alone, or from a view read before the seam, gets the wrong one of the two answers.
+    VisibilityRig rig;
+    rig.rbac.set_rbac_enabled(true);
+    const std::string dsn = rig.rbac_bundle.dsn();
+
+    SECTION("RBAC was turned off: a legacy administrator with no grant is Unavailable, never own") {
+        REQUIRE(rig.auth_mgr.upsert_user("admin_t1", "password1234", auth::Role::admin));
+        auto raw = rig.api_tokens->create_token("plain", "admin_t1", now_seconds() + 3600);
+        REQUIRE(raw.has_value());
+        auto token = rig.bearer_request(*raw);
+        REQUIRE(is_own(rig.resolve(token, "admin_t1"), "admin_t1")); // sanity: RBAC on, no grant
+        const auto before = permission_row_details(*rig.audit).size();
+
+        make_enforcement_view_unconfirmed(rig.rbac, dsn);
+        REQUIRE(rbac_enforcement_label(&rig.rbac) == RbacEnforcementLabel::kEnabled);
+        REQUIRE(rig.rbac.rbac_enabled_view_degraded());
+        int seam_runs = 0;
+        rig.ar->set_after_enforcement_label_for_test([&] {
+            ++seam_runs;
+            heal_enforcement_view(rig.rbac, dsn, /*enabled=*/false);
+        });
+        CHECK(is_unavailable(rig.resolve(token, "admin_t1")));
+        CHECK(seam_runs == 1);
+        const auto rows = permission_row_details(*rig.audit);
+        REQUIRE(rows.size() == before + 1);
+        CHECK(rows[0] == kUnconfirmedRow);
+
+        // The view is fresh and RBAC is off now: the same administrator reads all.
+        rig.ar->set_after_enforcement_label_for_test(nullptr);
+        REQUIRE(rbac_enforcement_label(&rig.rbac) == RbacEnforcementLabel::kDisabled);
+        CHECK(is_all(rig.resolve(token, "admin_t1")));
+    }
+
+    SECTION("RBAC is still on: an account with no grant reads own, with no false Unavailable") {
+        REQUIRE(rig.auth_mgr.upsert_user("plain_t2", "password1234", auth::Role::user));
+        auto raw = rig.api_tokens->create_token("plain", "plain_t2", now_seconds() + 3600);
+        REQUIRE(raw.has_value());
+        auto token = rig.bearer_request(*raw);
+        make_enforcement_view_unconfirmed(rig.rbac, dsn);
+        REQUIRE(rbac_enforcement_label(&rig.rbac) == RbacEnforcementLabel::kEnabled);
+        REQUIRE(rig.rbac.rbac_enabled_view_degraded());
+        rig.ar->set_after_enforcement_label_for_test(
+            [&] { heal_enforcement_view(rig.rbac, dsn, /*enabled=*/true); });
+        CHECK(is_own(rig.resolve(token, "plain_t2"), "plain_t2"));
+        CHECK(permission_row_details(*rig.audit) == std::vector<std::string>{kPlainRbacRow});
+    }
+}
+
+TEST_CASE("an enforcement view this server cannot confirm is Unavailable at every opt-in consumer "
+          "for an account without the grant",
+          "[pg][outbound_request_visibility][unconfirmed_view][consumers]") {
+    VisibilityRig rig;
+    rig.rbac.set_rbac_enabled(true);
+    auto plain = rig.cookie_request("plain_t4", auth::Role::user);
+    const ForensicsVisibilityDeps forensics{.auth_routes = rig.ar.get(), .metrics = nullptr};
+    const auto probe = [&](const char* securable) {
+        httplib::Response res;
+        const bool granted =
+            rig.ar->probe_permission_unavailable_aware(plain, res, securable, "Read");
+        return std::pair{granted, res.status};
+    };
+
+    // Healthy and fresh: a definitive refusal at each consumer.
+    REQUIRE(rbac_enforcement_label(&rig.rbac) == RbacEnforcementLabel::kEnabled);
+    REQUIRE_FALSE(rig.rbac.rbac_enabled_view_degraded());
+    {
+        const auto answer = resolve_forensics_visible(forensics, plain);
+        CHECK((answer.has_value() && answer->has_value() && (*answer)->empty()));
+    }
+    CHECK(rig.ar->probe_permission_for_read_tier(plain, "Approval", "Read") ==
+          AuthRoutes::TierProbe::kDenied);
+    CHECK(probe("ManagementGroup") == std::pair{false, 403});
+
+    make_enforcement_view_unconfirmed(rig.rbac, rig.rbac_bundle.dsn());
+    REQUIRE(rbac_enforcement_label(&rig.rbac) == RbacEnforcementLabel::kEnabled);
+    REQUIRE(rig.rbac.rbac_enabled_view_degraded());
+    // The Forensics resolver: the rows are withheld as an unknown, never as a denial.
+    const auto answer = resolve_forensics_visible(forensics, plain);
+    CHECK((!answer.has_value() && answer.error() == ForensicsUnknown::RbacUnavailable));
+    // The approval read tier: the decision could not be made.
+    CHECK(rig.ar->probe_permission_for_read_tier(plain, "Approval", "Read") ==
+          AuthRoutes::TierProbe::kUnavailable);
+    // The collection settings gate call (the per-group routes answer this 503 as their own).
+    CHECK(probe("ManagementGroup") == std::pair{false, 503});
 }
 
 TEST_CASE("request read scope: an account role that cannot be read is Unavailable, never own",
