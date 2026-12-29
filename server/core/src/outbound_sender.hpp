@@ -262,6 +262,13 @@ public:
     /// state; returns how many. At most `limit`.
     [[nodiscard]] virtual RequestResult<std::size_t> end_overdue_probes(std::size_t limit,
                                                                         const LeaderFence&) = 0;
+    /// The delivered request whose duplicate look is due first (see
+    /// OutboundRequestStore::next_duplicate_look).
+    [[nodiscard]] virtual RequestResult<std::optional<DuplicateLook>>
+    next_duplicate_look(const LeaderFence&, std::span<const std::int64_t> excluded_connections) = 0;
+    /// Stores one step of that look. false: the step no longer applies.
+    [[nodiscard]] virtual RequestResult<bool>
+    record_duplicate_step(const LeaderFence&, std::string_view id, const DuplicateStep&) = 0;
     /// Requests whose outcome audit row is still owed (the gauge's source).
     [[nodiscard]] virtual RequestResult<std::int64_t> count_audit_owed() const = 0;
     /// The age in seconds since the request last changed (`updated_at`) of the oldest request
@@ -302,6 +309,11 @@ public:
                                                          std::string_view outcome_reason) override;
     [[nodiscard]] RequestResult<std::size_t> end_overdue_probes(std::size_t limit,
                                                                 const LeaderFence&) override;
+    [[nodiscard]] RequestResult<std::optional<DuplicateLook>>
+    next_duplicate_look(const LeaderFence&,
+                        std::span<const std::int64_t> excluded_connections) override;
+    [[nodiscard]] RequestResult<bool> record_duplicate_step(const LeaderFence&, std::string_view id,
+                                                            const DuplicateStep&) override;
     [[nodiscard]] RequestResult<std::int64_t> count_audit_owed() const override;
     [[nodiscard]] RequestResult<std::int64_t> oldest_audit_owed_age_seconds() const override;
     [[nodiscard]] std::expected<Connection, ConnectionError>

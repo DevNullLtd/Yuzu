@@ -2422,6 +2422,7 @@ if build_server
       'unit/server/test_outbound_request.cpp', # outbound REST engine (PR 1.5): request state table, refusals, digests (pure, no PG)
       'unit/server/test_outbound_enqueue_service.cpp', # outbound REST engine (PR 1.5): enqueue service over a fake backend (no PG)
       'unit/server/test_outbound_sender.cpp', # outbound REST engine (PR 1.6): the sender over fakes (no PG)
+      'unit/server/test_outbound_sender_duplicate.cpp', # outbound REST engine: the sender's duplicate look over fakes (no PG)
       'unit/server/test_outbound_sender_token.cpp', # outbound REST engine (PR 3.1): the sender with an OAuth2 token source over fakes (no PG)
       'unit/server/test_outbound_credential_rotation.cpp', # outbound REST engine: a credential switched while requests are sent
       'unit/server/test_outbound_submitter_authority.cpp', # outbound REST engine (PR 1.8): the send-time submitter check over fakes (no PG)
@@ -2437,6 +2438,7 @@ if build_server
       'unit/server/test_outbound_request_store_resolution.cpp', # outbound REST engine (PR 1.9): cancel, resolve, attempts, gauges, [pg][outbound_resolution]
       'unit/server/test_outbound_request_store_claim.cpp', # outbound REST engine (PR 1.6): claim, intent, settle, reclaim, [pg][outbound_claim]
       'unit/server/test_outbound_request_store_probe.cpp', # outbound REST engine: the check of an unclear send, [pg][outbound_request][outbound_probe]
+      'unit/server/test_outbound_request_store_duplicate.cpp', # outbound REST engine: the duplicate look, [pg][outbound_request][outbound_duplicate]
       'unit/server/test_outbound_request_store_ordering.cpp', # outbound REST engine (PR 2.3): ordering key claim rule, release, caps, [pg][outbound_ordering]
       'unit/server/test_outbound_ordering_property.cpp', # outbound REST engine (PR 2.3): ordering rule under random fault schedules, [pg][outbound_ordering_property]
       'unit/server/test_outbound_request_store.cpp', # outbound REST engine (PR 1.5): request store, [pg][outbound_request] (some cases need no PG)

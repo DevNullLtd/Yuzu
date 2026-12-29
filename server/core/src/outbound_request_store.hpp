@@ -353,6 +353,23 @@ public:
     /// touched: it finishes, and a lost one is reclaimed. Returns how many checks ended.
     [[nodiscard]] Result<std::size_t> end_overdue_probes(std::size_t limit,
                                                          const LeaderFence& fence);
+    /// The delivered request whose duplicate look is due first, or nullopt. Due: `delivered`, a
+    /// class C mutation sent at least twice in a way that may have reached the vendor
+    /// (`effect_sends`), no duplicate recorded, no look finished, and kDuplicateLookDelay past the
+    /// delivery (or past the time a step set). A connection in `excluded_connections`, or with a
+    /// `sending` request, is left out, except that an `overdue` look is given whatever its
+    /// connection: nothing is read for it. Reads only, under the epoch fence: a caller that is not
+    /// the leader gets nullopt. Nothing is claimed; record_duplicate_step guards each write.
+    [[nodiscard]] Result<std::optional<DuplicateLook>>
+    next_duplicate_look(const LeaderFence& fence,
+                        std::span<const std::int64_t> excluded_connections) const;
+    /// Stores one step of a look (see DuplicateStep), under the epoch fence. Finish with
+    /// `Duplicate` also sets `duplicate_found`. It never changes the state, the reason, the
+    /// reference, `updated_at` or `audit_owed`. false when the request is not `delivered`, its look
+    /// is finished, a duplicate is recorded, the step is for another generation or the fence no
+    /// longer holds. A step with fields that do not fit its kind is DbError.
+    [[nodiscard]] Result<bool> record_duplicate_step(const LeaderFence& fence, std::string_view id,
+                                                     const DuplicateStep& step);
     /// Clears `audit_owed` of the attempt `attempt_no` once its audit row is stored, but only while
     /// the request still holds the reason the row was built from (`outcome_reason`, 1 to 128
     /// characters; an empty or longer one is DbError). false when the flag was not set, is
