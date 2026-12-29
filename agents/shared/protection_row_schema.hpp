@@ -19,7 +19,8 @@
 //
 // The fourth section, `service`, is not a plugin row kind: agent core reads the services plugin's
 // `list` text for the admin's watched names (watched_service_rows, sync_source_protection.hpp) and
-// writes one `service|<watched name>|<state>` record per name.
+// writes one `service|<watched name>|<state>` record per name, the state `running`, `stopped` or
+// `not_found`.
 //
 // Pure and header-only: no OS call, no agent-core include.
 #pragma once
@@ -70,8 +71,6 @@ inline constexpr std::array<std::string_view, 3> kProtectionRealtimeStates = {
     "enabled", "disabled", "unknown"};
 inline constexpr std::array<std::string_view, 6> kProtectionEncryptionStates = {
     "encrypted", "suspended", "encrypting", "decrypting", "not_encrypted", "unknown"};
-inline constexpr std::array<std::string_view, 3> kProtectionServiceStates = {"running", "stopped",
-                                                                             "not_found"};
 
 template <std::size_t N>
 [[nodiscard]] constexpr bool protection_in(const std::array<std::string_view, N>& vocabulary,

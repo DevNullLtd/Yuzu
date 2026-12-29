@@ -136,10 +136,6 @@ TEST_CASE("protection schema: watched service names and states", "[sync][protect
         CAPTURE(name);
         CHECK_FALSE(protection_service_name_ok(name));
     }
-    for (const char* v : {"running", "stopped", "not_found"})
-        CHECK(protection_in(kProtectionServiceStates, v));
-    for (const char* v : {"active", "Running", ""})
-        CHECK_FALSE(protection_in(kProtectionServiceStates, v));
     CHECK(kProtectionMaxWatchedServices == 16);
 }
 
