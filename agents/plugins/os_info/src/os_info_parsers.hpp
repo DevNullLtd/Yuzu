@@ -235,6 +235,17 @@ inline std::string first_failed_cause(std::initializer_list<const RegField*> fie
 
 // ---- os-release --------------------------------------------------------------------------------
 
+/// os-release(5): the file is /etc/os-release, and /usr/lib/os-release when that one is missing.
+/// `read_at(path)` returns the read result and `is_missing(result)` says the file is not there; any
+/// other failure is the answer, and the second file is not read.
+template <typename ReadAt, typename IsMissing>
+[[nodiscard]] auto read_os_release_file(ReadAt&& read_at, IsMissing&& is_missing) {
+    auto result = read_at("/etc/os-release");
+    if (is_missing(result))
+        return read_at("/usr/lib/os-release");
+    return result;
+}
+
 /// The value of `field` in /etc/os-release text, with a trailing CR and one matching pair of
 /// surrounding single or double quotes removed. Empty when the field is absent.
 [[nodiscard]] inline std::string os_release_field(std::string_view content, std::string_view field) {
@@ -255,7 +266,7 @@ inline std::string first_failed_cause(std::initializer_list<const RegField*> fie
     return {};
 }
 
-/// What /etc/os-release declares about the end of support of this OS.
+/// What os-release declares about the end of support of this OS.
 struct SupportEndFacts {
     std::string os_id;      ///< ID, empty when absent
     std::string version_id; ///< VERSION_ID, empty when absent

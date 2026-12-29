@@ -203,7 +203,13 @@ LocaltimeLink read_localtime_link() {
 constexpr std::size_t kOsReleaseCap = 64 * 1024;
 
 yuzu::shared::FileRead read_os_release() {
-    return yuzu::shared::read_file("/etc/os-release", kOsReleaseCap, yuzu::shared::Leaf::follow);
+    return yuzu::os_info::read_os_release_file(
+        [](const char* path) {
+            return yuzu::shared::read_file(path, kOsReleaseCap, yuzu::shared::Leaf::follow);
+        },
+        [](const yuzu::shared::FileRead& r) {
+            return r.error == yuzu::shared::ReadError::io && r.err == ENOENT;
+        });
 }
 
 std::string read_os_release_field(const char* field) {
@@ -648,7 +654,8 @@ int do_install_date(yuzu::CommandContext& ctx) {
 const YuzuActionDescriptor kActionDescriptors[] = {
     {
         /* .action      = */ "os_name",
-        /* .linux_leg   = */ {YUZU_SUPPORT_SUPPORTED, 1, "/etc/os-release", nullptr},
+        /* .linux_leg   = */
+        {YUZU_SUPPORT_SUPPORTED, 1, "/etc/os-release, else /usr/lib/os-release", nullptr},
         /* .macos_leg   = */
         {YUZU_SUPPORT_SUPPORTED, 1, "SystemVersion.plist + sysctlbyname", nullptr},
         /* .windows_leg = */
@@ -685,7 +692,9 @@ const YuzuActionDescriptor kActionDescriptors[] = {
     },
     {
         /* .action      = */ "os_display_version",
-        /* .linux_leg   = */ {YUZU_SUPPORT_SUPPORTED, 1, "/etc/os-release VERSION_ID", nullptr},
+        /* .linux_leg   = */
+        {YUZU_SUPPORT_SUPPORTED, 1, "/etc/os-release VERSION_ID, else /usr/lib/os-release",
+         nullptr},
         /* .macos_leg   = */
         {YUZU_SUPPORT_SUPPORTED, 1, "SystemVersion.plist + sysctlbyname", nullptr},
         /* .windows_leg = */
@@ -734,7 +743,7 @@ const YuzuActionDescriptor kActionDescriptors[] = {
     {
         /* .action      = */ "support_end",
         /* .linux_leg   = */
-        {YUZU_SUPPORT_SUPPORTED, 1, "/etc/os-release SUPPORT_END",
+        {YUZU_SUPPORT_SUPPORTED, 1, "/etc/os-release SUPPORT_END, else /usr/lib/os-release",
          "a date only where the distribution declares one"},
         /* .macos_leg   = */ {YUZU_SUPPORT_UNSUPPORTED, 0, nullptr, nullptr},
         /* .windows_leg = */ {YUZU_SUPPORT_UNSUPPORTED, 0, nullptr, nullptr},

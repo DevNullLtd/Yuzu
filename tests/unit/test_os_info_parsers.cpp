@@ -4,6 +4,8 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <cstring>
+#include <string>
+#include <vector>
 
 #include <os_info_parsers.hpp>
 
@@ -295,6 +297,33 @@ TEST_CASE("os_release_field", "[os_info][parsers][agent]") {
     CHECK(os_release_field("VERSION_ID=\"24.04\"\r\nID=ubuntu\r\n", "VERSION_ID") == "24.04");
     CHECK(os_release_field("ID=ubuntu\r\n", "ID") == "ubuntu");
     CHECK(os_release_field("VERSION_ID='24.04\"\n", "VERSION_ID") == "'24.04\""); // unmatched pair kept
+}
+
+TEST_CASE("read_os_release_file reads the second file only when the first is missing",
+          "[os_info][parsers][agent]") {
+    enum class Got { ok, missing, refused };
+    struct Row {
+        Got etc, usr_lib, want;
+        std::vector<std::string> asked;
+    };
+    const std::string etc = "/etc/os-release";
+    const std::string lib = "/usr/lib/os-release";
+    const std::vector<Row> rows{{Got::ok, Got::refused, Got::ok, {etc}},
+                                {Got::missing, Got::ok, Got::ok, {etc, lib}},
+                                {Got::missing, Got::refused, Got::refused, {etc, lib}},
+                                {Got::missing, Got::missing, Got::missing, {etc, lib}},
+                                {Got::refused, Got::ok, Got::refused, {etc}}};
+    for (const auto& row : rows) {
+        std::vector<std::string> asked;
+        const auto got = read_os_release_file(
+            [&](const char* path) {
+                asked.emplace_back(path);
+                return path == etc ? row.etc : row.usr_lib;
+            },
+            [](Got g) { return g == Got::missing; });
+        CHECK(got == row.want);
+        CHECK(asked == row.asked);
+    }
 }
 
 TEST_CASE("support_end_facts reads the three declared fields", "[os_info][parsers][agent]") {
