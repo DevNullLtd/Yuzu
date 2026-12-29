@@ -806,7 +806,8 @@ section-bearing actions, including `processors`, `memory` and
 | typed PERMISSION_DENIED | `permission_denied` | same |
 | rc != 0 | `unavailable` | `agent:action_absent` when the output starts `unknown action`, else `agent:rc=<n>` |
 | capture truncated | `unavailable` | `agent:truncated` |
-| `disk_actions` or `san_inventory` not loaded | `unavailable` | `agent:plugin_not_loaded` |
+| `disk_actions`, `san_inventory`, `bitlocker`, `mgmt_posture` or `virtualization` not loaded | `unavailable` | `agent:plugin_not_loaded` |
+| `bitlocker`, `mgmt_posture` or `virtualization` switched off | `disabled` | `switched_off` |
 | provenance ends in `:deadline_exceeded`, `:call_in_progress` or `:abandoned_call_pending` | none: the cycle is skipped | see below |
 | a mount point was redacted | `constrained` | `agent:mount_points_redacted`, placed before any plugin reason |
 
