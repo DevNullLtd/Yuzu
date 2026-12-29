@@ -117,8 +117,9 @@ cadences.
   row give the UTC date of the recorded install time, so an install near midnight can read a
   day earlier or later than the device's local calendar. A device driver row gives the
   driver date when it is a real date from 1970 on, otherwise empty. Every other row is empty,
-  macOS application, dpkg, apk and pacman rows among them, as is any value that is not a date:
-  the agent and the server both blank it. A macOS application row is empty because
+  macOS application, dpkg, apk and pacman rows among them. The agent sends a value that is not
+  such a date as empty, and the server refuses a section that carries one
+  (`bad_install_date`). A macOS application row is empty because
   `system_profiler`'s Last Modified is a modification time, not an install time.
 
   **`publisher` is never empty.** It is the vendor the source itself declares; when a
@@ -899,7 +900,7 @@ section that broke the blob v3 grammar, and the warn-level server log line "v3 s
 refused" names the agent and the reason. The reason is one of `unknown_facet`, `duplicate_facet`,
 `unknown_status`, `rows_in_status_only`, `delete_in_full`, `wrong_record_for_facet`,
 `source_mismatch`, `unknown_record`, `bad_record`, `bad_row_hash`, `bad_version_source`,
-`bad_attributes`, `row_cap`, `nul_byte` or `unterminated`. The agent resends the same bytes, so a
+`bad_attributes`, `bad_install_date`, `row_cap`, `nul_byte` or `unterminated`. The agent resends the same bytes, so a
 refusal never clears on its own, and the refused facet keeps its previous rows and section hash (its rows go stale; nothing is
 deleted) until the agent is fixed. The one exception is a device's first v3 call that applies a section: its v2 rows were
 already replaced, so a facet refused then has no rows to keep. `facet="unknown"` on the counter means the server does not
