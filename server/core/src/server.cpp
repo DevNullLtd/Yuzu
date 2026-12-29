@@ -13310,6 +13310,7 @@ public:
             .certificate_inventory = certificate_inventory_store_.get(),
             .guaranteed_state = guaranteed_state_store_.get(),
             .protection = protection_store_.get(),
+            .software_lifecycle = software_lifecycle_store_.get(),
             .management_group_memberships = mgmt_group_store_.get(),
         }};
         return cascade.decommission(agent_id);
