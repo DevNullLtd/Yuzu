@@ -32,6 +32,7 @@
 #include <fstream>
 #include <functional>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <vector>
 
@@ -39,8 +40,9 @@
 
 namespace yuzu::agent {
 
-/// What one probe of a listed device found. `damaged` is a LUKS signature with no valid primary
-/// header: a LUKS2 volume cryptsetup can still open from its second header, or a leftover of one.
+/// What one probe of a listed device found. `damaged` is a LUKS signature that does not show a
+/// volume by itself: no valid primary header (a LUKS2 volume cryptsetup can still open from its
+/// second header, or a leftover of one), or a valid one beside another filesystem's signature.
 enum class LuksProbeResult { unread, not_luks, luks, damaged };
 
 struct LuksProbe {
@@ -120,9 +122,25 @@ inline bool is_luks2_secondary(const std::array<unsigned char, kLuksHeaderBytes>
     return named == offset;
 }
 
+/// A signature written past the first 512 bytes by a filesystem that can leave offset 0 as it was.
+struct OtherSignature {
+    std::uint64_t at;
+    std::string_view magic;
+};
+
+/// The signatures looked for beside a valid LUKS header. A LUKS header's own bytes at these places
+/// are zero: a LUKS1 header ends at byte 592 and its first key slot starts at 4096, and a LUKS2
+/// binary header is zero from 512 to 4096.
+inline constexpr std::array<OtherSignature, 3> kOtherSignatures{{
+    {1024, "\x10\x20\xf5\xf2"}, // F2FS
+    {1080, "\x53\xef"},         // ext2, ext3, ext4
+    {4086, "SWAPSPACE2"},       // swap made with 4 KiB pages
+}};
+
 /// Reads the LUKS header at offset 0 and, where there is none, the places a LUKS2 second header can
-/// sit. @p read(offset, buffer, size) is pread-shaped: the bytes read, or -errno. A short read is
-/// past the end of the device, so nothing is there; a failed read is `unread` with its errno.
+/// sit; where there is a valid one, the places of kOtherSignatures. @p read(offset, buffer, size) is
+/// pread-shaped: the bytes read, or -errno. A short read is past the end of the device, so nothing
+/// is there; a failed read is `unread` with its errno.
 template <class Read> LuksProbe probe_luks_signature(Read&& read) {
     std::array<unsigned char, kLuksHeaderBytes> header{};
     long got = read(std::uint64_t{0}, header.data(), header.size());
@@ -130,9 +148,19 @@ template <class Read> LuksProbe probe_luks_signature(Read&& read) {
         return {LuksProbeResult::unread, static_cast<int>(-got)};
     if (static_cast<std::size_t>(got) != header.size())
         return {LuksProbeResult::not_luks, 0};
-    if (has_luks_magic(header))
-        return {is_luks_header(header) ? LuksProbeResult::luks : LuksProbeResult::damaged, 0, {},
-                true};
+    if (has_luks_magic(header)) {
+        if (!is_luks_header(header))
+            return {LuksProbeResult::damaged, 0, {}, true};
+        for (const auto& [at, magic] : kOtherSignatures) {
+            got = read(at - at % header.size(), header.data(), header.size());
+            if (got < 0)
+                return {LuksProbeResult::unread, static_cast<int>(-got)};
+            if (static_cast<std::size_t>(got) == header.size() &&
+                std::memcmp(header.data() + at % header.size(), magic.data(), magic.size()) == 0)
+                return {LuksProbeResult::damaged, 0, {}, true};
+        }
+        return {LuksProbeResult::luks, 0, {}, true};
+    }
     for (const std::uint64_t offset : kLuks2SecondaryOffsets) {
         got = read(offset, header.data(), header.size());
         if (got < 0)

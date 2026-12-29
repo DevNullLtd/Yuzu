@@ -66,7 +66,7 @@ LuksScan scan(const LuksScanOps& ops, std::chrono::steady_clock::time_point unti
         if (probe.result == LuksProbeResult::luks)
             out.devices.push_back(name);
         else if (probe.result == LuksProbeResult::damaged) {
-            spdlog::warn("luks scan: {} has a LUKS signature but no valid primary header", name);
+            spdlog::warn("luks scan: {} has a LUKS signature that does not show a volume", name);
             out.damaged.push_back(name);
         }
         else {

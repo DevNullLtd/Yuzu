@@ -27,6 +27,8 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 using namespace std::chrono_literals;
@@ -147,6 +149,47 @@ TEST_CASE("luks signature: a LUKS2 second header with no primary is damaged, nev
             std::memset(out, 0, n);
             return static_cast<long>(n);
         });
+    CHECK(failed.result == LuksProbeResult::unread);
+    CHECK(failed.error == EIO);
+}
+
+TEST_CASE("luks signature: a header beside another filesystem's signature is damaged",
+          "[luks_scan_read][agent]") {
+    // a device of `size` bytes: `header` at 0, `magic` at `at`, the sector of `at` failing on demand
+    const auto probe = [](const Header& header, std::uint64_t at, std::string_view magic,
+                          std::size_t size, bool fails = false) {
+        return yuzu::agent::detail::probe_luks_signature(
+            [&](std::uint64_t offset, unsigned char* out, std::size_t n) -> long {
+                if (fails && offset != 0)
+                    return -EIO;
+                if (offset >= size)
+                    return 0;
+                const std::size_t got = std::min<std::size_t>(n, size - offset);
+                std::memset(out, 0, got);
+                if (offset == 0)
+                    std::memcpy(out, header.data(), got);
+                if (at >= offset && at + magic.size() <= offset + got)
+                    std::memcpy(out + (at - offset), magic.data(), magic.size());
+                return static_cast<long>(got);
+            });
+    };
+    const std::pair<std::uint64_t, std::string_view> others[] = {
+        {1024, "\x10\x20\xf5\xf2"}, {1080, "\x53\xef"}, {4086, "SWAPSPACE2"}};
+    for (const unsigned char version : {1, 2}) {
+        for (const auto& [at, magic] : others) {
+            CAPTURE(int{version}, at);
+            const LuksProbe found = probe(luks_header(version, 0), at, magic, 8192);
+            CHECK(found.result == LuksProbeResult::damaged);
+            CHECK(found.full_header);
+            // the same bytes one place along are not that signature
+            CHECK(probe(luks_header(version, 0), at - 1, magic, 8192).result ==
+                  LuksProbeResult::luks);
+        }
+    }
+    // a device that ends before the signature's place is a LUKS device still
+    CHECK(probe(luks_header(1, 0), 1080, "\x53\xef", 1024).result == LuksProbeResult::luks);
+    // a place that cannot be read is not an absence of another filesystem
+    const LuksProbe failed = probe(luks_header(1, 0), 1080, "\x53\xef", 8192, true);
     CHECK(failed.result == LuksProbeResult::unread);
     CHECK(failed.error == EIO);
 }
