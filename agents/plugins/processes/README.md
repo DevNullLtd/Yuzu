@@ -45,7 +45,7 @@ flowchart LR
 | `list` | ✅ supported · rung 1 · CreateToolhelp32Snapshot | ✅ supported · rung 1 · sysctl(KERN_PROC_ALL) | ✅ supported · rung 1 · /proc enumeration |
 | `list_hashed` | ✅ supported · rung 1 · CreateToolhelp32Snapshot + QueryFullProcessImageNameW + SHA-256 | ✅ supported · rung 1 · sysctl(KERN_PROC_ALL) + proc_pidpath + SHA-256 | ✅ supported · rung 1 · /proc enumeration + readlink(/proc/<pid>/exe) + SHA-256 |
 | `list_tree` | ✅ supported · rung 1 · CreateToolhelp32Snapshot + QueryFullProcessImageNameW + SHA-256 | ✅ supported · rung 1 · sysctl(KERN_PROC_ALL) + proc_pidpath + SHA-256 | ✅ supported · rung 1 · /proc enumeration + readlink(/proc/<pid>/exe) + SHA-256 |
-| `open_files` | ✅ supported · rung 1 · the handle snapshot (File-object handles only) and the volume names through agent core's bounded reads + the bounded descriptor hash; kind=mapped opens each process with PROCESS_QUERY_INFORMATION, names its image mappings (VirtualQueryEx, GetMappedFileNameW) and opens each file by that name for its attributes | ✅ supported · rung 1 · libproc through agent core's bounded descriptor read + the bounded descriptor hash; kind=mapped walks each process's regions with proc_pidinfo(PROC_PIDREGIONPATHINFO) | ✅ supported · rung 1 · /proc/<pid>/fd and /proc/net tables through agent core's bounded descriptor read + the bounded descriptor hash; kind=mapped reads /proc/<pid>/maps and hashes each file by its path while it is still that file |
+| `open_files` | ✅ supported · rung 1 · the handle snapshot (File-object handles only) and the volume names through agent core's bounded reads + the bounded descriptor hash; kind=mapped opens each process with PROCESS_QUERY_LIMITED_INFORMATION, names its image mappings (VirtualQueryEx, GetMappedFileNameW) and opens each file by that name for its attributes | ✅ supported · rung 1 · libproc through agent core's bounded descriptor read + the bounded descriptor hash; kind=mapped walks each process's regions with proc_pidinfo(PROC_PIDREGIONPATHINFO) | ✅ supported · rung 1 · /proc/<pid>/fd and /proc/net tables through agent core's bounded descriptor read + the bounded descriptor hash; kind=mapped reads /proc/<pid>/maps and hashes each file by its path while it is still that file |
 | `query` | ✅ supported · rung 1 · CreateToolhelp32Snapshot | ✅ supported · rung 1 · sysctl(KERN_PROC_ALL) | ✅ supported · rung 1 · /proc enumeration |
 
 **Declared limits per leg** (descriptor fallback text, verbatim):
@@ -98,7 +98,7 @@ The hash opens the file behind a descriptor again, for reading, through a new op
 
 - **Linux.** `/proc/<pid>/maps` needs the same ptrace access check as `fd`.
 - **macOS.** libproc only, as for the descriptors. No task port is taken.
-- **Windows.** Each process is opened with `PROCESS_QUERY_INFORMATION` and nothing else, the documented right of `VirtualQueryEx`. It is wider than the limited query right the other reads use, and EDR products can log it. No memory is read, no handle is duplicated and no privilege is enabled. A process the account may not open is `process_refused`. Each mapped file on a local disk is opened by its kernel name for its attributes only.
+- **Windows.** Each process is opened with `PROCESS_QUERY_LIMITED_INFORMATION` and nothing else. EDR products can log the open. No memory is read, no handle is duplicated and no privilege is enabled. A process the account may not open is `process_refused`. Each mapped file on a local disk is opened by its kernel name for its attributes only.
 
 Account-name lookups go through the OS resolver (`getpwuid_r`, `LookupAccountSidW`), which on a directory-joined host can ask the directory service. Otherwise: no external binaries, no subprocesses, no network access — every leg is an in-process OS call.
 
@@ -405,7 +405,7 @@ The plugin declares a typed status in five cases: on every OS, `list`, `list_has
 ## Sample output
 
 <!-- BEGIN GENERATED: plugin-doc-gen samples -->
-**Windows** — captured: windows Microsoft Windows NT 10.0.26200.0 x64 · bare-metal · 2026-09-07 · SYSTEM; the detail block: Windows 10.0.26300 x86_64, bare-metal, 2026-12-17, interactive user (elevated), filtered to a process of a well-known system account, so it holds no personal name or id; the open_files block: Windows 10.0.26300 x86_64, bare-metal, 2026-12-29, interactive user (elevated), one process of a system service, so it holds no personal name or id · leg-hash da4cac95a1a7
+**Windows** — captured: windows Microsoft Windows NT 10.0.26200.0 x64 · bare-metal · 2026-09-07 · SYSTEM; the detail block: Windows 10.0.26300 x86_64, bare-metal, 2026-12-17, interactive user (elevated), filtered to a process of a well-known system account, so it holds no personal name or id; the open_files block: Windows 10.0.26300 x86_64, bare-metal, 2026-12-29, interactive user (elevated), one process of a system service, so it holds no personal name or id · leg-hash 53a56c454793
 
 ```
 == action=list
@@ -488,7 +488,7 @@ summary||||||||||||||complete||1|0|6|0|0|0
 [result_status] UNDECLARED / UNKNOWN
 ```
 
-**macOS** — captured: macos macOS 26.6.2 arm64 · bare-metal · 2026-09-07 · euid 501 (jsmith); the detail block: macOS 27.2.1 arm64, bare-metal, 2026-12-17, non-root, with the uid and account name replaced by placeholders; the open_files blocks: macOS 27.3.1 arm64, bare-metal, 2026-12-28, euid 501, with a home-directory path replaced by a placeholder · leg-hash da4cac95a1a7
+**macOS** — captured: macos macOS 26.6.2 arm64 · bare-metal · 2026-09-07 · euid 501 (jsmith); the detail block: macOS 27.2.1 arm64, bare-metal, 2026-12-17, non-root, with the uid and account name replaced by placeholders; the open_files blocks: macOS 27.3.1 arm64, bare-metal, 2026-12-28, euid 501, with a home-directory path replaced by a placeholder · leg-hash 53a56c454793
 
 ```
 == action=list
@@ -558,7 +558,7 @@ summary||||||||||||||complete||1|0|4|0|0|0
 [result_status] UNDECLARED / UNKNOWN
 ```
 
-**Linux** — captured: linux Debian GNU/Linux 13 (trixie) aarch64 · container · 2026-09-06 · euid 0; the detail block: Ubuntu 26.04.1 LTS x86_64, vm, 2026-12-17, euid 0, with uids, account names, start times and start tokens replaced by placeholders; the open_files block: Ubuntu 26.04.1 LTS x86_64, vm, 2026-12-29, uid 990 with CAP_DAC_READ_SEARCH and CAP_SYS_PTRACE, private PID namespace, with the lane's log and working paths replaced by placeholders · leg-hash da4cac95a1a7
+**Linux** — captured: linux Debian GNU/Linux 13 (trixie) aarch64 · container · 2026-09-06 · euid 0; the detail block: Ubuntu 26.04.1 LTS x86_64, vm, 2026-12-17, euid 0, with uids, account names, start times and start tokens replaced by placeholders; the open_files block: Ubuntu 26.04.1 LTS x86_64, vm, 2026-12-29, uid 990 with CAP_DAC_READ_SEARCH and CAP_SYS_PTRACE, private PID namespace, with the lane's log and working paths replaced by placeholders · leg-hash 53a56c454793
 
 ```
 == action=list

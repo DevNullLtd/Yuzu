@@ -124,7 +124,7 @@
         },
         "windows": {
           "fallback": "CONSTRAINED/PARTIAL when a listing, process, handle, hash or filter could not be read or judged, or the answer is cut: processes:open_files:<list_causes>; when the OS gave no listing: processes:open_files:not_listed:<cause>",
-          "mechanism": "the handle snapshot (File-object handles only) and the volume names through agent core's bounded reads + the bounded descriptor hash; kind=mapped opens each process with PROCESS_QUERY_INFORMATION, names its image mappings (VirtualQueryEx, GetMappedFileNameW) and opens each file by that name for its attributes",
+          "mechanism": "the handle snapshot (File-object handles only) and the volume names through agent core's bounded reads + the bounded descriptor hash; kind=mapped opens each process with PROCESS_QUERY_LIMITED_INFORMATION, names its image mappings (VirtualQueryEx, GetMappedFileNameW) and opens each file by that name for its attributes",
           "rung": "1",
           "support": "supported"
         }
@@ -524,7 +524,7 @@
     "gathered": true,
     "mutating": false
   },
-  "leg_hash": "da4cac95a1a7",
+  "leg_hash": "53a56c454793",
   "manifest_version": 1,
   "name": "processes",
   "outputs": [
@@ -1643,7 +1643,7 @@
       "stamp": {
         "date": "2026-09-06",
         "host_class": "container",
-        "leg_hash": "da4cac95a1a7",
+        "leg_hash": "53a56c454793",
         "os": "linux",
         "os_version": "Debian GNU/Linux 13 (trixie) aarch64",
         "privilege": "euid 0; the detail block: Ubuntu 26.04.1 LTS x86_64, vm, 2026-12-17, euid 0, with uids, account names, start times and start tokens replaced by placeholders; the open_files block: Ubuntu 26.04.1 LTS x86_64, vm, 2026-12-29, uid 990 with CAP_DAC_READ_SEARCH and CAP_SYS_PTRACE, private PID namespace, with the lane's log and working paths replaced by placeholders"
@@ -1769,7 +1769,7 @@
       "stamp": {
         "date": "2026-09-07",
         "host_class": "bare-metal",
-        "leg_hash": "da4cac95a1a7",
+        "leg_hash": "53a56c454793",
         "os": "macos",
         "os_version": "macOS 26.6.2 arm64",
         "privilege": "euid 501 (jsmith); the detail block: macOS 27.2.1 arm64, bare-metal, 2026-12-17, non-root, with the uid and account name replaced by placeholders; the open_files blocks: macOS 27.3.1 arm64, bare-metal, 2026-12-28, euid 501, with a home-directory path replaced by a placeholder"
@@ -1898,7 +1898,7 @@
       "stamp": {
         "date": "2026-09-07",
         "host_class": "bare-metal",
-        "leg_hash": "da4cac95a1a7",
+        "leg_hash": "53a56c454793",
         "os": "windows",
         "os_version": "Microsoft Windows NT 10.0.26200.0 x64",
         "privilege": "SYSTEM; the detail block: Windows 10.0.26300 x86_64, bare-metal, 2026-12-17, interactive user (elevated), filtered to a process of a well-known system account, so it holds no personal name or id; the open_files block: Windows 10.0.26300 x86_64, bare-metal, 2026-12-29, interactive user (elevated), one process of a system service, so it holds no personal name or id"

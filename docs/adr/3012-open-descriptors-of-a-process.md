@@ -487,9 +487,10 @@ The mapped listing and `hash_mapped_file` add one right, on Windows:
   reading another account's `maps` needs the ptrace access check of ADR-3009, and a process the agent may not inspect is
   `refused`.
 - **macOS:** `proc_listallpids`, `proc_pid_rusage` (V2) and `proc_pidinfo(PROC_PIDREGIONPATHINFO)`. No task port is taken.
-- **Windows:** one `OpenProcess` per process with `PROCESS_QUERY_INFORMATION` and nothing else, not inheritable, the
-  documented right of `VirtualQueryEx`; it is wider than the limited query right of the other listings, and an
-  endpoint-security product can log it. No memory is read or written, no handle is duplicated and no privilege is
+- **Windows:** one `OpenProcess` per process with `PROCESS_QUERY_LIMITED_INFORMATION` and nothing else, not inheritable,
+  the limited query right of the other listings. Microsoft's page for `VirtualQueryEx` names the wider
+  `PROCESS_QUERY_INFORMATION`; the narrower right is relied on as measured on a Windows host, and a build that
+  refuses it reads `refused` or `failed`, never a shorter list. An endpoint-security product can log the open. No memory is read or written, no handle is duplicated and no privilege is
   enabled. A file is opened by its kernel name for `FILE_READ_ATTRIBUTES` and `SYNCHRONIZE` only, with full sharing and
   no reparse point followed.
 
