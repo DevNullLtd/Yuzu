@@ -278,7 +278,9 @@ void HardwareRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
             HardwareListPage degraded;
             degraded.query = *normalised;
             degraded.containment_ui = deps_.containment_ui;
-            send_html(res, render_hardware_list_fragment(degraded, false, /*roster_unavailable=*/true, results_only));
+            send_html(res, render_hardware_list_fragment(
+                               degraded, false, /*roster_unavailable=*/true, results_only,
+                               /*tags_degraded=*/false, now_secs() * 1000));
             return;
         }
         HardwareListPage page = build_hardware_list_page(std::move(scoped), *normalised);
@@ -330,7 +332,8 @@ void HardwareRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                 (page.roster_truncated ? " roster_truncated=1" : ""));
         (void)persisted; // HTML fragment: set-and-proceed — the header is the signal
 
-        send_html(res, render_hardware_list_fragment(page, all.ci_degraded, false, results_only, all.tags_degraded));
+        send_html(res, render_hardware_list_fragment(page, all.ci_degraded, false, results_only,
+                                                     all.tags_degraded, now_secs() * 1000));
     });
 
     // -- Fragment: CI record (overview / installed software / tags lenses) --

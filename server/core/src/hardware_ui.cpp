@@ -374,11 +374,13 @@ std::string pagination(const HardwareListQuery& q, std::size_t total_matching) {
 }
 
 std::string row_html(const InventoryDeviceRow& d, const HardwareListQuery& q, bool quarantined,
-                     bool containment_ui) {
+                     bool containment_ui, std::int64_t now_ms) {
     const std::string name = d.hostname.empty() ? d.agent_id : d.hostname;
-    const std::string status_pill = d.online
-        ? "<span class=\"pill ok\">online</span>"
-        : (d.stale ? "<span class=\"pill warn\">stale</span>" : "<span class=\"pill idle\">offline</span>");
+    std::string status_pill = d.online ? "<span class=\"pill ok\">online</span>"
+                                       : (d.stale ? "<span class=\"pill warn\">stale</span>"
+                                                  : "<span class=\"pill idle\">offline</span>");
+    if (const std::string pill = unconfirmed_pill(d.last_seen_ms, now_ms); !pill.empty())
+        status_pill += " " + pill;
     // Quarantined pill + the row's route into the Containment lens. The link is a plain
     // anchor (the create dialog needs OS/online/whitelist context, and 50 live buttons
     // would need 50 scoped probes); yuzu-estate.js stops the row's own click handler from
@@ -465,7 +467,7 @@ std::string sync_button(const std::string& agent_id, const char* source, const c
 }
 
 std::string render_hardware_results_region(const HardwareListPage& page, bool ci_degraded,
-                                           bool tags_degraded) {
+                                           bool tags_degraded, std::int64_t now_ms) {
     const HardwareListQuery& q = page.query;
     // data-url: the bulk-tag action bar re-fetches this exact view (with the live q
     // included) after applying tags to the selection, so the refreshed list reflects
@@ -547,7 +549,8 @@ std::string render_hardware_results_region(const HardwareListPage& page, bool ci
         h += sortable_th("OS version", HwSortKey::OsVersion, q);
         h += "</tr></thead><tbody>";
         for (const auto& row : page.rows)
-            h += row_html(row, q, page.quarantined_ids.contains(row.agent_id), page.containment_ui);
+            h += row_html(row, q, page.quarantined_ids.contains(row.agent_id), page.containment_ui,
+                          now_ms);
         h += "</tbody></table></div>";
         h += pagination(q, page.total_matching);
     }
@@ -559,7 +562,7 @@ std::string render_hardware_results_region(const HardwareListPage& page, bool ci
 
 std::string render_hardware_list_fragment(const HardwareListPage& page, bool ci_degraded,
                                           bool roster_unavailable, bool results_only,
-                                          bool tags_degraded) {
+                                          bool tags_degraded, std::int64_t now_ms) {
     constexpr const char* kRosterBanner =
         "<div class=\"gp-banner hw-degrade\"><b>Hardware roster unavailable.</b> The device roster could "
         "not be read. This is <b>not</b> \"no devices\" &mdash; a failed read is shown as this "
@@ -570,7 +573,7 @@ std::string render_hardware_list_fragment(const HardwareListPage& page, bool ci_
         return "<div id=\"hw-results\" data-url=\"" + esc(list_url(page.query, true, true)) +
                "\">" + kRosterBanner + "</div>";
     if (results_only)
-        return render_hardware_results_region(page, ci_degraded, tags_degraded);
+        return render_hardware_results_region(page, ci_degraded, tags_degraded, now_ms);
 
     std::string h = hw_style();
     h += "<div class=\"hw-wrap\">";
@@ -601,7 +604,7 @@ std::string render_hardware_list_fragment(const HardwareListPage& page, bool ci_
          "hx-trigger=\"keyup changed delay:400ms, search\" hx-sync=\"this:replace\">";
     h += "</div></div>";
 
-    h += render_hardware_results_region(page, ci_degraded, tags_degraded);
+    h += render_hardware_results_region(page, ci_degraded, tags_degraded, now_ms);
     h += "</section>";
     if (page.containment_ui)
         h += quarantine_panel_placeholder();

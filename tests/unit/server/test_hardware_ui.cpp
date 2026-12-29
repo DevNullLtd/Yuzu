@@ -120,6 +120,9 @@ std::size_t count_occurrences(const std::string& hay, const std::string& needle)
     return count;
 }
 
+/// The fixed clock the list renders are judged against.
+constexpr std::int64_t kNowMs = 1'000'000'000;
+
 /// Renders the results-only region for a single row — the shared shape every
 /// per-cell test below needs.
 std::string render_row(const InventoryDeviceRow& row) {
@@ -127,7 +130,7 @@ std::string render_row(const InventoryDeviceRow& row) {
     page.rows = {row};
     page.total_matching = 1;
     return render_hardware_list_fragment(page, /*ci_degraded=*/false, /*roster_unavailable=*/false,
-                                         /*results_only=*/true);
+                                         /*results_only=*/true, false, kNowMs);
 }
 
 } // namespace
@@ -137,7 +140,8 @@ std::string render_row(const InventoryDeviceRow& row) {
 TEST_CASE("hardware list: search input is CSP-safe — plain trigger, no event filter",
           "[hardware][ui]") {
     HardwareListPage page; // default query, no rows
-    const auto html = render_hardware_list_fragment(page, false, false, /*results_only=*/false);
+    const auto html =
+        render_hardware_list_fragment(page, false, false, /*results_only=*/false, false, kNowMs);
 
     const auto open = html.find("<input id=\"hw-q\"");
     REQUIRE(open != std::string::npos);
@@ -168,7 +172,8 @@ TEST_CASE("hardware results region: #hw-results data-url round-trips the current
     page.query.offset = 50;
     page.query.limit = 25;
 
-    const auto html = render_hardware_list_fragment(page, false, false, /*results_only=*/true);
+    const auto html =
+        render_hardware_list_fragment(page, false, false, /*results_only=*/true, false, kNowMs);
 
     // list_url()'s own field order — os, status, sort, dir, offset, limit,
     // [q], [results_only] — each attribute value HTML-escaped, so "&" -> "&amp;".
@@ -197,7 +202,8 @@ TEST_CASE("hardware results region: sortable th / filter chip / pager always hx-
     r2.hostname = "WS-2";
     page.rows = {r1, r2};
 
-    const auto html = render_hardware_list_fragment(page, false, false, /*results_only=*/true);
+    const auto html =
+        render_hardware_list_fragment(page, false, false, /*results_only=*/true, false, kNowMs);
 
     auto assert_controls = [](const std::vector<std::string>& tags, std::size_t expected_count) {
         CHECK(tags.size() == expected_count);
@@ -225,7 +231,8 @@ TEST_CASE("hardware results region: sortable th / filter chip / pager always hx-
         CHECK(tag.find("hx-sync=\"#hw-q:replace\"") != std::string::npos);
     for (const auto& tag : pagers)
         CHECK(tag.find("hx-sync=\"#hw-q:replace\"") != std::string::npos);
-    const auto full = render_hardware_list_fragment(page, false, false, /*results_only=*/false);
+    const auto full =
+        render_hardware_list_fragment(page, false, false, /*results_only=*/false, false, kNowMs);
     const auto search = all_opening_tags(full, "<input id=\"hw-q\"");
     REQUIRE(search.size() == 1);
     CHECK(search[0].find("hx-sync=\"this:replace\"") != std::string::npos);
@@ -297,13 +304,16 @@ std::string status_pill_only(const std::string& cell) {
     return link == std::string::npos ? cell : cell.substr(0, link);
 }
 
-// Kills: dropping or swapping the status pill tone, or collapsing the stale branch into offline.
+// Kills: dropping or swapping the status pill tone, or collapsing the stale branch into offline;
+// dropping the unconfirmed pill, moving its 72 h window or tying it to the 48 h stale flag.
 // Online wins over stale; offline (not stale) is the neutral pill with no tone class.
 TEST_CASE("hardware row: status pill — online ok and stale warn and offline neutral",
           "[hardware][ui]") {
+    constexpr std::int64_t kHourMs = 3'600'000;
     InventoryDeviceRow row;
     row.agent_id = "a1";
     row.hostname = "WS-1";
+    row.last_seen_ms = kNowMs - kHourMs;
 
     row.online = true;
     CHECK(status_pill_only(nth_td(first_row(render_row(row)), 4)) == "<span class=\"pill ok\">online</span>");
@@ -319,6 +329,19 @@ TEST_CASE("hardware row: status pill — online ok and stale warn and offline ne
     row.online = false;
     row.stale = false;
     CHECK(status_pill_only(nth_td(first_row(render_row(row)), 4)) == "<span class=\"pill idle\">offline</span>");
+
+    const std::string stale = "<span class=\"pill warn\">stale</span>";
+    const std::string both =
+        stale + " <span class=\"pill warn\" title=\"no report for 72 h\">unconfirmed</span>";
+    const auto cell_at = [&](std::int64_t last_seen_ms) {
+        row.stale = true;
+        row.last_seen_ms = last_seen_ms;
+        return status_pill_only(nth_td(first_row(render_row(row)), 4));
+    };
+    CHECK(cell_at(kNowMs - 49 * kHourMs) == stale);
+    CHECK(cell_at(kNowMs - 71 * kHourMs) == stale);
+    CHECK(cell_at(kNowMs - 73 * kHourMs) == both);
+    CHECK(cell_at(-1) == both);
 }
 
 // ── IP cell ────────────────────────────────────────────────────────────────────
@@ -668,11 +691,13 @@ TEST_CASE("hardware CI fragment: header reads unconfirmed past 72 h of silence o
 TEST_CASE("hardware list fragment: a degraded full-form list renders no KPI strip",
           "[hardware][ui]") {
     const std::string marker = "<div class=\"gp-tiles\">";
-    const auto degraded = render_hardware_list_fragment(HardwareListPage{}, false, true, false);
+    const auto degraded =
+        render_hardware_list_fragment(HardwareListPage{}, false, true, false, false, kNowMs);
     CHECK(degraded.find("Hardware roster unavailable") != std::string::npos);
     CHECK(degraded.find(marker) == std::string::npos);
     // Control: the marker is present on a healthy render, so the negative above is not vacuous.
-    const auto healthy = render_hardware_list_fragment(HardwareListPage{}, false, false, false);
+    const auto healthy =
+        render_hardware_list_fragment(HardwareListPage{}, false, false, false, false, kNowMs);
     CHECK(healthy.find(marker) != std::string::npos);
 }
 
@@ -689,7 +714,7 @@ TEST_CASE("hardware list fragment: degrade banners live inside #hw-results, once
         const auto html = render_hardware_list_fragment(HardwareListPage{}, /*ci_degraded=*/true,
                                                         /*roster_unavailable=*/false,
                                                         /*results_only=*/false,
-                                                        /*tags_degraded=*/true);
+                                                        /*tags_degraded=*/true, kNowMs);
         const auto open = html.find(region);
         REQUIRE(open != std::string::npos);
         CHECK(count_occurrences(html, ci_banner) == 1);
@@ -704,14 +729,14 @@ TEST_CASE("hardware list fragment: degrade banners live inside #hw-results, once
     SECTION("results_only: Tags banner survives the refresh") {
         const auto html = render_hardware_list_fragment(HardwareListPage{}, false, false,
                                                         /*results_only=*/true,
-                                                        /*tags_degraded=*/true);
+                                                        /*tags_degraded=*/true, kNowMs);
         CHECK(html.starts_with("<div id=\"hw-results\""));
         CHECK(count_occurrences(html, tags_banner) == 1);
         CHECK(html.find(ci_banner) == std::string::npos);
     }
     SECTION("results_only: CI banner survives the refresh") {
-        const auto html = render_hardware_list_fragment(HardwareListPage{}, /*ci_degraded=*/true,
-                                                        false, /*results_only=*/true, false);
+        const auto html = render_hardware_list_fragment(
+            HardwareListPage{}, /*ci_degraded=*/true, false, /*results_only=*/true, false, kNowMs);
         CHECK(html.starts_with("<div id=\"hw-results\""));
         CHECK(count_occurrences(html, ci_banner) == 1);
         CHECK(html.find(tags_banner) == std::string::npos);
@@ -719,7 +744,7 @@ TEST_CASE("hardware list fragment: degrade banners live inside #hw-results, once
     SECTION("healthy: no banner on either form") {
         for (const bool results_only : {false, true}) {
             const auto html = render_hardware_list_fragment(HardwareListPage{}, false, false,
-                                                            results_only, false);
+                                                            results_only, false, kNowMs);
             CHECK(html.find(ci_banner) == std::string::npos);
             CHECK(html.find(tags_banner) == std::string::npos);
         }
