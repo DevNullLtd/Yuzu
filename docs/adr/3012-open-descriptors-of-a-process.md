@@ -294,6 +294,10 @@ between.
 
 **The mapped listing.** A mapping made or removed during the walk can be listed or missed. On top of that:
 
+- **An `exec` during the walk** reads `changed_during_read` where the closing read sees it: on macOS a different image
+  UUID, on Linux a difference in the start-code, end-code or start-stack address of `stat`. Not seen: on macOS a process
+  that runs the same image again, on Linux a process whose three addresses do not move (address randomisation off). A
+  Windows process keeps its image.
 - **Windows: the two name reads are not one atomic read.** A local actor who can rename files in the image's folder, and
   alternates two files between the reads, can make one listing identify the other file.
 
