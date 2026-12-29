@@ -86,8 +86,7 @@ void list_av_products_win(yuzu::CommandContext& ctx) {
     auto result = yuzu::shared::wmi::run_bounded_wmi_query(
         L"root\\SecurityCenter2", L"SELECT displayName, productState FROM AntiVirusProduct");
     emit(ctx, "products",
-         yuzu::antivirus::wsc_products_answer(result.error.has_value(), result.truncated,
-                                              result.rows));
+         yuzu::antivirus::wsc_products_answer(result.error, result.truncated, result.rows));
 }
 
 void defender_status_win(yuzu::CommandContext& ctx) {
@@ -97,8 +96,7 @@ void defender_status_win(yuzu::CommandContext& ctx) {
         L"SELECT RealTimeProtectionEnabled, AntivirusSignatureVersion, "
         L"AntivirusSignatureLastUpdated, QuickScanEndTime FROM MSFT_MpComputerStatus");
     emit(ctx, "status",
-         yuzu::antivirus::defender_status_answer(result.error.has_value(), result.truncated,
-                                                 result.rows));
+         yuzu::antivirus::defender_status_answer(result.error, result.truncated, result.rows));
 }
 
 // Ordered worst-to-best so a plain `std::max` across all six subkey reads

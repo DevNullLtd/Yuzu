@@ -592,13 +592,11 @@ TEST_CASE("every state a leg can emit is in the schema vocabulary", "[antivirus]
 TEST_CASE("every reason token the legs write is one the reader accepts", "[antivirus][legs]") {
     for (const std::string_view token :
          {kTokenProductsTruncated, kTokenProductUnnamed, kTokenBundleUnreadable,
-          std::string_view(kTokenProbeFailed),
-          std::string_view(kTokenSecurityCenterUnavailable),
+          std::string_view(kTokenProbeFailed), std::string_view(kTokenSecurityCenterUnavailable),
           std::string_view(kTokenSecurityCenterTruncated),
-          std::string_view(kTokenDefenderUnavailable),
-          std::string_view(kTokenNoStatusInstance),
-          std::string_view(kTokenDefenderTruncated),
-          std::string_view(kTokenRealtimeUnreadable)}) {
+          std::string_view(kTokenDefenderUnavailable), std::string_view(kTokenSecurityCenterDenied),
+          std::string_view(kTokenDefenderDenied), std::string_view(kTokenNoStatusInstance),
+          std::string_view(kTokenDefenderTruncated), std::string_view(kTokenRealtimeUnreadable)}) {
         CAPTURE(token);
         CHECK(yuzu::shared::protection_reason_ok(token));
     }
@@ -606,7 +604,7 @@ TEST_CASE("every reason token the legs write is one the reader accepts", "[antiv
 
 TEST_CASE("windows products: a failed Security Center query is UNAVAILABLE and status-only",
           "[antivirus][legs]") {
-    const auto a = wsc_products_answer(true, false, {});
+    const auto a = wsc_products_answer("wmi_query_failed_0x80041001", false, {});
     CHECK(a.level == StatusLevel::constrained);
     CHECK(a.token == "antivirus:securitycenter2_unavailable");
     REQUIRE(a.typed.has_value());
@@ -620,10 +618,30 @@ TEST_CASE("windows products: a failed Security Center query is UNAVAILABLE and s
     CHECK(read.rows.empty());
 }
 
+TEST_CASE("windows: a refused WMI query is permission denied, never unavailable",
+          "[antivirus][legs]") {
+    for (const char* error : {"wmi_connect_failed_0x80041003", "wmi_query_failed_0x80070005"}) {
+        CAPTURE(error);
+        const auto products = wsc_products_answer(error, false, {});
+        CHECK(products.level == StatusLevel::constrained);
+        CHECK(products.token == "antivirus:securitycenter2_access_denied");
+        REQUIRE(products.typed.has_value());
+        CHECK(products.typed->status == YUZU_RESULT_STATUS_PERMISSION_DENIED);
+        CHECK(read_back(products, "av_product", "products").reason == products.token);
+
+        const auto status = defender_status_answer(error, false, {});
+        CHECK(status.level == StatusLevel::constrained);
+        CHECK(status.token == "antivirus:defender_access_denied");
+        REQUIRE(status.typed.has_value());
+        CHECK(status.typed->status == YUZU_RESULT_STATUS_PERMISSION_DENIED);
+        CHECK(status.rows.empty());
+    }
+}
+
 TEST_CASE("windows products: a truncated result is OK/PARTIAL, constrained, with its rows",
           "[antivirus][legs]") {
     const auto a = wsc_products_answer(
-        false, true, {{{"displayName", "Windows Defender"}, {"productState", "266240"}}});
+        std::nullopt, true, {{{"displayName", "Windows Defender"}, {"productState", "266240"}}});
     CHECK(a.level == StatusLevel::constrained);
     CHECK(a.token == "antivirus:securitycenter2_truncated");
     REQUIRE(a.typed.has_value());
@@ -638,10 +656,10 @@ TEST_CASE("windows products: a truncated result is OK/PARTIAL, constrained, with
 
 TEST_CASE("windows products: a complete result is one product per row, zero rows is supported",
           "[antivirus][legs]") {
-    const auto a = wsc_products_answer(
-        false, false,
-        {{{"displayName", "Windows Defender"}, {"productState", "266240"}},
-         {{"displayName", "Other AV"}, {"productState", "262144"}}});
+    const auto a =
+        wsc_products_answer(std::nullopt, false,
+                            {{{"displayName", "Windows Defender"}, {"productState", "266240"}},
+                             {{"displayName", "Other AV"}, {"productState", "262144"}}});
     CHECK(a.level == StatusLevel::supported);
     CHECK_FALSE(a.typed.has_value());
     CHECK(a.rows == std::vector<std::string>{"av_product|Windows Defender|active",
@@ -650,7 +668,7 @@ TEST_CASE("windows products: a complete result is one product per row, zero rows
     CHECK(read.level == "ok");
     CHECK(read.rows.size() == 2);
 
-    const auto none = wsc_products_answer(false, false, {});
+    const auto none = wsc_products_answer(std::nullopt, false, {});
     CHECK(none.level == StatusLevel::supported);
     CHECK(none.rows.empty());
     CHECK(read_back(none, "av_product", "products").level == "ok");
@@ -662,7 +680,7 @@ TEST_CASE("windows products: an instance with no name constrains the answer", "[
         WmiRows rows{{{"productState", "266240"}}};
         if (!alone)
             rows.push_back({{"displayName", "Other AV"}, {"productState", "262144"}});
-        const auto a = wsc_products_answer(false, false, rows);
+        const auto a = wsc_products_answer(std::nullopt, false, rows);
         CHECK(a.level == StatusLevel::constrained);
         CHECK(a.token == "antivirus:product_unnamed");
         const auto read = read_back(a, "av_product", "products");
@@ -673,7 +691,7 @@ TEST_CASE("windows products: an instance with no name constrains the answer", "[
 
 TEST_CASE("windows status: a failed Defender query is UNAVAILABLE and status-only",
           "[antivirus][legs]") {
-    const auto a = defender_status_answer(true, false, {});
+    const auto a = defender_status_answer("wmi_query_failed_0x80041001", false, {});
     CHECK(a.level == StatusLevel::constrained);
     CHECK(a.token == "antivirus:defender_namespace_unavailable");
     REQUIRE(a.typed.has_value());
@@ -687,7 +705,7 @@ TEST_CASE("windows status: a failed Defender query is UNAVAILABLE and status-onl
 }
 
 TEST_CASE("windows status: no status instance is constrained, not a row", "[antivirus][legs]") {
-    const auto a = defender_status_answer(false, false, {});
+    const auto a = defender_status_answer(std::nullopt, false, {});
     CHECK(a.level == StatusLevel::constrained);
     CHECK(a.token == "defender:no_status_instance");
     CHECK_FALSE(a.typed.has_value());
@@ -699,11 +717,12 @@ TEST_CASE("windows status: no status instance is constrained, not a row", "[anti
 
 TEST_CASE("windows status: the schema row first, then the detail lines of the first instance",
           "[antivirus][legs]") {
-    const auto a = defender_status_answer(
-        false, false, {{{"RealTimeProtectionEnabled", "true"},
-                 {"AntivirusSignatureVersion", "1.417.123.0"},
-                 {"AntivirusSignatureLastUpdated", "20260817120000.000000+000"},
-                 {"QuickScanEndTime", "20260816083000.000000+000"}}});
+    const auto a =
+        defender_status_answer(std::nullopt, false,
+                               {{{"RealTimeProtectionEnabled", "true"},
+                                 {"AntivirusSignatureVersion", "1.417.123.0"},
+                                 {"AntivirusSignatureLastUpdated", "20260817120000.000000+000"},
+                                 {"QuickScanEndTime", "20260816083000.000000+000"}}});
     CHECK(a.level == StatusLevel::supported);
     CHECK_FALSE(a.typed.has_value());
     CHECK(a.rows == std::vector<std::string>{"av_status|enabled|2026-08-17",
@@ -718,7 +737,7 @@ TEST_CASE("windows status: the schema row first, then the detail lines of the fi
 TEST_CASE("windows status: a truncated result or an unreadable realtime property is constrained",
           "[antivirus][legs]") {
     const std::map<std::string, std::string> on{{"RealTimeProtectionEnabled", "true"}};
-    const auto capped = defender_status_answer(false, true, {on});
+    const auto capped = defender_status_answer(std::nullopt, true, {on});
     CHECK(capped.token == "antivirus:defender_status_truncated");
     REQUIRE(capped.typed.has_value());
     CHECK(capped.typed->status == YUZU_RESULT_STATUS_OK);
@@ -727,7 +746,7 @@ TEST_CASE("windows status: a truncated result or an unreadable realtime property
 
     for (const auto& row : {std::map<std::string, std::string>{},
                             std::map<std::string, std::string>{{"RealTimeProtectionEnabled", ""}}}) {
-        const auto a = defender_status_answer(false, false, {row});
+        const auto a = defender_status_answer(std::nullopt, false, {row});
         CHECK(a.level == StatusLevel::constrained);
         CHECK(a.token == "defender:realtime_unreadable");
         CHECK(a.rows == std::vector<std::string>{"av_status|unknown|-"});
