@@ -2416,8 +2416,9 @@ two model names follow the vendor's device-filter guide and were not captured on
 server. The declared budget of the scalar record and status records is 4 KiB. Their clamp-bound
 worst case is 85,380 bytes, held under the ceiling by a `static_assert` on each side.
 
-**Bounds per cycle.** `device_ci` has 17 section actions at 60 seconds each, so a reconnect waits at
-most 1,020 seconds for a collection whose every section answers just inside its limit. They take the
+**Bounds per cycle.** `device_ci` has 17 section actions at 60 seconds each, so the section reads
+hold a reconnect for at most 1,020 seconds when every section answers just inside its limit. The 15
+required actions have no limit and are not in that figure. The section actions take the
 single-flight keys `hardware`, `disk_actions`, `san_inventory`, `os_info`, `device_identity`,
 `bitlocker`, `mgmt_posture` and `virtualization`; `bitlocker` is also the key of the `protection`
 source, so a stuck `bitlocker` worker of either source makes the other skip its cycle.
