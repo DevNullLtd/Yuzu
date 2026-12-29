@@ -11,7 +11,7 @@ Over agents/plugins/**/*.{cpp,hpp,mm}, with comments and string/char literals bl
   (b) no include of the agent-core driver bounded_single_flight.hpp, and no use of a *_for_test
       seam declared in agents/core/include/yuzu/agent/win_*.hpp, proc_snapshot_read.hpp,
       pkgdb_files_read.hpp, binary_version_read.hpp, efi_variable_read.hpp, macos_firmlinks_read.hpp,
-      walk_read.hpp or
+      path_stat_read.hpp, walk_read.hpp or
       agents/core/src/device_load_read.hpp, agents/core/src/open_descriptor_hash_seam.hpp or
       agents/core/src/win_held_file.hpp (hash_file_handle_with_cache_for_test);
   (c) the per-file count of `bounded_call*(` sites equals GRANDFATHERED. A new file or a higher
@@ -533,6 +533,7 @@ def seams():
                       headers / "pkgdb_files_read.hpp", headers / "binary_version_read.hpp", headers / "file_content_read.hpp",
                       headers / "file_content_write.hpp",
                       headers / "efi_variable_read.hpp", headers / "macos_firmlinks_read.hpp",
+                      headers / "path_stat_read.hpp",
                       headers / "walk_read.hpp",
                       core / "src" / "device_load_read.hpp", core / "src" / "open_descriptor_hash_seam.hpp",
                       core / "src" / "win_held_file.hpp")

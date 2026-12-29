@@ -29,6 +29,7 @@ struct Rig {
     std::set<std::string> present;                                // existing paths
     std::set<std::string> unreadable;                             // paths a stat could not examine
     std::map<std::string, std::int64_t> times;                    // path -> epoch seconds
+    std::map<std::string, yuzu::agent::BoundedStatus> unanswered; // path -> a stat that did not answer
     std::vector<std::string> calls;                               // every joined argv, in order
 
     Host host() {
@@ -49,6 +50,8 @@ struct Rig {
         };
         h.probe_file = [this](const std::string& p) {
             FileStat f;
+            if (const auto it = unanswered.find(p); it != unanswered.end())
+                return file_stat(it->second, 0, 0);
             if (unreadable.count(p) > 0)
                 f.presence = Presence::unreadable;
             else if (const auto it = times.find(p); it != times.end())
@@ -155,6 +158,47 @@ TEST_CASE("linux status: a ClamAV file that cannot be examined is a failed read,
     check_failed_read(a, "av_status", "status");
     CHECK(a.rows.empty());
     CHECK(rig.calls.empty());
+}
+
+TEST_CASE("a bounded stat's answer counts only when the call completed", "[antivirus][legs]") {
+    using B = yuzu::agent::BoundedStatus;
+    CHECK(file_stat(B::Completed, 0, 7).presence == Presence::present);
+    CHECK(file_stat(B::Completed, 0, 7).mtime == 7);
+    CHECK(file_stat(B::Completed, ENOENT, 7).presence == Presence::absent);
+    CHECK(file_stat(B::Completed, EACCES, 7).presence == Presence::unreadable);
+    for (const B status : {B::TimedOut, B::Busy, B::Abandoned, B::Rejected}) {
+        CAPTURE(static_cast<int>(status));
+        const auto f = file_stat(status, 0, 7);
+        CHECK(f.presence == Presence::unreadable);
+        CHECK(f.mtime == 0);
+        CHECK(yuzu::agent::carries_bounded_cause(stat_cause_token(status)));
+        CHECK(std::string_view(stat_cause_token(status)).ends_with(yuzu::agent::bounded_cause(status)));
+        CHECK(yuzu::shared::protection_reason_ok(stat_cause_token(status)));
+    }
+}
+
+TEST_CASE("a stat that did not answer is the forwarded failure, whatever a tool did",
+          "[antivirus][legs]") {
+    Rig linux_rig;
+    linux_rig.unanswered["/opt/CrowdStrike"] = yuzu::agent::BoundedStatus::TimedOut;
+    linux_rig.runs(std::string(kPgrep) + " -x clamd", Rig::ended(TerminationReason::spawn_error));
+    const auto products = linux_products(linux_rig.host());
+    CHECK(products.token == "antivirus:deadline_exceeded");
+    REQUIRE(products.typed.has_value());
+    CHECK(yuzu::agent::carries_bounded_cause(products.typed->provenance));
+
+    Rig status_rig;
+    status_rig.unanswered["/var/lib/clamav/daily.cvd"] = yuzu::agent::BoundedStatus::Abandoned;
+    const auto status = linux_status(status_rig.host());
+    CHECK(status.token == "antivirus:abandoned_call_pending");
+    CHECK(status.rows.empty());
+
+    Rig mac_rig;
+    mac_rig.unanswered[kXProtectPlist] = yuzu::agent::BoundedStatus::Busy;
+    const auto mac = macos_status(mac_rig.host());
+    CHECK(mac.token == "antivirus:call_in_progress");
+    CHECK(mac.rows.empty());
+    CHECK(mac_rig.calls.empty());
 }
 
 TEST_CASE("macos products: an install path that cannot be examined is a failed read",

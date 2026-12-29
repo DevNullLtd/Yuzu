@@ -6,7 +6,7 @@
  * Every function answers one action as an `Answer`: the level and token of the leading
  * `status|<action>|...` row (inventory_status_row.hpp), then the schema rows
  * (protection_row_schema.hpp) and any detail lines. antivirus_plugin.cpp owns the OS calls (the
- * bounded runner, stat) and writes the Answer; this header owns what they mean, so the POSIX
+ * bounded runner and agent-core's bounded stat) and writes the Answer; this header owns what they mean, so the POSIX
  * legs run in the unit suites over fixture runners and file times (RunFn, the
  * remote_access_audit_legs.hpp precedent). A leg never runs a vendor binary: a product is
  * `active` when its process runs, `installed` when only its files exist.
@@ -18,12 +18,14 @@
  * and `systemextensionsctl list` exiting non-zero or with its output capped (the output is then not
  * parsed), or listing other than as many rows as its `N extension(s)` line announces. Such a read is
  * never "nothing installed", because an `ok` answer with fewer rows clears the stored rows, and a
- * product is `active` only when pgrep exited 0. PlistBuddy's exit is not read: its non-zero exit
+ * product is `active` only when pgrep exited 0. A stat that did not answer inside its deadline is
+ * forwarded ahead of all of them, as `antivirus:<cause>`. PlistBuddy's exit is not read: its non-zero exit
  * is the answer for an unreadable bundle, which leaves the version off.
  */
 
 #include "antivirus_parsers.hpp"
 
+#include <yuzu/agent/bounded_status.hpp>
 #include <yuzu/agent/runner_status.hpp>
 #include <yuzu/agent/subprocess_runner.hpp>
 
@@ -56,16 +58,42 @@ using RunFn = std::function<yuzu::agent::SubprocessResult(const std::vector<std:
 
 enum class Presence { absent, present, unreadable };
 
-/// What one stat() of a path found; `mtime` (epoch seconds) is set when it is present.
+/// What one bounded stat() of a path found; `mtime` (epoch seconds) is set when it is present. A
+/// `status` other than Completed is a stat that did not answer.
 struct FileStat {
     Presence presence{Presence::absent};
     std::int64_t mtime{0};
+    yuzu::agent::BoundedStatus status{yuzu::agent::BoundedStatus::Completed};
 };
 
 /// stat()'s errno as a presence: a path that is not there is absent; any other error means the
 /// path could not be examined, which is not the same as absent.
 [[nodiscard]] constexpr Presence presence_from_errno(int err) noexcept {
     return (err == ENOENT || err == ENOTDIR) ? Presence::absent : Presence::unreadable;
+}
+
+/// A bounded stat's answer (path_stat_read.hpp) as a FileStat: `err` and `mtime` count only for a
+/// call that completed; one that did not is unreadable.
+[[nodiscard]] constexpr FileStat file_stat(yuzu::agent::BoundedStatus status, int err,
+                                           std::int64_t mtime) noexcept {
+    if (status != yuzu::agent::BoundedStatus::Completed)
+        return {Presence::unreadable, 0, status};
+    if (err != 0)
+        return {presence_from_errno(err), 0, status};
+    return {Presence::present, mtime, status};
+}
+
+/// The token of a stat that did not answer: `antivirus:` and the cause (bounded_cause()), which the
+/// daily sync reads as a skipped cycle.
+[[nodiscard]] constexpr const char* stat_cause_token(yuzu::agent::BoundedStatus status) noexcept {
+    switch (status) {
+    case yuzu::agent::BoundedStatus::Busy:
+        return "antivirus:call_in_progress";
+    case yuzu::agent::BoundedStatus::Abandoned:
+        return "antivirus:abandoned_call_pending";
+    default:
+        return "antivirus:deadline_exceeded";
+    }
 }
 
 /// Every OS read a leg makes. `run` takes the tool's absolute path as argv[0].
@@ -158,8 +186,10 @@ public:
     /// A path's presence and file time. A path that could not be examined is a failed read.
     FileStat file(const std::string& path) {
         const auto f = h_.probe_file(path);
-        if (f.presence == Presence::unreadable)
-            failed_ = true;
+        if (f.status != yuzu::agent::BoundedStatus::Completed)
+            unanswered_ = f.status;
+        else if (f.presence == Presence::unreadable)
+            fail();
         return f;
     }
 
@@ -170,8 +200,13 @@ public:
         return std::string(parse_plist_version(res.output));
     }
 
-    /// What constrains the answer: the worst runner failure, else a failed read, else nothing.
+    /// What constrains the answer: a stat that did not answer, else the worst runner failure, else
+    /// a failed read, else nothing. The stat comes first so the daily sync always skips the cycle.
     [[nodiscard]] std::optional<yuzu::agent::RunnerFailureStatus> failure() const {
+        if (unanswered_)
+            return yuzu::agent::RunnerFailureStatus{YUZU_RESULT_STATUS_CONSTRAINED,
+                                                    YUZU_RESULT_COMPLETENESS_PARTIAL,
+                                                    stat_cause_token(*unanswered_)};
         if (worst_)
             return worst_;
         if (failed_)
@@ -193,6 +228,7 @@ private:
     int worst_rank_{0};
     bool failed_{false};
     std::optional<yuzu::agent::RunnerFailureStatus> worst_;
+    std::optional<yuzu::agent::BoundedStatus> unanswered_;
 };
 
 /// The answer is `constrained` and reported with the failure's own typed status.
@@ -323,11 +359,16 @@ inline void probe_vendors(Tools& tools, std::span<const Probe> table,
 }
 
 /// macOS `antivirus.status`: realtime is not readable, the definitions date is the XProtect
-/// bundle's file time. An unreadable bundle is `constrained` and spawns nothing.
+/// bundle's file time. A bundle that is unreadable, or whose stat did not answer, is `constrained`
+/// and spawns nothing.
 [[nodiscard]] inline Answer macos_status(const Host& h) {
     detail::Tools tools(h);
     Answer a;
     const auto bundle = tools.file(kXProtectInfoPlist);
+    if (bundle.status != yuzu::agent::BoundedStatus::Completed) {
+        detail::constrain(a, *tools.failure());
+        return a;
+    }
     if (bundle.presence != Presence::present) {
         a.level = yuzu::shared::StatusLevel::constrained;
         a.token = std::string(kTokenBundleUnreadable);

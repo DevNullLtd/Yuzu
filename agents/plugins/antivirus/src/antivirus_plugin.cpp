@@ -22,12 +22,14 @@
  * exclusion lists directly from the registry (rung 1). Linux/macOS acquire
  * via yuzu::agent::run_bounded_subprocess — direct argv, no shell, bounded
  * deadline (rung 2; no native replacement exists for `pgrep`/PlistBuddy/
- * `systemextensionsctl` in this plugin), except the definitions-freshness
- * reads, which are plain `stat()` calls (rung 1). See
+ * `systemextensionsctl` in this plugin), except the install-path and
+ * definitions-freshness reads, which are agent-core's bounded `stat()`
+ * (yuzu/agent/path_stat_read.hpp, rung 1, ADR-3008). See
  * docs/agent-spawn-sink-manifest.md for the per-site evidence rows.
  */
 
 #include <yuzu/plugin.hpp>
+#include <yuzu/agent/path_stat_read.hpp>
 
 #include "antivirus_legs.hpp"
 #include "antivirus_parsers.hpp"
@@ -38,11 +40,6 @@
 #include <format>
 #include <string>
 #include <string_view>
-
-#ifndef _WIN32
-#include <cerrno>
-#include <sys/stat.h> // ::stat() (rung 1) — install paths, ClamAV database / XProtect bundle file time
-#endif
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -220,17 +217,10 @@ yuzu::antivirus::Host posix_host() {
     h.run = [](const std::vector<std::string>& argv, const yuzu::agent::SubprocessOptions& opts) {
         return yuzu::agent::run_bounded_subprocess(argv, opts);
     };
-    // sink: no manifest row — in-process stat() (rung 1), not a spawn.
+    // sink: no manifest row — in-process bounded stat() in agent-core (rung 1), not a spawn.
     h.probe_file = [](const std::string& path) {
-        yuzu::antivirus::FileStat f;
-        struct stat st{};
-        if (::stat(path.c_str(), &st) == 0) {
-            f.presence = yuzu::antivirus::Presence::present;
-            f.mtime = static_cast<std::int64_t>(st.st_mtime);
-        } else {
-            f.presence = yuzu::antivirus::presence_from_errno(errno);
-        }
-        return f;
+        const auto r = yuzu::agent::read_path_stat(path, yuzu::agent::kPathStatDeadline);
+        return yuzu::antivirus::file_stat(r.status, r.err, r.mtime);
     };
 #if defined(__linux__)
     h.pgrep = yuzu::agent::probe_tool_path({"/usr/bin/pgrep", "/bin/pgrep"});
@@ -248,7 +238,7 @@ yuzu::antivirus::Host posix_host() {
 // reads the registry in process (rung 1). Linux/macOS: no rung-1 API exists
 // for the product probes in this plugin, so pgrep/PlistBuddy/systemextensionsctl
 // run as direct-argv bounded-runner invocations (rung 2) — never a shell; the
-// Linux status answer is a plain stat() of the ClamAV database (rung 1).
+// Linux status answer is a bounded stat() of the ClamAV database (rung 1).
 const YuzuActionDescriptor kActionDescriptors[] = {
     {"products",
      /* linux   = */ {YUZU_SUPPORT_SUPPORTED, 2, "pgrep+filesystem_probe", nullptr},
