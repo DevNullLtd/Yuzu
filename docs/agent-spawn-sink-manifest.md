@@ -372,9 +372,9 @@ presence-only — replacing the previous hardcoded `not_available`) and
 in-process Win32_EncryptableVolume WMI query + per-volume
 GetConversionStatus() method call, rung 1, 0 spawn sites. Linux:
 agent-core's in-process LUKS header read of each block device
-`/sys/class/block` lists, rung 1, 0 spawn sites. macOS: `fdesetup`/`diskutil` stay on the bounded runner, promoted
-from a `/bin/sh -c` shell wrapper to direct argv, rung 2 — see Registered
-sites above).
+`/sys/class/block` lists, rung 1, 0 spawn sites. macOS: `fdesetup`/`diskutil`
+run as direct argv on the bounded runner, rung 2 — see Registered sites
+above).
 
 **Migrated off raw spawn (Wave 4, PR4.3b):** `software_actions` (0 **raw**
 spawn sites remaining on any OS — no `popen`/`_popen`/`std::system` left in
