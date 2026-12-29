@@ -244,6 +244,8 @@ Multi-step workflows (`WorkflowEngine`) can be started over REST v1 (`POST /api/
 
 `os_info` plugin (cross-platform). Platform reported in registration.
 
+The `os_support` daily-sync source stores the support-end date a Linux device's OS declares, for that device only; decommissioning the device erases it, and no route reads it in this build.
+
 ### 3.2 Hardware Inventory :white_check_mark: `T1`
 
 `hardware` plugin (cross-platform): `baseboard`, `bios`, `chassis`, `disks`, `drivers`, `drivers_inventory`, `machine_id`, `manufacturer`, `memory`, `model`, `model_name`, `processors`, `swap`, `system`.
