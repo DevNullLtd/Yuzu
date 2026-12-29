@@ -57,11 +57,11 @@ inline constexpr std::size_t kStoreBytesPerRow = 2ull * 1024 * 1024;
 inline constexpr std::size_t kMaxAnswerBytes = kMaxAnswerRows * (kMaxLineBytes + 1);
 
 /// Rows of an `imprint.status` answer at most: indexing, three store figures and the baseline note, the tag key's
-/// state and one tag row for each shown volume, the capped kinds (exclusions, volumes, gaps), the three dropped
-/// counts, the `not_indexed` row, the coverage row and the trailer.
+/// state, one tag row and one notify row for each shown volume, the capped kinds (exclusions, volumes, gaps), the three
+/// dropped counts, the `not_indexed` row, the coverage row and the trailer.
 inline constexpr std::size_t kMaxExclusionRows = 32;
 inline constexpr std::size_t kMaxStatusRows =
-    5 + 1 + kMaxVolumeRows + kMaxExclusionRows + kMaxVolumeRows + kMaxGapRows + 3 + 1 + 1 + 1;
+    5 + 1 + 2 * kMaxVolumeRows + kMaxExclusionRows + kMaxVolumeRows + kMaxGapRows + 3 + 1 + 1 + 1;
 static_assert(kMaxStatusRows < kStoreRowsPerAgent && kMaxStatusRows * (kMaxLineBytes + 1) <= 1024 * 1024,
               "a status answer fits the store's row and byte caps");
 
@@ -144,6 +144,12 @@ struct Answer {
 [[nodiscard]] inline std::string tags_row(const VolumeRecord& v) {
     return std::format("tags|{}|capable={}|written={}|hits={}|misses={}|refused={}", field(v.mount_path),
                        v.tag_capable ? "yes" : "unproven", v.tag_writes, v.tag_hits, v.tag_misses, v.tag_refusals);
+}
+
+/// `notify|<mount>|<live|reconcile_only>`: whether the volume's change records are read from a stored position, or
+/// it is current only after a reconcile pass.
+[[nodiscard]] inline std::string notify_row(const VolumeRecord& v) {
+    return std::format("notify|{}|{}", field(v.mount_path), v.notify_position_set ? "live" : "reconcile_only");
 }
 
 /// The volumes an answer shows: the first kMaxVolumeRows whose row, and tag row, fit a line. Every other volume is dropped,
@@ -382,6 +388,8 @@ struct StatusFacts {
     const ShownVolumes shown = shown_volumes(snap.volumes);
     for (const auto i : shown.shown)
         rows.push_back(tags_row(snap.volumes[i]));
+    for (const auto i : shown.shown)
+        rows.push_back(notify_row(snap.volumes[i])); // shorter than its volume row, which fits a line
     add_volume_rows(out, snap.volumes, shown);
     add_gap_rows(out, remainder_rows(snap, shown));
     AnswerReasons reasons;
@@ -431,7 +439,7 @@ namespace detail {
 
 /// The kinds of row this build writes that answer_state counts nothing from and reads no field of.
 [[nodiscard]] inline bool is_ignored_kind(std::string_view kind) noexcept {
-    return kind == "indexing" || kind == "store" || kind == "baseline" || kind == "tags" ||
+    return kind == "indexing" || kind == "store" || kind == "baseline" || kind == "tags" || kind == "notify" ||
            kind == "exclusions_dropped" || kind == "gaps_dropped";
 }
 

@@ -143,7 +143,7 @@ TEST_CASE("imprint find: the bounds are the stated ones and an answer fits its c
     CHECK(kMaxAnswerRows == 245);
     CHECK(kMaxLineBytes == 4096);
     CHECK(kMaxAnswerBytes == 245 * 4097);
-    CHECK(kMaxStatusRows == 100);
+    CHECK(kMaxStatusRows == 116);
 }
 
 TEST_CASE("imprint find: row 200 of a kind is kept and row 201 is cut and counted", "[imprint][find][rows]") {
@@ -855,6 +855,21 @@ TEST_CASE("imprint status: the figures, the baseline note and the counted traile
     const auto state = answer_state(a.rows);
     CHECK(state.known);
     CHECK(state.complete);
+}
+
+TEST_CASE("imprint status: a notify row for each shown volume, from the snapshot its volume row comes from",
+          "[imprint][find][status][notify]") {
+    auto live = in_state("/a", VolumeState::current, 1);
+    live.notify_position_set = true;
+    const auto a =
+        answer_status(snapshot_of({{live, {}}, {in_state("/b", VolumeState::reconciling, 2), {}}}), facts_of(), kFold);
+    CHECK(lines_starting(a, "notify|") == std::vector<std::string>{"notify|/a|live", "notify|/b|reconcile_only"});
+    CHECK(answer_state(a.rows).known);
+    auto misspelt = a.rows;
+    for (auto& row : misspelt)
+        if (row.starts_with("notify|"))
+            row.replace(0, 6, "notfiy");
+    CHECK_FALSE(answer_state(misspelt).known);
 }
 
 TEST_CASE("imprint status: the tag key's state, and a tag row for each shown volume", "[imprint][find][status][tag]") {
