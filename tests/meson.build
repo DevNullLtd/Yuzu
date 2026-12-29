@@ -6399,6 +6399,19 @@ test('guardian baseline fleet signal drift gate (#5605)',
   timeout: 30,
 )
 
+# #10620: drift gate for the YuzuGuardianFixWritesStalled alert. promtool feeds a rule a hand-typed
+# series name, so a server-side rename of yuzu_fleet_guardian_fix_writes_stalled (or its heartbeat
+# tag) leaves every promtool case green while the alert can never fire. This gate binds the alert's
+# expr to the table row's gauge, pins "no for:", the severity, the runbook anchor and heading, the
+# metrics.md mention and a minimum promtool case count. Carries its own in-memory mutation
+# self-test. No build required.
+test('guardian fix writes stalled alert drift gate (#10620)',
+  _python3_test,
+  args: [files('test_guardian_fix_writes_stalled_alert_lexical.py')],
+  suite: 'docs',
+  timeout: 30,
+)
+
 # #7658: drift gate for the Guardian Spark fault-counter fleet signal. The agent's three catch-counter
 # tags (written by emit_guardian_spark_fault_tags) must equal the server's count-of-agents table in
 # both directions, the two routine tags must be SUM-table rows, server.cpp must register HELP by

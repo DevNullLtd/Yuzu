@@ -271,6 +271,9 @@ jobs:
       - name: Spark Guardian baseline-persistence drift gate (#5605)
         run: python3 -I tests/test_guardian_baseline_fleet_tags_lexical.py
 
+      - name: Spark Guardian stalled fix write alert drift gate (#10620)
+        run: python3 -I tests/test_guardian_fix_writes_stalled_alert_lexical.py
+
       # Which stored rows are in the Forensics read tier: the interaction and certificates flags, the
       # ordinary file_search rows, no second tier or audit verb, and job_match's one reader. The self-test
       # deletes each required statement in memory and proves the gate names it.
