@@ -49,7 +49,7 @@ metadata:
       # Column chart of firewall state per profile (multi_series demo).
       - security.firewall.state
       # Pie of certificates by issuer with top-N + "Other" rollup.
-      - security.certificates.list
+      - security.certificates.discover
       # Pie of OS distribution across the fleet.
       - device.os_info.os_name
 

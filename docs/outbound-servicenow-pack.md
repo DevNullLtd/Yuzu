@@ -265,7 +265,9 @@ to ServiceNow, because a class D definition carries none.
   the runbook walk-through and the explicit duplicate confirmation.
 - There is no lookup or probe: this pack declares no check request, so the sender has none to send. The operator searches ServiceNow by hand.
 - Basic authentication with a static service-account password. The credential is sealed in the
-  connection store and exists in a request header only while a send runs.
+  connection store and exists in a request header only while a send runs. To change the password,
+  stage the new one and promote it; an account that accepts one password at a time needs the paused
+  procedure ([rotating a credential](user-manual/outbound-connections.md#rotating-a-credential)).
 - OAuth client credentials: the access token is held in the server's memory, per connection and per
   process, and sent in a request header only while a send runs. The client secret is sealed in the
   connection store and sent only to the token endpoint named on the connection. The OAuth behaviour

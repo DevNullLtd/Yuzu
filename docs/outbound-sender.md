@@ -87,6 +87,12 @@ held and denied by the same rows, with other outcomes: see "What each exit befor
 | The intent audit row could not be stored | hold `audit_unavailable` |
 | An exception before the intent (nothing was sent) | hold `internal_error` |
 
+A promote, a replace or any other write that moves the connection's `revision` between the read and the
+credential open ends in the `connection_changed` hold: the request waits 60 seconds, is read again and
+opens the credential of the new revision. No attempt row is written. Staging or discarding a next credential
+does not move the revision and holds nothing; a send that already holds an OAuth token opens no credential and
+goes out with that token ([credential rotation](outbound-connections.md#credential-rotation)).
+
 The submitter check is "the submitter still holds `OutboundRequest:Execute` (with RBAC enforcement
 off, its account's role is still admin) and, for a local user, has an active account". A grant row survives a deactivation, so the local account must also still exist
 and be active. A submitter whose id contains a colon
@@ -630,7 +636,7 @@ counted in `stale_settlements_total`; a settle that failed with a store error is
 | `outbound.request.send_intent` | before the intent insert, once per send or check that gets that far (not for a `claim_too_short` hold). The row of a check ends ` probe=true`. |
 | `outbound.request.outcome` | after a settle, by the sender, or later by the reconciler (`reconciled=true`). The result is `success` for a clean delivery and `recorded` for everything else, including a delivery whose reference could not be read. The detail carries `has_ref=true` or `has_ref=false`, never the reference. The row of a check carries ` probe=true` and, when its reason records a finding, ` finding=none`, ` finding=one` or ` finding=many` (derived from the stored reason, so the sender's row and the reconciler's agree); a delivery by a check whose reference could not be read (`probe_found_reference_unknown`) is `recorded`, not `success`. |
 | `outbound.request.authorization_revoked` | a send-time denial (`denied`) or a hold (`held`; held requests are audited too, throttled to at most one row per connection and reason every 5 minutes; the refusal counter is never throttled). For a check the detail ends ` probe=true`, and a denial names the reason `probe_` plus the refusal's name. |
-| `outbound_connection.credential.binding_mismatch` | a credential sealed for another destination (at most one row per connection every 5 minutes) |
+| `outbound_connection.credential.binding_mismatch` | a credential sealed for another destination (at most one row per connection and column every 5 minutes on each server process) |
 | `outbound.request.circuit_opened` | a connection's circuit breaker opened, including a re-open after a failed test (at most one row per connection every 5 minutes; see "Circuit breaker") |
 | `outbound.request.circuit_closed` | a test request succeeded and the circuit breaker closed (at most one row per connection every 5 minutes, counted apart from the opened rows) |
 | `outbound.request.token_fetch` | one row per token call of an OAuth connection, written best effort and never blocking a send. The detail is `connection=<id> result=<ok\|refused\|unavailable\|invalid_response> status_class=<2xx\|3xx\|4xx\|5xx\|none>`. A failure row is throttled like a held row (one per connection and result per window); a success is not, since it happens once per token life |
@@ -664,7 +670,9 @@ settled to `retry_wait` is sent again once its row is stored) and `audit_owed` s
 - **A refused credential holds the connection for 15 minutes.** A request that gets a 401 waits in
   `retry_wait` (its own expiry still bounds it) and the whole connection is held for the same time,
   so a wrong or rotated credential delays every request queued behind it until an operator fixes it
-  or the hold ends; see "Spacing".
+  or the hold ends; see "Spacing". The hold does not compare the revision the send used, so a `401` for the old
+  secret on a send that was on the wire at a promote holds the connection too, and a promote releases no hold
+  ([credential rotation](outbound-connections.md#credential-rotation)).
 - **A token is cached per process and per connection.** After a restart or a change of leader the
   first request of each OAuth connection makes one token call; a former leader's tokens stay in its
   memory until its cache drops or evicts them or it stops. Two connections with the same client credentials fetch
@@ -783,7 +791,7 @@ What the sender and its wiring borrow, and what is cleared or joined before the 
   request of that pack `dead` (a changed digest or a definition change is a denial), and the caller
   key of a dead request stays bound.
 - **Key trouble**: a credential that cannot be decrypted holds its requests (they are retried every
-  minute until they expire) and writes one audit row per connection every 5 minutes. A vendor that
+  minute until they expire) and writes one audit row per distinct failure every 5 minutes on each server process. A vendor that
   refuses the credential (401) holds the connection for 15 minutes. A stored key
   that no longer matches its connection (tamper) ends the request `dead`.
 - **OAuth token endpoint trouble**: requests wait with the holds `token_unavailable` or

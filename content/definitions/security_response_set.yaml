@@ -27,8 +27,7 @@ metadata:
       # Indicator of Compromise checking
       - security.ioc.check
       # Certificate inventory and management
-      - security.certificates.list
-      - security.certificates.details
+      - security.certificates.discover
       - security.certificates.delete
       # SCCM/ConfigMgr client info (Windows-only)
       - security.sccm.client_version
