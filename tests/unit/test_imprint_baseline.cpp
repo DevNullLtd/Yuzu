@@ -4388,6 +4388,51 @@ std::string counted(Rig& r, std::string_view reason, std::string_view path) {
 
 } // namespace
 
+TEST_CASE("imprint baseline: a spent slice asks for no more parent names", "[imprint][baseline][notify]") {
+    Rig r;
+    r.listing_ids["/r"] = 77;
+    r.add_file("/r/a", 11);
+    REQUIRE(r.db->begin_pass(r.fence, r.volume_id, "", r.now, encode_notify_position({7, 100})).value() ==
+            FencedWrite::stored);
+    (void)r.step(); // walked
+    int asked = 0;
+    r.boundary.notify_read = [&](const ImprintUnit&, const std::string& position, const NotifyExcluded& excluded,
+                                 const std::function<bool()>& out_of_time) {
+        return notify_read_of(
+            position,
+            [](std::uint64_t, std::uint64_t) {
+                yuzu::agent::win::UsnJournalBatch batch;
+                batch.status = yuzu::agent::BoundedStatus::Completed;
+                batch.end = yuzu::agent::win::UsnJournalEnd::ok;
+                batch.next_usn = 900;
+                for (std::uint64_t i = 0; i < 2; ++i) { // two records under two parents
+                    yuzu::shared::ntfs::UsnJournalRecord record;
+                    record.usn = 150 + 50 * i;
+                    record.parent_lo = 5 + i;
+                    record.name = u"f";
+                    record.reason = yuzu::shared::ntfs::kUsnReasonFileCreate;
+                    batch.records.push_back(record);
+                }
+                return batch;
+            },
+            [&](const std::vector<yuzu::agent::win::NtfsFileId>& ids) {
+                ++asked;
+                r.tree.clock += std::chrono::minutes{1}; // past any slice
+                yuzu::agent::win::FileNames names;
+                names.status = yuzu::agent::BoundedStatus::Completed;
+                names.processed = 1; // one id a call
+                names.entries.resize(ids.size());
+                names.entries.front().paths = {u"\\"};
+                return names;
+            },
+            excluded, out_of_time);
+    };
+    (void)r.step(); // the slice is spent by the first names call
+    CHECK(asked == 1);
+    (void)r.step(); // what was resolved is listed
+    CHECK(position_of(r, r.unit.volume_key) == encode_notify_position({7, 200}));
+}
+
 TEST_CASE("imprint baseline: a listing the device load cuts short counts toward no stall",
           "[imprint][baseline][notify][load]") {
     Rig r;

@@ -1429,7 +1429,7 @@ Drained drain_volume(const StepCtx& ctx, const SyncedUnit& volume, const Exclusi
         const NotifyBatch batch = ctx.boundary.notify_read(
             unit, state.ahead,
             [&](std::string_view path) { return policy.reason_for(volume_path(unit, path)).has_value(); },
-            [&] { return ctx.stop() || governor.yield_due(); });
+            [&] { return ctx.stop() || governor.yield_due() || ctx.boundary.now() >= governor.deadline(); });
         switch (batch.kind) {
         case NotifyBatch::Kind::changes:
             state.stuck = 0;
