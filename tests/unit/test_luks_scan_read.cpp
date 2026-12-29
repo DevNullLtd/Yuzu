@@ -14,9 +14,12 @@
 
 #include "test_helpers.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <filesystem>
+#include <fstream>
 #include <future>
 #include <memory>
 #include <stdexcept>
@@ -50,6 +53,25 @@ bool slot_recovers() {
 }
 
 } // namespace
+
+TEST_CASE("luks scan: the sysfs listing drops only an entry whose hidden attribute reads 1",
+          "[luks_scan_read][agent]") {
+    const yuzu::test::TempDir sys{"yuzu_test_sys_block_"};
+    for (const char* name : {"sda", "sda1", "nvme0n1", "nvme0c0n1", "odd"})
+        std::filesystem::create_directories(sys.path / name);
+    std::ofstream(sys.path / "nvme0n1" / "hidden") << "0\n";
+    std::ofstream(sys.path / "nvme0c0n1" / "hidden") << "1\n";
+    std::filesystem::create_directory(sys.path / "odd" / "hidden"); // cannot be read as a file
+
+    std::vector<std::string> names;
+    CHECK(yuzu::agent::detail::list_sysfs_block(sys.path, names));
+    std::sort(names.begin(), names.end());
+    CHECK(names == std::vector<std::string>{"nvme0n1", "odd", "sda", "sda1"});
+
+    std::vector<std::string> none;
+    CHECK_FALSE(yuzu::agent::detail::list_sysfs_block(sys.path / "absent", none));
+    CHECK(none.empty());
+}
 
 TEST_CASE("luks scan: every listed device is probed, and each one not probed is reported",
           "[luks_scan_read][agent]") {

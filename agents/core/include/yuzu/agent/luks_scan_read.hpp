@@ -21,8 +21,11 @@
  */
 
 #include <chrono>
+#include <filesystem>
+#include <fstream>
 #include <functional>
 #include <string>
+#include <system_error>
 #include <vector>
 
 #include <yuzu/agent/bounded_status.hpp>
@@ -51,6 +54,24 @@ struct LuksScanOps {
     std::function<LuksProbe(const std::string&)> probe;
     std::function<bool(const std::string&)> listed; ///< whether the kernel still lists the device
 };
+
+namespace detail {
+
+/// Names under @p root (/sys/class/block) that the kernel does not mark hidden. A hidden disk (an
+/// NVMe multipath path device, nvmeXcYnZ) has no device node and cannot be opened; lsblk skips it
+/// too. Only a `hidden` attribute that reads 1 drops an entry: a partition has none, and one that
+/// cannot be read is not hidden. False when the listing failed or was cut short.
+inline bool list_sysfs_block(const std::filesystem::path& root, std::vector<std::string>& names) {
+    std::error_code ec;
+    for (std::filesystem::directory_iterator it{root, ec}, end; !ec && it != end; it.increment(ec)) {
+        std::ifstream hidden(it->path() / "hidden");
+        if (hidden.get() != '1')
+            names.push_back(it->path().filename().string());
+    }
+    return !ec;
+}
+
+} // namespace detail
 
 /// The longest read_luks_devices_bounded waits, whatever deadline it is given.
 inline constexpr std::chrono::milliseconds kLuksScanDeadline{9500};

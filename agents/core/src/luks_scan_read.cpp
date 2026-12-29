@@ -74,11 +74,7 @@ LuksScan bounded_scan(std::chrono::milliseconds deadline, LuksScanOps ops) {
 #ifdef __linux__
 
 bool list_block_devices(std::vector<std::string>& names) {
-    std::error_code ec;
-    for (std::filesystem::directory_iterator it{"/sys/class/block", ec}, end; !ec && it != end;
-         it.increment(ec))
-        names.push_back(it->path().filename().string());
-    return !ec;
+    return detail::list_sysfs_block("/sys/class/block", names);
 }
 
 // An error other than "not there" counts as listed, so the device is reported as not probed.
