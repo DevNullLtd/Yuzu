@@ -305,4 +305,5 @@ error|missing required parameter: name
 - Capability rows: `server/core/src/capability_decls/plugin_action_catalogue_d.hpp`
 - Tests: `tests/test_services_readback_wiring_lexical.py` · `tests/unit/agent/test_services_macos.cpp` · `tests/unit/test_services_parsers.cpp`
 - Privilege row: `docs/agent-privilege-model.md`
+- Changelog: `changelog.d/am-13-watched-services.added.md`
 <!-- END GENERATED -->
