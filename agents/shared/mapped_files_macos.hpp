@@ -39,7 +39,8 @@ struct MacRegionSource {
     std::function<MacRegion(std::uint32_t pid, std::uint64_t address)> region;
 };
 
-/// One process through libproc, the walk between two rusage calls.
+/// One process through libproc, the walk between two rusage calls. Rows are returned only when the
+/// closing call shows the same process running the same image.
 inline ProcessDescriptors assemble_macos_mapped(std::uint32_t pid, const MacRegionSource& source,
                                                 DescriptorBudget& budget) {
     using enum ProcessOutcome;
@@ -139,7 +140,9 @@ inline ProcessDescriptors assemble_macos_mapped(std::uint32_t pid, const MacRegi
     const MacLife last = source.rusage(pid);
     if (last.err != 0)
         return after_failure(last.err, changed_during_read);
-    if (last.start_abstime != first.start_abstime || last.exit_abstime != 0)
+    // The start stamp does not move across an exec; the image's UUID does.
+    if (last.start_abstime != first.start_abstime || last.exit_abstime != 0 ||
+        last.image_uuid != first.image_uuid)
         return finish(changed_during_read);
     return finish(cut != complete ? cut : account.name_cap() ? partial_name_cap : complete);
 }

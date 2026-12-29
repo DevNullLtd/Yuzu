@@ -9,6 +9,7 @@
 #include <process_detail.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <chrono>
 #include <cstddef>
@@ -33,6 +34,7 @@ struct MacLife {
     int err{0};
     std::uint64_t start_abstime{0};
     std::uint64_t exit_abstime{0};
+    std::array<std::uint8_t, 16> image_uuid{}; ///< of the image the process runs; an exec changes it
 };
 
 /// Whether a number is one libproc can be asked about: its calls take a signed `int` pid, so a larger

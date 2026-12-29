@@ -110,6 +110,7 @@ sh::MacRegionSource bind_libproc(proc_regionwithpathinfo& info) {
         }
         out.start_abstime = usage.ri_proc_start_abstime;
         out.exit_abstime = usage.ri_proc_exit_abstime;
+        out.image_uuid = std::to_array(usage.ri_uuid);
         return out;
     };
     source.region = [&info](std::uint32_t pid, std::uint64_t address) {

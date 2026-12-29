@@ -172,7 +172,8 @@ TEST_CASE("macOS mapped: the time budget is asked every 64 steps and stops the l
 TEST_CASE("macOS mapped: a changed start or an exit stamp returns no rows",
           "[mapped_files][agent]") {
     for (const MacLife last : {MacLife{.start_abstime = 8},
-                               MacLife{.start_abstime = 7, .exit_abstime = 1}}) {
+                               MacLife{.start_abstime = 7, .exit_abstime = 1},
+                               MacLife{.start_abstime = 7, .image_uuid = {1}}}) { // an exec
         FakeProc fake;
         fake.lives = {{.start_abstime = 7}, last};
         DescriptorBudget budget;
@@ -181,6 +182,11 @@ TEST_CASE("macOS mapped: a changed start or an exit stamp returns no rows",
         CHECK(p.rows.empty());
         CHECK(budget.rows_left == kMaxDescriptorRows);
     }
+    FakeProc same_image;
+    same_image.lives = {{.start_abstime = 7, .image_uuid = {2}}};
+    const auto kept = run(same_image);
+    CHECK(kept.outcome == ProcessOutcome::complete);
+    CHECK(kept.rows.size() == 1);
     FakeProc zombie;
     zombie.lives = {{.start_abstime = 7, .exit_abstime = 1}};
     CHECK(run(zombie).outcome == ProcessOutcome::exited);
