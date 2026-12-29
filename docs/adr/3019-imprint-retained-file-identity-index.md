@@ -134,9 +134,10 @@ to read it.
   cannot show the content unchanged.
 - **Build without a gap.** Notification capture starts before baseline enumeration, changes made during
   enumeration are replayed, and the notification position is committed in the same transaction as the
-  index updates it covers. This build captures no notifications and replays nothing: a volume reads
-  `current` only after a reconcile pass that began after its baseline finished has ended with no gap, stall
-  or removal in progress.
+  index updates it covers. On Windows, this build captures and replays the change journal for each NTFS
+  volume it can open; a volume reads `current` only while nothing is lost, and after a gap only once a later
+  reconcile pass ends cleanly. On other platforms it captures no notifications, and `current` rests on a
+  reconcile pass.
 - **Recover.** Where notification is lost (an overflow, a wrapped journal, a platform that keeps no
   journal across an agent restart), the volume is reconciled and the gap recorded. A slow periodic
   reconcile also runs when no gap is reported, to bound the life of an event the platform dropped without
