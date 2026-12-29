@@ -337,12 +337,12 @@ public:
         const PluginSigningPolicy& signing = {},
         bool allowlist_required = false);
 
-    /// scan with `after_hash` run once per file, after its hash check and before the library is
-    /// loaded: the window a swap of the path would have to hit.
+    /// scan with `after_hash` run once per file, after its hash check and before its signature
+    /// check and load: the window a swap of the path would have to hit.
     [[nodiscard]] static ScanResult
     scan_for_test(const std::filesystem::path& plugin_dir,
                   const std::unordered_map<std::string, std::string>& allowlist,
-                  const std::function<void()>& after_hash);
+                  const PluginSigningPolicy& signing, const std::function<void()>& after_hash);
 
     /// Load exactly the listed files and nothing else: no directory is read. Each path must be
     /// absolute with this platform's plugin extension; the file is hashed under the held handle

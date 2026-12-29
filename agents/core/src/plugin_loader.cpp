@@ -164,8 +164,12 @@ std::string sha256_file(const std::filesystem::path& path, std::size_t max_bytes
 // (digest mismatch); stolen-sig-on-renamed-original → allowlist filename
 // mismatch.
 
-std::optional<std::string> verify_plugin_signature(const std::filesystem::path& plugin_path,
-                                                   const std::filesystem::path& trust_bundle_path) {
+namespace {
+
+// The signature of `plugin_path`, checked over `artifact_fd` (the loader's held descriptor) or, with -1, over
+// the path. The signature itself is read from `<plugin_path>.sig` either way.
+std::optional<std::string> verify_signature_of(const std::filesystem::path& plugin_path, int artifact_fd,
+                                               const std::filesystem::path& trust_bundle_path) {
     auto sig_path = plugin_path;
     sig_path += ".sig";
 
@@ -196,7 +200,8 @@ std::optional<std::string> verify_plugin_signature(const std::filesystem::path& 
     const std::string sig_pem((std::istreambuf_iterator<char>(sig_in)),
                               std::istreambuf_iterator<char>());
 
-    auto err = verify_detached_cms(plugin_path, sig_pem, trust_bundle_path);
+    auto err = artifact_fd >= 0 ? verify_detached_cms_fd(artifact_fd, sig_pem, trust_bundle_path)
+                                : verify_detached_cms(plugin_path, sig_pem, trust_bundle_path);
     if (!err)
         return std::nullopt; // verified
 
@@ -206,6 +211,13 @@ std::optional<std::string> verify_plugin_signature(const std::filesystem::path& 
     const std::string_view prefix =
         err->kind == CmsFailure::kInvalid ? kSignatureInvalidReason : kSignatureUntrustedReason;
     return std::string{prefix} + ": " + err->detail;
+}
+
+} // namespace
+
+std::optional<std::string> verify_plugin_signature(const std::filesystem::path& plugin_path,
+                                                   const std::filesystem::path& trust_bundle_path) {
+    return verify_signature_of(plugin_path, -1, trust_bundle_path);
 }
 
 PluginAllowlistLoad load_plugin_allowlist(const std::filesystem::path& allowlist_path) {
@@ -471,7 +483,7 @@ struct PluginLoader::LoadState {
 #endif
     /// Set by load_listed only: the images it loads are never unmapped (macOS).
     bool never_unmap{false};
-    const std::function<void()>* after_hash{nullptr}; ///< the _for_test entries: runs before the load
+    const std::function<void()>* after_hash{nullptr}; ///< the _for_test entries: runs after the hash check
 
 #ifdef __linux__
     LoadState() = default;
@@ -611,6 +623,9 @@ void PluginLoader::load_file(const std::filesystem::path& file,
         spdlog::debug("Plugin {} hash verified: {}", fname, actual_hash);
     }
 
+    if (state.after_hash != nullptr && *state.after_hash)
+        (*state.after_hash)();
+
     // Code-signing verification — runs after allowlist (cheap-fail-first)
     // and before dlopen so a malformed/sig-bad library is never mapped.
     // Two-mode contract:
@@ -619,11 +634,9 @@ void PluginLoader::load_file(const std::filesystem::path& file,
     //     a sig file present must still verify or the plugin is
     //     rejected (defence against attacker-supplied malicious .sig).
     //
-    // Note: signature verification re-reads the plugin file from path
-    // (CMS_verify wants a BIO). A swap between the held-fd hash and
-    // this verify would cause CMS_verify to fail (digest mismatch over
-    // tampered content), so the race window here is self-protecting
-    // via the cryptographic check.
+    // POSIX: the check reads the held descriptor, so it covers the file the hash read
+    // and the load maps, whatever the path names by then. Windows: it reads the path,
+    // which the share-restricted handle keeps on the held file.
     if (signing.enabled()) {
         auto sig_path = file;
         sig_path += ".sig";
@@ -632,7 +645,11 @@ void PluginLoader::load_file(const std::filesystem::path& file,
             spdlog::debug("Plugin {} has no signature (require=false), allowing",
                           file.filename().string());
         } else {
+#ifdef _WIN32
             auto err = verify_plugin_signature(file, signing.trust_bundle_path);
+#else
+            auto err = verify_signature_of(file, guard.fd, signing.trust_bundle_path);
+#endif
             if (err) {
                 spdlog::error("Plugin {} signature rejected: {}", file.string(), *err);
                 result.errors.push_back(LoadError{file.string(), std::move(*err)});
@@ -645,9 +662,6 @@ void PluginLoader::load_file(const std::filesystem::path& file,
 #ifndef _WIN32
     const int held_fd = guard.fd; // stays open until this function returns, or in the keepalive
 #endif
-
-    if (state.after_hash != nullptr && *state.after_hash)
-        (*state.after_hash)();
 
 #ifdef _WIN32
     // Symlinks were refused at handle-open time via FILE_FLAG_OPEN_REPARSE_POINT
@@ -794,8 +808,9 @@ PluginLoader::scan(const std::filesystem::path& plugin_dir,
 PluginLoader::ScanResult
 PluginLoader::scan_for_test(const std::filesystem::path& plugin_dir,
                             const std::unordered_map<std::string, std::string>& allowlist,
+                            const PluginSigningPolicy& signing,
                             const std::function<void()>& after_hash) {
-    return scan_hooked(plugin_dir, allowlist, {}, false, &after_hash);
+    return scan_hooked(plugin_dir, allowlist, signing, false, &after_hash);
 }
 
 PluginLoader::ScanResult

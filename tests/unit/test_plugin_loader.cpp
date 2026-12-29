@@ -980,7 +980,7 @@ TEST_CASE("PluginLoader::scan loads the file whose hash was checked, not what th
     // path instead of the held descriptor and the swapped library is the one loaded.
     std::error_code swap_ec;
     auto result = yuzu::agent::PluginLoader::scan_for_test(
-        tmp.path, {{scanned.filename().string(), sha}},
+        tmp.path, {{scanned.filename().string(), sha}}, {},
         [&] { fs::rename(other, scanned, swap_ec); });
 
 #ifdef _WIN32
@@ -991,6 +991,34 @@ TEST_CASE("PluginLoader::scan loads the file whose hash was checked, not what th
     REQUIRE(result.errors.empty());
     REQUIRE(result.loaded.size() == 1);
     CHECK(std::string_view{result.loaded.front().descriptor()->name} == "session_fixture");
+}
+
+TEST_CASE("PluginLoader::scan checks the signature of the file it holds open, not of what the path "
+          "names afterwards",
+          "[plugin_loader][signing][scan_held]") {
+    auto fx = build_signing_fixtures(); // a signed file and its signature, outside the scanned directory
+    yuzu::test::TempDir tmp{"yuzu_test_scan_sig_swap_"};
+    fs::create_directories(tmp.path);
+    const auto scanned = stage_fixture("session_fixture_plugin", tmp.path); // unsigned
+    const yuzu::agent::PluginSigningPolicy policy{fx.trust_bundle, /*require_signature=*/true};
+
+    // The signed file and its signature renamed over the scanned path before the signature check.
+    // Check by path and the signed bytes pass while the unsigned held file is loaded.
+    std::error_code swap_ec, sig_ec;
+    auto result = yuzu::agent::PluginLoader::scan_for_test(tmp.path, {}, policy, [&] {
+        fs::rename(fx.sig_file, fs::path{scanned.string() + ".sig"}, sig_ec);
+        fs::rename(fx.artifact_file, scanned, swap_ec);
+    });
+
+#ifdef _WIN32
+    CHECK(swap_ec); // the held handle forbids the rename
+#else
+    CHECK_FALSE(swap_ec);
+#endif
+    CHECK_FALSE(sig_ec);
+    CHECK(result.loaded.empty());
+    REQUIRE(result.errors.size() == 1);
+    CHECK(result.errors.front().reason.starts_with(yuzu::agent::kSignatureInvalidReason));
 }
 
 #ifdef __linux__
