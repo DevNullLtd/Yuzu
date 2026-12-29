@@ -305,12 +305,9 @@ void report_filevault_status(yuzu::CommandContext& ctx) {
     bool hit_deadline = false;
     auto fdesetup_output =
         run_macos_tool(ctx, {"/usr/bin/fdesetup", "status"}, "fdesetup status", hit_deadline);
-    if (fdesetup_output.find("On") != std::string::npos ||
-        fdesetup_output.find("FileVault is On") != std::string::npos) {
-        ctx.write_output("filevault|enabled");
-    } else if (fdesetup_output.find("Off") != std::string::npos ||
-               fdesetup_output.find("FileVault is Off") != std::string::npos) {
-        ctx.write_output("filevault|disabled");
+    const auto state = yuzu::bitlocker::macos::classify_fdesetup_status(fdesetup_output);
+    if (state != "unknown") {
+        ctx.write_output(std::format("filevault|{}", state));
     } else {
         // Route the raw fdesetup text through safe_output_field (plg-L1): even
         // though bitlocker is a key|value plugin (a literal '|' stays in the

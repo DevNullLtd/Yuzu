@@ -1,5 +1,6 @@
 /**
- * bitlocker_macos_apfs.hpp — pure parser for `diskutil apfs list` output.
+ * bitlocker_macos_apfs.hpp — pure parsers for the macOS tools' output:
+ * `diskutil apfs list` and `fdesetup status`.
  *
  * Turns the text output of `diskutil apfs list` (no sudo required) into
  * per-volume FileVault/encryption records. This header does NOT execute any
@@ -117,6 +118,18 @@ inline std::string classify_yes_no(const std::string& value) {
 }
 
 } // namespace detail
+
+/// What `fdesetup status` says: "enabled", "disabled" or "unknown". Text that reports a conversion
+/// in progress is "unknown": the disk is neither wholly encrypted nor wholly plain.
+inline std::string_view classify_fdesetup_status(std::string_view output) {
+    if (output.find("in progress") != std::string_view::npos)
+        return "unknown";
+    if (output.find("On") != std::string_view::npos)
+        return "enabled";
+    if (output.find("Off") != std::string_view::npos)
+        return "disabled";
+    return "unknown";
+}
 
 /// Parse the text output of `diskutil apfs list` into per-volume records.
 /// Pure text parsing only — no subprocess execution, no filesystem access.

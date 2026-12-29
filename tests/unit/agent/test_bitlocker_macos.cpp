@@ -132,3 +132,14 @@ TEST_CASE("volume_type lowercases the raw role, or reports unknown", "[bitlocker
     v.role.clear();
     CHECK(volume_type(v) == "unknown");
 }
+
+TEST_CASE("classify_fdesetup_status: a conversion in progress is neither on nor off",
+          "[bitlocker][macos]") {
+    CHECK(classify_fdesetup_status("FileVault is On.") == "enabled");
+    CHECK(classify_fdesetup_status("FileVault is Off.") == "disabled");
+    CHECK(classify_fdesetup_status("FileVault is On.\n"
+                                   "Encryption in progress: Percent completed = 42") == "unknown");
+    CHECK(classify_fdesetup_status("FileVault is Off.\n"
+                                   "Decryption in progress: Percent completed = 70") == "unknown");
+    CHECK(classify_fdesetup_status("") == "unknown");
+}
