@@ -2371,6 +2371,21 @@ A sixth sync source, **`protection`**, reports what the `antivirus` and `bitlock
 
 **Status map.** Ingest counts `yuzu_inventory_ingest_total{source="protection",outcome}` (stored, touched, need_full, dropped, rejected, error) and times it in `yuzu_inventory_ingest_duration_seconds`; `yuzu_inventory_stale_agents{source="protection"}` counts records older than two days; `yuzu_fleet_inventory_sync_skipping{source="protection"}` counts agents whose skip streak is above zero; a degraded read counts on `yuzu_inventory_read_degrade_total{source="protection"}`. `/readyz` reports `protection_store`, and the server does not start when the store does not open.
 
+## Update (2026-12-29): the `os_support` source
+
+A source, `os_support`, carries the support-end date the operating system itself declares (Linux
+`SUPPORT_END` in `/etc/os-release`; Windows and macOS declare none). The agent reads it through the
+`os_info` plugin's `support_end` action and sends one record once a day: a version tag, the OS id,
+the OS version and the date. Nothing is sent when the OS states no date.
+
+The server side is one seam, `os_support_ingestion`, called by both `ReportInventory` and
+`ProxyInventory`, and `os_support` is a typed source in `kTypedInventorySources`. The date is stored
+in `software_lifecycle_store.lifecycle_declared` under the authenticated `agent_id`, one row per
+endpoint per event, with the server receipt time as `last_seen` (ADR-0012: the store stays the one
+owner of its schema, and the write is fail-soft). A report that breaks the record grammar is
+acknowledged and counted as `rejected`, never asked for again. A hash-only report is answered
+`need_full`. There is no read surface; the authority rule for the date is in ADR-0070's update.
+
 ## Routed-concern invariants
 
 Moved verbatim from the `Agent daily-sync framework` row of `.claude/routed-concerns.md` on 2026-11-12, when that always-loaded row was compressed to its catastrophic clauses plus a pointer here. This text is the authoritative long form of that row.

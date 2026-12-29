@@ -1693,3 +1693,8 @@ core. The product owner ruled on 2026-11-26 that core grades end of support for 
 operating systems. As D3 itself sets out for that ruling, D3's engine-territory class narrows to
 third-party libraries: whether a library version is supported, end-of-life, current or out of date
 stays engine territory. D10 and the slice 1 rule for crypto libraries are unchanged.
+
+A support-end date that an operating system declares feeds that grading under one rule. It is
+evidence about the endpoint that reported it and about no other. The server MUST store it under the
+authenticated `agent_id` of the reporting endpoint, never an identity taken from the report, and
+MUST NOT use it to grade any other endpoint. The decommission cascade MUST erase it.
