@@ -29,6 +29,183 @@ std::string relative_dir(const std::string& dir, const std::string& mount) {
     return dir.substr(mount.size() + (mount.back() == '/' ? 0 : 1));
 }
 
+/// A name a listing lacks, with the directory it is stored under.
+struct Removal {
+    std::string dir;
+    AbsentName name;
+};
+
+/// The coverage notes of one write, one row per scope, kind and reason.
+struct Notes {
+    std::vector<CoverageNote> rows;
+    std::map<std::tuple<std::string, int, std::string>, std::size_t> noted; // (scope, kind, reason) -> index
+    void add(std::string scope, CoverageKind kind, std::string reason, int64_t entries) {
+        const auto [it, added] = noted.try_emplace({scope, static_cast<int>(kind), reason}, rows.size());
+        if (added)
+            rows.push_back({std::move(scope), kind, std::move(reason), entries});
+    }
+};
+
+/// What a walk of one directory of a volume is asked for.
+struct WalkFrom {
+    const std::string& root;
+    const fsr::Position& resume;
+    std::size_t max_depth;
+    bool building; ///< each stamp also reads the file's tag
+};
+
+/// What one walk collected: what a caller stores in one transaction, and how the walk ended.
+struct WalkedRows {
+    Notes notes;                     ///< the caller's own, then what the walk skipped
+    std::vector<std::string> recount; ///< scopes listed again from their start: this pass's counts for them restart
+    std::vector<EnumeratedFile> entries;
+    std::map<std::string, int64_t> unreadable;   ///< per directory
+    std::map<std::string, int64_t> placeholders; ///< cloud files per directory
+    std::vector<Removal> removals;
+    fsw::OrderedResult walked;
+    Unanswered missed{Unanswered::none};
+    bool removals_unread{false};
+    bool refused{false}; ///< the filesystem scope could not be set: nothing was read
+};
+
+/// A walk that lacks more stored names than one batch ends: those are removed and the range is listed again.
+bool over_batch(const WalkedRows& rows) { return rows.removals.size() > static_cast<std::size_t>(kPurgeBatchRows); }
+
+std::vector<AbsentName> absent_names(const WalkedRows& rows) {
+    std::vector<AbsentName> names;
+    names.reserve(rows.removals.size());
+    for (const auto& r : rows.removals)
+        names.push_back(r.name);
+    return names;
+}
+
+/// The rows that count the entries of a directory a walk could not take.
+void note_counts(WalkedRows& rows) {
+    for (const auto& [dir, count] : rows.unreadable)
+        rows.notes.add(dir, CoverageKind::failed, std::string{kReasonEntryUnreadable}, count);
+    for (const auto& [dir, count] : rows.placeholders)
+        rows.notes.add(dir, CoverageKind::excluded, std::string{kReasonPlaceholder}, count);
+}
+
+/// The one walk of a volume's directories: the files stamped, what the listing skipped and the stored names it lacks.
+void walk_rows(const StepCtx& ctx, int64_t volume_id, const ImprintUnit& unit, const ExclusionPolicy& policy,
+               fsr::SliceGovernor& governor, const WalkFrom& from, WalkedRows& out) {
+    const UnitFs fs = ctx.boundary.open_unit(unit, UnitTags{ctx.tag_key, from.building && ctx.tag_key != nullptr});
+    bool time_listings = from.resume.dirs.empty() && from.resume.after.empty();
+    const fsw::FsOps ops = paced(
+        excluding(fs.ops, policy,
+                  [&](std::string_view scope, std::string_view reason) {
+                      out.notes.add(std::string{scope}, CoverageKind::excluded, std::string{reason}, 1);
+                  }),
+        governor, ctx.boundary.now, time_listings);
+
+    std::unordered_set<std::string> seen_dirs;
+    int64_t cost = 0;
+    const auto charge = [&](const std::string& rel_dir, const std::string& name) {
+        cost += 512 + 2 * static_cast<int64_t>(name.size());
+        for (std::size_t at = 0; at < rel_dir.size();) {
+            const std::size_t cut = std::min(rel_dir.find('/', at), rel_dir.size());
+            if (seen_dirs.insert(rel_dir.substr(0, cut)).second)
+                cost += 256 + 2 * static_cast<int64_t>(cut - at);
+            at = cut + 1;
+        }
+    };
+    const fsw::OrderedVisit visit = [&](const std::string& dir, const fsw::DirEntry& e, std::uint64_t) {
+        governor.pace();
+        time_listings = true;
+        if (e.type != fsw::DirEntry::Type::file)
+            return false;
+        const StampAnswer answer = fs.stamp(dir, e);
+        const std::string rel = relative_dir(dir, unit.mount_path);
+        EnumeratedFile file{rel, e.name, {}, {}};
+        if (answer.kind == StampAnswer::Kind::stamped && answer.stamp.id != 0) {
+            file.file = file_info_of(volume_id, answer.stamp);
+            file.file.lead = answer.lead; // a verified tag's digest: a lead for the hash, never a digest
+        } else if (answer.kind == StampAnswer::Kind::placeholder && e.file_id != 0) {
+            file.file.volume_id = volume_id;
+            file.file.file_id = file_id_of(e.file_id);
+            file.skipped_reason = std::string{kReasonPlaceholder};
+            ++out.placeholders[dir];
+        } else if (answer.kind == StampAnswer::Kind::link) {
+            return false; // a link is never an entry of the index, as when the listing typed it so
+        } else {
+            ++out.unreadable[dir];
+            return false;
+        }
+        charge(rel, e.name);
+        out.entries.push_back(std::move(file));
+        return true;
+    };
+    const auto unanswered = [&fs] { return fs.unanswered ? fs.unanswered() : Unanswered::none; };
+    // The stored names each accepted directory page lacks. A cut page asks only through its last completed
+    // name; a directory that begins again drops what the slice collected at or under it. One past a batch
+    // ends the slice: that batch is removed and the same range is listed again.
+    fsw::OrderedPageHooks page_hooks;
+    const auto at_or_under = [](const std::string& path, const std::string& scope) {
+        return path == scope || (path.size() > scope.size() && path.starts_with(scope) &&
+                                 (scope.ends_with('/') || path[scope.size()] == '/'));
+    };
+    page_hooks.before = [&](const std::string& dir, bool begins_again) {
+        if (!begins_again)
+            return;
+        out.recount.push_back(dir);
+        std::erase_if(out.unreadable, [&](const auto& kv) { return at_or_under(kv.first, dir); });
+        std::erase_if(out.placeholders, [&](const auto& kv) { return at_or_under(kv.first, dir); });
+        const std::string rel = relative_dir(dir, unit.mount_path);
+        std::erase_if(out.removals, [&](const Removal& r) {
+            return rel.empty() || r.dir == rel || (r.dir.size() > rel.size() && r.dir.starts_with(rel) && r.dir[rel.size()] == '/');
+        });
+    };
+    page_hooks.after = [&](const fsw::OrderedPage& page) {
+        if (over_batch(out) || out.removals_unread)
+            return;
+        NameRange range{page.floor.name, page.floor.inclusive, std::nullopt};
+        if (!page.whole)
+            range.through = page.through;
+        else if (!page.last)
+            range.through = page.entries.empty() ? std::string{} : page.entries.back().name;
+        if (range.through && range.through->empty())
+            return; // nothing of the page was completed
+        std::vector<ListedName> listed;
+        listed.reserve(page.entries.size());
+        for (const auto& e : page.entries)
+            listed.push_back({e.name, e.gap || e.type == fsw::DirEntry::Type::file,
+                              e.gap || e.type == fsw::DirEntry::Type::dir});
+        const std::string rel = relative_dir(page.dir, unit.mount_path);
+        auto absent = ctx.db.absent_in_range(volume_id, rel, range, listed, static_cast<std::size_t>(kPurgeBatchRows));
+        if (!absent) {
+            spdlog::warn("Imprint: the stored names of a directory could not be read: {}", absent.error());
+            out.removals_unread = true;
+            return;
+        }
+        for (auto& name : *absent)
+            out.removals.push_back({rel, std::move(name)});
+    };
+    const std::function<bool()> rows_full = [&] {
+        return ctx.stop() || unanswered() != Unanswered::none || governor.yield_due() || cost >= kSliceBytes ||
+               over_batch(out);
+    };
+
+    fsw::WalkLimits limits;
+    limits.paged_dirs = true;
+    limits.max_depth = from.max_depth;
+    limits.max_rows = kSliceEntries;
+    {
+        const ScopeGuard hold = ctx.boundary.fs_scope();
+        if (!hold) { // the shell could not make filesystem work safe (macOS: a walk could download a cloud file)
+            // Logged here on purpose: agent core's refusal of the scope is silent, so this line is the one record
+            // that nothing was read.
+            spdlog::warn("Imprint: a walk was not started: the filesystem scope could not be set");
+            note_stop(ctx, BaselineNote::fs_scope_unavailable);
+            out.refused = true;
+            return;
+        }
+        out.walked = fsw::walk_ordered(from.root, from.resume, limits, ops, governor.deadline(), visit,
+                                       fsw::kMaxOrderedRetainedBytes, rows_full, &page_hooks);
+    }
+    out.missed = unanswered();
+}
+
 /// The position to read a volume's journal from, captured before the volume is walked; empty when there is none. Why
 /// there is none is logged when it changes.
 std::string capture_position(const StepCtx& ctx, const ImprintUnit& unit) {
@@ -91,15 +268,11 @@ SliceOutcome enumerate_slice(const StepCtx& ctx, int64_t volume_id, const Imprin
             position_lost = true;
     }
 
-    std::vector<CoverageNote> notes;
-    std::map<std::tuple<std::string, int, std::string>, std::size_t> noted; // (scope, kind, reason) -> index
-    const auto note = [&](std::string scope, CoverageKind kind, std::string reason, int64_t entries) {
-        const auto [it, added] = noted.try_emplace({scope, static_cast<int>(kind), reason}, notes.size());
-        if (added)
-            notes.push_back({std::move(scope), kind, std::move(reason), entries});
-    };
-    if (position_lost)
-        note(unit.mount_path, CoverageKind::gap, std::string{kReasonPositionLost}, 0);
+    WalkedRows rows;
+    if (position_lost) {
+        rows.notes.add(unit.mount_path, CoverageKind::gap, std::string{kReasonPositionLost}, 0);
+        rows.recount.push_back(unit.walk_root);
+    }
 
     // A volume still being built also reads each file's tag with its stamp: a lead for imprint.find, never a proof.
     const auto record = ctx.db.volume(volume_id);
@@ -107,141 +280,17 @@ SliceOutcome enumerate_slice(const StepCtx& ctx, int64_t volume_id, const Imprin
         spdlog::warn("Imprint: the volume could not be read: {}", record.error());
         return SliceOutcome::store_error;
     }
-    const bool building = record->state == VolumeState::building;
-    const UnitFs fs = ctx.boundary.open_unit(unit, UnitTags{ctx.tag_key, building && ctx.tag_key != nullptr});
-    bool time_listings = previous.position.dirs.empty() && previous.position.after.empty();
-    const fsw::FsOps ops = paced(
-        excluding(fs.ops, policy,
-                  [&](std::string_view scope, std::string_view reason) {
-                      note(std::string{scope}, CoverageKind::excluded, std::string{reason}, 1);
-                  }),
-        governor, ctx.boundary.now, time_listings);
-
-    std::vector<EnumeratedFile> entries;
-    std::map<std::string, int64_t> unreadable;   // per directory
-    std::map<std::string, int64_t> placeholders; // cloud files per directory
-    std::unordered_set<std::string> seen_dirs;
-    int64_t cost = 0;
-    const auto charge = [&](const std::string& rel_dir, const std::string& name) {
-        cost += 512 + 2 * static_cast<int64_t>(name.size());
-        for (std::size_t at = 0; at < rel_dir.size();) {
-            const std::size_t cut = std::min(rel_dir.find('/', at), rel_dir.size());
-            if (seen_dirs.insert(rel_dir.substr(0, cut)).second)
-                cost += 256 + 2 * static_cast<int64_t>(cut - at);
-            at = cut + 1;
-        }
-    };
-    const fsw::OrderedVisit visit = [&](const std::string& dir, const fsw::DirEntry& e, std::uint64_t) {
-        governor.pace();
-        time_listings = true;
-        if (e.type != fsw::DirEntry::Type::file)
-            return false;
-        const StampAnswer answer = fs.stamp(dir, e);
-        const std::string rel = relative_dir(dir, unit.mount_path);
-        EnumeratedFile file{rel, e.name, {}, {}};
-        if (answer.kind == StampAnswer::Kind::stamped && answer.stamp.id != 0) {
-            file.file = file_info_of(volume_id, answer.stamp);
-            file.file.lead = answer.lead; // a verified tag's digest: a lead for the hash, never a digest
-        } else if (answer.kind == StampAnswer::Kind::placeholder && e.file_id != 0) {
-            file.file.volume_id = volume_id;
-            file.file.file_id = file_id_of(e.file_id);
-            file.skipped_reason = std::string{kReasonPlaceholder};
-            ++placeholders[dir];
-        } else if (answer.kind == StampAnswer::Kind::link) {
-            return false; // a link is never an entry of the index, as when the listing typed it so
-        } else {
-            ++unreadable[dir];
-            return false;
-        }
-        charge(rel, e.name);
-        entries.push_back(std::move(file));
-        return true;
-    };
-    const auto unanswered = [&fs] { return fs.unanswered ? fs.unanswered() : Unanswered::none; };
-    // The stored names each accepted directory page lacks. A cut page asks only through its last completed
-    // name; a directory that begins again drops what the slice collected at or under it. One past a batch
-    // ends the slice: that batch is removed and the same range is listed again.
-    struct Removal {
-        std::string dir;
-        AbsentName name;
-    };
-    std::vector<Removal> removals;
-    bool removals_unread = false;
-    const auto over_batch = [&] { return removals.size() > static_cast<std::size_t>(kPurgeBatchRows); };
-    fsw::OrderedPageHooks page_hooks;
-    std::vector<std::string> recount; // scopes listed again from their start: this pass's counts for them restart
-    const auto at_or_under = [](const std::string& path, const std::string& scope) {
-        return path == scope || (path.size() > scope.size() && path.starts_with(scope) &&
-                                 (scope.ends_with('/') || path[scope.size()] == '/'));
-    };
-    if (position_lost)
-        recount.push_back(unit.walk_root);
-    page_hooks.before = [&](const std::string& dir, bool begins_again) {
-        if (!begins_again)
-            return;
-        recount.push_back(dir);
-        std::erase_if(unreadable, [&](const auto& kv) { return at_or_under(kv.first, dir); });
-        std::erase_if(placeholders, [&](const auto& kv) { return at_or_under(kv.first, dir); });
-        const std::string rel = relative_dir(dir, unit.mount_path);
-        std::erase_if(removals, [&](const Removal& r) {
-            return rel.empty() || r.dir == rel || (r.dir.size() > rel.size() && r.dir.starts_with(rel) && r.dir[rel.size()] == '/');
-        });
-    };
-    page_hooks.after = [&](const fsw::OrderedPage& page) {
-        if (over_batch() || removals_unread)
-            return;
-        NameRange range{page.floor.name, page.floor.inclusive, std::nullopt};
-        if (!page.whole)
-            range.through = page.through;
-        else if (!page.last)
-            range.through = page.entries.empty() ? std::string{} : page.entries.back().name;
-        if (range.through && range.through->empty())
-            return; // nothing of the page was completed
-        std::vector<ListedName> listed;
-        listed.reserve(page.entries.size());
-        for (const auto& e : page.entries)
-            listed.push_back({e.name, e.gap || e.type == fsw::DirEntry::Type::file,
-                              e.gap || e.type == fsw::DirEntry::Type::dir});
-        const std::string rel = relative_dir(page.dir, unit.mount_path);
-        auto absent = ctx.db.absent_in_range(volume_id, rel, range, listed, static_cast<std::size_t>(kPurgeBatchRows));
-        if (!absent) {
-            spdlog::warn("Imprint: the stored names of a directory could not be read: {}", absent.error());
-            removals_unread = true;
-            return;
-        }
-        for (auto& name : *absent)
-            removals.push_back({rel, std::move(name)});
-    };
-    const std::function<bool()> rows_full = [&] {
-        return ctx.stop() || unanswered() != Unanswered::none || governor.yield_due() || cost >= kSliceBytes ||
-               over_batch();
-    };
-
-    fsw::WalkLimits limits;
-    limits.paged_dirs = true;
-    limits.max_depth = fsr::kMaxPositionDepth;
-    limits.max_rows = kSliceEntries;
-    fsw::OrderedResult walked;
-    {
-        const ScopeGuard hold = ctx.boundary.fs_scope();
-        if (!hold) { // the shell could not make filesystem work safe (macOS: a walk could download a cloud file)
-            // Logged here on purpose: agent core's refusal of the scope is silent, so this line is the one record
-            // that nothing was read.
-            spdlog::warn("Imprint: a walk was not started: the filesystem scope could not be set");
-            note_stop(ctx, BaselineNote::fs_scope_unavailable);
-            return SliceOutcome::store_error;
-        }
-        walked = fsw::walk_ordered(unit.walk_root, previous.position, limits, ops, governor.deadline(), visit,
-                                   fsw::kMaxOrderedRetainedBytes, rows_full, &page_hooks);
-    }
-    if (removals_unread)
+    walk_rows(ctx, volume_id, unit, policy, governor,
+              {unit.walk_root, previous.position, fsr::kMaxPositionDepth, record->state == VolumeState::building}, rows);
+    if (rows.refused || rows.removals_unread)
         return SliceOutcome::store_error;
+    const fsw::OrderedResult& walked = rows.walked;
     // A read that never started says nothing: nothing is recorded and the position stands. One past its deadline
     // is a deadline stall of this position, counted in `stalls`; at kMaxStalls the slice is kept, its gap with
     // it, so the walk moves past what does not answer. (A shutdown also ends a wait at TimedOut: no stall.) A
     // slice that answered and moved nothing is counted apart, in `idle_slices`, against the same limit, as is one
     // whose read never started; the third of those in a row is reported as a failed row on the volume.
-    const Unanswered missed = unanswered();
+    const Unanswered missed = rows.missed;
     const bool stalled = missed == Unanswered::timed_out && !ctx.stop();
     const bool never_started = missed == Unanswered::not_asked && !ctx.stop();
     if (missed != Unanswered::none) {
@@ -272,12 +321,11 @@ SliceOutcome enumerate_slice(const StepCtx& ctx, int64_t volume_id, const Imprin
         }
     }
 
-    if (over_batch()) {
+    if (over_batch(rows)) {
         // A batch of removals and nothing else: the position stands, so the next slice lists the same range
         // again and the removed rows are not found a second time. It is no stall.
-        std::vector<AbsentName> batch;
-        for (std::size_t i = 0; i < static_cast<std::size_t>(kPurgeBatchRows); ++i)
-            batch.push_back(removals[i].name);
+        std::vector<AbsentName> batch = absent_names(rows);
+        batch.resize(static_cast<std::size_t>(kPurgeBatchRows));
         const auto removed = ctx.db.apply_enumeration(ctx.fence, volume_id, {}, {}, **stored, ctx.now, batch);
         if (!removed) {
             spdlog::warn("Imprint: removed names could not be stored: {}", removed.error());
@@ -295,17 +343,14 @@ SliceOutcome enumerate_slice(const StepCtx& ctx, int64_t volume_id, const Imprin
 
     for (const auto& gap : walked.gaps) {
         const GapCoverage c = coverage_of(gap.cause);
-        note(gap.path, c.kind, c.reason, 1);
+        rows.notes.add(gap.path, c.kind, c.reason, 1);
     }
     if (walked.gaps_dropped > 0)
-        note(unit.mount_path, CoverageKind::gap, std::string{kReasonGapsDropped},
-             static_cast<int64_t>(walked.gaps_dropped));
+        rows.notes.add(unit.mount_path, CoverageKind::gap, std::string{kReasonGapsDropped},
+                       static_cast<int64_t>(walked.gaps_dropped));
     if (walked.restarted)
-        note(unit.mount_path, CoverageKind::gap, std::string{kReasonDirectoryReplaced}, 0);
-    for (const auto& [dir, count] : unreadable)
-        note(dir, CoverageKind::failed, std::string{kReasonEntryUnreadable}, count);
-    for (const auto& [dir, count] : placeholders)
-        note(dir, CoverageKind::excluded, std::string{kReasonPlaceholder}, count);
+        rows.notes.add(unit.mount_path, CoverageKind::gap, std::string{kReasonDirectoryReplaced}, 0);
+    note_counts(rows);
 
     const bool ended_by_us = ctx.stop() || governor.yield_due();
     SliceOutcome outcome = SliceOutcome::more;
@@ -317,7 +362,7 @@ SliceOutcome enumerate_slice(const StepCtx& ctx, int64_t volume_id, const Imprin
         outcome = SliceOutcome::finished;
     } else if (!walked.advanced && !walked.restarted && !position_lost) {
         if (!ended_by_us && ++(stalled ? next.stalls : next.idle_slices) >= kMaxStalls) {
-            note(unit.mount_path, CoverageKind::gap, std::string{kReasonWalkStalled}, 0);
+            rows.notes.add(unit.mount_path, CoverageKind::gap, std::string{kReasonWalkStalled}, 0);
             next.phase = BaselinePhase::enumerated;
             outcome = SliceOutcome::stalled;
         }
@@ -335,11 +380,8 @@ SliceOutcome enumerate_slice(const StepCtx& ctx, int64_t volume_id, const Imprin
     if (outcome == SliceOutcome::more && governor.yield_due())
         outcome = SliceOutcome::yielded;
 
-    std::vector<AbsentName> gone;
-    gone.reserve(removals.size());
-    for (auto& r : removals)
-        gone.push_back(std::move(r.name));
-    const auto result = ctx.db.apply_enumeration(ctx.fence, volume_id, entries, notes, next, ctx.now, gone, recount);
+    const auto result = ctx.db.apply_enumeration(ctx.fence, volume_id, rows.entries, rows.notes.rows, next, ctx.now,
+                                                 absent_names(rows), rows.recount);
     if (!result) {
         spdlog::warn("Imprint: a baseline slice could not be stored: {}", result.error());
         return SliceOutcome::store_error;
@@ -1121,6 +1163,59 @@ PolicyChange purge_doomed_batch(const StepCtx& ctx) {
     return PolicyChange::applied;
 }
 
+/// Walk first: a walking volume that answers takes the whole step, and the digests wait for it. A volume whose read
+/// does not answer is passed over for this step, so it holds back no other volume; with no answering volume left to walk
+/// the step goes on to the digests, so it holds back not the digest pass either.
+TickOutcome walk_or_digest(const StepCtx& ctx, StepState& state, fsr::LoadTracker& load,
+                           const fsr::GovernorLimits& limits, const std::vector<const SyncedUnit*>& walking,
+                           const std::vector<SyncedUnit>& synced, const ExclusionPolicy& policy, bool digest_due) {
+    for (const SyncedUnit* unit : walking) {
+        if (ctx.stop())
+            return TickOutcome::more;
+        fsr::SliceGovernor governor(limits, {ctx.boundary.now, ctx.boundary.nap}, &load);
+        switch (enumerate_slice(ctx, unit->volume_id, *unit->unit, policy, governor, unit->whole)) {
+        case SliceOutcome::more:
+        case SliceOutcome::removing:
+        case SliceOutcome::finished:
+        case SliceOutcome::stalled:
+            state.entries_since_pass = true;
+            return TickOutcome::more;
+        case SliceOutcome::stale:
+            return TickOutcome::more;
+        case SliceOutcome::yielded:
+            return TickOutcome::idle;
+        case SliceOutcome::no_space: {
+            // The slice was refused by a full store. It is tried again at once only when room was made for it;
+            // otherwise the store has nothing to give back and the next tick waits for its interval.
+            const auto made = make_room_for(ctx);
+            if (made.ended)
+                return *made.ended;
+            return made.evicted ? TickOutcome::more : TickOutcome::idle;
+        }
+        case SliceOutcome::store_error:
+            return TickOutcome::store_error;
+        case SliceOutcome::unanswered:
+            break; // the next volume
+        }
+    }
+    if (!digest_due)
+        return TickOutcome::idle;
+    switch (digest_batch(ctx, synced, policy, limits, &load)) {
+    case BatchOutcome::more:
+    case BatchOutcome::stale:
+        return TickOutcome::more;
+    case BatchOutcome::pass_done:
+        state.entries_since_pass = false;
+        state.pass_ended_at = ctx.boundary.now();
+        return TickOutcome::idle;
+    case BatchOutcome::yielded:
+        return TickOutcome::idle;
+    case BatchOutcome::store_error:
+        return TickOutcome::store_error;
+    }
+    return TickOutcome::store_error;
+}
+
 TickOutcome step_with_load(const StepCtx& ctx, StepState& state, fsr::LoadTracker& load, const Settings& settings) {
     const FoldFn fold = fold_for(kHostOs);
     const ExclusionPolicy policy{settings.excluded_dirs, ctx.boundary.store_dirs, fold};
@@ -1241,54 +1336,7 @@ TickOutcome step_with_load(const StepCtx& ctx, StepState& state, fsr::LoadTracke
     if (const auto drained = drain_rehash_left(ctx, synced.units, policy, limits, &load, state.rehash_left))
         return *drained;
 
-    // Walk first: a walking volume that answers takes the whole step, and the digests wait for it. A volume whose
-    // read does not answer is passed over for this step, so it holds back no other volume; with no answering
-    // volume left to walk the step goes on to the digests, so it holds back not the digest pass either.
-    for (const SyncedUnit* unit : walking) {
-        if (ctx.stop())
-            return TickOutcome::more;
-        fsr::SliceGovernor governor(limits, {ctx.boundary.now, ctx.boundary.nap}, &load);
-        switch (enumerate_slice(ctx, unit->volume_id, *unit->unit, policy, governor, unit->whole)) {
-        case SliceOutcome::more:
-        case SliceOutcome::removing:
-        case SliceOutcome::finished:
-        case SliceOutcome::stalled:
-            state.entries_since_pass = true;
-            return TickOutcome::more;
-        case SliceOutcome::stale:
-            return TickOutcome::more;
-        case SliceOutcome::yielded:
-            return TickOutcome::idle;
-        case SliceOutcome::no_space: {
-            // The slice was refused by a full store. It is tried again at once only when room was made for it;
-            // otherwise the store has nothing to give back and the next tick waits for its interval.
-            const auto made = make_room_for(ctx);
-            if (made.ended)
-                return *made.ended;
-            return made.evicted ? TickOutcome::more : TickOutcome::idle;
-        }
-        case SliceOutcome::store_error:
-            return TickOutcome::store_error;
-        case SliceOutcome::unanswered:
-            break; // the next volume
-        }
-    }
-    if (!digest_due)
-        return TickOutcome::idle;
-    switch (digest_batch(ctx, synced.units, policy, limits, &load)) {
-    case BatchOutcome::more:
-    case BatchOutcome::stale:
-        return TickOutcome::more;
-    case BatchOutcome::pass_done:
-        state.entries_since_pass = false;
-        state.pass_ended_at = ctx.boundary.now();
-        return TickOutcome::idle;
-    case BatchOutcome::yielded:
-        return TickOutcome::idle;
-    case BatchOutcome::store_error:
-        return TickOutcome::store_error;
-    }
-    return TickOutcome::store_error;
+    return walk_or_digest(ctx, state, load, limits, walking, synced.units, policy, digest_due);
 }
 
 } // namespace
