@@ -493,9 +493,10 @@ What cannot be corrected by a replay needs a new submit with a new caller key: a
 recreated one has another id, so the request never matches it), a pack that changed (only a build that
 ships the original pack bytes clears it), variables that were wrong, and a request whose variables were
 removed. A request that has an ordering key still holds the key, so a new request on that key queues behind
-it: cancel the `dead` request first. Before a replay, check that the work was not already submitted again
-under a new caller key and delivered: a replay of the old request would send it a second time, and the
-replay does not look for that.
+it: cancel the `dead` request first. When the vendor's answer ended the request (`rejected_by_vendor` or
+`throttle_beyond_horizon`), search the vendor for the record before the new submit too. Before a replay,
+check that the work was not already submitted again under a new caller key and delivered: a replay of the
+old request would send it a second time, and the replay does not look for that.
 
 When the replay of a keyed `dead` request is refused `queue_full` because the requests queued behind its
 key use up the global count or the byte cap, waiting does not help: cancel one of the waiting requests, or

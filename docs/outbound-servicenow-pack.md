@@ -244,7 +244,7 @@ no rule matched ([sender: what a result does](outbound-sender.md#what-a-result-d
 | `400` | `dead`, reason `rejected_by_vendor` | Yuzu reads it as "ServiceNow did not act on it", which is not confirmed (see [Known limits](#known-limits)) |
 | `403`, `404` | `needs_resolution`, reason `ambiguous_send` | waits for an operator: Yuzu cannot tell whether the record was created (whether a gateway or an access rule can answer this after the record exists is unconfirmed) |
 | other `2xx` or `3xx`, or a `201` with no number or an unreadable body | `delivered`, reason `delivered_reference_unknown` | the effect is assumed and flagged; no reference is stored |
-| `405`, `406`, `410`, `411`, `412`, `413`, `414`, `415`, `422`, `428`, `431` | `dead`, reason `rejected_by_vendor` | the engine's table for statuses that mean the vendor did not act |
+| `405`, `406`, `410`, `411`, `412`, `413`, `414`, `415`, `422`, `428`, `431` | `dead`, reason `rejected_by_vendor` | the engine's table for statuses that it reads as "the vendor did not act"; that is not confirmed for ServiceNow (see [Known limits](#known-limits)) |
 | any `1xx`, any other `4xx` (such as `408` or `409`), any `5xx`, a timeout or reset after the request was written and before a `2xx` status line was read | `needs_resolution`, reason `ambiguous_send` | waits for an operator; a timeout or reset after a `2xx` status line, with the whole request body written, ends `delivered`, reason `delivered_reference_unknown` |
 | not sent (connection refused, name not resolved) | `retry_wait`, reason `not_sent` | sent again after a backoff |
 

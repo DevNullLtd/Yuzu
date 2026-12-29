@@ -168,7 +168,7 @@ inside that time gets the stored answer and makes no call.
 
 | Token endpoint answer | Hold | Wait |
 |---|---|---|
-| unreachable, timeout, reset, TLS failure, an answer of any status cut short or over the 1 MiB cap, `5xx`, `408`, `425`, `429` | `token_unavailable` | backoff (5 seconds doubling to 15 minutes, with jitter), raised to the endpoint's `Retry-After` when it gave one |
+| unreachable, timeout, reset, TLS failure, an answer of any status cut short or over the 1 MiB cap, `5xx`, `408`, `425`, `429` | `token_unavailable` | backoff (5 seconds doubling to 15 minutes, with jitter), raised to the endpoint's `Retry-After` when a complete answer gave one |
 | `200` with a body that is not a usable token, a `3xx` or a `1xx` | `token_unavailable` | the same backoff |
 | a complete `401`, `403` or any other `4xx` | `token_refused` | 15 minutes |
 | the credential cannot be opened | the existing hold or denial for it (`credential_unavailable`, `credential_mismatch` and so on) | as for those |
