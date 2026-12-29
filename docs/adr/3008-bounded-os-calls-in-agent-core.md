@@ -633,9 +633,25 @@ calls, not committed): 20 listings of the whole host (874 processes, 333 of them
 fastest, 413 ms at the median and 426 ms at the slowest, so `kMappedFilesDeadline` is about 70 times the slowest; 100
 listings of one process took 0.7 ms at the median and 1.4 ms at the slowest. Five hashes per size of a file warm in the
 page cache took at most 13.7 ms for 1 MiB, 861 ms for 64 MiB and 6,927 ms for 512 MiB, each digest equal to
-`shasum -a 256`; the tightest deadline ratio is about 19 times (512 MiB). Not measured: the Linux and Windows legs,
-including the Windows cost of one attribute open and two name reads per image mapping, root on macOS, and a cold file. A
-host that measures a healthy listing over 7,500 ms raises the constant.
+`shasum -a 256`; the tightest deadline ratio is about 19 times (512 MiB). Not measured: the Windows attribute open and two
+name reads per image mapping timed alone (about 85 microseconds per row with everything included), a Linux host with more
+processes, root on macOS, and a cold file. A host that measures a healthy listing over 7,500 ms raises the constant.
+
+Measurement for `read_mapped_files` and `hash_mapped_file` on Linux (2026-12-29, one x86_64 virtual machine with Ubuntu
+26.04.1, a debug build with `-g1`, a private PID namespace of 13 processes and 314 rows, run as root and as uid 990 with
+`CAP_DAC_READ_SEARCH` and `CAP_SYS_PTRACE`; a throwaway program with the same calls, not committed): the slowest of 50
+listings of the whole namespace took 5.9 ms as root and 5.0 ms as uid 990, so `kMappedFilesDeadline` is over 5,000 times
+the slowest, and the slowest of 100 listings of one process took 0.38 ms. The slowest hash of a 512 MiB file took
+6,861 ms against its 130,000 ms deadline (19 times); every other hashed file was at least 35 times under its deadline.
+
+Measurement for `read_mapped_files` and `hash_mapped_file` on Windows (2026-12-29, one Windows 11 host, an MSVC debug
+build, other builds may have been running, under an elevated administrator, LocalSystem and a virtual service account;
+a throwaway case not committed), each process opened with `PROCESS_QUERY_INFORMATION`: 20 listings of the whole host per
+account (223 processes and 10,720 rows as administrator, 218 and 10,573 as LocalSystem, 250 rows as the virtual account,
+which was refused 210 of 217 processes) took 1,423 ms at the slowest, so `kMappedFilesDeadline` is about 21 times the
+slowest; 100 listings of one process per account took 10.7 ms at the slowest. Every distinct mapped file was hashed once
+(1,431 files), the slowest in 5,412 ms, and five hashes of the largest, 385.9 MB, took at most 5,464 ms; every hash
+answered `ok`.
 
 The time of `read_usn_enum_page` grows with the unused records one call passes, not with its buffer,
 so its constant covers a limited gap only: the header states how large, and a caller that must cover
