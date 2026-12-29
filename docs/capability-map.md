@@ -597,7 +597,7 @@ and macOS FileVault (`fdesetup` + per-APFS-volume
 `diskutil apfs list`, direct argv through the bounded subprocess runner,
 rung 2) — all three dispatched from the plugin's `state` action.
 
-The `protection` daily-sync source reads the `state` action once a day and stores the per-volume state and method per device on the server (`protection_store`); it is switched off with the plugin's kill switch. The plugin answers in the protection row schema: a `status|state|...` row first, then one `encryption|<volume>|<state>|<method>` row per volume it reports, which is each encryptable volume on Windows, each LUKS device on Linux, and each APFS volume except Preboot, Recovery and VM on macOS.
+The `protection` daily-sync source reads the `state` action once a day and stores the per-volume state and method per device on the server (`protection_store`); it is switched off with the plugin's kill switch. The plugin answers in the protection row schema: a `status|state|...` row first, then one `encryption|<volume>|<state>|<method>` row per volume it reports, which is each encryptable volume on Windows, each LUKS device on Linux, and each APFS volume except Preboot, Recovery, VM, xART and Hardware on macOS.
 
 ### 9.4 Vulnerability Scanning :large_orange_diamond: `T1`
 
