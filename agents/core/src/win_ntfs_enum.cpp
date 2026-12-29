@@ -57,7 +57,6 @@
 #include <algorithm>
 #include <array>
 #include <cstddef>
-#include <cstring>
 #include <expected>
 #include <span>
 #include <unordered_map>
@@ -257,6 +256,24 @@ const NtApi* nt_api() {
     return resolved.query != nullptr && resolved.to_dos != nullptr ? &resolved : nullptr;
 }
 
+/// FSCTL_QUERY_USN_JOURNAL on a volume device handle: the journal's id, first USN and next USN.
+/// The one place the control call is made. Returns 0, or the failing code.
+std::uint32_t query_usn_journal(HANDLE h, UsnJournalPosition& at) {
+    alignas(8) std::array<BYTE, 128> reply{};
+    DWORD got = 0;
+    if (!::DeviceIoControl(h, FSCTL_QUERY_USN_JOURNAL, nullptr, 0, reply.data(),
+                           static_cast<DWORD>(reply.size()), &got, nullptr))
+        return ::GetLastError();
+    // The id, the first USN and the next USN lead every version of USN_JOURNAL_DATA.
+    if (got < offsetof(USN_JOURNAL_DATA, NextUsn) + sizeof(USN))
+        return ERROR_INVALID_DATA;
+    const auto* d = reinterpret_cast<const USN_JOURNAL_DATA*>(reply.data());
+    at.journal_id = d->UsnJournalID;
+    at.first_usn = static_cast<std::uint64_t>(d->FirstUsn);
+    at.next_usn = static_cast<std::uint64_t>(d->NextUsn);
+    return 0;
+}
+
 NtfsVolume read_volume_raw(const std::string& volume) {
     const yuzu::win::ThreadErrorModeGuard errors(SEM_FAILCRITICALERRORS);
     NtfsVolume out;
@@ -279,21 +296,13 @@ NtfsVolume read_volume_raw(const std::string& volume) {
     out.mft_valid_bytes = facts->mft_valid_bytes;
     out.bytes_per_file_record = facts->bytes_per_file_record;
 
-    // UsnJournalID is the first member of every version of USN_JOURNAL_DATA.
-    alignas(8) std::array<BYTE, 128> journal{};
-    if (::DeviceIoControl(dev.get(), FSCTL_QUERY_USN_JOURNAL, nullptr, 0, journal.data(),
-                          static_cast<DWORD>(journal.size()), &got, nullptr)) {
-        if (got >= sizeof out.journal_id) {
-            out.journal_active = true;
-            std::memcpy(&out.journal_id, journal.data(), sizeof out.journal_id);
-        } else if (out.win_error == 0) {
-            out.win_error = ERROR_INVALID_DATA;
-        }
-    } else {
-        const DWORD e = ::GetLastError();
-        if (e != ERROR_JOURNAL_NOT_ACTIVE && e != ERROR_JOURNAL_DELETE_IN_PROGRESS &&
-            out.win_error == 0)
-            out.win_error = e;
+    UsnJournalPosition journal;
+    if (const std::uint32_t e = query_usn_journal(dev.get(), journal); e == 0) {
+        out.journal_active = true;
+        out.journal_id = journal.journal_id;
+    } else if (e != ERROR_JOURNAL_NOT_ACTIVE && e != ERROR_JOURNAL_DELETE_IN_PROGRESS &&
+               out.win_error == 0) {
+        out.win_error = e;
     }
 
     // Storage facts: a device that will not answer leaves its field unknown, never guessed.

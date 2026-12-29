@@ -292,9 +292,9 @@ def selftest() -> int:
         expect(ids(planted(f"{name}(h, 0, 0, 0, &io, 0x00090018, 0, 0, 0, 0);")) == {"native-control"},
                f"{name} is named")
         expect(ids(planted(f'(void)"{name}";')) == {"native-control"}, f"{name} in a string is named")
-    site = "::DeviceIoControl(dev.get(), FSCTL_QUERY_USN_JOURNAL, nullptr,"
+    site = "::DeviceIoControl(h, FSCTL_QUERY_USN_JOURNAL, nullptr,"
     expect(site in raw, "the real journal site must keep the spelling the selftest swaps a number into")
-    swapped = raw.replace(site, "::DeviceIoControl(dev.get(), 0x000900f4, nullptr,") + "\nvoid kept() { (void)FSCTL_QUERY_USN_JOURNAL; }\n"
+    swapped = raw.replace(site, "::DeviceIoControl(h, 0x000900f4, nullptr,") + "\nvoid kept() { (void)FSCTL_QUERY_USN_JOURNAL; }\n"
     expect(ids(swapped) == {"device-io-control"}, "a number swapped into a real site is named though the code's name is still spelled")
     proc = 'GetProcAddress(ntdll, {});'
     expect(ids(planted(proc.format('"NtFsControlFile"'))) == {"get-proc-address", "native-control"},
@@ -344,7 +344,7 @@ def selftest() -> int:
     expect(ids(raw.replace(guard, guard + "#endif\n// note \\\t\n#define FSCTL_ENUM_USN_DATA 0x000980c8\n#if 1\n", 1))
            == {"macro-definition", "unscannable"}, "a rebinding after a comment that ends in a backslash-tab is named")
     # A comma in the arguments before the pinned one, which would shift which argument is read.
-    comma_handle = ("::DeviceIoControl((void(FSCTL_QUERY_USN_JOURNAL), FSCTL_QUERY_USN_JOURNAL, dev.get()), "
+    comma_handle = ("::DeviceIoControl((void(FSCTL_QUERY_USN_JOURNAL), FSCTL_QUERY_USN_JOURNAL, h), "
                     "0x000900f4, nullptr,")
     expect(ids(raw.replace(site, comma_handle)) == {"device-io-control"},
            "a comma expression in the handle slot of a real site is named")

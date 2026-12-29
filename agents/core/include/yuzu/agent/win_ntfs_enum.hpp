@@ -81,6 +81,31 @@ inline constexpr std::chrono::milliseconds kFileNamesDeadline{5000};
 /// does not pass this constant by default.
 inline constexpr std::chrono::milliseconds kUsnEnumDeadline{60000};
 
+/// One journal query.
+inline constexpr std::chrono::milliseconds kUsnJournalDeadline{5000};
+
+/// How a journal read ended. The OS's answer is named here and ruled nowhere: what an end means
+/// depends on the call made and on what the caller holds, so the caller decides.
+enum class UsnJournalEnd {
+    ok,
+    entry_deleted,      ///< 1181, or a start below the first USN the journal holds
+    delete_in_progress, ///< 1178
+    not_active,         ///< 1179: the volume has no journal
+    id_mismatch,        ///< the journal's id is not the caller's
+    access_denied,      ///< 5: the volume could not be opened or asked
+    failed,             ///< anything else, a refused or short answer included
+};
+
+/// The journal's current place on one volume. The three numbers are set only when `end` is ok.
+struct UsnJournalPosition {
+    BoundedStatus status = BoundedStatus::Rejected;
+    UsnJournalEnd end = UsnJournalEnd::failed;
+    std::uint32_t win_error = 0;  ///< the failing call's code; 0 when none failed
+    std::uint64_t journal_id = 0; ///< changes when the journal is deleted and made again
+    std::uint64_t first_usn = 0;  ///< the oldest record the journal still holds
+    std::uint64_t next_usn = 0;   ///< where the next record will be written
+};
+
 /// The most ids one read_file_names_by_id call takes. More is refused with win_error 87.
 inline constexpr std::size_t kMaxFileNameIds = 1024;
 
