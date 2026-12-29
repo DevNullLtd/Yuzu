@@ -115,6 +115,11 @@ struct DashboardResultsColumnsTestAccess {
                                      /*sort_dir=*/"asc", /*page=*/1, /*per_page=*/50, filters,
                                      /*text_query=*/"", definition_id);
     }
+    static std::vector<FacetFilter> parse_filters(const httplib::Request& req,
+                                                  const std::vector<std::string>& cols) {
+        return DashboardRoutes::parse_filters(req, cols);
+    }
+
     std::string render_filter_bar(const std::string& command_id, const std::string& plugin,
                                    const std::string& username = {},
                                    const std::string& definition_id = {}) {
@@ -421,6 +426,13 @@ TEST_CASE("/fragments/results: a windows_updates installed row shows one cell pe
     CHECK(count_occurrences(one_key, "name=\"f_a_b\"") == 1);
     CHECK(contains(one_key, "<label>a b</label>"));
     CHECK_FALSE(contains(one_key, "<label>A-B</label>"));
+    // The parameter filters that first column only.
+    httplib::Request req;
+    req.params.emplace("f_a_b", "x");
+    const auto parsed =
+        DashboardResultsColumnsTestAccess::parse_filters(req, {"Agent", "a b", "A-B"});
+    REQUIRE(parsed.size() == 1);
+    CHECK(parsed[0].col_idx == 0);
 
     // A definition that cannot be read shows neither rows nor filters as if it had been.
     {
