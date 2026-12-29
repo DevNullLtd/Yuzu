@@ -2463,7 +2463,9 @@ and levels the agent sends.
 - **Delta pulls and the removals feed.** A scheduled pull into an external CMDB reads only what
   changed: `GET /api/v1/hardware-ci?changed_since=<value>` returns the records whose content
   changed at or after the value (each row carries `changed_at`), and the first response of a walk
-  carries `next_changed_since` to keep for the next run. A delta never says that a device is gone.
+  carries `next_changed_since` to keep for the next run. `last_boot` is part of the content, so a
+  restart changes `content_hash` and `changed_at`; uptime itself is not sent. A delta never says
+  that a device is gone.
   That signal is the device removals feed, `GET /api/v1/inventory/removals?removed_since=<value>`
   (MCP: `list_device_removals`): one tombstone per decommissioned device, holding the `agent_id` and
   `removed_at` only (no serial, MAC address or system UUID), kept for 90 days, with `complete_since`
