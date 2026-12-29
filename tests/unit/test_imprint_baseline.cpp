@@ -4552,23 +4552,30 @@ TEST_CASE("imprint baseline: a batch with an unplaced record stores what comes b
     CHECK(position_of(r, r.unit.volume_key) == encode_notify_position({7, 200}));
 }
 
-TEST_CASE("imprint baseline: records of the store's own directory leave the step idle and the position unwritten",
+TEST_CASE("imprint baseline: records of the store's own directory, or of attribute writes alone, leave the step idle "
+          "and the position unwritten",
           "[imprint][baseline][notify]") {
     Rig r;
     r.listing_ids["/r"] = 77;
     r.add_file("/r/a", 11);
     r.add_file("/r/data/imprint.db", 12);
     r.boundary.store_dirs = {"/r/data"};
+    // The store's own writes, and the tag writes of the index itself (an extended attribute and nothing else).
+    const bool attributes_only = GENERATE(false, true);
+    const std::string directory = attributes_only ? "other" : "data";
+    const std::uint32_t reason = attributes_only ? yuzu::shared::ntfs::kUsnReasonEaChange
+                                                 : yuzu::shared::ntfs::kUsnReasonFileCreate;
     const std::string held = encode_notify_position({7, 100});
     r.boundary.notify_capture = [&](const ImprintUnit&) {
         return NotifyCapture{NotifyCapture::Kind::captured, held, {}};
     };
-    r.boundary.notify_read = [](const ImprintUnit&, const std::string& position, const NotifyExcluded& excluded,
-                                const std::function<bool()>& out_of_time) {
+    r.boundary.notify_read = [directory, reason](const ImprintUnit&, const std::string& position,
+                                                  const NotifyExcluded& excluded,
+                                                  const std::function<bool()>& out_of_time) {
         namespace win = yuzu::agent::win;
         return notify_read_of(
             position,
-            [](std::uint64_t, std::uint64_t from) {
+            [reason](std::uint64_t, std::uint64_t from) {
                 win::UsnJournalBatch batch;
                 batch.status = yuzu::agent::BoundedStatus::Completed;
                 batch.end = win::UsnJournalEnd::ok;
@@ -4577,17 +4584,17 @@ TEST_CASE("imprint baseline: records of the store's own directory leave the step
                 record.usn = from;
                 record.parent_lo = 5;
                 record.name = u"imprint.db";
-                record.reason = yuzu::shared::ntfs::kUsnReasonFileCreate;
+                record.reason = reason;
                 batch.records.push_back(record);
                 return batch;
             },
-            [](const std::vector<win::NtfsFileId>& ids) {
+            [directory](const std::vector<win::NtfsFileId>& ids) {
                 win::FileNames names;
                 names.status = yuzu::agent::BoundedStatus::Completed;
                 names.processed = static_cast<std::uint32_t>(ids.size());
                 names.entries.resize(ids.size());
                 for (auto& e : names.entries)
-                    e.paths.emplace_back(u"\\data");
+                    e.paths.emplace_back(u"\\" + std::u16string(directory.begin(), directory.end()));
                 return names;
             },
             excluded, out_of_time);
