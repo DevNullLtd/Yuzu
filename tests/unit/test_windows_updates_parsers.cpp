@@ -228,6 +228,8 @@ TEST_CASE("kb_from_title: present, absent, at the end of the text, KB without di
     CHECK(kb_from_title("KB then KB777 and KB888") == "KB777");
     CHECK(kb_from_title("Tools SDKB2019 update").empty()); // inside a word
     CHECK(kb_from_title("SDKB2019 servicing (KB7)") == "KB7");
+    CHECK(kb_from_title("abc_kb123xyz").empty()); // the digits run into a word
+    CHECK(kb_from_title("KB12a then KB34") == "KB34");
     CHECK(kb_from_title("") == "");
 }
 
