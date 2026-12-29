@@ -84,12 +84,17 @@ inline bool list_sysfs_block(const std::filesystem::path& root, std::vector<std:
 /// Bytes of a LUKS2 binary header; a LUKS1 header's magic and version sit at the same place.
 inline constexpr std::size_t kLuksHeaderBytes = 512;
 
-/// Whether @p header, read at offset 0, is a LUKS header, by libblkid's rule: the magic, and a
-/// version 2 header must name offset 0 (big-endian, byte 256).
+/// Whether @p header carries the LUKS magic of a header at offset 0.
+inline bool has_luks_magic(const std::array<unsigned char, kLuksHeaderBytes>& header) {
+    return std::memcmp(header.data(), "LUKS\xba\xbe", 6) == 0;
+}
+
+/// Whether @p header, read at offset 0, is a valid LUKS header: the magic, version 1, or version 2
+/// naming offset 0 (both big-endian; the offset at byte 256). No checksum is verified.
 inline bool is_luks_header(const std::array<unsigned char, kLuksHeaderBytes>& header) {
-    if (std::memcmp(header.data(), "LUKS\xba\xbe", 6) != 0)
+    if (!has_luks_magic(header) || header[6] != 0 || (header[7] != 1 && header[7] != 2))
         return false;
-    if (header[6] != 0 || header[7] != 2) // version, big-endian
+    if (header[7] == 1)
         return true;
     for (std::size_t i = 256; i < 264; ++i)
         if (header[i] != 0)
@@ -124,8 +129,8 @@ template <class Read> LuksProbe probe_luks_signature(Read&& read) {
         return {LuksProbeResult::unread, static_cast<int>(-got)};
     if (static_cast<std::size_t>(got) != header.size())
         return {LuksProbeResult::not_luks, 0};
-    if (is_luks_header(header))
-        return {LuksProbeResult::luks, 0};
+    if (has_luks_magic(header))
+        return {is_luks_header(header) ? LuksProbeResult::luks : LuksProbeResult::damaged, 0};
     for (const std::uint64_t offset : kLuks2SecondaryOffsets) {
         got = read(offset, header.data(), header.size());
         if (got < 0)

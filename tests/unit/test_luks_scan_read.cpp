@@ -113,8 +113,11 @@ TEST_CASE("luks signature: the header at offset 0", "[luks_scan_read][agent]") {
     CHECK(is(probe_device(4096, luks_header(1, 9)), LuksProbeResult::luks));
     CHECK(is(probe_device(4096, luks_header(2, 0)), LuksProbeResult::luks));
     CHECK(is(probe_device(4096, Header{}), LuksProbeResult::not_luks));
-    // a version 2 header that names another offset is a copy of one, not one
-    CHECK(is(probe_device(4096, luks_header(2, 9)), LuksProbeResult::not_luks));
+    // the magic alone is not a volume: another version, or a version 2 header naming another
+    // offset, is damaged
+    CHECK(is(probe_device(4096, luks_header(0, 0)), LuksProbeResult::damaged));
+    CHECK(is(probe_device(4096, luks_header(3, 0)), LuksProbeResult::damaged));
+    CHECK(is(probe_device(4096, luks_header(2, 9)), LuksProbeResult::damaged));
     // a short read is past the end of the device: nothing is there
     CHECK(is(probe_device(100, luks_header(1, 0)), LuksProbeResult::not_luks));
 }
