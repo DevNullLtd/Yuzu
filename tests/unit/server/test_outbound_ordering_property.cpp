@@ -647,7 +647,8 @@ private:
     void clear_owed_flag(Row& row) {
         // The flag clears only while the request holds the reason the row is built from, which
         // here is the reason it holds now ("none" when it holds none: nothing is owed then).
-        const auto stored = need(env_.store->get(row.id, false), "get");
+        const auto stored =
+            need(env_.store->get(row.id, RequestReadScope::all(), false), "get");
         (void)need(env_.store->mark_audit_written(row.id, row.attempt_no,
                                                   stored.outcome_reason.value_or("none")),
                    "mark_audit_written");

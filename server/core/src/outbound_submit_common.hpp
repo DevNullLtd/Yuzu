@@ -193,6 +193,7 @@ struct SubmitRefusal {
     case RequestError::AuditUnavailable:
     case RequestError::Unavailable:
     case RequestError::DbError:
+    case RequestError::UnreadableRow:
         return transient(503, kStoreUnavailableRetrySeconds,
                          "retry after the wait given; send the same caller key if you used one");
     case RequestError::kCount:

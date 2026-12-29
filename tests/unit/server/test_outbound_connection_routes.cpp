@@ -2006,7 +2006,7 @@ struct HealthHarness {
 };
 
 const std::vector<std::string> kHealthGates{"auth", "OutboundConnection:Read",
-                                            "OutboundRequest:Read"};
+                                            "OutboundRequestAll:Read"};
 
 } // namespace
 
@@ -2050,9 +2050,9 @@ TEST_CASE("outbound connection health route: a refusal at either gate reads noth
         CHECK(h.calls == std::vector<std::string>{"auth", "OutboundConnection:Read"});
         CHECK(h.health_calls == 0);
     }
-    SECTION("no OutboundRequest:Read: the counts cover every submitter, so it refuses") {
+    SECTION("no OutboundRequestAll:Read: the counts cover every submitter, so it refuses") {
         HealthHarness h;
-        h.denied_securable = "OutboundRequest";
+        h.denied_securable = "OutboundRequestAll";
         h.start();
         const auto res = h.get();
         CHECK(res->status == 403);
@@ -2060,6 +2060,17 @@ TEST_CASE("outbound connection health route: a refusal at either gate reads noth
         CHECK(h.health_calls == 0);
         CHECK(res->body.find("connections") == std::string::npos);
     }
+}
+
+TEST_CASE("outbound connection health route: OutboundRequest:Read is not asked, so refusing it "
+          "changes nothing",
+          "[outbound_connection_routes][outbound_connection_health]") {
+    HealthHarness h;
+    h.denied_securable = "OutboundRequest";
+    h.start();
+    CHECK(h.get()->status == 200);
+    CHECK(h.calls == kHealthGates);
+    CHECK(h.health_calls == 1);
 }
 
 TEST_CASE("outbound connection health route: an unwired gate or closure, or a failed read, is 503",

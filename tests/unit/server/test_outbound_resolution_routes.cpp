@@ -18,6 +18,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <expected>
 #include <iterator>
 #include <memory>
 #include <optional>
@@ -95,6 +96,7 @@ struct Harness {
     std::vector<std::pair<Actor, ResolveCommand>> resolves;
     std::vector<std::pair<Actor, ReplayCommand>> replays;
     std::vector<std::pair<Actor, std::string>> previews;
+    std::vector<RequestReadScope> preview_scopes; ///< the scope of each preview call
     ResolutionService::Result<ResolutionResult> cancel_answer{
         ResolutionResult{kId, RequestState::Cancelled, 1, false, true}};
     ResolutionService::Result<ResolutionResult> resolve_answer{
@@ -104,6 +106,19 @@ struct Harness {
     ResolutionService::Result<ReplayPreview> preview_answer{make_preview()};
     bool wire_replay{true};
     bool wire_preview{true};
+
+    // The read scope of the preview.
+    bool wire_scope{true};
+    bool scope_all{false};                   ///< the resolver answers every submitter's requests
+    std::string scope_name;                  ///< the resolver answers own(this); "": the user
+    std::optional<RequestError> scope_error; ///< the resolver cannot decide
+    std::vector<std::string> scope_users;    ///< the username each resolver call was given
+    std::vector<std::string> scope_events;   ///< "scope" and "preview", in call order
+    /// Ids that belong to another submitter: a preview of one under an own scope answers as an
+    /// unknown id does.
+    std::vector<std::string> foreign_ids;
+    /// Ids no request has: a preview of one answers NotFound under every scope.
+    std::vector<std::string> unknown_ids;
 
     OutboundResolutionRoutes routes;
     TestRouteSink sink; // after the route owner
@@ -166,9 +181,31 @@ struct Harness {
                 return replay_answer;
             };
         if (wire_preview)
-            deps.preview_fn = [this](const Actor& actor, std::string_view id) {
+            deps.preview_fn = [this](const Actor& actor, std::string_view id,
+                                     const RequestReadScope& scope)
+                -> ResolutionService::Result<ReplayPreview> {
                 previews.emplace_back(actor, std::string{id});
+                preview_scopes.push_back(scope);
+                scope_events.push_back("preview");
+                const bool foreign = std::find(foreign_ids.begin(), foreign_ids.end(), id) !=
+                                     foreign_ids.end();
+                const bool unknown = std::find(unknown_ids.begin(), unknown_ids.end(), id) !=
+                                     unknown_ids.end();
+                if (unknown || (foreign && scope.submitter()))
+                    return std::unexpected(
+                        ResolutionFailure{ResolutionError::NotFound, std::nullopt});
                 return preview_answer;
+            };
+        if (wire_scope)
+            deps.read_scope_fn = [this](const httplib::Request&, const std::string& user)
+                -> std::expected<RequestReadScope, RequestError> {
+                scope_users.push_back(user);
+                scope_events.push_back("scope");
+                if (scope_error)
+                    return std::unexpected(*scope_error);
+                if (scope_all)
+                    return RequestReadScope::all();
+                return RequestReadScope::own(scope_name.empty() ? user : scope_name);
             };
         deps.ready_fn = [this] {
             return ready;
@@ -229,6 +266,14 @@ json body_of(const httplib::Response& res) {
 }
 bool has(const std::string& text, std::string_view needle) {
     return text.find(needle) != std::string::npos;
+}
+std::string replace_all(std::string text, std::string_view from, std::string_view to) {
+    if (from.empty())
+        return text;
+    for (std::size_t at = text.find(from); at != std::string::npos;
+         at = text.find(from, at + to.size()))
+        text.replace(at, from.size(), to);
+    return text;
 }
 
 } // namespace
@@ -1429,6 +1474,148 @@ TEST_CASE("preview: the service is asked for the path id as the actor, and nothi
     CHECK(h.audit.empty());
     CHECK(res->get_header_value("Cache-Control") == "no-store, private");
     CHECK_FALSE(res->get_header_value("X-Correlation-Id").empty());
+}
+
+TEST_CASE("preview: the scope the service is given is the resolver's, asked with the session's "
+          "username",
+          "[outbound_resolution_routes][preview][outbound_read_scope]") {
+    Harness own;
+    own.username = "carol";
+    own.scope_name = "resolved-name"; // not the session's: the route must not build a scope itself
+    own.start();
+    REQUIRE(own.preview()->status == 200);
+    CHECK(own.scope_users == std::vector<std::string>{"carol"});
+    REQUIRE(own.preview_scopes.size() == 1);
+    REQUIRE(own.preview_scopes[0].submitter().has_value());
+    CHECK(*own.preview_scopes[0].submitter() == "resolved-name");
+    // The scope is decided first, then the service is asked, once each.
+    CHECK(own.scope_events == std::vector<std::string>{"scope", "preview"});
+
+    Harness all;
+    all.scope_all = true;
+    all.start();
+    REQUIRE(all.preview()->status == 200);
+    REQUIRE(all.preview_scopes.size() == 1);
+    CHECK_FALSE(all.preview_scopes[0].submitter().has_value());
+}
+
+TEST_CASE("preview: a scope that cannot be decided is the 503 of a store that is down and the "
+          "service is not asked",
+          "[outbound_resolution_routes][preview][outbound_read_scope]") {
+    Harness h;
+    h.scope_error = RequestError::Unavailable;
+    h.start();
+    const auto res = h.preview();
+    CHECK(res->status == 503);
+    CHECK(res->get_header_value("Retry-After") == "5");
+    const auto j = body_of(*res);
+    CHECK(j["error"]["reason"] == "unavailable");
+    CHECK(j["error"]["retry_after_ms"] == 5000);
+    CHECK_FALSE(j.contains("data"));
+    CHECK(h.scope_users.size() == 1);
+    CHECK(h.previews.empty());
+    CHECK(h.service_calls() == 0);
+    CHECK(h.audit.empty());
+
+    // The same call with a decided scope reaches the service: the refusal is the scope's.
+    Harness decided;
+    decided.start();
+    CHECK(decided.preview()->status == 200);
+    CHECK(decided.previews.size() == 1);
+}
+
+TEST_CASE("preview: an unwired scope closure answers a plain 503 and the service is not asked",
+          "[outbound_resolution_routes][preview][outbound_read_scope]") {
+    Harness h;
+    h.wire_scope = false;
+    h.start();
+    const auto res = h.preview();
+    CHECK(res->status == 503);
+    CHECK(res->get_header_value("Retry-After").empty());
+    CHECK(body_of(*res)["error"]["message"] == "service unavailable");
+    CHECK(h.previews.empty());
+    CHECK(h.service_calls() == 0);
+
+    // The replay does not read through the scope: it is unaffected by the missing closure.
+    CHECK(h.replay(replay_body().dump())->status == 200);
+}
+
+TEST_CASE("preview: the scope is decided only after the gates, and the service only after the "
+          "scope",
+          "[outbound_resolution_routes][preview][outbound_read_scope]") {
+    SECTION("a refused permission") {
+        Harness h;
+        h.denied_op = "Write";
+        h.start();
+        CHECK(h.preview()->status == 403);
+        CHECK(h.scope_users.empty());
+    }
+    SECTION("no session") {
+        Harness h;
+        h.authenticated = false;
+        h.start();
+        CHECK(h.preview()->status == 401);
+        CHECK(h.scope_users.empty());
+    }
+    SECTION("an engine principal") {
+        Harness h;
+        h.principal_kind = "engine";
+        h.auth_source = "engine_token";
+        h.start();
+        CHECK(h.preview()->status == 403);
+        CHECK(h.scope_users.empty());
+    }
+    SECTION("a store that is not open") {
+        Harness h;
+        h.ready = false;
+        h.start();
+        CHECK(h.preview()->status == 503);
+        CHECK(h.scope_users.empty());
+    }
+    SECTION("an unwired preview closure") {
+        Harness h;
+        h.wire_preview = false;
+        h.start();
+        CHECK(h.preview()->status == 503);
+        CHECK(h.scope_users.empty());
+    }
+}
+
+TEST_CASE("preview: another submitter's id answers the status, headers and body of an unknown id, "
+          "apart from the id and the correlation id",
+          "[outbound_resolution_routes][preview][outbound_read_scope]") {
+    constexpr const char* kForeign = "0b9b1f0e-6f0a-4c36-9f55-0f2f6f3a2222";
+    constexpr const char* kUnknown = "0b9b1f0e-6f0a-4c36-9f55-0f2f6f3a3333";
+    Harness h;
+    h.foreign_ids = {kForeign};
+    h.unknown_ids = {kUnknown};
+    h.start();
+    const auto foreign = h.preview(kForeign);
+    const auto unknown = h.preview(kUnknown);
+    CHECK(foreign->status == 404);
+    CHECK(body_of(*foreign)["error"]["reason"] == "not_found");
+
+    const auto shape = [](const httplib::Response& res, std::string_view id) {
+        std::string out = std::to_string(res.status) + "\n";
+        for (const char* name : {"Content-Type", "Cache-Control", "Vary", "Retry-After"})
+            out += std::string{name} + ": " + res.get_header_value(name) + "\n";
+        auto body = replace_all(res.body, id, "<id>");
+        return out + replace_all(std::move(body), res.get_header_value("X-Correlation-Id"),
+                                 "<correlation-id>");
+    };
+    CHECK(shape(*foreign, kForeign) == shape(*unknown, kUnknown));
+    // The two answers carry their own correlation ids, so the comparison above is not vacuous.
+    CHECK(foreign->get_header_value("X-Correlation-Id") !=
+          unknown->get_header_value("X-Correlation-Id"));
+    CHECK(h.audit.empty());
+
+    // Controls: a holder of the wider read previews the same id, and the caller's own id is shown.
+    Harness all;
+    all.scope_all = true;
+    all.foreign_ids = {kForeign};
+    all.start();
+    CHECK(all.preview(kForeign)->status == 200);
+    CHECK(h.preview(kId)->status == 200);
 }
 
 TEST_CASE("preview: the answer holds exactly the pinned fields in the pinned shapes",
