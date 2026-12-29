@@ -321,7 +321,8 @@ public:
     /// this into `arm_failures_` itself - the ledger has no engine pointer of its
     /// own and must not gain one.
     ///
-    /// #10874: each call is one tick of the retry schedule. A committed arm of a rule with
+    /// #10874: each call is one tick of the retry schedule. It first starts watching any
+    /// receipt note_retry_attach() holds that `pending` lacks. A committed arm of a rule with
     /// retry state removes its counted failure, and a retried arm that wedges MOVES from
     /// failed_ids to failed_receipts without being counted again.
     ///

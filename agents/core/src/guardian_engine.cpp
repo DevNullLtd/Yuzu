@@ -2105,7 +2105,9 @@ bool GuardianEngine::retry_one_arm_locked(const std::string& rule_id) {
         outcome = reconcile_rule_locked(rule, /*emit_verdicts=*/false);
     } catch (...) {
         arm_retries_.fetch_add(1, std::memory_order_relaxed);
-        // Keeps the state like an unread attempt, and says so if this was the last one.
+        // Like an unread attempt, unless note_retry_attach() already recorded the arm: an
+        // inline commit ended the retrying, and an accepted arm is left to the drain (which
+        // also says if it was the last one).
         ack_ledger_->note_retry_result(rule_id, Result::Unread);
         throw;
     }

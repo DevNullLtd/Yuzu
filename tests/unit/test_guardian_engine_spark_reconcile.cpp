@@ -15092,6 +15092,15 @@ TEST_CASE("#10874 dormant (prefer_spark=true): a last retried arm that expires b
                    r.f.engine->active_io_workers() == 3;
         },
         10s));
+    // The give-up line is the same when the attempt also throws after its arm was accepted:
+    // the drain says it, once.
+    SECTION("the attempt returns normally") {}
+    SECTION("the attempt throws after its arm was accepted") {
+        r.f.engine->set_post_attach_hook_for_test([](const std::string& id) {
+            if (id == "r2")
+                throw std::runtime_error("injected");
+        });
+    }
     const auto watches = r.f.mechanism->watch_call_count();
     for (int i = 0; i < 40 && r.attempts("r2") < std::size_t{5}; ++i) {
         *r.ack_now += std::chrono::seconds{60};
