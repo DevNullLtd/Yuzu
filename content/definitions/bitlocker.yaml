@@ -84,20 +84,17 @@ spec:
       operations: [count]
 
   visualization:
-    # bitlocker is a key|value-schema plugin — the chart engine splits
-    # every output line into exactly two fields: a key (the row kind,
-    # `encryption` for a volume row and `status` for the leading status
-    # row) and the whole pipe-delimited remainder as a single value
-    # string. The filter keeps the volume rows, and `labelField: 1`
-    # gives one bucket per distinct `<volume>|<state>|<method>`
-    # descriptor. A chart that pies just the state column needs a
-    # value-substring extractor on the engine, tracked under issue #626.
+    # The definition declares a row discriminator, so every output line
+    # splits at every pipe and the field indices count the columns above:
+    # 0 is row_kind, 2 is state. The filter keeps the volume rows and each
+    # bucket is one encryption state. A device whose answer is partial still
+    # contributes the volume rows it returned.
     type: pie
     processor: single_series
-    title: Volumes by encryption state across the fleet
+    title: Volumes by encryption state across the fleet (partial answers included)
     whereField: 0
     whereEquals: encryption
-    labelField: 1
+    labelField: 2
     maxCategories: 8
     valueLabel: Volumes
 

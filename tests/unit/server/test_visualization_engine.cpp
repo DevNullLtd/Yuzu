@@ -14,6 +14,7 @@
  * vectors directly rather than standing up a ResponseStore.
  */
 
+#include "bundled_content.hpp" // kBundledDefinitions
 #include "result_parsing.hpp"
 #include "response_store.hpp"
 #include "visualization_engine.hpp"
@@ -361,4 +362,28 @@ TEST_CASE("VisualizationEngine: unknown plugin falls back to default 2-column sc
         got[j["labels"][i].get<std::string>()] = j["series"][0]["data"][i].get<double>();
     CHECK(got["alpha"] == 3);
     CHECK(got["beta"] == 1);
+}
+
+TEST_CASE("VisualizationEngine: the shipped disk-encryption chart counts volumes by state",
+          "[visualization][engine][pie][bitlocker]") {
+    std::string spec;
+    for (const auto& raw : kBundledDefinitions) {
+        const auto envelope = nlohmann::json::parse(raw);
+        if (envelope.at("id") == "security.encryption.state")
+            spec = envelope.at("visualization").dump();
+    }
+    REQUIRE_FALSE(spec.empty());
+
+    const std::vector<StoredResponse> responses{
+        make_resp("a1", "status|state|supported|-\n"
+                        "encryption|C:|encrypted|xts_aes_128\n"
+                        "encryption|D:|not_encrypted|-"),
+        make_resp("a2", "status|state|constrained|bitlocker:volume_method_failed\n"
+                        "encryption|C:|encrypted|-")};
+    VisualizationEngine eng;
+    const auto r = eng.transform_at(spec, 0, "bitlocker", responses, true);
+    REQUIRE(r.ok);
+    const auto j = nlohmann::json::parse(r.json);
+    CHECK(j["labels"] == nlohmann::json::array({"encrypted", "not_encrypted"}));
+    CHECK(j["series"][0]["data"] == nlohmann::json::array({2, 1}));
 }
