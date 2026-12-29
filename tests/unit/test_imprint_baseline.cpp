@@ -4379,7 +4379,65 @@ void walked_from(Rig& r) {
     REQUIRE(r.progress().phase == BaselinePhase::enumerated);
 }
 
+/// The count the coverage row of `reason` on `path` holds, "none" without a row.
+std::string counted(Rig& r, std::string_view reason, std::string_view path) {
+    const std::string sql = "SELECT COALESCE((SELECT entries FROM coverage WHERE reason = '" + std::string{reason} +
+                            "' AND scope_path = '" + std::string{path} + "'), 'none')";
+    return r.text(sql.c_str());
+}
+
 } // namespace
+
+TEST_CASE("imprint baseline: a directory listed by the walk and again for a change is counted once",
+          "[imprint][baseline][notify]") {
+    Rig r;
+    r.listing_ids["/r"] = 77;
+    r.tree.add_file("/r/d/a_bad", ""); // no stamp: entry_unreadable
+    r.tree.add_file("/r/d/z_bad", "");
+    r.add_file("/r/d/b", 11);
+    r.tree.dirs["/r/d"].push_back({"cloud", fsw::DirEntry::Type::dir, 0, fsr::GapCause::dataless});
+    Journal journal{r};
+    REQUIRE(r.db->begin_pass(r.fence, r.volume_id, "", r.now, "p0").value() == FencedWrite::stored);
+    const auto run = [&] {
+        for (int i = 0; i < 20 && r.step() == TickOutcome::more; ++i) {
+        }
+        REQUIRE(r.progress().phase == BaselinePhase::enumerated);
+    };
+    SECTION("the walk, then a change") {
+        run();
+        journal.queue({{"d", false}}, "p1");
+    }
+    SECTION("a change, then the walk") {
+        for (std::uint64_t i = 0; i < kSliceEntries + 50; ++i)
+            r.add_file("/r/a" + std::to_string(1000 + i), 100 + i);
+        (void)r.step(); // the walk has not reached d
+        journal.queue({{"d", false}}, "p1");
+    }
+    (void)r.step();
+    run();
+    CHECK(position_of(r, r.unit.volume_key) == "p1");
+    CHECK(counted(r, "entry_unreadable", "/r/d") == "2");
+    CHECK(counted(r, "placeholder", "/r/d/cloud") == "1");
+}
+
+TEST_CASE("imprint baseline: a change in the directory the walk is inside counts up to the walk's position",
+          "[imprint][baseline][notify]") {
+    Rig r;
+    r.listing_ids["/r"] = 77;
+    r.tree.add_file("/r/d/a_bad", "");
+    for (std::uint64_t i = 0; i < kSliceEntries + 50; ++i)
+        r.add_file("/r/d/f" + std::to_string(1000 + i), 100 + i);
+    r.tree.add_file("/r/d/z_bad", "");
+    Journal journal{r};
+    REQUIRE(r.db->begin_pass(r.fence, r.volume_id, "", r.now, "p0").value() == FencedWrite::stored);
+    (void)r.step(); // the walk stops inside d, past a_bad and before z_bad
+    REQUIRE(counted(r, "entry_unreadable", "/r/d") == "1");
+    journal.queue({{"d", false}}, "p1");
+    (void)r.step(); // d is listed again, then walked to its end
+    REQUIRE(r.progress().phase == BaselinePhase::enumerated);
+    CHECK(position_of(r, r.unit.volume_key) == "p1");
+    CHECK(counted(r, "entry_unreadable", "/r/d") == "2");
+}
 
 TEST_CASE("imprint baseline: a directory the journal names is listed again and the position moves past it",
           "[imprint][baseline][notify]") {

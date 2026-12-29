@@ -2393,7 +2393,8 @@ ImprintDb::apply_enumeration(const WriteFence& fence, int64_t volume_id,
                              std::span<const EnumeratedFile> entries,
                              std::span<const CoverageNote> notes, const BaselineProgress& next,
                              int64_t now, std::span<const AbsentName> removals,
-                             std::span<const std::string> recount, const NotifyWrite* notify) {
+                             std::span<const std::string> recount, std::span<const std::string> listed,
+                             const NotifyWrite* notify) {
     if (next.policy != fence.policy)
         return std::unexpected("the next position was planned under another policy than the fence");
     // Not in_write_txn: a store that is full must keep nothing and still answer `no_space`, not a
@@ -2497,18 +2498,17 @@ ImprintDb::apply_enumeration(const WriteFence& fence, int64_t volume_id,
             return fail(std::move(r.error()));
     }
 
-    if (notify) {
-        for (const auto& dir : notify->listed_dirs)
-            if (auto r = run_write(db_.get(),
-                                   "DELETE FROM coverage WHERE volume_id = ?1 AND pass = ?2 AND reason IN "
-                                   YUZU_IMPRINT_COUNT_REASONS " AND scope_path = ?3",
-                                   volume_id, next.pass, std::string_view{dir});
-                !r)
-                return fail(std::move(r.error()));
-        if (!notify->position.empty())
-            if (auto r = write_notify_position_locked(volume_id, notify->position); !r)
-                return fail(std::move(r.error()));
-    }
+    for (const auto& scope : listed)
+        if (auto r = run_write(db_.get(),
+                               "DELETE FROM coverage WHERE volume_id = ?1 AND pass = ?2 AND reason IN "
+                               YUZU_IMPRINT_COUNT_REASONS " AND scope_path = ?3",
+                               volume_id, next.pass, std::string_view{scope});
+            !r)
+            return fail(std::move(r.error()));
+
+    if (notify && !notify->position.empty())
+        if (auto r = write_notify_position_locked(volume_id, notify->position); !r)
+            return fail(std::move(r.error()));
 
     auto held = select_pairs(db_.get(), "SELECT count(*), 0 FROM coverage WHERE volume_id = ?1", volume_id);
     if (!held)

@@ -4491,7 +4491,7 @@ TEST_CASE("imprint db: a notification gap is a row only a later clean pass retir
         auto at = position(fence, "");
         at.phase = BaselinePhase::enumerated;
         at.pass = pass;
-        return *s.db->apply_enumeration(fence, s.volume, {}, {}, at, 100 * pass, {}, {}, notify);
+        return *s.db->apply_enumeration(fence, s.volume, {}, {}, at, 100 * pass, {}, {}, {}, notify);
     };
     const auto gap_rows = [&] {
         return count_of(s, "SELECT group_concat(reason || ' p' || pass) FROM coverage");
@@ -4512,7 +4512,7 @@ TEST_CASE("imprint db: a notification gap is a row only a later clean pass retir
     CHECK(gap_rows() == "notify_gap p2");
     REQUIRE(*s.db->begin_pass(fence, s.volume, "ident", 250, "again") == FencedWrite::stored);
     const auto reconciled = s.db->volume(s.volume)->last_reconcile_at;
-    const NotifyWrite batch{"next", {}};
+    const NotifyWrite batch{"next"};
     CHECK(walk(3, &batch) == EnumerationStore::stored);
     CHECK(gap_rows() == "notify_gap p2");
     CHECK(s.db->volume(s.volume)->notify_position == "next");
@@ -4523,17 +4523,18 @@ TEST_CASE("imprint db: a notification gap is a row only a later clean pass retir
     CHECK(s.db->volume(s.volume)->state == VolumeState::current);
 }
 
-TEST_CASE("imprint db: a change batch writes the counts of each directory it listed afresh, and no other",
+TEST_CASE("imprint db: a write replaces the counts of each directory it names as listed, and no other",
           "[imprint][db][notify]") {
     Store s{"yuzu_test_imprint_notify_counts_"};
     const auto fence = fence_now(*s.db);
-    const auto write = [&](std::vector<CoverageNote> notes, const NotifyWrite* notify) {
-        return *s.db->apply_enumeration(fence, s.volume, {}, notes, position(fence, "c"), 100, {}, {}, notify);
+    const auto write = [&](std::vector<CoverageNote> notes, const std::vector<std::string>& listed,
+                           const NotifyWrite* notify) {
+        return *s.db->apply_enumeration(fence, s.volume, {}, notes, position(fence, "c"), 100, {}, {}, listed, notify);
     };
     CHECK(write({{"d", CoverageKind::failed, "entry_unreadable", 3}, {"d/e", CoverageKind::failed, "entry_unreadable", 5}},
-                nullptr) == EnumerationStore::stored);
-    const NotifyWrite listed{"", {"d"}};
-    CHECK(write({{"d", CoverageKind::failed, "entry_unreadable", 2}}, &listed) == EnumerationStore::stored);
+                {}, nullptr) == EnumerationStore::stored);
+    const NotifyWrite batch{};
+    CHECK(write({{"d", CoverageKind::failed, "entry_unreadable", 2}}, {"d"}, &batch) == EnumerationStore::stored);
     CHECK(count_of(s, "SELECT group_concat(scope_path || '=' || entries) FROM (SELECT * FROM coverage "
                       "ORDER BY scope_path)") == "d=2,d/e=5");
     CHECK_FALSE(s.db->volume(s.volume)->notify_position_set); // an empty position leaves the stored one

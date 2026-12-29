@@ -466,8 +466,6 @@ struct VolumeSynced {
 /// What makes a write a change batch's rather than a walk's: it ends no pass.
 struct NotifyWrite {
     std::string position; ///< stored with the batch; empty leaves the stored one (more of the batch is to be listed)
-    /// Directories listed anew without what is below them: this pass's counts for each are written afresh.
-    std::vector<std::string> listed_dirs;
 };
 
 /// What apply_enumeration did. `no_space` is the store's own page ceiling (SQLITE_FULL): nothing was
@@ -691,14 +689,16 @@ public:
     /// position. `removals` (from `absent_in_range`) go in the same transaction: each absent name is deleted
     /// with the file it leaves without a name, and each absent child directory is marked for removal.
     /// `recount` names scopes (a scope and everything under it) whose count rows of this pass are deleted first,
-    /// because the slice lists them again from their start. `fence` is checked first and `next.policy` must equal it. Every failure keeps
+    /// because the slice lists them again from their start. `listed` names single directories (not what is under them)
+    /// whose count rows of this pass are deleted first the same way. `fence` is checked first and `next.policy` must equal it. Every failure keeps
     /// nothing, the earlier position included. A volume that already holds the coverage ceiling
     /// takes a note that would add a row as one `coverage_full` gap row on its mount instead.
     [[nodiscard]] std::expected<EnumerationStore, std::string>
     apply_enumeration(const WriteFence& fence, int64_t volume_id,
                       std::span<const EnumeratedFile> entries, std::span<const CoverageNote> notes,
                       const BaselineProgress& next, int64_t now, std::span<const AbsentName> removals = {},
-                      std::span<const std::string> recount = {}, const NotifyWrite* notify = nullptr);
+                      std::span<const std::string> recount = {}, std::span<const std::string> listed = {},
+                      const NotifyWrite* notify = nullptr);
     /// Up to `limit` pending files after (`after_size`, `after_row`), smallest first. A file with
     /// several names answers one path. A pending row with no name is passed over.
     [[nodiscard]] std::expected<std::vector<PendingFile>, std::string>

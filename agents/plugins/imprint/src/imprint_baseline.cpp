@@ -52,12 +52,15 @@ struct WalkFrom {
     const fsr::Position& resume;
     std::size_t max_depth;
     bool building; ///< each stamp also reads the file's tag
+    const fsr::Position* walking{nullptr}; ///< a walk in hand beside this listing, at this position
 };
 
 /// What one walk collected: what a caller stores in one transaction, and how the walk ended.
 struct WalkedRows {
     Notes notes;                     ///< the caller's own, then what the walk skipped
     std::vector<std::string> recount; ///< scopes listed again from their start: this pass's counts for them restart
+    /// Single directories listed from their start, and unentered cloud ones: this pass's counts for each are replaced.
+    std::vector<std::string> listed;
     std::vector<EnumeratedFile> entries;
     std::map<std::string, int64_t> unreadable;   ///< per directory
     std::map<std::string, int64_t> placeholders; ///< cloud files per directory
@@ -84,9 +87,32 @@ std::vector<AbsentName> absent_names(const WalkedRows& rows) {
 /// The rows that count the entries of a directory a walk could not take.
 void note_counts(WalkedRows& rows) {
     for (const auto& [dir, count] : rows.unreadable)
-        rows.notes.add(dir, CoverageKind::failed, std::string{kReasonEntryUnreadable}, count);
+        if (count > 0)
+            rows.notes.add(dir, CoverageKind::failed, std::string{kReasonEntryUnreadable}, count);
     for (const auto& [dir, count] : rows.placeholders)
-        rows.notes.add(dir, CoverageKind::excluded, std::string{kReasonPlaceholder}, count);
+        if (count > 0)
+            rows.notes.add(dir, CoverageKind::excluded, std::string{kReasonPlaceholder}, count);
+}
+
+/// The name through which a walk at `at` has counted the directory `rel` below its root; nullopt when the walk is not
+/// inside it. A listing beside that walk counts no name after it: the walk counts those.
+std::optional<std::string_view> counted_through(const fsr::Position& at, std::string_view rel) {
+    std::size_t level = 0;
+    for (std::size_t from = 0; from < rel.size(); ++level) {
+        const std::size_t cut = std::min(rel.find('/', from), rel.size());
+        if (level >= at.dirs.size() || at.dirs[level].name != rel.substr(from, cut - from))
+            return std::nullopt;
+        from = cut + 1;
+    }
+    return level < at.dirs.size() ? std::string_view{at.dirs[level].name} : std::string_view{at.after};
+}
+
+/// A listing's row for what it could not enter. A cloud directory's row is a count, so it is replaced, not added to.
+void note_gap(WalkedRows& rows, const std::string& path, fsr::GapCause cause) {
+    const GapCoverage c = coverage_of(cause);
+    if (std::string_view{c.reason} == kReasonPlaceholder)
+        rows.listed.push_back(path);
+    rows.notes.add(path, c.kind, c.reason, 1);
 }
 
 /// The one walk of a volume's directories: the files stamped, what the listing skipped and the stored names it lacks.
@@ -122,6 +148,13 @@ void walk_rows(const StepCtx& ctx, int64_t volume_id, const ImprintUnit& unit, c
         const StampAnswer answer = fs.stamp(dir, e);
         const std::string rel = relative_dir(dir, unit.mount_path);
         EnumeratedFile file{rel, e.name, {}, {}};
+        // ponytail: a directory listed across slices while the walk moves through it can count a name twice, never
+        // fewer; a boundary kept with the listing would close that.
+        const auto counted = [&] {
+            const auto through = from.walking ? counted_through(*from.walking, relative_dir(dir, unit.walk_root))
+                                              : std::nullopt;
+            return !through || e.name <= *through;
+        };
         if (answer.kind == StampAnswer::Kind::stamped && answer.stamp.id != 0) {
             file.file = file_info_of(volume_id, answer.stamp);
             file.file.lead = answer.lead; // a verified tag's digest: a lead for the hash, never a digest
@@ -129,11 +162,11 @@ void walk_rows(const StepCtx& ctx, int64_t volume_id, const ImprintUnit& unit, c
             file.file.volume_id = volume_id;
             file.file.file_id = file_id_of(e.file_id);
             file.skipped_reason = std::string{kReasonPlaceholder};
-            ++out.placeholders[dir];
+            out.placeholders[dir] += counted() ? 1 : 0;
         } else if (answer.kind == StampAnswer::Kind::link) {
             return false; // a link is never an entry of the index, as when the listing typed it so
         } else {
-            ++out.unreadable[dir];
+            out.unreadable[dir] += counted() ? 1 : 0;
             return false;
         }
         charge(rel, e.name);
@@ -161,6 +194,8 @@ void walk_rows(const StepCtx& ctx, int64_t volume_id, const ImprintUnit& unit, c
         });
     };
     page_hooks.after = [&](const fsw::OrderedPage& page) {
+        if (page.floor.name.empty())
+            out.listed.push_back(page.dir);
         if (over_batch(out) || out.removals_unread)
             return;
         NameRange range{page.floor.name, page.floor.inclusive, std::nullopt};
@@ -345,10 +380,8 @@ SliceOutcome enumerate_slice(const StepCtx& ctx, int64_t volume_id, const Imprin
         }
     }
 
-    for (const auto& gap : walked.gaps) {
-        const GapCoverage c = coverage_of(gap.cause);
-        rows.notes.add(gap.path, c.kind, c.reason, 1);
-    }
+    for (const auto& gap : walked.gaps)
+        note_gap(rows, gap.path, gap.cause);
     if (walked.gaps_dropped > 0)
         rows.notes.add(unit.mount_path, CoverageKind::gap, std::string{kReasonGapsDropped},
                        static_cast<int64_t>(walked.gaps_dropped));
@@ -385,7 +418,7 @@ SliceOutcome enumerate_slice(const StepCtx& ctx, int64_t volume_id, const Imprin
         outcome = SliceOutcome::yielded;
 
     const auto result = ctx.db.apply_enumeration(ctx.fence, volume_id, rows.entries, rows.notes.rows, next, ctx.now,
-                                                 absent_names(rows), rows.recount);
+                                                 absent_names(rows), rows.recount, rows.listed);
     if (!result) {
         spdlog::warn("Imprint: a baseline slice could not be stored: {}", result.error());
         return SliceOutcome::store_error;
@@ -1252,7 +1285,7 @@ Drained notify_stuck(const StepCtx& ctx, const SyncedUnit& volume, const Baselin
 Drained store_batch(const StepCtx& ctx, int64_t volume_id, const WalkedRows& rows, std::span<const AbsentName> gone,
                     const BaselineProgress& held, const NotifyWrite& write, NotifyState& state) {
     const auto stored = ctx.db.apply_enumeration(ctx.fence, volume_id, rows.entries, rows.notes.rows, held, ctx.now,
-                                                 gone, rows.recount, &write);
+                                                 gone, rows.recount, rows.listed, &write);
     if (!stored) {
         spdlog::warn("Imprint: a change batch could not be stored: {}", stored.error());
         return Drained::store_error;
@@ -1292,11 +1325,15 @@ Drained list_pending(const StepCtx& ctx, const SyncedUnit& volume, const Baselin
     NotifyWrite write;
     if (from_start && subtree)
         rows.recount.push_back(root);
-    else if (from_start)
-        write.listed_dirs.push_back(root);
     rows.seek = listing.child;
+    std::optional<fsr::Cursor> walking; // an unfinished walk counts past its own position
+    if (held.phase == BaselinePhase::enumerating && !held.walk_cursor.empty())
+        if (auto decoded = fsr::decode_cursor(held.walk_cursor, fsr::QueryHash{}))
+            walking = std::move(*decoded);
     walk_rows(ctx, volume.volume_id, unit, policy, governor,
-              {root, listing.resume, subtree ? fsr::kMaxPositionDepth - depth : 0, building}, rows);
+              {root, listing.resume, subtree ? fsr::kMaxPositionDepth - depth : 0, building,
+               walking ? &walking->position : nullptr},
+              rows);
     if (rows.refused || rows.removals_unread)
         return Drained::store_error;
     if (rows.missed != Unanswered::none) // nothing is stored; the listing is tried again
@@ -1318,18 +1355,15 @@ Drained list_pending(const StepCtx& ctx, const SyncedUnit& volume, const Baselin
     for (const auto& gap : rows.walked.gaps) {
         if (!subtree && gap.cause == fsr::GapCause::depth) // what is below a directory listed alone is not asked for
             continue;
-        const GapCoverage c = coverage_of(gap.cause);
-        rows.notes.add(gap.path, c.kind, c.reason, 1);
+        note_gap(rows, gap.path, gap.cause);
     }
     if (subtree && rows.walked.gaps_dropped > 0)
         rows.notes.add(unit.mount_path, CoverageKind::gap, std::string{kReasonGapsDropped},
                        static_cast<int64_t>(rows.walked.gaps_dropped));
     note_counts(rows);
     const bool done = rows.walked.stop == fsw::Stop::complete;
-    if (done && listing.child_seen) {
-        const GapCoverage c = coverage_of(listing.child_cause);
-        rows.notes.add(fsw::walk_detail::join(root, listing.child), c.kind, c.reason, 1);
-    }
+    if (done && listing.child_seen)
+        note_gap(rows, fsw::walk_detail::join(root, listing.child), listing.child_cause);
     if (done && state.pending.size() == 1)
         write.position = state.pending_position;
     const Drained stored =
