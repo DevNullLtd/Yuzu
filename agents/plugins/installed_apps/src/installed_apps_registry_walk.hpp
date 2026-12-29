@@ -29,6 +29,7 @@
 #include <utility>
 #include <vector>
 
+#include <iso_date.hpp>          // yuzu::shared::iso_date_from_yyyymmdd
 #include <yuzu/string_utils.hpp> // yuzu::util::sanitize_utf8
 
 #include "installed_apps_inventory.hpp"
@@ -155,7 +156,8 @@ HiveRead enumerate_uninstall_key(const UninstallRoot& r, std::vector<AppInfo>& a
         app.name = std::move(display_name);
         app.version = read_str("DisplayVersion", false);
         app.publisher = read_str("Publisher", false);
-        app.install_date = read_str("InstallDate", false);
+        // Recorded as YYYYMMDD; any other text is not a date and reads empty.
+        app.install_date = yuzu::shared::iso_date_from_yyyymmdd(read_str("InstallDate", false));
         app.install_location = read_str("InstallLocation", /*accept_expand_sz=*/true);
         apps.push_back(std::move(app));
     }
