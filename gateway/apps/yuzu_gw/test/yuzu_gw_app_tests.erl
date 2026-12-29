@@ -12,6 +12,7 @@
 %%%-------------------------------------------------------------------
 -module(yuzu_gw_app_tests).
 -include_lib("eunit/include/eunit.hrl").
+-include_lib("public_key/include/public_key.hrl").
 
 %% logger handler callback (the log-capturing tests attach this module)
 -export([log/2]).
@@ -132,6 +133,26 @@ agent_entry() ->
       service_protos => [agent_pb],
       services => #{'yuzu.agent.v1.AgentService' => yuzu_gw_agent_service},
       listen => #{port => 50051, ip => {0, 0, 0, 0}}}.
+
+%% A per-case 0700 directory, named like the openssl fixture's (yuzu_test_
+%% prefix, random salt), removed by yuzu_gw_authz_tests:cleanup_certs/1.
+ca_dir() ->
+    Salt = binary_to_list(binary:encode_hex(crypto:strong_rand_bytes(12))),
+    Dir = filename:join(filename:absname(yuzu_gw_authz_tests:temp_base()),
+                        "yuzu_test_mgmt_auth_" ++ Salt),
+    ok = filelib:ensure_dir(filename:join(Dir, "x")),
+    _ = file:change_mode(Dir, 8#700),
+    Dir.
+
+%% A PEM file holding one self-signed P-256 certificate with a fresh key, so two
+%% calls give two CAs that derive different identities.
+mint_ca_file(Dir, Name) ->
+    #{cert := Der} = public_key:pkix_test_root_cert(
+                       "Yuzu-Test-CA " ++ Name,
+                       [{key, {namedCurve, ?'secp256r1'}}, {digest, sha256}]),
+    Path = filename:join(Dir, Name),
+    ok = file:write_file(Path, public_key:pem_encode([{'Certificate', Der, not_encrypted}])),
+    Path.
 
 mgmt_entry() ->
     #{name => mgmt,
@@ -386,14 +407,15 @@ check_mgmt_auth_config_test_() ->
     Set = fun(Listeners) -> application:set_env(yuzu_gw, grpc_listeners, Listeners) end,
     Env = fun(Key, V) -> application:set_env(yuzu_gw, Key, V) end,
     Pins = [{cert_file, "srv.pem"}],
+    %% Each case gets a fresh single-certificate CA file, minted in-process. These
+    %% cases run under the EUnit 5 s default and the identity is only the digest
+    %% of the CA's DER, so they need no openssl: the openssl fixture spawned 16
+    %% processes per case, which took 1.7 to 3 s on Windows CI and timed out
+    %% under load.
     WithCa = fun(Body) ->
-                 case yuzu_gw_authz_tests:setup_certs() of
-                     #{ca := Ca} = Certs ->
-                         try Body(Ca) after yuzu_gw_authz_tests:cleanup_certs(Certs) end;
-                     {error, Why} ->
-                         %% skipped (no openssl), or a failure where the leg requires TLS tests
-                         ?assertEqual([], yuzu_gw_authz_tests:certs_unavailable(
-                                            "check_mgmt_auth_config", Why))
+                 Dir = ca_dir(),
+                 try Body(mint_ca_file(Dir, "ca.pem"))
+                 after yuzu_gw_authz_tests:cleanup_certs(#{dir => Dir})
                  end
              end,
     env_case(
@@ -586,12 +608,7 @@ check_mgmt_auth_config_test_() ->
        {"two management listeners that derive different identities refuse the boot",
         fun() ->
             WithCa(fun(Ca) ->
-                Other = filename:join(filename:dirname(Ca), "other-ca.pem"),
-                Key = filename:join(filename:dirname(Ca), "other-ca.key"),
-                _ = os:cmd("openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 "
-                           "-nodes -days 1 -subj /CN=Other -keyout '" ++ Key ++ "' -out '"
-                           ++ Other ++ "' 2>&1"),
-                ?assert(filelib:is_regular(Other)),
+                Other = mint_ca_file(filename:dirname(Ca), "other-ca.pem"),
                 Tls = fun(F) -> #{certfile => "gw.pem", keyfile => "gw.key", cacertfile => F} end,
                 Set([(mgmt_entry())#{name => mgmt_a, listen => #{port => 50063, ip => {0, 0, 0, 0}},
                                      tls := Tls(Ca)},
