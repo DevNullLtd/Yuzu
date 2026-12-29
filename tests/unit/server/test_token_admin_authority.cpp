@@ -17,6 +17,7 @@
 #include "pg/pg_raii.hpp"
 #include "rbac_admin_predicate.hpp"
 #include "rbac_store.hpp"
+#include "request_credential_pin.hpp"
 #include "rest_api_v1.hpp"
 #include "saml_principal.hpp"
 #include "test_auth_db_rbac_pg_template.hpp"
@@ -71,6 +72,7 @@ struct Rig {
         REQUIRE(tokens.is_open());
         REQUIRE(audit.is_open());
         cfg.oidc_issuer = kIssuer;
+        cfg.oidc_client_id = "client";
         cfg.oidc_admin_group = kGroup;
         auth_mgr.set_metrics_registry(&metrics);
         auth_mgr.set_auth_db(db.get());
@@ -214,6 +216,10 @@ TEST_CASE("token admin authority: every condition is needed", "[pg][auth][token_
     SECTION("single sign-on not configured") {
         r.cfg.oidc_admin_group.clear();
         r.cfg.oidc_issuer.clear();
+        r.expect(token, auth::Role::user, "no_group_fact");
+    }
+    SECTION("single sign-on turned off by removing the client id alone") {
+        r.cfg.oidc_client_id.clear();
         r.expect(token, auth::Role::user, "no_group_fact");
     }
     SECTION("RBAC enforcement on answers the same") {
@@ -362,8 +368,24 @@ TEST_CASE("token admin authority: an unanswered read leaves user", "[pg][auth][t
     }
     SECTION("the legacy role read fails") {
         r.sql("ALTER TABLE auth.users RENAME TO users_gone");
-        r.expect_not_considered(token);
+        r.expect(token, auth::Role::user, "unavailable");
     }
+}
+
+TEST_CASE("token admin authority: the audit row names the role the request was admitted with",
+          "[pg][auth][token_authority]") {
+    Rig r;
+    r.enable_alice();
+    const auto token = r.mint(r.alice);
+    const auto req = Rig::bearer(token);
+    const request_pin::RequestScope scope;
+    httplib::Response res;
+    const auto admitted = r.ar->require_auth(req, res);
+    REQUIRE(admitted.has_value());
+    REQUIRE(admitted->role == auth::Role::admin);
+    // The grant goes while the handler runs, so a fresh resolution answers `user`.
+    r.sql("DELETE FROM rbac_store.principal_roles WHERE principal_id = '" + r.alice + "'");
+    CHECK(r.ar->make_audit_event(req, "test.action", "ok").principal_role == "admin");
 }
 
 TEST_CASE("token admin authority: the label set is closed and seeded; a stream recheck counts "

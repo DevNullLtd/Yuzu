@@ -531,6 +531,10 @@ AuthRoutes::OidcAdminBinding AuthRoutes::current_oidc_admin_binding() const {
     // way the sign-in callback reads the group.
     yuzu::server::oidc::OidcWriterGate::instance().reader_pass();
     std::shared_lock oidc_lock(oidc_mu_);
+    // The condition under which the server builds a provider. Without one nobody can sign in,
+    // so no recorded sign-in counts.
+    if (cfg_.oidc_issuer.empty() || cfg_.oidc_client_id.empty())
+        return {};
     return {cfg_.oidc_admin_group, cfg_.oidc_issuer};
 }
 
@@ -625,7 +629,9 @@ std::optional<auth::Session> AuthRoutes::synthesize_token_session(const ApiToken
             // definitively dead gives no session. Nothing is cached, here or per request:
             // a reused yes would keep authority after it was withdrawn. The two reads are
             // lock-free, each on its own lease, never nested.
-            if (legacy_role && *legacy_role == auth::Role::user) {
+            const bool role_unanswered =
+                !legacy_role && legacy_role.error() == auth::AuthManager::GetUserRoleError::DbError;
+            if (role_unanswered || (legacy_role && *legacy_role == auth::Role::user)) {
                 const auto policy = make_token_admin_policy(cfg_.sso_admin_token_max_lifetime_days);
                 const auto eligibility_of = [&policy](const ApiToken& t) {
                     return token_admin_eligibility(t.principal_kind, t.principal_id,
@@ -648,6 +654,11 @@ std::optional<auth::Session> AuthRoutes::synthesize_token_session(const ApiToken
 
                 switch (eligibility_of(api_token)) {
                 case TokenAdminEligibility::kEligible: {
+                    if (role_unanswered) {
+                        count("unavailable");
+                        log_unanswered("account role");
+                        break;
+                    }
                     const auto binding = current_oidc_admin_binding();
                     const auto authority =
                         rbac_store_
@@ -1079,6 +1090,7 @@ std::optional<auth::Session> AuthRoutes::require_auth(const httplib::Request& re
         return g_probe_scope->injected_session;
     }
     if (auto session = resolve_session(req)) {
+        request_pin::note_gate_role(auth::effective_role(*session));
         if (g_probe_scope && !g_probe_scope->session)
             g_probe_scope->session = session; // the gate's own session; see AuditProbeScope
         return session;
@@ -2337,6 +2349,12 @@ AuditEvent AuthRoutes::make_audit_event(const httplib::Request& req, const std::
         // audited as `admin` (the role it was AUTHORIZED as), not the base role —
         // SOC 2 evidence-integrity (#1748 H1). A no-op for non-elevated sessions.
         event.principal_role = auth::role_to_string(auth::effective_role(*session));
+        // A token's role is resolved afresh each time, from reads that can fail or a grant that
+        // can go mid-request. The row names the role the request was admitted with (labelling
+        // only; no gate reads it).
+        if (!session->api_token_id.empty())
+            if (const auto role = request_pin::gate_role())
+                event.principal_role = auth::role_to_string(*role);
         event.session_id = session_correlator(req);
         // principal_class_of(req) above can only distinguish by credential
         // presentation (bearer token → "agent"), which mislabels an engine
@@ -5331,6 +5349,35 @@ void AuthRoutes::register_routes(HttpRouteSink& sink) {
             std::shared_lock oidc_lock(oidc_mu_);
             superseded = oidc_provider_.get() != provider.get();
         }
+        // One durable row per change of the recorded administrator group.
+        const auto audit_fact_change = [this, &req](const std::string& principal,
+                                                    const std::string& role,
+                                                    const auth::SsoAdminFactChange& change) {
+            const auto& before = change.previous_group;
+            const auto& after = change.stored_group;
+            if (before == after)
+                return;
+            std::string fact_detail = std::string("transition=") + (before.empty()  ? "asserted"
+                                                                    : after.empty() ? "cleared"
+                                                                                    : "changed");
+            if (!before.empty())
+                fact_detail += ";previous_group=" + detail::sanitize_detail_value(before);
+            if (!after.empty())
+                fact_detail += ";admin_group=" + detail::sanitize_detail_value(after);
+            audit_log_for_principal(req, "auth.oidc_admin_fact", "ok", principal, role, "User",
+                                    principal, fact_detail);
+        };
+        // #5182: a sign-in that resolves `user` removes an earlier administrator record now,
+        // before any check below can refuse it. A failure here does not refuse by itself: the
+        // identity write below repeats the clear and refuses the sign-in if it cannot.
+        if (result && auth::resolve_role_from_groups(result.value().groups,
+                                                     admin_group_setting) != auth::Role::admin) {
+            const std::string principal =
+                oidc::oidc_principal_id(result.value().iss, result.value().sub);
+            auth::SsoAdminFactChange cleared;
+            if (auth_mgr_.clear_sso_admin_fact(principal, &cleared))
+                audit_fact_change(principal, "user", cleared);
+        }
         if (!result || superseded)
             provider = oidc::OidcProvider::Lease{};
         else if (after_first_provider_check_for_test_)
@@ -5771,22 +5818,9 @@ void AuthRoutes::register_routes(HttpRouteSink& sink) {
             return;
         }
 
-        // #5182: one durable row per change of the recorded administrator group. Written here,
-        // before the checks below can still refuse the sign-in: the change is already committed.
-        if (fact_change.previous_group != fact_change.stored_group) {
-            const auto& before = fact_change.previous_group;
-            const auto& after = fact_change.stored_group;
-            std::string fact_detail = std::string("transition=") + (before.empty()  ? "asserted"
-                                                                    : after.empty() ? "cleared"
-                                                                                    : "changed");
-            if (!before.empty())
-                fact_detail += ";previous_group=" + detail::sanitize_detail_value(before);
-            if (!after.empty())
-                fact_detail += ";admin_group=" + detail::sanitize_detail_value(after);
-            audit_log_for_principal(req, "auth.oidc_admin_fact", "ok", username,
-                                    idp_admin_group.empty() ? "user" : "admin", "User", username,
-                                    fact_detail);
-        }
+        // #5182: written here, before the checks below can still refuse the sign-in: the change
+        // is already committed.
+        audit_fact_change(username, idp_admin_group.empty() ? "user" : "admin", fact_change);
 
         // ADR-2001 §2/D2 — form a durable SCIM identity link (if the
         // configured link-claim value matches EXACTLY ONE active SCIM

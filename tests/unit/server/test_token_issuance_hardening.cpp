@@ -1260,6 +1260,22 @@ TEST_CASE("issuance: a bearer that may not carry administrator authority cannot 
         CHECK(mint_as(bearer, now + 30 * kDay).has_value());
         CHECK(store.issuance_bearer_admin_ineligible() == 0);
     }
+    SECTION("an admin-capable token created by a token may not outlive it") {
+        const ApiToken bearer = seed_token(store, principal, "bearer", now + 30 * kDay);
+        CHECK(mint_as(bearer, now + 30 * kDay).has_value()); // the same instant
+        refused_and_nothing_written(bearer, now + 30 * kDay + 1);
+        refused_and_nothing_written(bearer, now + 60 * kDay); // within the 90-day limit
+        // A token that cannot carry administrator authority is not held to it.
+        CHECK(mint_as(bearer, now + 60 * kDay, "payments").has_value());
+    }
+    SECTION("with no limit, an expiring token still cannot create a never-expiring one") {
+        store.set_sso_admin_token_policy(make_token_admin_policy(0));
+        const ApiToken expiring = seed_token(store, principal, "expiring", now + 30 * kDay);
+        refused_and_nothing_written(expiring, 0);
+        const ApiToken never = seed_token(store, principal, "never", 0);
+        CHECK(mint_as(never, 0).has_value());
+        CHECK(mint_as(never, now + 400 * kDay).has_value());
+    }
     SECTION("a tiered or service-scoped bearer cannot create a plain token, only its own class") {
         const ApiToken tiered =
             seed_token(store, principal, "tiered", now + 30 * kDay, "", "supervised");

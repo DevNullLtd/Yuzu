@@ -1683,6 +1683,12 @@ public:
     /// sign-in whose write failed would leave an earlier administrator record
     /// in place). This method is OIDC only; a SAML sign-in writes its row through
     /// `provision_saml_identity` below.
+    /// Forwards to `AuthDB::clear_sso_admin_fact`; true with no AuthDB or on success. A false
+    /// answer means the record may still stand. Same lock-ordering contract as
+    /// `provision_sso_identity`.
+    [[nodiscard]] bool clear_sso_admin_fact(const std::string& principal,
+                                            SsoAdminFactChange* fact_change);
+
     [[nodiscard]] SsoProvisionOutcome
     provision_sso_identity(const std::string& principal, const std::string& iss,
                            const std::string& sub, const std::string& display_name,

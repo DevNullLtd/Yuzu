@@ -431,6 +431,14 @@ public:
                         const std::string& sub, const std::string& display_name,
                         const std::string& source, const std::string& idp_admin_group = {});
 
+    /// Remove the administrator-group record of an existing `oidc` row (#5182), for a sign-in
+    /// that resolved `user` and may be refused before `upsert_sso_identity` runs. Creates no
+    /// row and writes nothing when none is recorded. Takes the same per-principal lock as the
+    /// upsert and moves `last_seen_at` on, so an earlier-started assertion cannot restore the
+    /// record. Returns the recorded group before and after.
+    std::expected<auth::SsoAdminFactChange, AuthDBError>
+    clear_sso_admin_fact(const std::string& principal);
+
     /// Get a user by username. Returns UserEntry on success.
     std::expected<auth::UserEntry, AuthDBError> get_user(const std::string& username);
 

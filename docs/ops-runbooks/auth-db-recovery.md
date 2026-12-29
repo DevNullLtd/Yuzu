@@ -2439,8 +2439,9 @@ is cached, so the next request after the database recovers is decided normally.
 **Where to look.** `yuzu_auth_token_admin_authority_total` in `/metrics`, by `result`:
 
 - `unavailable` or `token_unavailable` rising: a database fault. The server log carries `SSO administrator token
-  authority: the grant read could not be answered` or `... the token row read ...` (at most one line a minute for
-  each). Check that the database is reachable and the connection pool is not exhausted (see
+  authority: the grant read could not be answered` or `... the token row read ...` or `... the account role read ...` (at most one line a minute for
+  each). A failed account role read also logs `get_user_role: AuthDB lookup` and counts
+  `yuzu_auth_get_user_role_store_error_total`. Check that the database is reachable and the connection pool is not exhausted (see
   [Postgres substrate unreachable](#postgres-substrate-unreachable)).
 - Any other value rising: a definitive answer, not a fault. The meaning of each is in
   [the metrics reference](../user-manual/metrics.md). `no_group_fact` clears when the owner signs in again through
@@ -2489,7 +2490,8 @@ psql "$YUZU_POSTGRES_DSN" -c \
 
    ```bash
    psql "$YUZU_POSTGRES_DSN" -c \
-     "UPDATE auth.users SET is_active = FALSE, updated_at = now()
+     "UPDATE auth.users SET is_active = FALSE, idp_admin_group = NULL, idp_admin_asserted_at = NULL,
+            updated_at = now()
        WHERE username = '<the oidc: principal id>';"
    ```
 

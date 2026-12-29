@@ -1183,6 +1183,63 @@ AuthDB::upsert_sso_identity(const std::string& principal, const std::string& iss
     return change;
 }
 
+std::expected<auth::SsoAdminFactChange, AuthDBError>
+AuthDB::clear_sso_admin_fact(const std::string& principal) {
+    if (!is_valid_principal(principal) || has_embedded_nul(principal))
+        return std::unexpected(AuthDBError::InvalidUsername);
+    std::string sqlstate;
+    auth::SsoAdminFactChange change;
+    const bool committed = impl_->pool.with_txn_for(kWriteTimeout, [&](PGconn* conn) -> bool {
+        pg::PgResult set_lt = pg::exec_params(
+            conn, "SELECT set_config('lock_timeout', $1, true)",
+            std::vector<std::string>{std::to_string(kWriteTimeout.count()) + "ms"});
+        if (set_lt.status() != PGRES_TUPLES_OK) {
+            sqlstate = sqlstate_of(set_lt);
+            return false;
+        }
+        pg::PgResult serial = pg::exec_params(
+            conn,
+            "SELECT pg_advisory_xact_lock(hashtextextended('auth.sso_identity:' || $1::text, 0))",
+            std::vector<std::string>{principal});
+        if (serial.status() != PGRES_TUPLES_OK) {
+            sqlstate = sqlstate_of(serial);
+            return false;
+        }
+        pg::PgResult prior = pg::exec_params(
+            conn,
+            "SELECT COALESCE(idp_admin_group, '') FROM auth.users "
+            "WHERE username = $1 AND identity_source = 'oidc' FOR NO KEY UPDATE",
+            std::vector<std::string>{principal});
+        if (prior.status() != PGRES_TUPLES_OK) {
+            sqlstate = sqlstate_of(prior);
+            return false;
+        }
+        if (PQntuples(prior.get()) == 0)
+            return true;
+        change.previous_group = col_str(prior.get(), 0, 0);
+        if (change.previous_group.empty())
+            return true;
+        pg::PgResult res = pg::exec_params(
+            conn,
+            "UPDATE auth.users SET idp_admin_group = NULL, idp_admin_asserted_at = NULL, "
+            "  last_seen_at = GREATEST(last_seen_at, now()) "
+            "WHERE username = $1 AND identity_source = 'oidc'",
+            std::vector<std::string>{principal});
+        if (res.status() != PGRES_COMMAND_OK) {
+            sqlstate = sqlstate_of(res);
+            return false;
+        }
+        return true;
+    });
+    if (!committed) {
+        spdlog::error("clear_sso_admin_fact failed for '{}' (sqlstate {})",
+                      ::yuzu::log_key_token(principal),
+                      sqlstate.empty() ? std::string_view{"none"} : std::string_view{sqlstate});
+        return std::unexpected(AuthDBError::WriteFailed);
+    }
+    return change;
+}
+
 std::expected<auth::UserEntry, AuthDBError> AuthDB::get_user(const std::string& username) {
     // Gate 4 governance BLOCKING finding (unhappy-path): unlike ~20 sibling
     // AuthDB methods, this READ path never validated `username` at all before

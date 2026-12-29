@@ -4187,7 +4187,10 @@ static const ToolDef kTools[] = {
      "(kPermissionDenied, 'requires an MCP-tier bearer token'). "
      "Refusals: kPermissionDenied 'token issuance refused' when the caller (or its SCIM-linked "
      "principal) is no longer allowed to issue credentials - terminal, ask an administrator, "
-     "never retry; a retryable kInternalError carrying retry_after_ms when the token store is "
+     "never retry. A token-authenticated caller cannot create a token that can carry SSO "
+     "administrator authority unless its own token can too and expires no earlier; request an "
+     "earlier expiry or create it from a signed-in dashboard session; "
+     "a retryable kInternalError carrying retry_after_ms when the token store is "
      "briefly unavailable. "
      "Additive: mints a new credential, overwrites nothing (not idempotent - each call mints a "
      "distinct token).",
@@ -4475,7 +4478,9 @@ static const ToolDef kTools[] = {
      "target_provisioned true does not show that the person is still in the identity "
      "provider's administrator group, and SCIM deprovisioning revokes credentials without "
      "deactivating the row. While RBAC enforcement is off a "
-     "grant is recorded but has no effect on token or route authority. A SAML administrator "
+     "grant has no effect on sessions or permission checks, except that an Administrator grant "
+     "to an oidc: principal immediately lets that principal's eligible API tokens act as "
+     "administrator when a fresh matching sign-in record exists. A SAML administrator "
      "grant is accepted but is never counted by the last-Administrator guard (a SAML principal "
      "has no sign-in row) and cannot use these routes. Requires Security:Write "
      "(supervised MCP tier; approval-gated).",

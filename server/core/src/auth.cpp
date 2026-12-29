@@ -3312,6 +3312,18 @@ std::string AuthManager::create_oidc_session(const std::string& display_name,
     return token;
 }
 
+bool AuthManager::clear_sso_admin_fact(const std::string& principal,
+                                       SsoAdminFactChange* fact_change) {
+    if (!auth_db_)
+        return true;
+    auto result = auth_db_->clear_sso_admin_fact(principal);
+    if (!result)
+        return result.error() == yuzu::server::AuthDBError::InvalidUsername; // no row can exist
+    if (fact_change)
+        *fact_change = std::move(*result);
+    return true;
+}
+
 // #1852, #5182: see the header doc for the outcome and lock-ordering contract.
 SsoProvisionOutcome AuthManager::provision_sso_identity(const std::string& principal,
                                                         const std::string& iss,
@@ -3344,7 +3356,8 @@ SsoProvisionOutcome AuthManager::provision_sso_identity(const std::string& princ
         count_fact("failed");
         return SsoProvisionOutcome::kWriteFailed;
     }
-    count_fact(idp_admin_group.empty() ? "cleared" : "asserted");
+    // What the row holds now, not what was asked: an inactive or newer row discards an assertion.
+    count_fact(result->stored_group.empty() ? "cleared" : "asserted");
     if (fact_change)
         *fact_change = std::move(*result);
     // governance round (sec-LOW/UP-5) — observable IdP-provisioning volume.

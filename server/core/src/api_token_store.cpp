@@ -1053,16 +1053,20 @@ ApiTokenStore::create_token_impl(const IssuanceCaller& caller, const std::string
             return false;
         }
         // A bearer may not create a token of a higher class than its own: one that may carry
-        // administrator authority needs a caller that may too. Judged on the caller's row as
-        // just read under the lock, so no further read is made here.
+        // administrator authority needs a caller that may too, and may not expire later than
+        // that caller, so a chain of tokens ends when its first one would have. Judged on the
+        // caller's row as just read under the lock, so no further read is made here.
         if (caller_row &&
             token_admin_eligibility(principal_kind, principal_id, scope_service, mcp_tier, now,
                                     expires_at,
                                     sso_admin_token_policy_) == TokenAdminEligibility::kEligible &&
-            token_admin_eligibility(caller_row->principal_kind, caller_row->principal_id,
-                                    caller_row->scope_service, caller_row->mcp_tier,
-                                    caller_row->lifetime_origin(), caller_row->expires_at,
-                                    sso_admin_token_policy_) != TokenAdminEligibility::kEligible) {
+            (token_admin_eligibility(caller_row->principal_kind, caller_row->principal_id,
+                                     caller_row->scope_service, caller_row->mcp_tier,
+                                     caller_row->lifetime_origin(), caller_row->expires_at,
+                                     sso_admin_token_policy_) != TokenAdminEligibility::kEligible ||
+             // 0 = never expires, which only a limit of 0 lets reach here.
+             (caller_row->expires_at != 0 &&
+              (expires_at == 0 || expires_at > caller_row->expires_at)))) {
             issuance_bearer_admin_ineligible_.fetch_add(1, std::memory_order_relaxed);
             error_msg = kIssuanceBearerIneligibleMsg;
             return false;

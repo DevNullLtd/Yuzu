@@ -97,7 +97,7 @@ inline constexpr std::string_view kRbacErrMgmtGroupReadDegraded = "management gr
 /// value to "not an administrator".
 enum class SsoAdminAuthority {
     kHeld,        ///< grant, active OIDC account and a fresh matching group fact
-    kNoGroupFact, ///< grant and account hold, but no fresh fact for the configured group and issuer
+    kNoGroupFact, ///< grant and account hold, but no fresh matching fact (or OIDC not configured)
     kNoGrant,     ///< no user-type Administrator grant on an active OIDC-sourced account
     kUnavailable, ///< the store could not answer
 };

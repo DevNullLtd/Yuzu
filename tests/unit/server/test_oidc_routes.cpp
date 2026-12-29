@@ -1351,6 +1351,29 @@ TEST_CASE("OIDC route: each change of the recorded administrator group writes on
     CHECK(rows().front() == "transition=cleared;previous_group=grp-admin-2");
 }
 
+TEST_CASE("OIDC route: a sign-in that resolves user and is refused still removes the recorded "
+          "administrator group",
+          "[pg][oidc][oidc_binding][auth_routes][idp_admin_fact]") {
+    FactRig f;
+    const std::string sub = "refused-sub";
+    const std::string p = f.principal(sub);
+    REQUIRE(f.sign_in(sub, groups_claim({"grp-admin"}))->get_header_value("Location") == "/home");
+    REQUIRE(f.group_of(p) == "grp-admin");
+
+    // The session write fails, which refuses the sign-in before the identity write.
+    f.run_session("DROP TABLE session_store.sessions CASCADE");
+    const auto r = f.sign_in(sub, groups_claim({"some-other-group"}));
+    REQUIRE(r->get_header_value("Location") == "/login?error=sso_failed");
+    CHECK(f.group_of(p) == "<null>");
+    CHECK(f.asserted_of(p) == "<null>");
+    std::vector<std::string> rows;
+    for (const auto& e : f.rig.fix.audit_events(100))
+        if (e.action == "auth.oidc_admin_fact")
+            rows.push_back(e.detail);
+    REQUIRE(rows.size() == 2);
+    CHECK(rows.front() == "transition=cleared;previous_group=grp-admin");
+}
+
 TEST_CASE("OIDC route: a provider swap does not wait for an in-flight sign-in start",
           "[pg][oidc][oidc_discovery][oidc_lease][auth_routes]") {
     // /auth/oidc/start runs lazy discovery (network I/O). It used to hold the shared oidc_mu_

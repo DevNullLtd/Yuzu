@@ -80,12 +80,14 @@ using IssuanceGateFn = std::function<IssuanceVerdict(const std::string& principa
 inline constexpr const char* kIssuanceRefusedMsg =
     "token issuance refused; if this persists, ask your administrator to confirm your account "
     "and the calling token are active";
-/// Refusal of a bearer whose own token may not carry administrator authority and that asked to
-/// create one that may (`token_admin_eligibility.hpp`). A permission outcome: it shares the
-/// "token issuance refused" key, so it classifies as `IssuanceRefused`.
+/// Refusal of a bearer that asked for a token that may carry administrator authority while its
+/// own may not, or for one expiring later than its own (`token_admin_eligibility.hpp`). A
+/// permission outcome: it shares the "token issuance refused" key, so it classifies as
+/// `IssuanceRefused`.
 inline constexpr const char* kIssuanceBearerIneligibleMsg =
-    "token issuance refused: this API token cannot create a token that can carry administrator "
-    "authority; create it from a signed-in dashboard session";
+    "token issuance refused: this API token cannot create that token; a token that can carry "
+    "administrator authority needs a calling token that can carry it too and may not expire "
+    "later than it. Request an earlier expiry or create it from a signed-in dashboard session";
 inline constexpr const char* kIssuanceGateUnavailableMsg =
     "token issuance check unavailable, try again";
 inline constexpr const char* kIssuanceLockUnavailableMsg =

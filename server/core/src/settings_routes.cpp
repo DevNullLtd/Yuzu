@@ -1174,6 +1174,8 @@ std::string SettingsRoutes::render_api_tokens_fragment(const std::string& new_ra
             "    <label>TTL (hours)</label>"
             "    <input type=\"text\" name=\"ttl_hours\" placeholder=\"0 = never\" "
             "style=\"width:120px\">"
+            "    <small>SSO administrators: a token keeps administrator authority only if its "
+            "lifetime is within the server limit (default 2160 hours).</small>"
             "  </div>"
             "  <div class=\"mini-field\">"
             "    <label>MCP Tier</label>"
