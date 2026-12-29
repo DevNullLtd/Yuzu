@@ -47,6 +47,7 @@ enum class LuksProbeResult { unread, not_luks, luks, damaged };
 struct LuksProbe {
     LuksProbeResult result = LuksProbeResult::unread;
     int error = 0; ///< errno of a failed open or read
+    std::string md_holder{}; ///< the running md array that holds a device with a LUKS signature
 };
 
 struct LuksScan {
@@ -143,12 +144,12 @@ template <class Read> LuksProbe probe_luks_signature(Read&& read) {
     return {LuksProbeResult::not_luks, 0};
 }
 
-/// Whether a running md array holds @p name under @p root (/sys/class/block). A RAID member whose
-/// superblock sits at its end shows the array's LUKS header at offset 0; the array is the volume,
-/// and it is listed and probed itself. An array with size 0 (assembled, not running) shows nothing,
-/// so its member answers. A dm holder (an opened LUKS mapping) does not count, and holders or a
-/// size that cannot be read leave the device a volume.
-inline bool held_by_md_array(const std::filesystem::path& root, const std::string& name) {
+/// The running md array that holds @p name under @p root (/sys/class/block), or empty. A RAID
+/// member whose superblock sits at its end shows the array's LUKS header at offset 0; the array is
+/// the volume, and the scan drops the member when it lists the array too. An array with size 0
+/// (assembled, not running) shows nothing, so its member answers. A dm holder (an opened LUKS
+/// mapping) does not count, and holders or a size that cannot be read leave the device a volume.
+inline std::string md_array_holding(const std::filesystem::path& root, const std::string& name) {
     std::error_code ec;
     for (std::filesystem::directory_iterator it{root / name / "holders", ec}, end; !ec && it != end;
          it.increment(ec)) {
@@ -156,9 +157,9 @@ inline bool held_by_md_array(const std::filesystem::path& root, const std::strin
         std::ifstream size(root / holder / "size");
         unsigned long long sectors = 0;
         if (holder.starts_with("md") && size >> sectors && sectors != 0)
-            return true;
+            return holder;
     }
-    return false;
+    return {};
 }
 
 /// The /dev node of the sysfs name @p name: sysfs writes the '/' of a node name as '!'.
@@ -183,14 +184,16 @@ inline bool is_empty_drive(int error, int drive_status) {
 }
 
 /// The verdict on an opened device over its pread-shaped @p read. @p empty_drive(error) says
-/// whether a failed read is a drive with no medium, which holds nothing; @p md_member() whether a
-/// running md array holds the device, which then answers for it.
-template <class Read, class EmptyDrive, class MdMember>
-LuksProbe judge_device(Read&& read, EmptyDrive&& empty_drive, MdMember&& md_member) {
-    const LuksProbe probe = probe_luks_signature(read);
-    const bool nothing_here = probe.result == LuksProbeResult::unread ? empty_drive(probe.error)
-                              : probe.result != LuksProbeResult::not_luks && md_member();
-    return nothing_here ? LuksProbe{LuksProbeResult::not_luks, 0} : probe;
+/// whether a failed read is a drive with no medium, which holds nothing; @p md_holder() the
+/// running md array that holds the device, or empty.
+template <class Read, class EmptyDrive, class MdHolder>
+LuksProbe judge_device(Read&& read, EmptyDrive&& empty_drive, MdHolder&& md_holder) {
+    LuksProbe probe = probe_luks_signature(read);
+    if (probe.result == LuksProbeResult::unread)
+        return empty_drive(probe.error) ? LuksProbe{LuksProbeResult::not_luks, 0} : probe;
+    if (probe.result != LuksProbeResult::not_luks)
+        probe.md_holder = md_holder();
+    return probe;
 }
 
 } // namespace detail

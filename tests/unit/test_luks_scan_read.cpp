@@ -164,12 +164,12 @@ TEST_CASE("luks scan: only a device an md array holds is a RAID member", "[luks_
     std::ofstream(sys.path / "md0" / "size") << "2048\n";
     std::ofstream(sys.path / "md1" / "size") << "0\n"; // assembled, not running
 
-    using yuzu::agent::detail::held_by_md_array;
-    CHECK(held_by_md_array(sys.path, "sda1"));
-    CHECK_FALSE(held_by_md_array(sys.path, "sdb1")); // an opened LUKS volume
-    CHECK_FALSE(held_by_md_array(sys.path, "sdc1")); // its array shows nothing
-    CHECK_FALSE(held_by_md_array(sys.path, "md0"));
-    CHECK_FALSE(held_by_md_array(sys.path, "absent"));
+    using yuzu::agent::detail::md_array_holding;
+    CHECK(md_array_holding(sys.path, "sda1") == "md0");
+    CHECK(md_array_holding(sys.path, "sdb1").empty()); // an opened LUKS volume
+    CHECK(md_array_holding(sys.path, "sdc1").empty()); // its array shows nothing
+    CHECK(md_array_holding(sys.path, "md0").empty());
+    CHECK(md_array_holding(sys.path, "absent").empty());
 }
 
 TEST_CASE("luks scan: the node of a listed name", "[luks_scan_read][agent]") {
@@ -200,11 +200,13 @@ TEST_CASE("luks scan: an empty drive and a running array's member hold nothing",
                     std::memcpy(out, header.data(), n);
                 return read_result;
             },
-            [empty](int) { return empty; }, [member] { return member; });
+            [empty](int) { return empty; },
+            [member] { return std::string(member ? "md0" : ""); });
     };
     constexpr long kFull = yuzu::agent::detail::kLuksHeaderBytes;
     CHECK(judge(kFull, false, false).result == LuksProbeResult::luks);
-    CHECK(judge(kFull, false, true).result == LuksProbeResult::not_luks);
+    CHECK(judge(kFull, false, false).md_holder.empty());
+    CHECK(judge(kFull, false, true).md_holder == "md0");
     CHECK(judge(-EIO, true, false).result == LuksProbeResult::not_luks);
     const auto judge_damaged = [](bool member) {
         return yuzu::agent::detail::judge_device(
@@ -213,11 +215,11 @@ TEST_CASE("luks scan: an empty drive and a running array's member hold nothing",
                        std::memcpy(out, held.data(), n);
                        return static_cast<long>(n);
                    },
-                   [](int) { return false; }, [member] { return member; })
-            .result;
+                   [](int) { return false; },
+                   [member] { return std::string(member ? "md0" : ""); });
     };
-    CHECK(judge_damaged(false) == LuksProbeResult::damaged);
-    CHECK(judge_damaged(true) == LuksProbeResult::not_luks);
+    CHECK(judge_damaged(false).result == LuksProbeResult::damaged);
+    CHECK(judge_damaged(true).md_holder == "md0");
     const LuksProbe failed = judge(-EIO, false, true);
     CHECK(failed.result == LuksProbeResult::unread);
     CHECK(failed.error == EIO);
@@ -248,6 +250,25 @@ TEST_CASE("luks scan: every listed device is probed, and each one not probed is 
     CHECK(r.devices == std::vector<std::string>{"sda1", "dm-0"});
     CHECK(r.damaged == std::vector<std::string>{"sdd"});
     CHECK(r.unread == std::vector<int>{ENOENT, 0}); // "gone" left the list, so it is not counted
+}
+
+TEST_CASE("luks scan: a member is dropped only when the scan lists the array that holds it",
+          "[luks_scan_read][agent]") {
+    REQUIRE(slot_recovers());
+    auto ops = ops_over({"sda1", "sdb1", "sdc1", "md0"});
+    ops.probe = [](const std::string& name) {
+        if (name == "sda1")
+            return LuksProbe{LuksProbeResult::luks, 0, "md0"};
+        if (name == "sdb1")
+            return LuksProbe{LuksProbeResult::luks, 0, "md1"}; // assembled after the listing
+        if (name == "sdc1")
+            return LuksProbe{LuksProbeResult::damaged, 0, "md0"};
+        return LuksProbe{LuksProbeResult::luks, 0};
+    };
+    const auto r = read_luks_devices_bounded_for_test(5000ms, ops);
+    REQUIRE(r.status == BoundedStatus::Completed);
+    CHECK(r.devices == std::vector<std::string>{"sdb1", "md0"});
+    CHECK(r.damaged.empty());
 }
 
 TEST_CASE("luks scan: a listing cut short is reported with what was collected",

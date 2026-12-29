@@ -46,6 +46,10 @@ LuksScan scan(const LuksScanOps& ops, std::chrono::steady_clock::time_point unti
         }
         spdlog::debug("luks scan: probing {}", name); // the last one names a device that hangs
         const LuksProbe probe = ops.probe(name);
+        // The array answers for its member only when this scan probes the array too: one that
+        // started after the listing is not in it, and its member is then the volume.
+        if (!probe.md_holder.empty() && std::ranges::find(names, probe.md_holder) != names.end())
+            continue;
         if (probe.result == LuksProbeResult::luks)
             out.devices.push_back(name);
         else if (probe.result == LuksProbeResult::damaged) {
@@ -113,7 +117,7 @@ LuksProbe probe_block_device(const std::string& name) {
             return detail::is_empty_drive(error,
                                           ::ioctl(fd.get(), CDROM_DRIVE_STATUS, CDSL_CURRENT));
         },
-        [&name] { return detail::held_by_md_array("/sys/class/block", name); });
+        [&name] { return detail::md_array_holding("/sys/class/block", name); });
 }
 
 #endif
