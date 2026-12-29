@@ -108,9 +108,19 @@ cadences.
   | `release` | ✓ | ✓ (empty for native pkgs) | ✓ (pkgrel) | ✓ | — | — | — | — | — | — | revision | commit | — | — | — | — | — | — | — | — | — |
   | `arch` | ✓ | ✓ | — | — | — | — | — | — | — | — | — | ✓ | — | — | — | — | — | — | — | ✓ | — |
   | `publisher` | VENDOR, else PACKAGER, else `via:rpm` | Maintainer, else `via:deb` | `via:apk` | `via:pacman` | Publisher, else `via:windows` | signing leaf CN, else `via:macos` | `via:macos_pkgutil` | `via:brew` | `via:brew` | `Microsoft` | `via:snap` | `via:flatpak` | `Publisher`, else `via:msi` | the `PythonCore` registry tag (Windows), else `via:python` (always on Linux and macOS) | `IBM` | `Microsoft` | the build's self-reported `IMPLEMENTOR`, else `via:jvm` | `via:chocolatey` | `via:winget` | `via:appx` | provider, else signer, else `via:windows`; Linux `via:kernel_module` |
-  | `install_date` | ✓ | — | — | — | ✓ | Last Modified | epoch seconds | epoch seconds (the receipt's install time; formulae only) | — | — | — | — | — | — | — | — | — | — | — | — | ✓ (Windows driver date) |
+  | `install_date` | ✓ | — | — | — | ✓ | added date | ✓ (receipt's install time) | ✓ (receipt's install time; formulae only) | — | — | — | — | — | — | — | — | — | — | — | — | ✓ (Windows driver date) |
   | `signature_status` | `signed`/`unsigned` (stored header tags) | — | — | — | — | `signed`/`unsigned`; empty = not read | — | — | — | — | — | — | — | — | — | — | — | — | — | — | `signed`/`unsigned`; empty = unknown |
   | `distro_id` / `distro_version` | ✓ | ✓ | ✓ | ✓ | — | — | — | — | — | — | — | — | — | — | — | — | — | — | — | — | — |
+
+  **`install_date` is `YYYY-MM-DD` or empty.** Windows converts the Uninstall key's
+  `InstallDate` (eight digits). An rpm row, a macOS installer receipt and a Homebrew formula
+  row give the UTC date of the recorded install time, so an install near midnight can read a
+  day earlier or later than the device's local calendar. A macOS application row gives the UTC
+  date the bundle was added to its folder, which an update that replaces the bundle moves; it
+  is not the date `system_profiler` reports as Last Modified. A device driver row gives the
+  driver date. dpkg, apk, pacman and every other source record none, and their rows are empty,
+  as is any value that is not a date: the agent and the server both blank it. If the added time
+  of a macOS application cannot be read, the `installed_apps` collection is degraded (below).
 
   **`publisher` is never empty.** It is the vendor the source itself declares; when a
   source declares none, it is the label `via:<ecosystem>` (`via:brew`, `via:snap`,
@@ -143,7 +153,7 @@ cadences.
   `pkg_inventory.managers` that records Homebrew itself is present — one row however many prefixes
   exist (`/opt/homebrew` and `/usr/local` on one Mac collapse to one). The formula and cask rows
   are one per prefix, so a formula under both prefixes is two rows, each with its own
-  `install_location`; a formula row's `install_date` is its receipt's install time (a claim the
+  `install_location`; a formula row's `install_date` is the UTC date of its receipt's install time (a claim the
   installing account wrote). A Homebrew a user installed in their own home (`~/homebrew`,
   `~/.homebrew`) is listed by `pkg_inventory.packages` as a `user`-scope row that the sync never
   collects: the sync is machine-scope. A user row carries the package, its version, the home
@@ -340,17 +350,15 @@ cadences.
   (Command Line Tools, XProtect payloads, vendor `.pkg` installs) that never
   appear in `system_profiler`'s GUI-app enumeration. `name` is the receipt's
   reverse-domain identifier (`com.apple.pkg.CLTools_Executables`), not a
-  display name. `install_date` is the receipt's raw **UNIX epoch seconds**,
-  the only form `pkgutil --pkg-info` reports — deliberately carried through
-  verbatim under the honest-empty contract rather than reformatted into a
-  precision the receipt never recorded. Bounded at 5000 receipts per collection,
+  display name. `install_date` is the UTC date of the receipt's install time. Bounded at 5000 receipts per collection,
   again a runaway guard rather than a routine limit.
 
   **On every OS, degraded collections are reported, not published.** If
   any acquisition step does not complete on its own terms — a timeout, a spawn
   failure, a killed child, a capture truncation, a nonzero exit from a
   top-level enumerator, exhaustion of the 120-second whole-collection budget
-  mid-enrichment or mid-receipt-walk, either runaway guard above, or (macOS
+  mid-enrichment or mid-receipt-walk, either runaway guard above, (macOS
+  only) an application whose added time cannot be read, or (macOS
   only) `system_profiler` or `pkgutil` running successfully and reporting
   nothing at all — the agent reports the whole collection as degraded (return code 1,
   result `CONSTRAINED`/`PARTIAL`, no rows) and the daily sync reports the

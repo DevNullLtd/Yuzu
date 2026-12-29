@@ -2371,6 +2371,16 @@ A sixth sync source, **`protection`**, reports what the `antivirus` and `bitlock
 
 **Status map.** Ingest counts `yuzu_inventory_ingest_total{source="protection",outcome}` (stored, touched, need_full, dropped, rejected, error) and times it in `yuzu_inventory_ingest_duration_seconds`; `yuzu_inventory_stale_agents{source="protection"}` counts records older than two days; `yuzu_fleet_inventory_sync_skipping{source="protection"}` counts agents whose skip streak is above zero; a degraded read counts on `yuzu_inventory_read_degrade_total{source="protection"}`. `/readyz` reports `protection_store`, and the server does not start when the store does not open.
 
+### 2026-12-29 -- `install_date` is `YYYY-MM-DD` or empty
+
+Every `install_date` in the `installed_software` report is a real calendar date written `YYYY-MM-DD`, with a year from 1970 to 2999, or empty.
+
+**Producers.** Windows converts the Uninstall key's eight-digit `InstallDate`. A Linux rpm row, a macOS installer receipt (`pkgutil`) and a Homebrew formula row give the UTC date of the recorded install time. A macOS application row gives the UTC date the bundle was added to its folder (`ATTR_CMN_ADDEDTIME`, one `getattrlist` that does not follow the final component), never the modification time. A driver row keeps the driver date the `hardware` plugin reports. Every other row is empty.
+
+**An unread added time.** If the added time of any macOS application the enrichment pass reads is not answered, the `installed_apps.list_inventory` collection is degraded, so its section is status-only and the server keeps the stored rows, shown as unconfirmed.
+
+**Lockstep.** The agent's writer (`v3_normal_form`) and the server (`normalize` in `software_inventory_store.cpp`) both blank an `install_date` outside this form before they sort, deduplicate and hash, so the two section digests agree. The agent's `is_iso_date` (`agents/shared/iso_date.hpp`) and the server's `is_lifecycle_date` accept the same strings; change them together.
+
 ## Routed-concern invariants
 
 Moved verbatim from the `Agent daily-sync framework` row of `.claude/routed-concerns.md` on 2026-11-12, when that always-loaded row was compressed to its catastrophic clauses plus a pointer here. This text is the authoritative long form of that row.

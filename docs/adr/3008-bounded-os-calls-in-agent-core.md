@@ -661,6 +661,14 @@ the call reads `TimedOut`. The page, stamp and hash reads below have one slot pe
 | `walk_thread_scope` | none | none | none | the calling thread's priority and cloud-file settings; no file or device is read |
 | `walk_hash_kind_of` (Windows) | none | none | none | maps a finished hash's answer; no OS call |
 
+Measurement for the added-time read of `installed_apps` (2026-12-29, one Mac, macOS 27.3.1, arm64, 10 cores, a
+load average of about 20 from other builds, an ordinary user (not root), a warm cache; a throwaway program making
+the same call, built at `-O0`, not committed): one `getattrlist` for `ATTR_CMN_ADDEDTIME` on each of the 405
+application paths `system_profiler` listed, 200 calls per path; every call answered with the attribute, worst
+0.39 ms. The call runs on the plugin's `list_inventory` action thread, after the bundle and signing reads of the
+same path. It has no agent-core function (D1) and no deadline constant of its own; the collection's time budget is
+checked between applications. A network mount, a cold cache and a root daemon are not measured.
+
 Measurement for the walk reads (2026-12-15, one Mac, macOS 27.2.1, arm64, 10 cores, debug build, warm file
 cache, not guaranteed idle; a temporary test case, not committed): `read_walk_page` of a directory of 50,000
 files, worst of 10 calls, 211 ms; `read_walk_stamp`, worst of 50,000 calls, 3.4 ms; `read_walk_mounts`, worst of
