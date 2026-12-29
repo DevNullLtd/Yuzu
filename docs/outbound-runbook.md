@@ -1156,7 +1156,7 @@ and the rows of any attempt that was made).
   the logs name the request id. A get answers `503` with a retry hint when the store cannot be
   read, so repeat it. It answers `422` `unreadable_row` only for a stored row that cannot be
   parsed: cancel or abandon still reaches such a row by id.
-- **Repeated `503`s on a list or get that are not a store outage**: the stored RBAC setting may not read
+- **Repeated `503`s on a list, a get or a preview (an internal error with `retry_after_ms` on MCP) that are not a store outage**: the stored RBAC setting may not read
   as on (turned off elsewhere and not yet adopted here, or missing or non-canonical), or the token owner's
   role may not be readable. Read `GET /api/v1/rbac/enforcement` on each server (`unconfirmed` reports that
   server's cached view, so it can read `false` while the stored setting is not on; compare `enabled` between
@@ -1164,8 +1164,9 @@ and the rows of any attempt that was made).
   `YuzuRbacReadDegraded` alert and `yuzu_auth_get_user_role_store_error_total`. If the `503`s continue after
   a database promotion or restore, follow "RBAC after a restore or promotion" in
   [Server administration](user-manual/server-admin.md#backing-up-postgresql-state): it sets enforcement before the restart. The scope
-  check writes no audit row for any caller; the server log names `authority_unconfirmed`, at most one line in
-  60 seconds.
+  check writes no audit row for any caller; the server log says `outbound request read scope could not
+  be resolved` with `reason=authority_unconfirmed`, at most one line in 60 seconds for each reason on each server.
+  It names no route and no account. `reason=unwired` is a server defect, not a store fault: report it.
 - **A request that stays held with `authority_unavailable`** (counted under that reason in
   `yuzu_server_outbound_authorization_refused_total`): the sender could not confirm that its submitter may
   still send. Read `GET /api/v1/rbac/enforcement` on each server (`unconfirmed` reports that server's cached

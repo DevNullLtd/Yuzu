@@ -15123,6 +15123,7 @@ can then be sent). A `dead` request without an ordering key is `409` `wrong_stat
 `Sec-Audit-Failed: true`) when the change committed and its outcome audit row could not be stored. A token of the
 supervised tier or lower is refused with `403`; use `cancel_outbound_request`. Audited as
 `outbound.request.cancel`; an `outcome_unknown` answer leaves a `failure` row with `reason=outcome_unknown`.
+From the answers of cancel, resolve and replay, a holder of `OutboundRequest:Write` can learn whether another submitter's request exists, the state it is in, its attempt number, its generation and why an action was refused. They show no variable, URL, header or body.
 
 | Status | When |
 |---|---|
@@ -15139,7 +15140,8 @@ supervised tier or lower is refused with `403`; use `cancel_outbound_request`. A
 
 Settle a request in `needs_resolution`. **Permission:** `OutboundRequest:Write`, MFA step-up on a
 browser session. The call needs the attempt number the get shows, so a role that settles another
-submitter's request also needs `OutboundRequest:Read` and `OutboundRequestAll:Read`. **Sending again can deliver the request twice**: if the first attempt reached the
+submitter's request also needs `OutboundRequest:Read` and `OutboundRequestAll:Read` to read it there. What the answers tell a
+holder of `OutboundRequest:Write` is stated under the cancel route above. **Sending again can deliver the request twice**: if the first attempt reached the
 vendor, the vendor may already have acted on it. The body (at most 4 KiB, strict JSON; an unknown or
 repeated key is refused):
 
@@ -15213,7 +15215,7 @@ token, an engine principal and an MCP-tier token are refused with `403`. A previ
 | `409` `check_open`, `duplicate_found` | the request is in `needs_resolution` and its check is open, or in `needs_resolution` or `dead` and its check found more than one row: it cannot be sent again or replayed, so it has no preview |
 | `409` `payload_expired` | the request's variables were removed 30 days after it ended |
 | `422` `not_replayable` | the request fails a check the preview runs; the remediation names the fixed refusal token (`connection_removed`, `definition_not_allowed`, `definition_not_shipped`, `pack_changed`, `connection_invalid`, `render_fault` or `prepare_failed`). A paused connection is not a refusal |
-| `503` | the request store is unavailable: `Retry-After: 5` and `retry_after_ms: 5000` |
+| `503` | the request store is unavailable, or whose requests the caller may preview cannot be decided: `Retry-After: 5` and `retry_after_ms: 5000` |
 
 #### `POST /api/v1/outbound/requests/{id}/replay`
 
@@ -15228,7 +15230,8 @@ read the earlier attempts in the audit rows of the request and search the vendor
 one (so the vendor sees a new idempotency key) and a full default lifetime. It keeps its submitter, its caller key,
 its ordering key and its place in the key's order. Read the preview first. The call needs the attempt number the get
 shows, so a role that replays another submitter's request also needs `OutboundRequest:Read` and
-`OutboundRequestAll:Read`. The body (at most 4 KiB, strict JSON; an
+`OutboundRequestAll:Read` to read it there. What the answers tell a holder of `OutboundRequest:Write` is stated under the
+cancel route above. The body (at most 4 KiB, strict JSON; an
 unknown or repeated key is refused):
 
 | Field | Required | Notes |

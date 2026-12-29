@@ -666,7 +666,7 @@ Administrator role holds it, so the default is administrator-only. See
   shows, and the get shows another submitter's request only with `OutboundRequestAll:Read`.
 - **A preview** needs `OutboundRequest:Write` and shows the requests the caller submitted; with
   `OutboundRequestAll:Read` it shows every submitter's. Another submitter's id answers as an unknown id.
-- From the answers of cancel, resolve and replay, a holder of `OutboundRequest:Write` can learn whether another submitter's request exists, the state it is in, its generation and why an action was refused. They show no variable, URL, header or body.
+- From the answers of cancel, resolve and replay, a holder of `OutboundRequest:Write` can learn whether another submitter's request exists, the state it is in, its attempt number, its generation and why an action was refused. They show no variable, URL, header or body.
 - With RBAC enforcement off, only administrators read these, and they read all.
 - A list or get writes no `outbound.request.*` audit row, and the check that decides whose requests a
   list, a get or a preview shows writes no audit row for any caller. A caller refused

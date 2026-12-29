@@ -54,7 +54,7 @@ the queue are described for developers in [`docs/outbound-requests.md`](../outbo
   `OutboundRequestAll:Read` to read the attempt number that both calls take.
 - A preview needs `OutboundRequest:Write` and shows the requests the account submitted, or every
   submitter's with `OutboundRequestAll:Read`. Another submitter's id answers as an unknown id does.
-- From the answers of cancel, resolve and replay, a holder of `OutboundRequest:Write` can learn whether another submitter's request exists, the state it is in, its generation and why an action was refused. They show no variable, URL, header or body.
+- From the answers of cancel, resolve and replay, a holder of `OutboundRequest:Write` can learn whether another submitter's request exists, the state it is in, its attempt number, its generation and why an action was refused. They show no variable, URL, header or body.
 - A federated account or an engine principal cannot submit, so with the own read alone its list is
   empty. It needs `OutboundRequestAll:Read` to read other submitters' requests.
 - **Giving a custom role the wider read.** No route, tool or page edits a custom role's permissions.
@@ -82,7 +82,7 @@ the queue are described for developers in [`docs/outbound-requests.md`](../outbo
 | `POST /api/v1/outbound/requests/{id}/cancel` | `cancel_outbound_request` | `OutboundRequest:Write` |
 | `POST /api/v1/outbound/requests/{id}/resolve` | `resolve_outbound_request` | `OutboundRequest:Write` |
 | `POST /api/v1/outbound/requests/{id}/replay` | `replay_outbound_request` | `OutboundRequest:Write` |
-| `GET /api/v1/outbound/requests/{id}/preview` | `preview_outbound_request` | `OutboundRequest:Write` |
+| `GET /api/v1/outbound/requests/{id}/preview` | `preview_outbound_request` | `OutboundRequest:Write` (own requests; every submitter's with `OutboundRequestAll:Read`) |
 
 Fields, states, answers and retry hints are in [REST API](rest-api.md#outbound-requests). The
 body is `connection_id`, `pack`, `definition_id`, `variables` (string values) and optionally

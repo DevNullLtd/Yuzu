@@ -105,7 +105,7 @@ caller previews the requests they submitted, and every submitter's with `Outboun
 submitter's id answers as an unknown id, and a scope that cannot be decided answers `503`. A role that
 resolves or replays another submitter's request also needs `OutboundRequest:Read` and
 `OutboundRequestAll:Read` to read the attempt number that both calls take, and a replay needs the token of
-a preview. From the answers of cancel, resolve and replay, a holder of `OutboundRequest:Write` can learn whether another submitter's request exists, the state it is in, its generation and why an action was refused. They show no variable, URL, header or body.
+a preview. From the answers of cancel, resolve and replay, a holder of `OutboundRequest:Write` can learn whether another submitter's request exists, the state it is in, its attempt number, its generation and why an action was refused. They show no variable, URL, header or body.
 
 What a list entry shows: id, connection id and slug, pack, definition, state, outcome, a neutral
 outcome reason, the attempt number, the created, updated, expiry and next-attempt times in
