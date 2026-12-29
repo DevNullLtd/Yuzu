@@ -95,7 +95,7 @@ spec:
     # whose answer is partial still contributes the volume rows it returned.
     type: pie
     processor: single_series
-    title: Volumes by encryption state across the fleet (partial answers included; Linux counts LUKS devices only)
+    title: "Volumes by encryption state across the fleet (partial answers included; Linux: LUKS devices only; macOS: APFS only, support volumes skipped)"
     whereField: 0
     whereEquals: encryption
     labelField: 2
