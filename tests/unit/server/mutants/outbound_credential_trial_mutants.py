@@ -100,8 +100,12 @@ MUTANTS = [
     # -- the permit
     ("17-permit-never-gives-back", [
         ("    if (trial_ != nullptr)\n        trial_->release(id_);", "    if (false)\n        trial_->release(id_);")]),
-    ("18-moved-from-permit-gives-back", [
-        ("std::exchange(other.trial_, nullptr)", "other.trial_")]),
+    # Not "the moved-from permit keeps its pointer": admit() builds its Permit under the limiter's
+    # lock, the move leaves a source that still gives back, and its destructor then takes the same
+    # lock (a self-deadlock, a timeout and not a failed case).
+    ("18-moved-to-permit-never-gives-back", [
+        ("trial_(std::exchange(other.trial_, nullptr))",
+         "trial_((static_cast<void>(std::exchange(other.trial_, nullptr)), nullptr))")]),
     ("19-release-keeps-the-count", [
         ("    if (running_ > 0)\n        --running_;", "")]),
     # Not a mutant of the `running` test in release(): a permit is released once, and its slot is
