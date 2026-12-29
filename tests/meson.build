@@ -2442,6 +2442,7 @@ if build_server
       'unit/server/test_outbound_replay_preview.cpp', # outbound REST engine (PR 2.4): the preview of a request's next send over a fixture catalogue (pure, no PG)
       'unit/server/test_outbound_request_store_resolution.cpp', # outbound REST engine (PR 1.9): cancel, resolve, attempts, gauges, [pg][outbound_resolution]
       'unit/server/test_outbound_request_store_claim.cpp', # outbound REST engine (PR 1.6): claim, intent, settle, reclaim, [pg][outbound_claim]
+      'unit/server/test_outbound_request_store_probe.cpp', # outbound REST engine: the check of an unclear send, [pg][outbound_request][outbound_probe]
       'unit/server/test_outbound_request_store_ordering.cpp', # outbound REST engine (PR 2.3): ordering key claim rule, release, caps, [pg][outbound_ordering]
       'unit/server/test_outbound_ordering_property.cpp', # outbound REST engine (PR 2.3): ordering rule under random fault schedules, [pg][outbound_ordering_property]
       'unit/server/test_outbound_request_store.cpp', # outbound REST engine (PR 1.5): request store, [pg][outbound_request] (some cases need no PG)

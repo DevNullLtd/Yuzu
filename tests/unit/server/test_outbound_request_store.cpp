@@ -1193,7 +1193,7 @@ TEST_CASE("request store[pg]: enqueue sets submit_audit_owed, mark_audit_owed ra
     CHECK(f.store->mark_audit_owed(a->id).value());
     CHECK(col(a->id, "submit_audit_owed") == "true");
     // The sender's attempt-guarded clear does not touch it, whatever the attempt number.
-    CHECK(f.store->mark_audit_written(a->id, 1).value());
+    CHECK(f.store->mark_audit_written(a->id, 1, col(a->id, "outcome_reason")).value());
     CHECK(col(a->id, "audit_owed") == "false");
     CHECK(col(a->id, "submit_audit_owed") == "true");
     // A re-post of an existing request inserts nothing and so sets nothing.
@@ -1248,9 +1248,9 @@ TEST_CASE("request store[pg]: migration v3 adds the tombstone, the trigger, the 
           "prune index",
           "[pg][outbound_request][outbound_retention]") {
     Fixture f;
-    // The store is at its latest version (migrations 4 and 5 follow migration 3).
+    // The store is at its latest version (migrations 4 to 6 follow migration 3).
     CHECK(f.value("SELECT version FROM public.schema_meta WHERE store = "
-                  "'outbound_request_store'") == "5");
+                  "'outbound_request_store'") == "6");
     CHECK(f.value("SELECT count(*) FROM pg_indexes WHERE schemaname = 'outbound_request_store' "
                   "AND indexname IN ('request_prune_idx','dedup_tombstone_pruned_idx')") == "2");
     // The prune index is partial: a request that has not ended has no entry in it.
@@ -1806,14 +1806,18 @@ constexpr const char* kPayloadDroppableAtSqlBeforeV5 =
     "AND payload_dropped_at IS NULL "
     "THEN (EXTRACT(EPOCH FROM (updated_at AT TIME ZONE 'UTC')) * 1000)::bigint END";
 
-/// Rewinds the database to what a build with migration 4 left: no ordering key, sequence number,
-/// sequence or ordering index, the three indexes migration 5 recreates as they were before it, the
-/// recorded version 4 and no recorded hash for version 5. Dropping the two columns takes with it
-/// every index that names them.
+/// Sets the database to schema version 4: none of the check columns of migration 6 (dropping a
+/// column takes with it every constraint and index that names it), no ordering key, sequence
+/// number, sequence or ordering index, the three indexes migration 5 creates in their version 4
+/// form, the recorded version 4 and no recorded hash for version 5 or 6. Dropping the columns
+/// takes with it every index that names them.
 void rewind_to_version_4(const Fixture& f) {
     const std::string prunable = kPrunableAtSqlBeforeV5;
     const std::string droppable = kPayloadDroppableAtSqlBeforeV5;
-    f.sql("ALTER TABLE outbound_request_store.request DROP COLUMN ordering_key;"
+    f.sql("ALTER TABLE outbound_request_store.request DROP COLUMN probe_deadline, DROP COLUMN "
+          "probe_next_at, DROP COLUMN probe_checks, DROP COLUMN probe_delay_s, DROP COLUMN "
+          "duplicate_found, DROP COLUMN claim_is_probe;"
+          "ALTER TABLE outbound_request_store.request DROP COLUMN ordering_key;"
           "ALTER TABLE outbound_request_store.request DROP COLUMN ordering_seq;"
           "DROP SEQUENCE IF EXISTS outbound_request_store.request_ordering_seq;"
           "CREATE INDEX request_prune_idx ON outbound_request_store.request ((" +
@@ -1826,7 +1830,7 @@ void rewind_to_version_4(const Fixture& f) {
           "(submitter) WHERE state IN ('pending','sending','retry_wait','needs_resolution');"
           "UPDATE public.schema_meta SET version = 4 WHERE store = 'outbound_request_store';"
           "DELETE FROM public.yuzu_schema_migrations WHERE store = 'outbound_request_store' AND "
-          "version = 5");
+          "version IN (5, 6)");
 }
 
 /// The text of one `request` insert that sets `payload_dropped_at`, in `state`.
@@ -1853,11 +1857,13 @@ TEST_CASE("request store[pg]: migration 3 is applied with the text its hash was 
           "[pg][outbound_request][outbound_retention]") {
     Fixture f;
     CHECK(recorded_hash(f, 3) == kMigration3Sha256);
-    // Migrations 4 and 5 have their own recorded hashes, and they are other ones.
+    // Migrations 4 to 6 have their own recorded hashes, and they are other ones.
     CHECK(recorded_hash(f, 4).size() == 64);
     CHECK(recorded_hash(f, 4) != kMigration3Sha256);
     CHECK(recorded_hash(f, 5).size() == 64);
     CHECK(recorded_hash(f, 5) != recorded_hash(f, 4));
+    CHECK(recorded_hash(f, 6).size() == 64);
+    CHECK(recorded_hash(f, 6) != recorded_hash(f, 5));
 }
 
 TEST_CASE("request store[pg]: migration v4 adds the payload drop marker, its check and its index",
@@ -2026,11 +2032,11 @@ TEST_CASE("request store[pg]: a request whose payload was dropped answers by id 
     CHECK(ended->size() == 1);
 }
 
-TEST_CASE("request store[pg]: migrations 4 and 5 applied to a store that holds rows keep them",
+TEST_CASE("request store[pg]: migrations 4 to 6 applied to a store that holds rows keep them",
           "[pg][outbound_request][outbound_retention]") {
     Fixture f;
-    // Remove what migrations 4 and 5 add (their columns, checks, sequence and indexes) and their
-    // recorded versions and hashes, so the next open applies both to a store that holds rows.
+    // Remove what migrations 4 to 6 add (their columns, checks, sequence and indexes) and their
+    // recorded versions and hashes, so the next open applies all three to a store that holds rows.
     rewind_to_version_4(f);
     f.sql("DROP INDEX outbound_request_store.request_payload_drop_idx;"
           "ALTER TABLE outbound_request_store.request DROP CONSTRAINT "
@@ -2046,15 +2052,20 @@ TEST_CASE("request store[pg]: migrations 4 and 5 applied to a store that holds r
     f.sql("UPDATE outbound_request_store.request SET updated_at = now() - interval '40 days' "
           "WHERE state IN ('delivered', 'dead')");
     {
-        // Opening the store applies migrations 4 and 5, and the probe then finds their objects.
+        // Opening the store applies migrations 4 to 6, and the probe then finds their objects.
         OutboundRequestStore upgraded{*f.pool};
         REQUIRE(upgraded.is_open());
     }
     CHECK(f.value("SELECT version FROM public.schema_meta WHERE store = "
-                  "'outbound_request_store'") == "5");
+                  "'outbound_request_store'") == "6");
     CHECK(recorded_hash(f, 3) == kMigration3Sha256);
     CHECK(recorded_hash(f, 4).size() == 64);
     CHECK(recorded_hash(f, 5).size() == 64);
+    CHECK(recorded_hash(f, 6).size() == 64);
+    // The rows that migration 6 was applied to hold no check: no times, no delay, no checks sent,
+    // and the flags false.
+    CHECK(f.count("probe_deadline IS NULL AND probe_next_at IS NULL AND probe_delay_s IS NULL AND "
+                  "probe_checks = 0 AND NOT duplicate_found AND NOT claim_is_probe") == "4");
     // Every existing row has its payload, and the aged ended ones are the drop pass's candidates.
     CHECK(f.count("payload_dropped_at IS NULL") == "4");
     CHECK(f.count("(" + std::string{kPayloadDroppableAtSql} + ") IS NOT NULL") == "3");

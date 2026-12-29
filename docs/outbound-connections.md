@@ -39,7 +39,11 @@ discarding or testing a credential; a promote does. A connection also has a stag
 The allowed list and the pause flag are stored data. The sender checks both on the claimed request,
 on one snapshot of the row: a paused connection holds its requests and its credential is not opened,
 and a definition the connection does not allow ends the request ([outbound
-sender](outbound-sender.md#what-is-checked-at-send-time)). 
+sender](outbound-sender.md#what-is-checked-at-send-time)). For a class C mutation the sender also
+sends its check request on the same connection: a connection that allows the mutation authorises its
+check, the allow check is made on the mutation's definition, and the connection's list need not name
+the `probe`. A paused connection holds its checks too (the check waits and its time limit still runs);
+a connection removed ends the check ([the automatic check](outbound-sender.md#the-automatic-check-of-a-class-c-request)).
 
 ## Quota groups
 
@@ -110,7 +114,8 @@ token path), so that a sender can refuse a row that was changed directly in the
 database. The sender opens the credential for one send (`open_credential`) and refuses when the sealed
 destination is not the row's: that is audited as `outbound_connection.credential.binding_mismatch`
 (the connection id and the column, `credential` or `next_credential`) and counted, and the request ends
-`dead`. A stage opens the current credential, and a promote and a test the staged one, by the same check, and report
+`dead` (for the automatic check of an unclear send, the check ends and the request stays in
+`needs_resolution`). A stage opens the current credential, and a promote and a test the staged one, by the same check, and report
 a mismatch the same way. So that the sealed destination
 is the row's own, **a change to any of those five, or to the token host, port or path of an
 OAuth connection, needs the credential again** (a change to `none` drops the credential). A change
@@ -334,7 +339,7 @@ reused for the next send, which asks the token endpoint with the new client secr
   makes a new wire key and asks for the duplicate-risk confirmation.
 - Revoking a client secret at the vendor may not revoke tokens that vendor already issued; they
   can stay valid until they expire.
-- No definition looks a record up today. When a lookup is made with a changed credential, it may be
+- No shipped definition looks a record up. When a lookup is made with a changed credential, it may be
   answered by a different vendor account that cannot see the first account's records, so an empty
   answer after a credential change is not proof that a request was not applied.
 
@@ -421,9 +426,11 @@ A name is 1 to 64 bytes of `A-Z a-z 0-9 . _ -`, with no repeat (two names that d
 ASCII and spaces. These names are refused: `grant_type`, `client_id`, `client_secret`, `scope`,
 `refresh_token`, `code`, `username`, `password`, `assertion`, `client_assertion`,
 `client_assertion_type` and `redirect_uri`, and any name that contains `secret`, `password`,
-`token`, `authorization`, `bearer`, `api_key` or `apikey` in any letter case. A scope, a token path
-or an extra field value that equals or contains the client secret is refused (`bad_oauth`) when the
-request carries the credential and the secret is 8 bytes or longer (a replace that keeps the stored credential does not read it, so it makes no such check). The client id is not
+`token`, `authorization`, `bearer`, `api_key` or `apikey` in any letter case. When the client
+secret is 8 bytes or longer, a value that equals or contains it is refused if the request carries
+the credential; a shorter secret is not compared (a replace that keeps the stored credential does
+not read it, so it makes no such check). The comparison is byte for byte, so an encoded copy of the
+secret is not caught: the check catches a mistake and guarantees nothing. The client id is not
 compared, so a token path that holds a tenant or client id is accepted. A staged
 credential whose secret is held in the stored scope, token path or an extra field value is refused by a promote and by
 a test as `next_unusable`. Settings sent with another
@@ -468,11 +475,11 @@ for the token of a test.
 
 **What a failed token call does.** The request is held, nothing is sent to the destination, and no
 `attempt` row is written. The wait depends on the answer ([outbound sender](outbound-sender.md#a-token-call-that-fails)):
-a transport failure, a timeout, a `5xx`, `408`, `425` or `429` waits for a backoff (and for
-`Retry-After` when the endpoint gave one); an answer the rules above refuse waits for the backoff
-alone; a `401`, `403` or any other
-`4xx` is a refused client and waits 15 minutes. The decision uses the status only, never the
-`error` text or description the endpoint sent, and none of that text is logged or audited.
+a transport failure, a timeout, an answer that was cut short, a `5xx`, `408`, `425` or `429` waits for a
+backoff (and for `Retry-After` when a complete answer gave one); an answer the rules above refuse waits
+for the backoff alone; a complete `401`, `403` or any other `4xx` is a refused client and waits 15
+minutes. The decision never uses the `error` text or description the endpoint sent, and none of that
+text is logged or audited.
 
 **A `401` from the destination.** A rule of the pack that declares the connection's `401` as
 `auth_failed` lets Yuzu drop a token the destination had accepted before and retry with a new one
@@ -513,6 +520,9 @@ queue counts and the circuit breaker's snapshot.
   `ConnectionQueueCounts` are declared in `outbound_request_types.hpp`. A connection with no queued
   request has four zeros; a count row for a connection that is not in the list is ignored; a count
   that cannot be read fails the whole read (`503`), so no connection shows a zero it did not read.
+  `needs_resolution` counts every request in that state, and `checking` (not a key of the health
+  body) is the part whose check of an unclear class C send is open and before its deadline: those requests wait for the
+  sender, not for an operator.
 - **Circuit.** The breaker's `snapshot(epoch, now)` lists the tracked connections: their state, their
   failure count and the seconds until a test. The breaker lives in the leader's memory (see
   [the circuit breaker](outbound-circuit-breaker.md#leadership-and-restarts)), so the server reads it
@@ -522,7 +532,7 @@ queue counts and the circuit breaker's snapshot.
   today. The snapshot is not `noexcept`: the server calls it inside a try block, and a throw is
   answered as an unavailable circuit, never as a closed one.
 - **Health word.** The first that applies of `paused`, `circuit_open`, `circuit_half_open` and
-  `needs_resolution` (at least one request is held), else `ok`. When this replica does not believe it
+  `needs_resolution` (at least one request is held for an operator: `needs_resolution` less the requests whose check is open and before its deadline is above zero), else `ok`. When this replica does not believe it
   holds leadership the circuit is **unavailable** and the word is `unknown`, unless an earlier rule applied: a pause and a
   held request are stored facts and are right on every replica. `ok` is never reported without a
   circuit that was read.
