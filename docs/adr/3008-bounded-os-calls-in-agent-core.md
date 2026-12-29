@@ -287,7 +287,7 @@ call together.
 | `read_smb_sessions` | `win_session_enum.hpp` | `kSmbSessionsDeadline` | 5000 ms | `g_smb_slot` | all pages at one level |
 | `read_share_page` | `win_share_enum.hpp` | `kShareEnumDeadline` | 5000 ms | `g_share_slot` | one page |
 | `read_vss_snapshots` | `win_vss_snapshots.hpp` | `kVssDeadline` | 15000 ms | `g_vss_slot` | the whole walk, up to 1,024 entries |
-| `read_update_history` | `win_update_history.hpp` | `kUpdateHistoryDeadline` | 20000 ms | `g_history_slot` (the seam has its own, `g_history_test_slot`) | the whole walk: the update session, the searcher, the count of history entries and one `QueryHistory` for the newest up to 2,000, each entry copied out (title, update id, date, operation, result); the first call can start the update service |
+| `read_update_history` | `win_update_history.hpp` | `kUpdateHistoryDeadline` | 20000 ms | `g_history_slot` (the seam has its own, `g_history_test_slot`) | the whole walk: the update session, the searcher, the count of history entries and one `QueryHistory` for the newest up to 2,000, each entry copied out (title, update id, date, operation, result); the first call can start the update service. A caller deadline longer than the constant is cut to it |
 | `read_wts_sessions` | `win_wts_sessions.hpp` | `kWtsSessionsDeadline` | 5000 ms | `g_wts_slot` | the list and its queries, up to 4,096 sessions |
 | `read_account_sids` | `win_account_sid.hpp` | `kAccountSidDeadline` | 5000 ms | `g_account_sid_slot` | one lookup call for up to 64 account names |
 | `run_session_task` | `win_session_task.hpp` (agent-core `src/`, not in the include directory a plugin sees) | `kSessionTaskRunDeadline` | 10000 ms | `g_run_slot` | one start of the helper task in one session |

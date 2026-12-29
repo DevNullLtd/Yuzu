@@ -62,7 +62,8 @@ inline constexpr std::chrono::milliseconds kUpdateHistoryDeadline{20000};
 inline constexpr std::size_t kMaxUpdateHistoryEntries = 2000;
 
 /// The install history, in ONE bounded call. Non-Windows builds answer Completed with
-/// api_available = false. Out-of-line (agent-core only).
+/// api_available = false. A deadline longer than kUpdateHistoryDeadline is cut to it. Out-of-line
+/// (agent-core only).
 YUZU_EXPORT UpdateHistoryRead read_update_history(std::chrono::milliseconds deadline);
 
 /// Test seam: its own process-wide slot (never the production one), injected reader. The reader

@@ -5,6 +5,8 @@
 
 #include "bounded_run.hpp"
 
+#include <algorithm>
+
 #ifdef _WIN32
 
 #ifndef WIN32_LEAN_AND_MEAN
@@ -19,7 +21,6 @@
 #include <oleauto.h> // SysFreeString (the BSTR guard's deleter)
 #include <wuapi.h>
 
-#include <algorithm>
 #include <memory>
 #include <type_traits>
 #include <utility>
@@ -156,8 +157,9 @@ UpdateHistoryRead read_raw() {
 // The driver is instantiated here so every byte the detached thread runs is agent-core text.
 
 UpdateHistoryRead read_update_history(std::chrono::milliseconds deadline) {
-    return bounded_run::run_bounded_read<UpdateHistoryRead>(g_history_slot, deadline,
-                                                            "update_history", [] { return read_raw(); });
+    return bounded_run::run_bounded_read<UpdateHistoryRead>(
+        g_history_slot, (std::min)(deadline, kUpdateHistoryDeadline), "update_history",
+        [] { return read_raw(); });
 }
 
 UpdateHistoryRead
