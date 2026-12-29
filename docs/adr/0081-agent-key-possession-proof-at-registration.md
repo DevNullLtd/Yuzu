@@ -142,9 +142,10 @@ AuthDB invariants).
 - **Prune.** A `ReplicaSafe` job (`background_jobs.hpp`, job id `registration_proof_spent.prune`),
   every 60 s on every replica, deletes rows with `not_after < now() - <prune_margin>` (10 min,
   larger than the skew allowance) on the database clock, in capped batches of 10,000 rows per
-  statement, at most 20 batches per pass. Concurrent passes on several replicas are harmless: the
-  delete is idempotent and takes no advisory lock (deliberately, recorded below). A row is never
-  pruned while any replica could still accept its challenge.
+  statement, at most 20 batches per pass, each batch selecting its rows with `FOR UPDATE SKIP
+  LOCKED` over an index on `not_after`, so passes on several replicas take different rows instead of
+  waiting on each other. The delete is idempotent and takes no advisory lock (deliberately,
+  recorded below). A row is never pruned while any replica could still accept its challenge.
 - **Retention decisions** (recorded in `docs/clock-guarded-retention.md`'s per-store adoption
   register when built): the cutoff is each row's own authored `not_after`, read against the
   database clock, so a forward clock step deletes only rows that are already unspendable and a
@@ -161,19 +162,26 @@ AuthDB invariants).
 - **The key `K`.** One install-wide key, held in Postgres through `SecretCodec` (ADR-0010; a secret
   column, reviewed by `security-guardian`). First boot follows the `try_insert_root` contract of the
   install CA: insert if absent, and a replica that loses the race re-reads and adopts the stored
-  key, never keeps its own. Each replica holds the current and previous key in memory and re-reads
-  them every 10 s (the same read measures the database-clock offset), so issuing and checking
-  challenges survives a database blip and costs no database read. A challenge verifies under
-  either key.
+  key, never keeps its own. Each replica holds the keys in memory and re-reads them every 10 s (the
+  same read measures the database-clock offset), so issuing and checking challenges survives a
+  database blip and costs no database read. A challenge verifies under any key the replica holds.
+  A replica whose last good read is older than 60 s treats `K` as not in memory (`UNAVAILABLE`,
+  `cause=proof_key`), so a partitioned replica never keeps a key a rotation retired. A refresh that
+  finds no key row (a database failover that lost the first-boot insert) does not create one
+  outside the first-boot path: it keeps its keys until they age out and alerts.
 - **Rotation.** The leader rotates `K` every 30 days (`FencedLeaderOnly`, job id
-  `registration_proof_key.rotate`): the current key becomes previous, a new current key is
-  written, and the previous key is dropped after one lifetime plus the skew allowance plus one
-  refresh interval, on the database clock. Creation, adoption by a losing replica, rotation and
-  drop each write an audit row (`registration_proof.key.created`, `.adopted`, `.rotated`,
-  `.dropped`). A suspected compromise of `K` lets its holder mint challenges for any id, but not
-  forge a proof; the response is a forced rotation. The operator surface for a forced rotation is
-  not in this ADR: when added, it carries a REST and MCP twin with audit (ADR-1005), and until then
-  the runbook is to restart one replica with a one-shot rotate flag (named at implementation).
+  `registration_proof_key.rotate`), in stages, each write a compare-and-swap on a key generation
+  number so two rotations never interleave: first a `next` key is published and accepted for
+  checking but not yet used to issue; after two refresh intervals it becomes current and the old
+  current becomes previous; the previous key is dropped after one lifetime plus the skew allowance
+  plus one refresh interval, on the database clock. So no replica ever checks a challenge under a key
+  it has not yet read. Creation, adoption by a losing replica, each rotation stage and drop write an
+  audit row (`registration_proof.key.created`, `.adopted`, `.rotated`, `.dropped`). A suspected
+  compromise of `K` lets its holder mint challenges for any id, but not forge a proof; the response
+  is a forced rotation. The operator surface for a forced rotation is not in this ADR: when added,
+  it carries a REST and MCP twin with audit (ADR-1005) and uses the same compare-and-swap; until
+  then the runbook is to restart one replica with a one-shot rotate flag (named at implementation),
+  which also goes through the compare-and-swap.
 - **Owner.** The key and the spent table belong to one store, `RegistrationProofStore`, under the
   ADR-0012 contract: fail-closed construction (it joins `failed_stores` at boot), its own schema and
   migrations, named in the substrate row and `docs/postgres-migration-ladder.md`. A runtime failure
@@ -192,53 +200,79 @@ true), in this order:
 1. The proof is well formed and size-bounded (signature at most 132 bytes, hash exactly 32).
 2. The challenge's HMAC verifies under the current or previous `K` (constant time) and names this
    agent id.
-3. A per-agent-id limiter admits the check (a burst of 5, refilling 1 per 10 s). This bounds the
-   database reads an unauthenticated caller holding valid challenges can cause for one id; a
-   refused check is `limited`.
-4. One of `CaStore::live_agent_leaf_pems(agent_id)` (at most 8, newest first; with more than 8 live
-   leaves, one outside the 8 reads `no_matching_leaf`) has the stated SHA-256, and that leaf chains
-   to this install's current CA. That read already filters active, unexpired (database clock),
+3. The live leaf set for the id is read through a per-replica cache: at most 50,000 ids, least
+   recently used evicted, each entry kept at most 5 s. A cache miss reads
+   `CaStore::live_agent_leaf_pems(agent_id)` under the server's global capacity cap for these
+   reads; a read refused by that cap is `LookupFailed` (`cause=proof_capacity`), answered
+   `UNAVAILABLE`, never "no proof". Nothing here is keyed on, or charged to, the target id alone,
+   so a caller with free challenges and junk signatures cannot spend another agent's admission. The
+   cost is a revocation latency of up to 5 s for this proof; a revoked leaf is also refused at
+   step 6's transaction, which reads the leaf row again.
+4. One of those leaves (at most 8, newest first; with more than 8 live leaves, one outside the 8
+   reads `no_matching_leaf`) has the stated SHA-256, is not retired (below), and chains to this
+   install's current CA. That read already filters active, unexpired (database clock),
    `purpose = 'agent'` leaves.
 5. The signature verifies over D2's statement with that leaf's public key.
-6. The spend statement (D3) inserts one row.
+6. One transaction, under the per-agent advisory lock that `ca_store`'s agent-leaf writes already
+   use, so it is serialised across replicas: re-read the proving leaf row (still active, unexpired
+   and not retired); the spend statement (D3); the proven-leaf bookkeeping below; and the issuance
+   decision. Any failure rolls the whole transaction back, so nothing is stamped or retired, and is
+   `LookupFailed` (`cause=proof_spent`); the next proof retries it.
 
-**Renewal: a new leaf counts once the agent proves it holds it.** A leaf the server issued is
-*unproven* until a registration first proves possession of it (by this proof or by proof 1); the
-first such proof records `first_proven_at` on its `ca_issued` row (database clock). Then:
+**Renewal: a new leaf counts once the agent proves it holds it** (key path only). A leaf the server
+issued is *unproven* until a key proof first proves possession of it; that proof, inside step 6's
+transaction and before the issuance decision, sets `first_proven_at` on the leaf's `ca_issued` row
+(database clock; a new, nullable column, NULL meaning unproven, no backfill; the update is guarded
+`WHERE status = 'active'`, so the append-only revoked-row trigger never fires). In the same
+transaction:
 
-- **Admission:** any live leaf's key proof admits the session.
-- **Issuance:** a CSR is honoured only when the proving leaf is the newest *proven* live leaf (or
-  the only live leaf). Otherwise the server issues nothing and answers `accepted` without a
-  certificate; the agent's existing no-certificate path drops the CSR and retries the renewal
-  later with its current key.
-- **Retirement:** when a leaf is first proven, every older live leaf of that agent is revoked by
-  `revoke_system` with a new system reason, `renewed`. Like `reenrolled`, it is not an "identity is
-  revoked" signal: `agent_leaf_state()` and `sign_agent_csr`'s HIGH-2 guard skip it. When a renewal
-  is issued, any unproven leaf newer than the proving leaf (an answer that never reached the agent)
-  is revoked the same way.
-- The same rules apply to proof 1, so the certificate path and the key path judge renewal alike.
+- **Retirement:** every older live leaf of that agent gets `retired_at` set (a second new, nullable
+  column). A retired leaf is **not revoked**: it stays out of the CRL, the TLS layer and proof 1
+  still treat it exactly as today, and only this ADR's key proof refuses it (step 4). So the CRL and
+  the certificate path do not change, and ADR-0074 D6's plan for two valid leaves after a renewal
+  and its renewal generation counter stay its own decision; when D6 lands, its rule replaces this
+  one for both proofs.
+- **Issuance:** a CSR is honoured only when the proving leaf is, after that stamp, the newest proven
+  live leaf. Because older leaves were just retired, that holds unless a newer leaf was proven
+  earlier, which means the caller holds a superseded key (an agent restored from a backup, or a
+  stolen key): then nothing is issued. When a renewal is issued, any unproven leaf newer than the
+  proving leaf (an answer that never reached the agent) is retired the same way.
+- **Upgrade:** an agent that holds several live leaves, none yet proven (normal today, since a
+  renewal never revokes the older leaf), stamps and keeps the one it proves with, and the others are
+  retired. No CRL entry is written, so there is no revocation spike.
+
+When nothing is issued, the server answers `accepted` without a certificate. The agent's existing
+path then retries the same CSR up to `kMaxCsrAttempts` (5) times, at least 30 s apart, drops the CSR
+and runs on its current leaf; renewal is considered again only at its next process start, so a leaf
+that expires first needs a token. An agent restored from a backup holding a retired leaf reads
+`retired_leaf` (a reason of its own, counted and alerted, because a proof with a retired key is
+either a restored agent or a stolen key) and needs a single-use token; `server-admin.md` carries the
+runbook.
 
 So an agent whose renewal answer was lost, or that restarted before saving the new leaf, still holds
 the newest proven leaf and renews again; and the key of a leaf that a proven successor has replaced
-no longer proves anything.
+no longer proves anything on the key path.
 
 **Outcomes are split by cause**, as the gate header requires (a read failure is "NEVER folded into
 no leaf"):
 
-- A failure of steps 1 to 5, or zero rows / a unique violation at step 6, is **no key proof**,
-  with one of nine closed reason labels: `malformed`, `bad_mac`, `limited`, `no_matching_leaf`,
-  `bad_signature`, `expired`, `proof_replayed`, `unsupported_key`, `no_proof` (none sent).
-- A failure to read `K`, a failed `live_agent_leaf_pems` read, or a database error on the spend
-  insert is **`LookupFailed`**: answered `UNAVAILABLE` under `enforce`, and under `audit` counted
-  as `lookup_failed`, never as an unproven re-registration. `lookup_failed` gains a `cause` label
-  (`ca_store`, `proof_key`, `proof_spent`), so the existing alert and runbook name the right store.
+- A failure of steps 1, 2, 4 or 5, or zero rows / a unique violation at step 6's spend, is **no
+  key proof**, with one of nine closed reason labels: `malformed`, `bad_mac`, `no_matching_leaf`,
+  `retired_leaf`, `bad_signature`, `expired`, `proof_replayed`, `unsupported_key`, `no_proof` (none
+  sent).
+- A failure to read `K` (or a `K` older than its maximum age, D3), a failed or capacity-refused leaf
+  read, or a database error in step 6's transaction is **`LookupFailed`**: answered `UNAVAILABLE`
+  under `enforce`, and under `audit` counted as `lookup_failed`, never as an unproven
+  re-registration. `lookup_failed` gains a `cause` label (`ca_store`, `proof_key`,
+  `proof_capacity`, `proof_spent`), seeded only on that outcome, so the existing alert and runbook
+  name the right store.
 - A challenge the server failed to issue (`K` not in memory, capacity shedding) is counted on the
   server (`yuzu_register_challenge_total{result}`); the alerts and the soak read that count, not an
   agent's report of it.
 
 `ReregistrationEvidence` gains `key_proves_identity`. A key proof is admitted exactly where the
 current-leaf proof is, including the revoked-identity exemption of the UP-5 case
-(`has_revoked_unexpired && !proven`): step 4 already requires the proving leaf to be live and
+(`has_revoked_unexpired && !proven`): steps 4 and 6 already require the proving leaf to be live and
 unrevoked, the same condition the leaf-presenting path relies on. It is decided **before**
 `RefuseUnattested`, because it needs nothing from the transport. When both proofs hold,
 `ProvenByLeaf` wins, so direct-path counts do not move. The new outcome `ProvenByKey` (label
@@ -247,11 +281,18 @@ pre-seeded to zero.
 
 **Audit.** Every re-registration writes one audit row, proven ones included: a new action,
 `agent.reregistration_proven`, carrying the method (`leaf`, `key`, `token`), the proving leaf's
-SHA-256, the gateway's observed peer and authenticated SPKI (gateway path), and the session id.
-`lookup_failed` gets its own audit result, and a failed key proof records its reason on the
-existing `agent.reregistration_unproven` row. The D6 soak is read from the audit table, not from
-counters that reset on restart. The audit write rate equals the re-registration rate and is part of
-the storm measurement under Consequences.
+SHA-256, the gateway's observed peer and authenticated SPKI (gateway path), a SHA-256 of the
+session id (never the id itself), and, when the admission issued a renewal, the new leaf's serial
+and the serials it retired, so a key-proven renewal can be traced from one row. `lookup_failed`
+gets its own audit result, and a failed key proof records its reason on the existing
+`agent.reregistration_unproven` row. A replay admitted under `audit` without a proof writes an
+`agent.reregistration_unproven` row with the result `replay_unproven`; a replay refused under
+`enforce` writes the same row with `proof_required`. Rows are not sampled: one per re-registration,
+sized in the storm measurement under Consequences against the audit retention window. A failed
+audit write does not refuse the registration (an audit outage would otherwise become a fleet
+outage); it is counted (`yuzu_register_reregistration_audit_write_failures_total`) and alerted,
+and a soak with any such failure is not a passing soak. The D6 soak is read from the audit table,
+not from counters that reset on restart.
 
 ### D5. The gateway carries the proof; replays never rest on it
 
@@ -268,16 +309,21 @@ the storm measurement under Consequences.
   3. A replay that the gate would refuse for want of a proof is answered `FAILED_PRECONDITION`
      with the message "re-registration proof required; reconnect". The gateway disconnects the
      agent on it (as it does on `FAILED_PRECONDITION` today), records the replay outcome
-     `proof_required` (not `superseded`) and logs it through `warn_limited`. The agent reconnects
-     and registers with a fresh challenge. Under `audit` the replay is admitted and counted with
-     the outcome `replay_unproven`, which the soak reading excludes.
+     `proof_required` (not `superseded`, matched on the message, held as one shared constant on
+     both sides) and logs it through `warn_limited`. The owner-restart re-presentation
+     (`present_again`) maps it the same way. The agent reconnects and registers with a fresh
+     challenge. Under `audit` the replay is admitted. In both modes the server counts it with the
+     outcome `replay_unproven`, which the soak reading and the `YuzuAgentReregistrationRefused`
+     alert exclude, so a routine server restart behind a proxy pages nobody.
   4. The server ignores `csr_pem` on a replay (a request presenting a session id) and issues no
      leaf from it.
 
-  So after a server restart under `enforce`, every agent behind a terminating proxy reconnects
-  once. The disconnects are paced by the gateway's replay concurrency (`upstream_replay_concurrency`,
-  default 24), and waiting live registrations are served before replays, so the reconnects slow the
-  remaining replays. This is measured in the storm test under Consequences.
+  So after a server restart under `enforce` (including each step of a rolling upgrade or of the
+  rollback in D6), every agent behind a terminating proxy reconnects once. The disconnects are
+  paced by the gateway's replay concurrency (`upstream_replay_concurrency`, default 24); the
+  owner-restart path is paced by register permits instead. Waiting live registrations are served
+  before replays, so the reconnecting agents' `Register` calls slow the remaining replays, and the
+  agents' own reconnect jitter spreads them. The acceptance bound is under Consequences.
 - `GatewayUpstream` gains `ProxyGetRegistrationChallenge`. Under the gateway-upstream peer
   authorization row it is an explicit override calling `gateway_peer::decide` before delegating,
   with its own `rpc` label and test row. On the gateway it needs: a route table entry and handler
@@ -285,8 +331,10 @@ the storm measurement under Consequences.
   owner-admission shedding, its own regulator class with stated concurrency and queue bounds (so
   it does not take `Register` capacity in a storm), telemetry `rpc_name`, and crash redaction. It
   creates no session, so the per-connection session cap and heartbeat admission do not apply. A
-  shed challenge means the agent registers without a proof; under `enforce` behind a terminating
-  proxy that is a refusal, and the agent retries with backoff.
+  shed challenge, or any challenge the server cannot issue (a `K` outage included), means the agent
+  registers without a proof; under `enforce` behind a terminating proxy that is a refusal of every
+  reconnect for as long as it lasts, and the agent retries with backoff. That is why `K` unreadable
+  and challenge-issuance failures are alerts (D8).
 - **The breaker.** On this RPC only, `UNIMPLEMENTED`, `UNAVAILABLE` and `RESOURCE_EXHAUSTED` are
   neutral to the upstream breaker and are passed to the agent unchanged. The result is classified
   at the call site, because `record_result/3` does not know the method; the request-fault set is not
@@ -295,7 +343,9 @@ the storm measurement under Consequences.
 - **Rate limiting.** `RegistrationChallengeRequest` gains a gateway-authoritative
   `gateway_observed_peer`, overwritten unconditionally as in `RegisterRequest`. The server limits
   challenges by total capacity with headroom (the "Reserved sources: capacity only" rule), not by
-  source. The gateway applies two buckets: one per agent connection, and one per observed source;
+  source; so a challenge flood on the server's direct port can spend capacity that gateway-path
+  agents need, a residual the direct port shares with every other unauthenticated call on it. The
+  gateway applies two buckets: one per agent connection, and one per observed source;
   an empty observation (a trusted peer with an unusable claim) uses the connection bucket only.
   Residual: a proxy that multiplexes many agents onto few upstream connections shares those
   buckets among them, so on such a proxy one agent's flood can still delay others' challenges.
@@ -315,7 +365,9 @@ existing install.
    `yuzu_register_challenge_total{result!="issued"}` alongside it. Record the measurements under
    Consequences, including the spend insert's p99 latency (target under 50 ms).
 3. Switch to `enforce`, only once no gateway or agent of an older build is left (an old gateway
-   drops the proof, and under `enforce` its agents are refused).
+   drops the proof, and under `enforce` its agents are refused). Nothing enforces this later: a
+   gateway rolled back after the switch refuses its proxy-path agents, which shows as a rise in
+   `no_proof` from that gateway's observed peer.
 
 **Rollback.** The mode is read at process start. To go back from `enforce` to `audit`, restart the
 replicas one at a time with `--agent-reregistration-proof=audit`; each restart drops that replica's
@@ -355,19 +407,22 @@ rpc ProxyGetRegistrationChallenge(yuzu.agent.v1.RegistrationChallengeRequest)
 
 All are pre-seeded and closed-label (`docs/user-manual/metrics.md`):
 
-- `yuzu_register_challenge_total{result=issued|unavailable|limited}`
+- `yuzu_register_challenge_total{result=issued|unavailable|limited}` (`limited` here is the
+  challenge capacity limit)
 - `yuzu_register_proof_total{outcome=proven_by_key|<the nine reasons>}`
 - `yuzu_register_reregistration_total`: the new outcomes `proven_by_key` and `replay_unproven`;
-  `lookup_failed` gains `cause`.
+  `lookup_failed` gains `cause`, seeded only on that outcome.
+- `yuzu_register_reregistration_audit_write_failures_total`
 - `yuzu_register_proof_spent_rows` (gauge), `yuzu_register_proof_prune_lag_seconds` (oldest
-  `not_after` minus the database's now), `yuzu_register_proof_spend_seconds` (histogram),
-  `yuzu_register_proof_key_age_seconds`.
+  unpruned `not_after` minus the database's now), `yuzu_register_proof_spend_seconds` (histogram
+  of step 6's transaction), `yuzu_register_proof_key_age_seconds`.
 - Gateway: challenge RPC counters by result, including the breaker-neutral count, bucket refusals
   by bucket, and the replay outcome `proof_required`.
 
-Alerts (`docs/prometheus/yuzu-alerts.yml`): prune lag above 30 min; `K` unreadable; any
-`proof_replayed` (a security signal); a burst of `bad_mac`; a sustained `UNIMPLEMENTED` challenge
-rate (version skew). `YuzuAgentReregistrationLookupFailed` and its runbook name the store from
+Alerts (`docs/prometheus/yuzu-alerts.yml`): prune lag above 30 min; `K` unreadable; key age above
+35 days (rotation stalled, for example no leader); any `proof_replayed` and any `retired_leaf`
+(security signals); a burst of `bad_mac`; challenge-issuance failures; any audit write failure; a
+sustained `UNIMPLEMENTED` challenge rate (version skew). `YuzuAgentReregistrationLookupFailed` and its runbook name the store from
 `cause`. `YuzuAgentReregistrationUnattestedGateway`'s runbook gains the terminating-proxy case
 (this ADR), beside "set `witness_client_cert`".
 
@@ -375,8 +430,11 @@ rate (version skew). `YuzuAgentReregistrationLookupFailed` and its runbook name 
 
 - Agents with no Yuzu-issued leaf get no protection: `--no-tls`, operator-CA certificates, and an
   expired leaf, exactly as `docs/pki-architecture.md` states for the gate today.
-- Anyone who holds the agent's private key is the agent, until a proven successor leaf retires it.
-  Key custody on the endpoint is unchanged.
+- Anyone who holds the agent's private key is the agent, until a proven successor leaf retires it
+  on the key path. On the certificate path (proof 1) a superseded leaf stays valid as today, until
+  ADR-0074 D6 decides renewal for both. A thief who holds the current key and renews retires the
+  real agent's leaf; the real agent then reads `retired_leaf`, which is alerted. Key custody on the
+  endpoint is unchanged.
 - An on-path party can relay a live proof (Decision, above) and can block registrations. Under
   `enforce` blocking is a denial of service.
 - The gateway is still trusted for the witnessed-leaf proof.
@@ -400,6 +458,8 @@ rate (version skew). `YuzuAgentReregistrationLookupFailed` and its runbook name 
 | The gateway stays trusted for proof 1 | Unchanged by this ADR | platform owner | ADR-0074 S8 |
 | Behind a terminating proxy, ADR-3011 secrets are never delivered | Secret delivery must stay bound to a certificate seen on the stream | platform owner | when ADR-0074 D5 item 1 lands |
 | Renewal by key proof without a token (owner decision 2) | Parity with the certificate path; bounded by the proven-leaf rule | platform owner | at `enforce` sign-off |
+| A holder of an unspent enrolment token can re-enrol a live id | Unchanged from today (WP01) | platform owner | at `enforce` sign-off |
+| A leaf revoked by an operator is refused by the key proof up to 5 s late (leaf cache), and by step 6's transaction at once | Bounds the database reads an unauthenticated caller can cause | platform owner | at `enforce` sign-off |
 
 ## Alternatives considered
 
@@ -424,14 +484,21 @@ rate (version skew). `YuzuAgentReregistrationLookupFailed` and its runbook name 
 ## Consequences
 
 - One extra round trip per reconnect of a certificate-holding agent, plus one HMAC, one ECDSA
-  verification, one leaf read, one insert and one audit row on the primary database. Measured before
-  `enforce` is recommended: a 5,000-agent reconnect storm, a server restart under `enforce` behind a
-  terminating proxy, and ADR-0074 D14's reconnect rate, counting challenge calls against the
-  gateway's regulator and the server's stream limit, and checking that a challenge's 60 s lifetime
-  is not exhausted by queueing.
-- New: `RegistrationProofStore` (a secret column and a retained table), a `first_proven_at` column
-  on `ca_issued`, the system revocation reason `renewed`, one RPC on each of two services, two
-  background jobs, one gate outcome, one replay outcome and nine reason labels.
+  verification, one (cached) leaf read, one transaction and one audit row on the primary database.
+  Measured before `enforce` is recommended: a 5,000-agent reconnect storm, a server restart under
+  `enforce` behind a terminating proxy, three replica restarts in a row (a rolling upgrade), and
+  ADR-0074 D14's reconnect rate, counting challenge calls against the gateway's regulator and the
+  server's stream limit, and checking that a challenge's 60 s lifetime is not exhausted by
+  queueing. Acceptance bound at 5,000 agents behind a terminating proxy under `enforce`: after a
+  server restart and after each of three rolling restarts, 95% re-admitted (by audit row) within
+  3 minutes and all within 8 minutes; `proof_replayed` 0, `expired` at most 0.1%, `lookup_failed`
+  0 outside injected faults; step 6's p99 under 50 ms and the gate's under 250 ms; the upstream
+  breaker never opens; audit rows equal re-registrations. The
+  fault-injection scenarios this must pass are designed in the governance record for this ADR and
+  become the implementation's test plan.
+- New: `RegistrationProofStore` (a secret column and a retained table), the nullable
+  `first_proven_at` and `retired_at` columns on `ca_issued` (no CRL change), one RPC on each of two
+  services, two background jobs, one gate outcome, one replay outcome and nine reason labels.
 - The implementation updates, in the same change: the PKI routed-concern row and
   `docs/pki-architecture.md` (a third proof in the one gate, the proven-leaf rule), the
   gateway-upstream peer authorization row (a new override and `rpc` label), the substrate row and
@@ -440,7 +507,7 @@ rate (version skew). `YuzuAgentReregistrationLookupFailed` and its runbook name 
   `docs/user-manual/security-hardening.md` (the re-registration runbooks),
   `docs/user-manual/audit-log.md` (the new action and results), `docs/user-manual/server-admin.md`
   (the re-registration section, a "why was my agent refused" table mapping each reason to an
-  action, and the key rotation runbook), `docs/user-manual/gateway.md` (the topology table above),
+  action, the restored-from-backup runbook, and the key rotation runbook), `docs/user-manual/gateway.md` (the topology table above),
   `docs/user-manual/upgrading.md` (the re-registration soak steps, and the replay disconnect under
   `enforce`), `docs/enterprise-readiness-soc2-first-customer.md` (the re-registration evidence), and
   ADR-0074 D5 / S6 and the enrollment-packages ADR (a dated pointer to this ADR, by the file name in
