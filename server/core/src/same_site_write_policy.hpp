@@ -17,6 +17,11 @@
 ///     Authorization header happens to be present. A request that resolves to a token source is
 ///     not riding a cookie and is not gated; one that resolves to a cookie source is gated even
 ///     if it also carries a token.
+///   - One session it sees has authenticated nothing: the sign-out placeholder
+///     (`AuthRoutes::resolve_session_or_sign_out`, `POST /logout` with a cookie this server
+///     admitted earlier and cannot resolve now). Its `auth_source` is empty, so it is gated as
+///     a cookie session. A cookie not admitted here never reaches this gate, so the resolver
+///     applies the shared `browser_write_is_cross_site` itself before recording its sign-out.
 ///   - Exemptions are the pre-session set in `is_login_exempt_path` (web_utils.hpp) plus the
 ///     probe paths, none of which reach the gate. No mutating registration is a probe path;
 ///     the route-inventory test enforces that. There is no second list. Never add another

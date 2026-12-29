@@ -17,7 +17,7 @@
  *    inside four slices fails the live-host case. (family=ssh is one slice on a CI host, so no cursor is
  *    normally issued here: the paging contract itself is proved over fakes in the action test.)
  *  - refusals: an invalid family that reads anything, an exit code other than 1, or a forged cursor that is
- *    believed fail the refusal case; discover, list and details keep their own contract.
+ *    believed fail the refusal case; discover keeps its own contract.
  */
 
 #include <catch2/catch_test_macros.hpp>
@@ -282,7 +282,7 @@ TEST_CASE("certificates plugin: protocols refuses a bad family and a forged curs
     plugin->descriptor->shutdown(ctx.get());
 }
 
-TEST_CASE("certificates plugin: discover, list and details keep their contract beside protocols", "[protocols][dispatcher]") {
+TEST_CASE("certificates plugin: discover keeps its contract beside protocols, and an action the plugin does not have is unknown", "[protocols][dispatcher]") {
     auto plugin = load_plugin();
     if (!plugin) {
         require_plugin_or_skip();
@@ -293,9 +293,9 @@ TEST_CASE("certificates plugin: discover, list and details keep their contract b
     const auto unknown = run(*plugin, "no_such_action");
     CHECK(unknown.rc == 1);
     CHECK(captured_rows(unknown.captured) == std::vector<std::string>{"unknown action: no_such_action"});
-    const auto no_thumbprint = run(*plugin, "details");
-    CHECK(no_thumbprint.rc == 1);
-    CHECK(captured_rows(no_thumbprint.captured) == std::vector<std::string>{"error|thumbprint parameter required"});
+    const auto not_an_action = run(*plugin, "details"); // the plugin's actions are discover, protocols, scan, walk and delete
+    CHECK(not_an_action.rc == 1);
+    CHECK(captured_rows(not_an_action.captured) == std::vector<std::string>{"unknown action: details"});
     // discover answers its own trailer, never a protocols one; a cursor whose seal does not verify is `bad_cursor`
     const auto cross = run(*plugin, "discover", {{"cursor", "cd1.AAAA.00000000000000000000000000000000"}});
     CHECK(cross.rc == 1);
