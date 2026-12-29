@@ -1409,7 +1409,9 @@ the `Forensics` securable and the approval gate control who can use it.
 
 ## ⚠️ Breaking: the packaged Linux agent reads other accounts' processes, and what it starts cannot use `ptrace`, `process_vm_writev` or `pidfd_getfd` (#8072)
 
-**What changed.** The `.deb` and `.rpm` agent's systemd unit now grants the agent two Linux capabilities, `CAP_DAC_READ_SEARCH` and `CAP_SYS_PTRACE`, as ambient capabilities, and the capability bounding set is those two. The unit also blocks three system calls, `ptrace`, `process_vm_writev` and `pidfd_getfd`, for the agent and for every process it starts: each answers `EPERM`. `NoNewPrivileges=true` is kept and the agent still clears its inheritable and ambient sets at start. Both are on by default. The security review record is [ADR-3009](../adr/3009-cap-sys-ptrace-on-the-packaged-linux-agent.md).
+**What changed.** The `.deb` and `.rpm` agent's systemd unit now grants the agent three ambient capabilities, `CAP_DAC_READ_SEARCH`, `CAP_SYS_PTRACE` and `CAP_PERFMON`. The bounding set contains exactly these three. The unit also blocks three system calls, `ptrace`, `process_vm_writev` and `pidfd_getfd`, for the agent and for every process it starts: each answers `EPERM`. `NoNewPrivileges=true` is kept and the agent still clears its inheritable and ambient sets at start. The original review is [ADR-3009](../adr/3009-cap-sys-ptrace-on-the-packaged-linux-agent.md).
+
+**Performance monitoring (#11169).** Every in-process plugin can use privileged perf events, including system-wide monitoring, even when connection collection is idle. [ADR-0080](../adr/0080-cap-perfmon-on-the-packaged-linux-agent.md) records the risk. The `processes.connections` Instruction requests TCP state events only for a specified task and positive window. Verify the mask below on older kernels and systemd versions. Host policy, unreadable tracefs files or a local syscall allow list can still prevent collection. Check for `perf_unavailable` and partial coverage.
 
 **What you will see once the upgraded agent has restarted.**
 
@@ -1418,15 +1420,15 @@ the `Forensics` securable and the approval gate control who can use it.
 - On a host that hides other accounts' processes (`/proc` mounted `hidepid=1` or `hidepid=2`), `processes.list` and `processes.query` and the Echo process capture now include other accounts' processes, with the command line where `argv[0]` is an absolute path. They return the same fields on a default `/proc` already. The kernel's own listing was measured under `ProtectProc=invisible` (ADR-3009); the plugins were not run on such a host.
 - `processes.list_hashed` and `list_tree` now open and hash every account's process image, so each call costs more CPU and disk I/O.
 
-**Disclosure: what the grant allows.** With both capabilities every plugin in the agent process can read any file on the host and any process's memory, environment and open descriptors. That is root-equivalent for reading, and it includes credentials other processes hold in memory. The `files` plugin refuses a `/proc/<pid>/` path that names `environ`, `mem`, `maps`, `smaps`, `smaps_rollup`, `numa_maps`, `cmdline`, `fd`, `fdinfo`, `map_files`, `auxv`, `stack`, `syscall`, `mountinfo`, `cwd`, `root`, `exe`, `stat`, `io`, `personality`, `wchan` or `pagemap` (the last five are entries the kernel serves only after a ptrace access check, so the grant would otherwise open them for other accounts; `stat` and `wchan` are refused for every pid), and `ioc.check` refuses any path under `/proc`, `/sys` or `/dev`. Both judge the caller's spelling before the path is resolved, so the kernel's links (`exe`, `cwd`, `root`, `fd/<n>`, `map_files/<range>`) and anything beneath them are refused however they are spelled (literal, relative, with `..` or `//`). **This refusal applies to every pid**, including a same-account process and any process on a root or dev agent. A symlink elsewhere that points at one of those links is refused by one `openat2` call on Linux 5.6 and later; the probe was measured on one host (kernel 6.18.58.1, WSL2, as root, outside the unit; another account's link under the unit's account was not run). On an older kernel, or where a seccomp profile refuses `openat2`, only the spelling check holds.
+**Disclosure: what the grant allows.** With the file and process grants every plugin in the agent process can read any file on the host and any process's memory, environment and open descriptors. That is root-equivalent for reading, and it includes credentials other processes hold in memory. The `files` plugin refuses a `/proc/<pid>/` path that names `environ`, `mem`, `maps`, `smaps`, `smaps_rollup`, `numa_maps`, `cmdline`, `fd`, `fdinfo`, `map_files`, `auxv`, `stack`, `syscall`, `mountinfo`, `cwd`, `root`, `exe`, `stat`, `io`, `personality`, `wchan` or `pagemap` (the last five are entries the kernel serves only after a ptrace access check, so the grant would otherwise open them for other accounts; `stat` and `wchan` are refused for every pid), and `ioc.check` refuses any path under `/proc`, `/sys` or `/dev`. Both judge the caller's spelling before the path is resolved, so the kernel's links (`exe`, `cwd`, `root`, `fd/<n>`, `map_files/<range>`) and anything beneath them are refused however they are spelled (literal, relative, with `..` or `//`). **This refusal applies to every pid**, including a same-account process and any process on a root or dev agent. A symlink elsewhere that points at one of those links is refused by one `openat2` call on Linux 5.6 and later; the probe was measured on one host (kernel 6.18.58.1, WSL2, as root, outside the unit; another account's link under the unit's account was not run). On an older kernel, or where a seccomp profile refuses `openat2`, only the spelling check holds.
 
 **The block does not make the grant read-only.** Measured on one host (Ubuntu 26.04 under WSL2, systemd 259): the agent process could still write the memory of a process of its own account through `/proc/<pid>/mem` (another account's was refused by file mode), and could re-open another account's open descriptors through `/proc/<pid>/fd`: reading a pipe takes the data from its owner, and writing works where the object's own mode allows it, as it does for an unsealed memfd. The full table is in ADR-3009.
 
-**Scripts and helpers the agent starts.** An ordinary script or helper holds no capability: the agent clears its inheritable and ambient sets, so after exec a binary without file capabilities has none. A host binary that itself carries one of the two as a file capability and is run directly by the agent can hold it, and the system call block still applies to it. Whether it does depends on the file system it is on: on the measured host systemd mounted the unit's file systems `nosuid`, so such a binary gained nothing; with the unit's mount namespace removed it held its file capabilities, up to both, when run directly by the agent, and nothing when run by an ordinary child. A drop-in setting `NoNewPrivileges=false` gave them in both cases. Hosts with SELinux enforcing were not measured. The other exceptions are the short window between fork and exec, when the child is still agent code, and a descriptor a plugin leaves open without close-on-exec. Setuid-root programs cannot elevate under `NoNewPrivileges`.
+**Scripts and helpers the agent starts.** An ordinary script or helper holds no capability: the agent clears its inheritable and ambient sets, so after exec a binary without file capabilities has none. A host binary that itself carries one of these capabilities as a file capability and is run directly by the agent can hold it, and the system call block still applies to it. Whether it does depends on the file system it is on: on the measured host systemd mounted the unit's file systems `nosuid`, so such a binary gained nothing; with the unit's mount namespace removed it held its file capabilities, up to both grants tested before #11169, when run directly by the agent, and nothing when run by an ordinary child. A drop-in setting `NoNewPrivileges=false` gave them in both cases. Hosts with SELinux enforcing were not measured. The other exceptions are the short window between fork and exec, when the child is still agent code, and a descriptor a plugin leaves open without close-on-exec. Setuid-root programs cannot elevate under `NoNewPrivileges`.
 
 **Cost to scripts.** Nothing the agent starts can lift the block. Scripts and helpers run by the agent cannot use `strace`, `gdb` or any `ptrace`-based tool, cannot write another process's memory with `process_vm_writev`, and cannot take a copy of another process's descriptor with `pidfd_getfd` (sandbox and container supervisors use it). `pidfd_open` is not blocked. To lift the block, use opt-out 2.
 
-**Upgrade and rollback.** The change takes effect when the agent restarts. The `.rpm` restarts the agent on upgrade; after a `.deb` upgrade run `systemctl restart yuzu-agent` (or reboot). Downgrading restores the older unit: one capability and no system call block. Do not run an agent binary under this unit that does not clear its capability sets at start (any build older than the `CAP_DAC_READ_SEARCH` grant): its children would inherit both.
+**Upgrade and rollback.** The change takes effect when the agent restarts. The `.rpm` restarts the agent on upgrade; after a `.deb` upgrade run `systemctl restart yuzu-agent` (or reboot). Downgrading to the preceding package removes `CAP_PERFMON` and keeps the other two capabilities and the system call block. Do not run an agent binary under this unit that does not clear its capability sets at start (any build older than the `CAP_DAC_READ_SEARCH` grant): its children would inherit all three.
 
 **Verify.**
 
@@ -1435,7 +1437,7 @@ grep -E '^(Cap|NoNewPrivs|Seccomp)' /proc/$(systemctl show -p MainPID --value yu
 systemctl show -p SystemCallFilter yuzu-agent
 ```
 
-On the agent's main process `CapEff`, `CapPrm` and `CapBnd` read `0000000000080004`, `NoNewPrivs` reads `1`, `Seccomp` reads `2`, and `CapInh` and `CapAmb` read `0000000000000000`. What the second command prints, as measured on systemd 259:
+On the agent's main process `CapEff`, `CapPrm` and `CapBnd` read `0000004000080004`, `NoNewPrivs` reads `1`, `Seccomp` reads `2`, and `CapInh` and `CapAmb` read `0000000000000000`. What the second command prints, as measured on systemd 259:
 
 - With the shipped unit alone, `SystemCallFilter=~pidfd_getfd process_vm_writev ptrace`: a `~` list that names **all three**.
 - A `~` list missing one of the three means that call is not blocked on this host: a drop-in merged into the shipped list, or a name your libseccomp does not know. systemd drops such a name and still starts the unit; it logged `<unit file>:<line>: System call <name> is not known, ignoring.` for a made-up name.
@@ -1454,37 +1456,49 @@ Measured with that block, all three calls answered `EPERM` with `Seccomp` 2. A d
 
 **Opt out.** Create a drop-in under `/etc/systemd/system/yuzu-agent.service.d/`, then `systemctl daemon-reload && systemctl restart yuzu-agent`. The choices are independent unless noted.
 
+Choose one capability list. A later reset replaces an earlier list. Existing drop-ins that reset both lists and restore only the earlier grants continue to exclude `CAP_PERFMON`.
+
 1. *Drop `CAP_SYS_PTRACE` only.* The agent keeps reading root-only files; the block stays.
 
    ```ini
    [Service]
    AmbientCapabilities=
-   AmbientCapabilities=CAP_DAC_READ_SEARCH
+   AmbientCapabilities=CAP_DAC_READ_SEARCH CAP_PERFMON
    CapabilityBoundingSet=
-   CapabilityBoundingSet=CAP_DAC_READ_SEARCH
+   CapabilityBoundingSet=CAP_DAC_READ_SEARCH CAP_PERFMON
    ```
 
-2. *Remove the system call block only.* Both capabilities stay; the agent and everything it starts get the three calls back.
+2. *Remove the system call block only.* All three capabilities stay. The agent and everything it starts get the three calls back.
 
    ```ini
    [Service]
    SystemCallFilter=
    ```
 
-3. *Drop both capabilities.* The firmware table copy is still made at each start.
+3. *Drop all three capabilities.* The firmware table copy is still made at each start.
 
    ```ini
    [Service]
    AmbientCapabilities=
    ```
 
-4. *Drop both capabilities and the hardware-table copy.* Also disables the root helper and removes the existing copy at the next start.
+4. *Drop all three capabilities and the hardware-table copy.* Also disables the root helper and removes the existing copy at the next start.
 
    ```ini
    [Service]
    AmbientCapabilities=
    ExecStartPre=
    ExecStartPre=-/bin/rm -rf /var/lib/yuzu-agent/dmi /var/lib/yuzu-agent/dmi.tmp
+   ```
+
+5. *Drop `CAP_PERFMON` only.* Keep the previous file and process access and syscall restrictions.
+
+   ```ini
+   [Service]
+   AmbientCapabilities=
+   AmbientCapabilities=CAP_DAC_READ_SEARCH CAP_SYS_PTRACE
+   CapabilityBoundingSet=
+   CapabilityBoundingSet=CAP_DAC_READ_SEARCH CAP_SYS_PTRACE
    ```
 
 ## New: an alert for stalled Spark fix writes, dormant until the Spark fix path is on (#10620)
@@ -3222,7 +3236,7 @@ Lowering `db_budget_bytes` later deletes history the same way, within 15 minutes
 
 ## Behaviour change: the packaged Linux agent can read root-only files
 
-**Since #8072** the unit grants `CAP_SYS_PTRACE` as well and blocks three system calls; the section [on that change](#breaking-the-packaged-linux-agent-reads-other-accounts-processes-and-what-it-starts-cannot-use-ptrace-process_vm_writev-or-pidfd_getfd-8072) gives the current capability sets, the verify command and the opt-outs.
+**Since #8072** the unit grants `CAP_SYS_PTRACE` and blocks three system calls. #11169 adds `CAP_PERFMON`. The section [on that change](#breaking-the-packaged-linux-agent-reads-other-accounts-processes-and-what-it-starts-cannot-use-ptrace-process_vm_writev-or-pidfd_getfd-8072) gives the current capability sets, the verify command and the opt-outs.
 
 **What changed.** The `.deb` and `.rpm` agent's systemd unit now grants the agent a Linux capability, `CAP_DAC_READ_SEARCH`, as an ambient capability, and `NoNewPrivileges=true` is kept. Before, a packaged agent ran with no capabilities, so the system serial number and UUID (root-only `0400` files under `/sys/class/dmi/id`) read back as `unknown`.
 
@@ -3244,9 +3258,9 @@ Lowering `db_budget_bytes` later deletes history the same way, within 15 minutes
 grep Cap /proc/$(systemctl show -p MainPID --value yuzu-agent)/status
 ```
 
-On the agent's main process `CapEff`, `CapPrm` and `CapBnd` read `0000000000080004` and `NoNewPrivs` reads `1`; `CapInh` and `CapAmb` read `0000000000000000` because the agent clears them at start. With the capabilities opted out, `CapEff` and `CapPrm` read `0000000000000000`.
+On the agent's main process `CapEff`, `CapPrm` and `CapBnd` read `0000004000080004` and `NoNewPrivs` reads `1`; `CapInh` and `CapAmb` read `0000000000000000` because the agent clears them at start. With the capabilities opted out, `CapEff` and `CapPrm` read `0000000000000000`.
 
-**Opt out.** Create a drop-in under `/etc/systemd/system/yuzu-agent.service.d/`, then `systemctl daemon-reload && systemctl restart yuzu-agent`. Both blocks below now remove both capabilities (to drop only `CAP_SYS_PTRACE`, see the section on #8072):
+**Opt out.** Create a drop-in under `/etc/systemd/system/yuzu-agent.service.d/`, then `systemctl daemon-reload && systemctl restart yuzu-agent`. Both blocks below remove all three ambient capabilities. For individual opt-outs see the section on #8072.
 
 1. *Capabilities only.* The agent runs without either capability; the firmware table copy is still made at each start.
 
@@ -3264,7 +3278,7 @@ On the agent's main process `CapEff`, `CapPrm` and `CapBnd` read `00000000000800
    ExecStartPre=-/bin/rm -rf /var/lib/yuzu-agent/dmi /var/lib/yuzu-agent/dmi.tmp
    ```
 
-With both capabilities removed, serial and UUID read `unknown` again and the two plugins above return to their refusal answers. If your policy forbids ambient capabilities, or you want SELinux or AppArmor alone to decide what the agent can read, use choice 1 or 2.
+With all three capabilities removed, serial and UUID read `unknown` again and the two plugins above return to their refusal answers. If your policy forbids ambient capabilities, or you want SELinux or AppArmor alone to decide what the agent can read, use choice 1 or 2.
 
 **Linux `domain` without the capability.** On a host that is not joined but has `sssd-common` installed (on hosts where `/etc/sssd` is not world-searchable, as on the RHEL family), an agent without `CAP_DAC_READ_SEARCH` gets `EACCES`, not `ENOENT`, when it opens the `sssd.conf` that does not exist. The `device_identity` `domain` action reads that as unreadable and writes no row and returns 1, so the daily sync's required `domain` row is missing for that host. To get the row, grant the agent the capability the packaged unit grants (`AmbientCapabilities=CAP_DAC_READ_SEARCH`), or run the agent where `/etc/sssd/sssd.conf` is readable.
 

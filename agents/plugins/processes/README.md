@@ -34,7 +34,8 @@ establishment. Snapshots and event windows always report partial coverage becaus
 
 Linux reports Netlink destroy events without inferring a PID. A PID filter
 requests the named task's TCP state tracepoint using perf when tracefs access
-and perf permissions allow it. Other threads can be missed. Windows uses the
+and perf permissions allow it. The packaged Linux unit grants CAP_PERFMON to
+the whole agent, including all in-process plugins (ADR-0080). Other threads can be missed. Windows uses the
 Kernel-Network ETW payload PID when permitted. macOS uses a bounded nstat
 client and reports limited visibility for non-root collection. Missing event
 permissions leave the snapshot available. Check coverage and result status

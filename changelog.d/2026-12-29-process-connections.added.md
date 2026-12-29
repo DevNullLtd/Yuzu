@@ -1,1 +1,1 @@
-- Added cross-platform socket observations with process start tokens, executable SHA-256 and optional short TCP event windows.
+- Added cross-platform socket observations with process start tokens, executable SHA-256 and optional short TCP event windows. The packaged Linux agent now grants `CAP_PERFMON` to all in-process plugins by default. See the upgrade guide for the opt-out.

@@ -5,7 +5,7 @@
 #
 # WHY THIS EXISTS
 # ---------------
-# The unit grants the agent CAP_DAC_READ_SEARCH and CAP_SYS_PTRACE as ambient capabilities and
+# The unit grants the agent CAP_DAC_READ_SEARCH, CAP_SYS_PTRACE and CAP_PERFMON as ambient capabilities and
 # blocks ptrace, process_vm_writev and pidfd_getfd (ADR-3009), the agent clears its inheritable
 # and ambient sets at start so exec'd children do not inherit them, and a root ExecStartPre
 # helper copies the DMI tables into the agent's state directory. None of that can be seen from a
@@ -22,7 +22,7 @@
 #     * the unit's helper path is the path build-deb.sh and yuzu-agent.spec install the helper
 #       to (with its mode); the test drop-ins run the unit's own two ExecStartPre lines
 #   control unit (a plain shell child, oneshot):
-#     * CapAmb = CapEff = CapBnd = 0x80004, NoNewPrivs = 1 and Seccomp = 2   (positive control:
+#     * CapAmb = CapEff = CapBnd = 0x4000080004, NoNewPrivs = 1 and Seccomp = 2   (positive control:
 #       proves the "child holds nothing" assertions below can fail)
 #     * readlink of /proc/1/exe (another account's process) succeeds
 #     * ptrace (invalid request on pid 0), process_vm_writev (its own pid, no iovecs) and
@@ -31,12 +31,12 @@
 #     * snapshot success over a pre-existing loose directory with a stale dmi.tmp (0755 -> 0700,
 #       files 0600, byte-identical to the source, no dmi.tmp left)
 #     * snapshot refresh with a partial source removes the pair (all-or-none, never stale)
-#     * the four documented opt-outs (taken verbatim from docs/user-manual/upgrading.md): the
-#       ptrace-only one leaves CapAmb = CapEff = CapBnd = 0x4, the cross-account readlink fails
+#     * the five documented opt-outs (taken verbatim from docs/user-manual/upgrading.md): the
+#       ptrace-only one leaves CapAmb = CapEff = CapBnd = 0x4000000004, the cross-account readlink fails
 #       and the block stays; the block-removal one gives Seccomp = 0, the three probes answer
 #       ESRCH, 0 and EBADF (ENOSYS before Linux 5.6) and the capabilities are unchanged; the
-#       capability-only one drops both capabilities and still publishes the snapshot; the
-#       capability-and-snapshot one drops both capabilities and removes the snapshot
+#       capability-only one drops all three capabilities and still publishes the snapshot; the
+#       capability-and-snapshot one drops all three capabilities and removes the snapshot
 #     * an operator drop-in that sets only an allow list (SystemCallFilter=@system-service) merges
 #       with the shipped deny list instead of replacing it: one WARN line for each of the three
 #       calls that stops answering EPERM (a warning, never a failure: what the merge leaves blocked
@@ -45,7 +45,7 @@
 #     * the snapshot helper, run directly: no arguments, a state dir the account cannot write,
 #       and a non-regular source each exit 0 with a stderr diagnostic and publish nothing
 #   agent unit (the real binary):
-#     * CapEff = CapPrm = CapBnd = 0x80004 exactly, NoNewPrivs = 1, Seccomp = 2
+#     * CapEff = CapPrm = CapBnd = 0x4000080004 exactly, NoNewPrivs = 1, Seccomp = 2
 #     * every thread has CapInh = CapAmb = 0 once plugins have loaded
 #     * the startup log line reports the same effective mask as /proc
 #     * with capset denied by seccomp (SystemCallFilter=~capset, merged with the shipped deny
@@ -116,8 +116,9 @@ SNAP_SOCKET_FILE=$REPO_ROOT/deploy/systemd/yuzu-fw-snapshot.socket
 SNAP_SERVICE_FILE=$REPO_ROOT/deploy/systemd/yuzu-fw-snapshot@.service
 SNAP_SCRIPT=$REPO_ROOT/deploy/systemd/yuzu-fw-snapshot.sh
 REAL_SNAP_SOCKET=yuzu-fw-snapshot.socket
-CAP_AGENT=0000000000080004        # CAP_DAC_READ_SEARCH | CAP_SYS_PTRACE: what the shipped unit grants
-CAP_READ_SEARCH=0000000000000004  # after the ptrace-only opt-out
+CAP_AGENT=0000004000080004      # CAP_DAC_READ_SEARCH | CAP_SYS_PTRACE | CAP_PERFMON
+CAP_NO_PTRACE=0000004000000004
+CAP_NO_PERFMON=0000000000080004
 CAP_NONE=0000000000000000
 SVC_USER=yuzu-agent
 
@@ -457,11 +458,12 @@ start_ctl
 absent "partial source: dmi/ removed (all-or-none)" "$ctl_state/dmi"
 absent "partial source: dmi.tmp removed" "$ctl_state/dmi.tmp"
 
-# --- (iv) the four documented opt-outs, taken verbatim from the upgrading guide ----------
+# --- (iv) the five documented opt-outs, taken verbatim from the upgrading guide ----------
 # The ptrace-only block drops CAP_SYS_PTRACE alone; the block-removal block lifts the system call
 # filter alone. The capability-only block (AmbientCapabilities= alone) keeps the snapshot; the
 # capability-and-snapshot block (the one with the rm -rf line) removes it.
-optout_ptrace=$(ini_block 'CapabilityBoundingSet=CAP_DAC_READ_SEARCH' '')
+optout_ptrace=$(ini_block 'CapabilityBoundingSet=CAP_DAC_READ_SEARCH CAP_PERFMON' '')
+optout_perfmon=$(ini_block 'CapabilityBoundingSet=CAP_DAC_READ_SEARCH CAP_SYS_PTRACE' '')
 # The recipe block (the allow-list reset, printed before the opt-outs) also contains
 # 'SystemCallFilter=', so the block-removal lookup excludes it by its '~ptrace' line.
 optout_filter=$(ini_block 'SystemCallFilter=' '~ptrace')
@@ -497,9 +499,9 @@ fi
 
 apply_optout "$optout_ptrace"
 start_ctl
-eq "ptrace-only opt-out: CapAmb" "$(ctl_field CapAmb)" "$CAP_READ_SEARCH"
-eq "ptrace-only opt-out: CapEff" "$(ctl_field CapEff)" "$CAP_READ_SEARCH"
-eq "ptrace-only opt-out: CapBnd" "$(ctl_field CapBnd)" "$CAP_READ_SEARCH"
+eq "ptrace-only opt-out: CapAmb" "$(ctl_field CapAmb)" "$CAP_NO_PTRACE"
+eq "ptrace-only opt-out: CapEff" "$(ctl_field CapEff)" "$CAP_NO_PTRACE"
+eq "ptrace-only opt-out: CapBnd" "$(ctl_field CapBnd)" "$CAP_NO_PTRACE"
 rc=$(pid1_exe_rc)
 if [[ $rc =~ ^[0-9]+$ && $rc -ne 0 ]]; then
     pass "ptrace-only opt-out: readlink of /proc/1/exe fails (exit $rc)"
@@ -507,6 +509,14 @@ else
     fail "ptrace-only opt-out: readlink of /proc/1/exe did not fail (exit '$rc')"
 fi
 check_blocked "ptrace-only opt-out"
+remove_optout
+
+apply_optout "$optout_perfmon"
+start_ctl
+eq "perfmon-only opt-out: CapAmb" "$(ctl_field CapAmb)" "$CAP_NO_PERFMON"
+eq "perfmon-only opt-out: CapEff" "$(ctl_field CapEff)" "$CAP_NO_PERFMON"
+eq "perfmon-only opt-out: CapBnd" "$(ctl_field CapBnd)" "$CAP_NO_PERFMON"
+check_blocked "perfmon-only opt-out"
 remove_optout
 
 apply_optout "$optout_filter"

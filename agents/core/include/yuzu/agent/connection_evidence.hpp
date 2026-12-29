@@ -3,10 +3,11 @@
 #include <yuzu/agent/bounded_status.hpp>
 #include <yuzu/plugin.h>
 #include <chrono>
+#include <cstddef>
+#include <cstdint>
 #include <map>
 #include <tuple>
 #include <utility>
-#include <cstdint>
 #include <string>
 #include <vector>
 

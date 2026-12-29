@@ -5,8 +5,11 @@
 #include <open_descriptors_hash.hpp>
 #include <image_hash_cache.hpp>
 #include <chrono>
+#include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <string>
+#include <utility>
 #ifdef __linux__
 #include <fcntl.h>
 #include <sys/stat.h>
