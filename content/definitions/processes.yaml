@@ -760,6 +760,8 @@ metadata:
     (programs and libraries), one row per file. Optional
     filters narrow it by pid, path text, file hash or descriptor kind, so
     "which processes hold this file open" is one question to the fleet. An
+    empty answer is a no only when the summary row says complete: a refused
+    process and a row with no digest make it partial. An
     agent without privilege is refused the descriptors of other accounts'
     processes on most hosts, so its unfiltered answer is usually partial,
     with the cause in the summary row. Every regular file the filters keep
