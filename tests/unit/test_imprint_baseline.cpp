@@ -4470,6 +4470,25 @@ TEST_CASE("imprint baseline: a listing the device load cuts short counts toward 
     CHECK_FALSE(has(r.coverage_of_volume(), "gap notify_gap /r"));
 }
 
+TEST_CASE("imprint baseline: a directory listed alone keeps a real gap past a thousand subdirectories",
+          "[imprint][baseline][notify]") {
+    Rig r;
+    r.listing_ids["/r"] = 77;
+    for (int i = 0; i <= static_cast<int>(fsw::kMaxOrderedGaps); ++i)
+        r.tree.add_dir("/r/d/s" + std::to_string(10000 + i));
+    Journal journal{r};
+    walked_from(r);
+    const bool real = GENERATE(true, false);
+    if (real) // an entry the listing cannot take, after every subdirectory
+        r.tree.dirs["/r/d"].push_back({"zz", fsw::DirEntry::Type::file, 0, fsr::GapCause::name_too_long});
+    journal.queue({{"d", false}}, "p1");
+    (void)r.step();
+    CHECK(position_of(r, r.unit.volume_key) == "p1");
+    const auto rows = r.coverage_of_volume();
+    CHECK(has(rows, "failed name_too_long /r/d/zz") == real);
+    CHECK_FALSE(has(rows, "gap gaps_dropped /r"));
+}
+
 TEST_CASE("imprint baseline: a change listing from another device stores nothing and records the records as lost",
           "[imprint][baseline][notify]") {
     Rig r;

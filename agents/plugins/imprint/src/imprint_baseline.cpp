@@ -53,6 +53,7 @@ struct WalkFrom {
     std::size_t max_depth;
     bool building; ///< each stamp also reads the file's tag
     const fsr::Position* walking{nullptr}; ///< a walk in hand beside this listing, at this position
+    bool alone{false}; ///< the directory is listed alone: what is below it is not asked for, and no gap says so
 };
 
 /// What one walk collected: what a caller stores in one transaction, and how the walk ended.
@@ -239,6 +240,7 @@ void walk_rows(const StepCtx& ctx, int64_t volume_id, const ImprintUnit& unit, c
     limits.paged_dirs = true;
     limits.max_depth = from.max_depth;
     limits.max_rows = kSliceEntries;
+    limits.pass_deeper = from.alone;
     {
         const ScopeGuard hold = ctx.boundary.fs_scope();
         if (!hold) { // the shell could not make filesystem work safe (macOS: a walk could download a cloud file)
@@ -1342,7 +1344,7 @@ Drained list_pending(const StepCtx& ctx, const SyncedUnit& volume, const Baselin
             walking = std::move(*decoded);
     walk_rows(ctx, volume.volume_id, unit, policy, governor,
               {root, listing.resume, subtree ? fsr::kMaxPositionDepth - depth : 0, building,
-               walking ? &walking->position : nullptr},
+               walking ? &walking->position : nullptr, !subtree},
               rows);
     if (rows.refused || rows.removals_unread)
         return Drained::store_error;
@@ -1365,12 +1367,9 @@ Drained list_pending(const StepCtx& ctx, const SyncedUnit& volume, const Baselin
         return Drained::busy;
     }
     listing.child_seen = listing.child_seen || rows.sought;
-    for (const auto& gap : rows.walked.gaps) {
-        if (!subtree && gap.cause == fsr::GapCause::depth) // what is below a directory listed alone is not asked for
-            continue;
+    for (const auto& gap : rows.walked.gaps)
         note_gap(rows, gap.path, gap.cause);
-    }
-    if (subtree && rows.walked.gaps_dropped > 0)
+    if (rows.walked.gaps_dropped > 0)
         rows.notes.add(unit.mount_path, CoverageKind::gap, std::string{kReasonGapsDropped},
                        static_cast<int64_t>(rows.walked.gaps_dropped));
     note_counts(rows);
