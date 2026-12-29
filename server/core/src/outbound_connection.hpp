@@ -55,8 +55,8 @@ inline constexpr std::size_t kMaxOAuthExtraFields = 8;
 inline constexpr std::size_t kMaxOAuthFieldNameBytes = 64;
 /// Longest extra form field value, in bytes.
 inline constexpr std::size_t kMaxOAuthFieldValueBytes = 256;
-/// Fewest bytes of a client secret that an extra field value is compared against (a shorter secret
-/// would match by chance inside an ordinary value).
+/// Fewest bytes of a client secret that the scope and an extra field value are compared against (a
+/// shorter secret would match by chance inside an ordinary value).
 inline constexpr std::size_t kOAuthSecretEchoMinBytes = 8;
 
 /// One request definition, by the name of its pack and its id.
@@ -194,6 +194,10 @@ enum class ConnectionError : std::uint8_t {
     CurrentUnusable, ///< stage, and the current credential is missing, does not open, or was sealed
                      ///< for another destination than the row names: one answer for the three
                      ///< causes
+    TestNotSupported, ///< credential test, and the scheme has no token endpoint to ask
+    TestTooSoon,      ///< credential test, and one of this connection ran within the last minute or
+                      ///< is running
+    TestBusy,         ///< credential test, and the server already runs as many as it allows
     kCount,
 };
 
@@ -274,6 +278,12 @@ struct UpdateResult {
         return "next_unusable";
     case E::CurrentUnusable:
         return "current_unusable";
+    case E::TestNotSupported:
+        return "test_not_supported";
+    case E::TestTooSoon:
+        return "test_too_soon";
+    case E::TestBusy:
+        return "test_busy";
     case E::kCount:
         break;
     }
@@ -297,9 +307,9 @@ validate_credential(AuthScheme scheme, const std::optional<CredentialInput>& cre
 /// oauth2_client_credentials: with client authentication `basic` the client id and the secret are
 /// unreserved characters only (`A-Za-z0-9-._~`, so the form-encoded and the raw reading of them
 /// are the same bytes) and the Authorization header they make is within kMaxHeaderValueBytes;
-/// `form` takes any visible ASCII. An extra field value that holds the client secret (of at least
-/// kOAuthSecretEchoMinBytes bytes) is BadOAuth, checked only when `credential` is present. Any
-/// other scheme: the same answer as above.
+/// `form` takes any visible ASCII. A scope or an extra field value that holds the client secret (of
+/// at least kOAuthSecretEchoMinBytes bytes) is BadOAuth, checked only when `credential` is present.
+/// Any other scheme: the same answer as above.
 [[nodiscard]] std::optional<ConnectionError>
 validate_credential(const ConnectionSpec& spec, const std::optional<CredentialInput>& credential);
 

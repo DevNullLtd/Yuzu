@@ -59,6 +59,7 @@ namespace yuzu::server {
 namespace outbound {
 class OutboundConnectionStore;
 class DefinitionCatalogue;
+class CredentialTrial;
 } // namespace outbound
 
 class OutboundConnectionRoutes {
@@ -94,6 +95,8 @@ public:
         /// Builds the health report of the health read: connections, queue counts and the
         /// breaker's snapshot. Empty = not wired: the read answers 503.
         outbound::HealthFn health_fn;
+        /// Tests a staged credential. Null = not wired: the test route answers 503.
+        outbound::CredentialTrial* trial{nullptr};
     };
 
     /// Production overload - wraps `httplib::Server&` in an HttplibRouteSink.
