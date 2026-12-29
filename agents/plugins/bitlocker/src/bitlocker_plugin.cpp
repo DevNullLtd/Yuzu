@@ -149,17 +149,12 @@ void list_luks_volumes(yuzu::CommandContext& ctx) {
     // sink: bitlocker/list_luks_volumes#1 -- rung 1, agent-core's bounded in-process scan of the
     // block devices (ADR-3008).
     const auto scan = yuzu::agent::read_luks_devices_bounded(yuzu::agent::kLuksScanDeadline);
-    if (!scan.failure.empty()) {
-        emit_unanswered(ctx, YUZU_RESULT_STATUS_CONSTRAINED, scan.failure);
-        return;
-    }
-
     // A host that refuses the caller a block device cannot be probed: finding no LUKS device there
     // has not shown there is none, so the answer is permission_denied.
     yuzu::shared::ConstraintAccumulator constraint;
-    if (yuzu::bitlocker::linux_dm::record_unread(scan.listing_failed, scan.unread, constraint)) {
-        emit_unanswered(ctx, YUZU_RESULT_STATUS_PERMISSION_DENIED,
-                        "bitlocker:block_devices_unreadable");
+    if (const auto refusal = yuzu::bitlocker::linux_dm::scan_refusal(
+            scan.failure, scan.listing_failed, scan.unread, constraint)) {
+        emit_unanswered(ctx, refusal->first, refusal->second);
         return;
     }
     const auto rows = yuzu::bitlocker::linux_dm::luks_state_rows(scan.devices, constraint);

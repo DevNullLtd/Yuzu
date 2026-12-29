@@ -241,6 +241,8 @@ TEST_CASE("luks scan: a probe that outlives the deadline is TimedOut, the next c
         CHECK(first.status == BoundedStatus::TimedOut);
         CHECK(first.failure == "luks:deadline_exceeded");
         CHECK(first.devices.empty());
+        ops = {}; // the caller's reads are gone; the abandoned worker runs on its own copy
+        CHECK(probes.use_count() > 1);
 
         const auto second = read_luks_devices_bounded_for_test(100ms, ops_over({}));
         CHECK(second.status == BoundedStatus::Abandoned);

@@ -16,7 +16,10 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
+
+#include <yuzu/plugin.h> // YuzuResultStatus
 
 #include <constraint_accumulator.hpp>
 #include <protection_row_schema.hpp>
@@ -66,6 +69,20 @@ luks_state_rows(const std::vector<std::string>& dev_names,
         constraint.add_failure("bitlocker:device_open_failed");
     }
     return false;
+}
+
+/// The typed status and token of a scan that yields no row: one that did not complete (`failure`
+/// names it) or one the OS refused. nullopt when the rows are the answer; what the scan missed is
+/// then on `constraint`, which makes that answer constrained.
+[[nodiscard]] inline std::optional<std::pair<YuzuResultStatus, std::string>>
+scan_refusal(const std::string& failure, bool listing_failed, const std::vector<int>& unread,
+             yuzu::shared::ConstraintAccumulator& constraint) {
+    if (!failure.empty())
+        return std::pair{YUZU_RESULT_STATUS_CONSTRAINED, failure};
+    if (record_unread(listing_failed, unread, constraint))
+        return std::pair{YUZU_RESULT_STATUS_PERMISSION_DENIED,
+                         std::string("bitlocker:block_devices_unreadable")};
+    return std::nullopt;
 }
 
 } // namespace yuzu::bitlocker::linux_dm

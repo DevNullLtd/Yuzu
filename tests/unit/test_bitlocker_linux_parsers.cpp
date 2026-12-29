@@ -9,6 +9,7 @@
 
 #include <cerrno>
 #include <string>
+#include <utility>
 #include <vector>
 
 using namespace yuzu::bitlocker::linux_dm;
@@ -90,4 +91,27 @@ TEST_CASE("record_unread: every part of the scan that did not complete is its ow
     CHECK(reason_of(false, {EIO, ENXIO}) == "bitlocker:device_open_failed");
     CHECK(reason_of(true, {EBUSY}) ==
           "bitlocker:block_listing_failed,bitlocker:device_open_failed");
+}
+
+TEST_CASE("scan_refusal: a scan that did not complete or was refused yields no row",
+          "[agent][bitlocker_linux_parsers]") {
+    using Answer = std::pair<YuzuResultStatus, std::string>;
+    for (const std::string failure :
+         {"luks:deadline_exceeded", "luks:call_in_progress", "luks:abandoned_call_pending",
+          "luks:unreadable", "luks:unsupported"}) {
+        CAPTURE(failure);
+        yuzu::shared::ConstraintAccumulator constraint;
+        CHECK(scan_refusal(failure, false, {}, constraint) ==
+              Answer{YUZU_RESULT_STATUS_CONSTRAINED, failure});
+    }
+    yuzu::shared::ConstraintAccumulator refused;
+    CHECK(scan_refusal("", false, {EACCES}, refused) ==
+          Answer{YUZU_RESULT_STATUS_PERMISSION_DENIED, "bitlocker:block_devices_unreadable"});
+    // A device missed for another reason leaves the rows as the answer, and it is constrained.
+    yuzu::shared::ConstraintAccumulator missed;
+    CHECK_FALSE(scan_refusal("", false, {EIO}, missed).has_value());
+    CHECK(missed.reason() == "bitlocker:device_open_failed");
+    yuzu::shared::ConstraintAccumulator clean;
+    CHECK_FALSE(scan_refusal("", false, {}, clean).has_value());
+    CHECK_FALSE(clean.any_failure());
 }
