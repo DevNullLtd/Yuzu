@@ -2527,15 +2527,21 @@ products, the real-time status, per-volume encryption and watched services). The
   (`running`, `stopped` or `not_found`). Each of the four sections also keeps its
   own status (`ok`, `constrained`, `unsupported`, `unavailable`, `permission_denied` or
   `disabled`), a reason token and a `confirmed_at` time. Definition versions, scan timestamps and
-  the percentage encrypted are not stored. Rows are stored only from an answer in the protection row
-  schema (`agents/shared/protection_row_schema.hpp`); in this build neither the `antivirus` nor the
-  `bitlocker` plugin answers in it, so those three sections hold a status and no rows.
+  the percentage encrypted are not stored. The rows of the first three sections are stored only
+  from an answer in the protection row schema (`agents/shared/protection_row_schema.hpp`); in this
+  build neither the `antivirus` nor the `bitlocker` plugin answers in it, so those three sections
+  hold a status and no rows. The service rows take their names from the settings document's watch
+  list and their states from the `services` plugin's list, not from a plugin row schema.
 - **Setting a watch list.** Put `watched_services` (up to 16 names) in a management group's
   collection settings document, with
   [`PUT /api/v1/inventory/software/collection-settings/{group_id}`](rest-api.md#software-collection-settings)
   or the MCP tool `set_software_collection_settings`. The root group's document is the fleet-wide
-  default. A device takes the list of the one document that applies to it; lists are not merged.
-  Removing every name clears a device's stored service rows at its next report.
+  default. A settings write must carry the field; `[]` lists none. A device takes the list of the
+  one document that applies to it; lists are not merged, so a group document that lists no name
+  watches nothing on its devices even when the fleet-wide document lists names. On Linux a name is
+  the unit's own name as `systemctl list-units --type=service` prints it, with or without
+  `.service`; an alias is not matched and reads `not_found`. Removing every name clears a device's
+  stored service rows at its next report.
 - **A status-only section keeps its rows.** When a section is not `ok` the server records the new
   status and reason and leaves the rows it holds for that section; `confirmed_at` moves only when
   the section is `ok`, so a reader sees how old the rows are. A hash-only report touches the
