@@ -786,7 +786,8 @@ Some operating systems state when their support ends. On Linux that is `SUPPORT_
 - **A refused report.** A report that breaks the record grammar is acknowledged, not stored and
   counted `yuzu_inventory_ingest_total{source="os_support",outcome="dropped"}`. The agent sends it
   again each daily cycle, and it is refused again until the host's os-release values change. The
-  other outcomes are `stored`, `need_full` and `error`.
+  other outcomes are `stored`, `need_full` and `error`. The source is counted, not timed:
+  `yuzu_inventory_ingest_duration_seconds` has no `os_support` series.
 - **A skipped cycle.** When the `os_info` call gets no answer the cycle is skipped, retried on the
   shared backoff, and named `os_info.support_end:<cause>`.
 - **On demand.** `POST /api/v1/hardware/{id}/sync` with `source` set to `os_support` or `all`.
