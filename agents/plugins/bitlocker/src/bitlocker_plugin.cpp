@@ -105,12 +105,9 @@ void report_bitlocker_status(yuzu::CommandContext& ctx) {
     if (query.error.has_value()) {
         // This namespace is admin-only: an unprivileged run is a typed permission_denied, not a
         // raw COM failure. The failure text goes to the log, never to the answer.
-        if (yuzu::bitlocker::windows::is_permission_denied(query.error)) {
-            emit_unanswered(ctx, YUZU_RESULT_STATUS_PERMISSION_DENIED, "bitlocker:access_denied");
-        } else {
-            spdlog::warn("bitlocker: Win32_EncryptableVolume query failed: {}", *query.error);
-            emit_unanswered(ctx, YUZU_RESULT_STATUS_UNAVAILABLE, "bitlocker:wmi_query_failed");
-        }
+        spdlog::warn("bitlocker: Win32_EncryptableVolume query failed: {}", *query.error);
+        const auto [status, token] = yuzu::bitlocker::windows::query_failure(query.error);
+        emit_unanswered(ctx, status, token);
         return;
     }
 
@@ -124,6 +121,9 @@ void report_bitlocker_status(yuzu::CommandContext& ctx) {
     // sink: bitlocker/report_bitlocker_status#2 and #3 -- rung 1, in-process WMI method calls
     // (GetConversionStatus, GetEncryptionMethod), one of each per enumerated volume, through
     // acquire_state_rows' injected-executor seam (bitlocker_windows_wmi.hpp).
+    static_assert(yuzu::bitlocker::windows::kWmiDeadlineToken ==
+                  yuzu::shared::wmi::error_tokens::kWmiDeadlineExceeded);
+    bool deadline_hit = false;
     const auto rows = yuzu::bitlocker::windows::acquire_state_rows(
         yuzu::bitlocker::windows::parse_encryptable_volumes(query.rows),
         [&](const std::string& object_path,
@@ -131,16 +131,15 @@ void report_bitlocker_status(yuzu::CommandContext& ctx) {
             auto call = yuzu::shared::wmi::exec_object_method(
                 kBitlockerWmiNamespace, yuzu::win::to_wide(object_path),
                 yuzu::win::to_wide(method_name), {});
-            if (call.error.has_value()) {
-                // A failed call degrades only that volume's one field.
+            // A failed call degrades only that volume's one field.
+            if (call.error.has_value())
                 spdlog::warn("bitlocker: {} failed: {}", method_name, *call.error);
-                return std::nullopt;
-            }
-            if (call.rows.empty())
-                return std::nullopt;
-            return call.rows.front();
+            return yuzu::bitlocker::windows::method_row(call.error, call.rows, deadline_hit);
         },
         constraint);
+    // Added last, so the reason ends in the cause the daily sync skips on.
+    if (deadline_hit)
+        constraint.add_failure("bitlocker:deadline_exceeded");
     emit_state(ctx, rows, constraint);
 }
 

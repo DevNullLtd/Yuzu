@@ -37,7 +37,10 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
+
+#include <yuzu/plugin.h> // YuzuResultStatus
 
 #include <constraint_accumulator.hpp>
 #include <protection_row_schema.hpp>
@@ -260,6 +263,35 @@ inline bool is_permission_denied(const std::optional<std::string>& error) {
     return lower.find("access is denied") != std::string::npos ||
            lower.find("access denied") != std::string::npos ||
            lower.find("0x80070005") != std::string::npos; // E_ACCESSDENIED
+}
+
+/// The token wmi_bounded.hpp gives a call cut by its deadline (error_tokens::kWmiDeadlineExceeded,
+/// asserted equal in bitlocker_plugin.cpp).
+inline constexpr std::string_view kWmiDeadlineToken = "wmi_deadline_exceeded";
+
+/// A failed volume query as the answer's typed status and token. A deadline ends in a
+/// bounded_cause() token, on which the daily sync skips its cycle.
+[[nodiscard]] inline std::pair<YuzuResultStatus, std::string_view>
+query_failure(const std::optional<std::string>& error) {
+    if (error == kWmiDeadlineToken)
+        return {YUZU_RESULT_STATUS_UNAVAILABLE, "bitlocker:deadline_exceeded"};
+    if (is_permission_denied(error))
+        return {YUZU_RESULT_STATUS_PERMISSION_DENIED, "bitlocker:access_denied"};
+    return {YUZU_RESULT_STATUS_UNAVAILABLE, "bitlocker:wmi_query_failed"};
+}
+
+/// A method call's single out-parameter row, or nullopt when the call failed or returned none. A
+/// call cut by the WMI deadline also sets @p deadline_hit.
+[[nodiscard]] inline std::optional<WmiRow> method_row(const std::optional<std::string>& error,
+                                                      const std::vector<WmiRow>& rows,
+                                                      bool& deadline_hit) {
+    if (error) {
+        deadline_hit |= *error == kWmiDeadlineToken;
+        return std::nullopt;
+    }
+    if (rows.empty())
+        return std::nullopt;
+    return rows.front();
 }
 
 } // namespace yuzu::bitlocker::windows

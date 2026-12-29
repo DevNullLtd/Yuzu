@@ -161,6 +161,29 @@ TEST_CASE("is_permission_denied is false for an unrelated error or no error",
     CHECK_FALSE(is_permission_denied(std::nullopt));
 }
 
+TEST_CASE("a failed volume query is typed by its cause", "[agent][bitlocker_windows_wmi]") {
+    using Answer = std::pair<YuzuResultStatus, std::string_view>;
+    CHECK(query_failure("wmi_deadline_exceeded") ==
+          Answer{YUZU_RESULT_STATUS_UNAVAILABLE, "bitlocker:deadline_exceeded"});
+    CHECK(query_failure("wmi_query_failed_0x80041003") ==
+          Answer{YUZU_RESULT_STATUS_PERMISSION_DENIED, "bitlocker:access_denied"});
+    CHECK(query_failure("wmi_query_failed_0x80041010") ==
+          Answer{YUZU_RESULT_STATUS_UNAVAILABLE, "bitlocker:wmi_query_failed"});
+}
+
+TEST_CASE("a method call cut by the WMI deadline is noted", "[agent][bitlocker_windows_wmi]") {
+    bool deadline_hit = false;
+    CHECK_FALSE(method_row("wmi_next_failed_0x80041001", {}, deadline_hit).has_value());
+    CHECK_FALSE(method_row(std::nullopt, {}, deadline_hit).has_value());
+    CHECK(method_row(std::nullopt, {{{"ReturnValue", "0"}}}, deadline_hit).has_value());
+    CHECK_FALSE(deadline_hit);
+    CHECK_FALSE(method_row("wmi_deadline_exceeded", {}, deadline_hit).has_value());
+    CHECK(deadline_hit);
+    // a later answered call does not clear it
+    CHECK(method_row(std::nullopt, {{{"ReturnValue", "0"}}}, deadline_hit).has_value());
+    CHECK(deadline_hit);
+}
+
 namespace {
 
 // Records every (object_path, method_name) call it receives and returns a
