@@ -21,8 +21,8 @@
 ///      tier the longest dot-component version prefix wins (`3.8` matches `3.8.10`, not `3.80`;
 ///      the empty prefix matches every version).
 ///   3. Otherwise the newest STALE declared fact (greatest `last_seen`, ties to the earliest
-///      date): a declaration the endpoint no longer repeats sits below every rule and, with no
-///      rule, wins as `unconfirmed`.
+///      date): a declaration outside the stale window sits below every rule and, with no rule,
+///      wins as `unconfirmed`.
 /// A lower tier that took part with a different date raises
 /// `conflict` and is listed in `conflicting_sources`; a superseded stale fact never does.
 ///
