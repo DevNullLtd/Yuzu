@@ -1439,9 +1439,7 @@ const std::unordered_map<std::string, std::string>& AgentRegistry::action_descri
         {"firewall.quarantine_status", "Check whether quarantine rules are currently in force"},
         {"firewall.quarantine_allow", "Add or remove exceptions on an active quarantine allow-list"},
         // certificates
-        {"certificates.list", "List certificates in system stores"},
-        {"certificates.details", "Get details for a certificate by thumbprint"},
-        {"certificates.delete", "Delete a certificate by thumbprint from a given store"},
+        {"certificates.delete", "Delete the one certificate a discover row names by its occurrence id (the occ_id column), found again in the same call, from a system store, a keychain or a trust directory file that holds that certificate alone"},
         {"certificates.discover", "Discover every certificate in the OS stores of a device, with every decoded data point"},
         {"certificates.protocols", "Report the protocols a device is configured to speak and the certificate each service is configured to present"},
         {"certificates.scan", "Scan the likely locations of a device for certificate files and keystores (PEM, DER, PKCS#7, PKCS#12, JKS, JCEKS, BKS, NSS cert9) and report the certificates in them; tries keystore passwords in this order in a machine directory: the secret named by keystore_secret_ref when one is delivered, then none, empty and the Java default, and in a user directory (a home wherever it sits, a service account's included) only none, empty and the Java default; an /etc/passwd that is not read in full leaves no machine directory; per-user profiles of Windows and macOS are not read; NSS cert8, BCFKS, IBM KDB, BouncyCastle UBER and Windows SST are reported unsupported"},
