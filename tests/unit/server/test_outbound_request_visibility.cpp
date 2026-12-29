@@ -496,7 +496,7 @@ TEST_CASE("request read scope: an authorization store that cannot answer is Unav
     CHECK(is_unavailable(resolve_request_read_scope(&bad_ar, engine_req, "engine:outboundvis2")));
 }
 
-// ---- an unconfirmed enforcement view, an unread account role ------------------------------------
+// ---- a missing stored RBAC setting, an unread account role -------------------------------------
 //
 // These cases make the answer of the gate that `resolve_request_read_scope` asks differ from the
 // healthy one while every other store keeps working. Each REQUIRE on the label pins the state the
@@ -628,13 +628,13 @@ struct AuthDbRig {
 
 } // namespace
 
-TEST_CASE("request read scope: an enforcement view this server cannot confirm is Unavailable, "
-          "whatever the caller would read once it is confirmed",
+TEST_CASE("request read scope: with the stored RBAC setting missing a caller is Unavailable, "
+          "whatever it would read once the setting is there",
           "[pg][outbound_request_visibility][unconfirmed_view]") {
     VisibilityRig rig;
 
-    SECTION("RBAC off: a legacy administrator with no grant row reads all while the view is "
-            "fresh, and is Unavailable once it is not") {
+    SECTION("RBAC off: a legacy administrator with no grant row reads all while the setting is "
+            "stored, and is Unavailable once it is missing") {
         REQUIRE_FALSE(rig.rbac.is_rbac_enabled());
         auto cookie = rig.cookie_request("admin_v1", auth::Role::admin);
         REQUIRE(rig.auth_mgr.upsert_user("admin_v1_tok", "password1234", auth::Role::admin));
@@ -657,8 +657,8 @@ TEST_CASE("request read scope: an enforcement view this server cannot confirm is
         CHECK(is_unavailable(rig.resolve(cookie, "admin_v1")));
     }
 
-    SECTION("RBAC off: an account that reads own while the view is fresh is Unavailable, not own, "
-            "once it is not") {
+    SECTION("RBAC off: an account that reads own while the setting is stored is Unavailable, not "
+            "own, once it is missing") {
         auto plain = rig.cookie_request("plain_v1", auth::Role::user);
         REQUIRE(is_own(rig.resolve(plain, "plain_v1"), "plain_v1"));
         make_enforcement_view_unconfirmed(rig.rbac, rig.rbac_bundle.dsn());
@@ -674,8 +674,8 @@ TEST_CASE("request read scope: an enforcement view this server cannot confirm is
         CHECK(is_own(rig.resolve(plain, "plain_v1c"), "plain_v1c"));
     }
 
-    SECTION("control: a stored OutboundRequestAll:Read grant still reads all on the unconfirmed "
-            "view") {
+    SECTION("control: a stored OutboundRequestAll:Read grant still reads all while the setting is "
+            "missing") {
         auto wide = rig.cookie_request("wide_v1", auth::Role::user);
         REQUIRE(rig.rbac.assign_role({"user", "wide_v1", "OutboundAllReader"}).has_value());
         make_enforcement_view_unconfirmed(rig.rbac, rig.rbac_bundle.dsn());
@@ -684,7 +684,7 @@ TEST_CASE("request read scope: an enforcement view this server cannot confirm is
     }
 }
 
-TEST_CASE("request read scope: RBAC on in the cached flag with a view that cannot be refreshed is "
+TEST_CASE("request read scope: RBAC on in the cached flag with the stored setting missing is "
           "Unavailable for an account without the grant",
           "[pg][outbound_request_visibility][unconfirmed_view]") {
     VisibilityRig rig;
@@ -695,7 +695,7 @@ TEST_CASE("request read scope: RBAC on in the cached flag with a view that canno
     REQUIRE(is_own(rig.resolve(plain, "plain_v2"), "plain_v2")); // sanity: healthy first
 
     make_enforcement_view_unconfirmed(rig.rbac, rig.rbac_bundle.dsn());
-    // The label reads the cached flag, so it still says enabled; only the view says otherwise.
+    // The label reads the cached flag, so it still says enabled; the stored setting is missing.
     REQUIRE(rbac_enforcement_label(&rig.rbac) == RbacEnforcementLabel::kEnabled);
     REQUIRE(rig.rbac.rbac_enabled_view_degraded());
     CHECK(is_unavailable(rig.resolve(plain, "plain_v2")));
@@ -1007,14 +1007,14 @@ TEST_CASE("request read scope: a cached allow whose grant was removed is not ser
     CHECK(is_own(rig.resolve(token, "plain_b4"), "plain_b4"));
 }
 
-TEST_CASE("request read scope: a view the check cannot refresh does not change the answer, two "
-          "requests in a row are Unavailable, never all",
+TEST_CASE("request read scope: with the stored setting missing, two requests in a row are "
+          "Unavailable, never all",
           "[pg][outbound_request_visibility][unconfirmed_view][confirmed]") {
     VisibilityRig rig;
     rig.rbac.set_rbac_enabled(true);
     auto token = token_of(rig, "plain_b5", auth::Role::user);
     auto admin = token_of(rig, "admin_b5", auth::Role::admin);
-    // The stored flag is gone, so this server's refresh cannot confirm it.
+    // The stored setting is missing, so no read of it can confirm RBAC is on.
     make_enforcement_view_unconfirmed(rig.rbac, rig.rbac_bundle.dsn());
     CHECK(is_unavailable(rig.resolve(token, "plain_b5")));
     CHECK(is_unavailable(rig.resolve(token, "plain_b5")));
@@ -1022,8 +1022,8 @@ TEST_CASE("request read scope: a view the check cannot refresh does not change t
     CHECK(rig.rbac.rbac_enabled_view_degraded());
 }
 
-TEST_CASE("an enforcement view this server cannot confirm is Unavailable at every opt-in consumer "
-          "for an account without the grant",
+TEST_CASE("a missing stored RBAC setting is Unavailable at every opt-in consumer for an account "
+          "without the grant",
           "[pg][outbound_request_visibility][unconfirmed_view][consumers]") {
     VisibilityRig rig;
     rig.rbac.set_rbac_enabled(true);
@@ -1058,6 +1058,67 @@ TEST_CASE("an enforcement view this server cannot confirm is Unavailable at ever
           AuthRoutes::TierProbe::kUnavailable);
     // The collection settings gate call (the per-group routes answer this 503 as their own).
     CHECK(probe("ManagementGroup") == std::pair{false, 503});
+}
+
+// ---- a cached RBAC-off flag whose view is stale, and what the stored setting says ----------
+
+namespace {
+
+// The cached flag is off and its view is stale, while the stored setting reads `stored`. A first
+// refresh finds no setting and claims the one-second refresh interval; the setting is then stored
+// without moving a generation, so the next read in that interval is gated and the view stays
+// stale, which the label REQUIRE pins (the case cannot pass in another state).
+void cached_off_stale_with_stored(VisibilityRig& rig, const char* stored) {
+    const std::string dsn = rig.rbac_bundle.dsn();
+    make_enforcement_view_unconfirmed(rig.rbac, dsn);
+    (void)rig.rbac.is_rbac_enabled();
+    raw_sql(dsn, std::string{"INSERT INTO rbac_store.rbac_meta (key, value) VALUES "
+                             "('rbac_enabled', '"} +
+                     stored + "') ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value");
+    REQUIRE(rbac_enforcement_label(&rig.rbac) == RbacEnforcementLabel::kDegraded);
+    REQUIRE(rig.rbac.rbac_enabled_view_degraded());
+}
+
+} // namespace
+
+TEST_CASE("request read scope: a stale cached RBAC-off view is decided by the stored setting",
+          "[pg][outbound_request_visibility][unconfirmed_view][confirmed]") {
+    VisibilityRig rig;
+    auto plain = token_of(rig, "plain_s1", auth::Role::user);
+    auto admin = token_of(rig, "admin_s1", auth::Role::admin);
+
+    SECTION("stored off, no grant: Unavailable, for a plain account and a legacy administrator") {
+        cached_off_stale_with_stored(rig, "false");
+        CHECK(is_unavailable(rig.resolve(plain, "plain_s1")));
+        CHECK(is_unavailable(rig.resolve(admin, "admin_s1")));
+        CHECK(permission_row_details(*rig.audit) ==
+              std::vector<std::string>{kUnconfirmedRow, kUnconfirmedRow});
+    }
+
+    SECTION("stored on, no grant: own, with the plain refusal row") {
+        cached_off_stale_with_stored(rig, "true");
+        CHECK(is_own(rig.resolve(plain, "plain_s1"), "plain_s1"));
+        CHECK(is_own(rig.resolve(admin, "admin_s1"), "admin_s1"));
+        CHECK(permission_row_details(*rig.audit) ==
+              std::vector<std::string>{kPlainRbacRow, kPlainRbacRow});
+    }
+
+    SECTION("an engine principal on that view is Unavailable whatever the stored setting is") {
+        REQUIRE(rig.auth_mgr.upsert_user("owner_s1", "password1234", auth::Role::admin));
+        REQUIRE(rig.engines
+                    ->create("Outbound Vis S1", "owner_s1", "stale view test", "internal", "admin",
+                             "engine:outboundviss1")
+                    .has_value());
+        auto raw = rig.api_tokens->create_token("engine-token-s1", "engine:outboundviss1",
+                                                now_seconds() + 3600, "", "readonly", "engine");
+        REQUIRE(raw.has_value());
+        auto engine = rig.bearer_request(*raw);
+        const auto session = rig.ar->resolve_session(engine);
+        REQUIRE(session.has_value());
+        REQUIRE(session->is_engine());
+        cached_off_stale_with_stored(rig, "true");
+        CHECK(is_unavailable(rig.resolve(engine, session->username)));
+    }
 }
 
 TEST_CASE("request read scope: an account role that cannot be read is Unavailable, never own",

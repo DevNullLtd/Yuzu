@@ -409,14 +409,14 @@ public:
     /// when due) first. It serves the label and the display reads; a missing grant is not settled
     /// by it (see `check_permission_confirmed`).
     ///
-    /// What the snapshot guarantees: the flag and the staleness are read in one hold, and the
-    /// freshness clock behind `stale` advances only where the flag itself was read from the
-    /// database (the constructor's load, a refresh that confirmed it) or published by its own
-    /// toggle (`publish_local_toggle`). A local write to roles, grants or groups changes the
-    /// cached generation and clears the permission cache, and does not advance the clock, so it
-    /// can never make an old flag look fresh. Both writers of `rbac_enabled_` that run while
-    /// readers do (the refresh's adoption of the durable flag and `publish_local_toggle`) hold
-    /// `cache_mtx_`; the only other write is the constructor's load, before any reader exists.
+    /// What the snapshot states: the flag and the staleness are read in one hold of `cache_mtx_`.
+    /// The freshness clock behind `stale` advances when a refresh read the flag from the
+    /// database (or the constructor's load did) and when a toggle published its own flag
+    /// (`publish_local_toggle`). A local write to roles, grants or groups changes the cached
+    /// generation and clears the permission cache, and does not advance the clock. Both writers
+    /// of `rbac_enabled_` that run while readers do (the refresh's adoption of the durable flag
+    /// and `publish_local_toggle`) hold `cache_mtx_`; the only other write is the constructor's
+    /// load, before any reader exists.
     [[nodiscard]] EnforcementView enforcement_view() const;
 
     // ── Roles CRUD ───────────────────────────────────────────────────────
@@ -800,7 +800,8 @@ public:
     /// per-group routes and the outbound request read scope, through
     /// `AuthRoutes::probe_permission_unavailable_aware`, and the approval read tier, through
     /// `AuthRoutes::probe_permission_for_read_tier`) should use this; every other caller uses the
-    /// Boolean wrapper. The list-read gates (`authorize_list_read`, via
+    /// Boolean wrapper. Those two probes use `check_permission_confirmed` instead in the ordinary
+    /// RBAC branch of `require_permission_impl`. The list-read gates (`authorize_list_read`, via
     /// `ListReadAuthorization::read_failed`) and `engine_grant_checked` also use it.
     [[nodiscard]] std::expected<bool, std::string>
     check_permission_checked(const std::string& username, const std::string& securable_type,
@@ -1084,8 +1085,8 @@ private:
     [[nodiscard]] bool generation_view_stale_locked() const;
 
     /// Apply a locally-committed durable generation: clear `perm_cache_`, adopt `new_gen` as
-    /// `cached_generation_` (plain assignment: after a database restore that lost writes the
-    /// stored generation is lower, and adopting it is what lets the next writes be seen) and mark
+    /// `cached_generation_` (plain assignment: when the stored generation is lower than the cached
+    /// one, adopting it is what lets the next role and grant writes be seen) and mark
     /// valid. It touches neither timestamp: a local role, grant or group write says nothing about
     /// whether the cached enforcement flag is current, so the freshness clock and the refresh gate
     /// stay as they were and the next read refreshes when it is due.

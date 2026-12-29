@@ -1480,9 +1480,8 @@ void RbacStore::maybe_refresh_generation() const {
 void RbacStore::apply_local_generation(std::uint64_t new_gen) const {
     std::lock_guard lock(cache_mtx_);
     perm_cache_.clear();
-    // Plain adoption, forward or back: after a database restore that lost writes the stored
-    // generation is lower than the cached one, and adopting it is what lets the next writes be
-    // seen again.
+    // Plain adoption, forward or back: when the stored generation is lower than the cached one,
+    // adopting it is what lets the next role and grant writes be seen.
     cached_generation_ = new_gen;
     generation_valid_ = true;
     // Neither timestamp is touched. A locally committed role, grant or group write changes what
@@ -1664,10 +1663,9 @@ bool RbacStore::rbac_enabled_view_degraded() const {
 }
 
 RbacStore::EnforcementView RbacStore::enforcement_view() const {
-    // One hold of cache_mtx_ for both values. A refresh adopts the flag and advances the
-    // freshness clock under this same mutex, and no other writer advances the clock without
-    // publishing the flag it stands for, so a snapshot never pairs a flag with a freshness that
-    // no single moment confirmed. It reads only; it never starts a refresh.
+    // One hold of cache_mtx_ for both values. The clock advances when a refresh read the flag
+    // (adopting it under this same mutex) or a toggle published its own flag; a local write does
+    // not advance it. It reads only; it never starts a refresh.
     std::lock_guard lock(cache_mtx_);
     return EnforcementView{rbac_enabled_.load(std::memory_order_relaxed),
                            generation_view_stale_locked()};

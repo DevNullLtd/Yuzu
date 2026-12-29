@@ -1526,7 +1526,7 @@ bool AuthRoutes::require_permission_impl(const httplib::Request& req, httplib::R
         // Opt-in only: a missing grant in `require_permission_impl` is definitive only when the
         // stored RBAC setting, read in the same statement as the grant
         // (`RbacStore::check_permission_confirmed`), is on. A setting that is off, missing or
-        // unreadable is the retryable outage it is, never a refusal. The default mapping reads
+        // unreadable is the retryable answer, never a refusal. The default mapping reads
         // the permission exactly as it always has.
         const auto checked = opt_in ? rbac_store_->check_permission_confirmed(
                                           session->username, securable_type, operation)

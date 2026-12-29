@@ -1314,6 +1314,75 @@ TEST_CASE("RbacStore::check_permission_confirmed: the grant and the stored RBAC 
     }
 }
 
+// The confirmed check and the default check read the same grants: direct, through a group, through
+// an engine principal's own grant, an allow with a deny, and none.
+TEST_CASE("RbacStore: check_permission_confirmed and check_permission_checked agree on every "
+          "kind of grant, with the stored setting on",
+          "[rbac_store][pg][confirmed]") {
+    RBAC_STORE(store);
+    REQUIRE(store.create_role({"cc_allow", "", false, 0}).has_value());
+    REQUIRE(store.create_role({"cc_deny", "", false, 0}).has_value());
+    REQUIRE(store.set_permission({"cc_allow", "Infrastructure", "Read", "allow"}).has_value());
+    REQUIRE(store.set_permission({"cc_deny", "Infrastructure", "Read", "deny"}).has_value());
+    // Direct grant.
+    REQUIRE(store.assign_role({"user", "direct", "cc_allow"}).has_value());
+    // A grant held through a group.
+    REQUIRE(store.create_group({"cc-team", "", "local", "", 0}).has_value());
+    REQUIRE(store.add_group_member("cc-team", "grouped").has_value());
+    REQUIRE(store.assign_role({"group", "cc-team", "cc_allow"}).has_value());
+    // The same shape without the grant: a member of a group that holds no role.
+    REQUIRE(store.create_group({"cc-empty", "", "local", "", 0}).has_value());
+    REQUIRE(store.add_group_member("cc-empty", "ungrouped").has_value());
+    // An engine principal's own grant, and one that has none.
+    REQUIRE(store.assign_role({"engine", "engine:cc1", "cc_allow"}).has_value());
+    // An allow and a deny through two roles.
+    REQUIRE(store.assign_role({"user", "both", "cc_allow"}).has_value());
+    REQUIRE(store.assign_role({"user", "both", "cc_deny"}).has_value());
+    store.set_rbac_enabled(true);
+
+    const std::vector<std::pair<std::string, bool>> cases{
+        {"direct", true},     {"grouped", true},     {"engine:cc1", true}, {"both", false},
+        {"ungrouped", false}, {"engine:cc2", false}, {"nobody", false},
+    };
+    for (const auto& [who, expected] : cases) {
+        CAPTURE(who);
+        const auto confirmed = store.check_permission_confirmed(who, "Infrastructure", "Read");
+        const auto checked = store.check_permission_checked(who, "Infrastructure", "Read");
+        REQUIRE(confirmed.has_value());
+        REQUIRE(checked.has_value());
+        CHECK(*confirmed == expected);
+        CHECK(*checked == expected);
+    }
+}
+
+// Two confirmed checks that cannot get a connection are two failures of the one breaker, so the
+// default check that follows, on a pair nothing has cached, is refused by the open breaker without
+// touching the pool.
+TEST_CASE("RbacStore: two confirmed checks on an exhausted pool open the shared breaker for the "
+          "default check",
+          "[rbac_store][pg][confirmed]") {
+    RBAC_STORE(replica_a);
+    replica_a.set_rbac_enabled(true);
+    PgPool pool_b{{.conninfo = rbac_db_fx_.dsn(), .size = 1}};
+    REQUIRE(pool_b.valid());
+    RbacStore replica_b{pool_b};
+    REQUIRE(replica_b.is_open());
+    auto held = pool_b.acquire(); // the one connection of the pool is taken
+    REQUIRE(held);
+
+    for (int i = 0; i < 2; ++i) {
+        const auto got = replica_b.check_permission_confirmed("nobody", "Infrastructure", "Read");
+        REQUIRE_FALSE(got.has_value());
+        CHECK(std::string_view{got.error()} == kRbacErrPoolAcquireTimeout);
+    }
+    const auto plain = replica_b.check_permission_checked("bob", "Infrastructure", "Read");
+    REQUIRE_FALSE(plain.has_value());
+    CHECK(std::string_view{plain.error()} == kRbacErrCircuitBreakerOpen);
+    const auto again = replica_b.check_permission_confirmed("nobody", "Infrastructure", "Read");
+    REQUIRE_FALSE(again.has_value());
+    CHECK(std::string_view{again.error()} == kRbacErrCircuitBreakerOpen);
+}
+
 // A stored write_generation that is LOWER than the cached one (a database restore that lost
 // writes) is adopted by the next local write, so that a later change made through another store
 // is seen again once a refresh is due.

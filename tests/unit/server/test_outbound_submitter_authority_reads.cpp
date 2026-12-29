@@ -187,6 +187,24 @@ TEST_CASE("submitter authority reads: RBAC enforced, OutboundRequest:Execute dec
     CHECK(f.verdict("column_admin") == V::Permitted);
 }
 
+TEST_CASE("submitter authority reads: RBAC enforced, a grant held through a group permits the "
+          "member and not an account outside the group",
+          "[pg][auth_db][outbound_authority_reads]") {
+    Fx f;
+    f.seed("keeper", Role::admin);
+    f.grant("keeper"); // the enable-direction guard needs an authenticatable Administrator
+    f.seed("group_member", Role::user);
+    f.seed("outsider", Role::user);
+    REQUIRE(f.rbac.create_group({"senders", "", "local", "", 0}).has_value());
+    REQUIRE(f.rbac.add_group_member("senders", "group_member").has_value());
+    REQUIRE(f.rbac.assign_role({"group", "senders", "Administrator"}).has_value());
+    REQUIRE(f.rbac.set_rbac_enabled(true).has_value());
+    f.mode = RbacEnforcement::Enforced;
+
+    CHECK(f.verdict("group_member") == V::Permitted);
+    CHECK(f.verdict("outsider") == V::Denied);
+}
+
 TEST_CASE("submitter authority reads: RBAC enforced on a view this server cannot confirm, a "
           "missing grant holds the request instead of ending it",
           "[pg][auth_db][outbound_authority_reads][unconfirmed_view]") {

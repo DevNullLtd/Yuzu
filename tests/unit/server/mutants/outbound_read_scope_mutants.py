@@ -307,6 +307,11 @@ MUTANTS = [
             "    if (const auto cached = check_permission_checked(username, securable_type, "
             "operation);\n        cached && *cached)\n        return true;\n"
             "    if (before_statement_for_test_)\n        before_statement_for_test_();\n"))]),
+    ("39-local-write-adopts-only-a-larger-generation", ("confirmed",), [
+        ("rbac_store.cpp", in_region(
+            "void RbacStore::apply_local_generation(std::uint64_t new_gen) const {", FN_END,
+            "    cached_generation_ = new_gen;\n",
+            "    if (new_gen > cached_generation_)\n        cached_generation_ = new_gen;\n"))]),
     ("34-confirmed-check-takes-a-non-canonical-setting-as-on", ("confirmed",), [
         ("rbac_store.cpp", replace_once(
             "out.stored_enabled = parse_canonical_bool(text_col(r.get(), 0, 0));",
