@@ -695,6 +695,8 @@ agent_test_exe = executable(
     'unit/test_installed_apps_pkgdb.cpp',     # SAM-45: installed_apps package-database shell, detection, limits, status.d, row-set parity with the old path, [installed_apps][pkgdb] (POSIX; no-op TU on Windows)
     'unit/test_pkgdb_file_list.cpp',          # read_package_files over scratch roots + the dpkg before-and-after consistency check (agents/core/include/yuzu/agent/pkgdb_read.hpp), [pkgdb][file_list] (POSIX; no-op TU on Windows)
     'unit/test_pkgdb_files_read.cpp',         # read_package_files_bounded over its _for_test seam: the single-flight bound around read_package_files (agents/core/include/yuzu/agent/pkgdb_files_read.hpp)
+    'unit/test_pkgdb_changes_read.cpp',       # read_package_changes_bounded over its _for_test seam: the single-flight bound around read_package_changes (agents/core/include/yuzu/agent/pkgdb_changes_read.hpp)
+    'unit/test_pkgdb_changes.cpp',            # read_package_changes over scratch roots: rpm install time, dpkg list-file time (agents/core/include/yuzu/agent/pkgdb_read.hpp), [pkgdb][changes] (POSIX; no-op TU on Windows)
     'unit/test_installed_apps_actions.cpp',   # Wave 4 PR4.3a remediation: real installed_apps.dylib/.so
                                                 # driven end to end via LocalDispatcher (POSIX-only; a
                                                 # no-op TU on Windows via the file's own #ifndef _WIN32 guard)
@@ -742,6 +744,7 @@ agent_test_exe = executable(
     'unit/test_users_win_rows.cpp',             # users plugin Windows row formatters
     'unit/test_users_tool_budget.cpp',          # users plugin per-account tool budget
     'unit/test_win_vss_snapshots.cpp',          # agent-core bounded VSS snapshot enumeration
+    'unit/test_win_update_history.cpp',         # agent-core bounded Windows Update Agent install-history read (injected reader on every OS; the production read where it is the stub)
     'unit/test_win_join_registry.cpp',          # agent-core bounded join-information and registry reads
     'unit/test_win_directory_read.cpp',         # agent-core bounded computer-DN and directory-site reads (injected readers, own test slots)
     'unit/test_device_identity_win.cpp',        # device_identity Windows decisions
@@ -5061,6 +5064,15 @@ test('middleware definition columns',
 test('wifi definition columns',
   _python3_test,
   args: [files('test_wifi_definition.py')],
+  suite: 'docs',
+  timeout: 30,
+)
+
+# device.windows_updates.installed (content/definitions/windows_updates.yaml): row_kind first with the discriminator,
+# then the four cells format_installed_row writes after it.
+test('windows_updates definition columns',
+  _python3_test,
+  args: [files('test_windows_updates_definition.py')],
   suite: 'docs',
   timeout: 30,
 )
