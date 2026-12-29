@@ -487,6 +487,25 @@ TEST_CASE("macos products: endpoint-security extensions, their detail lines and 
     CHECK(read_back(a, "av_product", "products").level == "ok");
 }
 
+TEST_CASE("macos products: an extension that only mentions a vendor keyword suppresses no probe",
+          "[antivirus][legs]") {
+    Rig rig;
+    rig.runs(std::string(kSysextCtl) + " list",
+             Rig::exited("1 extension(s)\n"
+                         "--- com.apple.system_extension.endpoint_security\n"
+                         "*\t*\tTEAM\tcom.other.falconsentinel (1/1)\tSophos Falcon Sentinel\t"
+                         "[activated enabled]\n"));
+    rig.present.insert("/Applications/Falcon.app");
+    rig.present.insert("/Library/Sophos Anti-Virus");
+    rig.present.insert("/Library/Sentinel/sentinelctl");
+    const auto a = macos_products(rig.host());
+    for (const char* row : {"av_product|CrowdStrike Falcon|installed", "av_product|Sophos|installed",
+                            "av_product|SentinelOne|installed"}) {
+        CAPTURE(row);
+        CHECK(std::count(a.rows.begin(), a.rows.end(), row) == 1);
+    }
+}
+
 TEST_CASE("macos products: a vendor the registry does not name is probed by process, then path",
           "[antivirus][legs]") {
     Rig rig;

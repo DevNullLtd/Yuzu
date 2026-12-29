@@ -191,24 +191,6 @@ struct SysExtension {
     return s;
 }
 
-/// Case-insensitive substring test (ASCII), for de-duplicating the pgrep
-/// fallback against products already reported via the extension registry.
-[[nodiscard]] constexpr bool contains_insensitive(std::string_view hay, std::string_view needle) {
-    if (needle.empty() || hay.size() < needle.size())
-        return needle.empty();
-    auto lower = [](char c) constexpr {
-        return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
-    };
-    for (size_t i = 0; i + needle.size() <= hay.size(); ++i) {
-        size_t j = 0;
-        while (j < needle.size() && lower(hay[i + j]) == lower(needle[j]))
-            ++j;
-        if (j == needle.size())
-            return true;
-    }
-    return false;
-}
-
 // ── Windows Security Center productState decode ────────────────────────────
 
 /// Decoded `AntiVirusProduct.productState` (root\SecurityCenter2), the

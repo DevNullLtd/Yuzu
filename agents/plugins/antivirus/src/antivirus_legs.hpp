@@ -33,6 +33,7 @@
 #include <inventory_status_row.hpp>
 #include <proc_stat.hpp>
 
+#include <algorithm>
 #include <array>
 #include <cerrno>
 #include <chrono>
@@ -272,7 +273,7 @@ struct Probe {
     std::string_view name;
     std::string_view process; ///< exact process name for `pgrep -x`; empty when there is no probe
     std::array<std::string_view, 2> paths; ///< install paths; empty entries are unused
-    std::string_view registry_key; ///< macOS: skipped when the extension registry names this
+    std::string_view bundle_prefix; ///< macOS: skipped when an extension's bundle id starts with this
 };
 
 inline constexpr std::array<Probe, 5> kLinuxProbes = {{
@@ -284,15 +285,19 @@ inline constexpr std::array<Probe, 5> kLinuxProbes = {{
 }};
 
 inline constexpr std::array<Probe, 3> kMacosProbes = {{
-    {"CrowdStrike Falcon", "falcond", {"/Applications/Falcon.app"}, "falcon"},
-    {"Sophos", {}, {"/Library/Sophos Anti-Virus"}, "sophos"},
-    {"SentinelOne", {}, {"/Library/Sentinel/sentinelctl"}, "sentinel"},
+    {"CrowdStrike Falcon", "falcond", {"/Applications/Falcon.app"}, "com.crowdstrike."},
+    {"Sophos", {}, {"/Library/Sophos Anti-Virus"}, "com.sophos."},
+    {"SentinelOne", {}, {"/Library/Sentinel/sentinelctl"}, "com.sentinelone."},
 }};
 
 inline void probe_vendors(Tools& tools, std::span<const Probe> table,
-                          std::string_view registry_names, std::vector<AvProduct>& found) {
+                          std::span<const std::string> bundle_ids,
+                          std::vector<AvProduct>& found) {
     for (const auto& p : table) {
-        if (!p.registry_key.empty() && contains_insensitive(registry_names, p.registry_key))
+        if (!p.bundle_prefix.empty() &&
+            std::ranges::any_of(bundle_ids, [&](const std::string& id) {
+                return id.starts_with(p.bundle_prefix);
+            }))
             continue;
         if (!p.process.empty() && tools.running(p.process)) {
             found.push_back({std::string(p.name), "active"});
@@ -341,7 +346,7 @@ inline void probe_vendors(Tools& tools, std::span<const Probe> table,
 }
 
 /// macOS `antivirus.products`: the XProtect bundle, the endpoint-security extension registry,
-/// then process and install-path probes for vendors the registry did not name.
+/// then process and install-path probes for vendors with no extension in the registry.
 [[nodiscard]] inline Answer macos_products(const Host& h) {
     detail::Tools tools(h);
     std::vector<AvProduct> found;
@@ -352,7 +357,7 @@ inline void probe_vendors(Tools& tools, std::span<const Probe> table,
     if (!xprotect.empty())
         detail_rows.push_back("xprotect_version|" + xprotect);
 
-    std::string registry_names;
+    std::vector<std::string> bundle_ids;
     const auto res = tools.run({"/usr/bin/systemextensionsctl", "list"});
     const auto listing = tools.output_if_ok(res);
     const auto extensions = parse_sysext_list(listing);
@@ -363,9 +368,9 @@ inline void probe_vendors(Tools& tools, std::span<const Probe> table,
             continue;
         found.push_back({ext.name, std::string(sysext_av_state(ext))});
         detail_rows.push_back("edr|" + sanitize_field(ext.bundle_id) + "|" + sanitize_field(ext.version));
-        registry_names += ext.name + '|' + ext.bundle_id + '\n';
+        bundle_ids.push_back(ext.bundle_id);
     }
-    detail::probe_vendors(tools, detail::kMacosProbes, registry_names, found);
+    detail::probe_vendors(tools, detail::kMacosProbes, bundle_ids, found);
     return products_answer(found, tools.failure(), std::move(detail_rows));
 }
 

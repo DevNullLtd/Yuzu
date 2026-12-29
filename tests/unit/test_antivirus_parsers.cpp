@@ -139,14 +139,6 @@ TEST_CASE("sanitize_field: neutralises pipe/CR/LF that would shift wire-format f
     CHECK(sanitize_field("") == "");
 }
 
-TEST_CASE("contains_insensitive: dedupe helper", "[antivirus]") {
-    CHECK(contains_insensitive("CrowdStrike Falcon", "falcon"));
-    CHECK(contains_insensitive("com.crowdstrike.falcon.Agent", "CROWDSTRIKE"));
-    CHECK_FALSE(contains_insensitive("Sophos Scan Extension", "falcon"));
-    CHECK(contains_insensitive("anything", ""));
-    CHECK_FALSE(contains_insensitive("", "x"));
-}
-
 // ── decode_wsc_product_state ────────────────────────────────────────────────
 
 TEST_CASE("decode_wsc_product_state: enabled + current definitions", "[antivirus]") {
