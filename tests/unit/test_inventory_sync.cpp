@@ -23,6 +23,7 @@
 #include "windows_optional_features_parsers.hpp"
 
 #include <inventory_status_row.hpp>
+#include <iso_date.hpp> // yuzu::shared::is_iso_date
 
 #include <yuzu/plugin.h>
 
@@ -1806,7 +1807,7 @@ TEST_CASE("pkg_inventory packages adapter: real macOS capture", "[sync][parse][a
         CHECK(e.source.empty()); // the collector stamps source
         // the capture is of the machine prefix, so every row fills install_location from it
         CHECK(e.install_location == "/opt/homebrew");
-        CHECK(e.install_date.size() == 10); // the receipt's install time, epoch seconds
+        CHECK(yuzu::shared::is_iso_date(e.install_date)); // the UTC day of the receipt's install time
     }
 }
 
@@ -1836,7 +1837,7 @@ TEST_CASE("pkg_inventory packages adapter: an eleven-field machine row fills ins
     CHECK(r.entries[0].name == "wget");
     CHECK(r.entries[0].kind == "pkg");
     CHECK(r.entries[0].ecosystem == "brew");
-    CHECK(r.entries[0].install_date == "1767225600");
+    CHECK(r.entries[0].install_date == "2026-01-01");
     CHECK(r.entries[0].install_location == "/opt/homebrew");
     // tap and installed_on_request have no column: nothing else carries them
     CHECK(r.entries[0].publisher.empty());
@@ -3437,11 +3438,11 @@ TEST_CASE("characterisation: collector section digests are byte-pinned",
         fake_mac();
         const auto [hashes, report] = digests("mac");
         REQUIRE(hashes.size() == 6);
-        CHECK(hashes.at("installed_apps.list_inventory") == "0fd2f99dae065cffe3253f3e555bb97a2e826bfc530e8421854bd08bd32ca4a5");
-        CHECK(hashes.at("pkg_inventory.packages") == "b53f22af3e3f5021587000b03bcb68d79ce64676f8d943fb398c0fb33d8b6ec3");
+        CHECK(hashes.at("installed_apps.list_inventory") == "546307e2d30e39fe69f3390362e4db9a0aa27c5e471bd80f182b8e5ed61b6a8f");
+        CHECK(hashes.at("pkg_inventory.packages") == "5f2253ea65deddf2253a7ddf4ca4cce6df17b1c21baf9150da1ceeaa9b2c782a");
         CHECK(hashes.at("pkg_inventory.managers") == "e3131d004316be18633e1e86d3d625fe525ccbe1b8a78b221f0aae3f700adcae");
         check_empty_runtimes(hashes);
-        CHECK(report == "v3:a508a38f2c9263f72443d55556194a7130a7a47de7f6dd11d4e9c2231e04c1cb");
+        CHECK(report == "v3:342764ad78e5626949a1085e39f523425b6ed34a4bb41884e7225a27de1862a4");
     }
 #if defined(_WIN32)
     SECTION("Windows-shaped run") {
@@ -3457,11 +3458,11 @@ TEST_CASE("characterisation: collector section digests are byte-pinned",
         fake_windows();
         const auto [hashes, report] = digests("windows");
         REQUIRE(hashes.size() == 6);
-        CHECK(hashes.at("installed_apps.list_inventory") == "eb1a5ae4dcf7738cb9746fd534a72b3b0feb19f643fdd36377a4564ffb93d553");
+        CHECK(hashes.at("installed_apps.list_inventory") == "183c7aa7db729e0ca1a6352faca7bee4f09a2f9018ad951b06da9cb873fd10d0");
         CHECK(hashes.at("windows_optional_features.list") == "0087ac29fe70cd0b85a5cd15c0a9127fb03794965f04a88164d8536b30afdd23");
         CHECK(hashes.at("msi_packages.list_inventory") == "549d2fa0ebd33cf9ab881077fade8a0252ccf352d0e63c7d38760802afeed3ce");
         check_empty_runtimes(hashes);
-        CHECK(report == "v3:588eab4df5bf5157e07eb9d5df10c114111b1fa6bf33b0daf3daddc5f889de63");
+        CHECK(report == "v3:1284fe076e260646ebfcc3e72cd5fd6f50c5d5265c1ecea74c66d5a30528dd33");
     }
 #endif
     SECTION("a constrained managers answer drops only the managers facet from the report") {

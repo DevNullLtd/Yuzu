@@ -55,6 +55,8 @@
 #include <catch2/catch_test_macros.hpp>
 #include "test_getenv.hpp"
 
+#include <iso_date.hpp>
+
 #ifndef _WIN32
 
 #include <yuzu/agent/plugin_loader.hpp>
@@ -321,7 +323,7 @@ TEST_CASE("installed_apps plugin: list_inventory emits enriched macOS app rows a
     std::size_t app_rows = 0, pkg_rows = 0;
     std::size_t signed_apps = 0, unsigned_apps = 0, apps_with_publisher = 0;
     std::size_t bad_prefix = 0, bad_field_count = 0, bad_sig_value = 0;
-    std::size_t pkg_bad_ecosystem = 0, pkg_non_numeric_date = 0;
+    std::size_t pkg_bad_ecosystem = 0, pkg_non_iso_date = 0;
     std::size_t publisher_without_signature = 0;
     std::size_t apps_with_location = 0;
     std::size_t relative_locations = 0;
@@ -385,10 +387,9 @@ TEST_CASE("installed_apps plugin: list_inventory emits enriched macOS app rows a
             ++pkg_rows;
             if (ecosystem != "macos_pkgutil")
                 ++pkg_bad_ecosystem;
-            // pkgutil receipts carry raw epoch seconds, never a formatted date.
-            if (!install_date.empty() &&
-                install_date.find_first_not_of("0123456789") != std::string::npos)
-                ++pkg_non_numeric_date;
+            // A receipt's install time is reported as its UTC day.
+            if (!install_date.empty() && !yuzu::shared::is_iso_date(install_date))
+                ++pkg_non_iso_date;
         }
     }
 
@@ -417,7 +418,7 @@ TEST_CASE("installed_apps plugin: list_inventory emits enriched macOS app rows a
     // The new pkgutil receipt leg actually emitted rows.
     CHECK(pkg_rows > 0);
     CHECK(pkg_bad_ecosystem == 0);
-    CHECK(pkg_non_numeric_date == 0);
+    CHECK(pkg_non_iso_date == 0);
 
     // Every classified app row is either signed or unsigned, and rows whose
     // bundle had no Location: line carry neither -- so the classified count can

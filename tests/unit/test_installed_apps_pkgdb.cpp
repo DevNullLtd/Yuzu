@@ -43,6 +43,8 @@
 #include "test_helpers.hpp"
 #include "test_getenv.hpp"
 
+#include <iso_date.hpp>
+
 #include <sqlite3.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -234,6 +236,25 @@ std::vector<std::string> old_list_rows(const fs::path& capture_dir, bool dpkg) {
     return out;
 }
 
+// The inventory row's date is YYYY-MM-DD or empty, where the captured CLI text carries the tool's
+// own date format: check the form, then compare every other column (the fifth is the date). A
+// non-empty date becomes one fixed marker, so a row that lost its date still differs.
+std::vector<std::string> without_date(std::vector<std::string> rows, bool check_form) {
+    for (auto& row : rows) {
+        std::size_t begin = 0;
+        for (int i = 0; i < 4; ++i)
+            begin = row.find('|', begin) + 1;
+        const auto size = row.find('|', begin) - begin;
+        if (size == 0)
+            continue;
+        if (check_form)
+            CHECK(yuzu::shared::is_iso_date(std::string_view{row}.substr(begin, size)));
+        row.replace(begin, size, "<date>");
+    }
+    std::sort(rows.begin(), rows.end());
+    return rows;
+}
+
 std::set<std::string> names_of(const pkgdb::HostPackages& h) {
     std::set<std::string> out;
     for (const auto& p : h.dpkg)
@@ -293,7 +314,7 @@ TEST_CASE("pkgdb: row-set parity with the old path on every fixture directory", 
         const auto got_inv = new_inv_rows(host);
         const auto got_list = new_list_rows(host);
         REQUIRE_FALSE(old_inv.empty());
-        CHECK(got_inv == old_inv);
+        CHECK(without_date(got_inv, true) == without_date(old_inv, false));
         CHECK(got_list == old_list);
         // The row counts the PR body reports: packages the reader returned, inv rows, list rows.
         if (overridden)
@@ -1856,12 +1877,14 @@ TEST_CASE("pkgdb mapping: rpm publisher, signature, epoch and date", "[installed
         p.epoch = 4000000000u;
         CHECK(inv::inv_record_from_rpm(p).epoch == "4000000000");
     }
-    SECTION("the date goes through the injected local-time function; absent reads empty") {
+    SECTION("the list date goes through the injected local-time function, the inventory date is "
+            "the UTC day; absent reads empty") {
         p.install_time = 86400;
         const auto r = inv::inv_record_from_rpm(p);
-        CHECK(asked == 86400);
-        CHECK(r.install_date == "Fri Jan  2 00:00:00 1970");
+        CHECK(asked == -1);
+        CHECK(r.install_date == "1970-01-02");
         CHECK(parsers::app_record_from_rpm(p, tm_of).install_date == "Fri Jan  2 00:00:00 1970");
+        CHECK(asked == 86400);
         p.install_time.reset();
         CHECK(inv::inv_record_from_rpm(p).install_date.empty());
         CHECK(parsers::app_record_from_rpm(p, tm_of).install_date.empty());
