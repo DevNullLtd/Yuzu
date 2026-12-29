@@ -4441,6 +4441,13 @@ const std::string kUpgradeCodeRecord =
 constexpr const char* kBadDateRowHash =
     "5cde754d81d61689db962bf75414bb05fbce677d282f371c96239ed66522b092";
 
+// The date grammar of both sides (is_iso_date on the agent, is_lifecycle_date here), pinned
+// identically in tests/unit/test_installed_software_v3.cpp.
+constexpr const char* kDatesKept[] = {"1970-01-01", "2024-02-29", "2999-12-31"};
+constexpr const char* kDatesBlanked[] = {
+    "1969-12-31", "1968-07-18", "3000-01-01", "2024-02-31", "2026-02-30",
+    "20260101",   "2026-01-01 ", "1767225600", "Thu Jan  1 00:00:00 1970"};
+
 SqlTable sql_rows(PgPool& pool, const std::string& sql,
                   const std::vector<std::string>& params = {}) {
     auto lease = pool.try_acquire_for(std::chrono::seconds{5});
@@ -5007,12 +5014,20 @@ TEST_CASE("a date that is not YYYY-MM-DD hashes as empty, to the agent's digest"
     a.attributes = kUpgradeCode;
     a.package_id = "pkg-a";
     CHECK(SoftwareInventoryStore::canonical_section_hash({a}) == kUpgradeCodeRowHash);
-    for (const char* bad : {"Thu Jan  1 00:00:00 1970", "20260101", "2026-01-01 ", "2026-02-30",
-                            "3000-01-01", "1767225600"}) {
+    for (const char* good : kDatesKept) {
+        CAPTURE(good);
+        a.install_date = good;
+        CHECK(SoftwareInventoryStore::canonical_section_hash({a}) != kBadDateRowHash);
+    }
+    for (const char* bad : kDatesBlanked) {
         CAPTURE(bad);
         a.install_date = bad;
         CHECK(SoftwareInventoryStore::canonical_section_hash({a}) == kBadDateRowHash);
     }
+    // Blanked before the sort and de-duplication: two rows differing only in a bad date are one.
+    SoftwareEntry other = a;
+    other.install_date = "1968-07-18";
+    CHECK(SoftwareInventoryStore::canonical_section_hash({a, other}) == kBadDateRowHash);
 }
 
 TEST_CASE("v3: a row with a date that is not YYYY-MM-DD is stored with an empty date",

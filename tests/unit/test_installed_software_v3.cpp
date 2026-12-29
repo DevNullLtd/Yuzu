@@ -52,6 +52,13 @@ const std::string kUpgradeCodeRecord =
 constexpr const char* kBadDateRowHash =
     "5cde754d81d61689db962bf75414bb05fbce677d282f371c96239ed66522b092";
 
+// The date grammar of both sides (is_iso_date here, is_lifecycle_date on the server), pinned
+// identically in tests/unit/server/test_software_inventory_store.cpp.
+constexpr const char* kDatesKept[] = {"1970-01-01", "2024-02-29", "2999-12-31"};
+constexpr const char* kDatesBlanked[] = {
+    "1969-12-31", "1968-07-18", "3000-01-01", "2024-02-31", "2026-02-30",
+    "20260101",   "2026-01-01 ", "1767225600", "Thu Jan  1 00:00:00 1970"};
+
 SwEntry alpha() {
     SwEntry a;
     a.name = "Alpha";
@@ -848,15 +855,21 @@ TEST_CASE("v3: an install_date that is not YYYY-MM-DD is written and hashed as e
           "[v3][writer][hash]") {
     SwEntry e = alpha();
     e.attributes = kUpgradeCodeAttr;
-    e.install_date = "Thu Jan  1 00:00:00 1970";
-    CHECK(v3_normal_form(e).install_date.empty());
-    CHECK(v3_row_hash(e) == kBadDateRowHash);
-    CHECK(v3_section_hash({e}) == kBadDateRowHash);
-    for (const char* bad : {"20260101", "2026-01-01 ", "2026-02-30", "3000-01-01", "1767225600"}) {
+    for (const char* good : kDatesKept) {
+        CAPTURE(good);
+        e.install_date = good;
+        CHECK(v3_normal_form(e).install_date == good);
+    }
+    for (const char* bad : kDatesBlanked) {
         CAPTURE(bad);
         e.install_date = bad;
+        CHECK(v3_normal_form(e).install_date.empty());
         CHECK(v3_row_hash(e) == kBadDateRowHash);
     }
+    // Blanked before the sort and de-duplication: two rows differing only in a bad date are one.
+    SwEntry other = e;
+    other.install_date = "1968-07-18";
+    CHECK(v3_section_hash({e, other}) == kBadDateRowHash);
 }
 
 TEST_CASE("slot 14 attributes: a value that is not canonical is dropped and the row hashes as if "
