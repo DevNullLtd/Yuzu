@@ -102,10 +102,11 @@ The submit surface never stores such a row; the rule covers one that reached the
 The check fails closed: when the grant or the account state cannot be read, the request is held
 (`authority_unavailable`), not sent. With RBAC enforcement on, the grant is the error-aware
 permission read of `OutboundRequest:Execute`. With enforcement off, nothing grants the securable, so
-the check falls back to the local account's admin role, the same role record that submit admission
-reads with enforcement off (not the `Administrator` grant row); a role read that fails holds the
-request. When the enforcement state itself cannot be confirmed (a degraded view), the request is
-held. Removing the grant (enforcement on) or demoting the account from admin (enforcement off)
+the check falls back to the local account's stored role, which must be admin and which
+`AuthManager::holds_local_admin_role` reads (not the `Administrator` grant row, and not a temporary
+elevation of the submitter's session); a role read that fails holds the request, and an account that
+does not exist ends it `dead`. When the enforcement state itself cannot be confirmed (a degraded
+view), the request is held. Removing the grant (enforcement on) or demoting the account from admin (enforcement off)
 while a request is queued stops its send: it ends `dead`. The
 principal is looked up byte for byte as a `user` principal id. The decision is in
 `outbound_submitter_authority.hpp`.
@@ -441,12 +442,12 @@ inside that time gets the stored answer and makes no call.
 
 | Token endpoint answer | Hold | Wait |
 |---|---|---|
-| unreachable, timeout, reset, TLS failure, `5xx`, `408`, `425`, `429` | `token_unavailable` | backoff (5 seconds doubling to 15 minutes, with jitter), raised to the endpoint's `Retry-After` when it gave one |
+| unreachable, timeout, reset, TLS failure, an answer of any status cut short or over the 1 MiB cap, `5xx`, `408`, `425`, `429` | `token_unavailable` | backoff (5 seconds doubling to 15 minutes, with jitter), raised to the endpoint's `Retry-After` when a complete answer gave one |
 | `200` with a body that is not a usable token, a `3xx` or a `1xx` | `token_unavailable` | the same backoff |
-| `401`, `403`, any other `4xx` | `token_refused` | 15 minutes |
+| a complete `401`, `403` or any other `4xx` | `token_refused` | 15 minutes |
 | the credential cannot be opened | the existing hold or denial for it (`credential_unavailable`, `credential_mismatch` and so on) | as for those |
 
-The status decides; the `error` and `error_description` of the endpoint are never read for a
+The status of a complete answer decides; the `error` and `error_description` of the endpoint are never read for a
 decision, and they, the answer's body and its headers are never put in a log line, a metric label,
 an audit row or an error text. A fixed fault name and the status class are all that is recorded.
 
@@ -473,10 +474,11 @@ request, it adds no new kind of repeat. A response that was not complete never r
 ## Backoff and Retry-After
 
 The wait before the next attempt of a request that was not sent is capped exponential backoff with
-full jitter: a random whole number of seconds from 0 up to
-`min(15 minutes, 5 seconds * 2^(attempt - 1))`, and never less than one second. The attempt number
-is the request's attempt counter, which counts every claim: a claim given back for spacing or held
-by a send-time check counts too, so the ceiling can grow a little faster than the number of sends.
+full jitter: a random whole number of seconds from 0 to
+`min(15 minutes, 5 seconds * 2^(attempt - 1))`, where a draw of 0 is raised to one second, so the
+wait is at least one second. The attempt number is the request's attempt counter, which counts every
+claim: a claim given back for spacing or held by a send-time check counts too, so the ceiling can grow
+a little faster than the number of sends.
 There is no attempt cap: a request that keeps failing before it is sent is ended by its own expiry
 (24 hours by default), never by a count.
 
@@ -840,7 +842,9 @@ settled to `retry_wait` is sent again once its row is stored) and `audit_owed` s
 - **A delayed former leader can still finish an HTTP request.** The fence and the attempt token stop
   it from changing any state; they cannot stop a request it already sent.
 - A request that ends `dead` or `expired` keeps its caller key: to try again the submitter uses a new
-  key.
+  key. When the vendor's answer ended the request (`rejected_by_vendor` or `throttle_beyond_horizon`),
+  search the vendor for the record first (see the
+  [operator runbook](outbound-runbook.md#a-dead-request-is-to-be-sent-again)).
 - Request variables are kept in plain text in the queue until they are removed. A request that has
   ended has its variable values removed 30 days after it ended and is deleted 180 days after it
   ended, with its `attempt` rows (one per send intent, including each retry of a not-sent answer); a

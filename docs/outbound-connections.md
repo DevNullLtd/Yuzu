@@ -356,9 +356,11 @@ A name is 1 to 64 bytes of `A-Z a-z 0-9 . _ -`, with no repeat (two names that d
 ASCII and spaces. These names are refused: `grant_type`, `client_id`, `client_secret`, `scope`,
 `refresh_token`, `code`, `username`, `password`, `assertion`, `client_assertion`,
 `client_assertion_type` and `redirect_uri`, and any name that contains `secret`, `password`,
-`token`, `authorization`, `bearer`, `api_key` or `apikey` in any letter case. A value of 8 bytes or
-more that equals or contains the client secret is refused when the request carries the credential
-(a replace that keeps the stored credential does not read it, so it makes no such check). Settings sent with another
+`token`, `authorization`, `bearer`, `api_key` or `apikey` in any letter case. When the client
+secret is 8 bytes or longer, a value that equals or contains it is refused if the request carries
+the credential; a shorter secret is not compared (a replace that keeps the stored credential does
+not read it, so it makes no such check). The comparison is byte for byte, so an encoded copy of the
+secret is not caught: the check catches a mistake and guarantees nothing. Settings sent with another
 authentication scheme, or missing with this one, are refused.
 
 **The token request** is `POST` to `https://<token host>:<token port><token path>` with
@@ -396,11 +398,11 @@ every cached token when it stops.
 
 **What a failed token call does.** The request is held, nothing is sent to the destination, and no
 `attempt` row is written. The wait depends on the answer ([outbound sender](outbound-sender.md#a-token-call-that-fails)):
-a transport failure, a timeout, a `5xx`, `408`, `425` or `429` waits for a backoff (and for
-`Retry-After` when the endpoint gave one); an answer the rules above refuse waits for the backoff
-alone; a `401`, `403` or any other
-`4xx` is a refused client and waits 15 minutes. The decision uses the status only, never the
-`error` text or description the endpoint sent, and none of that text is logged or audited.
+a transport failure, a timeout, an answer that was cut short, a `5xx`, `408`, `425` or `429` waits for a
+backoff (and for `Retry-After` when a complete answer gave one); an answer the rules above refuse waits
+for the backoff alone; a complete `401`, `403` or any other `4xx` is a refused client and waits 15
+minutes. The decision never uses the `error` text or description the endpoint sent, and none of that
+text is logged or audited.
 
 **A `401` from the destination.** A rule of the pack that declares the connection's `401` as
 `auth_failed` lets Yuzu drop a token the destination had accepted before and retry with a new one
