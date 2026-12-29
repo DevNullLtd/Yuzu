@@ -46,12 +46,13 @@ parse_maps_line(std::string_view line) {
     const auto dash = address.find('-');
     const auto colon = device.find(':');
     if (dash == std::string_view::npos || colon == std::string_view::npos || perms.size() != 4 ||
-        !detail::whole_number(address.substr(0, dash), 16) ||
-        !detail::whole_number(address.substr(dash + 1), 16) || !detail::whole_number(offset, 16))
+        !proc_net::detail::whole_number(address.substr(0, dash), 16) ||
+        !proc_net::detail::whole_number(address.substr(dash + 1), 16) ||
+        !proc_net::detail::whole_number(offset, 16))
         return std::unexpected(MapsLineError{});
-    const auto major = detail::whole_number(device.substr(0, colon), 16);
-    const auto minor = detail::whole_number(device.substr(colon + 1), 16);
-    const auto inode = detail::whole_number(inode_text, 10);
+    const auto major = proc_net::detail::whole_number(device.substr(0, colon), 16);
+    const auto minor = proc_net::detail::whole_number(device.substr(colon + 1), 16);
+    const auto inode = proc_net::detail::whole_number(inode_text, 10);
     constexpr std::uint64_t kMaxDevice = 0xFFFFFFFFu;
     if (!major || !minor || !inode || *major > kMaxDevice || *minor > kMaxDevice)
         return std::unexpected(MapsLineError{});
