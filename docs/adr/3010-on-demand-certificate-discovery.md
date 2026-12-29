@@ -1194,3 +1194,13 @@ or macOS agent.
   certificates row (D2), and its limits (the per-user profiles of Windows and macOS, the unsupported formats, the
   legacy PKCS#12 ciphers, the tier 2 sniff window) are stated in the README rather than implied by an empty answer.
 - A source whose root a lab host lacks is proved by seeding it there, not by removing it.
+
+## Update (2026-12-29) -- `login_keychain`
+
+A clause not named here is as the earlier text states it.
+
+- **Scope and effective.** The ADR also binds the `login_keychain` action (macOS).
+- **D2.** The rows of the plugin are `delete`, `discover`, `login_keychain`, `protocols`, `scan` and `walk`. A policy check on `login_keychain` follows the same rule as one on `discover` or `protocols`.
+- **D5, macOS.** In place of "the console user's login keychain through the existing helper hop": `discover` and `walk` report `mac:login` as `not_attempted: needs_user_session`, and `login_keychain` reads it in the user's session.
+- **D7.** The budget list names no login keychain export. A `login_keychain` slice is 896 KiB less a 64 KiB tail reserve, so one answer fits the helper's capture limit.
+- **D8.** A `login_keychain` cursor is valid only in the helper process that issued it, is bound to the filters and `as_of`, and has its own carry. The login keychain is a keyed source positioned above the floor identity it last delivered, like any other keychain; in place of the sentence that positions it by `<index>@<occurrence id>`. A helper that has left answers `bad_cursor`, and the pass restarts.
