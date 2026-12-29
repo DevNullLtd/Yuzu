@@ -77,8 +77,8 @@ What this buys, stated at its true strength:
 3. The agent signs the proof statement (D2) with the private key of the leaf it presents: at a
    renewal, the current (older) leaf's key, with the CSR bound; on the `Register` that follows an
    issuance, the new leaf's key, with no CSR.
-4. The agent sends `Register` with a new `RegistrationProof` message carrying the challenge, the
-   SHA-256 of that leaf (DER) and the signature. The server verifies it inside the gate (D4).
+4. The agent sends `Register` with a new `RegistrationProof` message carrying the challenge, that
+   leaf's certificate (DER) and the signature. The server verifies it inside the gate (D4).
 
 An agent with no leaf (first enrolment, expired leaf) skips step 1, as it has nothing to sign with.
 
@@ -109,7 +109,7 @@ len16(nonce)     nonce                     (the challenge, as issued)
 - **Binding the CSR** stops a relaying party from replacing the CSR in a request whose proof it
   copied, so a renewal cannot be redirected to a key the relayer chose. The server hashes the CSR
   it actually received, never a value the request states.
-- The install is bound through the leaf: D4 step 4 checks it chains to this install's current CA.
+- The install is bound through the leaf: D4 step 3 checks it chains to this install's current CA.
   Tenant binding (ADR-0074 D3) is added to the statement, as a new version, when tenants exist.
 
 Signature: ECDSA with SHA-256 for a P-256 leaf, SHA-384 for P-384 (the curve decides the hash,
@@ -168,11 +168,15 @@ AuthDB invariants).
   A replica whose last good read is older than 60 s treats `K` as not in memory (`UNAVAILABLE`,
   `cause=proof_key`), so a partitioned replica never keeps a key a rotation retired. A refresh that
   finds no key row (a database failover that lost the first-boot insert) does not create one
-  outside the first-boot path: it keeps its keys until they age out and alerts.
+  outside the first-boot path at once: it alerts, and if the row is still absent once its keys have
+  aged out it runs the first-boot insert-if-absent again (audited as `.recreated`), so a failover
+  that lost the row heals itself; challenges issued under the lost key read `bad_mac` and their
+  agents retry with a fresh challenge.
 - **Rotation.** The leader rotates `K` every 30 days (`FencedLeaderOnly`, job id
   `registration_proof_key.rotate`), in stages, each write a compare-and-swap on a key generation
   number so two rotations never interleave: first a `next` key is published and accepted for
-  checking but not yet used to issue; after two refresh intervals it becomes current and the old
+  checking but not yet used to issue; after at least the maximum key age plus one refresh interval
+  (70 s) it becomes current and the old
   current becomes previous; the previous key is dropped after one lifetime plus the skew allowance
   plus one refresh interval, on the database clock. So no replica ever checks a challenge under a key
   it has not yet read. Creation, adoption by a losing replica, each rotation stage and drop write an
@@ -197,57 +201,91 @@ the ONE decision for `Register` and `ProxyRegister`. It runs only when the certi
 already prove the identity (no spend insert, no signature check when `cert_proves_identity` is
 true), in this order:
 
-1. The proof is well formed and size-bounded (signature at most 132 bytes, hash exactly 32).
-2. The challenge's HMAC verifies under the current or previous `K` (constant time) and names this
-   agent id.
-3. The live leaf set for the id is read through a per-replica cache: at most 50,000 ids, least
-   recently used evicted, each entry kept at most 5 s. A cache miss reads
-   `CaStore::live_agent_leaf_pems(agent_id)` under the server's global capacity cap for these
-   reads; a read refused by that cap is `LookupFailed` (`cause=proof_capacity`), answered
-   `UNAVAILABLE`, never "no proof". Nothing here is keyed on, or charged to, the target id alone,
-   so a caller with free challenges and junk signatures cannot spend another agent's admission. The
-   cost is a revocation latency of up to 5 s for this proof; a revoked leaf is also refused at
-   step 6's transaction, which reads the leaf row again.
-4. One of those leaves (at most 8, newest first; with more than 8 live leaves, one outside the 8
-   reads `no_matching_leaf`) has the stated SHA-256, is not retired (below), and chains to this
-   install's current CA. That read already filters active, unexpired (database clock),
-   `purpose = 'agent'` leaves.
-5. The signature verifies over D2's statement with that leaf's public key.
-6. One transaction, under the per-agent advisory lock that `ca_store`'s agent-leaf writes already
-   use, so it is serialised across replicas: re-read the proving leaf row (still active, unexpired
-   and not retired); the spend statement (D3); the proven-leaf bookkeeping below; and the issuance
-   decision. Any failure rolls the whole transaction back, so nothing is stamped or retired, and is
-   `LookupFailed` (`cause=proof_spent`); the next proof retries it.
+1. The proof is well formed and size-bounded (signature at most 132 bytes, certificate at most
+   4 KiB).
+2. The challenge's HMAC verifies under a key the replica holds (constant time) and names this agent
+   id.
+3. The certificate in the proof parses, names this agent id the way Yuzu agent leaves do, has an
+   accepted key type, is inside its validity period, and chains to this install's current CA, all
+   checked in memory against the CA certificate the server already holds. No database read happens
+   here. A certificate is public, so carrying it costs the agent nothing.
+4. The signature verifies over D2's statement (which binds the certificate's SHA-256) with that
+   certificate's public key.
+5. Only now, with a valid signature in hand, does the database see the proof: one transaction (step
+   6). So a caller with free challenges and junk signatures costs the server a certificate parse
+   and one ECDSA verification (tens of microseconds) and no database work, bounded by the challenge
+   capacity limit and the gateway buckets (D5). There is no leaf cache and no read limiter.
+6. The transaction, on one pooled connection, through the cross-store owner named below:
+   1. take the per-agent advisory lock `pg_try_advisory_xact_lock(hashtextextended('ca_agent_leaf:'
+      || agent_id, 0))`, the lock `CaStore::supersede_older_leaves` already uses, retrying for at
+      most 2 s; a lock not taken in time is `LookupFailed` (`cause=proof_spent`);
+   2. read the leaf's `ca_issued` row by its SHA-256 and agent id: it must be active, unexpired on
+      the database clock, `purpose = 'agent'`, and not retired (below). A row that is absent or
+      revoked is `no_matching_leaf`; one that is retired is `retired_leaf`;
+   3. the spend statement (D3);
+   4. the proven-leaf bookkeeping below;
+   5. the issuance decision, and any issuance, on this same connection inside this transaction.
 
-**Renewal: a new leaf counts once the agent proves it holds it** (key path only). A leaf the server
-issued is *unproven* until a key proof first proves possession of it; that proof, inside step 6's
+   Any failure rolls the whole transaction back, so nothing is stamped, retired, spent or issued,
+   and is `LookupFailed` (`cause=proof_spent`); the next proof retries it. A connection not
+   acquired within the pool's acquire timeout is the same. At ADR-0074 D14's 1,667/s with a 50 ms
+   p99 the transaction holds about 80 connections; the pool is sized for that and the storm test
+   measures it.
+
+**Issuance takes the same lock on every path.** Today `sign_agent_csr` (the single signer) takes no
+lock; only the token re-enrolment revoke does (`ca_store.cpp`, residual #8254). The implementation
+moves the lock into the caller's transaction around every agent-leaf issuance, on the certificate
+path and the token path too, so issuance, retirement and the proven-leaf stamp are serialised per
+agent across replicas. This is a change to the single signer, under the PKI row.
+
+**Cross-store owner.** Step 6 writes `registration_proof_spent` (owned by
+`RegistrationProofStore`) and `ca_issued` (owned by `CaStore`) in one transaction, so it goes
+through one named ADR-0012 cross-store owner, `RegistrationProofAdmissionOwner`, valid only while
+both stores share one PgPool. Its lock order is: the advisory lock, then the `ca_issued` rows, then
+the spend insert. Its `ca_issued` writes are `CaStore` methods that take the caller's transaction.
+It is listed in the substrate row.
+
+**Renewal: a new leaf counts once the agent proves it holds it.** A leaf the server issued is
+*unproven* until a key proof first proves possession of it; that proof, inside step 6's
 transaction and before the issuance decision, sets `first_proven_at` on the leaf's `ca_issued` row
 (database clock; a new, nullable column, NULL meaning unproven, no backfill; the update is guarded
 `WHERE status = 'active'`, so the append-only revoked-row trigger never fires). In the same
 transaction:
 
 - **Retirement:** every older live leaf of that agent gets `retired_at` set (a second new, nullable
-  column). A retired leaf is **not revoked**: it stays out of the CRL, the TLS layer and proof 1
-  still treat it exactly as today, and only this ADR's key proof refuses it (step 4). So the CRL and
-  the certificate path do not change, and ADR-0074 D6's plan for two valid leaves after a renewal
+  column). A retired leaf is **not revoked**: it stays out of the CRL, and the TLS layer and proof 1
+  still admit it exactly as today; this ADR's key proof refuses it (step 6). Issuance refuses it on
+  every path (below), and a proof 1 that presents a retired leaf is counted and alerted
+  (`retired_leaf_presented`), because it is either a restored agent or a stolen key. So the CRL and
+  TLS admission do not change, and ADR-0074 D6's plan for two valid leaves after a renewal
   and its renewal generation counter stay its own decision; when D6 lands, its rule replaces this
   one for both proofs.
-- **Issuance:** a CSR is honoured only when the proving leaf is, after that stamp, the newest proven
-  live leaf. Because older leaves were just retired, that holds unless a newer leaf was proven
+- **Issuance:** on every path (key proof, proof 1, token re-enrolment excepted), a CSR is refused
+  when the leaf that proves the caller is retired, and on the key path it is honoured only when the
+  proving leaf is, after that stamp, the newest proven live leaf. Because older leaves were just retired, that holds unless a newer leaf was proven
   earlier, which means the caller holds a superseded key (an agent restored from a backup, or a
   stolen key): then nothing is issued. When a renewal is issued, any unproven leaf newer than the
   proving leaf (an answer that never reached the agent) is retired the same way.
-- **Upgrade:** an agent that holds several live leaves, none yet proven (normal today, since a
-  renewal never revokes the older leaf), stamps and keeps the one it proves with, and the others are
-  retired. No CRL entry is written, so there is no revocation spike.
+- **Upgrade:** an id that holds several live leaves, none yet proven (normal today, since a renewal
+  never revokes the older leaf), may be stamped only through its newest live leaf (by `issued_at`,
+  database clock). A key proof with an older unproven leaf is admitted, stamps nothing, retires
+  nothing and issues nothing (counted `older_unproven`), so a holder of an old key (a backup or a
+  stolen key) cannot win the first stamp and retire the real leaf. No CRL entry is written, so there
+  is no revocation spike. The residual: an agent whose newest leaf is an orphan from before the
+  upgrade (an answer that never arrived) cannot renew by key proof until that orphan expires or a
+  token re-enrols it.
 
 When nothing is issued, the server answers `accepted` without a certificate. The agent's existing
 path then retries the same CSR up to `kMaxCsrAttempts` (5) times, at least 30 s apart, drops the CSR
 and runs on its current leaf; renewal is considered again only at its next process start, so a leaf
 that expires first needs a token. An agent restored from a backup holding a retired leaf reads
 `retired_leaf` (a reason of its own, counted and alerted, because a proof with a retired key is
-either a restored agent or a stolen key) and needs a single-use token; `server-admin.md` carries the
-runbook.
+either a restored agent or a stolen key) and needs a single-use token; it sees only the uniform
+refusal message, so it retries until one arrives. `server-admin.md` carries the runbook. A CSR made
+with a retired leaf's key can still earn a resend of that retired certificate through
+`recorded_leaf_for_csr`; that admits nobody (the certificate is public, and its next key proof reads
+`retired_leaf`). Retired leaves still count toward the 8-leaf read and are shown as active on the
+`/crypto` dashboard, with a retired marker.
 
 So an agent whose renewal answer was lost, or that restarted before saving the new leaf, still holds
 the newest proven leaf and renews again; and the key of a leaf that a proven successor has replaced
@@ -256,15 +294,16 @@ no longer proves anything on the key path.
 **Outcomes are split by cause**, as the gate header requires (a read failure is "NEVER folded into
 no leaf"):
 
-- A failure of steps 1, 2, 4 or 5, or zero rows / a unique violation at step 6's spend, is **no
-  key proof**, with one of nine closed reason labels: `malformed`, `bad_mac`, `no_matching_leaf`,
-  `retired_leaf`, `bad_signature`, `expired`, `proof_replayed`, `unsupported_key`, `no_proof` (none
-  sent).
-- A failure to read `K` (or a `K` older than its maximum age, D3), a failed or capacity-refused leaf
-  read, or a database error in step 6's transaction is **`LookupFailed`**: answered `UNAVAILABLE`
+- A failure of steps 1 to 4, a leaf row refused at step 6.2, or zero rows / a unique violation at
+  step 6.3's spend, is **no key proof**, with one of ten closed reason labels: `malformed`,
+  `bad_mac`, `bad_certificate`, `no_matching_leaf`, `retired_leaf`, `bad_signature`, `expired`,
+  `proof_replayed`, `unsupported_key`, `no_proof` (none sent). The outcome `older_unproven` is an
+  admission, not a refusal.
+- A failure to read `K` (or a `K` older than its maximum age, D3), or a database error, lock
+  timeout or pool timeout in step 6's transaction is **`LookupFailed`**: answered `UNAVAILABLE`
   under `enforce`, and under `audit` counted as `lookup_failed`, never as an unproven
   re-registration. `lookup_failed` gains a `cause` label (`ca_store`, `proof_key`,
-  `proof_capacity`, `proof_spent`), seeded only on that outcome, so the existing alert and runbook
+  `proof_spent`), seeded only on that outcome, so the existing alert and runbook
   name the right store.
 - A challenge the server failed to issue (`K` not in memory, capacity shedding) is counted on the
   server (`yuzu_register_challenge_total{result}`); the alerts and the soak read that count, not an
@@ -272,7 +311,7 @@ no leaf"):
 
 `ReregistrationEvidence` gains `key_proves_identity`. A key proof is admitted exactly where the
 current-leaf proof is, including the revoked-identity exemption of the UP-5 case
-(`has_revoked_unexpired && !proven`): steps 4 and 6 already require the proving leaf to be live and
+(`has_revoked_unexpired && !proven`): step 6.2 already requires the proving leaf to be live and
 unrevoked, the same condition the leaf-presenting path relies on. It is decided **before**
 `RefuseUnattested`, because it needs nothing from the transport. When both proofs hold,
 `ProvenByLeaf` wins, so direct-path counts do not move. The new outcome `ProvenByKey` (label
@@ -287,8 +326,10 @@ and the serials it retired, so a key-proven renewal can be traced from one row. 
 gets its own audit result, and a failed key proof records its reason on the existing
 `agent.reregistration_unproven` row. A replay admitted under `audit` without a proof writes an
 `agent.reregistration_unproven` row with the result `replay_unproven`; a replay refused under
-`enforce` writes the same row with `proof_required`. Rows are not sampled: one per re-registration,
-sized in the storm measurement under Consequences against the audit retention window. A failed
+`enforce` writes the same row with `proof_required`. Rows are not sampled: one per re-registration.
+That is about 5,000 rows per server restart at 5,000 agents, and about 1.3 million per 13-minute
+storm at ADR-0074 D14's rate; the storm measurement checks that the audit store's capped retention
+drain keeps up with that volume over its retention window. A failed
 audit write does not refuse the registration (an audit outage would otherwise become a fleet
 outage); it is counted (`yuzu_register_reregistration_audit_write_failures_total`) and alerted,
 and a soak with any such failure is not a passing soak. The D6 soak is read from the audit table,
@@ -388,9 +429,9 @@ message RegistrationChallengeRequest  {
 message RegistrationChallengeResponse { bytes challenge = 1; int64 expires_in_ms = 2; }
 
 message RegistrationProof {
-  bytes challenge   = 1;
-  bytes leaf_sha256 = 2;
-  bytes signature   = 3;   // DER ECDSA
+  bytes challenge        = 1;
+  bytes leaf_certificate = 2;   // DER, the leaf whose key signs (public)
+  bytes signature        = 3;   // DER ECDSA
 }
 // RegisterRequest
 RegistrationProof registration_proof = 10;
@@ -409,7 +450,7 @@ All are pre-seeded and closed-label (`docs/user-manual/metrics.md`):
 
 - `yuzu_register_challenge_total{result=issued|unavailable|limited}` (`limited` here is the
   challenge capacity limit)
-- `yuzu_register_proof_total{outcome=proven_by_key|<the nine reasons>}`
+- `yuzu_register_proof_total{outcome=proven_by_key|older_unproven|<the ten reasons>}`
 - `yuzu_register_reregistration_total`: the new outcomes `proven_by_key` and `replay_unproven`;
   `lookup_failed` gains `cause`, seeded only on that outcome.
 - `yuzu_register_reregistration_audit_write_failures_total`
@@ -421,7 +462,7 @@ All are pre-seeded and closed-label (`docs/user-manual/metrics.md`):
 
 Alerts (`docs/prometheus/yuzu-alerts.yml`): prune lag above 30 min; `K` unreadable; key age above
 35 days (rotation stalled, for example no leader); any `proof_replayed` and any `retired_leaf`
-(security signals); a burst of `bad_mac`; challenge-issuance failures; any audit write failure; a
+and any `retired_leaf_presented` (security signals); a burst of `bad_mac`; challenge-issuance failures; any audit write failure; a
 sustained `UNIMPLEMENTED` challenge rate (version skew). `YuzuAgentReregistrationLookupFailed` and its runbook name the store from
 `cause`. `YuzuAgentReregistrationUnattestedGateway`'s runbook gains the terminating-proxy case
 (this ADR), beside "set `witness_client_cert`".
@@ -459,7 +500,7 @@ sustained `UNIMPLEMENTED` challenge rate (version skew). `YuzuAgentReregistratio
 | Behind a terminating proxy, ADR-3011 secrets are never delivered | Secret delivery must stay bound to a certificate seen on the stream | platform owner | when ADR-0074 D5 item 1 lands |
 | Renewal by key proof without a token (owner decision 2) | Parity with the certificate path; bounded by the proven-leaf rule | platform owner | at `enforce` sign-off |
 | A holder of an unspent enrolment token can re-enrol a live id | Unchanged from today (WP01) | platform owner | at `enforce` sign-off |
-| A leaf revoked by an operator is refused by the key proof up to 5 s late (leaf cache), and by step 6's transaction at once | Bounds the database reads an unauthenticated caller can cause | platform owner | at `enforce` sign-off |
+| A stolen superseded key still passes proof 1 over mutual TLS until it expires | Today's behaviour; ADR-0074 D6 decides renewal and retirement for both proofs. It can no longer renew, and its use is alerted | platform owner | ADR-0074 D6 |
 
 ## Alternatives considered
 
@@ -484,7 +525,7 @@ sustained `UNIMPLEMENTED` challenge rate (version skew). `YuzuAgentReregistratio
 ## Consequences
 
 - One extra round trip per reconnect of a certificate-holding agent, plus one HMAC, one ECDSA
-  verification, one (cached) leaf read, one transaction and one audit row on the primary database.
+  verification and a certificate parse in memory, then one transaction and one audit row on the primary database.
   Measured before `enforce` is recommended: a 5,000-agent reconnect storm, a server restart under
   `enforce` behind a terminating proxy, three replica restarts in a row (a rolling upgrade), and
   ADR-0074 D14's reconnect rate, counting challenge calls against the gateway's regulator and the
@@ -498,7 +539,8 @@ sustained `UNIMPLEMENTED` challenge rate (version skew). `YuzuAgentReregistratio
   become the implementation's test plan.
 - New: `RegistrationProofStore` (a secret column and a retained table), the nullable
   `first_proven_at` and `retired_at` columns on `ca_issued` (no CRL change), one RPC on each of two
-  services, two background jobs, one gate outcome, one replay outcome and nine reason labels.
+  services, two background jobs, one gate outcome, one replay outcome, ten reason labels, a lock taken around every agent-leaf
+  issuance, and the cross-store owner `RegistrationProofAdmissionOwner`.
 - The implementation updates, in the same change: the PKI routed-concern row and
   `docs/pki-architecture.md` (a third proof in the one gate, the proven-leaf rule), the
   gateway-upstream peer authorization row (a new override and `rpc` label), the substrate row and
