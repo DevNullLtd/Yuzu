@@ -7,16 +7,44 @@ Retry-After in 1.1c-1; response evaluation and the rest in 1.1c-2) extend it, an
 pack format ([`outbound-pack-format.md`](outbound-pack-format.md)). The bounds the engine
 enforces are listed here and there; the pack parser uses the registry's constants.
 
-## What the probe-and-reconcile class does in this build
+## What the probe-and-reconcile class does
 
 Guarantee class C is `probe_reconcile`. A class C mutation is for a vendor that keeps no idempotency
 key but lets a client find a record by a value it chose: the mutation carries the wire key in its
 body, and a separate read (the check request, or probe) filters on a field that holds that key.
-This build declares the class, validates it, renders both requests and reads the answer to a check
-(`evaluate_probe`). It does **not** send a check. The sender does not know the class: a class C
-mutation whose outcome is unclear goes to `needs_resolution` and waits for an operator, as a class D
-mutation does. A check request cannot be submitted: the enqueue service refuses it
-(`DefinitionNotAllowed`). No shipped pack uses the class.
+The engine declares the class, validates it, renders both requests, reads the answer to a check
+(`evaluate_probe`) and sends the check itself, as the automatic check below. A check request cannot
+be submitted as a request of its own: the enqueue service refuses it (`DefinitionNotAllowed`), and
+the sender refuses a queued one the same way. No shipped pack uses the class.
+
+### The automatic check
+
+When a class C mutation's send is unclear, the request waits in `needs_resolution` with an open
+check. After the declaration's settle delay the sender sends the check request (a GET) and reads
+the answer with `evaluate_probe`:
+
+| The check finds | What happens | Reason stored |
+|---|---|---|
+| One row | the request is `delivered`; the reference is stored when the row's reference could be read | `probe_found`, or `probe_found_reference_unknown` when a reference was declared and could not be read |
+| No row | the check ends; the request stays in `needs_resolution` for an operator | `probe_found_none` |
+| More than one row | the check ends and `duplicate_found` is set; `send_again` and `replay` are refused; an operator decides | `probe_found_many` |
+| No usable answer (a failed read, a refused credential, a throttle, an answer that is not a complete list) | the check asks again later, until its deadline | `probe_retry` |
+
+The deadline is the settle delay plus one hour, fixed on the database clock when the unclear send is
+recorded and never extended. At the deadline the check ends, whatever its last answer was, with the
+reason `probe_timed_out`. A request that still owes its outcome audit row keeps the reason of the unclear send (`ambiguous_send`, `sender_exception`, `claim_lost_after_intent`); the check's own `probe_retry` and `probe_lost` become `probe_timed_out`.
+A check that is already being sent at the deadline finishes: at most the 120 second claim.
+
+Nothing in the check sends the mutation again. No path moves a request with an open check to
+`pending`, `retry_wait` or `dead`, and `send_again` is refused while a check is open. After a check
+found more than one row, `send_again` and `replay` are both refused (`duplicate_found`); a resend
+accepted before that finding arrived is not withdrawn, and if it ends `dead` it is not replayed. A finding of `none` says only that the check did not find a
+record this account can see; it never proves that no record exists (see "Probe evaluation" below).
+An operator can still mark a request delivered or abandon it while its check waits, and either ends
+the check. A finding of more than one row whose settle was stale or failed is kept as a late result
+on the attempt and also sets `duplicate_found`; a late single match stays on the attempt only, and if that
+late write fails nothing records the finding. See [outbound
+sender](outbound-sender.md#the-automatic-check-of-a-class-c-request) for the steps and the limits.
 
 ## The rule
 
@@ -125,8 +153,8 @@ as new enumerators under a new registry version. The registry has three guarante
 `receiver_dedup` (class A: the vendor deduplicates on a key we send), `probe_reconcile` (class C:
 the vendor can be asked for the record that carries the wire key) and `none` (class D: an uncertain
 send waits for an operator). `OnAbsent` has one value, `hold`: when a check finds no record, the
-request waits for an operator and is never sent again by itself. That behaviour belongs to the
-sender; this build only declares the value.
+request waits for an operator and is never sent again by itself. The sender does this: a check that
+finds no record ends, and the request waits for an operator (`probe_found_none`).
 
 ## Definition rules
 
@@ -507,8 +535,10 @@ says nothing about what the vendor did: a caller that catches it records the mut
 ## Probe evaluation
 
 Owner: `server/core/src/outbound_outcome_rules.{hpp,cpp}` (`evaluate_probe`). It reads the answer to
-a check request and says how many rows carry the request's wire key. It sends nothing, and this
-build has no caller that sends a check; it is given a response the caller already holds.
+a check request and says how many rows carry the request's wire key. It sends nothing: it is given a
+response the caller already holds. The sender is that caller for the automatic check
+(`classify_probe_result` in `outbound_prepare.hpp` lets only a complete, consistent transport answer
+reach it; every other result is a failed read with no finding).
 
 `evaluate_probe(def, wire_key, response, ctx)` returns a `ProbeVerdict`: an `Evaluation` like
 `evaluate_response`'s, and a `finding` of `none`, `one` or `many` that is set exactly when the
@@ -653,20 +683,29 @@ secret; this is the one place a credential is put into a request.
 - An error field beside an empty array reads as `none` unless the read has a `rejected` rule with the
   `pointer` of that field, and only the one answer is read: no next-page signal is looked for. Both
   are for the pack author (see [Class C](outbound-pack-format.md#class-c-probe_reconcile-and-its-check-request)).
-- A finding of `none` says that the connection's account sees no record with the key. It is not proof
-  that no record exists: an account that cannot read the record gets the same empty list.
-- The sender does not send a check request. A class C mutation whose outcome is unclear waits for an
-  operator, as a class D mutation does; in this build no caller reads the finding or the
-  reference of `evaluate_probe`.
+- A finding of `none` says that the check did not find a record this account can see. It is not proof
+  that no record exists: an account that cannot read the record gets the same empty list, above all
+  after the connection's credential changed between the send and the check, and a vendor that
+  indexes slowly, or that lists a record only after the check, answers the same way. The sender
+  holds such a request for an operator and sends nothing again.
+- The sender sends the check after an unclear send and asks again, until the deadline, only for an
+  answer that decided nothing. A check covers the generation of the request it belongs to: a late record of an earlier
+  generation is not looked for. A finding of `none` is final for that check; a later `one` does not
+  replace it.
+- A paged answer is read as one page. An empty first page with a next-page link, a filter the vendor
+  ignored that happens to show no visible rows, and an error field beside an empty list all read
+  as `none` unless the pack's rules say otherwise; none of them sends anything again.
+- The same record listed twice is counted as two rows, so a vendor that repeats a row makes the
+  check find more than one row. The sender words it as "the check found more than one row".
 - The evaluator reports facts. It does not retry, wait, probe or give up, and it does not check a
-  request's expiry itself.
+  request's expiry itself; the sender passes a check's deadline as the expiry.
 - The evaluator and the renderer hold no retention rule and no queue cap. The request store keeps
   both ([outbound requests](outbound-requests.md#retention)).
 - The evaluator and the renderer hold no ordering rule either. A request that carries an ordering key is
   sent only after every earlier request of its key (same connection, same submitter) has ended, and the
   claim in the request store decides that ([outbound sender](outbound-sender.md#ordering-within-a-key)).
   An answer the evaluator reads as ambiguous moves the request to `needs_resolution`,
-  which holds its key until an operator resolves it. The key orders when Yuzu starts sends. It does not
+  which holds its key until an operator resolves it (or, for a class C request, until its check marks it `delivered`). The key orders when Yuzu starts sends. It does not
   promise the vendor receives or finishes the calls in that order while an earlier attempt may still be
   in flight.
 

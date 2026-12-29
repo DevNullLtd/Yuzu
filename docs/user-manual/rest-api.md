@@ -11286,7 +11286,7 @@ The result-set lifecycle routes (list/create/inspect/pin/delete). See [scope-wal
 
 `agents_unanswered` counts the targeted agents that never answered before the set was filled (a set is filled at the five-minute timeout at the latest) or whose answer was not fully stored. They are absent from the set because no complete answer was seen, not because they do not match; a value of 1 can mean "not known complete" rather than an exact count. `partial` is `true` whenever `agents_failed` or `agents_unanswered` is above zero. A set created from an inventory query also counts in `agents_unanswered` the devices left out of that read for the per-device limit (with a `parent_id`, only those that are members of the parent, or all of them when more than 100 were left out), and each device whose `version_gte` or `version_lte` value could not be compared and that no condition matched. Both counters are 0 for a set created from explicit device ids and for a failed set; a set created from a parent's members carries the parent's counters (see below).
 
-`agents_failed` counts the agents that answered an asynchronous producer's dispatch with a failure (a non-success status, output starting `error|`, or a success answer whose `__schema__` header lacks the column a column matcher names), or with an answer the plugin reported as `CONSTRAINED` (only partly completed), `UNAVAILABLE` or `PERMISSION_DENIED` when the instruction definition sets `partialWhenConstrained` (`crossplatform.files.search_dir` 1.0.0: a slice that did not search everything; `crossplatform.process.list`, `crossplatform.process.query` and `crossplatform.process.detail`: an answer that could not read or judge some processes; `device.wifi.list_networks` and `device.wifi.connected`: an answer whose Wi-Fi read was not complete) and the matcher's column is one the definition declares, and never produced a matching row. They are absent from the set because their query failed or was incomplete, not because they do not match, so `partial` is `true` whenever `agents_failed` is above zero and the set may be missing devices. An agent that failed once and later matched is a member and is not counted. An agent that never answered is neither a member nor counted in `agents_failed`; it is counted in `agents_unanswered`, so a set filled at the five-minute fill timeout reflects the answers stored by then and `partial` flags the agents still missing. The execution's `agents_targeted` (`GET /api/v1/executions/{id}`) shows how many were sent the query, but under confinement it counts only agents with a response row, so a confined caller cannot see the non-responders that way. The fill reads every stored answer of the execution, 500 rows at a time, up to 100,000 rows; past that bound the set is marked `failed` rather than filled as partial: it reads `device_count` `0`, `agents_failed` `0` and `partial` `false`, and the reason (`response rows exceed the members read bound`) is in the server log only, not in the set. Both are `0` / `false` for a set created from explicit device ids, and for a parentless set while it is still `pending`. A set created from a parent's members (the inventory and asynchronous producers) is never more complete than that parent: it carries the parent's `agents_failed` and `agents_unanswered` from creation, and an asynchronous producer's fill adds its own counts to them. Along a lineage the counters therefore sum over the chain, so only `partial` is a reliable signal, not the exact values. A `pending` or `failed` parent is refused with `409` `RESULT_SET_NOT_READY`. `parent_id` is `""` when the set has no parent. `source_kind` is one of `manual_curate` (direct `POST /result-sets`), `inventory_query`, `echo_query`, or `instruction_result`. `status` is `pending` until an asynchronous producer's dispatch responses land, then `materialized` (or `failed` if the dispatch could not be materialized).
+`agents_failed` counts the agents that answered an asynchronous producer's dispatch with a failure (a non-success status, output starting `error|`, or a success answer whose `__schema__` header lacks the column a column matcher names), or with an answer the plugin reported as `CONSTRAINED` (only partly completed), `UNAVAILABLE` or `PERMISSION_DENIED` when the instruction definition sets `partialWhenConstrained` (`crossplatform.files.search_dir` 1.0.0: a slice that did not search everything; `crossplatform.process.list`, `crossplatform.process.query` and `crossplatform.process.detail`: an answer that could not read or judge some processes; `device.wifi.list_networks` and `device.wifi.connected`: an answer whose Wi-Fi read was not complete; `device.windows_updates.installed`: an answer that could not read a source, found no package database, listed no package, stopped at a cap, cut a field to its byte limit or listed short rows) and the matcher's column is one the definition declares, and never produced a matching row. They are absent from the set because their query failed or was incomplete, not because they do not match, so `partial` is `true` whenever `agents_failed` is above zero and the set may be missing devices. An agent that failed once and later matched is a member and is not counted. An agent that never answered is neither a member nor counted in `agents_failed`; it is counted in `agents_unanswered`, so a set filled at the five-minute fill timeout reflects the answers stored by then and `partial` flags the agents still missing. The execution's `agents_targeted` (`GET /api/v1/executions/{id}`) shows how many were sent the query, but under confinement it counts only agents with a response row, so a confined caller cannot see the non-responders that way. The fill reads every stored answer of the execution, 500 rows at a time, up to 100,000 rows; past that bound the set is marked `failed` rather than filled as partial: it reads `device_count` `0`, `agents_failed` `0` and `partial` `false`, and the reason (`response rows exceed the members read bound`) is in the server log only, not in the set. Both are `0` / `false` for a set created from explicit device ids, and for a parentless set while it is still `pending`. A set created from a parent's members (the inventory and asynchronous producers) is never more complete than that parent: it carries the parent's `agents_failed` and `agents_unanswered` from creation, and an asynchronous producer's fill adds its own counts to them. Along a lineage the counters therefore sum over the chain, so only `partial` is a reliable signal, not the exact values. A `pending` or `failed` parent is refused with `409` `RESULT_SET_NOT_READY`. `parent_id` is `""` when the set has no parent. `source_kind` is one of `manual_curate` (direct `POST /result-sets`), `inventory_query`, `echo_query`, or `instruction_result`. `status` is `pending` until an asynchronous producer's dispatch responses land, then `materialized` (or `failed` if the dispatch could not be materialized).
 
 #### `GET /api/v1/result-sets`
 
@@ -14891,9 +14891,12 @@ The health of every connection: its queue depth, circuit state and one health wo
 requests. Not audited; `Cache-Control: no-store, private`. `data` is `{connections, total,
 circuit_known}`; each connection has `id`, `slug`, `origin` (scheme, host and port, no path),
 `auth_scheme` (the scheme's name only), `paused`, `quota_group`, `queue` (`pending`, `sending`,
-`retry_wait`, `needs_resolution`, `total`), `circuit` (`state` `closed`, `open` or `half_open`, with
+`retry_wait`, `needs_resolution`, `total`; `needs_resolution` counts every request in that state, the
+ones whose automatic check is open included), `circuit` (`state` `closed`, `open` or `half_open`, with
 `failures` and `retry_in_seconds`; or `state: "unavailable"`) and `health` (`ok`, `paused`,
-`circuit_open`, `circuit_half_open`, `needs_resolution` or `unknown`). The circuit is held in the
+`circuit_open`, `circuit_half_open`, `needs_resolution` (a request is held for an operator: one whose
+check is open and before its deadline does not count; the body does not say how many have an open check, and
+nor do the request list rows) or `unknown`). The circuit is held in the
 leader replica's memory: on any other replica `circuit_known` is `false`, every `circuit` is
 `unavailable` and `health` is `unknown` unless the connection is paused or holds a request.
 A snapshot when read. `503` (`retry_after_ms` 5000) when a figure cannot be read. No credential, path
@@ -15067,7 +15070,7 @@ string; an unknown or repeated key is refused):
 | `definition_id` | yes | request definition on the connection's allowed list |
 | `variables` | yes | object of strings; may be empty |
 | `caller_key` | no, but required when `ordering_key` is sent | 1 to 128 characters of letters, digits and `. _ : -` |
-| `ordering_key` | no | 1 to 128 characters of letters, digits and `. _ : -`. Requests with the same `ordering_key`, from the same account on the same connection, are sent in the order they were queued: Yuzu does not start sending one until every earlier request of the key has ended (`delivered`, `cancelled`, `expired` or `abandoned`); a `dead` or `needs_resolution` request holds the key until an operator acts. It is part of the payload a caller key is bound to: the same `caller_key` with a different `ordering_key` (or with none) is `409` `key_conflict`. A bad value, or one that is not a string, is `400` `bad_ordering_key`. A body with an `ordering_key` and no `caller_key` is `400` `ordering_key_needs_caller_key`: without the caller key a repeat of a submit whose answer was lost would queue a copy. |
+| `ordering_key` | no | 1 to 128 characters of letters, digits and `. _ : -`. Requests with the same `ordering_key`, from the same account on the same connection, are sent in the order they were queued: Yuzu does not start sending one until every earlier request of the key has ended (`delivered`, `cancelled`, `expired` or `abandoned`); a `dead` or `needs_resolution` request holds the key until an operator acts (a class C request whose own check marks it `delivered` is released without one). It is part of the payload a caller key is bound to: the same `caller_key` with a different `ordering_key` (or with none) is `409` `key_conflict`. A bad value, or one that is not a string, is `400` `bad_ordering_key`. A body with an `ordering_key` and no `caller_key` is `400` `ordering_key_needs_caller_key`: without the caller key a repeat of a submit whose answer was lost would queue a copy. |
 | `ttl_seconds` | no | integer, 1 second to 7 days, default 24 hours |
 
 An ordering key promises no arrival order at the vendor while an earlier attempt may still be in flight,
@@ -15119,17 +15122,21 @@ Fields of a list entry: `id`, `connection_id`, `connection_slug`, `pack`, `defin
 `generation`, `pack_version`, `has_caller_key`, `has_ordering_key`, `blocked_by` (the id of the earlier
 request of the same ordering key that keeps this one from being sent; present only while the request is
 held back by its key, and always a request of the same submitter), `payload_digest` (the first 16
-characters), `audit_pending` and `external_ref` (when held). `external_ref` is the vendor's
+characters), `audit_pending`, `check` (only while the sender's check of an unclear class C send is
+open or found more than one row: `{open, duplicate_found}` and, while it is open, `deadline_ms`,
+milliseconds since the epoch, when the check ends if it has no usable answer; `open` is also true while
+a check is being sent, when the request is `sending` and `delivered` and `abandon` are refused
+`wrong_state`; the list entries do not carry it) and `external_ref` (when held). `external_ref` is the vendor's
 reference: untrusted data, show it as text. The variables, the caller key, the ordering key, the attempt token and any
 vendor text are never returned. The credential failures (unavailable, mismatch, missing) all show as
-one neutral `outcome_reason`. `attempt_no` counts every claim, including claims given back for pacing.
+one neutral `outcome_reason` (`credential_problem`; a check refused for one of them shows `probe_credential_problem`). `attempt_no` counts every claim, including claims given back for pacing.
 `audit_pending` means the audit row for the latest finished attempt is not yet confirmed; rows for
 earlier attempts may be missing. A `retry_wait` request with `audit_pending` set is not retried
 until its row is stored. It does not cover a lost submit row, which the reconciler repairs
 separately.
 
 A single get also returns `accepted_actions`, by the request's state alone (`["cancel"]` for `pending` and `retry_wait`; `["cancel", "replay"]` for a `dead` request that has an
-ordering key and `["replay"]` for one that has none, even when its variables were removed and a replay would be refused `payload_expired`; `["delivered", "send_again", "abandon"]` for `needs_resolution`; empty otherwise) and `resolved_by_operator` (true when
+ordering key and `["replay"]` for one that has none, even when its variables were removed and a replay would be refused `payload_expired`; `["delivered", "send_again", "abandon"]` for `needs_resolution`, without `send_again` while its check is open or after the check found more than one row; for a `dead` request on which a check found more than one row, `["cancel"]` when it has an ordering key and empty when it has none, with no `replay`; empty otherwise) and `resolved_by_operator` (true when
 an operator ended or moved the request). For a request in `needs_resolution` it returns `attempts`:
 each with `attempt_no`, `send_intent_at_ms`, `late_result` and, when set, `result` and `settled_at_ms`,
 so the operator can decide. A stored row the server cannot read answers `422` with the reason
@@ -15185,7 +15192,9 @@ action that already took effect is `200` and changes nothing.
 | `404` | no such request (`not_found`) |
 | `413` | the body is over 4 KiB |
 | `409` `wrong_state` | the request is not in `needs_resolution` (and is not already in the requested end state) |
-| `409` `attempt_mismatch` | `expected_attempt_no` is not the request's current attempt number |
+| `409` `attempt_mismatch` | `expected_attempt_no` is not the request's current attempt number. Each check of a class C request raises the attempt number |
+| `409` `check_open` | `send_again` of a request whose automatic check is open: wait for the check to end, then read the request again; `delivered` and `abandon` are allowed meanwhile and close the check. No retry hint |
+| `409` `duplicate_found` | `send_again` of a request whose check found more than one row: read the vendor's records and mark the request `delivered` or `abandon` it. No retry hint |
 | `409` `preview_stale` | `send_again` with a `preview_token` that does not match the request or its connection's revision as they are now: read the preview again and repeat the call with the new token |
 | `422` `duplicate_risk_unconfirmed` | `send_again` without `confirm_duplicate_risk: true` |
 | `422` `not_replayable` | `send_again` with a `preview_token` for a request that fails a check the preview runs (for example its connection was deleted or its pack changed); the remediation names the refusal token, as for the preview |
@@ -15196,7 +15205,7 @@ action that already took effect is `200` and changes nothing.
 request or its connection's revision changed since that preview, the call is `409` `preview_stale`, and when the preview would be refused (for example the pack changed) it is `422` `not_replayable`; when it is absent nothing is
 checked. A `preview_token` with any other action is `400` `bad_body`.
 
-Audited as `outbound.request.resolve` (a `preview_stale` or `not_replayable` refusal is a `denied` row with that `reason`, and `not_replayable` also carries `refusal=` and the fixed token; an `outcome_unknown` answer leaves a `failure` row with `reason=outcome_unknown`). See the [operator runbook](../outbound-runbook.md).
+Audited as `outbound.request.resolve` (a `preview_stale` or `not_replayable` refusal is a `denied` row with that `reason`, and `not_replayable` also carries `refusal=` and the fixed token; an `outcome_unknown` answer leaves a `failure` row with `reason=outcome_unknown`; a `check_open` or `duplicate_found` refusal found on the first read of the request writes no row, and one found only on the second read writes `attempted` and then a `denied` row). See the [operator runbook](../outbound-runbook.md).
 
 #### `GET /api/v1/outbound/requests/{id}/preview`
 
@@ -15210,7 +15219,7 @@ token, an engine principal and an MCP-tier token are refused with `403`. A previ
 |---|---|
 | `request_id`, `state` | the request and the state it is in |
 | `next_generation` | the generation the next send would carry: it gives the vendor a new idempotency key |
-| `guarantee` | `receiver_dedup`, `none` or `probe_reconcile`, the definition's delivery guarantee class; `probe_reconcile` is a declaration only: this build sends no check, and a request of unclear outcome waits for an operator |
+| `guarantee` | `receiver_dedup`, `none` or `probe_reconcile`, the definition's delivery guarantee class; for `probe_reconcile` the sender asks the vendor with the pack's check request after an unclear send and never sends the request again by itself |
 | `method`, `url` | the method and the URL (`https`, the connection's host and port, then the path and query as rendered) |
 | `headers` | `[{name, value, credential}]` in send order; the header that would carry the connection's credential is listed by name with the value `[credential]` and `credential: true`. The credential is never read |
 | `content_type`, `body` | the rendered body, or empty when there is none or it is not shown |
@@ -15229,6 +15238,7 @@ token, an engine principal and an MCP-tier token are refused with `403`. A previ
 | `401`, `403` | unauthenticated; no `OutboundRequest:Write`, an engine principal, a service-scoped token or an MCP-tier token |
 | `404` | no such request (`not_found`) |
 | `409` `wrong_state` | the request is not `dead` or `needs_resolution` |
+| `409` `check_open`, `duplicate_found` | the request is in `needs_resolution` and its check is open, or in `needs_resolution` or `dead` and its check found more than one row: it cannot be sent again or replayed, so it has no preview |
 | `409` `payload_expired` | the request's variables were removed 30 days after it ended |
 | `422` `not_replayable` | the request fails a check the preview runs; the remediation names the fixed refusal token (`connection_removed`, `definition_not_allowed`, `definition_not_shipped`, `pack_changed`, `connection_invalid`, `render_fault` or `prepare_failed`). A paused connection is not a refusal |
 | `503` | the request store is unavailable: `Retry-After: 5` and `retry_after_ms: 5000` |
@@ -15237,8 +15247,10 @@ token, an engine principal and an MCP-tier token are refused with `403`. A previ
 
 Send a `dead` request again. **Permission:** `OutboundRequest:Write` (Administrator by default), MFA step-up on a
 browser session. A token of the supervised tier or lower is refused with `403`; use `replay_outbound_request`.
-A `dead` request had no effect in its current generation (it was refused before a send, or the vendor rejected it),
-so a replay needs no duplicate-risk confirmation. The `effect_unknown` check reads only the attempt of the
+Yuzu treats a `dead` request as having had no effect in its current generation (it was refused before a send, or the
+vendor's answer is read as a rejection or a throttle), so a replay needs no duplicate-risk confirmation. When the
+vendor's answer ended the request (`rejected_by_vendor` or `throttle_beyond_horizon`), search the vendor for the
+record before you replay: Yuzu does not check that the vendor created nothing before it answered. The `effect_unknown` check reads only the attempt of the
 latest claim: when an operator sent the request again earlier (`generation` above 1 after a `send_again`),
 read the earlier attempts in the audit rows of the request and search the vendor before you replay. The request goes back to `pending` with the generation raised by
 one (so the vendor sees a new idempotency key) and a full default lifetime. It keeps its submitter, its caller key,
@@ -15265,6 +15277,7 @@ nothing. A replay counts toward the queue limits as a submit does.
 | `409` `attempt_mismatch` | `expected_attempt_no` is not the request's current attempt number |
 | `409` `payload_expired` | the request's variables were removed 30 days after it ended: submit a new request |
 | `409` `effect_unknown` | the attempt of the request's latest claim may have reached the vendor: the request is not replayed (an attempt of an earlier claim is not checked) |
+| `409` `duplicate_found` | a check found more than one row for the request, even when a `send_again` was accepted before the finding arrived: the request is not replayed, and its `accepted_actions` list no `replay` |
 | `409` `preview_stale` | the request or its connection's revision changed since the preview: preview again |
 | `413` | the body is over 4 KiB |
 | `422` `not_replayable` | the request fails a check the preview runs (a changed pack is `pack_changed`, not `preview_stale`); the remediation names the refusal token, as for the preview |

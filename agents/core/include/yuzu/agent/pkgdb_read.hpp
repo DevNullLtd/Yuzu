@@ -940,6 +940,7 @@ template <typename Visit>
 /// accepted (every header was given to the visitor); a failure means NOTHING the visitor kept may be
 /// used.
 struct RpmHostRead {
+    bool found = false; ///< a database file was found, with or without a package in it
     bool has_packages = false;
     std::string failure;
 };
@@ -976,6 +977,7 @@ template <typename Visit>
             return out;
         }
         if (rpm.found) {
+            out.found = true;
             if (rpm.opened)
                 read_dirs.push_back(*rpm.opened);
             if (rpm.headers != 0) {
@@ -994,6 +996,21 @@ template <typename Visit>
     if (a_link_is_unresolved())
         out.failure = failure_token("rpmdb", PkgDbCause::symlink_refused);
     return out; // otherwise neither: the plugin's pacman and apk legs run
+}
+
+/// read_rpm_host collecting every header into `packages`.
+[[nodiscard]] inline RpmHostRead read_rpm_packages(const std::string& root, const Limits& lim,
+                                                   const std::function<bool()>& expired,
+                                                   std::vector<RpmPackage>& packages) {
+    return read_rpm_host(
+        root, lim, expired,
+        [&packages](std::span<const std::uint8_t> blob, PkgDbBudget& budget) -> yuzu::shared::PkgDbVoid {
+            auto pkg = collect_header(blob, budget);
+            if (!pkg)
+                return std::unexpected(pkg.error());
+            packages.push_back(std::move(*pkg));
+            return {};
+        });
 }
 
 /// dpkg is the answer only when a stanza is `installed`: what inv_record_from_dpkg requires, and the
@@ -1026,15 +1043,7 @@ template <typename Visit>
     }
 
     std::vector<RpmPackage> packages;
-    const auto rpm = detail::read_rpm_host(
-        root, lim, expired,
-        [&packages](std::span<const std::uint8_t> blob, PkgDbBudget& budget) -> yuzu::shared::PkgDbVoid {
-            auto pkg = detail::collect_header(blob, budget);
-            if (!pkg)
-                return std::unexpected(pkg.error());
-            packages.push_back(std::move(*pkg));
-            return {};
-        });
+    const auto rpm = detail::read_rpm_packages(root, lim, expired, packages);
     if (!rpm.failure.empty())
         out.failure = rpm.failure;
     else if (rpm.has_packages) {
@@ -1344,6 +1353,149 @@ read_package_files(const std::string& root, std::string_view name, const Limits&
         return failed(rpm.failure);
     if (rpm.has_packages)
         out.database_found = true;
+    return out;
+}
+
+// ── what changed, and when ──────────────────────────────────────────────────
+
+/// One installed package and when its installed state last changed.
+struct PackageChange {
+    std::string name;
+    std::string version; ///< dpkg: the Version field; rpm: [epoch:]version-release
+    std::string arch;
+    std::optional<std::int64_t> changed_at; ///< Unix seconds; empty when the database gives none
+    HostPackages::Ecosystem ecosystem = HostPackages::Ecosystem::none; ///< the database it came from
+};
+
+/// The installed packages of the host with the record time of each (see PackageChange::changed_at). `failure` set
+/// means NOTHING was returned (the readers' tokens verbatim, or pkgdb:timeout). With no failure,
+/// `database_found` false means no dpkg or rpm database exists. `degraded` names, comma-joined, what
+/// the listed rows are short of; the list itself is whole.
+struct PackageChanges {
+    bool database_found = false;
+    std::string failure;
+    std::string degraded;
+    std::vector<PackageChange> packages;
+};
+
+namespace detail {
+/// `expired` is polled once per this many packages.
+inline constexpr std::size_t kChangesPollEvery = 256;
+} // namespace detail
+
+/// Every installed package under `root` ("/" in production) with the time it last changed: rpm's own
+/// install time, dpkg's list-file time. Like read_package_files this queries BOTH databases, so a
+/// host that holds packages in both lists both; a failure of either passes through verbatim and
+/// nothing is returned. `expired` is polled every kChangesPollEvery packages and a lapse is
+/// pkgdb:timeout. dpkg's version comes from the status text and its time from a separate list file,
+/// which can disagree while dpkg runs, so the whole read is bracketed (see the file comment): the
+/// roster identity is taken before the status read and again after the rpm read, on every host,
+/// and a journal record at the end is dpkg_updates:locked, a different status identity
+/// dpkg_status:changed_during_read and a different status.d identity
+/// dpkg_status_d:changed_during_read, with no packages on any of them. Not bounded by a wall clock on
+/// its own: reach it through read_package_changes_bounded.
+[[nodiscard]] inline PackageChanges read_package_changes(const std::string& root, const Limits& lim,
+                                                         const std::function<bool()>& expired) {
+    PackageChanges out;
+    const auto failed = [](std::string token) { return PackageChanges{.failure = std::move(token)}; };
+    const auto note = [&out](const std::string& token) {
+        out.degraded += out.degraded.empty() ? token : "," + token;
+    };
+    const auto lapsed = [&expired](std::size_t n) {
+        return n % detail::kChangesPollEvery == 0 && expired && expired();
+    };
+    const auto timed_out = [&failed] {
+        return failed(detail::failure_token("pkgdb", PkgDbCause::timeout));
+    };
+    const auto before = detail::stamp_dpkg_roster(root, lim, expired);
+    if (!before)
+        return failed(before.error());
+    auto dpkg = detail::read_dpkg(root, lim, expired);
+    if (!dpkg.failure.empty())
+        return failed(std::move(dpkg.failure));
+    // A status.d directory is a dpkg database even with no entry in it.
+    out.database_found = before->status.present || before->status_d_dir != detail::Stamp{};
+
+    if (detail::any_installed(dpkg.packages)) {
+        // dpkg rewrites a package's info/<leaf>.list on every install and upgrade, so that file's
+        // mtime is the package's last change. The list is stat'ed relative to the opened info
+        // directory and never followed: a link, a missing file or a non-file gives no date, never a
+        // failure. An absent directory (an image that ships status.d alone) leaves every row undated
+        // and is named in `degraded`; any other failure to open it fails the read.
+        const std::string info_path = detail::join(root, "var/lib/dpkg/info");
+        auto info = yuzu::shared::open_dir_no_follow(info_path);
+        std::optional<yuzu::shared::DpkgInfodbFormat> format;
+        if (info.opened()) {
+            const auto read = detail::read_infodb_format(info.dir.fd());
+            if (!read)
+                return failed(detail::failure_token("dpkg_list", read.error()));
+            format = *read;
+        } else if (info.err == ENOENT) {
+            note(detail::failure_token("dpkg_list", PkgDbCause::unreadable));
+        } else {
+            return failed(
+                detail::failure_token("dpkg_list", detail::dir_open_cause(info_path, info.err)));
+        }
+        std::size_t n = 0;
+        bool versionless = false;
+        for (auto& p : dpkg.packages) {
+            if (p.status != "installed")
+                continue;
+            if (lapsed(n++))
+                return timed_out();
+            versionless = versionless || p.version.empty();
+            std::optional<std::int64_t> at;
+            if (format) {
+                if (const auto leaf = yuzu::shared::dpkg_list_leaf(
+                        p.name, p.architecture,
+                        p.multi_arch_same && *format == yuzu::shared::DpkgInfodbFormat::multiarch)) {
+                    struct stat st {};
+                    if (::fstatat(info.dir.fd(), leaf->c_str(), &st, AT_SYMLINK_NOFOLLOW) == 0 &&
+                        S_ISREG(st.st_mode))
+                        at = static_cast<std::int64_t>(st.st_mtime);
+                }
+            }
+            out.packages.push_back({std::move(p.name), std::move(p.version),
+                                    std::move(p.architecture), at, HostPackages::Ecosystem::dpkg});
+        }
+        // An installed stanza always carries a Version; one without is a damaged record. The row is
+        // kept, with its empty version, and the answer says so.
+        if (versionless)
+            note(detail::failure_token("dpkg_status", PkgDbCause::corrupt));
+    }
+
+    std::vector<RpmPackage> packages;
+    const auto rpm = detail::read_rpm_packages(root, lim, expired, packages);
+    if (!rpm.failure.empty())
+        return failed(rpm.failure);
+    // The closing half of the bracket, after both databases and whatever dpkg listed: a journal
+    // record, or a different roster identity, means dpkg ran since the status read, so the dpkg
+    // rows (or their absence) may not stand beside the rows read after them.
+    PkgDbBudget clock{.expired = expired};
+    if (auto journal = detail::dpkg_updates_failure(root, lim, clock); !journal.empty())
+        return failed(std::move(journal));
+    const auto after = detail::stamp_dpkg_roster(root, lim, expired);
+    if (!after)
+        return failed(after.error());
+    if (after->status != before->status)
+        return failed(detail::failure_token("dpkg_status", PkgDbCause::changed_during_read));
+    if (after->status_d_dir != before->status_d_dir || after->status_d != before->status_d)
+        return failed(detail::failure_token("dpkg_status_d", PkgDbCause::changed_during_read));
+    out.database_found = out.database_found || rpm.found;
+    if (!rpm.has_packages)
+        return out;
+    std::size_t n = 0;
+    for (auto& p : packages) {
+        if (lapsed(n++))
+            return timed_out();
+        std::string version = p.epoch ? std::to_string(*p.epoch) + ":" : std::string{};
+        version += p.version + "-" + p.release;
+        std::optional<std::int64_t> at;
+        if (p.install_time)
+            at = static_cast<std::int64_t>(*p.install_time);
+        out.packages.push_back({std::move(p.name), std::move(version), std::move(p.arch), at,
+                                HostPackages::Ecosystem::rpm});
+    }
     return out;
 }
 

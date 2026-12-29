@@ -20,6 +20,12 @@
 /// when all pass. The transport's `send` checks the request again (see PreparedRequest in
 /// outbound_transport.hpp); this check is not the only one.
 ///
+/// classify_probe_result is the same for the check of a class C mutation: the read that declares
+/// `matches`, sent to find the record that carries the request's wire key. Only a consistent,
+/// Definite transport result reaches evaluate_probe; every other outcome (not sent, ambiguous,
+/// effect assumed, or a result that disagrees with itself) is `ReadFailed` with no finding, as for
+/// any read.
+///
 /// classify_send_result maps on `core.outcome`, after checking that it is the outcome of
 /// `core.reason` (outcome_of); a result that disagrees with itself fails closed. For a mutation:
 /// Definite is evaluate_response on the response the transport read (which validates the
@@ -130,6 +136,16 @@ struct SendVerdict {
     OutcomeReason transport_reason = OutcomeReason::InvalidRequest;
 };
 
+namespace detail {
+
+/// Is the transport's outcome the one its own reason implies? A result that disagrees with itself
+/// decides nothing: the callers fail closed.
+[[nodiscard]] constexpr bool transport_consistent(const SendCore& core) noexcept {
+    return core.outcome == outcome_of(core.reason);
+}
+
+} // namespace detail
+
 /// The verdict on `result` for a send of `def`. See the file comment. An exception from here after
 /// the request was sent means `Ambiguous`, never a retry.
 [[nodiscard]] inline SendVerdict classify_send_result(const RequestDefinition& def,
@@ -150,7 +166,7 @@ struct SendVerdict {
         e.outcome = mutation ? ContractOutcome::Ambiguous : ContractOutcome::ReadFailed;
         e.undecidable = true;
     };
-    if (core.outcome != outcome_of(core.reason)) {
+    if (!detail::transport_consistent(core)) {
         closed();
         return out;
     }
@@ -174,6 +190,29 @@ struct SendVerdict {
     }
     closed();
     return out;
+}
+
+/// The verdict on `result` for the check `def` (a read that declares `matches`) of the request
+/// that carried `wire_key`. See the file comment. An exception from here after the request was
+/// sent leaves the mutation's effect unknown and never leads to a send of it.
+[[nodiscard]] inline ProbeVerdict classify_probe_result(const RequestDefinition& def,
+                                                        std::string_view wire_key,
+                                                        const SendResult& result,
+                                                        const EvalContext& ctx) {
+    const SendCore& core = result.core;
+    ProbeVerdict out;
+    Evaluation& e = out.evaluation;
+    e.outcome = ContractOutcome::ReadFailed;
+    if (def.effect != Effect::Read || !detail::transport_consistent(core)) {
+        e.undecidable = true;
+        return out;
+    }
+    if (core.outcome != SendOutcome::Definite)
+        return out;
+    return evaluate_probe(def, wire_key,
+                          CompleteResponse{core.status, HeaderView{core.response_headers},
+                                           core.response_body, core.body_not_identity},
+                          ctx);
 }
 
 } // namespace yuzu::server::outbound
