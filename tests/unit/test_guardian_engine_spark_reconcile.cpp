@@ -14222,11 +14222,12 @@ struct CongestedFollowerRig10874 {
         REQUIRE(rt != nullptr);
         return *rt;
     }
-    void push(std::uint64_t generation, bool with_pair) {
+    void push(std::uint64_t generation, bool with_pair, bool full_sync = true) {
         gpb::GuaranteedStatePush p;
-        p.set_full_sync(true);
+        p.set_full_sync(full_sync);
         p.set_policy_generation(generation);
-        *p.add_rules() = make_service_rule("r0", true, "SvcSeed");
+        if (full_sync)
+            *p.add_rules() = make_service_rule("r0", true, "SvcSeed");
         if (with_pair) {
             *p.add_rules() = make_service_rule("r1");
             *p.add_rules() = make_service_rule("r2");
@@ -14261,8 +14262,10 @@ struct CongestedFollowerRig10874 {
         REQUIRE(yuzu::test::spin_until([&] { return f.engine->active_io_workers() == 0; }, 10s));
         REQUIRE(f.engine->spark_armed_rule_count() == 1);
 
+        // A delta, so the seed is not armed again: the hang must fall on the pair's key, and
+        // a re-carried seed can reach watch() again (seen on a host with no system D-Bus).
         f.mechanism->hang_next_watch();
-        push(second_generation, /*with_pair=*/true);
+        push(second_generation, /*with_pair=*/true, /*full_sync=*/false);
         REQUIRE(f.mechanism->wait_entered_hang(30s));
         key = f.mechanism->hung_watch_key();
         hung_workers = 1;
@@ -14305,16 +14308,7 @@ TEST_CASE("#10874 dormant (prefer_spark=true): a rule whose arm expired behind c
     r.use_fake_clock();
     r.congest(CongestedFollowerRig10874::kHeld); // the same generation the agent already holds
 
-    // The hung head is now refused late: its key is free again and its failure stays.
-    r.f.mechanism->set_late_watch_outcome(FakeServiceMechanism::LateWatchOutcome::Refuse);
-    r.f.mechanism->release_hang();
-    auto& rt = r.runtime(); // once, outside the poll (runtime() holds a REQUIRE)
-    REQUIRE(yuzu::test::spin_until(
-        [&] {
-            return r.f.engine->active_io_workers() == 0 &&
-                   rt.claim_queue_depth_for_test(r.key) == 0;
-        },
-        10s));
+    r.refuse_head();
     // Read before the next tick, which is free to retry the follower.
     REQUIRE(r.f.engine->spark_armed_rule_count() == 1); // only the seed
     REQUIRE(r.f.mechanism->watch_call_count() == 2);
