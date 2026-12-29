@@ -1231,7 +1231,7 @@ by each handler.
   un-enrolled accounts and API/MCP tokens pass (except on the two
   `kFactorCredential` rows, which refuse every non-local session); engine
   principals are denied.
-  "High-risk" names these 59 routes (54 ordinary rows and the 2 `kFactorCredential` rows); it is not a completeness claim. Other
+  "High-risk" names these 59 routes (57 ordinary rows and the 2 `kFactorCredential` rows); it is not a completeness claim. Other
   mutating routes and all MCP tools are not MFA-step-up gated in this release:
   73 REST rows are still `kPendingRuling` (among them CA revoke and
   issue-code-signing, and `PUT /api/config/*`), and MCP is governed by the MCP tier
