@@ -219,7 +219,8 @@ ProtectionSection watched_service_rows(ServiceListOs os, std::string_view text,
             line.remove_suffix(1);
         if (!line.starts_with("svc|"))
             continue;
-        // The services plugin escapes nothing, so every '|' splits.
+        // Every '|' splits: the services plugin escapes nothing, and its Windows writer replaces
+        // '|', CR and LF in a name and a display name.
         std::vector<std::string_view> t;
         for (std::size_t from = 0;;) {
             const std::size_t bar = line.find('|', from);
@@ -230,7 +231,8 @@ ProtectionSection watched_service_rows(ServiceListOs os, std::string_view text,
         }
         if (os == ServiceListOs::launchd && t[1] == "__truncated__")
             return status_only("constrained", "agent:truncated");
-        // A Windows display name or a unit description may hold '|': those rows may be wider.
+        // A unit description may hold '|', so its row may be wider. A Windows row is five columns
+        // as written; the test stays tolerant, reading the state from the column before the last.
         const bool shaped = os == ServiceListOs::launchd   ? t.size() == 5
                             : os == ServiceListOs::windows ? t.size() >= 5
                                                            : t.size() >= 4;

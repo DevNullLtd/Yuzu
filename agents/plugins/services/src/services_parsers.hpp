@@ -37,6 +37,7 @@
 #include <yuzu/agent/runner_status.hpp>     // yuzu::agent::classify_runner_failure
 #include <yuzu/agent/subprocess_runner.hpp> // yuzu::agent::SubprocessResult
 
+#include <algorithm>
 #include <cctype>
 #include <cstddef>
 #include <format>
@@ -201,11 +202,19 @@ inline bool is_safe_service_name(std::string_view name) {
 // whether the service runs from the column before the last (Windows, status), column 2 (systemd,
 // SUB state) or column 2 (launchd, pid).
 
+/// A '|', CR or LF in the name or the display name is written as '?', so one service is one
+/// line of five columns. '?' is outside the watched-name grammar.
 [[nodiscard]] inline std::string windows_service_row(std::string_view name,
                                                      std::string_view display_name,
                                                      std::string_view status,
                                                      std::string_view startup_type) {
-    return std::format("svc|{}|{}|{}|{}", name, display_name, status, startup_type);
+    const auto column = [](std::string_view in) {
+        std::string out{in};
+        std::ranges::replace_if(
+            out, [](char c) { return c == '|' || c == '\r' || c == '\n'; }, '?');
+        return out;
+    };
+    return std::format("svc|{}|{}|{}|{}", column(name), column(display_name), status, startup_type);
 }
 
 [[nodiscard]] inline std::string systemd_service_row(std::string_view unit,

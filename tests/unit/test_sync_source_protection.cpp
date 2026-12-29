@@ -589,6 +589,14 @@ TEST_CASE("protection services: the rows the services plugin writes read back on
                svc::systemd_service_row("Spooler.service", "dead", "")) == expected);
     CHECK(read(ServiceListOs::launchd, svc::launchd_service_row("sshd", "412", "0", "automatic"),
                svc::launchd_service_row("Spooler", "-", "78", "disabled")) == expected);
+
+    // Another service's display name never reads as a row of its own.
+    CHECK(watched_service_rows(
+              ServiceListOs::windows,
+              svc::windows_service_row("x", "y\nsvc|sshd|z|running|automatic", "stopped", "manual") +
+                  "\n",
+              kWatched)
+              .rows == Rows{{"Spooler", "not_found"}, {"sshd", "not_found"}});
 }
 
 TEST_CASE("protection services: an answer that cannot be trusted carries no rows",

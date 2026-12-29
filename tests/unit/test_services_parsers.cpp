@@ -37,6 +37,17 @@ using yuzu::services::parse_systemctl_list_units;
 using yuzu::services::SystemdUnitEntry;
 using yuzu::services::systemctl_set_start_mode_argv;
 
+// ── windows_service_row ──────────────────────────────────────────────────────
+
+TEST_CASE("services: a Windows row replaces separator and line-break bytes in both names",
+          "[services][windows]") {
+    using yuzu::services::windows_service_row;
+    CHECK(windows_service_row("a|b\r\n", "Print | Spool\r\nHost", "running", "automatic") ==
+          "svc|a?b??|Print ? Spool??Host|running|automatic");
+    CHECK(windows_service_row("Spooler", "Print Spooler", "stopped", "manual") ==
+          "svc|Spooler|Print Spooler|stopped|manual");
+}
+
 // ── parse_systemctl_list_units ───────────────────────────────────────────────
 
 TEST_CASE("services: parse_systemctl_list_units parses a well-formed multi-row listing",
