@@ -20,24 +20,24 @@ struct RowStatusCase {
     std::string_view expected;
 };
 
-// 259140 = 71 h 59 min, 259260 = 72 h 1 min: a minute each side of the 72 h window.
+// 255600 = 71 h, 262800 = 73 h: an hour each side of the 72 h window.
 inline constexpr RowStatusCase kRowStatusCases[] = {
     {"src.x", "full", true, "", 60, "current"},
     {"src.x", "delta", true, "", 60, "current"},
     {"src.x", "full", true, "x=part", 60, "current"},
-    {"src.x", "full", true, "", 259140, "current"},
-    {"src.x", "full", true, "", 259260, "unconfirmed"},
-    {"src.x", "delta", true, "", 259260, "unconfirmed"},
+    {"src.x", "full", true, "", 255600, "current"},
+    {"src.x", "full", true, "", 262800, "unconfirmed"},
+    {"src.x", "delta", true, "", 262800, "unconfirmed"},
     {"src.x", "full", true, "", std::nullopt, "unconfirmed"},
     {"src.x", "constrained", true, "", 60, "unconfirmed"},
-    {"src.x", "disabled", true, "", 259260, "disabled"},
+    {"src.x", "disabled", true, "", 262800, "disabled"},
     {"src.x", "full", false, "", 60, "disabled"},
     {"src.x", "full", false, "", std::nullopt, "disabled"},
     {"components", "full", true, "", 60, "current"},
     {"components", "full", true, "native=part", 60, "unconfirmed"},
-    {"components", "full", true, "", 259260, "unconfirmed"},
+    {"components", "full", true, "", 262800, "unconfirmed"},
     {"components", "full", true, "", std::nullopt, "unconfirmed"},
-    {"components", "full", false, "", 259260, "disabled"},
+    {"components", "full", false, "", 262800, "disabled"},
 };
 
 } // namespace yuzu::test

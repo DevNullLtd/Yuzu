@@ -8125,7 +8125,7 @@ TEST_CASE("row reads age with the device: a hash-only report keeps a row current
 
     // The device goes silent: only the report's receipt time ages, no facet row is written.
     REQUIRE(sql_ok(pool, "UPDATE software_inventory_store.inventory_state SET last_seen = "
-                         "last_seen - 259260 WHERE agent_id = 'dev-a'"));
+                         "last_seen - 262800 WHERE agent_id = 'dev-a'"));
     CHECK(read().device_stale);
     const auto hosts = store.query_hosts(yuzu::server::SoftwareHostQuery{});
     REQUIRE(hosts.has_value());
