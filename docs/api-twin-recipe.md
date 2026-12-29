@@ -511,6 +511,14 @@ to check alongside the four tables in §3's checklist — `docs/mcp-server.md:38
 not name it, and neither did the four-table framing this document opened with, which is itself a
 correction worth carrying forward from writing this recipe.
 
+When the decision is that ONE tool needs a ticket although its pair does not, or must not have one although its pair does, the
+answer is a tool-name list, never a pair-level entry: `AuthRoutes::require_permission` mirrors the pair-keyed rule on every non-MCP
+transport, so a pair entry also changes every REST route that shares the pair. `mcp_policy.hpp` has two such closed lists,
+`kApprovalExemptTools` and `kApprovalForcedTools` (the latter holds `deploy_guardian_baseline`, whose ticket is waived per call when
+every member Guard and, on a redeploy, every dropped previous member is in `audit` mode), both read only through `requires_approval_for_tool()`. Adding a name to either is a
+security decision. A tool that needs a ticket also needs a gate that refuses what the operation would refuse anyway before it mints or
+spends one (`mcp_baseline_lifecycle_gate.hpp` is the reference), so an approval is not used up by a call the gate refuses.
+
 ### Superseding, not duplicating, `docs/mcp-server.md`
 
 `docs/mcp-server.md:38` already carries an "Adding a tool (checklist)" bullet covering the four
@@ -770,6 +778,10 @@ Baseline `PUT` and `update_guardian_baseline` are the reference (`guardian_basel
 - **One shared operation** decides the precondition for REST, MCP and the dashboard, and a refusal
   made before the `attempted` audit row writes one `denied` closing row (`precondition failed`,
   `precondition required`) and spends no `attempted` row.
+- **An optional precondition still compares.** The Baseline deploy and delete accept `If-Match` as optional, and
+  without it they compare the token of the row they read themselves, inside the write, so a change made after that read is refused
+  (`412`, MCP `-32602`) and nothing is written. The token covers only the row it is the version of: it does not move when a related
+  row (a Guard) changes, so a doc says what it does not cover instead of implying it does.
 
 ---
 

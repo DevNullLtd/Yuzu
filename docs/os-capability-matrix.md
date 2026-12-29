@@ -166,7 +166,7 @@ duplicates.
 | vuln_scan | ✅ | ✅ | 🟡 | linux/apple/win branches; macOS is constrained: system_profiler applications only (Homebrew not scanned), the five status tools' lines measured on one macOS 27.0.1 host (the Firewall line is the disabled state) and the path-form and bare-domain `defaults` key-absent lines (macOS 27.0.1, as euid 501 only), the rest unmeasured, no open-port check. See `agents/plugins/vuln_scan/README.md` |
 | wifi | ✅ | 🟡 | 🟡 | win/linux/apple all implemented; Linux 🟡 and macOS 🟡 — both declare `constrained` (see the generated block); macOS `connected` via CoreWLAN (`wifi_corewlan.mm`), `list_networks` legacy `airport -s`/`system_profiler` (connection depth: the **Live — Wi-Fi current connection** row) |
 | windows_optional_features | ✅ | ⛔ | ⛔ | Windows-only: DISM API `DismOpenSession(DISM_ONLINE_IMAGE)` + `DismGetFeatures`/`DismGetFeatureInfo` for both `list` and `info` — verified live on the-rig under `NT AUTHORITY\SYSTEM`. Off-Windows both actions are declared `unsupported` — DISM has no Linux/macOS equivalent |
-| windows_updates | ✅ | ✅ | ✅ | `patch_connectivity` caps caller targets at 16 and refuses loopback/link-local/metadata/multicast/reserved resolved addresses on every OS, and a dispatch holds an ordinary command worker for up to about 60 s (owner-accepted residual); update history / rpm+apt / `system_profiler` install history (Linux/mac report installed-package history) |
+| windows_updates | ✅ | ✅ | ✅ | `patch_connectivity` caps caller targets at 16 and refuses loopback/link-local/metadata/multicast/reserved resolved addresses on every OS, and a dispatch holds an ordinary command worker for up to about 60 s (owner-accepted residual); `installed` reads the Windows Update Agent history plus the QFE list on Windows, the package databases in-process on Linux (every package, dated by rpm's install time or by the modification time of dpkg's list file where the database has one) and `system_profiler SPInstallHistoryDataType -json` on macOS |
 | wmi | ✅ | ⛔ | ⛔ | Windows-only (`#ifndef _WIN32` → not available) |
 | wol | ✅ | ✅ | ✅ | `wol_plugin.cpp` — `_WIN32` vs POSIX portable UDP broadcast (wake); `check` reachability is native on every platform (unprivileged ICMP echo with a TCP-connect fallback on port 443, ADR-3002 rung 1) — no subprocess spawn, no `ping` shell-out |
 
@@ -1027,9 +1027,9 @@ implementation is.
 | windows_optional_features | info | linux | unsupported | - | - | Windows-only: DISM has no Linux/macOS equivalent |
 | windows_optional_features | info | macos | unsupported | - | - | Windows-only: DISM has no Linux/macOS equivalent |
 | windows_optional_features | info | windows | supported | 1 | DISM API DismOpenSession(DISM_ONLINE_IMAGE) + DismGetFeatures/DismGetFeatureInfo | verified live on the-rig under NT AUTHORITY\\SYSTEM, 2026-09-08 |
-| windows_updates | installed | linux | supported | 2 | rpm+apt | - |
-| windows_updates | installed | macos | supported | 2 | system_profiler | - |
-| windows_updates | installed | windows | supported | 1 | wmi_bounded_query | - |
+| windows_updates | installed | linux | supported | 1 | pkgdb_in_process_read | - |
+| windows_updates | installed | macos | supported | 2 | system_profiler_json | - |
+| windows_updates | installed | windows | supported | 1 | wua_history+wmi_bounded_query | - |
 | windows_updates | missing | linux | supported | 2 | apt+yum | - |
 | windows_updates | missing | macos | supported | 2 | softwareupdate | - |
 | windows_updates | missing | windows | supported | 1 | wua_com_async_search | - |
