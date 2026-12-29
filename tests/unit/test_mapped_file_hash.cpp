@@ -235,6 +235,8 @@ TEST_CASE("a mapped name off the local disks is refused with no open",
           "[mapped_files][bounded_os_call][agent]") {
     MappedFileHashRequest remote;
     remote.path = "\\Device\\Mup\\server\\share\\library.dll";
+    // The shape a listing gives such a name: no identity.
+    CHECK(hashed(remote).outcome == DescriptorHashOutcome::unverifiable_filesystem);
     remote.expected_object_id = 1;
     remote.expected_object_dev = 1;
     // An open of this name would answer path_unavailable; the refusal comes before it.

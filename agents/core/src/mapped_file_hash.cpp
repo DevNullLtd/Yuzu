@@ -101,18 +101,19 @@ namespace sh = yuzu::shared;
 
 #elif defined(_WIN32)
 
-/// The hash on the worker. A listing with no identity and a name off the local disks are refused
-/// with nothing opened; then the name is opened for attributes only, with no reparse point followed,
-/// and that handle goes through the descriptor hash's own-handle tail. A file of another identity
-/// there means the path does not name the listed file.
+/// The hash on the worker. A name off the local disks is refused first, then a listing with no
+/// identity, both with nothing opened; then the name is opened for attributes only, with no reparse
+/// point followed, and that handle goes through the descriptor hash's own-handle tail. A file of
+/// another identity there means the path does not name the listed file.
 [[nodiscard]] DescriptorHashRead hash_mapped_os(const MappedFileHashRequest& request,
                                                 std::uint64_t max_bytes,
                                                 std::chrono::steady_clock::time_point stop_at) {
     constexpr NTSTATUS kAccessDenied = static_cast<NTSTATUS>(0xC0000022L);
-    if (request.expected_object_id == 0 || request.expected_object_dev == 0)
-        return answer(sh::DescriptorHashOutcome::path_unavailable);
+    // The name first: a listing gives a name off the local disks no identity.
     if (!sh::nt_name_on_local_disk(request.path))
         return answer(sh::DescriptorHashOutcome::unverifiable_filesystem);
+    if (request.expected_object_id == 0 || request.expected_object_dev == 0)
+        return answer(sh::DescriptorHashOutcome::path_unavailable);
     const auto opened = yuzu::win::open_nt_name_for_attributes(
         yuzu::win::to_wide(request.path, /*strict=*/true));
     if (opened.status == yuzu::win::NoReparseOpen::unsupported)
