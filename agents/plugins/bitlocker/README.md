@@ -98,7 +98,7 @@ The schema carries no percentage encrypted, recovery protector, TPM or LUKS deta
 | `CONSTRAINED` | `PARTIAL` | `diskutil:no_volumes_parsed`, `diskutil:output_truncated` or `diskutil:exit_nonzero` | macOS: the `diskutil` listing held no volume, was cut off, or `diskutil` exited with a non-zero code; the volumes it did print are still reported |
 | `CONSTRAINED` | `PARTIAL` | `fdesetup:output_truncated` | macOS: the `fdesetup status` output was cut off; the volumes are still read |
 | `CONSTRAINED` | `PARTIAL` | `fdesetup:exit_nonzero` | macOS: `fdesetup status` printed a settled line with an exit code that does not go with it (anything but 0, or 1 for `FileVault is Off.`); the volumes are still read |
-| `CONSTRAINED` | `PARTIAL` | `diskutil:volume_unreadable` | macOS: a volume record of the listing was not read in full (no role, a `FileVault:` value other than the known ones, or no volume header); its row, if it has a disk id, says what was read |
+| `CONSTRAINED` | `PARTIAL` | `diskutil:volume_unreadable` | macOS: a volume record of the listing was not read in full (no disk id or role, two different roles, a `FileVault:` value other than the known ones, a repeated `FileVault:` or `Encrypted:` line, or no volume header); its row, if it has a disk id and is not a skipped role, says what was read |
 | `UNAVAILABLE` | `PARTIAL` | `subprocess_runner:spawn_error` | macOS: a tool could not be spawned at all |
 | `CONSTRAINED` | `PARTIAL` | `subprocess_runner:deadline` | macOS: the 20-second deadline elapsed and the still-running tool was killed |
 | `CONSTRAINED` | `PARTIAL` | `subprocess_runner:cancelled` | macOS: the run was cancelled before it finished |

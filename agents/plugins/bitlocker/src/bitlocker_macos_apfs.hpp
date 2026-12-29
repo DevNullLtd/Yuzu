@@ -95,14 +95,19 @@ inline std::string extract_parenthetical(std::string_view s) {
     return {};
 }
 
-/// Split "key: value" on the first colon, trimming both sides. Returns false
-/// if the line has no colon (not a key/value line).
+/// Split "key: value" on the first colon. The key loses the tree-drawing characters too; the value
+/// only blanks, so a punctuated value is not read as the word inside it. Returns false if the line
+/// has no colon (not a key/value line).
 inline bool split_key_value(std::string_view line, std::string& key, std::string& value) {
     auto colon = line.find(':');
     if (colon == std::string_view::npos)
         return false;
     key = trim(line.substr(0, colon));
-    value = trim(line.substr(colon + 1));
+    const auto first = line.find_first_not_of(" \t", colon + 1);
+    const auto last = line.find_last_not_of(" \t\r");
+    value = first == std::string_view::npos || last < first
+                ? std::string{}
+                : std::string(line.substr(first, last - first + 1));
     return true;
 }
 
@@ -126,23 +131,28 @@ inline std::string classify_yes_no(std::string_view value) {
 /// no disk id is still a record (empty `disk_id`), so the caller reports it as
 /// unreadable instead of the listing silently lacking it.
 ///
-/// A record is `unreadable` when it has no role or no recognised encryption value, repeats
-/// `FileVault:` (or a progress line), or starts with no volume header (a role line naming another
-/// disk, or a role or `FileVault:` line outside any record).
+/// A record is `unreadable` when it has no disk id, no role or no recognised encryption value, names
+/// two different roles, repeats `FileVault:` (or a progress line) or `Encrypted:`, or starts with no
+/// volume header (a role line naming another disk, or a role or `FileVault:` line outside any
+/// record).
 inline std::vector<ApfsVolumeStatus> parse_diskutil_apfs_list(const std::string& output) {
     std::vector<ApfsVolumeStatus> volumes;
     ApfsVolumeStatus current;
     bool have_current = false;
     bool have_filevault = false;
+    bool have_encrypted = false;
 
     auto flush = [&]() {
         if (have_current) {
-            current.unreadable |= current.role.empty() || current.encrypted_state.empty();
+            // A record with no disk id may be a support volume, which the caller skips unreported.
+            current.unreadable |= current.disk_id.empty() || current.role.empty() ||
+                                  current.encrypted_state.empty();
             volumes.push_back(current); // an empty disk_id is kept: format_state_row refuses it
         }
         current = ApfsVolumeStatus{};
         have_current = false;
         have_filevault = false;
+        have_encrypted = false;
     };
     // The lines of a volume whose header was not read start a record of their own.
     auto open_headerless = [&]() {
@@ -184,8 +194,10 @@ inline std::vector<ApfsVolumeStatus> parse_diskutil_apfs_list(const std::string&
                                   detail::extract_disk_id(value) != current.disk_id))
                 open_headerless();
             auto role = detail::extract_parenthetical(value);
-            if (!role.empty())
+            if (!role.empty()) {
+                current.unreadable |= !current.role.empty() && current.role != role;
                 current.role = role;
+            }
         } else if (key == "FileVault" || key == "Encryption Progress" ||
                    key == "Decryption Progress") {
             // A volume part-way through a conversion prints a progress line in place of
@@ -197,8 +209,12 @@ inline std::vector<ApfsVolumeStatus> parse_diskutil_apfs_list(const std::string&
                 key == "FileVault"             ? detail::classify_yes_no(value)
                 : key == "Encryption Progress" ? "encrypting"
                                                : "decrypting";
-        } else if (key == "Encrypted" && have_current && !have_filevault) {
-            current.encrypted_state = detail::classify_yes_no(value);
+        } else if (key == "Encrypted" && have_current) {
+            if (have_encrypted)
+                open_headerless();
+            have_encrypted = true;
+            if (!have_filevault)
+                current.encrypted_state = detail::classify_yes_no(value);
         }
     }
     flush();

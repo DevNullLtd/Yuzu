@@ -115,6 +115,15 @@ TEST_CASE("parse_diskutil_apfs_list reads the encryption values exactly", "[bitl
               std::pair{std::string("unknown"), true});
     }
     CHECK(record("|   Encrypted: Yes\n") == std::pair{std::string("encrypted"), false});
+    // punctuation in front of a known word is not that word
+    for (const char* value : {"-Yes", "+No", "> Yes", "=No", "| Yes"}) {
+        CAPTURE(value);
+        CHECK(record(std::string("|   FileVault: ") + value + "\n") ==
+              std::pair{std::string("unknown"), true});
+    }
+    // two different roles contradict each other
+    CHECK(record("|   APFS Volume Disk (Role):   disk4s1 (Preboot)\n|   FileVault: No\n") ==
+          std::pair{std::string("not_encrypted"), true});
 }
 
 TEST_CASE("parse_diskutil_apfs_list reads a converting volume from its progress line",
@@ -533,6 +542,16 @@ TEST_CASE("macOS leg: a record that cannot be read in full constrains the answer
         "|   FileVault:                 No\n",
         // a listing cut after a header
         "+-> Volume disk3s5 00000000-0000-0000-0000-000000000035\n",
+        // a support role on a record with no disk id: it is skipped, and may be any volume
+        "+-> Volume with no disk token at all\n"
+        "|   APFS Volume Disk (Role):   disk3s2 (Preboot)\n"
+        "|   FileVault:                 No\n",
+        // two `Encrypted:` lines on one record
+        "+-> Volume disk3s2 00000000-0000-0000-0000-000000000032\n"
+        "|   APFS Volume Disk (Role):   disk3s2 (Preboot)\n"
+        "|   FileVault:                 No\n"
+        "|   Encrypted:                 Yes\n"
+        "|   Encrypted:                 No\n",
     };
     for (const auto tail : listings) {
         CAPTURE(tail);
