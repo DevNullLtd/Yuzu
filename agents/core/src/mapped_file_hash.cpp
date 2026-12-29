@@ -6,7 +6,6 @@
 
 #include <yuzu/agent/mapped_file_read.hpp>
 
-#include "mapped_file_read_seam.hpp"
 #include "open_descriptor_hash_internal.hpp"
 
 #include <chrono>
@@ -153,12 +152,6 @@ DescriptorHashRead hash_mapped_file(const MappedFileHashRequest& request,
                   std::chrono::steady_clock::time_point stop_at) {
             return hash_mapped_os(request, clamped.max_bytes, stop_at);
         });
-}
-
-DescriptorHashRead hash_mapped_file_for_test(SingleFlightSlot& slot, const DescriptorHashBody& body,
-                                             const MappedFileHashRequest& request,
-                                             std::chrono::milliseconds deadline) {
-    return hash_open_descriptor_for_test(slot, body, driver_request(request), deadline);
 }
 
 } // namespace yuzu::agent

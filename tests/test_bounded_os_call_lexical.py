@@ -1020,7 +1020,6 @@ class BoundedOsCall(unittest.TestCase):
             (new, "auto r = yuzu::agent::read_mapped_files(p, d);", "names read_mapped_files"),
             (other_processes, "auto r = yuzu::agent::hash_mapped_file(q, d);", "names hash_mapped_file"),
             (new, "auto r = yuzu::agent::read_mapped_files_for_test(s, f, d);", "seam for test binaries"),
-            (new, "auto r = yuzu::agent::hash_mapped_file_for_test(s, b, q, d);", "seam for test binaries"),
             (new, "yuzu::agent::detail::set_descriptor_hash_dataless_guard_failure_for_test(true);",
              "seam for test binaries"),
             # an unbounded registry walk of the profile list or the loaded user hives in a certificates file

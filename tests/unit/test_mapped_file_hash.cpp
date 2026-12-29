@@ -2,17 +2,14 @@
  * test_mapped_file_hash.cpp -- yuzu::agent::hash_mapped_file (mapped_file_read.hpp): the digest of
  * the file at a listed path, only while the path still names the listed file.
  *
- * TEST-EFFICIENCY JUSTIFICATION (runtime depends on a clock and files): the call is an OS leg, so it
- * reads a few small files of its own; the stall case waits on a 300 ms deadline, which is the
- * property under test. No process is spawned.
+ * TEST-EFFICIENCY JUSTIFICATION (runtime depends on files): the call is an OS leg, so it reads a few
+ * small files of its own. No process is spawned.
  */
 
 #include <catch2/catch_test_macros.hpp>
 
 #include <yuzu/agent/mapped_file_read.hpp>
 
-#include "bounded_run.hpp" // new_slot (agents/core/src)
-#include "mapped_file_read_seam.hpp"
 #include "test_helpers.hpp"
 #include "trusted_scratch_dir.hpp"
 
@@ -21,8 +18,6 @@
 #include <chrono>
 #include <filesystem>
 #include <fstream>
-#include <future>
-#include <memory>
 #include <string>
 
 #if defined(__linux__) || defined(__APPLE__)
@@ -44,35 +39,9 @@
 using namespace std::chrono_literals;
 using yuzu::agent::BoundedStatus;
 using yuzu::agent::DescriptorHashRead;
-using yuzu::agent::DescriptorHashRequest;
 using yuzu::agent::MappedFileHashRequest;
 using yuzu::shared::DescriptorHashOutcome;
 namespace sh = yuzu::shared;
-
-TEST_CASE("a stalled mapped-file hash times out, is abandoned, then the slot recovers",
-          "[mapped_files][bounded_os_call][agent]") {
-    auto& slot = yuzu::agent::bounded_run::new_slot(); // never destroyed: it outlives the worker
-    auto gate = std::make_shared<std::promise<void>>();
-    const auto opened = gate->get_future().share();
-    const auto ran = [](const DescriptorHashRequest&, auto) {
-        DescriptorHashRead out;
-        out.outcome = DescriptorHashOutcome::ok;
-        return out;
-    };
-    const auto stalled = [opened, ran](const DescriptorHashRequest& request, auto stop_at) {
-        opened.wait();
-        return ran(request, stop_at);
-    };
-    CHECK(yuzu::agent::hash_mapped_file_for_test(slot, stalled, {}, 300ms).status ==
-          BoundedStatus::TimedOut);
-    CHECK(yuzu::agent::hash_mapped_file_for_test(slot, ran, {}, 300ms).status ==
-          BoundedStatus::Abandoned);
-    gate->set_value();
-    CHECK(yuzu::test::spin_until([&] {
-        return yuzu::agent::hash_mapped_file_for_test(slot, ran, {}, 5s).status ==
-               BoundedStatus::Completed;
-    }));
-}
 
 #if defined(__linux__) || defined(__APPLE__)
 

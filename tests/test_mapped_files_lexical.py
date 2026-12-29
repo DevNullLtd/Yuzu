@@ -67,7 +67,7 @@ PURE_BANNED = re.compile(
     r"VirtualQueryEx|GetMappedFileNameW|ifstream|fstream)\b")
 PURE_INCLUDE = re.compile(r"#\s*include\s*[<\"](windows\.h|libproc\.h|unistd\.h|fcntl\.h|psapi\.h|sys/[^>\"]*)[>\"]")
 
-SEAM = re.compile(r"\b(mapped_file_read_seam|read_mapped_files_for_test|hash_mapped_file_for_test)\b")
+SEAM = re.compile(r"\b(mapped_file_read_seam|read_mapped_files_for_test)\b")
 SIGNATURE = re.compile(r"\b(?:read_mapped_files|hash_mapped_file)\s*\([^;{)]*(std::function|=)")
 
 
@@ -199,8 +199,7 @@ def self_check(srcs: dict[str, str]) -> list[str]:
         weakened = srcs[TU].replace(old, new)
         if weakened == srcs[TU] or not any(needle in g for g in findings({**srcs, TU: weakened}, {})):
             errs.append(f"self-check: {new!r} in place of {old!r} was not flagged")
-    for line in ('#include "mapped_file_read_seam.hpp"', "auto r = read_mapped_files_for_test(s, f, d);",
-                 "auto r = hash_mapped_file_for_test(s, b, q, d);"):
+    for line in ('#include "mapped_file_read_seam.hpp"', "auto r = read_mapped_files_for_test(s, f, d);"):
         if not findings(srcs, {"agents/plugins/x/src/x.cpp": line}):
             errs.append(f"self-check: a plugin with {line!r} was not flagged")
     return errs
