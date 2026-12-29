@@ -15192,8 +15192,7 @@ TEST_CASE("#10874 dormant (prefer_spark=true): a throw after the last retry disp
     });
     cap.emplace();
     r.step(40);
-    REQUIRE(yuzu::test::spin_until(
-        [&] { return r.f.mechanism->parked_watch_count() == 1; }, 10s));
+    REQUIRE(yuzu::test::spin_until([&] { return r.f.mechanism->parked_watch_count() == 1; }, 10s));
     CHECK(r.attempts("r2") == std::size_t{5});
     CHECK(r.failed() == 2);
     r.hung_workers = 0;
