@@ -4646,7 +4646,7 @@ TEST_CASE("#10874 ledger: a retried arm that wedges moves the failure, counts it
         CHECK(r.f.failed_gauge() == 0);
         CHECK_FALSE(r.attempts("r1").has_value());
     }
-    SECTION("late refusal settles it back with no fresh budget") {
+    SECTION("late refusal settles it back and ends retrying") {
         r.f.late_failure("/w");
         r.tick();
         CHECK(r.f.ledger.failed_id_count_for_test() == 1);
@@ -4654,7 +4654,8 @@ TEST_CASE("#10874 ledger: a retried arm that wedges moves the failure, counts it
         std::size_t due = 0;
         for (int i = 0; i < 40; ++i)
             due += r.next().size();
-        CHECK(due == 4);
+        CHECK(due == 0);
+        CHECK_FALSE(r.attempts("r1").has_value());
     }
 }
 
@@ -4674,6 +4675,22 @@ TEST_CASE("#10874 ledger: a retry that ends Failed stops retrying and stays coun
     CHECK(r.f.failed_gauge() == 1);
     CHECK(r.f.counts_consistent());
     CHECK(r.next().empty());
+}
+
+TEST_CASE("#10874 ledger: the time floor runs from when the attempt finished, not from when "
+          "its batch was chosen",
+          "[spark][ack][10874]") {
+    Retry10874 r;
+    r.observe(kR1, "/a");
+    REQUIRE(r.next() == kR1);
+    *r.now += 30s; // earlier rules of the batch took this long
+    r.f.ledger.note_retry_result("r1", RR::KeyWedged);
+    *r.now += 5s;
+    r.tick();
+    CHECK(r.f.ledger.take_due_retries(kArmRetryMaxPerTick).empty());
+    *r.now += 5s;
+    r.tick();
+    CHECK(r.f.ledger.take_due_retries(kArmRetryMaxPerTick) == kR1);
 }
 
 TEST_CASE("#10874 ledger: a wedged-key refusal keeps the retry state", "[spark][ack][10874]") {

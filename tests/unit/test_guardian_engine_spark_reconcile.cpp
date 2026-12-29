@@ -14442,6 +14442,25 @@ TEST_CASE("#10874 dormant (prefer_spark=true): a rule that is not stored, or is 
     CHECK(r.failed() == 2); // still counted
 }
 
+TEST_CASE("#10874 dormant (prefer_spark=true): a rule store that cannot be read does not end "
+          "retrying",
+          "[spark][guardian][reconcile][claim][10874]") {
+    CongestedFollowerRig10874 r;
+    r.use_fake_clock();
+    r.congest(CongestedFollowerRig10874::kHeld);
+    r.refuse_head();
+    // The read now fails for real; the row itself is kept.
+    exec_trigger_ddl_for_test(r.f.db_.path, "ALTER TABLE kv_store RENAME TO kv_store_away");
+    r.step(1);
+    CHECK(r.attempts("r2") == std::size_t{1}); // the attempt is used, the rule stays eligible
+    CHECK(r.f.engine->arm_retries() == 0);     // no arm was attempted
+    CHECK(r.failed() == 2);
+    exec_trigger_ddl_for_test(r.f.db_.path, "ALTER TABLE kv_store_away RENAME TO kv_store");
+    r.step(4);
+    CHECK(r.f.mechanism->is_watching(r.key));
+    CHECK(r.failed() == 1); // the refused head only
+}
+
 TEST_CASE("#10874 dormant (prefer_spark=true): no retry while the retried arm is outstanding",
           "[spark][guardian][reconcile][claim][10874]") {
     CongestedFollowerRig10874 r;
