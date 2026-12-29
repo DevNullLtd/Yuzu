@@ -153,7 +153,7 @@ Over agents/plugins/**/*.{cpp,hpp,mm}, with comments and string/char literals bl
   (z) over agent-core's own win_update_history.hpp and win_update_history.cpp, and pkgdb_changes_read.hpp and
       pkgdb_changes_read.cpp (not plugins): the production signatures of read_update_history and
       read_package_changes_bounded take no std::function and no default argument (ADR-3008 D5), and the files exist,
-      so the exports cannot be moved out from under the gate.
+      so the exports cannot be moved out from under the gate; each .cpp cuts a longer caller deadline to its constant.
 
 Stated limits: a wrapper whose name does not start with `bounded_call` is not seen, nor is a call
 with explicit template arguments (`bounded_call_ex<F>(`); (a) matches the listed spellings only
@@ -420,6 +420,9 @@ CHANGES_DRIVER_CALL = re.compile(r"\bbounded_single_flight\s*[<(]")
 UPDATE_HISTORY_UNIT = ("include/yuzu/agent/win_update_history.hpp", "src/win_update_history.cpp")
 UPDATE_HISTORY_SIGNATURE = re.compile(r"\bread_update_history\s*\([^)]*(std::function|=)")
 PACKAGE_CHANGES_UNIT = ("include/yuzu/agent/pkgdb_changes_read.hpp", "src/pkgdb_changes_read.cpp")
+# The production export of each cuts a longer caller deadline to its constant (ADR-3008 D6 table).
+DEADLINE_CLAMPS = {"src/win_update_history.cpp": "(std::min)(deadline, kUpdateHistoryDeadline)",
+                   "src/pkgdb_changes_read.cpp": "(std::min)(deadline, kPackageChangesDeadline)"}
 PACKAGE_CHANGES_SIGNATURE = re.compile(r"\bread_package_changes_bounded\s*\([^)]*(std::function|=)")
 # (t): the bounded driver, relative to agents/core. The late-return hook runs where the worker releases the slot.
 DRIVER_UNIT = ("include/yuzu/agent/bounded_single_flight.hpp",)
@@ -887,6 +890,9 @@ def core_problems(core_srcs):
             for m in PACKAGE_CHANGES_SIGNATURE.finditer(code):
                 found.append(f"{rel}: read_package_changes_bounded takes {m[1]!r}: an exported production function "
                              "takes no std::function and no default argument (ADR-3008 D5)")
+        if rel in DEADLINE_CLAMPS and DEADLINE_CLAMPS[rel] not in code:
+            found.append(f"{rel}: a caller deadline is not cut to the constant: the call lacks "
+                         f"{DEADLINE_CLAMPS[rel]!r} (ADR-3008 D6)")
         if rel in KEYCHAIN_UNIT:
             found += keychain_problems(rel, code)
         if rel in CHANGES_READ_UNIT:
@@ -1443,6 +1449,11 @@ class BoundedOsCall(unittest.TestCase):
         self.assertEqual(core_problems({**self.core, header: self.core[header] + "\n" + seams + "\n"}), [])
         # a missing file is flagged
         self.assertEqual(len(core_problems({rel: t for rel, t in self.core.items() if rel != source})), 1)
+
+    def test_selftest_a_history_deadline_passed_through_unclamped_is_flagged(self):
+        for rel, clamp in DEADLINE_CLAMPS.items():
+            planted = {**self.core, rel: self.core[rel].replace(clamp, "deadline")}
+            self.assertEqual(len(core_problems(planted)), 1, rel)
 
     def test_selftest_the_update_history_and_package_changes_reads_take_no_default_or_function(self):
         for unit, name, seam in (
