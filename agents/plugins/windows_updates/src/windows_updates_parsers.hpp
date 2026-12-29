@@ -317,7 +317,7 @@ struct InstalledAnswer {
     std::vector<std::string> lines;
 };
 
-/// A cut cell no longer equals what the device holds, so an exact match on it can miss: the answer
+/// A cut cell does not equal what the device holds, so an exact match on it can miss: the answer
 /// is CONSTRAINED and PARTIAL, with the token added to whatever it already names.
 inline void note_cut_cell(InstalledAnswer& out) {
     out.status = YUZU_RESULT_STATUS_CONSTRAINED;
