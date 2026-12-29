@@ -143,13 +143,10 @@ std::optional<cs::StoredDocument> parse_row(const pg::PgResult& res, int row) {
     d.updated_by = PQgetvalue(res.get(), row, 9);
     const auto watched = nlohmann::json::parse(PQgetvalue(res.get(), row, 10), nullptr,
                                                /*allow_exceptions=*/false);
-    if (watched.is_discarded() || !watched.is_array())
+    if (watched.is_discarded() || !watched.is_array() ||
+        !std::ranges::all_of(watched, [](const nlohmann::json& n) { return n.is_string(); }))
         return std::nullopt;
-    for (const auto& name : watched) {
-        if (!name.is_string())
-            return std::nullopt;
-        d.settings.watched_services.push_back(name.get<std::string>());
-    }
+    d.settings.watched_services = watched.get<std::vector<std::string>>();
     if (!cs::validate(d.settings, d.group_id == cs::kRootGroupId))
         return std::nullopt;
     return d;
