@@ -53,6 +53,12 @@ A gateway that carries the Guardian hold holds a report and sends it again when 
 
 `--auth-reserved-source-cidr` (`YUZU_AUTH_RESERVED_SOURCE_CIDRS`) defaults to `127.0.0.0/8,::1/128`. A request from a listed address is rate limited by its own login and API limiter instances and may use 2 extra password-hash slots, so a break-glass sign-in from it is admitted when other addresses have filled the limiter. It skips no authentication, lockout, MFA or audit. A list replaces the default; `none` reserves nothing; a range wider than /16 (IPv4) or /48 (IPv6), outside `127.0.0.0/8`, stops the server from starting. With no trusted proxy configured, and a reserved list or the account lockout active, the server logs that posture as a WARNING: behind a proxy on the same host every client is loopback, so declare the proxy. Label values: `yuzu_auth_client_key_degraded_total{reason="no_claim_reserved_peer"}` and `yuzu_rate_limiter_overflow_total{limiter="login_reserved"|"api_reserved"}`. Container installs have no reservation for a remote operator unless the management range is listed and distinguishable; see [Authentication](authentication.md#reserved-sources-break-glass-during-a-login-flood).
 
+## Guardian Spark: refused disarms are retried when a slot frees, with eight new metrics (#10874)
+
+A Spark disarm that the agent refuses for lack of capacity is submitted again when a slot of its rule class frees. Spark is not enabled in production, so no production behaviour changes. An agent whose Guardian rules run on Spark (none in production) reports `yuzu.guardian_disarms_retained`, `yuzu.guardian_arms_expired_behind_retained_disarm` and six `yuzu.guardian_io_*_rejected_capacity` tags, and the server publishes the matching `yuzu_fleet_guardian_*` gauges (see `metrics.md`). No alert rule ships.
+
+`yuzu_fleet_guardian_io_ceiling_reporting` counts agents that sent any `yuzu.guardian_io_*` tag, and `yuzu_fleet_guardian_io_ceiling_tag_rejected` counts refused values of any of them, the six capacity tags included.
+
 ## ⚠️ Breaking: login rate limits and the password-hash budget key on the client; IPv6 clients in one /64 share them (#8307)
 
 With NO flag set, every IPv6 client inside one /64 shares ONE login rate-limit bucket, ONE per-source password-hash cap and ONE break-glass slot. The general API and health-probe rate limits also collapse an IPv6 address to its /64. The /64 is fixed and is not a flag. A site that hands a /64 to many users sees those users share the budgets.
@@ -149,6 +155,60 @@ sends a request yet and there is no management API yet. A KEK rotate or re-wrap 
 of waiting for another write, so it cannot hold that up), and a connection credential write is
 refused while a rotation or re-wrap runs. See
 [outbound connections](../outbound-connections.md).
+
+## Behaviour change: an outbound connection can hold a staged credential (REST)
+
+Administrators can stage a next credential on an outbound connection and make it current in one step
+(`POST /api/v1/outbound/connections/{id}/credential/stage`, `.../credential/promote` and
+`.../credential/discard`). See [outbound connections](outbound-connections.md#rotating-a-credential) and
+[the connection reference](../outbound-connections.md#credential-rotation).
+This build is supported in a fresh deployment only, where every writer runs it (see "Deployment contract
+(hard cutover)" in the Forensics section of this page). What it does:
+
+- **Schema version 4 of `outbound_connection_store`.** The `connection` table has the columns
+  `next_credential` (sealed with the same envelope encryption as `credential`, in its own registered
+  column), `next_staged_at` and `next_revision`. The server refuses to start if it cannot register
+  `next_credential` with the secret codec. KEK rotation and re-wrap cover both columns, and a database
+  backup holds both sealed; restore a dump together with the matching KEK files, as for every secret
+  column.
+- **Nothing is staged until an operator calls a route.** Stage, promote and discard need
+  `OutboundConnection:Write` (no new securable, role or setting) and MFA step-up on a browser session. **An API
+  token is not asked for MFA**, so an administrator's API token can stage and promote a credential with no
+  second factor. There is no MCP tool and no second approver.
+- **Three step-up rows.** The step-up table classifies the three routes `kRequired`, so the central check gates 57
+  routes (55 ordinary rows and the 2 factor-credential rows).
+- **The connection view has three fields for it.** `has_next_credential`, `next_staged_at` (`null` when nothing is
+  staged) and `next_revision`. A client that checks these fields should tolerate fields it does not know. The MCP
+  reads do not change.
+- **A replace can drop a staged credential.** A `PUT` that carries a credential, or that moves the connection to `none`, discards the staged credential, moves `next_revision` and writes
+  `staged_credential=dropped` in its audit row; its reply does not say so. A `PUT` that keeps the stored credential keeps the staged one.
+- **A stage opens the current credential first.** It is refused `409` `current_unusable`, with nothing staged, when the
+  current credential is missing, does not open or was sealed for another destination than the connection names. Rule out a key rotation
+  that this server did not see, then replace the connection with its credential to recover; a stage does not repair a damaged current credential, and a promote of a credential staged
+  earlier does when the current one is missing or does not open.
+- **The reply and the audit row carry the numbers the call committed.** A stage, promote or discard answers with the
+  connection, or with only `id`, `revision` and `next_revision` when another call changed it first or it could not be read
+  back. Each success row adds `new_revision` and `new_next_revision`.
+- **`error.reason` on every outbound connection route.** A refusal that a connection route makes itself (create,
+  replace, delete, pause, resume and the reads as well as the three calls) holds a closed token for its cause, except the `503` for an unavailable audit log and the
+  `503` of a server whose connection routes are not set up. The field is additive: a client that checks the fields of an error body should tolerate it.
+- **Restart every other server after a KEK rotation,** before a create, a replace with a credential, a stage or a
+  promote. First make sure its keys directory holds the new `secrets-kek-v<N>.key`: a server that cannot find it does not
+  start. A server that did not see the rotation cannot open a credential sealed under the new version, and a create or a
+  replace on it seals under the old one.
+- **A promote overwrites the old credential.** It is not kept in the row; dead row versions, the write-ahead log and
+  backups still hold it, sealed, and a discarded staged credential or one dropped by a replace stays there in the same
+  way. Keep the old secret in your own vault until the first sends on the new one have succeeded, and revoke it at the
+  vendor afterwards. After you restore a backup, check each connection's current credential with the vendor, and do
+  not use a `revision` or `next_revision` read before the restore.
+- **A send that read the connection before a promote is held 60 seconds** and goes out on the new credential; it
+  is not failed. A send already on the wire finishes on the credential it started with. When the vendor has
+  already refused the old secret, the `401` holds the connection for up to 15 minutes, and a promote does not
+  release it.
+- **New audit actions** `outbound.connection.credential.stage`, `.promote` and `.discard`.
+- **Three new OpenAPI operations.** The document has `postOutboundConnectionsByIdCredentialStage`,
+  `postOutboundConnectionsByIdCredentialPromote` and `postOutboundConnectionsByIdCredentialDiscard`, all typed. No other
+  `operationId` differs, so a generated client has three more methods.
 
 ## Behaviour change: outbound requests can be submitted and read (REST and MCP)
 
@@ -287,7 +347,12 @@ The server now runs two extra background threads, on the leader only: the outbou
   connection's host and port. Allow the egress from every replica: only the current leader sends, so
   the source address changes on a failover.
 - **Deployment:** this describes the build in a fresh deployment (see "Deployment contract (hard cutover)" in the Forensics section of this page): every replica runs this build, and this page gives no procedure for an in-place, rolling or mixed-version upgrade.
-- **Pack changes:** a changed pack digest or definition ends queued requests `dead`.
+- **Pack changes:** a changed pack digest or definition ends queued requests `dead` (`pack_changed`), and
+  a repeat of a caller key first used under another digest answers `key_conflict` until at least
+  210 days after the first request ended: check what the first request did before using a new key, or the
+  vendor can get a second record. The shipped
+  ServiceNow pack states registry version 6, which is part of its digest: see
+  [the ServiceNow pack](../outbound-servicenow-pack.md).
 
 See [outbound sender](../outbound-sender.md).
 
@@ -1421,6 +1486,16 @@ Measured with that block, all three calls answered `EPERM` with `Seccomp` 2. A d
    ExecStartPre=
    ExecStartPre=-/bin/rm -rf /var/lib/yuzu-agent/dmi /var/lib/yuzu-agent/dmi.tmp
    ```
+
+## New: an alert for stalled Spark fix writes, dormant until the Spark fix path is on (#10620)
+
+This describes the build in a fresh deployment (see "Deployment contract (hard cutover)" in the Forensics section of this page): every writer runs this build, and this page is not a procedure for a rolling or mixed-version upgrade.
+
+**What changed.** Additive: the group `yuzu-fleet-spark-rung1` in `docs/prometheus/yuzu-alerts.yml` gains `YuzuGuardianFixWritesStalled`, severity warning, with no hold. It reads `yuzu_fleet_guardian_fix_writes_stalled`. No metric, agent or server behaviour changes.
+
+**What to do.** Nothing, unless you load `docs/prometheus/yuzu-alerts.yml` into Prometheus (no compose file the project ships loads it). If you do, route `severity=warning` in Alertmanager as for the other rules in the file, and load the file only from a build that includes the gauge: without the series the alert never fires and looks healthy.
+
+**What you may see.** Nothing today: a genuine gauge exists only for a Windows agent running `prefer_spark`, which no released agent does, so the alert cannot fire on genuine telemetry from a released fleet. A forged or erroneous heartbeat tag can still raise it (the server accepts any value up to 1000000000 from any agent), so route it and treat an unexplained firing as unverified. When it can, it fires on any observed nonzero (there is no hold) and stays up about 5 minutes after the last one. A quiet alert does not show that fix writes are being measured, because the series is absent both when nothing is stalled and when no agent runs the fix path; to tell "nothing stalled" from "no agent runs the fix path", read `sum by (job) (yuzu_fleet_agents_guardian_fix_reporting{os="windows"} - yuzu_fleet_agents_guardian_fix_disabled{os="windows"})` (subtract before summing; a missing pair reads as no data). That reading cannot show that the server exports the gauge, because the gauge is also absent when healthy, so load the file only from a build that includes it. The `HELP` text of the gauge on `/metrics` still says MONITOR-ONLY, which is stale; correcting that server string is a recorded follow-up. See [Guaranteed State](guaranteed-state.md#a-fix-write-that-does-not-finish) and [Metrics](metrics.md).
 
 ## New: two alerts for the Spark Service mechanism on Windows and Linux; the Linux one fires while containerised agents report (#8988)
 
@@ -4250,7 +4325,7 @@ the session store it uses to end the account's sessions the same way.
 
 ## ⚠️ Breaking: the OpenAPI document is larger and typed, every operation has an `operationId`, and there is a `/swagger` page
 
-**What changed.** `GET /api/v1/openapi.json` now gives 336 of its 338 operations a success response with a content block (the previous release's document listed 241 operations and did so for 14), and every operation carries an `operationId` (the earlier document had none; the stored-definition execute route is `postInstructionsByIdExecute`). The document also lists 83 operations that the previous release's document did not, among them `GET /config`, `PUT /config/{key}`, `POST /workflows/{id}/execute` (`postWorkflowsByIdExecute`) and `GET`, `PUT` and `DELETE /dex/score-policy`; all 83 are typed. Five operations the previous release's document listed (`GET /tar/capture-sources`, `GET /tar/process-tree`, `GET /tar/retention-paused`, `POST /tar/retention-paused/purge` and `POST /result-sets/from-tar-query`) are no longer listed. The default form of the document, which is also what the MCP resource `yuzu://openapi` serves, grew from about 314 KB (the previous release, v0.14.1) to about 670 KB as served. A second form, `GET /api/v1/openapi.json?guides=true` (the value must be exactly `true` or `1`), adds a prose guide to each of the 50 tag groups. The MCP resource and the discover tools never serve the guide form, short of a build defect. A new dashboard page, `/swagger`, renders the guide form in the browser. Both the route and the page need `Infrastructure:Read`, and the page has no navigation entry. The default form is re-serialised by the server, so its key order and whitespace differ from the guide form. Making the document typed changes the description of the API, not a route, request or response (the routes this release adds and the behaviour it changes are described in their own sections of this document), so the version rule in `docs/api-versioning-policy.md`, which governs routes and fields, does not call for a new version on account of the typing. It is marked Breaking because a generated client, a byte-for-byte pin of the document or a size-limited context stops working as before. <!-- cutover-ok: the note of a released build; the edit moves the operation counts only -->
+**What changed.** `GET /api/v1/openapi.json` now gives 339 of its 341 operations a success response with a content block (the previous release's document listed 241 operations and did so for 14), and every operation carries an `operationId` (the earlier document had none; the stored-definition execute route is `postInstructionsByIdExecute`). The document also lists 83 operations that the previous release's document did not, among them `GET /config`, `PUT /config/{key}`, `POST /workflows/{id}/execute` (`postWorkflowsByIdExecute`) and `GET`, `PUT` and `DELETE /dex/score-policy`; all 83 are typed. Five operations the previous release's document listed (`GET /tar/capture-sources`, `GET /tar/process-tree`, `GET /tar/retention-paused`, `POST /tar/retention-paused/purge` and `POST /result-sets/from-tar-query`) are no longer listed. The default form of the document, which is also what the MCP resource `yuzu://openapi` serves, grew from about 314 KB (the previous release, v0.14.1) to about 670 KB as served. A second form, `GET /api/v1/openapi.json?guides=true` (the value must be exactly `true` or `1`), adds a prose guide to each of the 50 tag groups. The MCP resource and the discover tools never serve the guide form, short of a build defect. A new dashboard page, `/swagger`, renders the guide form in the browser. Both the route and the page need `Infrastructure:Read`, and the page has no navigation entry. The default form is re-serialised by the server, so its key order and whitespace differ from the guide form. Making the document typed changes the description of the API, not a route, request or response (the routes this release adds and the behaviour it changes are described in their own sections of this document), so the version rule in `docs/api-versioning-policy.md`, which governs routes and fields, does not call for a new version on account of the typing. It is marked Breaking because a generated client, a byte-for-byte pin of the document or a size-limited context stops working as before. <!-- cutover-ok: the note of a released build; the edit moves the operation counts only -->
 
 **Who is affected.** Anyone who generates a client from the document (typed return types, renamed methods and a changed security-scheme model can break generated code), anyone who compares or hash-pins the document byte for byte, and any agentic worker that reads `yuzu://openapi` into its context.
 

@@ -81,7 +81,7 @@ These commercial-peer features have functional equivalents in Yuzu that are as g
 | Custom properties | CustomPropertiesStore (typed, schema-validated) |
 | Quarantine | `firewall` plugin containment actions + QuarantineStore |
 | IOC checking | `ioc` plugin (IPs, domains, hashes, ports) |
-| Certificate mgmt | `certificates` plugin (list/details/delete) |
+| Certificate mgmt | `certificates` plugin (discover/protocols/scan/walk/delete) |
 | Device discovery | `discovery` plugin + DiscoveryStore |
 | Content staging | `content_dist` plugin (stage + execute) |
 | HTTP client | `http_client` plugin (GET/POST/HEAD + download) |

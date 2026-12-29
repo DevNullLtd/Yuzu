@@ -45,6 +45,9 @@ DISCOVER_ID = "security.certificates.discover"
 PROTOCOLS_ID = "security.certificates.protocols"
 SCAN_ID = "security.certificates.scan"
 WALK_ID = "security.certificates.walk"
+DELETE_ID = "security.certificates.delete"
+DELETE = PLUGIN_SRC / "certificates_delete.hpp"
+LINUX_PLAN = PLUGIN_SRC / "certificates_discover_linux_plan.hpp"
 SECRET_PARAM = "keystore_secret_ref"  # the one parameter of scan that names a keystore password (a reference)
 SCAN = PLUGIN_SRC / "certificates_scan.hpp"
 WALK = PLUGIN_SRC / "certificates_walk.hpp"
@@ -74,26 +77,28 @@ def _int_constant(path: Path, name: str) -> int:
 def _definitions() -> list:
     docs = [d for d in yaml.safe_load_all(_text(DEFINITION)) if d]
     assert [d["metadata"]["id"] for d in docs] == [
-        "security.certificates.list", "security.certificates.details",
-        "security.certificates.delete", DISCOVER_ID,
-        PROTOCOLS_ID, SCAN_ID, WALK_ID], "certificates.yaml defines list, details, delete, discover, protocols, scan, walk"
+        DELETE_ID, DISCOVER_ID, PROTOCOLS_ID, SCAN_ID, WALK_ID], "certificates.yaml defines delete, discover, protocols, scan, walk"
     return docs
 
 
 def _definition() -> dict:
-    return _definitions()[3]
+    return _definitions()[1]
 
 
 def _protocols() -> dict:
-    return _definitions()[4]
+    return _definitions()[2]
+
+
+def _delete_definition() -> dict:
+    return _definitions()[0]
 
 
 def _scan_definition() -> dict:
-    return _definitions()[5]
+    return _definitions()[3]
 
 
 def _walk_definition() -> dict:
-    return _definitions()[6]
+    return _definitions()[4]
 
 
 def _row_shapes() -> dict:
@@ -290,11 +295,11 @@ class CertificatesDiscoverContract(unittest.TestCase):
         self.assertEqual(doc["status"]["phase"], "active")
         self.assertEqual(spec["permissions"]["executeRoles"], ["endpoint-admin", "endpoint-operator", "security-admin"])
 
-    def test_the_other_definitions_are_untouched_in_identity(self):
+    def test_the_five_definitions_are_the_five_actions_in_order(self):
         docs = _definitions()
         self.assertEqual([d["spec"]["execution"]["action"] for d in docs],
-                         ["list", "details", "delete", "discover", "protocols", "scan", "walk"])
-        self.assertEqual(docs[2]["spec"]["approval"]["mode"], "role-gated")
+                         ["delete", "discover", "protocols", "scan", "walk"])
+        self.assertEqual(docs[0]["spec"]["approval"]["mode"], "role-gated")
 
     def test_approval_mode_matches_the_catalogue_gate(self):
         fragment = _text(FRAGMENT)
@@ -1101,19 +1106,39 @@ def seeds_result_set_from_certificates(doc: dict) -> bool:
 
 class CertificatesChartNeedsForensicsRead(unittest.TestCase):
     """9410: the issuer chart reads stored certificates results, which are served only with a global
-    Forensics:Read. The list definition owns the chart and the demo pack ships it, so both say so."""
+    Forensics:Read. The discover definition owns the chart and the demo pack ships it, so both say so."""
 
-    def test_the_list_definition_and_the_demo_pack_state_the_requirement(self):
-        listing = _definitions()[0]
-        self.assertEqual(listing["metadata"]["id"], "security.certificates.list")
-        self.assertIn("pie", listing["spec"]["visualization"]["type"], "the list definition carries the chart")
+    def test_the_discover_definition_and_the_demo_pack_state_the_requirement(self):
+        discover = _definition()
+        self.assertEqual(discover["metadata"]["id"], DISCOVER_ID)
+        chart = discover["spec"]["visualization"]
+        self.assertEqual(chart["type"], "pie", "the discover definition carries the chart")
         pack = next(d for d in yaml.safe_load_all(_text(CONTENT / "packs" / "visualization-demo-pack.yaml")) if d)
-        for label, text in (("list definition", listing["metadata"]["description"]),
+        for label, text in (("discover definition", discover["metadata"]["description"]),
                             ("demo pack", pack["metadata"]["description"])):
             with self.subTest(source=label):
                 words = _words(text)
                 self.assertIn("global forensics:read", words)
                 self.assertIn("sees that chart empty", words)
+
+    def test_the_chart_counts_the_issuer_column_of_the_cert_rows(self):
+        columns = [c["name"] for c in _definition()["spec"]["result"]["columns"]]
+        chart = _definition()["spec"]["visualization"]
+        shape = _row_shapes()["cert"]
+        # field 0 is the row kind, field N the Nth column after it: the issuer is the column the cert row names `issuer`
+        self.assertEqual(chart["whereField"], 0)
+        self.assertEqual(chart["whereEquals"], "cert")
+        self.assertEqual(columns[chart["labelField"]], f"field_{shape.index('issuer') + 1}")
+        self.assertEqual(chart["processor"], "single_series")
+
+    def test_the_sets_and_the_demo_pack_reference_definitions_that_exist(self):
+        ids = {d["metadata"]["id"] for d in _definitions()}
+        for rel in ("definitions/security_response_set.yaml", "definitions/visualization_demo_set.yaml",
+                    "packs/visualization-demo-pack.yaml"):
+            text = _text(CONTENT / rel)
+            for ref in re.findall(r"security\.certificates\.\w+", text):
+                with self.subTest(file=rel, ref=ref):
+                    self.assertIn(ref, ids)
 
 
 class CertificatesNeverSeedsAResultSet(unittest.TestCase):
@@ -1135,7 +1160,7 @@ class CertificatesNeverSeedsAResultSet(unittest.TestCase):
 
     def test_the_detector_flags_the_bad_shapes_and_passes_the_good_ones(self):
         bad = (
-            {"spec": {"resultSet": {"source": "security.certificates.list"}}},
+            {"spec": {"resultSet": {"source": "security.certificates.discover"}}},
             {"spec": {"execution": {"plugin": "certificates"}, "from_result_set": "x"}},
             {"steps": [{"result-set": {"definition": "security.certificates.discover"}}]},
         )
@@ -1143,7 +1168,7 @@ class CertificatesNeverSeedsAResultSet(unittest.TestCase):
             self.assertTrue(seeds_result_set_from_certificates(doc), doc)
         good = (
             {"spec": {"execution": {"plugin": "certificates"}}},
-            {"contents": {"instructionDefinitions": ["security.certificates.list"]}},
+            {"contents": {"instructionDefinitions": ["security.certificates.delete"]}},
             {"spec": {"resultSet": {"source": "device.os_info.os_name"}}},
         )
         for doc in good:
@@ -1158,7 +1183,7 @@ class CertificatesShipOn(unittest.TestCase):
     enables it, which nothing else would notice.
     """
 
-    ACTIONS = ("list", "details", "delete", "discover", "protocols", "scan", "walk")
+    ACTIONS = ("delete", "discover", "protocols", "scan", "walk")
 
     def test_no_default_off_seed_names_certificates(self):
         seeds = []
@@ -1171,7 +1196,7 @@ class CertificatesShipOn(unittest.TestCase):
         self.assertTrue(seeds, "no default-off seed call found: this tripwire's pattern is stale")
         self.assertEqual([s for s in seeds if s[1] == "certificates"], [])
 
-    def test_the_enablement_units_carry_all_seven_certificates_actions(self):
+    def test_the_enablement_units_carry_all_five_certificates_actions(self):
         text = (REPO_ROOT / "server" / "core" / "src" / "enablement_units.hpp").read_text(encoding="utf-8")
         found = re.findall(r'\{"certificates",\s*"([a-z_]+)"', text)
         self.assertEqual(sorted(found), sorted(self.ACTIONS))
@@ -1213,6 +1238,179 @@ class WindowsFindPins(unittest.TestCase):
         text = _code(WIN_READ_CPP)
         m = re.search(r'"cert_store_find"\s*,\s*\[([^\]]*)\]', text)
         self.assertIsNotNone(m, "the find's worker lambda was not found")
+        captures = m.group(1)
+        self.assertNotIn("&", captures, "the worker captures by reference: the caller's frame may be gone")
+        self.assertNotEqual(captures.strip(), "=", "a default capture hides what the worker holds")
+
+
+# status -> the reasons a delete call ends with under it: the closed vocabulary of certificates_delete.hpp
+# (`kDeleteReasons`) and certificates_governor.hpp (the two busy reasons), and the one internal_error reason.
+DELETE_STATUS_REASONS = {
+    "ok": [],
+    "refused": ["no_deletable_occurrence", "lookup_incomplete", "not_a_certificate", "multiple_objects",
+                "other_content", "place_unreadable", "place_changed", "deadline_exceeded"],
+    "failed": ["delete_failed", "delete_unverified", "still_present", "capture_orphaned"],
+    "invalid": ["bad_occurrence"],
+    "busy": ["action_in_progress", "device_busy"],
+    "internal_error": ["action_failed"],
+}
+
+
+def _delete_reasons() -> list:
+    m = re.search(r"kDeleteReasons\s*=\s*\{\{?([^}]*)\}\}?\s*;", _text(DELETE))
+    assert m, "kDeleteReasons not found in certificates_delete.hpp"
+    return re.findall(r'"(\w+)"', m.group(1))
+
+
+def _linux_trust_roots() -> list:
+    m = re.search(r"kLinuxTrustRoots\s*=\s*\{\{?([^}]*)\}\}?\s*;", _text(LINUX_PLAN))
+    assert m, "kLinuxTrustRoots not found in certificates_discover_linux_plan.hpp"
+    return re.findall(r'"([^"]+)"', m.group(1))
+
+
+class CertificatesDeleteDefinition(unittest.TestCase):
+    """`security.certificates.delete` takes one occurrence id and states the closed answers certificates_delete.hpp gives."""
+
+    def test_identity_and_execution(self):
+        spec = _delete_definition()["spec"]
+        self.assertEqual(spec["type"], "action")
+        self.assertEqual(spec["platforms"], ALL_OS)
+        self.assertEqual(spec["execution"], {"plugin": "certificates", "action": "delete", "concurrency": "per-device"})
+        self.assertEqual(spec["compatibility"]["requiredPlugins"], ["certificates"])
+        self.assertEqual(spec["gather"]["ttlSeconds"], 60)
+        self.assertEqual(_delete_definition()["status"]["phase"], "active")
+
+    def test_the_only_parameter_is_the_occurrence_id_a_discover_row_carries(self):
+        params = _delete_definition()["spec"]["parameters"]
+        self.assertEqual(params["required"], ["occurrence"])
+        self.assertEqual(list(params["properties"]), ["occurrence"])
+        occurrence = params["properties"]["occurrence"]
+        self.assertEqual(occurrence["type"], "string")
+        self.assertEqual(occurrence["validation"], {"pattern": "^[0-9a-f]{32}$", "maxLength": 32})
+        self.assertNotIn("default", occurrence)
+        self.assertIn("occ_id", occurrence["description"])
+        # the shape the plugin accepts: sc::occ_id is 32 lowercase hex digits, and the request parse refuses any other
+        self.assertIn("bad_occurrence", _text(DELETE))
+        self.assertEqual(_delete_definition()["spec"]["readablePayload"], "Delete certificate occurrence ${occurrence}")
+
+    def test_approval_is_role_gated_like_the_catalogue_row(self):
+        fragment = _text(FRAGMENT)
+        row = re.search(r'\.action = "delete",(.*?)\n    \},', fragment, re.S)
+        self.assertTrue(row, "no delete row in the certificates fragment")
+        self.assertRegex(row.group(1), r"\.execute_gate\s*=\s*ExecuteGate::AdminOrApproval\s*,")
+        self.assertIn("DispatchClass::Destructive", row.group(1))
+        spec = _delete_definition()["spec"]
+        self.assertEqual(spec["approval"]["mode"], "role-gated")
+        self.assertEqual(spec["permissions"]["executeRoles"], ["endpoint-admin", "security-admin"])
+
+    def test_the_closed_reasons_are_the_ones_the_code_has(self):
+        self.assertEqual(sorted(_delete_reasons()),
+                         sorted(r for reasons in DELETE_STATUS_REASONS.values() for r in reasons
+                                if r not in ("action_in_progress", "device_busy", "action_failed")))
+        governor = _text(GOVERNOR)
+        for reason in ("action_in_progress", "device_busy"):
+            self.assertIn(f'"{reason}"', governor)
+        self.assertIn('"action_failed"', _text(CONTAINED))
+
+    def test_every_status_and_reason_is_stated_under_its_status(self):
+        text = _words(_delete_definition()["metadata"]["description"])
+        markers = {"ok": "ok: ", "refused": "refused, with nothing changed:", "failed": "failed: ",
+                   "invalid": "invalid: ", "busy": "busy: ", "internal_error": "internal_error: "}
+        starts = {s: text.find(m) for s, m in markers.items()}
+        for status, at in starts.items():
+            self.assertGreaterEqual(at, 0, f"the description does not state the status {status}")
+        order = sorted(starts, key=starts.get)
+        self.assertEqual(order, list(markers), "the statuses are stated in the order ok, refused, failed, invalid, busy, internal_error")
+        for i, status in enumerate(order):
+            end = starts[order[i + 1]] if i + 1 < len(order) else len(text)
+            segment = text[starts[status]:end]
+            for reason in DELETE_STATUS_REASONS[status]:
+                with self.subTest(status=status, reason=reason):
+                    self.assertRegex(segment, rf"(?<![\w]){reason}(?![\w])")
+        trailer = {c["name"]: c for c in _delete_definition()["spec"]["result"]["columns"]}
+        for status in DELETE_STATUS_REASONS:
+            with self.subTest(status=status):
+                self.assertIn(status, trailer["field_1"]["description"])
+        for reason in (r for rs in DELETE_STATUS_REASONS.values() for r in rs):
+            with self.subTest(reason=reason):
+                self.assertIn(reason, trailer["field_2"]["description"])
+
+    def test_the_status_literals_are_the_ones_the_code_writes(self):
+        found = set(re.findall(r'(?:finish\(|\{)\s*"(ok|refused|failed|invalid|busy|internal_error)"', _text(DELETE)))
+        self.assertEqual(found, {"ok", "refused", "failed", "invalid", "busy"})
+        self.assertIn("internal_error", _text(CONTAINED))
+
+    def test_the_linux_places_are_the_thirteen_trust_roots(self):
+        roots = _linux_trust_roots()
+        self.assertEqual(len(roots), 13)
+        description = _delete_definition()["metadata"]["description"]
+        for root in roots:
+            with self.subTest(root=root):
+                self.assertEqual(len(re.findall(rf"{re.escape(root)}(?![\w/-])", description)), 1)
+
+    def test_the_trailer_is_the_one_row_on_every_os(self):
+        columns = _delete_definition()["spec"]["result"]["columns"]
+        self.assertEqual([c["name"] for c in columns], ["row_kind"] + [f"field_{i}" for i in range(1, 9)])
+        self.assertEqual(columns[0]["values"], ["delete"])
+        for column in columns:
+            with self.subTest(column=column["name"]):
+                self.assertEqual(column["platforms"], ALL_OS)
+        self.assertIn('"delete"', _text(DELETE))
+
+    def test_the_readme_states_the_same_reasons_under_the_same_statuses(self):
+        text = _text(README)
+        line = next(l for l in text.splitlines() if l.startswith("- **Delete reasons.**"))
+        listed = re.findall(r"`(\w+)`", line[:line.index("; the `busy` answer")])
+        self.assertEqual(listed, _delete_reasons(), "the README list is the header's kDeleteReasons, in order")
+        section = text[text.index("### Delete answers"):text.index("### Diagrams")]
+        table = {}
+        for status, reasons in re.findall(r"^\| `(\w+)` \| ((?:`[\w-]+`(?:, )?)+) \|", section, re.M):
+            table.setdefault(status, []).extend(re.findall(r"`([\w-]+)`", reasons))
+        expected = {s: (r or ["-"]) for s, r in DELETE_STATUS_REASONS.items()}
+        self.assertEqual(table, expected)
+
+    def test_the_description_states_what_is_and_is_not_removed(self):
+        text = _words(_delete_definition()["metadata"]["description"])
+        for phrase in ("only when it holds that one certificate and nothing else", "is not in a place delete acts on",
+                       "the plugin has no restore action", "nothing a discover call kept is used",
+                       "believed only when a read of the keychain does not find the certificate"):
+            with self.subTest(phrase=phrase):
+                self.assertIn(phrase, text)
+        for gone in ("thumbprint", "sha-1", "store=root", "defaults to my"):
+            with self.subTest(gone=gone):
+                self.assertNotIn(gone, text)
+
+
+WIN_DELETE_HPP = REPO_ROOT / "agents" / "core" / "include" / "yuzu" / "agent" / "win_cert_store_delete.hpp"
+WIN_DELETE_CPP = REPO_ROOT / "agents" / "core" / "src" / "win_cert_store_delete.cpp"
+
+
+class WindowsDeletePins(unittest.TestCase):
+    """ADR-3008 D3/D5/D6: the Windows store delete, whose body cannot run off Windows.
+
+    The Windows-only case of test_win_cert_store_delete.cpp sees none of these three on the Mac and Linux legs.
+    """
+
+    def test_the_export_has_no_default_argument_and_no_std_function(self):
+        text = _code(WIN_DELETE_HPP)
+        m = re.search(r"YUZU_EXPORT\s+CertStoreDelete\s+delete_cert_store_item\s*\(([^;]*)\)\s*;", text)
+        self.assertIsNotNone(m, "the export's declaration was not found")
+        self.assertNotIn("=", m.group(1), "a default argument on the delete export")
+        self.assertNotIn("std::function", m.group(1), "a std::function on the delete export")
+
+    def test_the_delete_opens_the_store_existing_only(self):
+        text = _code(WIN_DELETE_CPP)
+        m = re.search(r"CertStoreDelete\s+delete_raw\s*\(.*?\n\}\n", text, re.S)
+        self.assertIsNotNone(m, "delete_raw was not found")
+        body = m.group(0)
+        self.assertIn("CertOpenStore(", body)
+        self.assertIn("CERT_STORE_OPEN_EXISTING_FLAG", body)
+        self.assertNotIn("CERT_STORE_CREATE_NEW_FLAG", body)
+
+    def test_the_worker_owns_its_arguments_by_value(self):
+        text = _code(WIN_DELETE_CPP)
+        m = re.search(r'"cert_store_delete"\s*,\s*\[([^\]]*)\]', text)
+        self.assertIsNotNone(m, "the delete's worker lambda was not found")
         captures = m.group(1)
         self.assertNotIn("&", captures, "the worker captures by reference: the caller's frame may be gone")
         self.assertNotEqual(captures.strip(), "=", "a default capture hides what the worker holds")

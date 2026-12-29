@@ -108,6 +108,12 @@ inline constexpr char kGuardianClaimDrainFailuresTag[] = "yuzu.guardian_claim_dr
 /// Arm claims still holding a genuine index mapping. O(claims) under registry_mu_: read at
 /// heartbeat cadence only.
 inline constexpr char kGuardianRetainedTombstonesTag[] = "yuzu.guardian_retained_tombstones";
+/// GuardianSparkRuntime::disarm_retained(): a CURRENT count (not cumulative) of Disarm claims
+/// refused or failed and not yet completed, including one being redriven (#10874).
+inline constexpr char kGuardianDisarmsRetainedTag[] = "yuzu.guardian_disarms_retained";
+/// GuardianSparkRuntime::arms_expired_behind_retained_disarm(): cumulative (#10874).
+inline constexpr char kGuardianArmsExpiredBehindRetainedDisarmTag[] =
+    "yuzu.guardian_arms_expired_behind_retained_disarm";
 /// GuardianSparkRuntime::detach_sweep_left_residue(): the last-on-key detach sweep left the
 /// key's fifo non-empty and took the synchronous residue fallback.
 inline constexpr char kGuardianDetachSweepLeftResidueTag[] =
@@ -180,6 +186,8 @@ struct GuardianHealthStats {
     std::uint64_t claim_index_release_failures{0};    ///< #5404 P1
     std::uint64_t claim_drain_failures{0};            ///< #5404 P1
     std::uint64_t retained_tombstones{0};             ///< #5404 P1 (a current count, not cumulative)
+    std::uint64_t disarms_retained{0};                ///< #10874 (a current count, not cumulative)
+    std::uint64_t arms_expired_behind_retained_disarm{0}; ///< #10874
     std::uint64_t detach_sweep_left_residue{0};       ///< #5404 P1
     std::uint64_t detach_claim_failures{0};           ///< #5404 P1
     std::uint64_t detach_post_commit_failures{0};     ///< #5404 P1
@@ -230,6 +238,11 @@ void emit_guardian_health_heartbeat_tags(TagMap& tags, const GuardianHealthStats
         tags[kGuardianClaimDrainFailuresTag] = std::to_string(s.claim_drain_failures);
     if (s.retained_tombstones != 0)
         tags[kGuardianRetainedTombstonesTag] = std::to_string(s.retained_tombstones);
+    if (s.disarms_retained != 0)
+        tags[kGuardianDisarmsRetainedTag] = std::to_string(s.disarms_retained);
+    if (s.arms_expired_behind_retained_disarm != 0)
+        tags[kGuardianArmsExpiredBehindRetainedDisarmTag] =
+            std::to_string(s.arms_expired_behind_retained_disarm);
     if (s.detach_sweep_left_residue != 0)
         tags[kGuardianDetachSweepLeftResidueTag] = std::to_string(s.detach_sweep_left_residue);
     if (s.detach_claim_failures != 0)
@@ -272,6 +285,8 @@ template <typename Runtime>
     s.claim_index_release_failures = rt.claim_index_release_failures();
     s.claim_drain_failures = rt.claim_drain_failures();
     s.retained_tombstones = static_cast<std::uint64_t>(rt.retained_tombstones());
+    s.disarms_retained = rt.disarm_retained();
+    s.arms_expired_behind_retained_disarm = rt.arms_expired_behind_retained_disarm();
     s.detach_sweep_left_residue = rt.detach_sweep_left_residue();
     s.detach_claim_failures = rt.detach_claim_failures();
     s.detach_post_commit_failures = rt.detach_post_commit_failures();

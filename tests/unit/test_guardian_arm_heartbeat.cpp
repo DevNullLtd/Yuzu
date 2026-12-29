@@ -65,14 +65,14 @@ TEST_CASE("arm heartbeat: unrelated tags already on the map survive",
 TEST_CASE("io ceiling heartbeat: a zero count emits NO tag (sparse)",
           "[guardian][io][ceiling][heartbeat]") {
     std::map<std::string, std::string> tags;
-    emit_guardian_io_ceiling_heartbeat_tags(tags, 0);
+    emit_guardian_io_ceiling_heartbeat_tags(tags, 0, {}, {});
     CHECK(tags.empty());
 }
 
 TEST_CASE("io ceiling heartbeat: a nonzero count emits the pinned key",
           "[guardian][io][ceiling][heartbeat]") {
     std::map<std::string, std::string> tags;
-    emit_guardian_io_ceiling_heartbeat_tags(tags, 5);
+    emit_guardian_io_ceiling_heartbeat_tags(tags, 5, {}, {});
     REQUIRE(tags.size() == 1);
     CHECK(tags.at("yuzu.guardian_io_arm_disarm_rejected_ceiling") == "5");
 }

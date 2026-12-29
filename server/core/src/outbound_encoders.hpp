@@ -37,6 +37,10 @@
 ///     a wire key is drawn from. Both are defined here once; the registry, the definitions and
 ///     the wire-key derivation include them and never restate them.
 ///   - is_token: an RFC 9110 token (tchar), the shape of a header name; 1 to 256 bytes.
+///   - is_key_filter_field / build_equality_filter: the field name a pack gives a key filter (a
+///     letter, then letters, digits and '_', at most kMaxKeyFilterFieldLen bytes) and the text
+///     `field=key` built from it and a wire key. The result is NOT encoded: the caller passes it
+///     through encode_query_value, so the '=' reaches the wire as %3D inside one query value.
 ///
 /// C0 and DEL detection is url_has_control_bytes (outbound_url_policy.hpp); UTF-8
 /// well-formedness is yuzu::utf8_sequence_length (log_token.hpp, PostgreSQL's UTF8 set: no
@@ -72,6 +76,8 @@ enum class EncodeFault : std::uint8_t {
     InvalidQueryName,     ///< a query name that is empty or holds a byte outside unreserved
     NonAsciiHeaderByte,   ///< a header value byte >= 0x80 (obs-text and UTF-8 alike)
     HeaderEdgeWhitespace, ///< a header value with leading or trailing SP
+    InvalidFilterField,   ///< a key filter field that is not is_key_filter_field
+    InvalidWireKey,       ///< a key filter was given a wire key that is not is_wire_key
 };
 
 inline constexpr std::array kAllEncodeFaults = {
@@ -79,7 +85,8 @@ inline constexpr std::array kAllEncodeFaults = {
     EncodeFault::EmptySegment,         EncodeFault::PathSeparator,
     EncodeFault::DotSegment,           EncodeFault::PercentTriplet,
     EncodeFault::InvalidQueryName,     EncodeFault::NonAsciiHeaderByte,
-    EncodeFault::HeaderEdgeWhitespace,
+    EncodeFault::HeaderEdgeWhitespace, EncodeFault::InvalidFilterField,
+    EncodeFault::InvalidWireKey,
 };
 
 /// Why a path join or a prefix check refused.
@@ -123,6 +130,10 @@ inline constexpr std::array kAllPathFaults = {
         return "non_ascii_header_byte";
     case EncodeFault::HeaderEdgeWhitespace:
         return "header_edge_whitespace";
+    case EncodeFault::InvalidFilterField:
+        return "invalid_filter_field";
+    case EncodeFault::InvalidWireKey:
+        return "invalid_wire_key";
     }
     return "unknown";
 }
@@ -177,6 +188,24 @@ inline constexpr std::size_t kMaxWireKeyLen = 64;
         return false;
     for (const char ch : s) {
         if (!is_wire_key_byte(static_cast<unsigned char>(ch)))
+            return false;
+    }
+    return true;
+}
+
+/// The longest key filter field name, in bytes.
+inline constexpr std::size_t kMaxKeyFilterFieldLen = 64;
+
+/// True for `[A-Za-z][A-Za-z0-9_]{0,63}`: the name a pack gives the field a key filter compares
+/// with the wire key. A letter first, so a field is never a number or a separator.
+[[nodiscard]] constexpr bool is_key_filter_field(std::string_view s) noexcept {
+    if (s.empty() || s.size() > kMaxKeyFilterFieldLen)
+        return false;
+    for (std::size_t i = 0; i < s.size(); ++i) {
+        const auto c = static_cast<unsigned char>(s[i]);
+        const bool letter = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
+        const bool other = (c >= '0' && c <= '9') || c == '_';
+        if (!(letter || (i > 0 && other)))
             return false;
     }
     return true;
@@ -367,6 +396,23 @@ check_query_name(std::string_view name) noexcept {
             return std::unexpected(EncodeFault::InvalidQueryName);
     }
     return {};
+}
+
+/// The text `field=key` of an equality filter on a wire key. `field` is a pack constant and must
+/// satisfy is_key_filter_field, `wire_key` must satisfy is_wire_key; the field is checked first.
+/// The result is NOT encoded: the caller encodes it as one query value (encode_query_value).
+[[nodiscard]] inline std::expected<std::string, EncodeFault>
+build_equality_filter(std::string_view field, std::string_view wire_key) {
+    if (!is_key_filter_field(field))
+        return std::unexpected(EncodeFault::InvalidFilterField);
+    if (!is_wire_key(wire_key))
+        return std::unexpected(EncodeFault::InvalidWireKey);
+    std::string out;
+    out.reserve(field.size() + 1 + wire_key.size());
+    out.append(field);
+    out.push_back('=');
+    out.append(wire_key);
+    return out;
 }
 
 /// A header value from a variable: SP and visible US-ASCII only, no leading or trailing SP.
