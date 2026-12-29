@@ -411,7 +411,7 @@ TEST_CASE("REST hardware: the 200/202 bodies are typed in the OpenAPI spec and m
     CHECK(required_of(schemas["HardwareListRow"]) == row);
 
     // List page: data keys, kpis keys, query keys.
-    const auto page_json = hardware_list_json(HardwareListPage{}, false, 0, false);
+    const auto page_json = hardware_list_json(HardwareListPage{}, false, 0, false, 0);
     const auto& page = schemas["HardwareListPage"]["properties"]["data"];
     CHECK(keys_of(page["properties"]) == keys_of(page_json));
     CHECK(required_of(page) == keys_of(page_json));

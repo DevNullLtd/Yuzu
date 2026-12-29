@@ -13,7 +13,6 @@
 #include <array>
 #include <cctype>
 #include <charconv>
-#include <chrono>
 #include <cstdint>
 #include <limits>
 #include <unordered_set>
@@ -729,10 +728,8 @@ nlohmann::json hardware_row_json(const InventoryDeviceRow& row, std::int64_t now
 }
 
 nlohmann::json hardware_list_json(const HardwareListPage& page, bool ci_degraded,
-                                  std::size_t devices_omitted, bool tags_degraded) {
-    const std::int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                                    std::chrono::system_clock::now().time_since_epoch())
-                                    .count();
+                                  std::size_t devices_omitted, bool tags_degraded,
+                                  std::int64_t now_ms) {
     nlohmann::json rows = nlohmann::json::array();
     for (const auto& row : page.rows)
         rows.push_back(hardware_row_json(row, now_ms));

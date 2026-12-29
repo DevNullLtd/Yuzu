@@ -182,8 +182,10 @@ struct HardwareListPage {
 /// the JSON reader has no `ci_disp()`, so "not yet synced" must be explicit.
 [[nodiscard]] nlohmann::json hardware_row_json(const InventoryDeviceRow& row, std::int64_t now_ms);
 
+/// `now_ms` (epoch milliseconds) is the clock each row's `status` is derived against.
 [[nodiscard]] nlohmann::json hardware_list_json(const HardwareListPage& page, bool ci_degraded,
-                                                std::size_t devices_omitted, bool tags_degraded = false);
+                                                std::size_t devices_omitted, bool tags_degraded,
+                                                std::int64_t now_ms);
 
 /// What a `CiDetailFn` caller asks the record composition to read (#7162; it replaced a
 /// `bool with_sections`). `WithSections` reads the v2 per-section statuses and rows in the SAME

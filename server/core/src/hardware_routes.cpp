@@ -836,7 +836,8 @@ void HardwareRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
             return;
         }
 
-        nlohmann::json body = hardware_list_json(page, all.ci_degraded, omitted, all.tags_degraded);
+        nlohmann::json body = hardware_list_json(page, all.ci_degraded, omitted, all.tags_degraded,
+                                                 now_secs() * 1000);
         nlohmann::json out = {
             {"data", body},
             {"pagination", {{"total", page.total_matching}, {"start", page.query.offset},

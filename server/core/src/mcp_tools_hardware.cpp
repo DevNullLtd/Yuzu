@@ -193,7 +193,8 @@ void handle_list_hardware_ci(const ToolCallContext& ctx) {
         return;
     }
 
-    nlohmann::json body = hardware_list_json(page, all.ci_degraded, omitted, all.tags_degraded);
+    nlohmann::json body =
+        hardware_list_json(page, all.ci_degraded, omitted, all.tags_degraded, now_secs() * 1000);
     if (authority_scoped) {
         body.erase("devices_omitted");
         body["scope_basis"] = "authority_scoped";

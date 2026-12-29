@@ -560,6 +560,23 @@ TEST_CASE("hardware_row_json and hardware_ci_json carry the device status",
 
 // ── hardware_list_json ───────────────────────────────────────────────────────
 
+TEST_CASE("hardware_list_json: each row's status is derived against the caller's clock",
+          "[hardware][model][json]") {
+    constexpr std::int64_t kNowMs = 1'800'000'000'000;
+    InventoryDeviceRow fresh = make_row("a1");
+    fresh.last_seen_ms = kNowMs - 60'000;
+    InventoryDeviceRow silent = make_row("b1");
+    silent.last_seen_ms = kNowMs - 259'260'000;
+    HardwareListQuery q;
+    q.sort = "name";
+    q.limit = 50;
+    const auto j = hardware_list_json(build_hardware_list_page({fresh, silent}, q),
+                                      /*ci_degraded=*/false, /*devices_omitted=*/0,
+                                      /*tags_degraded=*/false, kNowMs);
+    CHECK(j["devices"][0]["status"] == "current");
+    CHECK(j["devices"][1]["status"] == "unconfirmed");
+}
+
 TEST_CASE("hardware_list_json: ci_degraded suppresses with_ci to null, never a stale count",
           "[hardware][model][json]") {
     const std::vector<InventoryDeviceRow> roster{make_row("a1")};
@@ -569,7 +586,7 @@ TEST_CASE("hardware_list_json: ci_degraded suppresses with_ci to null, never a s
     const auto page = build_hardware_list_page(roster, q);
 
     const auto j = hardware_list_json(page, /*ci_degraded=*/true, /*devices_omitted=*/3,
-                                      /*tags_degraded=*/true);
+                                      /*tags_degraded=*/true, /*now_ms=*/0);
     CHECK(j["ci_degraded"] == true);
     CHECK(j["tags_degraded"] == true);
     CHECK(j["devices_omitted"] == 3);
@@ -589,7 +606,7 @@ TEST_CASE("hardware_list_json: with_ci renders the real count when not degraded"
     const auto page = build_hardware_list_page(roster, q);
 
     const auto j = hardware_list_json(page, /*ci_degraded=*/false, /*devices_omitted=*/0,
-                                      /*tags_degraded=*/false);
+                                      /*tags_degraded=*/false, /*now_ms=*/0);
     CHECK(j["kpis"]["with_ci"] == 1);
     CHECK(j["ci_degraded"] == false);
     CHECK(j["tags_degraded"] == false);
@@ -612,7 +629,7 @@ TEST_CASE("hardware_list_json: a truncated roster is reported as a lower bound, 
     page.roster_truncated = true;
 
     const auto j = hardware_list_json(page, /*ci_degraded=*/false, /*devices_omitted=*/0,
-                                      /*tags_degraded=*/false);
+                                      /*tags_degraded=*/false, /*now_ms=*/0);
     CHECK(j["roster_truncated"] == true);
     CHECK(j["roster_cap"] == kOfflineRosterRowCap);
     CHECK(j["roster_cap"] == OfflineEndpointStore::kQueryRowCap);
