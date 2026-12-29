@@ -455,8 +455,8 @@ using WmiRows = std::vector<std::map<std::string, std::string>>;
 
 /// Windows `antivirus.products` from the Security Center query. A refused query is
 /// PERMISSION_DENIED and any other failed one UNAVAILABLE (the namespace is absent on server SKUs),
-/// never a fabricated "0 products"; a truncated one is OK/PARTIAL with the rows it holds; otherwise
-/// one product per row.
+/// never a fabricated "0 products"; a truncated one is CONSTRAINED with the rows it holds;
+/// otherwise one product per row.
 [[nodiscard]] inline Answer wsc_products_answer(const std::optional<std::string>& query_error,
                                                 bool truncated, const WmiRows& rows) {
     std::optional<yuzu::agent::RunnerFailureStatus> failure;
@@ -464,7 +464,7 @@ using WmiRows = std::vector<std::map<std::string, std::string>>;
         failure = detail::wmi_failure(*query_error, kTokenSecurityCenterUnavailable,
                                       kTokenSecurityCenterDenied);
     else if (truncated)
-        failure = yuzu::agent::RunnerFailureStatus{YUZU_RESULT_STATUS_OK,
+        failure = yuzu::agent::RunnerFailureStatus{YUZU_RESULT_STATUS_CONSTRAINED,
                                                    YUZU_RESULT_COMPLETENESS_PARTIAL,
                                                    kTokenSecurityCenterTruncated};
     return products_answer(wsc_products(rows), failure, {});
@@ -474,8 +474,8 @@ using WmiRows = std::vector<std::map<std::string, std::string>>;
 /// other failed one is UNAVAILABLE (the namespace is absent when Defender is not the active engine,
 /// and the helper does not tell that from a broken query); a namespace with no status instance is
 /// `constrained`; otherwise the schema row from the first instance, then its detail lines. Those
-/// rows are `constrained` when the result was truncated (OK/PARTIAL) or the instance has no
-/// readable realtime property.
+/// rows are `constrained` when the result was truncated or the instance has no readable realtime
+/// property.
 [[nodiscard]] inline Answer defender_status_answer(const std::optional<std::string>& query_error,
                                                    bool truncated, const WmiRows& rows) {
     Answer a;
@@ -490,7 +490,7 @@ using WmiRows = std::vector<std::map<std::string, std::string>>;
         for (auto& line : render_defender_status(rows.front()))
             a.rows.push_back(std::move(line));
         if (truncated) {
-            detail::constrain(a, {YUZU_RESULT_STATUS_OK, YUZU_RESULT_COMPLETENESS_PARTIAL,
+            detail::constrain(a, {YUZU_RESULT_STATUS_CONSTRAINED, YUZU_RESULT_COMPLETENESS_PARTIAL,
                                   kTokenDefenderTruncated});
         } else if (defender_realtime(rows.front()) == "unknown") {
             a.level = yuzu::shared::StatusLevel::constrained;

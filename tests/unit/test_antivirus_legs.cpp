@@ -689,14 +689,14 @@ TEST_CASE("windows: a refused WMI query is permission denied, never unavailable"
     }
 }
 
-TEST_CASE("windows products: a truncated result is OK/PARTIAL, constrained, with its rows",
+TEST_CASE("windows products: a truncated result is CONSTRAINED with its rows",
           "[antivirus][legs]") {
     const auto a = wsc_products_answer(
         std::nullopt, true, {{{"displayName", "Windows Defender"}, {"productState", "266240"}}});
     CHECK(a.level == StatusLevel::constrained);
     CHECK(a.token == "antivirus:securitycenter2_truncated");
     REQUIRE(a.typed.has_value());
-    CHECK(a.typed->status == YUZU_RESULT_STATUS_OK);
+    CHECK(a.typed->status == YUZU_RESULT_STATUS_CONSTRAINED);
     CHECK(a.typed->completeness == YUZU_RESULT_COMPLETENESS_PARTIAL);
     CHECK(a.rows == std::vector<std::string>{"av_product|Windows Defender|active"});
     const auto read = read_back(a, "av_product", "products");
@@ -791,7 +791,7 @@ TEST_CASE("windows status: a truncated result or an unreadable realtime property
     const auto capped = defender_status_answer(std::nullopt, true, {on});
     CHECK(capped.token == "antivirus:defender_status_truncated");
     REQUIRE(capped.typed.has_value());
-    CHECK(capped.typed->status == YUZU_RESULT_STATUS_OK);
+    CHECK(capped.typed->status == YUZU_RESULT_STATUS_CONSTRAINED);
     CHECK(capped.typed->completeness == YUZU_RESULT_COMPLETENESS_PARTIAL);
     CHECK(capped.rows == std::vector<std::string>{"av_status|enabled|-"});
 
