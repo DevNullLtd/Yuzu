@@ -68,17 +68,17 @@ A **copied data directory carries the settings and the index with it**: copying 
 device brings that device's switch, budget and floor along.
 
 An open that fails for a reason other than corruption (the file is busy, the disk errors, a permission is
-refused, the schema version is not 3) fails closed: the plugin stays loaded, every call answers a failed status row naming the cause,
+refused, the schema version is not 4) fails closed: the plugin stays loaded, every call answers a failed status row naming the cause,
 and nothing is moved or recreated. A file that fails SQLite's integrity check, or is not a database, is set
 aside beside itself as `imprint.db.corrupt-<time>` and an empty store is built.
 
-A store whose schema version is not 3 is refused as above and is never converted or moved aside: delete
+A store whose schema version is not 4 is refused as above and is never converted or moved aside: delete
 `imprint.db` to start from an empty index.
 
 ## 3. The store
 
 The tables below are this build's design, not text of the ADR (the ADR names the four kinds of record in
-prose and gives no schema). The schema version is 3.
+prose and gives no schema). The schema version is 4.
 
 | Table | Holds |
 |---|---|
@@ -89,6 +89,7 @@ prose and gives no schema). The schema version is 3.
 | `paths` | one row per name of a file, so a hard-linked file has several |
 | `coverage` | one row per scope, kind and reason not covered (excluded, evicted, unadmitted, gap or failed), with the pass that wrote it: 0 for a row the settings or the plan wrote |
 | `baseline_progress` | one row per volume being indexed: whether its walk is under way, the position it resumes from, the exclusion list it was planned under, the pass it belongs to (1 is the baseline) and how many slices of that pass moved nothing |
+| `held_names` | the names a change batch's listings lack, held until every listing of the batch is stored (section 4) |
 
 A volume is in one of six states (ADR-3019 D6): `building`, `current`, `reconciling`, `capped`,
 `unsupported` or `detached`. `partial` is never a volume state: it is a verdict on an answer. A file id of
@@ -200,7 +201,7 @@ below:
 - a stored name that a completed directory range does not hold is removed with the file it leaves without a
   name, and a stored child directory it does not hold is marked for removal. At most 500 names go in one
   slice. A directory that lost more is cleared one batch a slice: the slice keeps the removals and nothing
-  else, and the next slice lists the same range again;
+  else, and the next slice lists the same range again (a change listing holds its removals, below);
 - a subtree marked for removal (by a pass, by an exclusion change or by a replaced volume) is removed one
   batch of at most 500 names a step, before any volume is walked again. A volume that holds a marked
   directory is not walked and cannot read `current` until the last mark is gone. The mark is stored with the
@@ -226,8 +227,14 @@ Linux capture no notifications.
   a pass, and its entries are judged by the evidence below. A record that changes only extended attributes (the
   tag Imprint writes among them), or that lies under Imprint's own store or an excluded directory, lists
   nothing; an excluded name is dropped in memory and is never stored or logged.
-- **Position.** The stored position moves only past records whose directories are stored. Records that ask for
-  nothing move it at most once an hour.
+- **Removed names.** A name a change listing lacks is held in `held_names`, not removed, until every listing of
+  the batch is stored: a file moved between two directories of the batch is stored at its new path before its old
+  name goes, so it keeps its row and digest. The held names are then removed at most 500 a write, and the
+  position goes with the write that removes the last. A stop or a restart part way leaves the position, so the
+  batch is read again, the names still held are dropped and its listings find them again. A listing that starts
+  again drops the names it held, and lost records drop every one of the volume's.
+- **Position.** The stored position moves only past records whose directories are stored and whose removed names
+  are gone. Records that ask for nothing move it at most once an hour.
 - **Lost records.** A journal that was deleted, made again or wrapped past the position, one that is being
   deleted or is not active, a refused read, names answered from another volume, a stored position that cannot be
   decoded (`position_unreadable`), one held for a volume that is not NTFS at a drive letter
@@ -500,7 +507,8 @@ The hard ceiling is the budget less a 16 MiB write-ahead-log allowance, in whole
 **What one transaction can add.** The page ceiling covers the database file, not the log, and a
 transaction's log is bounded only by what that transaction writes. A slice of the walk is at most 400 names
 or 512 KiB, which wrote at most 14 MiB of log on a measured store of 4 million files, inside the allowance;
-an eviction or removal batch of 500 names wrote 12 MiB. A merge of coverage rows (below) is several transactions of at most 500 names, with the log folded back
+an eviction or removal batch of 500 names wrote 12 MiB. A change batch's removal write also deletes the held
+rows that name its removals, at most 500, which that figure does not include. A merge of coverage rows (below) is several transactions of at most 500 names, with the log folded back
 between them: the parent's row is stored first, so a merge that is cut short names more as uncovered than it
 removed, never less. Another connection that holds a read open on the store
 keeps the log from being folded back; admission reads the log, and the store reads `capped` while database
@@ -781,7 +789,7 @@ flowchart LR
 | `imprint_find.hpp` | Pure: the lookup request and its parsing, the answer built from a snapshot of the store, the bounded queue that hands a lookup's work to the worker and the one deadline a lookup is held to; no log call and no filesystem call (`tests/test_imprint_source_tripwire.py`) |
 | `imprint_rows.hpp` | Pure: the row bounds, the volume, gap, coverage and trailer rows, the remainder as scopes, the status answer and the reader's check of an answer against its trailer |
 | `imprint_budget.hpp` | Pure decisions: the ceilings, the admission target, the floor, the minimum budget, the indexing state and which sibling group to coalesce |
-| `imprint_db.hpp`, `imprint_db.cpp` | The store: the open path, schema 3, the pragmas, byte accounting, admission, eviction, coalescing, trimming, the pass counters, the removal marks and the settling of a volume's state |
+| `imprint_db.hpp`, `imprint_db.cpp` | The store: the open path, schema 4, the pragmas, byte accounting, admission, eviction, coalescing, trimming, the pass counters, the removal marks and the settling of a volume's state |
 | `imprint_evidence.hpp` | Pure: the one decision that a file is unchanged since the index last saw it, and what it rested on |
 | `imprint_verdict.hpp` | Pure: when a pass is due, a volume's state from counted facts, and an answer's verdict with its reasons and counts |
 | `imprint_maintenance.hpp`, `imprint_maintenance.cpp` | The worker thread, the tick it runs, the wait a stop request ends, and the containment template `execute_contained` |
@@ -856,4 +864,4 @@ The full text behind the `imprint` row of `.claude/routed-concerns-security-post
 7. a removal that takes several transactions (an exclusion change, a directory a pass found absent, a replaced volume) is a durable mark on the top of the subtree (`dirs.doomed`), stored in the one fenced transaction that records its cause and removed a bounded batch (`kPurgeBatchRows`) a step; a volume that holds a mark is not walked and cannot read `current`; a hash is recorded only for a file read from the device of the row's own volume
 8. `imprint.find` and `imprint.status` read the store and start no walk: a request is parsed and bounded before the store is read, its digests are never logged, echoed, stored or kept by the server (`digests` is in `kUnretainedInstructionParamKeys`), and a refusal names a closed token; the answer is built by pure code (`imprint_find.hpp`, `imprint_rows.hpp`: no log call, no filesystem call), holds at most 245 rows (`find`) or 116 (`status`) under the store's 256, and ends with one trailer whose counts the reader checks, so a cut answer reads unknown, never "not found"; the remainder errs wide (a scope it cannot state is a larger one, a dropped volume is the whole device) and a stopped baseline never reads as complete coverage; `find` answers from one store snapshot, and `status` reads its volume, notify, gap and coverage rows from one snapshot and then the indexing state, the store's bytes and the entry count in three further calls, so those figures can be from a later moment than the rows; they are counters about the store and no verdict is derived from them; `complete` means every default data stream is covered, and an `ok` answer from a device whose filesystems keep other content streams states them in one `not_indexed|other_streams` row, which is not a gap
 9. the work a lookup hands the worker (`sizes`, `rehash`) goes through one bounded queue of four tickets served by the plugin's one worker thread, ahead of the digest pass and under the same admission, exclusions, pacing and fences as the pass; a lookup is held to one 60 s deadline (a wait of at most 30 s, then one store call of at most 30 s), a waiter that leaves abandons its ticket, and the queue is closed at shutdown; a file read again is re-armed only if it still matches the digest and fence it was found under, and its digest is recorded only from a stable hash of that file (clause 5)
-10. the Windows change journal is a lead to list a directory again, never evidence about a file; the stored position is written only in a fenced transaction: taken before a walk's first listing, or moved past records once every listing they call for is stored in that transaction or an earlier one (an extended-attribute change, and a change under an excluded or too-deep scope, calls for none); lost records are a `notify_gap` coverage row, a dropped position and a pass, and while the store will not take that row the volume reads `reconciling` in answers, with `loss_unrecorded`, and is neither read nor listed; an excluded name is dropped in memory, never stored or logged; no journal is created or resized and no privilege is enabled, so an agent that cannot open the volume device reconciles only (`dispose_notify`, `ImprintDb::apply_enumeration`, `ImprintDb::record_notify_gap`, `show_unrecorded_loss`)
+10. the Windows change journal is a lead to list a directory again, never evidence about a file; the stored position is written only in a fenced transaction: taken before a walk's first listing, or moved past records once every listing they call for is stored in that transaction or an earlier one and the names those listings lack are removed (an extended-attribute change, and a change under an excluded or too-deep scope, calls for none); lost records are a `notify_gap` coverage row, a dropped position and a pass, and while the store will not take that row the volume reads `reconciling` in answers, with `loss_unrecorded`, and is neither read nor listed; an excluded name is dropped in memory, never stored or logged; no journal is created or resized and no privilege is enabled, so an agent that cannot open the volume device reconciles only (`dispose_notify`, `ImprintDb::apply_enumeration`, `ImprintDb::record_notify_gap`, `show_unrecorded_loss`)
