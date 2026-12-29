@@ -88,7 +88,7 @@ LuksProbe probe_block_device(const std::string& name) {
     if (!fd)
         return {LuksProbeResult::unread, open_error};
 
-    return detail::probe_luks_signature(
+    const LuksProbe probe = detail::probe_luks_signature(
         [&fd](std::uint64_t offset, unsigned char* out, std::size_t size) -> long {
             const ssize_t got = ::pread(fd.get(), out, size, static_cast<off_t>(offset));
             if (got >= 0)
@@ -96,6 +96,10 @@ LuksProbe probe_block_device(const std::string& name) {
             // A drive with no medium holds nothing to read.
             return errno == ENOMEDIUM ? 0 : -static_cast<long>(errno);
         });
+    if (probe.result == LuksProbeResult::luks &&
+        detail::held_by_md_array("/sys/class/block", name))
+        return {LuksProbeResult::not_luks, 0};
+    return probe;
 }
 
 #endif

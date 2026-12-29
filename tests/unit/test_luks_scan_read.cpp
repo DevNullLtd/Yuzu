@@ -114,6 +114,19 @@ TEST_CASE("luks signature: a failed read is unread with its errno", "[luks_scan_
     CHECK(probe.error == EIO);
 }
 
+TEST_CASE("luks scan: only a device an md array holds is a RAID member", "[luks_scan_read][agent]") {
+    const yuzu::test::TempDir sys{"yuzu_test_sys_holders_"};
+    std::filesystem::create_directories(sys.path / "sda1" / "holders" / "md0");
+    std::filesystem::create_directories(sys.path / "sdb1" / "holders" / "dm-0");
+    std::filesystem::create_directories(sys.path / "md0" / "holders");
+
+    using yuzu::agent::detail::held_by_md_array;
+    CHECK(held_by_md_array(sys.path, "sda1"));
+    CHECK_FALSE(held_by_md_array(sys.path, "sdb1")); // an opened LUKS volume
+    CHECK_FALSE(held_by_md_array(sys.path, "md0"));
+    CHECK_FALSE(held_by_md_array(sys.path, "absent"));
+}
+
 TEST_CASE("luks scan: every listed device is probed, and each one not probed is reported",
           "[luks_scan_read][agent]") {
     REQUIRE(slot_recovers());

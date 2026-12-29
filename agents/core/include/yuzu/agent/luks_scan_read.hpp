@@ -104,6 +104,19 @@ template <class Read> LuksProbe probe_luks_signature(Read&& read) {
     return {found ? LuksProbeResult::luks : LuksProbeResult::not_luks, 0};
 }
 
+/// Whether an md array holds @p name under @p root (/sys/class/block). A RAID member whose
+/// superblock sits at its end shows the array's LUKS header at offset 0; the array is the volume,
+/// and it is listed and probed itself. A dm holder (an opened LUKS mapping) does not count, and
+/// holders that cannot be listed leave the device a volume.
+inline bool held_by_md_array(const std::filesystem::path& root, const std::string& name) {
+    std::error_code ec;
+    for (std::filesystem::directory_iterator it{root / name / "holders", ec}, end; !ec && it != end;
+         it.increment(ec))
+        if (it->path().filename().string().starts_with("md"))
+            return true;
+    return false;
+}
+
 } // namespace detail
 
 /// The longest read_luks_devices_bounded waits, whatever deadline it is given.
