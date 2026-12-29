@@ -5056,8 +5056,8 @@ test('middleware definition columns',
   timeout: 30,
 )
 
-# device.wifi.connected (content/definitions/wifi.yaml): row_kind first with the discriminator, then the seven cells
-# format_connected_row writes.
+# security.encryption.state (content/definitions/bitlocker.yaml): row_kind first with the discriminator, then the
+# three cells the plugin writes after it.
 test('bitlocker definition columns',
   _python3_test,
   args: [files('test_bitlocker_definition.py')],
@@ -5065,6 +5065,8 @@ test('bitlocker definition columns',
   timeout: 30,
 )
 
+# device.wifi.connected (content/definitions/wifi.yaml): row_kind first with the discriminator, then the seven cells
+# format_connected_row writes.
 test('wifi definition columns',
   _python3_test,
   args: [files('test_wifi_definition.py')],
