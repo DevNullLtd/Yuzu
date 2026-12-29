@@ -19,7 +19,7 @@ is, and the rules the queue keeps.
 | `pending` | queued, not yet claimed |
 | `sending` | claimed by the sender: it holds an attempt token and a claim that ends two minutes after it began |
 | `retry_wait` | not sent or not delivered; waits to be tried again (the sender moves a request here, [outbound sender](outbound-sender.md)). While its outcome audit row is still owed (`audit_pending`) the sender does not claim it again; it waits until that row is stored |
-| `needs_resolution` | the outcome is unknown; the sender puts a request here. It never expires. A request of a class C mutation (`probe_reconcile`) waits here with an open **check**: the sender looks for its record itself, and the single get shows a `check` object until the check ends. A check that finds one row marks the request `delivered`; every other request in this state, and a class C request whose check ended without a row, waits for an operator to move it on (resolve, below) ([The check of an unclear class C send](#the-check-of-an-unclear-class-c-send)). A request whose check is open is waiting for the sender, not held for an operator |
+| `needs_resolution` | the outcome is unknown; the sender puts a request here. It never expires. A request of a class C mutation (`probe_reconcile`) waits here with an open **check**: the sender looks for its record itself, and the single get shows a `check` object until the check ends. A check that finds one row marks the request `delivered`; every other request in this state, and a class C request whose check ended without a row, waits for an operator to move it on (resolve, below) ([The check of an unclear class C send](#the-check-of-an-unclear-class-c-send)). A request whose check is open and before its deadline is waiting for the sender, not held for an operator |
 | `delivered`, `dead` | finished (the sender settles a request into one of these). An operator can send a `dead` request again ([Replay and preview](#replay-and-preview)) |
 | `cancelled`, `abandoned` | finished by an operator: `cancelled` from `pending` or `retry_wait` (not being sent) or from a `dead` request that has an ordering key, `abandoned` from `needs_resolution` |
 | `expired` | finished undelivered: it ran out of life before it was delivered |
@@ -365,7 +365,7 @@ token needs a new approval for the second call, because the first one used its t
 again just before you repeat a cancel: if the first one was not made and another operator replayed the
 request since, the second one ends the replayed request.
 
-The get view lists the actions a request accepts (`accepted_actions`, by the request's state alone: a
+The get view lists the actions a request accepts (`accepted_actions`, by the request's state and, for `needs_resolution`, its check: a
 `dead` request whose variables were removed still lists `replay`, and the replay is then refused
 `payload_expired`) and marks a request an operator
 ended or moved (`resolved_by_operator`). For a request in `needs_resolution` it also lists the attempts
@@ -394,11 +394,16 @@ more than one row:
 | `deadline_ms` | present while the check is open: when it ends if it has no usable answer, in milliseconds since the epoch. Fixed when the unclear send is recorded (the settle delay plus one hour) and never moved |
 | `duplicate_found` | an earlier check found more than one row for the request's key; `send_again` is then refused for good |
 
-The list rows do not carry `check`. `outcome_reason` shows the stage: `probe_retry` (the last answer
+An open check can be read on the single get (REST and MCP), on the `yuzu_server_outbound_probes_open`
+gauge and on the Outbound connections panel (the "checking" count and the mark on a held row). It cannot be
+read on the list rows, which carry no `check`, and the connection health read (REST and MCP) counts a
+request with an open check inside `needs_resolution` without saying so: read the single get of each request
+to tell. `outcome_reason` shows the stage: `probe_retry` (the last answer
 decided nothing; the check asks again), `probe_found` or `probe_found_reference_unknown` (the request
 is `delivered`), `probe_found_none` (the check did not find a record this account can see),
 `probe_found_many` (the check found more than one row), `probe_timed_out` (the deadline passed
-without an answer), `probe_lost` (a check was lost before it ended), or `probe_` plus the refusal's
+without a usable answer; it can also mean that no check was sent, for example while no leader ran, the
+connection was paused or its circuit open, so read the attempts), `probe_lost` (a check was lost before it ended), or `probe_` plus the refusal's
 name (the check ended before it was sent; a refusal for a credential fault shows as the one reason
 `probe_credential_problem`). The reason of the unclear send itself (`ambiguous_send`,
 `sender_exception`, `claim_lost_after_intent`) shows until the first check settles.
@@ -408,7 +413,9 @@ name (the check ended before it was sent; a refusal for a credential fault shows
 are refused `409` `check_open`. While the check is being sent the request is `sending`, and `delivered`
 and `abandon` are refused `409` `wrong_state` until the send ends. When the
 check ended without finding a row the request waits for an operator as any `needs_resolution`
-request does. A finding of `none` says only that the check did not find a record this account can
+request does. When the deadline passes with an audit row still owed for the unclear send, the request keeps
+that send's reason (`ambiguous_send`, `sender_exception` or `claim_lost_after_intent`); the only trace of the
+timeout is then a count in the server log, with no audit row and no metric of its own. A finding of `none` says only that the check did not find a record this account can
 see; it is never proof that none exists, and the mutation is never sent again automatically. When the check
 found more than one row, `send_again` is refused `409` `duplicate_found` for good: read the vendor's
 records, then mark the request `delivered` or `abandon` it. The refusals write no change. Each
@@ -416,10 +423,23 @@ check raises the request's attempt number, so a resolve that names an attempt re
 is answered `409` `attempt_mismatch`: read the request again. The runbook has the steps
 ([a request waits for its check](outbound-runbook.md#a-request-waits-for-its-check)).
 
+**A finding that arrives late.** A check's answer is stored on the request only when its settle takes
+effect. When the settle is stale (leadership was lost) or fails, the answer is kept on the attempt as a late
+result. A late `probe_found_many` also sets `duplicate_found` on the request and changes nothing else on
+it: its state, reason and times stay as the sweep or the reclaim left them, so a request can show
+`probe_timed_out` with `duplicate_found` true, and `send_again` is refused for good as above. "For good"
+holds for a finding that was recorded. A `send_again` accepted before the late result arrived, and the
+resend it queued, are not withdrawn, and if the late write itself fails, nothing records the finding. A late
+single match stays on the attempt only: it does not mark the request `delivered`. So after
+`probe_timed_out`, read the attempts for a late result and search the vendor before you send again.
+
 Cancel does not match a request in `needs_resolution`; expiry and replay do not touch it, with or
-without a check, and retention keeps its row and variables at any age. A request with an open check in `needs_resolution` counts in
+without a check, and retention keeps its row and variables at any age. A request with an open check in `needs_resolution` before its deadline counts in
 `yuzu_server_outbound_probes_open` and is left out of
-`yuzu_server_outbound_needs_resolution` and its oldest-age gauge; the queue depth gauge
+`yuzu_server_outbound_needs_resolution` and its oldest-age gauge; a check past its deadline that the sweep
+has not yet ended counts as held, with its age taken from the deadline. A check that is due (its next time
+has passed, before its deadline) counts in `yuzu_server_outbound_oldest_due_age_seconds` as a queued
+request does, from its due time. The queue depth gauge
 `yuzu_server_outbound_queue_depth{state="needs_resolution"}` counts every request in the state. A check
 that is being sent is in the state `sending`: it is in neither `yuzu_server_outbound_probes_open` nor
 `yuzu_server_outbound_needs_resolution`, and the queue depth gauge counts it under `sending`.
@@ -754,7 +774,8 @@ Every timestamp is written by Postgres (`now()`). No server clock value is bound
   the operator. The gauges
   `yuzu_server_outbound_needs_resolution` and
   `yuzu_server_outbound_needs_resolution_oldest_age_seconds` show the backlog of requests held for an
-  operator; a request whose check is open is counted in `yuzu_server_outbound_probes_open` instead.
+  operator; a request whose check is open and before its deadline is counted in
+  `yuzu_server_outbound_probes_open` instead.
 - **Revoking a token does not recall its queued requests.** The row records the id of the token
   that submitted it, for the audit trail only; the send-time check is on the submitting user.
 - **A pack change after a request is queued ends it `dead`** (`pack_changed`). A resubmit with the
@@ -845,7 +866,8 @@ variable value or the caller key (only whether there was one).
 The server refuses to start if it cannot migrate the schema or if a table, column, column type, the
 unique anchor, the `id` default, the `audit_owed` index, the dedup record table and its primary key,
 the retention index, the payload column, its constraint and its index, the ordering key columns, their
-constraints, their sequence and their indexes, the cascade from a request to
+constraints, their sequence and their indexes, the check columns, their four checks and their partial
+index, the cascade from a request to
 its attempt records or the trigger that writes the dedup record (present, enabled, before each delete
 of a row) is missing: a store opened without the
 trigger would delete requests without their dedup records. Metrics (no label names a
@@ -854,10 +876,11 @@ connection, pack or definition): `yuzu_server_outbound_requests_total{state}`,
 `yuzu_server_outbound_submit_refused_total{reason}`, plus the gauges
 `yuzu_server_outbound_needs_resolution` and
 `yuzu_server_outbound_needs_resolution_oldest_age_seconds` (both leave out requests whose check is
-open), the gauge `yuzu_server_outbound_probes_open` (requests in `needs_resolution` whose check is
-open) and the gauge
+open and before its deadline), the gauge `yuzu_server_outbound_probes_open` (requests in
+`needs_resolution` whose check is open and before its deadline) and the gauge
 `yuzu_server_outbound_oldest_due_age_seconds` (seconds the oldest due, unexpired `pending` or
-`retry_wait` request has waited, 0 when none; it is how a sender that is not claiming shows) and the counter
+`retry_wait` request, or check that is due and before its deadline, has waited, 0 when none; it is how a
+sender that is not claiming shows) and the counter
 `yuzu_server_outbound_operator_actions_total{action,result}` (`action` is `cancel`, `delivered`,
 `send_again`, `abandon`, `replay` or `preview`). The queue depth gauges and the four gauges above
 are read from the database every 30 seconds on each replica, and so are the depth gauges of the five ended

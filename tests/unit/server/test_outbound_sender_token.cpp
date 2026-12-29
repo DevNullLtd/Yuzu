@@ -166,7 +166,8 @@ public:
         note("late");
         return true;
     }
-    RequestResult<bool> mark_audit_written(std::string_view, std::int32_t) override {
+    RequestResult<bool> mark_audit_written(std::string_view, std::int32_t,
+                                           std::string_view) override {
         note("mark");
         return true;
     }

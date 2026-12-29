@@ -9,6 +9,7 @@
 #include <yuzu/metrics.hpp>
 
 #include <algorithm>
+#include <functional>
 #include <optional>
 #include <string>
 #include <vector>
@@ -62,6 +63,10 @@ public:
     std::chrono::seconds asked_age{0};
     int lists = 0;
     std::vector<std::pair<std::string, std::int32_t>> marked;
+    std::vector<std::string> marked_reasons; ///< the reason each mark named, cleared or not
+    /// Runs once, at the start of the first mark: lets a case change the request the way the
+    /// sweep of an overdue check does, between the owed row and its mark.
+    std::function<void()> before_mark;
     std::vector<std::string> marked_submit;
     std::optional<RequestError> mark_submit_error;
     std::vector<std::string>* log = nullptr;
@@ -76,11 +81,22 @@ public:
             return std::unexpected(*list_error);
         return page;
     }
-    RequestResult<bool> mark_audit_written(std::string_view id, std::int32_t attempt) override {
+    RequestResult<bool> mark_audit_written(std::string_view id, std::int32_t attempt,
+                                           std::string_view outcome_reason) override {
         if (log)
             log->push_back("mark");
+        if (before_mark) {
+            const auto hook = std::move(before_mark);
+            before_mark = nullptr;
+            hook();
+        }
+        marked_reasons.emplace_back(outcome_reason);
         if (mark_error)
             return std::unexpected(*mark_error);
+        // As the store: the flag clears only while the request holds the reason named.
+        for (const auto& r : page.rows)
+            if (r.id == id && r.outcome_reason.value_or("") != outcome_reason)
+                return false;
         marked.emplace_back(std::string{id}, attempt);
         // The flag is cleared: a later list no longer holds the request.
         for (auto& r : page.rows)
@@ -257,6 +273,35 @@ TEST_CASE("probe audit helpers: the finding and the suffix come from the reason 
     CHECK_FALSE(is_clean_success(S::Dead, "delivered"));
 }
 
+TEST_CASE("reconciler: a request whose reason changed between its row and the flag clear keeps "
+          "its flag, and the next pass writes the row for the reason it holds",
+          "[outbound_reconciler][outbound_probe]") {
+    Rig rig;
+    rig.store.page.rows = {owed("a", S::NeedsResolution, "probe_retry", 3)};
+    // The sweep of an overdue check ends the check after the list and before the clear.
+    rig.store.before_mark = [&] {
+        rig.store.page.rows[0].outcome_reason = std::string{"probe_timed_out"};
+    };
+    const auto first = rig.rec->pass();
+    CHECK(first.written == 1);
+    REQUIRE(rig.rows.size() == 1);
+    CHECK(rig.rows[0].detail.find("reason=probe_retry") != std::string::npos);
+    CHECK(rig.store.marked_reasons == std::vector<std::string>{"probe_retry"});
+    CHECK(rig.store.marked.empty());
+    REQUIRE(rig.store.page.rows.size() == 1); // the request still owes its row
+    CHECK(rig.store.page.rows[0].audit_owed);
+
+    const auto second = rig.rec->pass();
+    CHECK(second.written == 1);
+    REQUIRE(rig.rows.size() == 2);
+    CHECK(rig.rows[1].detail.find("reason=probe_timed_out") != std::string::npos);
+    CHECK(rig.store.marked_reasons == std::vector<std::string>{"probe_retry", "probe_timed_out"});
+    CHECK(rig.store.page.rows.empty());
+    // Exactly one row for the timeout, and nothing more once the flag is clear.
+    CHECK(rig.rec->pass().written == 0);
+    CHECK(rig.rows.size() == 2);
+}
+
 TEST_CASE("reconciler: a check's owed row changes no state and sends nothing",
           "[outbound_reconciler][outbound_probe]") {
     Rig rig;
@@ -340,7 +385,8 @@ TEST_CASE("reconciler: a flag that was cleared meanwhile is not an error",
         RequestResult<AuditOwedPage> list_audit_owed(std::size_t, std::chrono::seconds) override {
             return page;
         }
-        RequestResult<bool> mark_audit_written(std::string_view, std::int32_t) override {
+        RequestResult<bool> mark_audit_written(std::string_view, std::int32_t,
+                                               std::string_view) override {
             return false;
         }
         RequestResult<bool> mark_submit_audit_written(std::string_view) override { return false; }
@@ -529,7 +575,8 @@ TEST_CASE("reconciler: it can only list and clear a flag; it holds no way to sen
                       owed("b", S::RetryWait, "claim_lost_before_intent")};
             return p;
         }
-        RequestResult<bool> mark_audit_written(std::string_view, std::int32_t) override {
+        RequestResult<bool> mark_audit_written(std::string_view, std::int32_t,
+                                               std::string_view) override {
             ++marks;
             return true;
         }

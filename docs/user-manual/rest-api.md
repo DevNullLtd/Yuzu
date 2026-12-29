@@ -14827,7 +14827,8 @@ circuit_known}`; each connection has `id`, `slug`, `origin` (scheme, host and po
 ones whose automatic check is open included), `circuit` (`state` `closed`, `open` or `half_open`, with
 `failures` and `retry_in_seconds`; or `state: "unavailable"`) and `health` (`ok`, `paused`,
 `circuit_open`, `circuit_half_open`, `needs_resolution` (a request is held for an operator: one whose
-check is open does not count) or `unknown`). The circuit is held in the
+check is open and before its deadline does not count; the body does not say how many have an open check, and
+nor do the request list rows) or `unknown`). The circuit is held in the
 leader replica's memory: on any other replica `circuit_known` is `false`, every `circuit` is
 `unavailable` and `health` is `unknown` unless the connection is paused or holds a request.
 A snapshot when read. `503` (`retry_after_ms` 5000) when a figure cannot be read. No credential, path

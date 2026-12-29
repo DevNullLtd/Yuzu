@@ -87,8 +87,9 @@ StoreReconcilerBackend::list_audit_owed(std::size_t limit, std::chrono::seconds 
     return requests_.list_audit_owed(limit, min_age);
 }
 ReconcilerBackend::RequestResult<bool>
-StoreReconcilerBackend::mark_audit_written(std::string_view id, std::int32_t attempt_no) {
-    return requests_.mark_audit_written(id, attempt_no);
+StoreReconcilerBackend::mark_audit_written(std::string_view id, std::int32_t attempt_no,
+                                           std::string_view outcome_reason) {
+    return requests_.mark_audit_written(id, attempt_no, outcome_reason);
 }
 ReconcilerBackend::RequestResult<bool>
 StoreReconcilerBackend::mark_submit_audit_written(std::string_view id) {
@@ -149,7 +150,8 @@ ReconcileCounts OutboundAuditReconciler::pass() {
             }
             const auto marked =
                 submit ? deps_.backend.mark_submit_audit_written(request.id)
-                       : deps_.backend.mark_audit_written(request.id, request.attempt_no);
+                       : deps_.backend.mark_audit_written(request.id, request.attempt_no,
+                                                          request.outcome_reason.value_or(""));
             if (!marked) {
                 // The row is written but the flag stays: the next pass writes it again, marked.
                 ++counts.failed;
@@ -159,8 +161,9 @@ ReconcileCounts OutboundAuditReconciler::pass() {
                 return false;
             }
             // The row is stored, so it is counted `written`, whatever the flag answer: false
-            // means the flag was already clear or another attempt's (nothing owed); true means
-            // this call cleared it.
+            // means the flag was already clear, another attempt's, or the request holds another
+            // reason since the row was built (the next pass writes the row for that reason); true
+            // means this call cleared it.
             ++counts.written;
             count("written");
             return true;

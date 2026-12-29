@@ -59,6 +59,8 @@ struct FakeBackend final : ResolutionBackend {
     std::chrono::seconds last_ttl{0};
     std::optional<RequestError> mark_error;
     std::vector<std::pair<std::string, std::int32_t>> marked;
+    std::vector<std::string> marked_reasons; ///< the reason each mark named
+    bool mark_keeps_flag = false;            ///< the mark answers false and leaves the flag set
     /// The state and attempt every cancel was made from, in order.
     std::vector<std::pair<S, std::int32_t>> cancels;
     /// Called at the start of every cancel with its number (1 for the first): lets a test move the
@@ -193,11 +195,15 @@ struct FakeBackend final : ResolutionBackend {
                           !dropped,
                       S::Pending, reason::kOperatorReplayed, true);
     }
-    Result<bool> mark_audit_written(std::string_view id, std::int32_t attempt) override {
+    Result<bool> mark_audit_written(std::string_view id, std::int32_t attempt,
+                                    std::string_view outcome_reason) override {
         log("mark");
         if (mark_error)
             return std::unexpected(*mark_error);
         marked.emplace_back(std::string{id}, attempt);
+        marked_reasons.emplace_back(outcome_reason);
+        if (mark_keeps_flag)
+            return false;
         head.audit_owed = false;
         if (after_mark)
             after_mark(*this);
@@ -896,7 +902,33 @@ TEST_CASE("resolution service: an owed sender row is written, and its flag clear
         CHECK(h.rows[1].detail.find("attempt=2") != std::string::npos);
         REQUIRE(h.backend.marked.size() == 1);
         CHECK(h.backend.marked[0].second == 2);
+        // The flag is cleared for the reason the row was built from.
+        REQUIRE(h.backend.marked_reasons.size() == 1);
+        CHECK(h.backend.marked_reasons[0] == "claim_lost_after_intent");
         CHECK_FALSE(h.backend.head.audit_owed);
+    }
+}
+
+TEST_CASE("resolution service: a flag the clear leaves set is never resolved over",
+          "[outbound_resolution][outbound_probe]") {
+    // The request holds another reason than the one the owed row was built from (the sweep of an
+    // overdue check changed it): the clear answers false and the flag stays. The change then
+    // matches nothing, the row is written once more for the reason now held, and a request that
+    // still owes is refused, never resolved.
+    for (const auto action :
+         {ResolveAction::Delivered, ResolveAction::SendAgain, ResolveAction::Abandon}) {
+        Harness h;
+        h.backend.head.audit_owed = true;
+        h.backend.mark_keeps_flag = true;
+        const auto r = h.service.resolve(h.actor, h.command(action));
+        REQUIRE_FALSE(r.has_value());
+        CHECK(r.error().error == Err::WrongState);
+        CHECK(h.backend.changes == 2);
+        CHECK(h.backend.marked_reasons.size() == 2);
+        CHECK(h.backend.head.state == S::NeedsResolution);
+        CHECK(h.backend.head.generation == 1);
+        CHECK(h.backend.head.audit_owed);
+        CHECK(h.rows.size() == 4); // attempted, the owed row twice, the refusal
     }
 }
 

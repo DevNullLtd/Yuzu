@@ -645,7 +645,12 @@ private:
     /// resolution service writes the owed row first; this model calls the store directly, so it
     /// clears the flag the same way (false from the store means nothing was owed).
     void clear_owed_flag(Row& row) {
-        (void)need(env_.store->mark_audit_written(row.id, row.attempt_no), "mark_audit_written");
+        // The flag clears only while the request holds the reason the row is built from, which
+        // here is the reason it holds now ("none" when it holds none: nothing is owed then).
+        const auto stored = need(env_.store->get(row.id, false), "get");
+        (void)need(env_.store->mark_audit_written(row.id, row.attempt_no,
+                                                  stored.outcome_reason.value_or("none")),
+                   "mark_audit_written");
         row.owed = false;
     }
 

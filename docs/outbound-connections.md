@@ -255,7 +255,7 @@ queue counts and the circuit breaker's snapshot.
   request has four zeros; a count row for a connection that is not in the list is ignored; a count
   that cannot be read fails the whole read (`503`), so no connection shows a zero it did not read.
   `needs_resolution` counts every request in that state, and `checking` (not a key of the health
-  body) is the part whose check of an unclear class C send is open: those requests wait for the
+  body) is the part whose check of an unclear class C send is open and before its deadline: those requests wait for the
   sender, not for an operator.
 - **Circuit.** The breaker's `snapshot(epoch, now)` lists the tracked connections: their state, their
   failure count and the seconds until a test. The breaker lives in the leader's memory (see
@@ -266,7 +266,7 @@ queue counts and the circuit breaker's snapshot.
   today. The snapshot is not `noexcept`: the server calls it inside a try block, and a throw is
   answered as an unavailable circuit, never as a closed one.
 - **Health word.** The first that applies of `paused`, `circuit_open`, `circuit_half_open` and
-  `needs_resolution` (at least one request is held for an operator: `needs_resolution` less the requests whose check is open is above zero), else `ok`. When this replica does not believe it
+  `needs_resolution` (at least one request is held for an operator: `needs_resolution` less the requests whose check is open and before its deadline is above zero), else `ok`. When this replica does not believe it
   holds leadership the circuit is **unavailable** and the word is `unknown`, unless an earlier rule applied: a pause and a
   held request are stored facts and are right on every replica. `ok` is never reported without a
   circuit that was read.

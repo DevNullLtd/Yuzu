@@ -22,7 +22,8 @@
 /// and ends or repeats the check with `settle`. The deadline is the settle delay plus kProbeLimit,
 /// fixed once when the unclear send is recorded, on the database's clock, and never moved.
 /// Nothing in this store moves a request with an open check to `pending`, `retry_wait` or `dead`:
-/// the check claim ends in `needs_resolution` (or, by an operator, `delivered` or `abandoned`),
+/// the check claim ends in `needs_resolution`, or in `delivered` when the check found one row (an
+/// operator can also end the request as `delivered` or `abandoned`),
 /// and `resolve_send_again` is refused while a check is open and for good once a check found more
 /// than one row.
 ///
@@ -213,7 +214,8 @@ public:
     /// queued request has no row. Takes no lock and writes nothing; the answer is a snapshot that
     /// can be out of date by the time the caller reads it. Unavailable when the store is closed or
     /// the pool waited past its bound; DbError when the statement failed or an answer is not a
-    /// state and a whole count (a count is never guessed).
+    /// state and a whole count (a count is never guessed). `checking` counts the requests of
+    /// `needs_resolution` whose deadline is still ahead, as needs_resolution_stats does.
     [[nodiscard]] Result<std::vector<ConnectionQueueCounts>> count_by_connection() const;
 
     /// Up to `limit` (clamped to 1..kMaxListPage) requests, newest first on (created_at_ms, id),
@@ -320,9 +322,14 @@ public:
     /// a check claim. false as for settle.
     [[nodiscard]] Result<bool> release_unsent(std::string_view id, std::string_view token,
                                               const ReleaseSpec& spec, const LeaderFence& fence);
-    /// Stores the result of an attempt whose settle was refused as stale. Evidence only: it
-    /// changes no request, is not fenced (it must record a former leader's result) and never
-    /// overwrites a result. false when the attempt row has a result already or does not exist.
+    /// Stores the result of an attempt whose settle was refused as stale. Evidence only: it is not
+    /// fenced (it must record a former leader's result) and never overwrites a result. It changes
+    /// no request, with one exception: a result of reason::kProbeFoundMany (a check that found
+    /// more than one row) also sets `duplicate_found`, in the same transaction and only when this
+    /// call stored the result, so a send_again is refused for good as after a check that ended on
+    /// that finding; the request row is locked first and nothing else on it changes (not its
+    /// state, reason, times or audit flag). A late result of one row stays on the attempt only.
+    /// false when the attempt row has a result already or does not exist.
     [[nodiscard]] Result<bool> record_late_result(std::string_view id, std::string_view token,
                                                   std::string_view result);
     /// Takes back up to `limit` claims that have expired. With an attempt row for the token the
@@ -346,9 +353,14 @@ public:
     /// touched: it finishes, and a lost one is reclaimed. Returns how many checks ended.
     [[nodiscard]] Result<std::size_t> end_overdue_probes(std::size_t limit,
                                                          const LeaderFence& fence);
-    /// Clears `audit_owed` of the attempt `attempt_no` once its audit row is stored. false when it
-    /// was not set or is another attempt's. Not fenced: it only lowers a flag.
-    [[nodiscard]] Result<bool> mark_audit_written(std::string_view id, std::int32_t attempt_no);
+    /// Clears `audit_owed` of the attempt `attempt_no` once its audit row is stored, but only while
+    /// the request still holds the reason the row was built from (`outcome_reason`, 1 to 128
+    /// characters; an empty or longer one is DbError). false when the flag was not set, is
+    /// another attempt's, or the request holds another reason since: the sweep of an overdue check
+    /// changes the reason of a request that owes a row, and the flag then stays set for the row of
+    /// the reason it holds. Not fenced: it only lowers a flag.
+    [[nodiscard]] Result<bool> mark_audit_written(std::string_view id, std::int32_t attempt_no,
+                                                  std::string_view outcome_reason);
     /// Requests whose outcome audit row is still owed (the `audit_owed` flag is set).
     [[nodiscard]] Result<std::int64_t> count_audit_owed() const;
     /// The age in whole seconds (the database's `now()` minus `updated_at`) of the oldest request
@@ -449,7 +461,9 @@ public:
     [[nodiscard]] Result<std::vector<AttemptEvidence>> attempts_for(std::string_view id) const;
 
     /// How many requests wait in `needs_resolution` for an operator and how long the oldest has
-    /// waited, and how many wait there with an open check (counted in neither of the first two).
+    /// waited, and how many wait there with an open check, one whose deadline is still ahead
+    /// (counted in neither of the first two). A check past its deadline is held, and its age runs
+    /// from the deadline, so a sweep that has not ended it does not hide it.
     [[nodiscard]] Result<NeedsResolutionStats> needs_resolution_stats() const;
     /// Sets yuzu_server_outbound_needs_resolution,
     /// yuzu_server_outbound_needs_resolution_oldest_age_seconds and
@@ -460,7 +474,8 @@ public:
     /// The periodic refresh of every gauge a quiet replica would otherwise leave stale: the depth
     /// and byte gauges and the resolution gauges (refresh_depth_gauges), then
     /// yuzu_server_outbound_oldest_due_age_seconds, the age of the oldest request that is due
-    /// and has not expired (0 when none is due). Read-only: no replica needs to have written
+    /// and has not expired, or of the check that is due and before its deadline (0 when none is
+    /// due). Read-only: no replica needs to have written
     /// anything. A gauge whose read fails keeps its old value. No-op without set_metrics.
     void refresh_liveness_gauges() const;
 

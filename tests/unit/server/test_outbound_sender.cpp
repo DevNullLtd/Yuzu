@@ -225,6 +225,7 @@ public:
     std::optional<Err> overdue_error; ///< empty: end_overdue_probes answers
     std::vector<std::pair<std::string, std::string>> late; ///< (token, result)
     std::vector<std::int32_t> marked;
+    std::vector<std::string> marked_reasons; ///< the reason each mark named
     std::optional<LeaderFence> last_fence;
     /// True: claim_next skips queued requests of the connections it is told to leave out. False
     /// (the default): it ignores the set, so a held connection is claimed and given back.
@@ -309,9 +310,11 @@ public:
         late.emplace_back(std::string{token}, std::string{result});
         return late_result;
     }
-    RequestResult<bool> mark_audit_written(std::string_view, std::int32_t attempt_no) override {
+    RequestResult<bool> mark_audit_written(std::string_view, std::int32_t attempt_no,
+                                           std::string_view outcome_reason) override {
         note("mark");
         marked.push_back(attempt_no);
+        marked_reasons.emplace_back(outcome_reason);
         return mark_result;
     }
     RequestResult<std::int64_t> count_audit_owed() const override { return owed; }
@@ -561,6 +564,8 @@ TEST_CASE("sender: a clean attempt runs in the fixed order and settles delivered
     CHECK(rig.backend.settles[0].to == S::Delivered);
     CHECK(rig.backend.settles[0].reason == "delivered");
     CHECK(rig.backend.marked == std::vector<std::int32_t>{1});
+    // The flag is cleared for the reason the audit row was built from: the one the settle stored.
+    CHECK(rig.backend.marked_reasons == std::vector<std::string>{"delivered"});
     CHECK(rig.transport.sends == 1);
     REQUIRE(rig.transport.seen.has_value());
     CHECK(rig.transport.seen->url.starts_with("https://records.example.com:443/a/b/api/records"));
@@ -713,6 +718,11 @@ TEST_CASE("sender: every send-time refusal and hold, in order, with no send and 
         CHECK(rig.rows[0].action == "outbound.request.authorization_revoked");
         CHECK(rig.rows[0].result == (row.hold ? "held" : "denied"));
         CHECK(rig.backend.marked.size() == (row.hold ? 0U : 1U));
+        // A denial clears its flag for the reason its release stored.
+        if (!row.hold) {
+            REQUIRE(rig.backend.marked_reasons.size() == 1);
+            CHECK(rig.backend.marked_reasons[0] == release.reason);
+        }
     }
 }
 
@@ -2910,8 +2920,9 @@ public:
                                            std::string_view result) override {
         return inner_.record_late_result(id, token, result);
     }
-    RequestResult<bool> mark_audit_written(std::string_view id, std::int32_t attempt_no) override {
-        return inner_.mark_audit_written(id, attempt_no);
+    RequestResult<bool> mark_audit_written(std::string_view id, std::int32_t attempt_no,
+                                           std::string_view outcome_reason) override {
+        return inner_.mark_audit_written(id, attempt_no, outcome_reason);
     }
     RequestResult<std::int64_t> count_audit_owed() const override {
         return inner_.count_audit_owed();
@@ -3958,6 +3969,8 @@ TEST_CASE("sender: a denial of a check is audited as a check and clears its owed
     CHECK(rig.rows[0].detail.find("reason=probe_submitter_not_permitted") != std::string::npos);
     CHECK(rig.rows[0].detail.find(" probe=true") != std::string::npos);
     CHECK(rig.backend.marked.size() == 1);
+    // The flag is cleared for the reason the denial stored: the check's own, behind `probe_`.
+    CHECK(rig.backend.marked_reasons == std::vector<std::string>{"probe_submitter_not_permitted"});
     // The reconciler builds the same reason into the same kind of row.
     RequestRecord stored = rig.pack_record("probe_api", "create_record");
     stored.state = S::NeedsResolution;

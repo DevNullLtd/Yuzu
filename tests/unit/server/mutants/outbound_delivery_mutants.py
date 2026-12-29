@@ -139,7 +139,7 @@ MUTANTS = [
     # --- the reconciler ---
     ("30-reconciler-clears-the-flag-before-the-audit-write", "outbound_audit_reconciler.cpp", [
         ("            bool stored = false;\n            try {",
-         "            (void)(submit ? deps_.backend.mark_submit_audit_written(request.id)\n                          : deps_.backend.mark_audit_written(request.id, request.attempt_no));\n            bool stored = false;\n            try {")]),
+         "            (void)(submit ? deps_.backend.mark_submit_audit_written(request.id)\n                          : deps_.backend.mark_audit_written(request.id, request.attempt_no, request.outcome_reason.value_or(\"x\")));\n            bool stored = false;\n            try {")]),
     ("31-reconciler-clears-the-flag-when-the-audit-failed", "outbound_audit_reconciler.cpp", [
         ("            if (!stored) {", "            if (false) {")]),
     ("32-reconciler-does-not-stop-at-a-failure", "outbound_audit_reconciler.cpp", [

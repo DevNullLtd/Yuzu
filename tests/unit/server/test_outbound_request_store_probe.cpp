@@ -14,7 +14,9 @@
 #include "outbound_request_store.hpp"
 
 #include "leader_elector.hpp"
+#include "outbound_audit_reconciler.hpp"
 #include "outbound_request_support.hpp"
+#include "outbound_resolution_service.hpp"
 #include "pg/pg_pool.hpp"
 #include "pg/pg_raii.hpp"
 
@@ -29,6 +31,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -246,7 +249,7 @@ struct Fixture {
                          settle_to(S::NeedsResolution, "ambiguous_send", ProbeStep::Open, delay),
                          fence())
                 .value());
-        REQUIRE(store->mark_audit_written(id, rec.attempt_no).value());
+        REQUIRE(store->mark_audit_written(id, rec.attempt_no, "ambiguous_send").value());
         return id;
     }
     /// Makes the next check of `id` due (its deadline is not moved).
@@ -498,7 +501,8 @@ TEST_CASE("request store[pg]: a keyed head with an open check keeps its key, and
                                    std::chrono::seconds{3600}),
                          fence())
                 .value());
-    REQUIRE(f.store->mark_audit_written(head, check.attempt_no).value());
+    REQUIRE(f.store->mark_audit_written(head, check.attempt_no, f.column(head, "outcome_reason"))
+                .value());
     CHECK_FALSE(f.try_claim().has_value());
     CHECK(f.column(next, "state") == "pending");
     // A check that ended with none holds the key: the request is still needs_resolution.
@@ -507,7 +511,8 @@ TEST_CASE("request store[pg]: a keyed head with an open check keeps its key, and
                 ->settle(head, *again.attempt_token,
                          settle_to(S::NeedsResolution, "probe_found_none", ProbeStep::End), fence())
                 .value());
-    REQUIRE(f.store->mark_audit_written(head, again.attempt_no).value());
+    REQUIRE(f.store->mark_audit_written(head, again.attempt_no, f.column(head, "outcome_reason"))
+                .value());
     CHECK_FALSE(f.try_claim().has_value());
     CHECK(f.column(next, "state") == "pending");
     // The operator ends the head: the key is free.
@@ -711,7 +716,8 @@ TEST_CASE("request store[pg]: a check settled Again waits again and keeps its de
     CHECK(f.attempt(id, "result") == "probe_retry");
 
     // The next check is never due later than the deadline, however long the wait asked for.
-    REQUIRE(f.store->mark_audit_written(id, rec.attempt_no).value());
+    REQUIRE(
+        f.store->mark_audit_written(id, rec.attempt_no, f.column(id, "outcome_reason")).value());
     const auto again = f.claim_check_with_intent(id);
     REQUIRE(f.store
                 ->settle(id, *again.attempt_token,
@@ -997,7 +1003,7 @@ TEST_CASE("request store[pg]: a check claim lost after its intent owes an outcom
     CHECK(f.attempt(id, "result IS NULL") == "true"); // a late result can still arrive
     // The check waits for its outcome row, then is claimed again.
     CHECK_FALSE(f.try_claim().has_value());
-    REQUIRE(f.store->mark_audit_written(id, 2).value());
+    REQUIRE(f.store->mark_audit_written(id, 2, f.column(id, "outcome_reason")).value());
     const auto rec = f.claim();
     CHECK(rec.id == id);
     CHECK(rec.claim_is_probe);
@@ -1231,7 +1237,8 @@ TEST_CASE("request store[pg]: send again is refused while a check is open and fo
                                    std::chrono::seconds{0}, true),
                          fence())
                 .value());
-    REQUIRE(f.store->mark_audit_written(many, many_rec.attempt_no).value());
+    REQUIRE(f.store->mark_audit_written(many, many_rec.attempt_no, f.column(many, "outcome_reason"))
+                .value());
     const auto dup = f.store->resolve_send_again(many, many_rec.attempt_no, std::chrono::hours{1});
     REQUIRE(dup.has_value());
     CHECK_FALSE(dup->applied);
@@ -1244,7 +1251,8 @@ TEST_CASE("request store[pg]: send again is refused while a check is open and fo
                 ->settle(none, *none_rec.attempt_token,
                          settle_to(S::NeedsResolution, "probe_found_none", ProbeStep::End), fence())
                 .value());
-    REQUIRE(f.store->mark_audit_written(none, none_rec.attempt_no).value());
+    REQUIRE(f.store->mark_audit_written(none, none_rec.attempt_no, f.column(none, "outcome_reason"))
+                .value());
     const auto again =
         f.store->resolve_send_again(none, none_rec.attempt_no, std::chrono::hours{1});
     REQUIRE(again.has_value());
@@ -1524,4 +1532,466 @@ TEST_CASE("request store[pg]: a reclaim statement written for a send alone canno
     }
     // The same statement is a working one for a send claim.
     CHECK(f.value(send_only_reclaim_sql(plain)) == "retry_wait");
+}
+
+// --- the audit flag, a late finding and the gauges ----------------------------------------------
+
+namespace {
+
+constexpr const char* kOldestDueAgeGauge = "yuzu_server_outbound_oldest_due_age_seconds";
+
+/// Puts the check of `id` at its deadline, so the sweep ends it.
+void make_overdue(const Fixture& f, const std::string& id) {
+    f.sql("UPDATE outbound_request_store.request SET probe_deadline = now() - interval '1 second', "
+          "probe_next_at = now() - interval '2 seconds' WHERE id = '" +
+          id + "'");
+}
+
+/// A check whose claim was lost after its intent. The check is open again and its outcome row
+/// (reason probe_lost) is stored. `token` is the lost claim's: its settle is stale, and a result
+/// of its read can only be recorded as a late one.
+struct LostCheck {
+    std::string id;
+    std::string token;
+    std::int32_t attempt_no = 0;
+};
+
+LostCheck lost_check(Fixture& f, const std::string& key) {
+    const auto id = f.unclear(key);
+    const auto rec = f.claim_check_with_intent(id);
+    f.lapse_claim(id);
+    const auto counts = f.store->reclaim_expired(10, fence());
+    REQUIRE(counts.has_value());
+    REQUIRE(counts->checks == 1);
+    REQUIRE(f.column(id, "outcome_reason") == "probe_lost");
+    REQUIRE(f.store->mark_audit_written(id, rec.attempt_no, "probe_lost").value());
+    // The reclaim made the check due at once; put it back, so a case can hold several of these
+    // and claim the one it names (the claim takes the oldest due check).
+    f.sql("UPDATE outbound_request_store.request SET probe_next_at = now() + interval '1 hour' "
+          "WHERE id = '" +
+          id + "'");
+    return LostCheck{id, *rec.attempt_token, rec.attempt_no};
+}
+
+/// The store's flag clear with a hook that runs once, just before it: the sweep of an overdue
+/// check acting after the reconciler stored its row and before it clears the flag.
+class HookedReconcilerBackend final : public ReconcilerBackend {
+public:
+    explicit HookedReconcilerBackend(OutboundRequestStore& store) : inner_(store) {}
+    std::function<void()> before_mark;
+    [[nodiscard]] bool open() const override { return inner_.open(); }
+    RequestResult<AuditOwedPage> list_audit_owed(std::size_t limit,
+                                                 std::chrono::seconds min_age) override {
+        return inner_.list_audit_owed(limit, min_age);
+    }
+    RequestResult<bool> mark_audit_written(std::string_view id, std::int32_t attempt_no,
+                                           std::string_view outcome_reason) override {
+        if (before_mark) {
+            const auto hook = std::move(before_mark);
+            before_mark = nullptr;
+            hook();
+        }
+        return inner_.mark_audit_written(id, attempt_no, outcome_reason);
+    }
+    RequestResult<bool> mark_submit_audit_written(std::string_view id) override {
+        return inner_.mark_submit_audit_written(id);
+    }
+
+private:
+    StoreReconcilerBackend inner_;
+};
+
+} // namespace
+
+TEST_CASE("request store[pg]: the audit flag clears only for the reason its row was built from",
+          "[pg][outbound_request][outbound_probe]") {
+    Fixture f;
+    {
+        // The check asked again and then ran out of time: the sweep changed the reason.
+        const auto id = f.unclear("swept");
+        const auto rec = f.claim_check_with_intent(id);
+        REQUIRE(f.store
+                    ->settle(id, *rec.attempt_token,
+                             settle_to(S::NeedsResolution, "probe_retry", ProbeStep::Again,
+                                       std::chrono::seconds{30}),
+                             fence())
+                    .value());
+        CHECK(f.column(id, "audit_owed") == "true");
+        make_overdue(f, id);
+        const auto ended = f.store->end_overdue_probes(10, fence());
+        REQUIRE(ended.has_value());
+        CHECK(*ended == 1);
+        CHECK(f.column(id, "outcome_reason") == "probe_timed_out");
+        // The row the sender built was for probe_retry: its clear changes nothing.
+        CHECK_FALSE(f.store->mark_audit_written(id, rec.attempt_no, "probe_retry").value());
+        CHECK(f.column(id, "audit_owed") == "true");
+        // Another reason or another attempt's number clears nothing either.
+        CHECK_FALSE(f.store->mark_audit_written(id, rec.attempt_no, "ambiguous_send").value());
+        CHECK_FALSE(f.store->mark_audit_written(id, rec.attempt_no + 1, "probe_timed_out").value());
+        CHECK(f.column(id, "audit_owed") == "true");
+        // The matching clear works, once.
+        CHECK(f.store->mark_audit_written(id, rec.attempt_no, "probe_timed_out").value());
+        CHECK(f.column(id, "audit_owed") == "false");
+        CHECK_FALSE(f.store->mark_audit_written(id, rec.attempt_no, "probe_timed_out").value());
+    }
+    {
+        // A claim lost after its intent changes the reason of a request that owes a row: the row
+        // built for the earlier reason does not clear the flag.
+        const auto id = f.enqueue("reclaimed");
+        f.sql("UPDATE outbound_request_store.request SET audit_owed = true, outcome_reason = "
+              "'upstream_unavailable' WHERE id = '" +
+              id + "'");
+        const auto rec = f.claim_with_intent();
+        REQUIRE(rec.id == id);
+        f.lapse_claim(id);
+        const auto counts = f.store->reclaim_expired(10, fence());
+        REQUIRE(counts.has_value());
+        CHECK(counts->ambiguous == 1);
+        CHECK(f.column(id, "outcome_reason") == "claim_lost_after_intent");
+        CHECK(f.column(id, "audit_owed") == "true");
+        CHECK_FALSE(
+            f.store->mark_audit_written(id, rec.attempt_no, "upstream_unavailable").value());
+        CHECK(f.column(id, "audit_owed") == "true");
+        CHECK(f.store->mark_audit_written(id, rec.attempt_no, "claim_lost_after_intent").value());
+        CHECK(f.column(id, "audit_owed") == "false");
+    }
+    // A reason the column cannot hold is refused before any statement.
+    CHECK(error_of(f.store->mark_audit_written(f.enqueue("k3"), 1, "")) == Err::DbError);
+    CHECK(error_of(f.store->mark_audit_written(f.enqueue("k4"), 1, std::string(129, 'x'))) ==
+          Err::DbError);
+}
+
+TEST_CASE("request store[pg]: a late finding of more than one row marks the request and changes "
+          "nothing else",
+          "[pg][outbound_request][outbound_probe]") {
+    Fixture f;
+    const auto many = lost_check(f, "many");
+    const auto one = lost_check(f, "one");
+    const auto second = lost_check(f, "second");
+    const std::vector<std::string> kept = {
+        "state",        "outcome_reason", "audit_owed",     "generation",    "attempt_no",
+        "probe_checks", "updated_at",     "probe_deadline", "probe_next_at", "expires_at"};
+    const auto snapshot = [&](const std::string& id) {
+        std::string out;
+        for (const auto& col : kept)
+            out += f.column(id, col) + "|";
+        return out;
+    };
+    const auto before = snapshot(many.id);
+    CHECK(f.column(many.id, "duplicate_found") == "false");
+    CHECK(f.store->record_late_result(many.id, many.token, "probe_found_many").value());
+    CHECK(f.column(many.id, "duplicate_found") == "true");
+    // No state, reason, time, generation or audit flag moved, and the check is still open.
+    CHECK(snapshot(many.id) == before);
+    CHECK(f.column(many.id, "probe_deadline IS NOT NULL") == "true");
+    CHECK(f.attempt(many.id, "result") == "probe_found_many");
+    CHECK(f.attempt(many.id, "late_result") == "true");
+
+    // A second late result of the attempt is refused whatever it says.
+    CHECK_FALSE(f.store->record_late_result(many.id, many.token, "probe_found_none").value());
+    CHECK(f.attempt(many.id, "result") == "probe_found_many");
+
+    // A late result that is not a finding of more than one row marks nothing.
+    CHECK(f.store->record_late_result(one.id, one.token, "probe_found").value());
+    CHECK(f.column(one.id, "duplicate_found") == "false");
+    // The first result of an attempt stands: a later finding of many does not mark the request.
+    CHECK(f.store->record_late_result(second.id, second.token, "probe_found_none").value());
+    CHECK_FALSE(f.store->record_late_result(second.id, second.token, "probe_found_many").value());
+    CHECK(f.column(second.id, "duplicate_found") == "false");
+    // A token the request never held records nothing and marks nothing.
+    CHECK_FALSE(f.store->record_late_result(one.id, kNoToken, "probe_found_many").value());
+    CHECK(f.column(one.id, "duplicate_found") == "false");
+}
+
+TEST_CASE("request store[pg]: after a late finding of more than one row, send again and its "
+          "preview are refused whichever way the check ends",
+          "[pg][outbound_request][outbound_probe]") {
+    const int ending = GENERATE(0, 1, 2);
+    INFO("ending: " << (ending == 0 ? "the sweep" : ending == 1 ? "a denial" : "none found"));
+    Fixture f;
+    const auto lost = lost_check(f, "k1");
+    REQUIRE(f.store->record_late_result(lost.id, lost.token, "probe_found_many").value());
+    std::int32_t attempt = lost.attempt_no;
+    if (ending == 0) {
+        make_overdue(f, lost.id);
+        const auto ended = f.store->end_overdue_probes(10, fence());
+        REQUIRE(ended.has_value());
+        CHECK(*ended == 1);
+    } else if (ending == 1) {
+        const auto rec = f.claim_check(lost.id);
+        attempt = rec.attempt_no;
+        ReleaseSpec denied;
+        denied.to = S::NeedsResolution;
+        denied.probe_end = true;
+        denied.reason = "probe_submitter_not_permitted";
+        denied.audit_owed = true;
+        REQUIRE(f.store->release_unsent(lost.id, *rec.attempt_token, denied, fence()).value());
+    } else {
+        const auto rec = f.claim_check_with_intent(lost.id);
+        attempt = rec.attempt_no;
+        REQUIRE(f.store
+                    ->settle(lost.id, *rec.attempt_token,
+                             settle_to(S::NeedsResolution, "probe_found_none", ProbeStep::End),
+                             fence())
+                    .value());
+    }
+    // The ended check owes its row; store it, so the refusal below is by duplicate_found and not
+    // by the owed flag.
+    REQUIRE(f.column(lost.id, "audit_owed") == "true");
+    REQUIRE(
+        f.store->mark_audit_written(lost.id, attempt, f.column(lost.id, "outcome_reason")).value());
+    CHECK(f.column(lost.id, "probe_deadline IS NULL") == "true");
+    CHECK(f.column(lost.id, "duplicate_found") == "true");
+
+    const auto head = f.store->head_of(lost.id);
+    REQUIRE(head.has_value());
+    CHECK(head->duplicate_found);
+    CHECK_FALSE(head->check_open);
+    const auto again = f.store->resolve_send_again(lost.id, attempt, std::chrono::hours{1});
+    REQUIRE(again.has_value());
+    CHECK_FALSE(again->applied);
+
+    // The service refuses it first, as duplicate_found, and so does the preview.
+    StoreResolutionBackend backend{*f.store};
+    std::vector<SubmitAuditRow> rows;
+    ResolutionService service{backend, [&](const SubmitAuditRow& row) {
+                                  rows.push_back(row);
+                                  return true;
+                              }};
+    Actor actor;
+    actor.principal = "operator-1";
+    actor.correlation_id = "corr-1";
+    ResolveCommand command;
+    command.id = lost.id;
+    command.action = ResolveAction::SendAgain;
+    command.expected_attempt_no = attempt;
+    command.confirm_duplicate_risk = true;
+    const auto refused = service.resolve(actor, command);
+    REQUIRE_FALSE(refused.has_value());
+    CHECK(refused.error().error == ResolutionError::DuplicateFound);
+    const auto previewed = service.preview(actor, lost.id);
+    REQUIRE_FALSE(previewed.has_value());
+    CHECK(previewed.error().error == ResolutionError::DuplicateFound);
+    CHECK(f.column(lost.id, "state") == "needs_resolution");
+    CHECK(f.column(lost.id, "generation") == "1");
+}
+
+TEST_CASE("request store[pg]: after a late result that found none, send again is allowed as before",
+          "[pg][outbound_request][outbound_probe]") {
+    Fixture f;
+    const auto lost = lost_check(f, "k1");
+    REQUIRE(f.store->record_late_result(lost.id, lost.token, "probe_found_none").value());
+    make_overdue(f, lost.id);
+    const auto ended = f.store->end_overdue_probes(10, fence());
+    REQUIRE(ended.has_value());
+    CHECK(*ended == 1);
+    REQUIRE(f.store->mark_audit_written(lost.id, lost.attempt_no, "probe_timed_out").value());
+    CHECK(f.column(lost.id, "duplicate_found") == "false");
+    const auto again = f.store->resolve_send_again(lost.id, lost.attempt_no, std::chrono::hours{1});
+    REQUIRE(again.has_value());
+    CHECK(again->applied);
+    CHECK(f.column(lost.id, "state") == "pending");
+    CHECK(f.column(lost.id, "generation") == "2");
+}
+
+TEST_CASE("request store[pg]: a late finding of more than one row after send again marks the "
+          "request and changes nothing else",
+          "[pg][outbound_request][outbound_probe]") {
+    Fixture f;
+    const auto lost = lost_check(f, "k1");
+    // The check is claimed again and finds none; the operator sends the request again.
+    const auto rec = f.claim_check_with_intent(lost.id);
+    REQUIRE(f.store
+                ->settle(lost.id, *rec.attempt_token,
+                         settle_to(S::NeedsResolution, "probe_found_none", ProbeStep::End), fence())
+                .value());
+    REQUIRE(f.store->mark_audit_written(lost.id, rec.attempt_no, "probe_found_none").value());
+    const auto again = f.store->resolve_send_again(lost.id, rec.attempt_no, std::chrono::hours{1});
+    REQUIRE(again.has_value());
+    REQUIRE(again->applied);
+    const std::vector<std::string> kept = {"state",           "outcome_reason", "audit_owed",
+                                           "generation",      "attempt_no",     "updated_at",
+                                           "next_attempt_at", "expires_at"};
+    const auto snapshot = [&] {
+        std::string out;
+        for (const auto& col : kept)
+            out += f.column(lost.id, col) + "|";
+        return out;
+    };
+    const auto before = snapshot();
+    CHECK(f.column(lost.id, "state") == "pending");
+    CHECK(f.column(lost.id, "duplicate_found") == "false");
+    // The lost first check's finding arrives now.
+    CHECK(f.store->record_late_result(lost.id, lost.token, "probe_found_many").value());
+    CHECK(f.column(lost.id, "duplicate_found") == "true");
+    CHECK(snapshot() == before);
+    CHECK(f.column(lost.id, "state") == "pending"); // the queued resend is not withdrawn
+    CHECK(f.column(lost.id, "generation") == "2");
+}
+
+TEST_CASE("request store[pg]: the due age counts a check that is due and before its deadline, "
+          "and a check past its deadline is held, not due",
+          "[pg][outbound_request][outbound_probe]") {
+    Fixture f;
+    const auto age = [&] {
+        f.store->refresh_liveness_gauges();
+        return f.metrics.gauge(kOldestDueAgeGauge).value();
+    };
+    CHECK(age() == 0);                   // nothing waits
+    const auto held = f.unclear("held"); // its check is due in an hour: not due
+    CHECK(age() == 0);
+    const auto due = f.unclear("due");
+    f.sql("UPDATE outbound_request_store.request SET probe_next_at = now() - interval '120 "
+          "seconds' WHERE id = '" +
+          due + "'");
+    CHECK(age() >= 120); // only a check is due
+    CHECK(age() < 150);
+    // An owed row counts, as a retry_wait request that owes its row does.
+    f.sql("UPDATE outbound_request_store.request SET audit_owed = true WHERE id = '" + due + "'");
+    CHECK(age() >= 120);
+    // Past its deadline the check is no longer due: it is held, and the sweep ends it.
+    f.sql("UPDATE outbound_request_store.request SET probe_deadline = now() - interval '1 second', "
+          "probe_next_at = now() - interval '400 seconds' WHERE id = '" +
+          due + "'");
+    CHECK(age() == 0);
+    CHECK(f.column(held, "probe_deadline IS NOT NULL") == "true");
+}
+
+TEST_CASE("request store[pg]: a check past its deadline counts as held, from its deadline, and "
+          "every request is in exactly one of held and checking",
+          "[pg][outbound_request][outbound_probe]") {
+    Fixture f;
+    const auto past = f.unclear("past", std::chrono::seconds{3600}, 61);
+    const auto open = f.unclear("open", std::chrono::seconds{3600}, 61);
+    // The sweep has not ended `past` yet: its deadline is 300 seconds behind, and the request
+    // itself changed just now, so only the deadline gives the age.
+    f.sql("UPDATE outbound_request_store.request SET probe_deadline = now() - interval '300 "
+          "seconds', probe_next_at = now() - interval '400 seconds', updated_at = now() WHERE id = "
+          "'" +
+          past + "'");
+    const auto stats = f.store->needs_resolution_stats();
+    REQUIRE(stats.has_value());
+    CHECK(stats->count == 1);
+    CHECK(stats->open_checks == 1);
+    CHECK(stats->oldest_age_seconds >= 300);
+    CHECK(stats->oldest_age_seconds < 330);
+
+    f.store->refresh_resolution_gauges();
+    CHECK(f.metrics.gauge(kNeedsResolutionGauge).value() == 1);
+    CHECK(f.metrics.gauge(kProbesOpen).value() == 1);
+    CHECK(f.metrics.gauge(kNeedsResolutionAgeGauge).value() >= 300);
+
+    // The panel's split reads the same rows: held is needs_resolution without `checking`.
+    const auto per = f.store->count_by_connection();
+    REQUIRE(per.has_value());
+    REQUIRE(per->size() == 1);
+    CHECK((*per)[0].depth.needs_resolution == 2);
+    CHECK((*per)[0].depth.checking == 1);
+    CHECK((*per)[0].depth.needs_resolution - (*per)[0].depth.checking == stats->count);
+    CHECK((*per)[0].depth.checking == stats->open_checks);
+    static_cast<void>(open);
+
+    // The sweep then ends it: held stays one, with its reason, and nothing is in neither group.
+    const auto ended = f.store->end_overdue_probes(10, fence());
+    REQUIRE(ended.has_value());
+    CHECK(*ended == 1);
+    const auto after = f.store->needs_resolution_stats();
+    REQUIRE(after.has_value());
+    CHECK(after->count == 1);
+    CHECK(after->open_checks == 1);
+}
+
+TEST_CASE("reconciler over the store[pg]: a sweep between the row and the flag clear keeps the "
+          "flag, and the next pass writes one row for the timeout",
+          "[pg][outbound_request][outbound_probe][outbound_reconciler]") {
+    const bool sweep = GENERATE(true, false);
+    INFO("the sweep runs between the row and the flag clear: " << sweep);
+    Fixture f;
+    const auto id = f.unclear("k1");
+    const auto rec = f.claim_check_with_intent(id);
+    REQUIRE(f.store
+                ->settle(id, *rec.attempt_token,
+                         settle_to(S::NeedsResolution, "probe_retry", ProbeStep::Again,
+                                   std::chrono::seconds{30}),
+                         fence())
+                .value());
+    REQUIRE(f.store->mark_submit_audit_written(id).value()); // the enqueue's own debt
+    f.sql("UPDATE outbound_request_store.request SET updated_at = now() - interval '1 minute' "
+          "WHERE id = '" +
+          id + "'");
+    HookedReconcilerBackend backend{*f.store};
+    if (sweep) {
+        backend.before_mark = [&] {
+            make_overdue(f, id);
+            const auto ended = f.store->end_overdue_probes(10, fence());
+            REQUIRE(ended.has_value());
+            CHECK(*ended == 1);
+        };
+    }
+    std::vector<SubmitAuditRow> rows;
+    OutboundAuditReconciler reconciler{ReconcilerDeps{backend,
+                                                      [&](const SubmitAuditRow& row) {
+                                                          rows.push_back(row);
+                                                          return true;
+                                                      },
+                                                      [] { return false; }, [] { return true; },
+                                                      nullptr}};
+    CHECK(reconciler.pass().written == 1);
+    REQUIRE(rows.size() == 1);
+    CHECK(rows[0].detail.find("reason=probe_retry") != std::string::npos);
+    if (!sweep) {
+        CHECK(f.column(id, "audit_owed") == "false");
+        CHECK(reconciler.pass().written == 0);
+        CHECK(rows.size() == 1);
+        return;
+    }
+    // The row was for probe_retry; the request holds probe_timed_out, so the flag stays.
+    CHECK(f.column(id, "outcome_reason") == "probe_timed_out");
+    CHECK(f.column(id, "audit_owed") == "true");
+    f.sql("UPDATE outbound_request_store.request SET updated_at = now() - interval '1 minute' "
+          "WHERE id = '" +
+          id + "'");
+    CHECK(reconciler.pass().written == 1);
+    REQUIRE(rows.size() == 2);
+    CHECK(rows[1].detail.find("reason=probe_timed_out") != std::string::npos);
+    CHECK(f.column(id, "audit_owed") == "false");
+    // Exactly one row for the timeout.
+    CHECK(reconciler.pass().written == 0);
+    CHECK(rows.size() == 2);
+}
+
+TEST_CASE("reconciler over the store[pg]: a sweep that keeps the reason of the unclear send "
+          "leaves one row, for that reason",
+          "[pg][outbound_request][outbound_probe][outbound_reconciler]") {
+    Fixture f;
+    const auto id = f.unclear("k1");
+    // The row of the unclear send is still owed when the check runs out.
+    REQUIRE(f.store->mark_submit_audit_written(id).value()); // the enqueue's own debt
+    f.sql("UPDATE outbound_request_store.request SET audit_owed = true, updated_at = now() - "
+          "interval '1 minute' WHERE id = '" +
+          id + "'");
+    HookedReconcilerBackend backend{*f.store};
+    backend.before_mark = [&] {
+        make_overdue(f, id);
+        const auto ended = f.store->end_overdue_probes(10, fence());
+        REQUIRE(ended.has_value());
+        CHECK(*ended == 1);
+    };
+    std::vector<SubmitAuditRow> rows;
+    OutboundAuditReconciler reconciler{ReconcilerDeps{backend,
+                                                      [&](const SubmitAuditRow& row) {
+                                                          rows.push_back(row);
+                                                          return true;
+                                                      },
+                                                      [] { return false; }, [] { return true; },
+                                                      nullptr}};
+    CHECK(reconciler.pass().written == 1);
+    CHECK(f.column(id, "outcome_reason") == "ambiguous_send"); // kept by the sweep
+    CHECK(f.column(id, "probe_deadline IS NULL") == "true");
+    CHECK(f.column(id, "audit_owed") == "false");
+    REQUIRE(rows.size() == 1);
+    CHECK(rows[0].detail.find("reason=ambiguous_send") != std::string::npos);
+    // Nothing records the timeout: no row and no flag are left for it.
+    CHECK(reconciler.pass().written == 0);
+    CHECK(rows.size() == 1);
 }

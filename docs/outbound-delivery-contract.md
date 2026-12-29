@@ -40,8 +40,10 @@ Nothing in the check sends the mutation again. No path moves a request with an o
 after a check found more than one row. A finding of `none` says only that the check did not find a
 record this account can see; it never proves that no record exists (see "Probe evaluation" below).
 An operator can still mark a request delivered or abandon it while its check waits, and either ends
-the check. See [outbound sender](outbound-sender.md#the-automatic-check-of-a-class-c-request) for
-the steps and the limits.
+the check. A finding of more than one row whose settle was stale or failed is kept as a late result
+on the attempt and also sets `duplicate_found`; a late single match stays on the attempt only, and if that
+late write fails nothing records the finding. See [outbound
+sender](outbound-sender.md#the-automatic-check-of-a-class-c-request) for the steps and the limits.
 
 ## The rule
 

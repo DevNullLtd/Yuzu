@@ -354,5 +354,7 @@ The store holds the state of a class C request's check (ADR-0079 decisions 19 to
    While a check is being sent the request is `sending`, and `resolve_delivered` and
    `resolve_abandon` do not match it.
 5. **Reads.** The queue depth read counts `checking`, the part of `needs_resolution` whose check is
-   open, which is not added again to the total; the needs-resolution stats read leaves open checks out
-   and counts them as `open_checks`.
+   open, which is not added again to the total; the needs-resolution stats read leaves out checks that are
+   open and before their deadline and counts them as `open_checks`. A check past its deadline that the
+   sweep has not ended counts as held, with its age taken from the deadline. The due-age read also counts a
+   check that is due and before its deadline.

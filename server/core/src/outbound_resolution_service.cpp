@@ -207,9 +207,10 @@ ResolutionBackend::Result<RequestHead> StoreResolutionBackend::head_of(std::stri
 ResolutionBackend::Result<RequestRecord> StoreResolutionBackend::record_of(std::string_view id) const {
     return requests_.get(id, false);
 }
-ResolutionBackend::Result<bool> StoreResolutionBackend::mark_audit_written(std::string_view id,
-                                                                           std::int32_t attempt_no) {
-    return requests_.mark_audit_written(id, attempt_no);
+ResolutionBackend::Result<bool>
+StoreResolutionBackend::mark_audit_written(std::string_view id, std::int32_t attempt_no,
+                                           std::string_view outcome_reason) {
+    return requests_.mark_audit_written(id, attempt_no, outcome_reason);
 }
 ResolutionBackend::Result<TransitionOutcome>
 StoreResolutionBackend::cancel(std::string_view id, RequestState from, std::int32_t attempt_no) {
@@ -644,7 +645,13 @@ ResolutionService::Result<ResolutionResult> ResolutionService::run(const Actor& 
             (void)write("failure", " reason=owed_row_unavailable");
             return fail(ResolutionError::Unavailable, std::nullopt, "failed");
         }
-        const auto cleared = backend_.mark_audit_written(plan.id, owed->attempt_no);
+        // The flag clears only while the request still holds the reason the row was built from.
+        // A false answer leaves it set, and the change below then matches nothing (the store's
+        // guards refuse a request that owes its row): the second pass of the loop reads the
+        // request again, writes the row for the reason it holds, and a request that still owes
+        // is refused, never resolved.
+        const auto cleared = backend_.mark_audit_written(plan.id, owed->attempt_no,
+                                                         owed->outcome_reason.value_or(""));
         if (!cleared) {
             (void)write("failure", " reason=owed_flag_unavailable");
             return fail(ResolutionError::Unavailable, std::nullopt, "failed");

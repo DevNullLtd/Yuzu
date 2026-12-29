@@ -111,6 +111,8 @@ above 0. The log line is not throttled and shows each time the circuit opened. W
    request may have been written) it waits in `needs_resolution` for you like any ambiguous send;
    at the longest wait that is at most about 360 tests a day. A restart or a change of leader starts
    the breaker closed, so up to five more requests can go to a vendor that was already failing.
+5. A check of a class C request counts toward the breaker as a send does. A vendor whose search fails or
+   times out while its writes work can therefore open the circuit and stop that connection's sends too.
 
 See [outbound circuit breaker](outbound-circuit-breaker.md).
 
@@ -131,7 +133,7 @@ Two things to know:
   cap. If the backlog grows, new submits are refused with `429`. The metrics
   `yuzu_server_outbound_needs_resolution` (how many) and
   `yuzu_server_outbound_needs_resolution_oldest_age_seconds` (how long the oldest has waited) show it;
-  both leave out a request whose check is open, which is counted in
+  both leave out a request whose check is open and before its deadline, which is counted in
   `yuzu_server_outbound_probes_open` instead. Nothing expires these, and nothing sends
   one again.
 - The audit row for the sender's own outcome may still be owed (`audit_pending` in the view). The
@@ -153,10 +155,11 @@ Two things to know:
 
 Do not guess. Look at the vendor first.
 
-1. Get the request: `GET /api/v1/outbound/requests/{id}` (or `get_outbound_request`). For a request in
+1. Get the request: `GET /api/v1/outbound/requests/{id}`. For a request in
    `needs_resolution` it lists the attempts: attempt number, when the send was started, the result,
-   when it was settled, and whether a result arrived late (after the claim was lost). Note the
-   latest `attempt_no`: you need it to resolve.
+   when it was settled, and whether a result arrived late (after the claim was lost). Only the REST get
+   lists them; the MCP tool `get_outbound_request` does not. Note the latest `attempt_no`: you need it to
+   resolve (the MCP get shows it too).
 2. Look in the vendor for the record the request would have created. Use the vendor's own search,
    with whatever identifies the request in its content. A reference Yuzu held, if any, is in
    `external_ref`; it is untrusted vendor text.
@@ -191,6 +194,13 @@ plus one hour after the unclear send) and `duplicate_found: false`. The Held req
 not waiting for you yet: the sender sends a read of its own (the check request) after the settle
 delay and reads the vendor's answer. A read that gets no usable answer is sent again, until the deadline. **Nothing is sent again automatically**; the check is a GET.
 
+**Where to see it.** The single get (REST and MCP) shows the `check` object, the Outbound connections
+panel shows the "checking" count and a mark on the held row, and the gauge
+`yuzu_server_outbound_probes_open` counts such requests. The request lists (REST and MCP) and the
+connection health read do not show it: there a request with an open check looks like any other
+`needs_resolution` request, so read its single get before you act on a row from a list. The alerts for
+requests waiting for an operator do not count a request whose check is open and before its deadline.
+
 What you can do meanwhile: wait, or resolve it as `delivered` or `abandon` (either closes the check).
 `send_again` and its preview are refused `409` `check_open` until the check ends. While a check is
 being sent the request is `sending`, not `needs_resolution`: `delivered` and `abandon` are then refused
@@ -201,12 +211,12 @@ What the check decides, as the reason `outcome_reason` shows:
 
 | Reason | What it means | What to do |
 |---|---|---|
-| `probe_retry` | the last answer decided nothing (the vendor failed, refused the credential, throttled, or answered something that is not a complete list); the check asks again until its deadline | wait, and fix the cause (see the credential, circuit and throttle sections). Nothing needs resolving yet |
-| `probe_found` | the check found one row: the request is `delivered`, with its reference when the pack reads one | none |
+| `probe_retry` | the last answer decided nothing (the vendor failed, refused the credential, throttled, or answered something that is not a complete list); the check asks again until its deadline | wait, and fix the cause (see the credential, circuit and throttle sections). Nothing needs resolving yet. A refused credential (`401`) on the check holds the connection for 15 minutes, as it does for a send, and the check is asked again as the hold ends, so a vendor that accepts the send but refuses the check slows that connection's other sends until the deadline |
+| `probe_found` | the check found one row: the request is `delivered`, with its reference when the pack reads one. A pack whose check asks the vendor for only one row would read two records as one, which is why the pack format requires a limit of at least two | none |
 | `probe_found_reference_unknown` | the check found one row, but its reference could not be read: `delivered`, and the audit row is `recorded`, not `success` | none; look the record up if you need its reference |
 | `probe_found_none` | the check **did not find a record this account can see**; the request waits for you | judge it (below) |
 | `probe_found_many` | the check found more than one row for the request's key; `duplicate_found` is true and `send_again` is refused for good (`409` `duplicate_found`) | read the vendor's records, then resolve as `delivered` (with the reference you choose) or `abandon`; close the extra records at the vendor |
-| `probe_timed_out` | the deadline passed with no usable answer; the request waits for you | as a request that waits for an operator, below |
+| `probe_timed_out` | the deadline passed with no usable answer; the request waits for you. It can also mean that no check was sent at all (no leader, a paused connection, an open circuit, a held quota group, or an audit row still owed kept it from being claimed until the deadline) | read the attempts: a check that ran has a result starting `probe_`, and a late answer is on its attempt (see "A finding that arrives late" below). Then as a request that waits for an operator, below |
 | `probe_lost` | a check was lost before it ended (the server stopped or lost leadership mid-check); the check is still open and tried again | wait |
 | `probe_` and a refusal's name (for example `probe_connection_removed`) | the check was refused before it was sent (a send-time check, see [outbound sender](outbound-sender.md#what-is-checked-at-send-time)); it ended and the request waits for you. A refusal for a credential fault (unavailable, mismatch or missing) shows as the one reason `probe_credential_problem` | fix the cause, then judge it |
 
@@ -219,13 +229,17 @@ check** (the new account may lack the right to read what the old one created); a
 answered an empty first page with a link to a later page. To judge the credential:
 
 1. Read the connection (`GET /api/v1/outbound/connections/{id}`) and note its `updated_at` (seconds).
-   Read the request's attempts and note when the unclear send started.
+   Read the request's attempts (REST get) and note when the unclear send started. The attempts list does
+   not mark a check: a check's result text starts with `probe_` (after an exception it is `exception`, and
+   a lost check has no result, as a lost send has none). The audit row `send_intent` of a check ends
+   ` probe=true`; the intent row without it is the unclear send.
 2. A connection `updated_at` earlier than that send means it has not been replaced, paused or
    resumed since, so the credential is the one that sent the request. Later than the send, or equal
    to its second, means it may have changed: a replace (`outbound.connection.update` in the audit
-   log) can carry a new credential, and a pause or resume (`outbound.connection.pause`,
+   log) can carry a new credential, or point the connection at another host or path prefix, where the
+   check looks and may find none; and a pause or resume (`outbound.connection.pause`,
    `outbound.connection.resume`) moves `updated_at` too, so the date alone does not say which.
-3. If the credential may have changed, look in the vendor yourself, with an account that can read
+3. If the credential or the host may have changed, look in the vendor yourself, with an account that can read
    what the request would have created, before you send again.
 
 Then decide as in [How to decide](#how-to-decide-delivered-or-not-delivered). The check looks only at
@@ -234,9 +248,11 @@ generation is not looked for, so read the earlier attempts too.
 
 **The attempt number.** Each check is a claim and raises the request's attempt number. A resolve
 that names the attempt you read before a check ran is answered `attempt_mismatch` and changes
-nothing: read the request again and resolve at the new number.
+nothing: read the request again and resolve at the new number. While the connection is paused, each
+hold of a check (about a minute) is a claim too, so the number keeps rising until the check ends and a
+resolve approved some minutes after you read the request can be refused `attempt_mismatch`.
 
-**While the audit store cannot take rows**, a request that owes its outcome audit row is not checked again until the row is stored ([The audit trail is behind](#the-audit-trail-is-behind)); the deadline does not move meanwhile.
+**While the audit store cannot take rows**, a request that owes its outcome audit row is not checked again until the row is stored ([The audit trail is behind](#the-audit-trail-is-behind)); the deadline does not move meanwhile, so a check can reach its deadline without ever having been sent.
 
 **The check ends at its deadline whatever happens**, even with the connection paused, its circuit
 open or its quota held: the request then waits for you with `probe_timed_out`. A check that was
@@ -244,7 +260,19 @@ already being sent at the deadline finishes first. One reason is kept when the c
 the unclear send itself (`ambiguous_send`, `sender_exception` or `claim_lost_after_intent`) while its
 audit row is still owed. The check's own reasons `probe_retry` and `probe_lost` are not kept: a check
 that ends at its deadline shows `probe_timed_out`, and the audit row it owes is written with that
-reason.
+reason. While the kept reason shows, no audit row and no metric records the timeout itself: the owed row
+is the one for the unclear send, and only a count in the server log ("check(s) ended at their time
+limit") says checks ended. The age of the request, in the gauges and alerts of a request waiting for an
+operator, runs from the end of its check, or from its deadline while the sweep has not yet ended it.
+
+**A finding that arrives late.** A check's answer reaches the request only when its settle takes effect.
+If leadership was lost or the write failed, the answer is kept on the attempt as a late result. A late
+`probe_found_many` also sets `duplicate_found` on the request (nothing else on it changes), so
+`send_again` is refused for good even when the request shows `probe_timed_out`. That refusal holds for a
+finding that was recorded: a `send_again` accepted before the late result arrived, and the resend it queued,
+are not withdrawn, and if the late write itself fails nothing records the finding. A late single match
+stays on the attempt and does not mark the request `delivered`: after `probe_timed_out`, read the attempts
+for a late result and search the vendor before you send again.
 
 ### What `send_again` does
 
@@ -551,7 +579,7 @@ the detail: `GET /api/v1/outbound/requests?state=<state>` (or `list_outbound_req
 |---|---|---|---|
 | `YuzuOutboundRequestDead` | warning | a request ended `dead` in the last 15 minutes | [A request ended dead](#a-request-ended-dead) |
 | `YuzuOutboundRequestExpiredUnsent` | warning | a request ended `expired` in the last 15 minutes | [A request ended dead](#a-request-ended-dead) |
-| `YuzuOutboundNeedsResolution` | info | the number of requests held in `needs_resolution` for an operator (a request whose check is open is not counted) stayed between 1 and 99 for 30 minutes, and the oldest has not waited over 4 hours | [Requests waiting for an operator](#requests-waiting-for-an-operator) |
+| `YuzuOutboundNeedsResolution` | info | the number of requests held in `needs_resolution` for an operator (a request whose check is open and before its deadline is not counted) stayed between 1 and 99 for 30 minutes, and the oldest has not waited over 4 hours | [Requests waiting for an operator](#requests-waiting-for-an-operator) |
 | `YuzuOutboundNeedsResolutionBacklog` | warning | 100 or more requests held in `needs_resolution` for an operator for 10 minutes | [Requests waiting for an operator](#requests-waiting-for-an-operator) |
 | `YuzuOutboundNeedsResolutionOverdue` | critical | the oldest `needs_resolution` request held for an operator has waited over 4 hours (for 5 minutes) | [Requests waiting for an operator](#requests-waiting-for-an-operator) |
 | `YuzuOutboundQueueNearCap` | critical | more than 8,000 requests held (80 percent of the global cap of 10,000) on one replica for 10 minutes | [The queue is filling](#the-queue-is-filling) |
@@ -625,8 +653,11 @@ when it began.
   Outbound connections panel (the first 100); the gauges
   `yuzu_server_outbound_needs_resolution` and
   `yuzu_server_outbound_needs_resolution_oldest_age_seconds` (both leave out requests whose check is
-  open; `yuzu_server_outbound_probes_open` counts those, and
-  `yuzu_server_outbound_probes_total{finding}` counts what each check came to).
+  open and before its deadline; `yuzu_server_outbound_probes_open` counts those, and
+  `yuzu_server_outbound_probes_total{finding}` counts what each check came to). A check past its
+  deadline that the sweep has not ended counts here as held, its age taken from the deadline. The list and
+  the health read do not show which requests have an open check (see [a request waits for its
+  check](#a-request-waits-for-its-check)): open the single get of a request to see its `check`.
 - **Do.** Decide each request as in [How to decide: delivered or not
   delivered](#how-to-decide-delivered-or-not-delivered). For a large backlog, check the vendor's
   status first and search the vendor for each request's own record: the cause is often one outage, and the right answer is often the same for the
@@ -681,7 +712,9 @@ when it began.
   `YuzuLeaderNoLeader`; see [leader election metrics and
   alerts](user-manual/server-admin.md#leader-election-metrics-and-alerts-ha-ws-11). Then the
   gauge `yuzu_server_outbound_oldest_due_age_seconds` (seconds the oldest due, unexpired
-  `pending` or `retry_wait` request has waited, 0 when none) and the server log of the leader.
+  `pending` or `retry_wait` request, or check that is due and before its deadline, has waited, 0 when
+  none) and the server log of the leader. A check that nobody claims or ends (a stopped sender with only
+  checks waiting) raises this alert through that gauge.
   Another cause is a `retry_wait` request that still owes its outcome audit row: it is due and
   counts in that gauge, but the claim skips it until the row is stored (`audit_pending` on its
   single get, and `YuzuOutboundAuditOwedStale`; see [An owed audit row is holding
@@ -846,11 +879,13 @@ when it began.
   start and refuses to start, naming the cause in the log, when the `payload_dropped_at` column is
   missing, the check `request_payload_drop_needs_end` is missing or not validated, the index
   `request_payload_drop_idx` is missing, invalid or not partial, or one of the other objects of the
-  store (the dedup record table, its trigger, the cascade, the retention index) is missing. Nothing is
+  store (the dedup record table, its trigger, the cascade, the retention index, the six check columns, the
+  four checks `request_probe_times_together`, `request_probe_open_state`, `request_probe_claim_state` and
+  `request_probe_delay_state`, or the index `request_probe_idx`) is missing. Nothing is
   repaired for you. Restore the database from a backup, or recreate the named object with the
-  definition migration 4 gives it (the migration text is in the source,
-  `server/core/src/outbound_request_store.cpp`), then start the server again. Migration 4 has no
-  down-migration (see [upgrading](user-manual/upgrading.md)).
+  definition its migration gives it (the migration texts are in the source,
+  `server/core/src/outbound_request_store.cpp`; migrations 4 to 6), then start the server again. No
+  migration has a down-migration (see [upgrading](user-manual/upgrading.md)).
 - **Before a restore of the request table alone, or a manual change of the ordering sequence.** Stop every
   server replica first, restore, then start the replicas. The sequence `request_ordering_seq` is owned by
   the column `request.ordering_seq`, but a table-only restore can still leave it behind the numbers the

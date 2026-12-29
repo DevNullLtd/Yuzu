@@ -62,7 +62,8 @@ static_assert(kClaimTtl > kSendDeadline + kTransportDrainAllowance + kClaimMargi
 /// settle delay. The store fixes the deadline once, when the unclear send is recorded, and never
 /// extends it.
 inline constexpr std::chrono::seconds kProbeLimit{3600};
-/// The longest wait a check may be given before it is due; the store refuses a longer one.
+/// The longest settle delay a check may be given: `record_send_intent` and `settle` refuse a longer
+/// one. A check given back (`release_unsent`) is due after its own delay, capped by the deadline.
 inline constexpr std::chrono::seconds kMaxProbeDelay{24 * 60 * 60};
 
 enum class RequestState : std::uint8_t {

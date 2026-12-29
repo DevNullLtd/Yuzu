@@ -37,7 +37,8 @@
 /// (`RequestRecord::claim_is_probe`). The check goes through the same steps as a send, with three
 /// differences: the allow check and the digest check are on the mutation's definition, the
 /// definition rendered is the read the declaration's `probe` names (no variables, the same wire
-/// key), and every exit before the send gives the claim back to needs_resolution. The answer is
+/// key), and every exit before the send gives the claim back to needs_resolution or leaves it to
+/// expire and be reclaimed there. The answer is
 /// read with evaluate_probe (`classify_probe_result`) and mapped by `map_probe_result`: one row is
 /// `delivered`; none, or more than one, ends the check and an operator decides; an answer that
 /// decides nothing asks again until the check's deadline. A check never ends in `pending`,
@@ -251,8 +252,12 @@ public:
                                                              const LeaderFence&) = 0;
     [[nodiscard]] virtual RequestResult<bool>
     record_late_result(std::string_view id, std::string_view token, std::string_view result) = 0;
-    [[nodiscard]] virtual RequestResult<bool> mark_audit_written(std::string_view id,
-                                                                 std::int32_t attempt_no) = 0;
+    /// Clears the owed flag of the attempt once its row is stored, while the request still holds
+    /// `outcome_reason`, the reason the row was built from (see
+    /// OutboundRequestStore::mark_audit_written).
+    [[nodiscard]] virtual RequestResult<bool>
+    mark_audit_written(std::string_view id, std::int32_t attempt_no,
+                       std::string_view outcome_reason) = 0;
     /// Ends the check of every request whose check deadline has passed, whatever its connection's
     /// state; returns how many. At most `limit`.
     [[nodiscard]] virtual RequestResult<std::size_t> end_overdue_probes(std::size_t limit,
@@ -293,7 +298,8 @@ public:
                                                          std::string_view token,
                                                          std::string_view result) override;
     [[nodiscard]] RequestResult<bool> mark_audit_written(std::string_view id,
-                                                         std::int32_t attempt_no) override;
+                                                         std::int32_t attempt_no,
+                                                         std::string_view outcome_reason) override;
     [[nodiscard]] RequestResult<std::size_t> end_overdue_probes(std::size_t limit,
                                                                 const LeaderFence&) override;
     [[nodiscard]] RequestResult<std::int64_t> count_audit_owed() const override;

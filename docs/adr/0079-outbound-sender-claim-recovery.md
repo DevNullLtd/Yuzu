@@ -30,7 +30,9 @@ may already have started to be sent again.
 3. **A stale settle changes no state.** It stores the result on the `attempt` row as a late result,
    insert-only, and counts. A sender that knows it has lost leadership takes the same path: the
    settle cannot run, so the late result is recorded and counted, and the request is left to expire
-   as ambiguous.
+   as ambiguous. One mark is the exception (Decision 19 to 23): a late `probe_found_many` also sets
+   `duplicate_found` on the request, in the same transaction, only when the attempt took the late
+   result, and changes nothing else on the request.
 4. **Send-time checks are repeated on the claimed row**, on one snapshot of the connection. A pause
    and a store or credential-decrypt trouble hold the request; the other refusals end it `dead`. This
    departs from the original design for pause only (it says `dead`): a held request needs no operator, while a
@@ -221,7 +223,7 @@ that finds the record carrying the request's wire key. The sender sends it.
     the other, under the same one-in-flight, exclusion and fence rules. It runs the same send-time
     steps as a send, with the allow and digest checks on the mutation's definition, the check
     request rendered with no variables and the same wire key, and every exit before the send giving
-    the claim back to `needs_resolution` (a denial ends the check with the reason `probe_` and the
+    the claim back to `needs_resolution` or leaving it to expire and be reclaimed there (a denial ends the check with the reason `probe_` and the
     refusal's name; a credential fault shows in a view as the one reason `probe_credential_problem`). Each check raises the attempt number.
 21. **The answer is read by `evaluate_probe`, and only a complete answer counts.** One row is
     `delivered` (`probe_found`, or `probe_found_reference_unknown`); none ends the check and an
@@ -234,12 +236,17 @@ that finds the record carrying the request's wire key. The sender sends it.
     that already owed its row keeps its reason unless it is the check's own (`probe_retry`,
     `probe_lost`), which become `probe_timed_out`; `ambiguous_send`, `sender_exception` and
     `claim_lost_after_intent` are kept. A lost check claim goes back to `needs_resolution`
-    with its check open.
+    with its check open. A check that finds more than one row but whose settle is stale or fails is
+    recorded as a late result and, alone among the late results, also sets `duplicate_found`, so
+    "refused for good" holds for every finding that was recorded; a resend queued before the late result
+    arrived is not withdrawn, and if that write fails nothing records the finding. A late single match
+    stays on the attempt only.
 23. **Audit and metrics.** The rows of a check carry ` probe=true`, and an outcome row with a finding
     ends ` finding=<none|one|many>`, both built from the stored reason so the sender's row and the
     reconciler's agree. `yuzu_server_outbound_probes_total{finding}` counts what each check came to
     and `yuzu_server_outbound_probes_open` is the gauge of open checks; the needs-resolution gauges and
-    alerts leave out requests whose check is open.
+    alerts leave out requests whose check is open and before its deadline (one past it, not yet ended
+    by the sweep, counts as held), and the due-age gauge counts a check that is due.
 
 ### Consequences of the check
 

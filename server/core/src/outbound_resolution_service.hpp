@@ -377,9 +377,12 @@ public:
     [[nodiscard]] virtual Result<RequestHead> head_of(std::string_view id) const = 0;
     /// The whole stored request (no variables): the columns of the sender's owed outcome row.
     [[nodiscard]] virtual Result<RequestRecord> record_of(std::string_view id) const = 0;
-    /// Clears `audit_owed` of attempt `attempt_no` (false: already clear or another attempt's).
+    /// Clears `audit_owed` of attempt `attempt_no` while the request still holds `outcome_reason`,
+    /// the reason the row was built from (false: already clear, another attempt's, or the reason
+    /// has changed since).
     [[nodiscard]] virtual Result<bool> mark_audit_written(std::string_view id,
-                                                          std::int32_t attempt_no) = 0;
+                                                          std::int32_t attempt_no,
+                                                          std::string_view outcome_reason) = 0;
     /// Cancels the request only if it is still in `from` with attempt number `attempt_no`, the
     /// state and attempt the caller read (see OutboundRequestStore::cancel).
     [[nodiscard]] virtual Result<TransitionOutcome> cancel(std::string_view id, RequestState from,
@@ -420,8 +423,8 @@ public:
     [[nodiscard]] bool open() const override;
     [[nodiscard]] Result<RequestHead> head_of(std::string_view id) const override;
     [[nodiscard]] Result<RequestRecord> record_of(std::string_view id) const override;
-    [[nodiscard]] Result<bool> mark_audit_written(std::string_view id,
-                                                  std::int32_t attempt_no) override;
+    [[nodiscard]] Result<bool> mark_audit_written(std::string_view id, std::int32_t attempt_no,
+                                                  std::string_view outcome_reason) override;
     [[nodiscard]] Result<TransitionOutcome> cancel(std::string_view id, RequestState from,
                                                    std::int32_t attempt_no) override;
     [[nodiscard]] Result<TransitionOutcome>

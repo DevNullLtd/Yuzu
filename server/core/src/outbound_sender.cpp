@@ -329,7 +329,7 @@ public:
             wipe_.wipe();
             try {
                 settle_with(exception_result());
-            } catch (...) { // the claim then expires and is reclaimed as ambiguous
+            } catch (...) { // the claim then expires and is reclaimed
             }
             report_circuit();
         }
@@ -475,7 +475,7 @@ private:
             return;
         }
         if (audit(kRevokedAction, "denied", detail))
-            (void)deps_.backend.mark_audit_written(rec_.id, rec_.attempt_no);
+            (void)deps_.backend.mark_audit_written(rec_.id, rec_.attempt_no, spec.reason);
         else
             spdlog::warn("outbound_sender: request {}: the denial audit row was not stored; "
                          "audit_owed stays set",
@@ -1135,8 +1135,9 @@ private:
                          rec_.id, label);
     }
 
-    /// Insert-only evidence of what the send returned. Not fenced (it records a former leader's
-    /// result), changes no request state, and a result already stored is never replaced.
+    /// Insert-only evidence of what the send or check returned. Not fenced (it records a former
+    /// leader's result), changes no request state, and a result already stored is never replaced.
+    /// A late finding of more than one row also sets `duplicate_found` on the request.
     void record_late(const SettleSpec& spec) {
         const auto late = deps_.backend.record_late_result(rec_.id, token_, spec.result);
         if (!late)
@@ -1151,13 +1152,13 @@ private:
     /// 13 and 14: settle, or when the settle cannot run or is stale record the late result; then
     /// the outcome audit. When the settle is stale the sender tries to store the late result; if
     /// that store itself fails the result is only logged. Either way the request is left to expire
-    /// and be reclaimed as ambiguous.
+    /// and be reclaimed.
     bool settle_with(const SettleSpec& spec) {
         const auto f = fence();
         if (!f) {
             // Leadership is known lost: the settle cannot run, which is the stale case.
             spdlog::warn("outbound_sender: request {}: leadership lost before the settle; the "
-                         "late result is recorded and the claim will expire as ambiguous",
+                         "late result is recorded and the claim will expire and be reclaimed",
                          rec_.id);
             count_stale();
             record_late(spec);
@@ -1168,13 +1169,15 @@ private:
             // Unknown whether the settle committed; the late result is insert-only and a no-op
             // when it did. Not counted: the settle was not found stale.
             spdlog::error("outbound_sender: request {}: settle failed ({}); the claim will "
-                          "expire as ambiguous",
+                          "expire and be reclaimed",
                           rec_.id, request_error_name(settled.error()));
             record_late(spec);
             return false;
         }
         if (!*settled) {
-            // Stale: another leader owns the request. Only evidence is written, no state.
+            // Stale: another leader owns the request. Only evidence is written, no state; the
+            // one request-row mark is the late finding of more than one row (see
+            // record_late_result), which refuses a send_again.
             count_stale();
             record_late(spec);
             return false;
@@ -1189,7 +1192,7 @@ private:
         // A delivery whose reference could not be read is flagged: it is recorded, not a success.
         const bool clean_success = is_clean_success(spec.to, spec.reason);
         if (audit(kOutcomeAction, clean_success ? "success" : "recorded", detail)) {
-            (void)deps_.backend.mark_audit_written(rec_.id, rec_.attempt_no);
+            (void)deps_.backend.mark_audit_written(rec_.id, rec_.attempt_no, spec.reason);
         } else {
             // The flag stays set; a failed audit write never causes a second send of this request.
             // A `retry_wait` request that owes its row is not claimed again until the row is
@@ -1279,9 +1282,10 @@ SenderBackend::RequestResult<bool> StoreSenderBackend::record_late_result(std::s
                                                                           std::string_view result) {
     return requests_.record_late_result(id, token, result);
 }
-SenderBackend::RequestResult<bool> StoreSenderBackend::mark_audit_written(std::string_view id,
-                                                                          std::int32_t attempt_no) {
-    return requests_.mark_audit_written(id, attempt_no);
+SenderBackend::RequestResult<bool>
+StoreSenderBackend::mark_audit_written(std::string_view id, std::int32_t attempt_no,
+                                       std::string_view outcome_reason) {
+    return requests_.mark_audit_written(id, attempt_no, outcome_reason);
 }
 SenderBackend::RequestResult<std::int64_t> StoreSenderBackend::count_audit_owed() const {
     return requests_.count_audit_owed();

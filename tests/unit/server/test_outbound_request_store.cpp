@@ -1193,7 +1193,7 @@ TEST_CASE("request store[pg]: enqueue sets submit_audit_owed, mark_audit_owed ra
     CHECK(f.store->mark_audit_owed(a->id).value());
     CHECK(col(a->id, "submit_audit_owed") == "true");
     // The sender's attempt-guarded clear does not touch it, whatever the attempt number.
-    CHECK(f.store->mark_audit_written(a->id, 1).value());
+    CHECK(f.store->mark_audit_written(a->id, 1, f.column(a->id, "outcome_reason")).value());
     CHECK(col(a->id, "audit_owed") == "false");
     CHECK(col(a->id, "submit_audit_owed") == "true");
     // A re-post of an existing request inserts nothing and so sets nothing.

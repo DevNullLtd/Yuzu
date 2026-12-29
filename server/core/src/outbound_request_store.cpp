@@ -1055,12 +1055,12 @@ void OutboundRequestStore::set_metrics(yuzu::MetricsRegistry* metrics) {
     metrics_->gauge(kNeedsResolutionAgeMetric);
     metrics_->describe(kProbesOpenMetric,
                        "Outbound requests in needs_resolution whose check of an unclear send is "
-                       "open",
+                       "open (its deadline is still ahead)",
                        "gauge");
     metrics_->gauge(kProbesOpenMetric);
     metrics_->describe(kOldestDueAgeMetric,
                        "Seconds the oldest due outbound request has waited past its next attempt "
-                       "time (0 when none is due)",
+                       "or check time (0 when none is due)",
                        "gauge");
     metrics_->gauge(kOldestDueAgeMetric);
     metrics_->describe(kPayloadsOverdueMetric,
@@ -1461,7 +1461,7 @@ OutboundRequestStore::count_by_connection() const {
     }
     const pg::PgResult res = pg::exec_params(
         lease.get(),
-        "SELECT connection_id, state, count(*), count(*) FILTER (WHERE probe_deadline IS NOT NULL) "
+        "SELECT connection_id, state, count(*), count(*) FILTER (WHERE probe_deadline > now()) "
         "FROM outbound_request_store.request WHERE state "
         "IN ('pending','sending','retry_wait','needs_resolution') GROUP BY connection_id, state",
         std::vector<std::string>{});
@@ -1949,10 +1949,25 @@ OutboundRequestStore::record_late_result(std::string_view id, std::string_view t
         return std::unexpected(Error::BadId);
     if (result.empty() || result.size() > 64)
         return std::unexpected(Error::DbError);
+    // A late finding of more than one row is the one result that also marks the request: it sets
+    // `duplicate_found`, so a send_again is refused as it is after a check that ended on that
+    // finding. Nothing else on the request changes (no state, reason, time or audit flag).
+    const bool finds_many = result == reason::kProbeFoundMany;
     bool stored = false;
     const auto done = in_write_txn(pool_, [&](PGconn* conn, Error& fault) {
-        // Not fenced: it records what a former leader's send returned. Insert-only: a result
-        // that is set is never replaced, and no request row is touched.
+        // Not fenced: it records what a former leader's send or check returned. Insert-only: a
+        // result that is set is never replaced. For a finding of more than one row the request
+        // row is locked first (a settle locks the request, then the attempt: the same order), so
+        // the mark and the result are one step against a settle or an operator action; the mark
+        // is set only when this call is the one that stored the result.
+        if (finds_many) {
+            const pg::PgResult lock = pg::exec_params(
+                conn,
+                "SELECT id FROM outbound_request_store.request WHERE id = $1::uuid FOR UPDATE",
+                std::vector<std::string>{std::string{id}});
+            if (!returning_rows(lock, "late result lock failed", fault))
+                return false;
+        }
         const pg::PgResult res = pg::exec_params(
             conn,
             "UPDATE outbound_request_store.attempt SET result = $3, late_result = true, "
@@ -1963,6 +1978,15 @@ OutboundRequestStore::record_late_result(std::string_view id, std::string_view t
         if (!rows)
             return false;
         stored = *rows == 1;
+        if (stored && finds_many) {
+            const pg::PgResult mark = pg::exec_params(
+                conn,
+                "UPDATE outbound_request_store.request SET duplicate_found = true WHERE id = "
+                "$1::uuid AND NOT duplicate_found RETURNING id",
+                std::vector<std::string>{std::string{id}});
+            if (!returning_rows(mark, "late duplicate mark failed", fault))
+                return false;
+        }
         return true;
     });
     if (!done)
@@ -2124,18 +2148,27 @@ OutboundRequestStore::end_overdue_probes(std::size_t limit, const LeaderFence& f
 }
 
 OutboundRequestStore::Result<bool>
-OutboundRequestStore::mark_audit_written(std::string_view id, std::int32_t attempt_no) {
+OutboundRequestStore::mark_audit_written(std::string_view id, std::int32_t attempt_no,
+                                         std::string_view outcome_reason) {
     if (!open_)
         return std::unexpected(Error::Unavailable);
     if (!is_uuid_text(id))
         return std::unexpected(Error::BadId);
+    if (outcome_reason.empty() || outcome_reason.size() > 128)
+        return std::unexpected(Error::DbError);
     bool cleared = false;
     const auto done = in_write_txn(pool_, [&](PGconn* conn, Error& fault) {
+        // The flag is cleared only while the row still holds the reason the caller built its
+        // audit row from: a statement that changed the reason after the row was read (the sweep
+        // of an overdue check) leaves the flag set, and the reconciler writes the row for the
+        // reason the request holds then.
         const pg::PgResult res = pg::exec_params(
             conn,
             "UPDATE outbound_request_store.request SET audit_owed = false WHERE id = $1::uuid AND "
-            "audit_owed AND attempt_no = $2::integer RETURNING id",
-            std::vector<std::string>{std::string{id}, std::to_string(attempt_no)});
+            "audit_owed AND attempt_no = $2::integer AND outcome_reason IS NOT DISTINCT FROM "
+            "$3::text RETURNING id",
+            std::vector<std::string>{std::string{id}, std::to_string(attempt_no),
+                                     std::string{outcome_reason}});
         const auto rows = returning_rows(res, "audit flag failed", fault);
         if (!rows)
             return false;
@@ -2848,14 +2881,20 @@ OutboundRequestStore::needs_resolution_stats() const {
         count_degrade(metrics_, kReasonPoolTimeout);
         return std::unexpected(Error::Unavailable);
     }
-    const pg::PgResult res =
-        pg::exec_params(lease.get(),
-                        "SELECT count(*) FILTER (WHERE probe_deadline IS NULL), "
-                        "COALESCE(GREATEST(0, floor(EXTRACT(EPOCH FROM (now() - "
-                        "min(updated_at) FILTER (WHERE probe_deadline IS NULL)))))::bigint, 0), "
-                        "count(*) FILTER (WHERE probe_deadline IS NOT NULL) "
-                        "FROM outbound_request_store.request WHERE state = 'needs_resolution'",
-                        std::vector<std::string>{});
+    // The split of `needs_resolution`: a request is HELD (an operator decides) when it has no
+    // check or its check is past the deadline, and has an OPEN check while the deadline is still
+    // ahead. Every row is in exactly one of the two. A held request waits from the time it last
+    // changed, or, when its check ran out, from the deadline (the sweep that ends it may not have
+    // run yet, and a request the sweep keeps waiting is overdue from that moment).
+    const pg::PgResult res = pg::exec_params(
+        lease.get(),
+        "SELECT count(*) FILTER (WHERE probe_deadline IS NULL OR probe_deadline <= now()), "
+        "COALESCE(GREATEST(0, floor(EXTRACT(EPOCH FROM (now() - min(CASE WHEN probe_deadline IS "
+        "NULL THEN updated_at ELSE probe_deadline END) FILTER (WHERE probe_deadline IS NULL OR "
+        "probe_deadline <= now())))))::bigint, 0), "
+        "count(*) FILTER (WHERE probe_deadline > now()) "
+        "FROM outbound_request_store.request WHERE state = 'needs_resolution'",
+        std::vector<std::string>{});
     const auto count = res.status() == PGRES_TUPLES_OK && PQntuples(res.get()) == 1
                            ? int_at(res, 0, 0)
                            : std::nullopt;
@@ -2893,13 +2932,19 @@ void OutboundRequestStore::refresh_due_gauge() const {
         return;
     }
     // The due test of the claim, without its owed-row exclusion: a `retry_wait` request that
-    // still owes its outcome audit row is counted although the claim skips it. Every row counted
-    // has next_attempt_at <= now(), so the age is never negative; no row gives NULL, read as 0.
+    // still owes its outcome audit row is counted although the claim skips it, and so is a
+    // `needs_resolution` request whose check is due and not past its deadline (its age runs from
+    // `probe_next_at`), owed row or not. A paused connection gives its due checks back with a
+    // later `probe_next_at`, as it gives back a send with a later `next_attempt_at`. Every row
+    // counted has its due time <= now(), so the age is never negative; no row gives NULL, read
+    // as 0.
     const pg::PgResult res = pg::exec_params(
         lease.get(),
-        "SELECT COALESCE(floor(EXTRACT(EPOCH FROM (now() - min(next_attempt_at))))::bigint, 0) "
-        "FROM outbound_request_store.request WHERE state IN ('pending','retry_wait') "
-        "AND next_attempt_at <= now() AND expires_at > now()",
+        "SELECT COALESCE(floor(EXTRACT(EPOCH FROM (now() - min(CASE WHEN state = "
+        "'needs_resolution' THEN probe_next_at ELSE next_attempt_at END))))::bigint, 0) "
+        "FROM outbound_request_store.request WHERE (state IN ('pending','retry_wait') "
+        "AND next_attempt_at <= now() AND expires_at > now()) OR (state = 'needs_resolution' "
+        "AND probe_next_at <= now() AND now() < probe_deadline)",
         std::vector<std::string>{});
     const auto age = res.status() == PGRES_TUPLES_OK && PQntuples(res.get()) == 1
                          ? int_at(res, 0, 0)

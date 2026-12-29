@@ -1383,6 +1383,11 @@ TEST_CASE("check reasons: each has a sentence, none says the record does not exi
     CHECK(check_reason_text(reason::kProbeFoundNone) ==
           "the check did not find a record this account can see");
     CHECK(check_reason_text(reason::kProbeFoundMany) == "the check found more than one row");
+    // A check that ran out of time says where a late result is read, and that no check may have
+    // been sent; it never says that no record exists.
+    CHECK(check_reason_text(reason::kProbeTimedOut) ==
+          "the check ended at its time limit without an answer: the attempts may hold a late "
+          "result, and it can also mean that no check was sent");
     for (const auto token :
          {reason::kProbeFound, reason::kProbeFoundReferenceUnknown, reason::kProbeFoundNone,
           reason::kProbeFoundMany, reason::kProbeRetry, reason::kProbeTimedOut, reason::kProbeLost,

@@ -155,8 +155,8 @@ throttle or another refusal keeps its own outcome, as for any read. Details:
 
 Five limits are documented and not enforced, because they depend on the vendor:
 
-- Ask the vendor for at least two rows (its limit parameter, spelled as the vendor spells it): one
-  row hides a duplicate, and the answer reads as one record.
+- The check request's list limit (the vendor's limit parameter, spelled as the vendor spells it) must
+  be at least two: with a limit of one a duplicate is hidden, and the answer reads as one record.
 - The key column must hold the whole key (up to 64 bytes). A vendor that truncates it gives rows that
   differ from the key, and the answer is undecidable.
 - An empty list means the check did not find a record this account can see, not that no record

@@ -135,8 +135,12 @@ public:
     [[nodiscard]] virtual bool open() const = 0;
     [[nodiscard]] virtual RequestResult<AuditOwedPage>
     list_audit_owed(std::size_t limit, std::chrono::seconds min_age) = 0;
-    [[nodiscard]] virtual RequestResult<bool> mark_audit_written(std::string_view id,
-                                                                 std::int32_t attempt_no) = 0;
+    /// Clears the flag of attempt `attempt_no` while the request still holds `outcome_reason`, the
+    /// reason the row was built from (false: already clear, another attempt's, or the reason has
+    /// changed since, so the next pass writes the row for the reason it holds).
+    [[nodiscard]] virtual RequestResult<bool>
+    mark_audit_written(std::string_view id, std::int32_t attempt_no,
+                       std::string_view outcome_reason) = 0;
     /// Clears `submit_audit_owed` once the submit row is stored (false: it was already clear).
     [[nodiscard]] virtual RequestResult<bool> mark_submit_audit_written(std::string_view id) = 0;
 };
@@ -148,7 +152,8 @@ public:
     [[nodiscard]] RequestResult<AuditOwedPage>
     list_audit_owed(std::size_t limit, std::chrono::seconds min_age) override;
     [[nodiscard]] RequestResult<bool> mark_audit_written(std::string_view id,
-                                                         std::int32_t attempt_no) override;
+                                                         std::int32_t attempt_no,
+                                                         std::string_view outcome_reason) override;
     [[nodiscard]] RequestResult<bool> mark_submit_audit_written(std::string_view id) override;
 
 private:

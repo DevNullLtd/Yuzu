@@ -436,6 +436,35 @@ MUTANTS += [
         ("outbound_submit_common.hpp", replace_once("        return kNeutralProbeCredentialReason;",
                                                     "        return reason;"))]),
 ]
+T_MARK = ("request store[pg]: the audit flag clears only for the reason its row was built from")
+T_LATE = ("request store[pg]: a late finding of more than one row marks the request and changes "
+          "nothing else")
+T_HELD = ("request store[pg]: a check past its deadline counts as held, from its deadline, and "
+          "every request is in exactly one of held and checking")
+T_DUE = ("request store[pg]: the due age counts a check that is due and before its deadline, and "
+         "a check past its deadline is held, not due")
+MUTANTS += [
+    # 40 the flag clear ignores the reason: a sweep that changed it is not noticed
+    ("40-mark-audit-written-ignores-the-reason", ("store",), T_MARK, [
+        (STORE_CPP, replace_once(
+            "outcome_reason IS NOT DISTINCT FROM ",
+            "$3::text IS NOT NULL AND $3::text IS NOT DISTINCT FROM "))]),
+    # 41 a late finding of more than one row is stored on the attempt only
+    ("41-late-result-of-many-does-not-mark-the-request", ("store",), T_LATE, [
+        (STORE_CPP, replace_once("SET duplicate_found = true WHERE id = ",
+                                 "SET duplicate_found = duplicate_found WHERE id = "))]),
+    # 42 the held count leaves out every check, as if its deadline had not passed
+    ("42-held-count-leaves-out-a-check-past-its-deadline", ("store",), T_HELD, [
+        (STORE_CPP, replace_once(
+            "SELECT count(*) FILTER (WHERE probe_deadline IS NULL OR probe_deadline <= now()), ",
+            "SELECT count(*) FILTER (WHERE probe_deadline IS NULL), "))]),
+    # 43 the due age leaves out the checks that are due
+    ("43-due-age-leaves-out-the-checks-that-are-due", ("store",), T_DUE, [
+        (STORE_CPP, replace_once(
+            "AND next_attempt_at <= now() AND expires_at > now()) OR (state = 'needs_resolution' ",
+            "AND next_attempt_at <= now() AND expires_at > now()) OR (false AND state = "
+            "'needs_resolution' "))]),
+]
 assert len({m[0] for m in MUTANTS}) == len(MUTANTS)
 
 

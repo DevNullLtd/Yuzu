@@ -110,7 +110,8 @@ check_reason_text(std::string_view outcome_reason) noexcept {
     if (outcome_reason == reason::kProbeRetry)
         return "the check is asking again";
     if (outcome_reason == reason::kProbeTimedOut)
-        return "the check ended at its time limit without an answer";
+        return "the check ended at its time limit without an answer: the attempts may hold a late "
+               "result, and it can also mean that no check was sent";
     if (outcome_reason == reason::kProbeLost)
         return "a check was lost before it ended";
     if (outcome_reason.starts_with(reason::kProbePrefix))
