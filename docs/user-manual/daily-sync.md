@@ -26,7 +26,7 @@ carries. `--inventory-disable` on the agent stops the whole daily-sync thread, e
 | `app_usage` | Per-executable run counts, total seconds, first and last seen and a distinct-user count over a 30-day window, read from Echo's usage fold | Where the `app_usage` plugin and Echo's usage source run | 5,000 executables, 512 KiB per report; 24 hours | `app_usage_store` |
 | `app_perf` | Per-application, per-version, per-day CPU and working-set summaries of the last 2 completed UTC days, rolled up from Echo's performance warehouse | Windows (the warehouse is Windows-only; other OSs send nothing) | 1 MiB per report; 24 hours | The app-performance daily store |
 | `software_licensing` | Detected software licences: type, channel, status, expiry; the per-user reference is hashed by default | Where the `license_scan` plugin runs | 10,000 licence records and 1 MiB per report; 24 hours | The software-licensing store (`/api/v1/sle`) |
-| `protection` | Anti-virus products (name, state), the real-time protection state and definitions date, and per-volume disk encryption (volume, state, method), as three sections with a status each (see "Protection state (`protection`)") | Where the `antivirus` and `bitlocker` plugins run | 16 products, 1 status row and 64 volumes; 16 KiB per report; 24 hours | `protection_store` |
+| `protection` | Anti-virus products (name, state), the real-time protection state and definitions date, per-volume disk encryption (volume, state, method) and the running state of the services an admin lists, as four sections with a status each (see "Protection state (`protection`)") | Where the `antivirus`, `bitlocker` and `services` plugins run | 16 products, 1 status row, 64 volumes and 16 watched services; 16 KiB per report; 24 hours | `protection_store` |
 
 A source whose plugin is not loaded is idle: it sends nothing and checks again at its next slot. A
 source that cannot answer one day (`app_perf` with no rollup rows, `device_ci` with a failed
@@ -203,7 +203,8 @@ interval later.
 **Reconnect wait.** The sync thread is joined when the agent reconnects, so a reconnect waits for a
 `device_ci` collection in progress. A section that does not answer ends the collection after its own
 60-second limit; when every section answers just inside its limit the wait is at most 540 seconds. A `protection`
-collection in progress is waited out too: at most 180 seconds, three calls of 60 seconds.
+collection in progress is waited out too: at most 240 seconds, four calls of 60 seconds (180 seconds
+with no watched service).
 These figures come on top of the installed-software collection: the
 `hardware` flag is shared by both sources, so one stalled `hardware` worker is waited out once per
 pass, by whichever source reaches it first. The fifteen required actions have no limit of their own.
@@ -309,8 +310,10 @@ its `sweep` switch and the switch of each component kind are carried as extra
 switch that is set (see "How to opt out" under "Components in the daily sync"). A
 per-group switch is not carried either: a stored document holds the six collector
 switches and no component switch. The plugin-wide, all-OS switches of the `antivirus` and
-`bitlocker` plugins are carried as `plugin.antivirus` and `plugin.bitlocker` lines, one per switch
-that is set; they feed the `protection` source (see "Protection state (`protection`)").
+`bitlocker` and `services` plugins are carried as `plugin.antivirus`, `plugin.bitlocker` and
+`plugin.services` lines, one per switch that is set; they feed the `protection` source (see
+"Protection state (`protection`)"). The same settings carry the watched service names of the
+document that applies, one `watch.service=` line each, in ascending order.
 
 **Intervals of several days.** Without a window, a device syncs one interval after
 its last clean sync, at the agent's own offset. With a window (which needs a
@@ -731,16 +734,28 @@ On Windows the `chassis`, `baseboard`, `swap` and `machine_id` sections report d
 
 ## Protection state (`protection`)
 
-The `protection` source reports the machine's anti-virus and disk-encryption state. What the server
+The `protection` source reports the machine's anti-virus and disk-encryption state, and the running
+state of the services an admin lists. What the server
 stores and how it is read is in [Installed-software inventory](inventory.md#protection-state-protection);
 this is the agent's side.
 
-- **What it reads.** Three plugin calls, one per section: `antivirus.products` for `av_product`
+- **What it reads.** Four plugin calls, one per section: `antivirus.products` for `av_product`
   (one row per product: name and state), `antivirus.status` for `av_status` (the real-time
-  protection state and the definitions date, or `-` when the plugin reports none) and
-  `bitlocker.state` for `encryption` (one row per volume: volume, state, method). Rows are read
-  only from an answer in the protection row schema. The source adds no collector of its own. Definition versions, scan timestamps and the percentage encrypted are
-  not carried.
+  protection state and the definitions date, or `-` when the plugin reports none),
+  `bitlocker.state` for `encryption` (one row per volume: volume, state, method) and
+  `services.list` for `service` (one row per watched name). The rows of the first three are read
+  only from an answer in the protection row schema. The source adds no collector of its own.
+  Definition versions, scan timestamps and the percentage encrypted are not carried.
+- **Watched services.** The settings document that applies to the device may list up to 16 names in
+  `watched_services` ([REST API](rest-api.md#software-collection-settings)). A name is 1 to 96 bytes
+  of letters, digits, space and `. _ @ : $ -`, with no space at either end. For each name the report
+  holds `running`, `stopped` or `not_found`; no other service is reported. With no name listed,
+  `services.list` is not called and the section is `ok` with no rows.
+- **How a name matches.** Windows: the service name, not the display name, without regard to case.
+  Linux: the unit name, with or without `.service`. macOS: the exact launchd label, `running` when
+  the job has a process id. On Linux `not_found` means the unit is not loaded: a unit file that
+  exists and was never loaded reads the same. On Windows the plugin does not report a partly failed
+  enumeration, so a listed service can then read `not_found`.
 - **A status per section.** The report holds one status record per section, with a level (`ok`,
   `constrained`, `unsupported`, `unavailable`, `permission_denied` or `disabled`) and a short
   reason token, and rows only at level `ok`. A section that is not `ok` is status only: the server
@@ -750,17 +765,23 @@ this is the agent's side.
   whole cycle (`skip_backoff`, a retry one hour later), and the skip is counted on
   `yuzu_fleet_inventory_sync_skipping{source="protection"}`. A plugin that is not loaded is not a
   skip: its section reads `unavailable` and the report is still sent.
-- **Where it runs.** Where the `antivirus` and `bitlocker` plugins are loaded. A plugin that is not
-  loaded gives its section the level `unavailable` and the reason `agent:plugin_not_loaded`. In
-  this build neither plugin answers in the row schema, so a stored report carries a status for each
-  section and no rows.
-- **How to opt out.** Switch off the `antivirus` plugin, the `bitlocker` plugin or both with the
-  plugin kill switches. The switch is carried to the device with its other collection settings (see
-  "Registered apps and the kill switch"), and the section it feeds reads `disabled`. Only the
+- **The `service` section's levels.** A cut list (more than 512 jobs on macOS, or an answer over the
+  capture limit) is `constrained` with `agent:truncated`; a row that cannot be read is
+  `unavailable` with `agent:rows_dropped=<n>`; a list with no service row at all is `unavailable`
+  with `agent:empty_list`.
+- **Where it runs.** Where the `antivirus`, `bitlocker` and `services` plugins are loaded. A plugin
+  that is not loaded gives its section the level `unavailable` and the reason
+  `agent:plugin_not_loaded`. In this build neither the `antivirus` nor the `bitlocker` plugin
+  answers in the row schema, so those three sections carry a status and no rows.
+- **How to opt out.** Switch off the `antivirus`, `bitlocker` or `services` plugin with the plugin
+  kill switches. The switch is carried to the device with its other collection settings (see
+  "Registered apps and the kill switch"), and the section it feeds reads `disabled` (the `service`
+  section only while a name is listed). Only the
   plugin-wide, all-OS switch is carried. `--inventory-disable` stops the whole daily sync. A device
   that has not yet received its settings document reads every switch as on, so its first collection
   reads both plugins even when they are switched off fleet-wide (see "The first collection of a
-  new device"; delivering the switches at registration is not built, #9054).
+  new device"; delivering the switches at registration is not built, #9054). The watched names
+  arrive the same way, so that first collection reads no service.
 - **On demand.** `POST /api/v1/hardware/{id}/sync` with `source` set to `protection` or `all` arms
   the source on one device to collect and send at once. A forced pass that
   cannot read a plugin sends nothing, records no skip and retries on the next tick.
@@ -876,6 +897,7 @@ Every number in this document, with the named constant it comes from, where the 
 | 1 MiB, the `app_perf` report; 2 completed UTC days | `kMaxBlobBytes`; `window_start = today_start - 2 * 86400` | `agents/core/src/sync_source_app_perf.cpp` |
 | 10,000 records and 1 MiB, the `software_licensing` report | `kMaxRecords`, `kMaxBlobBytes` | `agents/core/src/sync_source_software_licensing.cpp` |
 | 16 KiB, the `protection` report | `kProtectionMaxBlobBytes` | `agents/core/src/sync_source_protection.hpp` |
+| 16 watched services of 96 bytes | `kProtectionMaxWatchedServices`, `kProtectionMaxServiceNameBytes` | `agents/shared/protection_row_schema.hpp` |
 | 16 products, 1 status row, 64 volumes; 128, 64, 32 and 64 bytes for a product name, a volume, a method and a reason | `kProtectionMaxAvProducts`, `kProtectionMaxAvStatusRows`, `kProtectionMaxVolumes`, `kProtectionMaxNameBytes`, `kProtectionMaxVolumeBytes`, `kProtectionMaxMethodBytes`, `kProtectionMaxReasonBytes` | `agents/shared/protection_row_schema.hpp` |
 | 60 seconds, the limit of one `protection` plugin call | `kProtectionActionLimit` | `agents/core/src/sync_source_protection.hpp` |
 | 45 seconds, one slice (43 seconds of walking, 2 seconds to build the answer) | `kSliceWall`, `kWalkWall`, `kAnswerReserve` | `agents/plugins/components/src/component_slice.hpp` |

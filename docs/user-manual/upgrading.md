@@ -11,6 +11,16 @@ A statement elsewhere on this page that a rollback, a mixed fleet or an in-place
 
 Running `dev` between releases? Some entries below describe changes on `dev` that are not in a release yet. For what a `git pull` of `dev` changed, run the repository script `python3 scripts/whats-new.py` (`--versions` for the version bumps, rebuild notes and Docker image bumps); see `changelog.d/README.md`.
 
+## Additive: the `protection` source reports the services an admin lists
+
+This describes the build in a fresh deployment (see "Deployment contract (hard cutover)" in the Forensics section of this page): every writer runs this build.
+
+- **What this build does.** A management group's collection settings document takes `watched_services`, up to 16 service names. The daily `protection` report then holds, for each name, `running`, `stopped` or `not_found`. No other service is reported, and with no name listed the `services` plugin is not called.
+- **Settings answers.** The REST routes and MCP tools for collection settings return `watched_services` in a document and in the effective settings, as `[]` when nothing is listed.
+- **Opting out.** Leave the list empty, or switch the `services` plugin off with its kill switch.
+- **Reading the result.** The states are stored in `protection_store`; no route, tool or page reads them yet.
+- **What to do.** Nothing, unless you want services watched: see [Protection state](daily-sync.md#protection-state-protection).
+
 ## ⚠️ Breaking: `device_identity.ou` and `device_identity.domain` write no row and return 1 when their read fails, Linux `domain` is the directory join only, and `site` is a Windows action
 
 This describes the build in a fresh deployment (see "Deployment contract (hard cutover)" in the Forensics section of this page): every writer runs this build.

@@ -2517,18 +2517,25 @@ seconds, first/last-seen, and a distinct-user count over a 30-day sliding window
 ## Protection state (`protection`)
 
 A further daily-sync source, **`protection`**, reports each device's anti-virus and disk-encryption
-state and persists it in the typed Postgres schema **`protection_store`** (five tables: a device
-header, one status row per section, anti-virus products, the real-time status and per-volume
-encryption). The agent's side (what is read, the caps, the opt-out) is in
+state, and the running state of the services an admin lists, and persists it in the typed Postgres
+schema **`protection_store`** (six tables: a device header, one status row per section, anti-virus
+products, the real-time status, per-volume encryption and watched services). The agent's side (what is read, the caps, the opt-out) is in
 [The Daily Sync](daily-sync.md#protection-state-protection).
 
 - **What is stored.** Per device: the products (name, state), the real-time state and definitions
-  date, and per volume its encryption state and method. Each of the three sections also keeps its
+  date, per volume its encryption state and method, and per watched service its name and state
+  (`running`, `stopped` or `not_found`). Each of the four sections also keeps its
   own status (`ok`, `constrained`, `unsupported`, `unavailable`, `permission_denied` or
   `disabled`), a reason token and a `confirmed_at` time. Definition versions, scan timestamps and
   the percentage encrypted are not stored. Rows are stored only from an answer in the protection row
-  schema (`agents/shared/protection_row_schema.hpp`); in this build neither plugin answers in it, so
-  the tables hold each section's status and no rows.
+  schema (`agents/shared/protection_row_schema.hpp`); in this build neither the `antivirus` nor the
+  `bitlocker` plugin answers in it, so those three sections hold a status and no rows.
+- **Setting a watch list.** Put `watched_services` (up to 16 names) in a management group's
+  collection settings document, with
+  [`PUT /api/v1/inventory/software/collection-settings/{group_id}`](rest-api.md#software-collection-settings)
+  or the MCP tool `set_software_collection_settings`. The root group's document is the fleet-wide
+  default. A device takes the list of the one document that applies to it; lists are not merged.
+  Removing every name clears a device's stored service rows at its next report.
 - **A status-only section keeps its rows.** When a section is not `ok` the server records the new
   status and reason and leaves the rows it holds for that section; `confirmed_at` moves only when
   the section is `ok`, so a reader sees how old the rows are. A hash-only report touches the

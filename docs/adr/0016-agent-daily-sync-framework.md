@@ -2371,6 +2371,18 @@ A sixth sync source, **`protection`**, reports what the `antivirus` and `bitlock
 
 **Status map.** Ingest counts `yuzu_inventory_ingest_total{source="protection",outcome}` (stored, touched, need_full, dropped, rejected, error) and times it in `yuzu_inventory_ingest_duration_seconds`; `yuzu_inventory_stale_agents{source="protection"}` counts records older than two days; `yuzu_fleet_inventory_sync_skipping{source="protection"}` counts agents whose skip streak is above zero; a degraded read counts on `yuzu_inventory_read_degrade_total{source="protection"}`. `/readyz` reports `protection_store`, and the server does not start when the store does not open.
 
+### 2026-12-29 -- watched services, a fourth section of `protection`
+
+The `protection` report has a fourth section, **`service`**: the running state of the services an admin lists, one `service|<name>|<state>` row per listed name, state `running`, `stopped` or `not_found`. The row schema is version 2 (`cfg|schema|2`); a report of any other version is refused. The server keeps the rows in `protection_store.watched_service`. No other service is sent or stored, and no read route ships with this change. Where the 2026-12-23 entry says three sections, three calls, 180 seconds or five tables, read four, four, 240 seconds and six.
+
+**Watch list.** `watched_services` is a field of the per-group collection settings document, resolved with the rest of the document (lists are not merged). It holds 0 to 16 names, ascending, each once; a name is 1 to 96 bytes of `[A-Za-z0-9 ._@:$-]` with no space at either end. The agent is sent one `watch.service=<name>` line per name, after the plugin lines; with no name there is no such line. The REST route and the MCP tool sort the names before the check; a name outside the grammar, a repeat or a 17th name is refused, and the agent also refuses a document whose watch lines are not ascending.
+
+**Collection.** With a name listed the agent calls `services.list` once, as the fourth bounded call under the same 60 s limit, and matches the names against its `svc|` rows: Windows by service name without regard to case, Linux by unit name with or without `.service`, macOS by exact label. A call that gets no answer skips the whole cycle, as for the other three. The `services` plugin declares no typed result on success, so the typed OK and FULL rule of the other sections does not apply to it; a non-zero return code, a cut capture or a typed degrade still decides the level. An answer with no `svc|` row is `unavailable|agent:empty_list`, a `svc|` row of the wrong shape is `unavailable|agent:rows_dropped=<n>`, and a cut list is `constrained|agent:truncated`. With no name listed nothing is called and the section is `ok` with no rows, which clears the stored rows.
+
+**Server rules.** The rules of the 2026-12-23 entry apply to the fourth section: rows only at level `ok`, a section at any other level keeps its rows, and a name outside the grammar, a repeated name, a state outside the three or a 17th row refuses the whole report.
+
+**Kill switch.** The plugin-wide `services` switch is carried to agents with the others (`kKillCarried`); a switched-off plugin is not called and the section reads `disabled|switched_off` while a name is listed.
+
 ## Routed-concern invariants
 
 Moved verbatim from the `Agent daily-sync framework` row of `.claude/routed-concerns.md` on 2026-11-12, when that always-loaded row was compressed to its catastrophic clauses plus a pointer here. This text is the authoritative long form of that row.
