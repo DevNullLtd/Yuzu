@@ -48,6 +48,8 @@ constexpr const char* kCircuitSignals = "yuzu_server_outbound_circuit_signals_to
 constexpr const char* kCircuitDeferred = "yuzu_server_outbound_circuit_deferred_total";
 constexpr const char* kPaced = "yuzu_server_outbound_paced_total";
 constexpr const char* kStale = "yuzu_server_outbound_stale_settlements_total";
+constexpr const char* kStatusClass = "yuzu_server_outbound_send_status_class_total";
+constexpr const char* kQuotaDeferred = "yuzu_server_outbound_quota_deferred_total";
 constexpr std::int64_t kYear2100Ms = 4'102'444'800'000;
 
 /// A pack with one class C mutation and the read that finds its record by the wire key. `throttle`
@@ -67,6 +69,7 @@ std::string pack_json(const std::string& name, const std::string& throttle = "")
    {"id": "find_record", "effect": "read", "method": "get", "path_segments": ["api", "records"],
     "query": [{"name": "filter", "value": {"$key_filter": "ref"}},
               {"name": "limit", "value": "2"}],
+    "rules": [{"status_lo": 401, "status_hi": 401, "outcome": "auth_failed"}],
     "matches": {"result_pointer": "/result", "key_pointer": "/ref"}}]
 })json";
 }
@@ -181,6 +184,7 @@ public:
     std::vector<std::vector<std::int64_t>> excluded_seen;
     std::vector<std::string> writes;
     std::optional<RequestRecord> claimable; ///< handed out once by claim_next
+    std::function<void()> on_claim;         ///< runs inside every claim_next
     std::expected<Connection, ConnectionError> conn;
     std::optional<ConnectionError> credential_error;
     bool credential_throws = false;
@@ -207,6 +211,8 @@ public:
     RequestResult<std::optional<RequestRecord>> claim_next(const LeaderFence&, std::chrono::seconds,
                                                            std::span<const std::int64_t>) override {
         note("claim");
+        if (on_claim)
+            on_claim();
         if (!claimable)
             return std::optional<RequestRecord>{};
         auto r = std::move(*claimable);
@@ -347,7 +353,10 @@ class FakeAuthority final : public SubmitterAuthority {
 public:
     AuthorityVerdict verdict = AuthorityVerdict::Permitted;
     bool throws = false;
+    std::function<void()> on_check; ///< runs inside every check, before it answers
     AuthorityVerdict check(std::string_view) const override {
+        if (on_check)
+            on_check();
         if (throws)
             throw std::runtime_error("authority blew up");
         return verdict;
@@ -490,6 +499,60 @@ void check_nothing_leaks(Rig& rig) {
         for (const char* id : {kId, kIdB})
             CHECK(text.find(key_of(id, g)) == std::string::npos);
     CHECK(text.find(kSecret) == std::string::npos);
+}
+
+/// The result of the Finish step `i`: the step must be a Finish that carries one.
+DuplicateResult finished(const Rig& rig, std::size_t i) {
+    REQUIRE(rig.backend.steps.size() > i);
+    REQUIRE(rig.step(i).kind == DuplicateStep::Kind::Finish);
+    REQUIRE(rig.step(i).result.has_value());
+    return *rig.step(i).result;
+}
+
+/// Captures what the sender logs for the life of the object.
+class LogCapture {
+public:
+    LogCapture() {
+        logger_ = std::make_shared<spdlog::logger>(
+            "outbound_sender_duplicate_capture",
+            std::make_shared<spdlog::sinks::ostream_sink_mt>(stream_));
+        logger_->set_level(spdlog::level::trace);
+        saved_ = spdlog::default_logger();
+        spdlog::set_default_logger(logger_);
+    }
+    LogCapture(const LogCapture&) = delete;
+    LogCapture& operator=(const LogCapture&) = delete;
+    ~LogCapture() { spdlog::set_default_logger(saved_); }
+    [[nodiscard]] std::string text() {
+        logger_->flush();
+        return stream_.str();
+    }
+
+private:
+    std::ostringstream stream_;
+    std::shared_ptr<spdlog::logger> logger_;
+    std::shared_ptr<spdlog::logger> saved_;
+};
+
+/// Every series a request moves is where it was: a look adds to none of them.
+void check_request_series_untouched(Rig& rig) {
+    for (const char* why : {"not_sent", "no_effect", "read_failed", "auth_failed", "throttled"})
+        CHECK(rig.counter("yuzu_server_outbound_retries_total", "reason", why) == 0.0);
+    for (std::size_t i = 0; i < kSendRefusalCount; ++i) {
+        const std::string name{send_refusal_name(static_cast<SendRefusal>(i))};
+        CHECK(rig.counter(kRefused, "reason", name.c_str()) == 0.0);
+    }
+    for (const char* why : {"group_held", "budget_exhausted", "learning"})
+        CHECK(rig.counter(kQuotaDeferred, "reason", why) == 0.0);
+    for (const char* finding : {"none", "one", "many", "undecided"})
+        CHECK(rig.counter("yuzu_server_outbound_probes_total", "finding", finding) == 0.0);
+    for (const char* kind : {"unsent", "ambiguous", "check"})
+        CHECK(rig.counter("yuzu_server_outbound_reclaimed_total", "kind", kind) == 0.0);
+    CHECK(rig.counter(kPaced) == 0.0);
+    CHECK(rig.counter(kCircuitDeferred) == 0.0);
+    CHECK(rig.counter(kStale) == 0.0);
+    CHECK(rig.counter("yuzu_server_outbound_throttled_total") == 0.0);
+    CHECK(rig.counter("yuzu_server_outbound_throttle_beyond_horizon_total") == 0.0);
 }
 
 /// The last step the look stored came straight after the audit row that records its result.
@@ -688,13 +751,15 @@ TEST_CASE("duplicate look: a pass attempted something first, so it looks at noth
     CHECK(rig.tick() == 1);
     CHECK(rig.backend.count_log("next_look") == 0);
     CHECK(rig.transport.sends == 1);
+    REQUIRE(rig.transport.seen.size() == 1);
     CHECK(rig.transport.seen[0].method == "POST");
     // The send is a send: its own writes are the only ones. The look comes on the next pass.
     CHECK(rig.backend.writes == std::vector<std::string>{"intent", "settle", "mark"});
     rig.backend.writes.clear();
     CHECK(rig.tick() == 0);
     CHECK(rig.backend.count_log("next_look") == 1);
-    CHECK(rig.transport.sends == 2);
+    REQUIRE(rig.transport.sends == 2);
+    REQUIRE(rig.transport.seen.size() == 2);
     CHECK(rig.transport.seen[1].method == "GET");
     CHECK(rig.backend.writes.empty());
 }
@@ -777,8 +842,7 @@ TEST_CASE("duplicate look: an overdue look of a connection that cannot be used s
     CHECK(rig.transport.sends == 0);
     CHECK(rig.backend.connection_reads == 0);
     REQUIRE(rig.backend.steps.size() == 1);
-    CHECK(rig.step(0).kind == DuplicateStep::Kind::Finish);
-    CHECK(*rig.step(0).result == DuplicateResult::NotChecked);
+    CHECK(finished(rig, 0) == DuplicateResult::NotChecked);
     REQUIRE(rig.rows.size() == 1);
     CHECK(rig.rows[0].result == "recorded");
     // An audit row that cannot be stored: nothing is stored, the look stays due and the pass ends.
@@ -959,8 +1023,7 @@ TEST_CASE("duplicate look: a held look is read again once the hold ends",
     rig.tick();
     CHECK(rig.transport.sends == 1);
     REQUIRE(rig.backend.steps.size() == 2);
-    CHECK(rig.step(1).kind == DuplicateStep::Kind::Finish);
-    CHECK(*rig.step(1).result == DuplicateResult::Clear);
+    CHECK(finished(rig, 1) == DuplicateResult::Clear);
 }
 
 TEST_CASE("duplicate look: an answer that decides nothing defers the same generation",
@@ -1184,15 +1247,14 @@ TEST_CASE("duplicate look: a quota unit and a breaker permit are given back on e
         rig.tick();
         CHECK(rig.transport.sends == 0);
         CHECK(rig.backend.writes.empty());
-        // A unit left reserved would make the next look wait to learn the budget; a permit left
-        // behind would keep the circuit's trial slot.
+        // A unit left reserved would make the next look wait to learn the budget. (The breaker's
+        // trial permit has its own case below.)
         row.disarm(rig);
         rig.set_looks({look});
         rig.clock += 200s;
         rig.tick();
         CHECK(rig.transport.sends == 1);
         CHECK(rig.circuit->counts().open == 0);
-        CHECK(rig.circuit->counts().half_open == 0);
     }
 }
 
@@ -1291,7 +1353,7 @@ TEST_CASE("duplicate look: the access token of an OAuth connection is fetched, o
               "Bearer ACCESS-TOKEN-VALUE-1");
         CHECK(rig.transport.seen[0].method == "GET");
         REQUIRE(rig.backend.steps.size() == 1);
-        CHECK(*rig.step(0).result == DuplicateResult::Clear);
+        CHECK(finished(rig, 0) == DuplicateResult::Clear);
         CHECK(rig.backend.writes.empty());
     }
     {
@@ -1323,8 +1385,13 @@ TEST_CASE("duplicate look: the series are seeded at zero and no look touches a r
     CHECK(rig.counter("yuzu_server_outbound_probes_total", "finding", "one") == 0.0);
     CHECK(rig.counter("yuzu_server_outbound_retries_total", "reason", "not_sent") == 0.0);
     CHECK(rig.counter(kChecks, "result", "clear") == 1.0);
-    // Closed labels only.
-    CHECK(text.find(std::string{kChecks} + "{result=\"other\"}") == std::string::npos);
+    // Closed labels only: the four series, and no other.
+    const std::string after = rig.metrics.serialize();
+    std::size_t series = 0;
+    for (std::size_t at = after.find(std::string{kChecks} + "{"); at != std::string::npos;
+         at = after.find(std::string{kChecks} + "{", at + 1))
+        ++series;
+    CHECK(series == 4);
 }
 
 TEST_CASE("duplicate look[security]: no key, credential or vendor text reaches a log line, a row "
@@ -1368,4 +1435,373 @@ TEST_CASE("duplicate look[security]: no key, credential or vendor text reaches a
     CHECK(text.find("VENDOR-TEXT-DO-NOT-LEAK") == std::string::npos);
     CHECK(rig.metrics.serialize().find("VENDOR-TEXT-DO-NOT-LEAK") == std::string::npos);
     check_nothing_leaks(rig);
+}
+
+TEST_CASE("duplicate look: work() never looks", "[outbound_sender][outbound_duplicate]") {
+    Rig rig;
+    rig.vendor[key_of(kId, 1)] = 1;
+    rig.set_looks({rig.look_of(1)});
+    CHECK(rig.sender->work() == 0);
+    CHECK(rig.backend.count_log("next_look") == 0);
+    CHECK(rig.transport.sends == 0);
+    CHECK(rig.backend.steps.empty());
+    // The housekeeping pass does.
+    CHECK(rig.tick() == 0);
+    CHECK(rig.backend.count_log("next_look") == 1);
+    CHECK(rig.transport.sends == 1);
+}
+
+TEST_CASE("duplicate look: the pass ends after an exit that read nothing when its step did not "
+          "take effect",
+          "[outbound_sender][outbound_duplicate]") {
+    struct Case {
+        const char* name;
+        bool overdue; ///< the look ends without a read (otherwise it is held: the connection is
+                      ///< paused)
+        bool by_error;
+    };
+    const std::vector<Case> cases{
+        {"a held look, step refused", false, false},
+        {"a held look, step fails", false, true},
+        {"an overdue look, step refused", true, false},
+        {"an overdue look, step fails", true, true},
+    };
+    for (const auto& c : cases) {
+        INFO(c.name);
+        Rig rig;
+        rig.backend.conn->paused = true;
+        auto first = rig.look_of(1);
+        auto second = rig.look_of(1, 1, 0, kIdB);
+        first.overdue = c.overdue;
+        second.overdue = c.overdue;
+        rig.set_looks({first, second});
+        if (c.by_error)
+            rig.backend.step_error = Err::DbError;
+        else
+            rig.backend.step_result = false;
+        rig.tick();
+        // The same look would be found again at once: the second one is not even asked for.
+        CHECK(rig.backend.count_log("next_look") == 1);
+        CHECK(rig.backend.steps.size() == 1);
+        CHECK(rig.transport.sends == 0);
+        CHECK(rig.counter(kChecks, "result", "not_checked") == 0.0);
+        CHECK(rig.backend.writes.empty());
+    }
+}
+
+TEST_CASE("duplicate look: a stop, lost leadership or no time left before the attempt row means no "
+          "attempt row and no read",
+          "[outbound_sender][outbound_duplicate]") {
+    {
+        // A stop raised in the attempt row itself: that row is stored, nothing is read.
+        Rig rig;
+        rig.vendor[key_of(kId, 1)] = 1;
+        rig.set_looks({rig.look_of(1)});
+        rig.on_audit = [&rig](const SubmitAuditRow&) {
+            rig.stop = true;
+        };
+        rig.tick();
+        CHECK(rig.transport.sends == 0);
+        CHECK(rig.rows_with("attempted") == 1);
+        CHECK(rig.backend.writes.empty());
+        CHECK(rig.backend.steps.empty());
+    }
+    {
+        // A stop between two looks: the second is not examined.
+        Rig rig;
+        rig.backend.conn->paused = true;
+        rig.set_looks({rig.look_of(1), rig.look_of(1, 1, 0, kIdB)});
+        rig.authority.on_check = [&rig] {
+            rig.stop = true;
+        };
+        rig.tick();
+        CHECK(rig.backend.count_log("next_look") == 1);
+        CHECK(rig.backend.steps.size() == 1);
+        CHECK(rig.transport.sends == 0);
+    }
+    {
+        // Leadership lost before the attempt row: no row, no read, no step.
+        Rig rig;
+        rig.set_looks({rig.look_of(1)});
+        rig.authority.on_check = [&rig] {
+            rig.fence.reset();
+        };
+        rig.tick();
+        CHECK(rig.rows.empty());
+        CHECK(rig.transport.sends == 0);
+        CHECK(rig.backend.steps.empty());
+        CHECK(rig.backend.writes.empty());
+    }
+    {
+        // No time left before the attempt row: the look is held, no row, no read.
+        Rig rig;
+        rig.set_looks({rig.look_of(1)});
+        rig.authority.on_check = [&rig] {
+            rig.clock += 85s;
+        };
+        rig.tick();
+        CHECK(rig.rows.empty());
+        CHECK(rig.transport.sends == 0);
+        REQUIRE(rig.backend.steps.size() == 1);
+        CHECK(rig.step(0).kind == DuplicateStep::Kind::Defer);
+        CHECK(rig.backend.writes.empty());
+    }
+}
+
+TEST_CASE("duplicate look: a quota group that is held defers the look at admission and counts no "
+          "quota deferral",
+          "[outbound_sender][outbound_duplicate]") {
+    Rig rig;
+    rig.backend.hide_on_defer = false;
+    rig.set_looks({rig.look_of(1)});
+    auto answer = definite(429, "{}");
+    answer.core.response_headers = {{"Retry-After", "120"}};
+    rig.transport.script = [answer](const PreparedRequest&) {
+        return answer;
+    };
+    rig.tick(); // the 429 holds the group
+    REQUIRE(rig.transport.sends == 1);
+    REQUIRE(rig.backend.steps.size() == 1);
+    // The store is made to hand the look out although the connection is listed for exclusion.
+    rig.backend.honour_exclusion = false;
+    rig.backend.hide_on_defer = true;
+    rig.clock += 10s;
+    rig.tick();
+    CHECK(rig.transport.sends == 1);
+    REQUIRE(rig.backend.steps.size() == 2);
+    CHECK(rig.step(1).kind == DuplicateStep::Kind::Defer);
+    CHECK(rig.step(1).delay >= 1s);
+    CHECK(rig.rows_with("attempted") == 1);
+    CHECK(rig.counter(kQuotaDeferred, "reason", "group_held") == 0.0);
+    CHECK(rig.counter(kQuotaDeferred, "reason", "budget_exhausted") == 0.0);
+    CHECK(rig.counter(kQuotaDeferred, "reason", "learning") == 0.0);
+    CHECK(rig.backend.writes.empty());
+}
+
+TEST_CASE("duplicate look: a connection that no longer validates ends the look",
+          "[outbound_sender][outbound_duplicate]") {
+    Rig rig;
+    rig.set_looks({rig.look_of(1)});
+    rig.backend.conn->spec.slug = "Not A Slug";
+    rig.tick();
+    CHECK(rig.transport.sends == 0);
+    CHECK(finished(rig, 0) == DuplicateResult::NotChecked);
+    REQUIRE(rig.rows.size() == 1);
+    CHECK(rig.rows[0].result == "recorded");
+    CHECK(rig.rows[0].detail.find("reason=connection_invalid") != std::string::npos);
+    CHECK(rig.counter(kChecks, "result", "not_checked") == 1.0);
+    CHECK(rig.counter(kRefused, "reason", "connection_invalid") == 0.0);
+    CHECK(rig.backend.writes.empty());
+}
+
+TEST_CASE("duplicate look: a connection that is gone drops its cached access token",
+          "[outbound_sender][outbound_duplicate]") {
+    Rig rig(true);
+    rig.vendor[key_of(kId, 1)] = 1;
+    rig.set_looks({rig.look_of(1)});
+    rig.tick();
+    CHECK(rig.transport.token_calls == 1);
+    CHECK(rig.transport.sends == 1);
+    // The connection disappears: the look ends and the token goes with it.
+    const auto connection = *rig.backend.conn;
+    rig.backend.conn = std::unexpected(ConnectionError::NotFound);
+    rig.set_looks({rig.look_of(1, 1, 0, kIdB)});
+    rig.clock += 10s;
+    rig.tick();
+    CHECK(finished(rig, 1) == DuplicateResult::NotChecked);
+    CHECK(rig.transport.sends == 1);
+    // It is back: a token is fetched again, not taken from the cache.
+    rig.backend.conn = connection;
+    rig.set_looks({rig.look_of(1)});
+    rig.clock += 10s;
+    rig.tick();
+    CHECK(rig.transport.sends == 2);
+    CHECK(rig.transport.token_calls == 2);
+}
+
+TEST_CASE("duplicate look: a refused access token, or a token the vendor rejects",
+          "[outbound_sender][outbound_duplicate]") {
+    {
+        // The token endpoint refuses the client credentials: the look is held, nothing is read.
+        Rig rig(true);
+        rig.transport.token_status = 401;
+        rig.set_looks({rig.look_of(1)});
+        rig.tick();
+        CHECK(rig.transport.token_calls >= 1);
+        CHECK(rig.transport.sends == 0);
+        REQUIRE(rig.backend.steps.size() == 1);
+        CHECK(rig.step(0).kind == DuplicateStep::Kind::Defer);
+        CHECK(rig.rows_with("attempted") == 0);
+        CHECK(rig.backend.writes.empty());
+    }
+    {
+        // A token the vendor accepted once and now refuses is dropped, and the look waits the
+        // refresh delay, not the credential hold.
+        Rig rig(true);
+        rig.set_looks({rig.look_of(3)});
+        auto reads = std::make_shared<int>(0);
+        rig.transport.script = [reads](const PreparedRequest&) {
+            ++*reads;
+            return *reads == 2 ? definite(401, "{}") : definite(200, rows_of({}));
+        };
+        rig.tick();
+        CHECK(rig.transport.token_calls == 1);
+        rig.clock += 10s;
+        rig.tick();
+        REQUIRE(rig.backend.steps.size() == 2);
+        CHECK(rig.step(1).kind == DuplicateStep::Kind::Defer);
+        CHECK(rig.step(1).generation == 2);
+        CHECK(rig.step(1).delay == 1s);
+        // The connection is not held: the next look goes, with a new token.
+        rig.backend.looks[0].hidden = false;
+        rig.clock += 10s;
+        rig.tick();
+        CHECK(rig.transport.sends == 3);
+        CHECK(rig.transport.token_calls == 2);
+        CHECK(rig.backend.writes.empty());
+    }
+}
+
+TEST_CASE("duplicate look: a step that does not take effect counts nothing and logs no finding",
+          "[outbound_sender][outbound_duplicate]") {
+    {
+        Rig rig;
+        LogCapture capture;
+        rig.vendor[key_of(kId, 1)] = 2;
+        rig.backend.step_result = false;
+        rig.set_looks({rig.look_of(1)});
+        rig.tick();
+        CHECK(rig.transport.sends == 1);
+        REQUIRE(rig.backend.steps.size() == 1);
+        CHECK(rig.counter(kChecks, "result", "duplicate") == 0.0);
+        CHECK(capture.text().find("found more than one record") == std::string::npos);
+    }
+    {
+        Rig rig;
+        LogCapture capture;
+        rig.vendor[key_of(kId, 1)] = 2;
+        rig.backend.step_error = Err::DbError;
+        rig.set_looks({rig.look_of(1)});
+        rig.tick();
+        REQUIRE(rig.backend.steps.size() == 1);
+        CHECK(rig.counter(kChecks, "result", "duplicate") == 0.0);
+        CHECK(capture.text().find("found more than one record") == std::string::npos);
+    }
+    {
+        // An overdue look whose step is refused or fails is not counted as not_checked either.
+        for (const bool refused : {true, false}) {
+            Rig rig;
+            auto overdue = rig.look_of(1);
+            overdue.overdue = true;
+            rig.set_looks({overdue});
+            if (refused)
+                rig.backend.step_result = false;
+            else
+                rig.backend.step_error = Err::DbError;
+            rig.tick();
+            REQUIRE(rig.backend.steps.size() == 1);
+            CHECK(rig.counter(kChecks, "result", "not_checked") == 0.0);
+        }
+    }
+}
+
+TEST_CASE("duplicate look: a read counts its status class and moves no series of requests",
+          "[outbound_sender][outbound_duplicate][metrics]") {
+    {
+        // A clear look: one 2xx answer counted, nothing else of a request moves.
+        Rig rig;
+        rig.vendor[key_of(kId, 1)] = 1;
+        rig.set_looks({rig.look_of(1)});
+        rig.tick();
+        CHECK(rig.counter(kStatusClass, "class", "2xx") == 1.0);
+        CHECK(rig.counter(kChecks, "result", "clear") == 1.0);
+        check_request_series_untouched(rig);
+    }
+    {
+        // An answer that decides nothing.
+        Rig rig;
+        rig.set_looks({rig.look_of(1)});
+        rig.transport.script = [](const PreparedRequest&) {
+            return definite(503, "{}");
+        };
+        rig.tick();
+        CHECK(rig.counter(kStatusClass, "class", "5xx") == 1.0);
+        CHECK(rig.counter(kStatusClass, "class", "2xx") == 0.0);
+        CHECK(rig.counter(kChecks, "result", "undecided") == 1.0);
+        check_request_series_untouched(rig);
+    }
+    {
+        // A held look and a denied one read nothing and count no status class.
+        for (const bool deny : {false, true}) {
+            Rig rig;
+            rig.set_looks({rig.look_of(1)});
+            if (deny)
+                rig.authority.verdict = AuthorityVerdict::Denied;
+            else
+                rig.backend.conn->paused = true;
+            rig.tick();
+            for (const char* label : {"2xx", "3xx", "4xx", "5xx", "none"})
+                CHECK(rig.counter(kStatusClass, "class", label) == 0.0);
+            check_request_series_untouched(rig);
+        }
+    }
+}
+
+TEST_CASE("duplicate look: a trial permit of the breaker is given back when the look stops "
+          "before the read",
+          "[outbound_sender][outbound_duplicate]") {
+    Rig rig;
+    rig.backend.hide_on_defer = false;
+    rig.set_looks({rig.look_of(1)});
+    rig.transport.script = [](const PreparedRequest&) {
+        return definite(503, "{}");
+    };
+    for (int i = 0; i < 5; ++i) {
+        rig.tick();
+        rig.clock += 10s;
+    }
+    REQUIRE(rig.transport.sends == 5);
+    REQUIRE(rig.circuit->counts().open == 1);
+    // Past the longest open time the next admission is a trial. The look stops before the read.
+    rig.clock += 300s;
+    rig.on_audit = [&rig](const SubmitAuditRow&) {
+        rig.leader = false;
+    };
+    rig.tick();
+    CHECK(rig.transport.sends == 5);
+    // The breaker is half open: a trial was granted.
+    CHECK(rig.circuit->counts().half_open == 1);
+    // The slot was given back: the next look is admitted as the trial and is read.
+    rig.on_audit = nullptr;
+    rig.leader = true;
+    rig.clock += 10s;
+    rig.tick();
+    CHECK(rig.transport.sends == 6);
+    CHECK(rig.backend.writes.empty());
+}
+
+TEST_CASE("duplicate look: a newer leader term seen first by a look pass empties the breaker",
+          "[outbound_sender][outbound_duplicate]") {
+    Rig rig;
+    rig.backend.hide_on_defer = false;
+    rig.set_looks({rig.look_of(1)});
+    rig.transport.script = [](const PreparedRequest&) {
+        return definite(503, "{}");
+    };
+    for (int i = 0; i < 5; ++i) {
+        rig.tick();
+        rig.clock += 10s;
+    }
+    REQUIRE(rig.circuit->counts().open == 1);
+    // A new term starts after the claim loop has listed its exclusions (still under the old term):
+    // the look pass is the first to name the new epoch, and finds the table emptied.
+    rig.backend.on_claim = [&rig] {
+        rig.fence = LeaderFence{"server_background_leader", 78};
+    };
+    rig.tick();
+    CHECK(rig.circuit->counts().open == 0);
+    // The connection was not listed, so the look was read.
+    CHECK(rig.transport.sends == 6);
+    CHECK(rig.metrics.serialize().find(
+              "yuzu_server_outbound_circuit_connections{state=\"open\"} 0") != std::string::npos);
 }
