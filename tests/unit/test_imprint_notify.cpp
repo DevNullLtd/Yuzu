@@ -8,6 +8,7 @@
 
 #include "imprint_notify.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <map>
 #include <string>
@@ -219,4 +220,170 @@ TEST_CASE("notify: a directory listed both ways is listed once, as a subtree", "
         at(400, record(11, 5, u"h", 2))};
     const auto d = dispose_notify(batch, 900, parents({{1, "x"}, {2, ""}, {5, "new"}}), kKeep);
     CHECK(d.scopes == std::vector<NotifyScope>{{"new", true}, {"x", false}});
+}
+
+
+// ---- the reads -----------------------------------------------------------------------------------
+
+namespace {
+
+constexpr auto kDone = yuzu::agent::BoundedStatus::Completed;
+
+win::UsnJournalPosition queried(win::UsnJournalEnd end = win::UsnJournalEnd::ok) {
+    win::UsnJournalPosition at;
+    at.status = kDone;
+    at.end = end;
+    at.journal_id = 7;
+    at.next_usn = 500;
+    return at;
+}
+
+win::UsnJournalBatch journal(std::vector<ntfs::UsnJournalRecord> records, bool more = false) {
+    win::UsnJournalBatch batch;
+    batch.status = kDone;
+    batch.end = win::UsnJournalEnd::ok;
+    batch.next_usn = 900;
+    batch.more = more;
+    batch.records = std::move(records);
+    return batch;
+}
+
+/// Every id resolved to "\d<id>" on volume 1, `reach` ids a call.
+struct Names {
+    std::size_t reach = win::kMaxFileNameIds;
+    std::uint64_t serial = 1;
+    std::vector<std::size_t>* calls = nullptr;
+    win::FileNames operator()(const std::vector<win::NtfsFileId>& ids) const {
+        if (calls)
+            calls->push_back(ids.size());
+        win::FileNames out;
+        out.status = kDone;
+        out.volume_serial = serial;
+        out.processed = static_cast<std::uint32_t>(std::min(reach, ids.size()));
+        for (std::size_t i = 0; i < ids.size(); ++i) {
+            win::FileNameEntry entry;
+            if (i < out.processed) {
+                const std::string name = "\\d" + std::to_string(ids[i].lo);
+                entry.paths.emplace_back(name.begin(), name.end());
+            } else {
+                entry.win_error = 1460;
+            }
+            out.entries.push_back(std::move(entry));
+        }
+        return out;
+    }
+};
+
+ntfs::UsnJournalRecord at_usn(std::uint64_t usn, std::uint64_t parent) {
+    auto r = record(usn, parent, u"f", ntfs::kUsnReasonFileCreate);
+    r.usn = usn;
+    return r;
+}
+
+const std::string kHeld = encode_notify_position({7, 100});
+constexpr auto kNever = [](std::string_view) { return false; };
+constexpr auto kInTime = [] { return false; };
+
+NotifyBatch read_with(const win::UsnJournalBatch& batch, const Names& names, bool out_of_time = false) {
+    return notify_read_of(
+        kHeld, [&](std::uint64_t, std::uint64_t) { return batch; }, names, kNever,
+        [out_of_time] { return out_of_time; });
+}
+
+} // namespace
+
+TEST_CASE("notify: a capture answers a position, unavailable with its cause, or unanswered", "[imprint][notify]") {
+    const auto ok = notify_capture_of(queried());
+    CHECK(ok.kind == NotifyCapture::Kind::captured);
+    CHECK(decode_notify_position(ok.position) == NotifyPosition{7, 500});
+    const auto none = notify_capture_of(queried(win::UsnJournalEnd::not_active));
+    CHECK(none.kind == NotifyCapture::Kind::unavailable);
+    CHECK(none.cause == "not_active");
+    CHECK(none.position.empty());
+    CHECK(notify_capture_of(queried(win::UsnJournalEnd::access_denied)).cause == "access_denied");
+    CHECK(notify_capture_of(win::UsnJournalPosition{}).kind == NotifyCapture::Kind::unanswered);
+}
+
+TEST_CASE("notify: only an NTFS volume walked from its drive letter has a journal read", "[imprint][notify]") {
+    CHECK(notify_volume_of("NTFS", "C:/") == "C:");
+    CHECK_FALSE(notify_volume_of("ReFS", "D:/"));
+    CHECK_FALSE(notify_volume_of("NTFS", "C:/mnt/"));
+    CHECK_FALSE(notify_volume_of("ext4", "/"));
+}
+
+TEST_CASE("notify: a read from the stored position asks the journal it names", "[imprint][notify]") {
+    std::pair<std::uint64_t, std::uint64_t> asked{};
+    const auto batch = notify_read_of(
+        kHeld,
+        [&](std::uint64_t id, std::uint64_t usn) {
+            asked = {id, usn};
+            return journal({at_usn(150, 5), at_usn(200, 5)}, true);
+        },
+        Names{}, kNever, kInTime);
+    CHECK(asked == std::pair<std::uint64_t, std::uint64_t>{7, 100});
+    CHECK(batch.kind == NotifyBatch::Kind::changes);
+    CHECK(batch.scopes == std::vector<NotifyScope>{{"d5", false}});
+    CHECK(decode_notify_position(batch.next_position) == NotifyPosition{7, 900});
+    CHECK(batch.more);
+}
+
+TEST_CASE("notify: every end of a read but ok is a gap, and a read unanswered moves nothing", "[imprint][notify]") {
+    const auto ended = [](win::UsnJournalEnd end) {
+        auto batch = journal({});
+        batch.end = end;
+        return read_with(batch, Names{});
+    };
+    for (const auto end : {win::UsnJournalEnd::entry_deleted, win::UsnJournalEnd::delete_in_progress,
+                           win::UsnJournalEnd::not_active, win::UsnJournalEnd::id_mismatch,
+                           win::UsnJournalEnd::access_denied, win::UsnJournalEnd::failed}) {
+        const auto batch = ended(end);
+        CHECK(batch.kind == NotifyBatch::Kind::gap);
+        CHECK(batch.cause == notify_cause(end));
+        CHECK(batch.next_position.empty());
+    }
+    CHECK(read_with(win::UsnJournalBatch{}, Names{}).kind == NotifyBatch::Kind::unanswered);
+    int reads = 0;
+    const auto unreadable = notify_read_of(
+        "\x02", [&](std::uint64_t, std::uint64_t) { ++reads; return journal({}); }, Names{}, kNever, kInTime);
+    CHECK(unreadable.kind == NotifyBatch::Kind::gap);
+    CHECK(unreadable.cause == kNotifyCausePosition);
+    CHECK(reads == 0);
+}
+
+TEST_CASE("notify: an id a names call did not reach is asked again from there", "[imprint][notify]") {
+    std::vector<std::size_t> calls;
+    const auto batch = read_with(journal({at_usn(150, 5), at_usn(200, 6), at_usn(250, 7)}), Names{1, 1, &calls});
+    CHECK(calls == std::vector<std::size_t>{3, 2, 1});
+    CHECK(batch.scopes == std::vector<NotifyScope>{{"d5", false}, {"d6", false}, {"d7", false}});
+
+    // Out of time, only the first batch is asked: the position stops at the first record left.
+    calls.clear();
+    const auto cut = read_with(journal({at_usn(150, 5), at_usn(200, 6)}), Names{1, 1, &calls}, true);
+    CHECK(calls == std::vector<std::size_t>{2});
+    CHECK(cut.scopes == std::vector<NotifyScope>{{"d5", false}});
+    CHECK(decode_notify_position(cut.next_position) == NotifyPosition{7, 200});
+
+    // More parents than one call takes go in two calls.
+    std::vector<ntfs::UsnJournalRecord> many;
+    for (std::uint64_t i = 0; i <= win::kMaxFileNameIds; ++i)
+        many.push_back(at_usn(100 + i, 1000 + i));
+    calls.clear();
+    (void)read_with(journal(many), Names{win::kMaxFileNameIds, 1, &calls});
+    CHECK(calls == std::vector<std::size_t>{win::kMaxFileNameIds, 1});
+}
+
+TEST_CASE("notify: a names answer from another volume is a gap, and one unanswered moves nothing",
+          "[imprint][notify]") {
+    std::uint64_t serial = 1;
+    const auto moved = notify_read_of(
+        kHeld, [&](std::uint64_t, std::uint64_t) { return journal({at_usn(150, 5), at_usn(200, 6)}); },
+        [&](const std::vector<win::NtfsFileId>& ids) { return Names{1, serial++}(ids); }, kNever, kInTime);
+    CHECK(moved.kind == NotifyBatch::Kind::gap);
+    CHECK(moved.cause == kNotifyCauseReplaced);
+    CHECK(moved.scopes.empty());
+
+    const auto silent = notify_read_of(
+        kHeld, [&](std::uint64_t, std::uint64_t) { return journal({at_usn(150, 5)}); },
+        [](const std::vector<win::NtfsFileId>&) { return win::FileNames{}; }, kNever, kInTime);
+    CHECK(silent.kind == NotifyBatch::Kind::unanswered);
 }

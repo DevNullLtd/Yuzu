@@ -19,6 +19,7 @@
 #include <bit>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <optional>
 #include <set>
@@ -214,6 +215,129 @@ template <typename Excluded>
     }
     for (const auto& [dir, subtree] : dirs)
         out.scopes.push_back({dir, subtree});
+    return out;
+}
+
+// ---- the reads ---------------------------------------------------------------------------------
+
+/// What a capture of a volume's journal answered.
+struct NotifyCapture {
+    enum class Kind { captured, unavailable, unanswered };
+    Kind kind = Kind::unavailable;
+    std::string position;   ///< encode_notify_position; set only when captured
+    std::string_view cause; ///< a closed token; set only when unavailable
+};
+
+/// What a read of the journal since a stored position answered. A read never answers "no journal": a
+/// journal that cannot be read from the stored position is a gap.
+struct NotifyBatch {
+    enum class Kind { changes, gap, unanswered, stalled };
+    Kind kind = Kind::unanswered;
+    std::vector<NotifyScope> scopes;
+    std::string next_position; ///< where the position may move to once the scopes are listed
+    bool more = false;         ///< the journal held records past this batch
+    std::string_view cause;    ///< a closed token; set only when a gap
+};
+
+/// Whether a path below the volume root is one Imprint never lists.
+using NotifyExcluded = std::function<bool(std::string_view)>;
+
+/// The closed causes that are not a journal answer.
+inline constexpr std::string_view kNotifyCauseVolume = "unsupported_volume";
+inline constexpr std::string_view kNotifyCausePosition = "position_unreadable";
+inline constexpr std::string_view kNotifyCauseReplaced = "volume_replaced";
+inline constexpr std::string_view kNotifyCauseStalled = "stalled";
+inline constexpr std::string_view kNotifyCauseUnanswered = "unanswered";
+
+[[nodiscard]] constexpr std::string_view notify_cause(yuzu::agent::win::UsnJournalEnd end) noexcept {
+    using End = yuzu::agent::win::UsnJournalEnd;
+    switch (end) {
+    case End::ok:
+        break;
+    case End::entry_deleted:
+        return "entry_deleted";
+    case End::delete_in_progress:
+        return "delete_in_progress";
+    case End::not_active:
+        return "not_active";
+    case End::id_mismatch:
+        return "id_mismatch";
+    case End::access_denied:
+        return "access_denied";
+    case End::failed:
+        break;
+    }
+    return "failed";
+}
+
+/// The volume a journal read opens ("C:"): an NTFS volume walked from its drive letter. Journal reads are
+/// proven for no other name, so any other volume is not captured.
+[[nodiscard]] inline std::optional<std::string> notify_volume_of(std::string_view fs_type,
+                                                                 std::string_view walk_root) {
+    if (fs_type != "NTFS" || walk_root.size() != 3 || walk_root[1] != ':' || walk_root[2] != '/')
+        return std::nullopt;
+    return std::string{walk_root.substr(0, 2)};
+}
+
+/// What a journal position read means to a capture: no stored position yet, so a journal that cannot be
+/// read is unavailable, never a gap.
+[[nodiscard]] inline NotifyCapture notify_capture_of(const yuzu::agent::win::UsnJournalPosition& at) {
+    if (at.status != yuzu::agent::BoundedStatus::Completed)
+        return {NotifyCapture::Kind::unanswered, {}, {}};
+    if (at.end != yuzu::agent::win::UsnJournalEnd::ok)
+        return {NotifyCapture::Kind::unavailable, {}, notify_cause(at.end)};
+    return {NotifyCapture::Kind::captured, encode_notify_position({at.journal_id, at.next_usn}), {}};
+}
+
+/// One drain read from `position`: the journal batch, the names of its records' parents and what they ask
+/// for. `read(journal_id, start_usn)` and `names(ids)` are agent core's two reads. The names are asked in
+/// batches, the first always, the rest only while `out_of_time()` says no; an id not reached leaves its
+/// records for the next read.
+template <typename Read, typename Names, typename Excluded, typename OutOfTime>
+[[nodiscard]] NotifyBatch notify_read_of(std::string_view position, Read read, Names names, Excluded excluded,
+                                         OutOfTime out_of_time) {
+    namespace win = yuzu::agent::win;
+    NotifyBatch out;
+    const auto gap = [&out](std::string_view cause) {
+        out = NotifyBatch{};
+        out.kind = NotifyBatch::Kind::gap;
+        out.cause = cause;
+        return out;
+    };
+    const auto held = decode_notify_position(position);
+    if (!held)
+        return gap(kNotifyCausePosition);
+    const win::UsnJournalBatch batch = read(held->journal_id, held->next_usn);
+    if (batch.status != yuzu::agent::BoundedStatus::Completed)
+        return out;
+    if (batch.end != win::UsnJournalEnd::ok)
+        return gap(notify_cause(batch.end));
+
+    std::vector<win::NtfsFileId> wanted;
+    std::set<NotifyId> seen;
+    for (const auto& r : batch.records)
+        if (!yuzu::shared::ntfs::usn_reason_is_ea_only(r.reason) && seen.insert({r.parent_lo, r.parent_hi}).second)
+            wanted.push_back({r.parent_lo, r.parent_hi});
+    NotifyNames answers;
+    for (std::size_t at = 0; at < wanted.size() && (at == 0 || !out_of_time());) {
+        const std::size_t count = std::min(wanted.size() - at, win::kMaxFileNameIds);
+        const std::vector<win::NtfsFileId> asked(wanted.begin() + static_cast<std::ptrdiff_t>(at),
+                                                 wanted.begin() + static_cast<std::ptrdiff_t>(at + count));
+        const win::FileNames answer = names(asked);
+        if (answer.status != yuzu::agent::BoundedStatus::Completed)
+            return out;
+        if (!answers.add(asked, answer))
+            return gap(kNotifyCauseReplaced);
+        // A call that failed whole has answered every id it was asked; else the next call starts at the
+        // first id this one did not reach.
+        at += answer.win_error != 0 ? count : std::max<std::size_t>(answer.processed, 1);
+    }
+
+    NotifyDisposal done = dispose_notify(batch.records, batch.next_usn, answers.parents, excluded);
+    out.kind = done.stalled ? NotifyBatch::Kind::stalled : NotifyBatch::Kind::changes;
+    out.scopes = std::move(done.scopes);
+    out.next_position = encode_notify_position({held->journal_id, done.advance_to});
+    out.more = batch.more;
     return out;
 }
 

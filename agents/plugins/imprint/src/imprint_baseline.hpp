@@ -14,6 +14,7 @@
 #include "imprint_evidence.hpp"
 #include "imprint_exclusions.hpp"
 #include "imprint_maintenance.hpp"
+#include "imprint_notify.hpp"
 #include "imprint_verdict.hpp"
 #include "imprint_volumes.hpp"
 
@@ -263,6 +264,14 @@ struct TagKeyOpened {
 struct Boundary {
     std::function<ImprintPlan()> plan;
     std::function<UnitFs(const ImprintUnit&, const UnitTags&)> open_unit;
+    /// The change journal of a unit's volume (imprint_notify.hpp), before it is walked: the position to read it
+    /// from. Both seams null: no change notifications are read, and `current` rests on a reconcile pass.
+    std::function<NotifyCapture(const ImprintUnit&)> notify_capture;
+    /// The records since `position` as the directories to list again. `excluded(path)` is asked of a path below the
+    /// volume root; `out_of_time` ends the wait for more parent names.
+    std::function<NotifyBatch(const ImprintUnit&, const std::string& position, const NotifyExcluded&,
+                              const std::function<bool()>& out_of_time)>
+        notify_read;
     /// Opens (or creates) the device tag key: one bounded call, never made while tags are off. Null: this build
     /// keeps no key.
     std::function<TagKeyOpened()> open_tag_key;
