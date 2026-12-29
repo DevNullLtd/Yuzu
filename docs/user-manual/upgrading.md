@@ -530,8 +530,8 @@ attempted and gets no `attempt` row. There is nothing to configure and no manual
 
 The Integrations page gains an **Outbound connections** section, and `GET /api/v1/outbound/connections/health`
 and the MCP tool `list_outbound_connection_health` answer the same figures. The route, the tool and
-the section need both `OutboundConnection:Read` and `OutboundRequestAll:Read`; a custom role that holds
-one of them does not gain the new surface. There is no schema change, flag or configuration. See
+the section need both `OutboundConnection:Read` and `OutboundRequestAll:Read`; a custom role needs
+both. There is no schema change, flag or configuration. See
 [outbound connections](outbound-connections.md#panel).
 
 - **One new OpenAPI operation.** The document gains `getOutboundConnectionsHealth`, typed. No existing `operationId` changed, so a generated client only gains one method.
@@ -553,15 +553,20 @@ Administrator role holds it, so the default stays administrator-only. See
   Integrations page's **Outbound connections** section need, because their counts and held requests
   cover every submitter's requests.
 - **A role meant to see every submitter's requests, connection health or the outbound settings panel
-  needs `OutboundRequestAll:Read`.** `OutboundRequest:Read` alone does not give it. Grant it to the
-  role in addition to the permissions it already holds.
+  needs `OutboundRequestAll:Read`.** `OutboundRequest:Read` alone does not give it. To read
+  the requests, such a role needs both.
 - With RBAC enforcement off, only administrators read these, and they read all.
-- Cancel, resolve, replay, preview, submit, the approvals, the audit rows, the metrics and the sender
-  are not changed by either read.
+- Cancel, resolve, replay, preview, submit, the approvals, the metrics and the sender are not changed
+  by either read, and a list or get writes no `outbound.request.*` audit row. The scope check of a list
+  or get writes one `auth.permission_required` row with result `denied`, naming
+  `OutboundRequestAll:Read`, when an API token, an MCP token or an engine principal lacks that
+  permission; the read still succeeds with the caller's own requests. This is expected, and a client
+  that polls writes one row per call. A cookie session writes no such row, and neither does a caller
+  who holds the permission.
 - **Limits.** Ownership is the account name, so an account that is deleted and created again under the
   same name reads the earlier account's requests. Run every server of a deployment on the same build.
-  The RBAC seed runs at every server start and does not overwrite existing rows, so a database that
-  already exists holds the securable and the Administrator grant after a start.
+  The RBAC seed runs at every server start. It adds the securable and the Administrator grant when
+  they are missing (a seeded grant that was revoked stays revoked) and leaves existing rows alone.
 
 ## ⚠️ Breaking: the files on the local disks are one plugin, `files`, and what it stores is read with `Response:Read` alone
 

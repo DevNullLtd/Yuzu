@@ -3735,7 +3735,7 @@ TEST_CASE("MCP 2383: RBAC catalogue mirrors have the expected cardinality", "[mc
     // + 1 (OutboundRequest, PR 1.8) = 41,
     // + 1 (OutboundRequestAll) = 42.
     CHECK(rbac_securables_for_test().size() == 42);
-    // The new securable is in the mirror by name, and appears once.
+    // OutboundRequestAll is in the mirror by name, and appears once.
     const auto securables = rbac_securables_for_test();
     CHECK(std::count(securables.begin(), securables.end(), "OutboundRequestAll") == 1);
 }

@@ -18,9 +18,19 @@
 /// RBAC grant, all decided inside that gate. An API token reads as the account that owns it: the
 /// username passed is the session's.
 ///
-/// The answer is `all` when the grant is held, `Unavailable` when it could not be read, and
-/// otherwise `own(username)`. A null `AuthRoutes` is `Unavailable`. The resolver counts nothing
-/// and logs one throttled warning that holds no principal and no path.
+/// The answer is `all` when the grant is held, `own(username)` only when the gate answers a
+/// definitive refusal (403), and `Unavailable` for everything else: an authorization read that
+/// could not be completed (503), and a second session lookup that could not confirm the caller
+/// (401, because the route has already authenticated the caller). A null `AuthRoutes` is
+/// `Unavailable`. The resolver counts nothing and logs one throttled warning that holds no
+/// principal and no path.
+///
+/// Audit rows: the check is the gate's own, so it writes what the gate writes. For an API token,
+/// an MCP token or an engine principal that lacks `OutboundRequestAll:Read` under RBAC
+/// enforcement, each resolve writes one `auth.permission_required` row with result `denied`,
+/// naming `OutboundRequestAll:Read`, and the read itself succeeds with the caller's own requests.
+/// This is expected, and a client that polls writes one such row per call. An interactive
+/// cookie session writes no row for this check, and neither does a caller who holds the grant.
 
 #include <expected>
 #include <functional>

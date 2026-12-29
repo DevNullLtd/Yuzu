@@ -12,6 +12,7 @@
 #include "outbound_request_visibility.hpp"
 
 #include "api_token_store.hpp"
+#include "audit_store.hpp"
 #include "auth_routes.hpp"
 #include "engine_principal_store.hpp"
 #include "management_group_store.hpp"
@@ -40,6 +41,8 @@
 #include <shared_mutex>
 #include <stdexcept>
 #include <string>
+#include <string_view>
+#include <vector>
 
 using namespace yuzu::server;
 using yuzu::server::outbound::RequestError;
@@ -61,6 +64,9 @@ yuzu::test::PgTestTemplate outbound_vis_engine_tpl{
         EnginePrincipalStore store{pool};
         if (!store.is_open())
             throw std::runtime_error("outboundvis template: engine principal store failed to open");
+        AuditStore audit{pool};
+        if (!audit.is_open())
+            throw std::runtime_error("outboundvis template: audit store failed to open");
     }};
 
 std::int64_t now_seconds() {
@@ -88,6 +94,7 @@ struct VisibilityRig {
     yuzu::test::PostgresTestDb engine_db{outbound_vis_engine_tpl};
     std::optional<yuzu::server::pg::PgPool> engine_pool;
     std::unique_ptr<EnginePrincipalStore> engines;
+    std::unique_ptr<AuditStore> audit; // the real audit log behind the AuthRoutes under test
     Config cfg{};
     yuzu::MetricsRegistry metrics;
     auth::AuthManager auth_mgr{};
@@ -103,9 +110,11 @@ struct VisibilityRig {
             yuzu::server::pg::PgPool::Options{.conninfo = engine_db.dsn(), .size = 2});
         engines = std::make_unique<EnginePrincipalStore>(*engine_pool);
         REQUIRE(engines->is_open());
+        audit = std::make_unique<AuditStore>(*engine_pool);
+        REQUIRE(audit->is_open());
         auth_mgr.set_metrics_registry(&metrics);
-        ar = std::make_unique<AuthRoutes>(cfg, auth_mgr, &rbac, api_tokens.get(),
-                                          /*audit_store=*/nullptr, &mgmt, /*tag_store=*/nullptr,
+        ar = std::make_unique<AuthRoutes>(cfg, auth_mgr, &rbac, api_tokens.get(), audit.get(),
+                                          &mgmt, /*tag_store=*/nullptr,
                                           /*analytics_store=*/nullptr, oidc_mu, oidc_provider);
         ar->set_engine_principal_store(engines.get());
         api_tokens->set_engine_referent_check(
@@ -139,6 +148,32 @@ struct VisibilityRig {
         httplib::Request req;
         req.headers.emplace("Authorization", "Bearer " + raw);
         return req;
+    }
+
+    // The cookie value of a request made by `cookie_request`.
+    static std::string session_token(const httplib::Request& req) {
+        constexpr std::string_view prefix = "yuzu_session=";
+        const std::string cookie = req.get_header_value("Cookie");
+        REQUIRE(cookie.starts_with(prefix));
+        return cookie.substr(prefix.size());
+    }
+
+    // How many `auth.permission_required` rows record a refusal of OutboundRequestAll:Read.
+    std::size_t scope_denial_rows() {
+        AuditQuery q;
+        q.action = "auth.permission_required";
+        q.limit = 1000;
+        const auto rows = audit->query(q);
+        REQUIRE(rows.has_value());
+        std::size_t n = 0;
+        for (const auto& row : *rows) {
+            if (row.detail.find("OutboundRequestAll:Read") != std::string::npos) {
+                CHECK(row.result == "denied");
+                CHECK(row.detail == "RBAC denied OutboundRequestAll:Read");
+                ++n;
+            }
+        }
+        return n;
     }
 
     // The username of the session a request resolves to, as the route's auth_fn gives it.
@@ -206,14 +241,130 @@ TEST_CASE("request read scope: the own scope carries the username it was given, 
     CHECK(empty->submitter()->empty());
 }
 
-TEST_CASE("request read scope: a caller with no session is a refusal, not Unavailable",
+TEST_CASE("request read scope: a caller with no session is Unavailable, never own",
           "[pg][outbound_request_visibility]") {
     VisibilityRig rig;
     rig.rbac.set_rbac_enabled(true);
     httplib::Request anonymous;
-    CHECK(is_own(rig.resolve(anonymous, "nobody"), "nobody"));
+    CHECK(is_unavailable(rig.resolve(anonymous, "nobody")));
     rig.rbac.set_rbac_enabled(false);
-    CHECK(is_own(rig.resolve(anonymous, "nobody"), "nobody"));
+    CHECK(is_unavailable(rig.resolve(anonymous, "nobody")));
+}
+
+TEST_CASE("request read scope: a session that ends between the route's lookup and the scope's is "
+          "Unavailable",
+          "[pg][outbound_request_visibility]") {
+    VisibilityRig rig;
+    rig.rbac.set_rbac_enabled(true);
+
+    SECTION("a cookie session that was invalidated") {
+        auto holder = rig.cookie_request("holder6", auth::Role::user);
+        REQUIRE(rig.rbac.assign_role({"user", "holder6", "OutboundAllReader"}).has_value());
+        auto plain = rig.cookie_request("plain6", auth::Role::user);
+        REQUIRE(rig.rbac.assign_role({"user", "plain6", "OutboundOwnReader"}).has_value());
+        // Sanity: while the sessions stand, the grant decides.
+        REQUIRE(is_all(rig.resolve(holder, "holder6")));
+        REQUIRE(is_own(rig.resolve(plain, "plain6"), "plain6"));
+
+        REQUIRE(rig.auth_mgr.invalidate_session(rig.session_token(holder)));
+        REQUIRE(rig.auth_mgr.invalidate_session(rig.session_token(plain)));
+        CHECK(is_unavailable(rig.resolve(holder, "holder6")));
+        CHECK(is_unavailable(rig.resolve(plain, "plain6")));
+    }
+
+    SECTION("an API token that was revoked, and a token nobody issued") {
+        REQUIRE(rig.auth_mgr.upsert_user("holder7", "password1234", auth::Role::user));
+        REQUIRE(rig.rbac.assign_role({"user", "holder7", "OutboundAllReader"}).has_value());
+        REQUIRE(rig.auth_mgr.upsert_user("plain7", "password1234", auth::Role::user));
+        REQUIRE(rig.rbac.assign_role({"user", "plain7", "OutboundOwnReader"}).has_value());
+        auto holder_raw = rig.api_tokens->create_token("holder", "holder7", now_seconds() + 3600);
+        REQUIRE(holder_raw.has_value());
+        auto plain_raw = rig.api_tokens->create_token("plain", "plain7", now_seconds() + 3600);
+        REQUIRE(plain_raw.has_value());
+        auto holder_req = rig.bearer_request(*holder_raw);
+        auto plain_req = rig.bearer_request(*plain_raw);
+        REQUIRE(is_all(rig.resolve(holder_req, "holder7")));
+        REQUIRE(is_own(rig.resolve(plain_req, "plain7"), "plain7"));
+
+        const auto holder_token = rig.api_tokens->validate_token(*holder_raw);
+        const auto plain_token = rig.api_tokens->validate_token(*plain_raw);
+        REQUIRE(holder_token.has_value());
+        REQUIRE(plain_token.has_value());
+        REQUIRE(rig.api_tokens->revoke_token(holder_token->token_id));
+        REQUIRE(rig.api_tokens->revoke_token(plain_token->token_id));
+        CHECK(is_unavailable(rig.resolve(holder_req, "holder7")));
+        CHECK(is_unavailable(rig.resolve(plain_req, "plain7")));
+
+        auto unknown = rig.bearer_request("not-a-token-this-server-issued");
+        CHECK(is_unavailable(rig.resolve(unknown, "holder7")));
+        CHECK(is_unavailable(rig.resolve(unknown, "plain7")));
+    }
+}
+
+TEST_CASE("request read scope: the check writes one denied audit row per own read of a token "
+          "caller, and none for a cookie session or a caller who holds the grant",
+          "[pg][outbound_request_visibility][audit]") {
+    VisibilityRig rig;
+    rig.rbac.set_rbac_enabled(true);
+    REQUIRE(rig.scope_denial_rows() == 0);
+
+    SECTION("an API token without the grant: one row per resolve, and the read is still own") {
+        REQUIRE(rig.auth_mgr.upsert_user("plain8", "password1234", auth::Role::user));
+        REQUIRE(rig.rbac.assign_role({"user", "plain8", "OutboundOwnReader"}).has_value());
+        auto raw = rig.api_tokens->create_token("plain", "plain8", now_seconds() + 3600);
+        REQUIRE(raw.has_value());
+        auto req = rig.bearer_request(*raw);
+        CHECK(is_own(rig.resolve(req, "plain8"), "plain8"));
+        CHECK(rig.scope_denial_rows() == 1);
+        CHECK(is_own(rig.resolve(req, "plain8"), "plain8"));
+        CHECK(rig.scope_denial_rows() == 2);
+    }
+
+    SECTION("an MCP-tier token without the grant: one row per resolve") {
+        REQUIRE(rig.auth_mgr.upsert_user("plain9", "password1234", auth::Role::user));
+        REQUIRE(rig.rbac.assign_role({"user", "plain9", "OutboundOwnReader"}).has_value());
+        auto raw =
+            rig.api_tokens->create_token("mcp", "plain9", now_seconds() + 3600, "", "readonly");
+        REQUIRE(raw.has_value());
+        auto req = rig.bearer_request(*raw);
+        CHECK(is_own(rig.resolve(req, "plain9"), "plain9"));
+        CHECK(rig.scope_denial_rows() == 1);
+    }
+
+    SECTION("an engine principal without the grant: one row per resolve") {
+        REQUIRE(rig.auth_mgr.upsert_user("owner10", "password1234", auth::Role::admin));
+        REQUIRE(rig.engines
+                    ->create("Outbound Vis 3", "owner10", "request read scope test", "internal",
+                             "admin", "engine:outboundvis3")
+                    .has_value());
+        auto raw = rig.api_tokens->create_token("engine-token3", "engine:outboundvis3",
+                                                now_seconds() + 3600, "", "readonly", "engine");
+        REQUIRE(raw.has_value());
+        auto req = rig.bearer_request(*raw);
+        const auto session = rig.ar->resolve_session(req);
+        REQUIRE(session.has_value());
+        REQUIRE(session->is_engine());
+        CHECK(is_own(rig.resolve(req, session->username), session->username));
+        CHECK(rig.scope_denial_rows() == 1);
+    }
+
+    SECTION("a cookie session without the grant writes no row") {
+        auto req = rig.cookie_request("plain11", auth::Role::user);
+        REQUIRE(rig.rbac.assign_role({"user", "plain11", "OutboundOwnReader"}).has_value());
+        CHECK(is_own(rig.resolve(req, "plain11"), "plain11"));
+        CHECK(rig.scope_denial_rows() == 0);
+    }
+
+    SECTION("a caller who holds the grant writes no row, by cookie or by token") {
+        auto cookie = rig.cookie_request("wide12", auth::Role::user);
+        REQUIRE(rig.rbac.assign_role({"user", "wide12", "OutboundAllReader"}).has_value());
+        CHECK(is_all(rig.resolve(cookie, "wide12")));
+        auto raw = rig.api_tokens->create_token("wide", "wide12", now_seconds() + 3600);
+        REQUIRE(raw.has_value());
+        auto token = rig.bearer_request(*raw);
+        CHECK(is_all(rig.resolve(token, "wide12")));
+        CHECK(rig.scope_denial_rows() == 0);
+    }
 }
 
 TEST_CASE("request read scope: RBAC off - an administrator reads all, any other account reads own",

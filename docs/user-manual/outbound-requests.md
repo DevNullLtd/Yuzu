@@ -47,6 +47,11 @@ the queue are described for developers in [`docs/outbound-requests.md`](../outbo
 - Only the Administrator role holds these by default. A role meant to see every submitter's
   requests, connection health or the outbound settings panel needs `OutboundRequestAll:Read`.
 - With RBAC enforcement off, only administrators read, and they read all.
+- An API token, an MCP token or an engine principal without `OutboundRequestAll:Read` that lists or
+  gets requests leaves one `auth.permission_required` audit row with result `denied`, naming
+  `OutboundRequestAll:Read`, on each call. The read itself succeeds and returns the caller's own
+  requests. This is expected, and a client that polls writes one row per call. An interactive
+  browser sign-in writes no such row, and neither does a caller who holds the permission.
 - An account that is deleted and created again under the same name reads the earlier account's
   requests.
 
@@ -213,6 +218,8 @@ The steps are in the [operator runbook](../outbound-runbook.md#a-dead-request-is
   and the gauge `yuzu_server_outbound_retention_payloads_overdue` (ended requests that still hold
   their variable values more than 31 days after they ended; 0 when retention keeps up).
 - The audit actions `outbound.request.submit`, `outbound.request.cancel`, `outbound.request.resolve` and `outbound.request.replay` are written for each submit, cancel, resolve and replay (see [audit log](audit-log.md)).
+- Reads write no `outbound.request.*` row. The `auth.permission_required` row of a read by a token
+  caller is described under "Who can read".
 - A read shows `audit_pending`: the audit row for the latest finished attempt is not yet confirmed.
   It is advisory, not a delivery state.
 

@@ -14965,7 +14965,7 @@ retry. Audited as `outbound.request.submit`.
 
 List requests, newest first. **Permission:** `OutboundRequest:Read`: a caller reads the requests they submitted, and a caller who also holds `OutboundRequestAll:Read` reads every submitter's. With RBAC off, administrators read all. A read scope that cannot be decided answers `503` and no request is read. Query: `state`, `connection_id`,
 `limit` (1 to 100, default 50) and `cursor` (opaque, from `next_cursor`, which is `null` on the last
-page); a bad or repeated parameter is `400` `bad_query`. `data` is `{requests, next_cursor}`. Not audited. A snapshot, not live.
+page); a bad or repeated parameter is `400` `bad_query`. `data` is `{requests, next_cursor}`. Writes no `outbound.request.*` row. For an API token, an MCP token or an engine principal without `OutboundRequestAll:Read`, the check of that permission writes one `auth.permission_required` audit row with result `denied`, naming `OutboundRequestAll:Read`, on each call, and the read still succeeds with the caller's own requests. This is expected, and a client that polls writes one row per call. A cookie session writes no such row, and neither does a caller who holds the permission. A snapshot, not live.
 
 #### `GET /api/v1/outbound/requests/{id}`
 
@@ -14974,7 +14974,7 @@ retention deleted: a request that has ended has its variable values removed 30 d
 and is deleted 180 days after it ended, with its attempt records, and a repeat submit with its
 caller key still returns the original id and final state for another 30 days. The exception is a `dead`
 request that has an ordering key: it is never removed or deleted until an operator cancels it, or replays it and it then ends, and its
-windows then run from the cancel or from that end. Not audited.
+windows then run from the cancel or from that end. Writes no `outbound.request.*` row. For an API token, an MCP token or an engine principal without `OutboundRequestAll:Read`, the check of that permission writes one `auth.permission_required` audit row with result `denied`, naming `OutboundRequestAll:Read`, on each call, and the read still succeeds with the caller's own requests. This is expected, and a client that polls writes one row per call. A cookie session writes no such row, and neither does a caller who holds the permission.
 
 Fields of a list entry: `id`, `connection_id`, `connection_slug`, `pack`, `definition_id`, `state`,
 `outcome`, `outcome_reason`, `attempt_no`, `created_at_ms`, `updated_at_ms`, `expires_at_ms`,

@@ -6,10 +6,10 @@ A caller holding `OutboundRequest:Read` reads the requests they submitted; a cal
 (`resolve_request_read_scope`, outbound_request_visibility.cpp), wired once in server.cpp and given
 to both the REST routes and the MCP tools, and it is applied inside the store's own statements.
 
-What it reads: server/core/src/outbound_*.{hpp,cpp}, mcp_tools_outbound.cpp, server.cpp,
-rbac_store.cpp, mcp_server.cpp and authz_topology_floor.hpp. Comments are dropped and string
-literals are kept: every check below runs on tokens, so a comment satisfies nothing and trips
-nothing. A source scan: it says nothing about what runs. The behavioural proof is
+What it reads: every .hpp and .cpp file under server/core/src (checks 1 and 4 flag a call of
+`RequestReadScope::all(` or of the resolver in any of them), and checks 2 to 7 read the files they
+name. Comments are dropped and string literals are kept: every check below runs on tokens, so a
+comment satisfies nothing and trips nothing. A source scan: it says nothing about what runs. The behavioural proof is
 test_outbound_request_visibility.cpp, the store, REST and MCP tests, and the mutation suite
 tests/unit/server/mutants/outbound_read_scope_mutants.py.
 

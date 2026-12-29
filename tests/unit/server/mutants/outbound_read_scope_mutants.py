@@ -25,7 +25,8 @@ function it names), or the mutant is an ERROR.
 
 Left out, and why:
   * mcp_server.cpp (the `kRbacSecurables` mirror): too large to build standalone. The mirror is
-    pinned by the securable-count and catalogue-equality cases of test_mcp_server.cpp and by
+    pinned by the securable-count case of test_mcp_server.cpp, by the case of
+    test_rbac_store.cpp that holds the seeded catalogue equal to the mirror, and by
     tests/test_outbound_read_scope_lexical.py.
   * The panel fragment's gate (outbound_panel_routes.cpp): its mutants, including the one that puts
     the gate back on `OutboundRequest`, are p04, p05, p06 and p06b of outbound_panel_mutants.py.
@@ -148,7 +149,8 @@ def in_region(anchor, end, old, new):
 
 
 FN_END = "\n}\n"
-GET = "OutboundRequestStore::get(std::string_view id, const RequestReadScope& scope,"
+# The declarator of `get` runs over three lines in the source, so its anchor is the first one.
+GET = "OutboundRequestStore::get(std::string_view id,"
 LIST = "OutboundRequestStore::list(const RequestReadScope& scope, const ListFilter& filter,"
 HEAD = "OutboundRequestStore::head_of(std::string_view id, const RequestReadScope& scope) const {"
 RESOLVE = "resolve_request_read_scope(AuthRoutes* auth, const httplib::Request& req,"
@@ -173,8 +175,8 @@ MUTANTS = [
         ("outbound_request_store.cpp", in_region(LIST, FN_END, LIST_PREDICATE, LIST_DROPPED))]),
     ("03-head-drops-the-predicate", ("store",), [
         ("outbound_request_store.cpp", in_region(HEAD, FN_END, HEAD_PREDICATE, HEAD_DROPPED))]),
-    # the scope is applied to the rows the statement returned, after its LIMIT: a page is no
-    # longer full of the caller's own rows
+    # the scope is applied to the rows the statement returned, after its LIMIT: a page is not full
+    # of the caller's own rows
     ("04-list-applies-the-scope-after-the-limit", ("store",), [
         ("outbound_request_store.cpp", in_region(
             LIST, FN_END, LIST_PREDICATE, LIST_DROPPED)),
@@ -205,6 +207,16 @@ MUTANTS = [
     ("09-null-auth-as-all", ("resolver",), [
         ("outbound_request_visibility.cpp", replace_once(
             '        return unavailable("unwired");', "        return RequestReadScope::all();"))]),
+    # a second session lookup that cannot confirm the caller (401) is not a refusal
+    ("20-unconfirmed-session-read-as-own", ("resolver",), [
+        ("outbound_request_visibility.cpp", replace_once(
+            '    return unavailable("session_unconfirmed");',
+            "    return RequestReadScope::own(username);"))]),
+    # a definitive refusal (403) is the one answer that reads as own, and not as Unavailable
+    ("21-refusal-read-as-unavailable", ("resolver",), [
+        ("outbound_request_visibility.cpp", replace_once(
+            "    if (gate_response.status == 403)\n        return RequestReadScope::own(username);",
+            '    if (gate_response.status == 403)\n        return unavailable("rbac_unavailable");'))]),
     # --- the REST reads ignore the scope the gate gave
     ("10-rest-list-ignores-the-scope", ("rest",), [
         ("outbound_request_routes.cpp", replace_once(

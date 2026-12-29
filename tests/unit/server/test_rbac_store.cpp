@@ -444,9 +444,10 @@ TEST_CASE("RbacStore: OutboundRequestAll is seeded to Administrator only", "[rba
     }
 }
 
-// Seeding runs on every boot against the database as it is. With the securable's type row and the
-// Administrator grants missing, the next construction adds them. Nothing else changes.
-TEST_CASE("RbacStore: a database without OutboundRequestAll gains it on the next boot",
+// The seed runs at every start, against the database as it is. It adds the securable's type row and
+// the Administrator grants when they are missing, and leaves every other row alone.
+TEST_CASE("RbacStore: the seed adds a missing OutboundRequestAll and its Administrator grants and "
+          "leaves other rows alone",
           "[rbac_store][pg]") {
     RBAC_STORE(store);
     REQUIRE(store.assign_role({"user", "pre-existing", "Operator"}).has_value());

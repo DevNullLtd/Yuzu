@@ -1269,8 +1269,8 @@ bool AuthRoutes::require_permission(const httplib::Request& req, httplib::Respon
                                     const std::string& operation) {
     // Every route keeps ADR-0041's documented answer: an RBAC read that could not be completed
     // is a 403 (deny-on-degrade). Only the callers of probe_permission_unavailable_aware (the
-    // Forensics-tier resolver, the software collection settings per-group routes) opt into the 503
-    // mapping.
+    // Forensics-tier resolver, the software collection settings per-group routes, the outbound
+    // request read scope) opt into the 503 mapping.
     return require_permission_impl(req, res, securable_type, operation,
                                    RbacDegradeMapping::DenyAs403);
 }

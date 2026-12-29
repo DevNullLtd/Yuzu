@@ -91,7 +91,12 @@ they submitted; ownership is the account name stored at submit. A caller who als
 enforcement off, administrators read all. The get answers another submitter's id exactly as it
 answers an unknown id (`404`, not found), and the `422` unreadable-row answer is given only for a
 row the caller may read. The scope is part of the store's `get`, `list` and `head_of` queries, so a
-hidden row is not read. A scope that cannot be decided answers `503` and no row is read. The per-connection health read and the
+hidden row is not read. A scope that cannot be decided answers `503` and no row is read. A scope
+that is decided as own by a token caller writes an audit row: an API token, an MCP token or an engine
+principal without `OutboundRequestAll:Read` leaves one `auth.permission_required` row with result
+`denied`, naming `OutboundRequestAll:Read`, on each list or get, and the read succeeds. This is
+expected, and polling writes one row per call. A cookie session writes none, and neither does a caller
+who holds the permission. The per-connection health read and the
 Integrations panel show every submitter's queue counts, so they need `OutboundRequestAll:Read` as
 well as `OutboundConnection:Read`. An account deleted and created again under the same name reads the
 requests of the earlier account. Run every server of a deployment on the same build.
@@ -787,6 +792,13 @@ The detail names the connection id, pack, definition and the first 16
 characters of the payload digest, the surface (`rest` or `mcp`), the id of the API token and the approval id when there are any, and, on
 success, the state, whether the request already existed, whether a caller key was given (`keyed`) and whether an ordering key was given (`ordered=true` or `ordered=false`, never the key). Only the live `success` row carries `ordered`: the `attempted` and `failure` rows and a row the reconciler writes later do not. The principal on the row is cut to 128 bytes. A submit refused before it is stored by the route (a federated principal, a malformed body) writes one `denied` row. It never holds a
 variable value or the caller key (only whether there was one).
+
+A list or get writes no `outbound.request.*` row. Its scope check can write one
+`auth.permission_required` row: when an API token, an MCP token or an engine principal lacks
+`OutboundRequestAll:Read`, the check leaves one row with result `denied`, naming
+`OutboundRequestAll:Read`, on each call, and the read succeeds with the caller's own requests. This is
+expected, and a client that polls writes one row per call. A cookie session writes no such row, and
+neither does a caller who holds the permission.
 
 ## Start-up and observability
 

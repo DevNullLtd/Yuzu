@@ -32,7 +32,12 @@
 /// attempted, then success or failure; a lost success row keeps the 2xx, sets `Sec-Audit-Failed`
 /// and `audit_persisted: false`). This route writes one row of its own only for what it refuses
 /// itself before the service runs: a federated principal, an engine principal and a body that does
-/// not parse (result `denied`); the permission and tier gates write their own. Reads write no row.
+/// not parse (result `denied`); the permission and tier gates write their own. A read writes no
+/// `outbound.request.*` row. The scope check of a list or get (`resolve_request_read_scope`) writes
+/// one `auth.permission_required` row with result `denied`, naming `OutboundRequestAll:Read`, when
+/// an API token, an MCP token or an engine principal lacks that permission; the read still succeeds
+/// with the caller's own requests. This is expected, and polling writes one row per call. A cookie
+/// session writes none.
 ///
 /// READ OF A REQUEST THE STORE CANNOT PARSE (PR 1.9). When the checked read of one request fails
 /// with a store fault, the route reads the classifying columns with the same scope; when they
