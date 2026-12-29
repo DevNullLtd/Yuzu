@@ -47,7 +47,7 @@ AddedTimesRead run(SingleFlightSlot& slot, const std::vector<std::string>& paths
                    std::chrono::milliseconds deadline,
                    const std::function<AddedTime(const std::string&)>& reader) {
     auto work = bounded_run::contained_setup([&] {
-        return [paths, reader]() -> AddedTimesRead {
+        return [paths = paths, reader = reader]() -> AddedTimesRead {
             AddedTimesRead out;
             out.times.reserve(paths.size());
             for (const std::string& path : paths)
