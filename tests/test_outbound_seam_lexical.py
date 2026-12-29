@@ -494,8 +494,11 @@ _LITERAL_OR_BRACE_RE = re.compile(r'"(?:[^"\\]|\\.)*"|\'(?:\\.|[^\\\'])\'|[{}]')
 _TRIAL_NAME = r"(?:\w+\s*::\s*)*CredentialTrial"
 _TRIAL_MAKE_RE = re.compile(r"\bmake_(?:unique|shared)\s*<\s*" + _TRIAL_NAME + r"\s*>\s*\(")
 _TRIAL_NEW_RE = re.compile(r"\bnew\s+" + _TRIAL_NAME + r"\b")
-_TRIAL_SEAMS_RE = re.compile(r"\.\s*(policy|url_scheme|deadline)\s*=")
-_STOP_LAMBDA_RE = re.compile(r"\s*return\s+stop_requested_\s*\.\s*load\s*\([^;]*\)\s*;\s*")
+_TRIAL_SEAMS_RE = re.compile(r"\.\s*(policy|url_scheme|deadline|now)\s*=(?!=)")
+# The whole body of the stop lambda: one return of one load call, whose argument holds none of
+# `; & | , ? ( ) [ ] { }`, so nothing can be combined with the load or follow it.
+_STOP_LAMBDA_RE = re.compile(
+    r"\s*return\s+stop_requested_\s*\.\s*load\s*\(\s*[^;&|,?()\[\]{}]*\)\s*;\s*")
 _FUNCTION_HEADER_RE = re.compile(
     r"\)\s*(?:const\s*)?(?:noexcept\s*)?(?:override\s*)?(?:final\s*)?(?:->\s*[\w:<>&*\s]+)?$")
 
@@ -542,8 +545,10 @@ def _enclosing_function(code, pos):
 def check16b(server_text):
     """Problems with the test of a staged credential in server.cpp: not made exactly once, not made
     after the connection store, not declared after it, made with the sender's transport or without
-    one of its own, built with a test seam (`.policy`, `.url_scheme`, `.deadline`), without a stop
-    flag read by its own `.stopping` lambda, or not reset after the web listener's join and before
+    one of its own, built with a test seam (`.policy`, `.url_scheme`, `.deadline`, `.now`), without
+    a stop flag read by its own `.stopping` lambda (the whole lambda body must be one `return
+    stop_requested_.load(<one plain argument>);`, so the flag cannot be combined with anything),
+    or not reset after the web listener's join and before
     the connection store, judged inside the one function that resets it (request handlers use it
     until that join, and it borrows the store). A source scan: it says nothing about what runs."""
     code = _strip_comments(server_text)
@@ -614,7 +619,15 @@ _TRIAL_THREAD_RE = re.compile(
     r"\bstd\s*::\s*(?:thread|jthread|async)\b|\bdetach\s*\(|\bsleep_for\b|\bsleep_until\b"
     r"|\busleep\b|\bnanosleep\b|\bpthread_create\b|#\s*include\s*<\s*(?:thread|future)\s*>")
 _TRIAL_LOG_CALL_RE = re.compile(r"\blog_finished\s*\(")
-_TRIAL_RESULT_ARG_RE = re.compile(r"out\s*\.\s*result|connection_error_name\s*\(.*\)", re.S)
+# The second argument of log_finished: exactly the forms the code uses, `out.result` or one
+# `connection_error_name` call on a named ConnectionError value, with nothing after it.
+_TRIAL_RESULT_ARG_RE = re.compile(
+    r"out\s*\.\s*result"
+    r"|connection_error_name\s*\(\s*(?:\w+\s*::\s*)*ConnectionError\s*::\s*\w+\s*\)")
+# Any other way of writing output from the module.
+_TRIAL_OUTPUT_RE = re.compile(
+    r"\bSPDLOG_\w+|\bfmt\s*::\s*print(?:ln)?\b|\bstd\s*::\s*(?:print|println|cerr|cout|clog)\b"
+    r"|\b(?:printf|fprintf|vprintf|vfprintf|dprintf|puts|fputs|perror)\s*\(")
 
 
 def _top_level_args(text):
@@ -646,9 +659,13 @@ def _top_level_args(text):
 def check16c(hpp_text, cpp_text):
     """Problems with outbound_credential_trial.{hpp,cpp} (comments removed): it names
     `OAuthTokenSource`; it starts a thread, sleeps or detaches; the .cpp does not call
-    `call_token_endpoint(` exactly once (the .hpp never); its logging is not exactly one spdlog
-    call whose arguments are the format literal, `id` and `result`, reached only through
-    `log_finished(id, <the fixed result>)`. A source scan: it says nothing about what runs."""
+    `call_token_endpoint(` exactly once (the .hpp never); it writes output in any form but the one
+    spdlog call (an SPDLOG_ macro, fmt::print, std::print, printf and its relatives, std::cerr,
+    std::cout, std::clog); its logging is not exactly one spdlog call whose arguments are the
+    format literal, `id` and `result`, reached only through `log_finished(id, X)`, where X is
+    `out.result` or one `connection_error_name(ConnectionError::<name>)` call and nothing else.
+    A source scan, best effort: a name spelled through an alias or a macro, or a stream reached
+    some other way, is not seen, and it says nothing about what runs."""
     problems = []
     hpp, cpp = _strip_comments(hpp_text), _strip_comments(cpp_text)
     for name, code in ((TRIAL_HPP, hpp), (TRIAL_CPP, cpp)):
@@ -660,8 +677,10 @@ def check16c(hpp_text, cpp_text):
         problems.append(TRIAL_HPP + ": calls call_token_endpoint")
     if len(re.findall(r"\bcall_token_endpoint\s*\(", cpp)) != 1:
         problems.append(TRIAL_CPP + ": does not call call_token_endpoint( exactly once")
-    if re.search(r"\bspdlog\b", hpp):
+    if re.search(r"\bspdlog\b", hpp) or _TRIAL_OUTPUT_RE.search(hpp):
         problems.append(TRIAL_HPP + ": logs")
+    if _TRIAL_OUTPUT_RE.search(cpp):
+        problems.append(TRIAL_CPP + ": writes output other than the one spdlog call")
     logs = list(re.finditer(r"\bspdlog\s*::\s*\w+\s*\(", cpp))
     if len(logs) != 1:
         problems.append(TRIAL_CPP + ": does not have exactly one spdlog call")
@@ -1119,10 +1138,31 @@ struct Impl {
 
     def test_check16b_test_seams_are_refused(self):
         for seam in (".policy = DestinationPolicy{},", ".url_scheme = \"http\",",
-                     ".deadline = std::chrono::milliseconds{1},"):
+                     ".deadline = std::chrono::milliseconds{1},",
+                     ".now = [] { return Clock::time_point{}; },"):
             got = check16b(self.GOOD.replace("            .open = f,\n",
                                              "            .open = f,\n            " + seam + "\n"))
-            self.assertTrue(any("test seam" in g for g in got), seam)
+            name = seam.split("=")[0].strip(" .")
+            self.assertIn("the credential test is built with a test seam: " + name, got, seam)
+
+    def test_check16b_stop_lambda_is_the_whole_body(self):
+        flag = "return stop_requested_.load(std::memory_order_acquire);"
+        self.assertIn(flag, self.GOOD)
+        want = "the credential test does not read the stop flag in its own .stopping lambda"
+        for body in ("return stop_requested_.load(std::memory_order_acquire) && (false);",
+                     "return stop_requested_.load(std::memory_order_acquire), (false);",
+                     "return stop_requested_.load(std::memory_order_acquire) ? false : true;",
+                     "return stop_requested_.load(std::memory_order_acquire) || true;",
+                     "return stop_requested_.load(std::memory_order_acquire) & 0;",
+                     "return stop_requested_.load(g() ? a : b);",
+                     "return stop_requested_.load(std::memory_order_acquire); return false;",
+                     "return stop_requested_.load(std::memory_order_acquire) + 0;"):
+            self.assertIn(want, check16b(self.GOOD.replace(flag, body)), body)
+        # the forms it does take
+        for body in ("return stop_requested_.load(std::memory_order_acquire);",
+                     "return stop_requested_ . load( std::memory_order_seq_cst ) ;",
+                     "return stop_requested_.load();"):
+            self.assertEqual([], check16b(self.GOOD.replace(flag, body)), body)
 
     def test_check16b_every_construction_counts(self):
         again = self.GOOD.replace(
@@ -1215,6 +1255,41 @@ class Check16c(unittest.TestCase):
                  self.cpp + "\nvoid i() { log_finished(0, out.result); }\n")):
             got = self.bad(hpp, cpp)
             self.assertTrue(got, what)
+
+    def test_check16c_log_result_is_one_of_the_two_forms(self):
+        want = TRIAL_CPP + ": a log_finished call is not (id, the fixed result)"
+        for arg in ("connection_error_name(ConnectionError::TestBusy)"
+                    " + std::string(call.note->status_class)",
+                    "connection_error_name(ConnectionError::TestBusy) + \" x\"",
+                    "std::string{out.result} + \" \" + std::string{out.status_class}",
+                    "out.result + std::string(call.note->status_class)",
+                    "out.result_extra",
+                    "out.status_class",
+                    "connection_error_name(call.error)",
+                    "connection_error_name(ConnectionError::TestBusy).data()",
+                    "connection_error_name(f(ConnectionError::TestBusy))",
+                    "connection_error_name(ConnectionError::TestBusy)"
+                    ", connection_error_name(ConnectionError::TestBusy)",
+                    "call.note->status_class"):
+            got = self.bad(None, self.cpp + "\nvoid j() { log_finished(id, " + arg + "); }\n")
+            self.assertIn(want, got, arg)
+        for arg in ("out.result", "out . result",
+                    "connection_error_name(ConnectionError::TestBusy)",
+                    "connection_error_name( yuzu::server::outbound::ConnectionError::TestBusy )"):
+            got = self.bad(None, self.cpp + "\nvoid j() { log_finished(id, " + arg + "); }\n")
+            self.assertEqual([], got, arg)
+
+    def test_check16c_other_output_is_refused(self):
+        want_cpp = TRIAL_CPP + ": writes output other than the one spdlog call"
+        for call in ('SPDLOG_INFO("x {}", id);', 'SPDLOG_LOGGER_WARN(l, "x");',
+                     'fmt::print("x {}", id);', 'fmt::println("x");', 'std::print("x");',
+                     'std::println("x");', 'printf("x");', 'fprintf(stderr, "x");',
+                     'std::fprintf(stderr, "x");', 'puts("x");', 'perror("x");',
+                     'std::cerr << id;', 'std::cout << id;', 'std::clog << id;'):
+            got = self.bad(None, self.cpp + "\nvoid k(std::int64_t id) { " + call + " }\n")
+            self.assertIn(want_cpp, got, call)
+            got = self.bad(self.hpp + "\ninline void k(std::int64_t id) { " + call + " }\n", None)
+            self.assertIn(TRIAL_HPP + ": logs", got, call)
 
 
 class Check17(unittest.TestCase):

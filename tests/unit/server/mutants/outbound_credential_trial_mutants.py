@@ -195,6 +195,12 @@ MUTANTS = [
     ("47-place-counted-before-the-clock-is-read", [
         ("    const Clock::time_point now = now_();\n",
          "    ++running_;\n    const Clock::time_point now = now_();\n")]),
+    # Killed by the assertion "the hint is the least there is, never zero or negative" in "T-TRIAL
+    # limit: a slot whose interval is over is dropped, and a running one never is" (a running call
+    # older than the interval is refused with a hint of 1 ms).
+    ("48-retry-hint-lower-bound-zero", [
+        ("std::chrono::ceil<std::chrono::milliseconds>(left), std::chrono::milliseconds{1},",
+         "std::chrono::ceil<std::chrono::milliseconds>(left), std::chrono::milliseconds{0},")]),
 ]
 
 def hashes():
