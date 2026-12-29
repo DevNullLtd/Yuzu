@@ -14951,7 +14951,7 @@ request only: the lost row of an `existing: true` re-post is not repaired).
 | `200` | the same caller key and payload: the first request is returned (`existing: true`), from the request or, within 30 days after it was deleted, from its dedup record |
 | `400` | a caller fault: malformed body (`bad_body`), unknown definition, bad variables, bad key, bad ordering key (`bad_ordering_key`, a fixed message that never repeats the value), an ordering key without a caller key (`ordering_key_needs_caller_key`), bad lifetime, unknown connection (the `reason` field says which) |
 | `403` | no `OutboundRequest:Execute`, a federated principal, or a lower-tier token |
-| `409` | the caller key was used with a different payload, the connection is paused, or the definition is not allowed on it |
+| `409` | the caller key was used with a different payload, the connection is paused, or the definition cannot be submitted on it (`definition_not_allowed`): the connection does not allow it, or it is a check request (a read with `matches`), which is refused whatever the connection allows |
 | `413` | the body is over 1 MiB |
 | `411`, `415` | from the pre-routing body cap |
 | `429` | the queue is full: `Retry-After: 30` and `retry_after_ms: 30000` |
@@ -15073,7 +15073,7 @@ token, an engine principal and an MCP-tier token are refused with `403`. A previ
 |---|---|
 | `request_id`, `state` | the request and the state it is in |
 | `next_generation` | the generation the next send would carry: it gives the vendor a new idempotency key |
-| `guarantee` | `receiver_dedup` or `none`, the definition's delivery guarantee class |
+| `guarantee` | `receiver_dedup`, `none` or `probe_reconcile`, the definition's delivery guarantee class; `probe_reconcile` is a declaration only: this build sends no check, and a request of unclear outcome waits for an operator |
 | `method`, `url` | the method and the URL (`https`, the connection's host and port, then the path and query as rendered) |
 | `headers` | `[{name, value, credential}]` in send order; the header that would carry the connection's credential is listed by name with the value `[credential]` and `credential: true`. The credential is never read |
 | `content_type`, `body` | the rendered body, or empty when there is none or it is not shown |

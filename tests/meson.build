@@ -1526,9 +1526,9 @@ endif
 # (docs/testing/unit-test-conventions.md) applied to D's 240 s timeout: past it D is split, never
 # given a longer timeout. A NEW REGISTRY CHAIN CASE MUST CARRY [r3chain]: a case without the tag
 # runs in D, which has almost no headroom (the #9604 held-check cases are the deliberate
-# exception: they carry [9604] and run in shard B). F holds the 67 Windows chain cases of
+# exception: they carry [9604] and run in shard B). F holds the 71 Windows chain cases of
 # test_spark_mechanism.cpp ("Registry chain (real mechanism)", all
-# under #ifdef _WIN32) and the 53 cross-platform pure model cases of test_spark_registry_chain.cpp,
+# under #ifdef _WIN32) and the 59 cross-platform pure model cases of test_spark_registry_chain.cpp,
 # so F is non-empty on Linux and macOS (the model cases) and the checker's 'matched ZERO cases'
 # guard holds there; the chain cases keep their [7877] tag and every other tag, and D, A, B and C
 # carry ~[r3chain], so a [r3chain] case runs in F only. The wall times of D and F standalone on
@@ -6381,6 +6381,19 @@ test('agent command-dedup fleet telemetry drift gate (#3663)',
 test('guardian baseline fleet signal drift gate (#5605)',
   _python3_test,
   args: [files('test_guardian_baseline_fleet_tags_lexical.py')],
+  suite: 'docs',
+  timeout: 30,
+)
+
+# #10620: drift gate for the YuzuGuardianFixWritesStalled alert. promtool feeds a rule a hand-typed
+# series name, so a server-side rename of yuzu_fleet_guardian_fix_writes_stalled (or its heartbeat
+# tag) leaves every promtool case green while the alert can never fire. This gate binds the alert's
+# expr to the table row's gauge, pins "no for:", the severity, the runbook anchor and heading, the
+# metrics.md mention and a minimum promtool case count. Carries its own in-memory mutation
+# self-test. No build required.
+test('guardian fix writes stalled alert drift gate (#10620)',
+  _python3_test,
+  args: [files('test_guardian_fix_writes_stalled_alert_lexical.py')],
   suite: 'docs',
   timeout: 30,
 )

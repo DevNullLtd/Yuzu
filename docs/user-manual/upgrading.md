@@ -281,7 +281,12 @@ The server now runs two extra background threads, on the leader only: the outbou
   connection's host and port. Allow the egress from every replica: only the current leader sends, so
   the source address changes on a failover.
 - **Deployment:** this describes the build in a fresh deployment (see "Deployment contract (hard cutover)" in the Forensics section of this page): every replica runs this build, and this page gives no procedure for an in-place, rolling or mixed-version upgrade.
-- **Pack changes:** a changed pack digest or definition ends queued requests `dead`.
+- **Pack changes:** a changed pack digest or definition ends queued requests `dead` (`pack_changed`), and
+  a repeat of a caller key first used under another digest answers `key_conflict` until at least
+  210 days after the first request ended: check what the first request did before using a new key, or the
+  vendor can get a second record. The shipped
+  ServiceNow pack states registry version 6, which is part of its digest: see
+  [the ServiceNow pack](../outbound-servicenow-pack.md).
 
 See [outbound sender](../outbound-sender.md).
 
@@ -1415,6 +1420,16 @@ Measured with that block, all three calls answered `EPERM` with `Seccomp` 2. A d
    ExecStartPre=
    ExecStartPre=-/bin/rm -rf /var/lib/yuzu-agent/dmi /var/lib/yuzu-agent/dmi.tmp
    ```
+
+## New: an alert for stalled Spark fix writes, dormant until the Spark fix path is on (#10620)
+
+This describes the build in a fresh deployment (see "Deployment contract (hard cutover)" in the Forensics section of this page): every writer runs this build, and this page is not a procedure for a rolling or mixed-version upgrade.
+
+**What changed.** Additive: the group `yuzu-fleet-spark-rung1` in `docs/prometheus/yuzu-alerts.yml` gains `YuzuGuardianFixWritesStalled`, severity warning, with no hold. It reads `yuzu_fleet_guardian_fix_writes_stalled`. No metric, agent or server behaviour changes.
+
+**What to do.** Nothing, unless you load `docs/prometheus/yuzu-alerts.yml` into Prometheus (no compose file the project ships loads it). If you do, route `severity=warning` in Alertmanager as for the other rules in the file, and load the file only from a build that includes the gauge: without the series the alert never fires and looks healthy.
+
+**What you may see.** Nothing today: a genuine gauge exists only for a Windows agent running `prefer_spark`, which no released agent does, so the alert cannot fire on genuine telemetry from a released fleet. A forged or erroneous heartbeat tag can still raise it (the server accepts any value up to 1000000000 from any agent), so route it and treat an unexplained firing as unverified. When it can, it fires on any observed nonzero (there is no hold) and stays up about 5 minutes after the last one. A quiet alert does not show that fix writes are being measured, because the series is absent both when nothing is stalled and when no agent runs the fix path; to tell "nothing stalled" from "no agent runs the fix path", read `sum by (job) (yuzu_fleet_agents_guardian_fix_reporting{os="windows"} - yuzu_fleet_agents_guardian_fix_disabled{os="windows"})` (subtract before summing; a missing pair reads as no data). That reading cannot show that the server exports the gauge, because the gauge is also absent when healthy, so load the file only from a build that includes it. The `HELP` text of the gauge on `/metrics` still says MONITOR-ONLY, which is stale; correcting that server string is a recorded follow-up. See [Guaranteed State](guaranteed-state.md#a-fix-write-that-does-not-finish) and [Metrics](metrics.md).
 
 ## New: two alerts for the Spark Service mechanism on Windows and Linux; the Linux one fires while containerised agents report (#8988)
 
