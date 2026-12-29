@@ -1189,6 +1189,51 @@ const fsw::OrderedGap* unlisted_root(const fsw::OrderedResult& walked, const std
 /// How a volume's turn at its change journal ended: `busy` when more is at hand now.
 enum class Drained { idle, busy, stale, no_space, store_error };
 
+/// Whether lost records may start a pass now: at most one a volume an interval.
+bool gap_pass_allowed(const StepCtx& ctx, const NotifyState& state) {
+    return !state.gap_pass_at || ctx.boundary.now() - *state.gap_pass_at >= kNotifyGapPassInterval;
+}
+
+/// The volume's change records were lost: its coverage says so, no position is kept, and the volume is walked again from
+/// a fresh one. Inside the interval of the last such pass it waits (`pass_owed`).
+Drained notify_gap(const StepCtx& ctx, const SyncedUnit& volume, const BaselineProgress& held, std::string_view cause,
+                   NotifyState& state) {
+    const auto lost = ctx.db.record_notify_gap(ctx.fence, volume.volume_id, volume.unit->mount_path, ctx.now);
+    if (!lost) {
+        spdlog::warn("Imprint: lost change records could not be recorded: {}", lost.error());
+        return Drained::store_error;
+    }
+    if (*lost == FencedWrite::stale)
+        return Drained::stale;
+    spdlog::warn("Imprint: change records of a volume were lost ({}); it is walked again", cause);
+    state.pending.clear();
+    state.stored.clear();
+    state.stuck = 0;
+    state.pass_owed = true;
+    if (!gap_pass_allowed(ctx, state))
+        return Drained::idle;
+    const std::string position = capture_position(ctx, *volume.unit);
+    const auto begun =
+        ctx.db.begin_pass(ctx.fence, volume.volume_id, held.volume_identity, ctx.now, position);
+    if (!begun) {
+        spdlog::warn("Imprint: a pass after lost change records could not be started: {}", begun.error());
+        return Drained::store_error;
+    }
+    if (*begun == FencedWrite::stale)
+        return Drained::stale;
+    state.gap_pass_at = ctx.boundary.now();
+    state.pass_owed = false;
+    return Drained::busy;
+}
+
+/// A drain step that ended unanswered or stalled. kNotifyStuckSteps of them in a row give the records up.
+Drained notify_stuck(const StepCtx& ctx, const SyncedUnit& volume, const BaselineProgress& held, std::string_view cause,
+                     NotifyState& state) {
+    if (++state.stuck < kNotifyStuckSteps)
+        return Drained::idle;
+    return notify_gap(ctx, volume, held, cause, state);
+}
+
 /// One write of a change batch behind the fence: its rows and, when `write` names one, the position that covers them.
 Drained store_batch(const StepCtx& ctx, int64_t volume_id, const WalkedRows& rows, std::span<const AbsentName> gone,
                     const BaselineProgress& held, const NotifyWrite& write, NotifyState& state) {
@@ -1240,8 +1285,8 @@ Drained list_pending(const StepCtx& ctx, const SyncedUnit& volume, const Baselin
               {root, listing.resume, subtree ? fsr::kMaxPositionDepth - depth : 0, building}, rows);
     if (rows.refused || rows.removals_unread)
         return Drained::store_error;
-    if (rows.missed != Unanswered::none)
-        return Drained::idle; // nothing is stored; the listing is tried again
+    if (rows.missed != Unanswered::none) // nothing is stored; the listing is tried again
+        return ctx.stop() ? Drained::busy : notify_stuck(ctx, volume, held, kNotifyCauseUnanswered, state);
     if (over_batch(rows)) {
         std::vector<AbsentName> batch = absent_names(rows);
         batch.resize(static_cast<std::size_t>(kPurgeBatchRows));
@@ -1279,12 +1324,14 @@ Drained list_pending(const StepCtx& ctx, const SyncedUnit& volume, const Baselin
         return stored;
     entries = entries || !rows.entries.empty();
     if (done) {
+        state.stuck = 0;
         state.pending.pop_back();
         return Drained::busy;
     }
     // A listing that did not move in a whole slice waits for the next step; one the slice ran out on goes on.
     if (!rows.walked.advanced && !rows.walked.restarted)
-        return first ? Drained::idle : Drained::busy;
+        return first ? notify_stuck(ctx, volume, held, kNotifyCauseStalled, state) : Drained::busy;
+    state.stuck = 0;
     listing.resume = rows.walked.position;
     return Drained::busy;
 }
@@ -1314,8 +1361,18 @@ Drained drain_volume(const StepCtx& ctx, const SyncedUnit& volume, const Exclusi
             unit, state.ahead,
             [&](std::string_view path) { return policy.reason_for(volume_path(unit, path)).has_value(); },
             [&] { return ctx.stop() || governor.yield_due(); });
-        if (batch.kind != NotifyBatch::Kind::changes)
-            return Drained::idle;
+        switch (batch.kind) {
+        case NotifyBatch::Kind::changes:
+            state.stuck = 0;
+            break;
+        case NotifyBatch::Kind::gap:
+            return notify_gap(ctx, volume, **progress, batch.cause, state);
+        case NotifyBatch::Kind::unanswered:
+            return notify_stuck(ctx, volume, **progress, kNotifyCauseUnanswered, state);
+        case NotifyBatch::Kind::stalled: // a full batch whose first record has no place will not get one later
+            return batch.more ? notify_gap(ctx, volume, **progress, kNotifyCauseStalled, state)
+                              : notify_stuck(ctx, volume, **progress, kNotifyCauseStalled, state);
+        }
         state.more = batch.more;
         for (const auto& scope : batch.scopes)
             state.pending.push_back({scope, {}, {}, {}, false});
@@ -1471,9 +1528,11 @@ TickOutcome step_with_load(const StepCtx& ctx, StepState& state, fsr::LoadTracke
         if (!*progress)
             continue;
         if ((*progress)->phase == BaselinePhase::enumerated) {
+            NotifyState& journal = state.notify[unit.unit->volume_key];
+            const bool owed = journal.pass_owed && gap_pass_allowed(ctx, journal);
             const auto ended = std::ranges::find(*volumes, unit.volume_id, &VolumeRecord::volume_id);
-            if (ended == volumes->end() ||
-                !reconcile_due(ctx.now, ended->last_reconcile_at, kReconcileIntervalSeconds))
+            if (!owed && (ended == volumes->end() ||
+                          !reconcile_due(ctx.now, ended->last_reconcile_at, kReconcileIntervalSeconds)))
                 continue;
             const std::string position = unit.whole ? std::string{} : capture_position(ctx, *unit.unit);
             const auto begun =
@@ -1484,6 +1543,9 @@ TickOutcome step_with_load(const StepCtx& ctx, StepState& state, fsr::LoadTracke
             }
             if (*begun == FencedWrite::stale)
                 return TickOutcome::more;
+            if (owed)
+                journal.gap_pass_at = ctx.boundary.now();
+            journal.pass_owed = false; // this pass walks what an owed one would
         }
         walking.push_back(&unit);
     }

@@ -528,6 +528,8 @@ enum class BaselineNote : std::uint8_t {
 
 /// A noise-only batch moves the stored position at most this often: each write is itself a change the journal holds.
 inline constexpr std::chrono::hours kNotifyPersistInterval{1};
+/// Lost change records start a pass of a volume at most this often.
+inline constexpr std::chrono::hours kNotifyGapPassInterval{1};
 
 /// One directory the batch in hand still has to list.
 struct NotifyListing {
@@ -549,6 +551,9 @@ struct NotifyState {
     std::string pending_position;       ///< where the position moves once `pending` is empty
     bool more{false};                   ///< the journal held records past the batch in hand
     std::optional<yuzu::shared::file_search::Clock::time_point> persisted_at;
+    int stuck{0};           ///< drain steps in a row that ended unanswered or stalled
+    bool pass_owed{false};  ///< records were lost and the pass for it waits for the interval
+    std::optional<yuzu::shared::file_search::Clock::time_point> gap_pass_at; ///< when lost records last started a pass
 };
 using NotifyStates = std::map<std::string /*volume_key*/, NotifyState>;
 

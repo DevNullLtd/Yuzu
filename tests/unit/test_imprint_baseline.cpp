@@ -4,6 +4,7 @@
  * slice or a batch use an in-memory walk tree, a fake clock and a store in a temp directory.
  */
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include "fs_walk_fixture_tree.hpp"
 #include "imprint_baseline.hpp"
@@ -4352,6 +4353,14 @@ struct Journal {
             return out;
         };
     }
+    /// A read that lost records (`gap`), did not complete or could not place its first record.
+    void queue(NotifyBatch::Kind kind, std::string_view cause = {}, bool more = false) {
+        NotifyBatch b;
+        b.kind = kind;
+        b.cause = cause;
+        b.more = more;
+        batches.push_back(std::move(b));
+    }
     void queue(std::vector<NotifyScope> scopes, std::string next, bool more = false) {
         NotifyBatch b;
         b.kind = NotifyBatch::Kind::changes;
@@ -4591,4 +4600,99 @@ TEST_CASE("imprint baseline: records of the store's own directory leave the step
     r.tree.clock += kNotifyPersistInterval;
     CHECK(r.step() == TickOutcome::idle);
     CHECK(position_of(r, r.unit.volume_key) != held); // noise is written, at most once an interval
+}
+
+TEST_CASE("imprint baseline: lost change records are one coverage row and one pass an hour, and the row stands until "
+          "a later clean pass",
+          "[imprint][baseline][notify]") {
+    Rig r;
+    r.listing_ids["/r"] = 77;
+    r.add_file("/r/a", 11);
+    Journal journal{r};
+    walked_from(r);
+    const int64_t found_in = r.progress().pass;
+
+    journal.queue(NotifyBatch::Kind::gap, "entry_deleted");
+    CHECK(r.step() == TickOutcome::more);
+    CHECK(has(r.coverage_of_volume(), "gap notify_gap /r"));
+    CHECK(r.progress().pass == found_in + 1);
+    CHECK(position_of(r, r.unit.volume_key) == "c1");
+
+    journal.queue(NotifyBatch::Kind::gap, "entry_deleted"); // again, before the hour is over
+    (void)r.step();
+    CHECK(r.progress().pass == found_in + 1);
+    CHECK(position_of(r, r.unit.volume_key) == "none");
+    walk_to_end(r);
+    CHECK(has(r.coverage_of_volume(), "gap notify_gap /r")); // the pass it was found in keeps it
+    CHECK(r.volume_state(r.unit.volume_key) == "reconciling");
+
+    r.tree.clock += kNotifyGapPassInterval;
+    walk_to_end(r);
+    CHECK(r.progress().pass == found_in + 2);
+    CHECK(position_of(r, r.unit.volume_key) == "c2");
+    CHECK(r.coverage_of_volume().empty());
+    CHECK(r.volume_state(r.unit.volume_key) == "current");
+}
+
+TEST_CASE("imprint baseline: a journal that cannot be read from the stored position is a gap, and a volume with none "
+          "is reconciled only",
+          "[imprint][baseline][notify]") {
+    Rig r;
+    r.listing_ids["/r"] = 77;
+    r.add_file("/r/a", 11);
+    Journal journal{r};
+    walked_from(r);
+    const char* cause = GENERATE("not_active", "access_denied");
+    r.boundary.notify_capture = [](const ImprintUnit&) {
+        return NotifyCapture{NotifyCapture::Kind::unavailable, {}, "access_denied"};
+    };
+    journal.queue(NotifyBatch::Kind::gap, cause);
+    (void)r.step();
+    CHECK(has(r.coverage_of_volume(), "gap notify_gap /r"));
+    CHECK(position_of(r, r.unit.volume_key) == "none");
+    const auto asked = journal.asked.size();
+    walk_to_end(r);
+    CHECK(journal.asked.size() == asked); // nothing to read without a position
+
+    // A later pass whose capture answers reads live again.
+    r.boundary.notify_capture = [](const ImprintUnit&) {
+        return NotifyCapture{NotifyCapture::Kind::captured, "back", {}};
+    };
+    r.now += kReconcileIntervalSeconds;
+    walk_to_end(r);
+    CHECK(position_of(r, r.unit.volume_key) == "back");
+    CHECK(r.coverage_of_volume().empty());
+}
+
+TEST_CASE("imprint baseline: a full batch whose first record has no place is a gap at once, and other steps with no "
+          "progress are one after a fourth in a row",
+          "[imprint][baseline][notify]") {
+    Rig r;
+    r.listing_ids["/r"] = 77;
+    r.add_file("/r/a", 11);
+    Journal journal{r};
+    walked_from(r);
+    const int64_t pass = r.progress().pass;
+
+    SECTION("a full stalled batch") {
+        journal.queue(NotifyBatch::Kind::stalled, {}, true);
+        (void)r.step();
+        CHECK(has(r.coverage_of_volume(), "gap notify_gap /r"));
+    }
+    SECTION("a fourth unanswered or stalled step in a row") {
+        for (int i = 0; i + 1 < kNotifyStuckSteps; ++i)
+            journal.queue(NotifyBatch::Kind::unanswered);
+        journal.queue(std::vector<NotifyScope>{}, "p0"); // one that answers starts the count over
+        for (int i = 0; i + 1 < kNotifyStuckSteps; ++i)
+            journal.queue(NotifyBatch::Kind::stalled);
+        for (int i = 0; i < 2 * kNotifyStuckSteps - 1; ++i)
+            (void)r.step();
+        CHECK(r.progress().pass == pass);
+        CHECK(r.coverage_of_volume().empty());
+        CHECK(position_of(r, r.unit.volume_key) == "p0"); // no read above moved it
+        journal.queue(NotifyBatch::Kind::unanswered);
+        (void)r.step();
+        CHECK(has(r.coverage_of_volume(), "gap notify_gap /r"));
+    }
+    CHECK(r.progress().pass == pass + 1);
 }
