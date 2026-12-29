@@ -57,13 +57,14 @@
 /// `audit_persisted: false` (and `Sec-Audit-Failed: true`) means the change committed and its
 /// outcome audit row could not be stored. Refusals, fixed text: 400 `bad_body` or `bad_request`,
 /// 403, 404 `not_found`, 409 `wrong_state` / `attempt_mismatch` / `in_flight` / `preview_stale` /
-/// `payload_expired` / `effect_unknown` (the request's current state is named in the
-/// remediation), 413, 422 `duplicate_risk_unconfirmed` / `not_replayable` (the remediation names
-/// the refusal a send would meet), 429 `queue_full` with `Retry-After` and `retry_after_ms` (30
-/// seconds), 503 `unavailable` with `Retry-After` and `retry_after_ms` (5 seconds; nothing was
-/// changed), 503 `outcome_unknown` with no `Retry-After` and a null `retry_after_ms` (the change
-/// matched but its commit is not confirmed: it is not known whether it was made, so the caller
-/// reads the request). The preview
+/// `payload_expired` / `effect_unknown` / `check_open` / `duplicate_found` (`check_open` only
+/// for `send_again` and its preview, `duplicate_found` for `send_again`, `replay` and the preview;
+/// the request's current state is named in the remediation), 413, 422
+/// `duplicate_risk_unconfirmed` / `not_replayable` (the remediation names the refusal a send would
+/// meet), 429 `queue_full` with `Retry-After` and `retry_after_ms` (30 seconds), 503 `unavailable`
+/// with `Retry-After` and `retry_after_ms` (5 seconds; nothing was changed), 503 `outcome_unknown`
+/// with no `Retry-After` and a null `retry_after_ms` (the change matched but its commit is not
+/// confirmed: it is not known whether it was made, so the caller reads the request). The preview
 /// answers 200 `{request_id, state, next_generation, guarantee, method, url, headers, content_type,
 /// body, body_shown, masked, paused, preview_token}` or the same refusals.
 ///
@@ -151,8 +152,9 @@ struct ResolutionRefusal {
     bool caller_fault; ///< audit result "denied" rather than "failure"
 };
 
-/// The answer of `error`. `current_state` (when the service gave one) is NOT in this table: the
-/// route appends `state_remediation(failure)` for the states it names.
+/// The answer of `error`. CheckOpen and DuplicateFound are a 409 with no retry hint.
+/// `current_state` (when the service gave one) is NOT in this table: the route appends
+/// `state_remediation(failure)` for the states it names.
 [[nodiscard]] constexpr ResolutionRefusal resolution_refusal_of(ResolutionError error) noexcept {
     const auto fault = [error](int status, std::string_view remediation = {}) {
         return ResolutionRefusal{status,
@@ -220,6 +222,18 @@ struct ResolutionRefusal {
                                  "change was made and the request has not moved on",
                                  0,
                                  false};
+    case ResolutionError::CheckOpen:
+        // The sender's check is still asking the vendor; it ends by itself at its time limit.
+        return fault(409,
+                     "wait for the check to end, then read the request again; it can be marked "
+                     "delivered or abandoned meanwhile, but not sent again");
+    case ResolutionError::DuplicateFound:
+        // For good: no send_again or replay is accepted, whether the request waits in
+        // needs_resolution or is dead. One text serves both states: the request names the actions
+        // it accepts.
+        return fault(409,
+                     "the request cannot be sent again; read the vendor's records, and take only "
+                     "an action the request lists in accepted_actions");
     case ResolutionError::Unavailable:
         return ResolutionRefusal{503,
                                  resolution_error_name(error),

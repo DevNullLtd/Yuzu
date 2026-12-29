@@ -323,12 +323,12 @@ MUTANTS = [
     # --- a fetched row that cannot be parsed is told apart from a failed query
     ("22-get-answers-an-unparsable-row-as-a-failed-query", ("store",), [
         ("outbound_request_store.cpp", replace_once(
-            "PQnfields(res.get()) != 30) {\n"
+            "PQnfields(res.get()) != 34) {\n"
             "        spdlog::error(\"outbound_request_store: a request row is not what the schema "
             "promises\");\n"
             "        count_degrade(metrics_, kReasonQueryError);\n"
             "        return std::unexpected(Error::UnreadableRow);",
-            "PQnfields(res.get()) != 30) {\n"
+            "PQnfields(res.get()) != 34) {\n"
             "        spdlog::error(\"outbound_request_store: a request row is not what the schema "
             "promises\");\n"
             "        count_degrade(metrics_, kReasonQueryError);\n"
@@ -480,7 +480,16 @@ MUTANTS = [
             "    const auto preview =",
             "    auto scope = read_scope_of(ctx, *session);\n    if (!scope)\n"
             "        scope = outbound::RequestReadScope::all();\n"
-            "    const auto preview ="))]),
+            "    const auto preview ="))]),    # --- the preview reads the head of the request with the caller's scope, before anything else:
+    # a check state or a fault of another submitter's request is never told
+    ("55-service-preview-head-reads-all", ("resolution",), [
+        ("outbound_resolution_service.cpp", in_region(
+            SERVICE_PREVIEW, FN_END, "backend_.head_of(id, scope)",
+            "backend_.head_of(id, RequestReadScope::all())"))]),
+    ("56-store-backend-head-ignores-the-scope", ("resolution",), [
+        ("outbound_resolution_service.cpp", replace_once(
+            "return requests_.head_of(id, scope);",
+            "return requests_.head_of(id, RequestReadScope::all());"))]),
 ]
 ALL_GROUPS = tuple(GROUPS)
 

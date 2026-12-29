@@ -14,8 +14,9 @@ test_outbound_request_visibility.cpp, the store, REST and MCP tests, and the mut
 tests/unit/server/mutants/outbound_read_scope_mutants.py.
 
   1. `RequestReadScope::all(` is called from exactly the frozen sites below, by file and count: the
-     resolver (once) and the resolution service's four reads (the head, the record, the attempts
-     and the replay's own check, all behind `OutboundRequest:Write`). server.cpp calls it nowhere.
+     resolver (once) and the resolution service's five reads, all behind `OutboundRequest:Write`
+     (the record, the attempts, the replay's own check, and the head read by the service's `run`
+     before and after its change). server.cpp calls it nowhere.
      A new site is a decision to show every submitter's requests, so it is added here on purpose.
   2. The scope type has no default constructor and no default scope: its constructor is private and
      takes an argument, and `get`, `list`, `head_of` and `attempts_for` of the request store take a
@@ -53,9 +54,12 @@ tests/unit/server/mutants/outbound_read_scope_mutants.py.
      `preview` closures of server.cpp (REST and MCP) pass their `scope` parameter to the service;
      the MCP preview handler calls `read_scope_of` before `outbound_preview_fn` and passes
      `*scope`; `ResolutionService::preview`, the internal `build` and
-     `StoreResolutionBackend::record_with_variables_of` never call `RequestReadScope::all(`, and
-     pass the scope they were given on. The replay's own call of `build` is the one `all()` site of
-     check 1 that stays in the service. The get route reads the attempts of a request only after
+     `StoreResolutionBackend::record_with_variables_of` and `StoreResolutionBackend::head_of` never
+     call `RequestReadScope::all(`, and pass the scope they were given on. The preview reads the
+     head of the request with that scope (`head_of(id, scope)`) before any other read of the
+     request, so another submitter's request answers as an unknown id before any state of it is
+     told; the head is never read with `all()` for a person. The replay's own call of `build` and
+     the two head reads of `run` are `all()` sites of check 1 that stay in the service. The get route reads the attempts of a request only after
      its scoped read, with the scope it resolved for that read (`*scope`).
  10. `set_confirmed_check_hook_for_test` is a test seam: no file under server/core/src names it
      except its own declaration in rbac_store.hpp.
@@ -90,7 +94,7 @@ RESOLUTION_ROUTES_CPP = SRC + "outbound_resolution_routes.cpp"
 RBAC_HPP = SRC + "rbac_store.hpp"
 HOOK_SEAM = "set_confirmed_check_hook_for_test"
 
-ALL_SITES = {VIS_CPP: 1, RESOLUTION_CPP: 4}
+ALL_SITES = {VIS_CPP: 1, RESOLUTION_CPP: 5}
 UNSCOPED_RETURNERS = ("claim_next", "list_by_state")
 LIST_BY_STATE_CALLERS = {SERVER_CPP: 1}
 SECURABLE = "OutboundRequestAll"
@@ -522,7 +526,8 @@ def check9(files):
     # The service: the preview and the reads under it are scoped and never all().
     toks = tokenize(files[RESOLUTION_CPP])
     for fn in ("ResolutionService::preview", "build",
-               "StoreResolutionBackend::record_with_variables_of"):
+               "StoreResolutionBackend::record_with_variables_of",
+               "StoreResolutionBackend::head_of"):
         span = method_body(toks, fn)
         if span is None:
             probs.append(f"{RESOLUTION_CPP}: {fn} is not defined")
@@ -536,6 +541,26 @@ def check9(files):
         if at is None or last_arg(toks, at + 1) != ["scope"]:
             probs.append(f"{RESOLUTION_CPP}: ResolutionService::preview does not pass its scope "
                          "to build")
+    if span is not None:
+        # The scoped head is the first read of the request: nothing of it is told before it.
+        head_at = call_index(toks, *span, "head_of")
+        if head_at is None or last_arg(toks, head_at + 1) != ["scope"]:
+            probs.append(f"{RESOLUTION_CPP}: ResolutionService::preview does not read the head "
+                         "of the request with its scope")
+        else:
+            for name in ("payload_dropped", "record_with_variables_of", "attempts_for",
+                         "connection_of", "record_of", "open_check_refusal",
+                         "dead_duplicate_refusal", "build"):
+                at = call_index(toks, *span, name)
+                if at is not None and at < head_at:
+                    probs.append(f"{RESOLUTION_CPP}: ResolutionService::preview calls {name} "
+                                 "before its scoped head_of")
+    span = method_body(toks, "StoreResolutionBackend::head_of")
+    if span is not None:
+        at = call_index(toks, *span, "head_of")
+        if at is None or last_arg(toks, at + 1) != ["scope"]:
+            probs.append(f"{RESOLUTION_CPP}: StoreResolutionBackend::head_of does not read with "
+                         "its scope")
     span = method_body(toks, "build")
     if span is not None:
         at = call_index(toks, *span, "record_with_variables_of")
@@ -697,7 +722,7 @@ class SelfTest(unittest.TestCase):
 
     def test_a_removed_all_site_is_flagged(self):
         got = self.mutate(RESOLUTION_CPP, lambda t: t.replace("RequestReadScope::all()", "scope_x", 1))
-        self.flagged(got, "the frozen count is 4")
+        self.flagged(got, "the frozen count is 5")
 
     def test_an_all_site_in_server_cpp_is_flagged(self):
         got = self.mutate(SERVER_CPP, lambda t: t + "\nvoid f() { auto s = RequestReadScope::all(); }\n")
@@ -912,6 +937,26 @@ class SelfTest(unittest.TestCase):
             t, "backend.record_with_variables_of(id, scope)",
             "backend.record_with_variables_of(id, RequestReadScope::all())"))
         self.flagged(got, "build uses RequestReadScope::all()")
+
+    def test_a_preview_that_reads_the_head_with_all_is_flagged(self):
+        got = self.mutate(RESOLUTION_CPP, lambda t: replace_once(
+            t, "backend_.head_of(id, scope)", "backend_.head_of(id, RequestReadScope::all())"))
+        self.flagged(got, "ResolutionService::preview uses RequestReadScope::all()")
+        self.flagged(got, "ResolutionService::preview does not read the head of the request with "
+                          "its scope")
+        got = self.mutate(RESOLUTION_CPP, lambda t: replace_once(
+            t, "return requests_.head_of(id, scope);",
+            "return requests_.head_of(id, RequestReadScope::all());"))
+        self.flagged(got, "StoreResolutionBackend::head_of uses RequestReadScope::all()")
+        self.flagged(got, "StoreResolutionBackend::head_of does not read with its scope")
+
+    def test_a_preview_that_reads_the_request_before_its_scoped_head_is_flagged(self):
+        got = self.mutate(RESOLUTION_CPP, lambda t: replace_once(
+            t, "const auto head = backend_.head_of(id, scope);",
+            "const auto early = backend_.payload_dropped(id);\n"
+            "    const auto head = backend_.head_of(id, scope);"))
+        self.flagged(got, "ResolutionService::preview calls payload_dropped before its scoped "
+                          "head_of")
 
     def test_a_preview_of_the_service_that_drops_the_scope_is_flagged(self):
         got = self.mutate(RESOLUTION_CPP, lambda t: replace_once(

@@ -26,6 +26,11 @@
 /// A request whose stored columns cannot be built into a row (a state with no outcome, no
 /// reason) is counted and skipped: it is never deleted and its flag is never cleared.
 ///
+/// The row of a check (a request whose stored reason starts `probe_`) carries ` probe=true` and,
+/// when the reason records a finding, ` finding=<none|one|many>`, built by the same function as the
+/// sender's row (probe_audit_suffix). The check ends in `needs_resolution` or `delivered`; nothing
+/// here ever moves a request with an open check to another state.
+///
 /// For the outcome row, a request holds one flag, not one per attempt. The claim does not take a
 /// `retry_wait` request whose flag is set, so an attempt that ended in `retry_wait` with its audit
 /// write failed is not claimed again until its row is stored (by the sender, this reconciler or an
@@ -39,7 +44,9 @@
 /// A later claim that ends `dead` or `needs_resolution` writes its own reason, and the row
 /// describes that outcome. The sender never claims a delivered, dead or needs-resolution request
 /// again (only an operator's replay or `send_again` queues one again, as a new generation, after
-/// any owed row is written), so their rows are exact. No send and no state change follows from the
+/// any owed row is written), so their rows are exact. The one exception is the check of a class C
+/// mutation, which the sender claims in `needs_resolution` while the request's check is open, and
+/// whose outcome row is the same kind of row. No send and no state change follows from the
 /// reconciler.
 ///
 /// The job runs on the leader only (background_jobs.hpp). The row is built only from stored
@@ -71,6 +78,40 @@ inline constexpr std::chrono::seconds kReconcileInterval{30};
 inline constexpr std::size_t kReconcileBatch = 100;
 inline constexpr std::chrono::seconds kReconcileMinAge{10};
 
+/// The finding a stored reason records: "none", "one" or "many" for the reasons of a check that
+/// read an answer, empty for every other reason (a check that could not decide, one that ended
+/// without an answer, or a send).
+[[nodiscard]] constexpr std::string_view probe_reason_finding(std::string_view why) noexcept {
+    if (why == reason::kProbeFound || why == reason::kProbeFoundReferenceUnknown)
+        return "one";
+    if (why == reason::kProbeFoundNone)
+        return "none";
+    if (why == reason::kProbeFoundMany)
+        return "many";
+    return {};
+}
+
+/// The audit detail a check adds to its outcome row, derived from the stored reason alone so the
+/// sender's row and the reconciler's row agree: ` probe=true` for a reason of a check (the prefix
+/// `probe_`), then ` finding=<none|one|many>` when the reason records a finding. Empty for any
+/// other reason.
+[[nodiscard]] inline std::string probe_audit_suffix(std::string_view why) {
+    if (!why.starts_with(reason::kProbePrefix))
+        return {};
+    std::string out = " probe=true";
+    if (const auto finding = probe_reason_finding(why); !finding.empty())
+        out.append(" finding=").append(finding);
+    return out;
+}
+
+/// Is the outcome of `state` and `why` a clean success (audit result `success`)? A delivery whose
+/// reference could not be read, by a send or by a check, is recorded, not a success. The one
+/// decision for the sender's outcome row and the reconciler's.
+[[nodiscard]] constexpr bool is_clean_success(RequestState state, std::string_view why) noexcept {
+    return state == RequestState::Delivered && why != reason::kDeliveredReferenceUnknown &&
+           why != reason::kProbeFoundReferenceUnknown;
+}
+
 /// The outcome row of one request, from its stored columns only; nullopt when the columns do not
 /// say what to record (a request that is `pending` or `sending`, or one with no reason). The one
 /// builder of this row: the reconciler writes it, and the operator resolution service writes it
@@ -94,8 +135,12 @@ public:
     [[nodiscard]] virtual bool open() const = 0;
     [[nodiscard]] virtual RequestResult<AuditOwedPage>
     list_audit_owed(std::size_t limit, std::chrono::seconds min_age) = 0;
-    [[nodiscard]] virtual RequestResult<bool> mark_audit_written(std::string_view id,
-                                                                 std::int32_t attempt_no) = 0;
+    /// Clears the flag of attempt `attempt_no` while the request still holds `outcome_reason`, the
+    /// reason the row was built from (false: already clear, another attempt's, or the reason has
+    /// changed since, so the next pass writes the row for the reason it holds).
+    [[nodiscard]] virtual RequestResult<bool>
+    mark_audit_written(std::string_view id, std::int32_t attempt_no,
+                       std::string_view outcome_reason) = 0;
     /// Clears `submit_audit_owed` once the submit row is stored (false: it was already clear).
     [[nodiscard]] virtual RequestResult<bool> mark_submit_audit_written(std::string_view id) = 0;
 };
@@ -107,7 +152,8 @@ public:
     [[nodiscard]] RequestResult<AuditOwedPage>
     list_audit_owed(std::size_t limit, std::chrono::seconds min_age) override;
     [[nodiscard]] RequestResult<bool> mark_audit_written(std::string_view id,
-                                                         std::int32_t attempt_no) override;
+                                                         std::int32_t attempt_no,
+                                                         std::string_view outcome_reason) override;
     [[nodiscard]] RequestResult<bool> mark_submit_audit_written(std::string_view id) override;
 
 private:

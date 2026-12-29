@@ -100,7 +100,7 @@ was given, never its value.
 - **The guarantee.** Yuzu does not start sending a keyed request until every earlier request with the same
   key, from the same account and on the same connection, has ended (`delivered`, `cancelled`, `expired` or
   `abandoned`). A request that ended `dead`, and one in `needs_resolution`, holds the key until an operator
-  acts (a `dead` one is cancelled, or replayed and then ends), so a later request is not sent ahead of a failed or unknown one. A request that passes its lifetime
+  acts (a `dead` one is cancelled, or replayed and then ends; a class C request in `needs_resolution` is also released when its own check marks it `delivered`), so a later request is not sent ahead of a failed or unknown one. A request that passes its lifetime
   and ends `expired`, never sent, also releases the key: the next request of the key is then sent. The
   lifetime you chose is the bound on how long a request can hold up the ones behind it.
 - **What it does not promise.** Arrival order at the vendor is not promised while an earlier attempt may
@@ -141,6 +141,26 @@ was given, never its value.
   (you found the record in the vendor; give its reference if you have it), `send_again` or `abandon`.
   Every resolve names the attempt number you read (`expected_attempt_no`), so a request that has moved
   on since you looked is refused, not changed.
+- **A class C request checks first.** A request of a pack that declares guarantee class C
+  (`probe_reconcile`) whose send was unclear waits in `needs_resolution` while the server asks the
+  vendor for the record itself with the pack's check request (a read sent after the pack's settle
+  delay and sent again while it gets no usable answer; the check ends at the latest one hour after that delay). The single get shows a `check`
+  object (`open`, `deadline_ms`, `duplicate_found`) and the panel says "checking". **Nothing is sent
+  again automatically.** While the check is open, `send_again` is refused (`409` `check_open`);
+  `delivered` and `abandon` still work and close the check, except while a check is being sent: the
+  request is then `sending` and they are refused `wrong_state` until the send ends. A check that finds one row marks the
+  request `delivered`. A check that finds none ends and leaves the request for you: it says only
+  that the check did not find a record this account can see, never that no record exists (the account
+  may not be able to see it, above all after the connection's credential changed, and a vendor may
+  index slowly). A check that finds more than one row ends with `duplicate_found` set and
+  `send_again` is refused (`409` `duplicate_found`), and so is a `replay` of a `dead` request; read the
+  vendor's records and mark a request in `needs_resolution` `delivered` or `abandon` it. Each check raises the attempt number, so a resolve that names
+  an attempt read before a check ran is answered `attempt_mismatch`: read the request again. The steps
+  are in the [operator runbook](../outbound-runbook.md#a-request-waits-for-its-check). A late answer that
+  found more than one row also sets `duplicate_found` (a `send_again` or a `replay` accepted before it arrived is not
+  withdrawn, and a `replay` of that resend is refused if it ends `dead`); a late single match stays on the attempt, so after
+  `probe_timed_out` read the attempts and search the vendor before you send again. No shipped pack uses
+  class C today, so the ServiceNow pack's requests wait for you after an unclear send.
 - **Sending again can deliver the request twice.** If the first attempt reached the vendor, the
   vendor may already have acted on it. You must confirm this (`confirm_duplicate_risk: true`), and a
   browser session needs MFA step-up. Over MCP the call is held for an approval ticket (supervised
@@ -168,7 +188,7 @@ was given, never its value.
   runbook](../outbound-runbook.md#an-owed-audit-row-is-holding-retries)). So while the audit store
   is down, a request that needs a retry and whose outcome row could not be stored is not retried,
   and it ends `expired` if the outage outlasts its lifetime.
-- A request in `needs_resolution` holds a queue slot until you act. Nothing resolves it automatically.
+- A request in `needs_resolution` holds a queue slot until you act. Nothing sends it again automatically, and nothing moves it on except the check of a class C request, which marks it delivered when it finds one row.
   A request in `needs_resolution` or `dead` with an ordering key also holds the later requests of its key.
 - A cancelled, abandoned, dead or expired request keeps its caller key; to send the same payload again
   after an `expired`, `cancelled` or `abandoned` one, use a new key. A `dead` one can be replayed (below).
@@ -209,7 +229,8 @@ metrics, and the reference is not written to the audit row.
   `OutboundRequestAll:Read` as well for a request that another account submitted.
 - **What a replay refuses.** A request that is not `dead` (`wrong_state`); one whose variables were removed
   30 days after it ended (`payload_expired`); one whose latest claim's attempt may have reached the vendor
-  (`effect_unknown`; earlier attempts are not checked); one that fails a check the preview runs, for example because its connection was removed or
+  (`effect_unknown`; earlier attempts are not checked); one for which a check found more than one row
+  (`duplicate_found`); one that fails a check the preview runs, for example because its connection was removed or
   its pack changed (`not_replayable`, naming the cause); a full queue (`queue_full`).
 - A replay sends the stored variables: it cannot correct them. To send different values, submit a new
   request with a new caller key (cancel a keyed `dead` request first, because a new request on its key
@@ -227,7 +248,9 @@ The steps are in the [operator runbook](../outbound-runbook.md#a-dead-request-is
   `yuzu_server_outbound_queue_depth{state}`, `yuzu_server_outbound_queue_bytes` and
   `yuzu_server_outbound_submit_refused_total{reason}`, the backlog gauges
   `yuzu_server_outbound_needs_resolution` and
-  `yuzu_server_outbound_needs_resolution_oldest_age_seconds` (see [metrics](metrics.md)), and the
+  `yuzu_server_outbound_needs_resolution_oldest_age_seconds` (both leave out requests whose check is
+  open), `yuzu_server_outbound_probes_open` and the counter
+  `yuzu_server_outbound_probes_total{finding}` (see [metrics](metrics.md)), and the
   retention series `yuzu_server_outbound_retention_passes_total{target,result}`,
   `yuzu_server_outbound_retention_deleted_total{target}`,
   `yuzu_server_outbound_retention_payloads_dropped_total`,
@@ -259,7 +282,7 @@ leader and are dropped by a restart or a change of leader. The
 
 ## Limits
 
-- Requests waiting for an operator hold queue slots until an operator cancels, resolves or abandons them.
+- Requests waiting for an operator hold queue slots until an operator cancels, resolves or abandons them (a class C request whose check marks it `delivered` is released without one).
 - Revoking a token does not recall requests it already queued.
 - A pack change after a request is queued ends the request `dead`; resubmitting with the same
   caller key then conflicts: read the first request's state before using a new key, or the vendor can get

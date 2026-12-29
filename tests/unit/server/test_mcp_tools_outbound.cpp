@@ -1070,6 +1070,82 @@ TEST_CASE("outbound request tools: get shows has_ordering_key and blocked_by, ne
     }
 }
 
+TEST_CASE("outbound request tools: a dead request on which a check found more than one row "
+          "offers no replay",
+          "[mcp][outbound_request][outbound_probe]") {
+    Harness h;
+    auto plain = make_record(kRequestId, ob::RequestState::Dead);
+    auto flagged = make_record("0b0c4f60-1111-4222-8333-000000000004", ob::RequestState::Dead);
+    flagged.duplicate_found = true;
+    auto keyed = make_record("0b0c4f60-1111-4222-8333-000000000005", ob::RequestState::Dead);
+    keyed.duplicate_found = true;
+    keyed.ordering_key = "k";
+    keyed.ordering_seq = 1;
+    h.records = {plain, flagged, keyed};
+    const auto schema = h.served_tool(kGet)["outputSchema"];
+
+    const auto a = structured_of(h.call(kGet, {{"id", plain.id}}));
+    CHECK(yuzu::test::schema_violation(schema, a) == "");
+    CHECK(a["accepted_actions"] == json::array({"replay"}));
+
+    const auto b = structured_of(h.call(kGet, {{"id", flagged.id}}));
+    CHECK(yuzu::test::schema_violation(schema, b) == "");
+    CHECK(b["accepted_actions"] == json::array());
+    REQUIRE(b.contains("check"));
+    CHECK(b["check"] == json{{"open", false}, {"duplicate_found", true}});
+
+    const auto c = structured_of(h.call(kGet, {{"id", keyed.id}}));
+    CHECK(yuzu::test::schema_violation(schema, c) == "");
+    CHECK(c["accepted_actions"] == json::array({"cancel"}));
+}
+
+TEST_CASE("outbound request tools: get shows the check only while it is open or found more than "
+          "one row",
+          "[mcp][outbound_request][outbound_probe]") {
+    Harness h;
+    auto plain = make_record(kRequestId, ob::RequestState::NeedsResolution);
+    auto open =
+        make_record("0b0c4f60-1111-4222-8333-000000000002", ob::RequestState::NeedsResolution);
+    open.probe_deadline_ms = 1'800'000'000'000;
+    auto many =
+        make_record("0b0c4f60-1111-4222-8333-000000000003", ob::RequestState::NeedsResolution);
+    many.duplicate_found = true;
+    h.records = {plain, open, many};
+    const auto schema = h.served_tool(kGet)["outputSchema"];
+    REQUIRE(schema["properties"].contains("check"));
+    const auto& check_schema = schema["properties"]["check"];
+    CHECK(check_schema["additionalProperties"] == false);
+    CHECK(check_schema["required"] == json::array({"open", "duplicate_found"}));
+    CHECK(check_schema["properties"]["deadline_ms"]["type"] == "integer");
+    // The check is not a required field of the request.
+    CHECK(std::find(schema["required"].begin(), schema["required"].end(), "check") ==
+          schema["required"].end());
+
+    const auto a = structured_of(h.call(kGet, {{"id", plain.id}}));
+    CHECK(yuzu::test::schema_violation(schema, a) == "");
+    CHECK_FALSE(a.contains("check"));
+    CHECK(a["accepted_actions"] == json::array({"delivered", "send_again", "abandon"}));
+
+    const auto b = structured_of(h.call(kGet, {{"id", open.id}}));
+    CHECK(yuzu::test::schema_violation(schema, b) == "");
+    REQUIRE(b.contains("check"));
+    CHECK(b["check"] ==
+          json{{"open", true}, {"deadline_ms", 1'800'000'000'000}, {"duplicate_found", false}});
+    CHECK(b["accepted_actions"] == json::array({"delivered", "abandon"}));
+
+    const auto c = structured_of(h.call(kGet, {{"id", many.id}}));
+    CHECK(yuzu::test::schema_violation(schema, c) == "");
+    REQUIRE(c.contains("check"));
+    CHECK(c["check"] == json{{"open", false}, {"duplicate_found", true}});
+    CHECK_FALSE(c["check"].contains("deadline_ms"));
+    CHECK(c["accepted_actions"] == json::array({"delivered", "abandon"}));
+
+    // The list rows carry no check.
+    const auto listed = structured_of(h.call(kList, json::object()));
+    for (const auto& item : listed["requests"])
+        CHECK_FALSE(item.contains("check"));
+}
+
 TEST_CASE("outbound request tools: operator and readonly tokens are refused a submit",
           "[mcp][outbound_request]") {
     for (const std::string tier : {"readonly", "operator"}) {
@@ -1146,6 +1222,30 @@ TEST_CASE("outbound request tools: the reads work for every tier, with views tha
               std::vector<std::string>{"OutboundRequest:Read", "OutboundRequest:Read"});
         CHECK(h.audit_rows_of("list_outbound_requests") == std::vector<std::string>{"success"});
         CHECK(h.audit_rows_of("get_outbound_request") == std::vector<std::string>{"success"});
+    }
+}
+
+TEST_CASE("outbound request tools: the credential reasons of a check show as one neutral reason",
+          "[mcp][outbound_request][outbound_probe][security]") {
+    Harness h;
+    const char* stored[] = {"probe_credential_unavailable", "probe_credential_mismatch",
+                            "probe_credential_missing"};
+    for (const char* reason : stored) {
+        auto r = make_record(kRequestId, ob::RequestState::NeedsResolution);
+        r.outcome_reason = reason;
+        h.records = {r};
+
+        const auto listed = structured_of(h.call(kList, json::object()));
+        INFO(reason);
+        REQUIRE(listed.contains("requests"));
+        REQUIRE(listed["requests"].size() == 1);
+        REQUIRE(listed["requests"][0].contains("outcome_reason"));
+        CHECK(listed["requests"][0]["outcome_reason"] == "probe_credential_problem");
+
+        const auto got = structured_of(h.call(kGet, {{"id", kRequestId}}));
+        REQUIRE(got.contains("outcome_reason"));
+        CHECK(got["outcome_reason"] == "probe_credential_problem");
+        CHECK(got.dump().find(reason) == std::string::npos);
     }
 }
 
@@ -2654,13 +2754,15 @@ TEST_CASE("outbound resolution[pg]: every refusal of the service maps to a fixed
     for (const auto& c :
          {Case{ob::ResolutionError::BadRequest, std::nullopt, kInvalidParams, false},
           Case{ob::ResolutionError::NotFound, std::nullopt, kInvalidParams, false},
-          Case{ob::ResolutionError::WrongState, ob::RequestState::Delivered, kInvalidParams,
-               false},
+          Case{ob::ResolutionError::WrongState, ob::RequestState::Delivered, kInvalidParams, false},
           Case{ob::ResolutionError::AttemptMismatch, ob::RequestState::NeedsResolution,
                kInvalidParams, false},
           Case{ob::ResolutionError::InFlight, ob::RequestState::Sending, kInvalidParams, false},
-          Case{ob::ResolutionError::DuplicateRiskUnconfirmed, std::nullopt, kInvalidParams,
+          Case{ob::ResolutionError::DuplicateRiskUnconfirmed, std::nullopt, kInvalidParams, false},
+          Case{ob::ResolutionError::CheckOpen, ob::RequestState::NeedsResolution, kInvalidParams,
                false},
+          Case{ob::ResolutionError::DuplicateFound, ob::RequestState::NeedsResolution,
+               kInvalidParams, false},
           Case{ob::ResolutionError::Unavailable, std::nullopt, kInternalError, true}}) {
         INFO(std::string{ob::resolution_error_name(c.error)});
         Supervised s;
@@ -3178,6 +3280,10 @@ TEST_CASE("outbound replay[pg]: every refusal of the service maps to a fixed ans
           Case{ob::ResolutionError::NotReplayable, ob::RequestState::Dead,
                ob::PreviewRefusal::PackChanged, kInvalidParams, 0},
           Case{ob::ResolutionError::QueueFull, std::nullopt, std::nullopt, kInternalError, 30000},
+          Case{ob::ResolutionError::CheckOpen, ob::RequestState::NeedsResolution, std::nullopt,
+               kInvalidParams, 0},
+          Case{ob::ResolutionError::DuplicateFound, ob::RequestState::NeedsResolution, std::nullopt,
+               kInvalidParams, 0},
           Case{ob::ResolutionError::Unavailable, std::nullopt, std::nullopt, kInternalError,
                5000}}) {
         INFO(std::string{ob::resolution_error_name(c.error)});

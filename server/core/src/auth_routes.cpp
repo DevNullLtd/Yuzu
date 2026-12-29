@@ -37,11 +37,13 @@
 #include "password_policy.hpp" // #5342 — password_exceeds_max (the /login max)
 #include "principal_class.hpp"
 #include "rest_a4_envelope_http.hpp" // detail::a4_denial — the unified A4 denial wrapper (#1470)
+#include "request_activity.hpp"      // session_touch_for_request: is this the operator's activity
 #include "saml_principal.hpp"  // saml_principal_id / is_valid_saml_component — ADR-2001 PR4a
 #include "saml_scim_link.hpp"  // link_saml_login_to_scim — ADR-2001 PR4a login-site orchestration
 #include "service_minter_authority.hpp" // authz::service_minter_check: the minting account's bound
 #include "service_scope_policy.hpp" // authz::service_scope_global_safe — #2298 PR 3 default-deny table
 #include "session_store.hpp" // LocalMfaProof: the verified {generation, instant} a mint or stamp carries (#6079)
+#include "unauthenticated_response.hpp" // respond_session_unreadable
 #include "web_utils.hpp" // audit_token — CWE-117 neutralisation for the audit-failure warn
 
 #include <yuzu/version.hpp> // kVersionString — the version on the landing page's slim bar
@@ -224,6 +226,17 @@ static std::string oidc_bind_cookie_clear(bool https) {
 // scope, so no request path can reach the injection.
 struct AuditProbeScope;
 thread_local AuditProbeScope* g_probe_scope = nullptr;
+
+// The request the last `resolve_session` on this thread could not read a session for, or null
+// (`AuthRoutes::session_unreadable`). Reset by every resolution, compared by address only.
+// Address equality does not tell requests apart (httplib reuses the same stack slot for every
+// request on a thread), so the reset in `resolve_session_unbound` is the only discriminator:
+// every reader must run after a resolution of its own request.
+thread_local const httplib::Request* g_unreadable_session_request = nullptr;
+
+bool is_sign_out_request(const httplib::Request& req) {
+    return req.method == "POST" && req.path == "/logout";
+}
 
 struct AuditProbeScope {
     std::optional<auth::Session> session; ///< what the gate's `require_auth` resolved, once
@@ -664,6 +677,32 @@ std::optional<auth::Session> AuthRoutes::resolve_session(const httplib::Request&
     return session;
 }
 
+std::optional<auth::Session> AuthRoutes::resolve_session_or_sign_out(const httplib::Request& req) {
+    if (auto session = resolve_session(req))
+        return session;
+    if (!is_sign_out_request(req))
+        return std::nullopt;
+    const auto token = extract_session_cookie(req);
+    if (token.empty() || token.size() > auth::kMaxSessionTokenLength)
+        return std::nullopt;
+    // Only a cookie this server has admitted is let through. Any other gets the ordinary
+    // unauthenticated answer, so it writes no audit row. While the store cannot be read for it,
+    // a same-site sign-out is still remembered (bounded, memory only): this server refuses the
+    // cookie from then on, and a retry once the store answers again deletes the row.
+    if (!auth_mgr_.session_admitted_here(token)) {
+        if (session_unreadable(req) &&
+            !browser_write_is_cross_site(
+                /*auth_source=*/"", req.get_header_value("Host"), req.get_header_value("Origin"),
+                req.get_header_value("Referer"), cfg_.csrf_trusted_origins, cfg_.https_enabled))
+            auth_mgr_.record_unadmitted_sign_out(token);
+        return std::nullopt;
+    }
+    auth::Session sign_out_only;
+    sign_out_only.role = auth::Role::user;
+    sign_out_only.auth_source.clear();
+    return sign_out_only;
+}
+
 std::optional<auth::Session> AuthRoutes::resolve_session_unbound(const httplib::Request& req) {
     // The credential sources read here (Cookie, Authorization, X-Yuzu-Token) are mirrored by
     // health::request_carries_credential (health_routes.hpp), which decides whether /health
@@ -671,11 +710,22 @@ std::optional<auth::Session> AuthRoutes::resolve_session_unbound(const httplib::
     // source added below must also be added there.
     //
     // 1. Try session cookie (existing browser auth)
+    g_unreadable_session_request = nullptr;
     auto token = extract_session_cookie(req);
     // Guard against oversized cookie values before passing to validate_session (#630).
     if (token.size() > auth::kMaxSessionTokenLength)
         return std::nullopt;
-    auto session = auth_mgr_.validate_session(token, auth::SessionTouch::kSlide);
+    // A request the page made by itself is read without sliding the idle window, and is told
+    // apart when the session could not be read at all (`session_unreadable`). So is a sign-out:
+    // sending it to sign-in would look as if the session had ended.
+    bool unreadable = false;
+    const bool sign_out = is_sign_out_request(req);
+    const auto touch = session_touch_for_request(req);
+    auto session = auth_mgr_.validate_session(token, touch, &unreadable,
+                                              /*confirmation_age=*/nullptr,
+                                              /*unnarrowed=*/sign_out);
+    if (unreadable && (sign_out || touch == auth::SessionTouch::kNone))
+        g_unreadable_session_request = &req;
     if (session) {
         // Lazily reap a passively-lapsed JIT elevation on the cookie chokepoint
         // (residual-risk follow-up A, security review 2026-06-30): there is no
@@ -986,9 +1036,17 @@ std::optional<auth::Session> AuthRoutes::require_auth(const httplib::Request& re
         return session;
     }
 
+    if (session_unreadable(req)) {
+        respond_session_unreadable(res);
+        return std::nullopt;
+    }
     res.status = 401;
     res.set_content(detail::a4_denial(res, 401, "unauthorized"), "application/json");
     return std::nullopt;
+}
+
+bool AuthRoutes::session_unreadable(const httplib::Request& req) noexcept {
+    return g_unreadable_session_request == &req;
 }
 
 bool AuthRoutes::require_admin(const httplib::Request& req, httplib::Response& res) {
@@ -2507,7 +2565,7 @@ bool AuthRoutes::deny_service_scoped_service_tag_mutation(const httplib::Request
 
 void AuthRoutes::emit_event(const std::string& event_type, const httplib::Request& req,
                             const nlohmann::json& attrs, const nlohmann::json& payload_data,
-                            Severity sev) {
+                            Severity sev, const auth::Session* known) {
     if (!analytics_store_)
         return;
     AnalyticsEvent ae;
@@ -2516,7 +2574,7 @@ void AuthRoutes::emit_event(const std::string& event_type, const httplib::Reques
     ae.attributes = attrs;
     ae.payload = payload_data;
 
-    auto session = resolve_session(req);
+    auto session = known ? std::optional<auth::Session>(*known) : resolve_session(req);
     if (!session) // as make_audit_event: the event keeps the request's first actor
         if (const auto* first = request_pin::first_actor())
             session = *first;
@@ -2524,7 +2582,9 @@ void AuthRoutes::emit_event(const std::string& event_type, const httplib::Reques
         ae.principal = session->username;
         // effective_role: an elevated session's analytics row reflects admin too
         // (#1748 H1/L4). No-op when not elevated.
-        ae.principal_role = auth::role_to_string(auth::effective_role(*session));
+        // A default-constructed session (`/logout` with no account to name) has no role either.
+        if (!session->username.empty())
+            ae.principal_role = auth::role_to_string(auth::effective_role(*session));
         // HASHED, never the raw cookie (ADR-0049 governance Gate 2, 2026-08-16):
         // this value is durably persisted into AnalyticsEventStore (unbounded
         // retention on Postgres, ADR-0049) and readable by anyone holding the
@@ -5070,22 +5130,78 @@ void AuthRoutes::register_routes(HttpRouteSink& sink) {
     sink.Post("/logout", [this](const httplib::Request& req, httplib::Response& res) {
         auto token = extract_session_cookie(req);
         // db_persisted=false ⇒ the durable session row was NOT deleted (store
-        // error); the cookie can still rehydrate a valid session on another
-        // replica / if copied, so logout is only PARTIAL — do not audit/report a
-        // clean success (adversarial-round blocker #3). The local cache is erased
-        // and the client cookie is cleared regardless (this browser is logged
-        // out), but ops + API callers are told the durable delete failed so it
-        // can be retried; the degrade metric was already incremented in
-        // invalidate_session.
-        const bool db_persisted = token.empty() ? true : auth_mgr_.invalidate_session(token);
-        audit_log(req, "auth.logout", db_persisted ? "success" : "partial", /*target_type=*/{},
-                  /*target_id=*/{}, db_persisted ? "" : "db_error=true");
-        emit_event("auth.logout", req);
+        // error); the cookie could still rehydrate a valid session on another
+        // replica, so logout is only PARTIAL: do not audit/report a clean
+        // success (adversarial-round blocker #3). The degrade metric was already
+        // incremented in invalidate_session.
+        //
+        // Read before the sign-out: afterwards the session is gone or refused, so neither the
+        // audit row nor the event could name it.
+        const auto who = resolve_session(req);
+        // This route ends the COOKIE's session. A request that also carries a token header can
+        // be pinned to, or fall back to, that token's account, so its row and event take the
+        // name from the cookie alone, and no name when the cookie cannot be read.
+        const bool two_credentials = !token.empty() &&
+                                     (!req.get_header_value("Authorization").empty() ||
+                                      !req.get_header_value("X-Yuzu-Token").empty());
+        std::optional<auth::Session> signed_out = who;
+        if (two_credentials) {
+            signed_out.reset();
+            if (token.size() <= auth::kMaxSessionTokenLength && !session_unreadable(req))
+                signed_out = auth_mgr_.validate_session(token, auth::SessionTouch::kNone,
+                                                        /*unreadable=*/nullptr,
+                                                        /*confirmation_age=*/nullptr,
+                                                        /*unnarrowed=*/true);
+        }
+        // When that read could not reach the session or its account (`session_unreadable`), the
+        // sign-out's existence read is skipped, so that a failing store does not hold the worker
+        // for a further store timeout. The delete is still attempted. This handler's own read
+        // decides, not the pre-routing one, so a store that has answered again is asked as usual
+        // and the signed-out account is named before its row is deleted.
+        const auto outcome = token.empty()
+                                 ? auth::AuthManager::SignOut::kDone
+                                 : auth_mgr_.sign_out_session(token, session_unreadable(req));
+        const bool db_persisted = outcome == auth::AuthManager::SignOut::kDone ||
+                                  outcome == auth::AuthManager::SignOut::kNoSession;
+        // No row only when the store answered that there is no such session and no credential
+        // named a principal.
+        if (outcome != auth::AuthManager::SignOut::kNoSession || who) {
+            const std::string result = db_persisted ? "success" : "partial";
+            const std::string detail = db_persisted ? "" : "db_error=true";
+            // A default-constructed session names nobody and stops the helpers resolving the
+            // request again.
+            if (two_credentials && !signed_out) {
+                audit_log_for_principal(req, "auth.logout", result, /*principal=*/{},
+                                        /*principal_role=*/{}, /*target_type=*/{},
+                                        /*target_id=*/{}, detail);
+                const auth::Session nobody{};
+                emit_event("auth.logout", req, {}, {}, Severity::kInfo, &nobody);
+            } else {
+                if (signed_out)
+                    audit_log_for_session(
+                        req, *signed_out,
+                        auth::role_to_string(auth::effective_role(*signed_out)), "auth.logout",
+                        result, /*target_type=*/{}, /*target_id=*/{}, detail);
+                else if (const auto admitted_as =
+                             token.empty() ? std::string{} : auth_mgr_.session_admitted_username(token);
+                         !admitted_as.empty())
+                    // A retry finds the session already refused here, so nothing resolves; the
+                    // record of the admission still names the account.
+                    audit_log_for_principal(req, "auth.logout", result, admitted_as,
+                                            /*principal_role=*/{}, /*target_type=*/{},
+                                            /*target_id=*/{}, detail);
+                else
+                    audit_log(req, "auth.logout", result, /*target_type=*/{}, /*target_id=*/{},
+                              detail);
+                emit_event("auth.logout", req, {}, {}, Severity::kInfo,
+                           signed_out ? &*signed_out : nullptr);
+            }
+        }
         const bool is_htmx = !req.get_header_value("HX-Request").empty();
         if (!db_persisted) {
             // FAIL CLOSED (adversarial-round #2, C2): the durable row was NOT
-            // deleted, so the session is still valid (it rehydrates on any cache
-            // miss / on another replica / from a copied cookie). Do NOT clear the
+            // deleted. This server refuses the session (kRefusedHere), but another
+            // server, or this one after a restart, would accept it. Do NOT clear the
             // cookie — that would look like a clean logout AND destroy the only
             // credential a retry needs — and do NOT redirect an HTMX client to
             // /login. Return a visible error on BOTH surfaces so the human/API
@@ -5093,6 +5209,20 @@ void AuthRoutes::register_routes(HttpRouteSink& sink) {
             // is idempotent). The degrade metric already fired in
             // invalidate_session; ops sees the `partial` audit row.
             res.status = 503;
+            if (outcome == auth::AuthManager::SignOut::kRefusedHere) {
+                if (is_htmx)
+                    res.set_content(
+                        "<div class=\"error\">Sign-out is not complete. This server has signed "
+                        "this session out, but the stored session could not be deleted, so "
+                        "another server, or this one after a restart, may still accept it. "
+                        "Please retry.</div>",
+                        "text/html");
+                else
+                    res.set_content(
+                        R"({"status":"partial","detail":"this server has signed the session out, but the stored session could not be deleted; another server, or this one after a restart, may still accept it; retry to complete sign-out"})",
+                        "application/json");
+                return;
+            }
             if (is_htmx)
                 res.set_content("<div class=\"error\">Logout could not be completed (the session "
                                 "store is unavailable). You are still signed in — please retry.</div>",

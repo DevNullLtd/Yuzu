@@ -75,6 +75,7 @@ TEST_CASE("request state: transition_allowed over every pair", "[outbound_reques
         {S::NeedsResolution, S::Delivered},
         {S::NeedsResolution, S::Pending},
         {S::NeedsResolution, S::Abandoned},
+        {S::NeedsResolution, S::Sending},
         {S::Dead, S::Pending},
         {S::Dead, S::Cancelled},
     };
@@ -95,8 +96,12 @@ TEST_CASE("request state: transition_allowed over every pair", "[outbound_reques
     CHECK_FALSE(transition_allowed(S::Dead, S::Abandoned));
     // A claimed request finishes its attempt first.
     CHECK_FALSE(transition_allowed(S::Sending, S::Expired));
-    // An ambiguous request is resolved by an operator, never claimed again.
-    CHECK_FALSE(transition_allowed(S::NeedsResolution, S::Sending));
+    // An ambiguous request is resolved by an operator or by the check of its unclear send: the one
+    // move out of needs_resolution into sending is the claim of that check. No move leads from
+    // needs_resolution to retry_wait or dead.
+    CHECK(transition_allowed(S::NeedsResolution, S::Sending));
+    CHECK_FALSE(transition_allowed(S::NeedsResolution, S::RetryWait));
+    CHECK_FALSE(transition_allowed(S::NeedsResolution, S::Dead));
     // Out-of-range values allow nothing.
     CHECK_FALSE(transition_allowed(S::kCount, S::Pending));
     CHECK_FALSE(transition_allowed(S::Pending, S::kCount));

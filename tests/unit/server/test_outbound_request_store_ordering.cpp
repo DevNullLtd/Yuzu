@@ -221,7 +221,7 @@ struct Fixture {
             if (state == "abandoned") {
                 // The settle left the sender's outcome row owed, and the store's resolve does not
                 // match a request that owes it: store it (clear the flag) first.
-                REQUIRE(store->mark_audit_written(id, 1).value());
+                REQUIRE(store->mark_audit_written(id, 1, "ambiguous_send").value());
                 REQUIRE(store->resolve_abandon(id, 1).value().applied);
             }
         } else if (state == "dead") {
@@ -290,7 +290,7 @@ TEST_CASE("request store[pg]: migration v5 adds the ordering key, its position a
           "[pg][outbound_request][outbound_ordering]") {
     Fixture f;
     CHECK(f.value("SELECT version FROM public.schema_meta WHERE store = "
-                  "'outbound_request_store'") == "5");
+                  "'outbound_request_store'") == "6");
     CHECK(f.value("SELECT string_agg(column_name || ':' || data_type || ':' || is_nullable, ',' "
                   "ORDER BY column_name) FROM information_schema.columns WHERE table_schema = "
                   "'outbound_request_store' AND table_name = 'request' AND column_name IN "
@@ -898,7 +898,7 @@ TEST_CASE("request store[pg]: a keyed retry_wait head that owes its outcome row 
     CHECK(f.store->get(head, RequestReadScope::all()).value().audit_owed);
 
     // The row is stored: the head is claimed again, and the later request still waits for it.
-    REQUIRE(f.store->mark_audit_written(head, 1).value());
+    REQUIRE(f.store->mark_audit_written(head, 1, f.column(head, "outcome_reason")).value());
     const auto again = f.claim_exactly(head);
     CHECK(again.attempt_no == 2);
     CHECK_FALSE(f.claim().has_value());
@@ -953,7 +953,7 @@ TEST_CASE("request store[pg]: cancelling a keyed dead head ends it, keeps its ou
     CHECK(f.column(head, "state") == "dead");
     CHECK(f.column(head, "outcome_reason") == "rejected_by_vendor");
     CHECK(f.column(head, "updated_at") == before);
-    REQUIRE(f.store->mark_audit_written(head, 1).value());
+    REQUIRE(f.store->mark_audit_written(head, 1, f.column(head, "outcome_reason")).value());
 
     const auto out = cancel_now(*f.store, head);
     REQUIRE(out.has_value());
@@ -983,7 +983,7 @@ TEST_CASE("request store[pg]: a cancel releases a keyed dead request and nothing
     // An unkeyed dead request blocks nothing and stays as it is.
     const auto unkeyed = f.enqueue("unkeyed", std::nullopt, 8);
     f.bring_to(unkeyed, "dead");
-    REQUIRE(f.store->mark_audit_written(unkeyed, 1).value());
+    REQUIRE(f.store->mark_audit_written(unkeyed, 1, f.column(unkeyed, "outcome_reason")).value());
     const auto refused = cancel_now(*f.store, unkeyed);
     REQUIRE(refused.has_value());
     CHECK_FALSE(refused->applied);
@@ -993,13 +993,14 @@ TEST_CASE("request store[pg]: a cancel releases a keyed dead request and nothing
     // verbs, not by cancel.
     const auto resolve = f.enqueue("resolve", "order-r", 9);
     f.bring_to(resolve, "needs_resolution");
-    REQUIRE(f.store->mark_audit_written(resolve, 1).value());
+    REQUIRE(f.store->mark_audit_written(resolve, 1, f.column(resolve, "outcome_reason")).value());
     CHECK_FALSE(cancel_now(*f.store, resolve).value().applied);
     CHECK(f.column(resolve, "state") == "needs_resolution");
     // A keyed request that was delivered has nothing to release.
     const auto delivered = f.enqueue("delivered", "order-d", 10);
     f.bring_to(delivered, "delivered");
-    REQUIRE(f.store->mark_audit_written(delivered, 1).value());
+    REQUIRE(
+        f.store->mark_audit_written(delivered, 1, f.column(delivered, "outcome_reason")).value());
     CHECK_FALSE(cancel_now(*f.store, delivered).value().applied);
     CHECK(f.column(delivered, "state") == "delivered");
 }
@@ -1017,7 +1018,7 @@ TEST_CASE("request store[pg]: sending a needs_resolution head again keeps its po
 
     // The sender's outcome row of the ambiguous attempt is stored (flag cleared) first: the
     // store's resolve does not match a request that still owes it.
-    REQUIRE(f.store->mark_audit_written(head, 1).value());
+    REQUIRE(f.store->mark_audit_written(head, 1, f.column(head, "outcome_reason")).value());
     const auto again = f.store->resolve_send_again(head, 1, std::chrono::seconds{3600});
     REQUIRE(again.has_value());
     REQUIRE(again->applied);
@@ -1068,7 +1069,7 @@ TEST_CASE("request store[pg]: get names the earliest request that holds the key 
 
     // Released (once the sender's own outcome row is stored and its flag cleared, which the cancel
     // requires), the next one waits on nothing, and the one behind it names the next.
-    REQUIRE(f.store->mark_audit_written(head, 1).value());
+    REQUIRE(f.store->mark_audit_written(head, 1, f.column(head, "outcome_reason")).value());
     REQUIRE(cancel_now(*f.store, head).value().applied);
     CHECK_FALSE(f.store->get(middle, RequestReadScope::all()).value().blocked_by.has_value());
     CHECK(f.store->get(last, RequestReadScope::all()).value().blocked_by == middle);
