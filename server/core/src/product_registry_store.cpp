@@ -141,8 +141,8 @@ const std::vector<pg::PgMigration>& migrations() {
          "  PRIMARY KEY (raw_name, raw_publisher, ecosystem));"},
         {3,
          // Operator governance tags on the canonical product (ADR-3018 Decision 15: product
-         // tags stay core). Constant defaults: metadata-only, no table rewrite. They live on
-         // `products` alone, never on `title_dimension`.
+         // tags stay core). Constant defaults: no table rewrite. They live on `products` alone,
+         // never on `title_dimension`.
          "ALTER TABLE products "
          "  ADD COLUMN IF NOT EXISTS governance_status TEXT NOT NULL DEFAULT 'none' "
          "    CHECK (governance_status IN ('approved', 'prohibited', 'evaluation', 'none')),"
