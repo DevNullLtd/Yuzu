@@ -70,7 +70,7 @@ TEST_CASE("macOS mapped: an executable region of a vnode is a row, one per file"
     FakeProc fake;
     fake.regions = {region(0x1000, "/bin/a"), region(0x2000, "/bin/a"),
                     region(0x3000, "/lib/data", 10, 1), region(0x4000, "/lib/anon", 0),
-                    region(0x5000, "", 11), region(0x6000, "/lib/b", 12)};
+                    region(0x6000, "/lib/b", 12)};
     fake.regions.back().nlink = 0;
     fake.regions.back().dev = 0x80000001u;
     const auto p = run(fake);
@@ -82,6 +82,19 @@ TEST_CASE("macOS mapped: an executable region of a vnode is a row, one per file"
     CHECK(p.rows[0].object_id == 9);
     CHECK(p.rows[1].link_state == LinkState::unlinked);
     CHECK(p.rows[1].object_dev == mac_device_identity(0x80000001u)); // sign-widened, as fstat
+}
+
+TEST_CASE("macOS mapped: an executable vnode region with no path is unlisted, and the walk goes on",
+          "[mapped_files][agent]") {
+    FakeProc fake;
+    fake.regions = {region(0x1000, "/bin/a"), region(0x2000, "", 11), region(0x3000, "/lib/b", 12)};
+    const auto p = run(fake);
+    CHECK(p.outcome == ProcessOutcome::partial_enumeration_error);
+    CHECK(p.unlisted == 1);
+    CHECK(p.error == EIO);
+    REQUIRE(p.rows.size() == 2);
+    CHECK(*p.rows[0].name == "/bin/a");
+    CHECK(*p.rows[1].name == "/lib/b");
 }
 
 TEST_CASE("macOS mapped: a path that fills its buffer is a cut name", "[mapped_files][agent]") {

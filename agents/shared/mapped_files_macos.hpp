@@ -116,8 +116,14 @@ inline ProcessDescriptors assemble_macos_mapped(std::uint32_t pid, const MacRegi
             break;
         }
         address = next;
-        if ((region.protection & kMacProtExecute) == 0 || region.ino == 0 || region.path.empty())
+        if ((region.protection & kMacProtExecute) == 0 || region.ino == 0)
             continue;
+        if (region.path.empty()) { // the kernel could not build the name: a name that did not answer
+            errors.note(EIO);
+            note_cut(partial_enumeration_error);
+            ++out.unlisted;
+            continue;
+        }
         MappedFile file{.path = std::move(region.path),
                         .dev = mac_device_identity(region.dev),
                         .ino = region.ino,
