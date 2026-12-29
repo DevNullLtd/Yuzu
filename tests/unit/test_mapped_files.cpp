@@ -61,6 +61,18 @@ TEST_CASE("mapped account: a duplicate and a refused candidate leave its size un
     CHECK(budget.name_bytes_left == left);
 }
 
+TEST_CASE("mapped account: one process holds 4,096 distinct files and no more",
+          "[mapped_files][agent]") {
+    sh::DescriptorBudget budget;
+    sh::MappedAccount account{budget};
+    std::vector<sh::OpenDescriptor> rows;
+    for (std::uint64_t ino = 1; ino <= sh::kMaxMappedFilesPerProcess; ++ino)
+        REQUIRE(account.add(file("/a", ino), rows) == complete);
+    CHECK(account.add(file("/a", sh::kMaxMappedFilesPerProcess + 1), rows) ==
+          partial_descriptor_cap);
+    CHECK(rows.size() == sh::kMaxMappedFilesPerProcess);
+}
+
 TEST_CASE("mapped account: the list's row and name-byte caps answer list_cap",
           "[mapped_files][agent]") {
     std::vector<sh::OpenDescriptor> rows;
