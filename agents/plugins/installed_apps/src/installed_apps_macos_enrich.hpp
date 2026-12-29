@@ -4,7 +4,8 @@
 // ADR-0028's binding condition, the `list` action's bundle_id -- now read by the
 // agent-core bounded pass, see installed_apps_bundle_ids.hpp):
 // per-app bundle identifier + signer + integrity, read NATIVELY (CFBundle +
-// Security.framework's SecStaticCode API), never a subprocess. Modeled on
+// Security.framework's SecStaticCode API), and the added time (getattrlist) that
+// gives a `list_inventory` row its install_date, never a subprocess. Modeled on
 // certificates_plugin.cpp's read_keychain_secitem() for the
 // Security/CoreFoundation linkage + ScopedCFRef discipline (the ESTABLISHED
 // pattern for real CF/Security API calls in this tree); filesystem_macos_sig.hpp
