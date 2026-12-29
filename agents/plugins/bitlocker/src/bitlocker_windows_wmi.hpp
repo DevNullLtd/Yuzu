@@ -24,7 +24,8 @@
  *           encrypting, decrypting; unknown when a call failed or a value is outside the table
  *   method  from GetEncryptionMethod: one lower-case token, `-` when the call failed or names none
  *
- * A failed method call degrades only its own field, never the other's, and nothing is guessed.
+ * A failed method call degrades only its own field, never the other's, nothing is guessed, and the
+ * answer is constrained (`bitlocker:volume_method_failed`).
  *
  * acquire_volume_row() takes the two method calls as an injected executor, so the wiring itself
  * (does GetEncryptionMethod's result reach the row) is testable with canned rows.
@@ -40,6 +41,7 @@
 
 #include <constraint_accumulator.hpp>
 #include <protection_row_schema.hpp>
+#include <wmi_error_token.hpp>
 
 namespace yuzu::bitlocker::windows {
 
@@ -170,14 +172,26 @@ inline std::string build_volume_object_path(const std::string& device_id) {
     return "-";
 }
 
+/// Whether a method call answered: a result row with a ReturnValue of 0 that carries `out_param`. A
+/// value outside the tables above is an answer; a call with no such row is a failed read.
+[[nodiscard]] inline bool method_answered(const std::optional<WmiRow>& row,
+                                          const std::string& out_param) {
+    if (!row)
+        return false;
+    const auto code = row->find("ReturnValue");
+    return code != row->end() && code->second == "0" && row->contains(out_param);
+}
+
 /// One volume's row, or nullopt when the volume has no DeviceID or no id the schema accepts, before
 /// any WMI call. `exec_method(
 /// object_path, method_name)` returns the method call's single out-parameter row, or nullopt on
 /// any transport or call failure (the real call site logs it). Both methods are called, so a
-/// failure of one never suppresses the other's field.
+/// failure of one never suppresses the other's field; either failure records a token on
+/// `constraint`.
 template <typename MethodExecutor>
-[[nodiscard]] inline std::optional<std::string> acquire_volume_row(const EncryptableVolume& vol,
-                                                                    MethodExecutor&& exec_method) {
+[[nodiscard]] inline std::optional<std::string>
+acquire_volume_row(const EncryptableVolume& vol, MethodExecutor&& exec_method,
+                   yuzu::shared::ConstraintAccumulator& constraint) {
     if (vol.device_id.empty())
         return std::nullopt;
     const auto id = volume_id(vol);
@@ -186,6 +200,9 @@ template <typename MethodExecutor>
     const auto object_path = build_volume_object_path(vol.device_id);
     const auto conversion_row = exec_method(object_path, std::string("GetConversionStatus"));
     const auto method_row = exec_method(object_path, std::string("GetEncryptionMethod"));
+    if (!method_answered(conversion_row, "ConversionStatus") ||
+        !method_answered(method_row, "EncryptionMethod"))
+        constraint.add_failure("bitlocker:volume_method_failed");
     const std::string_view state = encryption_state(
         conversion_row ? parse_conversion_status(*conversion_row) : std::string{},
         vol.protection_status_raw);
@@ -209,7 +226,7 @@ acquire_state_rows(const std::vector<EncryptableVolume>& volumes, MethodExecutor
             constraint.add_failure("bitlocker:volume_rows_capped");
             break;
         }
-        auto row = acquire_volume_row(vol, exec_method);
+        auto row = acquire_volume_row(vol, exec_method, constraint);
         if (!row) {
             constraint.add_failure("bitlocker:volume_id_unreadable");
             continue;
@@ -223,14 +240,19 @@ acquire_state_rows(const std::vector<EncryptableVolume>& volumes, MethodExecutor
 /// the admin rights root\CIMV2\Security\MicrosoftVolumeEncryption requires
 /// (that namespace is access-controlled — MS docs), rather than some other
 /// failure (provider not registered, RPC server unavailable, etc).
-/// Matched case-insensitively against the handful of phrasings COM/WMI
-/// actually produce for E_ACCESSDENIED, so an unprivileged run can be
+/// Matched on a wmi_bounded token's HRESULT (the shared WMI classifier:
+/// WBEM_E_ACCESS_DENIED and E_ACCESSDENIED), and case-insensitively against
+/// the handful of phrasings COM/WMI produce for a refusal, so an unprivileged run can be
 /// mapped to a typed "permission_denied" result instead of a generic
 /// error — an operator sees WHY an unprivileged agent gets no BitLocker
 /// data instead of a raw COM failure string.
 inline bool is_permission_denied(const std::optional<std::string>& error) {
     if (!error.has_value())
         return false;
+    if (const auto hr = yuzu::shared::wmi_token::hresult_from_token(*error);
+        hr && yuzu::shared::wmi_token::classify_hresult(*hr) ==
+                  yuzu::shared::wmi_token::WmiReadOutcome::denied)
+        return true;
     std::string lower;
     lower.reserve(error->size());
     for (char c : *error)

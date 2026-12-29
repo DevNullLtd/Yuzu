@@ -149,11 +149,15 @@ TEST_CASE("is_permission_denied recognizes the E_ACCESSDENIED phrasings",
     CHECK(is_permission_denied(std::optional<std::string>{"Access is denied."}));
     CHECK(is_permission_denied(std::optional<std::string>{"ACCESS DENIED"}));
     CHECK(is_permission_denied(std::optional<std::string>{"WMI call failed: 0x80070005"}));
+    // wmi_bounded's own tokens: WBEM_E_ACCESS_DENIED at connect and at query.
+    CHECK(is_permission_denied(std::optional<std::string>{"wmi_connect_failed_0x80041003"}));
+    CHECK(is_permission_denied(std::optional<std::string>{"wmi_query_failed_0x80041003"}));
 }
 
 TEST_CASE("is_permission_denied is false for an unrelated error or no error",
           "[agent][bitlocker_windows_wmi]") {
     CHECK_FALSE(is_permission_denied(std::optional<std::string>{"RPC server unavailable"}));
+    CHECK_FALSE(is_permission_denied(std::optional<std::string>{"wmi_connect_failed_0x8004100E"}));
     CHECK_FALSE(is_permission_denied(std::nullopt));
 }
 
@@ -197,7 +201,9 @@ TEST_CASE("acquire_volume_row: calls both methods by their documented names, on 
     exec.responses["GetConversionStatus"] = {{"ReturnValue", "0"}, {"ConversionStatus", "1"}};
     exec.responses["GetEncryptionMethod"] = {{"ReturnValue", "0"}, {"EncryptionMethod", "6"}};
 
-    CHECK(acquire_volume_row(vol, std::ref(exec)) == "encryption|C:|encrypted|xts_aes_128");
+    yuzu::shared::ConstraintAccumulator constraint;
+    CHECK(acquire_volume_row(vol, std::ref(exec), constraint) == "encryption|C:|encrypted|xts_aes_128");
+    CHECK_FALSE(constraint.any_failure());
 
     REQUIRE(exec.calls.size() == 2);
     CHECK(exec.calls[0].first == build_volume_object_path(vol.device_id));
@@ -206,18 +212,46 @@ TEST_CASE("acquire_volume_row: calls both methods by their documented names, on 
     CHECK(exec.calls[1].second == "GetEncryptionMethod");
 }
 
-TEST_CASE("acquire_volume_row: a failed method call degrades only its own field",
+TEST_CASE("acquire_volume_row: a failed method call degrades only its own field, and constrains",
           "[agent][bitlocker_windows_wmi]") {
     RecordingExecutor no_method;
     no_method.responses["GetConversionStatus"] = {{"ReturnValue", "0"}, {"ConversionStatus", "1"}};
-    CHECK(acquire_volume_row(volume("E:", "1"), std::ref(no_method)) ==
+    yuzu::shared::ConstraintAccumulator method_missing;
+    CHECK(acquire_volume_row(volume("E:", "1"), std::ref(no_method), method_missing) ==
           "encryption|E:|encrypted|-");
+    CHECK(method_missing.reason() == "bitlocker:volume_method_failed");
 
     RecordingExecutor no_conversion;
     no_conversion.responses["GetEncryptionMethod"] = {{"ReturnValue", "0"},
                                                       {"EncryptionMethod", "6"}};
-    CHECK(acquire_volume_row(volume("F:", "0"), std::ref(no_conversion)) ==
+    yuzu::shared::ConstraintAccumulator conversion_missing;
+    CHECK(acquire_volume_row(volume("F:", "0"), std::ref(no_conversion), conversion_missing) ==
           "encryption|F:|unknown|xts_aes_128");
+    CHECK(conversion_missing.reason() == "bitlocker:volume_method_failed");
+}
+
+TEST_CASE("acquire_volume_row: a method that returns an error code or no value is a failed read",
+          "[agent][bitlocker_windows_wmi]") {
+    const WmiRow good{{"ReturnValue", "0"}, {"ConversionStatus", "1"}};
+    for (const WmiRow& bad : {WmiRow{{"ReturnValue", "2147942405"}, {"ConversionStatus", "1"}},
+                              WmiRow{{"ReturnValue", "0"}}, WmiRow{{"ConversionStatus", "1"}}}) {
+        RecordingExecutor exec;
+        exec.responses["GetConversionStatus"] = bad;
+        exec.responses["GetEncryptionMethod"] = {{"ReturnValue", "0"}, {"EncryptionMethod", "6"}};
+        yuzu::shared::ConstraintAccumulator constraint;
+        CHECK(acquire_volume_row(volume("C:", "1"), std::ref(exec), constraint) ==
+              "encryption|C:|unknown|xts_aes_128");
+        CHECK(constraint.reason() == "bitlocker:volume_method_failed");
+    }
+
+    // A code outside the tables is an answer, not a failed read.
+    RecordingExecutor unlisted;
+    unlisted.responses["GetConversionStatus"] = good;
+    unlisted.responses["GetEncryptionMethod"] = {{"ReturnValue", "0"}, {"EncryptionMethod", "99"}};
+    yuzu::shared::ConstraintAccumulator clean;
+    CHECK(acquire_volume_row(volume("C:", "1"), std::ref(unlisted), clean) ==
+          "encryption|C:|encrypted|-");
+    CHECK_FALSE(clean.any_failure());
 }
 
 TEST_CASE("acquire_volume_row: a volume with no id gets no row and no WMI call",
@@ -225,7 +259,8 @@ TEST_CASE("acquire_volume_row: a volume with no id gets no row and no WMI call",
     EncryptableVolume vol;
     vol.device_id = "no-braces";
     RecordingExecutor exec;
-    CHECK_FALSE(acquire_volume_row(vol, std::ref(exec)).has_value());
+    yuzu::shared::ConstraintAccumulator constraint;
+    CHECK_FALSE(acquire_volume_row(vol, std::ref(exec), constraint).has_value());
     CHECK(exec.calls.empty());
 }
 
@@ -255,11 +290,13 @@ TEST_CASE("acquire_state_rows: every emitted row is accepted by the schema",
 TEST_CASE("acquire_state_rows: a volume without an id is skipped and the answer constrained",
           "[agent][bitlocker_windows_wmi]") {
     RecordingExecutor exec;
+    exec.responses["GetConversionStatus"] = {{"ReturnValue", "0"}, {"ConversionStatus", "0"}};
+    exec.responses["GetEncryptionMethod"] = {{"ReturnValue", "0"}, {"EncryptionMethod", "0"}};
     EncryptableVolume bad;
     bad.device_id = "no-braces";
     yuzu::shared::ConstraintAccumulator constraint;
     const auto rows = acquire_state_rows({bad, volume("D:", "1")}, std::ref(exec), constraint);
-    CHECK(rows == std::vector<std::string>{"encryption|D:|unknown|-"});
+    CHECK(rows == std::vector<std::string>{"encryption|D:|not_encrypted|-"});
     CHECK(constraint.reason() == "bitlocker:volume_id_unreadable");
 }
 
@@ -292,6 +329,8 @@ TEST_CASE("acquire_state_rows: the row cap holds at the schema's limit and const
         return v;
     };
     RecordingExecutor exec;
+    exec.responses["GetConversionStatus"] = {{"ReturnValue", "0"}, {"ConversionStatus", "0"}};
+    exec.responses["GetEncryptionMethod"] = {{"ReturnValue", "0"}, {"EncryptionMethod", "0"}};
     yuzu::shared::ConstraintAccumulator at_cap;
     CHECK(acquire_state_rows(volumes(yuzu::shared::kProtectionMaxVolumes), std::ref(exec), at_cap)
               .size() == yuzu::shared::kProtectionMaxVolumes);
