@@ -398,6 +398,9 @@ struct AnswerSnapshot {
     /// A walk records one per excluded directory it met on a volume (a whole-volume exclusion is the mount), so the
     /// count is bounded by the exclusion list's 256 directories for each volume.
     std::vector<std::string> seen_exclusions;
+    /// Volumes shown `reconciling` because their lost change records are not stored yet (`show_unrecorded_loss`);
+    /// not a stored fact.
+    int64_t loss_unrecorded{0};
 };
 
 /// A stored directory below a parent.

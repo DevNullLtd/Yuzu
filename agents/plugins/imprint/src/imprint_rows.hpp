@@ -185,18 +185,20 @@ struct AnswerReasons {
     int64_t unverified{0};
     int64_t excluded{0};
     bool off{false};
+    int64_t loss_unrecorded{0};
 };
 
 /// The verdict with the answer's own reasons added: complete only when nothing is left out of what the index holds,
 /// which is every file's default data stream.
 [[nodiscard]] inline CoverageVerdict verdict_with(CoverageVerdict v, const AnswerReasons& r) noexcept {
     v.counts[static_cast<std::size_t>(Reason::excluded)] += r.excluded;
-    v.complete = v.complete && r.truncated == 0 && r.unverified == 0 && r.excluded == 0 && !r.off;
+    v.complete = v.complete && r.truncated == 0 && r.unverified == 0 && r.excluded == 0 && !r.off &&
+                 r.loss_unrecorded == 0;
     return v;
 }
 
 /// `coverage|<complete|partial>|<reason>=<n>,...`: the verdict's reasons in their fixed order, then `truncated`,
-/// `unverified` and `off=1`; `-` when there is none.
+/// `unverified`, `off=1` and `loss_unrecorded`; `-` when there is none.
 [[nodiscard]] inline std::string coverage_row(const CoverageVerdict& stored, const AnswerReasons& extra) {
     const CoverageVerdict v = verdict_with(stored, extra);
     std::string reasons;
@@ -210,6 +212,7 @@ struct AnswerReasons {
     put("truncated", extra.truncated);
     put("unverified", extra.unverified);
     put("off", extra.off ? 1 : 0);
+    put("loss_unrecorded", extra.loss_unrecorded);
     return std::format("coverage|{}|{}", v.complete ? "complete" : "partial", reasons.empty() ? "-" : reasons);
 }
 
@@ -267,6 +270,17 @@ struct Remainder {
 [[nodiscard]] inline std::string gap_row(std::string_view scope, std::string_view reason, int64_t entries) {
     return entries > 0 ? std::format("gap|{}|{}|entries={}", field(scope), reason, entries)
                        : std::format("gap|{}|{}|entries=unknown", field(scope), reason);
+}
+
+/// Shows each volume in `lost` (lost change records the store would not take) as `reconciling`, so it is one
+/// volume-wide gap and no volume reads `current` while its records are lost (ADR-3019 D6). Applied to a snapshot
+/// before any row is built from it.
+inline void show_unrecorded_loss(AnswerSnapshot& snap, const std::vector<int64_t>& lost) {
+    for (VolumeRecord& v : snap.volumes)
+        if (std::ranges::find(lost, v.volume_id) != lost.end()) {
+            v.state = VolumeState::reconciling;
+            ++snap.loss_unrecorded;
+        }
 }
 
 /// The remainder of the shown volumes. A volume still being walked, or one the index does not cover, is one
@@ -394,6 +408,7 @@ struct StatusFacts {
     add_gap_rows(out, remainder_rows(snap, shown));
     AnswerReasons reasons;
     reasons.off = !snap.settings.enabled;
+    reasons.loss_unrecorded = snap.loss_unrecorded;
     const CoverageVerdict verdict = verdict_of(snap.facts);
     out.add(RowKind::fixed, coverage_row(verdict, reasons));
     Answer answer;

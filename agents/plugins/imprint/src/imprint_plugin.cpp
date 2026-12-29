@@ -164,10 +164,13 @@ struct BaselineRun {
     imprint::StuckLog stuck_log;
 };
 
-/// A baseline run whose tag key state is published to `cell`, which the run's owner keeps for status.
-std::shared_ptr<BaselineRun> make_run(const std::shared_ptr<imprint::TagKeyCell>& cell) {
+/// A baseline run whose tag key state is published to `cell` and whose unstored losses to `losses`, which the run's
+/// owner keeps for the answers.
+std::shared_ptr<BaselineRun> make_run(const std::shared_ptr<imprint::TagKeyCell>& cell,
+                                      const std::shared_ptr<imprint::LossCell>& losses) {
     auto run = std::make_shared<BaselineRun>();
-    run->step.tag_key_cell = cell.get(); // the tick closure holds `cell` as long as it holds the run
+    run->step.tag_key_cell = cell.get(); // the tick closure holds both cells as long as it holds the run
+    run->step.loss_cell = losses.get();
     return run;
 }
 
@@ -317,6 +320,7 @@ private:
         lookups_ = imprint::LookupQueueOwner::open(); // the old load's queue closes with its owner
         note_ = std::make_shared<NoteCell>();
         key_cell_ = std::make_shared<imprint::TagKeyCell>();
+        loss_cell_ = std::make_shared<imprint::LossCell>();
         if (db_)
             db_->request_stop();
         worker_.reset();
@@ -330,7 +334,8 @@ private:
         }
         db_ = std::shared_ptr<imprint::ImprintDb>{std::move(*opened)};
         worker_ = std::make_unique<imprint::MaintenanceWorker>(
-            [db = db_, steps = steps_, note = note_, lookups = lookups_->queue(), cell = key_cell_, run = make_run(key_cell_)](
+            [db = db_, steps = steps_, note = note_, lookups = lookups_->queue(), cell = key_cell_, losses = loss_cell_,
+             run = make_run(key_cell_, loss_cell_)](
                 const imprint::TickEnv& env) {
                 return run_baseline_tick(*db, *run, *steps, note->value, *lookups, env);
             },
@@ -471,9 +476,11 @@ private:
         }
         std::shared_ptr<imprint::ImprintDb> db;
         std::shared_ptr<imprint::LookupQueue> lookups;
+        std::shared_ptr<imprint::LossCell> losses;
         {
             std::lock_guard lock(mu_);
             db = db_;
+            losses = loss_cell_;
             if (lookups_)
                 lookups = lookups_->queue();
         }
@@ -484,7 +491,13 @@ private:
             return finish_answer(ctx, imprint::find_failed("store_dir_unnamed"), "store_dir_unnamed");
         imprint::LookupOps ops;
         ops.now = [] { return std::chrono::steady_clock::now(); };
-        ops.read = [&](const imprint::AnswerRead& read) { return db->answer_snapshot(request->digests, read); };
+        ops.read = [&](const imprint::AnswerRead& read) {
+            const auto lost = losses->get(); // read before the store, so a row stored meanwhile only keeps the mark
+            auto read_back = db->answer_snapshot(request->digests, read);
+            if (read_back)
+                imprint::show_unrecorded_loss(*read_back, lost);
+            return read_back;
+        };
         ops.post = [&](std::vector<int64_t> sizes, std::vector<imprint::RehashRow> rows,
                        std::vector<imprint::Sha256Digest> digests)
             -> std::expected<std::uint64_t, imprint::PostRefusal> {
@@ -519,16 +532,21 @@ private:
         std::shared_ptr<imprint::StepFlags> steps;
         std::shared_ptr<NoteCell> note;
         std::shared_ptr<imprint::TagKeyCell> key_cell;
+        std::shared_ptr<imprint::LossCell> losses;
         {
             std::lock_guard lock(mu_);
             db = db_;
             steps = steps_;
             note = note_;
             key_cell = key_cell_;
+            losses = loss_cell_;
         }
         if (!db)
             return finish_answer(ctx, imprint::status_failed("store_unavailable"), "store_unavailable");
-        const auto snapshot = db->answer_snapshot({}, imprint::AnswerRead{.seen_exclusions = true});
+        const auto lost = losses->get(); // before the store, as in find
+        auto snapshot = db->answer_snapshot({}, imprint::AnswerRead{.seen_exclusions = true});
+        if (snapshot)
+            imprint::show_unrecorded_loss(*snapshot, lost);
         imprint::StatusFacts facts;
         facts.note = note->value.load();
         facts.tag_key_state = key_cell->get();
@@ -583,6 +601,7 @@ private:
     /// Why the latest baseline step could not go on, copied here after each tick (diagnostic only: `status` reads it).
     std::shared_ptr<NoteCell> note_{std::make_shared<NoteCell>()};
     std::shared_ptr<imprint::TagKeyCell> key_cell_{std::make_shared<imprint::TagKeyCell>()}; // the tag key's state, for status
+    std::shared_ptr<imprint::LossCell> loss_cell_{std::make_shared<imprint::LossCell>()}; // unstored losses, for answers
     /// The lookups waiting for the worker; one queue to a load, closed when the load ends (its owner goes) and empty
     /// between a stop and the next start.
     std::unique_ptr<imprint::LookupQueueOwner> lookups_{imprint::LookupQueueOwner::open()};
