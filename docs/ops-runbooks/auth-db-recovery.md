@@ -313,7 +313,16 @@ password back to what it was when the dump was taken — including a password
 changed since because it was exposed — and brings back the session rows and
 lockout state of that moment, so sessions revoked since the dump (a password
 change, **Sign out everywhere**, an admin force-logout) become valid again
-until they expire. A failover to a standby that was behind loses the same recent changes. After any restore of the auth schema, or such a failover:
+until they expire. A failover to a standby that was behind loses the same recent changes.
+
+The RBAC setting, roles and grants can come back older too (a whole-database restore, or such a
+failover). Do step 1 of
+"RBAC after a restore or promotion" in
+[Server administration](../user-manual/server-admin.md#backing-up-postgresql-state) before the
+restarts below: a restarted server takes the stored RBAC setting, and a stored setting that is off
+leaves enforcement off.
+
+After any restore of the auth schema, or such a failover:
 
 1. **Restart every server replica.** A running replica polls the session
    write-generation about once a second and drops its whole session cache when
@@ -461,6 +470,9 @@ psql "$YUZU_POSTGRES_DSN" -c "SELECT tgrelid::regclass AS tbl, tgname, tgenabled
 grep yuzu_auth_mfa_binding_enforcement_ok /tmp/yuzu-metrics.txt
 
 # 6. A real MFA login works end-to-end (not just "the page loads").
+
+# 7. The stored RBAC setting is the one you expect: one row, true or false.
+psql "$YUZU_POSTGRES_DSN" -c "SELECT value FROM rbac_store.rbac_meta WHERE key = 'rbac_enabled';"
 ```
 
 Step 3 is the one people skip. It is the only cheap check that distinguishes

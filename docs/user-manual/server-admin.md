@@ -5327,10 +5327,12 @@ docker exec -i yuzu-postgres pg_restore --clean --if-exists --no-owner \
 
 **RBAC after a restore or promotion.** A restore, or a promotion that lost recent writes, can bring back an older RBAC setting and older roles and grants. Once the database is serving:
 
-1. If RBAC enforcement should be on, send `PUT /api/v1/rbac/enforcement` with `{"enabled": true}`, even when `GET /api/v1/rbac/enforcement` already shows `enabled: true`: the read shows one server's cached view, and the write checks the stored setting. Do this before any restart, because a restarted server takes the stored setting, and a stored setting that is off leaves enforcement off.
+1. If RBAC enforcement should be on, send `PUT /api/v1/rbac/enforcement` with `{"enabled": true}`, even when `GET /api/v1/rbac/enforcement` already shows `enabled: true`: the read shows one server's cached view, and the write checks the stored setting. Do this before any restart, because a restarted server takes the stored setting, and a stored setting that is off leaves enforcement off. Continue only after a `200` that shows `enabled: true`. The caller needs their own fleet-wide `Administrator` grant and, when the stored setting is off, a local account with the `admin` role ("Enabling RBAC" in [RBAC](rbac.md)).
+   - If every server was stopped for the restore, start one out of operator traffic, send the `PUT` there, and then start the others; step 2 is then done.
+   - If the call is refused, one of those was lost with the older data. Take one server out of operator traffic and restart only that one: with the stored setting off it runs without RBAC enforcement. Sign in there as a local administrator, assign yourself `Administrator` (`POST /api/v1/rbac/roles/Administrator/assignments`), send the `PUT` again, and then continue.
 2. Restart each server in turn, so that each reads the setting and the permissions afresh.
-3. Read `GET /api/v1/rbac/enforcement` on each server and confirm `enabled`.
-4. Check the role assignments and grants changed shortly before the restore or promotion, and repeat any that are missing.
+3. Read `GET /api/v1/rbac/enforcement` on each server and confirm that `enabled` is the value you expect.
+4. Check the role assignments and grants changed shortly before the restore or promotion. Add again any that are missing, and remove again any that had been revoked.
 
 **MFA binding after a restore.** Follow the restore procedure in `docs/ops-runbooks/auth-db-recovery.md` (end every session after any restore of the `auth` schema; a restart is not enough), then run its "Post-restore verification": the two binding triggers are enabled and no enrolled account reads factor generation `0`.
 
