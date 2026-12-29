@@ -36,7 +36,8 @@ metadata:
     CrowdStrike Falcon or Sophos active, and install paths mark those and
     SentinelOne and ESET installed; no vendor binary is run. On macOS the
     XProtect definition bundle (unknown when it is unreadable, never assumed
-    active), the endpoint-security system extensions and the same
+    active; the status row is then constrained with
+    xprotect:bundle_unreadable), the endpoint-security system extensions and the same
     process and path probes are read; an xprotect_version row and an edr row
     per extension (bundle id and version) follow the product rows. A status
     row of constrained means the read did not finish, and its tokens name why.
