@@ -1155,7 +1155,7 @@ and the rows of any attempt that was made).
 - **Rows that do not clear, repeated `503`s, `unreadable_row`**: ask the server administrator;
   the logs name the request id. A get answers `503` with a retry hint when the store cannot be
   read, so repeat it. It answers `422` `unreadable_row` only for a stored row that cannot be
-  parsed: cancel or abandon still reaches such a row by id.
+  parsed: cancel or abandon still reaches such a row by id, except while it owes the sender's audit row.
 - **Repeated `503`s on a list, a get or a preview (an internal error with `retry_after_ms` on MCP) that are not a store outage**: the stored RBAC setting may not read
   as on (turned off elsewhere and not yet adopted here, or missing or non-canonical), or the token owner's
   role may not be readable. Read `GET /api/v1/rbac/enforcement` on each server (`unconfirmed` reports that

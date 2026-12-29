@@ -15215,7 +15215,7 @@ token, an engine principal and an MCP-tier token are refused with `403`. A previ
 | `409` `check_open`, `duplicate_found` | the request is in `needs_resolution` and its check is open, or in `needs_resolution` or `dead` and its check found more than one row: it cannot be sent again or replayed, so it has no preview |
 | `409` `payload_expired` | the request's variables were removed 30 days after it ended |
 | `422` `not_replayable` | the request fails a check the preview runs; the remediation names the fixed refusal token (`connection_removed`, `definition_not_allowed`, `definition_not_shipped`, `pack_changed`, `connection_invalid`, `render_fault` or `prepare_failed`). A paused connection is not a refusal |
-| `503` | the request store is unavailable, or whose requests the caller may preview cannot be decided: `Retry-After: 5` and `retry_after_ms: 5000` |
+| `503` | the request store is unavailable, or the caller's read scope cannot be decided: `Retry-After: 5` and `retry_after_ms: 5000` |
 
 #### `POST /api/v1/outbound/requests/{id}/replay`
 

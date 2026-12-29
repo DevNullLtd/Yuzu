@@ -215,17 +215,17 @@ static std::string oidc_bind_cookie_clear(bool https) {
 // into another request's audit writes.
 //
 // TWO production exceptions to "a token caller's row is never withheld". The first is the
-// read-tier probe, `AuthRoutes::probe_permission_for_read_tier` (#4654 R6): it sets
-// `withhold_all`, and `audit_log` withholds EVERY row for every credential class, because a tier
-// or scope answer is not an access attempt. The second is not a probe: a stream
-// recheck (#7815). `AuthRoutes::fleet_read_for_stream_recheck` sets `stream_recheck` and an
+// read-tier probe, `AuthRoutes::probe_permission_for_read_tier` (#4654): it sets
+// `withhold_all`, and every row written through `audit_log` is withheld for every credential
+// class, because a tier or scope answer is not an access attempt. The second is not a probe: a
+// stream recheck (#7815). `AuthRoutes::fleet_read_for_stream_recheck` sets `stream_recheck` and an
 // `injected_session`; while the marker is set, `require_auth` returns the injected session
 // instead of resolving the request (so the recheck does not slide a cookie session's idle window
 // and does not read the credential twice), and `audit_log` withholds EVERY row for every caller
 // class (a recheck that ran once per stream per tick would otherwise write a row per tick on a
 // degraded store, and after a revoke could not resolve who to attribute it to). The stream's own
-// close row, written with the attach-time principal, replaces them. The marker is set in that one
-// function and nowhere else, and this type is file-local: nothing outside this file can build a
+// close row, written with the attach-time principal, replaces them. The `stream_recheck` marker is set
+// in that one function and nowhere else, and this type is file-local: nothing outside this file can build a
 // scope, so no request path can reach the injection.
 struct AuditProbeScope;
 thread_local AuditProbeScope* g_probe_scope = nullptr;
