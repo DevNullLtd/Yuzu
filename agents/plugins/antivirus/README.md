@@ -150,7 +150,7 @@ When several runner failures occur in one answer, the worst is forwarded once (d
 ## Sample output
 
 <!-- BEGIN GENERATED: plugin-doc-gen samples -->
-**Windows** — captured: windows Windows 10.0.26300 x86_64 · bare-metal · 2026-12-29 · elevated user, SSH session; account name redacted in exclusion paths · leg-hash c9afa7068bfb
+**Windows** — captured: windows Windows 10.0.26300 x86_64 · bare-metal · 2026-12-29 · elevated user, SSH session; account name redacted and the exclusion list shortened to the product's own entries · leg-hash c9afa7068bfb
 
 ```
 == action=products
@@ -166,19 +166,11 @@ last_quick_scan|20261223120241.368000+000|-
 [result_status] OK / FULL
 
 == action=av_exclusions
-exclusion|path|local|C:\Program Files (x86)\Yuzu
-exclusion|path|local|C:\Program Files\Erlang OTP
-exclusion|path|local|C:\Program Files\PostgreSQL
-exclusion|path|local|C:\Program Files\PostgreSQL\18\data
 exclusion|path|local|C:\Program Files\Yuzu
-exclusion|path|local|C:\Program Files\nodejs
 exclusion|path|local|C:\ProgramData\Yuzu
-exclusion|path|local|C:\Python314
 exclusion|path|local|C:\Users\*\AppData\Local\Temp\yuzu_test*
-exclusion|path|local|C:\Users\user\AppData\Local\Temp\yuzu_test*
-exclusion|path|local|C:\Users\user\AppData\Local\ccache
-exclusion|path|local|C:\Users\user\AppData\Local\vcpkg
-… 12 of 56 rows shown
+exclusion|process|local|yuzu-agent.exe
+exclusion|process|local|yuzu-server.exe
 [result_status] UNDECLARED / UNKNOWN
 ```
 

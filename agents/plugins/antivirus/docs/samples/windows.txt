@@ -1,4 +1,4 @@
-captured: windows Windows 10.0.26300 x86_64 · bare-metal · 2026-12-29 · elevated user, SSH session; account name redacted in exclusion paths · leg-hash c9afa7068bfb
+captured: windows Windows 10.0.26300 x86_64 · bare-metal · 2026-12-29 · elevated user, SSH session; account name redacted and the exclusion list shortened to the product's own entries · leg-hash c9afa7068bfb
 == action=products
 status|products|supported|-
 av_product|Windows Defender|snoozed
@@ -12,61 +12,10 @@ last_quick_scan|20261223120241.368000+000|-
 [result_status] OK / FULL / 
 
 == action=av_exclusions
-exclusion|path|local|C:\Program Files (x86)\Yuzu
-exclusion|path|local|C:\Program Files\Erlang OTP
-exclusion|path|local|C:\Program Files\PostgreSQL
-exclusion|path|local|C:\Program Files\PostgreSQL\18\data
 exclusion|path|local|C:\Program Files\Yuzu
-exclusion|path|local|C:\Program Files\nodejs
 exclusion|path|local|C:\ProgramData\Yuzu
-exclusion|path|local|C:\Python314
 exclusion|path|local|C:\Users\*\AppData\Local\Temp\yuzu_test*
-exclusion|path|local|C:\Users\user\AppData\Local\Temp\yuzu_test*
-exclusion|path|local|C:\Users\user\AppData\Local\ccache
-exclusion|path|local|C:\Users\user\AppData\Local\vcpkg
-exclusion|path|local|C:\Users\user\AppData\Local\wsl
-exclusion|path|local|C:\Windows\Temp\yuzu*
-exclusion|path|local|C:\ci
-exclusion|path|local|C:\msys64
-exclusion|path|local|C:\tools\rebar3
-exclusion|path|local|C:\vcpkg
-exclusion|path|local|C:\yuzu-dev
-exclusion|process|local|bash.exe
-exclusion|process|local|ccache.exe
-exclusion|process|local|cl.exe
-exclusion|process|local|cmake.exe
-exclusion|process|local|dumpbin.exe
-exclusion|process|local|epmd.exe
-exclusion|process|local|erl.exe
-exclusion|process|local|erlexec.exe
-exclusion|process|local|escript.exe
-exclusion|process|local|git.exe
-exclusion|process|local|grpc_cpp_plugin.exe
-exclusion|process|local|initdb.exe
-exclusion|process|local|lib.exe
-exclusion|process|local|link.exe
-exclusion|process|local|meson.exe
-exclusion|process|local|mt.exe
-exclusion|process|local|ninja.exe
-exclusion|process|local|node.exe
-exclusion|process|local|pg_ctl.exe
-exclusion|process|local|pg_dump.exe
-exclusion|process|local|pg_restore.exe
-exclusion|process|local|plugin-capture.exe
-exclusion|process|local|postgres.exe
-exclusion|process|local|protoc.exe
-exclusion|process|local|psql.exe
-exclusion|process|local|python.exe
-exclusion|process|local|rc.exe
-exclusion|process|local|vcpkg.exe
-exclusion|process|local|werl.exe
-exclusion|process|local|wsl.exe
-exclusion|process|local|wslhost.exe
-exclusion|process|local|wslservice.exe
 exclusion|process|local|yuzu-agent.exe
-exclusion|process|local|yuzu-gateway.exe
 exclusion|process|local|yuzu-server.exe
-exclusion|process|local|yuzu_agent_tests.exe
-exclusion|process|local|yuzu_server_tests.exe
 [result_status] UNDECLARED / UNKNOWN / 
 
