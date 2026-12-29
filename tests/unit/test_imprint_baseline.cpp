@@ -4438,38 +4438,45 @@ TEST_CASE("imprint baseline: a spent slice asks for no more parent names", "[imp
 TEST_CASE("imprint baseline: a listing the device load cuts short counts toward no stall",
           "[imprint][baseline][notify][load]") {
     Rig r;
+    const ImprintUnit second{"ext4\x1f/\x1f/s", "/s", "ext4", "/s", {}};
+    r.plan.units.push_back(second);
     r.listing_ids["/r"] = 77;
-    for (int i = 0; i < 3; ++i)
-        r.add_file("/r/f" + std::to_string(i), 100 + static_cast<std::uint64_t>(i));
+    r.listing_ids["/s"] = 88;
+    r.add_file("/r/a", 1);
+    r.add_file("/s/b", 2);
     Journal journal{r};
-    REQUIRE(r.db->begin_pass(r.fence, r.volume_id, "", r.now, "p0").value() == FencedWrite::stored);
-    (void)r.step(); // walked: the three files wait for a digest
-    std::vector<int64_t> waiting;
-    const auto pending = r.db->pending_batch(-1, 0, 100);
-    for (const auto& file : *pending)
-        waiting.push_back(file.file_row);
-    REQUIRE(waiting.size() == 3);
+    for (int i = 0; i < 20; ++i) // a fixed count: both volumes are walked and digested well inside it
+        (void)r.step();
+    REQUIRE(r.text("SELECT group_concat(phase) FROM baseline_progress") == "enumerated,enumerated");
+    const std::string held = position_of(r, second.volume_key);
+    REQUIRE(held != "none");
 
+    // Each walk begins a load interval later, on a busy device. The first volume's listing takes the first two busy
+    // readings and ends; the third falls on the second volume's listing, which is cut before its first entry.
     LoadKnob knob;
     r.boundary.load = knob.reader();
-    r.boundary.fs_scope = [&r, scope = r.boundary.fs_scope] {
-        r.tree.clock += std::chrono::seconds{2}; // a load interval: the governor reads the device again
+    r.boundary.fs_scope = [&r, &knob, scope = r.boundary.fs_scope] {
+        knob.busy = true;
+        r.tree.clock += std::chrono::seconds{2};
         return scope();
     };
-    r.hasher = [&knob](const std::string&, std::chrono::milliseconds) {
-        knob.busy = true;
-        HashAnswer changed;
-        changed.kind = HashKind::changed; // the files stay waiting
-        return changed;
+    r.boundary.notify_read = [](const ImprintUnit&, const std::string&, const NotifyExcluded&,
+                                const std::function<bool()>&) {
+        NotifyBatch out;
+        out.kind = NotifyBatch::Kind::changes;
+        out.scopes = {{"", false}};
+        out.next_position = "n";
+        return out;
     };
     for (int step = 0; step < kNotifyStuckSteps; ++step) {
-        knob.busy = false;
-        r.step_state.rehash_left = waiting; // two busy readings ahead of the journal; the listing's own is the third
-        journal.queue({{"", false}}, "p1");
-        CHECK(r.step() == TickOutcome::idle);
+        knob.busy = false; // the check before the step passes
+        r.tree.page_calls.clear();
+        (void)r.step();
+        CHECK(std::ranges::count(r.tree.page_calls, "/s", &fsw::fixture::MemTree::PageCall::dir) == 1);
     }
-    CHECK(position_of(r, r.unit.volume_key) == "p0");
-    CHECK_FALSE(has(r.coverage_of_volume(), "gap notify_gap /r"));
+    CHECK(position_of(r, r.unit.volume_key) == "n");
+    CHECK(position_of(r, second.volume_key) == held);
+    CHECK(r.text("SELECT COUNT(*) FROM coverage WHERE reason = 'notify_gap'") == "0");
 }
 
 TEST_CASE("imprint baseline: a directory listed alone keeps a real gap past a thousand subdirectories",
