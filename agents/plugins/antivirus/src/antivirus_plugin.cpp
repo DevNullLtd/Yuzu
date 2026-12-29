@@ -41,6 +41,10 @@
 #include <string>
 #include <string_view>
 
+#if defined(__linux__)
+#include <posix_secure_read.hpp> // yuzu::shared::read_file_no_follow (byte-capped, link-refusing)
+#endif
+
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -225,6 +229,10 @@ yuzu::antivirus::Host posix_host() {
     };
 #if defined(__linux__)
     h.pgrep = yuzu::agent::probe_tool_path({"/usr/bin/pgrep", "/bin/pgrep"});
+    // A kernel file, which ADR-3008 D7 lets a plugin read itself.
+    h.read_stat = [](const std::string& pid) {
+        return yuzu::shared::read_file_no_follow("/proc/" + pid + "/stat", 4096).data;
+    };
 #else
     h.pgrep = "/usr/bin/pgrep";
 #endif

@@ -48,6 +48,15 @@ namespace yuzu::shared {
     return std::nullopt;
 }
 
+/// Field 3 (the state letter) of a /proc/<pid>/stat line, after the LAST ')'. nullopt on off-shape
+/// text.
+[[nodiscard]] inline std::optional<char> parse_stat_state(std::string_view stat) {
+    const auto close = stat.rfind(')');
+    if (close == std::string_view::npos || close + 2 >= stat.size() || stat[close + 1] != ' ')
+        return std::nullopt;
+    return stat[close + 2];
+}
+
 /// The whole text of an open stream, up to a NUL; nullopt when the stream is unreadable or a read
 /// fails. A /proc file whose process exits mid-read fails with ESRCH: std::getline turns that into
 /// badbit, where a streambuf iterator would let the streambuf's exception out.

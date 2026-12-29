@@ -31,6 +31,7 @@
 #include <yuzu/agent/subprocess_runner.hpp>
 
 #include <inventory_status_row.hpp>
+#include <proc_stat.hpp>
 
 #include <array>
 #include <cerrno>
@@ -102,6 +103,9 @@ struct Host {
     RunFn run;
     std::function<FileStat(const std::string& path)> probe_file;
     std::string pgrep; ///< pgrep's path
+    /// The /proc/<pid>/stat text of a process, empty when it cannot be read. Unset on macOS, where
+    /// pgrep lists no defunct process.
+    std::function<std::string(const std::string& pid)> read_stat;
 };
 
 inline constexpr std::chrono::seconds kToolDeadline{5};
@@ -167,11 +171,13 @@ public:
 
     /// True when a process named exactly `name` runs. pgrep exits 0 when one does and 1 when none
     /// does; any other outcome did not answer: the read failed and the product is not reported.
+    /// Linux pgrep lists defunct processes too, so one of the listed pids must also be alive.
     bool running(std::string_view name) {
-        const auto code = exit_code(run({h_.pgrep, "-x", std::string(name)}));
+        const auto res = run({h_.pgrep, "-x", std::string(name)});
+        const auto code = exit_code(res);
         if (!code || *code > 1)
-            failed_ = true;
-        return code == 0;
+            fail();
+        return code == 0 && any_alive(res.output);
     }
 
     /// The tool's whole output when it exited 0; any other outcome, a capped output included, is a
@@ -223,6 +229,24 @@ public:
     }
 
 private:
+    /// True when a listed pid is neither defunct (Z) nor dead (X); a pid whose stat cannot be read
+    /// has exited.
+    [[nodiscard]] bool any_alive(std::string_view pids) const {
+        if (!h_.read_stat)
+            return true;
+        while (!pids.empty()) {
+            const auto nl = pids.find('\n');
+            const std::string pid(pids.substr(0, nl));
+            pids.remove_prefix(nl == std::string_view::npos ? pids.size() : nl + 1);
+            if (pid.empty() || pid.find_first_not_of("0123456789") != std::string::npos)
+                continue;
+            const auto state = yuzu::shared::parse_stat_state(h_.read_stat(pid));
+            if (state && *state != 'Z' && *state != 'X')
+                return true;
+        }
+        return false;
+    }
+
     /// The exit code of a run that exited; a run the runner cut short has none.
     static std::optional<int> exit_code(const yuzu::agent::SubprocessResult& res) {
         if (res.termination_reason == yuzu::agent::TerminationReason::exited && res.exit_code >= 0)

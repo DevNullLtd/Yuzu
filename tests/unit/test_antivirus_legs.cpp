@@ -31,10 +31,15 @@ struct Rig {
     std::map<std::string, std::int64_t> times;                    // path -> epoch seconds
     std::map<std::string, yuzu::agent::BoundedStatus> unanswered; // path -> a stat that did not answer
     std::vector<std::string> calls;                               // every joined argv, in order
+    std::map<std::string, std::string> stats;                     // pid -> /proc stat text
 
     Host host() {
         Host h;
         h.pgrep = kPgrep;
+        h.read_stat = [this](const std::string& pid) {
+            const auto it = stats.find(pid);
+            return it != stats.end() ? it->second : pid + " (vendor) S 1";
+        };
         h.run = [this](const std::vector<std::string>& argv, const yuzu::agent::SubprocessOptions&) {
             std::string key;
             for (const auto& a : argv)
@@ -206,6 +211,20 @@ TEST_CASE("macos products: an install path that cannot be examined is a failed r
     Rig rig;
     rig.unreadable.insert("/Library/Sentinel/sentinelctl");
     check_failed_read(macos_products(rig.host()), "av_product", "products");
+}
+
+TEST_CASE("linux products: a defunct process is not a running product", "[antivirus][legs]") {
+    Rig rig;
+    rig.runs(std::string(kPgrep) + " -x falcon-sensor", Rig::exited("4242\n4243\n"));
+    rig.present.insert("/opt/CrowdStrike");
+    rig.stats["4242"] = "4242 (falcon-sensor) Z 1";
+    rig.stats["4243"] = ""; // exited since pgrep listed it
+    CHECK(linux_products(rig.host()).rows ==
+          std::vector<std::string>{"av_product|CrowdStrike Falcon|installed"});
+
+    rig.stats["4243"] = "4243 (falcon-sensor) S 1";
+    CHECK(linux_products(rig.host()).rows ==
+          std::vector<std::string>{"av_product|CrowdStrike Falcon|active"});
 }
 
 TEST_CASE("linux products: pgrep answers 0 or 1, any other exit is a failed read",

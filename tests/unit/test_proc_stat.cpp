@@ -28,6 +28,7 @@ using yuzu::shared::parse_stat_start_ticks;
 using yuzu::shared::read_stat_start_ticks;
 using yuzu::shared::PidState;
 using yuzu::shared::same_process;
+using yuzu::shared::parse_stat_state;
 using yuzu::shared::settle_row_for;
 
 TEST_CASE("parse_stat_start_ticks: field 22, command names with spaces and parentheses",
@@ -172,3 +173,12 @@ TEST_CASE("parse_stat_start_ticks: this process's own /proc/self/stat parses and
     CHECK(same_process(a, read()));
 }
 #endif
+
+TEST_CASE("parse_stat_state reads the state after the last parenthesis", "[proc_stat][processes]") {
+    CHECK(parse_stat_state("4242 (clamd) S 1 4242") == 'S');
+    CHECK(parse_stat_state("4242 (a) b) Z 1") == 'Z');
+    for (const char* text : {"", "4242 (clamd", "4242 (clamd)", "4242 (clamd) ", "4242 (clamd)Z 1"}) {
+        CAPTURE(text);
+        CHECK_FALSE(parse_stat_state(text).has_value());
+    }
+}
