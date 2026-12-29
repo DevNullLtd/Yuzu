@@ -749,7 +749,7 @@ public:
     std::string_view version() const noexcept override { return "1.0.0"; }
     std::string_view description() const noexcept override {
         return "Reports OS name, version, build, architecture, system uptime, display version, time zone, "
-               "last boot, install date and the declared support-end date";
+               "last boot and install date";
     }
 
     const char* const* actions() const noexcept override {
