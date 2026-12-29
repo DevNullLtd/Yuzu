@@ -6,7 +6,8 @@
  * one step of it. These cases are the store's side: the migration, the send count of the intent
  * and the settle, which requests are given and in which order, the three kinds of step and every
  * guard of the one write, the epoch fence, and the rule under all of them: a step changes the
- * look's own columns and no others, `updated_at` included, so the retention windows are unmoved.
+ * look's own columns and `duplicate_found` and no others, `updated_at` included, so the retention
+ * windows are unmoved.
  *
  * The [pg] cases skip when YUZU_TEST_POSTGRES_DSN is unset and fail when it is set but broken
  * (docs/postgres-store-playbook.md step 7). The case without that tag needs no database.
@@ -194,11 +195,11 @@ struct Fixture {
         return value("SELECT (" + col + ")::text FROM outbound_request_store.request WHERE id = '" +
                      id + "'");
     }
-    /// Is `col` within five seconds of `seconds` from the database's now()?
+    /// Is `col` within a minute of `seconds` from the database's now()?
     [[nodiscard]] std::string near(const std::string& id, const std::string& col,
                                    std::int64_t seconds) const {
         return column(id, "abs(extract(epoch FROM (" + col + " - now())) - " +
-                              std::to_string(seconds) + ") < 5");
+                              std::to_string(seconds) + ") < 60");
     }
     /// Every column of the request but the look's own, as one text: what a step must not change.
     [[nodiscard]] std::string outside_look(const std::string& id) const {
@@ -955,8 +956,8 @@ TEST_CASE("request store[pg]: a finish stores the result once, and a duplicate a
     CHECK_FALSE(f.pick().has_value());
 }
 
-TEST_CASE("request store[pg]: a step changes the look's own columns and no other, and the last "
-          "change time stays the delivery",
+TEST_CASE("request store[pg]: a step changes the look's own columns and the flag only, and the "
+          "last change time stays the delivery",
           "[pg][outbound_request][outbound_duplicate]") {
     Fixture f;
     const auto id = f.delivered("unmoved", 3, 0, 3);

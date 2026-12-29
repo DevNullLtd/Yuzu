@@ -1166,8 +1166,15 @@ TEST_CASE("outbound request tools: get shows the check of a delivered request th
     CHECK(check_schema["properties"]["duplicate_found"]["description"].get<std::string>().find(
               "duplicate look") != std::string::npos);
 
+    // Only a class C request is looked at, and both texts say so.
+    CHECK(check_schema["description"].get<std::string>().find(
+              "Only a request of guarantee class C (a definition that declares probe_reconcile) is "
+              "looked at") != std::string::npos);
+
     const std::string get_text = h.served_tool(kGet)["description"].get<std::string>();
     CHECK(get_text.find("delivered request with check.duplicate_found true") != std::string::npos);
+    CHECK(get_text.find("of a class C (probe_reconcile) request sent more than once") !=
+          std::string::npos);
 
     const auto a = structured_of(h.call(kGet, {{"id", plain.id}}));
     CHECK(yuzu::test::schema_violation(schema, a) == "");

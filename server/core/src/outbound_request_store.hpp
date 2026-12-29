@@ -42,14 +42,16 @@
 /// delay with their intent, less the ones that ended as not sent; an automatic retry counts too. A
 /// `delivered` request with two or more is read once more, an hour after its last change, once for
 /// each generation, by next_duplicate_look and record_duplicate_step. The look's own columns
-/// (`dup_next_at`, `dup_generation`, `dup_rows`, `dup_result`) are the only ones a step writes:
-/// never the state, the reason, the reference, `updated_at` or `audit_owed`, so the retention
-/// windows run from the delivery. A look that finds more than one record sets `duplicate_found`.
+/// (`dup_next_at`, `dup_generation`, `dup_rows`, `dup_result`) are the only ones a step writes,
+/// except that a look that finds more than one record also sets `duplicate_found`: never the state,
+/// the reason, the reference, `updated_at` or `audit_owed`, so the retention windows run from the
+/// delivery.
 ///
 /// Writes here: enqueue (a new `pending` request, deduplicated by caller key, under a global queue
 /// cap), expire_due (a `pending` or `retry_wait` request past its expiry becomes `expired`) and,
 /// for the sender (PR 1.6), claim_next, record_send_intent, settle, release_unsent,
-/// record_late_result, reclaim_expired, end_overdue_probes and mark_audit_written. Each of those
+/// record_late_result, reclaim_expired, end_overdue_probes, record_duplicate_step and
+/// mark_audit_written. Each of those
 /// but record_late_result and mark_audit_written embeds the leader epoch fence
 /// (LeaderElector::epoch_fence_sql) in its write, so a former leader changes nothing; a zero-row
 /// answer there means "fenced out or stale", never an error. The `attempt` table holds one row per

@@ -245,12 +245,13 @@ std::string migration_v5_sql() {
 /// are set together while a check is open (the deadline is fixed once, the next time moves);
 /// `probe_checks` counts the checks sent for the unclear send; `probe_delay_s` is the settle delay
 /// a send claim stores with its intent, so a claim lost after that point can still open its check;
-/// `duplicate_found` is set when a check found more than one row; `claim_is_probe` marks the claim
-/// of a check. The CHECKs: the two times come together, a check is open only in `needs_resolution`
-/// (waiting) or `sending` (being sent), the claim mark only on a `sending` row that has a check,
-/// and the stored delay only on a `sending` row. The partial index serves the claim's check arm.
-/// A row with no check has NULL in both times and in the delay, 0 in `probe_checks` and false in
-/// the two flags. This text is frozen: it reads no constant and is never edited once released.
+/// `duplicate_found` is set when a check or a look found more than one row; `claim_is_probe` marks
+/// the claim of a check. The CHECKs: the two times come together, a check is open only in
+/// `needs_resolution` (waiting) or `sending` (being sent), the claim mark only on a `sending` row
+/// that has a check, and the stored delay only on a `sending` row. The partial index serves the
+/// claim's check arm. A row with no check has NULL in both times and in the delay, 0 in
+/// `probe_checks` and false in `claim_is_probe`. This text is frozen: it reads no constant and is
+/// never edited once released.
 std::string migration_v6_sql() {
     return "ALTER TABLE request ADD COLUMN probe_deadline TIMESTAMPTZ;"
            "ALTER TABLE request ADD COLUMN probe_next_at TIMESTAMPTZ;"
@@ -2289,8 +2290,9 @@ OutboundRequestStore::next_duplicate_look(
     if (!record || !ends_ms || !generation || !rows || record->state != RequestState::Delivered ||
         (text_at(res, 0, 34) != "t" && text_at(res, 0, 34) != "f") || *generation < 1 ||
         *generation > record->generation || *rows < 0 || *rows > 1) {
-        spdlog::error("outbound_request_store: a duplicate look row is not what the schema "
-                      "promises");
+        spdlog::error("outbound_request_store: the duplicate look row of request {} is not what "
+                      "the schema promises",
+                      text_at(res, 0, 0));
         count_degrade(metrics_, kReasonQueryError);
         return std::unexpected(Error::DbError);
     }
@@ -2341,8 +2343,9 @@ OutboundRequestStore::record_duplicate_step(const LeaderFence& fence, std::strin
     const auto done = in_write_txn(pool_, [&](PGconn* conn, Error& fault) {
         // One guarded UPDATE of the one row: still `delivered`, no result and no duplicate yet, and
         // the generation the step was made for still the one to read next, under the epoch fence.
-        // Nothing but the look's own columns is written: not the state, the reason, the reference,
-        // `updated_at` (so retention is unmoved) or `audit_owed`.
+        // Nothing but the look's own columns is written, and `duplicate_found` for a duplicate: not
+        // the state, the reason, the reference, `updated_at` (so retention is unmoved) or
+        // `audit_owed`.
         //   defer:   the next try is the delay, at least the least wait and a quarter of the time
         //            since the last change, never past the end of the limit;
         //   advance: the next generation (never past the request's own), the rows seen so far, due

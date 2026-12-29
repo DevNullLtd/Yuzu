@@ -56,7 +56,8 @@ delivery, for every generation, with the same check request (a `GET` with no var
 rendered with that generation's wire key. It only reads.
 
 A request is looked at when it is `delivered`, its definition is class C, its mutation was sent more
-than once, and no duplicate is recorded. A send that ended as not sent does not count. An automatic
+than once, and no duplicate is recorded. A send that was settled as not sent does not count (one whose not-sent result arrived after its claim was
+lost does, and costs at most one more look). An automatic
 retry after an answer that had no effect does, so such a request is read too, for its one generation. The rows of every generation are added up:
 
 | The look finds | What happens |
@@ -78,8 +79,8 @@ key, as for a check; a vendor that ignores the filter and answers other rows giv
 
 The look passes the same steps as a check (pacer, circuit breaker, submitter's permission, the
 connection, the allow list, the pack digest, the quota group and the credential) and is counted in
-the quota group's budget. The sender makes at most one vendor read for looks every 10 seconds for the
-whole server, and only on a pass that found no request to send or check.
+the quota group's budget. The leader's sender makes at most one vendor read for looks every 10
+seconds, and only on a pass that found no request to send or check.
 
 Limits:
 
@@ -92,7 +93,12 @@ Limits:
 - A server that is never idle never looks, and never ends a look either until it is idle: a look
   past seven days then ends as `not_checked` with no read.
 - A read that hangs holds the housekeeping worker for up to the 30 second send deadline, as a send
-  does. A request that arrives just after a look was chosen can overlap it by one read.
+  does. A request that arrives just after a look was chosen can overlap it by one read. On an OAuth
+  connection a look can also wait for the token endpoint, which the 10 seconds do not count.
+- A look's answer feeds the same holds as a check's: a refused credential holds the connection for 15
+  minutes, and failed reads count toward its circuit breaker, so a look can delay the connection's sends.
+- A look reads the connection as it is at that time. After a change of host or path prefix it asks the new
+  one, and can end as `clear`.
 - No shipped pack uses class C, so no look is made with a shipped pack.
 
 See [outbound sender](outbound-sender.md#the-duplicate-look-of-a-delivered-class-c-request) for the

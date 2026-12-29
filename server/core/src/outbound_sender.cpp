@@ -296,8 +296,8 @@ private:
 
 /// How one duplicate look ended, for the pass that made it.
 enum class LookExit : std::uint8_t {
-    Halt,  ///< the pass ends: no step was stored (no leadership, a stop, a failed or refused store
-           ///< call, a failed audit row)
+    Halt, ///< the pass ends: no leadership, a stop, a failed or refused store call, or a failed
+          ///< audit row (no step was stored, except that a look whose `attempted` row failed waits)
     Moved, ///< a step was stored and the vendor was not read: the pass goes on to the next look
     Read,  ///< the vendor was read: the pass ends
 };
@@ -840,12 +840,13 @@ private:
     }
 
     /// Nothing was decided: the same generation is looked at again later (at least `delay`; the
-    /// store waits longer for an old request).
+    /// store waits longer for an old request). A wait past the whole limit is cut to it: the store
+    /// refuses a longer one, and a step that is refused leaves this look first in every later pass.
     void look_defer(std::chrono::seconds delay) {
         DuplicateStep step;
         step.kind = DuplicateStep::Kind::Defer;
         step.generation = look_->generation;
-        step.delay = delay;
+        step.delay = std::min(delay, kDuplicateLookLimit);
         (void)store_look_step(step);
     }
 
@@ -1095,7 +1096,7 @@ private:
         mutation_ = definition;
         std::optional<DefinitionRef> check_ref;
         if (rec_.claim_is_probe || looking()) {
-            // A check, and a look, renders the read its mutation's declaration names. The mutation
+            // A check and a look render the read their mutation's declaration names. The mutation
             // must still be a class C one, the read still in the pack and still a probe read, and a
             // check must carry its deadline (a look has its own end): otherwise there is nothing to
             // send.

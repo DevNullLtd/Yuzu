@@ -179,7 +179,8 @@ Each is recorded in `docs/outbound-sender.md`, "Known limits".
     claim excludes the connections whose breaker is open, so those requests get no attempt number and
     no due-time rewrite. A claim that reaches the check while the breaker is open (a rare race) is
     given back unsent as `paced`. The test is a real queued request, claimed under the same one
-    in flight per connection rule as Decision 9.
+    in flight per connection rule as Decision 9, or the read of a duplicate look (decision 24), which
+    is not claimed.
 17. **State is not persisted and a handover starts it closed.** The attempt table has no connection
     column and no time index, and a result string does not tell a local fault from a vendor one, so
     seeding a new leader would be a schema change. A new leader sends up to five more requests to a
@@ -271,7 +272,7 @@ the vendor lists more than one record in all.
 
 24. **One look, once, an hour after the delivery, for a request sent more than once.** A look is made
     for a `delivered` class C request whose mutation was sent at least twice (the store counts a
-    send when it records the intent of a mutation, and takes it back when the result is `not_sent`; an
+    send when it records the intent of a mutation, and takes it back when the settle stores `not_sent`; an
     automatic retry after any other result counts, a check and the sends of other classes do not), with no
     duplicate recorded and no look finished. It is due `kDuplicateLookDelay` (one hour) after the
     delivery. A request with one send is not looked at, so that a delivery does not cost a vendor
@@ -288,8 +289,8 @@ the vendor lists more than one record in all.
     the look ends as `not_checked`, as does a look the send-time steps refuse (a denial).
 26. **It runs where the sender already has a pass, and it is bounded.** The housekeeping worker makes
     the look, only after a claim that attempted nothing, so work that is due always goes first, and the
-    sender makes at most one vendor read for looks every `kDuplicateLookInterval` (10 seconds) for the
-    whole server, examining at most `kMaxLooksPerPass` (20) due looks in a pass. No thread, job or
+    sender makes at most one vendor read for looks every `kDuplicateLookInterval` (10 seconds;
+    a new leader starts its own interval), examining at most `kMaxLooksPerPass` (20) due looks in a pass. No thread, job or
     `server.cpp` wiring is added. The same leader gate and epoch fence apply.
 27. **The finding is audited before it is stored, and storing changes nothing else.** The sender writes
     an `outbound.request.duplicate_check` row (`attempted` before each read, `success` for `clear`,
@@ -297,7 +298,8 @@ the vendor lists more than one record in all.
     statement under the epoch fence. It sets `dup_result`, and `duplicate_found` for a duplicate, and
     never changes the request's state, reason, reference, `updated_at` or `audit_owed`. A crash between
     the row and the store step repeats the step: at worst one more read with its `attempted` row,
-    and a second final row, never a lost finding. `yuzu_server_outbound_duplicate_checks_total{result}` counts the outcomes, and one error log
+    and a second final row. The audit row is the record of the finding: if no later read gives a usable
+    answer, the look ends `not_checked` and only the `duplicate` row names the duplicate. `yuzu_server_outbound_duplicate_checks_total{result}` counts the outcomes, and one error log
     line names a duplicate by ids.
 
 ### Consequences of the duplicate look
@@ -306,5 +308,12 @@ the vendor lists more than one record in all.
   looks nor ends a look until it is; a look past seven days then ends as `not_checked` with no read.
 - Only `delivered` requests, and one look for each, so a record that appears later is not looked for.
 - A read that hangs holds the housekeeping worker for up to the send deadline, as a send holds its worker.
+  A token call that hangs holds it too, up to 10 seconds for each look examined on an OAuth connection.
+- A look holds no claim, so its read can overlap one send on the same connection, and the spacing between
+  the two is not kept. It writes no send intent; its `attempted` audit row comes before its first byte.
+- A look's answer feeds the credential hold, the quota group hold and the circuit breaker as a check's does,
+  so a vendor that refuses or fails the read can delay the connection's sends.
+- A look reads the connection as it is at that time: after a change of host it asks the new host, and can end
+  `clear`.
 - No alert rule ships with it. No shipped pack is class C.
 - See `docs/outbound-sender.md` ("The duplicate look of a delivered class C request").

@@ -17,8 +17,8 @@ The sender only sends what was submitted there. One outbound pack ships
 connection that allows one of its definitions and a local account holding `OutboundRequest:Execute`
 (an Administrator by default) submits a request for it.
 
-Five things build on that claim and recovery: at most one request is in flight per connection and
-a small pool of workers serves the queue, a request that was not sent waits a backoff (and a
+Five things build on that claim and recovery: at most one request is `sending` per connection (the
+read of a duplicate look holds no claim and can overlap it) and a small pool of workers serves the queue, a request that was not sent waits a backoff (and a
 vendor's `Retry-After`) before the next attempt, a minimum interval is kept between the sends to one
 connection, a throttle answer holds every connection of its quota group and a budget the vendor
 declares in headers is kept ([quota groups](outbound-quota-groups.md)), and a reconciler writes the
@@ -327,8 +327,9 @@ finding is audited before it is stored.
 
 The store gives the sender the delivered request whose look is due first (`next_duplicate_look`): the
 request is `delivered`, its definition is class C, its mutation was sent at least twice (the
-store counts a send when it records the intent for a mutation, and takes it back when the result is
-`not_sent`; an automatic retry after any other result counts, a check does not, and neither does a
+store counts a send when it records the intent for a mutation, and takes it back when the settle stores
+`not_sent`; a `not_sent` that arrives late, after the claim was lost, stays counted and costs at most one
+more look; an automatic retry after any other result counts, a check does not, and neither does a
 send of another guarantee class), no duplicate is recorded and no look has finished. The look is due one hour
 after the delivery (`kDuplicateLookDelay`), or at the time a step set. It is ended without a read
 seven days after the delivery (`kDuplicateLookLimit`). The row is chosen and read under the epoch
@@ -336,19 +337,21 @@ fence, on the database's clock, and nothing is claimed: each write is guarded by
 
 The housekeeping worker makes the look. In each pass it expires requests, reclaims expired claims
 and ends overdue checks, then claims. Only when the claim loop attempted nothing does it
-make one duplicate pass; the workers that send never look, and the pass's return value does not count
-looks. So a look never delays a request that is due.
+make one duplicate pass; the other workers never look, and the pass's return value does not count
+looks. So a request that is due is always claimed before a look is made. A look can still delay a later
+send of its connection, by the holds and waits it feeds (see the limits below).
 
 ### The budget
 
-- At most one vendor read for looks every 10 seconds (`kDuplicateLookInterval`) for the whole sender,
-  by an injected steady clock. While the interval has not passed, a look that is past its end may
+- At most one vendor read for looks every 10 seconds (`kDuplicateLookInterval`) for one sender,
+  by an injected steady clock. Only the leader's sender looks, and a new leader starts its own interval. While the interval has not passed, a look that is past its end may
   still end; nothing is read.
 - One pass examines at most 20 due looks (`kMaxLooksPerPass`) and stops after the first vendor read,
   when the sender is stopping or is no longer the leader, after a store call that failed, when a
   step was refused (`false`), and after an audit row that could not be stored.
-- A connection that the claim loop leaves out (a throttled quota group, an open circuit, a request
-  `sending`, the same set, built by one function) is not read for. A look that is past its end is
+- A connection that the claim loop leaves out is not read for: a throttled quota group and an open
+  circuit (one function builds that list for both), and a request that is `sending` (the store's own
+  condition in both statements). A look that is past its end is
   still given and ended, whatever its connection: nothing is read for it.
 
 ### How a look is made
@@ -359,14 +362,17 @@ the connection's re-validation, the quota group, the credential or the token, an
 check request is rendered with **no variables** and the wire key of the look's generation. Then it
 takes the fence and the time check, writes an `attempted` audit row, and sends the check request. If
 the `attempted` row cannot be stored, nothing is read. On every exit before the
-read, an exception included, the quota ticket, the circuit permit and the pacing slot are given back.
-Once the read starts, its quota unit is spent, its result goes to the breaker and the spacing of the
-connection runs from its end. A look's read counts in the status class and circuit signal metrics. A look does not count in the
-refusal, release or outcome metrics of requests.
+read, an exception included, the quota ticket and the circuit permit are given back.
+Once the read starts, its quota unit is spent (it is given back only when the transport reports that
+nothing was sent and the pack declares budget headers, as for a send), its result goes to the breaker and the spacing of the
+connection runs from its end. A look's read counts in the status class and circuit signal metrics, in the quota observations and group
+holds, and its token calls in the token metrics and the `outbound.request.token_fetch` rows, as a send's do.
+It is not counted in the in-flight gauge, or in the refusal, release, throttled or outcome metrics of
+requests.
 
 | Exit | What the look does |
 |---|---|
-| A hold of "What is checked at send time" (spacing, quota or circuit wait, a paused connection, a token endpoint that is down, an authority that cannot be decided, a credential that is unavailable) | nothing is read; the step is deferred, and the look is tried again after at least 15 minutes (the store waits a quarter of the time since the delivery once that is longer, and never past the seven days) |
+| A hold of "What is checked at send time" (spacing, quota or circuit wait, a paused connection, a token endpoint that is down, an authority that cannot be decided, a credential that is unavailable) | nothing is read; the step is deferred, and the look is tried again after at least 15 minutes (the store waits a quarter of the time since the delivery once that is longer, and never past the seven days). A wait shorter than 15 minutes, such as the spacing, also costs 15 minutes |
 | An exception | before the read, the quota ticket and the permit are returned; in the read, the unit stays spent and the breaker counts a failure. Deferred as a hold |
 | A denial of "What is checked at send time" (the submitter refused, the connection or the definition gone, the pack changed, a key that cannot be derived) | an `outbound.request.duplicate_check` row (result `recorded`, detail ` result=not_checked` and ` reason=` the refusal's name), then the look ends as `not_checked` |
 | The look is past its end | the same row with ` reason=timed_out`, then it ends as `not_checked`, with no read |
@@ -378,7 +384,12 @@ read is the request's current one, it ends as `clear`; otherwise it goes on to t
 at once. An answer that decided nothing defers the step as above. The final row is audited **before**
 the store step; when the audit row cannot be stored, nothing is stored and the look is repeated.
 After a crash between the audit row and the store step the step is repeated: possibly one more
-read with its `attempted` row, and a second final row, never a lost finding. A step names its generation, and the store ignores
+read with its `attempted` row, and a second final row. The audit row is then the record of the finding: if no
+later read gives a usable answer, the look ends `not_checked`, the flag is not set, and only the
+`duplicate` row names the duplicate. A crash just after the store step keeps the flag and the row but
+loses the count and the error line. While the store step keeps failing, the final row is written again
+each time the look is made: on each pass for a look that ends without a read, after a new read for a
+`clear` or a `duplicate`. A step names its generation, and the store ignores
 a step for another generation, so a repeat does no harm.
 
 The store step changes only the look's own columns and, for `duplicate`, sets `duplicate_found`. It
@@ -389,9 +400,10 @@ not extended and the reconciler never rebuilds a row for a look.
 
 - Audit: the action `outbound.request.duplicate_check`. The result is `attempted` before a read,
   `success` when the look ends `clear`, and `recorded` when it ends `duplicate` or `not_checked`. The
-  detail is the base detail of the other rows of the sender plus ` result=<clear|duplicate|not_checked>` (`none` on the
-  `attempted` row)
-  ` generations=<n>` (the generations read) ` rows=<n>` (the rows seen in them) ` reason=<name>` (`none` when clear, `duplicate_found`, `timed_out` or a refusal's name). It never holds a key, a body, a reference or a token.
+  detail is the base detail of the other rows of the sender plus, separated by spaces, `result=<clear|duplicate|not_checked>` (`none` on the
+  `attempted` row), `generations=<n>` (the generations with an answer so far: the one just read is counted on a
+  `clear` or `duplicate` row, and not on an `attempted` or `not_checked` row), `rows=<n>` (the rows seen in
+  them) and `reason=<name>` (`none` when clear, `duplicate_found`, `timed_out` or a refusal's name). It never holds a key, a body, a reference or a token.
   `audit_owed` is not used.
 - Metric: `yuzu_server_outbound_duplicate_checks_total{result}`, with `result` one of `clear`,
   `duplicate`, `undecided` and `not_checked`. The three final labels count only when the store step
@@ -408,6 +420,20 @@ not extended and the reconciler never rebuilds a row for a look.
 - A read that hangs holds the housekeeping worker, and so the expiry of requests, the reclaim of
   claims and the end of overdue checks, for up to the 30 second send deadline, as any send holds its worker.
   A request that arrives just after the look was chosen can overlap it by one read.
+- On an OAuth connection a look can also call the token endpoint (10 seconds at most for a call). A call that
+  fails holds the look and the pass goes on to the next one, so a pass over many connections whose
+  token endpoints hang can hold the worker for up to 20 such calls. The 10 second interval does not count them.
+- A refused credential (`401`) on a look holds its connection for 15 minutes, as it does for a check, and
+  the look asks again after that. While the vendor accepts the sends but refuses the read, those holds delay
+  the connection's sends, and a request with a short life can expire unsent.
+- A look's read counts toward the circuit breaker. Reads that fail can open the circuit and stop the
+  connection's sends, and a look can be the test of a half-open circuit, so a read that works can close it.
+- The look reads the connection as it is at that time. A connection replaced to point at another host or
+  path prefix is read there, and the look can end `clear`.
+- A look that is held leaves no count and no row until it ends, and no metric shows the looks that are due.
+  A look whose next try falls at its seven days ends without that read.
+- A check's finding that arrives while a look is made can leave a `clear` row on a request whose
+  `duplicate_found` is set. The flag is right.
 - No shipped pack is class C, so with the shipped pack no look is made.
 
 ## OAuth access tokens
@@ -503,8 +529,9 @@ there (`now()` plus the delay); no process clock value reaches a timestamp colum
 
 The server runs four sender workers. The claim takes a short transaction under a claim lock (a
 database advisory lock, not the enqueue lock) and refuses a request whose connection already has a
-request `sending`; without the lock two workers could both pass that check. So one connection holds
-at most one worker, one backlog cannot take every worker, and two connections are served side by
+request `sending`; without the lock two workers could both pass that check. So the queued requests
+of one connection hold at most one worker (a duplicate look is made without a claim, by the housekeeping
+worker), one backlog cannot take every worker, and two connections are served side by
 side. There is no other fairness mechanism: when there are more connections than workers and they
 differ in speed, a slow vendor can still hold workers.
 
@@ -622,7 +649,7 @@ one connection (a failure before any byte was written, a timeout or a reset afte
 have been written, or a 5xx answer that was not read as a throttle), each within 300 seconds of the
 one before, open it. While it is open the claim leaves that connection's queued requests unclaimed,
 so they get no attempt number, no due-time rewrite and no audit or `attempt` row. After 30 seconds
-(a failed test doubles the wait, up to 240 seconds) one request is claimed as the test and nothing
+(a failed test doubles the wait, up to 240 seconds) one request is claimed, or one look read, as the test and nothing
 else is sent to that connection until the test has a result; a success closes the breaker. A
 throttle answer (429, or any answer read as a throttle) counts for nothing, and so does a failed token
 call of an OAuth connection: it stops the send before it starts (step 5, after the check), so a test
@@ -745,9 +772,9 @@ counted in `stale_settlements_total`; a settle that failed with a store error is
 | `outbound.request.authorization_revoked` | a send-time denial (`denied`) or a hold (`held`; held requests are audited too, throttled to at most one row per connection and reason every 5 minutes; the refusal counter is never throttled). For a check the detail ends ` probe=true`, and a denial names the reason `probe_` plus the refusal's name. |
 | `outbound_connection.credential.binding_mismatch` | a credential sealed for another destination (at most one row per connection and column every 5 minutes on each server process) |
 | `outbound.request.circuit_opened` | a connection's circuit breaker opened, including a re-open after a failed test (at most one row per connection every 5 minutes; see "Circuit breaker") |
-| `outbound.request.circuit_closed` | a test request succeeded and the circuit breaker closed (at most one row per connection every 5 minutes, counted apart from the opened rows) |
+| `outbound.request.circuit_closed` | a test (a request, or the read of a look) succeeded and the circuit breaker closed (at most one row per connection every 5 minutes, counted apart from the opened rows) |
 | `outbound.request.token_fetch` | one row per token call of an OAuth connection, written best effort and never blocking a send. The detail is `connection=<id> result=<ok\|refused\|unavailable\|invalid_response> status_class=<2xx\|3xx\|4xx\|5xx\|none>`. A failure row is throttled like a held row (one per connection and result per window); a success is not, since it happens once per token life |
-| `outbound.request.duplicate_check` | the duplicate look of a delivered class C request (see "The duplicate look"): `attempted` before each read; `success` when the look ends `clear`; `recorded` when it ends `duplicate` or `not_checked` (a refusal or the end of its seven days). The detail ends ` result=` ` generations=` ` rows=` ` reason=`. Written before the store step that records the finding. |
+| `outbound.request.duplicate_check` | the duplicate look of a delivered class C request (see "The duplicate look"): `attempted` before each read; `success` when the look ends `clear`; `recorded` when it ends `duplicate` or `not_checked` (a refusal or the end of its seven days). The detail carries `result=`, `generations=`, `rows=` and `reason=`. Written before the store step that records the finding. |
 
 The detail is `key=value` pairs separated by one space. The principal of the first three rows, of the two circuit breaker rows, of the token-fetch row and of the duplicate-check row is `system:outbound-sender`. Rows hold ids, pack and definition names, the attempt
 number and fixed reason names. They never hold a variable value, a caller key, a credential, the

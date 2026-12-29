@@ -6,7 +6,8 @@
 /// durable send intent, sends once through the transport, classifies the answer and settles it. It
 /// recovers a claim a crash left behind and does not repeat a mutation whose send may already have
 /// started. Up to kSenderWorkers workers run at once, but the store hands a connection to one
-/// worker at a time (at most one request `sending` per connection).
+/// worker at a time (at most one request `sending` per connection). A duplicate look holds no
+/// claim: its read can overlap one send of the same connection.
 ///
 /// ORDER OF ONE ATTEMPT (docs/outbound-sender.md has the table): claim; the spacing check (a
 /// connection that is still waiting gets the claim back unsent); the circuit check (a connection
@@ -101,8 +102,8 @@ namespace yuzu::server::outbound {
 class DefinitionCatalogue;
 class OutboundRequestStore;
 
-/// Workers `run()` starts by default. A connection holds at most one of them (the claim), so one
-/// backlog cannot take every worker.
+/// Workers `run()` starts by default. A connection's queued requests hold at most one of them (the
+/// claim), so one backlog cannot take every worker.
 inline constexpr std::size_t kSenderWorkers = 4;
 
 /// Why an attempt ended before a send. Each has a fixed name (the `reason` label of

@@ -113,8 +113,6 @@ T_S_COUNT1 = ("request store[pg]: a send claim that stores a check delay counts 
               "and a send that ended as not sent gives it back")
 T_S_COUNT2 = ("request store[pg]: a send with no check delay counts nothing, and a not-sent settle "
               "gives back only what a send with a delay took")
-T_S_FLOW = ("request store[pg]: a request sent twice through the real writes is given an hour "
-            "after its delivery, for its first generation")
 T_S_GIVEN = ("request store[pg]: only a delivered request sent at least twice, with no result, no "
              "duplicate and an hour behind it, is given")
 T_S_ORDER = ("request store[pg]: the looks come in the order they fall due, and `dup_next_at` "
@@ -131,15 +129,15 @@ T_S_ADVANCE = ("request store[pg]: an advance moves to the next generation, neve
                "request's, with the rows so far, due at once")
 T_S_FINISH = ("request store[pg]: a finish stores the result once, and a duplicate also sets "
               "duplicate_found")
-T_S_UNMOVED = ("request store[pg]: a step changes the look's own columns and no other, and the "
+T_S_UNMOVED = ("request store[pg]: a step changes the look's own columns and the flag only, and the "
                "last change time stays the delivery")
 T_S_REFUSED = ("request store[pg]: a step is refused, and changes nothing, once the request is "
                "not delivered, has a result or a duplicate, or is for another generation")
 T_S_SHAPES = ("request store[pg]: a step with fields that do not fit its kind, an id that is not "
-              "an id or a number out of range is refused before any SQL")
+              "an id or a number out of range is refused")
 T_S_FENCE = ("request store[pg]: both calls are under the epoch fence, and a new leader replaces "
              "the old one")
-T_S_RACE = "request store[pg]: two leaders making the same step at once store it once"
+T_S_RACE = "request store[pg]: callers making the same step at once store it once"
 T_S_CLOSED = "request store: a closed store answers both look calls as unavailable"
 
 T_D_READS = ("duplicate look: it reads once per generation, each with its own key, and only reads")
@@ -165,11 +163,9 @@ T_D_AUDIT = ("duplicate look: a failed audit row before the read means no read, 
 T_D_STEP = "duplicate look: a step that is refused, fails or loses leadership counts nothing"
 T_D_METRICS = ("duplicate look: the series are seeded at zero and count what each look "
                "came to")
-T_D_SECURITY = ("duplicate look[security]: no key, credential or vendor text reaches a log line, a "
-                "row or a metric; a duplicate is one error line with ids only")
 T_S_COLUMN = "request store[pg]: a store that lost the column of the next step stays closed"
 T_S_OVERDUE_FIRST = ("request store[pg]: an overdue look comes before a look that is due and not "
-                     "overdue")
+                     "overdue, even when a step set the overdue one's time far ahead")
 T_S_KEEPS_ROWS = ("request store[pg]: a defer or a finish keeps the row seen in the earlier "
                   "generations")
 T_D_NO_EFFECT = ("duplicate look: the pass ends after an exit that read nothing when its step did "
@@ -183,6 +179,8 @@ T_D_TOKEN = "duplicate look: a refused access token, or a token the vendor rejec
 T_D_STATUS = "duplicate look: a read counts its status class and moves no series of requests"
 T_D_PACED = ("duplicate look: a look held by the pacer waits the rest of the spacing, rounded up, "
              "and a read starts the spacing")
+T_D_LONG_WAIT = ("duplicate look: a wait longer than the whole limit is cut to it, and the looks "
+                 "behind go on")
 T_D_SPENT = "duplicate look: a quota unit of a read that was not answered stays spent"
 T_D_ERROR_LINE = "duplicate look: only a duplicate is an error line"
 
@@ -255,11 +253,10 @@ MUTANTS = [
     ("02-constant-limit-is-six-days", ("store",), T_R_CONSTANTS + "; " + T_S_DEFER, [
         (REQUEST_HPP, replace_once("kDuplicateLookLimit{7 * 24 * 60 * 60};",
                                    "kDuplicateLookLimit{6 * 24 * 60 * 60};"))]),
-    # 03 a look that decided nothing waits a minute (no behavioural case reaches it: the store's
-    # wait is the longer of this and a quarter of the age, and a look is first due an hour after the
-    # delivery, when a quarter is already fifteen minutes)
+    # 03 a look that decided nothing waits a minute (the store's wait is the longer of this and a
+    # quarter of the age, so only a request younger than an hour shows it)
     ("03-constant-retry-is-a-minute", ("store", "sender"),
-     T_R_CONSTANTS, [
+     T_R_CONSTANTS + "; " + T_S_DEFER, [
         (REQUEST_HPP, replace_once("kDuplicateLookRetry{15 * 60};", "kDuplicateLookRetry{60};"))]),
     # 04 one vendor read in a second
     ("04-constant-interval-is-a-second", ("store", "sender"), T_R_CONSTANTS + "; " + T_D_INTERVAL, [
@@ -386,7 +383,7 @@ MUTANTS = [
     ("33-pick-orders-the-latest-first", ("store",), T_S_ORDER, [
         (STORE_CPP, replace_once('"), r.id LIMIT 1"', '") DESC, r.id LIMIT 1"'))]),
     # 34 the end of the limit is not in the order: an overdue look with a later step time waits
-    # behind the looks that are due (no case holds both)
+    # behind the looks that are due
     ("34-pick-orders-by-the-step-time-alone", ("store",), T_S_OVERDUE_FIRST, [
         (STORE_CPP, replace_once('" ORDER BY LEAST(" + due + ", " + ends + "), r.id LIMIT 1"',
                                  '" ORDER BY (" + due + "), r.id LIMIT 1"'))]),
@@ -642,9 +639,9 @@ MUTANTS = [
     # 93 a look renders the mutation, not the read
     ("93-look-renders-the-mutation", ("sender",), T_D_READS, [
         (SENDER_CPP, replace_once("        if (rec_.claim_is_probe || looking()) {\n"
-                                  "            // A check, and a look, renders",
+                                  "            // A check and a look render the",
                                   "        if (rec_.claim_is_probe) {\n"
-                                  "            // A check, and a look, renders"))]),
+                                  "            // A check and a look render the"))]),
     # 94 a look is refused for the check deadline it does not have
     ("94-look-needs-a-check-deadline", ("sender",), T_D_READS, [
         (SENDER_CPP, replace_once("if (rec_.claim_is_probe && !rec_.probe_deadline_ms)",
@@ -870,6 +867,12 @@ MUTANTS = [
     ("141-series-is-described-as-a-gauge", ("sender",), T_D_METRICS, [
         (SENDER_CPP, replace_once('"vendor read that decided nothing, tried again later)",\n                "counter");',
                                   '"vendor read that decided nothing, tried again later)",\n                "gauge");'))]),
+
+    # --- the wait of a look (outbound_sender.cpp) ---
+    # 142 a wait longer than the whole limit is asked for as it is, and the store refuses the step
+    ("142-long-wait-is-not-cut-to-the-limit", ("sender",), T_D_LONG_WAIT, [
+        (SENDER_CPP, replace_once("        step.delay = std::min(delay, kDuplicateLookLimit);",
+                                  "        step.delay = delay;"))]),
 ]
 assert len({m[0] for m in MUTANTS}) == len(MUTANTS)
 

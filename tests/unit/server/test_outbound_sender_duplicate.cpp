@@ -12,29 +12,33 @@
 #include "outbound_pack.hpp"
 #include "outbound_render.hpp"
 
+#include "../test_log_capture.hpp"
+
 #include <catch2/catch_test_macros.hpp>
-#include <spdlog/sinks/ostream_sink.h>
-#include <spdlog/spdlog.h>
 #include <yuzu/metrics.hpp>
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
+#include <expected>
 #include <functional>
 #include <map>
 #include <memory>
 #include <optional>
 #include <span>
-#include <sstream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 using namespace yuzu::server::outbound;
 using namespace std::chrono_literals;
 using Err = RequestError;
 using S = RequestState;
+using yuzu::test::LogCapture;
 
 namespace {
 
@@ -173,7 +177,8 @@ const char* kind_name(DuplicateStep::Kind k) {
 
 /// The store, as far as the sender sees it. The look queue behaves as the store's does: a deferred
 /// look is not found again at once (unless `hide_on_defer` is off), an advanced one is read at its
-/// next generation, a finished one is gone. Every call that could change a request is logged in
+/// next generation, a finished one is gone, and a step the store would refuse before any SQL is
+/// refused here too. Every call that could change a request is logged in
 /// `writes`: a look must leave it empty.
 class LookBackend final : public SenderBackend {
 public:
@@ -271,12 +276,27 @@ public:
         }
         return std::optional<DuplicateLook>{};
     }
+    /// The rule of `OutboundRequestStore::record_duplicate_step` for the fields of each kind.
+    static bool fits(const DuplicateStep& step) {
+        const bool still = step.delay == 0s;
+        switch (step.kind) {
+        case DuplicateStep::Kind::Defer:
+            return step.generation >= 1 && step.delay >= 0s && step.delay <= kDuplicateLookLimit &&
+                   step.rows == 0 && !step.result;
+        case DuplicateStep::Kind::Advance:
+            return step.generation >= 1 && still && step.rows >= 0 && step.rows <= 1 &&
+                   !step.result;
+        case DuplicateStep::Kind::Finish:
+            return step.generation >= 1 && still && step.rows == 0 && step.result.has_value();
+        }
+        return false;
+    }
     RequestResult<bool> record_duplicate_step(const LeaderFence&, std::string_view id,
                                               const DuplicateStep& step) override {
         note(std::string{"step:"} + kind_name(step.kind));
         steps.emplace_back(std::string{id}, step);
-        if (step_error)
-            return std::unexpected(*step_error);
+        if (step_error || !fits(step))
+            return std::unexpected(step_error.value_or(Err::DbError));
         if (!step_result)
             return false;
         const auto it =
@@ -336,9 +356,16 @@ public:
     int sends = 0; ///< to the resource
     int token_calls = 0;
     int token_status = 200;
+    std::optional<std::string> token_retry_after; ///< the next token call answers 503 with it
     SendResult send(const PreparedRequest& request, Deadline) override {
         if (request.url.find("://login") != std::string::npos) {
             ++token_calls;
+            if (token_retry_after) {
+                auto busy = definite(503, "{}");
+                busy.core.response_headers = {{"Retry-After", *token_retry_after}};
+                token_retry_after.reset();
+                return busy;
+            }
             if (token_status != 200)
                 return definite(token_status, "{}");
             auto r =
@@ -517,31 +544,6 @@ DuplicateResult finished(const Rig& rig, std::size_t i) {
     REQUIRE(rig.step(i).result.has_value());
     return *rig.step(i).result;
 }
-
-/// Captures what the sender logs for the life of the object.
-class LogCapture {
-public:
-    LogCapture() {
-        logger_ = std::make_shared<spdlog::logger>(
-            "outbound_sender_duplicate_capture",
-            std::make_shared<spdlog::sinks::ostream_sink_mt>(stream_));
-        logger_->set_level(spdlog::level::trace);
-        saved_ = spdlog::default_logger();
-        spdlog::set_default_logger(logger_);
-    }
-    LogCapture(const LogCapture&) = delete;
-    LogCapture& operator=(const LogCapture&) = delete;
-    ~LogCapture() { spdlog::set_default_logger(saved_); }
-    [[nodiscard]] std::string text() {
-        logger_->flush();
-        return stream_.str();
-    }
-
-private:
-    std::ostringstream stream_;
-    std::shared_ptr<spdlog::logger> logger_;
-    std::shared_ptr<spdlog::logger> saved_;
-};
 
 /// Every series a request moves is where it was: a look adds to none of them.
 void check_request_series_untouched(Rig& rig) {
@@ -1409,12 +1411,7 @@ TEST_CASE("duplicate look: the series are seeded at zero and count what each loo
 TEST_CASE("duplicate look[security]: no key, credential or vendor text reaches a log line, a row "
           "or a metric; a duplicate is one error line with ids only",
           "[outbound_sender][outbound_duplicate][security]") {
-    std::ostringstream log;
-    auto logger = std::make_shared<spdlog::logger>(
-        "outbound_sender_duplicate_test", std::make_shared<spdlog::sinks::ostream_sink_mt>(log));
-    logger->set_level(spdlog::level::trace);
-    const auto previous = spdlog::default_logger();
-    spdlog::set_default_logger(logger);
+    LogCapture log;
     Rig rig;
     rig.vendor[key_of(kId, 1)] = 1;
     rig.vendor[key_of(kId, 2)] = 1;
@@ -1429,9 +1426,8 @@ TEST_CASE("duplicate look[security]: no key, credential or vendor text reaches a
     };
     rig.clock += 10s;
     rig.tick();
-    spdlog::set_default_logger(previous);
-    logger->flush();
-    const std::string text = log.str();
+    log.stop();
+    const std::string text = log.text();
     CHECK(text.find("found more than one record") != std::string::npos);
     CHECK(text.find(kId) != std::string::npos);
     CHECK(text.find("connection 7") != std::string::npos);
@@ -1886,4 +1882,28 @@ TEST_CASE("duplicate look: only a duplicate is an error line",
     CHECK(finished(rig, 0) == DuplicateResult::Clear);
     CHECK(finished(rig, 1) == DuplicateResult::NotChecked);
     CHECK(capture.text().find("found more than one record") == std::string::npos);
+}
+
+TEST_CASE("duplicate look: a wait longer than the whole limit is cut to it, and the looks behind go "
+          "on",
+          "[outbound_sender][outbound_duplicate]") {
+    // The token endpoint asks for eight days. The first look plants that hold on connection 7, the
+    // second meets it in the pacer, and the third is on another connection.
+    Rig rig(true);
+    rig.transport.token_retry_after = std::to_string(std::chrono::seconds{8 * 24h}.count());
+    auto other = rig.look_of(1, 1, 0, "cccccccc-dddd-eeee-ffff-000000000000");
+    other.request.connection_id = 8;
+    rig.vendor[key_of("cccccccc-dddd-eeee-ffff-000000000000", 1)] = 1;
+    rig.set_looks({rig.look_of(1), rig.look_of(1, 1, 0, kIdB), other});
+    rig.tick();
+    REQUIRE(rig.backend.steps.size() == 3);
+    CHECK(rig.backend.steps[0].first == kId);
+    CHECK(rig.step(0).kind == DuplicateStep::Kind::Defer);
+    CHECK(rig.backend.steps[1].first == kIdB);
+    CHECK(rig.step(1).kind == DuplicateStep::Kind::Defer);
+    CHECK(rig.step(1).delay == kDuplicateLookLimit);
+    CHECK(rig.backend.steps[2].first == other.request.id);
+    CHECK(finished(rig, 2) == DuplicateResult::Clear);
+    CHECK(rig.transport.sends == 1);
+    CHECK(rig.backend.writes.empty());
 }

@@ -75,7 +75,8 @@ inline constexpr std::chrono::seconds kDuplicateLookLimit{7 * 24 * 60 * 60};
 /// The shortest wait before a look that decided nothing is tried again. The store waits longer as
 /// the request ages: a quarter of the time since the delivery, never past the limit.
 inline constexpr std::chrono::seconds kDuplicateLookRetry{15 * 60};
-/// The least time between two vendor reads made by looks, for the whole server.
+/// The least time between two vendor reads made by looks, for one sender. Only the leader's sender
+/// looks; a new leader starts its own interval.
 inline constexpr std::chrono::seconds kDuplicateLookInterval{10};
 /// The most due looks one pass examines; it stops after the first vendor read.
 inline constexpr std::size_t kMaxLooksPerPass = 20;

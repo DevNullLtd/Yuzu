@@ -104,7 +104,7 @@ What that looks like:
 
 After five consecutive failed sends to one connection (the vendor is unreachable, times out, resets
 or answers 5xx), the sender stops sending that connection's queued requests for 30 seconds, then
-sends one request to test the vendor. A failed test doubles the wait, up to 240 seconds. The queued
+sends one request (or makes the read of one duplicate look) to test the vendor. A failed test doubles the wait, up to 240 seconds. The queued
 requests stay `pending` or `retry_wait`, with their attempt number and reason as they were, and no
 audit or `attempt` row is written for them. A throttle answer (429) does not count. A token endpoint that is down or refuses the client does not count either: that
 is a hold before anything is sent to the vendor.
@@ -113,7 +113,7 @@ What you see: the gauge `yuzu_server_outbound_circuit_connections{state="open"}`
 `warn` log line "circuit open" with the connection id, and an `outbound.request.circuit_opened` audit
 row unless the same connection already wrote one in the last 5 minutes. The age of the oldest due
 request does not show it. The gauge counts a circuit as `open` until
-the connection's next claim finds its wait over, so a connection with nothing queued can keep it
+the connection's next claim, or the next duplicate look on it, finds its wait over, so a connection with nothing queued can keep it
 above 0. The log line is not throttled and shows each time the circuit opened. What to do:
 
 1. Find the connection from the audit row or the log line, and check the vendor. In the Outbound
@@ -129,7 +129,7 @@ above 0. The log line is not throttled and shows each time the circuit opened. W
    resuming or editing the connection does not reset the breaker.
 3. A request that is still queued when its own expiry passes ends `expired`, and until then it holds
    a queue slot. A long outage can fill the queue, and new submits are then refused.
-4. The test is a real request. If it fails with an ambiguous answer (a timeout or a reset after the
+4. The test is a real request, or the read of a duplicate look. If a request fails it with an ambiguous answer (a timeout or a reset after the
    request may have been written) it waits in `needs_resolution` for you like any ambiguous send;
    at the longest wait that is at most about 360 tests a day. A restart or a change of leader starts
    the breaker closed, so up to five more requests can go to a vendor that was already failing.
@@ -337,18 +337,24 @@ and the request lists never show it. The audit trail has the rows `outbound.requ
 for the request (the result `recorded` and ` result=duplicate`, with the `generations` read and the
 `rows` seen), and the counter `yuzu_server_outbound_duplicate_checks_total{result="duplicate"}` rises.
 There is no alert for it. The server log has one error line with the request id and the connection id.
+To find the requests a look flagged, read `GET /api/v1/audit?action=outbound.request.duplicate_check`
+and keep the rows whose detail holds `result=duplicate`. To be told of a new one, add a rule of your own on
+`increase(yuzu_server_outbound_duplicate_checks_total{result="duplicate"}[1h]) > 0`.
 The flag is set once and never cleared. No action is offered for the request: it is finished.
 
 **What to do.**
 
-1. Read the request: `GET /api/v1/outbound/requests/{id}`. Note the `generation` (above 1: it was sent
-   again) and the `external_ref` when it has one. The flag can also come from the late finding of a check (see "A finding that arrives late" above); only a look writes `outbound.request.duplicate_check` rows, so the audit trail tells which.
+1. Read the request: `GET /api/v1/outbound/requests/{id}`. Note the `generation` (above 1: an
+   operator sent it again; at 1 the sender may have retried it, or a check found the second record after a
+   single send) and the `external_ref` when it has one. The flag can also come from the late finding of a check (see "A finding that arrives late" above); only a look writes `outbound.request.duplicate_check` rows, so the audit trail tells which.
 2. Search the vendor, with an account that can see what the request would have created, by the
    reference, or by the record the request describes. The vendor may hold two records for it.
-3. Keep one record, and close or delete the other at the vendor. Yuzu does not do it.
+3. Keep one record, and close or delete the other at the vendor. When the request has an `external_ref`,
+   keep the record it names unless you have a reason not to: Yuzu keeps that reference. Yuzu does not do it.
 4. If you cannot tell which to keep, ask the owner of the record in the vendor system.
 
-**What a look does not say.** A look that ended `clear` or `not_checked` leaves nothing on the request,
+**What a look does not say.** Nothing on the request or in the metrics shows that a look is still to come. It
+is due an hour after the delivery and is over by seven days after it, or on the first idle pass after that. A look that ended `clear` or `not_checked` leaves nothing on the request,
 and neither is proof that there is no duplicate: the account may not see a record, and the vendor may
 index slowly. The look is made once for each request, an hour or more after the delivery. It is made
 only for a request sent more than once (a request sent once is not looked at), only while it is
