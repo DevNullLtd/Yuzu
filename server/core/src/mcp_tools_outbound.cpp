@@ -1131,8 +1131,8 @@ constexpr ToolRecord kToolRecords[] = {
      "an internal error with retry_after_ms null: read the request, whose state, reason and "
      "generation show whether it was, and the same call can then be made again, with a new "
      "approval because the first call used its ticket. A call made with an approval_id that failed "
-     "as unavailable used its ticket too, so repeating it needs a new approval. Requires "
-     "OutboundRequest:Write.",
+     "as unavailable or queue_full used its ticket too, so repeating it needs a new approval. "
+     "Requires OutboundRequest:Write.",
      kReplayInputSchema, kResolutionOutputSchema, "OutboundRequest", "Write",
      ServiceScopeClass::denied, ToolEffect::Destructive, true, "Replay outbound request",
      &handle_replay_outbound_request},
