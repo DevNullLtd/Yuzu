@@ -647,6 +647,7 @@ inline constexpr std::chrono::milliseconds kBundleIdPassDeadline{30'000};
 
 InvCollection get_inventory_macos_uncached() {
     bool degraded = false;
+    std::string reason;
     std::vector<inv::InvRecord> recs;
     const auto collection_start = std::chrono::steady_clock::now();
     const auto over_budget = [collection_start]() {
@@ -684,8 +685,16 @@ InvCollection get_inventory_macos_uncached() {
         }
 
         namespace enrich = yuzu::installed_apps::macos_enrich;
+        // One bounded agent-core pass for every bundle path, before the per-app loop.
+        std::vector<std::string> paths;
+        paths.reserve(apps.size());
+        for (const auto& app : apps)
+            paths.push_back(app.location);
+        const auto added =
+            yuzu::agent::read_added_times(paths, yuzu::agent::kAddedTimeDeadline);
         enrich::EnrichPass pass;
-        for (auto& app : apps) {
+        for (std::size_t i = 0; i < apps.size(); ++i) {
+            auto& app = apps[i];
             inv::InvRecord r;
             r.name = std::move(app.name);
             r.version = std::move(app.version);
@@ -705,15 +714,24 @@ InvCollection get_inventory_macos_uncached() {
             // rather than publishing a quietly hollowed-out inventory.
             enrich::enrich_row(
                 r, kMaxEnrichApps, over_budget,
-                [](const std::string& path) { return enrich::enrich_app(path); }, pass);
+                [&added, i](const std::string& path) {
+                    return enrich::enrich_app(path, i < added.times.size()
+                                                        ? added.times[i]
+                                                        : yuzu::agent::AddedTime{});
+                },
+                pass);
             recs.push_back(std::move(r));
         }
-        // An app whose added time was not read keeps an empty install_date, and the collection is
-        // partial.
-        if (pass.undated > 0) {
-            spdlog::warn("installed_apps: the date added could not be read for {} of {} apps -- "
-                         "reporting a degraded collection",
-                         pass.undated, pass.enriched);
+        // A volume that stores no added time is a complete answer: the date stays empty. A failed
+        // read or a pass that did not complete withholds the collection.
+        if (pass.not_stored > 0)
+            spdlog::info("installed_apps: {} of {} apps are on a volume that stores no added time",
+                         pass.not_stored, pass.enriched);
+        reason = enrich::added_time_reason(added.status, pass);
+        if (!reason.empty()) {
+            spdlog::warn("installed_apps: the date added could not be read for {} of {} apps "
+                         "({}) -- reporting a degraded collection",
+                         pass.undated, pass.enriched, reason);
             degraded = true;
         }
         // An un-enriched row's empty signature_status is indistinguishable from
@@ -844,7 +862,7 @@ InvCollection get_inventory_macos_uncached() {
         }
     }
 
-    return InvCollection{std::move(recs), degraded, {}};
+    return InvCollection{std::move(recs), degraded, std::move(reason)};
 }
 
 // ── Round-3 sync-speed fix: memoize the whole macOS collection ─────────────
