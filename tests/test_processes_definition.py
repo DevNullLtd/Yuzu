@@ -202,10 +202,32 @@ class ProcessDetailDefinition(unittest.TestCase):
         user = _definition(DETAIL_ID)["spec"]["parameters"]["properties"]["user"]
         self.assertEqual(user["validation"]["maxLength"], int(bound.group(1)))
 
+    def test_connection_contract_matches_native_samples(self):
+        spec = _definition("crossplatform.process.connections")["spec"]
+        self.assertEqual(spec["execution"]["action"], "connections")
+        self.assertEqual(spec["execution"]["plugin"], "processes")
+        self.assertTrue(spec["result"]["partialWhenConstrained"])
+        self.assertEqual(spec["parameters"]["properties"]["window_ms"]["validation"],
+                         {"minimum": 0, "maximum": 5000})
+        columns = [c["name"] for c in spec["result"]["columns"]]
+        self.assertEqual(columns, ("observed_ms source event proto local_addr local_port remote_addr "
+                                   "remote_port state pid identity start_token process_name ppid owner_id "
+                                   "process_path sha256 coverage").split())
+        for os_name in ("windows", "linux", "macos"):
+            sample = SRC.parent / "docs" / "samples" / (os_name + ".txt")
+            rows = sample.read_text(encoding="utf-8").split("== action=connections ")[1].splitlines()
+            self.assertGreaterEqual(len(rows), 3)
+            for line in rows[1:]:
+                if line.startswith("[result_status]"):
+                    break
+                row = dict(zip(columns, line.split("|"), strict=True))
+                self.assertEqual(row["identity"], "stable")
+                self.assertRegex(row["sha256"], r"^[0-9a-f]{64}$")
+
     def test_the_process_software_set_holds_it(self):
         text = (DEFINITIONS / "process_software_set.yaml").read_text(encoding="utf-8")
         contents = yaml.safe_load(text)["metadata"]["contents"]
-        for definition_id in (DETAIL_ID, HASHED_ID, TREE_ID, OPEN_FILES_ID):
+        for definition_id in (DETAIL_ID, HASHED_ID, TREE_ID, OPEN_FILES_ID, "crossplatform.process.connections"):
             self.assertIn(definition_id, contents["instructionDefinitions"])
 
 

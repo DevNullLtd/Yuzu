@@ -681,6 +681,17 @@ inline constexpr std::array<CommandCapability, 69> kPluginActionCatalogueB{{
         .system_reserved = false,
         .execute_gate = ExecuteGate::None,
     },
+    {
+        .plugin = "processes",
+        .action = "connections",
+        .dispatch_class = DispatchClass::ReadOnly,
+        .mutability = Mutability::None,
+        .securable = "Infrastructure",
+        .operation = authz::Operation::Read,
+        .risk_tier = authz::RiskTier::Low,
+        .system_reserved = false,
+        .execute_gate = ExecuteGate::None,
+    },
 
     // ── procfetch (agents/plugins/procfetch/src/procfetch_plugin.cpp) ─────
     // 1 action: process enumeration + executable SHA-1 — read-only.

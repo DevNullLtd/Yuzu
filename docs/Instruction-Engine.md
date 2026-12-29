@@ -508,6 +508,7 @@ This table replaces the previous per-OS tables (Sections 9, 10, 11 of the origin
 
 | Primitive | Backing Plugin | Win | Linux | macOS | Status | Notes |
 |---|---|:---:|:---:|:---:|---|---|
+| `process.connections` | `processes` | Y | Y | Y | Verified | TCP/UDP, PID, owner ID, image SHA-256 and optional TCP events |
 | `process.list` | `processes` | Y | Y | Y | Verified | PID, name, user, CPU, memory |
 | `process.inspect` | `procfetch` | Y | Y | Y | Verified | Formatted view with exe hash |
 | `process.kill` | `processes` | Y | Y | Y | Verified | Signal/terminate by PID |

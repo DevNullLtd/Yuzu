@@ -1,0 +1,1 @@
+- Added cross-platform socket observations with process start tokens, executable SHA-256 and optional short TCP event windows.

@@ -1651,6 +1651,7 @@ This section enumerates the stable builtin primitives that content authors targe
 
 | Primitive | Backing Plugin | Win | Linux | macOS | Status |
 |---|---|:---:|:---:|:---:|---|
+| `process.connections` | `processes` | Y | Y | Y | Implemented |
 | `process.list` | `processes` | Y | Y | Y | Verified |
 | `process.inspect` | `procfetch` | Y | Y | Y | Verified |
 | `process.kill` | `processes` | Y | Y | Y | Verified |

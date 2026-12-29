@@ -103,6 +103,7 @@
   "os_info.os_name": "None",
   "os_info.os_version": "None",
   "os_info.uptime": "None",
+  "processes.connections": "None",
   "processes.list": "None",
   "processes.query": "None",
   "procfetch.procfetch_fetch": "None",

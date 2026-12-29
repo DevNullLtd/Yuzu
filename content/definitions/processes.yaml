@@ -1,6 +1,6 @@
 ## Process Listing Definitions
 ## Enumerates and queries running processes on any platform.
-## Plugin: processes | Actions: list, list_hashed, list_tree, query, detail, open_files
+## Plugin: processes | Actions: list, list_hashed, list_tree, query, detail, open_files, connections
 
 ---
 apiVersion: yuzu.io/v1alpha1
@@ -953,5 +953,152 @@ spec:
     minAgentVersion: 0.17.0
     requiredPlugins: [processes]
 
+status:
+  phase: active
+
+---
+apiVersion: yuzu.io/v1alpha1
+kind: InstructionDefinition
+metadata:
+  id: crossplatform.process.connections
+  displayName: Network Connections with Process Identity and SHA-256
+  version: 1.0.0
+  description: >
+    Returns local TCP and UDP sockets, the observed PID and verified process
+    details when available. An optional TCP event window precedes the snapshot.
+    Event windows are partial. A close or attempt alone cannot prove establishment.
+  tags: [processes, network, security]
+
+spec:
+  type: question
+  platforms: [windows, linux, darwin]
+  execution:
+    plugin: processes
+    action: connections
+    concurrency: per-device
+  parameters:
+    type: object
+    properties:
+      pid:
+        type: int64
+        displayName: Process ID
+        description: >
+          Limit output to this PID. On Linux a positive event window with a PID
+          also requests perf tracing of that task when permitted.
+        validation:
+          minimum: 1
+          maximum: 2147483647
+      window_ms:
+        type: int64
+        displayName: TCP observation window in milliseconds
+        description: >
+          Observe TCP events for up to 5000 ms before sampling current sockets.
+          Zero or omitted requests a snapshot only.
+        validation:
+          minimum: 0
+          maximum: 5000
+  result:
+    partialWhenConstrained: true
+    columns:
+      - name: observed_ms
+        type: int64
+        description: "Collector observation time in Unix milliseconds. Source precision varies."
+        example: "1798553172280"
+        platforms: [windows, linux, darwin]
+      - name: source
+        type: string
+        description: "Observation source. Values: snapshot, perf, perf+netlink (unique tuple overlap), netlink, etw or nstat."
+        example: "snapshot"
+        platforms: [windows, linux, darwin]
+      - name: event
+        type: string
+        description: "Observation kind. Values: observed, attempt, established, connect, accept, close or destroy."
+        example: "observed"
+        platforms: [windows, linux, darwin]
+      - name: proto
+        type: string
+        description: "Protocol and family. Values: tcp, tcp6, udp or udp6."
+        example: "tcp"
+        platforms: [windows, linux, darwin]
+      - name: local_addr
+        type: string
+        description: "Local IP address."
+        example: "127.0.0.1"
+        platforms: [windows, linux, darwin]
+      - name: local_port
+        type: int64
+        description: "Local port, or zero when it has not been assigned."
+        example: "56231"
+        platforms: [windows, linux, darwin]
+      - name: remote_addr
+        type: string
+        description: "Peer address when available."
+        example: "127.0.0.1"
+        platforms: [windows, linux, darwin]
+      - name: remote_port
+        type: int64
+        description: "Peer port, or zero for an unavailable peer."
+        example: "443"
+        platforms: [windows, linux, darwin]
+      - name: state
+        type: string
+        description: "TCP state when reported, otherwise empty."
+        example: "ESTABLISHED"
+        platforms: [windows, linux, darwin]
+      - name: pid
+        type: int64
+        description: "Source PID, or zero when unknown."
+        example: "1936"
+        platforms: [windows, linux, darwin]
+      - name: identity
+        type: string
+        description: "Process identity across the collection interval. Values: stable, unverified, changed or unknown."
+        example: "stable"
+        platforms: [windows, linux, darwin]
+      - name: start_token
+        type: string
+        description: "Opaque platform start stamp for this process instance, empty without verification."
+        example: "781926"
+        platforms: [windows, linux, darwin]
+      - name: process_name
+        type: string
+        description: "Verified process name, otherwise empty."
+        example: "python"
+        platforms: [windows, linux, darwin]
+      - name: ppid
+        type: int64
+        description: "Parent process identifier when available."
+        example: "1900"
+        platforms: [windows, linux, darwin]
+      - name: owner_id
+        type: string
+        description: "Effective UID or Windows account SID when available."
+        example: "1000"
+        platforms: [windows, linux, darwin]
+      - name: process_path
+        type: string
+        description: "Observed executable path, empty when unverified or unavailable."
+        example: "/usr/bin/python3"
+        platforms: [windows, linux, darwin]
+      - name: sha256
+        type: string
+        description: "SHA-256 of the on-disk image, empty when unavailable."
+        example: "a5a9db34e30b01a41e5d25f5672491a8727c05fd027134aaae6dc43a48191bf4"
+        platforms: [windows, linux, darwin]
+      - name: coverage
+        type: string
+        description: "Capture method and limitations, including unavailable sources or incomplete collection."
+        example: "snapshot"
+        platforms: [windows, linux, darwin]
+
+  readablePayload: "Show socket observations with process identity and executable SHA-256"
+  approval:
+    mode: auto
+  permissions:
+    executeRoles: [endpoint-admin, endpoint-operator]
+    authorRoles: [content-author]
+  compatibility:
+    minAgentVersion: 0.17.0
+    requiredPlugins: [processes]
 status:
   phase: active

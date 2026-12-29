@@ -1,4 +1,4 @@
-captured: windows Microsoft Windows NT 10.0.26200.0 x64 · bare-metal · 2026-09-07 · SYSTEM; the detail block: Windows 10.0.26300 x86_64, bare-metal, 2026-12-17, interactive user (elevated), filtered to a process of a well-known system account, so it holds no personal name or id; the open_files block: Windows 10.0.26300 x86_64, bare-metal, 2026-12-24, interactive user (elevated), one process of a system service, so it holds no personal name or id · leg-hash f9f75e676050
+captured: windows Microsoft Windows NT 10.0.26200.0 x64 · bare-metal · 2026-09-07 · SYSTEM; the detail block: Windows 10.0.26300 x86_64, bare-metal, 2026-12-17, interactive user (elevated), filtered to a process of a well-known system account, so it holds no personal name or id; the open_files block: Windows 10.0.26300 x86_64, bare-metal, 2026-12-24, interactive user (elevated), one process of a system service, so it holds no personal name or id; connections: Windows 10.0.26300 x86_64, bare-metal, 2026-12-29, interactive user (elevated), account and image directory redacted, two of three rows · leg-hash 4efc3dfe08f1
 == action=list
 proc|0|[System Process]
 proc|4|System
@@ -659,4 +659,9 @@ descriptor|9400|568|device|\Device\KsecDD|unknown||none||||||||||||||
 descriptor|9400|872|device|\Device\KsecDD|unknown||none||||||||||||||
 descriptor|9400|952|file|C:\Windows\System32\en-US\user32.dll.mui|linked|d976de1dd1704b48f0ae28ba6c2ec3e0c47fa4aacdbd25f2320dae86c4eecd21|none||||||||||||||
 summary||||||||||||||complete||1|0|5|0|0|0
-[result_status] UNDECLARED / UNKNOWN / 
+[result_status] UNDECLARED / UNKNOWN /
+
+== action=connections pid=36180
+1798553445890|snapshot|observed|tcp|127.0.0.1|55809|127.0.0.1|55810|ESTABLISHED|36180|stable|134430270457925688|python.exe|38616|<account>|<image>/python.exe|03168c01b7b7491423350e82c26fee71f35b43694d1319d3c668bda6903a0c38|snapshot
+1798553445890|snapshot|observed|tcp|127.0.0.1|55809|0.0.0.0|0|LISTEN|36180|stable|134430270457925688|python.exe|38616|<account>|<image>/python.exe|03168c01b7b7491423350e82c26fee71f35b43694d1319d3c668bda6903a0c38|snapshot
+[result_status] OK / FULL / processes:connections:snapshot

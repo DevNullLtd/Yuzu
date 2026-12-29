@@ -26,6 +26,9 @@
  *                                   listing: <cause> is os_error_<code> or empty; the command fails)
  */
 
+#include "connection_evidence.hpp"
+#include "../../netstat/src/netstat_parsers.hpp"
+#include <charconv>
 #include <yuzu/agent/account_name_read.hpp>   // yuzu::agent::read_account_names
 #include <yuzu/agent/passwd_lookup.hpp>       // yuzu::agent::resolve_passwd_bounded
 #include <yuzu/agent/open_descriptor_hash.hpp> // hash_open_descriptor, new_descriptor_hash_action_token
@@ -665,6 +668,114 @@ yuzu::processes::ImageFact detail_row_image(std::uint32_t pid,
 #endif
 }
 
+// The caller's observation window is bracketed by process creation tokens.
+// A PID alone is evidence from the source, never a key for a later image.
+int do_connections(yuzu::CommandContext& ctx, yuzu::Params params) {
+    using namespace std::chrono;
+    using namespace yuzu;
+    using connections::Clock;
+    std::uint32_t pid{}, window{};
+    auto number = [&](std::string_view key, std::uint32_t& v, std::uint32_t limit) {
+        if (!params.has(key))
+            return true;
+        auto s = params.get(key);
+        if (s.empty())
+            return false;
+        auto [p, ec] = std::from_chars(s.data(), s.data() + s.size(), v);
+        return ec == std::errc{} && p == s.data() + s.size() && v <= limit;
+    };
+    if (!number("pid", pid, 2147483647U) || (params.has("pid") && !pid) ||
+        !number("window_ms", window, 5000)) {
+        ctx.write_output("invalid pid or window_ms");
+        return 1;
+    }
+    const auto left = ctx.time_left_ms();
+    const auto deadline =
+        Clock::now() + milliseconds(left < 0 ? 15000 : std::min<std::int64_t>(left, 15000));
+    const auto remaining = [&] {
+        return std::max(milliseconds{0}, duration_cast<milliseconds>(deadline - Clock::now()));
+    };
+    std::optional<std::uint32_t> filter;
+    if (pid)
+        filter = pid;
+    auto before = agent::read_process_details(filter, std::min(remaining(), milliseconds(3000)));
+    if (remaining() <= milliseconds(window))
+        return 1;
+    auto capture = connections::collect(milliseconds(window), pid);
+    struct Image {
+        std::string path, hash;
+    };
+    std::unordered_map<std::uint32_t, Image> images;
+    auto cache = make_action_cache();
+    const ImageGuard guard;
+    shared::ProcAccessTally tally;
+    shared::HelperBudget budget{kMaxStuckHelpers};
+    const auto hash_deadline = deadline - seconds(2);
+    for (const auto& row : capture.rows) {
+        if (!row.pid || (pid && row.pid != pid) || images.contains(row.pid))
+            continue;
+        const auto* first = connections::find_process(before.list, row.pid);
+        if (!first || Clock::now() >= hash_deadline)
+            continue;
+        auto path = resolve_exe_path(row.pid, tally);
+        auto digest = hash_process_image(row.pid, path, cache, guard, hash_deadline, budget);
+        if (digest.size() != 64)
+            digest.clear();
+        images.emplace(row.pid, Image{std::move(path), std::move(digest)});
+    }
+    for (auto& [image_pid, image] : images)
+        if (image.path != resolve_exe_path(image_pid, tally))
+            image = {};
+    const auto after =
+        agent::read_process_details(filter, std::min(remaining(), milliseconds(3000)));
+    bool partial = capture.truncated || !before.list.listed || !after.list.listed ||
+                   before.list.truncated || after.list.truncated || before.list.cut_time_budget ||
+                   after.list.cut_time_budget || window != 0;
+    if (capture.truncated)
+        capture.coverage += "+incomplete";
+    const auto text = [](const auto& f) {
+        return f ? std::to_string(*f) : std::string{};
+    };
+    const auto escape = [](const std::string& s) {
+        return netstat::escape_pipes(s);
+    };
+    std::size_t count = 0;
+    for (const auto& row : capture.rows) {
+        if (pid && row.pid != pid)
+            continue;
+        ++count;
+        const auto* first = connections::find_process(before.list, row.pid);
+        const auto* final_process = connections::find_process(after.list, row.pid);
+        std::string identity = "unknown", token, name, parent, owner, path, hash;
+        if (connections::same_instance(first, final_process)) {
+            identity = "stable";
+            token = text(final_process->start_token);
+            name = final_process->name;
+            parent = text(final_process->ppid);
+            owner = final_process->owner_sid.value_or(text(final_process->effective_uid));
+            if (auto it = images.find(row.pid); it != images.end()) {
+                path = it->second.path;
+                hash = it->second.hash;
+            }
+        } else if (row.pid)
+            identity = first && final_process ? "changed" : "unverified";
+        if (hash.empty() || owner.empty())
+            partial = true;
+        ctx.write_output(
+            std::format("{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}", row.observed_ms,
+                        row.source, row.event, row.proto, row.local_addr, row.local_port,
+                        row.remote_addr, row.remote_port, row.state, row.pid, identity, token,
+                        escape(name), parent, escape(owner), escape(path), hash, capture.coverage));
+    }
+    if (!count || partial)
+        ctx.set_result_status(YUZU_RESULT_STATUS_CONSTRAINED, YUZU_RESULT_COMPLETENESS_PARTIAL,
+                              "processes:connections:" + capture.coverage);
+    else
+        ctx.set_result_status(YUZU_RESULT_STATUS_OK, YUZU_RESULT_COMPLETENESS_FULL,
+                              "processes:connections:snapshot");
+    return 0;
+}
+
 // ABI4 capability declarations (#2204). `list`, `list_hashed`, `list_tree` and
 // `query` call the same enumerate_processes() (and, for the hashed/tree variants,
 // resolve_exe_path + hash_process_image): Linux (/proc), Windows (CreateToolhelp32Snapshot
@@ -674,6 +785,12 @@ yuzu::processes::ImageFact detail_row_image(std::uint32_t pid,
 // read_process_image_path. All are native in-process reads.
 // Rung 1 everywhere.
 const YuzuActionDescriptor kActionDescriptors[] = {
+    {
+        /* .action      = */ "connections",
+        /* .linux_leg   = */ {YUZU_SUPPORT_SUPPORTED, 1, "/proc + SOCK_DIAG + optional perf", "Event windows and missing identity evidence are partial"},
+        /* .macos_leg   = */ {YUZU_SUPPORT_SUPPORTED, 1, "libproc + nstat", "Event windows and missing identity evidence are partial"},
+        /* .windows_leg = */ {YUZU_SUPPORT_SUPPORTED, 1, "IP Helper + ETW", "Event windows and missing identity evidence are partial"},
+    },
     {
         /* .action      = */ "list",
         /* .linux_leg   = */
@@ -806,7 +923,7 @@ public:
 
     const char* const* actions() const noexcept override {
         static const char* acts[] = {"list",   "list_hashed", "list_tree", "query",
-                                     "detail", "open_files",  nullptr};
+                                     "detail", "open_files", "connections", nullptr};
         return acts;
     }
 
@@ -823,6 +940,13 @@ public:
     void shutdown(yuzu::PluginContext& /*ctx*/) noexcept override {}
 
     int execute(yuzu::CommandContext& ctx, std::string_view action, yuzu::Params params) override {
+        if (action == "connections") {
+            try {
+                return do_connections(ctx, params);
+            } catch (...) {
+                return 1;
+            }
+        }
         if (action == "list") {
             return do_list(ctx, params);
         }

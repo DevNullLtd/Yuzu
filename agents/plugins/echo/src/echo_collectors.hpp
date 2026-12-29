@@ -237,7 +237,10 @@ struct MapDriveHistory {
  * a silent lifecycle gap, mirroring the ES-stream-with-poll-fallback shape
  * used for the process source.
  */
-std::vector<NetConnection> enumerate_connections();
+// Echo keeps its existing DNS and deduplication semantics. For attribution,
+// skip DNS, retain each macOS holder and withhold disputed Linux inode owners.
+enum class SocketView { echo, attribution };
+std::vector<NetConnection> enumerate_connections(SocketView view = SocketView::echo);
 
 /**
  * Sample per-connection TCP quality (RTT + jitter + current loss + lifetime

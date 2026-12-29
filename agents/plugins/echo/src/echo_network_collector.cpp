@@ -19,6 +19,7 @@
 #include <chrono>
 #include <cstdint>
 #include <format>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <string_view>
@@ -248,15 +249,15 @@ uint16_t parse_hex_port(std::string_view hex) {
     return static_cast<uint16_t>(port);
 }
 
-std::unordered_map<uint64_t, uint32_t> build_inode_to_pid_map() {
+std::unordered_map<uint64_t, uint32_t> build_inode_to_pid_map(bool reject_shared = false) {
     std::unordered_map<uint64_t, uint32_t> map;
 
-    DIR* proc_dir = opendir("/proc");
+    const std::unique_ptr<DIR, int (*)(DIR*)> proc_dir{opendir("/proc"), &closedir};
     if (!proc_dir)
         return map;
 
     struct dirent* proc_entry = nullptr;
-    while ((proc_entry = readdir(proc_dir)) != nullptr) {
+    while ((proc_entry = readdir(proc_dir.get())) != nullptr) {
         int pid = 0;
         [[maybe_unused]] auto [ptr, ec] = std::from_chars(
             proc_entry->d_name,
@@ -265,13 +266,13 @@ std::unordered_map<uint64_t, uint32_t> build_inode_to_pid_map() {
             continue;
 
         std::string fd_path = std::format("/proc/{}/fd", pid);
-        DIR* fd_dir = opendir(fd_path.c_str());
+        const std::unique_ptr<DIR, int (*)(DIR*)> fd_dir{opendir(fd_path.c_str()), &closedir};
         if (!fd_dir)
             continue;
 
         char link_buf[128];
         struct dirent* fd_entry = nullptr;
-        while ((fd_entry = readdir(fd_dir)) != nullptr) {
+        while ((fd_entry = readdir(fd_dir.get())) != nullptr) {
             if (fd_entry->d_name[0] == '.')
                 continue;
 
@@ -287,12 +288,13 @@ std::unordered_map<uint64_t, uint32_t> build_inode_to_pid_map() {
             auto inode_sv = sv.substr(8, sv.size() - 9);
             uint64_t inode = 0;
             std::from_chars(inode_sv.data(), inode_sv.data() + inode_sv.size(), inode);
-            if (inode > 0)
-                map.emplace(inode, static_cast<uint32_t>(pid));
+            if (inode > 0) {
+                auto [it, added] = map.emplace(inode, static_cast<uint32_t>(pid));
+                if (reject_shared && !added && it->second != static_cast<uint32_t>(pid))
+                    it->second = 0;
+            }
         }
-        closedir(fd_dir);
     }
-    closedir(proc_dir);
     return map;
 }
 
@@ -359,16 +361,17 @@ void parse_proc_net_file(const char* path, std::string_view proto,
 
 } // namespace
 
-std::vector<NetConnection> enumerate_connections() {
+std::vector<NetConnection> enumerate_connections([[maybe_unused]] SocketView view) {
     std::vector<NetConnection> result;
-    auto inode_map = build_inode_to_pid_map();
+    auto inode_map = build_inode_to_pid_map(view == SocketView::attribution);
 
     parse_proc_net_file("/proc/net/tcp",  "tcp",  inode_map, result, true,  false);
     parse_proc_net_file("/proc/net/tcp6", "tcp6", inode_map, result, true,  true);
     parse_proc_net_file("/proc/net/udp",  "udp",  inode_map, result, false, false);
     parse_proc_net_file("/proc/net/udp6", "udp6", inode_map, result, false, true);
 
-    resolve_hostnames(result);
+    if (view == SocketView::echo)
+        resolve_hostnames(result);
     return result;
 }
 
@@ -576,9 +579,9 @@ void netqual_nstat_register_client(NstatClient* client) {
 // whenever nstat is not primary, the ONLY source for udp/udp6 (nstat's TCP
 // provider has no UDP counterpart), and the full live snapshot
 // fleet_snapshot reads directly.
-std::vector<NetConnection> enumerate_connections() {
+std::vector<NetConnection> enumerate_connections([[maybe_unused]] SocketView view) {
     std::vector<NetConnection> result;
-    for (auto& s : yuzu::shared::walk_sockets(/*dedup=*/true)) {
+    for (auto& s : yuzu::shared::walk_sockets(/*dedup=*/view == SocketView::echo)) {
         NetConnection nc;
         nc.proto = std::move(s.proto);
         nc.local_addr = std::move(s.local_addr);
@@ -590,7 +593,8 @@ std::vector<NetConnection> enumerate_connections() {
         result.push_back(std::move(nc));
     }
 
-    resolve_hostnames(result);
+    if (view == SocketView::echo)
+        resolve_hostnames(result);
     return result;
 }
 
@@ -663,6 +667,8 @@ void collect_tcp4(std::vector<NetConnection>& out) {
         if (ret == NO_ERROR)
             break;
         if (ret == ERROR_INSUFFICIENT_BUFFER) {
+            if (attempt == 2)
+                return;
             buf.resize(size);
             continue;
         }
@@ -697,6 +703,8 @@ void collect_tcp6(std::vector<NetConnection>& out) {
         if (ret == NO_ERROR)
             break;
         if (ret == ERROR_INSUFFICIENT_BUFFER) {
+            if (attempt == 2)
+                return;
             buf.resize(size);
             continue;
         }
@@ -731,6 +739,8 @@ void collect_udp4(std::vector<NetConnection>& out) {
         if (ret == NO_ERROR)
             break;
         if (ret == ERROR_INSUFFICIENT_BUFFER) {
+            if (attempt == 2)
+                return;
             buf.resize(size);
             continue;
         }
@@ -764,6 +774,8 @@ void collect_udp6(std::vector<NetConnection>& out) {
         if (ret == NO_ERROR)
             break;
         if (ret == ERROR_INSUFFICIENT_BUFFER) {
+            if (attempt == 2)
+                return;
             buf.resize(size);
             continue;
         }
@@ -1011,14 +1023,15 @@ bool nq_fetch_tcp_table(ULONG family, std::vector<BYTE>& buf) {
 
 } // namespace
 
-std::vector<NetConnection> enumerate_connections() {
+std::vector<NetConnection> enumerate_connections([[maybe_unused]] SocketView view) {
     std::vector<NetConnection> result;
     collect_tcp4(result);
     collect_tcp6(result);
     collect_udp4(result);
     collect_udp6(result);
 
-    resolve_hostnames(result);
+    if (view == SocketView::echo)
+        resolve_hostnames(result);
     return result;
 }
 
@@ -1150,7 +1163,7 @@ void netqual_nstat_register_client(NstatClient*) {}
 
 #else
 // Unsupported platform
-std::vector<NetConnection> enumerate_connections() {
+std::vector<NetConnection> enumerate_connections([[maybe_unused]] SocketView view) {
     return {};
 }
 std::vector<TcpQualitySample> collect_tcp_quality() {

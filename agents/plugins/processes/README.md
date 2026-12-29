@@ -7,12 +7,37 @@
 | **Version** | 0.1.0 |
 | **Kind** | Collector · read-only · gathered (crossplatform.process.list, crossplatform.process.query, crossplatform.process.detail, crossplatform.process.list_hashed, crossplatform.process.list_tree, crossplatform.process.open_files) |
 | **Platforms** | Windows ✅ · macOS ✅ · Linux ✅ |
-| **Actions** | `detail` (definition `crossplatform.process.detail`) · `list` (definition `crossplatform.process.list`) · `list_hashed` (definition `crossplatform.process.list_hashed`) · `list_tree` (definition `crossplatform.process.list_tree`) · `open_files` (definition `crossplatform.process.open_files`) · `query` (definition `crossplatform.process.query`) |
-| **Security** | securable `Inventory` · operation Read · risk Low · dispatch ReadOnly · approval gate None |
+| **Actions** | `connections` (definition `crossplatform.process.connections`) · `detail` (definition `crossplatform.process.detail`) · `list` (definition `crossplatform.process.list`) · `list_hashed` (definition `crossplatform.process.list_hashed`) · `list_tree` (definition `crossplatform.process.list_tree`) · `open_files` (definition `crossplatform.process.open_files`) · `query` (definition `crossplatform.process.query`) |
+| **Security** | `list`: securable `Inventory` · operation Read · risk Low · dispatch ReadOnly · approval gate None; `list_hashed`: securable `Inventory` · operation Read · risk Low · dispatch ReadOnly · approval gate None; `list_tree`: securable `Inventory` · operation Read · risk Low · dispatch ReadOnly · approval gate None; `query`: securable `Inventory` · operation Read · risk Low · dispatch ReadOnly · approval gate None; `detail`: securable `Inventory` · operation Read · risk Low · dispatch ReadOnly · approval gate None; `open_files`: securable `Inventory` · operation Read · risk Low · dispatch ReadOnly · approval gate None; `connections`: securable `Infrastructure` · operation Read · risk Low · dispatch ReadOnly · approval gate None |
 | **Roles** | execute: endpoint-admin, endpoint-operator · author: content-author |
 <!-- END GENERATED -->
 
 ## How it works
+
+`connections` combines Echo's numeric TCP/UDP socket walk (no reverse DNS)
+with the process detail reader and the image hashing policy of `list_hashed`.
+The optional `pid` selects one process. The default is a live snapshot. Set
+`window_ms` to 1–5000 for TCP events followed by the snapshot. Each row is
+an observation, so several rows can describe one connection. An observation
+time records when evidence was collected, with second precision on nstat.
+The action retains up to 4096 rows and uses a 15-second budget for process
+lookups and hashes. It never changes service permissions.
+
+A stable PID, start token and name before and after collection allow
+enrichment. Otherwise the original observation survives with blank identity
+details. A stable identity cannot prove exclusive socket ownership or exclude
+an in-place exec. The SHA-256 describes the on-disk file at inspection time.
+An empty hash is missing evidence. A close or attempt alone cannot prove
+establishment. All event windows report partial coverage.
+
+Linux reports Netlink destroy events without inferring a PID. A PID filter
+requests the named task's TCP state tracepoint using perf when tracefs access
+and perf permissions allow it. Other threads can be missed. Windows uses the
+Kernel-Network ETW payload PID when permitted. macOS uses a bounded nstat
+client and reports limited visibility for non-root collection. Missing event
+permissions leave the snapshot available. Check coverage and result status
+before interpreting an empty answer.
+
 
 `list`, `list_hashed`, `list_tree` and `query` share one native, in-process enumerator (`enumerate_processes()`): `CreateToolhelp32Snapshot`/`Process32NextW` on Windows, an `/proc/<pid>/status` walk on Linux, and the agent-core `sysctl(KERN_PROC_ALL)` wrapper on macOS — no subprocess is ever spawned. `list` emits PID + name only. `query` filters that same list with the `name` filter of `list` (see *Filters*) and prefixes the rows with a `found|true`/`found|false` indicator, or answers `error|filter_unevaluated|name` when nothing matched and a process could not be judged; a missing `name` parameter is rejected before enumeration runs. When the OS gave no listing — the call that starts the enumeration failed (`os_error_<code>`: the errno, or the `GetLastError` of `CreateToolhelp32Snapshot`) or the enumeration held no process at all (`empty`; a real listing holds the agent itself) — each of the four answers the one row `error|not_listed|<cause>`, reports a typed status (see *Result status*) and returns 1; `query` writes `found|false` only over a listing. `list_hashed` additionally resolves each process's true on-disk executable path (`QueryFullProcessImageNameW` / `readlink(/proc/<pid>/exe)` / `proc_pidpath` — never argv[0], which is spoofable) and SHA-256-hashes the image, bounded to 512 MiB and cached within one action (Windows and macOS by the judged path text, Linux by the opened image's identity) so processes sharing one binary hash it once. On Linux only (Windows and macOS have no pid-reuse guard), a row is kept only when the process start time read before its name and the one read after its image was hashed agree; otherwise the path is empty and a real digest reads `hash_unavailable:pid_reused` (the pid belongs to another process), `hash_unavailable:pid_unverified` (the start time could not be read before the name, so a recycled pid cannot be told from the same process) or `hash_unavailable:pid_exited` (its `/proc/<pid>/stat` is unreadable). A `hash_unavailable:too_large` reading is converted the same way (it describes an image that may be another process's); only an empty hash or a `hash_unavailable:timeout` or `skipped` marker keeps its own reading. A process that replaces its image in place (`exec`) keeps its start time and is not detected. `list_tree` is `list_hashed` plus the parent PID, for server-side tree reconstruction. The plugin deliberately does NOT build the tree itself — it emits flat parent-PID edges and leaves reconstruction to the caller — and hashes nothing for `list`/`query`, keeping the cheap paths cheap. Their one image read belongs to the `name` filter (see *Filters*): on Linux, when a `name` filter is set and a process's kept name may have been cut and does not hold the value, that process's image path is resolved once to read its whole name; the path is judged and never returned. On macOS the listed name is the image path wherever the enumeration could read it.
 
@@ -39,6 +64,7 @@ flowchart LR
 <!-- BEGIN GENERATED: plugin-doc-gen capability -->
 | Action | Windows | macOS | Linux |
 |---|---|---|---|
+| `connections` | ✅ supported · rung 1 · IP Helper + ETW | ✅ supported · rung 1 · libproc + nstat | ✅ supported · rung 1 · /proc + SOCK_DIAG + optional perf |
 | `detail` | ✅ supported · rung 1 · NtQuerySystemInformation + limited process and token queries + LookupAccountSidW | ✅ supported · rung 1 · libproc + getsid + getpwuid_r | ✅ supported · rung 1 · /proc/<pid>/stat, status, io and fd + getpwuid_r |
 | `list` | ✅ supported · rung 1 · CreateToolhelp32Snapshot | ✅ supported · rung 1 · sysctl(KERN_PROC_ALL) | ✅ supported · rung 1 · /proc enumeration |
 | `list_hashed` | ✅ supported · rung 1 · CreateToolhelp32Snapshot + QueryFullProcessImageNameW + SHA-256 | ✅ supported · rung 1 · sysctl(KERN_PROC_ALL) + proc_pidpath + SHA-256 | ✅ supported · rung 1 · /proc enumeration + readlink(/proc/<pid>/exe) + SHA-256 |
@@ -48,6 +74,9 @@ flowchart LR
 
 **Declared limits per leg** (descriptor fallback text, verbatim):
 
+- **`connections` / Windows** — Event windows and missing identity evidence are partial
+- **`connections` / macOS** — Event windows and missing identity evidence are partial
+- **`connections` / Linux** — Event windows and missing identity evidence are partial
 - **`detail` / Windows** — owner_id is the token user's SID; real_uid and controlling_tty are unsupported; CONSTRAINED/PARTIAL when a process refuses a query: processes:detail:permission_denied
 - **`detail` / macOS** — integrity_rid and elevated are unsupported; a non-root agent is refused fields of other users' processes: processes:detail:permission_denied; cpu_time_100ns is unsupported in a translated agent
 - **`detail` / Linux** — arch, integrity_rid and elevated are unsupported; io and handles of another user's process need CAP_SYS_PTRACE; CONSTRAINED/PARTIAL when a field is refused: processes:detail:permission_denied
@@ -101,6 +130,8 @@ Account-name lookups go through the OS resolver (`getpwuid_r`, `LookupAccountSid
 <!-- BEGIN GENERATED: plugin-doc-gen inputs -->
 | Definition | Parameter | Type | Required | Default | Constraints | Description |
 |---|---|---|---|---|---|---|
+| `crossplatform.process.connections` | `pid` | int64 | no | - | minimum 1 · maximum 2147483647 | Limit output to this PID. On Linux a positive event window with a PID also requests perf tracing of that task when permitted. |
+| `crossplatform.process.connections` | `window_ms` | int64 | no | - | minimum 0 · maximum 5000 | Observe TCP events for up to 5000 ms before sampling current sockets. Zero or omitted requests a snapshot only. |
 | `crossplatform.process.detail` | `pid` | int64 | no | - | minimum 0 · maximum 4294967295 | Only the process with this numeric identifier, e.g. 1936. |
 | `crossplatform.process.detail` | `name` | string | no | - | maxLength 256 | Only processes whose name contains this text, compared without regard to ASCII case, e.g. "sshd". On Linux and macOS the kernel cuts a long name (on Linux to 15 bytes), so the agent reads the whole name from the process's image path when it can and matches against that. A process whose name may have been cut and does not contain this text, and whose image path cannot be read or does not name it whole, is left out and counted as unevaluated. A Linux kernel thread has no image: it is left out that way only when its cut name ends with the start of this text, and text that lies wholly after its cut is not matched. On Windows the name is compared without regard to ASCII case by the OS's own ordinal comparison. |
 | `crossplatform.process.detail` | `user` | string | no | - | maxLength 512 | Only processes owned by this account: a decimal uid or an account name on Linux and macOS, a SID, DOMAIN\name or name on Windows. An id is compared by its value. A name is resolved once to the account's id, and processes are compared by that id (on Windows by its SID, for a bare name and for DOMAIN\name alike). A name that no account has is compared with each owner's name instead: exactly on Linux and macOS, without regard to ASCII case on Windows. A process whose owner has no name is then counted as unevaluated, so a host with owners that no account has reads partial. A value over 512 bytes is refused. |
@@ -149,6 +180,29 @@ Account-name lookups go through the OS resolver (`getpwuid_r`, `LookupAccountSid
 Pipe-delimited rows via `write_output()`, one line per process (or, for `query`, one `found|` line plus zero or more matching rows, or the one row `error|filter_unevaluated|name`). The four listing actions answer the one row `error|not_listed|<cause>` when the OS gave no listing. A field is never omitted for width — `list_hashed`/`list_tree` always carry the full field count, with an empty (not `-`) string where the executable path or hash could not be resolved. A process name (or path) containing `|`, CR, or LF has those bytes replaced with a space, and a trailing backslash is folded to `/` (it would otherwise glue onto the next `|`); other backslashes are kept. This applies to `list`, `query`, `list_hashed` and `list_tree` alike (`processes_rows.hpp`), so the pipe format can never desync.
 
 <!-- BEGIN GENERATED: plugin-doc-gen outputs -->
+**`crossplatform.process.connections` — `observed_ms|source|event|proto|local_addr|local_port|remote_addr|remote_port|state|pid|identity|start_token|process_name|ppid|owner_id|process_path|sha256|coverage`**
+
+| Field | Type | Values | Available | Example | Description |
+|---|---|---|---|---|---|
+| `observed_ms` | int64 | - | Windows, Linux, macOS | `1798553172280` | Collector observation time in Unix milliseconds. Source precision varies. |
+| `source` | string | - | Windows, Linux, macOS | `snapshot` | Observation source. Values: snapshot, perf, perf+netlink (unique tuple overlap), netlink, etw or nstat. |
+| `event` | string | - | Windows, Linux, macOS | `observed` | Observation kind. Values: observed, attempt, established, connect, accept, close or destroy. |
+| `proto` | string | - | Windows, Linux, macOS | `tcp` | Protocol and family. Values: tcp, tcp6, udp or udp6. |
+| `local_addr` | string | - | Windows, Linux, macOS | `127.0.0.1` | Local IP address. |
+| `local_port` | int64 | - | Windows, Linux, macOS | `56231` | Local port, or zero when it has not been assigned. |
+| `remote_addr` | string | - | Windows, Linux, macOS | `127.0.0.1` | Peer address when available. |
+| `remote_port` | int64 | - | Windows, Linux, macOS | `443` | Peer port, or zero for an unavailable peer. |
+| `state` | string | - | Windows, Linux, macOS | `ESTABLISHED` | TCP state when reported, otherwise empty. |
+| `pid` | int64 | - | Windows, Linux, macOS | `1936` | Source PID, or zero when unknown. |
+| `identity` | string | - | Windows, Linux, macOS | `stable` | Process identity across the collection interval. Values: stable, unverified, changed or unknown. |
+| `start_token` | string | - | Windows, Linux, macOS | `781926` | Opaque platform start stamp for this process instance, empty without verification. |
+| `process_name` | string | - | Windows, Linux, macOS | `python` | Verified process name, otherwise empty. |
+| `ppid` | int64 | - | Windows, Linux, macOS | `1900` | Parent process identifier when available. |
+| `owner_id` | string | - | Windows, Linux, macOS | `1000` | Effective UID or Windows account SID when available. |
+| `process_path` | string | - | Windows, Linux, macOS | `/usr/bin/python3` | Observed executable path, empty when unverified or unavailable. |
+| `sha256` | string | - | Windows, Linux, macOS | `a5a9db34e30b01a41e5d25f5672491a8727c05fd027134aaae6dc43a48191bf4` | SHA-256 of the on-disk image, empty when unavailable. |
+| `coverage` | string | - | Windows, Linux, macOS | `snapshot` | Capture method and limitations, including unavailable sources or incomplete collection. |
+
 **`crossplatform.process.detail` — `row_kind|pid|ppid|name|owner_id|owner_name|owner_name_status|real_uid|start_unix_ms|age_seconds|state|cpu_time_100ns|resident_bytes|private_bytes|threads|handles|io_read_bytes|io_write_bytes|session_id|controlling_tty|integrity_rid|elevated|arch|start_token|list_verdict|list_causes|rows_read|rows_matched|rows_written|exited|torn|refused|unidentified|names_unread|filter_unevaluated`**
 
 | Field | Type | Values | Available | Example | Description |
@@ -361,6 +415,9 @@ The TCP state names are per OS: Linux spells the closed state `CLOSE`, macOS and
 
 ### Result status
 
+- OK / FULL with `processes:connections:snapshot` for a populated snapshot with verified identity, owner and hash on every returned row.
+- CONSTRAINED / PARTIAL with `processes:connections` followed by the coverage value for event windows, truncation, incomplete enrichment or empty results. A source of `perf+netlink` means one established observation and one destruction shared a unique endpoint tuple within the window. Tuple reuse remains possible. No PID is assigned to a destruction from that match.
+
 The plugin declares a typed status in five cases: on every OS, `list`, `list_hashed`, `list_tree` and `query` when the OS gave no listing (the answer is `error|not_listed|<cause>` and the command returns 1); on Linux, `list_hashed` and `list_tree` when the agent could not read another user's `/proc` entries (WP13 UP14), and `list` and a `query` that found a match when a `name` filter had to read the image of a process whose name is cut and the read was refused; `list`, `list_hashed`, `list_tree` and a `query` that found a match, when a set filter could not be checked against a process; on every OS, `detail` when its answer is not whole; and on every OS, `open_files` when its answer is not whole. Otherwise the agent records `UNDECLARED`.
 
 | Status | Completeness | Provenance | When |
@@ -389,7 +446,7 @@ The plugin declares a typed status in five cases: on every OS, `list`, `list_has
 ## Sample output
 
 <!-- BEGIN GENERATED: plugin-doc-gen samples -->
-**Windows** — captured: windows Microsoft Windows NT 10.0.26200.0 x64 · bare-metal · 2026-09-07 · SYSTEM; the detail block: Windows 10.0.26300 x86_64, bare-metal, 2026-12-17, interactive user (elevated), filtered to a process of a well-known system account, so it holds no personal name or id; the open_files block: Windows 10.0.26300 x86_64, bare-metal, 2026-12-24, interactive user (elevated), one process of a system service, so it holds no personal name or id · leg-hash f9f75e676050
+**Windows** — captured: windows Microsoft Windows NT 10.0.26200.0 x64 · bare-metal · 2026-09-07 · SYSTEM; the detail block: Windows 10.0.26300 x86_64, bare-metal, 2026-12-17, interactive user (elevated), filtered to a process of a well-known system account, so it holds no personal name or id; the open_files block: Windows 10.0.26300 x86_64, bare-metal, 2026-12-24, interactive user (elevated), one process of a system service, so it holds no personal name or id; connections: Windows 10.0.26300 x86_64, bare-metal, 2026-12-29, interactive user (elevated), account and image directory redacted, two of three rows · leg-hash 4efc3dfe08f1
 
 ```
 == action=list
@@ -469,9 +526,14 @@ descriptor|9400|872|device|\Device\KsecDD|unknown||none||||||||||||||
 descriptor|9400|952|file|C:\Windows\System32\en-US\user32.dll.mui|linked|d976de1dd1704b48f0ae28ba6c2ec3e0c47fa4aacdbd25f2320dae86c4eecd21|none||||||||||||||
 summary||||||||||||||complete||1|0|5|0|0|0
 [result_status] UNDECLARED / UNKNOWN
+
+== action=connections pid=36180
+1798553445890|snapshot|observed|tcp|127.0.0.1|55809|127.0.0.1|55810|ESTABLISHED|36180|stable|134430270457925688|python.exe|38616|<account>|<image>/python.exe|03168c01b7b7491423350e82c26fee71f35b43694d1319d3c668bda6903a0c38|snapshot
+1798553445890|snapshot|observed|tcp|127.0.0.1|55809|0.0.0.0|0|LISTEN|36180|stable|134430270457925688|python.exe|38616|<account>|<image>/python.exe|03168c01b7b7491423350e82c26fee71f35b43694d1319d3c668bda6903a0c38|snapshot
+[result_status] OK / FULL / processes:connections:snapshot
 ```
 
-**macOS** — captured: macos macOS 26.6.2 arm64 · bare-metal · 2026-09-07 · euid 501 (jsmith); the detail block: macOS 27.2.1 arm64, bare-metal, 2026-12-17, non-root, with the uid and account name replaced by placeholders; the open_files blocks: macOS 27.3.1 arm64, bare-metal, 2026-12-24, euid 501, with a home-directory path replaced by a placeholder · leg-hash f9f75e676050
+**macOS** — captured: macos macOS 26.6.2 arm64 · bare-metal · 2026-09-07 · euid 501 (jsmith); the detail block: macOS 27.2.1 arm64, bare-metal, 2026-12-17, non-root, with the uid and account name replaced by placeholders; the open_files blocks: macOS 27.3.1 arm64, bare-metal, 2026-12-24, euid 501, with a home-directory path replaced by a placeholder; connections: macOS 26.5.2 arm64, bare-metal, 2026-12-29, euid 501, account and image directory redacted, two of three rows · leg-hash 4efc3dfe08f1
 
 ```
 == action=list
@@ -539,9 +601,14 @@ descriptor|69654|2|file|/Users/jsmith/work/capture.log|linked|9668450724d8550fa6
 descriptor|69654|3|file|/private/etc/hosts|linked|c7dd0e2ed261ce76d76f852596c5b54026b9a894fa481381ffd399b556c0e2da|none||||||||||||||
 summary||||||||||||||complete||1|0|4|0|0|0
 [result_status] UNDECLARED / UNKNOWN
+
+== action=connections pid=67593
+1798553442991|snapshot|observed|tcp|127.0.0.1|53464|0.0.0.0|0|LISTEN|67593|stable|133888313863196|Python|67579|<account>|<image>/Python|d3c9b9f1e8ec2b80615e4d08e4f0dd401555d11d1d56a212a13365396feac2dc|snapshot
+1798553442991|snapshot|observed|tcp|127.0.0.1|53465|127.0.0.1|53464|ESTABLISHED|67593|stable|133888313863196|Python|67579|<account>|<image>/Python|d3c9b9f1e8ec2b80615e4d08e4f0dd401555d11d1d56a212a13365396feac2dc|snapshot
+[result_status] OK / FULL / processes:connections:snapshot
 ```
 
-**Linux** — captured: linux Debian GNU/Linux 13 (trixie) aarch64 · container · 2026-09-06 · euid 0; the detail block: Ubuntu 26.04.1 LTS x86_64, vm, 2026-12-17, euid 0, with uids, account names, start times and start tokens replaced by placeholders; the open_files block: Ubuntu 26.04.1 LTS x86_64, vm, 2026-12-24, euid 0, with the lane's log and working paths replaced by placeholders · leg-hash f9f75e676050
+**Linux** — captured: linux Debian GNU/Linux 13 (trixie) aarch64 · container · 2026-09-06 · euid 0; the detail block: Ubuntu 26.04.1 LTS x86_64, vm, 2026-12-17, euid 0, with uids, account names, start times and start tokens replaced by placeholders; the open_files block: Ubuntu 26.04.1 LTS x86_64, vm, 2026-12-24, euid 0, with the lane's log and working paths replaced by placeholders; connections: Rocky Linux 9.8 (Blue Onyx) x86_64, vm, 2026-12-29, euid 1000, account and image directory redacted, two of three rows · leg-hash 4efc3dfe08f1
 
 ```
 == action=list
@@ -584,6 +651,11 @@ descriptor|8683|8|file|mnt:[4026532213]|linked|hash_unavailable:unverifiable_fil
 descriptor|8683|9|file|/root/lane.lock|linked|e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855|none||||||||||||||
 summary||||||||||||||partial|hash_unavailable|1|0|10|0|4|0
 [result_status] CONSTRAINED / PARTIAL / processes:open_files:hash_unavailable
+
+== action=connections pid=990748
+1798553445116|snapshot|observed|tcp|127.0.0.1|38827|0.0.0.0|0|LISTEN|990748|stable|561527723|python3|990740|<account>|<image>/python3.9|a5a9db34e30b01a41e5d25f5672491a8727c05fd027134aaae6dc43a48191bf4|snapshot
+1798553445116|snapshot|observed|tcp|127.0.0.1|53204|127.0.0.1|38827|ESTABLISHED|990748|stable|561527723|python3|990740|<account>|<image>/python3.9|a5a9db34e30b01a41e5d25f5672491a8727c05fd027134aaae6dc43a48191bf4|snapshot
+[result_status] OK / FULL / processes:connections:snapshot
 ```
 <!-- END GENERATED -->
 
@@ -598,7 +670,7 @@ summary||||||||||||||partial|hash_unavailable|1|0|10|0|4|0
 ## Source and tests
 
 <!-- BEGIN GENERATED: plugin-doc-gen source -->
-- Plugin: `agents/plugins/processes/src/processes_detail_answer.hpp` · `agents/plugins/processes/src/processes_detail_rows.hpp` · `agents/plugins/processes/src/processes_filters.hpp` · `agents/plugins/processes/src/processes_name_equal_win.hpp` · `agents/plugins/processes/src/processes_open_files_answer.hpp` · `agents/plugins/processes/src/processes_open_files_rows.hpp` · `agents/plugins/processes/src/processes_plugin.cpp` · `agents/plugins/processes/src/processes_rows.hpp`
+- Plugin: `agents/plugins/processes/src/connection_evidence.cpp` · `agents/plugins/processes/src/connection_evidence.hpp` · `agents/plugins/processes/src/processes_detail_answer.hpp` · `agents/plugins/processes/src/processes_detail_rows.hpp` · `agents/plugins/processes/src/processes_filters.hpp` · `agents/plugins/processes/src/processes_name_equal_win.hpp` · `agents/plugins/processes/src/processes_open_files_answer.hpp` · `agents/plugins/processes/src/processes_open_files_rows.hpp` · `agents/plugins/processes/src/processes_plugin.cpp` · `agents/plugins/processes/src/processes_rows.hpp`
 - Definitions: `content/definitions/processes.yaml`
 - Capability rows: `server/core/src/capability_decls/plugin_action_catalogue_b.hpp`
 - Tests: `tests/test_processes_definition.py` · `tests/unit/test_processes_detail_answer.cpp` · `tests/unit/test_processes_detail_rows.cpp` · `tests/unit/test_processes_filters.cpp` · `tests/unit/test_processes_local_dispatcher.cpp` · `tests/unit/test_processes_open_files_answer.cpp` · `tests/unit/test_processes_open_files_rows.cpp`
