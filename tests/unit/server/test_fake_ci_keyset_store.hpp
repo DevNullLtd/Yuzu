@@ -60,7 +60,9 @@ inline DeviceCiRecord make_worst_case_ci_record(std::string id, char fill = '\x0
           &r.primary_mac, &r.macs_summary, &r.os_name, &r.os_version, &r.os_build, &r.arch,
           &r.chassis_type, &r.chassis_serial, &r.chassis_asset_tag, &r.chassis_source,
           &r.board_vendor, &r.board_product, &r.board_serial, &r.board_source, &r.machine_id_hash,
-          &r.machine_id_algorithm, &r.machine_id_source})
+          &r.machine_id_algorithm, &r.machine_id_source, &r.os_display_version, &r.timezone,
+          &r.last_boot, &r.os_install_date, &r.directory_site, &r.encryption_summary,
+          &r.mdm_enrolled, &r.mdm_provider, &r.vm_flag, &r.hypervisor})
         *f = wide;
     r.cpu_cores = "64";
     r.cpu_threads = "128";

@@ -756,6 +756,18 @@ bool agent_supports_sync_now(std::string_view agent_version) noexcept {
     return parts && *parts >= kSyncNowMinAgentVersion; // lexicographic on {major, minor, patch}
 }
 
+std::string_view derive_vm_role(std::string_view vm_flag, std::string_view model) {
+    if (vm_flag == "no")
+        return "physical";
+    if (vm_flag != "yes")
+        return "unknown";
+    // The model names of cloud-hosted desktops, as the vendor's device-filter guide gives them.
+    for (const std::string_view name : {"Cloud PC", "Windows 365"})
+        if (model.find(name) != std::string_view::npos)
+            return "cloud_pc";
+    return "vm";
+}
+
 nlohmann::json hardware_ci_scalars_json(const DeviceCiRecord& ci) {
     nlohmann::json j{
         {"manufacturer", ci_json(ci.manufacturer)}, {"model", ci_json(ci.model)},
@@ -782,6 +794,18 @@ nlohmann::json hardware_ci_scalars_json(const DeviceCiRecord& ci) {
         {"machine_id_hash", ci_json_ph(ci.machine_id_hash)},
         {"machine_id_algorithm", ci_json_ph(ci.machine_id_algorithm)},
         {"machine_id_source", ci_json_ph(ci.machine_id_source)},
+        // OS and posture scalars (wire positions 33-42). Null when the agent sent no value.
+        {"os_display_version", ci_json_ph(ci.os_display_version)},
+        {"timezone", ci_json_ph(ci.timezone)},
+        {"last_boot", ci_json_ph(ci.last_boot)},
+        {"os_install_date", ci_json_ph(ci.os_install_date)},
+        {"directory_site", ci_json_ph(ci.directory_site)},
+        {"encryption_summary", ci_json_ph(ci.encryption_summary)},
+        {"mdm_enrolled", ci_json_ph(ci.mdm_enrolled)},
+        {"mdm_provider", ci_json_ph(ci.mdm_provider)},
+        {"vm_flag", ci_json_ph(ci.vm_flag)},
+        {"hypervisor", ci_json_ph(ci.hypervisor)},
+        {"vm_role", derive_vm_role(ci.vm_flag, ci.model)},
     };
     add_derived_facts(j);
     return j;

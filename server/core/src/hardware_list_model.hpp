@@ -488,7 +488,12 @@ enum class HardwareCiRead {
 /// `<name>_source` that is `derived` exactly when the value is non-null. They are computed here
 /// at read time from the served `chassis_type`, `model` and `cpu_model`; they are not stored, not
 /// covered by `content_hash` or `changed_at`, and never read or change a section.
+/// `vm_role` is derived the same way: see `derive_vm_role`.
 [[nodiscard]] nlohmann::json hardware_ci_scalars_json(const DeviceCiRecord& ci);
+
+/// The role of a device: "physical" (`vm_flag` "no"), "cloud_pc" (`vm_flag` "yes" and `model`
+/// contains "Cloud PC" or "Windows 365"), "vm" (any other "yes") or "unknown" (no vm_flag).
+[[nodiscard]] std::string_view derive_vm_role(std::string_view vm_flag, std::string_view model);
 
 /// `ci.sections` of `hardware_ci_json`: one `{kind, status, reason, source, complete, rows}` entry
 /// per section the device reported, in registry order. `status`/`reason` are the served verdict
