@@ -14925,8 +14925,12 @@ TEST_CASE("#10874 dormant (prefer_spark=true): a retried arm that fails again, a
         if (!sees_agent_core_logs_10874(cap))
             SKIP("the log capture cannot see the agent library");
         cap.stop();
+        // The refusal can land before the attach returns (a synchronous refusal, logged by
+        // the reconcile) or after it (logged by the drain). Exactly one of the two lines.
         CHECK(count_of_10874(cap.text(),
-                             "retried spark arm of rule 'r2' failed again (status=Failed)") == 1);
+                             "retried spark arm of rule 'r2' failed again (status=Failed)") +
+                  count_of_10874(cap.text(), "spark arm failed for rule 'r2': ") ==
+              1);
         CHECK(count_of_10874(cap.text(), "no retry attempts left") == 0);
     }
     SECTION("every attempt is refused behind the wedge") {
@@ -15067,6 +15071,8 @@ TEST_CASE("#10874 dormant (prefer_spark=true): a last retried arm that expires b
         r.step(1);
     REQUIRE(r.attempts("r2") == std::size_t{4});
     r.refuse_head();
+    // Installed before the workers below start: they log through it when released.
+    yuzu::test::LogCapture cap;
     // Fill the Service class's quota (3) with parked arms, so the fifth arm waits for a slot.
     r.f.mechanism->set_park_all_watches();
     gpb::GuaranteedStatePush delta;
@@ -15084,7 +15090,6 @@ TEST_CASE("#10874 dormant (prefer_spark=true): a last retried arm that expires b
         },
         10s));
     const auto watches = r.f.mechanism->watch_call_count();
-    yuzu::test::LogCapture cap;
     for (int i = 0; i < 40 && r.attempts("r2") < std::size_t{5}; ++i) {
         *r.ack_now += std::chrono::seconds{60};
         r.f.engine->journal_maintenance_tick();
