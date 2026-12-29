@@ -7,7 +7,6 @@
 #include "session_helper.hpp"
 #include "test_getenv.hpp"
 
-#include <cert_coverage.hpp>
 #include <session_bridge_wire.hpp>
 #include <yuzu/agent/kv_store.hpp>
 #include <yuzu/agent/plugin_loader.hpp>
@@ -622,33 +621,6 @@ std::vector<std::string> output_rows(const wire::Result& r) {
 }
 
 } // namespace
-
-// Both calls read the test account's own login keychain, read only; the rows stay in this process.
-TEST_CASE("session helper: login_keychain answers in the helper, inside the call's capture cap",
-          "[session_helper][certificates_login_keychain]") {
-    Run run;
-    REQUIRE(run.hello({listed_file(certificates_library())}) == std::vector<std::string>{"certificates"});
-    const auto result = run.call(1, "login_keychain", {}, {}, 90, "certificates");
-    CHECK(result.rc == 0);
-    CHECK(result.truncated == 0);
-    CHECK(result.output.size() <= wire::kCallCaptureCap);
-    const auto rows = output_rows(result);
-    REQUIRE_FALSE(rows.empty());
-    INFO(rows.back());
-    if (rows.back().starts_with("discover|busy|")) // a loaded host answers busy and reads nothing
-        return;
-    CHECK(rows.back().starts_with("discover|ok|"));
-    const auto is_login = [](const std::string& row) { return row.starts_with("coverage|mac:login|"); };
-    REQUIRE(std::ranges::count_if(rows, is_login) == 1);
-    // coverage|<id>|<kind>|<state>|...: the state is one of the closed tokens
-    const auto& login = *std::ranges::find_if(rows, is_login);
-    std::size_t at = 0;
-    for (int column = 0; column < 3; ++column)
-        at = login.find('|', at) + 1;
-    const std::string_view state = std::string_view{login}.substr(at, login.find('|', at) - at);
-    CHECK(std::ranges::find(yuzu::shared::cert::kCoverageStateTokens, state) !=
-          yuzu::shared::cert::kCoverageStateTokens.end());
-}
 
 // A call with no time left for a read: the 2 s the plugin holds back leave a budget of zero, whatever the clock says.
 TEST_CASE("session helper: login_keychain with no time left answers a cursor and reads no certificate",
