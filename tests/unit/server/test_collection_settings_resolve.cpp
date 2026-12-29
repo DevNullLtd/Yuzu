@@ -599,15 +599,51 @@ TEST_CASE("collection settings validate: the watch list", "[collection_settings]
     CHECK_FALSE(with({"Spooler", "getty@tty1", "sshd"}));
     CHECK(with({"sshd", "Spooler"})); // out of order
     CHECK(with({"sshd", "sshd"}));
-    CHECK(with({"a|b"}));
-    CHECK(with({" sshd"}));
-    CHECK(with({std::string(97, 'n')}));
+    // The agent's accept and refuse table (test_sync_source_protection.cpp).
+    for (const std::string& name :
+         {std::string("sshd"), std::string("sshd.service"), std::string("getty@tty1"),
+          std::string("com.example.agent"), std::string("SQL Server"),
+          std::string("MSSQL$SQLEXPRESS"), std::string("a:b_c-d"), std::string(96, 'n')}) {
+        CAPTURE(name);
+        CHECK_FALSE(with({name}));
+    }
+    for (const std::string& name : {std::string{}, std::string(97, 'n'), std::string(" sshd"),
+                                    std::string("sshd "), std::string("a|b"), std::string("a=b"),
+                                    std::string("a\\b"), std::string("a/b"), std::string("a\nb"),
+                                    std::string("a\x1f"
+                                                "b"),
+                                    std::string("a\0b", 3), std::string("caf\xc3\xa9")}) {
+        CAPTURE(name);
+        CHECK(with({name}));
+    }
     std::vector<std::string> full;
     for (char c = 'a'; c < 'a' + 16; ++c)
         full.emplace_back(1, c);
     CHECK_FALSE(with(full));
     full.emplace_back("z");
     CHECK(with(full));
+}
+
+TEST_CASE("collection settings resolve: the winning document's watch list stands alone",
+          "[collection_settings][resolve]") {
+    const std::vector<cs::GroupNode> tree{node("t1", "", 1), node("t2", "", 2)};
+    auto loser = make(7200);
+    loser.watched_services = {"Spooler"};
+    auto winner = make(10800, std::nullopt, 5);
+    winner.watched_services = {"sshd"};
+    const auto resolved = [&] {
+        const auto r =
+            cs::resolve({"t1", "t2"}, tree, {doc("t1", loser), doc("t2", winner)}, kNoKills);
+        REQUIRE(r.has_value());
+        CHECK(r->source_group_id == "t2");
+        return *r;
+    };
+    const auto listed = resolved();
+    CHECK(listed.effective.watched_services == std::vector<std::string>{"sshd"});
+
+    loser.watched_services.clear();
+    winner.watched_services.clear();
+    CHECK(resolved().version != listed.version);
 }
 
 TEST_CASE("collection settings version: priority is in the document hash only",

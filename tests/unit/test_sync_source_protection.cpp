@@ -1021,6 +1021,8 @@ TEST_CASE("protection collect: each watched service gets exactly one row",
                                "sshd\x1f"
                                "running\x1e"));
     CHECK(rig.calls.limits.size() == 4);
+    for (const auto limit : rig.calls.limits)
+        CHECK(limit == kProtectionActionLimit);
 }
 
 TEST_CASE("protection collect: a service read that cannot answer is status-only",

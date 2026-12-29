@@ -327,9 +327,21 @@ TEST_CASE("protection ingest: a service row is a valid name and one of three sta
     for (const char* v : {"active", "Running", ""})
         CHECK(refusal(services(rec({"service", "sshd", v}))) == "bad_row");
     CHECK(refusal(services(rec({"service", "sshd", "running", "x"}))) == "bad_row");
-    for (const auto& name : std::vector<std::string>{"", " sshd", "a|b", std::string(97, 'n')})
+    // The agent's accept and refuse table (test_sync_source_protection.cpp).
+    for (const auto& name : std::vector<std::string>{
+             "sshd", "sshd.service", "getty@tty1", "com.example.agent", "SQL Server",
+             "MSSQL$SQLEXPRESS", "a:b_c-d", std::string(96, 'n')}) {
+        CAPTURE(name);
+        CHECK(refusal(services(rec({"service", name, "running"}))) == "ACCEPTED");
+    }
+    for (const auto& name : std::vector<std::string>{
+             "", std::string(97, 'n'), " sshd", "sshd ", "a|b", "a=b", "a\\b", "a/b", "a\nb",
+             "a\x1f"
+             "b",
+             std::string("a\0b", 3), "caf\xc3\xa9"}) {
+        CAPTURE(name);
         CHECK(refusal(services(rec({"service", name, "running"}))) == "bad_row");
-    CHECK(refusal(services(rec({"service", std::string(96, 'n'), "running"}))) == "ACCEPTED");
+    }
     CHECK(refusal(services(rec({"service", "a", "running"}) + rec({"service", "a", "stopped"}))) ==
           "duplicate_row");
     const auto rows = [&services](int n) {
