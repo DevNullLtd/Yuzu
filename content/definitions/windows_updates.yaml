@@ -20,7 +20,9 @@ metadata:
     returned and the result status names the failed source. Linux: every
     package of the dpkg and rpm databases with its rpm install time or the
     modification time of its dpkg list file, newest first. macOS: the install history that
-    system_profiler reports, newest first, capped at 2000 entries.
+    system_profiler reports, newest first, capped at 2000 entries. The
+    Windows and macOS rows are install history: an item removed later is
+    still listed.
   tags: [updates, patching, compliance, inventory]
 
 spec:
