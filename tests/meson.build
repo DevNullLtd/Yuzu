@@ -711,6 +711,7 @@ agent_test_exe = executable(
     'unit/test_process_detail_win.cpp',        # process detail read: Windows snapshot walk, handle-facts settle and list over fixture buffers (agents/shared/process_detail_win.hpp), portable; [process_detail][agent]
     'unit/test_process_detail_macos.cpp',      # process detail read: libproc record mapping, rusage bracket, descriptor count and pid list over plain mirrors (agents/shared/process_detail.hpp), portable; [process_detail][agent]
     'unit/test_process_detail_read.cpp',       # process detail read: a spent deadline on the real function, and one real listing (agents/core process_detail_read.hpp); [process_detail][bounded_os_call][agent]
+    'unit/test_added_time_read.cpp',           # agent-core bounded pass over the macOS added times (agents/core added_time_read.hpp): the per-path read is injected, one real read; [added_time][bounded_os_call][agent]
     'unit/test_account_names.cpp',             # account-name lookup: uid and SID text parsers and the closed cause tokens (agents/shared/account_names.hpp), portable; [account_names][agent]
     'unit/test_account_name_read.cpp',         # account-name lookup: the bounded batch through its seam, and one real lookup (agents/core account_name_read.hpp); [account_names][bounded_os_call][agent]
     'unit/test_processes_filters.cpp',         # processes plugin: listing filters, parse and match, and the hashed row's read order (processes_filters.hpp), portable; [processes][agent]
