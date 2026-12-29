@@ -4548,10 +4548,11 @@ TEST_CASE("imprint baseline: a change listing from another device stores nothing
         return fs;
     };
     journal.queue({{"d", false}}, "p1");
+    const int64_t walked_pass = r.progress().pass;
     (void)r.step();
     CHECK(journal.captures == 1); // the pass after the loss began from a fresh position,
     CHECK(position_of(r, r.unit.volume_key) == "c1"); // and the end of the batch given up is not stored over it
-    CHECK(r.progress().pass == 2);
+    CHECK(r.progress().pass == walked_pass + 1);
     CHECK(r.text("SELECT group_concat(name) FROM paths") == "a");
     CHECK(has(r.coverage_of_volume(), "gap notify_gap /r"));
 }
