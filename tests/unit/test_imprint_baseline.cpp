@@ -5362,12 +5362,63 @@ TEST_CASE("imprint baseline: a change listing missing more names than one write 
     r.tree.list_step = std::chrono::seconds{10}; // one listing a step
     journal.queue({{"d", false}}, "p1");
     (void)r.step();
-    CHECK(*r.db->entry_count() == 100);
+    CHECK(*r.db->entry_count() == static_cast<std::int64_t>(files)); // a batch is held, and nothing is removed yet
     CHECK(position_of(r, r.unit.volume_key) == "p0");
     r.tree.list_step = {};
     (void)r.step();
     CHECK(*r.db->entry_count() == 0);
     CHECK(position_of(r, r.unit.volume_key) == "p1");
+}
+
+TEST_CASE("imprint baseline: names moved past two batches keep their rows, and a cut apply removes nothing wrongly",
+          "[imprint][baseline][notify]") {
+    Rig r;
+    r.listing_ids["/r"] = 77;
+    const auto files = static_cast<std::uint64_t>(2 * kPurgeBatchRows + 1);
+    for (std::uint64_t i = 0; i < files; ++i)
+        r.add_file("/r/z/f" + std::to_string(1000 + i), 100 + i);
+    Journal journal{r};
+    walked_from(r);
+    for (int i = 0; i < 200 && r.step() == TickOutcome::more; ++i) {
+    }
+    REQUIRE(r.db->pending_batch(-1, 0, 100)->empty());
+    const char* const rows = "SELECT group_concat(name || ':' || file_row) FROM "
+                             "(SELECT name, file_row FROM paths ORDER BY name)";
+    const std::string before = r.text(rows);
+    for (std::uint64_t i = 0; i < files; ++i) {
+        const std::string name = "f" + std::to_string(1000 + i);
+        const fsd::FileStamp stamp = r.stamps.at("/r/z/" + name);
+        r.remove("/r/z/" + name);
+        r.tree.add_file("/r/a/" + name, "");
+        r.stamps["/r/a/" + name] = stamp;
+    }
+    sqlite3* raw = nullptr;
+    REQUIRE(sqlite3_open_v2(r.db_path().string().c_str(), &raw, SQLITE_OPEN_READWRITE, nullptr) == SQLITE_OK);
+    const auto exec = [&](const std::string& sql) {
+        REQUIRE(sqlite3_exec(raw, sql.c_str(), nullptr, nullptr, nullptr) == SQLITE_OK);
+    };
+    const auto refuse_delete_at = [&](const std::string& trigger, std::uint64_t names) {
+        exec("CREATE TRIGGER " + trigger + " BEFORE DELETE ON paths WHEN (SELECT count(*) FROM paths) <= " +
+             std::to_string(names) + " BEGIN SELECT RAISE(ABORT, 'refused'); END");
+    };
+    refuse_delete_at("yuzu_test_dip", files); // the entry count never goes under the files the volume holds
+    refuse_delete_at("yuzu_test_cut", 2 * files - kPurgeBatchRows); // the second write of removals is refused
+    journal.queue({{"a", false}, {"z", false}}, "p1"); // the source is listed first
+    CHECK(r.step() == TickOutcome::store_error);
+    CHECK(*r.db->entry_count() == static_cast<std::int64_t>(2 * files - kPurgeBatchRows));
+    CHECK(position_of(r, r.unit.volume_key) == "p0");
+
+    exec("DROP TRIGGER yuzu_test_cut");
+    r.step_state = StepState{}; // the process starts again between two writes of removals
+    journal.queue({{"a", false}, {"z", false}}, "p1");
+    for (int i = 0; i < 20 && position_of(r, r.unit.volume_key) != "p1"; ++i)
+        (void)r.step();
+    CHECK(position_of(r, r.unit.volume_key) == "p1");
+    CHECK(journal.asked.back() == "p0");
+    CHECK(*r.db->entry_count() == static_cast<std::int64_t>(files));
+    CHECK(r.text(rows) == before); // every file kept its row
+    CHECK(r.db->pending_batch(-1, 0, 100)->empty()); // and its digest
+    sqlite3_close(raw);
 }
 
 TEST_CASE("imprint baseline: a refused change write keeps the position and the listings in hand",

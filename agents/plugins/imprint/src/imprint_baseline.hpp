@@ -543,9 +543,9 @@ struct NotifyListing {
     std::string child;
     yuzu::shared::file_search::GapCause child_cause{}; ///< why `child` could not be listed
     bool child_seen{false};
-    std::optional<std::size_t> gone_from{}; ///< where this listing's held names begin in NotifyState::gone
-    CountedThrough counts_to{};             ///< set by the page that replaces a directory's counts
+    CountedThrough counts_to{}; ///< set by the page that replaces a directory's counts
     int restarts{0}; ///< times a directory replaced under it began it again: kNotifyStuckSteps of them are lost records
+    bool drop_held{false}; ///< it begins again: the names it held go before it is listed
 };
 
 /// Lost change records whose coverage row the store would not take.
@@ -563,7 +563,7 @@ struct NotifyState {
     std::vector<NotifyListing> pending; ///< the directories of the batch in hand, the last listed next
     std::string pending_position;       ///< where the position moves once `pending` is empty
     bool more{false};                   ///< the journal held records past the batch in hand
-    std::vector<AbsentName> gone;       ///< names the batch's listings lack, removed by the write that moves the position
+    bool in_hand{false};                ///< a batch with listings is in hand until its position is stored
     std::optional<yuzu::shared::file_search::Clock::time_point> persisted_at;
     int stuck{0};           ///< drain steps in a row that ended unanswered or stalled
     bool pass_owed{false};  ///< records were lost and the pass for it waits for a walk or for the interval

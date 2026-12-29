@@ -55,6 +55,7 @@ struct WalkFrom {
     const fsr::Position* walking{nullptr}; ///< a walk in hand beside this listing, at this position
     bool alone{false}; ///< the directory is listed alone: what is below it is not asked for, and no gap says so
     CountedThrough* counts_to{nullptr}; ///< a change listing: how far it counts each directory; null counts all
+    bool skip_held{false};              ///< a change listing: a name its batch already holds is not answered again
 };
 
 /// What one walk collected: what a caller stores in one transaction, and how the walk ended.
@@ -262,7 +263,8 @@ void walk_rows(const StepCtx& ctx, int64_t volume_id, const ImprintUnit& unit, c
             listed.push_back({e.name, e.gap || e.type == fsw::DirEntry::Type::file,
                               e.gap || e.type == fsw::DirEntry::Type::dir});
         const std::string rel = relative_dir(page.dir, unit.mount_path);
-        auto absent = ctx.db.absent_in_range(volume_id, rel, range, listed, static_cast<std::size_t>(kPurgeBatchRows));
+        auto absent = ctx.db.absent_in_range(volume_id, rel, range, listed, static_cast<std::size_t>(kPurgeBatchRows),
+                                             from.skip_held);
         if (!absent) {
             spdlog::warn("Imprint: the stored names of a directory could not be read: {}", absent.error());
             out.removals_unread = true;
@@ -1319,6 +1321,7 @@ Drained notify_gap(const StepCtx& ctx, const SyncedUnit& volume, const BaselineP
     state.unrecorded.reset();
     spdlog::warn("Imprint: change records of volume {} were lost ({}); it is walked again", volume.volume_id, cause);
     state.pending.clear();
+    state.in_hand = false; // record_notify_gap dropped its held names
     state.stored.clear();
     state.stuck = 0;
     state.pass_owed = true;
@@ -1382,13 +1385,24 @@ Drained store_batch(const StepCtx& ctx, int64_t volume_id, const WalkedRows& row
     return Drained::idle;
 }
 
-/// Lists the directory the batch in hand names next, through the one walker, and stores what it found. The position
-/// goes with the write that lists the last one. `entries` is set when files were stored.
+/// Lists the directory the batch in hand names next, through the one walker, and stores what it found, holding the
+/// names it lacks (drain_volume removes them once the whole batch is listed). `entries` is set when files were stored.
 Drained list_pending(const StepCtx& ctx, const SyncedUnit& volume, const BaselineProgress& held,
                      const ExclusionPolicy& policy, fsr::SliceGovernor& governor, bool building, bool first,
                      NotifyState& state, bool& entries) {
     const ImprintUnit& unit = *volume.unit;
     NotifyListing& listing = state.pending.back();
+    const auto id = static_cast<int64_t>(state.pending.size()) - 1; // its place in the batch, as held_names keys it
+    if (listing.drop_held) {
+        const auto dropped = ctx.db.drop_held(ctx.fence, volume.volume_id, id);
+        if (!dropped) {
+            spdlog::warn("Imprint: held names could not be dropped: {}", dropped.error());
+            return Drained::store_error;
+        }
+        if (*dropped == FencedWrite::stale)
+            return Drained::stale;
+        listing.drop_held = false;
+    }
     const std::string root = volume_path(unit, listing.scope.dir);
     const std::size_t depth =
         listing.scope.dir.empty() ? 0 : 1 + static_cast<std::size_t>(std::ranges::count(listing.scope.dir, '/'));
@@ -1396,14 +1410,9 @@ Drained list_pending(const StepCtx& ctx, const SyncedUnit& volume, const Baselin
         state.pending.pop_back();
         return Drained::busy;
     }
-    // Listings are taken from the back one at a time and none is queued mid-listing, so what `gone` gains from here
-    // on is this listing's.
-    if (!listing.gone_from)
-        listing.gone_from = state.gone.size();
     const bool subtree = listing.scope.subtree;
     const bool from_start = listing.resume.dirs.empty() && listing.resume.after.empty();
     WalkedRows rows;
-    NotifyWrite write;
     if (from_start && subtree)
         rows.recount.push_back(root);
     rows.seek = listing.child;
@@ -1414,7 +1423,7 @@ Drained list_pending(const StepCtx& ctx, const SyncedUnit& volume, const Baselin
     CountedThrough counts_to = listing.counts_to; // kept only once this call's counts are stored
     walk_rows(ctx, volume.volume_id, unit, policy, governor,
               {root, listing.resume, subtree ? fsr::kMaxPositionDepth - depth : 0, building,
-               walking ? &walking->position : nullptr, !subtree, &counts_to},
+               walking ? &walking->position : nullptr, !subtree, &counts_to, true},
               rows);
     if (rows.refused || rows.removals_unread)
         return Drained::store_error;
@@ -1431,7 +1440,7 @@ Drained list_pending(const StepCtx& ctx, const SyncedUnit& volume, const Baselin
             return notify_gap(ctx, volume, held, kNotifyCauseStalled, state);
         // ponytail: the whole listing starts again; keep each held name's directory and drop only what lies under the
         // replaced one if a subtree replaced again and again shows up.
-        state.gone.erase(state.gone.begin() + static_cast<std::ptrdiff_t>(*listing.gone_from), state.gone.end());
+        listing.drop_held = true;
         listing.resume = {};
         listing.counts_to = {};
         listing.child_seen = false;
@@ -1443,11 +1452,13 @@ Drained list_pending(const StepCtx& ctx, const SyncedUnit& volume, const Baselin
         state.stuck = 0;
         return Drained::busy;
     }
-    if (over_batch(rows)) {
+    NotifyWrite holding;
+    holding.hold_for = id;
+    if (over_batch(rows)) { // a batch of them is held, and the same range listed again
         std::vector<AbsentName> batch = absent_names(rows);
         batch.resize(static_cast<std::size_t>(kPurgeBatchRows));
-        const Drained removed = store_batch(ctx, volume.volume_id, WalkedRows{}, batch, held, {}, state);
-        return removed == Drained::idle ? Drained::busy : removed;
+        const Drained wrote = store_batch(ctx, volume.volume_id, WalkedRows{}, batch, held, holding, state);
+        return wrote == Drained::idle ? Drained::busy : wrote;
     }
     if (const fsw::OrderedGap* gap = unlisted_root(rows.walked, root); gap && !listing.scope.dir.empty()) {
         // Gone, or unreadable: its parent says which. A directory its parent's listing does not name is removed with it.
@@ -1461,24 +1472,12 @@ Drained list_pending(const StepCtx& ctx, const SyncedUnit& volume, const Baselin
     const bool done = rows.walked.stop == fsw::Stop::complete;
     if (done && listing.child_seen)
         note_gap(rows, fsw::walk_detail::join(root, listing.child), listing.child_cause);
-    // The names the batch's listings lack go with its last write, so each new path is stored before an old one goes.
-    // ponytail: at most kPurgeBatchRows names are held; a listing past that removes its own in its own write.
-    const std::vector<AbsentName> own = absent_names(rows);
-    const bool last = done && state.pending.size() == 1;
-    const bool hold = !last && state.gone.size() + own.size() <= static_cast<std::size_t>(kPurgeBatchRows);
-    std::vector<AbsentName> gone = hold ? std::vector<AbsentName>{} : own;
-    if (last) {
-        write.position = state.pending_position;
-        gone.insert(gone.end(), state.gone.begin(), state.gone.end());
-    }
-    const Drained stored = store_batch(ctx, volume.volume_id, rows, gone, held, write, state);
+    // The names it lacks are held until every listing of the batch is stored, so each new path is stored before an old
+    // one goes.
+    const Drained stored = store_batch(ctx, volume.volume_id, rows, absent_names(rows), held, holding, state);
     if (stored != Drained::idle)
         return stored;
     listing.counts_to = std::move(counts_to);
-    if (hold)
-        state.gone.insert(state.gone.end(), own.begin(), own.end());
-    else if (last)
-        state.gone.clear();
     entries = entries || !rows.entries.empty();
     if (done) {
         state.stuck = 0;
@@ -1500,7 +1499,8 @@ Drained list_pending(const StepCtx& ctx, const SyncedUnit& volume, const Baselin
 }
 
 /// One volume's turn: the next journal batch when none is in hand, then the directories it names, inside one slice.
-/// The position moves only past what is stored; a batch larger than a slice is finished in later steps.
+/// The position moves only past what is stored; a batch larger than a slice is finished in later steps. Once every
+/// listing is stored the names it held are removed, a bounded batch a write, and the position goes with the last.
 Drained drain_volume(const StepCtx& ctx, const SyncedUnit& volume, const ExclusionPolicy& policy,
                      const fsr::GovernorLimits& limits, fsr::LoadTracker& load, NotifyState& state, bool& entries) {
     const ImprintUnit& unit = *volume.unit;
@@ -1518,10 +1518,11 @@ Drained drain_volume(const StepCtx& ctx, const SyncedUnit& volume, const Exclusi
     if (state.stored != record->notify_position) { // a pass or a sync captured anew: what was in hand is dropped
         state.stored = state.ahead = record->notify_position;
         state.pending.clear();
+        state.in_hand = false;
         state.persisted_at = ctx.boundary.now();
     }
     fsr::SliceGovernor governor(limits, {ctx.boundary.now, ctx.boundary.nap}, &load);
-    if (state.pending.empty()) {
+    if (!state.in_hand) {
         const NotifyBatch batch = ctx.boundary.notify_read(
             unit, state.ahead,
             [&](std::string_view path) { return policy.reason_for(volume_path(unit, path)).has_value(); },
@@ -1539,7 +1540,13 @@ Drained drain_volume(const StepCtx& ctx, const SyncedUnit& volume, const Exclusi
                               : notify_stuck(ctx, volume, **progress, kNotifyCauseStalled, state);
         }
         state.more = batch.more;
-        state.gone.clear(); // a batch is read anew: whatever was held is found again by its listings
+        // A batch is read anew: whatever was held is found again by its listings.
+        if (const auto dropped = ctx.db.drop_held(ctx.fence, volume.volume_id); !dropped) {
+            spdlog::warn("Imprint: held names could not be dropped: {}", dropped.error());
+            return Drained::store_error;
+        } else if (*dropped == FencedWrite::stale) {
+            return Drained::stale;
+        }
         for (const auto& scope : batch.scopes)
             state.pending.push_back({scope, {}, {}, {}, false});
         state.pending_position = batch.next_position;
@@ -1554,6 +1561,7 @@ Drained drain_volume(const StepCtx& ctx, const SyncedUnit& volume, const Exclusi
             }
             return state.more ? Drained::busy : Drained::idle;
         }
+        state.in_hand = true;
     }
     const bool building = record->state == VolumeState::building;
     for (bool first = true; !state.pending.empty(); first = false) {
@@ -1567,12 +1575,28 @@ Drained drain_volume(const StepCtx& ctx, const SyncedUnit& volume, const Exclusi
         if (listed != Drained::busy || state.stored.empty())
             return listed;
     }
-    if (state.stored != state.pending_position || !state.gone.empty()) { // the last directory was passed over
+    // Every listing is stored: the names they lack go, at most kPurgeBatchRows a write (a write's removals bound its
+    // write-ahead log), and the position with the last.
+    while (state.in_hand) {
+        if (ctx.stop() || ctx.boundary.now() >= governor.deadline())
+            return Drained::busy;
+        if (governor.yield_due())
+            return Drained::idle; // the device is busy
+        auto names = ctx.db.held_names(volume.volume_id, static_cast<std::size_t>(kPurgeBatchRows) + 1);
+        if (!names) {
+            spdlog::warn("Imprint: held names could not be read: {}", names.error());
+            return Drained::store_error;
+        }
+        const bool last = names->size() <= static_cast<std::size_t>(kPurgeBatchRows);
         NotifyWrite write;
-        write.position = state.pending_position;
-        const Drained wrote = store_batch(ctx, volume.volume_id, WalkedRows{}, state.gone, **progress, write, state);
+        if (last)
+            write.position = state.pending_position;
+        else
+            names->pop_back();
+        const Drained wrote = store_batch(ctx, volume.volume_id, WalkedRows{}, *names, **progress, write, state);
         if (wrote != Drained::idle)
             return wrote;
+        state.in_hand = !last;
     }
     return state.more ? Drained::busy : Drained::idle; // the step digests what was listed
 }
