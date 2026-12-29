@@ -13,7 +13,8 @@
  *   - windows: Win32_EncryptableVolume WMI query + per-volume GetConversionStatus() and
  *     GetEncryptionMethod() calls, in-process (rung 1). No subprocess.
  *   - linux: agent-core's bounded scan (luks_scan_read.hpp): each block device the kernel lists
- *     is opened read-only and its LUKS header read, no cache (rung 1). No subprocess.
+ *     is opened read-only and read for a LUKS header, or a LUKS2 second header where there is
+ *     none, no cache (rung 1). No subprocess.
  *   - macos: `fdesetup status` and `diskutil apfs list` through the bounded subprocess runner as
  *     direct argv (rung 2), driven by bitlocker_macos_leg.hpp.
  */
