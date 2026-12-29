@@ -505,8 +505,8 @@ and the [operator runbook](../outbound-runbook.md#a-key-is-blocked). What this b
   rules (`request_prune_idx`, `request_payload_drop_idx` and the per-submitter queue index). The indexes are
   plain (not concurrent) builds, so writes to `request` wait until the migration commits; this release
   supports fresh databases only (see "Deployment contract (hard cutover)" in the Forensics section of this
-  page), where the table is small. A request submitted without a key has no key and no sequence number and
-  behaves as before. The server checks at start that the two columns, the sequence (and that it hands out one number at a time,
+  page), where the table is small. A request submitted without a key has no key and no sequence
+  number. The server checks at start that the two columns, the sequence (and that it hands out one number at a time,
   with a cache of 1), the check that either both or neither are set, and the indexes exist and refuses to
   start without them. The sequence is owned by the column `request.ordering_seq`. After that check the server
   also makes sure that the sequence's next number is greater than the highest stored `ordering_seq`, and moves
