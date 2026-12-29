@@ -351,7 +351,8 @@ inline constexpr GuardianHealthMetric kGuardianHealthMetrics[] = {
     {"yuzu.guardian_ack_maint_exceptions", "yuzu_fleet_guardian_ack_maint_exceptions",
      "Fleet sum of throws caught by the agent's Guardian ack-bookkeeping maintenance firewall "
      "(#5404): the heartbeat thread's ack-drain and generation-advance tick (which includes the "
-     "runtime's expiry and reaper pass; this source is live only while prefer_spark is on), and "
+     "runtime's expiry and reaper pass; this source is live only while prefer_spark is on), "
+     "that tick's retry of congestion-expired arms (#10874, same condition), and "
      "the content-hash, push-rule indexing (duplicate-id check) and begin-application "
      "steps of applying a push (not gated on prefer_spark). Steady state 0. A caught throw skips "
      "the rest of that tick's ack drain, "

@@ -45,7 +45,7 @@ A gateway that carries the Guardian hold holds a report and sends it again when 
 
 A Spark disarm that the agent refuses for lack of capacity is submitted again when a slot of its rule class frees. Spark is not enabled in production, so no production behaviour changes. An agent whose Guardian rules run on Spark (none in production) reports `yuzu.guardian_disarms_retained`, `yuzu.guardian_arms_expired_behind_retained_disarm` and six `yuzu.guardian_io_*_rejected_capacity` tags, and the server publishes the matching `yuzu_fleet_guardian_*` gauges (see `metrics.md`). No alert rule ships.
 
-An agent whose Guardian rules run on Spark (none in production) also re-arms, by itself and at most five times, a rule whose arm expired behind congestion, and reports the attempts in the `yuzu.guardian_arm_retries` tag (server gauge `yuzu_fleet_guardian_arm_retries`; see `guaranteed-state.md`).
+An agent whose Guardian rules run on Spark (none in production) also re-arms by itself a rule whose arm expired behind congestion, in at most five attempts until a later push replaces that state, and reports the attempts in the `yuzu.guardian_arm_retries` tag (server gauge `yuzu_fleet_guardian_arm_retries`; see `guaranteed-state.md`).
 
 `yuzu_fleet_guardian_io_ceiling_reporting` counts agents that sent any `yuzu.guardian_io_*` tag, and `yuzu_fleet_guardian_io_ceiling_tag_rejected` counts refused values of any of them, the six capacity tags included.
 

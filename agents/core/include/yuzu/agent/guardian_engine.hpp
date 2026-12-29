@@ -575,15 +575,17 @@ public:
     }
     /// #10874: re-arm attempts the agent made itself for rules whose arm expired behind
     /// congestion (one per reconcile call made by the maintenance tick), whatever the
-    /// outcome. Cumulative since process start. Zero while prefer_spark_ is false. Lock-free.
+    /// outcome; a call that left the rule unarmed because its baseline could not be read is
+    /// not counted. Cumulative since process start. Zero while prefer_spark_ is false. Lock-free.
     [[nodiscard]] std::uint64_t arm_retries() const noexcept {
         return arm_retries_.load(std::memory_order_relaxed);
     }
     /// #5404 (P2): throws caught by the ack-bookkeeping maintenance firewall - the heartbeat
     /// thread's ack drain / generation advance in journal_maintenance_tick, and in apply_rules the
     /// content-id hash, the push-rule id indexing (the duplicate-id pre-scan) and the
-    /// begin_*_application preamble, plus a throw from the tick's arm retry (#10874), which
-    /// skips that one rule's retry only. A throw that recurs every tick
+    /// begin_*_application preamble, plus a throw from the tick's arm retry (#10874): one
+    /// rule's attempt is skipped, or, if choosing the next rule threw, the rest of that
+    /// tick's retries. A drain throw that recurs every tick
     /// repeats the skip of that tick's remaining ack drain. Lock-free; zero is steady state.
     [[nodiscard]] std::uint64_t ack_maint_exceptions() const noexcept {
         return ack_maint_exceptions_.load(std::memory_order_relaxed);
@@ -1061,7 +1063,7 @@ public:
 
     /// TEST-ONLY (#5719): records `why` as the cause a full_sync's scoped detach forced for
     /// `rule_id`, exactly as apply_rules does from detach_rules_except's return. Takes NO lock:
-    /// call it only from a hook that already runs under mtx_ on the apply thread
+    /// call it only from a hook that already runs under mtx_ inside a reconcile
     /// (set_post_attach_hook_for_test). It exists to reach the engine's decision to consult that
     /// record only when attach_rule reported a reason, which no runtime state a Rig can build
     /// pairs with a forced entry. No production caller.
@@ -1456,6 +1458,8 @@ private:
     /// ack_ledger_ (guardian_arm_ack.hpp), which the heartbeat's
     /// journal_maintenance_tick() drains and, once every accepted episode this
     /// generation resolves, advances policy_generation_ from.
+    /// A tick retry (#10874) also answers Inert, with retry_seed_unread_ set, when the
+    /// stored baseline cannot be read.
     enum class ReconcileOutcome { Armed, Accepted, Failed, Inert };
 
     /// THE reconcile op (rung 7): the SOLE per-rule arm/disarm decision point,
@@ -1470,8 +1474,8 @@ private:
     ///
     /// #5718: `emit_verdicts` is the push's census-resync flag. It reaches only the Spark attach (as
     /// GuardianSparkRuntime::VerdictResync); the legacy path ignores it. apply_rules passes the push's
-    /// own flag, the boot re-arm walk always passes false (it replays cached rules, never a server
-    /// request). It is the only bool parameter, so there is no argument-swap hazard.
+    /// own flag; the boot re-arm walk and the tick's arm retry (#10874) always pass false (they
+    /// replay cached rules, never a server request). It is the only bool parameter, so there is no argument-swap hazard.
     ReconcileOutcome reconcile_rule_locked(const yuzu::guardian::v1::GuaranteedStateRule& rule,
                                            bool emit_verdicts);
 

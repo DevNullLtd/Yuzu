@@ -4279,7 +4279,7 @@ GuardianEngine::reconcile_rule_locked(const gpb::GuaranteedStateRule& rule, bool
                 return ReconcileOutcome::Failed;
             }
             // #4415: the runtime skipped this rule (healthy and unchanged, or an identical arm
-            // already in flight). Recorded here, on the apply_rules thread under mtx_, never in
+            // already in flight). Recorded here, on the reconciling thread under mtx_, never in
             // the runtime's mechanism path; apply_rules logs the aggregate after the rule loop.
             // A skip that is still Pending (Accepted) is NOT a confirmed arm: it is reported
             // separately so the reader keeps waiting for its outcome (R5.7 completeness).
@@ -4303,7 +4303,7 @@ GuardianEngine::reconcile_rule_locked(const gpb::GuaranteedStateRule& rule, bool
                 // after a scoped detach, the kept rule's attach sees KeyBusy (io-class mechanism,
                 // disarm still queued) or FirstAttach (inline type, or disarm complete) depending
                 // on timing, never the key's faulted/dead/unknown cause. Same thread and lock as
-                // the preserved tally above (apply_rules or start_local under mtx_). note() with
+                // the preserved tally above (apply_rules, start_local or the tick retry, under mtx_). note() with
                 // None is a no-op, so a wedge re-observation (reason None) appears in neither
                 // line. A skipped outcome is never noted here: it is the preserved tally's.
                 // The override is consulted ONLY when attach_rule reported a reason: a wedge

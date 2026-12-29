@@ -129,7 +129,8 @@ inline constexpr std::chrono::seconds kArmRetryMaxTickTime{1};
 
 /// #10874: the ONE statement of which failed arms the agent re-arms by itself. Only an arm
 /// whose claim expired while still queued (it never reached the backend) is in scope.
-/// Exhaustive switch, no `default`: a new ReceiptStatus is a build warning here.
+/// Exhaustive switch, no `default`: GCC and Clang warn on a new ReceiptStatus here
+/// (MSVC does not by default).
 [[nodiscard]] constexpr bool retry_scope_admits(GuardianSparkRuntime::ReceiptStatus status) {
     using S = GuardianSparkRuntime::ReceiptStatus;
     switch (status) {
@@ -221,7 +222,9 @@ public:
     /// restarts at 0 (AC-11 (4): alternating applications give no per-wedge elapsed-time
     /// bound). If one id sits in more than one of the old application's sets (a drain that
     /// threw between its insert and its erase leaves that shape), exactly one source is
-    /// carried, in the order sync_failed_ids, failed_ids, failed_receipts, pending.
+    /// carried, in the order sync_failed_ids, failed_ids, failed_receipts, pending. A retried
+    /// arm in flight (#10874) is the exception: it is in failed_ids and in pending, and is
+    /// carried in both, with its retry state.
     /// The new application is built in full before current_ is assigned; any throw (including
     /// the test hook) leaves the open application, its obligations and its suppress budget
     /// exactly as they were. Not noexcept.
@@ -398,7 +401,7 @@ public:
     std::vector<GuardianSparkRuntime::ReceiptStatus> resolved_statuses_for_test() const;
 
     /// TEST-ONLY (#5547): which of the per-rule sets (an id is meant to be in at most one of
-    /// them) the current application holds `rule_id` in; if an id is in several, the first
+    /// them; a retried arm in flight, #10874, is in failed_ids and pending) the current application holds `rule_id` in; if an id is in several, the first
     /// match in the order SyncFailed, FailedId, FailedReceipt, Pending is reported. None when
     /// there is no current application or the id is in none of them.
     enum class ObligationForTest { None, Pending, FailedReceipt, FailedId, SyncFailed };
@@ -547,7 +550,7 @@ public:
         KeyWedged, ///< refused behind another rule's retained wedge: temporary, keep retrying
         NoRule,    ///< no enabled rule is stored under the id: stop retrying, keep the failure
         Inert,     ///< the rule arms on no backend: stop retrying, keep the failure
-        Unread,    ///< the rule store could not be read: keep retrying
+        Unread,    ///< the stored rule or its baseline could not be read: keep retrying
     };
 
     /// #10874: the rule ids to re-arm on THIS tick (the tick is the number of drain_locked()
@@ -561,7 +564,7 @@ public:
 
     /// #10874: record the outcome of a retry taken by take_due_retries(). Armed clears the
     /// counted failure; Failed, NoRule and Inert drop the retry state (the failure stays
-    /// counted); Accepted and KeyWedged keep it. A no-op for an id with no retry state.
+    /// counted); Accepted, KeyWedged and Unread keep it. A no-op for an id with no retry state.
     void note_retry_result(const std::string& rule_id, RetryResult result) noexcept;
 
     /// #10874: the clock the retry schedule reads.
