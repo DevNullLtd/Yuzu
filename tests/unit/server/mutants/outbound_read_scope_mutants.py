@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """Mutation suite for whose outbound requests a read returns: the read scope type, the one resolver
-that decides it, the store's scoped reads, the REST and MCP request reads, the REST health read, the
-topology floor entry and the seeded grant of `OutboundRequestAll`, and the two answers of the
+that decides it, the store's scoped reads (the request, the list, the head and the attempts), the
+REST and MCP request reads, the preview of both and of the resolution service, the REST health
+read, the topology floor entry and the seeded grant of `OutboundRequestAll`, the two answers of the
 permission gate that make a scope Unavailable instead of own (an enforcement view this server
-cannot confirm, an account role that could not be read).
+cannot confirm, an account role that could not be read), and the one fact that the scope check
+writes no audit row.
 
 Each mutant is one patch (or a few, in one file) applied to a COPY of the server sources in a fresh
 temporary directory. The sources under test and the test files that judge them are compiled with the
@@ -32,7 +34,8 @@ Left out, and why:
     tests/test_outbound_read_scope_lexical.py.
   * The panel fragment's gate (outbound_panel_routes.cpp): its mutants, including the one that puts
     the gate back on `OutboundRequest`, are p04, p05, p06 and p06b of outbound_panel_mutants.py.
-  * server.cpp (the wiring of the one resolver for REST and MCP): pinned by the lexical gate only.
+  * server.cpp (the wiring of the one resolver for REST and MCP, and the two preview closures that
+    hand the scope to the service): pinned by the lexical gate only.
 
 The store and seed cases need Postgres: YUZU_TEST_POSTGRES_DSN must be set (the playbook's step 7).
 Without it only the baseline of the cases that need no database can be run (--baseline-only).
@@ -106,6 +109,13 @@ GROUPS = {
     # the one confirmed "no grant" rule of the store: its cases are in the visibility and store tests
     "confirmed": (("rbac_store.cpp", "forensics_visibility.cpp"),
                   _tests("test_outbound_request_visibility.cpp", "test_rbac_store.cpp")),
+    # the resolution service and the store backend under it: the preview's scope
+    "resolution": (("outbound_resolution_service.cpp",),
+                   _tests("test_outbound_resolution_service.cpp",
+                          "test_outbound_request_store_resolution.cpp")),
+    # the preview route
+    "resolution_rest": (("outbound_resolution_routes.cpp",),
+                        _tests("test_outbound_resolution_routes.cpp")),
     # the sender's submitter check: the production reads over a real database
     "sender": (("outbound_submitter_authority_reads.cpp",),
                _tests("test_outbound_submitter_authority_reads.cpp")),
@@ -165,7 +175,28 @@ GET = "OutboundRequestStore::get(std::string_view id,"
 LIST = "OutboundRequestStore::list(const RequestReadScope& scope, const ListFilter& filter,"
 HEAD = "OutboundRequestStore::head_of(std::string_view id, const RequestReadScope& scope) const {"
 RESOLVE = "resolve_request_read_scope(AuthRoutes* auth, const httplib::Request& req,"
-READ_SCOPE_OF = "std::optional<outbound::RequestReadScope> read_scope_of(const ToolCallContext& ctx) {"
+READ_SCOPE_OF = ("std::optional<outbound::RequestReadScope> read_scope_of(const ToolCallContext& ctx,\n"
+                 "                                                        const auth::Session& session) {")
+ATTEMPTS = "OutboundRequestStore::attempts_for(std::string_view id, const RequestReadScope& scope) const {"
+SERVICE_PREVIEW = "ResolutionService::Result<ReplayPreview> ResolutionService::preview(const Actor& actor,"
+SERVICE_BUILD = "std::expected<Built, ResolutionFailure> build(const ResolutionBackend& backend,"
+PREVIEW_SCOPE_BLOCK = (
+    "            const auto scope = deps_.read_scope_fn(req, session->username);\n"
+    "            if (!scope) {\n"
+    "                const auto refusal = ob::resolution_refusal_of(ob::ResolutionError::Unavailable);\n"
+    "                rest_error(res, refusal.status, refusal.message, refusal.reason,\n"
+    "                           refusal.remediation, refusal.retry_after_seconds);\n"
+    "                return;\n"
+    "            }\n")
+PROBE_SWITCH = (
+    '    switch (auth->probe_permission_for_read_tier(req, "OutboundRequestAll", "Read")) {\n'
+    "    case AuthRoutes::TierProbe::kAllowed:\n"
+    "        return RequestReadScope::all();\n"
+    "    case AuthRoutes::TierProbe::kDenied:\n"
+    "        return RequestReadScope::own(username);\n"
+    "    case AuthRoutes::TierProbe::kUnavailable:\n"
+    "        break;\n"
+    "    }\n")
 HEALTH_HANDLER = "void handle_list_outbound_connection_health(const ToolCallContext& ctx) {"
 
 # The predicates of the three scoped store reads, and what each becomes when it is dropped: the
@@ -209,25 +240,45 @@ MUTANTS = [
     # --- the one resolver
     ("07-unavailable-read-as-own", ("resolver",), [
         ("outbound_request_visibility.cpp", replace_once(
-            '        return unavailable("rbac_unavailable");',
-            "        return RequestReadScope::own(username);"))]),
+            '    return unavailable("authority_unconfirmed");',
+            "    return RequestReadScope::own(username);"))]),
     ("08-unavailable-read-as-all", ("resolver",), [
         ("outbound_request_visibility.cpp", replace_once(
-            '        return unavailable("rbac_unavailable");',
-            "        return RequestReadScope::all();"))]),
+            '    return unavailable("authority_unconfirmed");',
+            "    return RequestReadScope::all();"))]),
     ("09-null-auth-as-all", ("resolver",), [
         ("outbound_request_visibility.cpp", replace_once(
             '        return unavailable("unwired");', "        return RequestReadScope::all();"))]),
-    # a second session lookup that cannot confirm the caller (401) is not a refusal
-    ("20-unconfirmed-session-read-as-own", ("resolver",), [
+    # a definitive refusal is the one answer that reads as own, and not as Unavailable
+    ("20-refusal-read-as-unavailable", ("resolver",), [
         ("outbound_request_visibility.cpp", replace_once(
-            '    return unavailable("session_unconfirmed");',
-            "    return RequestReadScope::own(username);"))]),
-    # a definitive refusal (403) is the one answer that reads as own, and not as Unavailable
-    ("21-refusal-read-as-unavailable", ("resolver",), [
+            "    case AuthRoutes::TierProbe::kDenied:\n        return RequestReadScope::own(username);",
+            "    case AuthRoutes::TierProbe::kDenied:\n        break;"))]),
+    # a grant reads as all, not as own
+    ("21-grant-read-as-own", ("resolver",), [
         ("outbound_request_visibility.cpp", replace_once(
-            "    if (gate_response.status == 403)\n        return RequestReadScope::own(username);",
-            '    if (gate_response.status == 403)\n        return unavailable("rbac_unavailable");'))]),
+            "    case AuthRoutes::TierProbe::kAllowed:\n        return RequestReadScope::all();",
+            "    case AuthRoutes::TierProbe::kAllowed:\n        return RequestReadScope::own(username);"))]),
+    # the resolver asks the probe that writes the gate's own audit row (a token or an engine
+    # caller without the grant gets one per read)
+    ("40-resolver-asks-the-auditing-probe", ("resolver",), [
+        ("outbound_request_visibility.cpp", replace_once(
+            PROBE_SWITCH,
+            "    httplib::Response scratch;\n"
+            '    if (auth->probe_permission_unavailable_aware(req, scratch, "OutboundRequestAll", '
+            '"Read"))\n'
+            "        return RequestReadScope::all();\n"
+            "    if (scratch.status == 403)\n"
+            "        return RequestReadScope::own(username);\n"))]),
+    # a second session lookup that finds no session (401) is read as a refusal, not as undecided
+    ("54-tier-probe-reads-an-unconfirmed-session-as-denied", ("gate",), [
+        ("auth_routes.cpp", replace_once(
+            "return (discarded.status == 503 || discarded.status == 401) ? TierProbe::kUnavailable",
+            "return (discarded.status == 503) ? TierProbe::kUnavailable"))]),
+    # the tier probe stops withholding the row of a token or an engine caller
+    ("41-tier-probe-writes-its-denial-row", ("gate",), [
+        ("auth_routes.cpp", replace_once(
+            "    probe.withhold_all = true;", "    probe.withhold_all = false;"))]),
     # --- the REST reads ignore the scope the gate gave
     ("10-rest-list-ignores-the-scope", ("rest",), [
         ("outbound_request_routes.cpp", replace_once(
@@ -364,6 +415,72 @@ MUTANTS = [
     ("31-label-derivation-ignores-a-stale-snapshot", ("seed",), [
         ("rbac_store.cpp", replace_once(
             "    if (snapshot.stale)\n        return RbacEnforcementLabel::kDegraded;\n", ""))]),
+    # --- the attempts read of the store applies the scope
+    ("42-attempts-drops-the-predicate", ("store",), [
+        ("outbound_request_store.cpp", in_region(
+            ATTEMPTS, FN_END, '"r.submitter = $2)) ORDER BY attempt_no, send_intent_at"',
+            '"true)) ORDER BY attempt_no, send_intent_at"'))]),
+    # --- the REST get reads the attempts with the scope of its own read
+    ("43-rest-attempts-read-ignores-the-scope", ("rest",), [
+        ("outbound_request_routes.cpp", replace_once(
+            "deps_.attempts_fn(id, *scope)", "deps_.attempts_fn(id, ob::RequestReadScope::all())"))]),
+    # --- the preview reads under the caller's scope, in the service
+    ("44-service-preview-passes-all", ("resolution",), [
+        ("outbound_resolution_service.cpp", in_region(
+            SERVICE_PREVIEW, FN_END, "std::nullopt, *dropped, scope);",
+            "std::nullopt, *dropped, RequestReadScope::all());"))]),
+    ("45-service-build-reads-all", ("resolution",), [
+        ("outbound_resolution_service.cpp", in_region(
+            SERVICE_BUILD, FN_END, "backend.record_with_variables_of(id, scope)",
+            "backend.record_with_variables_of(id, RequestReadScope::all())"))]),
+    ("46-store-backend-preview-read-ignores-the-scope", ("resolution",), [
+        ("outbound_resolution_service.cpp", replace_once(
+            "return requests_.get(id, scope, true);",
+            "return requests_.get(id, RequestReadScope::all(), true);"))]),
+    # --- the preview route
+    ("47-rest-preview-passes-all", ("resolution_rest",), [
+        ("outbound_resolution_routes.cpp", replace_once(
+            "deps_.preview_fn(actor_of(req, *session, res), id, *scope)",
+            "deps_.preview_fn(actor_of(req, *session, res), id, ob::RequestReadScope::all())"))]),
+    ("48-rest-preview-reads-all-when-the-scope-is-undecided", ("resolution_rest",), [
+        ("outbound_resolution_routes.cpp", replace_once(
+            PREVIEW_SCOPE_BLOCK,
+            "            const auto decided = deps_.read_scope_fn(req, session->username);\n"
+            "            const std::optional<ob::RequestReadScope> scope =\n"
+            "                decided ? std::optional<ob::RequestReadScope>{*decided}\n"
+            "                        : std::optional<ob::RequestReadScope>{ob::RequestReadScope::all()};\n"))]),
+    ("49-rest-preview-reads-own-when-the-scope-is-undecided", ("resolution_rest",), [
+        ("outbound_resolution_routes.cpp", replace_once(
+            PREVIEW_SCOPE_BLOCK,
+            "            const auto decided = deps_.read_scope_fn(req, session->username);\n"
+            "            const std::optional<ob::RequestReadScope> scope =\n"
+            "                decided ? std::optional<ob::RequestReadScope>{*decided}\n"
+            "                        : std::optional<ob::RequestReadScope>{\n"
+            "                              ob::RequestReadScope::own(session->username)};\n"))]),
+    ("50-rest-preview-builds-a-scope-of-its-own", ("resolution_rest",), [
+        ("outbound_resolution_routes.cpp", replace_once(
+            "deps_.preview_fn(actor_of(req, *session, res), id, *scope)",
+            "deps_.preview_fn(actor_of(req, *session, res), id,\n"
+            "                                                    "
+            "ob::RequestReadScope::own(session->username))"))]),
+    # --- the preview tool
+    ("51-mcp-preview-passes-all", ("mcp",), [
+        ("mcp_tools_outbound.cpp", replace_once(
+            "split->id, *scope)", "split->id, outbound::RequestReadScope::all())"))]),
+    ("52-mcp-preview-skips-the-resolver", ("mcp",), [
+        ("mcp_tools_outbound.cpp", replace_once(
+            "    const auto scope = read_scope_of(ctx, *session);\n    if (!scope)\n        return;\n"
+            "    const auto preview =",
+            "    const std::optional<outbound::RequestReadScope> scope =\n"
+            "        outbound::RequestReadScope::own(session->username);\n"
+            "    const auto preview ="))]),
+    ("53-mcp-preview-reads-all-when-the-scope-is-undecided", ("mcp",), [
+        ("mcp_tools_outbound.cpp", replace_once(
+            "    const auto scope = read_scope_of(ctx, *session);\n    if (!scope)\n        return;\n"
+            "    const auto preview =",
+            "    auto scope = read_scope_of(ctx, *session);\n    if (!scope)\n"
+            "        scope = outbound::RequestReadScope::all();\n"
+            "    const auto preview ="))]),
 ]
 ALL_GROUPS = tuple(GROUPS)
 

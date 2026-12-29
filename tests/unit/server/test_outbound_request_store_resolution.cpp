@@ -288,8 +288,8 @@ public:
         return change([&] { return inner_.resolve_abandon(id, attempt_no); });
     }
     [[nodiscard]] Result<RequestRecord>
-    record_with_variables_of(std::string_view id) const override {
-        return inner_.record_with_variables_of(id);
+    record_with_variables_of(std::string_view id, const RequestReadScope& scope) const override {
+        return inner_.record_with_variables_of(id, scope);
     }
     [[nodiscard]] Result<TransitionOutcome>
     replay_dead(std::string_view id, std::int32_t attempt_no, std::chrono::seconds ttl) override {
@@ -767,7 +767,7 @@ TEST_CASE("request store[pg]: attempts_for lists the attempt evidence, late resu
     Fixture f;
     std::string token;
     const auto id = f.needs_resolution("k-evidence", &token);
-    auto list = f.store->attempts_for(id);
+    auto list = f.store->attempts_for(id, RequestReadScope::all());
     REQUIRE(list.has_value());
     REQUIRE(list->size() == 1);
     CHECK((*list)[0].attempt_no == 1);
@@ -780,7 +780,7 @@ TEST_CASE("request store[pg]: attempts_for lists the attempt evidence, late resu
     const auto late = f.store->record_late_result(id, token, "ok");
     REQUIRE(late.has_value());
     REQUIRE(*late);
-    list = f.store->attempts_for(id);
+    list = f.store->attempts_for(id, RequestReadScope::all());
     REQUIRE(list.has_value());
     REQUIRE(list->size() == 1);
     REQUIRE((*list)[0].result.has_value());
@@ -790,10 +790,80 @@ TEST_CASE("request store[pg]: attempts_for lists the attempt evidence, late resu
     CHECK(*(*list)[0].settled_at_ms >= (*list)[0].send_intent_at_ms);
     CHECK(f.column(id, "state") == "needs_resolution");
 
-    const auto none = f.store->attempts_for(f.enqueue("k-no-attempt"));
+    const auto none = f.store->attempts_for(f.enqueue("k-no-attempt"), RequestReadScope::all());
     REQUIRE(none.has_value());
     CHECK(none->empty());
-    CHECK(error_of(f.store->attempts_for("x")) == Err::BadId);
+    CHECK(error_of(f.store->attempts_for("x", RequestReadScope::all())) == Err::BadId);
+}
+
+TEST_CASE("request store[pg]: attempts_for answers a request the scope does not admit as an "
+          "unknown id",
+          "[pg][outbound_request][outbound_resolution][outbound_read_scope]") {
+    Fixture f;
+    const auto mine = f.needs_resolution("k-scope-mine");
+    const auto theirs = f.needs_resolution("k-scope-theirs");
+    f.sql("UPDATE outbound_request_store.request SET submitter = 'bob' WHERE id = '" + theirs +
+          "'");
+    const auto count = [&](const std::string& id, const RequestReadScope& scope) {
+        const auto list = f.store->attempts_for(id, scope);
+        REQUIRE(list.has_value());
+        return list->size();
+    };
+    // Positive controls: every submitter's scope and the submitter's own read the attempt.
+    CHECK(count(mine, RequestReadScope::all()) == 1);
+    CHECK(count(theirs, RequestReadScope::all()) == 1);
+    CHECK(count(mine, RequestReadScope::own("alice")) == 1);
+    CHECK(count(theirs, RequestReadScope::own("bob")) == 1);
+
+    // Another submitter's request reads as an unknown id does: an empty list, no error.
+    const std::string unknown = "00000000-0000-4000-8000-000000000000";
+    CHECK(count(unknown, RequestReadScope::all()) == 0);
+    CHECK(count(theirs, RequestReadScope::own("alice")) == 0);
+    CHECK(count(mine, RequestReadScope::own("bob")) == 0);
+    CHECK(count(unknown, RequestReadScope::own("alice")) == 0);
+
+    // The comparison is exact, and the empty name matches no request: it is not all().
+    CHECK(count(mine, RequestReadScope::own("Alice")) == 0);
+    CHECK(count(mine, RequestReadScope::own("")) == 0);
+    CHECK(count(theirs, RequestReadScope::own("")) == 0);
+}
+
+TEST_CASE("request store[pg]: the service previews through the store under the caller's scope",
+          "[pg][outbound_request][outbound_resolution][outbound_read_scope]") {
+    Fixture f;
+    const auto pending = f.enqueue("k-preview-scope-pending");
+    const auto dead = f.enqueue("k-preview-scope-dead");
+    f.make_dead(dead);
+    ServiceRig rig{*f.store};
+    const auto refusal = [&](const std::string& id, const RequestReadScope& scope) {
+        const auto p = rig.service.preview(rig.actor, id, scope);
+        REQUIRE_FALSE(p.has_value());
+        return p.error();
+    };
+    // A request the scope admits is read: a pending one is refused for its state, and the answer
+    // names that state, so the record was read. A dead one gets past the state check and stops at
+    // the connection, which this backend does not have (unavailable).
+    for (const auto& scope : {RequestReadScope::own("alice"), RequestReadScope::all()}) {
+        const auto wrong = refusal(pending, scope);
+        CHECK(wrong.error == ResolutionError::WrongState);
+        REQUIRE(wrong.current_state.has_value());
+        CHECK(*wrong.current_state == S::Pending);
+        CHECK(refusal(dead, scope).error == ResolutionError::Unavailable);
+    }
+    // A request the scope does not admit is not found, as an id nobody submitted is, and the
+    // answer names no state.
+    for (const auto& scope : {RequestReadScope::own("bob"), RequestReadScope::own("")}) {
+        for (const auto& id : {pending, dead}) {
+            const auto none = refusal(id, scope);
+            CHECK(none.error == ResolutionError::NotFound);
+            CHECK_FALSE(none.current_state.has_value());
+        }
+    }
+    const auto unknown = refusal("00000000-0000-4000-8000-000000000000",
+                                 RequestReadScope::own("alice"));
+    CHECK(unknown.error == ResolutionError::NotFound);
+    CHECK_FALSE(unknown.current_state.has_value());
+    CHECK(rig.rows.empty());
 }
 
 TEST_CASE("request store[pg]: the needs_resolution gauges follow the queue",

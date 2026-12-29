@@ -37,6 +37,7 @@
 #include "mcp_jsonrpc.hpp"
 #include "mcp_policy.hpp"
 #include "outbound_resolution_service.hpp"
+#include "outbound_submit_common.hpp"
 #include "outbound_submit_ticket.hpp"
 #include "step_up_mcp_policy.hpp"
 #include "pg/pg_exec.hpp"
@@ -2039,6 +2040,19 @@ struct Harness {
     std::string last_preview_id;
     ob::ReplayPreview preview_result;
 
+    // The read scope of the preview: `scope_closure` wires `outbound_request_ports.read_scope`.
+    enum class ScopeMode { Own, All, Unavailable };
+    bool scope_closure{true};
+    ScopeMode scope_mode{ScopeMode::Own};
+    std::string scope_name;                      ///< the closure answers own(this); "": the user
+    std::vector<std::string> scope_usernames;    ///< the username each scope call was given
+    std::vector<std::string> scope_events;       ///< "scope" and "preview", in call order
+    std::vector<ob::RequestReadScope> preview_scopes; ///< the scope of each preview call
+    /// Ids that belong to another submitter (NotFound under an own scope) and ids no request has
+    /// (NotFound under every scope).
+    std::vector<std::string> foreign_ids;
+    std::vector<std::string> unknown_ids;
+
     Harness() {
         result.request_id = kRequestId;
         result.state = ob::RequestState::Cancelled;
@@ -2123,16 +2137,41 @@ struct Harness {
                 return result;
             };
             deps.outbound_preview_fn =
-                [this](const ob::Actor& actor,
-                       std::string_view id) -> ob::ResolutionService::Result<ob::ReplayPreview> {
+                [this](const ob::Actor& actor, std::string_view id,
+                       const ob::RequestReadScope& scope)
+                -> ob::ResolutionService::Result<ob::ReplayPreview> {
                 ++preview_calls;
                 last_actor = actor;
                 last_preview_id = std::string{id};
+                preview_scopes.push_back(scope);
+                scope_events.push_back("preview");
+                const auto listed = [&](const std::vector<std::string>& ids) {
+                    return std::find(ids.begin(), ids.end(), id) != ids.end();
+                };
+                if (listed(unknown_ids) || (listed(foreign_ids) && scope.submitter()))
+                    return std::unexpected(ob::ResolutionFailure{ob::ResolutionError::NotFound,
+                                                                 std::nullopt});
                 if (failure)
                     return std::unexpected(*failure);
                 return preview_result;
             };
         }
+        if (scope_closure)
+            deps.outbound_request_ports.read_scope =
+                [this](const httplib::Request&, const std::string& user)
+                -> std::expected<ob::RequestReadScope, ob::RequestError> {
+                scope_usernames.push_back(user);
+                scope_events.push_back("scope");
+                switch (scope_mode) {
+                case ScopeMode::All:
+                    return ob::RequestReadScope::all();
+                case ScopeMode::Unavailable:
+                    return std::unexpected(ob::RequestError::Unavailable);
+                case ScopeMode::Own:
+                    break;
+                }
+                return ob::RequestReadScope::own(scope_name.empty() ? user : scope_name);
+            };
         mcp.set_tool_deps(std::move(deps));
 
         handler = mcp.build_handler(
@@ -3438,6 +3477,103 @@ TEST_CASE("outbound preview[pg]: an engine principal, a missing grant and unwire
         s.h.wire_closures = false;
         CHECK(error_of(s.approved_call(kPreview, {{"id", kRequestId}}))["code"] == kInternalError);
     }
+}
+
+// ---- the preview reads under the caller's read scope ---------------------------------------
+
+TEST_CASE("outbound preview[pg]: the scope the service is given is the resolver's, decided for "
+          "the session",
+          "[pg][mcp][outbound_replay][preview][outbound_read_scope]") {
+    {
+        Supervised s;
+        s.h.scope_name = "resolved-name"; // not the session's: the tool must not build a scope
+        (void)structured_of(s.approved_call(kPreview, {{"id", kRequestId}}));
+        CHECK(s.h.scope_usernames == std::vector<std::string>{"alice"});
+        REQUIRE(s.h.preview_calls == 1);
+        REQUIRE(s.h.preview_scopes.size() == 1);
+        REQUIRE(s.h.preview_scopes[0].submitter().has_value());
+        CHECK(*s.h.preview_scopes[0].submitter() == "resolved-name");
+        CHECK(s.h.scope_events == std::vector<std::string>{"scope", "preview"});
+    }
+    {
+        Supervised s;
+        s.h.scope_mode = Harness::ScopeMode::All;
+        (void)structured_of(s.approved_call(kPreview, {{"id", kRequestId}}));
+        REQUIRE(s.h.preview_scopes.size() == 1);
+        CHECK_FALSE(s.h.preview_scopes[0].submitter().has_value());
+    }
+}
+
+TEST_CASE("outbound preview[pg]: a scope that cannot be decided is refused with a retry hint and "
+          "the service is not asked",
+          "[pg][mcp][outbound_replay][preview][outbound_read_scope]") {
+    Supervised s;
+    s.h.scope_mode = Harness::ScopeMode::Unavailable;
+    const auto e = error_of(s.approved_call(kPreview, {{"id", kRequestId}}));
+    CHECK(e["code"] == kInternalError);
+    CHECK(e["message"] ==
+          std::string{ob::submit_refusal_of(ob::RequestError::Unavailable).message});
+    CHECK(e["data"]["retry_after_ms"] == 5000);
+    CHECK(s.h.scope_usernames.size() == 1);
+    CHECK(s.h.preview_calls == 0);
+
+    // Control: with a decided scope the same call reaches the service.
+    Supervised decided;
+    (void)structured_of(decided.approved_call(kPreview, {{"id", kRequestId}}));
+    CHECK(decided.h.preview_calls == 1);
+}
+
+TEST_CASE("outbound preview[pg]: an unwired scope closure is an unwired tool and the service is "
+          "not asked",
+          "[pg][mcp][outbound_replay][preview][outbound_read_scope]") {
+    Supervised s;
+    s.h.scope_closure = false;
+    CHECK(error_of(s.approved_call(kPreview, {{"id", kRequestId}}))["code"] == kInternalError);
+    CHECK(s.h.preview_calls == 0);
+}
+
+TEST_CASE("outbound preview[pg]: another submitter's id is refused as an unknown id is, apart "
+          "from the correlation id",
+          "[pg][mcp][outbound_replay][preview][outbound_read_scope]") {
+    const std::string unknown_id = "0b0c4f60-1111-4222-8333-000000000002";
+    Supervised s;
+    s.h.foreign_ids = {kRequestId};
+    s.h.unknown_ids = {unknown_id};
+
+    const auto reasons = [&](const json& id_args) {
+        s.h.audit_log.clear();
+        const auto e = error_of(s.approved_call(kPreview, id_args));
+        std::vector<std::string> rows;
+        for (const auto& row : s.h.audit_rows_of(kPreview))
+            if (row.find("reason=") != std::string::npos)
+                rows.push_back(row);
+        return std::make_pair(e, rows);
+    };
+    const auto foreign = reasons({{"id", kRequestId}});
+    const auto unknown = reasons({{"id", unknown_id}});
+    CHECK(foreign.first["code"] == kInvalidParams);
+    CHECK(foreign.first["message"] == unknown.first["message"]);
+    CHECK(foreign.first["code"] == unknown.first["code"]);
+    CHECK(foreign.first["data"]["remediation"] == unknown.first["data"]["remediation"]);
+    CHECK(foreign.first["data"]["retry_after_ms"] == unknown.first["data"]["retry_after_ms"]);
+    // Each answer has its own correlation id, so the comparison above is not vacuous.
+    CHECK(foreign.first["data"]["correlation_id"] != unknown.first["data"]["correlation_id"]);
+    // The refusal row of each names the same reason and nothing of the id.
+    REQUIRE_FALSE(foreign.second.empty());
+    CHECK(foreign.second == unknown.second);
+    for (const auto& row : foreign.second)
+        CHECK(row.find(kRequestId) == std::string::npos);
+
+    // Controls: the holder of the wider read previews the same id, and the own id is shown.
+    Supervised all;
+    all.h.foreign_ids = {kRequestId};
+    all.h.scope_mode = Harness::ScopeMode::All;
+    CHECK(structured_of(all.approved_call(kPreview, {{"id", kRequestId}}))["request_id"] ==
+          kRequestId);
+    Supervised own;
+    own.h.foreign_ids = {unknown_id};
+    CHECK(structured_of(own.approved_call(kPreview, {{"id", kRequestId}}))["request_id"] ==
+          kRequestId);
 }
 
 } // namespace outbound_resolution_tools

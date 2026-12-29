@@ -31,6 +31,9 @@ namespace {
 
 constexpr const char* kId = "11111111-2222-3333-4444-555555555555";
 
+/// The scope of the submitter of the fake request (see FakeBackend::owner).
+const RequestReadScope kOwnScope = RequestReadScope::own("alice");
+
 /// A one-request backend that behaves as the store's guarded statements do, and records the order
 /// of its calls together with the audit rows (`events`).
 struct FakeBackend final : ResolutionBackend {
@@ -83,6 +86,9 @@ struct FakeBackend final : ResolutionBackend {
     std::function<void(FakeBackend&)> after_first_variables_read;
     bool first_variables_done = false;
     bool strip_variables = false; ///< the record comes back with no variables (payload gone)
+    std::string owner = "alice";  ///< the submitter of the request
+    /// The submitter of the scope of every `record_with_variables_of`, in order (nullopt: all).
+    mutable std::vector<std::optional<std::string>> variables_scopes;
 
     FakeBackend() {
         head.state = S::NeedsResolution;
@@ -134,13 +140,18 @@ struct FakeBackend final : ResolutionBackend {
         const auto* pack = cat.find_pack("example_api");
         r.pack_version = 1;
         r.pack_digest_hex = to_hex(pack->digest());
-        r.submitter = "alice";
+        r.submitter = owner;
         r.expires_at_ms = 4'102'444'800'000;
         r.variables = *canonical_variable_bytes(*def, {{"title", "TITLE-VALUE"}});
         return r;
     }
-    Result<RequestRecord> record_with_variables_of(std::string_view id) const override {
+    Result<RequestRecord> record_with_variables_of(std::string_view id,
+                                                   const RequestReadScope& scope) const override {
         log("read:variables");
+        variables_scopes.push_back(scope.submitter());
+        // As the store: a request of another submitter is not read, and answers as an unknown id.
+        if (scope.submitter() && *scope.submitter() != owner)
+            return std::unexpected(RequestError::NotFound);
         if (variables_error)
             return std::unexpected(*variables_error);
         auto answer = full_record(id);
@@ -1646,7 +1657,7 @@ TEST_CASE("resolution service: a preview shows the next send and writes no audit
     Harness h;
     h.make_dead();
     h.audit_down = true; // a preview does not need the audit store
-    const auto p = h.service.preview(h.actor, kId);
+    const auto p = h.service.preview(h.actor, kId, kOwnScope);
     REQUIRE(p.has_value());
     CHECK(p->request_id == kId);
     CHECK(p->state == S::Dead);
@@ -1671,7 +1682,7 @@ TEST_CASE("resolution service: a preview works on a needs_resolution request and
           "[outbound_resolution][outbound_replay]") {
     Harness h;
     h.backend.conn->paused = true;
-    const auto p = h.service.preview(h.actor, kId);
+    const auto p = h.service.preview(h.actor, kId, kOwnScope);
     REQUIRE(p.has_value());
     CHECK(p->state == S::NeedsResolution);
     CHECK(p->next_generation == 2);
@@ -1684,7 +1695,7 @@ TEST_CASE("resolution service: a preview of a request no action works on is wron
                              S::Cancelled, S::Abandoned}) {
         Harness h;
         h.backend.head.state = state;
-        const auto p = h.service.preview(h.actor, kId);
+        const auto p = h.service.preview(h.actor, kId, kOwnScope);
         REQUIRE_FALSE(p.has_value());
         CHECK(p.error().error == Err::WrongState);
         REQUIRE(p.error().current_state.has_value());
@@ -1700,7 +1711,7 @@ TEST_CASE("resolution service: a preview refuses what the sender would refuse an
     Harness removed;
     removed.make_dead();
     removed.backend.conn.reset();
-    const auto p = removed.service.preview(removed.actor, kId);
+    const auto p = removed.service.preview(removed.actor, kId, kOwnScope);
     REQUIRE_FALSE(p.has_value());
     CHECK(p.error().error == Err::NotReplayable);
     REQUIRE(p.error().refusal.has_value());
@@ -1709,7 +1720,7 @@ TEST_CASE("resolution service: a preview refuses what the sender would refuse an
     Harness not_allowed;
     not_allowed.make_dead();
     not_allowed.backend.conn->spec.allowed.clear();
-    const auto q = not_allowed.service.preview(not_allowed.actor, kId);
+    const auto q = not_allowed.service.preview(not_allowed.actor, kId, kOwnScope);
     REQUIRE_FALSE(q.has_value());
     REQUIRE(q.error().refusal.has_value());
     CHECK(*q.error().refusal == PreviewRefusal::DefinitionNotAllowed);
@@ -1717,56 +1728,202 @@ TEST_CASE("resolution service: a preview refuses what the sender would refuse an
     Harness stripped;
     stripped.make_dead();
     stripped.backend.strip_variables = true;
-    CHECK(error_of_preview(stripped.service.preview(stripped.actor, kId)) == Err::PayloadExpired);
+    CHECK(error_of_preview(stripped.service.preview(stripped.actor, kId, kOwnScope)) ==
+          Err::PayloadExpired);
 
     // The store says the payload was dropped: payload_expired, as for a replay.
     Harness dropped;
     dropped.make_dead();
     dropped.backend.dropped = true;
-    CHECK(error_of_preview(dropped.service.preview(dropped.actor, kId)) == Err::PayloadExpired);
+    CHECK(error_of_preview(dropped.service.preview(dropped.actor, kId, kOwnScope)) ==
+          Err::PayloadExpired);
     CHECK(dropped.rows.empty());
 
     Harness dropped_missing;
     dropped_missing.make_dead();
     dropped_missing.backend.dropped_error = RequestError::NotFound;
-    CHECK(error_of_preview(dropped_missing.service.preview(dropped_missing.actor, kId)) ==
+    CHECK(error_of_preview(
+              dropped_missing.service.preview(dropped_missing.actor, kId, kOwnScope)) ==
           Err::NotFound);
 
     Harness dropped_fault;
     dropped_fault.make_dead();
     dropped_fault.backend.dropped_error = RequestError::DbError;
-    CHECK(error_of_preview(dropped_fault.service.preview(dropped_fault.actor, kId)) ==
+    CHECK(error_of_preview(dropped_fault.service.preview(dropped_fault.actor, kId, kOwnScope)) ==
           Err::Unavailable);
 
     Harness missing;
     missing.make_dead();
     missing.backend.variables_error = RequestError::NotFound;
-    CHECK(error_of_preview(missing.service.preview(missing.actor, kId)) == Err::NotFound);
+    CHECK(error_of_preview(missing.service.preview(missing.actor, kId, kOwnScope)) ==
+          Err::NotFound);
 
     Harness fault;
     fault.make_dead();
     fault.backend.variables_error = RequestError::DbError;
-    CHECK(error_of_preview(fault.service.preview(fault.actor, kId)) == Err::Unavailable);
+    CHECK(error_of_preview(fault.service.preview(fault.actor, kId, kOwnScope)) == Err::Unavailable);
     CHECK(fault.counter("preview", "failed") == "1");
 
     Harness conn_fault;
     conn_fault.make_dead();
     conn_fault.backend.conn_error = ConnectionError::DbError;
-    CHECK(error_of_preview(conn_fault.service.preview(conn_fault.actor, kId)) == Err::Unavailable);
+    CHECK(error_of_preview(conn_fault.service.preview(conn_fault.actor, kId, kOwnScope)) ==
+          Err::Unavailable);
 
     Harness closed;
     closed.make_dead();
     closed.backend.is_open = false;
-    CHECK(error_of_preview(closed.service.preview(closed.actor, kId)) == Err::Unavailable);
+    CHECK(error_of_preview(closed.service.preview(closed.actor, kId, kOwnScope)) ==
+          Err::Unavailable);
     CHECK(closed.events.empty());
 
     Harness bad;
     bad.make_dead();
-    CHECK(error_of_preview(bad.service.preview(bad.actor, "not-an-id")) == Err::BadRequest);
+    CHECK(error_of_preview(bad.service.preview(bad.actor, "not-an-id", kOwnScope)) ==
+          Err::BadRequest);
     Actor nobody = bad.actor;
     nobody.principal.clear();
-    CHECK(error_of_preview(bad.service.preview(nobody, kId)) == Err::BadRequest);
+    CHECK(error_of_preview(bad.service.preview(nobody, kId, kOwnScope)) == Err::BadRequest);
     CHECK(bad.events.empty());
+}
+
+// --- the preview and the read scope
+// -------------------------------------------------------------------
+
+namespace {
+
+/// Everything a caller or an operator of the service can see of a refused preview.
+struct SeenRefusal {
+    Err error = Err::kCount;
+    std::optional<S> state;
+    std::optional<PreviewRefusal> refusal;
+    std::string applied, refused, failed;
+    std::size_t audit_rows = 0;
+    bool operator==(const SeenRefusal&) const = default;
+};
+
+SeenRefusal refusal_seen(Harness& h, const RequestReadScope& scope) {
+    const auto p = h.service.preview(h.actor, kId, scope);
+    REQUIRE_FALSE(p.has_value());
+    return {p.error().error,
+            p.error().current_state,
+            p.error().refusal,
+            h.counter("preview", "applied"),
+            h.counter("preview", "refused"),
+            h.counter("preview", "failed"),
+            h.rows.size()};
+}
+
+/// Makes the request what the store answers for an id nobody submitted: nothing to read.
+void make_unknown(Harness& h) {
+    h.make_dead();
+    h.backend.dropped_error = RequestError::NotFound;
+    h.backend.variables_error = RequestError::NotFound;
+}
+
+} // namespace
+
+TEST_CASE("resolution service: a preview reads under the scope it is given, and the scope is not "
+          "widened",
+          "[outbound_resolution][outbound_replay][outbound_read_scope]") {
+    Harness own;
+    own.make_dead();
+    const auto p = own.service.preview(own.actor, kId, kOwnScope);
+    REQUIRE(p.has_value());
+    CHECK(p->request_id == kId);
+    REQUIRE(own.backend.variables_scopes.size() == 1);
+    CHECK(own.backend.variables_scopes[0] == std::optional<std::string>{"alice"});
+
+    // The actor is not the scope: the scope is whatever the caller's gate decided.
+    Harness carol;
+    carol.make_dead();
+    carol.backend.owner = "carol";
+    CHECK(carol.service.preview(carol.actor, kId, RequestReadScope::own("carol")).has_value());
+    REQUIRE(carol.backend.variables_scopes.size() == 1);
+    CHECK(carol.backend.variables_scopes[0] == std::optional<std::string>{"carol"});
+
+    // An all scope reads another submitter's request.
+    Harness all;
+    all.make_dead();
+    all.backend.owner = "bob";
+    const auto q = all.service.preview(all.actor, kId, RequestReadScope::all());
+    REQUIRE(q.has_value());
+    REQUIRE(all.backend.variables_scopes.size() == 1);
+    CHECK_FALSE(all.backend.variables_scopes[0].has_value());
+}
+
+TEST_CASE("resolution service: another submitter's request previews as an unknown id does, in "
+          "every field",
+          "[outbound_resolution][outbound_replay][outbound_read_scope]") {
+    Harness unknown;
+    make_unknown(unknown);
+    const auto want = refusal_seen(unknown, kOwnScope);
+    CHECK(want.error == Err::NotFound);
+    CHECK_FALSE(want.state.has_value());
+    CHECK_FALSE(want.refusal.has_value());
+
+    // Control: a refusal that is not an unknown id reads differently, so the comparison can fail.
+    Harness wrong_state;
+    wrong_state.backend.head.state = S::Pending;
+    CHECK_FALSE(refusal_seen(wrong_state, kOwnScope) == want);
+
+    Harness foreign;
+    foreign.make_dead();
+    foreign.backend.owner = "bob";
+    CHECK(refusal_seen(foreign, kOwnScope) == want);
+
+    // Its payload was dropped: not payload_expired.
+    Harness foreign_dropped;
+    foreign_dropped.make_dead();
+    foreign_dropped.backend.owner = "bob";
+    foreign_dropped.backend.dropped = true;
+    CHECK(refusal_seen(foreign_dropped, kOwnScope) == want);
+
+    // Its row cannot be read: not unavailable.
+    Harness foreign_unreadable;
+    foreign_unreadable.make_dead();
+    foreign_unreadable.backend.owner = "bob";
+    foreign_unreadable.backend.variables_error = RequestError::UnreadableRow;
+    CHECK(refusal_seen(foreign_unreadable, kOwnScope) == want);
+
+    // The same two faults on the caller's own request are told apart.
+    Harness own_dropped;
+    own_dropped.make_dead();
+    own_dropped.backend.dropped = true;
+    CHECK(refusal_seen(own_dropped, kOwnScope).error == Err::PayloadExpired);
+    Harness own_unreadable;
+    own_unreadable.make_dead();
+    own_unreadable.backend.variables_error = RequestError::UnreadableRow;
+    CHECK(refusal_seen(own_unreadable, kOwnScope).error == Err::Unavailable);
+
+    // Another submitter's request reads as unknown under a scope of the empty name, too.
+    Harness empty_name;
+    empty_name.make_dead();
+    CHECK(refusal_seen(empty_name, RequestReadScope::own("")) == want);
+}
+
+TEST_CASE("resolution service: replay and send_again act on another submitter's request",
+          "[outbound_resolution][outbound_replay][outbound_read_scope]") {
+    Harness replay;
+    replay.make_dead();
+    replay.backend.owner = "bob";
+    const auto replayed = replay.service.replay(replay.actor, replay.replay_command());
+    REQUIRE(replayed.has_value());
+    CHECK(replay.backend.changes == 1);
+    REQUIRE_FALSE(replay.backend.variables_scopes.empty());
+    for (const auto& scope : replay.backend.variables_scopes)
+        CHECK_FALSE(scope.has_value());
+
+    Harness again;
+    again.backend.owner = "bob";
+    auto command = again.command(ResolveAction::SendAgain);
+    command.preview_token = again.token();
+    const auto resolved = again.service.resolve(again.actor, command);
+    REQUIRE(resolved.has_value());
+    CHECK(again.backend.changes == 1);
+    REQUIRE_FALSE(again.backend.variables_scopes.empty());
+    for (const auto& scope : again.backend.variables_scopes)
+        CHECK_FALSE(scope.has_value());
 }
 
 // --- the preview token on send_again

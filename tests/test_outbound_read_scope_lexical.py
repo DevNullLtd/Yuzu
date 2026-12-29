@@ -14,20 +14,25 @@ test_outbound_request_visibility.cpp, the store, REST and MCP tests, and the mut
 tests/unit/server/mutants/outbound_read_scope_mutants.py.
 
   1. `RequestReadScope::all(` is called from exactly the frozen sites below, by file and count: the
-     resolver (once) and the resolution service's three store reads. A new site is a decision to
-     show every submitter's requests, so it is added here on purpose.
+     resolver (once) and the resolution service's four reads (the head, the record, the attempts
+     and the replay's own check, all behind `OutboundRequest:Write`). server.cpp calls it nowhere.
+     A new site is a decision to show every submitter's requests, so it is added here on purpose.
   2. The scope type has no default constructor and no default scope: its constructor is private and
-     takes an argument, and `get`, `list` and `head_of` of the request store take a
+     takes an argument, and `get`, `list`, `head_of` and `attempts_for` of the request store take a
      `RequestReadScope` that has no default argument.
   3. The store applies the scope in SQL. The statement of `get`, `list` and `head_of` holds
      `($N::text IS NULL OR [r.]submitter = $N)` with one N, and the statement of `list` holds it
-     before `ORDER BY`, so it narrows the rows before the order and the limit. Each of the three
-     binds `scope.submitter()`.
+     before `ORDER BY`, so it narrows the rows before the order and the limit. The statement of
+     `attempts_for` holds `($N::text IS NULL OR EXISTS (SELECT 1 FROM <request table> r WHERE
+     r.id = attempt.request_id AND r.submitter = $N))` with one N. Each of the four binds
+     `scope.submitter()`.
   4. One resolver, one wiring. server.cpp calls `resolve_request_read_scope` once, in the closure
-     `outbound_read_scope_fn`; that closure is the value of `read_scope_fn` of the request routes
-     and of `outbound_request_ports.read_scope`; no other file calls the resolver, and the
-     resolver reads the one pair `"OutboundRequestAll"`, `"Read"` through
-     `probe_permission_unavailable_aware`.
+     `outbound_read_scope_fn`; that closure is the value of `read_scope_fn` in the deps of the
+     request routes AND in the deps of the resolution routes (once in each, so one cannot carry
+     both), and of `outbound_request_ports.read_scope`; no other file calls the resolver, and the
+     resolver reads
+     the one pair `"OutboundRequestAll"`, `"Read"` through `probe_permission_for_read_tier`, which
+     writes no audit row, and through no other probe.
   5. Order of the REST reads: in the request routes, the read gate runs `auth_fn`, `perm_fn`, the
      readiness check and then `read_scope_fn`, and each of the two reads takes the gate's scope
      before its store closure. In the MCP tools, `read_scope_of` calls `read_scope` and each of
@@ -43,6 +48,17 @@ tests/unit/server/mutants/outbound_read_scope_mutants.py.
      `list_by_state` (the held-request list of the administrator panel), and `list_by_state` is
      called from one place, the panel closure in server.cpp. A new unscoped read, or a new caller
      of `list_by_state`, is added here on purpose.
+  9. The preview reads under the caller's scope, end to end. The REST preview route decides the
+     scope with `read_scope_fn` before it calls `preview_fn` and passes it (`*scope`); both
+     `preview` closures of server.cpp (REST and MCP) pass their `scope` parameter to the service;
+     the MCP preview handler calls `read_scope_of` before `outbound_preview_fn` and passes
+     `*scope`; `ResolutionService::preview`, the internal `build` and
+     `StoreResolutionBackend::record_with_variables_of` never call `RequestReadScope::all(`, and
+     pass the scope they were given on. The replay's own call of `build` is the one `all()` site of
+     check 1 that stays in the service. The get route reads the attempts of a request only after
+     its scoped read, with the scope it resolved for that read (`*scope`).
+ 10. `set_confirmed_check_hook_for_test` is a test seam: no file under server/core/src names it
+     except its own declaration in rbac_store.hpp.
 
 Each check has a planted-bad case in the self-test, which mutates synthetic in-memory copies of the
 real files only; the real-tree test runs the live checks over the tree this file sits in.
@@ -70,8 +86,11 @@ FLOOR_HPP = SRC + "authz_topology_floor.hpp"
 RBAC_CPP = SRC + "rbac_store.cpp"
 MCPSRV_CPP = SRC + "mcp_server.cpp"
 RESOLUTION_CPP = SRC + "outbound_resolution_service.cpp"
+RESOLUTION_ROUTES_CPP = SRC + "outbound_resolution_routes.cpp"
+RBAC_HPP = SRC + "rbac_store.hpp"
+HOOK_SEAM = "set_confirmed_check_hook_for_test"
 
-ALL_SITES = {VIS_CPP: 1, RESOLUTION_CPP: 3}
+ALL_SITES = {VIS_CPP: 1, RESOLUTION_CPP: 4}
 UNSCOPED_RETURNERS = ("claim_next", "list_by_state")
 LIST_BY_STATE_CALLERS = {SERVER_CPP: 1}
 SECURABLE = "OutboundRequestAll"
@@ -81,12 +100,20 @@ SCOPE_LAMBDA = "outbound_read_scope_fn"
 HEALTH_HANDLER = "handle_list_outbound_connection_health"
 REST_HEALTH_PATH = "/api/v1/outbound/connections/health"
 PANEL_PATH = "/fragments/settings/outbound"
-SCOPED_STORE_FNS = {
-    "OutboundRequestStore::get": False,
-    "OutboundRequestStore::list": True,
-    "OutboundRequestStore::head_of": False,
-}
 PREDICATE_RE = re.compile(r"\(\$(\d+)::text IS NULL OR (?:r\.)?submitter = \$(\d+)\)")
+# The attempts of a request are narrowed through the request they belong to.
+ATTEMPTS_PREDICATE_RE = re.compile(
+    r"\(\$(\d+)::text IS NULL OR EXISTS \(SELECT 1 FROM [\w.]+ r WHERE "
+    r"r\.id = attempt\.request_id AND r\.submitter = \$(\d+)\)\)")
+# function -> (the scope goes before ORDER BY and LIMIT, the predicate)
+SCOPED_STORE_FNS = {
+    "OutboundRequestStore::get": (False, PREDICATE_RE),
+    "OutboundRequestStore::list": (True, PREDICATE_RE),
+    "OutboundRequestStore::head_of": (False, PREDICATE_RE),
+    "OutboundRequestStore::attempts_for": (False, ATTEMPTS_PREDICATE_RE),
+}
+SCOPED_STORE_READS = ("get", "list", "head_of", "attempts_for")
+DEPS_WIRED = ("OutboundRequestRoutes::Deps", "OutboundResolutionRoutes::Deps")
 
 
 def _load_retention_gate(root=ROOT):
@@ -193,7 +220,7 @@ def check2(files):
             probs.append(f"{SCOPE_HPP}: a defaulted member makes a default scope possible")
     # The store's three reads take a scope, with no default argument.
     stoks = tokenize(files[STORE_HPP])
-    for name in ("get", "list", "head_of"):
+    for name in SCOPED_STORE_READS:
         found = False
         for i, t in enumerate(stoks):
             if t.kind == "id" and t.text == name and i + 1 < len(stoks) and stoks[i + 1].text == "(":
@@ -215,14 +242,14 @@ def check2(files):
 def check3(files):
     probs = []
     toks = tokenize(files[STORE_CPP])
-    for fn, before_order in SCOPED_STORE_FNS.items():
+    for fn, (before_order, predicate_re) in SCOPED_STORE_FNS.items():
         span = method_body(toks, fn)
         if span is None:
             probs.append(f"{STORE_CPP}: {fn} is not defined")
             continue
         lo, hi = span
         sql = "".join(strs(toks, lo, hi))
-        matches = [m for m in PREDICATE_RE.finditer(sql)]
+        matches = [m for m in predicate_re.finditer(sql)]
         if len(matches) != 1:
             probs.append(f"{STORE_CPP}: {fn} holds {len(matches)} submitter predicate(s), want 1")
         else:
@@ -242,6 +269,18 @@ def check3(files):
 
 
 # --- check 4 -----------------------------------------------------------------------------------
+def deps_wiring_count(toks, deps_name):
+    """How many times `.read_scope_fn = outbound_read_scope_fn` sits inside the braces of the
+    `deps_name{...}` initializer, or None when there is no such initializer."""
+    for i, t in enumerate(toks):
+        if t.kind == "id" and t.text == deps_name and i + 1 < len(toks) and toks[i + 1].text == "{":
+            close = match_close(toks, i + 1)
+            texts = [x.text for x in toks[i + 2:close]]
+            return sum(1 for j in range(len(texts) - 3)
+                       if texts[j:j + 4] == [".", "read_scope_fn", "=", SCOPE_LAMBDA])
+    return None
+
+
 def check4(files):
     probs = []
     for rel, text in files.items():
@@ -261,8 +300,13 @@ def check4(files):
                 if not lam or not any(calls[0] > i and calls[0] - i < 40 for i in lam):
                     probs.append(f"{rel}: the call of {RESOLVER} is not in {SCOPE_LAMBDA}")
             text_ns = re.sub(r"\s+", "", "".join(t.text for t in toks))
-            if f".read_scope_fn={SCOPE_LAMBDA}," not in text_ns:
-                probs.append(f"{rel}: the request routes' read_scope_fn is not {SCOPE_LAMBDA}")
+            for deps_name in DEPS_WIRED:
+                wired = deps_wiring_count(toks, deps_name)
+                if wired is None:
+                    probs.append(f"{rel}: the {deps_name} initializer was not found")
+                elif wired != 1:
+                    probs.append(f"{rel}: {deps_name} wires read_scope_fn to {SCOPE_LAMBDA} "
+                                 f"{wired} time(s), want 1")
             if f"outbound_request_ports.read_scope={SCOPE_LAMBDA};" not in text_ns:
                 probs.append(f"{rel}: the MCP ports' read_scope is not {SCOPE_LAMBDA}")
         elif rel == VIS_CPP:
@@ -274,9 +318,14 @@ def check4(files):
                 literals = strs(toks, lo, hi)
                 if SECURABLE not in literals or "Read" not in literals:
                     probs.append(f"{rel}: the resolver does not read {SECURABLE}:Read")
-                if first_index(toks, lo, hi, "probe_permission_unavailable_aware") is None:
+                if first_index(toks, lo, hi, "probe_permission_for_read_tier") is None:
                     probs.append(f"{rel}: the resolver does not use "
-                                 "probe_permission_unavailable_aware")
+                                 "probe_permission_for_read_tier")
+                for other in ("probe_permission_unavailable_aware", "probe_permission",
+                              "require_permission"):
+                    if first_index(toks, lo, hi, other) is not None:
+                        probs.append(f"{rel}: the resolver uses {other}, which can write an audit "
+                                     "row for the check")
         elif rel != VIS_HPP and calls:
             probs.append(f"{rel}: calls {RESOLVER}; only server.cpp wires it")
     return probs
@@ -318,6 +367,16 @@ def check5(files):
             use = call_index(toks, spans[0], close, fn)
             if gate_at is None or use is None or gate_at > use:
                 probs.append(f"{ROUTES_CPP}: the GET {path} does not run read_gate before {fn}")
+        if "get_fn" in store_fns:
+            # The attempts are read only for a request the scoped read returned, with that scope.
+            attempts_at = call_index(toks, spans[0], close, "attempts_fn")
+            get_at = call_index(toks, spans[0], close, "get_fn")
+            if attempts_at is None or get_at is None or attempts_at < get_at:
+                probs.append(f"{ROUTES_CPP}: the GET {path} does not read the attempts after its "
+                             "scoped read of the request")
+            elif last_arg(toks, attempts_at + 1) != ["*", "scope"]:
+                probs.append(f"{ROUTES_CPP}: the GET {path} does not read the attempts with the "
+                             "scope it resolved (*scope)")
     # MCP.
     mtoks = tokenize(files[MCP_CPP])
     span = method_body(mtoks, "read_scope_of")
@@ -438,15 +497,137 @@ def check8(files):
     return probs
 
 
+# --- check 9 -----------------------------------------------------------------------------------
+def last_arg(toks, open_at):
+    """The texts of the last top-level argument of the call whose `(` is toks[open_at]."""
+    close = match_close(toks, open_at)
+    depth, start = 0, open_at + 1
+    for j in range(open_at + 1, close):
+        t = toks[j]
+        if t.kind == "op" and t.text in G._OPEN:
+            depth += 1
+        elif t.kind == "op" and t.text in G._CLOSE:
+            depth -= 1
+        elif t.kind == "op" and t.text == "," and depth == 0:
+            start = j + 1
+    return [x.text for x in toks[start:close]]
+
+
+def uses_all(toks, lo, hi):
+    return any(t.kind == "id" and t.text.endswith("RequestReadScope::all") for t in toks[lo:hi])
+
+
+def check9(files):
+    probs = []
+    # The service: the preview and the reads under it are scoped and never all().
+    toks = tokenize(files[RESOLUTION_CPP])
+    for fn in ("ResolutionService::preview", "build",
+               "StoreResolutionBackend::record_with_variables_of"):
+        span = method_body(toks, fn)
+        if span is None:
+            probs.append(f"{RESOLUTION_CPP}: {fn} is not defined")
+            continue
+        if uses_all(toks, *span):
+            probs.append(f"{RESOLUTION_CPP}: {fn} uses RequestReadScope::all(), so the preview is "
+                         "not read under the caller's scope")
+    span = method_body(toks, "ResolutionService::preview")
+    if span is not None:
+        at = call_index(toks, *span, "build")
+        if at is None or last_arg(toks, at + 1) != ["scope"]:
+            probs.append(f"{RESOLUTION_CPP}: ResolutionService::preview does not pass its scope "
+                         "to build")
+    span = method_body(toks, "build")
+    if span is not None:
+        at = call_index(toks, *span, "record_with_variables_of")
+        if at is None or last_arg(toks, at + 1) != ["scope"]:
+            probs.append(f"{RESOLUTION_CPP}: build does not read the record with its scope")
+    span = method_body(toks, "StoreResolutionBackend::record_with_variables_of")
+    if span is not None:
+        at = call_index(toks, *span, "get")
+        if at is None or "scope" not in [x.text for x in toks[at + 2:match_close(toks, at + 1)]]:
+            probs.append(f"{RESOLUTION_CPP}: record_with_variables_of does not read with its scope")
+
+    # server.cpp: the two preview closures (REST, MCP) hand their scope parameter on.
+    stoks = tokenize(files[SERVER_CPP])
+    calls = [i for i, t in enumerate(stoks)
+             if t.kind == "id" and t.text == "preview" and i >= 2 and stoks[i + 1].text == "("
+             and stoks[i - 1].text == "->" and stoks[i - 2].text == "outbound_resolution_service_"]
+    if len(calls) != 2:
+        probs.append(f"{SERVER_CPP}: {len(calls)} call(s) of the resolution service's preview, "
+                     "want 2 (REST and MCP)")
+    for at in calls:
+        if last_arg(stoks, at + 1) != ["scope"]:
+            probs.append(f"{SERVER_CPP}: a preview closure does not pass its scope parameter to "
+                         "the service")
+        head = [x.text for x in stoks[max(0, at - 60):at]]
+        if not any(h.endswith("RequestReadScope") for h in head) or "scope" not in head:
+            probs.append(f"{SERVER_CPP}: a preview closure does not take the caller's scope")
+
+    # The MCP handler decides the scope, then asks the service with it.
+    mtoks = tokenize(files[MCP_CPP])
+    span = method_body(mtoks, "handle_preview_outbound_request")
+    if span is None:
+        probs.append(f"{MCP_CPP}: handle_preview_outbound_request is not defined")
+    else:
+        scope_at = call_index(mtoks, *span, "read_scope_of")
+        use_at = call_index(mtoks, *span, "outbound_preview_fn")
+        if scope_at is None or use_at is None or scope_at > use_at:
+            probs.append(f"{MCP_CPP}: the preview handler does not call read_scope_of before "
+                         "outbound_preview_fn")
+        elif last_arg(mtoks, use_at + 1) != ["*", "scope"]:
+            probs.append(f"{MCP_CPP}: the preview handler does not pass the resolver's scope "
+                         "(*scope) to outbound_preview_fn")
+
+    # The REST route does the same, after its gates.
+    rtoks = tokenize(files[RESOLUTION_ROUTES_CPP])
+    spans = [i for i, t in enumerate(rtoks)
+             if t.kind == "str" and t.text.endswith("/preview") and i >= 2
+             and rtoks[i - 1].text == "(" and base(rtoks[i - 2].text) == "Get"]
+    if len(spans) != 1:
+        probs.append(f"{RESOLUTION_ROUTES_CPP}: {len(spans)} GET preview route(s), want 1")
+    else:
+        close = match_close(rtoks, spans[0] - 1)
+        scope_at = call_index(rtoks, spans[0], close, "read_scope_fn")
+        use_at = call_index(rtoks, spans[0], close, "preview_fn")
+        if scope_at is None or use_at is None or scope_at > use_at:
+            probs.append(f"{RESOLUTION_ROUTES_CPP}: the preview route does not call read_scope_fn "
+                         "before preview_fn")
+        elif last_arg(rtoks, use_at + 1) != ["*", "scope"]:
+            probs.append(f"{RESOLUTION_ROUTES_CPP}: the preview route does not pass the resolver's "
+                         "scope (*scope) to preview_fn")
+    return probs
+
+
+# --- check 10 ----------------------------------------------------------------------------------
+def check10(files):
+    probs = []
+    for rel, text in files.items():
+        if not (rel.startswith(SRC) and rel.endswith((".hpp", ".cpp"))) or HOOK_SEAM not in text:
+            continue
+        toks = tokenize(text)
+        n = sum(1 for t in toks if t.kind == "id" and base(t.text) == HOOK_SEAM)
+        if rel == RBAC_HPP:
+            if n != 1:
+                probs.append(f"{rel}: {HOOK_SEAM} is named {n} time(s), want its one declaration")
+        elif n:
+            probs.append(f"{rel}: names {HOOK_SEAM}, a test seam; only its declaration in "
+                         f"{RBAC_HPP} may")
+    if HOOK_SEAM not in files[RBAC_HPP]:
+        probs.append(f"{RBAC_HPP}: the declaration of {HOOK_SEAM} was not found")
+    return probs
+
+
 def problems(files):
     out = []
-    for check in (check1, check2, check3, check4, check5, check6, check7, check8):
+    for check in (check1, check2, check3, check4, check5, check6, check7, check8, check9,
+                  check10):
         out += check(files)
     return out
 
 
 GATE_FILES = (SCOPE_HPP, VIS_HPP, VIS_CPP, STORE_HPP, STORE_CPP, ROUTES_CPP, MCP_CPP, SERVER_CPP,
-              PANEL_CPP, CONN_CPP, FLOOR_HPP, RBAC_CPP, MCPSRV_CPP, RESOLUTION_CPP)
+              PANEL_CPP, CONN_CPP, FLOOR_HPP, RBAC_CPP, MCPSRV_CPP, RESOLUTION_CPP,
+              RESOLUTION_ROUTES_CPP, RBAC_HPP)
 
 
 def read_real(root=ROOT):
@@ -484,6 +665,11 @@ def replace_once(text, old, new):
     return text.replace(old, new)
 
 
+def replace_last(text, old, new):
+    at = text.rindex(old)
+    return text[:at] + new + text[at + len(old):]
+
+
 class SelfTest(unittest.TestCase):
     """Each planted fault in a copy of the real text must be flagged, or the gate is decorative."""
 
@@ -511,7 +697,12 @@ class SelfTest(unittest.TestCase):
 
     def test_a_removed_all_site_is_flagged(self):
         got = self.mutate(RESOLUTION_CPP, lambda t: t.replace("RequestReadScope::all()", "scope_x", 1))
-        self.flagged(got, "the frozen count is 3")
+        self.flagged(got, "the frozen count is 4")
+
+    def test_an_all_site_in_server_cpp_is_flagged(self):
+        got = self.mutate(SERVER_CPP, lambda t: t + "\nvoid f() { auto s = RequestReadScope::all(); }\n")
+        self.flagged(got, f"{SERVER_CPP}: RequestReadScope::all( is called 1 time(s), the frozen "
+                          "count is 0")
 
     def test_an_all_site_in_a_comment_is_not_flagged(self):
         got = self.mutate(ROUTES_CPP, lambda t: t + "\n// RequestReadScope::all()\n")
@@ -530,6 +721,24 @@ class SelfTest(unittest.TestCase):
             "RequestReadScope::all()) const;"))
         self.flagged(got, "head_of gives its scope a default argument")
 
+    def test_an_attempts_read_with_a_default_scope_is_flagged(self):
+        got = self.mutate(STORE_HPP, lambda t: replace_once(
+            t, "attempts_for(std::string_view id,\n"
+               "                                                                    "
+               "const RequestReadScope& scope) const;",
+            "attempts_for(std::string_view id,\n"
+            "                                                                    "
+            "const RequestReadScope& scope = RequestReadScope::all()) const;"))
+        self.flagged(got, "attempts_for gives its scope a default argument")
+
+    def test_an_attempts_read_without_a_scope_is_flagged(self):
+        got = self.mutate(STORE_HPP, lambda t: replace_once(
+            t, "attempts_for(std::string_view id,\n"
+               "                                                                    "
+               "const RequestReadScope& scope) const;",
+            "attempts_for(std::string_view id) const;"))
+        self.flagged(got, "attempts_for does not take a RequestReadScope")
+
     def test_a_store_read_without_a_scope_is_flagged(self):
         got = self.mutate(STORE_HPP, lambda t: replace_once(
             t, "list(const RequestReadScope& scope, const ListFilter& filter,",
@@ -547,6 +756,29 @@ class SelfTest(unittest.TestCase):
         got = self.mutate(STORE_CPP, lambda t: replace_once(
             t, "\"($2::text IS NULL OR submitter = $2)\"", "\"true\""))
         self.flagged(got, "OutboundRequestStore::head_of holds 0 submitter predicate(s)")
+
+    def test_a_dropped_attempts_predicate_is_flagged(self):
+        got = self.mutate(STORE_CPP, lambda t: replace_once(
+            t, '"r.submitter = $2)) ORDER BY attempt_no, send_intent_at"',
+            '"true)) ORDER BY attempt_no, send_intent_at"'))
+        self.flagged(got, "OutboundRequestStore::attempts_for holds 0 submitter predicate(s)")
+
+    def test_an_attempts_predicate_on_another_parameter_is_flagged(self):
+        got = self.mutate(STORE_CPP, lambda t: replace_once(
+            t, '"r.submitter = $2)) ORDER BY attempt_no, send_intent_at"',
+            '"r.submitter = $1)) ORDER BY attempt_no, send_intent_at"'))
+        self.flagged(got, "OutboundRequestStore::attempts_for tests parameter $2 for NULL and "
+                          "compares $1")
+
+    def test_attempts_that_do_not_bind_the_scope_are_flagged(self):
+        def unbind(t):
+            at = t.index("OutboundRequestStore::attempts_for(")
+            end = t.index("\n}\n", at)
+            body = replace_once(t[at:end], "std::string{id}, scope.submitter()}",
+                                "std::string{id}, std::nullopt}")
+            return t[:at] + body + t[end:]
+        got = self.mutate(STORE_CPP, unbind)
+        self.flagged(got, "OutboundRequestStore::attempts_for does not bind scope.submitter()")
 
     def test_a_scope_applied_after_the_order_is_flagged(self):
         def move(t):
@@ -568,9 +800,27 @@ class SelfTest(unittest.TestCase):
         self.flagged(got, "calls resolve_request_read_scope; only server.cpp wires it")
 
     def test_a_server_that_does_not_wire_the_closure_is_flagged(self):
-        got = self.mutate(SERVER_CPP, lambda t: replace_once(
+        got = self.mutate(SERVER_CPP, lambda t: t.replace(
+            ".read_scope_fn = outbound_read_scope_fn,", ".read_scope_fn = nullptr,", 1))
+        self.flagged(got, "OutboundRequestRoutes::Deps wires read_scope_fn to "
+                          "outbound_read_scope_fn 0 time(s), want 1")
+        got = self.mutate(SERVER_CPP, lambda t: replace_last(
             t, ".read_scope_fn = outbound_read_scope_fn,", ".read_scope_fn = nullptr,"))
-        self.flagged(got, "request routes' read_scope_fn is not outbound_read_scope_fn")
+        self.flagged(got, "OutboundResolutionRoutes::Deps wires read_scope_fn to "
+                          "outbound_read_scope_fn 0 time(s), want 1")
+
+    def test_both_wirings_on_one_routes_deps_are_flagged(self):
+        wiring = ".read_scope_fn = outbound_read_scope_fn,"
+
+        def both_on_the_first(t):
+            # The count stays 2, but the resolution routes' deps lose theirs.
+            t = replace_last(t, wiring, "")
+            return t.replace(wiring, wiring + "\n" + wiring, 1)
+        got = self.mutate(SERVER_CPP, both_on_the_first)
+        self.flagged(got, "OutboundRequestRoutes::Deps wires read_scope_fn to "
+                          "outbound_read_scope_fn 2 time(s), want 1")
+        self.flagged(got, "OutboundResolutionRoutes::Deps wires read_scope_fn to "
+                          "outbound_read_scope_fn 0 time(s), want 1")
         got = self.mutate(SERVER_CPP, lambda t: replace_once(
             t, "tool_deps.outbound_request_ports.read_scope = outbound_read_scope_fn;",
             "tool_deps.outbound_request_ports.read_scope = nullptr;"))
@@ -583,8 +833,15 @@ class SelfTest(unittest.TestCase):
 
     def test_a_resolver_on_the_plain_probe_is_flagged(self):
         got = self.mutate(VIS_CPP, lambda t: t.replace(
-            "probe_permission_unavailable_aware", "probe_permission"))
-        self.flagged(got, "does not use probe_permission_unavailable_aware")
+            "probe_permission_for_read_tier", "probe_permission"))
+        self.flagged(got, "does not use probe_permission_for_read_tier")
+        self.flagged(got, "the resolver uses probe_permission, which can write an audit row")
+
+    def test_a_resolver_on_the_auditing_probe_is_flagged(self):
+        got = self.mutate(VIS_CPP, lambda t: t.replace(
+            "probe_permission_for_read_tier", "probe_permission_unavailable_aware"))
+        self.flagged(got, "does not use probe_permission_for_read_tier")
+        self.flagged(got, "the resolver uses probe_permission_unavailable_aware, which can write")
 
     # check 5
     def test_a_read_gate_out_of_order_is_flagged(self):
@@ -605,6 +862,18 @@ class SelfTest(unittest.TestCase):
             "    const auto found = ports.get(id, outbound::RequestReadScope::all());\n"
             "    const auto scope = read_scope_of(ctx);\n    if (!scope)\n        return;"))
         self.flagged(got, "does not call read_scope_of before ports.get")
+
+    def test_the_attempts_read_without_the_gates_scope_is_flagged(self):
+        got = self.mutate(ROUTES_CPP, lambda t: replace_once(
+            t, "deps_.attempts_fn(id, *scope)", "deps_.attempts_fn(id, ob::RequestReadScope::own(id))"))
+        self.flagged(got, "does not read the attempts with the scope it resolved (*scope)")
+
+    def test_the_attempts_read_before_the_scoped_read_is_flagged(self):
+        got = self.mutate(ROUTES_CPP, lambda t: replace_once(
+            t, "const auto found = deps_.get_fn(id, *scope);",
+            "const auto early = deps_.attempts_fn(id, *scope);\n"
+            "                 const auto found = deps_.get_fn(id, *scope);"))
+        self.flagged(got, "does not read the attempts after its scoped read of the request")
 
     # check 6
     def test_a_health_gate_on_the_own_read_is_flagged(self):
@@ -628,6 +897,91 @@ class SelfTest(unittest.TestCase):
         self.flagged(got, "is not named exactly once as a securable")
         got = self.mutate(MCPSRV_CPP, lambda t: replace_once(t, '"OutboundRequestAll"', '"OutboundRequestAl"'))
         self.flagged(got, "is not named exactly once as a securable")
+
+    # check 9
+    def test_a_preview_of_the_service_that_reads_all_is_flagged(self):
+        got = self.mutate(RESOLUTION_CPP, lambda t: replace_once(
+            t, "std::nullopt, *dropped, scope);", "std::nullopt, *dropped, RequestReadScope::all());"))
+        self.flagged(got, "ResolutionService::preview uses RequestReadScope::all()")
+        self.flagged(got, "ResolutionService::preview does not pass its scope to build")
+        got = self.mutate(RESOLUTION_CPP, lambda t: replace_once(
+            t, "requests_.get(id, scope, true)", "requests_.get(id, RequestReadScope::all(), true)"))
+        self.flagged(got, "StoreResolutionBackend::record_with_variables_of uses "
+                          "RequestReadScope::all()")
+        got = self.mutate(RESOLUTION_CPP, lambda t: replace_once(
+            t, "backend.record_with_variables_of(id, scope)",
+            "backend.record_with_variables_of(id, RequestReadScope::all())"))
+        self.flagged(got, "build uses RequestReadScope::all()")
+
+    def test_a_preview_of_the_service_that_drops_the_scope_is_flagged(self):
+        got = self.mutate(RESOLUTION_CPP, lambda t: replace_once(
+            t, "std::nullopt, *dropped, scope);", "std::nullopt, *dropped, other_scope);"))
+        self.flagged(got, "ResolutionService::preview does not pass its scope to build")
+        got = self.mutate(RESOLUTION_CPP, lambda t: replace_once(
+            t, "requests_.get(id, scope, true)", "requests_.get(id, other, true)"))
+        self.flagged(got, "record_with_variables_of does not read with its scope")
+
+    def test_a_server_preview_closure_with_a_scope_of_its_own_is_flagged(self):
+        own = "outbound::RequestReadScope::own(actor.principal)"
+        got = self.mutate(SERVER_CPP, lambda t: t.replace(
+            "outbound_resolution_service_->preview(actor, id, scope)",
+            f"outbound_resolution_service_->preview(actor, id, {own})", 1))
+        self.flagged(got, "a preview closure does not pass its scope parameter to the service")
+        got = self.mutate(SERVER_CPP, lambda t: replace_last(
+            t, "outbound_resolution_service_->preview(actor, id, scope)",
+            f"outbound_resolution_service_->preview(actor, id, {own})"))
+        self.flagged(got, "a preview closure does not pass its scope parameter to the service")
+
+    def test_a_second_server_preview_call_is_flagged(self):
+        got = self.mutate(SERVER_CPP, lambda t: t + "\nvoid f() { outbound_resolution_service_->"
+                                                  "preview(actor, id, scope); }\n")
+        self.flagged(got, "3 call(s) of the resolution service's preview, want 2")
+
+    def test_an_mcp_preview_that_passes_its_own_scope_is_flagged(self):
+        got = self.mutate(MCP_CPP, lambda t: replace_once(
+            t, "split->id, *scope);", "split->id, outbound::RequestReadScope::own(session->username));"))
+        self.flagged(got, "the preview handler does not pass the resolver's scope (*scope)")
+
+    def test_an_mcp_preview_that_skips_the_resolver_is_flagged(self):
+        got = self.mutate(MCP_CPP, lambda t: replace_once(
+            t, "const auto scope = read_scope_of(ctx, *session);",
+            "const std::optional<outbound::RequestReadScope> scope = std::nullopt;"))
+        self.flagged(got, "the preview handler does not call read_scope_of before "
+                          "outbound_preview_fn")
+
+    def test_a_rest_preview_that_passes_its_own_scope_is_flagged(self):
+        got = self.mutate(RESOLUTION_ROUTES_CPP, lambda t: replace_once(
+            t, "id, *scope);", "id, ob::RequestReadScope::own(session->username));"))
+        self.flagged(got, "the preview route does not pass the resolver's scope (*scope)")
+
+    def test_a_rest_preview_that_skips_the_resolver_is_flagged(self):
+        got = self.mutate(RESOLUTION_ROUTES_CPP, lambda t: replace_once(
+            t, "deps_.read_scope_fn(req, session->username);",
+            "std::expected<ob::RequestReadScope, ob::RequestError>{\n"
+            "                ob::RequestReadScope::own(session->username)};"))
+        self.flagged(got, "the preview route does not call read_scope_fn before preview_fn")
+
+    # check 10
+    def test_a_use_of_the_hook_seam_outside_its_declaration_is_flagged(self):
+        got = self.mutate(ROUTES_CPP, lambda t: t + "\nvoid f(RbacStore& r) { r."
+                                                  "set_confirmed_check_hook_for_test(nullptr); }\n")
+        self.flagged(got, f"{ROUTES_CPP}: names set_confirmed_check_hook_for_test, a test seam")
+        got = self.mutate(SERVER_CPP, lambda t: t + "\nvoid f(RbacStore& r) { r."
+                                                  "set_confirmed_check_hook_for_test(nullptr); }\n")
+        self.flagged(got, f"{SERVER_CPP}: names set_confirmed_check_hook_for_test, a test seam")
+
+    def test_the_hook_seam_in_a_comment_is_not_flagged(self):
+        got = self.mutate(ROUTES_CPP, lambda t: t + "\n// set_confirmed_check_hook_for_test\n")
+        self.assertEqual(got, [])
+
+    def test_a_second_hook_seam_declaration_is_flagged(self):
+        got = self.mutate(RBAC_HPP, lambda t: t + "\nvoid set_confirmed_check_hook_for_test(int);\n")
+        self.flagged(got, "set_confirmed_check_hook_for_test is named 2 time(s)")
+
+    def test_a_missing_hook_seam_declaration_is_flagged(self):
+        got = self.mutate(RBAC_HPP, lambda t: t.replace(
+            "set_confirmed_check_hook_for_test", "set_hook_for_test"))
+        self.flagged(got, "the declaration of set_confirmed_check_hook_for_test was not found")
 
     # check 8
     def test_a_new_unscoped_store_read_is_flagged(self):

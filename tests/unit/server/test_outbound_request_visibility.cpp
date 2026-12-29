@@ -19,6 +19,8 @@
 #include "management_group_store.hpp"
 #include "oidc_provider.hpp"
 #include "outbound_request_read_scope.hpp"
+#include "outbound_request_routes.hpp"
+#include "outbound_resolution_routes.hpp"
 #include "pg/pg_exec.hpp"
 #include "pg/pg_raii.hpp"
 #include "rbac_store.hpp"
@@ -28,6 +30,7 @@
 #include "test_mgmt_group_pg_helper.hpp"
 #include "test_principal_lock_gate.hpp" // SqlFault: a REAL table moved aside in the database
 #include "test_rbac_store_pg_helper.hpp"
+#include "test_route_sink.hpp"
 
 #include "../test_helpers.hpp"
 
@@ -37,6 +40,7 @@
 #include <catch2/generators/catch_generators.hpp>
 #include <httplib.h>
 #include <libpq-fe.h>
+#include <nlohmann/json.hpp>
 #include <yuzu/metrics.hpp>
 #include <yuzu/server/auth.hpp>
 #include <yuzu/server/server.hpp>
@@ -50,6 +54,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -57,6 +62,8 @@ using namespace yuzu::server;
 using yuzu::server::outbound::RequestError;
 using yuzu::server::outbound::RequestReadScope;
 using yuzu::server::outbound::resolve_request_read_scope;
+namespace ob = yuzu::server::outbound;
+using json = nlohmann::json;
 
 namespace {
 
@@ -92,6 +99,22 @@ bool is_own(const Scope& s, const std::string& name) {
 }
 bool is_unavailable(const Scope& s) {
     return !s.has_value() && s.error() == RequestError::Unavailable;
+}
+
+// The details of every `auth.permission_required` row that names `pair` ("Securable:Operation"),
+// newest first.
+std::vector<std::string> rows_naming(AuditStore& audit, const std::string& pair) {
+    AuditQuery q;
+    q.action = "auth.permission_required";
+    q.limit = 1000;
+    const auto rows = audit.query(q);
+    REQUIRE(rows.has_value());
+    std::vector<std::string> out;
+    for (const auto& row : *rows) {
+        if (row.detail.find(pair) != std::string::npos)
+            out.push_back(row.detail);
+    }
+    return out;
 }
 
 struct VisibilityRig {
@@ -167,23 +190,12 @@ struct VisibilityRig {
         return cookie.substr(prefix.size());
     }
 
-    // How many `auth.permission_required` rows record a refusal of OutboundRequestAll:Read. Each
-    // must read "`who` denied OutboundRequestAll:Read".
+    // The refusal rows of OutboundRequestAll:Read, each "`who` denied OutboundRequestAll:Read".
     std::size_t scope_denial_rows(const std::string& who = "RBAC") {
-        AuditQuery q;
-        q.action = "auth.permission_required";
-        q.limit = 1000;
-        const auto rows = audit->query(q);
-        REQUIRE(rows.has_value());
-        std::size_t n = 0;
-        for (const auto& row : *rows) {
-            if (row.detail.find("OutboundRequestAll:Read") != std::string::npos) {
-                CHECK(row.result == "denied");
-                CHECK(row.detail == who + " denied OutboundRequestAll:Read");
-                ++n;
-            }
-        }
-        return n;
+        const auto rows = rows_naming(*audit, "OutboundRequestAll:Read");
+        for (const auto& detail : rows)
+            CHECK(detail == who + " denied OutboundRequestAll:Read");
+        return rows.size();
     }
 
     // The username of the session a request resolves to, as the route's auth_fn gives it.
@@ -311,37 +323,48 @@ TEST_CASE("request read scope: a session that ends between the route's lookup an
     }
 }
 
-TEST_CASE("request read scope: the check writes one denied audit row per own read of a token "
-          "caller, and none for a cookie session or a caller who holds the grant",
+TEST_CASE("request read scope: the check writes no audit row for any credential class, with or "
+          "without the grant, and an own read stays own",
           "[pg][outbound_request_visibility][audit]") {
     VisibilityRig rig;
     rig.rbac.set_rbac_enabled(true);
     REQUIRE(rig.scope_denial_rows() == 0);
 
-    SECTION("an API token without the grant: one row per resolve, and the read is still own") {
+    // Positive control of the row reader: the gate's own refusal of the same pair, made by the
+    // caller, writes one row for every credential class. The scope check must add none to it.
+    const auto gate_refusal = [&](const httplib::Request& req) {
+        httplib::Response res;
+        CHECK_FALSE(rig.ar->require_permission(req, res, "OutboundRequestAll", "Read"));
+        CHECK(res.status == 403);
+    };
+
+    SECTION("an API token without the grant") {
         REQUIRE(rig.auth_mgr.upsert_user("plain8", "password1234", auth::Role::user));
         REQUIRE(rig.rbac.assign_role({"user", "plain8", "OutboundOwnReader"}).has_value());
         auto raw = rig.api_tokens->create_token("plain", "plain8", now_seconds() + 3600);
         REQUIRE(raw.has_value());
         auto req = rig.bearer_request(*raw);
+        gate_refusal(req);
+        REQUIRE(rig.scope_denial_rows() == 1);
+        CHECK(is_own(rig.resolve(req, "plain8"), "plain8"));
         CHECK(is_own(rig.resolve(req, "plain8"), "plain8"));
         CHECK(rig.scope_denial_rows() == 1);
-        CHECK(is_own(rig.resolve(req, "plain8"), "plain8"));
-        CHECK(rig.scope_denial_rows() == 2);
     }
 
-    SECTION("an MCP-tier token without the grant: one row per resolve") {
+    SECTION("an MCP-tier token without the grant") {
         REQUIRE(rig.auth_mgr.upsert_user("plain9", "password1234", auth::Role::user));
         REQUIRE(rig.rbac.assign_role({"user", "plain9", "OutboundOwnReader"}).has_value());
         auto raw =
             rig.api_tokens->create_token("mcp", "plain9", now_seconds() + 3600, "", "readonly");
         REQUIRE(raw.has_value());
         auto req = rig.bearer_request(*raw);
+        gate_refusal(req);
+        REQUIRE(rig.scope_denial_rows() == 1);
         CHECK(is_own(rig.resolve(req, "plain9"), "plain9"));
         CHECK(rig.scope_denial_rows() == 1);
     }
 
-    SECTION("an engine principal without the grant: one row per resolve") {
+    SECTION("an engine principal without the grant") {
         REQUIRE(rig.auth_mgr.upsert_user("owner10", "password1234", auth::Role::admin));
         REQUIRE(rig.engines
                     ->create("Outbound Vis 3", "owner10", "request read scope test", "internal",
@@ -354,18 +377,25 @@ TEST_CASE("request read scope: the check writes one denied audit row per own rea
         const auto session = rig.ar->resolve_session(req);
         REQUIRE(session.has_value());
         REQUIRE(session->is_engine());
+        gate_refusal(req);
+        REQUIRE(rig.scope_denial_rows("engine principal") == 1);
         CHECK(is_own(rig.resolve(req, session->username), session->username));
         CHECK(rig.scope_denial_rows("engine principal") == 1);
     }
 
-    SECTION("a cookie session without the grant writes no row") {
+    SECTION("a cookie session without the grant") {
         auto req = rig.cookie_request("plain11", auth::Role::user);
         REQUIRE(rig.rbac.assign_role({"user", "plain11", "OutboundOwnReader"}).has_value());
+        gate_refusal(req);
+        REQUIRE(rig.scope_denial_rows() == 1);
         CHECK(is_own(rig.resolve(req, "plain11"), "plain11"));
-        CHECK(rig.scope_denial_rows() == 0);
+        CHECK(rig.scope_denial_rows() == 1);
     }
 
-    SECTION("a caller who holds the grant writes no row, by cookie or by token") {
+    SECTION("a caller who holds the grant, by cookie or by token") {
+        auto plain = rig.cookie_request("plain12", auth::Role::user);
+        gate_refusal(plain); // the control row of a caller without the grant
+        REQUIRE(rig.scope_denial_rows() == 1);
         auto cookie = rig.cookie_request("wide12", auth::Role::user);
         REQUIRE(rig.rbac.assign_role({"user", "wide12", "OutboundAllReader"}).has_value());
         CHECK(is_all(rig.resolve(cookie, "wide12")));
@@ -373,7 +403,7 @@ TEST_CASE("request read scope: the check writes one denied audit row per own rea
         REQUIRE(raw.has_value());
         auto token = rig.bearer_request(*raw);
         CHECK(is_all(rig.resolve(token, "wide12")));
-        CHECK(rig.scope_denial_rows() == 0);
+        CHECK(rig.scope_denial_rows() == 1);
     }
 }
 
@@ -546,17 +576,7 @@ void heal_enforcement_view(RbacStore& rbac, const std::string& dsn, bool enabled
 
 // The details of every `auth.permission_required` row that names OutboundRequestAll:Read.
 std::vector<std::string> permission_row_details(AuditStore& audit) {
-    AuditQuery q;
-    q.action = "auth.permission_required";
-    q.limit = 1000;
-    const auto rows = audit.query(q);
-    REQUIRE(rows.has_value());
-    std::vector<std::string> out;
-    for (const auto& row : *rows) {
-        if (row.detail.find("OutboundRequestAll:Read") != std::string::npos)
-            out.push_back(row.detail);
-    }
-    return out;
+    return rows_naming(audit, "OutboundRequestAll:Read");
 }
 
 constexpr const char* kUnconfirmedRow =
@@ -651,8 +671,14 @@ TEST_CASE("request read scope: with the stored RBAC setting missing a caller is 
 
         make_enforcement_view_unconfirmed(rig.rbac, rig.rbac_bundle.dsn());
         REQUIRE(rbac_enforcement_label(&rig.rbac) == RbacEnforcementLabel::kDegraded);
-        // The token's refusal is one row that says the enforcement state was not confirmed.
+        // The scope check writes no row. The opt-in gate itself, asked the same pair in the same
+        // state, writes the one that says the enforcement state was not confirmed.
         CHECK(is_unavailable(rig.resolve(token, "admin_v1_tok")));
+        CHECK(permission_row_details(*rig.audit).empty());
+        httplib::Response gate;
+        CHECK_FALSE(rig.ar->probe_permission_unavailable_aware(token, gate, "OutboundRequestAll",
+                                                               "Read"));
+        CHECK(gate.status == 503);
         CHECK(permission_row_details(*rig.audit) == std::vector<std::string>{kUnconfirmedRow});
         CHECK(is_unavailable(rig.resolve(cookie, "admin_v1")));
     }
@@ -720,7 +746,6 @@ TEST_CASE("request read scope: a refresh that lands between the label and the st
         REQUIRE(raw.has_value());
         auto token = rig.bearer_request(*raw);
         REQUIRE(is_own(rig.resolve(token, "admin_t1"), "admin_t1")); // sanity: RBAC on, no grant
-        const auto before = permission_row_details(*rig.audit).size();
 
         make_enforcement_view_unconfirmed(rig.rbac, dsn);
         REQUIRE(rbac_enforcement_label(&rig.rbac) == RbacEnforcementLabel::kEnabled);
@@ -732,9 +757,7 @@ TEST_CASE("request read scope: a refresh that lands between the label and the st
         });
         CHECK(is_unavailable(rig.resolve(token, "admin_t1")));
         CHECK(seam_runs == 1);
-        const auto rows = permission_row_details(*rig.audit);
-        REQUIRE(rows.size() == before + 1);
-        CHECK(rows[0] == kUnconfirmedRow);
+        CHECK(permission_row_details(*rig.audit).empty());
 
         // The view is fresh and RBAC is off now: the same administrator reads all.
         rig.rbac.set_confirmed_check_hook_for_test(nullptr);
@@ -753,7 +776,7 @@ TEST_CASE("request read scope: a refresh that lands between the label and the st
         rig.rbac.set_confirmed_check_hook_for_test(
             [&] { heal_enforcement_view(rig.rbac, dsn, /*enabled=*/true); });
         CHECK(is_own(rig.resolve(token, "plain_t2"), "plain_t2"));
-        CHECK(permission_row_details(*rig.audit) == std::vector<std::string>{kPlainRbacRow});
+        CHECK(permission_row_details(*rig.audit).empty());
     }
 }
 
@@ -925,7 +948,7 @@ TEST_CASE("request read scope: RBAC turned off and the grant removed after the l
     CHECK(hook_runs == 1);
     CHECK(rig.rbac.enforcement_view().enabled); // the cached view was never told
     CHECK_FALSE(rig.rbac.rbac_enabled_view_degraded());
-    CHECK(permission_row_details(*rig.audit) == std::vector<std::string>{kUnconfirmedRow});
+    CHECK(permission_row_details(*rig.audit).empty());
 }
 
 TEST_CASE("request read scope: a missing grant on a stored setting that is on is own, also when "
@@ -936,9 +959,9 @@ TEST_CASE("request read scope: a missing grant on a stored setting that is on is
     auto token = token_of(rig, "plain_b2", auth::Role::user);
     const std::string dsn = rig.rbac_bundle.dsn();
 
-    SECTION("fresh view: own, with the plain refusal row") {
+    SECTION("fresh view: own, and no row") {
         CHECK(is_own(rig.resolve(token, "plain_b2"), "plain_b2"));
-        CHECK(permission_row_details(*rig.audit) == std::vector<std::string>{kPlainRbacRow});
+        CHECK(permission_row_details(*rig.audit).empty());
     }
 
     SECTION("the view goes stale after the label: still own, no 503") {
@@ -946,7 +969,7 @@ TEST_CASE("request read scope: a missing grant on a stored setting that is on is
             [&] { rig.rbac.age_refresh_state_for_test(std::chrono::milliseconds(5200)); });
         CHECK(is_own(rig.resolve(token, "plain_b2"), "plain_b2"));
         CHECK(rig.rbac.rbac_enabled_view_degraded()); // the statement does not refresh
-        CHECK(permission_row_details(*rig.audit) == std::vector<std::string>{kPlainRbacRow});
+        CHECK(permission_row_details(*rig.audit).empty());
     }
 
     SECTION("the statement fails: Unavailable") {
@@ -955,7 +978,7 @@ TEST_CASE("request read scope: a missing grant on a stored setting that is on is
         });
         CHECK(is_unavailable(rig.resolve(token, "plain_b2")));
         raw_sql(dsn, "ALTER TABLE rbac_store.role_permissions_gone RENAME TO role_permissions");
-        CHECK(permission_row_details(*rig.audit).size() == 1);
+        CHECK(permission_row_details(*rig.audit).empty());
     }
 }
 
@@ -981,7 +1004,7 @@ TEST_CASE("request read scope: a grant committed between the label and the state
                 "ALTER TABLE rbac_store.rbac_meta DROP CONSTRAINT rbac_meta_enabled_canonical");
         raw_sql(dsn, "UPDATE rbac_store.rbac_meta SET value = 'TRUE' WHERE key = 'rbac_enabled'");
         CHECK(is_unavailable(rig.resolve(token, "plain_b3")));
-        CHECK(permission_row_details(*rig.audit) == std::vector<std::string>{kUnconfirmedRow});
+        CHECK(permission_row_details(*rig.audit).empty());
     }
 
     SECTION("the stored setting is missing: Unavailable; a found grant still reads all") {
@@ -1096,18 +1119,16 @@ TEST_CASE("request read scope: a stale cached RBAC-off view is decided by the st
         cached_off_stale_with_stored(rig, "false", statements);
         CHECK(is_unavailable(rig.resolve(admin, "admin_s1")));
         CHECK(statements == 2);
-        CHECK(permission_row_details(*rig.audit) ==
-              std::vector<std::string>{kUnconfirmedRow, kUnconfirmedRow});
+        CHECK(permission_row_details(*rig.audit).empty());
     }
 
-    SECTION("stored on, no grant: own, with the plain refusal row") {
+    SECTION("stored on, no grant: own, with no row") {
         cached_off_stale_with_stored(rig, "true", statements);
         CHECK(is_own(rig.resolve(plain, "plain_s1"), "plain_s1"));
         cached_off_stale_with_stored(rig, "true", statements);
         CHECK(is_own(rig.resolve(admin, "admin_s1"), "admin_s1"));
         CHECK(statements == 2);
-        CHECK(permission_row_details(*rig.audit) ==
-              std::vector<std::string>{kPlainRbacRow, kPlainRbacRow});
+        CHECK(permission_row_details(*rig.audit).empty());
     }
 
     SECTION("an engine principal on that view is Unavailable, and no confirmed check runs") {
@@ -1148,16 +1169,15 @@ TEST_CASE("request read scope: an account role that cannot be read is Unavailabl
             // An account the store does not hold is a miss: it reads own, and is not a fault.
             CHECK(is_own(rig.resolve(ghost, "v3ghost"), "v3ghost"));
             CHECK(rig.role_read_errors() == 0);
-            CHECK(permission_row_details(rig.audit).size() == 2);
+            CHECK(permission_row_details(rig.audit).empty());
 
-            const auto before = permission_row_details(rig.audit).size();
             yuzu::test::SqlFault accounts(rig.db.pool(),
                                           "ALTER TABLE auth.users RENAME TO users_gone",
                                           "ALTER TABLE auth.users_gone RENAME TO users");
             accounts.arm();
             // The role of the token owner cannot be read: neither all nor own is decided. Each
-            // read counts at least one role-read error (the audit row reads the role again), which
-            // a 401 would not.
+            // read counts at least one role-read error (the probe's own session lookup reads the
+            // role), which a 401 would not.
             double errors = rig.role_read_errors();
             CHECK(is_unavailable(rig.resolve(admin, "v3admin")));
             CHECK(rig.role_read_errors() > errors);
@@ -1167,11 +1187,14 @@ TEST_CASE("request read scope: an account role that cannot be read is Unavailabl
             errors = rig.role_read_errors();
             CHECK(is_unavailable(rig.resolve(ghost, "v3ghost")));
             CHECK(rig.role_read_errors() > errors);
-            const auto rows = permission_row_details(rig.audit);
-            REQUIRE(rows.size() == before + 3);
-            // Newest first: the three rows of the faulted reads lead the list.
-            for (std::size_t i = 0; i < 3; ++i)
-                CHECK(rows[i] == kRoleUnreadRow);
+            // The scope check wrote no row. The opt-in gate itself, asked the same pair in the
+            // same state, writes the row that says the role was not read.
+            CHECK(permission_row_details(rig.audit).empty());
+            httplib::Response gate;
+            CHECK_FALSE(rig.ar->probe_permission_unavailable_aware(admin, gate,
+                                                                   "OutboundRequestAll", "Read"));
+            CHECK(gate.status == 503);
+            CHECK(permission_row_details(rig.audit) == std::vector<std::string>{kRoleUnreadRow});
 
             // Repaired, the same requests read as they did, with no restart.
             accounts.repair();
@@ -1202,8 +1225,7 @@ TEST_CASE("request read scope: an account role that cannot be read is Unavailabl
     accounts.repair();
     CHECK(is_unavailable(rig.resolve(admin, "v3badmin")));
     CHECK(rig.role_read_errors() == errors);
-    CHECK(permission_row_details(rig.audit) ==
-          std::vector<std::string>{kUnconfirmedRow, kUnconfirmedRow});
+    CHECK(permission_row_details(rig.audit).empty());
 }
 
 TEST_CASE("require_permission keeps its 403 and its plain audit detail on the same faults",
@@ -1236,4 +1258,331 @@ TEST_CASE("require_permission keeps its 403 and its plain audit detail on the sa
         CHECK(rig.role_read_errors() > 0);
         CHECK(permission_row_details(rig.audit) == std::vector<std::string>{kPlainFloorRow});
     }
+}
+
+// ---- the reads and the preview over the real gates --------------------------------------------
+//
+// The request routes and the resolution routes, registered with the real AuthRoutes for their
+// authentication, permission and read-scope closures, over a fake store that applies the scope as
+// the real one does. These cases show what a caller of each credential class gets, and which audit
+// rows the gates and the scope check write.
+
+namespace {
+
+constexpr const char* kRequestOfCaller = "0b9b1f0e-6f0a-4c36-9f55-0f2f6f3a1111";
+constexpr const char* kRequestOfOther = "0b9b1f0e-6f0a-4c36-9f55-0f2f6f3a2222";
+constexpr const char* kRequestOfNobody = "0b9b1f0e-6f0a-4c36-9f55-0f2f6f3a3333";
+constexpr const char* kListPath = "/api/v1/outbound/requests";
+
+ob::RequestRecord stored_request(const std::string& id, const std::string& submitter) {
+    ob::RequestRecord r;
+    r.id = id;
+    r.connection_id = 7;
+    r.pack = "example_api";
+    r.pack_version = 3;
+    r.definition_id = "create_record";
+    r.submitter = submitter;
+    r.payload_digest_hex = "0123456789abcdef0123456789abcdef0123456789abcdef";
+    r.state = ob::RequestState::Dead;
+    r.generation = 2;
+    r.attempt_no = 1;
+    r.next_attempt_at_ms = 1700000003000;
+    r.expires_at_ms = 1700000009000;
+    r.created_at_ms = 1700000001000;
+    r.updated_at_ms = 1700000002000;
+    r.outcome = "rejected";
+    r.outcome_reason = "rejected_by_vendor";
+    return r;
+}
+
+std::string replace_all(std::string text, std::string_view from, std::string_view to) {
+    if (from.empty())
+        return text;
+    for (std::size_t at = text.find(from); at != std::string::npos;
+         at = text.find(from, at + to.size()))
+        text.replace(at, from.size(), to);
+    return text;
+}
+
+// An answer without what differs between two requests of the same kind: the id asked for and the
+// correlation id.
+std::string shape_of(const httplib::Response& res, std::string_view id) {
+    std::string out = std::to_string(res.status) + "\n";
+    for (const char* name : {"Content-Type", "Cache-Control", "Vary", "Retry-After"})
+        out += std::string{name} + ": " + res.get_header_value(name) + "\n";
+    auto body = replace_all(res.body, id, "<id>");
+    return out + replace_all(std::move(body), res.get_header_value("X-Correlation-Id"),
+                             "<correlation-id>");
+}
+
+void make_role(VisibilityRig& rig, const std::string& name,
+               const std::vector<std::pair<std::string, std::string>>& grants) {
+    REQUIRE(rig.rbac.create_role({name, "", false, 0}).has_value());
+    for (const auto& [securable, operation] : grants)
+        REQUIRE(rig.rbac.set_permission({name, securable, operation, "allow"}).has_value());
+}
+
+enum class Credential { Cookie, ApiToken, McpToken, Engine };
+
+// A caller of `kind` named `name`, holding `role` ("" = none). An engine principal is named
+// `engine:<name>`.
+httplib::Request caller_of(VisibilityRig& rig, Credential kind, const std::string& name,
+                           const std::string& role) {
+    if (kind == Credential::Cookie) {
+        auto req = rig.cookie_request(name, auth::Role::user);
+        if (!role.empty())
+            REQUIRE(rig.rbac.assign_role({"user", name, role}).has_value());
+        return req;
+    }
+    if (kind == Credential::Engine) {
+        REQUIRE(rig.auth_mgr.upsert_user("owner_" + name, "password1234", auth::Role::admin));
+        REQUIRE(rig.engines
+                    ->create("Outbound Routes " + name, "owner_" + name, "request read test",
+                             "internal", "admin", "engine:" + name)
+                    .has_value());
+        auto raw = rig.api_tokens->create_token("engine-token-" + name, "engine:" + name,
+                                                now_seconds() + 3600, "", "readonly", "engine");
+        REQUIRE(raw.has_value());
+        return rig.bearer_request(*raw);
+    }
+    REQUIRE(rig.auth_mgr.upsert_user(name, "password1234", auth::Role::user));
+    if (!role.empty())
+        REQUIRE(rig.rbac.assign_role({"user", name, role}).has_value());
+    auto raw = kind == Credential::McpToken
+                   ? rig.api_tokens->create_token("mcp", name, now_seconds() + 3600, "", "readonly")
+                   : rig.api_tokens->create_token("plain", name, now_seconds() + 3600);
+    REQUIRE(raw.has_value());
+    return rig.bearer_request(*raw);
+}
+
+struct RouteRig {
+    VisibilityRig& rig;
+    std::vector<ob::RequestRecord> stored;
+    std::vector<std::string> route_audit; // "action|result" of the routes' own rows
+    OutboundRequestRoutes request_routes;
+    OutboundResolutionRoutes resolution_routes;
+    yuzu::server::test::TestRouteSink sink; // after the route owners
+
+    explicit RouteRig(VisibilityRig& r) : rig(r) {
+        const auto auth_fn = [this](const httplib::Request& req, httplib::Response& res) {
+            return rig.ar->require_auth(req, res);
+        };
+        const auto perm_fn = [this](const httplib::Request& req, httplib::Response& res,
+                                    const std::string& type, const std::string& op) {
+            return rig.ar->require_permission(req, res, type, op);
+        };
+        const auto audit_fn = [this](const httplib::Request&, const std::string& action,
+                                     const std::string& result, const std::string&,
+                                     const std::string&, const std::string&) {
+            route_audit.push_back(action + "|" + result);
+            return true;
+        };
+        const ob::ReadScopeFn scope_fn = [this](const httplib::Request& req,
+                                                const std::string& user) {
+            return resolve_request_read_scope(rig.ar.get(), req, user);
+        };
+
+        OutboundRequestRoutes::Deps reads;
+        reads.auth_fn = auth_fn;
+        reads.audit_fn = audit_fn;
+        reads.perm_fn = perm_fn;
+        reads.read_scope_fn = scope_fn;
+        reads.get_fn = [this](std::string_view id, const ob::RequestReadScope& scope)
+            -> std::expected<ob::RequestRecord, ob::RequestError> {
+            const auto* found = find(id, scope);
+            if (found == nullptr)
+                return std::unexpected(ob::RequestError::NotFound);
+            return *found;
+        };
+        reads.list_fn = [this](const ob::RequestReadScope& scope, const ob::ListFilter&,
+                               const std::optional<ob::ListCursor>&,
+                               std::size_t) -> std::expected<ob::ListPage, ob::RequestError> {
+            ob::ListPage page;
+            for (const auto& row : stored)
+                if (find(row.id, scope) != nullptr)
+                    page.rows.push_back(row);
+            return page;
+        };
+        reads.slug_fn = [](std::int64_t) -> std::optional<std::string> { return "example"; };
+        reads.ready_fn = [] { return true; };
+        request_routes.register_routes(sink, std::move(reads));
+
+        OutboundResolutionRoutes::Deps resolution;
+        resolution.auth_fn = auth_fn;
+        resolution.audit_fn = audit_fn;
+        resolution.perm_fn = perm_fn;
+        resolution.read_scope_fn = scope_fn;
+        resolution.preview_fn = [this](const ob::Actor&, std::string_view id,
+                                       const ob::RequestReadScope& scope)
+            -> ob::ResolutionService::Result<ob::ReplayPreview> {
+            const auto* found = find(id, scope);
+            if (found == nullptr)
+                return std::unexpected(
+                    ob::ResolutionFailure{ob::ResolutionError::NotFound, std::nullopt});
+            ob::ReplayPreview p;
+            p.request_id = found->id;
+            p.state = found->state;
+            p.next_generation = found->generation + 1;
+            p.method = "POST";
+            p.url = "https://vendor.example.com/api/tickets";
+            p.content_type = "application/json";
+            p.body = "{}";
+            p.preview_token = std::string(32, 'a');
+            return p;
+        };
+        resolution.ready_fn = [] { return true; };
+        resolution_routes.register_routes(sink, std::move(resolution));
+    }
+
+    // The fake store's read: the scope is a condition of the lookup, as in the real one.
+    [[nodiscard]] const ob::RequestRecord* find(std::string_view id,
+                                                const ob::RequestReadScope& scope) const {
+        for (const auto& row : stored)
+            if (row.id == id && (!scope.submitter() || *scope.submitter() == row.submitter))
+                return &row;
+        return nullptr;
+    }
+
+    std::unique_ptr<httplib::Response> get(const std::string& path, const httplib::Request& as) {
+        std::unordered_map<std::string, std::string> headers;
+        for (const char* name : {"Cookie", "Authorization"})
+            if (const auto value = as.get_header_value(name); !value.empty())
+                headers[name] = value;
+        auto res = sink.dispatch("GET", path, {}, "application/json", headers);
+        REQUIRE(res);
+        return res;
+    }
+    std::unique_ptr<httplib::Response> list(const httplib::Request& as) {
+        return get(kListPath, as);
+    }
+    std::unique_ptr<httplib::Response> read(const std::string& id, const httplib::Request& as) {
+        return get(std::string{kListPath} + "/" + id, as);
+    }
+    std::unique_ptr<httplib::Response> preview(const std::string& id, const httplib::Request& as) {
+        return get(std::string{kListPath} + "/" + id + "/preview", as);
+    }
+};
+
+std::vector<std::string> ids_of_list(const httplib::Response& res) {
+    std::vector<std::string> out;
+    for (const auto& item : json::parse(res.body)["data"]["requests"])
+        out.push_back(item["id"].get<std::string>());
+    return out;
+}
+
+} // namespace
+
+TEST_CASE("outbound reads over the real gates: a caller without OutboundRequestAll:Read reads and "
+          "previews its own requests, and no read or preview writes a row for that check",
+          "[pg][outbound_request_visibility][routes][audit]") {
+    const auto kind = GENERATE(Credential::Cookie, Credential::ApiToken, Credential::McpToken);
+    CAPTURE(static_cast<int>(kind));
+    VisibilityRig rig;
+    rig.rbac.set_rbac_enabled(true);
+    make_role(rig, "OutboundReadWrite",
+              {{"OutboundRequest", "Read"}, {"OutboundRequest", "Write"}});
+    const auto caller = caller_of(rig, kind, "route_reader", "OutboundReadWrite");
+    RouteRig routes(rig);
+    routes.stored = {stored_request(kRequestOfCaller, "route_reader"),
+                     stored_request(kRequestOfOther, "someone_else")};
+
+    // Positive control of the row reader: the gate's own refusal of the wider read writes a row,
+    // so a count of one below is a row that exists and is seen.
+    httplib::Response refused;
+    REQUIRE_FALSE(rig.ar->require_permission(caller, refused, "OutboundRequestAll", "Read"));
+    REQUIRE(rig.scope_denial_rows() == 1);
+
+    const auto list = routes.list(caller);
+    CHECK(list->status == 200);
+    CHECK(ids_of_list(*list) == std::vector<std::string>{kRequestOfCaller});
+    CHECK(routes.read(kRequestOfCaller, caller)->status == 200);
+    CHECK(routes.read(kRequestOfOther, caller)->status == 404);
+    // A preview needs OutboundRequest:Write, which a read-only MCP-tier token never holds.
+    if (kind != Credential::McpToken) {
+        const auto own = routes.preview(kRequestOfCaller, caller);
+        CHECK(own->status == 200);
+        CHECK(json::parse(own->body)["data"]["request_id"] == kRequestOfCaller);
+        CHECK(routes.preview(kRequestOfOther, caller)->status == 404);
+    }
+    CHECK(rig.scope_denial_rows() == 1); // the control row only
+}
+
+TEST_CASE("outbound preview over the real gates: a role with OutboundRequest:Write only previews "
+          "its own requests and another's id is not found; with OutboundRequestAll:Read it "
+          "previews both",
+          "[pg][outbound_request_visibility][routes]") {
+    const auto kind = GENERATE(Credential::Cookie, Credential::ApiToken);
+    CAPTURE(static_cast<int>(kind));
+    VisibilityRig rig;
+    rig.rbac.set_rbac_enabled(true);
+    make_role(rig, "OutboundWriteOnly", {{"OutboundRequest", "Write"}});
+    make_role(rig, "OutboundWriteAll",
+              {{"OutboundRequest", "Write"}, {"OutboundRequestAll", "Read"}});
+    const auto caller = caller_of(rig, kind, "route_writer", "OutboundWriteOnly");
+    RouteRig routes(rig);
+    routes.stored = {stored_request(kRequestOfCaller, "route_writer"),
+                     stored_request(kRequestOfOther, "someone_else")};
+
+    // The role holds Write only: it cannot read the request through the read routes.
+    CHECK(routes.read(kRequestOfCaller, caller)->status == 403);
+
+    const auto own = routes.preview(kRequestOfCaller, caller);
+    CHECK(own->status == 200);
+    CHECK(json::parse(own->body)["data"]["request_id"] == kRequestOfCaller);
+
+    // Another submitter's id answers as an id nobody submitted does.
+    const auto foreign = routes.preview(kRequestOfOther, caller);
+    const auto unknown = routes.preview(kRequestOfNobody, caller);
+    CHECK(foreign->status == 404);
+    CHECK(shape_of(*foreign, kRequestOfOther) == shape_of(*unknown, kRequestOfNobody));
+    CHECK(foreign->get_header_value("X-Correlation-Id") !=
+          unknown->get_header_value("X-Correlation-Id"));
+
+    // The same role plus OutboundRequestAll:Read previews both.
+    REQUIRE(rig.rbac.assign_role({"user", "route_writer", "OutboundWriteAll"}).has_value());
+    CHECK(routes.preview(kRequestOfCaller, caller)->status == 200);
+    const auto wide = routes.preview(kRequestOfOther, caller);
+    CHECK(wide->status == 200);
+    CHECK(json::parse(wide->body)["data"]["request_id"] == kRequestOfOther);
+    CHECK(routes.preview(kRequestOfNobody, caller)->status == 404);
+
+    // The grant is revocable: the next preview is own again.
+    REQUIRE(rig.rbac.unassign_role("user", "route_writer", "OutboundWriteAll").has_value());
+    CHECK(routes.preview(kRequestOfOther, caller)->status == 404);
+    CHECK(routes.preview(kRequestOfCaller, caller)->status == 200);
+    CHECK(rig.scope_denial_rows() == 0);
+}
+
+TEST_CASE("outbound reads over the real gates: a caller the gate refuses gets its denied "
+          "row, and the scope is not asked",
+          "[pg][outbound_request_visibility][routes][audit]") {
+    const auto kind = GENERATE(Credential::Cookie, Credential::ApiToken, Credential::McpToken,
+                               Credential::Engine);
+    CAPTURE(static_cast<int>(kind));
+    VisibilityRig rig;
+    rig.rbac.set_rbac_enabled(true);
+    const auto caller = caller_of(rig, kind, "routerefused", "");
+    RouteRig routes(rig);
+    routes.stored = {stored_request(kRequestOfCaller, "routerefused")};
+
+    // A list and a read without OutboundRequest:Read: one denied row each, for every class.
+    CHECK(routes.list(caller)->status == 403);
+    REQUIRE(rows_naming(*rig.audit, "OutboundRequest:Read").size() == 1);
+    CHECK(routes.read(kRequestOfCaller, caller)->status == 403);
+    CHECK(rows_naming(*rig.audit, "OutboundRequest:Read").size() == 2);
+
+    // A preview without OutboundRequest:Write. An engine principal is refused by the route
+    // before the permission gate, with the route's own denied row; every other class is refused
+    // by the gate, with its row.
+    CHECK(routes.preview(kRequestOfCaller, caller)->status == 403);
+    const auto write_rows = rows_naming(*rig.audit, "OutboundRequest:Write");
+    if (kind == Credential::Engine) {
+        CHECK(write_rows.empty());
+        CHECK(routes.route_audit == std::vector<std::string>{"outbound.request.preview|denied"});
+    } else {
+        CHECK(write_rows.size() == 1);
+        CHECK(routes.route_audit.empty());
+    }
+    // None of the three reached the scope check: it wrote nothing, and nothing was shown.
+    CHECK(rig.scope_denial_rows() == 0);
 }

@@ -112,6 +112,8 @@ struct Harness {
         std::vector<AttemptEvidence>{}};
     std::expected<RequestHead, RequestError> head_answer{std::unexpected(RequestError::DbError)};
     int attempts_calls{0};
+    /// The submitter filter (nullopt = all) of each attempts read, in order.
+    std::vector<std::optional<std::string>> attempt_scopes;
     int head_calls{0};
     // Read scope. The closure is wired by default and answers `scope_answer`; each call records the
     // username it was given. `get_calls` counts the reads of one request, `seen_submitters` holds
@@ -230,8 +232,9 @@ struct Harness {
         deps.ready_fn = [this] {
             return ready;
         };
-        deps.attempts_fn = [this](std::string_view) {
+        deps.attempts_fn = [this](std::string_view, const RequestReadScope& scope) {
             ++attempts_calls;
+            attempt_scopes.push_back(scope.submitter());
             return attempts_answer;
         };
         deps.head_fn =
@@ -1799,6 +1802,25 @@ TEST_CASE("read scope: the attempts of a visible request are read only after the
     CHECK(h.attempts_calls == 0);
     CHECK(h.call("GET", path_of(kAliceId))->status == 200);
     CHECK(h.attempts_calls == 1);
+}
+
+TEST_CASE("read scope: the attempts are read with the scope the get resolved for itself",
+          "[outbound_request_routes][scope][get][resolution]") {
+    for (const bool all : {false, true}) {
+        INFO((all ? "all" : "own"));
+        Harness h;
+        h.scope_answer = all ? RequestReadScope::all() : RequestReadScope::own("alice");
+        auto mine = stored_row(kAliceId, "alice");
+        mine.record.state = RequestState::NeedsResolution;
+        h.rows = {mine};
+        h.start();
+        REQUIRE(h.call("GET", path_of(kAliceId))->status == 200);
+        REQUIRE(h.attempts_calls == 1);
+        REQUIRE(h.attempt_scopes.size() == 1);
+        CHECK(h.attempt_scopes[0] == (all ? std::nullopt : std::optional<std::string>{"alice"}));
+        // One resolver call serves the get and its attempts.
+        REQUIRE(h.scope_usernames.size() == 1);
+    }
 }
 
 TEST_CASE("read scope: list filters and the cursor reach the store together with the scope",
