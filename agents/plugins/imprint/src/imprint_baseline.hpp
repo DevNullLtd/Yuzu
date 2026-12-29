@@ -526,9 +526,29 @@ enum class BaselineNote : std::uint8_t {
 
 // ---- the change journal of one volume ----
 
-/// A volume's change notifications between steps, in memory only: after a restart the stored position is read again.
+/// A noise-only batch moves the stored position at most this often: each write is itself a change the journal holds.
+inline constexpr std::chrono::hours kNotifyPersistInterval{1};
+
+/// One directory the batch in hand still has to list.
+struct NotifyListing {
+    NotifyScope scope;
+    yuzu::shared::file_search::Position resume; ///< where the listing goes on; empty: from its start
+    /// Set: `scope.dir` is listed to learn whether its directory `child`, which could not be listed, still stands.
+    std::string child;
+    yuzu::shared::file_search::GapCause child_cause{}; ///< why `child` could not be listed
+    bool child_seen{false};
+};
+
+/// A volume's change notifications between steps, in memory only: after a restart the stored position is read again
+/// and the same directories are listed again.
 struct NotifyState {
     std::string_view cause; ///< why they are not available, as last logged (a closed token); empty when they are
+    std::string stored;     ///< the stored position the rest was built on
+    std::string ahead;      ///< how far the journal has been read, at or past `stored`
+    std::vector<NotifyListing> pending; ///< the directories of the batch in hand, the last listed next
+    std::string pending_position;       ///< where the position moves once `pending` is empty
+    bool more{false};                   ///< the journal held records past the batch in hand
+    std::optional<yuzu::shared::file_search::Clock::time_point> persisted_at;
 };
 using NotifyStates = std::map<std::string /*volume_key*/, NotifyState>;
 

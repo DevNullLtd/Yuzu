@@ -64,6 +64,8 @@ struct WalkedRows {
     std::vector<Removal> removals;
     fsw::OrderedResult walked;
     Unanswered missed{Unanswered::none};
+    std::string seek;    ///< a directory of the root to look for
+    bool sought{false};  ///< the walk saw it
     bool removals_unread{false};
     bool refused{false}; ///< the filesystem scope could not be set: nothing was read
 };
@@ -113,8 +115,10 @@ void walk_rows(const StepCtx& ctx, int64_t volume_id, const ImprintUnit& unit, c
     const fsw::OrderedVisit visit = [&](const std::string& dir, const fsw::DirEntry& e, std::uint64_t) {
         governor.pace();
         time_listings = true;
-        if (e.type != fsw::DirEntry::Type::file)
+        if (e.type != fsw::DirEntry::Type::file) {
+            out.sought = out.sought || (dir == from.root && e.name == out.seek);
             return false;
+        }
         const StampAnswer answer = fs.stamp(dir, e);
         const std::string rel = relative_dir(dir, unit.mount_path);
         EnumeratedFile file{rel, e.name, {}, {}};
@@ -1161,6 +1165,128 @@ PolicyChange purge_doomed_batch(const StepCtx& ctx) {
             return PolicyChange::more; // one batch a step: the budget is enforced before the next
     }
     return PolicyChange::applied;
+}
+
+// ---- change notifications ---------------------------------------------------------------------
+
+/// The walk's spelling of `dir`, a path below the volume root ('/'-separated, "" for the root).
+std::string volume_path(const ImprintUnit& unit, std::string_view dir) {
+    return dir.empty() ? unit.walk_root : fsw::walk_detail::join(unit.walk_root, std::string{dir});
+}
+
+/// Why the walk could not list `root` itself, when that is all it has to say.
+const fsw::OrderedGap* unlisted_root(const fsw::OrderedResult& walked, const std::string& root) {
+    using Cause = fsr::GapCause;
+    if (walked.stop != fsw::Stop::complete || walked.stats.entries != 0)
+        return nullptr;
+    for (const auto& gap : walked.gaps)
+        if (gap.path == root && (gap.cause == Cause::dir_unreadable || gap.cause == Cause::permission_denied ||
+                                 gap.cause == Cause::dataless || gap.cause == Cause::other_device))
+            return &gap;
+    return nullptr;
+}
+
+/// How a volume's turn at its change journal ended: `busy` when more is at hand now.
+enum class Drained { idle, busy, stale, no_space, store_error };
+
+/// One write of a change batch behind the fence: its rows and, when `write` names one, the position that covers them.
+Drained store_batch(const StepCtx& ctx, int64_t volume_id, const WalkedRows& rows, std::span<const AbsentName> gone,
+                    const BaselineProgress& held, const NotifyWrite& write, NotifyState& state) {
+    const auto stored = ctx.db.apply_enumeration(ctx.fence, volume_id, rows.entries, rows.notes.rows, held, ctx.now,
+                                                 gone, rows.recount, &write);
+    if (!stored) {
+        spdlog::warn("Imprint: a change batch could not be stored: {}", stored.error());
+        return Drained::store_error;
+    }
+    switch (*stored) {
+    case EnumerationStore::stale:
+        return Drained::stale;
+    case EnumerationStore::no_space:
+        return Drained::no_space;
+    case EnumerationStore::stored:
+        break;
+    }
+    if (!write.position.empty()) {
+        state.stored = state.ahead = write.position;
+        state.persisted_at = ctx.boundary.now();
+    }
+    return Drained::idle;
+}
+
+/// Lists the directory the batch in hand names next, through the one walker, and stores what it found. The position
+/// goes with the write that lists the last one. `entries` is set when files were stored.
+Drained list_pending(const StepCtx& ctx, const SyncedUnit& volume, const BaselineProgress& held,
+                     const ExclusionPolicy& policy, fsr::SliceGovernor& governor, bool building, bool first,
+                     NotifyState& state, bool& entries) {
+    const ImprintUnit& unit = *volume.unit;
+    NotifyListing& listing = state.pending.back();
+    const std::string root = volume_path(unit, listing.scope.dir);
+    const std::size_t depth =
+        listing.scope.dir.empty() ? 0 : 1 + static_cast<std::size_t>(std::ranges::count(listing.scope.dir, '/'));
+    if (policy.reason_for(root) || depth > fsr::kMaxPositionDepth) { // the list covers it, or no walk reaches it
+        state.pending.pop_back();
+        return Drained::busy;
+    }
+    const bool subtree = listing.scope.subtree;
+    const bool from_start = listing.resume.dirs.empty() && listing.resume.after.empty();
+    WalkedRows rows;
+    NotifyWrite write;
+    if (from_start && subtree)
+        rows.recount.push_back(root);
+    else if (from_start)
+        write.listed_dirs.push_back(root);
+    rows.seek = listing.child;
+    walk_rows(ctx, volume.volume_id, unit, policy, governor,
+              {root, listing.resume, subtree ? fsr::kMaxPositionDepth - depth : 0, building}, rows);
+    if (rows.refused || rows.removals_unread)
+        return Drained::store_error;
+    if (rows.missed != Unanswered::none)
+        return Drained::idle; // nothing is stored; the listing is tried again
+    if (over_batch(rows)) {
+        std::vector<AbsentName> batch = absent_names(rows);
+        batch.resize(static_cast<std::size_t>(kPurgeBatchRows));
+        const Drained removed = store_batch(ctx, volume.volume_id, WalkedRows{}, batch, held, {}, state);
+        return removed == Drained::idle ? Drained::busy : removed;
+    }
+    if (const fsw::OrderedGap* gap = unlisted_root(rows.walked, root); gap && !listing.scope.dir.empty()) {
+        // Gone, or unreadable: its parent says which. A directory its parent's listing does not name is removed with it.
+        const std::size_t cut = listing.scope.dir.rfind('/');
+        const std::string parent = cut == std::string::npos ? std::string{} : listing.scope.dir.substr(0, cut);
+        listing = {{parent, false}, {}, listing.scope.dir.substr(cut + 1), gap->cause, false};
+        return Drained::busy;
+    }
+    listing.child_seen = listing.child_seen || rows.sought;
+    for (const auto& gap : rows.walked.gaps) {
+        if (!subtree && gap.cause == fsr::GapCause::depth) // what is below a directory listed alone is not asked for
+            continue;
+        const GapCoverage c = coverage_of(gap.cause);
+        rows.notes.add(gap.path, c.kind, c.reason, 1);
+    }
+    if (subtree && rows.walked.gaps_dropped > 0)
+        rows.notes.add(unit.mount_path, CoverageKind::gap, std::string{kReasonGapsDropped},
+                       static_cast<int64_t>(rows.walked.gaps_dropped));
+    note_counts(rows);
+    const bool done = rows.walked.stop == fsw::Stop::complete;
+    if (done && listing.child_seen) {
+        const GapCoverage c = coverage_of(listing.child_cause);
+        rows.notes.add(fsw::walk_detail::join(root, listing.child), c.kind, c.reason, 1);
+    }
+    if (done && state.pending.size() == 1)
+        write.position = state.pending_position;
+    const Drained stored =
+        store_batch(ctx, volume.volume_id, rows, absent_names(rows), held, write, state);
+    if (stored != Drained::idle)
+        return stored;
+    entries = entries || !rows.entries.empty();
+    if (done) {
+        state.pending.pop_back();
+        return Drained::busy;
+    }
+    // A listing that did not move in a whole slice waits for the next step; one the slice ran out on goes on.
+    if (!rows.walked.advanced && !rows.walked.restarted)
+        return first ? Drained::idle : Drained::busy;
+    listing.resume = rows.walked.position;
+    return Drained::busy;
 }
 
 /// Walk first: a walking volume that answers takes the whole step, and the digests wait for it. A volume whose read
