@@ -29,6 +29,8 @@
 #include <yuzu/agent/win_registry_read.hpp>
 #include <yuzu/string_utils.hpp>
 
+#include <protection_row_schema.hpp> // protection_date_ok: the strict YYYY-MM-DD check
+
 namespace yuzu::os_info {
 
 inline constexpr std::uint32_t kRegSz = 1;    // REG_SZ
@@ -251,6 +253,24 @@ inline std::string first_failed_cause(std::initializer_list<const RegField*> fie
         return std::string(val);
     }
     return {};
+}
+
+/// What /etc/os-release declares about the end of support of this OS.
+struct SupportEndFacts {
+    std::string os_id;      ///< ID, empty when absent
+    std::string version_id; ///< VERSION_ID, empty when absent
+    Fact support_end;       ///< SUPPORT_END as YYYY-MM-DD; `bad_value` for any other text
+};
+
+/// An OS that declares no SUPPORT_END answers no value and no cause.
+[[nodiscard]] inline SupportEndFacts support_end_facts(std::string_view content) {
+    SupportEndFacts f{os_release_field(content, "ID"), os_release_field(content, "VERSION_ID"), {}};
+    auto date = os_release_field(content, "SUPPORT_END");
+    if (yuzu::shared::protection_date_ok(date))
+        f.support_end.value = std::move(date);
+    else if (!date.empty())
+        f.support_end.cause = "bad_value";
+    return f;
 }
 
 // ---- time zone ---------------------------------------------------------------------------------

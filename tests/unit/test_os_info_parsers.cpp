@@ -297,6 +297,46 @@ TEST_CASE("os_release_field", "[os_info][parsers][agent]") {
     CHECK(os_release_field("VERSION_ID='24.04\"\n", "VERSION_ID") == "'24.04\""); // unmatched pair kept
 }
 
+TEST_CASE("support_end_facts reads the three declared fields", "[os_info][parsers][agent]") {
+    const auto quoted =
+        support_end_facts("ID=\"fedora\"\nVERSION_ID=\"41\"\nSUPPORT_END=\"2026-12-15\"\n");
+    CHECK(quoted.os_id == "fedora");
+    CHECK(quoted.version_id == "41");
+    CHECK(quoted.support_end.value == "2026-12-15");
+    CHECK(quoted.support_end.cause.empty());
+
+    const auto bare = support_end_facts("ID=fedora\nVERSION_ID=41\nSUPPORT_END=2026-12-15\n");
+    CHECK(bare.os_id == "fedora");
+    CHECK(bare.version_id == "41");
+    CHECK(bare.support_end.value == "2026-12-15");
+    CHECK(bare.support_end.cause.empty());
+}
+
+TEST_CASE("support_end_facts: an OS that declares no date", "[os_info][parsers][agent]") {
+    const auto f = support_end_facts("ID=debian\nVERSION_ID=\"13\"\n");
+    CHECK(f.os_id == "debian");
+    CHECK(f.version_id == "13");
+    CHECK(f.support_end.value.empty());
+    CHECK(f.support_end.cause.empty());
+}
+
+TEST_CASE("support_end_facts refuses a SUPPORT_END that is not a strict date",
+          "[os_info][parsers][agent]") {
+    for (const std::string_view text : {"SUPPORT_END=2026-13-01\n", "SUPPORT_END=2026-1-1\n",
+                                        "SUPPORT_END=2026-12-15 (planned)\n"}) {
+        const auto f = support_end_facts(text);
+        CHECK(f.support_end.value.empty());
+        CHECK(f.support_end.cause == "bad_value");
+    }
+}
+
+TEST_CASE("support_end_facts with no ID", "[os_info][parsers][agent]") {
+    const auto f = support_end_facts("VERSION_ID=41\nSUPPORT_END=2026-12-15\n");
+    CHECK(f.os_id.empty());
+    CHECK(f.version_id == "41");
+    CHECK(f.support_end.value == "2026-12-15");
+}
+
 TEST_CASE("zone_fact", "[os_info][parsers][agent]") {
     CHECK(zone_fact("Europe/London").value == "Europe/London");
     CHECK(zone_fact("Europe/London").cause.empty());
