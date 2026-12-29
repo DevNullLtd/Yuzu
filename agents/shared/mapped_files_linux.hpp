@@ -78,13 +78,33 @@ parse_maps_line(std::string_view line) {
                       .link = link};
 }
 
+/// Fields 26 to 28 of a stat line (start code, end code, start stack), counted after the last `)`:
+/// where the image the process runs was loaded. An exec changes them and not the start ticks. Nothing
+/// for a shorter line.
+[[nodiscard]] inline std::optional<std::string> parse_stat_image_mark(std::string_view stat) {
+    const auto close = stat.rfind(')');
+    if (close == std::string_view::npos)
+        return std::nullopt;
+    stat.remove_prefix(close + 1);
+    for (int field = 3; field <= 25; ++field)
+        detail::next_token(stat);
+    std::string mark;
+    for (int field = 26; field <= 28; ++field) {
+        const std::string_view token = detail::next_token(stat);
+        if (token.empty())
+            return std::nullopt;
+        mark.append(token).push_back(' ');
+    }
+    return mark;
+}
+
 /// The reads of one /proc/<pid>.
 struct LinuxMapsSource {
     std::function<RawRead(const char* name, std::size_t cap)> read;
 };
 
 /// One process's mapped files, read between two stat reads: rows are returned only when the closing
-/// read shows the same live process.
+/// read shows the same live process running the same image.
 inline ProcessDescriptors assemble_linux_mapped(std::uint32_t pid, const LinuxMapsSource& source,
                                                 DescriptorBudget& budget) {
     using enum ProcessOutcome;
@@ -181,6 +201,9 @@ inline ProcessDescriptors assemble_linux_mapped(std::uint32_t pid, const LinuxMa
         return finish(changed_during_read);
     if (detail::leaving(*closing))
         return finish(closing->num_threads.value_or(0) > 1 ? leader_exited : changed_during_read);
+    // After the leaving test: a leader that left has no image fields to compare.
+    if (parse_stat_image_mark(first.data) != parse_stat_image_mark(last.data))
+        return finish(changed_during_read);
     return finish(cut != complete ? cut : account.name_cap() ? partial_name_cap : complete);
 }
 

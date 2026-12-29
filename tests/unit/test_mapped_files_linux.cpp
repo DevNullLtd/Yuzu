@@ -27,6 +27,13 @@ std::string stat_line(std::uint64_t start = 987654, char state = 'S') {
            std::to_string(start) + " 12345678 100 18446744073709551615 1 1\n";
 }
 
+/// A stat line that also holds fields 26 to 28, where the image is loaded.
+std::string image_stat(std::string_view mark) {
+    return "4242 (a) b) S 4200 4242 4100 34816 4242 4194304 100 0 0 0 250 50 0 0 20 0 1 0 987654 "
+           "12345678 100 18446744073709551615 " +
+           std::string{mark} + " 0 0\n";
+}
+
 RawRead ok(std::string data) { return {RawRead::Err::none, 0, std::move(data)}; }
 RawRead io_error(int err) { return {RawRead::Err::io, err, {}}; }
 
@@ -161,6 +168,33 @@ TEST_CASE("linux mapped: a process that cannot be read ends with its cause",
     FakeProc exiting;
     exiting.stats = {ok(stat_line(987654, 'Z'))};
     CHECK(run(exiting).outcome == ProcessOutcome::exited);
+}
+
+TEST_CASE("linux stat: the image mark is fields 26 to 28 after the last parenthesis",
+          "[mapped_files][agent]") {
+    CHECK(parse_stat_image_mark(image_stat("4194304 5242880 140000")) == "4194304 5242880 140000 ");
+    CHECK_FALSE(parse_stat_image_mark(stat_line())); // ends at field 27
+    CHECK_FALSE(parse_stat_image_mark("4242 bash S"));
+}
+
+TEST_CASE("linux mapped: an exec during the walk gives no rows", "[mapped_files][agent]") {
+    FakeProc exec;
+    exec.stats = {ok(image_stat("4194304 5242880 140000")), ok(image_stat("8388608 9437184 140000"))};
+    DescriptorBudget budget;
+    const auto changed = run(exec, budget);
+    CHECK(changed.outcome == ProcessOutcome::changed_during_read);
+    CHECK(changed.rows.empty());
+    CHECK(budget.rows_left == kMaxDescriptorRows);
+
+    FakeProc shorter; // one read holds the fields and the other does not
+    shorter.stats = {ok(image_stat("4194304 5242880 140000")), ok(stat_line())};
+    CHECK(run(shorter).outcome == ProcessOutcome::changed_during_read);
+
+    FakeProc same;
+    same.stats = {ok(image_stat("4194304 5242880 140000"))};
+    const auto kept = run(same);
+    CHECK(kept.outcome == ProcessOutcome::complete);
+    CHECK(kept.rows.size() == 1);
 }
 
 TEST_CASE("linux mapped: an oversized file and a malformed or cut line are partial",
