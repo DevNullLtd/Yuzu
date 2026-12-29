@@ -779,7 +779,10 @@ Some operating systems state when their support ends. On Linux that is `SUPPORT_
   with the OS id, the OS version and the date. When any of the three is missing, nothing is sent.
 - **Where it goes.** The server stores it as a declared end-of-support date for the reporting device
   only ([Software lifecycle](inventory.md#software-lifecycle-server-store)). The next report
-  replaces it and decommissioning the device erases it. No route, MCP tool or page returns it.
+  replaces it. A host that stops stating a date sends nothing, so the stored date stays until the
+  device is decommissioned. Decommissioning erases it, but a still-running agent's next report
+  stores it again: stop the agent first and run the decommission again. No route, MCP tool or page
+  returns it.
 - **A refused report.** A report that breaks the record grammar is acknowledged, not stored and
   counted `yuzu_inventory_ingest_total{source="os_support",outcome="dropped"}`. The agent sends it
   again each daily cycle, and it is refused again until the host's os-release values change. The
