@@ -11,6 +11,7 @@
 #include "certificates_discover.hpp"
 #include "certificates_file_leg.hpp"
 #include "certificates_firmware.hpp"
+#include "certificates_keychain_page.hpp"
 #include "certificates_ssh_openpgp.hpp"
 
 #if defined(__APPLE__)
@@ -33,32 +34,15 @@ namespace ya = ::yuzu::agent;
 
 constexpr std::string_view kKeychainDir = "/Library/Keychains";
 
-Source keychain_source(const std::string& path, const std::string& kind) {
+Source keychain_source(const std::string& path, const std::string& kind, const std::string& id) {
     Source s;
-    s.id = "mac:" + path;
+    s.id = id;
     s.kind = kind;
-    s.read = keyed_reader([path, kind, id = s.id](const std::string& floor, std::size_t items, std::size_t bytes, const std::string& piece_id,
-                                         std::size_t piece_offset) {
-        KeyedPage page;
-        const ya::KeychainPage read = ya::read_keychain_page_bounded(path, floor, items, bytes, piece_id, piece_offset,
-                                                                  ya::kKeychainPageDeadline);
-        if (read.status != ya::BoundedStatus::Completed) {
-            page.ok = false;
-            page.failure = *bounded_gap(read.status);
-            return page;
-        }
-        if (read.keychain != ya::KeychainReadStatus::Completed) {
-            page.ok = false;
-            page.failure = {CoverageState::inaccessible, read.keychain == ya::KeychainReadStatus::NotReadable ? Reason{"not_readable"} : Reason{"open_failed"}};
-            return page;
-        }
-        page.more = read.more;
-        page.changed = read.changed; // a certificate the page could not copy again: the page is read once more
-        if (read.capped)
-            page.gaps.push_back({CoverageState::partial, "walk_budget"});
-        for (const ya::KeychainItem& it : read.items)
-            page.items.push_back(keychain_item(it, kind, id, path));
-        return page;
+    s.read = keyed_reader([path, kind, id](const std::string& floor, std::size_t items, std::size_t bytes,
+                                          const std::string& piece_id, std::size_t piece_offset) {
+        return keyed_page_of(ya::read_keychain_page_bounded(path, floor, items, bytes, piece_id, piece_offset,
+                                                            ya::kKeychainPageDeadline),
+                             kind, id, path);
     });
     return s;
 }
@@ -172,7 +156,7 @@ std::vector<Source> build_platform_plan(const PlatformCtx& ctx) {
             plan.push_back(status_source("mac:/Library/Keychains:names", "machine", {CoverageState::partial, "walk_budget"}));
     }
     for (const std::string& p : paths)
-        plan.push_back(keychain_source(p, p == root_keychain ? "trust" : "machine"));
+        plan.push_back(keychain_source(p, p == root_keychain ? "trust" : "machine", "mac:" + p));
 
     plan.push_back(login_source(ctx));
     plan.push_back(status_source("mac:other-users-login-keychains", "user", {CoverageState::not_attempted, "needs_user_session"}));
@@ -209,13 +193,13 @@ std::vector<DeleteTarget> build_delete_targets(const DeleteCtx& ctx) {
     namespace cd = ::yuzu::certificates_discover;
     const std::string path = yuzu::macos::system_keychain_path();
     DeleteTarget target;
-    target.source = cd::keychain_source(path, "machine");
+    target.source = cd::keychain_source(path, "machine", "mac:" + path);
     target.act = [path, run = ctx.run_keychain_delete](const cd::Item& item, const std::function<bool()>& stop) {
         KeychainOps ops;
         ops.run_delete = run;
         ops.still_present = [&]() -> std::optional<bool> {
             DeleteTarget fresh;
-            fresh.source = cd::keychain_source(path, "machine");
+            fresh.source = cd::keychain_source(path, "machine", "mac:" + path);
             return presence_in(find_occurrence(std::span<const DeleteTarget>(&fresh, 1), sc::occ_id(item.id, item.occ), stop));
         };
         return delete_keychain_item(item, ops);
