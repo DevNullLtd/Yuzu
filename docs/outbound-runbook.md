@@ -409,9 +409,10 @@ the cancel, the 30 and 180 day retention windows run from the cancel.
 
 **A new request does not clear a held key.** A request submitted with the same ordering key, from the
 same account and on the same connection, queues behind the `dead` head and waits for it. To make the
-work go out, replay the `dead` head or cancel it first (search the vendor before you send the work again
-when [the replay steps](#a-dead-request-is-to-be-sent-again) ask for it). Submitting another request is
-not the fix for a keyed `dead` head.
+work go out, replay the `dead` head (search the vendor first when
+[the replay steps](#a-dead-request-is-to-be-sent-again) ask for it), or cancel it first and submit the work
+again (search the vendor before that submit when "What happens next" above asks for it: a cancel replaces
+the reason). Submitting another request is not the fix for a keyed `dead` head.
 
 **A removed connection.** The sender ends a request for a removed connection as `dead` when it claims it.
 For each keyed request that is claimed this way the `dead` request holds its key, and the next waiting
@@ -1202,8 +1203,8 @@ and the rows of any attempt that was made).
   of the platform.
 - A cancelled, abandoned, dead or expired request keeps its caller key; a retry as a new request needs
   a new key (a `dead` request can instead be replayed as the same request). When the request's `outcome`
-  is `rejected` or `throttled` (a cancel keeps it and replaces the reason), or its `generation` is above 1,
-  search the vendor for the record before either.
+  is `rejected` or `throttled` (a cancel keeps it and replaces the reason), its `generation` is above 1, or
+  you cannot read the request, search the vendor for the record before either.
 - A `503` `outcome_unknown` from `cancel`, `resolve` or `replay` means the commit failed and it is not
   known whether the change was made. It has no `Retry-After`, the server does not retry it, and it is not
   the `503` of an audit or request store that is down (that one changed nothing). Read the request: its

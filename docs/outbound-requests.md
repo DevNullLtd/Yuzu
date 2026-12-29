@@ -605,8 +605,9 @@ What cannot be corrected by a replay needs a new submit with a new caller key: a
 recreated one has another id, so the request never matches it), a pack that changed (only a build that
 ships the original pack bytes clears it), variables that were wrong, and a request whose variables were
 removed. A request that has an ordering key still holds the key, so a new request on that key queues behind
-it: cancel the `dead` request first. When the vendor's answer ended the request (`rejected_by_vendor` or
-`throttle_beyond_horizon`), search the vendor for the record before the new submit too. Before a replay,
+it: cancel the `dead` request first. When the request's `outcome` is `rejected` or `throttled` (a cancel
+keeps it and replaces the reason), when its `generation` is above 1, or when you cannot read the request,
+search the vendor for the record before the new submit too. Before a replay,
 check that the work was not already submitted again under a new caller key and delivered: a replay of the
 old request would send it a second time, and the replay does not look for that.
 
