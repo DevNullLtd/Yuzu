@@ -641,8 +641,8 @@ panel and engine principals need the restart. The statement, its prerequisite an
 
 **The Administrator grant.** The first start of this build adds it. If that start could not write it,
 restart that server, then restart every other server: the seed adds the row and does not bump the
-permission generation, so a server that has already answered "no grant" keeps that answer until it
-restarts. A grant recorded as revoked (in `revoked_seed_defaults`) is not added again; write the same
+permission generation, so a server that has already answered "no grant" keeps that answer for the health
+read, the panel and engine principals until it restarts. A grant recorded as revoked (in `revoked_seed_defaults`) is not added again; write the same
 `role_permissions` row for `Administrator` with the statement under "Custom Roles".
 
 **Limits.**
@@ -650,7 +650,7 @@ restarts. A grant recorded as revoked (in `revoked_seed_defaults`) is not added 
   tier, the approval reads and the software collection settings of one group) and the sender's check of
   the submitter read the grant and the stored RBAC setting in one database query and do not use the
   permission cache. That is one query per check while RBAC is on; during a short database fault a busy pool
-  answers `503` (or holds the request) after 250 ms, and the failure counts toward the shared breaker.
+  answers `503` (or holds the request) after 250 ms per attempt, and the failure counts toward the shared breaker.
 - Ownership is the account name, so an account that is deleted and created again under the
   same name reads the earlier account's requests.
 - While servers of one deployment run different builds, the answers differ by server. A server without

@@ -2404,8 +2404,9 @@ groups:
         # alerted), or RBAC off with a server that has gone about 5 s without
         # reading the setting and a request that overlaps the refresh (the
         # retry succeeds). While the stored setting is on, a stale cached view
-        # alone gives no 503, except for an engine principal (its check is
-        # engine_grant_checked, through the permission cache). A refresh that
+        # alone gives no 503, except for an engine principal when the cached
+        # setting is off (its check is engine_grant_checked, through the
+        # permission cache). A refresh that
         # keeps failing is generation_refresh_failed, which this alert covers.
         # generation_refresh_failed_within_bound in
         # particular exists BECAUSE of this exclusion rule: once the bounded

@@ -5325,7 +5325,12 @@ docker exec -i yuzu-postgres pg_restore --clean --if-exists --no-owner \
   --role=yuzu -U postgres --dbname=yuzu < "yuzu-pg-YYYY-MM-DD.dump"
 ```
 
-**RBAC after a restore or promotion.** Restart every server once the database is serving, so each reads the RBAC setting and the permissions from it afresh.
+**RBAC after a restore or promotion.** A restore, or a promotion that lost recent writes, can bring back an older RBAC setting and older roles and grants. Once the database is serving:
+
+1. If RBAC enforcement should be on, send `PUT /api/v1/rbac/enforcement` with `{"enabled": true}`, even when `GET /api/v1/rbac/enforcement` already shows `enabled: true`: the read shows one server's cached view, and the write checks the stored setting. Do this before any restart, because a restarted server takes the stored setting, and a stored setting that is off leaves enforcement off.
+2. Restart each server in turn, so that each reads the setting and the permissions afresh.
+3. Read `GET /api/v1/rbac/enforcement` on each server and confirm `enabled`.
+4. Check the role assignments and grants changed shortly before the restore or promotion, and repeat any that are missing.
 
 **MFA binding after a restore.** Follow the restore procedure in `docs/ops-runbooks/auth-db-recovery.md` (end every session after any restore of the `auth` schema; a restart is not enough), then run its "Post-restore verification": the two binding triggers are enabled and no enrolled account reads factor generation `0`.
 

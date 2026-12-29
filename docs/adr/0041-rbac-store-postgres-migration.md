@@ -350,5 +350,6 @@ reads the caller's roles, their effects for one pair and the stored `rbac_enable
 A found grant admits; a missing grant is a refusal only when the stored value is exactly the canonical
 on value, otherwise the answer is unconfirmed (a retryable `503`, or a held request). During a short
 database fault these callers therefore get no cached verdict inside the stale-serve bound: a busy pool
-answers after the 250 ms acquire budget, and the failure counts toward the shared circuit breaker. The
-cost is one query per check while RBAC is on. Engine principals and every other check keep the cache.
+answers after the 250 ms acquire budget of each attempt, and the failure counts toward the shared circuit breaker. The
+cost is one query per check while RBAC is on. Engine principals and every
+other caller are unchanged.

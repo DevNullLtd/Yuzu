@@ -95,8 +95,9 @@ and be active. A submitter whose id contains a colon
 `dead` with `submitter_not_permitted` and one audit row, and the same goes for an empty submitter.
 The submit surface never stores such a row; the rule covers one that reached the queue another way.
 The check fails closed: when the grant or the account state cannot be read, the request is held
-(`authority_unavailable`), not sent. With RBAC enforcement on, the grant is the error-aware
-permission read of `OutboundRequest:Execute`: the grant is read, together with the stored RBAC setting, in one database statement, without the permission cache. A found grant permits; a missing grant counts as a denial only when that stored setting is on, and otherwise the request is held. With enforcement off, nothing grants the securable, so
+(`authority_unavailable`), not sent. With RBAC enforcement on, the
+`OutboundRequest:Execute` grant is read together with the stored RBAC setting in one database statement,
+without the permission cache. A found grant permits; a missing grant counts as a denial only when that stored setting is on, and otherwise the request is held. With enforcement off, nothing grants the securable, so
 the check falls back to the local account's admin role, the same role record that submit admission
 reads with enforcement off (not the `Administrator` grant row); a role read that fails holds the
 request. When the enforcement state itself cannot be confirmed (a degraded view), the request is

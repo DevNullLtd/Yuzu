@@ -1004,8 +1004,8 @@ and the rows of any attempt that was made).
   under "Custom Roles" in the [RBAC guide](user-manual/rbac.md#custom-roles-planned). If the Administrator
   role itself lacks the grant, restart that server and then every other server: the start-up seed adds
   it again unless it was recorded as revoked, and a server that already answered "no grant" keeps that
-  answer until it restarts. A grant recorded as revoked is restored with the same statement, using
-  `Administrator` as the role.
+  answer for the health read, the panel and engine principals until it restarts. A grant recorded as
+  revoked is restored with the same statement, using `Administrator` as the role.
 - **Cannot act (`403`)**: you need `OutboundRequest:Write`, which only the Administrator role
   holds by default. To resolve or replay another submitter's request you also need
   `OutboundRequest:Read` and `OutboundRequestAll:Read`, because both calls take the `attempt_no`
@@ -1022,7 +1022,8 @@ and the rows of any attempt that was made).
   server's cached view, so it can read `false` while the stored setting is not on; compare `enabled` between
   servers), `yuzu_server_rbac_read_degrade_total` by `reason`, `yuzu_server_rbac_breaker_open`, the
   `YuzuRbacReadDegraded` alert and `yuzu_auth_get_user_role_store_error_total`. If the `503`s continue after
-  a database promotion or restore, restart every server. A token
+  a database promotion or restore, follow "RBAC after a restore or promotion" in
+  [Server administration](user-manual/server-admin.md#backing-up-postgresql-state): it sets enforcement before the restart. A token
   caller also leaves audit rows that begin `RBAC enforcement unconfirmed denied:` or
   `account role unread denied:`; a cookie session leaves none.
 - **A request that stays held with `authority_unavailable`** (counted under that reason in
@@ -1031,7 +1032,8 @@ and the rows of any attempt that was made).
   view, so it can read `false`; compare `enabled` between servers), check `yuzu_server_rbac_breaker_open` and
   the `YuzuRbacReadDegraded` alert, and repair what they point to: the stored `rbac_enabled` setting, or the
   store that holds the account and its grants. If the hold continues after a database promotion or restore,
-  restart every server. The request is tried again
+  follow "RBAC after a restore or promotion" in
+  [Server administration](user-manual/server-admin.md#backing-up-postgresql-state). The request is tried again
   once the check answers, and it still expires at its own expiry time, so a long hold ends it `expired`.
 
 ## Known limits

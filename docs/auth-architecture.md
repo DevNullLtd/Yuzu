@@ -5247,7 +5247,8 @@ the permission cache, so a role change shows at once: a found grant admits, and 
 exactly `true` or `false` is unconfirmed; so is RBAC off on a server that has gone about 5 seconds without
 reading the setting, for a request that overlaps the refresh (the retry succeeds). While the stored setting
 is on, a stale cached view alone gives no `503`. An engine principal is not one of these callers: its check
-is `engine_grant_checked`, through the permission cache, and a stale view refuses it); and,
+is `engine_grant_checked`, through the permission cache; a stale view whose cached setting is off
+refuses it, and one whose cached setting is on still reads the grant); and,
 with RBAC off, the account role of an API or MCP token's owner could not be read, so the session
 holds the user floor and the legacy rule refuses for lack of the administrator role. A grant that is
 found admits in every case. It exists for the consumers whose correctness depends on telling
@@ -6963,8 +6964,8 @@ approval read tier, the software collection settings of one group and the outbou
 the outbound sender's check of the submitter call `RbacStore::check_permission_confirmed`, which reads
 the caller's roles, their effects and the stored RBAC setting together. During a short database fault
 they do not serve a cached verdict inside the 5 s bound: a busy pool answers `503` (or holds the
-request) after 250 ms and the failure counts toward the shared breaker. The cost is one database query
-per check while RBAC is on. Engine principals (`engine_grant_checked`) keep the permission cache.
+request) after 250 ms per attempt and the failure counts toward the shared breaker. The cost is one
+database query per check while RBAC is on. Engine principals (`engine_grant_checked`) keep the permission cache.
 
 **Terminology note:** every "the bound" reference in this paragraph and the
 ones above it means `kRbacStaleServeBoundMs` (~5 s, the trust/staleness
