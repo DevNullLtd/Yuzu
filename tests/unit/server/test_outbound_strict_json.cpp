@@ -640,11 +640,11 @@ TEST_CASE("strict json: zero_strings zeroes every string at any depth and keeps 
     CHECK(*parsed == expected);
 }
 
-TEST_CASE("strict json: zero_strings zeroes the bytes in place, short and long strings alike",
+TEST_CASE("strict json: zero_strings empties each string in place, short and long strings alike",
           "[outbound_strict_json]") {
-    // A long string owns a heap block and a short one lives inside the string object. The bytes
-    // are read back through the data pointers taken before the call. The pointers stay as they
-    // were, so the strings were zeroed in place and not replaced, and each string is then empty.
+    // A long string owns a heap block and a short one lives inside the string object. The data
+    // pointers stay as they were, so no string was replaced, and each string is then empty. That
+    // the bytes are zero is checked by the freed-block test, which owns the memory it reads.
     json tree = json::array({std::string{kLongSecret}, std::string{"ab"}});
     auto& a = tree[0].get_ref<std::string&>();
     auto& b = tree[1].get_ref<std::string&>();
@@ -655,10 +655,6 @@ TEST_CASE("strict json: zero_strings zeroes the bytes in place, short and long s
     REQUIRE(b.data() == b_data);
     CHECK(a.empty());
     CHECK(b.empty());
-    for (std::size_t i = 0; i < kLongSecret.size(); ++i)
-        CHECK(a_data[i] == '\0');
-    CHECK(b_data[0] == '\0');
-    CHECK(b_data[1] == '\0');
 }
 
 TEST_CASE("strict json: zero_strings reaches a string at the deepest accepted depth",

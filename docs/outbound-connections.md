@@ -226,7 +226,8 @@ tool for them and never handles a credential.
   the staged credential is held in a wiping buffer and wiped on every path.
 - **Test.** `POST .../{id}/credential/test` with `revision` and `next_revision` is for an administrator who
   is about to promote a staged credential on an `oauth2_client_credentials` connection. It opens the staged
-  credential, asks the connection's token endpoint for one token, wipes Yuzu's own copies of the token and answers. The call is
+  credential, asks the connection's token endpoint for one token, wipes the buffers that hold the token at the end of the call and answers. (Working copies in
+  the transport and inside the HTTP, TLS and JSON libraries are not wiped.) The call is
   the one a send makes: the same code builds the request, the same address check judges the destination at
   call time, no redirect is followed, there is one call and no retry, and the deadline is 10 seconds. It
   changes nothing that is stored: `revision`, `next_revision` and both credential columns stay as they were.
@@ -242,13 +243,13 @@ tool for them and never handles a credential.
     `attempted` audit row: `503` and no call.
   - **The answer of a test that ran** is always `200`, whatever the token endpoint said. `data` holds
     `id`, `revision` and `next_revision` (the numbers that were tested), `result` and `status_class`, and
-    nothing else.
+    nothing else, except `audit_persisted: false` when the outcome audit row could not be stored.
 
     | `result` | Meaning |
     |---|---|
     | `ok` | the token endpoint answered `200` with a token the sender would accept: `access_token`, `token_type` bearer and, when present, a valid `expires_in` |
     | `refused` | a `4xx` other than `408`, `425` and `429` |
-    | `unavailable` | no definite answer (unreachable, slow, the destination refused at call time), `408`, `425`, `429` or `5xx`, or a `200` that came with a content encoding or was over the size cap |
+    | `unavailable` | no definite answer (unreachable, slow, the destination refused at call time), `408`, `425`, `429` or `5xx`, a `2xx` that came with a content encoding, or an answer of any status that was cut short or was over the transport's 1 MiB body cap |
     | `invalid_response` | any other status, or a `200` the token rules refuse |
 
     `status_class` is `2xx`, `3xx`, `4xx`, `5xx` or `none` (no answer, or a status outside 200 to 599). The reply never holds the token, its
@@ -303,8 +304,9 @@ tool for them and never handles a credential.
   `form` keeps the staged credential.
 - **No MCP tool and no approval.** Stage, promote, discard and test need `OutboundConnection:Write` and a
   fresh MFA proof on a session with an enrolled factor, as every connection write does; an API
-  token is not asked for one. There is no second approver. From an MCP client, call these REST routes with a
-  token that holds `OutboundConnection:Write`; a service-scoped or MCP-tier token gets `403`.
+  token is not asked for one. There is no second approver. From an MCP client, call these REST routes with an
+  ordinary API token that holds `OutboundConnection:Write`, not with the token of the MCP session: a service-scoped
+  or MCP-tier token gets `403`.
 
 **What the sender does.** The sender opens the credential per send, so a send that is already on the wire
 finishes on the credential it started with. A send that read the connection before a promote and opens

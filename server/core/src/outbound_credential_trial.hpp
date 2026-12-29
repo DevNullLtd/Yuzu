@@ -20,7 +20,8 @@
 ///
 /// SECRETS. In `run`, the opened credential, the request it builds, the returned body, the
 /// strings of the parsed answer and the token are in wiping storage and are wiped when `run`
-/// ends. Copies made inside the HTTP, TLS and JSON libraries are not wiped. The module logs the
+/// ends. Working copies made on the way, in the transport and inside the HTTP, TLS and JSON
+/// libraries, are not wiped. The module logs the
 /// connection id and the fixed result only, and no result carries text from the endpoint.
 ///
 /// THREADS. Every member function may be called from several threads at once. The trial must

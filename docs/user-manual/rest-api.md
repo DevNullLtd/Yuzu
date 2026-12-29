@@ -14983,15 +14983,14 @@ a damaged one.
 
 #### `POST /api/v1/outbound/connections/{id}/credential/test`
 
-Ask the connection's token endpoint for one token with the staged credential, as a send would, wipe Yuzu's own
-copies of the token and report a fixed result. `oauth2_client_credentials` only. Nothing stored changes, and a promote does not look at the
+Ask the connection's token endpoint for one token with the staged credential, as a send would, wipe the
+buffers that hold the token at the end of the call and report a fixed result. `oauth2_client_credentials` only. Nothing stored changes, and a promote does not look at the
 result. **Permission:** `OutboundConnection:Write`, MFA step-up. Works on a paused connection: it calls the token
 endpoint and sends no request. Body (strict JSON, an unknown or repeated key refused): `revision` and
 `next_revision`, the numbers the caller read, as for a promote. A test that ran answers `200` whatever the token
 endpoint said; `data` is `{id, revision, next_revision, result, status_class}`, the numbers being the ones tested.
 `result` is `ok`, `refused` (a `4xx` other than `408`, `425` and `429`), `unavailable` (no definite answer, the
-destination refused at call time, `408`, `425`, `429` or `5xx`, or a `200` that came with a content encoding or was
-over the size cap) or `invalid_response` (any other status, or a `200` whose body the token rules refuse). `status_class` is `2xx`, `3xx`, `4xx`, `5xx` or `none`. The reply holds no token,
+destination refused at call time, `408`, `425`, `429` or `5xx`, a `2xx` that came with a content encoding, or an answer of any status that was cut short or was over the transport's 1 MiB body cap) or `invalid_response` (any other status, or a `200` whose body the token rules refuse). `status_class` is `2xx`, `3xx`, `4xx`, `5xx` or `none`. The reply holds no token,
 lifetime, scope, client id or secret, exact status, text from the endpoint or address. A pass (`ok`) covers the sign-in only: it does not show that
 the resource accepts the token, that the new client has the same permissions, or that the connection's other
 settings let a send go out. Errors: `400`, `404`, `409`
@@ -15002,10 +15001,12 @@ or the server is stopping; `test_failed` for an unexpected error, with no detail
 `test_busy` and the `503` for `test_failed` carry `Retry-After` and `error.retry_after_ms`: for `test_too_soon` the
 time left of the minute once the earlier call has started and 10 seconds before that, 10 seconds for `test_busy`,
 and 60 seconds (`Retry-After: 60`, 60000) for `test_failed`. `error.reason` holds the token. Audited as `outbound.connection.credential.test`: an `attempted` row, then `success` for
-`ok` and `failure` for the other three results, with ` test_result=` and ` status_class=` added to the detail. If the outcome
+`ok` and `failure` for the other three results, with ` test_result=` and ` status_class=` added to the detail. The
+outcome is also `failure`, with a `reason=`, for `next_unusable`, `test_failed`, a store error or a stopping server
+([audit log](audit-log.md)). If the outcome
 row cannot be stored, the reply stays `200`, with `audit_persisted: false` in `data` and `Sec-Audit-Failed: true`.
-From an MCP client, call this route with a token that holds `OutboundConnection:Write`; a service-scoped or MCP-tier
-token gets `403`. A test asks
+From an MCP client, call this route with an ordinary API token that holds `OutboundConnection:Write`, not with the
+token of the MCP session: a service-scoped or MCP-tier token gets `403`. A test asks
 the vendor for a real token that stays valid there until it expires, and a wrong secret is a failed login at the
 vendor; a vendor that cancels earlier tokens can disturb a live send. Limits and effects:
 [Outbound connections](outbound-connections.md#testing-the-staged-credential).

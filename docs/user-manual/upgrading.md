@@ -240,7 +240,9 @@ section of this page): every writer runs this build. What it does:
 - **One new OpenAPI operation.** The document has `postOutboundConnectionsByIdCredentialTest`, typed. No other
   `operationId` differs, so a generated client has one more method.
 
-## Behaviour change: stricter input checks on outbound connections (REST)
+## ⚠️ Breaking: outbound connections refuse a client secret in a clear field and a host label over 63 bytes (REST)
+
+**In short.** Affected: automation that creates, replaces or stages outbound connections. To do: keep the client secret out of the scope, the token path and the extra fields, use host names whose labels are at most 63 bytes, and expect `400` `bad_oauth` and `400` `bad_host` for the rest.
 
 This describes the build in a fresh deployment (see "Deployment contract (hard cutover)" in the Forensics
 section of this page): every writer runs this build. Two checks refuse a connection that holds the client secret
@@ -253,9 +255,7 @@ in a clear field or a name that DNS cannot serve. They apply to the connection r
 - **A DNS label of more than 63 bytes.** A create or a replace whose host or token host has such a label is
   refused: `400` `bad_host`.
 
-To do: keep the secret out of the scope, the token path and the extra fields, and use host names whose labels
-are at most 63 bytes, then send the call again. Automation that provisions connections should expect these two
-answers.
+
 
 ## Behaviour change: outbound requests can be submitted and read (REST and MCP)
 

@@ -204,7 +204,10 @@ parses for an id that does not exist is `404`.
    `oauth2_client_credentials` connection you can then **test** the staged credential
    ([Testing the staged credential](#testing-the-staged-credential)); it is optional, and the promote does not
    need it.
-4. **Promote:** `POST /api/v1/outbound/connections/{id}/credential/promote` with
+4. **Promote,** once you have made sure that the secret you staged is the new one: a test also passes when it is
+   the one already in use, and Yuzu never shows a secret. Compare the value you sent in the stage with the new one
+   in the vendor's console or your vault. A vendor whose sign-in log names the secret that was used shows it for
+   the test too. If you are not sure, stage again. Then `POST /api/v1/outbound/connections/{id}/credential/promote` with
    `{"revision": <revision>, "next_revision": <the next_revision the stage reply carries>}`. The staged
    credential becomes the current one and the stored old one is overwritten. A send already on the wire
    finishes on the old secret; the next send uses the new one. A send that read the connection just before
@@ -212,9 +215,7 @@ parses for an id that does not exist is `404`.
    written).
 5. **Watch the first sends, then revoke the old secret at the vendor.** The old secret is not kept in the
    row after the promote; keep it in your own vault until the first sends on the new one have succeeded,
-   because going back means staging it again and promoting it. A test also passes when the staged secret is
-   the one already in use, so check that the secret you staged is the new one before you revoke the old one.
-   Revoking a client secret may not revoke tokens the vendor already issued: sends can keep working for a
+   because going back means staging it again and promoting it. Revoking a client secret may not revoke tokens the vendor already issued: sends can keep working for a
    while on a cached token, so a send that works just after the revoke proves nothing. Promote before you
    revoke.
 
@@ -241,9 +242,9 @@ requests go out on the new secret. For `oauth2_client_credentials` the first sen
 token endpoint with the new client secret, and a refusal there (`token_refused`) holds the connection for 15
 minutes too. A hold that is already in place is not released by a pause, a resume or a promote.
 
-**If the secret has leaked,** do not wait for the first sends: stage the new one, promote at once and revoke
-the old one at the vendor straight after, once you have checked that the staged secret is the new one. For a
-vendor that allows one secret at a time, use the pause steps
+**If the secret has leaked,** do not wait for the first sends: stage the new
+one, check that the value you staged is the new secret (step 4 says how), promote, and revoke the old one at the
+vendor straight after. For a vendor that allows one secret at a time, use the pause steps
 above ([runbook](../outbound-runbook.md#a-vendor-secret-is-to-be-changed)).
 
 | Answer | Meaning |
@@ -311,14 +312,15 @@ What an operator should know:
   restore to a point before a promote brings back a secret the vendor may have revoked, and its sends are
   refused `401`. Do not use a `revision` or `next_revision` read before the restore: read the connection again.
 - **No MCP tool.** MCP never stages, promotes, discards or tests. From an MCP client, call these REST routes
-  with a token that holds `OutboundConnection:Write`; a service-scoped or MCP-tier token gets `403`.
+  with an ordinary API token that holds `OutboundConnection:Write`, not with the token of the MCP session: a
+  service-scoped or MCP-tier token gets `403`.
 
 ### Testing the staged credential
 
 For an `oauth2_client_credentials` connection, `POST /api/v1/outbound/connections/{id}/credential/test` with
 `{"revision": <revision>, "next_revision": <next_revision>}` (the numbers you read, as for a promote) opens
-the staged credential, asks the connection's token endpoint for one token exactly as a send would, wipes
-Yuzu's own copies of the token and answers. Nothing stored changes, and a promote does not look at the result. Any other scheme is
+the staged credential, asks the connection's token endpoint for one token exactly as a send would, wipes the
+buffers that hold the token at the end of the call ([Known limits](#known-limits)) and answers. Nothing stored changes, and a promote does not look at the result. Any other scheme is
 refused `409` `test_not_supported`.
 
 A test that ran always answers `200`, whatever the token endpoint said:
@@ -331,8 +333,8 @@ A test that ran always answers `200`, whatever the token endpoint said:
 |---|---|
 | `ok` | the token endpoint issued a token the sender would accept |
 | `refused` | a `4xx` other than `408`, `425` and `429`: the endpoint refused this client |
-| `unavailable` | no definite answer (unreachable, slow, the destination refused at call time), `408`, `425`, `429` or `5xx`, or a `200` that came with a content encoding or was over the size cap |
-| `invalid_response` | any other status, or a `200` whose body the token rules refuse. A vendor that answers `200` with an error body for a refused secret reads this way too |
+| `unavailable` | no definite answer (unreachable, slow, the destination refused at call time), `408`, `425`, `429` or `5xx`, a `2xx` that came with a content encoding, or an answer of any status that was cut short or was over the transport's 1 MiB body cap |
+| `invalid_response` | any other status, or a `200` whose body the token rules refuse (one over 16 KiB, for example). A vendor that answers `200` with an error body for a refused secret reads this way too |
 
 `status_class` is `2xx`, `3xx`, `4xx`, `5xx` or `none` (no answer, or a status outside 200 to 599). The reply holds the numbers that
 were tested and nothing the endpoint said: no token, lifetime, scope, exact status, text or header.
@@ -352,7 +354,8 @@ sign-in only: it does not check that the connection's other settings let a send 
   limit, so several servers can each make one call a minute, and all of them count against a lockout rule.
 - A new secret can be refused until the vendor has spread it. Wait and test again before you stage another.
 - After a `429` from the vendor, wait for the vendor's own time before you test again. The reply shows only the
-  class (`status_class`), not the vendor's wait time, and a test inside it can extend the throttle.
+  class (`status_class`), so treat `unavailable` with `4xx` as a possible throttle; the vendor's sign-in log shows
+  which it was. The reply does not show the vendor's wait time, and a test inside it can extend the throttle.
 - A vendor that cancels earlier tokens when it issues a new one can disturb a live send. The test does not touch
   the token the sender holds, so the next send meets a `401`. A pause alone does not avoid it while that token is
   cached: pause, wait until
@@ -420,7 +423,7 @@ not configured.
 | `409` | slug taken, connection limit reached, a stale `revision` or `next_revision` (`changed`), no staged credential to promote, discard or test (`next_missing`), a staged credential that cannot be used (`next_unusable`), on a stage, a current credential that cannot be used (`current_unusable`), or, on a test, a scheme with no token endpoint (`test_not_supported`) |
 | `411` / `413` | no declared body length / body over 96 KiB |
 | `429` | a test of this connection ran in the last 60 seconds or is running (`test_too_soon`) |
-| `503` | store unavailable or failed, a KEK operation running during a credential write (create, replace with a credential, stage or promote), the audit log unavailable, too many host lookups in progress, or two tests already running (`test_busy`); retry. After a failed store write, read the connection to see whether it was applied |
+| `503` | store unavailable or failed, a KEK operation running during a credential write (create, replace with a credential, stage or promote), the audit log unavailable, too many host lookups in progress, two tests already running (`test_busy`), or a test that ended in an unexpected error (`test_failed`); retry after the time in `Retry-After` when the answer carries one. After a failed store write, read the connection to see whether it was applied |
 
 ### Health
 
@@ -566,10 +569,14 @@ store error or a stopping server; a number that changed after the route read the
 The outcome row of a test that ran adds ` test_result=<result> status_class=<class>`, both fixed names, never a
 status code or any text from the token endpoint. A staged credential that cannot be used writes a `failure` row
 with `reason=next_unusable` and uses up no part of the minute. The row names the connection and the two numbers,
-not the endpoint: the scheme and host of the token endpoint and a fingerprint of its full URL are in the
-`attempted` and `success` rows of the connection's latest `create` or `update`. If the outcome row is lost the reply
-keeps its `200`, with
-`Sec-Audit-Failed: true` and `audit_persisted: false`.
+not the endpoint. To find the endpoint that was asked, read the `success` row of the last `create` or `update`
+with the same `target_id` that was written before the test's `attempted` row (by audit id): it holds the scheme
+and host of the token endpoint and a fingerprint of its full URL. A later `update` can name another endpoint. The
+rows stay after a delete.
+
+If the outcome row is lost the reply keeps its `200`, with `Sec-Audit-Failed: true` and `audit_persisted: false`;
+for a refusal after the `attempted` row only the header shows the loss. An `attempted` row with no outcome row
+means that the result is not recorded and the call may have been made: treat the minute as used, then test again.
 
 ## Known limits
 
@@ -590,8 +597,8 @@ keeps its `200`, with
   needs no pass. There is no expiry for a staged credential and no automatic promotion or fallback between the
   two credentials.
 - The limits of a test are in the memory of one server process; a restart clears them.
-- Yuzu wipes its own copies of an access token, for a test and for a send. Copies inside the HTTP, TLS and JSON
-  libraries are not wiped.
+- Yuzu wipes the buffers it holds an access token in at the end of a token call, for a test and for a send.
+  Working copies made on the way, in its transport and inside the HTTP, TLS and JSON libraries, are not wiped.
 - **The plaintext credential stays in memory after a write.** A create, replace or stage body arrives as
   the HTTP library's request buffer, which the server does not wipe, and the JSON parser may have
   copied it while reading. The server copies the user name and secret into wiping buffers and zeroes

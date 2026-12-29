@@ -3009,7 +3009,7 @@ The binding rules above are prospective. Pre-existing surfaces that do not compl
      reports one of four fixed results. Ledgered as four v1-keyed
      `exception:#9381 revisit:2027-03-31` rows in `scripts/ci/api-parity/other.json`. Tracked as
      #9381 and #11110, to be revisited by 2027-03-31. Approved by the owner of the outbound REST engine work
-     on 2026-12-29.
+     (the test on 2026-12-29).
 
 ## Interim rules (until the named follow-ups ship)
 
