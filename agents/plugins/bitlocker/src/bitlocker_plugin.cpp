@@ -170,7 +170,8 @@ void list_luks_volumes(yuzu::CommandContext& ctx) {
         emit_unanswered(ctx, refusal->status, refusal->token, refusal->completeness);
         return;
     }
-    const auto rows = yuzu::bitlocker::linux_dm::luks_state_rows(scan.devices, scan.damaged, constraint);
+    const auto rows = yuzu::bitlocker::linux_dm::luks_state_rows(scan.devices, scan.damaged,
+                                                                 scan.reencrypting, constraint);
     emit_state(ctx, rows, constraint);
 }
 

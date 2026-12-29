@@ -55,6 +55,8 @@ Header luks_header(unsigned char version, unsigned char named_offset) {
     Header h{};
     std::memcpy(h.data(), "LUKS\xba\xbe", 6);
     h[7] = version;
+    if (version == 2)
+        h[14] = 0x40; // hdr_size 0x4000, big-endian at byte 8
     h[263] = named_offset; // low byte of the big-endian offset at 256
     return h;
 }
@@ -79,6 +81,28 @@ LuksProbe probe_device(std::size_t size, const Header& block, std::uint64_t at =
             if (at >= offset && at - offset < got)
                 std::memcpy(out + (at - offset), block.data(),
                             std::min<std::size_t>(block.size(), got - (at - offset)));
+            return static_cast<long>(got);
+        });
+}
+
+/// A device of @p size bytes: @p header at 0, @p bytes at @p at and zeros elsewhere, at most
+/// 64 KiB to a read. A read that reaches @p bad fails.
+LuksProbe probe_holding(const Header& header, std::uint64_t at, std::string_view bytes,
+                        std::size_t size, std::uint64_t bad = 0) {
+    return yuzu::agent::detail::probe_luks_signature(
+        [&](std::uint64_t offset, unsigned char* out, std::size_t n) -> long {
+            if (offset >= size)
+                return 0;
+            const std::size_t got = std::min<std::size_t>(
+                {n, size - static_cast<std::size_t>(offset), 0x10000});
+            if (bad != 0 && offset + got > bad)
+                return -EIO;
+            std::memset(out, 0, got);
+            if (offset == 0)
+                std::memcpy(out, header.data(), std::min(got, header.size()));
+            for (std::size_t i = 0; i < bytes.size(); ++i)
+                if (at + i >= offset && at + i < offset + got)
+                    out[at + i - offset] = static_cast<unsigned char>(bytes[i]);
             return static_cast<long>(got);
         });
 }
@@ -115,7 +139,10 @@ TEST_CASE("luks scan: the sysfs listing drops only an entry whose hidden attribu
 TEST_CASE("luks signature: the header at offset 0", "[luks_scan_read][agent]") {
     const auto is = [](LuksProbe p, LuksProbeResult want) { return p.result == want && p.error == 0; };
     CHECK(is(probe_device(4096, luks_header(1, 9)), LuksProbeResult::luks));
-    CHECK(is(probe_device(4096, luks_header(2, 0)), LuksProbeResult::luks));
+    CHECK(is(probe_device(0x4000, luks_header(2, 0)), LuksProbeResult::luks));
+    Header odd_size = luks_header(2, 0);
+    odd_size[14] = 0x30; // 0x3000 is no header size
+    CHECK(is(probe_device(0x4000, odd_size), LuksProbeResult::damaged));
     CHECK(is(probe_device(4096, Header{}), LuksProbeResult::not_luks));
     // the magic alone is not a volume: another version, or a version 2 header naming another
     // offset, is damaged
@@ -192,38 +219,18 @@ TEST_CASE("luks signature: a header beside another filesystem's signature is dam
         {{1048576}, {"\x0d\xd0\x01\xc0"}},
         {{2097152}, {"\x5e\xf1\xab\x2f"}}};
 
-    // a device of `size` bytes: `header` at 0, `magic` at `at`, at most 64 KiB to a read, and a
-    // read that reaches `bad` failing
-    const auto probe = [](const Header& header, std::uint64_t at, std::string_view magic,
-                          std::size_t size, std::uint64_t bad = 0) {
-        return yuzu::agent::detail::probe_luks_signature(
-            [&](std::uint64_t offset, unsigned char* out, std::size_t n) -> long {
-                if (offset >= size)
-                    return 0;
-                const std::size_t got = std::min<std::size_t>({n, size - static_cast<std::size_t>(offset), 0x10000});
-                if (bad != 0 && offset + got > bad)
-                    return -EIO;
-                std::memset(out, 0, got);
-                if (offset == 0)
-                    std::memcpy(out, header.data(), std::min(got, header.size()));
-                for (std::size_t i = 0; i < magic.size(); ++i)
-                    if (at + i >= offset && at + i < offset + got)
-                        out[at + i - offset] = static_cast<unsigned char>(magic[i]);
-                return static_cast<long>(got);
-            });
-    };
     constexpr std::size_t kDevice = 0x420000;
-    CHECK(probe(luks_header(1, 0), 0, {}, kDevice).result == LuksProbeResult::luks);
+    CHECK(probe_holding(luks_header(1, 0), 0, {}, kDevice).result == LuksProbeResult::luks);
     for (const unsigned char version : {1, 2}) {
         for (const auto& [places, magics] : others) {
             for (const std::uint64_t at : places) {
                 for (const std::string_view magic : magics) {
                     CAPTURE(int{version}, at, magic);
-                    const LuksProbe found = probe(luks_header(version, 0), at, magic, kDevice);
+                    const LuksProbe found = probe_holding(luks_header(version, 0), at, magic, kDevice);
                     REQUIRE(found.result == LuksProbeResult::damaged);
                     REQUIRE(found.full_header);
                     // the same bytes one place along are not that signature
-                    REQUIRE(probe(luks_header(version, 0), at + 1, magic, kDevice).result ==
+                    REQUIRE(probe_holding(luks_header(version, 0), at + 1, magic, kDevice).result ==
                             LuksProbeResult::luks);
                 }
             }
@@ -235,17 +242,54 @@ TEST_CASE("luks signature: a header beside another filesystem's signature is dam
         for (const std::uint64_t slot : {0, 4, 127}) {
             CAPTURE(slot);
             const std::uint64_t at = 0x20000 + slot * 1024;
-            CHECK(probe(luks_header(1, 0), at, magic, kDevice).result == LuksProbeResult::damaged);
-            CHECK(probe(luks_header(1, 0), at + 1, magic, kDevice).result == LuksProbeResult::luks);
+            CHECK(probe_holding(luks_header(1, 0), at, magic, kDevice).result == LuksProbeResult::damaged);
+            CHECK(probe_holding(luks_header(1, 0), at + 1, magic, kDevice).result == LuksProbeResult::luks);
         }
-        CHECK(probe(luks_header(1, 0), 0x40000, magic, kDevice).result == LuksProbeResult::luks);
+        CHECK(probe_holding(luks_header(1, 0), 0x40000, magic, kDevice).result == LuksProbeResult::luks);
     }
     // a device that ends before the signature's place is a LUKS device still
-    CHECK(probe(luks_header(1, 0), 1080, "\x53\xef", 1024).result == LuksProbeResult::luks);
+    CHECK(probe_holding(luks_header(1, 0), 1080, "\x53\xef", 1024).result == LuksProbeResult::luks);
     // a place that cannot be read is not an absence of another filesystem
-    const LuksProbe failed = probe(luks_header(1, 0), 1080, "\x53\xef", kDevice, 0x100000);
+    const LuksProbe failed = probe_holding(luks_header(1, 0), 1080, "\x53\xef", kDevice, 0x100000);
     CHECK(failed.result == LuksProbeResult::unread);
     CHECK(failed.error == EIO);
+}
+
+TEST_CASE("luks signature: a header that requires re-encryption is not a plain LUKS device",
+          "[luks_scan_read][agent]") {
+    using LR = LuksProbeResult;
+    constexpr std::size_t kDevice = 0x420000;
+    // `cryptsetup reencrypt --encrypt --init-only` writes this requirement
+    constexpr std::string_view kRequired =
+        R"({"config":{"requirements":{"mandatory":["online-reencrypt-v2"]}}})";
+    const LuksProbe found = probe_holding(luks_header(2, 0), 4096, kRequired, kDevice);
+    CHECK(found.result == LR::reencrypting);
+    CHECK(found.full_header);
+    CHECK(probe_holding(luks_header(2, 0), 4096, R"(["online-reencrypt"])", kDevice).result ==
+          LR::reencrypting);
+    CHECK(probe_holding(luks_header(2, 0), 4096, R"(["offline-reencrypt"])", kDevice).result ==
+          LR::luks);
+    // version 1 has no JSON area, and a version 2 one ends at its first NUL and at hdr_size
+    CHECK(probe_holding(luks_header(1, 0), 4096, kRequired, kDevice).result == LR::luks);
+    using std::literals::string_view_literals::operator""sv;
+    CHECK(probe_holding(luks_header(2, 0), 4096, "{}\0online-reencrypt"sv, kDevice).result ==
+          LR::luks);
+    CHECK(probe_holding(luks_header(2, 0), 0x4000, kRequired, kDevice).result == LR::luks);
+    // the largest header area is read to its end
+    Header large = luks_header(2, 0);
+    large[13] = 0x40; // hdr_size 0x400000
+    large[14] = 0;
+    std::string json(0x3ff000 - 16, ' ');
+    json += "online-reencrypt";
+    CHECK(probe_holding(large, 4096, json, kDevice).result == LR::reencrypting);
+    // a JSON area that fails, or that the device does not hold in full, is not read as one without
+    // the requirement
+    for (const LuksProbe& unread :
+         {probe_holding(luks_header(2, 0), 4096, kRequired, kDevice, 0x2000),
+          probe_holding(luks_header(2, 0), 4096, kRequired, 0x3000)}) {
+        CHECK(unread.result == LR::unread);
+        CHECK(unread.error == EIO);
+    }
 }
 
 TEST_CASE("luks signature: a failed read is unread with its errno", "[luks_scan_read][agent]") {
@@ -345,7 +389,7 @@ TEST_CASE("luks scan: every listed device is probed, and each one not probed is 
           "[luks_scan_read][agent]") {
     REQUIRE(slot_recovers());
     auto ops = ops_over({"sda", "sda1", "sdb", "sdc", "gone", "sdd", "dm-0", "gone-luks",
-                         "gone-damaged"});
+                         "gone-damaged", "sde"});
     ops.probe = [](const std::string& name) {
         if (name == "gone-damaged")
             return LuksProbe{LuksProbeResult::damaged, 0};
@@ -359,6 +403,8 @@ TEST_CASE("luks scan: every listed device is probed, and each one not probed is 
             return LuksProbe{LuksProbeResult::unread, ENXIO};
         if (name == "sdd")
             return LuksProbe{LuksProbeResult::damaged, 0};
+        if (name == "sde")
+            return LuksProbe{LuksProbeResult::reencrypting, 0};
         return LuksProbe{LuksProbeResult::not_luks, 0};
     };
     ops.listed = [](const std::string& name) { return !name.starts_with("gone"); };
@@ -368,6 +414,7 @@ TEST_CASE("luks scan: every listed device is probed, and each one not probed is 
     CHECK_FALSE(r.listing_failed);
     CHECK(r.devices == std::vector<std::string>{"sda1", "dm-0"});
     CHECK(r.damaged == std::vector<std::string>{"sdd"});
+    CHECK(r.reencrypting == std::vector<std::string>{"sde"});
     CHECK(r.unread == std::vector<int>{ENOENT, 0}); // the "gone" ones left the list: not counted
 }
 

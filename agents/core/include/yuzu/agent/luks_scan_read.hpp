@@ -43,7 +43,9 @@ namespace yuzu::agent {
 /// What one probe of a listed device found. `damaged` is a LUKS signature that does not show a
 /// volume by itself: no valid primary header (a LUKS2 volume cryptsetup can still open from its
 /// second header, or a leftover of one), or a valid one beside another filesystem's signature.
-enum class LuksProbeResult { unread, not_luks, luks, damaged };
+/// `reencrypting` is a LUKS2 header that requires online re-encryption: the data can be part
+/// plaintext.
+enum class LuksProbeResult { unread, not_luks, luks, damaged, reencrypting };
 
 struct LuksProbe {
     LuksProbeResult result = LuksProbeResult::unread;
@@ -58,6 +60,7 @@ struct LuksScan {
     bool listing_failed = false; ///< /sys/class/block could not be walked to its end
     std::vector<std::string> devices; ///< names (`sda3`, `dm-0`) that hold a LUKS superblock
     std::vector<std::string> damaged; ///< names whose probe read `damaged`
+    std::vector<std::string> reencrypting; ///< names whose probe read `reencrypting`
     std::vector<int> unread; ///< one LuksProbe::error per device not probed and still listed
 };
 
@@ -92,23 +95,29 @@ inline bool has_luks_magic(const std::array<unsigned char, kLuksHeaderBytes>& he
     return std::memcmp(header.data(), "LUKS\xba\xbe", 6) == 0;
 }
 
+/// The big-endian 64-bit number at @p at of @p header.
+inline std::uint64_t big_endian_at(const std::array<unsigned char, kLuksHeaderBytes>& header,
+                                   std::size_t at) {
+    std::uint64_t value = 0;
+    for (std::size_t i = at; i < at + 8; ++i)
+        value = value << 8 | header[i];
+    return value;
+}
+
+/// The LUKS2 header area sizes the format allows (libblkid's list): the binary header and its JSON
+/// area. A second header sits straight after the first, so these are also its places.
+inline constexpr std::array<std::uint64_t, 9> kLuks2SecondaryOffsets{
+    0x4000, 0x8000, 0x10000, 0x20000, 0x40000, 0x80000, 0x100000, 0x200000, 0x400000};
+
 /// Whether @p header, read at offset 0, is a valid LUKS header: the magic, version 1, or version 2
-/// naming offset 0 (both big-endian; the offset at byte 256). No checksum is verified.
+/// naming offset 0 (byte 256) and an allowed header size (byte 8). No checksum is verified.
 inline bool is_luks_header(const std::array<unsigned char, kLuksHeaderBytes>& header) {
     if (!has_luks_magic(header) || header[6] != 0 || (header[7] != 1 && header[7] != 2))
         return false;
-    if (header[7] == 1)
-        return true;
-    for (std::size_t i = 256; i < 264; ++i)
-        if (header[i] != 0)
-            return false;
-    return true;
+    return header[7] == 1 || (big_endian_at(header, 256) == 0 &&
+                              std::ranges::find(kLuks2SecondaryOffsets, big_endian_at(header, 8)) !=
+                                  kLuks2SecondaryOffsets.end());
 }
-
-/// Where a LUKS2 second header can sit: after the first, at the header area sizes the format
-/// allows (libblkid's list).
-inline constexpr std::array<std::uint64_t, 9> kLuks2SecondaryOffsets{
-    0x4000, 0x8000, 0x10000, 0x20000, 0x40000, 0x80000, 0x100000, 0x200000, 0x400000};
 
 /// Whether @p header, read at @p offset, is a LUKS2 second header: its own magic, version 2, and
 /// it names the offset it was read at, so the copy inside a partition further along does not count.
@@ -116,10 +125,7 @@ inline bool is_luks2_secondary(const std::array<unsigned char, kLuksHeaderBytes>
                                std::uint64_t offset) {
     if (std::memcmp(header.data(), "SKUL\xba\xbe", 6) != 0 || header[6] != 0 || header[7] != 2)
         return false;
-    std::uint64_t named = 0;
-    for (std::size_t i = 256; i < 264; ++i)
-        named = named << 8 | header[i];
-    return named == offset;
+    return big_endian_at(header, 256) == offset;
 }
 
 /// The signature of a format that can sit on a device without writing over offset 0: any of
@@ -194,6 +200,13 @@ inline bool shows_another_format(std::string_view front) {
     return false;
 }
 
+/// Whether the LUKS2 JSON area @p json requires online re-encryption (any spelling version).
+/// ponytail: the text is searched, not parsed, so a token that quotes the word reads the same: the
+/// safe side.
+inline bool requires_reencryption(std::string_view json) {
+    return json.substr(0, json.find('\0')).find("online-reencrypt") != std::string_view::npos;
+}
+
 /// Fills @p out from @p offset, over as many reads as it takes: the bytes read, short only at the
 /// end of the device, or -errno.
 template <class Read>
@@ -225,13 +238,21 @@ template <class Read> LuksProbe probe_luks_signature(Read&& read) {
     if (has_luks_magic(header)) {
         if (!is_luks_header(header))
             return {LuksProbeResult::damaged, 0, {}, true};
-        std::vector<unsigned char> front(kLuksFrontBytes);
+        // Version 2 has a JSON area from 4096 to hdr_size; in version 1 byte 8 is the cipher name.
+        const std::size_t json_end = header[7] == 2 ? big_endian_at(header, 8) : 0;
+        std::vector<unsigned char> front(std::max(kLuksFrontBytes, json_end));
         got = read_full(read, 0, front.data(), front.size());
         if (got < 0)
             return {LuksProbeResult::unread, static_cast<int>(-got)};
-        if (shows_another_format({reinterpret_cast<const char*>(front.data()),
-                                  static_cast<std::size_t>(got)}))
+        // A JSON area that is not all there says nothing about the data.
+        if (static_cast<std::size_t>(got) < json_end)
+            return {LuksProbeResult::unread, EIO};
+        const std::string_view bytes{reinterpret_cast<const char*>(front.data()),
+                                     static_cast<std::size_t>(got)};
+        if (shows_another_format(bytes))
             return {LuksProbeResult::damaged, 0, {}, true};
+        if (json_end != 0 && requires_reencryption(bytes.substr(4096, json_end - 4096)))
+            return {LuksProbeResult::reencrypting, 0, {}, true};
         return {LuksProbeResult::luks, 0, {}, true};
     }
     for (const std::uint64_t offset : kLuks2SecondaryOffsets) {

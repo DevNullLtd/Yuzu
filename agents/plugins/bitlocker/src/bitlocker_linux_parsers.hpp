@@ -37,11 +37,12 @@ namespace yuzu::bitlocker::linux_dm {
 }
 
 /// The rows of every device the schema can carry: `encrypted` for each LUKS device, `unknown` for
-/// each with no valid primary header, which also constrains the answer. A name the schema refuses
-/// is skipped and a device past the row cap ends the walk; each records a closed token on
-/// `constraint`.
+/// each `damaged` one (its signature does not show a volume) and each one under re-encryption,
+/// either of which constrains the answer. A name the schema refuses is skipped and a device past
+/// the row cap ends the walk; each records a closed token on `constraint`.
 [[nodiscard]] inline std::vector<std::string>
 luks_state_rows(const std::vector<std::string>& dev_names, const std::vector<std::string>& damaged,
+                const std::vector<std::string>& reencrypting,
                 yuzu::shared::ConstraintAccumulator& constraint) {
     std::vector<std::string> rows;
     const auto add = [&](const std::vector<std::string>& names, std::string_view state) {
@@ -60,8 +61,11 @@ luks_state_rows(const std::vector<std::string>& dev_names, const std::vector<std
     };
     if (!damaged.empty())
         constraint.add_failure("bitlocker:luks_primary_header_invalid");
+    if (!reencrypting.empty())
+        constraint.add_failure("bitlocker:luks_reencryption_in_progress");
     add(dev_names, "encrypted");
     add(damaged, "unknown");
+    add(reencrypting, "unknown");
     return rows;
 }
 

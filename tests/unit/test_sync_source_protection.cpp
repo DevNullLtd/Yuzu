@@ -432,7 +432,7 @@ TEST_CASE("protection parse: each OS leg's bitlocker rows parse to the expected 
     // Linux: two LUKS devices.
     yuzu::shared::ConstraintAccumulator linux_constraint;
     const auto l = parse_state(bitlocker_answer(
-        yuzu::bitlocker::linux_dm::luks_state_rows({"sda3", "dm-0"}, {}, linux_constraint)));
+        yuzu::bitlocker::linux_dm::luks_state_rows({"sda3", "dm-0"}, {}, {}, linux_constraint)));
     CHECK(l.level == "ok");
     CHECK(l.rows == Rows{{"dm-0", "encrypted", "-"}, {"sda3", "encrypted", "-"}});
 

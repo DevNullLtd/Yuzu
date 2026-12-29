@@ -69,6 +69,10 @@ LuksScan scan(const LuksScanOps& ops, std::chrono::steady_clock::time_point unti
             spdlog::warn("luks scan: {} has a LUKS signature that does not show a volume", name);
             out.damaged.push_back(name);
         }
+        else if (probe.result == LuksProbeResult::reencrypting) {
+            spdlog::warn("luks scan: {} is under LUKS2 re-encryption", name);
+            out.reencrypting.push_back(name);
+        }
         else {
             spdlog::warn("luks scan: {} not probed (errno {})", name, probe.error);
             out.unread.push_back(probe.error);
