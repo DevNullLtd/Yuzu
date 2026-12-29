@@ -21,6 +21,8 @@
 
 #include <array>
 #include <chrono>
+#include <filesystem>
+#include <fstream>
 #include <functional>
 #include <map>
 #include <memory>
@@ -472,6 +474,41 @@ TEST_CASE("protection parse: constrained and unsupported encryption answers are 
     CHECK(u.level == "unsupported");
     CHECK(u.reason == "os:no_encryption");
     CHECK(u.rows.empty());
+}
+
+namespace {
+// Lines between `== action=<action>` and its `[result_status]` line of a committed real capture.
+// A missing sample or an empty section is a failure, never a skip.
+std::string bitlocker_capture_section(const char* os, std::string_view action) {
+    const auto path = std::filesystem::path(YUZU_PLUGIN_SRC_DIR) / "bitlocker" / "docs" / "samples" /
+                      (std::string(os) + ".txt");
+    REQUIRE(std::filesystem::exists(path));
+    std::ifstream in(path);
+    std::string line, out;
+    bool on = false;
+    const std::string want = "== action=" + std::string(action);
+    while (std::getline(in, line)) {
+        if (line.rfind("== action=", 0) == 0) {
+            on = (line == want);
+        } else if (line.rfind("[result_status]", 0) == 0) {
+            on = false;
+        } else if (on) {
+            out += line + '\n';
+        }
+    }
+    REQUIRE_FALSE(out.empty());
+    return out;
+}
+} // namespace
+
+TEST_CASE("protection parse: every committed bitlocker capture reads as an ok schema answer",
+          "[sync][protection][parse][capture]") {
+    for (const char* os : {"windows", "macos", "linux"}) {
+        CAPTURE(os);
+        const auto state = parse_state(bitlocker_capture_section(os, "state"));
+        CHECK(state.level == "ok");
+        CHECK(state.reason.empty());
+    }
 }
 
 // ── typed result precedence ─────────────────────────────────────────────────
