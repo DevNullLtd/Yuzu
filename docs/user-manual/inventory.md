@@ -1599,8 +1599,8 @@ place, **Hardware** and **Software**, each its own page:
     OS, component, version (and where it was read from), path, the application folder it
     sits in, status and **Last synced**; it has no install type or last-confirmed column.
     **Last synced** turns amber after 48 hours. **Load more rows** continues from the
-    cursor. For component searches the count card also shows how many of the devices were
-    not confirmed by their last report, with a link that lists only those; installs searches
+    cursor. For component searches the count card also shows how many of the devices are
+    **Not confirmed, or silent for 72 h**, with a link that lists only those; installs searches
     carry no such figure because the model does not return one. An account scoped to
     management groups gets the rows on its own devices and no fleet count (a count of part
     of the fleet could be read as the whole), and a store that does not answer shows a retry
