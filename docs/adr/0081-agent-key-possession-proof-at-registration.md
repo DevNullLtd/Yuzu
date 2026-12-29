@@ -109,7 +109,8 @@ len16(nonce)     nonce                     (the challenge, as issued)
 - **Binding the CSR** stops a relaying party from replacing the CSR in a request whose proof it
   copied, so a renewal cannot be redirected to a key the relayer chose. The server hashes the CSR
   it actually received, never a value the request states.
-- The install is bound through the leaf: D4 step 3 checks it chains to this install's current CA.
+- The install is bound through the leaf: D4 step 3 checks it chains to a CA this install trusts for
+  agent leaves.
   Tenant binding (ADR-0074 D3) is added to the statement, as a new version, when tenants exist.
 
 Signature: ECDSA with SHA-256 for a P-256 leaf, SHA-384 for P-384 (the curve decides the hash,
@@ -206,37 +207,63 @@ true), in this order:
 2. The challenge's HMAC verifies under a key the replica holds (constant time) and names this agent
    id.
 3. The certificate in the proof parses, names this agent id the way Yuzu agent leaves do, has an
-   accepted key type, is inside its validity period, and chains to this install's current CA, all
-   checked in memory against the CA certificate the server already holds. No database read happens
-   here. A certificate is public, so carrying it costs the agent nothing.
+   accepted key type, is inside its validity period widened by the 30 s skew allowance (the database
+   clock decides at step 6.2), and chains to a CA in exactly the set the TLS layer trusts for agent
+   leaves on this install (`attested_leaf_proves`' trust set, one shared accessor), checked in
+   memory. During a planned CA rollover both CAs are in that set, so agents keep proving through it;
+   once the old CA leaves the set its leaves fail here and on proof 1 alike, as today. No database
+   read happens here. A certificate is public, so carrying it costs the agent nothing.
 4. The signature verifies over D2's statement (which binds the certificate's SHA-256) with that
    certificate's public key.
-5. Only now, with a valid signature in hand, does the database see the proof: one transaction (step
-   6). So a caller with free challenges and junk signatures costs the server a certificate parse
-   and one ECDSA verification (tens of microseconds) and no database work, bounded by the challenge
-   capacity limit and the gateway buckets (D5). There is no leaf cache and no read limiter.
+5. Only now, with a valid signature in hand, does the database see the proof. A junk proof costs the
+   server a parse of at most 4 KiB of DER and two ECDSA verifications (the chain and the statement,
+   roughly 100 to 200 µs) and no database work. A challenge is spent only on success, so one valid
+   challenge can carry many junk `Register` attempts for its 60 s: this cost is per `Register`,
+   bounded by `Register` admission (D5), not by the challenge limit. Each replica stops verifying
+   a nonce after 3 failed verifications (in memory, bounded by the nonce lifetime). There is no leaf
+   cache and no read limiter.
 6. The transaction, on one pooled connection, through the cross-store owner named below:
    1. take the per-agent advisory lock `pg_try_advisory_xact_lock(hashtextextended('ca_agent_leaf:'
-      || agent_id, 0))`, the lock `CaStore::supersede_older_leaves` already uses, retrying for at
+      || agent_id, 0))`, the lock `CaStore::revoke_older_agent_leaves` already takes, retrying for at
       most 2 s; a lock not taken in time is `LookupFailed` (`cause=proof_spent`);
    2. read the leaf's `ca_issued` row by its SHA-256 and agent id: it must be active, unexpired on
       the database clock, `purpose = 'agent'`, and not retired (below). A row that is absent or
       revoked is `no_matching_leaf`; one that is retired is `retired_leaf`;
    3. the spend statement (D3);
    4. the proven-leaf bookkeeping below;
-   5. the issuance decision, and any issuance, on this same connection inside this transaction.
+   5. the issuance decision and, when it issues, the recording of an already-signed leaf
+      (`record_issued`), all on this same connection.
 
-   Any failure rolls the whole transaction back, so nothing is stamped, retired, spent or issued,
+   Any failure rolls the whole transaction back, so nothing is stamped, retired, spent or recorded,
    and is `LookupFailed` (`cause=proof_spent`); the next proof retries it. A connection not
-   acquired within the pool's acquire timeout is the same. At ADR-0074 D14's 1,667/s with a 50 ms
-   p99 the transaction holds about 80 connections; the pool is sized for that and the storm test
-   measures it.
+   acquired within the pool's acquire timeout is the same. The transaction does no disk, key or
+   network work and takes no second lease (ADR-0012 rules 2(b) and 2(c)): every `CaStore` read it
+   needs is a variant that takes the caller's connection, and its audit row is written after commit.
+   At ADR-0074 D14's 1,667/s with a 50 ms p99 it holds about 80 connections; the pool is sized for
+   that and the storm test measures it.
 
-**Issuance takes the same lock on every path.** Today `sign_agent_csr` (the single signer) takes no
-lock; only the token re-enrolment revoke does (`ca_store.cpp`, residual #8254). The implementation
-moves the lock into the caller's transaction around every agent-leaf issuance, on the certificate
-path and the token path too, so issuance, retirement and the proven-leaf stamp are serialised per
-agent across replicas. This is a change to the single signer, under the PKI row.
+**Issuance is split: sign outside, record under the lock, on every path.** Today `sign_agent_csr`
+(the single signer) takes no lock; only the token re-enrolment revoke does (`ca_store.cpp`,
+residual #8254), and it reads the root and the revoked set, loads the CA key through `KeyProvider`
+(disk, or network for a remote provider), signs, records and audits, each on its own lease. The
+implementation splits it, on the certificate path and the token path too:
+
+1. **Sign, holding no lease and no lock.** The server-chosen subject, SAN and EKU (the CSR's are
+   still ignored), a fresh random serial, the `KeyProvider` load and the signature. A slow or failing
+   key provider therefore holds no connection and no lock; signing is bounded by its own timeout
+   (5 s) and its own concurrency cap (64 per replica, so a renewal wave cannot hold every worker),
+   and a timeout or a full cap is `LookupFailed` (`cause=ca_signer`). A leaf signed and never
+   recorded is never sent and is not valid: no row means `no_matching_leaf` on the key path, and
+   proof 1 and `is_revoked` read the row too.
+2. **Record under the lock**, in the transaction above: re-check that the issuance decision still
+   holds (the proving leaf is still the newest proven live leaf, and nothing else was recorded for
+   the agent since the decision) and insert the row. If it no longer holds, the signed leaf is
+   discarded and the answer is `accepted` without a certificate.
+3. **Audit after commit**, as today.
+
+So issuance, retirement and the proven-leaf stamp are serialised per agent across replicas, and the
+signing work is outside every transaction. This is a change to the single signer, under the PKI row;
+the lock order against today's `ca_store` writers is tested at implementation.
 
 **Cross-store owner.** Step 6 writes `registration_proof_spent` (owned by
 `RegistrationProofStore`) and `ca_issued` (owned by `CaStore`) in one transaction, so it goes
@@ -256,7 +283,8 @@ transaction:
   column). A retired leaf is **not revoked**: it stays out of the CRL, and the TLS layer and proof 1
   still admit it exactly as today; this ADR's key proof refuses it (step 6). Issuance refuses it on
   every path (below), and a proof 1 that presents a retired leaf is counted and alerted
-  (`retired_leaf_presented`), because it is either a restored agent or a stolen key. So the CRL and
+  (`retired_leaf_presented`, counted per presentation but alerted once per serial per day), because
+  it is either a restored agent or a stolen key. So the CRL and
   TLS admission do not change, and ADR-0074 D6's plan for two valid leaves after a renewal
   and its renewal generation counter stay its own decision; when D6 lands, its rule replaces this
   one for both proofs.
@@ -285,7 +313,11 @@ refusal message, so it retries until one arrives. `server-admin.md` carries the 
 with a retired leaf's key can still earn a resend of that retired certificate through
 `recorded_leaf_for_csr`; that admits nobody (the certificate is public, and its next key proof reads
 `retired_leaf`). Retired leaves still count toward the 8-leaf read and are shown as active on the
-`/crypto` dashboard, with a retired marker.
+`/crypto` dashboard, with a retired marker. An agent restored from a backup on a direct or
+witnessing listener is still admitted by proof 1 but can never renew; its CSR answer carries the
+distinct refusal `renewal_superseded` (counted, and named in the runbook as "re-enrol this device
+with a token"), so the operator can find it before its leaf expires, and the alert fires once per
+serial per day rather than on every connection.
 
 So an agent whose renewal answer was lost, or that restarted before saving the new leaf, still holds
 the newest proven leaf and renews again; and the key of a leaf that a proven successor has replaced
@@ -303,7 +335,7 @@ no leaf"):
   timeout or pool timeout in step 6's transaction is **`LookupFailed`**: answered `UNAVAILABLE`
   under `enforce`, and under `audit` counted as `lookup_failed`, never as an unproven
   re-registration. `lookup_failed` gains a `cause` label (`ca_store`, `proof_key`,
-  `proof_spent`), seeded only on that outcome, so the existing alert and runbook
+  `proof_spent`, `ca_signer`), seeded only on that outcome, so the existing alert and runbook
   name the right store.
 - A challenge the server failed to issue (`K` not in memory, capacity shedding) is counted on the
   server (`yuzu_register_challenge_total{result}`); the alerts and the soak read that count, not an
@@ -455,7 +487,8 @@ All are pre-seeded and closed-label (`docs/user-manual/metrics.md`):
   `lookup_failed` gains `cause`, seeded only on that outcome.
 - `yuzu_register_reregistration_audit_write_failures_total`
 - `yuzu_register_proof_spent_rows` (gauge), `yuzu_register_proof_prune_lag_seconds` (oldest
-  unpruned `not_after` minus the database's now), `yuzu_register_proof_spend_seconds` (histogram
+  unpruned `not_after` minus the database's now), `yuzu_register_proof_sign_seconds` (histogram of the signing step outside the transaction),
+  `yuzu_register_proof_spend_seconds` (histogram
   of step 6's transaction), `yuzu_register_proof_key_age_seconds`.
 - Gateway: challenge RPC counters by result, including the breaker-neutral count, bucket refusals
   by bucket, and the replay outcome `proof_required`.
