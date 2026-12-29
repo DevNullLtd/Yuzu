@@ -884,9 +884,18 @@ TEST_CASE("route: POST .../sync — protection is an accepted source and the ref
         auto res = h.sink.Post("/api/v1/hardware/agent-1/sync", R"({"source":"Protection"})");
         REQUIRE(res);
         CHECK(res->status == 400);
-        CHECK(contains(res->body, "software_licensing, protection, all"));
+        CHECK(contains(res->body, "software_licensing, protection, os_support, all"));
         CHECK(h.sync_dispatch_calls == 0);
     }
+}
+
+TEST_CASE("route: POST .../sync — os_support is an accepted source", "[hardware][route][rest]") {
+    HwHarness h;
+    auto res = h.sink.Post("/api/v1/hardware/agent-1/sync", R"({"source":"os_support"})");
+    REQUIRE(res);
+    CHECK(res->status == 202);
+    CHECK(contains(res->body, R"("source":"os_support")"));
+    CHECK(h.sync_dispatch_calls == 1);
 }
 
 TEST_CASE("route: POST .../sync — non-string source is a 400, not an uncaught throw "
