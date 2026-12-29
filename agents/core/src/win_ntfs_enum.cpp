@@ -133,7 +133,7 @@ UsnJournalBatch journal_batch_of(std::uint64_t journal_id, std::uint64_t start_u
         out.end = UsnJournalEnd::id_mismatch;
         return out;
     }
-    if (start_usn < at.first_usn) {
+    if (start_usn < at.first_usn || start_usn > at.next_usn) {
         out.end = UsnJournalEnd::entry_deleted;
         return out;
     }

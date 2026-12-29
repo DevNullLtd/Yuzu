@@ -798,6 +798,9 @@ TEST_CASE("journal batch: another journal or a dropped start is answered without
     };
     CHECK(journal_batch(counting, 120, 8).end == win::UsnJournalEnd::id_mismatch);
     CHECK(journal_batch(counting, 99).end == win::UsnJournalEnd::entry_deleted); // first is 100
+    const auto ahead = journal_batch(counting, 901);                             // next is 900
+    CHECK(ahead.end == win::UsnJournalEnd::entry_deleted);
+    CHECK(ahead.records.empty());
     const auto refused = journal_batch(counting, 120, 7, 1179);
     CHECK(refused.end == win::UsnJournalEnd::not_active);
     CHECK(refused.win_error == 1179);

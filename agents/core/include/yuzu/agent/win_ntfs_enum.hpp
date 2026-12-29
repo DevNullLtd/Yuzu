@@ -92,7 +92,7 @@ inline constexpr std::chrono::milliseconds kUsnJournalDeadline{5000};
 /// depends on the call made and on what the caller holds, so the caller decides.
 enum class UsnJournalEnd {
     ok,
-    entry_deleted,      ///< 1181, or a start below the first USN the journal holds
+    entry_deleted,      ///< 1181, or a start outside what the journal holds
     delete_in_progress, ///< 1178
     not_active,         ///< 1179: the volume has no journal
     id_mismatch,        ///< the journal's id is not the caller's
