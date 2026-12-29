@@ -76,6 +76,11 @@ const std::vector<pg::PgMigration>& migrations() {
          "  state    TEXT NOT NULL,"
          "  method   TEXT NOT NULL DEFAULT '',"
          "  PRIMARY KEY (agent_id, volume));"},
+        {2, "CREATE TABLE watched_service ("
+            "  agent_id TEXT NOT NULL REFERENCES agent_state (agent_id) ON DELETE CASCADE,"
+            "  name     TEXT NOT NULL,"
+            "  state    TEXT NOT NULL CHECK (state IN ('running', 'stopped', 'not_found')),"
+            "  PRIMARY KEY (agent_id, name));"},
     };
     return kMigrations;
 }
@@ -193,6 +198,29 @@ bool replace_volumes(PGconn* c, const std::string& id, const std::vector<Protect
         p));
 }
 
+bool replace_services(PGconn* c, const std::string& id,
+                      const std::vector<ProtectionService>& rows) {
+    if (!ok_cmd(pg::exec_params(
+            c, "DELETE FROM protection_store.watched_service WHERE agent_id = $1", Params{id})))
+        return false;
+    if (rows.empty())
+        return true;
+    std::vector<std::string_view> names, states;
+    for (const auto& r : rows) {
+        names.emplace_back(r.name);
+        states.emplace_back(r.state);
+    }
+    Params p;
+    p.push_back(id);
+    p.push_back(pg::to_text_array(names));
+    p.push_back(pg::to_text_array(states));
+    return ok_cmd(
+        pg::exec_params(c,
+                        "INSERT INTO protection_store.watched_service (agent_id, name, state) "
+                        "SELECT $1, n, s FROM unnest($2::text[], $3::text[]) AS t(n, s)",
+                        p));
+}
+
 } // namespace
 
 ProtectionStore::ProtectionStore(pg::PgPool& pool) : pool_(pool) {
@@ -266,6 +294,8 @@ bool ProtectionStore::replace_report(std::string_view agent_id, std::string_view
         if (status_ok && !replace_av_status(c, id, report.av_status))
             return false;
         if (volumes_ok && !replace_volumes(c, id, report.volumes))
+            return false;
+        if (report.sections[3].level == "ok" && !replace_services(c, id, report.services))
             return false;
         return true;
     });
@@ -350,7 +380,7 @@ ProtectionStore::snapshot(std::string_view agent_id) {
         snap.first_seen_ms = result_i64(hdr, 0, 1);
         snap.last_seen_ms = result_i64(hdr, 0, 2);
 
-        // A section the header has no row for cannot occur (replace_report writes all three);
+        // A section the header has no row for cannot occur (replace_report writes all four);
         // the default level keeps such a record from reading as healthy.
         for (auto& s : snap.report.sections)
             s.level = "unavailable";
@@ -406,6 +436,17 @@ ProtectionStore::snapshot(std::string_view agent_id) {
         for (int i = 0; i < PQntuples(vol.get()); ++i)
             snap.report.volumes.push_back(
                 {result_str(vol, i, 0), result_str(vol, i, 1), result_str(vol, i, 2)});
+        pg::PgResult svc = pg::exec_params(
+            c,
+            "SELECT name, state FROM protection_store.watched_service WHERE agent_id = $1 "
+            "ORDER BY name",
+            Params{id});
+        if (svc.status() != PGRES_TUPLES_OK) {
+            error_msg = std::string("watched_service: ") + PQerrorMessage(c);
+            return false;
+        }
+        for (int i = 0; i < PQntuples(svc.get()); ++i)
+            snap.report.services.push_back({result_str(svc, i, 0), result_str(svc, i, 1)});
         return true;
     });
     if (!ok) {
@@ -427,7 +468,7 @@ bool ProtectionStore::delete_agent(std::string_view agent_id) {
     if (!open_)
         return false;
     const std::string id{agent_id};
-    // The header's foreign keys cascade to the other four tables, so one DELETE erases the agent
+    // The header's foreign keys cascade to the other five tables, so one DELETE erases the agent
     // whole. The lock is the one the writes take (decommission against an in-flight replace).
     const bool committed = pool_.with_txn_for(kIngestAcquireTimeout, [&](PGconn* c) -> bool {
         if (pg::exec_params(

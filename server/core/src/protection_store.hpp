@@ -3,8 +3,8 @@
 /// @file protection_store.hpp
 /// Born-on-Postgres store for the `protection` daily-sync source (ADR-0016; schema
 /// `protection_store`): per agent, the last protection report the server accepted — a header, the
-/// status of each of the three sections (av_product, av_status, encryption) and the rows of the
-/// sections that were read in full.
+/// status of each of the four sections (av_product, av_status, encryption, service) and the rows of
+/// the sections that were read in full.
 ///
 /// A SECTION IS REPLACED ONLY WHEN IT IS `ok`. A report that could not read a section sends its
 /// status alone, so the rows already stored stay and the section's level and reason move: the
@@ -61,7 +61,7 @@ struct ProtectionSnapshot {
     std::int64_t last_seen_ms{0};
     /// Per section, in `kProtectionSectionNames` order: when its rows were last confirmed, nullopt
     /// when they never were (the section has never been read in full).
-    std::array<std::optional<std::int64_t>, 3> confirmed_at_ms;
+    std::array<std::optional<std::int64_t>, 4> confirmed_at_ms;
     /// The stored levels, reasons and rows. A section's rows are whatever was last stored for it,
     /// whatever its level says now: read the level with `confirmed_at_ms`.
     ProtectionReport report;

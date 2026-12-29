@@ -36,6 +36,7 @@ constexpr std::array<std::string_view, 5> kProductStates = {"active", "snoozed",
 constexpr std::array<std::string_view, 3> kRealtimeStates = {"enabled", "disabled", "unknown"};
 constexpr std::array<std::string_view, 6> kEncryptionStates = {
     "encrypted", "suspended", "encrypting", "decrypting", "not_encrypted", "unknown"};
+constexpr std::array<std::string_view, 3> kServiceStates = {"running", "stopped", "not_found"};
 
 template <std::size_t N>
 bool in(const std::array<std::string_view, N>& vocabulary, std::string_view v) {
@@ -148,7 +149,7 @@ std::expected<ProtectionReport, std::string> parse_protection_blob(std::string_v
     const auto cfg = fields_of(records[0]);
     if (cfg.size() != 3 || cfg[0] != "cfg" || cfg[1] != "schema")
         return refuse("bad_cfg");
-    if (cfg[2] != "1")
+    if (cfg[2] != "2")
         return refuse("bad_version");
 
     ProtectionReport out;
@@ -193,7 +194,7 @@ std::expected<ProtectionReport, std::string> parse_protection_blob(std::string_v
                 return refuse("duplicate_row");
             out.av_status = ProtectionAvStatus{std::string(f[1]),
                                                f[2] == "-" ? std::string{} : std::string(f[2])};
-        } else { // encryption|<volume>|<state>|<method>
+        } else if (section == 3) { // encryption|<volume>|<state>|<method>
             if (f.size() != 4 || !volume_ok(f[1]) || !in(kEncryptionStates, f[2]) || !method_ok(f[3]))
                 return refuse("bad_row");
             if (!seen.insert(std::string(f[1])).second)
@@ -202,6 +203,15 @@ std::expected<ProtectionReport, std::string> parse_protection_blob(std::string_v
                 return refuse("row_cap");
             out.volumes.push_back({std::string(f[1]), std::string(f[2]),
                                    f[3] == "-" ? std::string{} : std::string(f[3])});
+        } else { // service|<name>|<state>
+            if (f.size() != 3 || !collection_settings::service_name_ok(f[1]) ||
+                !in(kServiceStates, f[2]))
+                return refuse("bad_row");
+            if (!seen.insert(std::string(f[1])).second)
+                return refuse("duplicate_row");
+            if (out.services.size() >= collection_settings::kMaxWatchedServices)
+                return refuse("row_cap");
+            out.services.push_back({std::string(f[1]), std::string(f[2])});
         }
     }
     if (section != kProtectionSectionNames.size())
