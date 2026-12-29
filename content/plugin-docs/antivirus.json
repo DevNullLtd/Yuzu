@@ -172,14 +172,14 @@
     }
   ],
   "description": "Antivirus product detection, status, and Defender exclusions",
-  "how_it_works": "`products` and `status` answer in the protection row schema (ADR-0016, the daily-sync `protection` source): one leading `status|<action>|<supported|constrained|unsupported>|<tokens or ->` row, then `av_product|<name>|<state>` rows for `products` or one `av_status|<realtime>|<date or ->` row for `status`. The status row is written first on every OS, including a failed or empty read, so a reader can tell \"nothing installed\" from \"could not read\".\n\n`products` lists installed or running AV products. Windows queries `root\\SecurityCenter2` for `AntiVirusProduct` rows in-process via WMI and decodes each `productState` into `active`, `snoozed`, `inactive` or `unknown`. Linux checks ClamAV, CrowdStrike Falcon and Sophos by exact process name (`pgrep -x`, never a command-line match) and CrowdStrike Falcon, Sophos, SentinelOne and ESET by install path. macOS reads the XProtect definition bundle for identity, enumerates endpoint-security system extensions for third-party EDR/AV, and falls back to a vendor probe for those the extension registry did not already report: CrowdStrike Falcon by exact process name and install path, Sophos and SentinelOne by install path alone. Names are normalised (control characters folded, 128-byte clamp), de-duplicated after the clamp with the strongest state kept, and capped at 16 rows; a longer list answers `constrained` with `antivirus:products_truncated`.\n\n`status` reports real-time protection and definitions freshness in one `av_status` row. Windows queries `MSFT_MpComputerStatus` and reports `enabled` or `disabled` with the signature-updated date. Linux reports `unknown` real-time protection with the newer of the ClamAV `daily.cvd` and `daily.cld` modification dates, with no spawn. macOS reports `unknown` real-time protection with the XProtect bundle's modification date, plus `definition_version`, `remediator_version` and `mrt_version` lines; an unreadable bundle answers `constrained` with `xprotect:bundle_unreadable`. Only Windows exposes a real-time-protection field.\n\n`av_exclusions` is Windows-only: it reads Defender's Paths/Processes/Extensions exclusion keys from both the operator-editable local hive and the GPO/MDM policy hive, merges the two with per-entry provenance, and reports the worst of six subkey-read outcomes as the action's status. Linux and macOS have no equivalent exclusion store to read, so the action reports `unsupported` there rather than guessing. It keeps its own row kinds and is not part of the protection schema.\n\nThe plugin deliberately stops at raw posture: a snoozed or disabled product is reported honestly, never normalized into a compliance verdict, since that judgment belongs to a downstream policy engine.",
+  "how_it_works": "`products` and `status` answer in the protection row schema (ADR-0016, the daily-sync `protection` source): one leading `status|<action>|<supported|constrained|unsupported>|<tokens or ->` row, then `av_product|<name>|<state>` rows for `products` or one `av_status|<realtime>|<date or ->` row for `status`. The status row is written first on every OS, including a failed or empty read, so a reader can tell \"nothing installed\" from \"could not read\".\n\n`products` lists installed or running AV products. Windows queries `root\\SecurityCenter2` for `AntiVirusProduct` rows in-process via WMI and decodes each `productState` into `active`, `snoozed`, `inactive` or `unknown` (an unrecognised protection code is `unknown`). Linux checks ClamAV, CrowdStrike Falcon and Sophos by exact process name (`pgrep -x`, never a command-line match; a defunct process does not count) and ClamAV, CrowdStrike Falcon, Sophos, SentinelOne and ESET by install path. macOS reads the XProtect definition bundle for identity, enumerates endpoint-security system extensions for third-party EDR/AV, and falls back to a vendor probe for each vendor with no extension under its bundle id prefix: CrowdStrike Falcon by exact process name and install path, Sophos and SentinelOne by install path alone. Names are normalised (control characters folded, 128-byte clamp), de-duplicated after the clamp with the strongest state kept, and capped at 16 rows; a longer list answers `constrained` with `antivirus:products_truncated`, and a product with no name gets no row and answers `constrained` with `antivirus:product_unnamed`. An extension listing that is capped, or whose rows do not number what it announces, is a failed read.\n\n`status` reports real-time protection and definitions freshness in one `av_status` row. Windows queries `MSFT_MpComputerStatus` and reports `enabled` or `disabled` with the signature-updated date; a truncated result, or an instance with no readable real-time property, answers `constrained`. Linux reports `unknown` real-time protection with the newer of the ClamAV `daily.cvd` and `daily.cld` modification dates, with no spawn. macOS reports `unknown` real-time protection with the XProtect bundle's modification date, plus `definition_version`, `remediator_version` and `mrt_version` lines; an unreadable bundle answers `constrained` with `xprotect:bundle_unreadable`. Only Windows exposes a real-time-protection field.\n\nEvery install-path, database and bundle check is agent-core's bounded `stat()` (2 seconds, ADR-3008). One that does not answer constrains the answer with `antivirus:deadline_exceeded`, `antivirus:call_in_progress` or `antivirus:abandoned_call_pending`, and the daily sync skips that cycle.\n\n`av_exclusions` is Windows-only: it reads Defender's Paths/Processes/Extensions exclusion keys from both the operator-editable local hive and the GPO/MDM policy hive, merges the two with per-entry provenance, and reports the worst of six subkey-read outcomes as the action's status. Linux and macOS have no equivalent exclusion store to read, so the action reports `unsupported` there rather than guessing. It keeps its own row kinds and is not part of the protection schema.\n\nThe plugin deliberately stops at raw posture: a snoozed or disabled product is reported honestly, never normalized into a compliance verdict, since that judgment belongs to a downstream policy engine.",
   "inputs": [],
   "kind": {
     "collector": true,
     "gathered": true,
     "mutating": false
   },
-  "leg_hash": "ec6dfbddbc01",
+  "leg_hash": "c9afa7068bfb",
   "manifest_version": 1,
   "name": "antivirus",
   "outputs": [
@@ -229,7 +229,7 @@
     {
       "columns": [
         {
-          "description": "Row shape discriminator. Values: status (exactly one per result, always first), av_status (one), definition_version and last_quick_scan (detail rows).",
+          "description": "Row shape discriminator. Values: status (exactly one per result, always first; four fields, the fourth the comma-joined constraint tokens or \"-\"), av_status (one), definition_version and last_quick_scan (detail rows).",
           "example": "av_status",
           "name": "row_kind",
           "platforms": [
@@ -254,19 +254,9 @@
           "values": null
         },
         {
-          "description": "av_status rows: the date of the last signature update, YYYY-MM-DD, or \"-\". Status rows: the completeness level (supported, constrained, unsupported).",
+          "description": "av_status rows: the date of the last signature update, YYYY-MM-DD, or \"-\". Status rows: the completeness level (supported, constrained, unsupported). Detail rows: \"-\".",
           "example": "2026-09-06",
           "name": "detail",
-          "platforms": [
-            "windows"
-          ],
-          "type": "string",
-          "values": null
-        },
-        {
-          "description": "Status rows only: the comma-joined tokens that say why the read is constrained (for example defender:no_status_instance or antivirus:defender_namespace_unavailable), or \"-\" when none.",
-          "example": "-",
-          "name": "tokens",
           "platforms": [
             "windows"
           ],
@@ -279,7 +269,7 @@
     {
       "columns": [
         {
-          "description": "Row shape discriminator. Values: status (exactly one per result, always first), av_product (one per distinct product), xprotect_version and edr (macOS detail rows).",
+          "description": "Row shape discriminator. Values: status (exactly one per result, always first; four fields, the fourth the comma-joined constraint tokens or \"-\"), av_product (one per distinct product), xprotect_version and edr (macOS detail rows).",
           "example": "av_product",
           "name": "row_kind",
           "platforms": [
@@ -308,7 +298,7 @@
           "values": null
         },
         {
-          "description": "av_product rows: the product state. Status rows: the completeness level. edr rows: the extension version. Values: active, snoozed, inactive, installed, unknown; supported, constrained, unsupported.",
+          "description": "av_product rows: the product state. Status rows: the completeness level. edr rows: the extension version. xprotect_version rows: \"-\". Values: active, snoozed, inactive, installed, unknown; supported, constrained, unsupported.",
           "example": "active",
           "name": "state",
           "platforms": [
@@ -327,18 +317,6 @@
             "constrained",
             "unsupported"
           ]
-        },
-        {
-          "description": "Status rows only: the comma-joined tokens that say why the read is constrained, or \"-\" when none (for example subprocess_runner:deadline, antivirus:products_truncated, antivirus:securitycenter2_unavailable).",
-          "example": "-",
-          "name": "tokens",
-          "platforms": [
-            "windows",
-            "linux",
-            "darwin"
-          ],
-          "type": "string",
-          "values": null
         }
       ],
       "definition_id": "security.antivirus.products"
@@ -346,7 +324,7 @@
     {
       "columns": [
         {
-          "description": "Row shape discriminator. Values: status (exactly one per result, always first), av_status (one), definition_version, remediator_version and mrt_version (detail rows).",
+          "description": "Row shape discriminator. Values: status (exactly one per result, always first; four fields, the fourth the comma-joined constraint tokens or \"-\"), av_status (one), definition_version, remediator_version and mrt_version (detail rows).",
           "example": "av_status",
           "name": "row_kind",
           "platforms": [
@@ -372,19 +350,9 @@
           "values": null
         },
         {
-          "description": "av_status rows: the XProtect bundle Info.plist modification date, YYYY-MM-DD, in UTC. Status rows: the completeness level (supported, constrained).",
+          "description": "av_status rows: the XProtect bundle Info.plist modification date, YYYY-MM-DD, in UTC. Status rows: the completeness level (supported, constrained). Detail rows: \"-\".",
           "example": "2026-08-28",
           "name": "detail",
-          "platforms": [
-            "darwin"
-          ],
-          "type": "string",
-          "values": null
-        },
-        {
-          "description": "Status rows only: the comma-joined tokens that say why a read is constrained (for example xprotect:bundle_unreadable or subprocess_runner:deadline), or \"-\" when none.",
-          "example": "-",
-          "name": "tokens",
           "platforms": [
             "darwin"
           ],
@@ -395,7 +363,7 @@
       "definition_id": "security.antivirus.xprotect_status"
     }
   ],
-  "outputs_note": "Pipe-delimited rows with the first field a literal row-type discriminator. `products` and `status` begin with `status|<action>|<level>|<tokens or ->` and follow with schema rows only: `av_product|<name>|<state>` (state one of `active`, `snoozed`, `inactive`, `installed`, `unknown`) for `products`, and one `av_status|<realtime>|<date or ->` row (realtime one of `enabled`, `disabled`, `unknown`; date `YYYY-MM-DD` or `-`) for `status`. Ancillary single-purpose rows ride along where the OS has them: `edr|<bundle_id>|<version>` per macOS endpoint-security extension and `xprotect_version|<n>` on macOS `products`; `definition_version`, `last_quick_scan`, `remediator_version` and `mrt_version` lines on `status`. A missing WMI property is omitted, never fabricated. `av_exclusions` emits `exclusion_count|0` (clean empty read), or a typed `permission_denied|...` / `not_available|...` / `partial|...` row when a subkey read failed, or `unsupported|av_exclusions is Windows-only` on Linux/macOS.",
+  "outputs_note": "Pipe-delimited rows with the first field a literal row-type discriminator. `products` and `status` begin with `status|<action>|<level>|<tokens or ->` and follow with schema rows only: `av_product|<name>|<state>` (state one of `active`, `snoozed`, `inactive`, `installed`, `unknown`) for `products`, and one `av_status|<realtime>|<date or ->` row (realtime one of `enabled`, `disabled`, `unknown`; date `YYYY-MM-DD` or `-`) for `status`. Ancillary single-purpose rows ride along where the OS has them: `edr|<bundle_id>|<version>` per macOS endpoint-security extension and `xprotect_version|<n>|-` on macOS `products`; `definition_version`, `last_quick_scan`, `remediator_version` and `mrt_version` rows on `status`, each `<kind>|<value>|-`. A missing WMI property is omitted, never fabricated. `av_exclusions` emits `exclusion_count|0` (clean empty read), or a typed `permission_denied|...` / `not_available|...` / `partial|...` row when a subkey read failed, or `unsupported|av_exclusions is Windows-only` on Linux/macOS.",
   "platforms": {
     "linux": "supported",
     "macos": "supported",
@@ -464,6 +432,30 @@
     },
     {
       "completeness": "partial",
+      "provenance": "`antivirus:product_unnamed`",
+      "status": "`CONSTRAINED`",
+      "when": "any OS `products`: a product with no name, which gets no row"
+    },
+    {
+      "completeness": "partial",
+      "provenance": "`antivirus:defender_status_truncated`",
+      "status": "`OK`",
+      "when": "Windows `status`: the WMI result set was truncated"
+    },
+    {
+      "completeness": "partial",
+      "provenance": "`defender:realtime_unreadable`",
+      "status": "`CONSTRAINED`",
+      "when": "Windows `status`: the status instance has no readable `RealTimeProtectionEnabled`"
+    },
+    {
+      "completeness": "`PARTIAL`",
+      "provenance": "`antivirus:deadline_exceeded`, `antivirus:call_in_progress`, `antivirus:abandoned_call_pending`",
+      "status": "`CONSTRAINED`",
+      "when": "macOS/Linux legs: a path check did not answer; the daily sync skips the cycle"
+    },
+    {
+      "completeness": "partial",
       "provenance": "`xprotect:bundle_unreadable`",
       "status": "`CONSTRAINED`",
       "when": "macOS `status`: the XProtect bundle could not be read, so no row and no spawn"
@@ -472,7 +464,7 @@
       "completeness": "`PARTIAL`",
       "provenance": "`antivirus:probe_failed`",
       "status": "`CONSTRAINED`",
-      "when": "macOS/Linux legs: a read did not answer: a path that could not be examined (any stat error but not-found), a `pgrep` exit other than 0 or 1, or a `systemextensionsctl` exit other than 0"
+      "when": "macOS/Linux legs: a read did not answer: a path that could not be examined (any stat error but not-found), a `pgrep` exit other than 0 or 1, a `systemextensionsctl` exit other than 0, or an extension listing that is capped or does not number what it announces"
     },
     {
       "completeness": "partial",
@@ -577,11 +569,11 @@
         }
       ],
       "stamp": {
-        "date": "2026-12-28",
-        "host_class": "container",
-        "leg_hash": "ec6dfbddbc01",
+        "date": "2026-12-29",
+        "host_class": "vm",
+        "leg_hash": "c9afa7068bfb",
         "os": "linux",
-        "os_version": "Ubuntu 26.04.1 LTS aarch64",
+        "os_version": "Ubuntu 26.04.1 LTS x86_64",
         "privilege": "euid 0"
       }
     },
@@ -601,7 +593,7 @@
           "rows": [
             "status|products|supported|-",
             "av_product|XProtect|active",
-            "xprotect_version|5380"
+            "xprotect_version|5380|-"
           ],
           "truncated": false
         },
@@ -619,9 +611,9 @@
           "rows": [
             "status|status|supported|-",
             "av_status|unknown|2026-12-14",
-            "definition_version|5380",
-            "remediator_version|171",
-            "mrt_version|1.93"
+            "definition_version|5380|-",
+            "remediator_version|171|-",
+            "mrt_version|1.93|-"
           ],
           "truncated": false
         },
@@ -643,9 +635,9 @@
         }
       ],
       "stamp": {
-        "date": "2026-12-28",
+        "date": "2026-12-29",
         "host_class": "bare-metal",
-        "leg_hash": "ec6dfbddbc01",
+        "leg_hash": "c9afa7068bfb",
         "os": "macos",
         "os_version": "macOS 27.3.1 arm64",
         "privilege": "euid 501 (interactive user)"
@@ -683,9 +675,9 @@
           "row_count": 4,
           "rows": [
             "status|status|supported|-",
-            "av_status|enabled|2026-12-28",
-            "definition_version|1.469.4.0",
-            "last_quick_scan|20261223120241.368000+000"
+            "av_status|enabled|2026-12-29",
+            "definition_version|1.469.20.0|-",
+            "last_quick_scan|20261223120241.368000+000|-"
           ],
           "truncated": false
         },
@@ -711,12 +703,12 @@
         }
       ],
       "stamp": {
-        "date": "2026-12-28",
+        "date": "2026-12-29",
         "host_class": "bare-metal",
-        "leg_hash": "ec6dfbddbc01",
+        "leg_hash": "c9afa7068bfb",
         "os": "windows",
         "os_version": "Windows 10.0.26300 x86_64",
-        "privilege": "interactive user (elevated; account name redacted in exclusion paths)"
+        "privilege": "elevated user, SSH session; account name redacted in exclusion paths"
       }
     }
   },
@@ -766,6 +758,7 @@
     ],
     "privilege_row": true,
     "tests": [
+      "tests/test_antivirus_definition.py",
       "tests/unit/test_antivirus_legs.cpp",
       "tests/unit/test_antivirus_local_dispatcher.cpp",
       "tests/unit/test_antivirus_parsers.cpp"
@@ -773,7 +766,7 @@
   },
   "version": "0.4.0",
   "where_the_data_goes": [
-    "**Instruction result only.** Rows travel over the agent's mTLS gRPC channel as the command response and land in the ResponseStore, queryable at `/api/responses/{id}`. `defender_status`'s `av_status` row also drives a fleet-wide pie-chart visualization of real-time protection, defined directly in the YAML.",
+    "**Instruction result only.** Rows travel over the agent's mTLS gRPC channel as the command response and land in the ResponseStore, queryable at `/api/responses/{id}`. `defender_status`'s `av_status` row also drives a fleet-wide pie chart of real-time protection, and its status row a second chart that counts status reads, failed ones included; both are defined in the YAML.",
     "**Consumed by** the daily-sync `protection` source (ADR-0016): its `products` and `status` actions are read once a day, and a call that does not answer, a cancelled or signaled run, or a subprocess that hit its deadline skips that cycle and sends nothing. A spawn failure or a line-limit stop sends the section with its own status, and a status row of any width but four reads as a bad status. **Not consumed by** the Echo warehouse, DEX, or metrics. The other actions run only when an operator or workflow dispatches one of this plugin's definitions.",
     "**Sensitivity.** `products`' `name` field is an installed-software inventory by another route — OS-supplied AV/EDR product or extension display names (e.g. `Windows Defender`, `CrowdStrike Falcon`). `av_exclusions`' `value` field is a free-text, operator/vendor-controlled path, process, or extension name that can embed a Windows username or other host-specific detail (the sample row itself is a filesystem path). `av_status` rows carry only a real-time state, version strings and dates — nothing that identifies a device or a person.",
     "**Siblings:** none — no other shipped plugin covers AV product/status/exclusion detection.",

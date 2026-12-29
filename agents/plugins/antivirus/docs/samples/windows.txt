@@ -1,4 +1,4 @@
-captured: windows Windows 10.0.26300 x86_64 · bare-metal · 2026-12-28 · interactive user (elevated; account name redacted in exclusion paths) · leg-hash ec6dfbddbc01
+captured: windows Windows 10.0.26300 x86_64 · bare-metal · 2026-12-29 · elevated user, SSH session; account name redacted in exclusion paths · leg-hash c9afa7068bfb
 == action=products
 status|products|supported|-
 av_product|Windows Defender|snoozed
@@ -6,9 +6,9 @@ av_product|Windows Defender|snoozed
 
 == action=status
 status|status|supported|-
-av_status|enabled|2026-12-28
-definition_version|1.469.4.0
-last_quick_scan|20261223120241.368000+000
+av_status|enabled|2026-12-29
+definition_version|1.469.20.0|-
+last_quick_scan|20261223120241.368000+000|-
 [result_status] OK / FULL / 
 
 == action=av_exclusions

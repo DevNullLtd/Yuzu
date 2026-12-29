@@ -2,15 +2,15 @@ captured: macos macOS 27.3.1 arm64 · bare-metal · 2026-12-29 · euid 501 (inte
 == action=products
 status|products|supported|-
 av_product|XProtect|active
-xprotect_version|5380
+xprotect_version|5380|-
 [result_status] OK / FULL / 
 
 == action=status
 status|status|supported|-
 av_status|unknown|2026-12-14
-definition_version|5380
-remediator_version|171
-mrt_version|1.93
+definition_version|5380|-
+remediator_version|171|-
+mrt_version|1.93|-
 [result_status] OK / FULL / 
 
 == action=av_exclusions
