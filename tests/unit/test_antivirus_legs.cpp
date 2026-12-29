@@ -269,6 +269,16 @@ TEST_CASE("linux products: a pgrep cut short is not a product running, whatever 
     CHECK(read.rows.empty());
 }
 
+TEST_CASE("linux products: a capped pgrep listing with no live pid is a failed read",
+          "[antivirus][legs]") {
+    Rig rig;
+    auto capped = Rig::exited("4242\n");
+    capped.output_truncated = true;
+    rig.runs(std::string(kPgrep) + " -x clamd", capped);
+    rig.stats["4242"] = "4242 (clamd) Z 1";
+    check_failed_read(linux_products(rig.host()), "av_product", "products");
+}
+
 TEST_CASE("macos products: a systemextensionsctl that exits non-zero is a failed read, unparsed",
           "[antivirus][legs]") {
     Rig rig;

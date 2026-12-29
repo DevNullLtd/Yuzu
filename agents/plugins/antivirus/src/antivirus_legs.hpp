@@ -184,7 +184,11 @@ public:
         const auto code = exit_code(res);
         if (!code || *code > 1)
             fail();
-        return code == 0 && any_alive(res.output);
+        const bool alive = code == 0 && any_alive(res.output);
+        // A capped listing with no live pid in it may have left the live one out.
+        if (code == 0 && !alive && res.output_truncated)
+            fail();
+        return alive;
     }
 
     /// The tool's whole output when it exited 0; any other outcome, a capped output included, is a
