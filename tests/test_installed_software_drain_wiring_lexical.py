@@ -106,8 +106,11 @@ def problems(src):
     if not re.search(r"make_device_ci_source\([^;]*,\s*collector_workers_\s*\)", t):
         out.append("make_device_ci_source is not handed collector_workers_ as its last argument")
 
-    if not re.search(r"make_os_support_source\(\s*osinfo_descriptor,\s*collector_workers_\s*\)", t):
-        out.append("make_os_support_source is not handed (osinfo_descriptor, collector_workers_)")
+    if not re.search(
+            r"scheduler\.add_source\(\s*make_os_support_source\(\s*osinfo_descriptor,\s*collector_workers_\s*\)",
+            t):
+        out.append("make_os_support_source is not handed (osinfo_descriptor, collector_workers_) "
+                   "inside scheduler.add_source")
 
     # 3. The workers object is one class-scope member (4-space indent, matched on the RAW text so
     #    a same-named local inside the sync thread's lambda cannot satisfy it) and is made once.
@@ -190,6 +193,9 @@ MUTATIONS = [
     # 13. the os_support factory handed no shared workers
     (r"(make_os_support_source\(osinfo_descriptor,\s*)collector_workers_", r"\g<1>nullptr", 0, 1,
      "make_os_support_source is not handed"),
+    # 14. the os_support source built and never registered
+    (r"scheduler\.add_source\(\s*(make_os_support_source\([^)]*\))\)", r"(void)\g<1>", 0, 1,
+     "inside scheduler.add_source"),
 ]
 
 
