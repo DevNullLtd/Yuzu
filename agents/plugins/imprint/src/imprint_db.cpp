@@ -1296,7 +1296,7 @@ ImprintDb::record_coverage_locked(int64_t volume_id, std::string_view scope_path
                                   std::string_view reason, int64_t entries, int64_t now, int64_t pass) {
     // A counted row says how many entries a walk could not take, so it needs at least one. Every other
     // row, the scope-level gaps (position_lost, directory_replaced, walk_stalled, volume_replaced,
-    // coverage_full) and the first evicted row of a merge among them, is written with 0 on purpose:
+    // coverage_full, notify_gap) and the first evicted row of a merge among them, is written with 0 on purpose:
     // there the count is "not known", and the row's existence is the fact.
     if (is_count_reason(reason) && entries <= 0) {
         return std::unexpected(
