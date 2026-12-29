@@ -36,7 +36,7 @@
 /// own columns (`dup_next_at`, `dup_generation`, `dup_rows`, `dup_result`) are the only ones a step
 /// writes: never the state, the reason, the reference, `updated_at` or `audit_owed`, so the
 /// retention windows run from the delivery. A look that finds more than one record sets
-/// `duplicate_found`. A request sent before migration 7 has no send count and is not looked at.
+/// `duplicate_found`.
 ///
 /// Writes here: enqueue (a new `pending` request, deduplicated by caller key, under a global queue
 /// cap), expire_due (a `pending` or `retry_wait` request past its expiry becomes `expired`) and,

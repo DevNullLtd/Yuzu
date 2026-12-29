@@ -645,11 +645,6 @@ What this build does:
   (see "Deployment contract (hard cutover)" in the Forensics section of this page), where the table is small.
   A request with no look has a send count of 0 and no result. The server checks at start that the columns, the
   four checks (validated) and the index exist and refuses to start without them.
-- **Requests sent before migration 7:** a request has a send count only from the send that records it, so a
-  request sent before this migration has a count of 0 and is never looked at. No backfill is made.
-- **Rollback:** the schema change is one-way: migration 7 has no down-migration, and a build without it is
-  not supported on a version 7 database (see "Deployment contract (hard cutover)" in the Forensics section
-  of this page). A mixed fleet is not supported either.
 - **Metrics and alerts:** this build exports `yuzu_server_outbound_duplicate_checks_total{result}` (`clear`,
   `duplicate`, `undecided` and `not_checked`). No alert rule is added. See [metrics](metrics.md).
 - **API:** the single get of a `delivered` request carries the `check` object `{"open": false,

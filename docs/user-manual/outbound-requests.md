@@ -133,8 +133,8 @@ was given, never its value.
   search the vendor by the reference or the record, keep one and close the other there (the steps are in
   the [operator runbook](../outbound-runbook.md#a-delivered-request-is-flagged-as-a-possible-duplicate)).
   A request with no such flag may still have a duplicate: a look that found at most one record, or that
-  got no usable answer in seven days, leaves nothing on the request, and a request sent once, or before
-  the store's migration 7, is not looked at. A look is made only when the sender has nothing else to
+  got no usable answer in seven days, leaves nothing on the request, and a request sent once
+  is not looked at. A look is made only when the sender has nothing else to
   send or check.
 - **Sending again can deliver the request twice.** If the first attempt reached the vendor, the
   vendor may already have acted on it. You must confirm this (`confirm_duplicate_risk: true`), and a

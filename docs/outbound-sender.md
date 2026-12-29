@@ -398,8 +398,7 @@ not extended and the reconciler never rebuilds a row for a look.
   makes a look nor ends one until it is idle; a look past its seven days then ends as `not_checked`.
 - `clear` and `not_checked` are not proof that no duplicate exists: the account may not see a record.
 - Only a request sent more than once, and only while it is `delivered`, is looked at; there is one
-  look for each request. A request sent before migration 7 of the request store has no send count and is
-  not looked at.
+  look for each request.
 - A read that hangs holds the housekeeping worker, and so the expiry of requests, the reclaim of
   claims and the end of overdue checks, for up to the 30 second send deadline, as any send holds its worker.
   A request that arrives just after the look was chosen can overlap it by one read.

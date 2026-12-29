@@ -479,8 +479,7 @@ What you see on the single get (REST and MCP) of a delivered request:
 - The list rows carry no `check`.
 
 Limits: only `delivered` requests of class C whose mutation was sent at least twice are looked at, and
-there is one look for each request. Requests sent before the store's migration 7 have no send count and are not looked at.
-A look is made only on a sender pass that found nothing to send or check, so a server that is never
+there is one look for each request. A look is made only on a sender pass that found nothing to send or check, so a server that is never
 idle neither looks nor ends a look until it is; a look past seven days then ends as `not_checked`.
 No shipped pack is class C.
 

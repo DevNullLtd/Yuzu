@@ -58,6 +58,11 @@ const std::chrono::seconds kHour{3600};
 constexpr const char* kMigration6Sha256 =
     "d622029398dff34ada67505850d8a242b86b844a6df368c8a8ab1da4ba804fe7";
 
+/// SHA-256 of the whole text of migration 7, pinned the same way: once it is released its text
+/// must not change.
+constexpr const char* kMigration7Sha256 =
+    "99fe32b3563f7ae907626125ab3cacfe61e290242e42c9203b2b1d4df9faefa8";
+
 LeaderFence fence(std::int64_t epoch = kEpoch) {
     return LeaderFence{kLock, epoch};
 }
@@ -339,8 +344,8 @@ TEST_CASE("request store[pg]: migration v7 adds the duplicate look columns, thei
     Fixture f;
     CHECK(f.value("SELECT version FROM public.schema_meta WHERE store = "
                   "'outbound_request_store'") == "7");
-    CHECK(f.value("SELECT length(sha256) FROM public.yuzu_schema_migrations WHERE store = "
-                  "'outbound_request_store' AND version = 7") == "64");
+    CHECK(f.value("SELECT sha256 FROM public.yuzu_schema_migrations WHERE store = "
+                  "'outbound_request_store' AND version = 7") == kMigration7Sha256);
     // The text of migration 6 is the one its hash was recorded for.
     CHECK(f.value("SELECT sha256 FROM public.yuzu_schema_migrations WHERE store = "
                   "'outbound_request_store' AND version = 6") == kMigration6Sha256);
@@ -430,8 +435,8 @@ TEST_CASE("request store[pg]: a store of version 6 is migrated to 7 and keeps it
                   "'outbound_request_store'") == "7");
     CHECK(f.value("SELECT sha256 FROM public.yuzu_schema_migrations WHERE store = "
                   "'outbound_request_store' AND version = 6") == hash6);
-    CHECK(f.value("SELECT length(sha256) FROM public.yuzu_schema_migrations WHERE store = "
-                  "'outbound_request_store' AND version = 7") == "64");
+    CHECK(f.value("SELECT sha256 FROM public.yuzu_schema_migrations WHERE store = "
+                  "'outbound_request_store' AND version = 7") == kMigration7Sha256);
     CHECK(f.value("SELECT count(*) FROM outbound_request_store.request WHERE effect_sends = 0 AND "
                   "dup_next_at IS NULL AND dup_generation = 1 AND dup_rows = 0 AND dup_result IS "
                   "NULL AND state = 'delivered'") == "3");
@@ -730,37 +735,54 @@ TEST_CASE("request store[pg]: a connection that is excluded or has a request in 
           "given, except for a look that is past its limit",
           "[pg][outbound_request][outbound_duplicate]") {
     Fixture f;
-    constexpr std::int64_t kBusy = 7001;
-    constexpr std::int64_t kOther = 7002;
-    const auto young = f.delivered("young", 2, kOther);
-    // Excluded: left out, and given again when it is not.
-    CHECK_FALSE(f.pick({kOther}).has_value());
-    const auto given = f.pick({7999});
-    REQUIRE(given.has_value());
-    CHECK(given->request.id == young);
-    // A request of the same connection is sending: the connection is busy.
-    const auto busy_young = f.delivered("busy-young", 2, kBusy);
-    CHECK(f.stepped(young, finish_step(1, DuplicateResult::Clear)));
+    constexpr std::int64_t kExcluded = 7101;
+    constexpr std::int64_t kBusy = 7201;
+    // Just short of seven days: due, but not past its limit.
+    const std::string short_of_limit = "167 hours 59 minutes";
+    const std::string past_limit = "192 hours";
+    const auto make_overdue = [&](const std::string& key, std::int64_t connection) {
+        const auto id = f.delivered(key, 2, connection, 1, past_limit);
+        // A time a step set, far ahead: it does not matter once the limit has passed.
+        f.sql("UPDATE outbound_request_store.request SET dup_next_at = now() + interval '1 day' "
+              "WHERE id = '" +
+              id + "'");
+        return id;
+    };
+
+    // Excluded connection only (no request of it is sending).
+    const auto short_excluded = f.delivered("short-excluded", 2, kExcluded, 1, short_of_limit);
+    CHECK_FALSE(f.pick({kExcluded}).has_value());
+    const auto not_excluded = f.pick({7999});
+    REQUIRE(not_excluded.has_value());
+    CHECK(not_excluded->request.id == short_excluded);
+    CHECK_FALSE(not_excluded->overdue);
+    CHECK(f.stepped(short_excluded, finish_step(1, DuplicateResult::Clear)));
+    const auto over_excluded = make_overdue("over-excluded", kExcluded);
+    const auto given_excluded = f.pick({kExcluded});
+    REQUIRE(given_excluded.has_value());
+    CHECK(given_excluded->request.id == over_excluded);
+    CHECK(given_excluded->overdue);
+    CHECK(given_excluded->ends_at_ms ==
+          given_excluded->request.updated_at_ms + 7 * 24 * 60 * 60 * 1000);
+    CHECK(f.stepped(over_excluded, finish_step(1, DuplicateResult::NotChecked)));
+    CHECK(f.column(over_excluded, "dup_result") == "not_checked");
+
+    // A request of the connection is sending, and the connection is not excluded.
     f.enqueue("blocker", kBusy);
     const auto blocker = f.claim();
     CHECK(f.column(blocker.id, "state") == "sending");
+    const auto short_busy = f.delivered("short-busy", 2, kBusy, 1, short_of_limit);
     CHECK_FALSE(f.pick().has_value());
-    // A look past its limit is given whatever its connection is doing: ending it reads nothing.
-    const auto old_busy = f.delivered("busy-old", 2, kBusy, 1, "8 days");
-    f.sql("UPDATE outbound_request_store.request SET dup_next_at = now() + interval '1 day' WHERE "
-          "id = '" +
-          old_busy + "'");
-    const auto look = f.pick({kBusy});
-    REQUIRE(look.has_value());
-    CHECK(look->request.id == old_busy);
-    CHECK(look->overdue);
-    CHECK(look->ends_at_ms == look->request.updated_at_ms + 7 * 24 * 60 * 60 * 1000);
-    CHECK(f.stepped(old_busy, finish_step(1, DuplicateResult::NotChecked)));
-    // The younger one of the busy connection stays left out.
-    CHECK_FALSE(f.pick({kBusy}).has_value());
+    CHECK_FALSE(f.pick({7999}).has_value());
+    const auto over_busy = make_overdue("over-busy", kBusy);
+    const auto given_busy = f.pick();
+    REQUIRE(given_busy.has_value());
+    CHECK(given_busy->request.id == over_busy);
+    CHECK(given_busy->overdue);
+    CHECK(f.stepped(over_busy, finish_step(1, DuplicateResult::NotChecked)));
+    // The one that was not past its limit stays left out and unfinished.
     CHECK_FALSE(f.pick().has_value());
-    CHECK(f.column(busy_young, "dup_result IS NULL") == "true");
-    CHECK(f.column(old_busy, "dup_result") == "not_checked");
+    CHECK(f.column(short_busy, "dup_result IS NULL") == "true");
 }
 
 TEST_CASE("request store[pg]: a request with a look row the schema does not allow is an error, "
@@ -797,8 +819,12 @@ TEST_CASE("request store[pg]: a deferred look waits the longer of the delay, a q
     const auto hour = f.delivered("defer-2", 2, 0, 1, "1 hour");
     CHECK(f.stepped(hour, defer_step(1, std::chrono::seconds{100})));
     CHECK(f.near(hour, "dup_next_at", 900) == "true");
-    // The wait grows with the age: four days old, a quarter is a day.
-    const auto four_days = f.delivered("defer-3", 2, 0, 1, "4 days");
+    // The least wait is a floor: ten minutes old, a quarter is 150 seconds and no delay is given.
+    const auto ten_minutes = f.delivered("defer-floor", 2, 0, 1, "10 minutes");
+    CHECK(f.stepped(ten_minutes, defer_step()));
+    CHECK(f.near(ten_minutes, "dup_next_at", 900) == "true");
+    // The wait grows with the age: 96 hours old, a quarter is a day.
+    const auto four_days = f.delivered("defer-3", 2, 0, 1, "96 hours");
     CHECK(f.stepped(four_days, defer_step()));
     CHECK(f.near(four_days, "dup_next_at", 86400) == "true");
     // Past what is left of the seven days: held at the end, not beyond it.
@@ -910,6 +936,32 @@ TEST_CASE("request store[pg]: a step changes the look's own columns and no other
           std::to_string(updated->updated_at_ms));
 }
 
+TEST_CASE("request store[pg]: a finish leaves the store's own prune and payload-drop times as they "
+          "were",
+          "[pg][outbound_request][outbound_duplicate]") {
+    Fixture f;
+    // No owed row, so both retention expressions have a value for a delivered request.
+    const auto id = f.delivered("retention", 2, 0, 2, "40 days");
+    const std::string prune = "(" + std::string{kPrunableAtSql} + ")";
+    const std::string drop = "(" + std::string{kPayloadDroppableAtSql} + ")";
+    const std::string prune_before = f.column(id, prune);
+    const std::string drop_before = f.column(id, drop);
+    REQUIRE_FALSE(prune_before.empty());
+    REQUIRE_FALSE(drop_before.empty());
+    // Past its limit, so the look is given as it ends.
+    const auto look = f.pick();
+    REQUIRE(look.has_value());
+    CHECK(look->request.id == id);
+    CHECK(f.stepped(id, defer_step()));
+    CHECK(f.stepped(id, advance_step(1, 0)));
+    CHECK(f.column(id, prune) == prune_before);
+    CHECK(f.column(id, drop) == drop_before);
+    CHECK(f.stepped(id, finish_step(2, DuplicateResult::Duplicate)));
+    CHECK(f.column(id, "dup_result") == "duplicate");
+    CHECK(f.column(id, prune) == prune_before);
+    CHECK(f.column(id, drop) == drop_before);
+}
+
 TEST_CASE("request store[pg]: a step is refused, and changes nothing, once the request is not "
           "delivered, has a result or a duplicate, or is for another generation",
           "[pg][outbound_request][outbound_duplicate]") {
@@ -943,7 +995,7 @@ TEST_CASE("request store[pg]: a step is refused, and changes nothing, once the r
 }
 
 TEST_CASE("request store[pg]: a step with fields that do not fit its kind, an id that is not an "
-          "id or a number out of range is refused before any SQL",
+          "id or a number out of range is refused",
           "[pg][outbound_request][outbound_duplicate]") {
     Fixture f;
     const auto id = f.delivered("shapes");
@@ -1024,7 +1076,7 @@ TEST_CASE("request store[pg]: both calls are under the epoch fence, and a new le
     CHECK(f.column(id, "dup_generation") == "2");
 }
 
-TEST_CASE("request store[pg]: two leaders making the same step at once store it once",
+TEST_CASE("request store[pg]: callers making the same step at once store it once",
           "[pg][outbound_request][outbound_duplicate]") {
     Fixture f;
     const auto id = f.delivered("race", 2, 0, 2);
@@ -1051,6 +1103,44 @@ TEST_CASE("request store[pg]: two leaders making the same step at once store it 
     CHECK(f.column(id, "dup_rows") == "1");
 }
 
+TEST_CASE("request store[pg]: a step of the old leader and one of the new, made at once, leave "
+          "only the new leader's",
+          "[pg][outbound_request][outbound_duplicate]") {
+    Fixture f;
+    const auto id = f.delivered("epochs", 2, 0, 2);
+    // The leader row is already at the new epoch.
+    f.sql("UPDATE leader_elector.leader_state SET current_leader_epoch = 101 WHERE lock_key = "
+          "'server_background_leader'");
+    constexpr int kThreads = 6;             // even: the old epoch, odd: the new one
+    std::vector<int> outcome(kThreads, -1); // 1 stored, 0 refused, -1 an error
+    std::atomic<bool> go{false};
+    std::vector<std::thread> threads;
+    for (int i = 0; i < kThreads; ++i)
+        threads.emplace_back([&, i] {
+            while (!go.load())
+                std::this_thread::yield();
+            const auto got = f.store->record_duplicate_step(fence(i % 2 == 0 ? 100 : 101), id,
+                                                            advance_step(1, 1));
+            outcome[static_cast<std::size_t>(i)] = !got ? -1 : (*got ? 1 : 0);
+        });
+    go = true;
+    for (auto& t : threads)
+        t.join();
+    int stored_by_new = 0;
+    for (int i = 0; i < kThreads; ++i) {
+        INFO("thread " << i);
+        CHECK(outcome[static_cast<std::size_t>(i)] >= 0);
+        if (i % 2 == 0)
+            CHECK(outcome[static_cast<std::size_t>(i)] == 0);
+        else
+            stored_by_new += outcome[static_cast<std::size_t>(i)] == 1 ? 1 : 0;
+    }
+    // Of the new leader's three equal steps one lands, and none of the old leader's does.
+    CHECK(stored_by_new == 1);
+    CHECK(f.column(id, "dup_generation") == "2");
+    CHECK(f.column(id, "dup_rows") == "1");
+}
+
 // --- the index and the closed store -------------------------------------------------------------
 
 TEST_CASE("request store[pg]: the partial index serves the requests the look reads",
@@ -1065,12 +1155,47 @@ TEST_CASE("request store[pg]: the partial index serves the requests the look rea
           "now() + interval '1 day', 'b-' || g, CASE WHEN g <= 10 THEN 2 ELSE 0 END, now() - "
           "interval '2 hours' - g * interval '1 second' FROM generate_series(1, 2000) g");
     f.sql("ANALYZE outbound_request_store.request");
-    const std::string plan = plan_without_seqscan(
-        f.dsn(), "SELECT id FROM outbound_request_store.request WHERE state = 'delivered' AND "
-                 "effect_sends >= 2 AND dup_result IS NULL AND NOT duplicate_found AND "
-                 "updated_at <= now() - interval '1 hour' ORDER BY updated_at LIMIT 1");
+    // The WHERE and ORDER BY of next_duplicate_look, as the store writes them (a copy: it must be
+    // kept as the store's), with no excluded connection and the fence of the current leader.
+    const std::string due = "COALESCE(r.dup_next_at, r.updated_at + make_interval(secs => " +
+                            std::to_string(kDuplicateLookDelay.count()) + "))";
+    const std::string ends = "(r.updated_at + make_interval(secs => " +
+                             std::to_string(kDuplicateLookLimit.count()) + "))";
+    const std::string pick_sql =
+        "SELECT r.id FROM outbound_request_store.request r WHERE r.state = 'delivered' AND "
+        "r.effect_sends >= 2 AND r.dup_result IS NULL AND NOT r.duplicate_found AND (" +
+        due + " <= now() OR " + ends + " <= now()) AND (" + ends +
+        " <= now() OR (r.connection_id <> ALL('{}'::bigint[]) AND NOT EXISTS (SELECT 1 FROM "
+        "outbound_request_store.request s WHERE s.connection_id = r.connection_id AND s.state = "
+        "'sending'))) AND " +
+        yuzu::server::LeaderElector::epoch_fence_sql(kLock, kEpoch) + " ORDER BY LEAST(" + due +
+        ", " + ends + "), r.id LIMIT 1";
+    const std::string plan = plan_without_seqscan(f.dsn(), pick_sql);
     INFO(plan);
     CHECK(plan.find("request_duplicate_look_idx") != std::string::npos);
+}
+
+TEST_CASE("request store[pg]: both look calls answer a database error as one, and the read counts "
+          "it",
+          "[pg][outbound_request][outbound_duplicate]") {
+    Fixture f;
+    const auto id = f.delivered("failing");
+    const auto degrades = [&](const char* reason) {
+        return f.metrics
+            .counter("yuzu_server_outbound_request_read_degrade_total", {{"reason", reason}})
+            .value();
+    };
+    CHECK(degrades("query_error") == 0);
+    f.sql("DROP TABLE outbound_request_store.attempt;"
+          "DROP TABLE outbound_request_store.request");
+    // The read counts its failure as a query error. The step is a write: it answers the error and
+    // the read counter is not where a write is counted.
+    CHECK(error_of(f.store->next_duplicate_look(fence(), {})) == Err::DbError);
+    CHECK(degrades("query_error") == 1);
+    CHECK(error_of(f.store->record_duplicate_step(fence(), id, defer_step())) == Err::DbError);
+    CHECK(degrades("query_error") == 1);
+    CHECK(degrades("store_not_open") == 0);
+    CHECK(degrades("pool_acquire_timeout") == 0);
 }
 
 TEST_CASE("request store: a closed store answers both look calls as unavailable",

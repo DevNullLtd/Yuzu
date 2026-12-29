@@ -330,8 +330,7 @@ index slowly. The look is made once for each request, an hour or more after the 
 only for a request sent more than once (a request sent once is not looked at), only while it is
 `delivered`, and only on a sender pass that found nothing to send or check, so on a server that is never
 idle it waits until it is. A look that cannot get a usable answer is tried again, at least 15 minutes
-later each time, and ends as `not_checked` seven days after the delivery. A request sent before the
-request store's migration 7 has no send count and is not looked at. No shipped pack is class C.
+later each time, and ends as `not_checked` seven days after the delivery. No shipped pack is class C.
 
 ## A key is blocked
 

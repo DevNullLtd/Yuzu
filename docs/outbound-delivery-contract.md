@@ -91,7 +91,6 @@ Limits:
 - There is one look for each request. A record that appears after it is not looked for.
 - A server that is never idle never looks, and never ends a look either until it is idle: a look
   past seven days then ends as `not_checked` with no read.
-- A request sent before the store's migration 7 has no send count and is not looked at.
 - A read that hangs holds the housekeeping worker for up to the 30 second send deadline, as a send
   does. A request that arrives just after a look was chosen can overlap it by one read.
 - No shipped pack uses class C, so no look is made with a shipped pack.

@@ -277,9 +277,9 @@ std::string migration_v6_sql() {
 /// delay with its intent, less the ones that ended as not sent); `dup_next_at` is the time of the
 /// next step of the look (NULL: one hour after the last change); `dup_generation` is the next
 /// generation to read; `dup_rows` the rows seen in the generations before it; `dup_result` how the
-/// look ended. The partial index serves the pick of the look. A row from before this migration has
-/// 0 sends and is never looked at. The constraints are named so that the schema probe can find
-/// them. This text is frozen: it reads no constant and is never edited once released.
+/// look ended. The partial index serves the pick of the look. The constraints are named so that the
+/// schema probe can find them. This text is frozen: it reads no constant and is never edited once
+/// released.
 std::string migration_v7_sql() {
     return "ALTER TABLE request ADD COLUMN effect_sends INTEGER NOT NULL DEFAULT 0 "
            "CONSTRAINT request_effect_sends_nonneg CHECK (effect_sends >= 0);"

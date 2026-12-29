@@ -274,7 +274,7 @@ the vendor lists more than one record in all.
     back when the result is `not_sent`; a check and the sends of other classes do not count), with no
     duplicate recorded and no look finished. It is due `kDuplicateLookDelay` (one hour) after the
     delivery. A request with one send is not looked at, so that a delivery does not cost a vendor
-    read. A request sent before the store's migration 7 has no count and is not looked at.
+    read.
 25. **It only reads.** A look never sends a mutation, and it never calls `settle`, `release_unsent`,
     `record_send_intent`, `record_late_result` or `mark_audit_written`, and never moves a request. It reads the
     pack's check request, rendered with no variables and with the wire key of generation g for
