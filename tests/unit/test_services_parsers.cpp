@@ -21,6 +21,7 @@
 #include <format>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 using yuzu::agent::SubprocessResult;
@@ -36,6 +37,32 @@ using yuzu::services::parse_launchctl_list;
 using yuzu::services::parse_systemctl_list_units;
 using yuzu::services::SystemdUnitEntry;
 using yuzu::services::systemctl_set_start_mode_argv;
+
+// ── list_read_failure ────────────────────────────────────────────────────────
+
+TEST_CASE("services: a list read is whole only when the tool ran, exited 0 and was not cut",
+          "[services]") {
+    SubprocessResult res;
+    res.tool_ran = true;
+    res.termination_reason = TerminationReason::exited;
+    res.exit_code = 0;
+    CHECK_FALSE(yuzu::services::list_read_failure(res).has_value());
+
+    const auto token = [&res] {
+        const auto f = yuzu::services::list_read_failure(res);
+        REQUIRE(f.has_value());
+        CHECK(f->completeness == YUZU_RESULT_COMPLETENESS_PARTIAL);
+        return std::pair{f->status, std::string{f->provenance}};
+    };
+    res.exit_code = 1;
+    CHECK(token() == std::pair{YUZU_RESULT_STATUS_UNAVAILABLE, std::string{"services:tool_failed"}});
+    res.output_truncated = true;
+    CHECK(token() ==
+          std::pair{YUZU_RESULT_STATUS_CONSTRAINED, std::string{"services:output_truncated"}});
+    res.termination_reason = TerminationReason::deadline;
+    CHECK(token() ==
+          std::pair{YUZU_RESULT_STATUS_CONSTRAINED, std::string{"subprocess_runner:deadline"}});
+}
 
 // ── windows_service_row ──────────────────────────────────────────────────────
 

@@ -196,6 +196,23 @@ inline bool is_safe_service_name(std::string_view name) {
     return start_mode_needs_unmask(mode) && was_masked && !change_succeeded;
 }
 
+/// Why the subprocess read behind `list` or `running` is not the whole answer, or nullopt when it
+/// is: the runner's own failure, then output cut at the runner's byte cap, then a non-zero exit.
+[[nodiscard]] inline std::optional<yuzu::agent::RunnerFailureStatus>
+list_read_failure(const yuzu::agent::SubprocessResult& res) {
+    if (const auto f = yuzu::agent::classify_runner_failure(res))
+        return f;
+    if (res.output_truncated)
+        return yuzu::agent::RunnerFailureStatus{YUZU_RESULT_STATUS_CONSTRAINED,
+                                                YUZU_RESULT_COMPLETENESS_PARTIAL,
+                                                "services:output_truncated"};
+    if (res.exit_code != 0)
+        return yuzu::agent::RunnerFailureStatus{YUZU_RESULT_STATUS_UNAVAILABLE,
+                                                YUZU_RESULT_COMPLETENESS_PARTIAL,
+                                                "services:tool_failed"};
+    return std::nullopt;
+}
+
 // The `svc|` row of `list` and `running`, one function per OS. The reader on the other side is
 // watched_service_rows (agents/core/src/sync_source_protection.cpp), the `protection` daily-sync
 // source: it splits at every '|', takes the name from column 1 (the `svc` tag is column 0) and

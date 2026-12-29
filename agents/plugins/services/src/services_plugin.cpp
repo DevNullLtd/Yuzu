@@ -10,6 +10,7 @@
  *   Windows: svc|name|display_name|status|startup_type
  *   Linux:   svc|name|status|description
  *   macOS:   svc|label|pid|status|startup_type
+ *   list / running result: OK/FULL on a clean, complete read; anything else is typed
  *   set_start_mode success: status|ok\nservice|<name>\nmode|<mode>
  *                           Linux also: state|<is-enabled state>, and note|<text> (with a typed
  *                           CONSTRAINED/PARTIAL result, services:start_mode_unchangeable) when the
@@ -115,23 +116,16 @@ ToolOutcome run_tool(std::vector<std::string> argv) {
 // output_truncated (a cut-short enumeration parses as "0 services" -- a
 // silent false-negative, sre-M1), but a log line alone never reaches the
 // operator: do_list must not report a degraded read as a clean success.
-// forward_runner_failure covers three of those four signals (spawn_error ->
-// UNAVAILABLE, deadline/cancelled/signaled -> CONSTRAINED); output_truncated
-// is a fourth degrade mode it doesn't classify (the child exited normally,
-// its captured output was just cut short by the byte cap), so it's handled
-// here as an explicit CONSTRAINED/PARTIAL fallback. Returns true iff a
-// status was set -- callers must not let a later call overwrite an earlier
+// list_read_failure (services_parsers.hpp) is the whole rule. Returns true iff
+// a status was set -- callers must not let a later call overwrite an earlier
 // degrade (matches network_actions_plugin.cpp's status_forwarded
 // discipline for its two-subprocess flush_dns macOS leg).
 bool forward_list_degrade(yuzu::CommandContext& ctx, const yuzu::agent::SubprocessResult& res) {
-    if (yuzu::agent::forward_runner_failure(ctx, res))
-        return true;
-    if (res.output_truncated) {
-        ctx.set_result_status(YUZU_RESULT_STATUS_CONSTRAINED, YUZU_RESULT_COMPLETENESS_PARTIAL,
-                              "services:output_truncated");
-        return true;
-    }
-    return false;
+    const auto failure = yuzu::services::list_read_failure(res);
+    if (!failure)
+        return false;
+    ctx.set_result_status(failure->status, failure->completeness, failure->provenance);
+    return true;
 }
 #endif
 
@@ -188,7 +182,10 @@ struct ServiceInfo {
     std::string startup_type;
 };
 
-std::vector<ServiceInfo> enumerate_services_win(bool running_only) {
+// `complete` is set only once the fill succeeded, so a failed enumeration is never
+// reported as "no services".
+std::vector<ServiceInfo> enumerate_services_win(bool running_only, bool& complete) {
+    complete = false;
     std::vector<ServiceInfo> services;
 
     SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_ENUMERATE_SERVICE);
@@ -214,6 +211,7 @@ std::vector<ServiceInfo> enumerate_services_win(bool running_only) {
         CloseServiceHandle(scm);
         return services;
     }
+    complete = true;
 
     auto* entries = reinterpret_cast<ENUM_SERVICE_STATUS_PROCESSW*>(buffer.data());
     for (DWORD i = 0; i < service_count; ++i) {
@@ -695,7 +693,13 @@ private:
 
     int do_list(yuzu::CommandContext& ctx, bool running_only) {
 #ifdef _WIN32
-        auto services = enumerate_services_win(running_only);
+        bool complete = false;
+        auto services = enumerate_services_win(running_only, complete);
+        if (!complete) {
+            ctx.set_result_status(YUZU_RESULT_STATUS_UNAVAILABLE, YUZU_RESULT_COMPLETENESS_PARTIAL,
+                                  "services:enumeration_failed");
+            return 1;
+        }
         for (const auto& s : services) {
             ctx.write_output(yuzu::services::windows_service_row(s.name, s.display_name, s.status,
                                                                  s.startup_type));
@@ -749,10 +753,17 @@ private:
         }
         if (degraded)
             return 1;
+        if (total_seen > yuzu::services::kMaxServiceRows) {
+            ctx.set_result_status(YUZU_RESULT_STATUS_CONSTRAINED, YUZU_RESULT_COMPLETENESS_PARTIAL,
+                                  "services:row_cap");
+            return 0;
+        }
 #else
         ctx.write_output("error|unsupported platform");
         return 1;
 #endif
+        // A clean, complete read is declared: a service is absent only from such a list.
+        ctx.set_result_status(YUZU_RESULT_STATUS_OK, YUZU_RESULT_COMPLETENESS_FULL, "");
         return 0;
     }
 };
