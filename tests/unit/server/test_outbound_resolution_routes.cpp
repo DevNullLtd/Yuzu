@@ -730,6 +730,38 @@ TEST_CASE("every refusal of the service has its fixed status, reason, text and h
     }
 }
 
+TEST_CASE("every refusal that advises a new request asks for the vendor search first",
+          "[outbound_resolution_routes][errors][replay]") {
+    std::size_t advising = 0;
+    for (std::size_t i = 0; i < static_cast<std::size_t>(ResolutionError::kCount); ++i) {
+        const auto refusal = resolution_refusal_of(static_cast<ResolutionError>(i));
+        for (const auto part : {refusal.message, refusal.remediation}) {
+            const std::string text{part};
+            if (!has(text, "submit a new request"))
+                continue;
+            INFO(refusal.reason << ": " << text);
+            ++advising;
+            // An unknown outcome is not one of the two reasons: its text sends every caller to the
+            // vendor.
+            if (refusal.reason == "effect_unknown") {
+                CHECK(has(text, "check the vendor"));
+                continue;
+            }
+            CHECK(has(text, "vendor for the record"));
+            CHECK(has(text, reason::kRejectedByVendor));
+            CHECK(has(text, reason::kThrottleBeyondHorizon));
+            CHECK(has(text, "generation is above 1"));
+        }
+    }
+    // The message and the remediation of payload_expired, and the remediations of not_replayable
+    // and effect_unknown.
+    CHECK(advising == 4);
+    // A preview or a send_again can meet not_replayable in needs_resolution, where the vendor may
+    // have acted whatever the reason is.
+    CHECK(has(std::string{resolution_refusal_of(ResolutionError::NotReplayable).remediation},
+              "if this one is in needs_resolution"));
+}
+
 TEST_CASE("a refusal that found the request in a state names that state in the remediation",
           "[outbound_resolution_routes][errors]") {
     for (const auto error :

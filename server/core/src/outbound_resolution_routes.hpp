@@ -29,8 +29,11 @@
 /// service read, so it never ends a request that was replayed in the meantime. A `pending` or
 /// `retry_wait` request may have been attempted already.
 ///
-/// REPLAY AND PREVIEW. A `dead` request had no effect in its current generation, so a replay
-/// needs no duplicate-risk confirmation: it needs the preview token of a preview the operator read
+/// REPLAY AND PREVIEW. Yuzu treats a `dead` request as having had no effect in its current
+/// generation, so a replay needs no duplicate-risk confirmation. When the vendor's answer ended the
+/// request (`rejected_by_vendor` or `throttle_beyond_horizon`), Yuzu does not check that the vendor
+/// created nothing before it answered, so the texts tell the operator to search the vendor for the
+/// record before a replay or a new request. A replay needs the token of a preview the operator read
 /// (the service recomputes it and refuses a stale one) and the attempt number the operator saw. A
 /// replay sends with a new idempotency key. The preview shows the request as the next send would
 /// render it, with personal values masked, the credential header named without a value, and a
@@ -174,7 +177,10 @@ struct ResolutionRefusal {
                           "confirm_duplicate_risk to true to accept the risk of a duplicate");
     case ResolutionError::PayloadExpired:
         return fault(409, "the request's data was removed when its retention period ended, so it "
-                          "cannot be sent again; submit a new request");
+                          "cannot be sent again; submit a new request, but first search the vendor "
+                          "for the record if the request's reason is rejected_by_vendor or "
+                          "throttle_beyond_horizon, or if its generation is above 1, and do not "
+                          "submit if it is there");
     case ResolutionError::PreviewStale:
         return fault(409, "the request or its connection's settings (revision) changed after the "
                           "preview was made; read the preview again and repeat the call with the "
@@ -184,7 +190,11 @@ struct ResolutionRefusal {
                           "setting can be corrected; then read the preview again. A removed "
                           "connection, a changed pack and stored data that does not render cannot "
                           "be corrected: submit a new request, after cancelling this one if it is "
-                          "dead with an ordering key, which releases its key");
+                          "dead with an ordering key, which releases its key. Before the new "
+                          "request, search the vendor for the record if this one is in "
+                          "needs_resolution, if its reason is rejected_by_vendor or "
+                          "throttle_beyond_horizon, or if its generation is above 1, and do not "
+                          "submit if it is there");
     case ResolutionError::EffectUnknown:
         return fault(409, "the attempt of the request's latest claim may have reached the vendor, "
                           "so it is not replayed; check the vendor, and submit a new request if "
