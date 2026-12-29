@@ -1599,7 +1599,7 @@ Background catalogue rollup (`server/core/src/software_catalog_rollup.{hpp,cpp}`
 
 Not implemented — connector-fed sources and identity-merge consolidation remain the §25/§26 gap; confirmed no `Repository`/consolidation model exists (§26.1/26.2 stay Not Started).
 
-Other typed sources: the server's one `kTypedInventorySources` list (`server/core/src/typed_inventory_sources.hpp`) holds six — `installed_software`, `app_perf`, `device_ci`, `software_licensing`, `app_usage` and `certificate_inventory`. The agent ships five `sync_source_*` writers (all but `certificate_inventory`, whose server-side receiver and `CertificateInventoryStore` exist with no agent collector yet, §41.2). `sync_source_app_perf.{hpp,cpp}` feeds §32 DEX; `sync_source_software_licensing.{hpp,cpp}` feeds §27 SLE (§27.6); `app_usage` is §35.6. `runtimes` (§7.8) and `middleware` (§7.10) are not separate sources: they feed the `installed_software` v3 sections through adapters.
+Other typed sources: the server's one `kTypedInventorySources` list (`server/core/src/typed_inventory_sources.hpp`) holds eight — `installed_software`, `app_perf`, `device_ci`, `software_licensing`, `app_usage`, `certificate_inventory`, `protection` and `os_support`. The agent ships seven `sync_source_*` writers (all but `certificate_inventory`, whose server-side receiver and `CertificateInventoryStore` exist with no agent collector yet, §41.2). `sync_source_app_perf.{hpp,cpp}` feeds §32 DEX; `sync_source_software_licensing.{hpp,cpp}` feeds §27 SLE (§27.6); `app_usage` is §35.6. `runtimes` (§7.8) and `middleware` (§7.10) are not separate sources: they feed the `installed_software` v3 sections through adapters.
 
 ### 35.6 App-Usage Inventory Source :white_check_mark: `T2` *(new row, v4.1)*
 
