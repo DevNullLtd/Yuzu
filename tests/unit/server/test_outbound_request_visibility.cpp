@@ -158,8 +158,9 @@ struct VisibilityRig {
         return cookie.substr(prefix.size());
     }
 
-    // How many `auth.permission_required` rows record a refusal of OutboundRequestAll:Read.
-    std::size_t scope_denial_rows() {
+    // How many `auth.permission_required` rows record a refusal of OutboundRequestAll:Read. Each
+    // must read "`who` denied OutboundRequestAll:Read".
+    std::size_t scope_denial_rows(const std::string& who = "RBAC") {
         AuditQuery q;
         q.action = "auth.permission_required";
         q.limit = 1000;
@@ -169,7 +170,7 @@ struct VisibilityRig {
         for (const auto& row : *rows) {
             if (row.detail.find("OutboundRequestAll:Read") != std::string::npos) {
                 CHECK(row.result == "denied");
-                CHECK(row.detail == "RBAC denied OutboundRequestAll:Read");
+                CHECK(row.detail == who + " denied OutboundRequestAll:Read");
                 ++n;
             }
         }
@@ -345,7 +346,7 @@ TEST_CASE("request read scope: the check writes one denied audit row per own rea
         REQUIRE(session.has_value());
         REQUIRE(session->is_engine());
         CHECK(is_own(rig.resolve(req, session->username), session->username));
-        CHECK(rig.scope_denial_rows() == 1);
+        CHECK(rig.scope_denial_rows("engine principal") == 1);
     }
 
     SECTION("a cookie session without the grant writes no row") {
