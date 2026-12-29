@@ -55,7 +55,8 @@ Considered and rejected:
 ### D2. One shared driver
 
 `bounded_single_flight.hpp` is the driver. Each function has its own process-wide slot, except the walk's
-page, stamp and hash reads, which have one per volume (D6). The deadline covers the wait for the slot and the
+page, stamp and hash reads, which have one per volume (D6), and `hash_mapped_file`, which shares the slot of
+`hash_open_descriptor` (ADR-3012). The deadline covers the wait for the slot and the
 call together.
 
 | Status | Meaning |
