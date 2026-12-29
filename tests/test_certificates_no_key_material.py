@@ -123,6 +123,8 @@ import cpp_lex_helper as lexh  # noqa: E402
 PLUGIN_DIR = ROOT / "agents/plugins/certificates/src"
 WIN_READ_CPP = ROOT / "agents/core/src/win_cert_store_read.cpp"
 WIN_READ_HPP = ROOT / "agents/core/include/yuzu/agent/win_cert_store_read.hpp"
+WIN_DELETE_CPP = ROOT / "agents/core/src/win_cert_store_delete.cpp"
+WIN_DELETE_HPP = ROOT / "agents/core/include/yuzu/agent/win_cert_store_delete.hpp"
 KEYCHAIN_CPP = ROOT / "agents/core/src/keychain_read.cpp"
 KEYCHAIN_HPP = ROOT / "agents/core/include/yuzu/agent/keychain_read.hpp"
 SHARED_NAMES = ("cert_der.hpp", "cert_object.hpp", "cert_rows.hpp", "cert_filter.hpp", "cert_x509.hpp",
@@ -662,6 +664,7 @@ READ_RESULT_DECL = re.compile(r"\brd::ReadResult\s+(\w+)\s*=")
 PACED_SHELLS = ("certificates_discover_linux.cpp", "certificates_discover_macos.cpp", "certificates_discover_win.cpp",
                 "certificates_scan_linux.cpp", "certificates_scan_macos.cpp", "certificates_scan_win.cpp")
 FILE_LEG_CALL = re.compile(r"\bmake_(?:posix|win)_file_leg\s*\(")
+DELETE_TARGETS_FN = re.compile(r"\bbuild_delete_targets\s*\(\s*const\s+DeleteCtx\s*&\s*\w+\s*\)\s*\{")
 PACED_LEG = re.compile(r"\bpaced\s*\(\s*(?:cd::)?make_(?:posix|win)_file_leg\s*\(.*\)\s*,\s*ctx\.pace\s*,\s*ctx\.yielding\s*\)", re.S)
 RUN_WALK = re.compile(r"\bSliceResult\s+run_walk\s*\([^)]*\)\s*\{")
 WALK_STAGES = re.compile(r"\binline\s+std::vector<cd::Stage>\s+walk_stages\s*\([^)]*\)\s*\{")
@@ -900,10 +903,18 @@ def shell_pace_findings(name: str, src: str) -> list[str]:
     if name not in PACED_SHELLS:
         return []
     ident = lexh.lex(src, keep_strings=False)
+    # `delete` is one call, not a walk the governor slices: its targets are built in `build_delete_targets` over a leg that is
+    # not paced and that is handed the action's stop (the one hook that function takes)
+    delete_fn = DELETE_TARGETS_FN.search(ident)
+    delete_span = (delete_fn.end(), delete_fn.end() + len(_function_body(ident, DELETE_TARGETS_FN))) if delete_fn else (0, 0)
     calls = [m for m in FILE_LEG_CALL.finditer(ident) if not ident[_matching_paren(ident, ident.index("(", m.start())) + 1:].lstrip().startswith("{")]
-    if not calls:
-        return [f"{name}: builds no file leg (renamed? update this gate)"]
     out = []
+    for m in [c for c in calls if delete_span[0] <= c.start() < delete_span[1]]:
+        if not re.search(r"\bctx\.stop\b", ident[m.start():_statement_end(ident, m.start())]):
+            out.append(f"{name}: the delete leg is built without the action's stop (`ctx.stop`)")
+    calls = [c for c in calls if not delete_span[0] <= c.start() < delete_span[1]]
+    if not calls:
+        return out + [f"{name}: builds no file leg (renamed? update this gate)"]
     for m in calls:
         start = max(ident.rfind(";", 0, m.start()), ident.rfind("{", 0, m.start()), ident.rfind("}", 0, m.start())) + 1
         statement = ident[start:_statement_end(ident, m.start())]
@@ -934,6 +945,7 @@ PAGED_ACTION_ROWS = (
     ("scan", "certificates_scan", "discover", "run_scan"),
     ("walk", "certificates_walk", "discover", "run_walk"),
     ("protocols", "certificates_protocols", "protocols", "run_protocols"),
+    ("delete", "certificates_discover", "delete", "run_delete"),
 )
 PAGED_ACTIONS_TABLE = re.compile(r"\bkPagedActions\s*\[\s*\]\s*=\s*\{")
 RUN_ACTION_PINS = (
@@ -1367,6 +1379,7 @@ OTHER_4096 = {
     "kInlineValueBytes": "bytes of an inline row value",
     "kMaxIdentityFieldBytes": "bytes of a place column",
     "kPemWindow": "base64 characters in one window of a PEM body hashed without being held",
+    "kLookupReadsPerSource": "reads one source gets in the lookup of a delete",
 }
 CAP_4096 = re.compile(r"\b(k[A-Za-z0-9_]+)\s*(?:=|\{)\s*4'?096\s*[;}]")
 
@@ -1446,6 +1459,7 @@ def budget_construction_findings(name: str, src: str) -> list[str]:
 BUDGET_SITES = {
     "certificates_discover.hpp": 3,        # the image's regions, each file, the decode of one delivered row
     "certificates_discover_macos.cpp": 1,  # the login keychain export
+    "certificates_delete.hpp": 2,          # a file's parse, and the framing check that reads the same bytes once more
     "certificates_firmware.hpp": 1,        # one firmware variable
     "protocols_action.hpp": 1,             # the protocols file
 }
@@ -1466,7 +1480,7 @@ def budget_site_findings(name: str, src: str) -> list[str]:
 
 def scanned_files() -> list[pathlib.Path]:
     plugin = sorted(p for p in PLUGIN_DIR.rglob("*") if p.is_file())
-    return plugin + [WIN_READ_CPP, WIN_READ_HPP, KEYCHAIN_CPP, KEYCHAIN_HPP] + [ROOT / "agents/shared" / n for n in SHARED_NAMES]
+    return plugin + [WIN_READ_CPP, WIN_READ_HPP, WIN_DELETE_CPP, WIN_DELETE_HPP, KEYCHAIN_CPP, KEYCHAIN_HPP] + [ROOT / "agents/shared" / n for n in SHARED_NAMES]
 
 
 def scan() -> list[str]:
@@ -2011,6 +2025,18 @@ def self_check() -> list[str]:
                                      "std::vector<cd::Source> build_scan_plan(const cd::PlatformCtx& ctx) {\n"
                                      "  const cd::FileLeg leg = cd::paced(cd::make_win_file_leg(ctx.stop), ctx.pace, ctx.yielding);\n}\n",
     }
+    delete_good = ("std::vector<DeleteTarget> build_delete_targets(const DeleteCtx& ctx) {\n"
+                   "  cd::FileLeg leg = cd::make_posix_file_leg(std::move(mounts), ctx.stop);\n}\n")
+    linux_good = shell_good["certificates_discover_linux.cpp"]
+    if shell_pace_findings("certificates_discover_linux.cpp", linux_good + delete_good):
+        errs.append("self-check: flagged the delete leg of the Linux shell (it is built unpaced, with the action's stop)")
+    if not shell_pace_findings("certificates_discover_linux.cpp", linux_good + delete_good.replace("ctx.stop", "{}")):
+        errs.append("self-check: did not flag a delete leg built without the action's stop")
+    if not shell_pace_findings("certificates_discover_linux.cpp", delete_good):
+        errs.append("self-check: did not flag a Linux shell whose only leg is the delete leg (discover's leg is missing)")
+    if not shell_pace_findings("certificates_discover_linux.cpp",
+                               linux_good.replace(", ctx.pace, ctx.yielding)", ")").replace("paced(", "(") + delete_good):
+        errs.append("self-check: a delete function excused an unpaced discover leg")
     for shell, good in shell_good.items():
         if shell_pace_findings(shell, good):
             errs.append(f"self-check: flagged the good {shell}: {shell_pace_findings(shell, good)}")
@@ -2039,6 +2065,7 @@ def self_check() -> list[str]:
         "    {\"scan\", yuzu::agent::ActionSlotId::certificates_scan, \"discover\", &run_scan},\n"
         "    {\"walk\", yuzu::agent::ActionSlotId::certificates_walk, \"discover\", &run_walk},\n"
         "    {\"protocols\", yuzu::agent::ActionSlotId::certificates_protocols, \"protocols\", &run_protocols},\n"
+        "    {\"delete\", yuzu::agent::ActionSlotId::certificates_discover, \"delete\", &run_delete},\n"
         "};\n"
         "int execute() {\n"
         "    for (const ActionDescriptor& paged : kPagedActions)\n"

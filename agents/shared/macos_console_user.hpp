@@ -53,10 +53,8 @@
 // cross-package collision today. A future package MAY reuse the
 // console-user resolution helpers (parse_console_user_output /
 // is_no_console_user / is_valid_username / is_valid_uid) for its own
-// per-user-session needs; the store/keychain mapping below
-// (KeychainStore / StorePlan / resolve_store_plan /
-// resolve_delete_keychain_path) is certificates-plugin-specific and not
-// intended for reuse as-is.
+// per-user-session needs; the keychain path mapping below is
+// certificates-plugin-specific and not intended for reuse as-is.
 
 #include <cstdlib>
 #include <format>
@@ -196,11 +194,9 @@ inline constexpr const char* kRootKeychainPath =
 // Test-only overrides (#4374), mirroring the YUZU_KEYCHAIN_PROBE_PATH hidden-
 // probe precedent (tests/unit/test_keychain_read.cpp:332-336): read per call
 // by design (never cached), so a single test process can point successive
-// dispatches at different fixtures. Consulted by the READ paths only --
-// list_certs_macos and details_cert_macos -- `delete` deliberately does not
-// consult them (see resolve_delete_keychain_path below). A relative value is
-// ignored, never resolved against the daemon cwd (same rule as
-// is_valid_home_dir).
+// dispatches at different fixtures. Consulted by the macOS discover read
+// (certificates_discover_macos.cpp). A relative value is ignored, never
+// resolved against the daemon cwd (same rule as is_valid_home_dir).
 inline std::string system_keychain_path() {
     if (const char* override_path = std::getenv("YUZU_CERTIFICATES_SYSTEM_KEYCHAIN_PATH_OVERRIDE");
         override_path != nullptr && override_path[0] == '/') {
@@ -256,103 +252,6 @@ inline std::optional<std::string> login_keychain_path(std::string_view home_dir)
     if (!is_valid_home_dir(home_dir))
         return std::nullopt;
     return std::format("{}/Library/Keychains/login.keychain-db", home_dir);
-}
-
-// What a `list`/`details` request should query, resolved from the
-// `store` parameter plus whether a console user is currently available.
-// All-false-and-not-sentinel never happens -- every branch below sets at
-// least one of the three want_* flags or sentinel_required.
-struct StorePlan {
-    bool want_system = false;
-    bool want_root = false;
-    bool want_login = false;
-    // True only when the request is UNFULFILLABLE outright: store=login was
-    // explicitly requested and there is no console user to read it from.
-    // Never set for "all" -- there the login keychain is simply omitted
-    // (System + root are still valid, real results), never a hard failure.
-    bool sentinel_required = false;
-};
-
-// Pure resolver: store keyword (+ console-user availability) -> which
-// keychain(s) list/details should enumerate.
-//
-//   "login" -> the console user's login keychain only; UNFULFILLABLE (sets
-//              sentinel_required) if there is no console user.
-//   "System" -> /Library/Keychains/System.keychain only.
-//   "root"   -> SystemRootCertificates.keychain only.
-//   "all", or anything else (the shared dispatcher's own "all" default, an
-//   unrecognized value, or a Windows-flavoured store name like "MY" a
-//   caller passed out of habit) -> the legacy unfiltered behaviour (both
-//   fixed system stores), extended to also include the login keychain
-//   when a console user happens to be available.
-//
-// The "anything else" branch is an intentional compatibility contract, not
-// an oversight: before this package, macOS ignored `store` entirely (see
-// the certificates plugin's objective comment) and always enumerated every
-// readable store, so any value -- garbage, a Windows store name, a typo --
-// already meant "everything" pre-A-1.11. Preserving that for unrecognized
-// input keeps existing callers' behaviour unchanged while "login"/"System"/
-// "root" gain real filtering for the first time. This is deliberately
-// asymmetric with resolve_delete_keychain_path() below, which REJECTS any
-// value it doesn't recognize: a read that broadens on a typo costs a caller
-// nothing they weren't already entitled to (the same caller could always
-// ask for "all" outright, and the read-only stores are keyed to the
-// caller's own privilege, not the store name); a destructive delete acting
-// on the wrong keychain because of a typo is a different risk class
-// entirely, so it fails closed instead.
-inline StorePlan resolve_store_plan(std::string_view store, bool has_console_user) {
-    StorePlan plan;
-    if (store == "login") {
-        if (has_console_user)
-            plan.want_login = true;
-        else
-            plan.sentinel_required = true;
-        return plan;
-    }
-    if (store == "System") {
-        plan.want_system = true;
-        return plan;
-    }
-    if (store == "root") {
-        plan.want_root = true;
-        return plan;
-    }
-    plan.want_system = true;
-    plan.want_root = true;
-    plan.want_login = has_console_user;
-    return plan;
-}
-
-// `delete` acts on exactly one keychain, so it gets its own (simpler)
-// mapping rather than StorePlan. Returns std::nullopt when the requested
-// store CANNOT be honoured for delete -- the caller MUST treat that as "do
-// not delete anything" and reject the request; a destructive action must
-// never silently redirect to a keychain the caller didn't ask for.
-// Recognized:
-//   "root"                  -> SystemRootCertificates.keychain.
-//   unset/"MY" (the cross-platform default the shared execute() dispatcher
-//   passes when no store was given at all) or "System"
-//                            -> System.keychain, preserving today's
-//                               unconditional behaviour.
-//   "login"                  -- not supported for delete in this package
-//                                (would need the same asuser/sudo dance as
-//                                list/details, with its own destructive-
-//                                path test coverage): rejected, not
-//                                silently redirected.
-//   "all", or any other/unrecognized value -- no single-keychain meaning
-//                                for a destructive op: rejected.
-// Resolves to the LITERAL paths (kRootKeychainPath / kDefaultSystemKeychainPath),
-// never the override-aware system_keychain_path()/root_keychain_path()
-// accessors above: destructive resolution stays literal so that a daemon
-// started with a test-only override set can never delete from a substituted
-// keychain -- the same fail-closed stance this comment already takes for an
-// unrecognised store name.
-inline std::optional<std::string> resolve_delete_keychain_path(std::string_view store) {
-    if (store == "root")
-        return kRootKeychainPath;
-    if (store == "MY" || store == "System")
-        return kDefaultSystemKeychainPath;
-    return std::nullopt;
 }
 
 // ── Command construction ─────────────────────────────────────────────────────
@@ -527,19 +426,17 @@ inline std::optional<std::string> console_user() {
 // being removed (ACL/SIP quirks, an unexpected keychain state), so the
 // certificates plugin's macOS delete never trusts a zero exit status alone
 // -- it re-enumerates the target keychain afterward and only reports
-// "deleted" on a POSITIVELY-PROVEN absence (see delete_cert_macos() in
-// certificates_plugin.cpp). This enum + classifier factor that decision out
+// "deleted" on a POSITIVELY-PROVEN absence (see delete_keychain_item() in
+// certificates_delete.hpp). This enum + classifier factor that decision out
 // of the bounded-runner-calling .cpp into a pure function the unit test can
 // exercise with fixture int/optional<bool> inputs, without forking
 // `security` -- same header-for-testability split as every other symbol in
 // this file.
 
-// The four possible outcomes of a macOS certificate delete request whose
-// thumbprint and target keychain already passed validation (invalid
-// thumbprints, a SIP-sealed root store, and unsupported stores are all
-// rejected earlier, before a delete is ever attempted -- this classifier
-// only covers what happens once `security delete-certificate` has actually
-// been run).
+// The four possible outcomes of a macOS certificate delete whose target
+// the lookup already found (an occurrence that is not found is refused
+// before a delete is attempted -- this classifier only covers what happens
+// once `security delete-certificate` has actually been run).
 enum class DeleteVerdict {
     // The delete subprocess itself did not exit 0 (WEXITSTATUS != 0, or it
     // could not be spawned at all) -- an operational failure. Never

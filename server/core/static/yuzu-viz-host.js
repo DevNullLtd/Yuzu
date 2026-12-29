@@ -23,11 +23,14 @@ function getAgentId() {
 }
 
 // Tagged sentinel so the caller can branch on auth/disable status without
-// string-matching exception messages.
+// string-matching exception messages. `auditFailed` marks a 503 that carries
+// Sec-Audit-Failed: true: the access record could not be saved, so the server
+// returned no topology.
 class TopologyError extends Error {
-  constructor(message, status) {
+  constructor(message, status, auditFailed = false) {
     super(message);
     this.status = status;
+    this.auditFailed = auditFailed;
   }
 }
 
@@ -36,7 +39,14 @@ async function loadTopology(agentId) {
   const r = await fetch(url, { credentials: "same-origin" });
   if (r.status === 401) throw new TopologyError("not signed in", 401);
   if (r.status === 403) throw new TopologyError("permission denied", 403);
-  if (r.status === 503) throw new TopologyError("viz endpoint disabled", 503);
+  if (r.status === 503) {
+    const auditFailed = r.headers.get("Sec-Audit-Failed") === "true";
+    throw new TopologyError(
+      auditFailed ? "access could not be recorded" : "viz endpoint disabled",
+      503,
+      auditFailed,
+    );
+  }
   if (!r.ok) throw new TopologyError(`fetch failed: ${r.status}`, r.status);
   const j = await r.json();
   if (j.schema !== SCHEMA) throw new TopologyError(`unexpected schema: ${j.schema}`, 0);
@@ -223,9 +233,11 @@ function showError(err) {
       ? "Sign in to view this host."
       : err && err.status === 403
         ? "You don't have permission to view this host."
-        : err && err.status === 503
-          ? "The viz endpoint is disabled by the operator."
-          : `Could not load topology: ${err && err.message ? err.message : err}`;
+        : err && err.status === 503 && err.auditFailed
+          ? "Your access could not be recorded, so no topology is shown. Retry shortly."
+          : err && err.status === 503
+            ? "The viz endpoint is disabled by the operator."
+            : `Could not load topology: ${err && err.message ? err.message : err}`;
   const note = document.createElement("div");
   note.className = "vh-error";
   note.textContent = msg;

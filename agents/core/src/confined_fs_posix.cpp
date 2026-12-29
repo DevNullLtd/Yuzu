@@ -41,6 +41,9 @@
 #include <yuzu/agent/confined_fs.hpp>
 #include <yuzu/agent/confined_fs_walk.hpp>
 
+#include <fs_read.hpp>           // FileStamp, for unlink_at's optional check
+#include <posix_secure_read.hpp> // mtime_of
+
 #include <spdlog/spdlog.h>
 
 #include <dirent.h>
@@ -61,6 +64,7 @@
 #include <cstring>
 #include <optional>
 #include <string>
+#include <type_traits>
 #include <utility>
 
 namespace yuzu::agent::confined_fs {
@@ -449,8 +453,22 @@ std::optional<std::string> make_capture_name() {
     return out;
 }
 
+namespace {
+
+/// Whether the captured inode is a regular file with the device, inode, size and modification time of `expect`.
+/// The change time is left out on purpose: the capture rename moves it.
+bool matches_stamp(const struct stat& st, const yuzu::shared::fs_read::FileStamp& expect) {
+    const struct timespec mt = yuzu::shared::mtime_of(st);
+    return S_ISREG(st.st_mode) &&
+           static_cast<std::uint64_t>(static_cast<std::make_unsigned_t<decltype(st.st_dev)>>(st.st_dev)) == expect.dev &&
+           static_cast<std::uint64_t>(st.st_ino) == expect.id && static_cast<std::uint64_t>(st.st_size) == expect.size &&
+           static_cast<std::int64_t>(mt.tv_sec) == expect.mtime_s && static_cast<std::int64_t>(mt.tv_nsec) == expect.mtime_ns;
+}
+
+} // namespace
+
 UnlinkOutcome unlink_at(int dir_fd, const std::string& name, UnlinkKind kind,
-                        std::uint64_t max_bytes_remaining) {
+                        std::uint64_t max_bytes_remaining, const yuzu::shared::fs_read::FileStamp* expect) {
     if (is_invalid_component(name, /*windows_separators=*/false))
         return UnlinkOutcome{EntryStatus::Failed, Reason::InvalidName, 0, 0};
 
@@ -497,6 +515,12 @@ UnlinkOutcome unlink_at(int dir_fd, const std::string& name, UnlinkKind kind,
             spdlog::warn("confined_fs::unlink_at: cannot measure '{}' before deleting ({}) -- "
                          "refusing rather than deleting it uncharged", name, std::strerror(err));
             return UnlinkOutcome{EntryStatus::Failed, Reason::OsError, err, 0};
+        }
+        if (expect && !matches_stamp(st, *expect)) { // the captured entry is not the file the caller judged
+            if (!restore())
+                return UnlinkOutcome{EntryStatus::Failed, Reason::CaptureOrphaned, 0, 0};
+            spdlog::warn("confined_fs::unlink_at: '{}' is not the file that was stamped -- refusing", name);
+            return UnlinkOutcome{EntryStatus::Skipped, Reason::StampMismatch, 0, 0};
         }
         if (S_ISREG(st.st_mode)) {
             live_bytes = static_cast<std::uint64_t>(st.st_size);
