@@ -53,8 +53,9 @@ Routes that serve per-person behavioural / compliance PII (the `dex.device.view`
 - **REST JSON endpoints fail closed:** they return `503` + `Sec-Audit-Failed: true` and serve **no** data, so a machine integration (CMDB / ServiceNow / agentic worker) never records evidence-less PII as audited. Distinguish this transient, retryable `503` from a non-transient misconfiguration `503` by the presence of the `Sec-Audit-Failed` header.
 - **Dashboard HTMX fragments set-and-proceed:** they set `Sec-Audit-Failed: true` but **still render**, so a transient audit hiccup never blanks a human operator's lens.
 - **MCP tools set-and-proceed** with an `audit_persisted: false` field in the result (absent on success) — JSON-RPC has no response-header channel.
+- **Exceptions that fail closed:** the two viz topology fragments carry the REST route's whole JSON document, so they answer `503` + `Sec-Audit-Failed: true` with no topology, like their REST routes. Some MCP tools answer a retryable internal error with no data and no `audit_persisted` field; `get_fleet_topology` and `get_host_topology` are among them.
 
-This is intentional cross-surface behaviour: during an audit-store blip a browsing operator sees data while a wired REST integration receives `503`. Alert on `Sec-Audit-Failed: true` (or `audit_persisted: false`) from any surface as a SOC 2 CC7.2 evidence-gap signal. (Mutating routes such as token/session revoke use the related `audit_emitted` body field — see those endpoints.)
+This is intentional cross-surface behaviour: during an audit-store blip a browsing operator sees data while a wired REST integration receives `503`. Alert on `Sec-Audit-Failed: true` (or `audit_persisted: false`) from any surface as a SOC 2 CC7.2 evidence-gap signal. The two topology tools send neither when they refuse for this reason: alert on the error message `audit subsystem unavailable, request not served`, which the hardware CI tools also use. (Mutating routes such as token/session revoke use the related `audit_emitted` body field — see those endpoints.)
 
 A separate, narrower shape applies to ordinary mutation routes that audit a change **after** it already durably committed (not the behavioural-PII read routes above): `POST /api/v1/software-packages`, `POST /api/v1/software-deployments`, and its `.../start`, `.../rollback`, `.../cancel` actions. These **always set-and-proceed** — the mutation cannot be un-committed, so the response stays `2xx` and only `Sec-Audit-Failed: true` signals a dropped audit row, with no `audit_emitted`/`audit_persisted` body field (the Guardian rule writes below add one). The Integrations writes share the shape for their OUTCOME row: `POST`/`DELETE /api/webhooks`, `POST`/`DELETE /api/v1/offload-targets`, `POST /api/directory/sync` and `PUT /api/directory/group-mappings` write a `result=attempted` row first (a failure there is a `503` and nothing changes), and if the later outcome row cannot be stored they keep their `2xx` and set `Sec-Audit-Failed: true`, which means the change WAS made and only the `attempted` row stands — do not retry the create. `PUT` and `DELETE /api/v1/dex/score-policy` share the shape too: a `200` that carries the header means the outcome row is missing and only the `attempted` row stands: for a `PUT`, or a `DELETE` that removed a policy, the change was applied, and a retry with the old `If-Match` answers `409` unless the stored policy is again at the revision you sent, in which case it is applied again (a `PUT` writes your document, a `DELETE` removes the stored policy), while a `DELETE` of a policy that was never written changed nothing and may be repeated. `POST /api/v1/guaranteed-state/rules` and `PUT`/`DELETE /api/v1/guaranteed-state/rules/{id}` share the shape for their success row, with one addition: a `2xx` that carries the header also carries `data.audit_persisted: false`, which means the rule WAS created, changed or removed and only its audit row is missing, so do not retry (a create retry answers `409`, a delete retry `404`, an update retry raises the version again). A refusal or failure row of those routes that cannot be stored sets the same header and leaves the refusal as it was (the refusal row for a service-scoped API token is the exception: it never sets the header); on a `4xx` the header only says that the refusal's own row was lost, and the status decides whether to retry. Treat the header the same way as the behavioural-PII surfaces: a CC7.2 evidence-gap signal, not an error.
 
@@ -404,7 +405,7 @@ Derived directly from `server/core/src/body_cap_policy.hpp`'s `kBodyCapTable` (l
 | any | `/api/v1/inventory/software/lifecycle/rules` | 4 MiB | `software_lifecycle_rules` | The lifecycle rule import. `POST` carries the raw `csv` or `cle` file, which the parser refuses over 4 MiB, so the cap mirrors that bound exactly (a `static_assert` pins the pair). Its own row because a csv body is not JSON: the JSON value budget is off here, and the `cle` parser applies its own depth and value budgets. `GET` and `DELETE` share the path and carry no body. |
 | any | `/api/v1/inventory/removals/epoch-bump` | 1 KiB | `removals_epoch_bump` | The removals feed epoch bump. The body is `{"acknowledge_consumers_rebaseline": true}`, under 64 bytes; 1 KiB mirrors the handler's own `device_removals_epoch_bump::kBodyMaxBytes` exactly (a `static_assert` pins the pair). The eighth `requires_measurable=true` class: a chunked or length-less POST is refused here with `411` before the handler's own gates run. A specific prefix on purpose: the bodyless `GET /api/v1/inventory/removals` feed read stays on the catch-all. |
 | any | `/api/v1/file-search/jobs` | 4 MiB | `file_search_jobs` | The ninth `requires_measurable=true` class: the file search job routes (see [File Search Jobs](#file-search-jobs)). The create body names at most 10,000 device ids of at most 256 bytes, which is under 2.6 MiB with the other fields (a `static_assert` in `file_search_job_api.hpp` pins the worst case under this cap); the value budget is 12,000. Any method, so `GET /api/v1/file-search/jobs/{id}`, `GET .../{id}/results` and `POST .../{id}/cancel` share the class: a chunked or length-less `POST` is refused `411` before the handler's own gates run. |
-| any | `/api/v1/outbound/connections` | 96 KiB | `outbound_connections` | The tenth `requires_measurable=true` class: the outbound connection routes (see [Outbound Connections](#outbound-connections)). A create or replace body holds a secret and at most 256 definition references; 96 KiB mirrors the handler's own `kConnectionBodyMaxBytes` (a `static_assert` pins the pair), with a value budget of 2,000. Any method, so the bodiless `pause` and `resume` `POST`s must send `Content-Length: 0`. |
+| any | `/api/v1/outbound/connections` | 96 KiB | `outbound_connections` | The tenth `requires_measurable=true` class: the outbound connection routes (see [Outbound Connections](#outbound-connections)). A create, replace or stage body holds a secret and at most 256 definition references; 96 KiB mirrors the handler's own `kConnectionBodyMaxBytes` (a `static_assert` pins the pair), with a value budget of 2,000. Any method, so the bodiless `pause` and `resume` `POST`s must send `Content-Length: 0`; the `credential/*` routes fall under it too. |
 | any | `/api/v1/outbound/requests` | 1 MiB | `outbound_requests` | The eleventh `requires_measurable=true` class: the outbound request routes (see [Outbound Requests](#outbound-requests)). A submit body holds the variables of one request definition (at most 32, each at most 4,096 bytes, up to six bytes of JSON text per byte), so 1 MiB mirrors the handler's `kSubmitBodyMaxBytes`, derived there by a `static_assert` from those limits; the value budget of 1,000 mirrors `kSubmitBodyMaxJsonValues` (a legal body holds about 40). Any method: the list and get `GET`s carry no body. |
 | any (catch-all) | *(empty prefix: matches everything not listed above)* | 4 MiB | `default` | Applies to ordinary JSON/form mutation routes not called out individually. Reviewed defaults (no table row of their own): the instruction authoring twins under `/api/v1/instructions` and `/api/v1/instruction-sets`, including `POST /api/v1/instructions/import`, which is therefore 4 MiB where the legacy `POST /api/instructions/import` is 16 MiB (`instruction_import`). |
 
@@ -2308,7 +2309,7 @@ curl -s -X POST \
 
 `audit_emitted` and the `Sec-Audit-Failed: true` header have the same semantics as the session-revoke routes above — `false` means the unlock completed but the audit row was lost, degrading the CC6.3 evidence chain for that request.
 
-**Errors:** `400`: username empty or malformed (e.g. contains a reserved `:`); `401`: MFA step-up required (stale or absent proof; see `meta.challenge_url`); `403`: caller lacks `UserManagement:Write`, or a SAML session (step-up is not available for SAML sessions, unless `--mfa-step-up-window-secs` is `0` or less, which lets SAML sessions through on the 52 ordinary step-up-gated routes); `500`: the AuthDB (Postgres) write failed (a best-effort `auth.lockout.cleared`/`error` audit is still attempted); `503`: the lockout subsystem is not wired (no `AuthDB`).
+**Errors:** `400`: username empty or malformed (e.g. contains a reserved `:`); `401`: MFA step-up required (stale or absent proof; see `meta.challenge_url`); `403`: caller lacks `UserManagement:Write`, or a SAML session (step-up is not available for SAML sessions, unless `--mfa-step-up-window-secs` is `0` or less, which lets SAML sessions through on the 55 ordinary step-up-gated routes); `500`: the AuthDB (Postgres) write failed (a best-effort `auth.lockout.cleared`/`error` audit is still attempted); `503`: the lockout subsystem is not wired (no `AuthDB`).
 
 **Audit:** a successful unlock emits `auth.lockout.cleared` with `result=ok`, `target_type=User`, `target_id=<username>`, `detail=admin_unlock`. The same transaction also lifts the second-factor (MFA) failure lock. A failed write emits the same verb with `result=error`. Note that a lockout cleared automatically (no operator action) emits `auth.lockout.cleared` with `result=ok` and `detail=reset_on_successful_login scope=source source=<key>` when the user next logs in successfully; the threshold crossing itself emits `auth.lockout.applied`. These two verbs are the durable CC6.3 evidence; blocked-while-locked attempts are tracked only via the `yuzu_auth_lockout_blocked_total` metric (no per-attempt audit row **or** analytics event) to avoid amplification under a sustained brute-force.
 
@@ -6795,7 +6796,7 @@ field rather than a header/status code.
 the check instruction runs a Forensics-tier plugin (`app_usage`, `browser_inventory`,
 `certificates`, `execution_artifacts`, `imprint`, `interaction`, `privacy_permissions`, `process_introspect`, `remote_access_audit`), policy evaluation refuses it when the action carries an execute gate (every action of the tier except `interaction`'s `survey_result` and `survey_cancel`, which carry none (below), `imprint`'s `status`, and the read actions `list`, `details`, `discover` and `protocols` of `certificates`; `certificates.scan`, `certificates.walk` and `certificates.delete` carry one), so the
 check is not sent and the agent's `status` is `blocked` with a `check_result` of
-`{"phase":"check","result":"blocked","reason":"gated","plugin":...,"action":...}`. A check on a `certificates` read action (`list`, `details`, `discover` or `protocols`), on `imprint.status` or on `interaction.survey_result` has no
+`{"phase":"check","result":"blocked","reason":"gated","plugin":...,"action":...}`. A check on a `certificates` read action (`discover` or `protocols`), on `imprint.status` or on `interaction.survey_result` has no
 execute gate: it is dispatched and scored. The agent's `status` is the verdict the policy's compliance expression gives
 (`compliant` or `non_compliant`, `error` when the response cannot be evaluated or the plugin fails, `unknown` when the
 device did not answer in the grace window), and its `check_result` is the fixed token
@@ -12583,7 +12584,8 @@ To suppress process-level visibility for specific agents (privacy-sensitive host
 | `401` | "Session expired. Please reload the page." |
 | `403` | "Access denied. Your role no longer permits viewing the fleet topology." |
 | `413` | "Fleet exceeds the configured `machines_max` cap. Ask an administrator to raise `--viz-machines-max` or scope the request via a management group." |
-| `503` | "Fleet visualization is currently disabled by an administrator." |
+| `503` with `Sec-Audit-Failed: true` | "Your access could not be recorded, so no topology is shown. Retry shortly." |
+| Any other `503` | "Fleet visualization is currently disabled by an administrator." |
 | Other 4xx/5xx | "Failed to fetch fleet topology (HTTP <status>). Try reloading." |
 | Network failure | "Cannot reach server: <message>" |
 | Truncated JSON / malformed body | "Malformed JSON from server (truncated response or proxy issue): <message>" |
@@ -12616,7 +12618,7 @@ Returns the full topology as JSON.
 | `400` | `machines_max` non-numeric, out of `[1, 100000]`, or overflows `int` | `{"error":{"code":400,"message":"..."}, "meta":{"api_version":"v1"}}` |
 | `403` | RBAC denied | Standard auth error envelope |
 | `413` | Snapshot exceeds `machines_max` | `{"error":{"code":413,"message":"fleet topology exceeds machines_max..."}, "meta":{"api_version":"v1"}}` |
-| `503` | Kill switch on (`--viz-disable`) or store unavailable | `{"error":{"code":503,"message":"..."}, "meta":{"api_version":"v1"}}` |
+| `503` | Kill switch on (`--viz-disable`), store unavailable, or the access record could not be saved. In the last case the answer carries `Sec-Audit-Failed: true`, `retry_after_ms: 5000` and no topology, and the call is safe to retry | `{"error":{"code":503,"message":"..."}, "meta":{"api_version":"v1"}}` |
 
 **Schema (`fleet_topology.v1`)**
 
@@ -12656,7 +12658,7 @@ Returns the full topology as JSON.
 
 `schema_minor` is bumped (not `schema`) on additive evolution; renderers MUST ignore unknown keys.
 
-Optional top-level key `offline_roster_degraded: true` is present only when the durable offline-host read failed; `machines` is then live-only. It is a request-time, envelope-level annotation like the MCP twin's `audit_persisted` (set per request, outside the cached snapshot document), not a `schema_minor` change. `offline_roster_truncated: true` is the same kind of annotation: present only when more offline hosts existed than the durable read returns (the newest 100,000 are merged), and reachable as a `200` only with `machines_max=100000` and every live host already inside the roster (a `413` otherwise, #7550).
+Optional top-level key `offline_roster_degraded: true` is present only when the durable offline-host read failed; `machines` is then live-only. It is a request-time, envelope-level annotation (set per request, outside the cached snapshot document), not a `schema_minor` change. `offline_roster_truncated: true` is the same kind of annotation: present only when more offline hosts existed than the durable read returns (the newest 100,000 are merged), and reachable as a `200` only with `machines_max=100000` and every live host already inside the roster (a `413` otherwise, #7550).
 
 **`schema_minor` history:**
 
@@ -12669,11 +12671,11 @@ Optional top-level key `offline_roster_degraded: true` is present only when the 
 
 **Audit emissions**
 
-Every request produces a `viz.fleet_topology` row (target_type `FleetTopology`, target_id empty). `?fresh=1` additionally produces a `viz.fleet_topology.invalidate` row immediately before the get. See [Audit Log](audit-log.md) for the full vocabulary.
+Every request produces a `viz.fleet_topology` row (target_type `FleetTopology`, target_id empty). `?fresh=1` additionally produces a `viz.fleet_topology.invalidate` row immediately before the get. The `success` row is saved before the body is set: when it cannot be saved the answer is the `503` above with no topology (a server running with audit off serves). See [Audit Log](audit-log.md) for the full vocabulary.
 
 **Metrics**
 
-- `yuzu_viz_topology_request_seconds` (histogram) — end-to-end request latency on the success path (auth + RBAC + store + serialisation + response).
+- `yuzu_viz_topology_request_seconds` (histogram) — end-to-end request latency on the success path (auth + RBAC + store + serialisation + response). A reply refused because its access record could not be saved is not observed.
 - `yuzu_viz_topology_fetch_duration_seconds` (histogram) — duration of the inner agent-dispatch path (`echo.fleet_snapshot` fan-out + response aggregation), measured only on cache-miss refills. Use to distinguish slow agent dispatch from slow auth / serialisation. Observed even on fetcher exception so a hung fetcher produces a visible upper-bound observation. (PR 6 / OBS-2.)
 - `yuzu_viz_cache_hit_total` / `yuzu_viz_cache_miss_total` (counters).
 - `yuzu_viz_oversize_response_total` (counter) — 413 cap-check fires.
@@ -12700,7 +12702,7 @@ curl -H 'Authorization: Bearer <token>' \
 
 Identical data, wrapped in `<script type="application/json" id="viz-data">...</script>` for HTMX-driven swap-and-parse rendering. The `<` characters in JSON strings are escaped (`<\/`) before wrapping so an agent-controlled hostname or `cmdline` containing `</script>` cannot break out of the script element.
 
-**Permission, query params, status codes:** identical to the JSON route above.
+**Permission, query params, status codes:** identical to the JSON route above. When the access record cannot be saved the answer is the same `503` JSON envelope with `Sec-Audit-Failed: true`, never the script tag.
 
 **Content-Type:** `text/html; charset=utf-8` (the body is HTML wrapping JSON, not JSON proper).
 
@@ -12720,7 +12722,7 @@ current fleet snapshot — for the per-host IPC-graph drill-down page. The
 | `404` | No machine with that `agent_id` in the current snapshot | `{"error":{"code":404,"message":"host not found"}, ...}` |
 | `403` | RBAC denied | Standard auth error envelope |
 | `500` | Topology fetch threw or returned null | `{"error":{"code":500,"message":"..."}, ...}` |
-| `503` | Kill switch on (`--viz-disable`) or store unavailable | `{"error":{"code":503,"message":"..."}, ...}` |
+| `503` | Kill switch on (`--viz-disable`), store unavailable, or the access record could not be saved (`Sec-Audit-Failed: true`, `retry_after_ms: 5000`, no topology; safe to retry) | `{"error":{"code":503,"message":"..."}, ...}` |
 
 **Schema (`host_topology.v1`)**
 
@@ -12742,7 +12744,10 @@ renderer can decide whether to show a stale banner without reaching into
 **Audit emissions:** every request produces a `viz.host_topology` row
 (target_type `HostTopology`, target_id = `agent_id`), with result
 `success` / `denied` / `failure` and a detail of `kill_switch`,
-`store_null`, `fetch_threw`, `snap_null`, `not_found`, or `fragment=1`.
+`store_null`, `fetch_threw`, `snap_null`, `not_found`, or `fragment=1`. The
+`success` row is saved before the body is set: when it cannot be saved the
+answer is the `503` above with no topology (a server running with audit off
+serves).
 
 **Example**
 
@@ -12756,7 +12761,8 @@ curl -H 'Authorization: Bearer <token>' \
 Identical data, wrapped in `<script type="application/json" id="viz-data">...</script>`
 for HTMX rendering — same escaping and `Content-Type` posture as
 `/fragments/viz/fleet/topology`. Permission and status codes identical to
-the JSON route above.
+the JSON route above, including the `503` JSON envelope when the access record
+cannot be saved.
 
 #### `GET /viz/host/<agent_id>`
 
@@ -14494,7 +14500,7 @@ These endpoints drive the **Settings → Security and sign-in → Two-factor sig
 **`POST /api/settings/mfa/recovery-codes`** — Regenerate the 10 recovery codes.
 
 - **Permission:** Admin only. The route does not itself check that the account has an enrolled factor: for an account with no MFA enrolled it writes a set of 10 codes that no sign-in can redeem (redeeming a recovery code requires an enrolled factor).
-- **Step-up:** one of the 54 routes in the [step-up list](#step-up-envelope-on-high-risk-endpoints) (a factor-credential route), checked before the permission check: an MFA-enrolled local session whose proof is older than the window (`min(mfa_step_up_window_secs, 300)`, 300 when that is `0` or less) or does not belong to the factor enrolled now receives `401` `mfa_step_up_required`; any other session type receives `403` (`factor_credential_requires_local_session`). The Settings MFA panel cannot yet prompt for the code: the button shows a toast and the operator signs in again (a just-enrolled administrator is covered inside the window, for the confirming session only, by the proof recorded at enrolment confirmation). An account with no MFA enrolled is not affected.
+- **Step-up:** one of the 57 routes in the [step-up list](#step-up-envelope-on-high-risk-endpoints) (a factor-credential route), checked before the permission check: an MFA-enrolled local session whose proof is older than the window (`min(mfa_step_up_window_secs, 300)`, 300 when that is `0` or less) or does not belong to the factor enrolled now receives `401` `mfa_step_up_required`; any other session type receives `403` (`factor_credential_requires_local_session`). The Settings MFA panel cannot yet prompt for the code: the button shows a toast and the operator signs in again (a just-enrolled administrator is covered inside the window, for the confirming session only, by the proof recorded at enrolment confirmation). An account with no MFA enrolled is not affected.
 - **Effect:** Atomic DELETE + 10×INSERT inside a Postgres transaction, serialized on the caller's `auth.users` row (`SELECT … FOR UPDATE`) so two concurrent regenerations cannot interleave (#3779). All prior codes (consumed and unconsumed) are invalidated. If the account has been deactivated, the codes are **not** reissued and the request fails.
 - **Response (200):** HTML fragment with the fresh 10 codes as a one-time reveal. Same `Cache-Control: no-store` headers.
 - **Response (409):** the account's factor changed after the step-up check admitted the request (compared under the account's row lock, in the same transaction as the write). Nothing was regenerated and the committed code set is untouched; the fragment asks the user to reload, and the session is not ended. Counted `yuzu_auth_mfa_factor_changed_total{route="recovery_codes"}`.
@@ -14504,7 +14510,7 @@ These endpoints drive the **Settings → Security and sign-in → Two-factor sig
 **`POST /api/settings/mfa/disable`** — Clear MFA state for the logged-in admin.
 
 - **Permission:** Admin only.
-- **Step-up:** one of the 54 routes in the [step-up list](#step-up-envelope-on-high-risk-endpoints) (a factor-credential route), checked before the permission check: an MFA-enrolled local session whose proof is older than the window (`min(mfa_step_up_window_secs, 300)`, 300 when that is `0` or less) or does not belong to the factor enrolled now receives `401` `mfa_step_up_required`; any other session type receives `403` (`factor_credential_requires_local_session`). The Settings MFA panel cannot yet prompt for the code: the button shows a toast and the operator signs in again (a just-enrolled administrator is covered inside the window, for the confirming session only, by the proof recorded at enrolment confirmation). An account with no MFA enrolled is not affected.
+- **Step-up:** one of the 57 routes in the [step-up list](#step-up-envelope-on-high-risk-endpoints) (a factor-credential route), checked before the permission check: an MFA-enrolled local session whose proof is older than the window (`min(mfa_step_up_window_secs, 300)`, 300 when that is `0` or less) or does not belong to the factor enrolled now receives `401` `mfa_step_up_required`; any other session type receives `403` (`factor_credential_requires_local_session`). The Settings MFA panel cannot yet prompt for the code: the button shows a toast and the operator signs in again (a just-enrolled administrator is covered inside the window, for the confirming session only, by the proof recorded at enrolment confirmation). An account with no MFA enrolled is not affected.
 - **Effect:** ONE Postgres transaction (`MfaDisableOwner`, #6079) serialised on the caller's `auth.users` row (`SELECT ... FOR UPDATE`), where the factor generation the step-up check admitted is compared (a different value is the `409` below and clears nothing). In that one transaction: UPDATE users (clears `mfa_totp_secret`, `mfa_enrolled_at`; stamps `mfa_disabled_at`), DELETE `mfa_recovery_codes`, DELETE every durable session of the account (with the session write-generation bump) and INSERT the outcome audit row. They all commit or all roll back. **Self-target guard (PR 3):** while `--mfa-enforcement` protects the caller's role (`required` → all roles; `admin-only` → admins), the disable is refused - the operator cannot strip the MFA that policy requires of them. After a successful disable every session of the account is ended, the caller's included, because any of them may hold an MFA proof made under the factor just cleared. API tokens are not ended.
 - **Response (200):** on success an empty body with the `yuzu_session` cookie cleared and `HX-Redirect: /home` (the same exit as logout; the user signs in again). When the self-target guard fires, the unchanged "Enabled" fragment with an inline "MFA is required by policy" message. This route has no REST v1 or MCP twin yet (ledgered exception #6325, `scripts/ci/api-parity/auth-mfa.json`): the self-target-guard refusal is HTTP 200 `text/html` with no machine-readable marker, so an automated caller must read the audit row to tell it from success. There is no longer a cleared-but-sessions-live outcome: a clear whose sessions cannot be ended rolls back whole (see the `503` below for the one lost-COMMIT exception). **Cancel setup** on an enrolment that was never verified clears no usable factor, so it ends no session and does not redirect: the not-enrolled fragment is returned.
 - **Response (409):** the account's factor changed after the step-up check admitted the request (an enrolled account was re-enrolled, or an un-enrolled one finished enrolling, so a cancel cannot strip a factor that did not exist when it was requested). Nothing was cleared and no session was ended; the fragment asks the user to reload. Counted `yuzu_auth_mfa_factor_changed_total{route="disable"}`.
@@ -14797,7 +14803,9 @@ Errors: `400` (`invalid_request`), `401` (`principal_changed`), `403` (`Response
 ### Outbound Connections
 
 The HTTPS destinations the server may send to. Fields, permissions, the host check, errors and
-audit are in [Outbound connections](outbound-connections.md). Requests are submitted and read through
+audit are in [Outbound connections](outbound-connections.md). `error.reason` holds a closed token for the
+cause on the refusals that a connection route makes itself, reads included, except two `503` answers
+([Errors](outbound-connections.md#errors) lists the answers that have none). Requests are submitted and read through
 [Outbound Requests](#outbound-requests) below.
 
 | Method and path | MCP twin | Permission |
@@ -14810,6 +14818,9 @@ audit are in [Outbound connections](outbound-connections.md). Requests are submi
 | `DELETE /api/v1/outbound/connections/{id}` | none | `OutboundConnection:Delete` |
 | `POST /api/v1/outbound/connections/{id}/pause` | none | `OutboundConnection:Write` |
 | `POST /api/v1/outbound/connections/{id}/resume` | none | `OutboundConnection:Write` |
+| `POST /api/v1/outbound/connections/{id}/credential/stage` | none | `OutboundConnection:Write` |
+| `POST /api/v1/outbound/connections/{id}/credential/promote` | none | `OutboundConnection:Write` |
+| `POST /api/v1/outbound/connections/{id}/credential/discard` | none | `OutboundConnection:Write` |
 
 #### `GET /api/v1/outbound/connections`
 
@@ -14857,11 +14868,13 @@ Replace everything but the slug and the pause flag; the body states the `revisio
 **Permission:** `OutboundConnection:Write`, MFA step-up. A replace that omits `credential` keeps the
 stored one, unless the host, port, path prefix, scheme or key header changed, the token host, port
 or path of an `oauth2_client_credentials` connection changed, or its client authentication moved
-to `basic`: `400`, send the credential again.
+to `basic`: `400`, send the credential again. A replace that keeps the stored credential keeps a staged
+one; a replace that carries a credential, or moves the connection to `none`, drops the staged credential and moves
+`next_revision` (the success audit row says `staged_credential=dropped`).
 
 #### `DELETE /api/v1/outbound/connections/{id}`
 
-Delete the connection, its credential and its allowed list. **Permission:**
+Delete the connection, its credential, any staged credential and its allowed list. **Permission:**
 `OutboundConnection:Delete`, MFA step-up. `data` is `{id, removed: true}`.
 
 #### `POST /api/v1/outbound/connections/{id}/pause`
@@ -14873,6 +14886,70 @@ MFA step-up.
 
 Clear the pause flag. No body; send `Content-Length: 0`. **Permission:** `OutboundConnection:Write`,
 MFA step-up.
+
+#### `POST /api/v1/outbound/connections/{id}/credential/stage`
+
+Seal a next credential beside the current one, without changing any send. **Permission:**
+`OutboundConnection:Write`, MFA step-up. Works on a paused connection. Body (strict JSON, at most 96 KiB, an
+unknown or repeated key refused): `revision` (a positive integer) and `next_revision` (an integer from 0), the
+numbers the caller read from the connection, and `credential` (`{secret, user?}`, the rules of a create). A
+body that does not parse is refused `400` before the id is looked up. A staged credential that is already
+there is overwritten. Staging does not move `revision`; it moves `next_revision`. The current credential must
+open and be sealed for the destination the connection names, or nothing is staged (`current_unusable`).
+`data` is the connection as read after the call, or `{id, revision, next_revision}` (the numbers this call
+committed) when that read failed or does not show them. Errors: `400` (a body that does not parse, a
+credential the scheme does not take or that fails its rules; this is judged before the numbers are
+compared), `404`, `409` (`changed`: a number is not the row's, even when the row is otherwise fine;
+`current_unusable`: "the current credential cannot be used for the destination this connection names; nothing
+was staged", the current credential is missing, does not open or was sealed for another destination, so
+after a KEK rotation on another server restart this one with the new key file in its keys directory, and
+otherwise check the host and token endpoint and replace the connection with its credential), `411` and `413` from the
+pre-routing body cap, `503` (a KEK operation is running, the store or the audit log is unavailable; retry,
+after reading the connection if a store write failed). `error.reason` holds the token (`changed`,
+`current_unusable`, `bad_body`, `store_unavailable` and the others of the audit rows). Audited as
+`outbound.connection.credential.stage`; the success row adds `new_revision` and `new_next_revision`.
+Procedure and limits: [Outbound connections](outbound-connections.md#rotating-a-credential).
+
+Example (the token and the body are in files that only their owner can read, so neither is in the argument list):
+
+```bash
+hdr=$(mktemp); trap 'rm -f "$hdr"' EXIT
+printf 'Authorization: Bearer %s\n' "$YUZU_TOKEN" > "$hdr"
+curl -sS -X POST -H @"$hdr" -H 'Content-Type: application/json' \
+  --data-binary @stage-body.json \
+  "$YUZU_URL/api/v1/outbound/connections/1/credential/stage"
+```
+
+with `stage-body.json` holding `{"revision": 3, "next_revision": 0, "credential": {"secret": "<new secret>"}}`.
+The reply is `200` with `data` holding the connection, with `has_next_credential: true` and
+`next_revision: 1`. A promote then sends `{"revision": 3, "next_revision": 1}` to `.../credential/promote`.
+
+#### `POST /api/v1/outbound/connections/{id}/credential/promote`
+
+Make the staged credential the current one: it is opened, checked against the connection's destination and the
+write rules, sealed again as the current credential and the staged one is cleared, in one statement that moves
+`revision` and `next_revision`. The old credential is overwritten. The current credential is not opened.
+**Permission:** `OutboundConnection:Write`, MFA step-up. Works on a paused connection. Body: `revision` and
+`next_revision`. `data` is the connection as read after the call, or `{id, revision, next_revision}` with the
+numbers this call committed. Errors: `400`, `404`, `409` (`changed`; `next_missing`, "no staged credential";
+`next_unusable`, "the staged credential cannot be used; stage it again", one answer for every cause: rule
+out a key rotation this server did not see, then check the host and token endpoint and stage it again or discard it), `503` (as for stage). `error.reason` holds the
+token. Audited as `outbound.connection.credential.promote`; the success row adds `new_revision` and
+`new_next_revision`, and the `next_revision` of a promote equals the `new_next_revision` of the stage it
+promotes.
+
+#### `POST /api/v1/outbound/connections/{id}/credential/discard`
+
+Remove the staged credential. **Permission:** `OutboundConnection:Write`, MFA step-up. Works on a paused
+connection. Body: `next_revision`. `data` is the connection as read after the call, or
+`{id, revision, next_revision}` with the numbers this call committed. Errors: `400`, `404`, `409` (`changed`;
+`next_missing`), `503`. `error.reason` holds the token. Audited as `outbound.connection.credential.discard`; the
+success row adds `new_revision` and `new_next_revision`. It does not open the staged credential, so it clears
+a damaged one.
+
+A reply that did not arrive: read the connection. If `next_revision` (and `revision`, for a promote) is still the
+number you sent, the call was not applied and sending it again is safe. A commit whose reply was lost answers
+`503` and leaves a `failure` audit row for a change that was applied.
 
 **Response:**
 
@@ -14888,6 +14965,9 @@ MFA step-up.
     "api_key_header": "",
     "quota_group": "",
     "has_credential": true,
+    "has_next_credential": false,
+    "next_staged_at": null,
+    "next_revision": 0,
     "paused": false,
     "revision": 1,
     "allowed_definitions": [],
@@ -14951,7 +15031,7 @@ request only: the lost row of an `existing: true` re-post is not repaired).
 | `200` | the same caller key and payload: the first request is returned (`existing: true`), from the request or, within 30 days after it was deleted, from its dedup record |
 | `400` | a caller fault: malformed body (`bad_body`), unknown definition, bad variables, bad key, bad ordering key (`bad_ordering_key`, a fixed message that never repeats the value), an ordering key without a caller key (`ordering_key_needs_caller_key`), bad lifetime, unknown connection (the `reason` field says which) |
 | `403` | no `OutboundRequest:Execute`, a federated principal, or a lower-tier token |
-| `409` | the caller key was used with a different payload, the connection is paused, or the definition is not allowed on it |
+| `409` | the caller key was used with a different payload, the connection is paused, or the definition cannot be submitted on it (`definition_not_allowed`): the connection does not allow it, or it is a check request (a read with `matches`), which is refused whatever the connection allows |
 | `413` | the body is over 1 MiB |
 | `411`, `415` | from the pre-routing body cap |
 | `429` | the queue is full: `Retry-After: 30` and `retry_after_ms: 30000` |
@@ -15073,7 +15153,7 @@ token, an engine principal and an MCP-tier token are refused with `403`. A previ
 |---|---|
 | `request_id`, `state` | the request and the state it is in |
 | `next_generation` | the generation the next send would carry: it gives the vendor a new idempotency key |
-| `guarantee` | `receiver_dedup` or `none`, the definition's delivery guarantee class |
+| `guarantee` | `receiver_dedup`, `none` or `probe_reconcile`, the definition's delivery guarantee class; `probe_reconcile` is a declaration only: this build sends no check, and a request of unclear outcome waits for an operator |
 | `method`, `url` | the method and the URL (`https`, the connection's host and port, then the path and query as rendered) |
 | `headers` | `[{name, value, credential}]` in send order; the header that would carry the connection's credential is listed by name with the value `[credential]` and `credential: true`. The credential is never read |
 | `content_type`, `body` | the rendered body, or empty when there is none or it is not shown |
@@ -16778,7 +16858,7 @@ backport-aware matching (M1b/OVAL) lands.
 
 #### `GET /events`
 
-**Authorization.** This legacy stream carries untagged, pre-rendered output rows, command status and agent / pending-agent ids for the whole fleet, so it cannot be narrowed per device. It is therefore opened only by a caller with **unrestricted** `Response:Read` **and** `Execution:Read` authority (the same admit-then-filter gate as `GET /api/v1/events`, `require_fleet_read`): a caller whose read authority is confined to a management group or a service, a role without the grants, and an engine principal without those grants get `403` (an unreadable RBAC store, `503`), and a service-scoped token is denied. An engine principal is admitted only if it holds unrestricted `Response:Read` and `Execution:Read` through an explicit RBAC grant (engine principals never inherit legacy or service-scoped access). Under the default RBAC-off mode every signed-in human is still admitted. The dashboard console's live panel is unavailable to a scoped role; use the scoped `GET /api/v1/events` stream instead. As with the other two streams, an open stream is rechecked while it is held: it closes if the credential is no longer valid, or if either `Response:Read` or `Execution:Read` is no longer admitted unrestricted (a service-scoped session is refused at connect and cannot become one while open), and it has a maximum lifetime. The final frame is `event: stream-closed`, or `event: stream-renew` at the maximum lifetime or when authority could not be confirmed (see [The `stream-closed` event](#the-stream-closed-event)); the bound is stated once, in the "SSE stream revalidation and lifetime" section of `docs/executions-history-ladder.md`. The dashboard markup that holds this stream stops at a `stream-closed` frame instead of retrying, and reconnects by itself after a `stream-renew`. If the session no longer resolves between the gates and the attach, the route answers `503` with `Retry-After: 5` (`retry_after_ms` 5000). A scoped caller's refusal is audited as `events.stream.access_denied`, and a server-initiated close as `events.stream.close`.
+**Authorization.** This legacy stream carries untagged, pre-rendered output rows, command status and agent / pending-agent ids for the whole fleet, so it cannot be narrowed per device. It is therefore opened only by a caller with **unrestricted** `Response:Read` **and** `Execution:Read` authority (the same admit-then-filter gate as `GET /api/v1/events`, `require_fleet_read`): a caller whose read authority is confined to a management group or a service, a role without the grants, and an engine principal without those grants get `403` (an unreadable RBAC store, `503`), and a service-scoped token is denied. An engine principal is admitted only if it holds unrestricted `Response:Read` and `Execution:Read` through an explicit RBAC grant (engine principals never inherit legacy or service-scoped access). Under the default RBAC-off mode every signed-in human is still admitted. The dashboard console's live panel is unavailable to a scoped role; use the scoped `GET /api/v1/events` stream instead. As with the other two streams, an open stream is rechecked while it is held: it closes if the credential is no longer valid, or if either `Response:Read` or `Execution:Read` is no longer admitted unrestricted (a service-scoped session is refused at connect and cannot become one while open), and it has a maximum lifetime. The final frame is `event: stream-closed`, or `event: stream-renew` at the maximum lifetime or when authority could not be confirmed (see [The `stream-closed` event](#the-stream-closed-event)); the bound is stated once, in the "SSE stream revalidation and lifetime" section of `docs/executions-history-ladder.md`. The dashboard markup that holds this stream stops at a `stream-closed` frame instead of retrying, and reconnects by itself after a `stream-renew`. If the session no longer resolves between the gates and the attach, the route answers `503` with `Retry-After: 5` (`retry_after_ms` 5000). A scoped caller's refusal is audited as `events.stream.access_denied`, and a server-initiated close as `events.stream.close`. A session cookie whose session cannot be read (the session store is unavailable) is answered `503` with the A4 envelope (`retry_after_ms` 5000, "session could not be read, try again"), not `401`.
 
 Server-Sent Events stream for real-time dashboard updates. Events include agent connections/disconnections, command responses, and system notifications. Live output events never carry a row written by a Forensics-tier plugin (see "Forensics-tier rows" under Command/Instruction Responses); a Forensics-tier frame publishes nothing to the live output stream (no row, no notice; the timing and command-status events, which carry no plugin output, still go out), so the dashboard Console's results table stays on its "Waiting for results..." placeholder; open the execution results instead.
 
@@ -16853,6 +16933,7 @@ inline drawer's live updates on the **Instructions → Executions** tab.
 | 200 | Stream attached; events follow |
 | 401 | No session / token |
 | 403 | RBAC `Execution:Read` denied |
+| 503 | A session cookie whose session cannot be read (the session store is unavailable): A4 envelope, `retry_after_ms` 5000, "session could not be read, try again" |
 | 404 | `{id}` does not exist in the execution tracker, **or exists but is not visible within the caller's management-group scope** — the two are deliberately indistinguishable (no existence oracle, #1634) |
 | 410 | Execution is already in a terminal status (succeeded / completed / cancelled / failed). Tells `EventSource` to stop reconnecting. |
 | 429 | Shared held-open-stream budget exhausted (ADR-0034). Body is plain text (`too many live streams open — close a tab and retry`) with a `Retry-After: 5` header — note this surface predates the A4 envelope and does not use it. |
@@ -16918,7 +16999,7 @@ The browser-oriented `/sse/executions/{id}` route is preserved for the dashboard
 
 **Management-group confinement (#1634).** Gated by `require_fleet_read`/`fleet_read_fn` (ADR-0017 admit-then-filter), not a flat global `Execution:Read` check - a management-group-confined operator is admitted and then sees only their in-scope agents' events. The execution's dispatcher is always admitted to the stream (visibility only - avoids a false 404 on a just-dispatched execution with zero responses yet), never a bypass of the per-event redaction below. A service-scoped token has no dispatcher admission (#5557): it is admitted only once an agent in its service scope has a status row for the execution, and before that the route answers `404` as for a nonexistent execution. RBAC-off → unrestricted (legacy-open). This route shares one event projector (`execution_event_scope.hpp`) with the dashboard's `/sse/executions/{id}` sibling - see that section for the drop/sanitize table (`agent-transition` filtered by `agent_id`, `execution-progress` dropped, `execution-completed` sanitized to `status` only), and for how the gate is re-run while the stream is open - this route follows the same rule, including for a service-scoped token (revoking it, retagging an agent out of its service scope, or switching RBAC enforcement in a way that changes the gate's answer closes the stream). **Residual: the number of withheld events is inferable.** Event ids are per-execution counters, one per published event (every `agent-transition`, every `execution-progress` tick and the `execution-completed`, for all agents), and this route puts the raw id on the wire (the `id:` line and the JSON `event_id`). A confined or service-scoped subscriber of an execution it is admitted to can therefore infer how many events were withheld from it, namely every dropped `execution-progress` tick and every out-of-scope `agent-transition`, so roughly two per status update of an agent outside its scope, from gaps between the ids it receives and from the id on the sanitized `execution-completed` frame. On this route the `replay-gap` frame is a further signal: its `missing_to` is computed from the raw ring front, so it is present only once the ring has evicted (about 1000 events), and probing `since=` reads it at will. No event content and no per-agent attribution is disclosed, but the fleet-count withholding protects values, not counts. A dense per-connection id cannot be substituted without breaking `Last-Event-ID` resume; an opaque resumable cursor is tracked as #7816.
 
-**Open-stream revalidation and lifetime (#7815).** The scope and the credential are checked when the stream attaches and again while it is open. A stream already open closes when the grant is removed, the token or session is revoked or expires from inactivity, the account is deprovisioned, or the scope changes in either direction, and every stream ends at a maximum lifetime, so a client must expect a periodic disconnect and reconnect (with `Last-Event-ID`). The bound, the closed set of reasons and the constants are stated once, in the "SSE stream revalidation and lifetime" section of `docs/executions-history-ladder.md`. The end is announced by one final event described below: `stream-closed` when the server closed the stream for a revocation or an authority change, and `stream-renew` when it could not confirm authority or the stream reached its maximum lifetime. Revocation, authority change and unconfirmed authority are each audited as `api.v1.events.close`; the lifetime close writes no row.
+**Open-stream revalidation and lifetime (#7815).** The scope and the credential are checked when the stream attaches and again while it is open. A stream already open closes when the grant is removed, the token or session is revoked or expires from inactivity, the account is deprovisioned, or the scope changes in either direction, and every stream ends at a maximum lifetime, so a client must expect a periodic disconnect and reconnect (with `Last-Event-ID`). The bound, the closed set of reasons and the constants are stated once, in the "SSE stream revalidation and lifetime" section of `docs/executions-history-ladder.md`. The end is announced by one final event described below: `stream-closed` when the server closed the stream for a revocation or an authority change, and `stream-renew` when it could not confirm authority or the stream reached its maximum lifetime. Revocation, authority change and unconfirmed authority are each audited as `api.v1.events.close`; the lifetime close writes no row. A dashboard session this server was told to end, or has itself read as gone or idle, gets no outage grace: the stream closes at the next recheck.
 
 **Delivery guarantees** (this route and `GET /sse/executions/{id}`). The stream tells you that something changed; it is not the record. An event can arrive more than once, and a late one can arrive after newer ones. The event ids and the publish timestamp give publish order, not the order of state changes. If a database write is reported failed but had committed, the server sends, about two seconds or more later, the run's `execution-completed` event, without its run counts, and a device's own final `agent-transition`, only while the database still stores that result and the run is unfinished (a delivery failure the server made up is not sent late). It does not re-send that write's other progress or `running` updates. Events can still be missed: after a server restart, after more than 1,024 such writes are outstanding, past the 24 hour retention of stored events, after some database failovers or restores, on reconnecting to a different server replica (unsupported today), for a device result whose run finished before it could be sent, and when the replay buffer or a connection's queue overflows (this route says so with `replay-gap` and `events-dropped`, below; `/sse/executions/{id}` sends `events-dropped` for a queue overflow and has no `replay-gap`). Confirm a run's state with `GET /api/v1/executions/{id}`, including after `execution-completed`.
 
@@ -17813,11 +17894,11 @@ curl -s -X POST https://yuzu.example.com/login/mfa/stepup \
 
 #### Step-up envelope on high-risk endpoints
 
-A fresh MFA proof is required on 54 named high-risk routes (listed below; 52 ordinary rows and the 2 factor-credential rows, `POST /api/settings/mfa/recovery-codes` and `/disable`) for MFA-enrolled local accounts and OIDC sessions per `--mfa-enforcement`; un-enrolled accounts and API-token and MCP-token callers pass (the two factor-credential rows accept only a local session, see the bullet below), and engine principals are denied. The three JIT-elevation routes, whose handlers apply their own stricter check, are separate. Other mutating routes and all MCP tools are not MFA-step-up gated in this release. The 54 are checked by one central step-up check that runs after the session is resolved and after the server-wide same-site check (a cross-site or header-less cookie write is answered `403` `cross-site request refused` before it), and **before** the route's own authorization, own same-site copy and body checks. These routes return `401` with an MFA step-up envelope when the calling session's `mfa_verified_at` is older than `mfa_step_up_window_secs` (the JIT-elevation routes at the end of this list use a 300s window instead when that flag is `0` or less; a positive value is used as it is).
+A fresh MFA proof is required on 57 named high-risk routes (listed below; 55 ordinary rows and the 2 factor-credential rows, `POST /api/settings/mfa/recovery-codes` and `/disable`) for MFA-enrolled local accounts and OIDC sessions per `--mfa-enforcement`; un-enrolled accounts and API-token and MCP-token callers pass (the two factor-credential rows accept only a local session, see the bullet below), and engine principals are denied. The three JIT-elevation routes, whose handlers apply their own stricter check, are separate. Other mutating routes and all MCP tools are not MFA-step-up gated in this release. The 57 are checked by one central step-up check that runs after the session is resolved and after the server-wide same-site check (a cross-site or header-less cookie write is answered `403` `cross-site request refused` before it), and **before** the route's own authorization, own same-site copy and body checks. These routes return `401` with an MFA step-up envelope when the calling session's `mfa_verified_at` is older than `mfa_step_up_window_secs` (the JIT-elevation routes at the end of this list use a 300s window instead when that flag is `0` or less; a positive value is used as it is).
 
 Other outcomes of that check:
 
-- `403` for a SAML session (no SAML MFA attestation in this release; the remediation says SAML sessions cannot satisfy step-up, re-authenticating does not help, and to use an existing untiered, unscoped API token where the route accepts one, or ask an administrator). The escape hatch precedes this denial, so with `--mfa-step-up-window-secs` at `0` or less SAML sessions pass the 52 ordinary routes (the two factor-credential rows ignore the hatch). Also `403` for an engine principal on every one of the 54 routes, regardless of its grants (audited as `mfa.step_up.required` with `result=error` and `reason=engine_principal_denied`; the body carries `meta.mfa_step_up_required: false` and no `challenge_url`). Once its credential resolves, an engine principal is refused before any role grant is consulted and without any MFA store read, even when `--mfa-step-up-window-secs` is `0`; it can never satisfy a TOTP challenge. During a database outage the pre-routing authentication cannot resolve the credential (an engine token reads the store on every request; a cookie session is served from the validation cache for about 30 seconds of a stall and is in the same position only once that cache lapses), so the request is answered as an unauthenticated one: `401` `unauthorized` (a JSON body on `/api`, `/events` and `/mcp` and the paths under `/api/` and `/mcp/`; other paths, such as `/fragments/`, get a redirect or `HX-Redirect`) without the step-up envelope, the engine quota or a step-up audit row. The checks that precede the denial are the pre-routing gates (on-behalf rejection, the rate limit, the `401` for no session and the engine quota `429`) and the unwired-store `503` below, which answers every caller class. On these 54 routes this replaces the per-route handler denial (a `result=denied` audit row with detail `engine_session_denied` and the body text `engine principals cannot access this endpoint`), which is no longer produced there; update SIEM rules keyed on it.
+- `403` for a SAML session (no SAML MFA attestation in this release; the remediation says SAML sessions cannot satisfy step-up, re-authenticating does not help, and to use an existing untiered, unscoped API token where the route accepts one, or ask an administrator). The escape hatch precedes this denial, so with `--mfa-step-up-window-secs` at `0` or less SAML sessions pass the 55 ordinary routes (the two factor-credential rows ignore the hatch). Also `403` for an engine principal on every one of the 57 routes, regardless of its grants (audited as `mfa.step_up.required` with `result=error` and `reason=engine_principal_denied`; the body carries `meta.mfa_step_up_required: false` and no `challenge_url`). Once its credential resolves, an engine principal is refused before any role grant is consulted and without any MFA store read, even when `--mfa-step-up-window-secs` is `0`; it can never satisfy a TOTP challenge. During a database outage the pre-routing authentication cannot resolve the credential (an engine token reads the store on every request; a cookie session is served from the validation cache for about 30 seconds of a stall and is in the same position only once that cache lapses), so the request is answered as an unauthenticated one: `401` `unauthorized` (a JSON body on `/api`, `/events` and `/mcp` and the paths under `/api/` and `/mcp/`; other paths, such as `/fragments/`, get a redirect or `HX-Redirect`) without the step-up envelope, the engine quota or a step-up audit row. The checks that precede the denial are the pre-routing gates (on-behalf rejection, the rate limit, the `401` for no session and the engine quota `429`) and the unwired-store `503` below, which answers every caller class. On these 57 routes this replaces the per-route handler denial (a `result=denied` audit row with detail `engine_session_denied` and the body text `engine principals cannot access this endpoint`), which is no longer produced there; update SIEM rules keyed on it.
 - **Binding (#6079).** For an MFA-enrolled local session the check also reads the proof stored with the session and requires it to belong to the factor enrolled now. A session with no stored proof, a proof with no factor generation, and a proof of a factor that has since been replaced (MFA disabled and enrolled again) each get the `401` step-up envelope; the `mfa.step_up.required` audit detail carries `reason=mfa_proof_missing`, `reason=proof_factor_unbound` or `reason=proof_factor_mismatch`. The window is also applied on the database clock to the millisecond, for a local session. This check is skipped while `--mfa-step-up-window-secs` is `0` or less (except on the two factor-credential rows). See [Authentication](authentication.md).
 - **Factor-credential rows (#6079).** `POST /api/settings/mfa/recovery-codes` and `POST /api/settings/mfa/disable` accept only a local session: an API-token or MCP-token session, an OIDC session and a SAML session are refused `403` (message `managing an account's second factor requires a local interactive session`, audit `reason=factor_credential_requires_local_session`, no `challenge_url`). They use the approver window, `min(--mfa-step-up-window-secs, 300)` seconds and 300 when that is `0` or less, and are never switched off by the hatch. The factor generation the check admitted is compared again, inside the mutation's own transaction under the account's row lock, so a factor change between the check and the write is refused `409` with nothing written (below).
 - `503` when the server has no wired authentication store (for any caller, including a token caller and a disabled window), or when the store cannot be read or the stored second factor cannot be decrypted (for a local session; API-token and MCP-token callers pass before any store read, and an OIDC session is judged on its identity-provider assertion), or, for an enrolled local session, when its stored proof cannot be read (`reason=mfa_proof_unavailable`: a read fault, the session store's rebind guard not in force, or an account whose factor generation is not positive) or the binding trigger is not observed in force (`reason=mfa_binding_unenforced`). The plain `503` (message "authentication store is temporarily unavailable") still carries `meta.mfa_step_up_required: true`, with no `challenge_url`; the binding `503` that carries a `reason` (message "this account's second-factor state cannot be verified") carries `meta.mfa_step_up_required: false`. Proving again cannot clear either, so a client prompts for a code only on a `401` and treats a `503` as "retry shortly" only when `error.retry_after_ms` is `5000` (a failed read of the enrolment status or of the stored proof). `retry_after_ms: null` means no retry hint, and a client must stop retrying and follow the runbook rather than loop. It is what the refusals an operator must repair carry: an account whose factor generation is not positive (only `yuzu-server --mfa-reset` clears it), and a stored-proof binding the session store reports untrusted. It is also what the unenforced trigger carries, because the gate cannot tell a trigger seen not in force (restart the server per the runbook) from a validation that could not run (which clears by itself); `--mfa-reset` does not repair either. The unwired-store, unsupported-class and internal-fault `503`s carry `null` too, and their remediation reads `contact an administrator`, with no retry advice. Every refusal of the central check carries the `retry_after_ms` key (`null` when it has no hint). Any other failure to read the enrollment state of a local session is a `401` whose remediation names the store.
@@ -17858,6 +17939,9 @@ The server refuses to start (exit status `1`) if a mutating route is registered 
 - `DELETE /api/v1/outbound/connections/{id}` (delete an outbound connection)
 - `POST /api/v1/outbound/connections/{id}/pause` (pause an outbound connection)
 - `POST /api/v1/outbound/connections/{id}/resume` (resume an outbound connection)
+- `POST /api/v1/outbound/connections/{id}/credential/stage` (stage a next credential on an outbound connection)
+- `POST /api/v1/outbound/connections/{id}/credential/promote` (make the staged credential current)
+- `POST /api/v1/outbound/connections/{id}/credential/discard` (remove the staged credential)
 - `POST /api/settings/api-tokens` (mint an API token from the dashboard)
 - `DELETE /api/settings/api-tokens/{id}` (revoke an API token from the dashboard)
 - `POST /api/settings/mfa/recovery-codes` (regenerate your MFA recovery codes from the dashboard; factor-credential row, local session only)
@@ -17941,7 +18025,15 @@ Step an active elevation down early (reduces privilege; no MFA step-up required)
 
 #### `POST /logout`
 
-Destroy the current session. Clears the `yuzu_session` cookie.
+Destroy the current session. Clears the `yuzu_session` cookie. It is also accepted for a session cookie this server admitted earlier, still has on record (at most 100,000 sessions, each until it expires) and can no longer resolve, the same-site `Origin` or `Referer` rule still applying.
+
+| HTTP | Condition |
+|---|---|
+| 200 | `{"status":"ok"}`, cookie cleared. A session this server admitted and still has on record also answers this when it was already deleted elsewhere; no audit row is written if the server can no longer tell whose it was. The exception: when the session could not be read for this request but the delete then succeeds, a `success` row with an empty `principal` can be written for it. |
+| 401 | Not authenticated: no token, and no session cookie that resolves or that this server admitted earlier, the session store being readable. Without `HX-Request` the answer is a `302` to the sign-in page instead. Nothing is signed out and no audit row is written. |
+| 403 | A cookie-session request without a same-site `Origin` or `Referer`. |
+| 503 | Sign-out is not complete: the stored session could not be deleted. The cookie is kept, so call `POST /logout` again to finish; the delete is idempotent. Body `{"status":"partial", ...}` and audit `auth.logout` / `partial` (`db_error=true`). The `detail` says which of two things happened. If this server has a record of the session, it has signed the session out and refuses it from then on (open streams close), but another server, or this one after a restart, may still accept it until a retry succeeds or it expires. If this server has no record of it (it was not seen here, or the server's record of admitted sessions was full) and no remembered sign-out of it (below), the session is not refused here: while it still resolves, the `detail` is that you are still signed in. |
+| 503 (envelope) | A server with no record of the session (not seen, or the record was full) that cannot resolve it because the store cannot be read answers in the standard error envelope (`sign-out was not completed`, `retry_after_ms` 5000), keeps the cookie and writes no audit row. Retry once the store is back. For a same-site request it remembers the sign-out in memory (at most 10,000 entries, up to 8 hours, lost on restart, nothing changed when full), refuses the session from then on, and a retry once the store is back deletes it. |
 
 #### `GET /auth/oidc/start`
 
@@ -18411,7 +18503,7 @@ Behaviour to know:
 - **Audience.** With RBAC off every signed-in user can read the feed and only administrators can act. With RBAC on only global Administrator and ITServiceOwner assignments pass; Operators, Viewers and management-group-confined users get `403` and the bell stays hidden.
 - **Audit.** Both mutations are audited (`notification.mark_read`, `notification.dismiss`; see above), and a refused caller writes one `auth.permission_required` row per request.
 
-The header bell polls `GET /api/notifications?limit=10` with the session cookie every 60 seconds while the tab is visible and the panel is closed, and only within five minutes of the last keyboard, pointer or scroll input, because each request renews the session idle window.
+The header bell polls `GET /api/notifications?limit=10` with the session cookie every 60 seconds while the tab is visible and the panel is closed, and only within five minutes of the last keyboard, pointer or scroll input. A poll sent more than 5 seconds after input does not renew the session idle window.
 
 ---
 

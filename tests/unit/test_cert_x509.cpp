@@ -45,7 +45,7 @@
 
 #include <cert_x509.hpp>
 
-#include "certificates_pem_fixtures.hpp" // kRealSystemDefaultCertPem, kExpiredCertPem (shared with test_certificates_linux_store.cpp)
+#include "certificates_pem_fixtures.hpp" // kRealSystemDefaultCertPem, kExpiredCertPem (shared with test_certificates_delete.cpp)
 
 #include <span>
 #include <sstream>
@@ -547,20 +547,16 @@ TEST_CASE("parse_pem_certs: a 3-cert bundle returns all 3, in file order",
 TEST_CASE("parse_pem_certs cardinality parity: a caller consuming only .front() "
           "never selects the bundle's 2nd certificate",
           "[cert_x509]") {
-    // This is the parity contract certificates_plugin.cpp's
-    // first_cert_of_file() depends on: `openssl x509 -in <file>` (the
-    // subprocess this header replaces) reads ONLY the first PEM block in a
-    // file, so list_certs_linux emits exactly one row per file and
-    // delete_cert_linux matches only a file's FIRST certificate.
-    // parse_pem_certs() itself returns every certificate a bundle contains
-    // (proven above) -- it is the CALLER's job to consume only certs.front().
-    // This test proves that discipline is safe: requesting bundleB's
-    // thumbprint (the bundle's 2nd certificate) against only the front()
-    // element never matches, so a delete keyed on that thumbprint against
-    // this bundle file would correctly report "not found" rather than
-    // deleting the file (which would silently also discard bundleA and
-    // bundleC -- a multi-cert CA bundle turned into a bulk trust-anchor
-    // removal).
+    // This is the cardinality contract of a caller that takes ONE certificate
+    // of a file: it reads only the first PEM block. parse_pem_certs() itself
+    // returns every certificate a bundle contains (proven above) -- it is the
+    // CALLER's job to consume only certs.front(). This test proves that
+    // discipline is safe: requesting bundleB's thumbprint (the bundle's 2nd
+    // certificate) against only the front() element never matches, so a
+    // delete keyed on that thumbprint against this bundle file reports
+    // "not found" rather than deleting the file (which would also discard
+    // bundleA and bundleC -- a multi-cert CA bundle turned into a bulk
+    // trust-anchor removal).
     auto certs = parse_pem_certs(kBundleThreeCertsPem);
     REQUIRE(certs.size() == 3);
     const auto& first_only = certs.front();
