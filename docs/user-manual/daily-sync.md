@@ -27,7 +27,7 @@ carries. `--inventory-disable` on the agent stops the whole daily-sync thread, e
 | `app_perf` | Per-application, per-version, per-day CPU and working-set summaries of the last 2 completed UTC days, rolled up from Echo's performance warehouse | Windows (the warehouse is Windows-only; other OSs send nothing) | 1 MiB per report; 24 hours | The app-performance daily store |
 | `software_licensing` | Detected software licences: type, channel, status, expiry; the per-user reference is hashed by default | Where the `license_scan` plugin runs | 10,000 licence records and 1 MiB per report; 24 hours | The software-licensing store (`/api/v1/sle`) |
 | `protection` | Anti-virus products (name, state), the real-time protection state and definitions date, and per-volume disk encryption (volume, state, method), as three sections with a status each (see "Protection state (`protection`)") | Where the `antivirus` and `bitlocker` plugins run | 16 products, 1 status row and 64 volumes; 16 KiB per report; 24 hours | `protection_store` |
-| `os_support` | The support-end date the operating system itself declares, with the OS id and version (see "OS declared support-end date (`os_support`)") | Linux, where the `os_info` plugin runs and `/etc/os-release` states `SUPPORT_END`; Windows and macOS declare no date and send nothing | One record per report; 24 hours | `software_lifecycle_store` |
+| `os_support` | The support-end date the operating system itself declares, with the OS id and version (see "OS declared support-end date (`os_support`)") | Linux, where the `os_info` plugin runs and `/etc/os-release` (else `/usr/lib/os-release`) states `SUPPORT_END`; Windows and macOS declare no date and send nothing | One record per report; 24 hours | `software_lifecycle_store` |
 
 A source whose plugin is not loaded is idle: it sends nothing and checks again at its next slot. A
 source that cannot answer one day (`app_perf` with no rollup rows, `device_ci` with a failed
@@ -773,7 +773,7 @@ this is the agent's side.
 ## OS declared support-end date (`os_support`)
 
 Some operating systems state when their support ends. On Linux that is `SUPPORT_END` in
-`/etc/os-release`. Windows and macOS declare no such date.
+`/etc/os-release`, else `/usr/lib/os-release`. Windows and macOS declare no such date.
 
 - **What is sent.** The agent reads the `os_info` plugin's `support_end` action and sends one record
   with the OS id, the OS version and the date. When any of the three is missing, nothing is sent.

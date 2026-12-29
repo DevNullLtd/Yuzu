@@ -2374,9 +2374,9 @@ A sixth sync source, **`protection`**, reports what the `antivirus` and `bitlock
 ## Update (2026-12-29): the `os_support` source
 
 A source, `os_support`, carries the support-end date the operating system itself declares (Linux
-`SUPPORT_END` in `/etc/os-release`; Windows and macOS declare none). The agent reads it through the
-`os_info` plugin's `support_end` action and sends one record once a day: a version tag, the OS id,
-the OS version and the date. Nothing is sent when the OS states no date.
+`SUPPORT_END` in `/etc/os-release`, else `/usr/lib/os-release`; Windows and macOS declare none). The
+agent reads it through the `os_info` plugin's `support_end` action and sends one record once a day:
+a version tag, the OS id, the OS version and the date. Nothing is sent when the OS states no date.
 
 The server side is one seam, `os_support_ingestion`, called by both `ReportInventory` and
 `ProxyInventory`, and `os_support` is a typed source in `kTypedInventorySources`. The date is stored
