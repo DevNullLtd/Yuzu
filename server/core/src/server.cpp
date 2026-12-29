@@ -10277,8 +10277,8 @@ public:
         // Authoritative reference data, so construction and the seed load are fail-closed like the
         // product registry (ADR-0012 s1): the seed is build-embedded, so a parse failure is a
         // defective build and a load failure is a database fault; either refuses the boot, and a
-        // newer binary's seed replaces the stored shipped rules in one transaction. No reader
-        // exists yet (SAM-24); /readyz alone borrows it.
+        // newer binary's seed replaces the stored shipped rules in one transaction. Both ingest
+        // services borrow it too: they record the support-end date a device's OS declares (AM-48).
         if (pg_pool_ && !startup_failed_) {
             software_lifecycle_store_ = std::make_unique<SoftwareLifecycleStore>(*pg_pool_);
             if (!software_lifecycle_store_->is_open()) {
@@ -10288,6 +10288,9 @@ public:
                 startup_failed_ = true;
             } else {
                 software_lifecycle_store_->set_metrics(&metrics_);
+                agent_service_.set_software_lifecycle_store(software_lifecycle_store_.get());
+                if (gateway_service_)
+                    gateway_service_->set_software_lifecycle_store(software_lifecycle_store_.get());
                 auto seed = parse_lifecycle_rules_csv(kSoftwareLifecycleSeed,
                                                       LifecycleSource::shipped);
                 if (!seed) {
@@ -14162,6 +14165,9 @@ public:
         // SAM-23 lifecycle store: /readyz borrows it (HealthRoutes deps) and McpServer holds a raw
         // pointer for the SAM-29 lifecycle tools; both servers are stopped above; drop it ahead of
         // the pool.
+        agent_service_.set_software_lifecycle_store(nullptr);
+        if (gateway_service_)
+            gateway_service_->set_software_lifecycle_store(nullptr);
         software_lifecycle_store_.reset();
         // B2: roll-up (query owner) then the fleet store; both before the pool.
         app_perf_rollup_.reset();
