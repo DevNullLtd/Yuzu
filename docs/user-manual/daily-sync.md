@@ -746,10 +746,16 @@ this is the agent's side.
   reason token, and rows only at level `ok`. A section that is not `ok` is status only: the server
   keeps the rows it already holds for that section and shows them with the status, so a plugin
   that fails one day does not erase the last good answer. One section failing does not stop the
-  others when each plugin call answered. A call that gets no answer within 60 seconds skips the
-  whole cycle (`skip_backoff`, a retry one hour later), and the skip is counted on
-  `yuzu_fleet_inventory_sync_skipping{source="protection"}`. A plugin that is not loaded is not a
-  skip: its section reads `unavailable` and the report is still sent.
+  others when each plugin call answered. A call that gets no answer within 60 seconds, or that
+  answers that its own bounded read did not complete, skips the whole cycle, anti-virus sections
+  included: nothing is sent and the stored report stands (`skip_backoff`, a retry one hour later),
+  and the skip is counted on `yuzu_fleet_inventory_sync_skipping{source="protection"}`. The
+  `bitlocker` answers that do this are `bitlocker:deadline_exceeded` (a Windows WMI deadline),
+  `luks:deadline_exceeded`, `luks:call_in_progress` and `luks:abandoned_call_pending` (the Linux
+  scan) and `subprocess_runner:deadline` (a macOS tool cut at its deadline). A Linux block device
+  that stops answering leaves the scan at `luks:abandoned_call_pending`, so no protection report is
+  sent until that device answers or the agent restarts. A plugin that is not loaded is not a skip:
+  its section reads `unavailable` and the report is still sent.
 - **Where it runs.** Where the `antivirus` and `bitlocker` plugins are loaded. A plugin that is not
   loaded gives its section the level `unavailable` and the reason `agent:plugin_not_loaded`. In
   this build the `bitlocker` plugin answers in the row schema, so its section carries a row per
