@@ -9,7 +9,7 @@ production call site. It reads the balanced body of the `set_pre_routing_handler
 stripped, whitespace collapsed) and checks:
 
   1. exactly one `apply_same_site_write_gate(` in the file, inside that lambda, after the single
-     `auth_routes_->resolve_session(req)` and before the lambda's last `Unhandled` return;
+     `auth_routes_->resolve_session_or_sign_out(req)` and before the lambda's last `Unhandled` return;
   2. exactly FOUR `Unhandled` returns before `resolve_session(req)`, in this order, each inside
      an `if` chain whose condition text is exactly one of the pinned strings (a widened
      condition or a different predicate fails). These four are the PATH-ONLY bypasses that
@@ -42,7 +42,7 @@ stripped, whitespace collapsed) and checks:
  10. the gate is LIVE, not merely present. Every token count and position is taken on
      literal-blanked text (a call inside a string or raw-string literal is not a call); the lambda
      carries no `#` preprocessor directive, and the registration is not inside a conditional
-     directive; the lambda head and `auto session = ...resolve_session(req);` are pinned
+     directive; the lambda head and `auto session = ...resolve_session_or_sign_out(req);` are pinned
      verbatim; the gate's `if (` is a top-level statement of the lambda (no enclosing block, and
      the text before it ends in `;` or `}`, so it is not the body of an unbraced `if`, an `else`,
      a loop or a `try`); after `resolve_session` and before the gate there is exactly one
@@ -157,7 +157,7 @@ GATE_ARGS = ("req, res, *session, cfg_.csrf_trusted_origins, cfg_.https_enabled,
              "same_site_audit_fn_")
 INCLUDE = '#include "same_site_write_gate.hpp"'
 ENGINE_STASH = "detail::tls_engine_principal() = session->is_engine();"
-RESOLVE = "auth_routes_->resolve_session(req)"
+RESOLVE = "auth_routes_->resolve_session_or_sign_out(req)"
 
 # The four early returns, in source order: the chain of `if` conditions enclosing each.
 EARLY_UNHANDLED_CHAINS = [
@@ -473,9 +473,10 @@ NORETURN_CALL = re.compile(r"(?<![\w])(?:__builtin_unreachable|__builtin_trap|__
 # removed or reworded statement (a noreturn call, an assignment, an early return, a changed
 # condition or status) breaks the equality. Changing it is a review event (see HINT).
 PINNED_RESOLVE_TO_GATE = (
-    "auth_routes_->resolve_session(req); if (!session) { "
+    "auth_routes_->resolve_session_or_sign_out(req); if (!session) { "
     "const auto answer = unauthenticated_answer(req.path, "
-    '!req.get_header_value("HX-Request").empty()); '
+    '!req.get_header_value("HX-Request").empty(), '
+    "AuthRoutes::session_unreadable(req)); "
     "respond_unauthenticated(answer, req, res); "
     "return httplib::Server::HandlerResponse::Handled; } ")
 
@@ -498,7 +499,19 @@ PINNED_RENDERER_BODY = (
     'case UnauthenticatedAnswer::HtmxRedirect401: res.status = 401; '
     'res.set_header("HX-Redirect", "/home"); res.set_content("", "text/plain"); return; '
     'case UnauthenticatedAnswer::SignInRedirect: '
-    'res.set_redirect(home_ui::sign_in_location(req.path)); return; } res.status = 401; }')
+    'res.set_redirect(home_ui::sign_in_location(req.path)); return; '
+    'case UnauthenticatedAnswer::SessionUnreadable503: respond_session_unreadable(res); return; '
+    'case UnauthenticatedAnswer::SignOutUnreadable503: res.status = 503; '
+    'res.set_content(detail::a4_denial(res, 503, '
+    '"sign-out was not completed: the session could not be " "read, try again", '
+    'detail::A4ErrorOpts{.retry_after_ms = 5000}), "application/json"); return; } '
+    'res.status = 401; }')
+# The unreadable-session case's answer, also reached from `AuthRoutes::require_auth`: a 503 with
+# no `HX-Redirect` and no challenge is what leaves the page where it is.
+PINNED_UNREADABLE_BODY = (
+    '{ res.status = 503; res.set_content(detail::a4_denial(res, 503, '
+    '"session could not be read, try again", '
+    'detail::A4ErrorOpts{.retry_after_ms = 5000}), "application/json"); }')
 ANSWER_ENUM = re.compile(r"\benum\s+class\s+UnauthenticatedAnswer\s*\{([^}]*)\}")
 ANSWER_CASE = re.compile(r"\bcase\s+UnauthenticatedAnswer::(\w+)\s*:")
 
@@ -547,6 +560,12 @@ def renderer_problems(header_src, utils_src):
                    f"`{PINNED_RENDERER_BODY[max(0, k - 20):k + 40]}`, found "
                    f"`{actual_body[max(0, k - 20):k + 40]}`. A formatting-only edit is a "
                    "review event too: update PINNED_RENDERER_BODY in the same change")
+    u = hb.find("inline void respond_session_unreadable(")
+    ub = hb.find("{", hb.find(")", u)) if u >= 0 else -1
+    uc = find_close(hb, ub) if ub >= 0 else -1
+    if uc < 0 or hc[ub:uc + 1] != PINNED_UNREADABLE_BODY:
+        out.append("the body of respond_session_unreadable is not exactly the pinned rendering "
+                   "(503, retry_after_ms, no header)")
     actual_sig = hc[hc.rfind("inline", 0, at + 1):brace].strip()
     if actual_sig != PINNED_RENDERER_SIGNATURE:
         out.append("the signature of respond_unauthenticated is not the pinned one: expected "

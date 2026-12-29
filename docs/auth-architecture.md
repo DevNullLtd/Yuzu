@@ -762,6 +762,58 @@ previously-reserved `sessions.last_activity_at` column end-to-end.
   windows carrying the same treatment plus hard authored-width ceilings — see
   below.) `AuthManager::session_inactivity_` holds the configured window (set once
   at startup via `set_session_inactivity`).
+- **Only the operator's own requests slide the window.** `AuthRoutes::resolve_session`,
+  the cookie chokepoint, reads the session with `session_touch_for_request`
+  (`request_activity.hpp`): `SessionTouch::kNone` (same verdict, no slide, no
+  durable touch) for a request carrying `X-Yuzu-Automatic` and for the three
+  event-stream paths (a browser `EventSource` cannot set a header), else
+  `kSlide`. The header is client-supplied and never changes what is admitted:
+  it can only stop a session being extended and turn the refusal of an unreadable
+  session into a `503` (below). The one client-side place is the shell's `kActivityScript`
+  (`app_shell.cpp`): it wraps `XMLHttpRequest` and `fetch` and marks a
+  same-origin request made more than 5 s after the last trusted input event (or
+  accepted `confirm`/`prompt`). A marked `GET` answered `401` sends the page to
+  `/login`; htmx requests follow their `HX-Redirect` instead.
+- **An unreadable session is not a signed-out one.** When a request the page made
+  by itself (marked, or an event-stream path) carries a cookie whose session row
+  or account state cannot be read, the pre-routing handler and
+  `AuthRoutes::require_auth` answer a retryable `503` (`retry_after_ms` 5000), with
+  no `HX-Redirect`, so the page stays and typed input is kept
+  (`AuthRoutes::session_unreadable`, `respond_session_unreadable`). A session
+  known to have ended (absent, expired, idled out on a row that was read, account
+  inactive, or one this server was told to end: Open streams, item 5) is still `401`, and the operator's own requests are answered `401` in
+  both cases (`POST /logout` aside, below).
+  `tests/test_session_activity_marker.py` fails a page without the shell, a
+  request mechanism the script does not wrap, and an unlisted stream URL.
+- **Sign out reaches its handler.** The pre-routing handler resolves through
+  `AuthRoutes::resolve_session_or_sign_out`: `POST /logout` with a session cookie
+  that cannot be resolved, but is in this server's record of admitted sessions
+  (ended entries included), passes with a placeholder that names no principal and
+  has an empty `auth_source`, so the same-site gate treats it as a cookie
+  session. Any other unresolved cookie gets the ordinary unauthenticated answer:
+  no audit row and no store write; the only thing that can be kept is the
+  in-memory record described next. So while the store cannot be read, a
+  server that has not admitted the session (restart, another replica, record
+  full) cannot complete the sign-out: it answers a `503` that says so
+  (`SignOutUnreadable503`), not the sign-in redirect, and writes no audit row or
+  analytics event. If the request passes the same-site predicate
+  (`browser_write_is_cross_site`) it records the token hash in memory
+  (`AuthManager::record_unadmitted_sign_out`): at most 10,000 entries, each
+  expiring after 8 hours, the longest a session can live (an expired one is removed
+  only when room is needed), live ones never evicted, nothing
+  changed when full (one warning log), no session-cache epoch bump. Such a
+  session is then refused on every read but the sign-out's own, so once the store
+  answers a retry deletes the row and is audited. A restart forgets the record,
+  and no other server has it.
+  `AuthManager::sign_out_session` then deletes the
+  row. If the delete fails, a server with a record of the session refuses it
+  outright, readable store or not, until its absolute expiry or a restart, and
+  answers `503` with the cookie kept; a retry deletes the row. Only this explicit
+  sign-out refuses a session that way: a failed revoke-all, role change or the
+  undo of a refused sign-in does not. A cookie that names no row is not deleted, except
+  that a sign-out whose handler could not read the session or its account skips
+  that check and deletes regardless, so an absent row then reads as signed out and the
+  delete advances the store generation.
 - **Enforcement is in `validate_session`** (the same place the absolute
   `expires_at` is checked, and which already conditionally upgrades its shared
   lock for the opportunistic reap). When the feature is on: a session idle
@@ -777,6 +829,27 @@ previously-reserved `sessions.last_activity_at` column end-to-end.
   is never wrongly evicted — idle-out fires within `[window − granularity,
   window]`). The idle-*disabled* small-map read stays a pure shared-lock path (no
   behaviour change for deployments that leave it off).
+- **A stream re-check is not activity.** `AuthRoutes::stream_authority` reads the
+  cookie session with `SessionTouch::kNone`: the same verdict, with no slide, no
+  `touch_activity` write and no cached entry replaced. A synchronous workflow
+  run's per-step check still counts.
+- **Open streams.** The three event streams are re-checked by `stream_revalidate` (the bound and
+  the close reasons are in "SSE stream revalidation and lifetime" in
+  `docs/executions-history-ladder.md`). A cookie session this server was told to end (sign-out,
+  revoke-all, account removal, role or password change, MFA disable, deprovision), or has itself
+  read as absent, idled out on its row or belonging to an inactive account, gets no
+  unreadable-store grace: the next re-check closes it, whether or not the durable delete
+  succeeded. An elevation clear ends no session and keeps the grace. For this `AuthManager`
+  records each admitted session's token key and account until the session's absolute expiry, at
+  most 100,000 per server; an entry for a session that has ended (signed out, revoked) is kept
+  until that session's original expiry, so sign-in and sign-out churn consumes the bound for up to
+  8 hours; a session that does not fit is still admitted but not recorded (one warning per such
+  period, no metric), and until it would have expired a session without a record gets no grace. A
+  session whose admission overlapped a cache invalidation also gets none until a later undisturbed
+  read of its row. A sign-out or revoke made on another replica, or by `yuzu-server --mfa-reset`,
+  that this server has not read before the store stopped answering cannot be known, and that
+  session's stream gets the grace. An open stream does not keep an idle session alive, and closes
+  once it idles out.
 - **Scope: cookie sessions only.** API tokens and MCP tokens resolve through
   `synthesize_token_session` (their own store), never `validate_session`, so a
   long-lived automation token is **never** idle-timed-out. OIDC sessions are

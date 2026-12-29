@@ -135,7 +135,8 @@ TEST_CASE("integrations page: structure and loaders at the existing ids and CSP-
     REQUIRE(panel_tag != std::string::npos);
     CHECK(dialog_tag < panel_tag);
     // No inline script at all on this page: the script is the static file.
-    CHECK(count_of(html, "<script>") == 3); // the shell's own three: theme boot, identity/online, header bell
+    // The shell's own four: theme boot, activity, identity/online, bell.
+    CHECK(count_of(html, "<script>") == 4);
 
     CHECK_THAT(html, !ContainsSubstring("hx-on"));
     static const std::regex inline_handler(R"re(\son[a-z]+\s*=)re");

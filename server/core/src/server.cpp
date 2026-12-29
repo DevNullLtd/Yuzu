@@ -19161,14 +19161,17 @@ private:
                 // Everyone else falls through to the normal auth check below
             }
 
-            auto session = auth_routes_->resolve_session(req);
+            // `POST /logout` with an admitted cookie that cannot be resolved passes with a
+            // placeholder session (see the declaration), still through the same-site gate below.
+            auto session = auth_routes_->resolve_session_or_sign_out(req);
 
             if (!session) {
                 // The answer is decided by web_utils.hpp `unauthenticated_answer` (one copy,
                 // which names the machine paths): they get 401 JSON, an htmx panel gets
                 // 401 + HX-Redirect, pages get the sign-in redirect.
                 const auto answer =
-                    unauthenticated_answer(req.path, !req.get_header_value("HX-Request").empty());
+                    unauthenticated_answer(req.path, !req.get_header_value("HX-Request").empty(),
+                                           AuthRoutes::session_unreadable(req));
                 // unauthenticated_response.hpp renders it: an exhaustive switch, no default.
                 respond_unauthenticated(answer, req, res);
                 return httplib::Server::HandlerResponse::Handled;
