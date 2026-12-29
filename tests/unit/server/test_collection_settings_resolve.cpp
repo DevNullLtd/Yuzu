@@ -415,6 +415,12 @@ TEST_CASE("collection settings resolve: carried component kill switches",
               with_lines(line("antivirus") + line("bitlocker") + line("components")));
         CHECK(text({{"antivirus", false}, {"bitlocker", false}}) == base);
     }
+    SECTION("an mgmt_posture or virtualization kill adds exactly its own line, after the rest") {
+        CHECK(text({{"mgmt_posture", true}, {"virtualization", true}}) ==
+              with_lines(line("mgmt_posture") + line("virtualization")));
+        CHECK(text({{"components", true}, {"virtualization", true}}) ==
+              with_lines(line("components") + line("virtualization")));
+    }
     SECTION("an action=native kill adds exactly the native line") {
         CHECK(text({{"components_native", true}}) ==
               with_lines(line("components_native")));
@@ -460,8 +466,8 @@ TEST_CASE("collection settings resolve: the kill fold ORs a key's entries and fa
     SECTION("nothing off: every plugin and carried key reads on") {
         const auto killed = cs::fold_kill_switches(get);
         REQUIRE(killed.has_value());
-        // 7: the distinct kKillCarried keys (components is listed twice).
-        CHECK(killed->size() == cs::kCollectionPlugins.size() + 7);
+        // 9: the distinct kKillCarried keys (components is listed twice).
+        CHECK(killed->size() == cs::kCollectionPlugins.size() + 9);
         CHECK(std::ranges::none_of(*killed, [](const auto& kv) { return kv.second; }));
     }
     SECTION("the plugin-wide switch off and sweep on: the collector key reads off") {
