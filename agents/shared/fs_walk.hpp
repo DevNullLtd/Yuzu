@@ -217,6 +217,9 @@ struct WalkLimits {
     // Opt-in: every special entry the walk skips (a FIFO, a socket, a device) is returned in OrderedResult::links with
     // `special` set and no text, under the same cap. Off for every consumer that does not ask.
     bool report_specials{false};
+    // Opt-in: a directory past max_depth is passed with no depth gap (its entry is still visited), for a caller that
+    // lists a directory alone and keeps its gaps for what it did ask for. Off for every consumer that does not ask.
+    bool pass_deeper{false};
 };
 
 struct WalkStats {
@@ -1042,7 +1045,8 @@ private:
                 complete(e.name);
                 through = e.name;
             } else if (depth + 1 > max_depth_) {
-                add_gap(walk_detail::join(path, e.name), Cause::depth);
+                if (!limits_.pass_deeper)
+                    add_gap(walk_detail::join(path, e.name), Cause::depth);
                 complete(e.name);
                 through = e.name;
             } else {
@@ -1091,7 +1095,8 @@ private:
                        const fsr::Frame& rec) {
         const std::string child = walk_detail::join(path, name);
         if (depth + 1 > max_depth_) {
-            add_gap(child, Cause::depth);
+            if (!limits_.pass_deeper)
+                add_gap(child, Cause::depth);
         } else {
             stack_.push_back(rec);
             after_.clear();
@@ -1130,8 +1135,8 @@ private:
  * is non-zero and differs from the root listing's non-zero dev is an other_device gap and none of its
  * entries is visited. A
  * directory deeper than limits.max_depth (capped at file_search::kMaxPositionDepth, the deepest a
- * Position can name) is a depth gap; its entry is still visited. Gaps are capped at kMaxOrderedGaps,
- * further ones counted in gaps_dropped.
+ * Position can name) is a depth gap (none with pass_deeper); its entry is still visited. Gaps are capped at
+ * kMaxOrderedGaps, further ones counted in gaps_dropped.
  *
  * BUDGETS. fs.now() >= deadline is checked before every listing AND before every entry's visit (one
  * clock read per entry: a visitor may be slow and a 50,000-entry flat listing must not carry a slice

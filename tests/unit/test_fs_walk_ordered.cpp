@@ -557,6 +557,13 @@ TEST_CASE("walk_ordered: a directory past max_depth is one depth gap",
     CHECK(tokens(resumed) == Strs{"depth /r/a/deep"});
     CHECK(r.visits == Strs{"/r/a/f", "/r/z"});
     CHECK(r.fs.listed == Strs{"/r", "/r/a"});
+
+    // A caller that lists a directory alone asks for no gap, on either path; the entry is still visited.
+    lim.pass_deeper = true;
+    r.visits.clear();
+    CHECK(tokens(slice(r, {}, lim)).empty());
+    CHECK(r.visits == Strs{"/r/a", "/r/a/deep", "/r/a/f", "/r/z"});
+    CHECK(tokens(slice(r, fsr::Position{0, 0, {{"a", 0, 0}, {"deep", 0, 0}}, ""}, lim)).empty());
 }
 
 TEST_CASE("walk_ordered: a network mount is one gap, counted, never visited or listed",
