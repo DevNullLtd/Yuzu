@@ -625,10 +625,11 @@ runbook](../outbound-runbook.md#a-request-waits-for-its-check). What this build 
 - **API:** `send_again` and its preview are refused `409` `check_open` while a check is open and `409`
   `duplicate_found` after a check found more than one row, on REST and MCP; a `replay` of a `dead` request and
   its preview are refused `409` `duplicate_found` for the same finding. The single get carries a
-  `check` object while a check is open or after it found more than one row (the duplicate look below also sets it). A request's `outcome_reason` can
-  be `probe_found`, `probe_found_reference_unknown`, `probe_found_none`, `probe_found_many`, `probe_retry`,
-  `probe_timed_out`, `probe_lost`, `probe_credential_problem` or `probe_` and the name of a refusal. No route
-  or tool is added, and a field a client does not read is ignored.
+  `check` object while a check is open or after it found more than one row (the duplicate look below also
+  sets it). A request's `outcome_reason` can be `probe_found`, `probe_found_reference_unknown`,
+  `probe_found_none`, `probe_found_many`, `probe_retry`, `probe_timed_out`, `probe_lost`,
+  `probe_credential_problem` or `probe_` and the name of a refusal. No route or tool is added, and a
+  field a client does not read is ignored.
 - **Panel and audit:** the Outbound connections panel shows "N held" and "N checking" apart. The audit rows
   of a check carry ` probe=true`, and an outcome row ` finding=<none|one|many>`.
 
