@@ -12,7 +12,7 @@
 /// implementation. The plugin's rows lived in `plugin_action_catalogue_c.hpp` until the plugin
 /// gained its own fragment.
 ///
-/// `list` and `details` read one store or keychain; `discover` reads every store, keychain and trust
+/// `discover` reads every store, keychain and trust
 /// directory of the device (ADR-3010); `protocols` reads the protocol and certificate-binding configuration of
 /// the device (ADR-3010); `scan` reads the files and keystores at the places a certificate is
 /// likely to be left (ADR-3010), and is gated, as `walk` below is: it opens many files an operator never
@@ -20,7 +20,7 @@
 /// (`keystore_secret_ref`, ADR-3011), and a dispatch that names the reference is judged under PluginSecret:Read;
 /// `walk` reads every local disk after those places (ADR-3010 D12), gated the same way, takes no secret, and is the
 /// one row here that declares a continuation parameter, so one approval covers the slices of one walk; `delete`
-/// removes a certificate from a system/user store or keychain.
+/// removes the one certificate a `discover` row names by its occurrence id, found again in the same call.
 ///
 /// STORED-ROW read tier: EVERY row is `StoredRowTier::ForensicsRead`. A certificate's subject,
 /// issuer, thumbprint and store are device inventory a non-administrator has no need to read
@@ -31,34 +31,12 @@
 /// exclusion, the same `response.forensics.read` audit row). The tier of a stored row is decided
 /// when it is read, by the plugin that wrote it. Dispatch is judged on the row's own securable, parameter escalation
 /// and gate, so none of this changes who can launch an action. There is no second read tier and no second permission
-/// check; `tests/test_file_search_read_tier_tripwire.py` pins the flag to this fragment.
+/// check; `tests/test_stored_row_tier_tripwire.py` pins the flag to this fragment.
 namespace yuzu::server::capdecls {
 
 namespace detail {
 
-inline constexpr std::array<CommandCapability, 7> kPluginActionCatalogueCertificates{{
-    {
-        .plugin = "certificates",
-        .action = "list",
-        .dispatch_class = DispatchClass::ReadOnly,
-        .mutability = Mutability::None,
-        .securable = "Security",
-        .operation = authz::Operation::Read,
-        .risk_tier = authz::RiskTier::Low,
-        .execute_gate = ExecuteGate::None,
-        .stored_rows = StoredRowTier::ForensicsRead,
-    },
-    {
-        .plugin = "certificates",
-        .action = "details",
-        .dispatch_class = DispatchClass::ReadOnly,
-        .mutability = Mutability::None,
-        .securable = "Security",
-        .operation = authz::Operation::Read,
-        .risk_tier = authz::RiskTier::Low,
-        .execute_gate = ExecuteGate::None,
-        .stored_rows = StoredRowTier::ForensicsRead,
-    },
+inline constexpr std::array<CommandCapability, 5> kPluginActionCatalogueCertificates{{
     {
         .plugin = "certificates",
         .action = "discover",
@@ -127,7 +105,7 @@ inline constexpr std::array<CommandCapability, 7> kPluginActionCatalogueCertific
         // keystores (ADR-3010 D12), and reports the certificates in them. It writes nothing, never parses or
         // returns a private key and fetches no secret. Gated AdminOrApproval like `scan`, at High risk: it opens
         // files on every local disk nobody named. It declares `cursor` as its continuation parameter, like
-        // `file_search.search`: the sealed cursor is agent-issued and checked by the agent (a sealed token under
+        // `files.search`: the sealed cursor is agent-issued and checked by the agent (a sealed token under
         // the walk's own label, bound to this walk's request and plan), the server never retains it
         // (`kUnretainedInstructionParamKeys`), so one approval covers the slices of one walk for the cover
         // window and no approval record holds a resume token.
@@ -143,9 +121,10 @@ inline constexpr std::array<CommandCapability, 7> kPluginActionCatalogueCertific
     {
         .plugin = "certificates",
         .action = "delete",
-        // Removes a certificate from a system/user store or keychain; this
-        // plugin has no "restore" action and does not retain the deleted
-        // cert's bytes anywhere, so a deletion cannot be undone through it.
+        // Removes the one certificate the `occurrence` parameter names (the `occ_id` column of a `discover` row), found
+        // again in this call, from a system store, a keychain or a trust directory file that holds that certificate
+        // alone; this plugin has no "restore" action and does not retain the deleted cert's bytes anywhere, so a
+        // deletion cannot be undone through it.
         .dispatch_class = DispatchClass::Destructive,
         .mutability = Mutability::Irreversible,
         .securable = "Security",
@@ -178,13 +157,14 @@ static_assert(all_rows_forensics_read(kPluginActionCatalogueCertificates),
 
 // The one approval that covers a whole multi-slice walk rides on this declaration (a security decision, pinned by
 // test_capability_catalogue.cpp); `discover`, `protocols` and `scan` declare none.
-static_assert(kPluginActionCatalogueCertificates[5].action == "walk" &&
-                  kPluginActionCatalogueCertificates[5].continuation_param == "cursor",
+static_assert(kPluginActionCatalogueCertificates[3].action == "walk" &&
+                  kPluginActionCatalogueCertificates[3].continuation_param == "cursor",
               "the walk row must declare its resume parameter (.continuation_param = \"cursor\")");
-static_assert(kPluginActionCatalogueCertificates[2].continuation_param.empty() &&
-                  kPluginActionCatalogueCertificates[3].continuation_param.empty() &&
+static_assert(kPluginActionCatalogueCertificates[0].continuation_param.empty() &&
+                  kPluginActionCatalogueCertificates[1].continuation_param.empty() &&
+                  kPluginActionCatalogueCertificates[2].continuation_param.empty() &&
                   kPluginActionCatalogueCertificates[4].continuation_param.empty(),
-              "the discover, protocols and scan rows must declare no continuation parameter");
+              "the discover, protocols, scan and delete rows must declare no continuation parameter");
 
 } // namespace detail
 

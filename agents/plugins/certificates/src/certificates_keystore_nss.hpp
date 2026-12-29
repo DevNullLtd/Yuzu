@@ -10,9 +10,9 @@
 //
 // UNTRUSTED DATABASE POSTURE (the one pkgdb_read.hpp uses for a foreign SQLite file): defensive mode, no trusted
 // schema, no views and no triggers, a length limit on every value, `cell_size_check`, and a progress handler that
-// stops a statement when the action's stop predicate turns true or the read's own time budget is spent. The handler
-// cannot throw (a C callback): a predicate that throws counts as a stop. The stop predicate is also asked between
-// two rows, since a small table never reaches the handler's step interval. `nssPublic` must be a plain table in the
+// stops a statement when the action's read budget halts (its stop or its deadline) or the read's own time budget is
+// spent. The handler cannot throw (a C callback): a stop that throws counts as a stop. The budget is also asked
+// between two rows, since a small table never reaches the handler's step interval. `nssPublic` must be a plain table in the
 // image's own schema, never a view or a virtual table.
 //
 // WHAT IS READ. The certificate rows (CKA_CLASS CKO_CERTIFICATE: the DER in `a11`, the nickname in `a3`) and the
@@ -22,11 +22,12 @@
 // certutil's `SSL,email,object-signing` flags (C, P, p, and T for a trusted client CA). The `c` (valid CA) and
 // `u` (user) flags are not carried by these columns and are never invented.
 //
-// BOUNDS. At most cd::kMaxCertsPerContainer certificates and as many trust rows are kept: one more of either ends the
-// read `over_cap`. What the read retains (every DER, nickname and identity column it copies) is charged against a
-// budget of the image's own size BEFORE each copy, because no legitimate database holds more than its own bytes: a
-// table whose values are computed (a generated column, a function) cannot make the agent hold more, and the read
-// ends `over_cap` when the budget is spent. A value over the length limit makes SQLite fail the statement, which ends
+// BOUNDS. Each certificate is one object of the read budget (cert_budget.hpp: the one cap on certificates, and its
+// octets), and as many trust rows as that cap are kept: one more of either ends the read `over_cap`.
+// What the read retains (every DER, nickname and identity column it copies) is charged against a budget of the
+// image's own size BEFORE each copy, because no legitimate database holds more than its own bytes: a table whose
+// values are computed (a generated column, a function) cannot make the agent hold more, and the read ends `over_cap`
+// when the budget is spent. A value over the length limit makes SQLite fail the statement, which ends
 // the whole read `unreadable`. The class and the four trust columns are read through the uncharged `blob_of`: column
 // 0 is exactly four bytes (the WHERE clause is an equality on it), and a trust column is copied and dropped before the
 // next one is read, so the most this adds is ONE copy of at most kNssValueLimit (SQLite's own length limit) at a time,
@@ -39,6 +40,8 @@
 // `id` order: a trust row joins by issuer and serial, and a certificate's per-row index is its place in the table,
 // which one SQLite build keeps for one image.
 #pragma once
+
+#include <cert_budget.hpp>
 
 #include <sqlite3.h>
 
@@ -66,8 +69,8 @@ struct NssCert {
 enum class NssEnd {
     complete,
     unreadable,  ///< SQLite refused a page, a row or the schema
-    stopped,     ///< the stop predicate or the read's own time budget ended the read
-    over_cap,    ///< more certificates than the cap
+    stopped,     ///< the budget's stop or deadline, or the read's own time budget, ended the read
+    over_cap,    ///< the cap on certificates or on trust rows, or the retained-byte charge
 };
 
 struct NssRead {
@@ -96,14 +99,15 @@ struct StmtFinalizer {
     void operator()(sqlite3_stmt* s) const noexcept { sqlite3_finalize(s); }
 };
 
-struct Budget {
-    const std::function<bool()>* stop = nullptr;
+/// When the read must end: the action's read budget halted, or the read's own time budget is spent.
+struct Cutoff {
+    ::yuzu::shared::cert::Budget* budget = nullptr;
     std::chrono::steady_clock::time_point deadline;
 
-    /// True when the read must end. Never throws: a predicate that does is a stop.
+    /// True when the read must end. Never throws: a stop that does is a stop.
     [[nodiscard]] bool expired() const noexcept {
         try {
-            return std::chrono::steady_clock::now() >= deadline || (stop != nullptr && *stop && (*stop)());
+            return std::chrono::steady_clock::now() >= deadline || (budget != nullptr && budget->halted());
         } catch (...) {
             return true;
         }
@@ -152,12 +156,30 @@ struct Budget {
     return out;
 }
 
+/// The untrusted-image posture of a cert9 connection, set before any statement is prepared: the value length limit,
+/// defensive mode, an untrusted schema, no views or triggers, a size-checked cell read and the cutoff's progress handler.
+/// False when a setting is refused: the image is then never queried.
+[[nodiscard]] inline bool harden(sqlite3* db, Cutoff& cutoff) {
+    sqlite3_limit(db, SQLITE_LIMIT_LENGTH, kNssValueLimit);
+    if (sqlite3_db_config(db, SQLITE_DBCONFIG_DEFENSIVE, 1, nullptr) != SQLITE_OK ||
+        sqlite3_db_config(db, SQLITE_DBCONFIG_TRUSTED_SCHEMA, 0, nullptr) != SQLITE_OK ||
+        sqlite3_db_config(db, SQLITE_DBCONFIG_ENABLE_VIEW, 0, nullptr) != SQLITE_OK ||
+        sqlite3_db_config(db, SQLITE_DBCONFIG_ENABLE_TRIGGER, 0, nullptr) != SQLITE_OK ||
+        sqlite3_exec(db, "PRAGMA cell_size_check=ON", nullptr, nullptr, nullptr) != SQLITE_OK)
+        return false;
+    sqlite3_progress_handler(
+        db, kNssProgressSteps, +[](void* p) noexcept -> int { return static_cast<const Cutoff*>(p)->expired() ? 1 : 0; },
+        &cutoff);
+    return true;
+}
+
 } // namespace nss_detail
 
 /// The certificates of a cert9 database image, or nullopt when `bytes` does not open as a SQLite database at all.
-/// `stop` ends the read between two rows or inside a statement.
-[[nodiscard]] inline std::optional<NssRead> read_cert9(std::string_view bytes, std::size_t max_certs,
-                                                       const std::function<bool()>& stop = {}) {
+/// A halt of `budget`, or the end of the read's own time budget `own`, ends the read between two rows or inside a
+/// statement: only the halt leaves `budget` not ok.
+[[nodiscard]] inline std::optional<NssRead> read_cert9(std::string_view bytes, ::yuzu::shared::cert::Budget& budget,
+                                                       std::chrono::steady_clock::duration own = kNssReadBudget) {
     if (bytes.size() < 100 || bytes.substr(0, kSqliteMagic.size()) != kSqliteMagic ||
         bytes.size() > static_cast<std::size_t>(INT64_MAX))
         return std::nullopt;
@@ -165,7 +187,7 @@ struct Budget {
     out.wal_mode = static_cast<unsigned char>(bytes[18]) == 2 && static_cast<unsigned char>(bytes[19]) == 2;
 
     // declared before the connection so the handler's context outlives it
-    nss_detail::Budget budget{&stop, std::chrono::steady_clock::now() + kNssReadBudget};
+    nss_detail::Cutoff cutoff{&budget, std::chrono::steady_clock::now() + own};
     sqlite3* raw = nullptr;
     const int open_rc =
         sqlite3_open_v2(":memory:", &raw, SQLITE_OPEN_READWRITE | SQLITE_OPEN_MEMORY | SQLITE_OPEN_NOMUTEX, nullptr);
@@ -178,22 +200,14 @@ struct Budget {
                             static_cast<sqlite3_int64>(bytes.size()), static_cast<sqlite3_int64>(bytes.size()),
                             SQLITE_DESERIALIZE_READONLY) != SQLITE_OK)
         return std::nullopt;
-    sqlite3_limit(db.get(), SQLITE_LIMIT_LENGTH, kNssValueLimit);
     const auto fail = [&](NssEnd why) {
         if (out.end == NssEnd::complete)
             out.end = why;
     };
-    if (sqlite3_db_config(db.get(), SQLITE_DBCONFIG_DEFENSIVE, 1, nullptr) != SQLITE_OK ||
-        sqlite3_db_config(db.get(), SQLITE_DBCONFIG_TRUSTED_SCHEMA, 0, nullptr) != SQLITE_OK ||
-        sqlite3_db_config(db.get(), SQLITE_DBCONFIG_ENABLE_VIEW, 0, nullptr) != SQLITE_OK ||
-        sqlite3_db_config(db.get(), SQLITE_DBCONFIG_ENABLE_TRIGGER, 0, nullptr) != SQLITE_OK ||
-        sqlite3_exec(db.get(), "PRAGMA cell_size_check=ON", nullptr, nullptr, nullptr) != SQLITE_OK) {
+    if (!nss_detail::harden(db.get(), cutoff)) {
         out.end = NssEnd::unreadable;
         return out;
     }
-    sqlite3_progress_handler(
-        db.get(), kNssProgressSteps, +[](void* p) noexcept -> int { return static_cast<const nss_detail::Budget*>(p)->expired() ? 1 : 0; },
-        &budget);
 
     // nssPublic is a table of the image's own schema, never a view or a virtual table
     sqlite3_stmt* raw_check = nullptr;
@@ -219,7 +233,7 @@ struct Budget {
     std::unordered_map<std::string, std::string> trust;    // issuer+serial -> flags
     std::size_t retained_left = bytes.size(); // charged before every copy: no honest image holds more than its own size
     for (;;) {
-        if (budget.expired()) {
+        if (cutoff.expired()) {
             fail(NssEnd::stopped);
             break;
         }
@@ -239,10 +253,6 @@ struct Budget {
         }
         const std::string identity = *issuer + '\0' + *serial;
         if (klass == 1) {
-            if (out.certs.size() >= max_certs) {
-                fail(NssEnd::over_cap);
-                break;
-            }
             auto nickname = nss_detail::charged_blob_of(stmt.get(), 1, retained_left);
             auto der = nss_detail::charged_blob_of(stmt.get(), 2, retained_left);
             if (!nickname || !der) {
@@ -251,10 +261,17 @@ struct Budget {
             }
             if (der->empty())
                 continue; // a certificate row with no value is not a certificate
+            if (!budget.admit_object(der->size())) { // the cap, or a stop the budget already holds
+                const auto why = budget.stopped();
+                fail(why == ::yuzu::shared::cert::BudgetStop::stop || why == ::yuzu::shared::cert::BudgetStop::deadline
+                         ? NssEnd::stopped
+                         : NssEnd::over_cap);
+                break;
+            }
             keys.emplace_back(identity, out.certs.size());
             out.certs.push_back({std::move(*der), std::move(*nickname), {}});
         } else if (klass == 0x0b) {
-            if (trust.size() >= max_certs) { // a trust row dropped silently could hide a distrust record
+            if (trust.size() >= budget.limits().objects) { // a trust row dropped silently could hide a distrust record
                 fail(NssEnd::over_cap);
                 break;
             }

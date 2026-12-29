@@ -32,6 +32,7 @@
 #include "local_dispatcher.hpp"
 
 #include "browser_inventory_legs.hpp"
+#include "test_getenv.hpp"
 
 #include <cstdlib>
 #include <filesystem>
@@ -87,7 +88,7 @@ std::vector<std::string> captured_rows(const std::string& captured) {
 /// passed" -- matches every sibling *_local_dispatcher.cpp's identical
 /// helper (e.g. test_peripherals_local_dispatcher.cpp).
 void require_plugin_or_skip() {
-    if (std::getenv("MESON_BUILD_ROOT") != nullptr) {
+    if (yuzu::test::get_env("MESON_BUILD_ROOT") != nullptr) {
         FAIL("browser_inventory plugin library not found under meson test -- the plugin did not "
              "build, or link_depends is not forcing it to build before this test runs");
     }
@@ -112,7 +113,7 @@ fs::path find_browser_inventory_plugin() {
 #pragma warning(push)
 #pragma warning(disable : 4996)
 #endif
-    auto* build_root = std::getenv("MESON_BUILD_ROOT");
+    auto* build_root = yuzu::test::get_env("MESON_BUILD_ROOT");
 #if defined(_MSC_VER)
 #pragma warning(pop)
 #endif

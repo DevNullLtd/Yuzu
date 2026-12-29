@@ -1,43 +1,43 @@
-captured: windows Windows 10.0.26300 x86_64 · bare-metal · 2026-12-12 · elevated administrator session (non-interactive scheduled task) · leg-hash 7b82b6fe771d
+captured: windows Windows 10.0.26300 x86_64 · bare-metal · 2026-12-19 · interactive user (elevated; addresses, MACs and DNS servers redacted) · leg-hash 665a4c04db08
 == action=adapters
-adapter|Ethernet 4|00:00:5e:00:53:01|18446744073709|down
-adapter|Tailscale|-|100000|up
-adapter|Ethernet 3|00:00:5e:00:53:02|1000|up
-adapter|Wi-Fi 2|00:00:5e:00:53:03|18446744073709|down
-adapter|Local Area Connection* 3|00:00:5e:00:53:04|18446744073709|down
-adapter|Local Area Connection* 4|00:00:5e:00:53:05|18446744073709|down
-adapter|Bluetooth Network Connection|00:00:5e:00:53:06|3|down
-adapter|vEthernet (WSL (Hyper-V firewall))|00:00:5e:00:53:07|10000|up
+adapter|Ethernet 4|00:00:5e:00:53:01|18446744073709|down|ethernet
+adapter|Tailscale|-|100000|up|virtual
+adapter|Ethernet 3|00:00:5e:00:53:02|1000|up|ethernet
+adapter|Wi-Fi 2|00:00:5e:00:53:03|18446744073709|down|ethernet
+adapter|Local Area Connection* 3|00:00:5e:00:53:04|18446744073709|down|ethernet
+adapter|Local Area Connection* 4|00:00:5e:00:53:05|18446744073709|down|ethernet
+adapter|Bluetooth Network Connection|00:00:5e:00:53:06|3|down|ethernet
+adapter|vEthernet (WSL (Hyper-V firewall))|00:00:5e:00:53:07|10000|up|ethernet
 [result_status] UNDECLARED / UNKNOWN / 
 
 == action=ip_addresses
 ip|Ethernet 4|fe80::200:5eff:fe00:5301|64|-
-ip|Ethernet 4|169.254.100.1|16|-
+ip|Ethernet 4|169.254.167.91|16|-
 ip|Tailscale|fd7a:115c:a1e0::20|128|-
 ip|Tailscale|fe80::200:5eff:fe00:5302|64|-
-ip|Tailscale|198.51.100.11|32|-
-ip|Ethernet 3|fe80::200:5eff:fe00:5303|64|203.0.113.1
-ip|Ethernet 3|203.0.113.149|24|203.0.113.1
+ip|Tailscale|100.64.0.1|32|-
+ip|Ethernet 3|fe80::200:5eff:fe00:5303|64|192.0.2.2
+ip|Ethernet 3|192.0.2.3|24|192.0.2.2
 ip|Wi-Fi 2|fe80::200:5eff:fe00:5304|64|-
-ip|Wi-Fi 2|169.254.101.38|16|-
+ip|Wi-Fi 2|169.254.148.147|16|-
 ip|Local Area Connection* 3|fe80::200:5eff:fe00:5305|64|-
-ip|Local Area Connection* 3|169.254.102.75|16|-
+ip|Local Area Connection* 3|169.254.37.192|16|-
 ip|Local Area Connection* 4|fe80::200:5eff:fe00:5306|64|-
-ip|Local Area Connection* 4|169.254.103.112|16|-
+ip|Local Area Connection* 4|169.254.176.235|16|-
 ip|Bluetooth Network Connection|fe80::200:5eff:fe00:5307|64|-
-ip|Bluetooth Network Connection|169.254.104.149|16|-
+ip|Bluetooth Network Connection|169.254.244.253|16|-
 ip|vEthernet (WSL (Hyper-V firewall))|fe80::200:5eff:fe00:5308|64|-
-ip|vEthernet (WSL (Hyper-V firewall))|198.18.32.1|20|-
+ip|vEthernet (WSL (Hyper-V firewall))|192.0.2.4|20|-
 [result_status] UNDECLARED / UNKNOWN / 
 
 == action=dns_servers
-dns|Ethernet 4|192.0.2.109|IPv4
-dns|Ethernet 4|192.0.2.110|IPv4
+dns|Ethernet 4|192.0.2.5|IPv4
+dns|Ethernet 4|192.0.2.6|IPv4
 dns|Tailscale|fec0:0:0:ffff::1|IPv6
 dns|Tailscale|fec0:0:0:ffff::2|IPv6
 dns|Tailscale|fec0:0:0:ffff::3|IPv6
-dns|Ethernet 3|192.0.2.111|IPv4
-dns|Ethernet 3|192.0.2.112|IPv4
+dns|Ethernet 3|192.0.2.7|IPv4
+dns|Ethernet 3|192.0.2.8|IPv4
 dns|Wi-Fi 2|fec0:0:0:ffff::1|IPv6
 dns|Wi-Fi 2|fec0:0:0:ffff::2|IPv6
 dns|Wi-Fi 2|fec0:0:0:ffff::3|IPv6
@@ -62,25 +62,26 @@ status|not_reachable
 
 == action=dns_cache
 dns_cache|not_available|query failed
-[result_status] UNDECLARED / UNKNOWN / 
+[result_status] UNAVAILABLE / PARTIAL / network_config:dns_cache:query_failed
 
 == action=arp
 arp|Loopback Pseudo-Interface 1|224.0.0.22|-|static
 arp|Loopback Pseudo-Interface 1|239.255.255.250|-|static
 arp|Tailscale|100.100.100.100|-|incomplete
-arp|Tailscale|169.254.105.186|-|dynamic
+arp|Tailscale|169.254.83.107|-|dynamic
 arp|Tailscale|169.254.169.254|-|incomplete
 arp|Tailscale|224.0.0.22|-|static
 arp|Tailscale|224.0.0.251|-|static
 arp|Tailscale|239.255.255.250|-|static
-arp|Ethernet 3|169.254.105.186|00:00:00:00:00:00|incomplete
+arp|Ethernet 3|169.254.83.107|00:00:00:00:00:00|incomplete
 arp|Ethernet 3|169.254.255.255|00:00:00:00:00:00|incomplete
-arp|Ethernet 3|203.0.113.1|00:00:5e:00:53:08|dynamic
-arp|Ethernet 3|203.0.113.61|00:00:5e:00:53:09|dynamic
-arp|Ethernet 3|203.0.113.66|00:00:5e:00:53:0a|dynamic
-arp|Ethernet 3|203.0.113.131|00:00:5e:00:53:0b|dynamic
-arp|Ethernet 3|203.0.113.246|00:00:5e:00:53:0c|dynamic
-arp|Ethernet 3|203.0.113.255|ff:ff:ff:ff:ff:ff|static
+arp|Ethernet 3|192.0.2.2|00:00:5e:00:53:08|dynamic
+arp|Ethernet 3|192.0.2.9|00:00:5e:00:53:09|dynamic
+arp|Ethernet 3|192.0.2.10|00:00:5e:00:53:0a|dynamic
+arp|Ethernet 3|192.0.2.11|00:00:5e:00:53:0b|incomplete
+arp|Ethernet 3|192.0.2.12|00:00:5e:00:53:0c|dynamic
+arp|Ethernet 3|192.0.2.13|00:00:5e:00:53:0d|dynamic
+arp|Ethernet 3|192.0.2.14|ff:ff:ff:ff:ff:ff|static
 arp|Ethernet 3|224.0.0.22|01:00:5e:00:00:16|static
 arp|Ethernet 3|224.0.0.251|01:00:5e:00:00:fb|static
 arp|Ethernet 3|224.0.0.252|01:00:5e:00:00:fc|static
@@ -91,8 +92,8 @@ arp|Ethernet 4|224.0.0.22|01:00:5e:00:00:16|static
 arp|Local Area Connection* 3|224.0.0.22|01:00:5e:00:00:16|static
 arp|Bluetooth Network Connection|224.0.0.22|01:00:5e:00:00:16|static
 arp|Local Area Connection* 4|224.0.0.22|01:00:5e:00:00:16|static
-arp|vEthernet (WSL (Hyper-V firewall))|198.18.39.142|00:00:5e:00:53:0d|dynamic
-arp|vEthernet (WSL (Hyper-V firewall))|198.18.47.255|ff:ff:ff:ff:ff:ff|static
+arp|vEthernet (WSL (Hyper-V firewall))|192.0.2.15|00:00:5e:00:53:0e|dynamic
+arp|vEthernet (WSL (Hyper-V firewall))|192.0.2.16|ff:ff:ff:ff:ff:ff|static
 arp|vEthernet (WSL (Hyper-V firewall))|224.0.0.22|01:00:5e:00:00:16|static
 arp|vEthernet (WSL (Hyper-V firewall))|224.0.0.251|01:00:5e:00:00:fb|static
 arp|vEthernet (WSL (Hyper-V firewall))|239.255.255.250|01:00:5e:7f:ff:fa|static
@@ -102,10 +103,13 @@ arp|Loopback Pseudo-Interface 1|ff02::16|-|static
 arp|Loopback Pseudo-Interface 1|ff02::1:2|-|static
 arp|Loopback Pseudo-Interface 1|ff02::1:ff00:5301|-|static
 arp|Loopback Pseudo-Interface 1|ff02::1:ff00:5302|-|static
+arp|Loopback Pseudo-Interface 1|ff02::1:ff00:5303|-|static
 arp|Loopback Pseudo-Interface 1|ff02::1:ff00:5304|-|static
 arp|Loopback Pseudo-Interface 1|ff02::1:ff00:5305|-|static
 arp|Loopback Pseudo-Interface 1|ff02::1:ff00:5306|-|static
-arp|Tailscale|fd7a:115c:a1e0::21|-|incomplete
+arp|Loopback Pseudo-Interface 1|ff02::1:ff00:5307|-|static
+arp|Loopback Pseudo-Interface 1|ff05::c0c|-|static
+arp|Tailscale|fd7a:115c:a1e0::53|-|incomplete
 arp|Tailscale|fe80::200:5eff:fe00:5302|-|dynamic
 arp|Tailscale|ff02::c|-|static
 arp|Tailscale|ff02::16|-|static
@@ -122,10 +126,13 @@ arp|Ethernet 3|ff02::1:2|33:33:00:01:00:02|static
 arp|Ethernet 3|ff02::1:3|33:33:00:01:00:03|static
 arp|Ethernet 3|ff02::1:ff00:5301|33:33:ff:00:53:01|static
 arp|Ethernet 3|ff02::1:ff00:5302|33:33:ff:00:53:02|static
+arp|Ethernet 3|ff02::1:ff00:5309|33:33:ff:00:53:09|static
 arp|Ethernet 3|ff02::1:ff00:5303|33:33:ff:00:53:03|static
 arp|Ethernet 3|ff02::1:ff00:5304|33:33:ff:00:53:04|static
 arp|Ethernet 3|ff02::1:ff00:5305|33:33:ff:00:53:05|static
 arp|Ethernet 3|ff02::1:ff00:5306|33:33:ff:00:53:06|static
+arp|Ethernet 3|ff02::1:ff00:5307|33:33:ff:00:53:07|static
+arp|Ethernet 3|ff05::c0c|33:33:00:00:0c:0c|static
 arp|Wi-Fi 2|fe80::200:5eff:fe00:5309|00:00:00:00:00:00|incomplete
 arp|Wi-Fi 2|fe80::200:5eff:fe00:5302|00:00:00:00:00:00|incomplete
 arp|Wi-Fi 2|ff02::2|33:33:00:00:00:02|static
@@ -133,9 +140,12 @@ arp|Wi-Fi 2|ff02::16|33:33:00:00:00:16|static
 arp|Wi-Fi 2|ff02::1:2|33:33:00:01:00:02|static
 arp|Wi-Fi 2|ff02::1:ff00:5301|33:33:ff:00:53:01|static
 arp|Wi-Fi 2|ff02::1:ff00:5302|33:33:ff:00:53:02|static
+arp|Wi-Fi 2|ff02::1:ff00:5303|33:33:ff:00:53:03|static
 arp|Wi-Fi 2|ff02::1:ff00:5304|33:33:ff:00:53:04|static
 arp|Wi-Fi 2|ff02::1:ff00:5305|33:33:ff:00:53:05|static
 arp|Wi-Fi 2|ff02::1:ff00:5306|33:33:ff:00:53:06|static
+arp|Wi-Fi 2|ff02::1:ff00:5307|33:33:ff:00:53:07|static
+arp|Wi-Fi 2|ff05::c0c|33:33:00:00:0c:0c|static
 arp|Ethernet 4|fe80::200:5eff:fe00:5309|00:00:00:00:00:00|incomplete
 arp|Ethernet 4|fe80::200:5eff:fe00:5302|00:00:00:00:00:00|incomplete
 arp|Ethernet 4|ff02::2|33:33:00:00:00:02|static
@@ -143,9 +153,12 @@ arp|Ethernet 4|ff02::16|33:33:00:00:00:16|static
 arp|Ethernet 4|ff02::1:2|33:33:00:01:00:02|static
 arp|Ethernet 4|ff02::1:ff00:5301|33:33:ff:00:53:01|static
 arp|Ethernet 4|ff02::1:ff00:5302|33:33:ff:00:53:02|static
+arp|Ethernet 4|ff02::1:ff00:5303|33:33:ff:00:53:03|static
 arp|Ethernet 4|ff02::1:ff00:5304|33:33:ff:00:53:04|static
 arp|Ethernet 4|ff02::1:ff00:5305|33:33:ff:00:53:05|static
 arp|Ethernet 4|ff02::1:ff00:5306|33:33:ff:00:53:06|static
+arp|Ethernet 4|ff02::1:ff00:5307|33:33:ff:00:53:07|static
+arp|Ethernet 4|ff05::c0c|33:33:00:00:0c:0c|static
 arp|Local Area Connection* 3|fe80::200:5eff:fe00:5309|00:00:00:00:00:00|incomplete
 arp|Local Area Connection* 3|fe80::200:5eff:fe00:5302|00:00:00:00:00:00|incomplete
 arp|Local Area Connection* 3|ff02::2|33:33:00:00:00:02|static
@@ -153,9 +166,12 @@ arp|Local Area Connection* 3|ff02::16|33:33:00:00:00:16|static
 arp|Local Area Connection* 3|ff02::1:2|33:33:00:01:00:02|static
 arp|Local Area Connection* 3|ff02::1:ff00:5301|33:33:ff:00:53:01|static
 arp|Local Area Connection* 3|ff02::1:ff00:5302|33:33:ff:00:53:02|static
+arp|Local Area Connection* 3|ff02::1:ff00:5303|33:33:ff:00:53:03|static
 arp|Local Area Connection* 3|ff02::1:ff00:5304|33:33:ff:00:53:04|static
 arp|Local Area Connection* 3|ff02::1:ff00:5305|33:33:ff:00:53:05|static
 arp|Local Area Connection* 3|ff02::1:ff00:5306|33:33:ff:00:53:06|static
+arp|Local Area Connection* 3|ff02::1:ff00:5307|33:33:ff:00:53:07|static
+arp|Local Area Connection* 3|ff05::c0c|33:33:00:00:0c:0c|static
 arp|Bluetooth Network Connection|fe80::200:5eff:fe00:5309|00:00:00:00:00:00|incomplete
 arp|Bluetooth Network Connection|fe80::200:5eff:fe00:5302|00:00:00:00:00:00|incomplete
 arp|Bluetooth Network Connection|ff02::2|33:33:00:00:00:02|static
@@ -163,9 +179,12 @@ arp|Bluetooth Network Connection|ff02::16|33:33:00:00:00:16|static
 arp|Bluetooth Network Connection|ff02::1:2|33:33:00:01:00:02|static
 arp|Bluetooth Network Connection|ff02::1:ff00:5301|33:33:ff:00:53:01|static
 arp|Bluetooth Network Connection|ff02::1:ff00:5302|33:33:ff:00:53:02|static
+arp|Bluetooth Network Connection|ff02::1:ff00:5303|33:33:ff:00:53:03|static
 arp|Bluetooth Network Connection|ff02::1:ff00:5304|33:33:ff:00:53:04|static
 arp|Bluetooth Network Connection|ff02::1:ff00:5305|33:33:ff:00:53:05|static
 arp|Bluetooth Network Connection|ff02::1:ff00:5306|33:33:ff:00:53:06|static
+arp|Bluetooth Network Connection|ff02::1:ff00:5307|33:33:ff:00:53:07|static
+arp|Bluetooth Network Connection|ff05::c0c|33:33:00:00:0c:0c|static
 arp|Local Area Connection* 4|fe80::200:5eff:fe00:5309|00:00:00:00:00:00|incomplete
 arp|Local Area Connection* 4|fe80::200:5eff:fe00:5302|00:00:00:00:00:00|incomplete
 arp|Local Area Connection* 4|ff02::2|33:33:00:00:00:02|static
@@ -173,8 +192,11 @@ arp|Local Area Connection* 4|ff02::16|33:33:00:00:00:16|static
 arp|Local Area Connection* 4|ff02::1:2|33:33:00:01:00:02|static
 arp|Local Area Connection* 4|ff02::1:ff00:5301|33:33:ff:00:53:01|static
 arp|Local Area Connection* 4|ff02::1:ff00:5302|33:33:ff:00:53:02|static
+arp|Local Area Connection* 4|ff02::1:ff00:5303|33:33:ff:00:53:03|static
 arp|Local Area Connection* 4|ff02::1:ff00:5304|33:33:ff:00:53:04|static
 arp|Local Area Connection* 4|ff02::1:ff00:5305|33:33:ff:00:53:05|static
+arp|Local Area Connection* 4|ff02::1:ff00:5306|33:33:ff:00:53:06|static
+arp|Local Area Connection* 4|ff05::c0c|33:33:00:00:0c:0c|static
 arp|vEthernet (WSL (Hyper-V firewall))|fe80::200:5eff:fe00:5309|00:00:00:00:00:00|incomplete
 arp|vEthernet (WSL (Hyper-V firewall))|fe80::200:5eff:fe00:5302|00:00:00:00:00:00|incomplete
 arp|vEthernet (WSL (Hyper-V firewall))|ff02::1|33:33:00:00:00:01|static
@@ -183,26 +205,29 @@ arp|vEthernet (WSL (Hyper-V firewall))|ff02::c|33:33:00:00:00:0c|static
 arp|vEthernet (WSL (Hyper-V firewall))|ff02::16|33:33:00:00:00:16|static
 arp|vEthernet (WSL (Hyper-V firewall))|ff02::fb|33:33:00:00:00:fb|static
 arp|vEthernet (WSL (Hyper-V firewall))|ff02::1:2|33:33:00:01:00:02|static
-arp|vEthernet (WSL (Hyper-V firewall))|ff02::1:ff00:5307|33:33:ff:00:53:07|static
+arp|vEthernet (WSL (Hyper-V firewall))|ff02::1:ff00:530a|33:33:ff:00:53:0a|static
 arp|vEthernet (WSL (Hyper-V firewall))|ff02::1:ff00:5301|33:33:ff:00:53:01|static
 arp|vEthernet (WSL (Hyper-V firewall))|ff02::1:ff00:5302|33:33:ff:00:53:02|static
+arp|vEthernet (WSL (Hyper-V firewall))|ff02::1:ff00:5303|33:33:ff:00:53:03|static
 arp|vEthernet (WSL (Hyper-V firewall))|ff02::1:ff00:5304|33:33:ff:00:53:04|static
 arp|vEthernet (WSL (Hyper-V firewall))|ff02::1:ff00:5305|33:33:ff:00:53:05|static
 arp|vEthernet (WSL (Hyper-V firewall))|ff02::1:ff00:5306|33:33:ff:00:53:06|static
+arp|vEthernet (WSL (Hyper-V firewall))|ff02::1:ff00:5307|33:33:ff:00:53:07|static
+arp|vEthernet (WSL (Hyper-V firewall))|ff05::c0c|33:33:00:00:0c:0c|static
 [result_status] UNDECLARED / UNKNOWN / 
 
 == action=routes
-route|ipv4|0.0.0.0|0|203.0.113.1|Ethernet 3|0|-|unicast|netmgmt
-route|ipv4|198.51.100.12|32|-|Tailscale|0|-|unicast|netmgmt
+route|ipv4|0.0.0.0|0|192.0.2.2|Ethernet 3|0|-|unicast|netmgmt
+route|ipv4|100.64.0.17|32|-|Tailscale|0|-|unicast|netmgmt
 route|ipv4|100.100.100.100|32|-|Tailscale|0|-|unicast|netmgmt
-route|ipv4|198.51.100.13|32|-|Tailscale|0|-|unicast|netmgmt
-route|ipv4|198.51.100.14|32|-|Tailscale|0|-|unicast|netmgmt
-route|ipv4|198.51.100.15|32|-|Tailscale|0|-|unicast|netmgmt
+route|ipv4|100.64.0.18|32|-|Tailscale|0|-|unicast|netmgmt
+route|ipv4|100.64.0.19|32|-|Tailscale|0|-|unicast|netmgmt
+route|ipv4|100.64.0.20|32|-|Tailscale|0|-|unicast|netmgmt
 route|ipv4|127.0.0.0|8|-|Loopback Pseudo-Interface 1|256|-|unicast|local
-route|ipv4|198.18.32.0|20|-|vEthernet (WSL (Hyper-V firewall))|256|-|unicast|local
-route|ipv4|203.0.113.0|24|-|Ethernet 3|256|-|unicast|local
-route|ipv6|fd7a:115c:a1e0::|48|fd7a:115c:a1e0::21|Tailscale|0|-|unicast|netmgmt
-route|ipv6|fd7a:115c:a1e0::21|128|-|Tailscale|0|-|unicast|netmgmt
+route|ipv4|192.0.2.21|20|-|vEthernet (WSL (Hyper-V firewall))|256|-|unicast|local
+route|ipv4|192.0.2.22|24|-|Ethernet 3|256|-|unicast|local
+route|ipv6|fd7a:115c:a1e0::|48|fd7a:115c:a1e0::53|Tailscale|0|-|unicast|netmgmt
+route|ipv6|fd7a:115c:a1e0::53|128|-|Tailscale|0|-|unicast|netmgmt
 route|ipv6|fe80::|64|-|Ethernet 3|256|-|unicast|local
 route|ipv6|fe80::|64|-|Ethernet 4|256|-|unicast|local
 route|ipv6|fe80::|64|-|Bluetooth Network Connection|256|-|unicast|local

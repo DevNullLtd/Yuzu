@@ -223,7 +223,7 @@ public:
     /// partition, topology, fc_hba, iscsi; chassis/baseboard/machine_id carry a status only), in
     /// the registry order of `device_ci_kinds.hpp`. Read in ONE REPEATABLE READ transaction so
     /// every section is from the same replace generation. An empty vector means nothing is
-    /// stored (a v1 agent, or no record) — NOT "the device has none"; a store/pool/query
+    /// stored (no record yet, or a stored record with no sections) — NOT "the device has none"; a store/pool/query
     /// failure is `std::unexpected(CiReadError::kDegraded)`, never an empty success.
     /// No production caller: any production use MUST sit behind the fail-closed
     /// `inventory.device.ci` audit and the Inventory:Read scope gate; reads DIMM serials. The

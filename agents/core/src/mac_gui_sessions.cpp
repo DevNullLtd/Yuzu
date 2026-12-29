@@ -2,7 +2,7 @@
 
 #include "mac_gui_sessions.hpp"
 
-#include "win_bounded_run.hpp" // the shared single-flight shell (named for its first users, the Windows reads)
+#include "bounded_run.hpp" // the shared single-flight shell
 
 #if defined(__APPLE__)
 #include <yuzu/agent/scoped_cfref.hpp>
@@ -17,7 +17,7 @@ namespace yuzu::agent {
 namespace {
 
 // Process-wide: one read in flight.
-SingleFlightSlot& g_gui_sessions_slot = win::detail::new_slot();
+SingleFlightSlot& g_gui_sessions_slot = bounded_run::new_slot();
 
 #if defined(__APPLE__)
 
@@ -63,6 +63,27 @@ bool read_row(CFDictionaryRef row, GuiSession& out) {
            cf_bool(row, CFSTR("kCGSessionLoginDoneKey"), out.login_done);
 }
 
+/// The `SessionInfo` rows, every key of every row present and of its type, at most kMaxGuiRows of them.
+/// Anything else is "unknown" (not well formed, no rows). The status is the driver's to stamp.
+GuiSessionsRead parse_rows(CFArrayRef rows) {
+    GuiSessionsRead out;
+    const CFIndex count = CFArrayGetCount(rows);
+    if (count < 0 || static_cast<std::size_t>(count) > kMaxGuiRows)
+        return out;
+    for (CFIndex i = 0; i < count; ++i) {
+        const void* item = CFArrayGetValueAtIndex(rows, i);
+        GuiSession session;
+        if (item == nullptr || CFGetTypeID(item) != CFDictionaryGetTypeID() ||
+            !read_row(static_cast<CFDictionaryRef>(item), session)) {
+            out.sessions.clear();
+            return out;
+        }
+        out.sessions.push_back(std::move(session));
+    }
+    out.well_formed = true;
+    return out;
+}
+
 GuiSessionsRead read_raw() {
     GuiSessionsRead out;
     ScopedCFRef<SCDynamicStoreRef> store{
@@ -81,22 +102,7 @@ GuiSessionsRead read_raw() {
     const void* info = CFDictionaryGetValue(static_cast<CFDictionaryRef>(value.get()), CFSTR("SessionInfo"));
     if (info == nullptr || CFGetTypeID(info) != CFArrayGetTypeID())
         return out;
-    const auto rows = static_cast<CFArrayRef>(info);
-    const CFIndex count = CFArrayGetCount(rows);
-    if (count < 0 || static_cast<std::size_t>(count) > kMaxGuiRows)
-        return out;
-    for (CFIndex i = 0; i < count; ++i) {
-        const void* item = CFArrayGetValueAtIndex(rows, i);
-        GuiSession session;
-        if (item == nullptr || CFGetTypeID(item) != CFDictionaryGetTypeID() ||
-            !read_row(static_cast<CFDictionaryRef>(item), session)) {
-            out.sessions.clear();
-            return out;
-        }
-        out.sessions.push_back(std::move(session));
-    }
-    out.well_formed = true;
-    return out;
+    return parse_rows(static_cast<CFArrayRef>(info));
 }
 
 #endif // __APPLE__
@@ -107,7 +113,7 @@ GuiSessionsRead read_raw() {
 
 GuiSessionsRead read_gui_sessions(std::chrono::milliseconds deadline) {
 #if defined(__APPLE__)
-    return win::detail::run_bounded_read<GuiSessionsRead>(g_gui_sessions_slot, deadline, "gui_sessions",
+    return bounded_run::run_bounded_read<GuiSessionsRead>(g_gui_sessions_slot, deadline, "gui_sessions",
                                                           [] { return read_raw(); });
 #else
     (void)deadline;
@@ -115,9 +121,20 @@ GuiSessionsRead read_gui_sessions(std::chrono::milliseconds deadline) {
 #endif
 }
 
+GuiSessionsRead parse_gui_sessions_for_test(const void* cf_array) {
+#if defined(__APPLE__)
+    if (cf_array == nullptr || CFGetTypeID(cf_array) != CFArrayGetTypeID())
+        return GuiSessionsRead{};
+    return parse_rows(static_cast<CFArrayRef>(cf_array));
+#else
+    (void)cf_array;
+    return GuiSessionsRead{};
+#endif
+}
+
 GuiSessionsRead read_gui_sessions_for_test(std::chrono::milliseconds deadline,
                                            const std::function<GuiSessionsRead()>& reader) {
-    return win::detail::run_bounded_read<GuiSessionsRead>(g_gui_sessions_slot, deadline, "gui_sessions",
+    return bounded_run::run_bounded_read<GuiSessionsRead>(g_gui_sessions_slot, deadline, "gui_sessions",
                                                           reader);
 }
 

@@ -108,6 +108,12 @@ inline constexpr char kGuardianClaimDrainFailuresTag[] = "yuzu.guardian_claim_dr
 /// Arm claims still holding a genuine index mapping. O(claims) under registry_mu_: read at
 /// heartbeat cadence only.
 inline constexpr char kGuardianRetainedTombstonesTag[] = "yuzu.guardian_retained_tombstones";
+/// GuardianSparkRuntime::disarm_retained(): a CURRENT count (not cumulative) of Disarm claims
+/// refused or failed and not yet completed, including one being redriven (#10874).
+inline constexpr char kGuardianDisarmsRetainedTag[] = "yuzu.guardian_disarms_retained";
+/// GuardianSparkRuntime::arms_expired_behind_retained_disarm(): cumulative (#10874).
+inline constexpr char kGuardianArmsExpiredBehindRetainedDisarmTag[] =
+    "yuzu.guardian_arms_expired_behind_retained_disarm";
 /// GuardianSparkRuntime::detach_sweep_left_residue(): the last-on-key detach sweep left the
 /// key's fifo non-empty and took the synchronous residue fallback.
 inline constexpr char kGuardianDetachSweepLeftResidueTag[] =
@@ -130,6 +136,12 @@ inline constexpr char kGuardianRulesSkippedTag[] = "yuzu.guardian_rules_skipped"
 /// unhealthy or unproven (is_unhealthy_reason() on the effective rebuild reason). Sparse,
 /// cumulative since process start, structurally absent while prefer_spark_ is false.
 inline constexpr char kGuardianRulesRebuiltUnhealthyTag[] = "yuzu.guardian_rules_rebuilt_unhealthy";
+/// #10475: GuardianEngine::valve_forced_reapplies(): pushes the retry-suppression valve
+/// (kWedgeSuppressMaxDecisions / kWedgeSuppressMaxAge) turned into a full Reapply, by count or by
+/// age. A routine volume counter on a held device (about one per 302 s while a wedge is retained),
+/// sparse (0 omits the tag), cumulative since process start, structurally absent while
+/// prefer_spark_ is false (decide_retry runs only on the Spark path).
+inline constexpr char kGuardianValveForcedReappliesTag[] = "yuzu.guardian_valve_forced_reapplies";
 /// GuardianEngine::ack_maint_exceptions(): throws caught by the engine's ack-bookkeeping
 /// maintenance firewall (the heartbeat-thread ack drain and apply_rules' ack preamble).
 inline constexpr char kGuardianAckMaintExceptionsTag[] = "yuzu.guardian_ack_maint_exceptions";
@@ -174,6 +186,8 @@ struct GuardianHealthStats {
     std::uint64_t claim_index_release_failures{0};    ///< #5404 P1
     std::uint64_t claim_drain_failures{0};            ///< #5404 P1
     std::uint64_t retained_tombstones{0};             ///< #5404 P1 (a current count, not cumulative)
+    std::uint64_t disarms_retained{0};                ///< #10874 (a current count, not cumulative)
+    std::uint64_t arms_expired_behind_retained_disarm{0}; ///< #10874
     std::uint64_t detach_sweep_left_residue{0};       ///< #5404 P1
     std::uint64_t detach_claim_failures{0};           ///< #5404 P1
     std::uint64_t detach_post_commit_failures{0};     ///< #5404 P1
@@ -182,6 +196,7 @@ struct GuardianHealthStats {
     std::uint64_t fix_writes_stalled{0};              ///< engine-owned, a current count
     std::uint64_t rules_skipped{0};                   ///< #7658: engine-owned, filled by the engine
     std::uint64_t rules_rebuilt_unhealthy{0};         ///< #7658: engine-owned, filled by the engine
+    std::uint64_t valve_forced_reapplies{0};          ///< #10475: engine-owned, filled by the engine
 };
 
 /// Populate `tags` with the (sparse) Guardian health telemetry. `TagMap` is any map with a
@@ -223,6 +238,11 @@ void emit_guardian_health_heartbeat_tags(TagMap& tags, const GuardianHealthStats
         tags[kGuardianClaimDrainFailuresTag] = std::to_string(s.claim_drain_failures);
     if (s.retained_tombstones != 0)
         tags[kGuardianRetainedTombstonesTag] = std::to_string(s.retained_tombstones);
+    if (s.disarms_retained != 0)
+        tags[kGuardianDisarmsRetainedTag] = std::to_string(s.disarms_retained);
+    if (s.arms_expired_behind_retained_disarm != 0)
+        tags[kGuardianArmsExpiredBehindRetainedDisarmTag] =
+            std::to_string(s.arms_expired_behind_retained_disarm);
     if (s.detach_sweep_left_residue != 0)
         tags[kGuardianDetachSweepLeftResidueTag] = std::to_string(s.detach_sweep_left_residue);
     if (s.detach_claim_failures != 0)
@@ -240,6 +260,8 @@ void emit_guardian_health_heartbeat_tags(TagMap& tags, const GuardianHealthStats
         tags[kGuardianRulesSkippedTag] = std::to_string(s.rules_skipped);
     if (s.rules_rebuilt_unhealthy != 0)
         tags[kGuardianRulesRebuiltUnhealthyTag] = std::to_string(s.rules_rebuilt_unhealthy);
+    if (s.valve_forced_reapplies != 0)
+        tags[kGuardianValveForcedReappliesTag] = std::to_string(s.valve_forced_reapplies);
 }
 
 /// #5404 (P1), #4472 and #5403: read the twelve GuardianSparkRuntime claim-lifecycle values into
@@ -263,6 +285,8 @@ template <typename Runtime>
     s.claim_index_release_failures = rt.claim_index_release_failures();
     s.claim_drain_failures = rt.claim_drain_failures();
     s.retained_tombstones = static_cast<std::uint64_t>(rt.retained_tombstones());
+    s.disarms_retained = rt.disarm_retained();
+    s.arms_expired_behind_retained_disarm = rt.arms_expired_behind_retained_disarm();
     s.detach_sweep_left_residue = rt.detach_sweep_left_residue();
     s.detach_claim_failures = rt.detach_claim_failures();
     s.detach_post_commit_failures = rt.detach_post_commit_failures();
@@ -390,9 +414,9 @@ void emit_guardian_health_age_tags(TagMap& tags, const GuardianHealthAgeStats& s
 /// #4472): the sparse counters (including the engine-owned ack_maint_exceptions, filled by
 /// `eng.spark_claim_health_stats()`) and the two age gauges. agent.cpp's heartbeat and the unit
 /// tests both call it, so a call dropped or swapped INSIDE this helper is a red test rather than
-/// a silently-dead gauge. The single call SITE in agent.cpp has no unit test: deleting that one
-/// call is not caught by any test (the heartbeat loop is not unit-drivable), so it relies on
-/// review. A template over the engine type so this header stays free of the engine's includes;
+/// a silently-dead gauge. The single call SITE in agent.cpp has no unit test (the heartbeat loop is
+/// not unit-drivable); it is pinned lexically by check (h) of
+/// tests/test_guardian_heartbeat_wiring_lexical.py. A template over the engine type so this header stays free of the engine's includes;
 /// the real engine is GuardianEngine. `now` is the reading both ages are measured against
 /// (steady_clock::now() in production; a test passes a later one to age a claim without
 /// sleeping). Each engine call takes the engine's own locks; heartbeat cadence only.

@@ -350,22 +350,15 @@ void register_schedule_routes(HttpRouteSink& sink, Deps deps) {
                 return;
             }
 
-            // KNOWN GAP (#4131, pre-existing, not introduced by this extraction —
-            // verified byte-identical against origin/dev's pre-extraction inline
-            // code): this is a SECOND, non-atomic resolve_session call, independent
-            // of the Schedule:Write/Execution:Execute perm_fn gates' own internal
-            // session resolution above. If THIS call returns nullopt (a concurrent
-            // session eviction, or a Postgres session-store brownout past the 30s
-            // stale-serve bound) while the gates above already succeeded,
-            // `created_by` silently stays "" rather than failing the request
-            // closed — and "" can never match a real username, so the schedule
-            // becomes permanently un-deletable/un-disableable via the owner-scoped
-            // API, and (under RBAC legacy-open) still arms and fires unattended
-            // forever with no kill switch. Do not silently fix this here; see
-            // #4131 for the real remedy (reuse the identity the gate already
-            // validated instead of re-resolving).
-            if (auto session = deps.resolve_session_fn(req))
-                sched.created_by = session->username;
+            // A second resolution after the permission gates (#4131). If the gate's credential
+            // no longer resolves, nothing is created: a schedule with an empty `created_by` could
+            // never be deleted or disabled through the owner-scoped API.
+            auto session = deps.resolve_session_fn(req);
+            if (!session) {
+                send_error(res, 503, "unable to resolve caller identity");
+                return;
+            }
+            sched.created_by = session->username;
 
             auto result = deps.schedule_engine->create_schedule(sched);
             if (!result) {
@@ -440,12 +433,14 @@ void register_schedule_routes(HttpRouteSink& sink, Deps deps) {
         // deletes only schedules the caller created, not the whole
         // fleet's. deps.resolve_session_fn, not require_permission's
         // session (already consumed) — a SECOND, non-atomic resolution
-        // (#4131), same shape as the create route's own known gap above.
-        // Here the failure mode is benign: a nullopt yields an empty `user`
-        // that matches no real owner, so the delete is a harmless no-op
-        // rather than a wrong deletion.
+        // (#4131). If it yields nothing, refuse: an empty `user` would
+        // match rows whose `created_by` is empty.
         auto session = deps.resolve_session_fn(req);
-        auto user = session ? session->username : std::string();
+        if (!session) {
+            send_error(res, 503, "unable to resolve caller identity");
+            return;
+        }
+        const std::string user = session->username;
         bool deleted = deps.schedule_engine->delete_schedule(id, user);
         if (deleted) {
             (void)deps.audit_fn(req, "schedule.delete", "success", "schedule", id, "");
@@ -521,7 +516,11 @@ void register_schedule_routes(HttpRouteSink& sink, Deps deps) {
 
         // M-01 (#1806): owner-scoped enable/disable, same as delete above.
         auto session = deps.resolve_session_fn(req);
-        auto user = session ? session->username : std::string();
+        if (!session) {
+            send_error(res, 503, "unable to resolve caller identity");
+            return;
+        }
+        const std::string user = session->username;
         const bool changed = deps.schedule_engine->set_enabled(id, enabled, user);
         if (!changed) {
             // No row changed: answer what actually happened, never the requested state.

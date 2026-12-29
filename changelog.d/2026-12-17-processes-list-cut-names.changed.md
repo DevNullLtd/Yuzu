@@ -1,0 +1,1 @@
+- A `processes.list` answer filtered by `name` is `CONSTRAINED`/`PARTIAL` (`processes:filter_unevaluated`) when a listed process could not be judged against the name, which includes a process name the kernel may have cut. In a result set built with a column matcher on `crossplatform.process.list`, a device whose answer was partial and held no matching row is counted as failed.

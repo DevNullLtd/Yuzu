@@ -40,6 +40,31 @@
 /tests/unit/server/test_command_capability.cpp         @fjarvis @FortitudeEtc
 /tests/unit/server/test_dispatch_destructive_gate.cpp  @fjarvis @FortitudeEtc
 
+# Four-eyes (two-person integrity, ADR-1009): owners @fjarvis @FortitudeEtc (#6498)
+# The approval primitive, the dispatch chokepoint that enforces four-eyes, the four-eyes gate and
+# its durable state, the closed list of approval-provenance stamping sites, and the tests that pin
+# them. As above, GitHub asks both owners and one owner's approval satisfies a code-owner review;
+# whether a second approval is required is a branch-protection setting, not this file. Pinned by
+# tests/test_codeowners_four_eyes_coverage.py.
+/server/core/src/approval_manager.hpp                  @fjarvis @FortitudeEtc
+/server/core/src/approval_manager.cpp                  @fjarvis @FortitudeEtc
+/server/core/src/approval_request_limits.hpp           @fjarvis @FortitudeEtc
+/server/core/src/agent_registry.hpp                    @fjarvis @FortitudeEtc
+/server/core/src/dispatch_caller.hpp                   @fjarvis @FortitudeEtc
+/tests/unit/server/test_approval_dormant_code_tripwire.cpp @fjarvis @FortitudeEtc
+/tests/test_dispatch_caller_stamping_sites_lexical.py  @fjarvis @FortitudeEtc
+/docs/adr/1009-four-eyes-mvp-bound-approval.md         @fjarvis @FortitudeEtc
+/tests/test_codeowners_four_eyes_coverage.py           @fjarvis @FortitudeEtc
+/server/core/src/four_eyes_gate.hpp                    @fjarvis @FortitudeEtc
+/server/core/src/four_eyes_state.hpp                   @fjarvis @FortitudeEtc
+/server/core/src/four_eyes_state.cpp                   @fjarvis @FortitudeEtc
+/server/core/src/four_eyes_critical_audit.hpp          @fjarvis @FortitudeEtc
+/server/core/src/four_eyes_critical_audit.cpp          @fjarvis @FortitudeEtc
+/server/core/src/server_four_eyes_options.hpp          @fjarvis @FortitudeEtc
+/tests/test_four_eyes_chokepoint_wiring_lexical.py     @fjarvis @FortitudeEtc
+/tests/unit/server/test_four_eyes_gate.cpp             @fjarvis @FortitudeEtc
+/tests/unit/server/test_four_eyes_state.cpp            @fjarvis @FortitudeEtc
+
 # Release supply-chain controls: owners @fjarvis @Tr3kkR
 # Workflows, the image vulnerability gate and its acceptance files, and the SBOM,
 # signing and release-artifact checks. These entries REQUEST a review from either owner;

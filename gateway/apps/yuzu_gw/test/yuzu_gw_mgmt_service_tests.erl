@@ -266,8 +266,9 @@ wait_dead(Pid, Attempts) ->
 %% fan-out to synchronously deliver a `command_error` then `fanout_complete`
 %% into this test process's own mailbox — `send_command/2` calls
 %% `stream_responses/3` as a plain tail call in the SAME process, so its
-%% `receive` loop picks both up in order — and `yuzu_grpc_stream:send/2` (the
-%% stream is its FIRST argument) to capture the outgoing map instead of
+%% `receive` loop picks both up in order — and `yuzu_grpc_stream:send_encoded/2`
+%% (the stream is its FIRST argument; the handler encodes each message itself
+%% to check its size) to capture the outgoing message, decoded here, instead of
 %% touching a real HTTP/2 stream. The wire test of this handler over a real
 %% listener is yuzu_gw_mgmt_wire_tests.
 %% gateway-erlang Gate 8 re-review: the meck cleanup below MUST run even if
@@ -291,11 +292,7 @@ send_command_stamps_real_command_id_on_not_connected_error_test() ->
                         Self ! {fanout_complete, FanoutRef, #{}},
                         {ok, FanoutRef}
                     end),
-        meck:expect(yuzu_grpc_stream, send,
-                    fun(test_stream, Msg) ->
-                        Self ! {captured_send, Msg},
-                        ok
-                    end),
+        capture_sends(Self),
 
         Request = #{agent_ids => [<<"agent-1">>],
                     command => #{command_id => <<"real-cmd-id-123">>}},
@@ -335,14 +332,12 @@ send_command_forwards_responses_in_order_test() ->
                         Self ! {fanout_complete, FanoutRef, #{}},
                         {ok, FanoutRef}
                     end),
-        meck:expect(yuzu_grpc_stream, send, fun(test_stream, _Msg) -> ok end),
+        meck:expect(yuzu_grpc_stream, send_encoded, fun(test_stream, _Bin) -> ok end),
 
         ?assertEqual(ok, yuzu_gw_mgmt_service:send_command(
                            #{agent_ids => [<<"a1">>, <<"a2">>], command => #{}}, test_stream)),
-        Sent = [Msg || {_Pid, {yuzu_grpc_stream, send, [test_stream, Msg]}, _Result}
-                           <- meck:history(yuzu_grpc_stream)],
-        ?assertEqual([#{agent_id => <<"a1">>, response => #{output => <<"one">>}},
-                      #{agent_id => <<"a2">>, response => #{output => <<"two">>}}], Sent)
+        ?assertEqual([{<<"a1">>, <<"one">>}, {<<"a2">>, <<"two">>}],
+                     [{Id, maps:get(output, R)} || #{agent_id := Id, response := R} <- sent()])
     after
         meck:unload(yuzu_gw_router),
         meck:unload(yuzu_grpc_stream)
@@ -369,8 +364,9 @@ send_command_router_failures_test() ->
 %% CommandResponse.action (field 8) must survive the management hop for an ORDINARY (non-Guardian)
 %% response: the server's registry.write audit hook for a gateway-connected agent depends on it.
 %% Drives send_command/2 exactly like the not_connected test above (the router delivers one
-%% command_response and fanout_complete; yuzu_grpc_stream:send/2 is captured), then pushes the
-%% captured message through management_pb, the codec the wire uses, and checks the decoded frame.
+%% command_response and fanout_complete; yuzu_grpc_stream:send_encoded/2 is captured): the
+%% captured bytes are what the handler encoded with management_pb, the codec the wire uses, and
+%% the test checks them and their decoded frame.
 send_command_forwards_the_stamped_action_test() ->
     catch meck:unload(yuzu_gw_router),
     catch meck:unload(yuzu_grpc_stream),
@@ -388,9 +384,9 @@ send_command_forwards_the_stamped_action_test() ->
                         Self ! {fanout_complete, FanoutRef, #{}},
                         {ok, FanoutRef}
                     end),
-        meck:expect(yuzu_grpc_stream, send,
-                    fun(test_stream, Msg) ->
-                        Self ! {captured_send, Msg},
+        meck:expect(yuzu_grpc_stream, send_encoded,
+                    fun(test_stream, Bin) ->
+                        Self ! {captured_wire, iolist_to_binary(Bin)},
                         ok
                     end),
 
@@ -399,10 +395,7 @@ send_command_forwards_the_stamped_action_test() ->
         ?assertEqual(ok, yuzu_gw_mgmt_service:send_command(Request, test_stream)),
 
         receive
-            {captured_send, Msg} ->
-                ?assertEqual(<<"set_value">>,
-                             maps:get(action, maps:get(response, Msg), undefined)),
-                Wire = management_pb:encode_msg(Msg, 'yuzu.server.v1.SendCommandResponse'),
+            {captured_wire, Wire} ->
                 %% Field 8, length-delimited (tag 66), 9 bytes: encode and decode share one module,
                 %% so the round trip alone would not notice the field being renumbered.
                 ?assertNotEqual(nomatch, binary:match(Wire, <<66, 9, "set_value">>)),
@@ -416,3 +409,138 @@ send_command_forwards_the_stamped_action_test() ->
         meck:unload(yuzu_gw_router),
         meck:unload(yuzu_grpc_stream)
     end.
+
+%%%===================================================================
+%%% One agent's frame never ends the batch's stream (Gate 3 finding A)
+%%%===================================================================
+
+%% A SendCommandResponse over 4,194,304 encoded bytes ended the whole
+%% SendCommand stream with RESOURCE_EXHAUSTED on a server that receives the
+%% gRPC default, losing the answers of every other agent of the batch. Such a
+%% frame is replaced by one FAILURE for its agent; its batch-mates are untouched.
+
+-define(SCR, 'yuzu.server.v1.SendCommandResponse').
+
+%% A frame of a full-size (agent listener limit, 4 MiB) output in a batch of
+%% three: the other two arrive as sent, the big one is a FAILURE with the
+%% request's command id.
+oversized_terminal_frame_is_one_failure_test() ->
+    Big = binary:copy(<<$x>>, 4194304),
+    Sent = run_fanout(<<"cmd-big">>,
+                      [{response, <<"a1">>, frame('SUCCESS', <<"one">>)},
+                       {response, <<"a2">>, frame('SUCCESS', Big)},
+                       {response, <<"a3">>, frame('SUCCESS', <<"three">>)}]),
+    ?assertMatch([#{agent_id := <<"a1">>, response := #{status := 'SUCCESS', output := <<"one">>}},
+                  #{agent_id := <<"a2">>, response := #{command_id := <<"cmd-big">>,
+                                                        status := 'FAILURE', exit_code := -1,
+                                                        output := <<"frame_too_large">>,
+                                                        error := #{code := <<"frame_too_large">>}}},
+                  #{agent_id := <<"a3">>, response := #{status := 'SUCCESS', output := <<"three">>}}],
+                 Sent).
+
+%% A RUNNING frame that is too large is that agent's terminal on this stream:
+%% its later frames and its error are dropped, so the server sees exactly one
+%% terminal for it; the other agent's RUNNING and terminal frames all arrive.
+oversized_running_frame_closes_the_agent_test() ->
+    Big = binary:copy(<<$x>>, 4194304),
+    Sent = run_fanout(<<"cmd-run">>,
+                      [{response, <<"a1">>, frame('RUNNING', <<"p1">>)},
+                       {response, <<"a2">>, frame('RUNNING', Big)},
+                       {response, <<"a2">>, frame('RUNNING', <<"later">>)},
+                       {response, <<"a1">>, frame('SUCCESS', <<"done">>)},
+                       {response, <<"a2">>, frame('SUCCESS', <<"done">>)},
+                       {error, <<"a2">>, agent_disconnected}]),
+    ?assertEqual([{<<"a1">>, 'RUNNING', <<"p1">>},
+                  {<<"a2">>, 'FAILURE', <<"frame_too_large">>},
+                  {<<"a1">>, 'SUCCESS', <<"done">>}],
+                 [{Id, maps:get(status, R), maps:get(output, R)}
+                  || #{agent_id := Id, response := R} <- Sent]).
+
+%% The bound is on the ENCODED wrapped message, and gRPC refuses only a message
+%% LARGER than its limit: a frame encoding to exactly the limit is sent as it
+%% is, one byte more is refused.
+limit_is_inclusive_on_the_encoded_size_test() ->
+    Max = yuzu_gw_mgmt_service:max_send_command_response_bytes(),
+    ?assertEqual(4194304, Max),
+    Probe = 4000000,
+    Overhead = byte_size(encoded(<<"a1">>, frame('SUCCESS', binary:copy(<<$y>>, Probe)))) - Probe,
+    AtLimit = binary:copy(<<$y>>, Max - Overhead),
+    ?assertEqual(Max, byte_size(encoded(<<"a1">>, frame('SUCCESS', AtLimit)))),
+    Over = <<AtLimit/binary, $y>>,
+    Sent = run_fanout(<<"cmd-edge">>,
+                      [{response, <<"a1">>, frame('SUCCESS', AtLimit)},
+                       {response, <<"a2">>, frame('SUCCESS', Over)}]),
+    ?assertMatch([#{agent_id := <<"a1">>, response := #{status := 'SUCCESS'}},
+                  #{agent_id := <<"a2">>, response := #{status := 'FAILURE',
+                                                        output := <<"frame_too_large">>}}],
+                 Sent),
+    [#{response := #{output := Out}} | _] = Sent,
+    ?assertEqual(AtLimit, Out).
+
+%% A string field that is not UTF-8 is accepted by the agent-side decode and
+%% refused by the re-encode, which raised inside the handler and ended the
+%% whole stream INTERNAL. It is that agent's FAILURE now.
+unencodable_frame_is_one_failure_test() ->
+    Sent = run_fanout(<<"cmd-utf">>,
+                      [{response, <<"a1">>, frame('SUCCESS', <<255, 254>>)},
+                       {response, <<"a2">>, frame('SUCCESS', <<"fine">>)}]),
+    ?assertMatch([#{agent_id := <<"a1">>, response := #{status := 'FAILURE', exit_code := -1,
+                                                        output := <<"frame_unencodable">>}},
+                  #{agent_id := <<"a2">>, response := #{status := 'SUCCESS',
+                                                        output := <<"fine">>}}],
+                 Sent).
+
+%% The router delivers Events (in order) and fanout_complete to the handler;
+%% returns the decoded messages the handler sent, after checking every one of
+%% them fits the limit.
+run_fanout(CmdId, Events) ->
+    catch meck:unload(yuzu_gw_router),
+    catch meck:unload(yuzu_grpc_stream),
+    meck:new(yuzu_gw_router, [non_strict, no_link]),
+    meck:new(yuzu_grpc_stream, [non_strict, no_link]),
+    try
+        Self = self(),
+        Ref = make_ref(),
+        meck:expect(yuzu_gw_router, send_command,
+                    fun(_AgentIds, _CommandReq, _Opts) ->
+                        [case E of
+                             {response, Id, R} -> Self ! {command_response, Ref, Id, R};
+                             {error, Id, Why}  -> Self ! {command_error, Ref, Id, Why}
+                         end || E <- Events],
+                        Self ! {fanout_complete, Ref, #{}},
+                        {ok, Ref}
+                    end),
+        meck:expect(yuzu_grpc_stream, send_encoded, fun(test_stream, _Bin) -> ok end),
+        Ids = lists:usort([element(2, E) || E <- Events]),
+        ?assertEqual(ok, yuzu_gw_mgmt_service:send_command(
+                           #{agent_ids => Ids, command => #{command_id => CmdId}}, test_stream)),
+        Wires = [iolist_to_binary(Bin)
+                 || {_Pid, {yuzu_grpc_stream, send_encoded, [test_stream, Bin]}, _}
+                        <- meck:history(yuzu_grpc_stream)],
+        [?assert(byte_size(W) =< yuzu_gw_mgmt_service:max_send_command_response_bytes())
+         || W <- Wires],
+        [management_pb:decode_msg(W, ?SCR) || W <- Wires]
+    after
+        meck:unload(yuzu_gw_router),
+        meck:unload(yuzu_grpc_stream)
+    end.
+
+frame(Status, Output) ->
+    #{command_id => <<"agent-echoed">>, status => Status, output => Output, exit_code => 0}.
+
+encoded(AgentId, Response) ->
+    management_pb:encode_msg(#{agent_id => AgentId, response => Response}, ?SCR).
+
+%% Capture each message the handler sends, decoded, as {captured_send, Msg}.
+capture_sends(Self) ->
+    meck:expect(yuzu_grpc_stream, send_encoded,
+                fun(test_stream, Bin) ->
+                    Self ! {captured_send, management_pb:decode_msg(iolist_to_binary(Bin), ?SCR)},
+                    ok
+                end).
+
+%% The decoded messages sent so far, in order.
+sent() ->
+    [management_pb:decode_msg(iolist_to_binary(Bin), ?SCR)
+     || {_Pid, {yuzu_grpc_stream, send_encoded, [test_stream, Bin]}, _}
+            <- meck:history(yuzu_grpc_stream)].

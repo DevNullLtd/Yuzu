@@ -5,6 +5,7 @@
 #include "analytics_sink_destination.hpp" // parse_clickhouse_url (#8277)
 #include "audit_store.hpp"
 #include "bulk_read_slots.hpp" // kMaxBulkReadSlots (--hardware-ci-read-concurrency bound)
+#include "client_key.hpp" // #8307: --auth-trusted-proxy-* boot validation
 #include <yuzu/server/server.hpp>
 #include <yuzu/version.hpp>
 
@@ -28,7 +29,9 @@
 #include <CLI/CLI.hpp>
 
 #include "oidc_egress_policy.hpp"
+#include "response_rows_floor.hpp" // --response-max-rows-per-agent below one certificate slice (#9407)
 #include "secret_file.hpp"        // --postgres-dsn-file / --oidc-client-secret-file (#5272)
+#include "server_four_eyes_options.hpp"
 #include "server_gateway_peer_options.hpp"
 #include "server_guardian_reconcile_options.hpp"
 #include "server_ota_options.hpp"
@@ -542,6 +545,11 @@ int main(int argc, char* argv[]) {
     // combination may boot) is made in ServerImpl::run() after certificate bootstrap.
     register_gateway_peer_options(app, cfg);
 
+    // Four-eyes (two-person integrity) P1, ADR-1009: the preview flag and the acknowledge-disable
+    // option. Registered from server_four_eyes_options.hpp so names, env spellings and defaults
+    // are pinned by test_four_eyes_state.cpp. The boot decision is FourEyesState::boot.
+    register_four_eyes_options(app, cfg);
+
     // WP01: proof of identity when an already-enrolled agent id re-registers
     // (agent_reregistration_gate.hpp). Default `audit` for one release: decide and count, admit as
     // before; `enforce` refuses an unproven re-registration; `off` is the pre-WP01 behaviour. An
@@ -575,7 +583,7 @@ int main(int argc, char* argv[]) {
     app.add_option("--mfa-step-up-window-secs", cfg.mfa_step_up_window_secs,
                    "Seconds after a TOTP proof that high-risk endpoints accept the session as "
                    "stepped-up (default: 300). A value <= 0 disables the stale-proof "
-                   "requirement on the 41 ordinary step-up routes only: a stale or absent proof "
+                   "requirement on the ordinary step-up routes only: a stale or absent proof "
                    "is neither refused nor recorded, SAML sessions pass, and the auth store is "
                    "not read; engine denials and unwired-store refusals still apply and are "
                    "recorded. Two route classes are NOT switched off by <= 0: approval "
@@ -640,16 +648,26 @@ int main(int argc, char* argv[]) {
 
     // Account lockout — SOC 2 CC6.3. See docs/auth-architecture.md.
     app.add_option("--auth-lockout-threshold", cfg.auth_lockout_threshold,
-                   "Consecutive failed local-password attempts before an account is temporarily "
-                   "locked (default: 5). 0 disables lockout. The counter resets on a successful "
-                   "login or an admin unlock.")
+                   "Consecutive failed local-password attempts from ONE source address before that "
+                   "source is temporarily locked out of the account (default: 5). 0 disables "
+                   "lockout. See also --auth-lockout-account-threshold.")
         ->default_val(5)
         // Fail fast on a negative value rather than silently treating it as
         // "disabled" (Hermes cyber-review F5 / Codex note). 0 is valid (off).
         ->check(CLI::NonNegativeNumber)
         ->envname("YUZU_AUTH_LOCKOUT_THRESHOLD");
+    app.add_option("--auth-lockout-account-threshold", cfg.auth_lockout_account_threshold,
+                   "Failed local-password attempts on one account, from all sources together "
+                   "within one lockout window, "
+                   "before the account refuses every source that has not completed a sign-in to "
+                   "it in the last 30 days (default: 100). Must be at least "
+                   "--auth-lockout-threshold while that is above 0.")
+        ->default_val(100)
+        ->check(CLI::PositiveNumber)
+        ->envname("YUZU_AUTH_LOCKOUT_ACCOUNT_THRESHOLD");
     app.add_option("--auth-lockout-window-secs", cfg.auth_lockout_window_secs,
-                   "Seconds an account stays locked after the threshold is crossed (default: 900). "
+                   "Seconds a lock lasts, for both thresholds (default: 900), and the length "
+                   "of the account threshold's window. "
                    "The lock auto-expires after this window — it is never permanent.")
         ->default_val(900)
         // Reject 0 / negative at parse time instead of the runtime clamp-to-1s
@@ -665,6 +683,37 @@ int main(int argc, char* argv[]) {
         ->default_val(4)
         ->check(CLI::Range(1, 64))
         ->envname("YUZU_AUTH_PBKDF2_PER_SOURCE_CAP");
+
+    app.add_option("--auth-trusted-proxy-cidr", cfg.auth_trusted_proxy_cidrs,
+                   "CIDR(s) of the reverse proxy / load balancer addresses that connect to this "
+                   "server (e.g. 10.0.0.0/24,2001:db8::/64). A request from a peer INSIDE one is "
+                   "keyed, for the login rate limiter and the password-hash budget (including the "
+                   "break-glass lane), on the X-Forwarded-For entry --auth-trusted-proxy-count "
+                   "places from the right; a peer outside is keyed on its own address and its "
+                   "header is ignored. Default: none (every client is its TCP peer; IPv6 is "
+                   "always keyed on its /64). Needs --auth-trusted-proxy-count; 0.0.0.0/0 and ::/0 "
+                   "are refused. Repeatable or comma-separated.")
+        ->delimiter(',')
+        ->envname("YUZU_AUTH_TRUSTED_PROXY_CIDR");
+    app.add_option("--auth-trusted-proxy-count", cfg.auth_trusted_proxy_count,
+                   "Number of trusted proxies in front of this server (default 0 = none; 1 = the "
+                   "last X-Forwarded-For entry, the one the nearest proxy appended). Too large a "
+                   "value lets a client choose its own key; every proxy must APPEND to the header "
+                   "rather than replace it. Needs --auth-trusted-proxy-cidr.")
+        ->default_val(0)
+        ->check(CLI::Range(0, 16))
+        ->envname("YUZU_AUTH_TRUSTED_PROXY_COUNT");
+
+    app.add_option("--auth-reserved-source-cidr", cfg.auth_reserved_source_cidrs,
+                   "Addresses that keep login capacity of their own when other sources have filled "
+                   "the rate limiters and password-hash lanes: a separate rate-limit budget (same "
+                   "rate) and 2 extra hash slots. This is how break-glass stays reachable during a "
+                   "flood. It skips no authentication, lockout, MFA or audit. Default: "
+                   "127.0.0.0/8,::1/128. A list REPLACES the default; 'none' reserves nothing. "
+                   "Ranges wider than /16 (IPv4) or /48 (IPv6) are refused, except inside "
+                   "127.0.0.0/8. Repeatable or comma-separated.")
+        ->delimiter(',')
+        ->envname("YUZU_AUTH_RESERVED_SOURCE_CIDRS");
 
     // JIT admin elevation — SOC 2 CC6.3/CC6.6. See docs/auth-architecture.md.
     app.add_option("--jit-max-elevation-secs", cfg.jit_max_elevation_secs,
@@ -1089,7 +1138,7 @@ int main(int argc, char* argv[]) {
     app.add_option("--saml-email-attribute", cfg.saml_email_attribute,
                    "SAML <Attribute Name=\"...\"> whose first value is the user's email "
                    "(e.g. the Entra emailaddress claim URI); empty disables email parsing. "
-                   "Used only as a display fallback and logged, never stored or used for identity")
+                   "Used only as a display fallback and logged, never written to the SAML account row or used for identity")
         ->envname("YUZU_SAML_EMAIL_ATTRIBUTE");
 
     // Data infrastructure options. Bound to plain ints (CLI11 cannot fill a LiveInt) and copied into
@@ -1103,8 +1152,8 @@ int main(int argc, char* argv[]) {
         ->default_val(90)
         ->envname("YUZU_RESPONSE_RETENTION_DAYS");
     app.add_option("--response-max-rows-per-agent", response_max_rows_per_agent,
-                   "Most stored response rows per (command, agent) pair; frames past it are "
-                   "dropped at the store and counted on "
+                   "Most stored response rows per (command, agent) pair; output frames past it "
+                   "are dropped before any database work (or at the store) and counted on "
                    "yuzu_server_response_ingest_dropped_total{reason=per_agent_cap}. One "
                    "terminal-status frame is still kept past the cap. 1-65536 (default: 256, "
                    "roughly 16 MiB of streamed output at the agent's ~64 KiB flush size)")
@@ -1259,6 +1308,11 @@ int main(int argc, char* argv[]) {
                      supplied - accepted, supplied);
     }
 
+    if (const std::string rows_floor_warning =
+            yuzu::server::response_rows_floor_warning(cfg.response_max_rows_per_agent);
+        !rows_floor_warning.empty())
+        spdlog::warn("{}", rows_floor_warning);
+
     // ── MFA enforcement mode advisory ──
     // Surface the active enforcement mode once at startup so an auditor
     // reading the boot log can confirm the deployment's posture (SOC 2
@@ -1295,11 +1349,16 @@ int main(int argc, char* argv[]) {
     // so an operator/auditor can confirm the deployment's brute-force
     // protection from journald without scraping per-event logs. The posture is
     // gated on the Postgres auth store being wired (--postgres-dsn set):
-    // lockout state lives in Postgres (users.failed_login_count / locked_until,
+    // lockout state lives in Postgres (auth.users and auth.login_source_attempts,
     // ADR-0006), not the legacy auth.db. Without --postgres-dsn there is no
     // auth store at all (ADR-0006/0007 fail-closed, no SQLite fallback) and the
     // server will refuse to start below — claiming "active" here would overstate
     // a deployment that will not boot (governance/adversarial C4), so warn honest.
+    if (const auto bad = yuzu::server::account_lockout_config_error(
+            cfg.auth_lockout_threshold, cfg.auth_lockout_account_threshold)) {
+        spdlog::error("{}", *bad);
+        return EXIT_FAILURE;
+    }
     if (cfg.auth_lockout_threshold > 0) {
         if (cfg.postgres_dsn.empty()) {
             spdlog::warn("Account lockout CONFIGURED (threshold={}) but INACTIVE: failed-login "
@@ -1308,9 +1367,11 @@ int main(int argc, char* argv[]) {
                          "will fail closed at boot.",
                          cfg.auth_lockout_threshold);
         } else {
-            spdlog::info("Account lockout active: {} failed local-password attempts → locked "
-                         "for {}s (auto-expiring).",
-                         cfg.auth_lockout_threshold, cfg.auth_lockout_window_secs);
+            spdlog::info("Account lockout active: {} failed local-password attempts from one "
+                         "source lock that source, {} from all sources lock out unrecognised "
+                         "ones, each for {}s (auto-expiring).",
+                         cfg.auth_lockout_threshold, cfg.auth_lockout_account_threshold,
+                         cfg.auth_lockout_window_secs);
         }
     } else {
         spdlog::warn("Account lockout DISABLED (--auth-lockout-threshold=0) — local-password "
@@ -1355,11 +1416,11 @@ int main(int argc, char* argv[]) {
     // disabled state at all (see approver_step_up_window in mfa_factor_state.hpp).
     if (cfg.mfa_step_up_window_secs <= 0) {
         spdlog::warn(
-            "--mfa-step-up-window-secs={} disables the stale-proof requirement on the 41 ordinary "
+            "--mfa-step-up-window-secs={} disables the stale-proof requirement on the ordinary "
             "step-up routes only (REST, dashboard and Settings routes; the three JIT-elevation "
-            "routes keep their own 300 s window). On those 41 a stale or absent proof is neither "
-            "refused nor recorded (no SOC 2 CC6.6 `mfa.step_up.required` evidence row), they will "
-            "NOT re-prompt for MFA proof, SAML sessions pass, and the auth "
+            "routes keep their own 300 s window). On those routes a stale or absent proof is "
+            "neither refused nor recorded (no SOC 2 CC6.6 `mfa.step_up.required` evidence row), "
+            "they will NOT re-prompt for MFA proof, SAML sessions pass, and the auth "
             "store is not read. Engine-principal denials and unwired-auth-store refusals still "
             "apply on those routes and are still recorded. Set to a positive value (default 300) "
             "to restore the requirement. Two route classes ignore the setting: the two "
@@ -1431,6 +1492,20 @@ int main(int argc, char* argv[]) {
         cfg.gateway_cluster_addresses = std::move(*parsed);
     } else {
         std::cerr << "Invalid --gateway-cluster-addr: " << parsed.error() << "\n";
+        return EXIT_FAILURE;
+    }
+
+    // #8307: the login client-key flags are validated at boot (both or neither; 0.0.0.0/0 and ::/0
+    // refused). The server logs the resolved posture where it installs it, after the log sinks.
+    if (auto tp = yuzu::server::client_key::TrustedProxyConfig::make(
+            cfg.auth_trusted_proxy_cidrs, cfg.auth_trusted_proxy_count);
+        !tp.has_value()) {
+        std::cerr << "Invalid login client-key configuration: " << tp.error() << "\n";
+        return EXIT_FAILURE;
+    }
+    if (auto rs = yuzu::server::client_key::ReservedSources::make(cfg.auth_reserved_source_cidrs);
+        !rs.has_value()) {
+        std::cerr << "Invalid login client-key configuration: " << rs.error() << "\n";
         return EXIT_FAILURE;
     }
 

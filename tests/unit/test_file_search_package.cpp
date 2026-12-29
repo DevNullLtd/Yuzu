@@ -1,6 +1,6 @@
 /**
- * test_file_search_package.cpp -- the package_files action of the file_search plugin
- * (agents/plugins/file_search/src/file_search_package.hpp), proven over fakes only: a mount table parsed
+ * test_file_search_package.cpp -- the package_files action of the files plugin
+ * (agents/plugins/files/src/file_search_package.hpp), proven over fakes only: a mount table parsed
  * from text, a fake database read, a fake probe over a path map, a fake clock and a fake bounded runner.
  * No real filesystem, database, process, clock, thread or sleep is used.
  *
@@ -209,8 +209,8 @@ const ExecuteCall* g_execute = nullptr;
 
 int package_execute(YuzuCommandContext* raw, const char*, const YuzuParam*, std::size_t) {
     yuzu::CommandContext ctx{raw};
-    return execute_package_files(ctx, "demo", g_execute->offset, g_execute->list, g_execute->run, {},
-                                 "linux:file_search:exception");
+    return execute_package_files(ctx, "demo", g_execute->offset, g_execute->list, g_execute->run,
+                                 {}, "linux:files:exception");
 }
 
 yuzu::agent::LocalDispatcher::Result dispatch_package(const ExecuteCall& call) {
@@ -481,6 +481,17 @@ TEST_CASE("package_files: an unreadable mount table fails before any read",
     CHECK(rig.reads == 0);
 }
 
+TEST_CASE("package_files: a mount read that ended on the stop flag answers cancelled",
+          "[file_search][file_search_package]") {
+    Rig rig;
+    rig.b.read_mounts = [](const std::string&) { return std::optional<yuzu::shared::MountTable>{}; };
+    rig.b.stop_requested = [] { return true; };
+    const SliceResult r = checked(rig);
+    CHECK(r.status == Status::failed);
+    CHECK(r.reason == "cancelled");
+    CHECK(rig.reads == 0);
+}
+
 // ---- budgets and paging ----
 
 TEST_CASE("package_files: the row budget cuts with next_offset, and offset + list resumes with no duplicate",
@@ -735,7 +746,7 @@ TEST_CASE("package_files execute: a refused request is one invalid row and no sl
         CHECK(r.captured == "search|invalid|" + token + "|-|seq=0|q=-|links_skipped=0");
         CHECK(r.result_status == YUZU_RESULT_STATUS_UNAVAILABLE);
         CHECK(r.result_completeness == YUZU_RESULT_COMPLETENESS_UNKNOWN);
-        CHECK(r.result_provenance == "file_search:" + token);
+        CHECK(r.result_provenance == "files:" + token);
     };
     refused("1", "", "missing_list");
     refused("", "not-a-list", "bad_list");
@@ -754,5 +765,5 @@ TEST_CASE("package_files execute: a throwing slice function is contained as one 
     CHECK(r.captured == "search|failed|internal_error|-|seq=0|q=-|links_skipped=0");
     CHECK(r.result_status == YUZU_RESULT_STATUS_UNAVAILABLE);
     CHECK(r.result_completeness == YUZU_RESULT_COMPLETENESS_UNKNOWN);
-    CHECK(r.result_provenance == "linux:file_search:exception");
+    CHECK(r.result_provenance == "linux:files:exception");
 }

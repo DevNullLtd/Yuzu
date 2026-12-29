@@ -65,7 +65,8 @@
  *      each; a hop that probes as a link is `link`;
  *   4. the leaf is typed with fstatat(AT_SYMLINK_NOFOLLOW): a link is `link`; in the default mode a leaf that is not
  *      a regular file is `not_regular` and is not opened then (a device node can act on open: /dev/watchdog);
- *   5. the leaf is opened O_NOFOLLOW|O_NONBLOCK (OpenMode::path_only: any type, kPathFlag as in step 3, never read).
+ *   5. the leaf is opened O_NOFOLLOW|O_NONBLOCK (OpenMode::path_only: any type, kPathFlag as in step 3, never read;
+ *      a descriptor that fstat shows is a link, which O_PATH opens, is `link`).
  *      A FIFO, device node or directory swapped in between the typing and the open IS opened non-blocking and
  *      refused on its descriptor with no read; a socket's open fails and reads `io`. Each needs write access to the
  *      parent and a race;
@@ -96,8 +97,8 @@
  * network, FUSE or pseudo filesystem that no spelling named. RESIDUAL, stated plainly: a mount nobody listed, or a
  * spelling the fold does not equate, is opened (its directory hops, and the leaf) before step 6 refuses the read:
  * a hang guard only, and a hang there holds the content read's single-flight slot until the OS returns (the ADR-3008
- * D7 residual, #3925). The walk's own hop and entry tests (acquire_*, list, match_facts, classify_dirent) are exact and
- * unchanged.
+ * D7 residual, #3925). The walk's own hop and entry tests (acquire_*, list, match_facts) compare byte for byte, except
+ * the spellings in PosixFsOptions::folded_mounts, which they compare in the judged spelling.
  *
  * No Windows code: the Windows leg of this seam is fs_walk_win.hpp (WinDirLeg), the one every consumer lists
  * through, the file search included.
@@ -315,6 +316,13 @@ static_assert(errno_rows_unique(kReadStatusRows));
                : std::nullopt;
 }
 
+// One refused mount in the spelling a path is compared in: collapsed (`//` and `.` go, a trailing slash goes, "/" stays).
+// A relative entry can match no absolute path and is kept as given. The hop sets of PosixFs and judged_mounts store it.
+[[nodiscard]] inline std::string kept_spelling(const std::string& mount) {
+    const std::string spelled = local_path::posix_spelling(mount, {}, /*resolve_dotdot=*/false);
+    return spelled.empty() ? mount : spelled;
+}
+
 // The refused mounts as open_checked judges them: each absolute entry in the same collapsed spelling as the path
 // it is compared with (`//` and `.` collapse, a trailing slash goes, "/" stays), then folded as above, with the
 // spelling its ".." resolve to (dotdot_resolved) and, on macOS, the Data volume's other spelling of each. A relative
@@ -336,10 +344,11 @@ static_assert(errno_rows_unique(kReadStatusRows));
 #endif
     };
     for (const auto& m : mounts) {
-        const std::string spelled = local_path::posix_spelling(m, {}, /*resolve_dotdot=*/false);
-        add(spelled.empty() ? m : spelled);
-        if (const auto resolved = spelled.empty() ? std::nullopt : dotdot_resolved(spelled))
-            add(*resolved);
+        const std::string kept = kept_spelling(m);
+        add(kept);
+        if (kept.starts_with('/')) // a relative entry names no mount
+            if (const auto resolved = dotdot_resolved(kept))
+                add(*resolved);
     }
     return out;
 }
@@ -435,6 +444,17 @@ struct PosixFsOptions {
     // is opened and its device read and before one name of it is read. 0 = off. It is the backstop for a mount the
     // caller's refused list did not name; the open and the fstat still reach the foreign filesystem.
     std::uint64_t only_device{0};
+    // Judge the filesystem of a directory opened for listing (local_path::posix_fd_refusal) and refuse a
+    // network, FUSE or pseudo one before a name is read: a mount that appeared after the caller's mount list.
+    bool judge_listed_fs{false};
+    // test seam: the refusal a directory opened for listing is judged as; empty = local_path::posix_fd_refusal
+    std::function<local_path::Refusal(int fd)> listed_fs_judge;
+    // Mount spellings no hop, listed entry or match may name, compared in the judged spelling (NFC and case folded on
+    // macOS), on top of the `network_mounts`, which are compared in their collapsed spelling.
+    std::vector<std::string> folded_mounts;
+    // Mount spellings (file_search::Unit::respelled) the walk's hop and entry tests refuse whether or not
+    // `network_mounts` names them, and which a listing names as a gap instead of as the mount.
+    std::vector<std::string> respelled;
 };
 
 /// The creation time of an open descriptor, where the OS reports one: macOS always does; Linux does through statx
@@ -528,14 +548,54 @@ struct PosixPassState {
     StopPoll poll;
 };
 
+namespace posix_detail {
+
+// The leaf opened for its existence and size only: no link followed, never waited on, no read right needed
+// where the OS has O_PATH (macOS opens it for reading, as it opens a hop). Size and modification time come from
+// the opened descriptor.
+[[nodiscard]] inline shared::FileOpen open_leaf_path_only(int parent_fd, const std::string& leaf) {
+    shared::FileOpen out;
+    shared::ScopedFile file{::openat(parent_fd, leaf.c_str(),
+                                     local_path::kPathFlag | O_NOFOLLOW | O_CLOEXEC | O_NOCTTY | O_NONBLOCK)};
+    if (!file.valid()) {
+        out.err = errno;
+        out.error = out.err == ELOOP ? shared::ReadError::symlink_refused : shared::ReadError::io;
+        return out;
+    }
+    struct stat st {};
+    if (::fstat(file.fd(), &st) != 0) {
+        out.err = errno;
+        out.error = shared::ReadError::io;
+        return out;
+    }
+    if (S_ISLNK(st.st_mode)) { // O_PATH|O_NOFOLLOW lands on a link where O_RDONLY|O_NOFOLLOW answers ELOOP
+        out.error = shared::ReadError::symlink_refused;
+        return out;
+    }
+    out.size = static_cast<std::uint64_t>(st.st_size);
+    out.mtime = shared::mtime_of(st);
+    out.file = std::move(file);
+    return out;
+}
+
+} // namespace posix_detail
+
 class PosixFs {
 public:
     explicit PosixFs(const std::vector<std::string>& network_mounts = {}, AccessLog log = {},
                      PosixFsOptions opts = {})
-        : mounts_(network_mounts.begin(), network_mounts.end()), judged_(posix_detail::judged_mounts(network_mounts)),
-          log_(std::move(log)), opts_(std::move(opts)) {
+        : judged_(posix_detail::judged_mounts(network_mounts)), log_(std::move(log)), opts_(std::move(opts)) {
         if (!opts_.read_dir)
             opts_.read_dir = [](DIR* d) { return ::readdir(d); };
+        // The three sets keep their own input ranges; each stores the one collapsed spelling a path is compared in.
+        for (const auto& m : network_mounts)
+            mounts_.insert(posix_detail::kept_spelling(m));
+        for (const auto& m : opts_.folded_mounts)
+            folded_.insert(posix_detail::judged_spelling(posix_detail::kept_spelling(m)));
+        for (const auto& m : opts_.respelled) {
+            respelled_.insert(posix_detail::kept_spelling(m));
+            mounts_.insert(posix_detail::kept_spelling(m));
+        }
     }
 
     // Opens `path` (absolute) one component at a time from "/". Never a path-string open below "/".
@@ -674,7 +734,7 @@ public:
             return fail(ReadStatus::link);
         if (!mode.path_only && !S_ISREG(typed.st_mode))
             return fail(ReadStatus::not_regular);
-        shared::FileOpen f = mode.path_only ? open_leaf_path_only(parent.dir.fd(), leaf)
+        shared::FileOpen f = mode.path_only ? posix_detail::open_leaf_path_only(parent.dir.fd(), leaf)
                                             : shared::open_file_no_follow_at(parent.dir.fd(), leaf.c_str());
         if (!f.opened()) {
             if (f.error == shared::ReadError::symlink_refused)
@@ -729,7 +789,7 @@ public:
                                          const ExtentReader& read_extents) const {
         MatchFacts f;
         const std::string full = walk_detail::join(dir, name);
-        if (mounts_.contains(full) || name.empty() || name.find('/') != std::string::npos ||
+        if (refused_hop(full) || name.empty() || name.find('/') != std::string::npos ||
             name.find('\0') != std::string::npos)
             return f;
         const Acquired parent = acquire(dir);
@@ -760,6 +820,21 @@ public:
         return a.opened() && ::fstat(a.fd(), &st) == 0 ? posix_detail::device_of(st) : 0;
     }
 
+    /// The text of the link `name` of directory `dir`, read with readlinkat on the directory the hop-by-hop open holds:
+    /// nothing is followed. nullopt for a directory that does not open, a name that is not a link or cannot be read,
+    /// and a text over kMaxLinkTextBytes.
+    [[nodiscard]] std::optional<std::string> read_link(const std::string& dir, const std::string& name) const {
+        const Acquired a = acquire(dir);
+        if (!a.opened())
+            return std::nullopt;
+        std::string text(kMaxLinkTextBytes + 1, '\0'); // one byte past the bound: its arrival proves the text is over it
+        const ssize_t n = ::readlinkat(a.fd(), name.c_str(), text.data(), text.size());
+        if (n < 0 || static_cast<std::size_t>(n) > kMaxLinkTextBytes)
+            return std::nullopt;
+        text.resize(static_cast<std::size_t>(n));
+        return text;
+    }
+
     [[nodiscard]] RootState root_state(const std::string& path) const {
         const Acquired a = acquire(path);
         if (a.opened())
@@ -770,6 +845,10 @@ public:
             return RootState::not_found;
         if (a.err == ENOTDIR)
             return RootState::not_a_directory;
+        if (a.err == EXDEV) // the hop opener refuses a hop onto a network mount
+            return RootState::network_mount;
+        if (a.err == EACCES)
+            return RootState::permission_denied;
         return RootState::other;
     }
 
@@ -797,6 +876,18 @@ private:
             out.cause = ListError::other_device;
             return a;
         }
+        int fs_err = 0;
+        if (opts_.judge_listed_fs) {
+            const auto refusal = opts_.listed_fs_judge ? opts_.listed_fs_judge(a.fd())
+                                                       : local_path::posix_fd_refusal(a.fd(), fs_err);
+            if (refusal != local_path::Refusal::none) {
+                out.error = true;
+                // A network mount is excluded by policy, not a fault; every other refusal reads as unreadable.
+                if (refusal == local_path::Refusal::network_or_device)
+                    out.cause = ListError::network_mount;
+                return a;
+            }
+        }
         out.dev = dev;
         out.file_id = static_cast<std::uint64_t>(st.st_ino);
         out.birth = opts_.birth ? opts_.birth(dir) : birth_micros(a.fd(), st);
@@ -815,7 +906,11 @@ private:
         guarded([&] {
             walked = shared::walk_dir_capped(stream, cap, [&](const struct dirent* e) {
                 if (wanted(std::string_view{e->d_name})) {
-                    if (const auto type = classify_dirent(fd, dir, *e, mounts_, log_)) {
+                    if (const auto gap = skipped_as(dir, e->d_name)) { // never stat'ed or entered, and said to be so
+                        DirEntry de{e->d_name, DirEntry::Type::other};
+                        de.gap = gap;
+                        take(std::move(de));
+                    } else if (const auto type = classify_dirent(fd, dir, *e, mounts_, log_)) {
                         DirEntry de{e->d_name, *type};
                         de.file_id = static_cast<std::uint64_t>(e->d_ino);
                         take(std::move(de));
@@ -850,6 +945,28 @@ private:
         Acquired a;
         a.err = err;
         return a;
+    }
+
+    /// The mount test of the walk: `path` is a mount the leg was told never to open.
+    [[nodiscard]] bool refused_hop(const std::string& path) const {
+        return mounts_.contains(path) || (!folded_.empty() && folded_.contains(posix_detail::judged_spelling(path)));
+    }
+
+    /// The gap of an entry that is a mount only in another spelling: a `respelled` entry, or one matching a folded
+    /// mount only in the judged spelling (another case or normalisation). On a case-sensitive volume it can be a
+    /// directory of its own, so it is not left out silently as the mount is.
+    [[nodiscard]] std::optional<yuzu::shared::file_search::GapCause> skipped_as(const std::string& dir,
+                                                                                const char* name) const {
+        using yuzu::shared::file_search::GapCause;
+        if (folded_.empty() && respelled_.empty())
+            return std::nullopt;
+        const std::string full = walk_detail::join(dir, name);
+        const bool respelled = respelled_.contains(full);
+        if (!respelled && mounts_.contains(full))
+            return std::nullopt;
+        if (!folded_.empty() && folded_.contains(posix_detail::judged_spelling(full)))
+            return GapCause::network_mount;
+        return respelled ? std::optional{GapCause::other_device} : std::nullopt;
     }
 
     void guarded(const std::function<void()>& body) const {
@@ -902,30 +1019,6 @@ private:
         return out;
     }
 
-    // The leaf opened for its existence and size only: no link followed, never waited on, no read right needed
-    // where the OS has O_PATH (macOS opens it for reading, as it opens a hop). Size and modification time come from
-    // the opened descriptor.
-    [[nodiscard]] static shared::FileOpen open_leaf_path_only(int parent_fd, const std::string& leaf) {
-        shared::FileOpen out;
-        shared::ScopedFile file{::openat(parent_fd, leaf.c_str(),
-                                         local_path::kPathFlag | O_NOFOLLOW | O_CLOEXEC | O_NOCTTY | O_NONBLOCK)};
-        if (!file.valid()) {
-            out.err = errno;
-            out.error = out.err == ELOOP ? shared::ReadError::symlink_refused : shared::ReadError::io;
-            return out;
-        }
-        struct stat st {};
-        if (::fstat(file.fd(), &st) != 0) {
-            out.err = errno;
-            out.error = shared::ReadError::io;
-            return out;
-        }
-        out.size = static_cast<std::uint64_t>(st.st_size);
-        out.mtime = shared::mtime_of(st);
-        out.file = std::move(file);
-        return out;
-    }
-
     // Splits `path` into its components; nullopt for a path that is not absolute or holds a NUL.
     [[nodiscard]] static std::optional<std::vector<std::string>> components_of(const std::string& path) {
         if (path.empty() || path.front() != '/' || path.find('\0') != std::string::npos)
@@ -963,7 +1056,7 @@ private:
         for (const auto& comp : *parts) {
             prefix += '/';
             prefix += comp;
-            if (mounts_.contains(prefix))
+            if (refused_hop(prefix))
                 return fail(posix_detail::kMountHopRefused);
             posix_detail::note(log_, prefix);
             shared::DirOpen next = shared::open_dir_no_follow_at(cur.dir.fd(), comp.c_str());
@@ -1007,7 +1100,7 @@ private:
             const std::string& comp = (*parts)[i];
             prefix += '/';
             prefix += comp;
-            if (mounts_.contains(prefix))
+            if (refused_hop(prefix))
                 return fail(posix_detail::kMountHopRefused);
             posix_detail::note(log_, prefix);
             shared::DirOpen next = shared::open_dir_no_follow_at(cur_fd, comp.c_str());
@@ -1034,8 +1127,10 @@ private:
     // kMaxPositionDepth + 1 in all (a Position names at most kMaxPositionDepth directories).
     static constexpr std::size_t kMaxHeld = yuzu::shared::file_search::kMaxPositionDepth;
 
-    std::unordered_set<std::string> mounts_; // exact, as given: the hop and entry tests of the walk
-    std::vector<std::string> judged_;        // the same, in the spelling open_checked judges a path in
+    std::unordered_set<std::string> mounts_; // network_mounts and options.respelled, collapsed (kept_spelling): the hop and entry tests
+    std::vector<std::string> judged_;        // network_mounts alone, in the spelling open_checked judges a path in
+    std::unordered_set<std::string> folded_; // options.folded_mounts, judged: the hop and entry tests of the walk
+    std::unordered_set<std::string> respelled_; // options.respelled: listed as a gap, never entered (also in mounts_)
     AccessLog log_;
     PosixFsOptions opts_;
     mutable std::vector<Held> stack_;
@@ -1064,15 +1159,25 @@ private:
 /// beneath its own mount point must work). A pruned mount point is never stat'ed, opened or listed, and no
 /// listing names it: the search plan reports each of them once.
 ///
+/// `network` is the unit's network spellings (file_search::Unit::network): refused at every hop and entry in the
+/// judged spelling, so a share is not reached by a path that spells it in another case or normalisation.
+///
+/// `respelled` is the unit's Unit::respelled: never entered, whether or not `prune` names it, and named in the listing
+/// as a gap.
+///
 /// The descriptor stack is on: sibling and child directories open only the components the previous one
 /// did not already hold, at most file_search::kMaxPositionDepth + 1 descriptors in all. Not thread-safe:
 /// one walk at a time per leg, which is how the search drives it.
 [[nodiscard]] inline SearchLeg make_search_leg(std::vector<std::string> prune, AccessLog on_access = {},
-                                               SearchHooks hooks = {}, ReadDirFn read_dir = {}) {
+                                               SearchHooks hooks = {}, ReadDirFn read_dir = {},
+                                               std::vector<std::string> network = {},
+                                               std::vector<std::string> respelled = {}) {
     PosixFsOptions opts;
     opts.descriptor_stack = true;
     opts.around = std::move(hooks.around_lookup);
     opts.read_dir = std::move(read_dir);
+    opts.folded_mounts = std::move(network);
+    opts.respelled = std::move(respelled);
     const auto fs = std::make_shared<const PosixFs>(prune, std::move(on_access), std::move(opts));
 
     SearchLeg leg;

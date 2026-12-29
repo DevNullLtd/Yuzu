@@ -42,6 +42,7 @@ The skill runs on both **Linux** (CI, WSL2) and **macOS** (operator dev box). Th
 **What skips on macOS without a running Docker daemon:**
 - Phase 1 docker-image-build → SKIP (operator can build locally only what they need)
 - Phase 2 upgrade-test → SKIP via `test-upgrade-stack.sh`'s `docker_available` early-out, gate row records SKIP with operator-readable note
+- Phase 2 with docker running but the keychain unreadable (any non-Terminal session) → normally still pulls: every Phase 2 docker call after setup goes through a throwaway config with no credential store; if that config cannot be built (a `ghcr-auth: warning`) and `GHCR_TOKEN` is unset or empty, it falls back to your own config and the keychain failure returns (see "Registry credentials" under Phase 2)
 - Phase 6 sanitizers → still dispatches to the `yuzu-bigtam-linux` self-hosted pool, unaffected by local Docker availability
 
 Everything else (Phase 0 preflight, Phase 0b tooling, Phase 1 C++ + Erlang build, Phase 5 unit/EUnit/dialyzer, Phase 7a perf, Phase 8 teardown) runs natively on macOS. Phase 4 (native stack) and the live-stack Phase 5 gates (integration, e2e, synthetic-UAT, puppeteer, browser-smoke, and the CT real-upstream gate) need a native `yuzu-server`, which macOS no longer builds (ADR-0035 step 3), so on macOS they fail loudly until step 5: run them on the Linux stack. Phase 7b coverage is Linux-only: on macOS the gate refuses with a WARN row (#6187).
@@ -377,6 +378,58 @@ bash scripts/test/test-upgrade-stack.sh \
     --test-dir "$TEST_DIR"
 ```
 
+**Registry credentials.** The previous-release image comes from ghcr.io and
+is public. On macOS the docker config usually has `"credsStore": "osxkeychain"`
+(often beside an empty `"auths": {"ghcr.io": {}}` entry), so docker asks the
+keychain even for a public image, and a session with no GUI login (Claude
+Code, ssh, launchd) cannot read it: `current session does not allow user
+interaction`. Phase 2 therefore runs every docker call through a throwaway
+owner-only `DOCKER_CONFIG` that names no credential store
+(`scripts/test/_ghcr_auth.sh`: `mktemp -d`, mode 700, `config.json` 600,
+removed by the script's EXIT trap, which also runs on INT, TERM and HUP).
+Your current context's engine endpoint is carried over as `DOCKER_HOST` and
+your `cli-plugins/` are linked in (a `cliPluginsExtraDirs` entry in your
+`config.json` is not carried over, so a compose plugin found only through it
+is not reachable); the engine ID seen through the throwaway
+config must match the one seen through yours. That needs no secret: the
+public pull just works. If the throwaway config cannot be built (a context
+with TLS material, compose not reachable through it, ...), Phase 2 prints a
+`ghcr-auth: warning` and pulls through your own config, as before (unless `GHCR_TOKEN` is set and non-empty: see below). Your
+`~/.docker/config.json` is never written. Supported on macOS and Linux.
+
+**`GHCR_TOKEN` (optional).** Only for a private image or the anonymous rate
+limit. Set it in the environment that launches `/test` (optional
+`GHCR_USERNAME`, default `ghcr-token`; ghcr.io accepts any username with a
+token). Its credential is written straight into the throwaway `config.json`
+as `base64(user:token)`: there is no `docker login` (on macOS it would try to
+SAVE into the keychain and fail the same way). `test-upgrade-stack.sh` drops the
+variable's export before it runs any command, and the helper copies the token
+into a local and unsets it, so no Phase 2 child process inherits it; the token is expanded only by the `printf`
+builtin into a pipe and a file, never into an argv; xtrace is suspended
+while it is in scope; it is never written to the log or the test-runs DB.
+The EXIT trap scrubs the credential first and removes the directory last.
+With a non-empty `GHCR_TOKEN`, any setup failure stops Phase 2 instead of falling
+back. A pull that ghcr.io refuses prints a hint naming `read:packages` (an
+invalid token is refused even for the public image).
+
+The token needs only the `read:packages` scope. Least privilege is a classic
+PAT with just `read:packages`, exported only for the `/test` run. The
+shortcut `GHCR_TOKEN="$(gh auth token)"` works once
+`gh auth refresh -h github.com -s read:packages` has added the scope, but it
+hands over gh's whole OAuth token (`repo`, `workflow`, ...), not a
+read-only one. Phase 2 can only scrub its own process: the variable stays
+set in the shell or Claude Code session you exported it in, and every tool
+that session runs inherits it, so prefer setting it per run
+(`GHCR_TOKEN="$(<~/.config/yuzu/ghcr-read-token)" bash
+scripts/test/test-upgrade-stack.sh ...`, or the same around `/test`) over
+launching a whole session with it. Take the value from a command or an
+owner-only (0600) file, never type it literally: a literal lands in your
+shell history or the Claude Code transcript, both plaintext at rest. Never
+set it in a shell profile, `.claude/settings.json`, or `settings.local.json` (gitignored, but
+plaintext at rest). A SIGKILL skips every trap and leaves the directory, with
+the credential in it, under `${TMPDIR:-/tmp}/yuzu-ghcr-auth.*`; delete it by
+hand. Tests: `bash tests/shell/test_ghcr_auth.sh`.
+
 `--old-version` is omitted so the script resolves it from GitHub's current
 "Latest release" at runtime (`gh api repos/DevNullLtd/Yuzu/releases/latest`).
 This keeps the upgrade baseline tracking whatever the last published stable
@@ -679,11 +732,11 @@ The eligible ids are the entries classed `destructive` or `forensic` in the `_ov
 ```json
 {
   "device.tags.clear": {},
-  "device.filesystem.append": {"path": "/tmp/yuzu_uat_scratch.txt", "content": "x"}
+  "crossplatform.files.append": {"path": "/tmp/yuzu_uat_scratch.txt", "content": "x"}
 }
 ```
 
-(`device.filesystem.append`: the path must already exist on the target; the path above is for a Unix target, on a Windows target use e.g. `C:\Windows\Temp\yuzu_uat_scratch.txt`.) An empty `{}` is valid only for a definition with no required parameters.
+(`crossplatform.files.append`: the path must already exist on the target; the path above is for a Unix target, on a Windows target use e.g. `C:\Windows\Temp\yuzu_uat_scratch.txt`.) An empty `{}` is valid only for a definition with no required parameters.
 
 The manifest (`--manifest PATH`, default `instructions-runner-<run-id>.manifest.jsonl` in the current directory): The manifest is an attempt log, not outcome evidence: the first line is run-start, then a dispatch line per attempt (the exact params sent: treat it as sensitive; it is created 0600 on POSIX, at creation only; .gitignore covers only the default name), an accepted line when the server answers it, and a not-sent line when a stop won the race after the dispatch line and the manifest was still open (that POST was never made). The manifest is created exclusively: a path that already exists (an earlier run, a symlink, a FIFO) is refused with exit 2, so rename it or pass a new --run-id. --output is written through an owner-only descriptor (0600 at creation only; an existing file keeps its mode) that refuses a symlink (POSIX only); a targeted run creates it exclusively and refuses an existing one (rename it first: it holds the command_id record of an earlier run); an untargeted run truncates and rewrites an existing --output in place, but only if it is a regular single-link file. A SIGKILL, a double signal in the same instant, or SIGHUP (an ssh drop) can leave only the manifest. --output holds command_id for accepted rows; rows rebuilt at an abort, and answers that land after the manifest was closed, carry no command_id in --output or the manifest: check the target by definition id and timestamp. A closed stdout may still end the process with exit 120 at interpreter flush: --output and the metrics are written first and it fails closed, never a false 0. The stderr list of not-started ids is capped at 30; the rest are in --output and the manifest. Forensic rows read behavioural data from the target, and the responses are stored in the server's response store. Recovery after a stop. In the manifest a dispatch line is an attempt and an accepted line means only that the server answered it (http status and, when given, command_id, execution_id or approval_id): 200 means the server started it; an accepted line with a 5xx status may have run; 202 and 4xx were not executed (an open approval ticket may remain). A dispatch line with no accepted line may or may not have run, unless a not-sent line follows it (a SIGKILL, a double signal in the same instant, or SIGHUP can leave only the manifest and no --output). --output holds command_id for every accepted row, plus the in_flight_unknown and dispatch_unknown rows (a dispatch_unknown row may have no command_id: a POST that failed in flight has none). A definition with no dispatch line was never sent. Check the target by hand (and the dashboard's executions) before retrying. To resume, rename the old manifest and --output first (a targeted run refuses an existing one of either; a new --run-id names a new default manifest), then pass --match with an anchored regex for the remaining ids only after verifying, e.g. --match '^(device\.tags\.clear|device\.filesystem\.append)$' (--only-id takes exactly one id).
 

@@ -5,6 +5,8 @@
 #include <yuzu/server/auth.hpp> // auth::Session (service_scope_authority_ok)
 
 #include <cstdint>
+#include <expected>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -107,7 +109,9 @@ enum class GateFailure : std::uint8_t {
     Forbidden,       ///< 403 — a real deny: the management-group axis
                      ///< returned a genuine `ListReadDecision::DenyAll` (no
                      ///< grant; a FAILED read is `Degraded`, see below and
-                     ///< `ListReadAuthorization::read_failed` in rbac_store.hpp).
+                     ///< `ListReadAuthorization::read_failed` in rbac_store.hpp),
+                     ///< or one of the gate's caller-class or service-token
+                     ///< refusals (such as a minting account that is not active).
     Degraded,        ///< 503 — infrastructure unavailable, retryable: a
                      ///< null/not-open RBAC store, a read that failed inside
                      ///< the list-read check (`read_failed`: the global-grant,
@@ -117,7 +121,8 @@ enum class GateFailure : std::uint8_t {
                      ///< or a degraded/failed query), or, for a service-scoped
                      ///< token, the ITServiceOwner ceiling read failing
                      ///< (`service_ceiling_check` returned Degraded; a
-                     ///< DEFINITIVE ceiling deny is Forbidden).
+                     ///< DEFINITIVE ceiling deny is Forbidden), or the
+                     ///< minting account's state being unreadable.
     InvariantViolated, ///< 500, not retryable: an admit that would have handed a
                        ///< service-scoped session unrestricted authority.
 };
@@ -133,14 +138,42 @@ template <class Scope>
     return session.token_scope_service.empty() || scope.has_value();
 }
 
+/// Stream recheck only (#7815, `AuthRoutes::stream_authority`): may a STALE legacy-open view have
+/// produced this gate answer? True for a narrowed admit and for `Forbidden`, the two answers a
+/// fresh disabled view would not give. An unfiltered admit, `Unauthenticated`, `Degraded` and
+/// `InvariantViolated` stand as they are (the last still closes the stream at once).
+[[nodiscard]] inline bool
+stale_view_unreliable(const std::expected<VisibleSet, GateFailure>& answer) {
+    if (answer.has_value())
+        return answer->has_value();
+    return answer.error() == GateFailure::Forbidden;
+}
+
 /// The `gate` and `site` labels of `yuzu_server_authz_service_scope_unrestricted_refused_total`
 /// (closed sets; `refuse_service_scoped_unrestricted` maps them to label text).
 enum class UnrestrictedRefusalGate : std::uint8_t { kFleetRead, kListRead };
 enum class UnrestrictedRefusalSite : std::uint8_t { kEngineEntry, kPostcondition };
 
-/// Describe the counter and zero-seed its four closed series, so the family exists on a healthy
-/// server and `increase()` sees the first refusal. Called once at server start.
+/// Which refusal text `AuthRoutes::refuse_service_minter` writes for a definitive verdict.
+enum class MinterRefusalForm : std::uint8_t {
+    kGate,      ///< the per-device and fleet-read gates
+    kAllowList, ///< require_permission's allow-list branch (fleet-wide form, no device)
+};
+
+/// Describe and zero-seed three counters, so each family exists on a healthy server and
+/// `increase()` sees the first refusal: the unrestricted-authority refusal (four closed series),
+/// `yuzu_auth_service_token_minter_refused_total{reason}` (three: grant_missing,
+/// account_inactive, read_degraded) and
+/// `yuzu_auth_service_token_minter_reach_refused_total{reason}` (two: account_inactive,
+/// read_degraded). Called once at server start.
 void seed_service_scope_unrestricted_refusal_metrics(yuzu::MetricsRegistry& metrics);
+
+/// Count one dispatch-reach computation that found the account that created a service-scoped
+/// token deactivated, removed (`account_inactive`) or unreadable (`read_degraded`), under
+/// `yuzu_auth_service_token_minter_reach_refused_total{reason}`. A separate family from the gates'
+/// refusal counter: a request refused at a gate also computes its reach, and one request must not
+/// count twice under one name. A null registry counts nothing.
+void count_minter_reach_refused(yuzu::MetricsRegistry* metrics, const char* reason);
 
 /// Move-only witness over an already-composed `VisibleSet` — the product of
 /// `AuthRoutes::require_fleet_read`. `in_scope`/`filter` are the only
@@ -178,7 +211,9 @@ public:
     /// The raw `VisibleSet`, for a caller that must hand the scope to a
     /// store query (e.g. a SQL id-list) rather than filter an
     /// already-resolved list.
-    [[nodiscard]] const VisibleSet& visible_for_query() const { return visible_; }
+    [[nodiscard]] const VisibleSet& visible_for_query() const& { return visible_; }
+    /// The same set, moved out of a witness that is about to die (a per-tick stream recheck).
+    [[nodiscard]] VisibleSet visible_for_query() && { return std::move(visible_); }
 
 private:
     friend class yuzu::server::AuthRoutes;
@@ -211,6 +246,9 @@ struct FleetReadGate {
     /// that forgets to overwrite this on the admitted path filters
     /// everything out rather than leaking the whole fleet.
     VisibleSet scope{deny_all()};
+    /// The session this gate authenticated and admitted. The stream routes use it for the whole
+    /// attach (`stream_attach.hpp`) and refuse an admit that reports none.
+    std::optional<auth::Session> session{};
 };
 
 } // namespace yuzu::server::authz

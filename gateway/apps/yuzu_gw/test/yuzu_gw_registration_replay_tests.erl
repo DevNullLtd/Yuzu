@@ -76,7 +76,10 @@ replay_test_() ->
        "forces reconnect",
        fun superseded_replay_forces_reconnect/0},
       {"an ADOPTED replay leaves the session binding and routing row unchanged",
-       fun adopted_replay_leaves_session_binding/0}
+       fun adopted_replay_leaves_session_binding/0},
+      {timeout, 30, {"a full replay sends a supervised owner's request read from its owner "
+                     "row, and skips a row whose owner row is gone",
+                     fun replay_reads_request_from_owner_row/0}}
      ]}.
 
 %%%===================================================================
@@ -151,6 +154,8 @@ verdict_replay_test_() ->
         fun triggered_fires_once_per_appending_cast/0),
       t("E20 accepted=false: disconnect, no reannounce, breaker success, stamped",
         fun rejected_replay_disconnects_without_reannounce/0),
+      t("a replay answered with a re-sent certificate and no session disconnects the agent",
+        fun resent_certificate_replay_disconnects/0),
       t("E20 a missing accepted key still means accepted",
         fun missing_accepted_key_is_accepted/0),
       t("E20 an OK with no response message is a replay failure, not a crash",
@@ -436,6 +441,48 @@ deregistered_agent_not_replayed() ->
     lists:foreach(fun(Req) ->
         ?assert(lists:member(Req, Replayed))
     end, Survivors).
+
+%% A supervised owner's registry row holds `{owner, Key}', not the request: the
+%% full replay walk must resolve it through the owner-table row and send that
+%% exact request (its enrollment token is the marker). A second row naming a key
+%% with no owner row resolves to nothing and is skipped: no ProxyRegister, no
+%% stamp, one `skipped' outcome. The owner is started through a real
+%% yuzu_gw_agent_sup, stopped (with its table) before the test returns.
+replay_reads_request_from_owner_row() ->
+    case whereis(yuzu_gw_agent_sup) of
+        undefined -> ok;
+        Old       -> yuzu_gw_test_registry:stop_agent_sup(Old)
+    end,
+    {ok, Sup} = yuzu_gw_agent_sup:start_link(),
+    unlink(Sup),
+    try
+        Id = unique_id(<<"owner-row">>),
+        Sid = <<"sess-", Id/binary>>,
+        Marker = <<"enroll-marker-owner-row">>,
+        Info = #{agent_id => Id, hostname => <<"h">>, plugins => [#{name => <<"svc">>}]},
+        Req = #{info => Info, enrollment_token => Marker},
+        {ok, _Owner} = yuzu_gw_agent_sup:start_agent(
+                         #{agent_id => Id, session_id => Sid, stream_pid => undefined,
+                           agent_info => Info, register_req => Req,
+                           peer_addr => <<"127.0.0.1">>}),
+        [Row] = ets:lookup(yuzu_gw_agents, Id),
+        ?assertMatch({owner, K} when is_reference(K), element(8, Row)),
+        Gone = bind_agent(<<"owner-gone">>, {owner, make_ref()}),
+        watch(),
+        start_full_replay(),
+        await(fun() -> lists:member(Sid, replay_hdrs()) end),
+        await_idle(),
+        Ours = [{R, H} || {R, H} <- replays(), H =:= Sid orelse H =:= sid(Gone)],
+        ?assertEqual([{Req, Sid}], Ours),
+        ?assertNot(maps:is_key(sid(Gone), up_get(recent_replays))),
+        ?assert(lists:sum([maps:get(count, M, 0)
+                           || {M, Meta} <- events([yuzu, gw, upstream,
+                                                   registration_replay_outcome]),
+                              norm(maps:get(outcome, Meta, undefined)) =:= <<"skipped">>])
+                >= 1)
+    after
+        yuzu_gw_test_registry:stop_agent_sup(Sup)
+    end.
 
 replay_payload_is_verbatim() ->
     %% A single agent with a rich RegisterRequest — the replayed bytes
@@ -1399,6 +1446,30 @@ release_notify_workers_until(Deadline) ->
         end
     end.
 
+%% The server sent the recorded certificate again and opened no session: there
+%% is nothing to adopt, so the agent is disconnected and registers again.
+resent_certificate_replay_disconnects() ->
+    [no_session_replay_disconnects(Id, Extra)
+     || {Id, Extra} <- [{<<"resent">>, #{issued_certificate => <<"LEAF-PEM">>}}, {<<"bare">>, #{}}]].
+
+no_session_replay_disconnects(Id, Extra) ->
+    watch(),
+    A = bind_agent(Id),
+    mock_unary(fun(<<"ProxyRegister">>, _Req, Hdr) when Hdr =/= undefined ->
+                       {ok, Extra#{accepted => true, session_id => <<>>}, #{}};
+                  (M, R, H) -> default_rpc(M, R, H)
+               end),
+    {_, Lines} = capture_logs(fun() ->
+        ok = yuzu_gw_upstream:replay_sessions([sid(A)]),
+        await(fun() -> lists:member({agent, disconnect, pid(A)}, agent_calls()) end),
+        await_idle()
+    end),
+    ?assert(lists:member(pid(A), disconnects())),
+    ?assertEqual([], reannounces()),
+    ?assertEqual(closed, yuzu_gw_upstream:circuit_state()),
+    ?assertMatch([_], [T || {warning, T} <- Lines, binary:match(T, <<"opened no session">>) =/= nomatch]),
+    ?assertEqual([], [T || {_, T} <- Lines, binary:match(T, <<"LEAF-PEM">>) =/= nomatch]).
+
 %% E20: the server answers OK but with accepted=false. The agent is
 %% disconnected so it follows its own registration path; no reannounce (the
 %% server never installed the session); the answer is authoritative, so the
@@ -1693,7 +1764,9 @@ format_status_shows_counts_not_requests() ->
                     {proxy_register, secret_req(2)},
                     {proxy_inventory, secret_req(3)},
                     {replay_sessions, [<<"fs-sess-4">>]},
-                    {'$gen_cast', {forward_guardian_message, <<"guardian-agent">>, secret_req(5)}}]],
+                    {'$gen_cast', {forward_guardian_message, <<"guardian-agent">>, secret_req(5)}},
+                    {guardian_result, self(), {ok, secret_req(6)}},
+                    {'$gen_cast', {guardian_wake, 7, <<"guardian-agent">>}}]],
     %% A message without a payload, and a state that is not the record, pass
     %% through safely.
     ?assertEqual(circuit_state,

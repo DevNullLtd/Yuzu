@@ -71,18 +71,19 @@ struct SamlConfig {
     /// `http://schemas.microsoft.com/identity/claims/displayname` or the SAML
     /// 2.0 `urn:oid:2.16.840.1.113730.3.1.241`). Empty (default) disables
     /// display-name parsing — `SamlAssertion::display_name` stays empty and the
-    /// session display falls back to the raw NameID, exactly as before. Purely
-    /// session-enrichment (dashboard/audit rendering); NEVER an identity or
+    /// session display falls back to the raw NameID, exactly as before. Display
+    /// only (the session display name and the SAML account row's display name,
+    /// dashboard/audit rendering); NEVER an identity or
     /// authz input — see `saml_principal_id` (identity stays NameID-only).
     std::string name_attribute;
 
     /// Name of the `<Attribute Name="...">` whose first `<AttributeValue>` is
     /// the user's email (e.g. Entra's
     /// `http://schemas.xmlsoap.org/ws/2005/05/identity/claims/emailaddress`).
-    /// Empty (default) disables email parsing. Same session-enrichment-only
-    /// contract as `name_attribute`: it feeds the session display fallback and
-    /// a log line, is NEVER stored as a durable session field, and NEVER
-    /// participates in identity/SCIM linkage (mirrors the OIDC email posture,
+    /// Empty (default) disables email parsing. Display only, like
+    /// `name_attribute`: it feeds the session display fallback (so it can be the
+    /// session's display name for the life of that session) and a log line, is
+    /// NEVER written to the account row, and NEVER participates in identity/SCIM linkage (mirrors the OIDC email posture,
     /// `create_oidc_session`).
     std::string email_attribute;
 
@@ -135,8 +136,9 @@ struct SamlAssertion {
     /// from the SAME XSW-verified assertion node as `name_id` (N2 parity —
     /// never a second document-wide search). Empty when `name_attribute` is
     /// unset or the assertion carries no such attribute/value. PURELY
-    /// descriptive session-enrichment: the login site uses it (with `email`)
-    /// only to render `Session::display_name`; it is NEVER an identity, authz,
+    /// descriptive: the login site uses it (with `email`) to render
+    /// `Session::display_name` and, never with the email, as the display name of the
+    /// SAML account row; it is NEVER an identity, authz,
     /// or SCIM-linkage input (identity remains NameID-only, `saml_principal.hpp`).
     std::string display_name;
 

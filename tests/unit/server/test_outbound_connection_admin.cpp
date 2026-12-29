@@ -1,0 +1,924 @@
+/**
+ * test_outbound_connection_admin.cpp -- PR 1.4: the shared pieces of outbound connection
+ * administration (outbound_connection_admin.hpp): body reading, refusal mapping, views, the
+ * destination check through the lookup seam, and audit detail. No database.
+ */
+#include "outbound_connection_admin.hpp"
+
+#include "outbound_connection_support.hpp"
+
+#include <catch2/catch_test_macros.hpp>
+#include <nlohmann/json.hpp>
+
+#include <atomic>
+#include <cstddef>
+#include <memory>
+#include <optional>
+#include <string>
+#include <vector>
+
+using namespace yuzu::server::outbound;
+using yuzu::test::spec_for;
+namespace net = yuzu::server::net;
+
+namespace {
+
+const DefinitionCatalogue& catalogue() {
+    static const DefinitionCatalogue kCatalogue = yuzu::test::connection_catalogue();
+    return kCatalogue;
+}
+
+std::string text_of(const yuzu::server::SecureBuffer& b) {
+    return std::string{reinterpret_cast<const char*>(b.data()), b.size()};
+}
+
+/// A create body with every field.
+nlohmann::json full_body() {
+    return nlohmann::json::parse(R"j({
+      "slug":"records","host":"records.example.com","port":8443,"path_prefix":"/a/b",
+      "auth_scheme":"basic",
+      "allowed_definitions":[{"pack":"example_api","definition_id":"get_record"}],
+      "credential":{"user":"svc-user","secret":"hunter2-secret"}})j");
+}
+
+/// A lookup that answers `addresses` with `status` and counts its calls.
+net::LookupFn fake_lookup(net::ResolveStatus status, std::vector<std::string> addresses,
+                          std::shared_ptr<std::atomic<int>> calls) {
+    return [status, addresses, calls](const std::string&) {
+        ++*calls;
+        return net::ResolveResult{status, addresses};
+    };
+}
+
+/// A create body for an oauth2_client_credentials connection: the connection's own host, the
+/// token endpoint's path and style, nothing else.
+nlohmann::json oauth_body() {
+    return nlohmann::json::parse(R"j({
+      "slug":"tokens","host":"records.example.com","auth_scheme":"oauth2_client_credentials",
+      "oauth":{"token_path":"/oauth/token","client_auth":"basic"},
+      "credential":{"user":"client-id-1","secret":"client-secret-value"}})j");
+}
+
+/// An oauth2_client_credentials spec with every oauth field set.
+ConnectionSpec oauth_spec(OAuthClientAuth client_auth = OAuthClientAuth::Form) {
+    auto spec = spec_for(AuthScheme::None, "tokens");
+    spec.auth = AuthScheme::OAuth2ClientCredentials;
+    spec.oauth.token_host = "auth.example.com";
+    spec.oauth.token_port = 8443;
+    spec.oauth.token_path = "/oauth/token-path-marker";
+    spec.oauth.client_auth = client_auth;
+    spec.oauth.scope = "scope-marker read";
+    spec.oauth.extra = {{"audience", "extra-value-marker"}, {"resource", "r 2"}};
+    return spec;
+}
+
+Connection stored() {
+    Connection c;
+    c.id = 7;
+    c.spec = spec_for(AuthScheme::ApiKeyHeader);
+    c.spec.quota_group = "vendor_a";
+    c.paused = true;
+    c.revision = 3;
+    c.created_at = 100;
+    c.updated_at = 200;
+    return c;
+}
+
+} // namespace
+
+TEST_CASE("connection body: a create body is read whole", "[outbound_connection_admin]") {
+    const auto req = parse_connection_body(full_body().dump(), BodyMode::Create);
+    REQUIRE(req.has_value());
+    CHECK(req->spec.slug == "records");
+    CHECK(req->spec.host == "records.example.com");
+    CHECK(req->spec.port == 8443);
+    CHECK(req->spec.path_prefix == "/a/b");
+    CHECK(req->spec.auth == AuthScheme::Basic);
+    CHECK(req->spec.api_key_header.empty());
+    REQUIRE(req->spec.allowed.size() == 1);
+    CHECK(req->spec.allowed[0] == DefinitionRef{"example_api", "get_record"});
+    REQUIRE(req->credential.has_value());
+    CHECK(text_of(req->credential->user) == "svc-user");
+    CHECK(text_of(req->credential->secret) == "hunter2-secret");
+}
+
+TEST_CASE("connection body: the quota group is read, defaults to empty and must be a string",
+          "[outbound_connection_admin]") {
+    auto body = full_body();
+    body["quota_group"] = "vendor_a";
+    const auto create = parse_connection_body(body.dump(), BodyMode::Create);
+    REQUIRE(create.has_value());
+    CHECK(create->spec.quota_group == "vendor_a");
+
+    body["revision"] = 4;
+    const auto replace = parse_connection_body(body.dump(), BodyMode::Replace);
+    REQUIRE(replace.has_value());
+    CHECK(replace->spec.quota_group == "vendor_a");
+
+    // Absent means empty, on create and on replace: a replace without the key clears the group.
+    auto bare = full_body();
+    const auto none = parse_connection_body(bare.dump(), BodyMode::Create);
+    REQUIRE(none.has_value());
+    CHECK(none->spec.quota_group.empty());
+    bare["revision"] = 4;
+    const auto cleared = parse_connection_body(bare.dump(), BodyMode::Replace);
+    REQUIRE(cleared.has_value());
+    CHECK(cleared->spec.quota_group.empty());
+
+    // The text itself is judged by validate_connection (BadQuotaGroup), not by the reader.
+    body["quota_group"] = "Not A Group";
+    const auto raw = parse_connection_body(body.dump(), BodyMode::Replace);
+    REQUIRE(raw.has_value());
+    CHECK(raw->spec.quota_group == "Not A Group");
+
+    for (const nlohmann::json& bad :
+         {nlohmann::json(5), nlohmann::json(nullptr), nlohmann::json(true),
+          nlohmann::json::array({"a"}), nlohmann::json::object()}) {
+        INFO(bad.dump());
+        auto b = full_body();
+        b["quota_group"] = bad;
+        const auto req = parse_connection_body(b.dump(), BodyMode::Create);
+        REQUIRE_FALSE(req.has_value());
+        CHECK(req.error().message.find("quota_group") != std::string_view::npos);
+    }
+}
+
+TEST_CASE("connection body: create defaults the port, prefix and allowed list",
+          "[outbound_connection_admin]") {
+    const auto req = parse_connection_body(
+        R"j({"slug":"a","host":"h.example.com","auth_scheme":"none"})j", BodyMode::Create);
+    REQUIRE(req.has_value());
+    CHECK(req->spec.port == 443);
+    CHECK(req->spec.path_prefix.empty());
+    CHECK(req->spec.allowed.empty());
+    CHECK_FALSE(req->credential.has_value());
+}
+
+TEST_CASE("connection body: replace requires every destination field and the revision",
+          "[outbound_connection_admin]") {
+    auto body = full_body();
+    body["revision"] = 4;
+    body.erase("credential");
+    const auto ok = parse_connection_body(body.dump(), BodyMode::Replace);
+    REQUIRE(ok.has_value());
+    CHECK(ok->revision == 4);
+    CHECK_FALSE(ok->credential.has_value());
+    for (const char* key : {"slug", "host", "port", "path_prefix", "auth_scheme",
+                            "allowed_definitions", "revision"}) {
+        auto missing = body;
+        missing.erase(key);
+        INFO(key);
+        CHECK_FALSE(parse_connection_body(missing.dump(), BodyMode::Replace).has_value());
+    }
+}
+
+TEST_CASE("connection body: unknown keys, wrong types and bad JSON are refused without echo",
+          "[outbound_connection_admin]") {
+    std::vector<std::string> bodies{"", "[]", "not json",
+                                    R"j({"slug":"a","slug":"b","host":"h","auth_scheme":"none"})j"};
+    const auto with = [&](const char* key, nlohmann::json value) {
+        auto b = full_body();
+        b[key] = std::move(value);
+        bodies.push_back(b.dump());
+    };
+    with("scheme", "https");
+    with("paused", true);
+    with("revision", 1); // not a create field
+    with("zzz-marker", "zzz-marker");
+    with("slug", 5);
+    with("host", nullptr);
+    with("port", "443");
+    with("port", 443.5);
+    with("port", 0);
+    with("port", 65536);
+    with("port", -1);
+    with("path_prefix", 1);
+    with("auth_scheme", "digest");
+    with("api_key_header", 1);
+    with("allowed_definitions", "x");
+    with("allowed_definitions", nlohmann::json::array({"a"}));
+    with("allowed_definitions", nlohmann::json::array({{{"pack", "p"}}}));
+    with("allowed_definitions",
+         nlohmann::json::array({{{"pack", "p"}, {"definition_id", "d"}, {"x", 1}}}));
+    with("credential", "zzz-marker");
+    with("credential", nlohmann::json{{"user", "u"}});
+    with("credential", nlohmann::json{{"secret", 1}});
+    with("credential", nlohmann::json{{"secret", "s"}, {"other", "o"}});
+    for (const auto& body : bodies) {
+        INFO(body);
+        const auto req = parse_connection_body(body, BodyMode::Create);
+        REQUIRE_FALSE(req.has_value());
+        CHECK_FALSE(req.error().message.empty());
+        CHECK(req.error().message.find("zzz-marker") == std::string_view::npos);
+        CHECK(req.error().message.find("hunter2") == std::string_view::npos);
+    }
+}
+
+TEST_CASE("connection body: a body over the cap is refused", "[outbound_connection_admin]") {
+    auto body = full_body();
+    body["path_prefix"] = "/" + std::string(kConnectionBodyMaxBytes, 'a');
+    CHECK_FALSE(parse_connection_body(body.dump(), BodyMode::Create).has_value());
+}
+
+TEST_CASE("refusal_of: every store error has a status, fixed text and an audit class",
+          "[outbound_connection_admin]") {
+    using E = ConnectionError;
+    for (int i = 0; i < static_cast<int>(E::kCount); ++i) {
+        const auto error = static_cast<E>(i);
+        INFO(connection_error_name(error));
+        const auto r = refusal_of(error);
+        CHECK_FALSE(r.message.empty());
+        int status = 400;
+        bool retry = false;
+        bool caller = true;
+        switch (error) {
+        case E::SlugTaken:
+        case E::TooManyConnections:
+        case E::Changed:
+        case E::NextMissing:
+            status = 409;
+            break;
+        case E::NextUnusable:
+        case E::CurrentUnusable:
+            status = 409;
+            caller = false; // the stored value failed, not the caller: audited as a failure
+            break;
+        case E::NotFound:
+            status = 404;
+            break;
+        case E::StoreUnavailable:
+        case E::CredentialUnavailable:
+        case E::CredentialMismatch:
+        case E::CredentialMissing:
+        case E::DbError:
+            status = 503;
+            retry = true;
+            caller = false;
+            break;
+        default:
+            break;
+        }
+        CHECK(r.status == status);
+        CHECK(r.retryable == retry);
+        CHECK(r.caller_fault == caller);
+    }
+    CHECK(refusal_of(E::DbError).remediation.find("read the connection") != std::string_view::npos);
+    const auto group = refusal_of(E::BadQuotaGroup);
+    CHECK(group.status == 400);
+    CHECK(group.message.find("quota_group") != std::string_view::npos);
+}
+
+TEST_CASE("judge_host: a literal is judged with no lookup", "[outbound_connection_admin]") {
+    auto calls = std::make_shared<std::atomic<int>>(0);
+    const auto lookup = fake_lookup(net::ResolveStatus::kOk, {"10.0.0.1"}, calls);
+    const auto pool = std::make_shared<net::ResolverPool>(kHostLookupPoolSize);
+    auto spec = spec_for(AuthScheme::None);
+    spec.host = "93.184.216.34";
+    CHECK(judge_host(spec, lookup, pool) == HostVerdict::Allowed);
+    spec.host = "10.1.2.3";
+    CHECK(judge_host(spec, lookup, pool) == HostVerdict::Refused);
+    spec.host = "2606:4700::1111";
+    CHECK(judge_host(spec, lookup, pool) == HostVerdict::Allowed);
+    spec.host = "::1";
+    CHECK(judge_host(spec, lookup, pool) == HostVerdict::Refused);
+    CHECK(calls->load() == 0);
+}
+
+TEST_CASE("judge_host: a name is refused unless every answer is public",
+          "[outbound_connection_admin]") {
+    const auto verdict = [](net::ResolveStatus status, std::vector<std::string> addresses) {
+        auto calls = std::make_shared<std::atomic<int>>(0);
+        const auto pool = std::make_shared<net::ResolverPool>(kHostLookupPoolSize);
+        const auto out = judge_host(spec_for(AuthScheme::None),
+                                    fake_lookup(status, std::move(addresses), calls), pool);
+        CHECK(calls->load() == 1);
+        return out;
+    };
+    using S = net::ResolveStatus;
+    CHECK(verdict(S::kOk, {"93.184.216.34"}) == HostVerdict::Allowed);
+    CHECK(verdict(S::kOk, {"93.184.216.34", "10.0.0.1"}) == HostVerdict::Refused);
+    CHECK(verdict(S::kOk, {"127.0.0.1"}) == HostVerdict::Refused);
+    CHECK(verdict(S::kOk, {"169.254.169.254"}) == HostVerdict::Refused);
+    CHECK(verdict(S::kOk, {"not-an-address"}) == HostVerdict::Unresolved);
+    CHECK(verdict(S::kOk, {}) == HostVerdict::Unresolved);
+    CHECK(verdict(S::kNotFound, {}) == HostVerdict::Unresolved);
+    CHECK(verdict(S::kTimeout, {}) == HostVerdict::Unresolved);
+}
+
+TEST_CASE("judge_host: a full lookup pool answers busy and looks nothing up",
+          "[outbound_connection_admin]") {
+    auto calls = std::make_shared<std::atomic<int>>(0);
+    const auto pool = std::make_shared<net::ResolverPool>(0);
+    CHECK(judge_host(spec_for(AuthScheme::None),
+                     fake_lookup(net::ResolveStatus::kOk, {"93.184.216.34"}, calls),
+                     pool) == HostVerdict::Busy);
+    CHECK(calls->load() == 0);
+}
+
+TEST_CASE("connection_view: the fields of a read, availability included",
+          "[outbound_connection_admin]") {
+    auto c = stored();
+    c.spec.allowed.push_back({"gone_pack", "gone"});
+    const auto view = connection_view(c, catalogue());
+    const nlohmann::json expected = {
+        {"id", 7},
+        {"slug", "records"},
+        {"host", "records.example.com"},
+        {"port", 443},
+        {"path_prefix", "/a/b"},
+        {"auth_scheme", "api_key_header"},
+        {"api_key_header", "X-Service-Key"},
+        {"quota_group", "vendor_a"},
+        {"has_credential", true},
+        {"paused", true},
+        {"revision", 3},
+        {"has_next_credential", false},
+        {"next_staged_at", nullptr},
+        {"next_revision", 0},
+        {"allowed_definitions",
+         nlohmann::json::array(
+             {{{"pack", "example_api"}, {"definition_id", "create_record"}, {"available", true}},
+              {{"pack", "example_api"}, {"definition_id", "get_record"}, {"available", true}},
+              {{"pack", "gone_pack"}, {"definition_id", "gone"}, {"available", false}}})},
+        {"created_at", 100},
+        {"updated_at", 200}};
+    CHECK(view == expected);
+    c.spec.auth = AuthScheme::None;
+    CHECK(connection_view(c, catalogue())["has_credential"] == false);
+    c.spec.quota_group.clear();
+    CHECK(connection_view(c, catalogue())["quota_group"] == "");
+    CHECK(connection_projection(c)["quota_group"] == "");
+}
+
+TEST_CASE("connection_view: a staged credential shows its time and counter, never a value",
+          "[outbound_connection_admin]") {
+    auto c = stored();
+    c.next_staged_at = 1234;
+    c.next_revision = 5;
+    const auto view = connection_view(c, catalogue());
+    CHECK(view.at("has_next_credential") == true);
+    CHECK(view.at("next_staged_at") == 1234);
+    CHECK(view.at("next_revision") == 5);
+    // After a discard or a promote the counter stays and the time is gone.
+    c.next_staged_at.reset();
+    const auto cleared = connection_view(c, catalogue());
+    CHECK(cleared.at("has_next_credential") == false);
+    CHECK(cleared.at("next_staged_at").is_null());
+    CHECK(cleared.at("next_revision") == 5);
+    // The MCP projection does not carry the staged state.
+    const auto projection = connection_projection(c);
+    CHECK_FALSE(projection.contains("has_next_credential"));
+    CHECK_FALSE(projection.contains("next_staged_at"));
+    CHECK_FALSE(projection.contains("next_revision"));
+}
+
+TEST_CASE("credential body: a stage reads both numbers and the credential into wiping buffers",
+          "[outbound_connection_admin]") {
+    const auto req = parse_credential_body(
+        R"j({"revision":3,"next_revision":0,"credential":{"user":"svc-user","secret":"next-secret"}})j",
+        CredentialOp::Stage);
+    REQUIRE(req.has_value());
+    CHECK(req->revision == 3);
+    CHECK(req->next_revision == 0);
+    REQUIRE(req->credential.has_value());
+    CHECK(text_of(req->credential->user) == "svc-user");
+    CHECK(text_of(req->credential->secret) == "next-secret");
+
+    const auto no_user = parse_credential_body(
+        R"j({"revision":1,"next_revision":9,"credential":{"secret":"s"}})j", CredentialOp::Stage);
+    REQUIRE(no_user.has_value());
+    CHECK(no_user->next_revision == 9);
+    CHECK(no_user->credential->user.size() == 0);
+}
+
+TEST_CASE("credential body: a promote and a discard read only their numbers",
+          "[outbound_connection_admin]") {
+    const auto promote =
+        parse_credential_body(R"j({"revision":4,"next_revision":2})j", CredentialOp::Promote);
+    REQUIRE(promote.has_value());
+    CHECK(promote->revision == 4);
+    CHECK(promote->next_revision == 2);
+    CHECK_FALSE(promote->credential.has_value());
+
+    const auto discard = parse_credential_body(R"j({"next_revision":0})j", CredentialOp::Discard);
+    REQUIRE(discard.has_value());
+    CHECK(discard->next_revision == 0);
+    CHECK_FALSE(discard->credential.has_value());
+}
+
+TEST_CASE("credential body: the keys of each operation are exact and the numbers are integers",
+          "[outbound_connection_admin]") {
+    struct Case {
+        CredentialOp op;
+        const char* body;
+    };
+    const Case refused[] = {
+        // not one object, bad JSON, a repeated key
+        {CredentialOp::Promote, ""},
+        {CredentialOp::Promote, "[]"},
+        {CredentialOp::Promote, "not json"},
+        {CredentialOp::Promote, R"j({"revision":1,"revision":2,"next_revision":0})j"},
+        // a key that belongs to another operation, or to none
+        {CredentialOp::Promote,
+         R"j({"revision":1,"next_revision":0,"credential":{"secret":"s"}})j"},
+        {CredentialOp::Discard, R"j({"revision":1,"next_revision":0})j"},
+        {CredentialOp::Discard, R"j({"next_revision":0,"credential":{"secret":"s"}})j"},
+        {CredentialOp::Stage,
+         R"j({"revision":1,"next_revision":0,"credential":{"secret":"s"},"x":1})j"},
+        // a missing key
+        {CredentialOp::Stage, R"j({"next_revision":0,"credential":{"secret":"s"}})j"},
+        {CredentialOp::Stage, R"j({"revision":1,"credential":{"secret":"s"}})j"},
+        {CredentialOp::Stage, R"j({"revision":1,"next_revision":0})j"},
+        {CredentialOp::Promote, R"j({"revision":1})j"},
+        {CredentialOp::Promote, R"j({"next_revision":0})j"},
+        {CredentialOp::Discard, R"j({})j"},
+        // revision starts at 1; next_revision at 0; both are whole numbers
+        {CredentialOp::Promote, R"j({"revision":0,"next_revision":0})j"},
+        {CredentialOp::Promote, R"j({"revision":-1,"next_revision":0})j"},
+        {CredentialOp::Promote, R"j({"revision":1,"next_revision":-1})j"},
+        {CredentialOp::Discard, R"j({"next_revision":-1})j"},
+        {CredentialOp::Discard, R"j({"next_revision":1.5})j"},
+        {CredentialOp::Discard, R"j({"next_revision":"0"})j"},
+        {CredentialOp::Discard, R"j({"next_revision":null})j"},
+        {CredentialOp::Discard, R"j({"next_revision":true})j"},
+        {CredentialOp::Discard, R"j({"next_revision":18446744073709551615})j"},
+        {CredentialOp::Promote, R"j({"revision":1.0,"next_revision":0})j"},
+        // a credential of the wrong shape
+        {CredentialOp::Stage, R"j({"revision":1,"next_revision":0,"credential":"zzz-marker"})j"},
+        {CredentialOp::Stage, R"j({"revision":1,"next_revision":0,"credential":{"user":"u"}})j"},
+        {CredentialOp::Stage, R"j({"revision":1,"next_revision":0,"credential":{"secret":1}})j"},
+        {CredentialOp::Stage,
+         R"j({"revision":1,"next_revision":0,"credential":{"secret":"s","user":1}})j"},
+        {CredentialOp::Stage,
+         R"j({"revision":1,"next_revision":0,"credential":{"secret":"s","other":"o"}})j"},
+    };
+    for (const auto& c : refused) {
+        INFO(c.body);
+        const auto req = parse_credential_body(c.body, c.op);
+        REQUIRE_FALSE(req.has_value());
+        CHECK_FALSE(req.error().message.empty());
+        CHECK(req.error().message.find("zzz-marker") == std::string_view::npos);
+    }
+    // The largest number that fits is accepted for both.
+    CHECK(parse_credential_body(
+              R"j({"revision":9223372036854775807,"next_revision":9223372036854775807})j",
+              CredentialOp::Promote)
+              .has_value());
+    CHECK_FALSE(
+        parse_credential_body(R"j({"next_revision":9223372036854775808})j", CredentialOp::Discard)
+            .has_value());
+}
+
+TEST_CASE("credential body: a body over the cap is refused", "[outbound_connection_admin]") {
+    const std::string body = R"j({"revision":1,"next_revision":0,"credential":{"secret":")j" +
+                             std::string(kConnectionBodyMaxBytes, 'a') + R"j("}})j";
+    CHECK_FALSE(parse_credential_body(body, CredentialOp::Stage).has_value());
+}
+
+TEST_CASE("refusal_of: a missing or unusable staged credential is a fixed 409",
+          "[outbound_connection_admin]") {
+    const auto missing = refusal_of(ConnectionError::NextMissing);
+    CHECK(missing.status == 409);
+    CHECK(missing.message == "no staged credential");
+    CHECK(missing.caller_fault);
+    CHECK_FALSE(missing.retryable);
+    const auto unusable = refusal_of(ConnectionError::NextUnusable);
+    CHECK(unusable.status == 409);
+    CHECK(unusable.message == "the staged credential cannot be used; stage it again");
+    CHECK_FALSE(unusable.caller_fault);
+    CHECK_FALSE(unusable.retryable);
+    // One answer for every cause: the message names no cause.
+    CHECK(unusable.message != missing.message);
+    CHECK(unusable.remediation ==
+          "if the encryption key was rotated on another server, make sure this server's keys "
+          "directory holds the new key file, restart this server and promote again; otherwise "
+          "check the connection's host and token endpoint, then stage the credential again or "
+          "discard it");
+}
+
+TEST_CASE("refusal_of: an unusable current credential is a fixed 409 that stages nothing",
+          "[outbound_connection_admin]") {
+    const auto r = refusal_of(ConnectionError::CurrentUnusable);
+    CHECK(r.status == 409);
+    CHECK(r.message == "the current credential cannot be used for the destination this "
+                       "connection names; nothing was staged");
+    CHECK(r.remediation ==
+          "if the encryption key was rotated on another server, make sure this server's keys "
+          "directory holds the new key file, restart this server and stage again; otherwise check "
+          "the connection's host and token endpoint, then replace the connection with its "
+          "credential");
+    CHECK_FALSE(r.caller_fault);
+    CHECK_FALSE(r.retryable);
+    CHECK(connection_error_name(ConnectionError::CurrentUnusable) == "current_unusable");
+    // One answer for the three causes: the message names none of them, and it is not the answer
+    // for the staged credential.
+    CHECK(r.message != refusal_of(ConnectionError::NextUnusable).message);
+    // The three codes of the credential read never leave a write as they are: each stays a
+    // retryable 503 here, and the store turns them into CurrentUnusable before a write answers.
+    for (const auto error :
+         {ConnectionError::CredentialUnavailable, ConnectionError::CredentialMismatch,
+          ConnectionError::CredentialMissing}) {
+        INFO(connection_error_name(error));
+        CHECK(refusal_of(error).status == 503);
+        CHECK(refusal_of(error).retryable);
+    }
+}
+
+TEST_CASE("audit detail: a credential row names the connection and the numbers, never a value",
+          "[outbound_connection_admin]") {
+    auto spec = spec_for(AuthScheme::Basic, "records");
+    CHECK(credential_audit_detail("cid-1", spec, 3, 2) ==
+          "cid=cid-1 slug=records auth=basic revision=3 next_revision=2");
+    CHECK(credential_audit_detail("cid-1", spec, std::nullopt, 0) ==
+          "cid=cid-1 slug=records auth=basic next_revision=0");
+    spec.slug = "a b=c";
+    const auto hostile = credential_audit_detail("cid-1", spec, 1, 1);
+    CHECK(hostile.find("slug=a b=c") == std::string::npos);
+    CHECK(std::string{kStagedDroppedNote} == " staged_credential=dropped");
+}
+
+TEST_CASE("audit detail: a success row is the attempted row plus the numbers the call committed",
+          "[outbound_connection_admin]") {
+    const auto spec = spec_for(AuthScheme::Basic, "records");
+    const auto attempted = credential_audit_detail("cid-1", spec, 3, 2);
+    CHECK(credential_success_detail(attempted, CredentialNumbers{3, 3}) ==
+          attempted + " new_revision=3 new_next_revision=3");
+    // The two numbers differ, so a swap shows.
+    CHECK(credential_success_detail(attempted, CredentialNumbers{4, 9}) ==
+          attempted + " new_revision=4 new_next_revision=9");
+}
+
+TEST_CASE("connection_projection: no path, header name or has_credential",
+          "[outbound_connection_admin]") {
+    auto c = stored();
+    const auto p = connection_projection(c);
+    const nlohmann::json expected = {
+        {"id", 7},
+        {"slug", "records"},
+        {"paused", true},
+        {"auth_scheme", "api_key_header"},
+        {"origin", "https://records.example.com:443"},
+        {"quota_group", "vendor_a"},
+        {"allowed_definitions",
+         nlohmann::json::array({{{"pack", "example_api"}, {"definition_id", "create_record"}},
+                                {{"pack", "example_api"}, {"definition_id", "get_record"}}})}};
+    CHECK(p == expected);
+    c.spec.host = "2606:4700::1111";
+    CHECK(connection_projection(c)["origin"] == "https://[2606:4700::1111]:443");
+}
+
+TEST_CASE("audit detail: origin fingerprint and definition changes, never the path prefix",
+          "[outbound_connection_admin]") {
+    auto before = spec_for(AuthScheme::Basic);
+    auto after = before;
+    after.path_prefix = "/secret-prefix-marker";
+    after.allowed = {{"example_api", "get_record"}, {"other_api", "ping"}};
+    const auto detail = connection_audit_detail("cid-1", after, CredentialChange::Set, &before);
+    INFO(detail);
+    CHECK(detail.find("cid=cid-1") != std::string::npos);
+    CHECK(detail.find("slug=records") != std::string::npos);
+    CHECK(detail.find("url=https://records.example.com:443") != std::string::npos);
+    CHECK(detail.find("url_fp=") != std::string::npos);
+    CHECK(detail.find("auth=basic") != std::string::npos);
+    CHECK(detail.find("credential=set") != std::string::npos);
+    CHECK(detail.find("definitions=2") != std::string::npos);
+    CHECK(detail.find(" quota_group= ") != std::string::npos); // empty: no group
+    CHECK(detail.find("added=other_api:ping") != std::string::npos);
+    CHECK(detail.find("removed=example_api:create_record") != std::string::npos);
+    CHECK(detail.find("secret-prefix-marker") == std::string::npos);
+    CHECK(connection_audit_detail("c", after, CredentialChange::Kept).find("credential=kept") !=
+          std::string::npos);
+    CHECK(connection_audit_detail("c", after, CredentialChange::None).find("credential=none") !=
+          std::string::npos);
+}
+
+TEST_CASE("audit detail: a quota group is named, one token, and a change of group shows",
+          "[outbound_connection_admin]") {
+    auto before = spec_for(AuthScheme::Basic);
+    before.quota_group = "vendor_a";
+    auto after = before;
+    after.quota_group = "vendor_b";
+    const auto detail = connection_audit_detail("c", after, CredentialChange::None, &before);
+    CHECK(detail.find(" quota_group=vendor_b ") != std::string::npos);
+    CHECK(detail.find("vendor_a") == std::string::npos);
+    // A value that never passed validation (a refused write) cannot split or forge a field.
+    after.quota_group = "x y=z\nresult=success";
+    const auto hostile = connection_audit_detail("c", after, CredentialChange::None, &before);
+    CHECK(hostile.find('\n') == std::string::npos);
+    CHECK(hostile.find("result=success") == std::string::npos);
+    CHECK(hostile.find("quota_group=x_y_z") != std::string::npos);
+}
+
+TEST_CASE("audit detail: a long definition change is bounded", "[outbound_connection_admin]") {
+    ConnectionSpec before = spec_for(AuthScheme::None);
+    before.allowed.clear();
+    auto after = before;
+    after.allowed = yuzu::test::bulk_refs(256);
+    const auto detail = connection_audit_detail("c", after, CredentialChange::None, &before);
+    CHECK(detail.size() < 1024);
+    CHECK(detail.find("definitions=256") != std::string::npos);
+    CHECK(detail.find("more") != std::string::npos);
+}
+
+TEST_CASE("audit detail: a refusal keeps a hostile slug on one bounded token",
+          "[outbound_connection_admin]") {
+    const auto detail =
+        refusal_audit_detail("c", "bad_slug", "x y\nresult=success " + std::string(500, 'z'));
+    CHECK(detail.find('\n') == std::string::npos);
+    CHECK(detail.find("result=success ") == std::string::npos);
+    CHECK(detail.size() < 200);
+    CHECK(detail.find("reason=bad_slug") != std::string::npos);
+}
+
+// ---- PR 3.1: oauth2_client_credentials ----
+
+TEST_CASE("connection body: an oauth body defaults the token host and port to the connection's",
+          "[outbound_connection_admin]") {
+    const auto req = parse_connection_body(oauth_body().dump(), BodyMode::Create);
+    REQUIRE(req.has_value());
+    CHECK(req->spec.auth == AuthScheme::OAuth2ClientCredentials);
+    CHECK(req->spec.oauth.token_host == "records.example.com");
+    CHECK(req->spec.oauth.token_port == 443);
+    CHECK(req->spec.oauth.token_path == "/oauth/token");
+    CHECK(req->spec.oauth.client_auth == OAuthClientAuth::Basic);
+    CHECK(req->spec.oauth.scope.empty());
+    CHECK(req->spec.oauth.extra.empty());
+    REQUIRE(req->credential.has_value());
+    CHECK(text_of(req->credential->user) == "client-id-1");
+    CHECK(text_of(req->credential->secret) == "client-secret-value");
+}
+
+TEST_CASE("connection body: an oauth body states every field, a replace too",
+          "[outbound_connection_admin]") {
+    auto body = oauth_body();
+    body["oauth"] = {
+        {"token_host", "auth.example.net"},
+        {"token_port", 8443},
+        {"token_path", "/t"},
+        {"client_auth", "form"},
+        {"scope", "read write"},
+        {"extra_fields", nlohmann::json::array({{{"name", "audience"}, {"value", "a"}},
+                                                {{"name", "resource"}, {"value", ""}}})}};
+    const auto create = parse_connection_body(body.dump(), BodyMode::Create);
+    REQUIRE(create.has_value());
+    const auto& oauth = create->spec.oauth;
+    CHECK(oauth.token_host == "auth.example.net");
+    CHECK(oauth.token_port == 8443);
+    CHECK(oauth.token_path == "/t");
+    CHECK(oauth.client_auth == OAuthClientAuth::Form);
+    CHECK(oauth.scope == "read write");
+    REQUIRE(oauth.extra.size() == 2);
+    CHECK(oauth.extra[0] == OAuthField{"audience", "a"});
+    CHECK(oauth.extra[1] == OAuthField{"resource", ""});
+
+    body["port"] = 443;
+    body["path_prefix"] = "";
+    body["allowed_definitions"] = nlohmann::json::array();
+    body["revision"] = 2;
+    body.erase("credential");
+    const auto replace = parse_connection_body(body.dump(), BodyMode::Replace);
+    REQUIRE(replace.has_value());
+    CHECK(replace->spec.oauth == oauth);
+    CHECK_FALSE(replace->credential.has_value());
+}
+
+TEST_CASE("connection body: oauth is required for its scheme and refused for every other",
+          "[outbound_connection_admin]") {
+    auto without = oauth_body();
+    without.erase("oauth");
+    const auto missing = parse_connection_body(without.dump(), BodyMode::Create);
+    REQUIRE_FALSE(missing.has_value());
+    CHECK_FALSE(missing.error().message.empty());
+
+    for (const char* scheme : {"none", "basic", "bearer_static", "api_key_header"}) {
+        auto body = full_body();
+        body["auth_scheme"] = scheme;
+        body["oauth"] = oauth_body()["oauth"];
+        INFO(scheme);
+        CHECK_FALSE(parse_connection_body(body.dump(), BodyMode::Create).has_value());
+    }
+    // Present and empty is still present.
+    auto empty = full_body();
+    empty["oauth"] = nlohmann::json::object();
+    CHECK_FALSE(parse_connection_body(empty.dump(), BodyMode::Create).has_value());
+}
+
+TEST_CASE("connection body: an oauth object with a wrong shape is refused without echo",
+          "[outbound_connection_admin]") {
+    std::vector<std::string> bodies;
+    const auto with = [&](nlohmann::json oauth) {
+        auto body = oauth_body();
+        body["oauth"] = std::move(oauth);
+        bodies.push_back(body.dump());
+    };
+    const auto base = [] {
+        return oauth_body()["oauth"];
+    };
+    const auto set = [&](const char* key, nlohmann::json value) {
+        auto oauth = base();
+        oauth[key] = std::move(value);
+        with(std::move(oauth));
+    };
+    const auto drop = [&](const char* key) {
+        auto oauth = base();
+        oauth.erase(key);
+        with(std::move(oauth));
+    };
+    with("zzz-marker");
+    with(nlohmann::json::array());
+    set("zzz-marker", "zzz-marker");
+    set("token_host", 5);
+    set("token_port", "443");
+    set("token_port", 0);
+    set("token_port", 65536);
+    set("token_port", 443.5);
+    set("token_path", 5);
+    set("client_auth", "digest");
+    set("client_auth", "Basic");
+    set("client_auth", 1);
+    set("scope", 5);
+    set("extra_fields", "zzz-marker");
+    set("extra_fields", nlohmann::json::array({"zzz-marker"}));
+    set("extra_fields", nlohmann::json::array({{{"name", "a"}}}));
+    set("extra_fields", nlohmann::json::array({{{"name", "a"}, {"value", 1}}}));
+    set("extra_fields", nlohmann::json::array({{{"name", "a"}, {"value", "b"}, {"x", 1}}}));
+    {
+        nlohmann::json nine = nlohmann::json::array();
+        for (int i = 0; i < 9; ++i)
+            nine.push_back({{"name", "n" + std::to_string(i)}, {"value", "v"}});
+        set("extra_fields", std::move(nine));
+    }
+    drop("token_path");
+    drop("client_auth");
+    for (const auto& body : bodies) {
+        INFO(body);
+        const auto req = parse_connection_body(body, BodyMode::Create);
+        REQUIRE_FALSE(req.has_value());
+        CHECK_FALSE(req.error().message.empty());
+        CHECK(req.error().message.find("zzz-marker") == std::string_view::npos);
+        CHECK(req.error().message.find("client-secret-value") == std::string_view::npos);
+    }
+    // Eight extra fields are the limit, and the parser keeps them in order.
+    nlohmann::json eight = nlohmann::json::array();
+    for (int i = 0; i < 8; ++i)
+        eight.push_back({{"name", "n" + std::to_string(i)}, {"value", "v"}});
+    auto oauth = base();
+    oauth["extra_fields"] = eight;
+    auto body = oauth_body();
+    body["oauth"] = oauth;
+    const auto ok = parse_connection_body(body.dump(), BodyMode::Create);
+    REQUIRE(ok.has_value());
+    REQUIRE(ok->spec.oauth.extra.size() == 8);
+    CHECK(ok->spec.oauth.extra[7].name == "n7");
+}
+
+TEST_CASE("connection body: the scheme list in the refusal names oauth2_client_credentials",
+          "[outbound_connection_admin]") {
+    auto body = full_body();
+    body["auth_scheme"] = "digest";
+    const auto req = parse_connection_body(body.dump(), BodyMode::Create);
+    REQUIRE_FALSE(req.has_value());
+    CHECK(req.error().message.find("oauth2_client_credentials") != std::string_view::npos);
+}
+
+TEST_CASE("refusal_of: bad oauth is a 400 caller fault with fixed text",
+          "[outbound_connection_admin]") {
+    const auto r = refusal_of(ConnectionError::BadOAuth);
+    CHECK(r.status == 400);
+    CHECK(r.caller_fault);
+    CHECK_FALSE(r.retryable);
+    CHECK(r.message == "oauth settings are not valid for this auth_scheme");
+    CHECK(refusal_of(ConnectionError::BadCredential).message != r.message);
+}
+
+TEST_CASE("judge_token_host: the token host is judged, not the connection host",
+          "[outbound_connection_admin]") {
+    auto calls = std::make_shared<std::atomic<int>>(0);
+    const auto lookup = fake_lookup(net::ResolveStatus::kOk, {"10.0.0.1"}, calls);
+    const auto pool = std::make_shared<net::ResolverPool>(kHostLookupPoolSize);
+    auto spec = oauth_spec();
+    // A public literal as the connection host and a private literal as the token host.
+    spec.host = "93.184.216.34";
+    spec.oauth.token_host = "10.1.2.3";
+    CHECK(judge_host(spec, lookup, pool) == HostVerdict::Allowed);
+    CHECK(judge_token_host(spec, lookup, pool) == HostVerdict::Refused);
+    spec.oauth.token_host = "2606:4700::1111";
+    CHECK(judge_token_host(spec, lookup, pool) == HostVerdict::Allowed);
+    spec.oauth.token_host = "::1";
+    CHECK(judge_token_host(spec, lookup, pool) == HostVerdict::Refused);
+    CHECK(calls->load() == 0); // literals need no lookup
+}
+
+TEST_CASE("judge_token_host: a name is refused unless every answer is public, and looked up once",
+          "[outbound_connection_admin]") {
+    const auto verdict = [](net::ResolveStatus status, std::vector<std::string> addresses) {
+        auto calls = std::make_shared<std::atomic<int>>(0);
+        const auto pool = std::make_shared<net::ResolverPool>(kHostLookupPoolSize);
+        const auto out =
+            judge_token_host(oauth_spec(), fake_lookup(status, std::move(addresses), calls), pool);
+        CHECK(calls->load() == 1);
+        return out;
+    };
+    using S = net::ResolveStatus;
+    CHECK(verdict(S::kOk, {"93.184.216.34"}) == HostVerdict::Allowed);
+    CHECK(verdict(S::kOk, {"93.184.216.34", "10.0.0.1"}) == HostVerdict::Refused);
+    CHECK(verdict(S::kOk, {"169.254.169.254"}) == HostVerdict::Refused);
+    CHECK(verdict(S::kNotFound, {}) == HostVerdict::Unresolved);
+    CHECK(verdict(S::kTimeout, {}) == HostVerdict::Unresolved);
+    auto calls = std::make_shared<std::atomic<int>>(0);
+    CHECK(judge_token_host(oauth_spec(),
+                           fake_lookup(net::ResolveStatus::kOk, {"93.184.216.34"}, calls),
+                           std::make_shared<net::ResolverPool>(0)) == HostVerdict::Busy);
+    CHECK(calls->load() == 0);
+}
+
+TEST_CASE("oauth_credential_must_be_resent: only a move to basic client authentication",
+          "[outbound_connection_admin]") {
+    const auto form = oauth_spec(OAuthClientAuth::Form);
+    const auto basic = oauth_spec(OAuthClientAuth::Basic);
+    CHECK(oauth_credential_must_be_resent(form, basic));
+    CHECK_FALSE(oauth_credential_must_be_resent(basic, basic));
+    CHECK_FALSE(oauth_credential_must_be_resent(form, form));
+    CHECK_FALSE(oauth_credential_must_be_resent(basic, form));
+    // Another scheme on either side: the store's own destination rule decides, not this one.
+    const auto other = spec_for(AuthScheme::Basic);
+    CHECK_FALSE(oauth_credential_must_be_resent(other, basic));
+    CHECK_FALSE(oauth_credential_must_be_resent(form, other));
+    CHECK_FALSE(oauth_credential_must_be_resent(other, other));
+}
+
+TEST_CASE("connection_view: an oauth connection shows its token endpoint and never the client",
+          "[outbound_connection_admin]") {
+    auto c = stored();
+    c.spec = oauth_spec();
+    const auto view = connection_view(c, catalogue());
+    CHECK(view.at("auth_scheme") == "oauth2_client_credentials");
+    CHECK(view.at("has_credential") == true);
+    const nlohmann::json expected = {
+        {"token_host", "auth.example.com"},
+        {"token_port", 8443},
+        {"token_path", "/oauth/token-path-marker"},
+        {"client_auth", "form"},
+        {"scope", "scope-marker read"},
+        {"extra_fields",
+         nlohmann::json::array({{{"name", "audience"}, {"value", "extra-value-marker"}},
+                                {{"name", "resource"}, {"value", "r 2"}}})}};
+    CHECK(view.at("oauth") == expected);
+    for (const auto* key : {"user", "client_id", "secret", "client_secret", "token"})
+        CHECK_FALSE(view.contains(key));
+    c.spec.oauth.client_auth = OAuthClientAuth::Basic;
+    CHECK(connection_view(c, catalogue())["oauth"]["client_auth"] == "basic");
+    // Any other scheme carries no oauth key at all.
+    auto other = stored();
+    CHECK_FALSE(connection_view(other, catalogue()).contains("oauth"));
+}
+
+TEST_CASE("connection_projection: an oauth connection shows the scheme name and no token endpoint",
+          "[outbound_connection_admin]") {
+    auto c = stored();
+    c.spec = oauth_spec();
+    const auto p = connection_projection(c);
+    CHECK(p.at("auth_scheme") == "oauth2_client_credentials");
+    CHECK(p.at("origin") == "https://records.example.com:443");
+    CHECK(p.size() == 7); // id, slug, paused, auth_scheme, origin, quota_group, allowed_definitions
+    const auto text = p.dump();
+    // The slug of oauth_spec() is "tokens", which is shown on purpose; a bare "token" needle would
+    // match it, so the token-endpoint key names are searched as "token_".
+    for (const std::string needle : {"auth.example.com", "token-path-marker", "scope-marker",
+                                     "extra-value-marker", "token_", "client_auth", "form"})
+        CHECK(text.find(needle) == std::string::npos);
+}
+
+TEST_CASE("audit detail: an oauth connection names the token origin and style, nothing else",
+          "[outbound_connection_admin]") {
+    const auto spec = oauth_spec();
+    const auto detail = connection_audit_detail("cid-1", spec, CredentialChange::Set);
+    INFO(detail);
+    CHECK(detail.find("auth=oauth2_client_credentials") != std::string::npos);
+    CHECK(detail.find("token_url=https://auth.example.com:8443") != std::string::npos);
+    CHECK(detail.find("token_url_fp=") != std::string::npos);
+    CHECK(detail.find("client_auth=form") != std::string::npos);
+    CHECK(detail.find("credential=set") != std::string::npos);
+    for (const std::string needle :
+         {"token-path-marker", "scope-marker", "extra-value-marker", "r 2", "audience"})
+        CHECK(detail.find(needle) == std::string::npos);
+
+    // The fingerprint covers the path, so a moved path changes the row though the path is absent.
+    auto moved = spec;
+    moved.oauth.token_path = "/other";
+    const auto moved_detail = connection_audit_detail("cid-1", moved, CredentialChange::Set);
+    CHECK(moved_detail.find("token_url_fp=") != std::string::npos);
+    CHECK(moved_detail != detail);
+    CHECK(moved_detail.find("/other") == std::string::npos);
+
+    moved = spec;
+    moved.oauth.token_host = "2606:4700::1111";
+    CHECK(connection_audit_detail("c", moved, CredentialChange::Set)
+              .find("token_url=https://[2606:4700::1111]:8443") != std::string::npos);
+
+    // Another scheme names no token endpoint.
+    const auto other =
+        connection_audit_detail("c", spec_for(AuthScheme::Basic), CredentialChange::Set);
+    CHECK(other.find("token_url") == std::string::npos);
+    CHECK(other.find("client_auth") == std::string::npos);
+}

@@ -3585,7 +3585,8 @@ TEST_CASE(
         auto tools = h.mcp_call(list.dump());
         REQUIRE(tools);
         bool schema_found = false;
-        for (const auto& t : nlohmann::json::parse(tools->body)["result"]["tools"]) {
+        auto range_src_3588 = nlohmann::json::parse(tools->body);
+        for (const auto& t : range_src_3588["result"]["tools"]) {
             if (t["name"] != "get_access_review")
                 continue;
             schema_found = true;
@@ -3924,7 +3925,8 @@ TEST_CASE("access-review writes: both machine contracts declare the degraded-aud
     auto tools = h.mcp_call(list.dump());
     REQUIRE(tools);
     int seen = 0;
-    for (const auto& t : nlohmann::json::parse(tools->body)["result"]["tools"]) {
+    auto range_src_3928 = nlohmann::json::parse(tools->body);
+    for (const auto& t : range_src_3928["result"]["tools"]) {
         const std::string name = t.value("name", std::string{});
         if (name != "open_access_review" && name != "record_attestation" &&
             name != "close_access_review")
@@ -3964,7 +3966,8 @@ TEST_CASE("attestation limits: the MCP input schema and description and the Open
     auto tools = h.mcp_call(list.dump());
     REQUIRE(tools);
     bool found = false;
-    for (const auto& t : nlohmann::json::parse(tools->body)["result"]["tools"]) {
+    auto range_src_3969 = nlohmann::json::parse(tools->body);
+    for (const auto& t : range_src_3969["result"]["tools"]) {
         if (t["name"] != "record_attestation")
             continue;
         found = true;
@@ -4606,7 +4609,8 @@ std::vector<nlohmann::json> rest_rows_of(AccessReviewHarness& h, const std::stri
     REQUIRE(res);
     REQUIRE(res->status == 200);
     std::vector<nlohmann::json> out;
-    for (auto& row : nlohmann::json::parse(res->body)["data"])
+    auto range_src_4612 = nlohmann::json::parse(res->body);
+    for (auto& row : range_src_4612["data"])
         if (row["principal_id"] == principal)
             out.push_back(row);
     return out;
@@ -4684,7 +4688,8 @@ TEST_CASE("PR-B: a management-group grant flows to the export, the campaign and 
     auto got = h.sink.Get("/api/v1/access-reviews/" + cid);
     REQUIRE(got);
     int attested = 0, pending = 0;
-    for (auto& a : nlohmann::json::parse(got->body)["data"]["attestations"]) {
+    auto range_src_4691 = nlohmann::json::parse(got->body);
+    for (auto& a : range_src_4691["data"]["attestations"]) {
         if (a["decision"] == "attested") {
             ++attested;
             CHECK(a["scope"] == "management_group");
@@ -5009,7 +5014,8 @@ TEST_CASE("PR-B: flagging a group row changes neither grant table nor the fleet 
     CHECK(h.groups->get_group_roles(gid).size() == before_group.size());
     auto got = h.sink.Get("/api/v1/access-reviews/" + cid);
     REQUIRE(got);
-    for (auto& a : nlohmann::json::parse(got->body)["data"]["attestations"]) {
+    auto range_src_5017 = nlohmann::json::parse(got->body);
+    for (auto& a : range_src_5017["data"]["attestations"]) {
         if (a["scope"] == "fleet")
             CHECK(a["decision"] == "pending");
         else

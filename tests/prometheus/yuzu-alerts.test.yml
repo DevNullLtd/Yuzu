@@ -591,6 +591,108 @@ tests:
         eval_time: 89m
         exp_samples: []
 
+  # ── YuzuServiceTokenMinterReadDegraded / YuzuSseStreamAuthUnavailable ────
+  #
+  # Both rules are `increase([10m]) > 0` held `for: 5m`: ONE increment fires about 5 minutes after
+  # it and resolves about 10 minutes after the last one. These cases pin that shape (the
+  # annotations say so), and that the quiet reasons stay quiet. Run with the pinned promtool (v3.13.1):
+  # pass, and mutation-checked.
+
+  # a request-side refusal bump fires, then clears
+  - interval: 1m
+    name: service token minter read degraded - a request-side bump fires then clears
+    input_series:
+      - series: 'yuzu_auth_service_token_minter_refused_total{job="yuzu",instance="s1",reason="read_degraded"}'
+        values: "0x5 3x300"
+      - series: 'yuzu_auth_service_token_minter_reach_refused_total{job="yuzu",instance="s1",reason="read_degraded"}'
+        values: "0x300"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuServiceTokenMinterReadDegraded", alertstate="firing"}'
+        eval_time: 4m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuServiceTokenMinterReadDegraded", alertstate="firing"}'
+        eval_time: 12m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuServiceTokenMinterReadDegraded", alertstate="firing", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuServiceTokenMinterReadDegraded", alertstate="firing"}'
+        eval_time: 20m
+        exp_samples: []
+
+  # a dispatch-reach bump alone fires
+  - interval: 1m
+    name: service token minter read degraded - a dispatch-reach bump alone fires
+    input_series:
+      - series: 'yuzu_auth_service_token_minter_refused_total{job="yuzu",instance="s1",reason="read_degraded"}'
+        values: "0x300"
+      - series: 'yuzu_auth_service_token_minter_reach_refused_total{job="yuzu",instance="s1",reason="read_degraded"}'
+        values: "0x5 2x300"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuServiceTokenMinterReadDegraded", alertstate="firing"}'
+        eval_time: 12m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuServiceTokenMinterReadDegraded", alertstate="firing", severity="warning"}'
+            value: 1
+
+  # one counter family absent (never seeded on this scrape) must not silence the other
+  - interval: 1m
+    name: service token minter read degraded - an unseeded reach family does not hide a request-side bump
+    input_series:
+      - series: 'yuzu_auth_service_token_minter_refused_total{job="yuzu",instance="s1",reason="read_degraded"}'
+        values: "0x5 3x300"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuServiceTokenMinterReadDegraded", alertstate="firing"}'
+        eval_time: 12m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuServiceTokenMinterReadDegraded", alertstate="firing", severity="warning"}'
+            value: 1
+
+  # an inactive-account refusal is a decision, not an outage: it must not page
+  - interval: 1m
+    name: service token minter read degraded - inactive-account refusals stay quiet
+    input_series:
+      - series: 'yuzu_auth_service_token_minter_refused_total{job="yuzu",instance="s1",reason="account_inactive"}'
+        values: "0x5 9x300"
+      - series: 'yuzu_auth_service_token_minter_refused_total{job="yuzu",instance="s1",reason="read_degraded"}'
+        values: "0x300"
+      - series: 'yuzu_auth_service_token_minter_reach_refused_total{job="yuzu",instance="s1",reason="read_degraded"}'
+        values: "0x300"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuServiceTokenMinterReadDegraded", alertstate="firing"}'
+        eval_time: 12m
+        exp_samples: []
+
+  # a close wave fires per surface, then clears; lifetime renewals do not count
+  - interval: 1m
+    name: sse stream auth unavailable - a close wave fires per surface then clears
+    input_series:
+      - series: 'yuzu_server_sse_stream_closes_total{job="yuzu",instance="s1",surface="api_events",reason="auth_unavailable"}'
+        values: "0x5 50x300"
+      - series: 'yuzu_server_sse_stream_closes_total{job="yuzu",instance="s1",surface="api_events",reason="lifetime_expired"}'
+        values: "0+1x300"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuSseStreamAuthUnavailable", alertstate="firing"}'
+        eval_time: 4m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuSseStreamAuthUnavailable", alertstate="firing"}'
+        eval_time: 12m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSseStreamAuthUnavailable", alertstate="firing", surface="api_events", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuSseStreamAuthUnavailable", alertstate="firing"}'
+        eval_time: 20m
+        exp_samples: []
+
+  - interval: 1m
+    name: sse stream auth unavailable - lifetime renewals alone stay quiet
+    input_series:
+      - series: 'yuzu_server_sse_stream_closes_total{job="yuzu",instance="s1",surface="api_events",reason="lifetime_expired"}'
+        values: "0+1x300"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuSseStreamAuthUnavailable", alertstate="firing"}'
+        eval_time: 60m
+        exp_samples: []
+
   # ── YuzuAuditRetentionNotRunning ──────────────────────────────────────────
   #
   # The rule must fire when the reaper completes no passes on a database that
@@ -1667,6 +1769,69 @@ tests:
         exp_samples:
           - labels: 'ALERTS{alertname="YuzuUnverifiedFrameRecordOverflow", alertstate="firing", reason="unverified_registry_overflow", severity="info"}'
             value: 1
+
+  # CASE 24e (Gate 6, scale/release) -- a one-minute burst of ingest_gate_timeout
+  # drops (10 frames, then flat) never satisfies YuzuResponseIngestDrops' 10 m hold,
+  # but fires YuzuResponseIngestDropBurst at once, and it resolves once the burst is
+  # older than the 15 m window.
+  - interval: 1m
+    name: response ingest drop burst - a short ingest_gate_timeout burst pages with no hold
+    input_series:
+      - series: 'yuzu_server_response_ingest_dropped_total{job="yuzu",instance="s1",reason="ingest_gate_timeout"}'
+        values: "0x5 10x40"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuResponseIngestDrops", alertstate="firing"}'
+        eval_time: 20m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuResponseIngestDropBurst", alertstate="firing"}'
+        eval_time: 7m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuResponseIngestDropBurst", alertstate="firing", reason="ingest_gate_timeout", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuResponseIngestDropBurst"}'
+        eval_time: 30m
+        exp_samples: []
+
+  # CASE 24f -- a stop_budget drop (one series step at shutdown) fires the burst
+  # alert; the other reasons do not (agent behaviour and store health have their
+  # own rules).
+  - interval: 1m
+    name: response ingest drop burst - stop_budget fires, other reasons do not
+    input_series:
+      - series: 'yuzu_server_response_ingest_dropped_total{job="yuzu",instance="s1",reason="stop_budget"}'
+        values: "0x5 4x10"
+      - series: 'yuzu_server_response_ingest_dropped_total{job="yuzu",instance="s2",reason="per_agent_cap"}'
+        values: "0+5x15"
+      - series: 'yuzu_server_response_ingest_dropped_total{job="yuzu",instance="s3",reason="pool_acquire_timeout"}'
+        values: "0+5x15"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuResponseIngestDropBurst", alertstate="firing"}'
+        eval_time: 8m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuResponseIngestDropBurst", alertstate="firing", reason="stop_budget", severity="warning"}'
+            value: 1
+
+  # CASE 24g (Gate 5 D2) -- one protective answer dropped at the ingest gate pages
+  # critical with no hold; a timeout on the gateway path, or a protective wait that was
+  # admitted, does not.
+  - interval: 1m
+    name: protective answer dropped - one timeout pages at once
+    input_series:
+      - series: 'yuzu_server_response_ingest_waited_total{job="yuzu",instance="s1",path="protective",result="timeout"}'
+        values: "0x5 1x30"
+      - series: 'yuzu_server_response_ingest_waited_total{job="yuzu",instance="s2",path="gateway",result="timeout"}'
+        values: "0+3x30"
+      - series: 'yuzu_server_response_ingest_waited_total{job="yuzu",instance="s2",path="protective",result="admitted"}'
+        values: "0+3x30"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuProtectiveAnswerDropped", alertstate="firing"}'
+        eval_time: 7m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuProtectiveAnswerDropped", alertstate="firing", instance="s1", severity="critical"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuProtectiveAnswerDropped"}'
+        eval_time: 28m
+        exp_samples: []
 
   # CASE 24d -- a store-health reason does not fire the unverified-frame alert.
   - interval: 1m
@@ -6726,9 +6891,11 @@ tests:
             value: 1
 
   # YuzuGatewayProcessBacklogged. CASE A -- the registry holds 20,000 messages
-  # from minute 0: firing at 11m with its process label; the router at 50 stays
-  # quiet. CASE B (g2) -- a reconnect herd: 50,000 for 5 minutes, then drained:
-  # never fires. RED if `for:` were under 5m or the threshold dropped.
+  # from minute 0: nothing firing at 2m, firing at 3m with its process label; the
+  # router at 50 stays quiet. CASE B (g2) -- a reconnect herd: 50,000 at minutes
+  # 0 to 2, drained from minute 3: never fires. RED if `for:` were 2m or less
+  # (both instances would be firing at 2m), if it were 4m or more (nothing would
+  # be firing at 3m), or if the threshold dropped below 50.
   - interval: 1m
     name: gateway process backlogged - sustained fires for that process, a drained burst does not
     input_series:
@@ -6737,18 +6904,122 @@ tests:
       - series: 'yuzu_gw_process_mailbox_len{job="yuzu-gateway",instance="g1",process="router"}'
         values: "50x20"
       - series: 'yuzu_gw_process_mailbox_len{job="yuzu-gateway",instance="g2",process="registry"}'
-        values: "50000x4 0x16"
+        values: "50000x2 0x17"
     promql_expr_test:
       - expr: 'ALERTS{alertname="YuzuGatewayProcessBacklogged", alertstate="firing"}'
-        eval_time: 9m
+        eval_time: 2m
         exp_samples: []
       - expr: 'ALERTS{alertname="YuzuGatewayProcessBacklogged", alertstate="firing"}'
-        eval_time: 11m
+        eval_time: 3m
         exp_samples:
           - labels: 'ALERTS{alertname="YuzuGatewayProcessBacklogged", alertstate="firing", instance="g1", job="yuzu-gateway", process="registry", severity="warning"}'
             value: 1
       - expr: 'ALERTS{alertname="YuzuGatewayProcessBacklogged", instance="g2"}'
+        eval_time: 3m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuGatewayProcessBacklogged", instance="g2"}'
         eval_time: 15m
+        exp_samples: []
+
+  # YuzuGatewayOwnerStartBacklogShedding. Each instance's series is pre-seeded
+  # at 0, as the gateway exports it. g1 -- refusals for owner_start_backlog at
+  # every sample from minute 1: the first increase is seen at 1m, so nothing is
+  # firing at 3m and it fires at 4m, and still at 5m and 15m. g2 -- a burst
+  # over two samples (minutes 2 and 3) that then stops: never fires. g3 -- the
+  # counter stands at 500 and the gateway restarts at minute 4 (back to 0):
+  # never fires. g4 -- another reason rises, owner_start_backlog stays 0: never
+  # fires. g5 -- flat at 0: never fires. g6 -- the same series as g1 under
+  # another scrape job name (`edge-gateway`): fires like g1, because the rule
+  # selects the series by its name and has no job matcher. RED if `for:` were
+  # 2m or less (g1 would be firing at 3m), if it were 4m or more (nothing at
+  # 4m), if the reason filter went (g4 would fire), if the window grew to 4m
+  # or more (g2 would fire), or if a job="yuzu-gateway" matcher came back (g6
+  # would not fire).
+  - interval: 1m
+    name: gateway owner start backlog shedding - sustained refusals fire, a burst, a restart and another reason do not
+    input_series:
+      - series: 'yuzu_gw_register_refused_total{job="yuzu-gateway",instance="g1",reason="owner_start_backlog"}'
+        values: "0 40+40x19"
+      - series: 'yuzu_gw_register_refused_total{job="yuzu-gateway",instance="g2",reason="owner_start_backlog"}'
+        values: "0 0 300 600 600x16"
+      - series: 'yuzu_gw_register_refused_total{job="yuzu-gateway",instance="g3",reason="owner_start_backlog"}'
+        values: "500x3 0x16"
+      - series: 'yuzu_gw_register_refused_total{job="yuzu-gateway",instance="g4",reason="owner_start_backlog"}'
+        values: "0x20"
+      - series: 'yuzu_gw_register_refused_total{job="yuzu-gateway",instance="g4",reason="agent_id_length"}'
+        values: "0 7+7x19"
+      - series: 'yuzu_gw_register_refused_total{job="yuzu-gateway",instance="g5",reason="owner_start_backlog"}'
+        values: "0x20"
+      - series: 'yuzu_gw_register_refused_total{job="edge-gateway",instance="g6",reason="owner_start_backlog"}'
+        values: "0 40+40x19"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuGatewayOwnerStartBacklogShedding", alertstate="firing"}'
+        eval_time: 3m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuGatewayOwnerStartBacklogShedding", alertstate="firing"}'
+        eval_time: 4m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuGatewayOwnerStartBacklogShedding", alertstate="firing", instance="g1", job="yuzu-gateway", severity="warning"}'
+            value: 1
+          - labels: 'ALERTS{alertname="YuzuGatewayOwnerStartBacklogShedding", alertstate="firing", instance="g6", job="edge-gateway", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuGatewayOwnerStartBacklogShedding", alertstate="firing"}'
+        eval_time: 5m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuGatewayOwnerStartBacklogShedding", alertstate="firing", instance="g1", job="yuzu-gateway", severity="warning"}'
+            value: 1
+          - labels: 'ALERTS{alertname="YuzuGatewayOwnerStartBacklogShedding", alertstate="firing", instance="g6", job="edge-gateway", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuGatewayOwnerStartBacklogShedding", alertstate="firing"}'
+        eval_time: 7m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuGatewayOwnerStartBacklogShedding", alertstate="firing", instance="g1", job="yuzu-gateway", severity="warning"}'
+            value: 1
+          - labels: 'ALERTS{alertname="YuzuGatewayOwnerStartBacklogShedding", alertstate="firing", instance="g6", job="edge-gateway", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuGatewayOwnerStartBacklogShedding", alertstate="firing"}'
+        eval_time: 15m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuGatewayOwnerStartBacklogShedding", alertstate="firing", instance="g1", job="yuzu-gateway", severity="warning"}'
+            value: 1
+          - labels: 'ALERTS{alertname="YuzuGatewayOwnerStartBacklogShedding", alertstate="firing", instance="g6", job="edge-gateway", severity="warning"}'
+            value: 1
+
+  # YuzuGatewayOwnerStartBacklogShedding at a 15 s scrape: how long refusals
+  # must go on. A rise between two samples is inside a 2-minute window at the
+  # sample that shows it and for 90 s after, so the expression is true from the
+  # first counted refusal until 90 s after the last. h6 -- refusals at 6
+  # samples in a row (1m00s to 2m15s): true from 1m00s to 3m45s, short of the
+  # 3-minute hold, never fires. h7 -- refusals at 7 samples in a row (1m00s to
+  # 2m30s, 90 s from first to last): true from 1m00s to 4m00s, fires at 4m00s,
+  # 3 minutes after the first counted refusal and 90 s after the last, and is
+  # gone at 5m. This file evaluates rules once a minute, so both runs start on
+  # a minute; a rule evaluated every 15 s, as the shipped Prometheus
+  # configuration does, gives the same two answers wherever the run starts.
+  # RED if `for:` were 2m or less (h6 would fire at 3m), if it were 4m or more
+  # (h7 would not fire at 4m), or if the window grew to 3m (h6 would fire at
+  # 4m): this is the case that pins the 2-minute window.
+  - interval: 15s
+    name: gateway owner start backlog shedding - at a 15s scrape six samples of refusals stay silent and seven fire
+    input_series:
+      - series: 'yuzu_gw_register_refused_total{job="yuzu-gateway",instance="h6",reason="owner_start_backlog"}'
+        values: "0x3 1+1x5 6x30"
+      - series: 'yuzu_gw_register_refused_total{job="yuzu-gateway",instance="h7",reason="owner_start_backlog"}'
+        values: "0x3 1+1x6 7x30"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuGatewayOwnerStartBacklogShedding", alertstate="firing"}'
+        eval_time: 3m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuGatewayOwnerStartBacklogShedding", alertstate="firing"}'
+        eval_time: 4m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuGatewayOwnerStartBacklogShedding", alertstate="firing", instance="h7", job="yuzu-gateway", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuGatewayOwnerStartBacklogShedding", alertstate="firing"}'
+        eval_time: 5m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuGatewayOwnerStartBacklogShedding"}'
+        eval_time: 8m
         exp_samples: []
 
   # YuzuGatewayAgentOwnerCrashLoop (OWNER-RESTART, #5695). CASE A (g1) -- one
@@ -8969,6 +9240,339 @@ tests:
         exp_samples:
           - labels: 'ALERTS{alertname="YuzuGuardianBaselineUnpersisted", alertstate="firing", job="yuzu", severity="warning"}'
             value: 1
+
+  # ── YuzuGuardianFixWritesStalled (#10620, Ruling 139) ──────────────────────
+  #
+  # yuzu_fleet_guardian_fix_writes_stalled is the fleet SUM of Spark fix writes not finished past
+  # the 10 s write deadline: an unlabelled server-owned gauge, recomputed every sweep and exported
+  # PER core replica, so these cases feed it directly. The rule is
+  # `sum by (job) (max_over_time(<gauge>[5m])) > 0` with NO `for:`, severity=warning. The series is
+  # ABSENT when healthy or dormant, so the silent cases here always have a firing partner (FW4 has
+  # its own appear step).
+  #
+  # Mutation-checked: each case run alone against each mutant of the rule's own text, in the same
+  # digest-pinned promtool 3.13.1 image, against a scratch rules file holding only this rule. RED
+  # cases listed:
+  #   `> 0` changed to `>= 0`           -> FW3, FW5, FW9, FW12
+  #   `> 0` changed to `== 1`           -> FW2, FW7, FW8, FW11
+  #   `for: 1m` added                   -> FW1, FW5, FW12
+  #   `for: 5m` added                   -> FW1, FW4, FW5, FW6, FW11, FW12
+  #   max_over_time window dropped      -> FW5, FW6, FW9, FW11, FW12
+  #   window [1m]                       -> FW5, FW6, FW9, FW11, FW12
+  #   window [4m]                       -> FW5, FW11, FW12
+  #   window [6m]                       -> FW5, FW9, FW12
+  #   `[5m]` replaced by `[5m:1m]`      -> FW12 (only: every other case samples on the 1m grid)
+  #   max_over_time -> avg_over_time    -> FW11 (only)
+  #   `sum by (job)` -> `max by (job)` or `avg by (job)` -> FW11 (only: they render 3 or 2.5, not 5)
+  #   `{{ $value }}` in the summary replaced by a literal -> FW11 (only)
+  #   peak of the sum instead of the sum of the peaks, `max_over_time(sum by (job) (G)[5m:1m])` -> FW11, FW12
+  #   `sum by (job)` dropped            -> FW1, FW2, FW4-FW12 (the alert then carries an `instance`
+  #                                        label; FW7 and FW8 are the cases written for it)
+  #   gauge name mistyped               -> every case with a firing step (FW1, FW2, FW4-FW12)
+  #   severity changed                  -> FW1, FW2, FW4-FW12
+  #   alertname mistyped                -> FW1, FW2, FW4-FW12
+  # Must-fail-before (#2553): the same cases against a rules file without this rule are RED for
+  # FW1, FW2, FW4-FW12; FW3 expects silence and passes vacuously there, as does every silent step.
+  # FW3 is the only case that expects silence from a rule able to fire, so `>= 0` is the one mutant
+  # it alone catches (FW5 and FW9 also catch it by their tails).
+  #
+  # The dormant rule can only be shown to fire here: a live-rig firing check is a row of the flip
+  # evidence checklist (prefer_spark is off in every released agent).
+
+  # CASE FW1 -- a sustained stall fires at the first evaluation that sees it: there is no `for:` (Ruling 139: the
+  # first nonzero is the trigger). RED if any `for:` is added.
+  - interval: 1m
+    name: fix writes stalled - a sustained stall fires at once, with no hold
+    input_series:
+      - series: 'yuzu_fleet_guardian_fix_writes_stalled{job="yuzu",instance="s1"}'
+        values: "1x60"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuGuardianFixWritesStalled", alertstate="firing"}'
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuGuardianFixWritesStalled", alertstate="firing", job="yuzu", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuGuardianFixWritesStalled", alertstate="firing"}'
+        eval_time: 1m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuGuardianFixWritesStalled", alertstate="firing", job="yuzu", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuGuardianFixWritesStalled", alertstate="firing"}'
+        eval_time: 30m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuGuardianFixWritesStalled", alertstate="firing", job="yuzu", severity="warning"}'
+            value: 1
+
+  # CASE FW2 -- the gauge is a SUM of writes, so one agent can add more than 1: a value of 3 fires. RED if `> 0`
+  # becomes `== 1`.
+  - interval: 1m
+    name: fix writes stalled - a count above 1 fires
+    input_series:
+      - series: 'yuzu_fleet_guardian_fix_writes_stalled{job="yuzu",instance="s1"}'
+        values: "3x60"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuGuardianFixWritesStalled", alertstate="firing"}'
+        eval_time: 5m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuGuardianFixWritesStalled", alertstate="firing", job="yuzu", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuGuardianFixWritesStalled", alertstate="firing"}'
+        eval_time: 30m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuGuardianFixWritesStalled", alertstate="firing", job="yuzu", severity="warning"}'
+            value: 1
+
+  # CASE FW3 -- an explicit 0 is quiet (a non-conforming agent can publish one). RED if `> 0` becomes `>= 0`.
+  - interval: 1m
+    name: fix writes stalled - an explicit zero stays quiet
+    input_series:
+      - series: 'yuzu_fleet_guardian_fix_writes_stalled{job="yuzu",instance="s1"}'
+        values: "0x60"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuGuardianFixWritesStalled", alertstate="firing"}'
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuGuardianFixWritesStalled", alertstate="firing"}'
+        eval_time: 10m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuGuardianFixWritesStalled", alertstate="firing"}'
+        eval_time: 30m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuGuardianFixWritesStalled", alertstate="firing"}'
+        eval_time: 59m
+        exp_samples: []
+
+  # CASE FW4 -- the series is ABSENT for 30 minutes (the healthy and the dormant state: no alert, and no
+  # absent() rule exists), then appears and fires. The firing step is what stops this case passing
+  # against a rule with a mistyped gauge name.
+  - interval: 1m
+    name: fix writes stalled - an absent series is quiet and a later appearance fires
+    input_series:
+      - series: 'yuzu_fleet_guardian_fix_writes_stalled{job="yuzu",instance="s1"}'
+        values: "_x30 1x30"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuGuardianFixWritesStalled", alertstate="firing"}'
+        eval_time: 10m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuGuardianFixWritesStalled", alertstate="firing"}'
+        eval_time: 29m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuGuardianFixWritesStalled", alertstate="firing"}'
+        eval_time: 31m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuGuardianFixWritesStalled", alertstate="firing", job="yuzu", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuGuardianFixWritesStalled", alertstate="firing"}'
+        eval_time: 45m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuGuardianFixWritesStalled", alertstate="firing", job="yuzu", severity="warning"}'
+            value: 1
+
+  # CASE FW5 -- ONE nonzero sample fires, stays up through the 5m window, and is gone when the left-open window
+  # passes it (last 1 at minute 0: firing at 4m, gone at 5m). Pins the window width and the missing
+  # hold. RED if a `for:` is added, or the window is not [5m].
+  - interval: 1m
+    name: fix writes stalled - a one sample blip fires, then clears when the window passes it
+    input_series:
+      - series: 'yuzu_fleet_guardian_fix_writes_stalled{job="yuzu",instance="s1"}'
+        values: "1 0x59"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuGuardianFixWritesStalled", alertstate="firing"}'
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuGuardianFixWritesStalled", alertstate="firing", job="yuzu", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuGuardianFixWritesStalled", alertstate="firing"}'
+        eval_time: 4m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuGuardianFixWritesStalled", alertstate="firing", job="yuzu", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuGuardianFixWritesStalled", alertstate="firing"}'
+        eval_time: 5m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuGuardianFixWritesStalled", alertstate="firing"}'
+        eval_time: 30m
+        exp_samples: []
+
+  # CASE FW6 -- the series goes ABSENT for two scrapes at a time inside a persistent stall (a heartbeat missed
+  # past the 90 s staleness prune): the alert stays continuously firing. `stale`, not `_`: a `_` gap
+  # shorter than the lookback leaves the bare gauge readable and would not discriminate. RED if the
+  # max_over_time window is removed or shortened to 1m.
+  - interval: 1m
+    name: fix writes stalled - repeated two scrape gaps do not clear the alert
+    input_series:
+      - series: 'yuzu_fleet_guardian_fix_writes_stalled{job="yuzu",instance="s1"}'
+        values: "1 1 1 stale stale 1 1 1 stale stale 1 1 1 stale stale 1 1 1 stale stale 1 1 1 stale stale 1 1 1 stale stale 1 1 1 stale stale 1 1 1 stale stale 1 1 1 stale stale 1 1 1 stale stale 1 1 1 stale stale 1 1 1 stale stale"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuGuardianFixWritesStalled", alertstate="firing"}'
+        eval_time: 2m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuGuardianFixWritesStalled", alertstate="firing", job="yuzu", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuGuardianFixWritesStalled", alertstate="firing"}'
+        eval_time: 4m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuGuardianFixWritesStalled", alertstate="firing", job="yuzu", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuGuardianFixWritesStalled", alertstate="firing"}'
+        eval_time: 8m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuGuardianFixWritesStalled", alertstate="firing", job="yuzu", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuGuardianFixWritesStalled", alertstate="firing"}'
+        eval_time: 30m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuGuardianFixWritesStalled", alertstate="firing", job="yuzu", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuGuardianFixWritesStalled", alertstate="firing"}'
+        eval_time: 55m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuGuardianFixWritesStalled", alertstate="firing", job="yuzu", severity="warning"}'
+            value: 1
+
+  # CASE FW7 -- two core replicas export the same stall: ONE alert, with no `instance` label. RED if
+  # `sum by (job)` is dropped.
+  - interval: 1m
+    name: fix writes stalled - two replicas give one alert without an instance label
+    input_series:
+      - series: 'yuzu_fleet_guardian_fix_writes_stalled{job="yuzu",instance="s1"}'
+        values: "1x60"
+      - series: 'yuzu_fleet_guardian_fix_writes_stalled{job="yuzu",instance="s2"}'
+        values: "1x60"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuGuardianFixWritesStalled", alertstate="firing"}'
+        eval_time: 10m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuGuardianFixWritesStalled", alertstate="firing", job="yuzu", severity="warning"}'
+            value: 1
+
+  # CASE FW8 -- the stall moves from replica s1 to s2 (a failover, overlapping two minutes): one alert, never
+  # clearing. RED if `sum by (job)` is dropped (the replicas then alert separately) or `> 0` becomes `== 1`
+  # (the overlap sums to 2). The two series overlap, so no window width is tested here.
+  - interval: 1m
+    name: fix writes stalled - moving between replicas does not clear the alert
+    input_series:
+      - series: 'yuzu_fleet_guardian_fix_writes_stalled{job="yuzu",instance="s1"}'
+        values: "1x20 stale"
+      - series: 'yuzu_fleet_guardian_fix_writes_stalled{job="yuzu",instance="s2"}'
+        values: "_x18 1x42"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuGuardianFixWritesStalled", alertstate="firing"}'
+        eval_time: 10m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuGuardianFixWritesStalled", alertstate="firing", job="yuzu", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuGuardianFixWritesStalled", alertstate="firing"}'
+        eval_time: 19m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuGuardianFixWritesStalled", alertstate="firing", job="yuzu", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuGuardianFixWritesStalled", alertstate="firing"}'
+        eval_time: 21m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuGuardianFixWritesStalled", alertstate="firing", job="yuzu", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuGuardianFixWritesStalled", alertstate="firing"}'
+        eval_time: 30m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuGuardianFixWritesStalled", alertstate="firing", job="yuzu", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuGuardianFixWritesStalled", alertstate="firing"}'
+        eval_time: 40m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuGuardianFixWritesStalled", alertstate="firing", job="yuzu", severity="warning"}'
+            value: 1
+
+  # CASE FW9 -- CHARACTERISATION of a documented limit, NOT a requirement. A stream of brief stalls on
+  # different agents (one series stands for them here), one sample every 4 minutes, keep the 5m window non-empty, so the alert stays
+  # firing between them (the same limit as the baseline rule's CH-1). It pins today's behaviour so a
+  # change is deliberate.
+  - interval: 1m
+    name: fix writes stalled - a one sample blip every 4 minutes stays firing (documented limit of > 0)
+    input_series:
+      - series: 'yuzu_fleet_guardian_fix_writes_stalled{job="yuzu",instance="s1"}'
+        values: "1 0 0 0 1 0 0 0 1 0 0 0 1 0 0 0 1 0 0 0 1 0 0 0 1 0 0 0 1 0 0 0 1 0 0 0 1 0 0 0"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuGuardianFixWritesStalled", alertstate="firing"}'
+        eval_time: 15m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuGuardianFixWritesStalled", alertstate="firing", job="yuzu", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuGuardianFixWritesStalled", alertstate="firing"}'
+        eval_time: 20m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuGuardianFixWritesStalled", alertstate="firing", job="yuzu", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuGuardianFixWritesStalled", alertstate="firing"}'
+        eval_time: 36m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuGuardianFixWritesStalled", alertstate="firing", job="yuzu", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuGuardianFixWritesStalled", alertstate="firing"}'
+        eval_time: 41m
+        exp_samples: []
+
+  # CASE FW10 -- the alert's text and runbook link. RED if the "writes, not rules or agents" sentence, the
+  # absent-is-not-clean caveat or the runbook anchor is lost.
+  - interval: 1m
+    name: fix writes stalled - the text says what the figure counts and links the runbook
+    input_series:
+      - series: 'yuzu_fleet_guardian_fix_writes_stalled{job="yuzu",instance="s1"}'
+        values: "1x10"
+    alert_rule_test:
+      - alertname: YuzuGuardianFixWritesStalled
+        eval_time: 5m
+        exp_alerts:
+          - exp_labels: {job: yuzu, severity: warning}
+            exp_annotations:
+              summary: "About 1 Spark fix write(s) have not finished within their 10 s deadline"
+              description: "Across the fleet, about 1 Spark fix write(s) (a registry write or a service control call) were reported not finished past the 10 second write deadline in the last 5 minutes. The figure is the sum, over core replicas, of each replica's own highest count in that window, so peaks that did not coincide add up and a failover can count one agent twice for a few minutes. It counts WRITES, not rules or agents: one agent can add more than 1. The count can include a write that was queued behind a hung call and never started. It names no agent and carries no os label (Windows is the only platform with a fix path). Firing is the owner's revisit trigger from Ruling 107 (the first nonzero on any agent reopens the stalled-write items): record it on issue #10620 or in the incident record and re-decide those items rather than clearing it quietly. Find the agent and rule from the guard.unhealthy events (\"fix write has not finished\"), but treat them as candidates only: the agent can skip the event, so match one to the time this alert fired and confirm a current cause on that host (runbook step 2) before restarting it (step 3). The figure is agent-self-reported, hence a warning. If no event and no cause on a host explains it, record it as unverified: a nonzero yuzu_fleet_guardian_health_tag_rejected supports a forged or buggy agent, but zero does not rule one out. The alert stays up until about 5 minutes after the last nonzero sample, and it cannot see a read that hangs before any write, an evaluation pass stuck after its write returned, or a stall shorter than one heartbeat (30 s by default). It can also clear while the cause remains. An agent that stalls and then restarts, or that stalls and goes silent for 90 seconds, drops its series: read YuzuAgentDisconnected alongside, which may not cover a short silence. A server sweep that throws, or wedges between clearing and publishing its gauges, does the same: watch yuzu_fleet_health_sweep_last_success_timestamp_seconds and yuzu_server_health_sweep_failures_total. A genuine series exists only on an agent running prefer_spark (no released agent does; a forged or erroneous report can still raise this alert today), and an absent series is the healthy state, so a quiet alert does not show that fix writes are being measured: read sum by (job) (yuzu_fleet_agents_guardian_fix_reporting{os=\"windows\"} - yuzu_fleet_agents_guardian_fix_disabled{os=\"windows\"}), which counts Spark-path agents that can have a fix coordinator (subtract before summing: a replica caught in the middle of a sweep then drops out instead of skewing the figure, and a missing pair reads as no data). The 5 minute window and the absence of a hold are not tuned against fleet data; revisit them at the Spark flip."
+              runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/guaranteed-state.md#a-fix-write-that-does-not-finish"
+
+  # CASE FW11 -- the figure in the text is the SUM across replicas of each replica's MAXIMUM over the
+  # window, and the peaks need not coincide: s1 peaks at 3 (minute 1) and s2 at 2 (minute 5), never
+  # together (at most 3 at once), so the text reads "About 5". RED if the aggregation becomes max,
+  # avg or min (they render 3, 2.5 or less), if max_over_time becomes avg_over_time (neither series
+  # averages above 1), if the window shrinks to [1m] (only s2's peak is left: 2), if the rule takes
+  # the peak of the sum instead of the sum of the peaks (3), or if the template is replaced by a literal.
+  - interval: 1m
+    name: fix writes stalled - the text renders the summed peak figure
+    input_series:
+      - series: 'yuzu_fleet_guardian_fix_writes_stalled{job="yuzu",instance="s1"}'
+        values: "0 3 0 0 0 0 0 0 0 0"
+      - series: 'yuzu_fleet_guardian_fix_writes_stalled{job="yuzu",instance="s2"}'
+        values: "0 0 0 0 0 2 0 0 0 0"
+    alert_rule_test:
+      - alertname: YuzuGuardianFixWritesStalled
+        eval_time: 5m
+        exp_alerts:
+          - exp_labels: {job: yuzu, severity: warning}
+            exp_annotations:
+              summary: "About 5 Spark fix write(s) have not finished within their 10 s deadline"
+              description: "Across the fleet, about 5 Spark fix write(s) (a registry write or a service control call) were reported not finished past the 10 second write deadline in the last 5 minutes. The figure is the sum, over core replicas, of each replica's own highest count in that window, so peaks that did not coincide add up and a failover can count one agent twice for a few minutes. It counts WRITES, not rules or agents: one agent can add more than 1. The count can include a write that was queued behind a hung call and never started. It names no agent and carries no os label (Windows is the only platform with a fix path). Firing is the owner's revisit trigger from Ruling 107 (the first nonzero on any agent reopens the stalled-write items): record it on issue #10620 or in the incident record and re-decide those items rather than clearing it quietly. Find the agent and rule from the guard.unhealthy events (\"fix write has not finished\"), but treat them as candidates only: the agent can skip the event, so match one to the time this alert fired and confirm a current cause on that host (runbook step 2) before restarting it (step 3). The figure is agent-self-reported, hence a warning. If no event and no cause on a host explains it, record it as unverified: a nonzero yuzu_fleet_guardian_health_tag_rejected supports a forged or buggy agent, but zero does not rule one out. The alert stays up until about 5 minutes after the last nonzero sample, and it cannot see a read that hangs before any write, an evaluation pass stuck after its write returned, or a stall shorter than one heartbeat (30 s by default). It can also clear while the cause remains. An agent that stalls and then restarts, or that stalls and goes silent for 90 seconds, drops its series: read YuzuAgentDisconnected alongside, which may not cover a short silence. A server sweep that throws, or wedges between clearing and publishing its gauges, does the same: watch yuzu_fleet_health_sweep_last_success_timestamp_seconds and yuzu_server_health_sweep_failures_total. A genuine series exists only on an agent running prefer_spark (no released agent does; a forged or erroneous report can still raise this alert today), and an absent series is the healthy state, so a quiet alert does not show that fix writes are being measured: read sum by (job) (yuzu_fleet_agents_guardian_fix_reporting{os=\"windows\"} - yuzu_fleet_agents_guardian_fix_disabled{os=\"windows\"}), which counts Spark-path agents that can have a fix coordinator (subtract before summing: a replica caught in the middle of a sweep then drops out instead of skewing the figure, and a missing pair reads as no data). The 5 minute window and the absence of a hold are not tuned against fleet data; revisit them at the Spark flip."
+              runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/guaranteed-state.md#a-fix-write-that-does-not-finish"
+
+  # CASE FW12 -- a blip BETWEEN one-minute rule evaluations: a single 15 s sample of 1 at 1m45s (a stall
+  # shorter than a heartbeat can be seen this way when its sample lands off the evaluation grid). The
+  # rule evaluates the series at its own samples, so it fires at the 2m evaluation, still fires at 6m
+  # (the [5m] window still holds the 1m45s sample) and is gone at 7m. RED if the `[5m]` window is
+  # replaced by the subquery `[5m:1m]`, which samples only on the evaluation grid and never sees it.
+  - interval: 15s
+    name: fix writes stalled - a blip between evaluations is seen, then clears
+    input_series:
+      - series: 'yuzu_fleet_guardian_fix_writes_stalled{job="yuzu",instance="s1"}'
+        values: "0x6 1 0x200"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuGuardianFixWritesStalled", alertstate="firing"}'
+        eval_time: 2m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuGuardianFixWritesStalled", alertstate="firing", job="yuzu", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuGuardianFixWritesStalled", alertstate="firing"}'
+        eval_time: 6m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuGuardianFixWritesStalled", alertstate="firing", job="yuzu", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuGuardianFixWritesStalled", alertstate="firing"}'
+        eval_time: 7m
+        exp_samples: []
 
   # ── YuzuSparkFileMechanismInert / YuzuSparkRegistryMechanismInert (#2084) ──────
   #
@@ -14787,6 +15391,82 @@ tests:
         eval_time: 30m
         exp_samples: []
 
+  # CASE G6-FWD-A (Gate 6, scale/release) -- one forward failing with an unexpected
+  # gRPC status after send (status="other") pages at once; flat zero and other
+  # statuses stay quiet.
+  - interval: 1m
+    name: gateway forward failed - status other pages with no hold
+    input_series:
+      - series: 'yuzu_server_gateway_forward_total{job="yuzu",instance="s1",cluster_id="default",status="other"}'
+        values: "0x5 1x30"
+      - series: 'yuzu_server_gateway_forward_total{job="yuzu",instance="s2",cluster_id="default",status="other"}'
+        values: "0x30"
+      - series: 'yuzu_server_gateway_forward_total{job="yuzu",instance="s3",cluster_id="default",status="ok"}'
+        values: "0+3x30"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuGatewayForwardFailed", alertstate="firing"}'
+        eval_time: 7m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuGatewayForwardFailed", alertstate="firing", cluster_id="default", instance="s1", job="yuzu", severity="warning", status="other"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuGatewayForwardFailed"}'
+        eval_time: 25m
+        exp_samples: []
+
+  # CASE G6-FWD-B -- a queue that drains between fan-outs never alerts; one that
+  # stays non-empty for 10 m is pending, and fires after the 5 m hold.
+  - interval: 1m
+    name: gateway forward backlog - a queue that never empties fires after 15 minutes
+    input_series:
+      - series: 'yuzu_server_gateway_forward_queued_batches{job="yuzu",instance="s1"}'
+        values: "0x2 20x40"
+      - series: 'yuzu_server_gateway_forward_queued_batches{job="yuzu",instance="s2"}'
+        values: "0 20 30 0 20 30 0 20 30 0 20 30 0 20 30 0 20 30 0 20 30 0 20 30 0 20 30 0 20 30 0 20 30 0"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuGatewayForwardBacklog", alertstate="firing"}'
+        eval_time: 15m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuGatewayForwardBacklog", alertstate="pending"}'
+        eval_time: 14m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuGatewayForwardBacklog", alertstate="pending", instance="s1", job="yuzu", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuGatewayForwardBacklog", alertstate="firing"}'
+        eval_time: 20m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuGatewayForwardBacklog", alertstate="firing", instance="s1", job="yuzu", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuGatewayForwardBacklog", instance="s2"}'
+        eval_time: 30m
+        exp_samples: []
+
+  # CASE G6-C6-1 (Gate 6, scale/release) -- registry.write rows not recorded because
+  # the ingest gate shed the frame, or the frame budget dropped it, page critical with
+  # no hold; the per-agent budget (suppressed) and a failed store write
+  # (persist_failed, alerted through yuzu_server_audit_emit_failed_total) do not.
+  - interval: 1m
+    name: registry audit evidence dropped - ingest_gate_timeout and frame_cap page at once
+    input_series:
+      - series: 'yuzu_server_registry_audit_dropped_total{job="yuzu",instance="s1",reason="ingest_gate_timeout"}'
+        values: "0x5 3x30"
+      - series: 'yuzu_server_registry_audit_dropped_total{job="yuzu",instance="s2",reason="frame_cap"}'
+        values: "0x5 2x30"
+      - series: 'yuzu_server_registry_audit_dropped_total{job="yuzu",instance="s3",reason="suppressed"}'
+        values: "0+5x30"
+      - series: 'yuzu_server_registry_audit_dropped_total{job="yuzu",instance="s3",reason="persist_failed"}'
+        values: "0+5x30"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuRegistryAuditEvidenceDropped", alertstate="firing"}'
+        eval_time: 7m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuRegistryAuditEvidenceDropped", alertstate="firing", instance="s1", reason="ingest_gate_timeout", severity="critical"}'
+            value: 1
+          - labels: 'ALERTS{alertname="YuzuRegistryAuditEvidenceDropped", alertstate="firing", instance="s2", reason="frame_cap", severity="critical"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuRegistryAuditEvidenceDropped"}'
+        eval_time: 30m
+        exp_samples: []
+
   # ===== yuzu-live-signals (#9221 follow-up): the two live-card counters =====
   # YuzuLiveResultRecordLookupDegraded: `sum by (instance) (increase(...[15m])) >= 240`, no hold.
   #   240 is about 14 seconds of a failing store with one full live page open (11 pollers, about
@@ -15150,4 +15830,948 @@ tests:
         eval_time: 6m
         exp_samples:
           - labels: 'ALERTS{alertname="YuzuOidcSignInAuthStoreWriteFailed", alertstate="firing", instance="s1", severity="warning"}'
+            value: 1
+
+  # FOUR-EYES CASE A -- a server that turned four-eyes off fires at once, and only that instance.
+  - interval: 1m
+    name: four-eyes disabled - the instance whose counter moved fires
+    input_series:
+      - series: 'yuzu_four_eyes_critical_events_total{job="yuzu",instance="s1",event="four_eyes.disabled"}'
+        values: "1x10"
+      - series: 'yuzu_four_eyes_critical_events_total{job="yuzu",instance="s2",event="four_eyes.disabled"}'
+        values: "0x10"
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: YuzuFourEyesDisabled
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              instance: s1
+            exp_annotations:
+              summary: "Four-eyes was turned off on s1"
+              description: "s1 started with --four-eyes-acknowledge-disable and turned the durable four-eyes state off, so actions that change a device no longer need a second person. The change is recorded as a four_eyes.disabled critical audit row. Check that the change was intended and approved. The alert stays on until that server restarts."
+              runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/four-eyes.md#recovery"
+
+  # FOUR-EYES CASE B -- an enable is not a disable: nothing fires.
+  - interval: 1m
+    name: four-eyes disabled - an enable and a zero disable counter are quiet
+    input_series:
+      - series: 'yuzu_four_eyes_critical_events_total{job="yuzu",instance="s1",event="four_eyes.enabled"}'
+        values: "1x10"
+      - series: 'yuzu_four_eyes_critical_events_total{job="yuzu",instance="s1",event="four_eyes.disabled"}'
+        values: "0x10"
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: YuzuFourEyesDisabled
+        exp_alerts: []
+
+  # FOUR-EYES CASE C -- a mismatch held 5 minutes fires.
+  - interval: 1m
+    name: four-eyes state mismatch - fires after the 5 minute hold
+    input_series:
+      - series: 'yuzu_four_eyes_state_mismatch{job="yuzu",instance="s1"}'
+        values: "1x10"
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: YuzuFourEyesStateMismatch
+        exp_alerts: []
+      - eval_time: 6m
+        alertname: YuzuFourEyesStateMismatch
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              instance: s1
+            exp_annotations:
+              summary: "Four-eyes flag and durable state disagree on s1"
+              description: "On s1 the --four-eyes-mandatory flag and the durable four-eyes state have disagreed for 5 minutes. The server enforces four-eyes either way. If its flag is on, writing the state failed: check the database and the audit store. If its flag is off, another server turned four-eyes on: start this one with the flag too, or turn four-eyes off deliberately with --four-eyes-acknowledge-disable."
+              runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/four-eyes.md#recovery"
+
+  # FOUR-EYES CASE D -- a mismatch that clears inside the hold (a boot that retried) is quiet.
+  - interval: 1m
+    name: four-eyes state mismatch - a short mismatch is quiet
+    input_series:
+      - series: 'yuzu_four_eyes_state_mismatch{job="yuzu",instance="s1"}'
+        values: "1 1 1 0x10"
+    alert_rule_test:
+      - eval_time: 8m
+        alertname: YuzuFourEyesStateMismatch
+        exp_alerts: []
+
+  # FOUR-EYES CASE G -- an automation four-eyes stopped fires at once, per instance, automation and reason.
+  - interval: 1m
+    name: four-eyes automation refused - a refused schedule fires
+    input_series:
+      - series: 'yuzu_four_eyes_automation_refused_total{job="yuzu",instance="s1",automation="schedule",reason="second_person_required"}'
+        values: "0 0 1 2 2"
+      - series: 'yuzu_four_eyes_automation_refused_total{job="yuzu",instance="s1",automation="deployment",reason="second_person_required"}'
+        values: "0 0 0 0 0"
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: YuzuFourEyesAutomationRefused
+        exp_alerts: []
+      - eval_time: 3m
+        alertname: YuzuFourEyesAutomationRefused
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              instance: s1
+              automation: schedule
+              reason: second_person_required
+            exp_annotations:
+              summary: "Four-eyes stopped a schedule automation on s1"
+              description: "On s1 four-eyes refused a schedule run with second_person_required in the last 15 minutes, before anything was sent. While four-eyes is enforcing, schedules, policy remediation, policy checks and /auto Deploy runs that change a device do not run. schedule with second_person_required: disable the schedule its audit row names. policy_check with second_person_required: disable the policy its blocked rows or policy.dispatch row name. deployment: close its deploy page, or delete the deployment. schedule_delivery and policy_remediation: nothing to disable, it clears 15 minutes after the last refusal. With four_eyes_state_unknown the state could not be read: see YuzuFourEyesStateUnknown."
+              runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/four-eyes.md#automations-that-stop-while-four-eyes-is-enforcing"
+
+  # FOUR-EYES CASE G2 -- a held deployment with an unreadable state fires under its own labels,
+  # and clears about 15 minutes after the last refusal.
+  - interval: 1m
+    name: four-eyes automation refused - an unreadable state on a deployment fires and clears
+    input_series:
+      - series: 'yuzu_four_eyes_automation_refused_total{job="yuzu",instance="s2",automation="deployment",reason="four_eyes_state_unknown"}'
+        values: "0 0 1 1x30"
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: YuzuFourEyesAutomationRefused
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              instance: s2
+              automation: deployment
+              reason: four_eyes_state_unknown
+            exp_annotations:
+              summary: "Four-eyes stopped a deployment automation on s2"
+              description: "On s2 four-eyes refused a deployment run with four_eyes_state_unknown in the last 15 minutes, before anything was sent. While four-eyes is enforcing, schedules, policy remediation, policy checks and /auto Deploy runs that change a device do not run. schedule with second_person_required: disable the schedule its audit row names. policy_check with second_person_required: disable the policy its blocked rows or policy.dispatch row name. deployment: close its deploy page, or delete the deployment. schedule_delivery and policy_remediation: nothing to disable, it clears 15 minutes after the last refusal. With four_eyes_state_unknown the state could not be read: see YuzuFourEyesStateUnknown."
+              runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/four-eyes.md#automations-that-stop-while-four-eyes-is-enforcing"
+      - eval_time: 25m
+        alertname: YuzuFourEyesAutomationRefused
+        exp_alerts: []
+
+  # FOUR-EYES CASE H -- the pre-seeded zeros and a refusal older than the window are quiet.
+  - interval: 1m
+    name: four-eyes automation refused - seeded zeros and an old refusal are quiet
+    input_series:
+      - series: 'yuzu_four_eyes_automation_refused_total{job="yuzu",instance="s1",automation="policy_remediation",reason="second_person_required"}'
+        values: "0 1 1x30"
+      - series: 'yuzu_four_eyes_automation_refused_total{job="yuzu",instance="s1",automation="deployment",reason="four_eyes_state_unknown"}'
+        values: "0x31"
+    alert_rule_test:
+      - eval_time: 25m
+        alertname: YuzuFourEyesAutomationRefused
+        exp_alerts: []
+
+  # FOUR-EYES CASE E -- stale past 180 s fires.
+  - interval: 1m
+    name: four-eyes state unknown - stale past 180 s fires
+    input_series:
+      - series: 'yuzu_four_eyes_state_stale{job="yuzu",instance="s1"}'
+        values: "0 60 120 180 240 300"
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: YuzuFourEyesStateUnknown
+        exp_alerts: []
+      - eval_time: 4m
+        alertname: YuzuFourEyesStateUnknown
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              instance: s1
+            exp_annotations:
+              summary: "Four-eyes state unreadable on s1; every change is refused"
+              description: "s1 has not read the durable four-eyes state for 240 seconds. With its own --four-eyes-mandatory flag off it refuses every action that changes a device with four_eyes_state_unknown; with the flag on it already refuses them with second_person_required and this alert only says the state cannot be read. Check the database connection (YuzuPgPoolSaturated, YuzuPgAcquireWaitHigh). The server returns to normal on the next successful read, which it retries every 10 seconds."
+              runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/four-eyes.md#recovery"
+
+  # FOUR-EYES CASE F -- a healthy server reads every 60 s: stale stays at or under 60, quiet.
+  - interval: 1m
+    name: four-eyes state unknown - a healthy refresh is quiet
+    input_series:
+      - series: 'yuzu_four_eyes_state_stale{job="yuzu",instance="s1"}'
+        values: "0 60 0 60 0 60 0 60"
+    alert_rule_test:
+      - eval_time: 7m
+        alertname: YuzuFourEyesStateUnknown
+        exp_alerts: []
+
+  # ── Outbound request engine (group yuzu-outbound) ───────────────────────────
+  #
+  # The metric names below are the exact series the outbound code exports;
+  # tests/test_outbound_alert_metric_names.py fails if a name here drifts from
+  # the exporter (promtool alone cannot know it, so a renamed series would leave
+  # every case green against input series nothing ever emits). The thresholds
+  # are design choices, not fleet data. Each rule has a firing case and a near-miss
+  # that must stay quiet; some rules also have a case that shows them resolving.
+
+  # CASE - a request ending dead fires one warning for the job (the second replica
+  # did nothing: `sum by (job)` gives one alert) and clears once the 15 minute
+  # window has passed the transition. RED if the state label drifts, the window or
+  # the comparison changes, or the aggregation is dropped (two alerts).
+  - interval: 1m
+    name: outbound dead - a request ending dead fires, then clears
+    input_series:
+      - series: 'yuzu_server_outbound_requests_total{job="yuzu",instance="s1",state="dead"}'
+        values: "0 0 0 1 1x40"
+      - series: 'yuzu_server_outbound_requests_total{job="yuzu",instance="s2",state="dead"}'
+        values: "0x41"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuOutboundRequestDead", alertstate="firing"}'
+        eval_time: 2m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuOutboundRequestDead", alertstate="firing"}'
+        eval_time: 5m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuOutboundRequestDead", alertstate="firing", job="yuzu", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuOutboundRequestDead", alertstate="firing"}'
+        eval_time: 15m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuOutboundRequestDead", alertstate="firing", job="yuzu", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuOutboundRequestDead", alertstate="firing"}'
+        eval_time: 25m
+        exp_samples: []
+
+  # CASE - other states moving, and a dead counter that does not move, stay quiet.
+  # RED if the selector loses `state="dead"`.
+  - interval: 1m
+    name: outbound dead - other states moving and a flat dead counter stay quiet
+    input_series:
+      - series: 'yuzu_server_outbound_requests_total{job="yuzu",instance="s1",state="dead"}'
+        values: "0x20"
+      - series: 'yuzu_server_outbound_requests_total{job="yuzu",instance="s1",state="delivered"}'
+        values: "0+1x20"
+      - series: 'yuzu_server_outbound_requests_total{job="yuzu",instance="s1",state="expired"}'
+        values: "0+1x20"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuOutboundRequestDead", alertstate="firing"}'
+        eval_time: 10m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuOutboundRequestDead", alertstate="firing"}'
+        eval_time: 19m
+        exp_samples: []
+
+  # CASE - a request expiring before delivery fires a warning and clears after the window.
+  # RED if the state label drifts or the rule stops reading `expired`.
+  - interval: 1m
+    name: outbound expired - a request expiring before delivery fires, then clears
+    input_series:
+      - series: 'yuzu_server_outbound_requests_total{job="yuzu",instance="s1",state="expired"}'
+        values: "0 0 0 1 1x40"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuOutboundRequestExpiredUnsent", alertstate="firing"}'
+        eval_time: 2m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuOutboundRequestExpiredUnsent", alertstate="firing"}'
+        eval_time: 5m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuOutboundRequestExpiredUnsent", alertstate="firing", job="yuzu", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuOutboundRequestExpiredUnsent", alertstate="firing"}'
+        eval_time: 15m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuOutboundRequestExpiredUnsent", alertstate="firing", job="yuzu", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuOutboundRequestExpiredUnsent", alertstate="firing"}'
+        eval_time: 25m
+        exp_samples: []
+
+  # CASE - a request ending dead does not fire the expired rule.
+  - interval: 1m
+    name: outbound expired - a dead request does not fire the expired rule
+    input_series:
+      - series: 'yuzu_server_outbound_requests_total{job="yuzu",instance="s1",state="dead"}'
+        values: "0 0 0 1 1x20"
+      - series: 'yuzu_server_outbound_requests_total{job="yuzu",instance="s1",state="expired"}'
+        values: "0x21"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuOutboundRequestExpiredUnsent", alertstate="firing"}'
+        eval_time: 10m
+        exp_samples: []
+
+  # CASE - the oldest waiting request past 4 hours for 5 minutes fires critical, and
+  # resolves when it is dealt with. RED if the threshold, `for:` or the severity
+  # changes.
+  - interval: 1m
+    name: outbound needs_resolution overdue - past 4 hours fires, then resolves
+    input_series:
+      - series: 'yuzu_server_outbound_needs_resolution_oldest_age_seconds{job="yuzu",instance="s1"}'
+        values: "14401x8 0x10"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuOutboundNeedsResolutionOverdue", alertstate="firing"}'
+        eval_time: 4m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuOutboundNeedsResolutionOverdue", alertstate="firing"}'
+        eval_time: 7m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuOutboundNeedsResolutionOverdue", alertstate="firing", job="yuzu", severity="critical"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuOutboundNeedsResolutionOverdue", alertstate="firing"}'
+        eval_time: 12m
+        exp_samples: []
+
+  # CASE - exactly 4 hours stays quiet (the comparison is strict).
+  - interval: 1m
+    name: outbound needs_resolution overdue - exactly 4 hours stays quiet
+    input_series:
+      - series: 'yuzu_server_outbound_needs_resolution_oldest_age_seconds{job="yuzu",instance="s1"}'
+        values: "14400x12"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuOutboundNeedsResolutionOverdue", alertstate="firing"}'
+        eval_time: 10m
+        exp_samples: []
+
+  # CASE - an age past 4 hours for under 5 minutes stays quiet (pins `for:`).
+  - interval: 1m
+    name: outbound needs_resolution overdue - a short excursion stays quiet
+    input_series:
+      - series: 'yuzu_server_outbound_needs_resolution_oldest_age_seconds{job="yuzu",instance="s1"}'
+        values: "14401 14401 14401 0x10"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuOutboundNeedsResolutionOverdue", alertstate="firing"}'
+        eval_time: 4m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuOutboundNeedsResolutionOverdue", alertstate="firing"}'
+        eval_time: 8m
+        exp_samples: []
+
+  # CASE - a request waiting for 30 minutes raises the informational alert, and it
+  # clears when the queue of waiting requests is empty. RED if the severity or
+  # `for:` changes.
+  - interval: 1m
+    name: outbound needs_resolution - waiting for 30 minutes raises info, then clears
+    input_series:
+      - series: 'yuzu_server_outbound_needs_resolution{job="yuzu",instance="s1"}'
+        values: "1x40 0x15"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuOutboundNeedsResolution", alertstate="firing"}'
+        eval_time: 25m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuOutboundNeedsResolution", alertstate="firing"}'
+        eval_time: 35m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuOutboundNeedsResolution", alertstate="firing", job="yuzu", severity="info"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuOutboundNeedsResolution", alertstate="firing"}'
+        eval_time: 50m
+        exp_samples: []
+
+  # CASE - 99 waiting for 40 minutes fires the informational alert; 100 waiting
+  # for 40 minutes does not (that is the backlog band). RED if the upper bound of
+  # the informational rule moves or is dropped.
+  - interval: 1m
+    name: outbound needs_resolution - bands are disjoint at 99 and 100
+    input_series:
+      - series: 'yuzu_server_outbound_needs_resolution{job="yuzu",instance="s1"}'
+        values: "99x40"
+      - series: 'yuzu_server_outbound_needs_resolution{job="other",instance="o1"}'
+        values: "100x40"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuOutboundNeedsResolution", alertstate="firing"}'
+        eval_time: 35m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuOutboundNeedsResolution", alertstate="firing", job="yuzu", severity="info"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuOutboundNeedsResolutionBacklog", alertstate="firing"}'
+        eval_time: 35m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuOutboundNeedsResolutionBacklog", alertstate="firing", job="other", severity="warning"}'
+            value: 1
+
+  # CASE - none waiting, and a wait shorter than 30 minutes, stay quiet.
+  - interval: 1m
+    name: outbound needs_resolution - none waiting and a short wait stay quiet
+    input_series:
+      - series: 'yuzu_server_outbound_needs_resolution{job="yuzu",instance="s1"}'
+        values: "0x50"
+      - series: 'yuzu_server_outbound_needs_resolution{job="other",instance="o1"}'
+        values: "2x20 0x30"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuOutboundNeedsResolution", alertstate="firing"}'
+        eval_time: 40m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuOutboundNeedsResolution", alertstate="firing"}'
+        eval_time: 45m
+        exp_samples: []
+
+  # CASE - 5 waiting for 40 minutes with the oldest at 600 seconds fires the
+  # informational alert and not the overdue alert. RED if the informational rule
+  # stops firing below the 4 hour age.
+  - interval: 1m
+    name: outbound needs_resolution - a young wait raises info and not overdue
+    input_series:
+      - series: 'yuzu_server_outbound_needs_resolution{job="yuzu",instance="s1"}'
+        values: "5x50"
+      - series: 'yuzu_server_outbound_needs_resolution_oldest_age_seconds{job="yuzu",instance="s1"}'
+        values: "600x50"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuOutboundNeedsResolution", alertstate="firing"}'
+        eval_time: 40m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuOutboundNeedsResolution", alertstate="firing", job="yuzu", severity="info"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuOutboundNeedsResolutionOverdue", alertstate="firing"}'
+        eval_time: 40m
+        exp_samples: []
+
+  # CASE - 5 waiting for 40 minutes with the oldest at 15000 seconds fires the
+  # critical overdue alert and not the informational one. RED if the informational
+  # rule stops yielding to the overdue condition.
+  - interval: 1m
+    name: outbound needs_resolution - an overdue wait fires overdue and not info
+    input_series:
+      - series: 'yuzu_server_outbound_needs_resolution{job="yuzu",instance="s1"}'
+        values: "5x50"
+      - series: 'yuzu_server_outbound_needs_resolution_oldest_age_seconds{job="yuzu",instance="s1"}'
+        values: "15000x50"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuOutboundNeedsResolutionOverdue", alertstate="firing"}'
+        eval_time: 40m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuOutboundNeedsResolutionOverdue", alertstate="firing", job="yuzu", severity="critical"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuOutboundNeedsResolution", alertstate="firing"}'
+        eval_time: 40m
+        exp_samples: []
+
+  # CASE - 100 waiting requests for 10 minutes fires a warning. RED if the
+  # comparison becomes strict or the threshold moves.
+  - interval: 1m
+    name: outbound needs_resolution backlog - 100 waiting for 10 minutes fires
+    input_series:
+      - series: 'yuzu_server_outbound_needs_resolution{job="yuzu",instance="s1"}'
+        values: "100x25"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuOutboundNeedsResolutionBacklog", alertstate="firing"}'
+        eval_time: 8m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuOutboundNeedsResolutionBacklog", alertstate="firing"}'
+        eval_time: 13m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuOutboundNeedsResolutionBacklog", alertstate="firing", job="yuzu", severity="warning"}'
+            value: 1
+
+  # CASE - 99 waiting stays quiet.
+  - interval: 1m
+    name: outbound needs_resolution backlog - 99 waiting stays quiet
+    input_series:
+      - series: 'yuzu_server_outbound_needs_resolution{job="yuzu",instance="s1"}'
+        values: "99x25"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuOutboundNeedsResolutionBacklog", alertstate="firing"}'
+        eval_time: 15m
+        exp_samples: []
+
+  # CASE - one replica holding over 8,000 queued requests across the four queued
+  # states fires critical after 10 minutes. RED if a state drops out of the
+  # selector or the threshold moves.
+  - interval: 1m
+    name: outbound queue near cap - over 8000 queued across states fires
+    input_series:
+      - series: 'yuzu_server_outbound_queue_depth{job="yuzu",instance="s1",state="pending"}'
+        values: "6000x25"
+      - series: 'yuzu_server_outbound_queue_depth{job="yuzu",instance="s1",state="retry_wait"}'
+        values: "2001x25"
+      - series: 'yuzu_server_outbound_queue_depth{job="yuzu",instance="s1",state="delivered"}'
+        values: "50000x25"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuOutboundQueueNearCap", alertstate="firing"}'
+        eval_time: 8m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuOutboundQueueNearCap", alertstate="firing"}'
+        eval_time: 13m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuOutboundQueueNearCap", alertstate="firing", job="yuzu", severity="critical"}'
+            value: 1
+
+  # CASE - exactly 8,000 stays quiet, a state the cap does not count stays quiet,
+  # and two replicas each reading 5,000 stay quiet: the rule takes the largest
+  # replica, it does not add replicas up (every replica reads the same table).
+  - interval: 1m
+    name: outbound queue near cap - 8000, uncounted states and two replicas stay quiet
+    input_series:
+      - series: 'yuzu_server_outbound_queue_depth{job="yuzu",instance="s1",state="pending"}'
+        values: "6000x25"
+      - series: 'yuzu_server_outbound_queue_depth{job="yuzu",instance="s1",state="sending"}'
+        values: "2000x25"
+      - series: 'yuzu_server_outbound_queue_depth{job="two",instance="a",state="pending"}'
+        values: "5000x25"
+      - series: 'yuzu_server_outbound_queue_depth{job="two",instance="b",state="pending"}'
+        values: "5000x25"
+      - series: 'yuzu_server_outbound_queue_depth{job="three",instance="a",state="delivered"}'
+        values: "9000x25"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuOutboundQueueNearCap", alertstate="firing"}'
+        eval_time: 15m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuOutboundQueueNearCap", alertstate="firing"}'
+        eval_time: 24m
+        exp_samples: []
+
+  # CASE - submits refused for a full queue fire a warning and clear after the
+  # 10 minute window. RED if the reason label drifts.
+  - interval: 1m
+    name: outbound submits refused - queue_full fires, then clears
+    input_series:
+      - series: 'yuzu_server_outbound_submit_refused_total{job="yuzu",instance="s1",reason="queue_full"}'
+        values: "0 0 0 1 1x20"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuOutboundSubmitsRefusedQueueFull", alertstate="firing"}'
+        eval_time: 2m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuOutboundSubmitsRefusedQueueFull", alertstate="firing"}'
+        eval_time: 5m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuOutboundSubmitsRefusedQueueFull", alertstate="firing", job="yuzu", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuOutboundSubmitsRefusedQueueFull", alertstate="firing"}'
+        eval_time: 15m
+        exp_samples: []
+
+  # CASE - a refusal for another reason does not fire this rule.
+  - interval: 1m
+    name: outbound submits refused - another reason stays quiet
+    input_series:
+      - series: 'yuzu_server_outbound_submit_refused_total{job="yuzu",instance="s1",reason="store_unavailable"}'
+        values: "0 0 0 1 1x20"
+      - series: 'yuzu_server_outbound_submit_refused_total{job="yuzu",instance="s1",reason="queue_full"}'
+        values: "0x21"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuOutboundSubmitsRefusedQueueFull", alertstate="firing"}'
+        eval_time: 8m
+        exp_samples: []
+
+  # CASE - work due for over 5 minutes and no claim in 5 minutes fires critical
+  # after 5 more minutes, and resolves when the due age returns to 0. RED if
+  # either leg is dropped, `for:` shortens, or the severity changes.
+  - interval: 1m
+    name: outbound sender stalled - due work and no claims fires, then resolves
+    input_series:
+      - series: 'yuzu_server_outbound_oldest_due_age_seconds{job="yuzu",instance="s1"}'
+        values: "301x10 0x12"
+      - series: 'yuzu_server_outbound_requests_total{job="yuzu",instance="s1",state="sending"}'
+        values: "0x23"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuOutboundSenderStalled", alertstate="firing"}'
+        eval_time: 4m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuOutboundSenderStalled", alertstate="firing"}'
+        eval_time: 8m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuOutboundSenderStalled", alertstate="firing", job="yuzu", severity="critical"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuOutboundSenderStalled", alertstate="firing"}'
+        eval_time: 15m
+        exp_samples: []
+
+  # CASE - the same due age while claims keep arriving is a backlog that is
+  # draining, not a stall: quiet. RED if the claim leg is dropped.
+  - interval: 1m
+    name: outbound sender stalled - a backlog that keeps claiming stays quiet
+    input_series:
+      - series: 'yuzu_server_outbound_oldest_due_age_seconds{job="yuzu",instance="s1"}'
+        values: "301x20"
+      - series: 'yuzu_server_outbound_requests_total{job="yuzu",instance="s1",state="sending"}'
+        values: "0+1x20"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuOutboundSenderStalled", alertstate="firing"}'
+        eval_time: 10m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuOutboundSenderStalled", alertstate="firing"}'
+        eval_time: 19m
+        exp_samples: []
+
+  # CASE - a due age of exactly 300 seconds, and nothing due, stay quiet with no
+  # claims (the comparison is strict, and a quiet queue has no claims).
+  - interval: 1m
+    name: outbound sender stalled - a due age of 300 and an idle queue stay quiet
+    input_series:
+      - series: 'yuzu_server_outbound_oldest_due_age_seconds{job="yuzu",instance="s1"}'
+        values: "300x20"
+      - series: 'yuzu_server_outbound_oldest_due_age_seconds{job="yuzu",instance="s2"}'
+        values: "0x20"
+      - series: 'yuzu_server_outbound_requests_total{job="yuzu",instance="s1",state="sending"}'
+        values: "0x20"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuOutboundSenderStalled", alertstate="firing"}'
+        eval_time: 12m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuOutboundSenderStalled", alertstate="firing"}'
+        eval_time: 19m
+        exp_samples: []
+
+  # CASE - an owed audit row on the replica that leads, for 15 minutes, fires a
+  # warning. RED if `for:` shortens or lengthens past 18 minutes, or the alert stops firing
+  # on a leader's owed row (the leader leg dropped is caught by the next case).
+  - interval: 1m
+    name: outbound audit owed - owed on the leader for 15 minutes fires
+    input_series:
+      - series: 'yuzu_server_outbound_audit_owed{job="yuzu",instance="s1"}'
+        values: "3x25"
+      - series: 'yuzu_server_leader_is_leader{job="yuzu",instance="s1"}'
+        values: "1x25"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuOutboundAuditOwed", alertstate="firing"}'
+        eval_time: 14m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuOutboundAuditOwed", alertstate="firing"}'
+        eval_time: 18m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuOutboundAuditOwed", alertstate="firing", job="yuzu", severity="warning"}'
+            value: 1
+
+  # CASE - a former leader's gauge is frozen at its last value (3). Only the
+  # current leader's value counts, and the current leader owes nothing: quiet. RED
+  # if the leader leg is dropped (the frozen value would page).
+  - interval: 1m
+    name: outbound audit owed - a frozen gauge on a former leader stays quiet
+    input_series:
+      - series: 'yuzu_server_outbound_audit_owed{job="yuzu",instance="s1"}'
+        values: "3x25"
+      - series: 'yuzu_server_leader_is_leader{job="yuzu",instance="s1"}'
+        values: "0x25"
+      - series: 'yuzu_server_outbound_audit_owed{job="yuzu",instance="s2"}'
+        values: "0x25"
+      - series: 'yuzu_server_leader_is_leader{job="yuzu",instance="s2"}'
+        values: "1x25"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuOutboundAuditOwed", alertstate="firing"}'
+        eval_time: 18m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuOutboundAuditOwed", alertstate="firing"}'
+        eval_time: 24m
+        exp_samples: []
+
+  # CASE - an oldest owed audit row older than 300 seconds on the replica that leads, for
+  # 5 minutes, fires a warning. RED if `for:` shortens or lengthens past 7 minutes, or the
+  # threshold rises to 400 or more. A dropped leader leg and a lowered threshold are caught by the next two cases.
+  - interval: 1m
+    name: outbound audit owed stale - older than 300 seconds on the leader for 5 minutes fires
+    input_series:
+      - series: 'yuzu_server_outbound_audit_owed_oldest_seconds{job="yuzu",instance="s1"}'
+        values: "400x20"
+      - series: 'yuzu_server_leader_is_leader{job="yuzu",instance="s1"}'
+        values: "1x20"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuOutboundAuditOwedStale", alertstate="firing"}'
+        eval_time: 4m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuOutboundAuditOwedStale", alertstate="firing"}'
+        eval_time: 7m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuOutboundAuditOwedStale", alertstate="firing", job="yuzu", severity="warning"}'
+            value: 1
+
+  # CASE - an age of exactly 300 seconds stays quiet (the comparison is strict). RED if the
+  # threshold lowers or the comparison turns non-strict.
+  - interval: 1m
+    name: outbound audit owed stale - exactly 300 seconds stays quiet
+    input_series:
+      - series: 'yuzu_server_outbound_audit_owed_oldest_seconds{job="yuzu",instance="s1"}'
+        values: "300x20"
+      - series: 'yuzu_server_leader_is_leader{job="yuzu",instance="s1"}'
+        values: "1x20"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuOutboundAuditOwedStale", alertstate="firing"}'
+        eval_time: 12m
+        exp_samples: []
+
+  # CASE - a former leader's gauge is frozen at its last value (400). Only the current
+  # leader's value counts, and the current leader has no owed row: quiet. RED if the leader
+  # leg is dropped (the frozen value would page).
+  - interval: 1m
+    name: outbound audit owed stale - a frozen gauge on a former leader stays quiet
+    input_series:
+      - series: 'yuzu_server_outbound_audit_owed_oldest_seconds{job="yuzu",instance="s1"}'
+        values: "400x20"
+      - series: 'yuzu_server_leader_is_leader{job="yuzu",instance="s1"}'
+        values: "0x20"
+      - series: 'yuzu_server_outbound_audit_owed_oldest_seconds{job="yuzu",instance="s2"}'
+        values: "0x20"
+      - series: 'yuzu_server_leader_is_leader{job="yuzu",instance="s2"}'
+        values: "1x20"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuOutboundAuditOwedStale", alertstate="firing"}'
+        eval_time: 8m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuOutboundAuditOwedStale", alertstate="firing"}'
+        eval_time: 15m
+        exp_samples: []
+
+  # CASE - a retry for a refused credential fires a warning and clears after the
+  # 30 minute window. RED if the reason label drifts.
+  - interval: 1m
+    name: outbound credential refused - a vendor-refused credential fires, then clears
+    input_series:
+      - series: 'yuzu_server_outbound_retries_total{job="yuzu",instance="s1",reason="auth_failed"}'
+        values: "0 0 0 1 1x40"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuOutboundCredentialRefused", alertstate="firing"}'
+        eval_time: 2m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuOutboundCredentialRefused", alertstate="firing"}'
+        eval_time: 5m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuOutboundCredentialRefused", alertstate="firing", job="yuzu", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuOutboundCredentialRefused", alertstate="firing"}'
+        eval_time: 40m
+        exp_samples: []
+
+  # CASE - the server being unable to read the stored credential fires. RED if
+  # this counter is dropped from the rule.
+  - interval: 1m
+    name: outbound credential refused - an unavailable stored credential fires, then clears
+    input_series:
+      - series: 'yuzu_server_outbound_credential_unavailable_total{job="yuzu",instance="s1"}'
+        values: "0 0 0 1 1x40"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuOutboundCredentialRefused", alertstate="firing"}'
+        eval_time: 2m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuOutboundCredentialRefused", alertstate="firing"}'
+        eval_time: 5m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuOutboundCredentialRefused", alertstate="firing", job="yuzu", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuOutboundCredentialRefused", alertstate="firing"}'
+        eval_time: 40m
+        exp_samples: []
+
+  # CASE - a stored credential whose binding no longer matches its connection
+  # fires. RED if this counter is dropped from the rule.
+  - interval: 1m
+    name: outbound credential refused - a binding mismatch fires, then clears
+    input_series:
+      - series: 'yuzu_server_outbound_credential_binding_mismatch_total{job="yuzu",instance="s1"}'
+        values: "0 0 0 1 1x40"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuOutboundCredentialRefused", alertstate="firing"}'
+        eval_time: 2m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuOutboundCredentialRefused", alertstate="firing"}'
+        eval_time: 5m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuOutboundCredentialRefused", alertstate="firing", job="yuzu", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuOutboundCredentialRefused", alertstate="firing"}'
+        eval_time: 40m
+        exp_samples: []
+
+  # CASE - a retry for another reason (a throttle) does not fire this rule.
+  - interval: 1m
+    name: outbound credential refused - a throttle retry stays quiet
+    input_series:
+      - series: 'yuzu_server_outbound_retries_total{job="yuzu",instance="s1",reason="throttled"}'
+        values: "0 0 0 1 1x20"
+      - series: 'yuzu_server_outbound_retries_total{job="yuzu",instance="s1",reason="auth_failed"}'
+        values: "0x21"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuOutboundCredentialRefused", alertstate="firing"}'
+        eval_time: 10m
+        exp_samples: []
+
+  # CASE - a retention pass ending in error fires a warning and clears after the
+  # hour. RED if the result label drifts.
+  - interval: 1m
+    name: outbound retention failed - an errored pass fires, then clears
+    input_series:
+      - series: 'yuzu_server_outbound_retention_passes_total{job="yuzu",instance="s1",target="request",result="error"}'
+        values: "0 0 0 1 1x80"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuOutboundRetentionPassFailed", alertstate="firing"}'
+        eval_time: 2m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuOutboundRetentionPassFailed", alertstate="firing"}'
+        eval_time: 5m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuOutboundRetentionPassFailed", alertstate="firing", job="yuzu", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuOutboundRetentionPassFailed", alertstate="firing"}'
+        eval_time: 70m
+        exp_samples: []
+
+  # CASE - passes that deleted nothing, deleted rows, lost the lock race or were
+  # declined do not fire the failure rule.
+  - interval: 1m
+    name: outbound retention failed - other results stay quiet
+    input_series:
+      - series: 'yuzu_server_outbound_retention_passes_total{job="yuzu",instance="s1",target="request",result="deleted"}'
+        values: "0+1x20"
+      - series: 'yuzu_server_outbound_retention_passes_total{job="yuzu",instance="s1",target="request",result="nothing_due"}'
+        values: "0+1x20"
+      - series: 'yuzu_server_outbound_retention_passes_total{job="yuzu",instance="s1",target="tombstone",result="skipped_lock"}'
+        values: "0+1x20"
+      - series: 'yuzu_server_outbound_retention_passes_total{job="yuzu",instance="s1",target="tombstone",result="declined_clock"}'
+        values: "0+1x20"
+      - series: 'yuzu_server_outbound_retention_passes_total{job="yuzu",instance="s1",target="request",result="error"}'
+        values: "0x21"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuOutboundRetentionPassFailed", alertstate="firing"}'
+        eval_time: 10m
+        exp_samples: []
+
+  # CASE - a declined retention pass (either decline result) raises the
+  # informational alert and clears after the 24 hour window. RED if the result
+  # pattern or the severity changes.
+  - interval: 1m
+    name: outbound retention declined - a declined pass raises info, then clears
+    input_series:
+      - series: 'yuzu_server_outbound_retention_passes_total{job="yuzu",instance="s1",target="request",result="declined_clock"}'
+        values: "0x60 1x1600"
+      - series: 'yuzu_server_outbound_retention_passes_total{job="yuzu",instance="s1",target="tombstone",result="declined_bootstrap"}'
+        values: "0x60 1x1600"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuOutboundRetentionDeclined", alertstate="firing"}'
+        eval_time: 30m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuOutboundRetentionDeclined", alertstate="firing"}'
+        eval_time: 2h
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuOutboundRetentionDeclined", alertstate="firing", job="yuzu", severity="info"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuOutboundRetentionDeclined", alertstate="firing"}'
+        eval_time: 26h
+        exp_samples: []
+
+  # CASE - an error pass does not fire the declined rule.
+  - interval: 1m
+    name: outbound retention declined - an errored pass stays quiet
+    input_series:
+      - series: 'yuzu_server_outbound_retention_passes_total{job="yuzu",instance="s1",target="request",result="error"}'
+        values: "0 0 0 1 1x20"
+      - series: 'yuzu_server_outbound_retention_passes_total{job="yuzu",instance="s1",target="request",result="declined_clock"}'
+        values: "0x21"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuOutboundRetentionDeclined", alertstate="firing"}'
+        eval_time: 10m
+        exp_samples: []
+
+  # CASE - ended requests holding their values past the window for six hours raise
+  # the warning, and it clears when the count returns to zero. RED if the series
+  # name, the 6h hold or the severity changes.
+  - interval: 1m
+    name: outbound payloads overdue - a held count fires after six hours, then clears
+    input_series:
+      - series: 'yuzu_server_outbound_retention_payloads_overdue{job="yuzu",instance="s1"}'
+        values: "0x10 3x600 0x300"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuOutboundRetentionPayloadsOverdue", alertstate="firing"}'
+        eval_time: 5h
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuOutboundRetentionPayloadsOverdue", alertstate="firing"}'
+        eval_time: 7h
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuOutboundRetentionPayloadsOverdue", alertstate="firing", job="yuzu", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuOutboundRetentionPayloadsOverdue", alertstate="firing"}'
+        eval_time: 13h
+        exp_samples: []
+
+  # CASE - a count that is gone again before six hours, and a count that is always
+  # zero, stay quiet.
+  - interval: 1m
+    name: outbound payloads overdue - a short-lived or zero count stays quiet
+    input_series:
+      - series: 'yuzu_server_outbound_retention_payloads_overdue{job="yuzu",instance="s1"}'
+        values: "0x10 2x120 0x600"
+      - series: 'yuzu_server_outbound_retention_payloads_overdue{job="yuzu",instance="s2"}'
+        values: "0x800"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuOutboundRetentionPayloadsOverdue", alertstate="firing"}'
+        eval_time: 3h
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuOutboundRetentionPayloadsOverdue", alertstate="firing"}'
+        eval_time: 9h
+        exp_samples: []
+
+  # CASE - a target whose hourly pass is blocked by a held lock every hour fires the
+  # warning for that target, and a quiet target does not. Hourly samples from one
+  # replica: one lock_held result an hour, as one failed pass ends a drain on a replica. The rule
+  # sums over replicas; this case uses one. RED if the result label, the six hour window or the
+  # threshold of five drifts.
+  - interval: 1h
+    name: outbound retention lock held - a target blocked every hour fires
+    input_series:
+      - series: 'yuzu_server_outbound_retention_passes_total{job="yuzu",instance="s1",target="payload",result="lock_held"}'
+        values: "0+1x30"
+      - series: 'yuzu_server_outbound_retention_passes_total{job="yuzu",instance="s1",target="request",result="lock_held"}'
+        values: "0x30"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuOutboundRetentionLockHeld", alertstate="firing"}'
+        eval_time: 3h
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuOutboundRetentionLockHeld", alertstate="firing"}'
+        eval_time: 12h
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuOutboundRetentionLockHeld", alertstate="firing", job="yuzu", target="payload", severity="warning"}'
+            value: 1
+
+  # CASE - a single blocked pass, a second replica overlapping the first (skipped_lock)
+  # and an error pass do not fire the lock-held rule.
+  - interval: 1h
+    name: outbound retention lock held - one blocked pass, an overlap or an error stays quiet
+    input_series:
+      - series: 'yuzu_server_outbound_retention_passes_total{job="yuzu",instance="s1",target="payload",result="lock_held"}'
+        values: "0 0 0 1 1x30"
+      - series: 'yuzu_server_outbound_retention_passes_total{job="yuzu",instance="s1",target="request",result="skipped_lock"}'
+        values: "0+1x30"
+      - series: 'yuzu_server_outbound_retention_passes_total{job="yuzu",instance="s1",target="tombstone",result="error"}'
+        values: "0+1x30"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuOutboundRetentionLockHeld", alertstate="firing"}'
+        eval_time: 12h
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuOutboundRetentionLockHeld", alertstate="firing"}'
+        eval_time: 24h
+        exp_samples: []
+
+  # CASE - the `for: 6h` hold of the payloads-overdue warning, at its edge. The count is zero for
+  # 11 minutes, then 3 from minute 11; the rule is first true at minute 11 and has held for exactly
+  # 6h at minute 371. Pending (not firing) one minute before, firing at 371m. RED if the hold is
+  # shortened or lengthened by even one evaluation.
+  - interval: 1m
+    name: outbound payloads overdue - quiet one minute before six hours of hold, firing at six hours
+    input_series:
+      - series: 'yuzu_server_outbound_retention_payloads_overdue{job="yuzu",instance="s1"}'
+        values: "0x10 3x700"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuOutboundRetentionPayloadsOverdue", alertstate="firing"}'
+        eval_time: 370m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuOutboundRetentionPayloadsOverdue", alertstate="firing"}'
+        eval_time: 371m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuOutboundRetentionPayloadsOverdue", alertstate="firing", job="yuzu", severity="warning"}'
+            value: 1
+
+  # CASE - the lock-held threshold at its edge. One replica's counter rises by one at minute 60,
+  # 120, 180 and 240 (an increase of 4 over the six hours), and stays: the rule, `>= 5`, is quiet.
+  # The counter starts at 0 and the samples are a minute apart, so the increase is not
+  # extrapolated and equals the rise. RED if the threshold is lowered to 4.
+  - interval: 1m
+    name: outbound retention lock held - an increase of four in six hours stays quiet
+    input_series:
+      - series: 'yuzu_server_outbound_retention_passes_total{job="yuzu",instance="s1",target="payload",result="lock_held"}'
+        values: "0x59 1x59 2x59 3x59 4x400"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuOutboundRetentionLockHeld", alertstate="firing"}'
+        eval_time: 300m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuOutboundRetentionLockHeld", alertstate="firing"}'
+        eval_time: 340m
+        exp_samples: []
+
+  # CASE - the same series with a fifth rise at minute 300: quiet at minute 299 (an increase of
+  # 4), firing at minute 300 (an increase of 5). RED if the threshold is raised to 6.
+  - interval: 1m
+    name: outbound retention lock held - an increase of five in six hours fires
+    input_series:
+      - series: 'yuzu_server_outbound_retention_passes_total{job="yuzu",instance="s1",target="payload",result="lock_held"}'
+        values: "0x59 1x59 2x59 3x59 4x59 5x100"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuOutboundRetentionLockHeld", alertstate="firing"}'
+        eval_time: 299m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuOutboundRetentionLockHeld", alertstate="firing"}'
+        eval_time: 300m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuOutboundRetentionLockHeld", alertstate="firing", job="yuzu", target="payload", severity="warning"}'
             value: 1

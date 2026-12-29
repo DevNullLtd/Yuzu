@@ -608,6 +608,16 @@ and one more `forced_release_*` row, which is harmless because a release is idem
 (#7627); on a server set to keep responses forever they are kept like every other response (a row kept
 forever is never given an expiry). The `list_release_owed_in` read takes the caller's scope and limit in the query (#7624).
 
+## Update (2026-12-16) -- the four-eyes preview refuses operator quarantine and release
+
+While the four-eyes preview flag (ADR-1009, [four-eyes.md](../user-manual/four-eyes.md)) is enforcing, an
+operator's quarantine, release and `DELETE ?force=true` are refused `second_person_required` at the
+dispatch pre-check, before any record changes; a stored record keeps being re-applied and an owed
+release is still sent by the reconciler, which is the one admitted caller. Clause 3 of the routed
+invariants holds: four-eyes is not an enablement gate and the four containment actions stay a closed
+set. The consequence is that a record cannot end through an operator while four-eyes is enforcing; to
+release a device, restart with `--four-eyes-acknowledge-disable` first.
+
 ## Routed-concern invariants
 
 Moved from the `Device quarantine / containment` row of `.claude/routed-concerns.md` on 2026-11-12, when that always-loaded row was compressed to its catastrophic clauses plus a pointer here. This text is the authoritative long form of that row (updated for the removal of the earlier `quarantine` plugin).

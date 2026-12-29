@@ -2939,6 +2939,9 @@ TEST_CASE("execute: a build-time denial is worded by its class on the core, the 
         {DispatchDenialReason::SecretNotConfigured, 400, "secret_not_configured", false, true},
         {DispatchDenialReason::SecretUnavailable, 500, "secret_unavailable", true, true},
         {DispatchDenialReason::SecretNotUtf8, 400, "secret_not_utf8", false, true},
+        // Four-eyes (#6498): no grant lifts it, so it is never worded as a permission verdict.
+        {DispatchDenialReason::SecondPersonRequired, 403, "second_person_required", false, true},
+        {DispatchDenialReason::FourEyesStateUnknown, 500, "four_eyes_state_unknown", true, true},
         // The permission class keeps today's answer.
         {DispatchDenialReason::Forbidden, 403, "dispatch_denied", false, false},
     };
@@ -2988,6 +2991,58 @@ TEST_CASE("execute: a build-time denial is worded by its class on the core, the 
         CHECK(j["error"]["reason"] == c.token);
         CHECK(j["error"]["retry_after_ms"].is_null() == !c.retry);
         CHECK(j["error"].contains("remediation") == c.shared_text);
+    }
+}
+
+TEST_CASE("execute: the pre-send dry run answers both four-eyes reasons by cause on the REST twin and "
+          "the MCP twin, the unreadable-state one with retry_after_ms (C-1, the path production takes "
+          "first)",
+          "[instruction_execute][rest][dispatch_secrets][four_eyes]") {
+    struct Case {
+        DispatchDenialReason reason;
+        int status;
+        const char* token;
+        bool retry;
+    };
+    const Case cases[] = {
+        {DispatchDenialReason::SecondPersonRequired, 403, "second_person_required", false},
+        {DispatchDenialReason::FourEyesStateUnknown, 500, "four_eyes_state_unknown", true},
+    };
+    for (const auto& c : cases) {
+        INFO(c.token);
+        const DispatchDenial denial{c.reason, "Infrastructure", authz::Operation::Write};
+
+        // REST: the dry run refuses before any row; nothing is dispatched.
+        RouteRig rr;
+        rr.core.defs["d"] = make_def("d");
+        rr.core.force_denial = denial;
+        auto res = rr.post("d", "{}");
+        REQUIRE(res);
+        CHECK(res->status == c.status);
+        const auto j = json::parse(res->body);
+        CHECK(j["error"]["reason"] == c.token);
+        if (c.retry)
+            CHECK(j["error"]["retry_after_ms"] == 5000);
+        else
+            CHECK(j["error"]["retry_after_ms"].is_null());
+        CHECK(j["error"].contains("remediation"));
+
+        // MCP: the same refusal, rendered as the JSON-RPC error with the same hint.
+        Rig r;
+        r.defs["d"] = make_def("d");
+        r.force_denial = denial;
+        const auto out = run(r.request("d", json::object(), make_caller("u", true)), r.ports(),
+                             r.audit());
+        const auto* ref = std::get_if<Refusal>(&out.result);
+        REQUIRE(ref);
+        CHECK(ref->reason == c.token);
+        CHECK(ref->retry_after_ms.has_value() == c.retry);
+        const auto rendered =
+            yuzu::server::mcp::instruction_definition::render_outcome(out, "cid");
+        REQUIRE(rendered.is_error);
+        const auto d = json::parse(rendered.data_json);
+        CHECK(d["reason"] == c.token);
+        CHECK(d["retry_after_ms"].is_null() == !c.retry);
     }
 }
 

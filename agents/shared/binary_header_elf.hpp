@@ -1,8 +1,7 @@
 /**
  * binary_header_elf.hpp -- bounded ELF header, program-header, note and DT_SONAME reader. Pure:
- * STL plus binary_header_reader.hpp only, no OS header (the constants below are plain numbers, the
- * precedent is is_pseudo_fs_magic in filesystem_find_by_hash.hpp), no I/O of its own, nothing
- * thrown by design (allocation aside).
+ * STL plus binary_header_reader.hpp only, no OS header (the constants below are plain numbers), no
+ * I/O of its own, nothing thrown by design (allocation aside).
  *
  * Every field of an ELF file is attacker-chosen. Both classes (ELF32/ELF64) and both byte orders
  * are read through load(); every read of the file goes through Reader, and the range checks made

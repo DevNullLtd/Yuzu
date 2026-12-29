@@ -30,6 +30,7 @@
 #include "dashboard_routes.hpp"
 #include "instruction_store.hpp"
 #include "pg/pg_pool.hpp"
+#include "pg/pg_raii.hpp"
 #include "response_store.hpp"
 #include "test_export_cap_guard.hpp"
 #include "test_forensics_tier_fixture.hpp"
@@ -114,6 +115,11 @@ struct DashboardResultsColumnsTestAccess {
                                      /*sort_dir=*/"asc", /*page=*/1, /*per_page=*/50, filters,
                                      /*text_query=*/"", definition_id);
     }
+    static std::vector<FacetFilter> parse_filters(const httplib::Request& req,
+                                                  const std::vector<std::string>& cols) {
+        return DashboardRoutes::parse_filters(req, cols);
+    }
+
     std::string render_filter_bar(const std::string& command_id, const std::string& plugin,
                                    const std::string& username = {},
                                    const std::string& definition_id = {}) {
@@ -278,6 +284,273 @@ TEST_CASE("render_results: a schema-only definition (no visualization) resolves 
     // 1 more for the detail-drawer row's own single colspan <td> wrapper
     // (its contents use <div>, but the wrapper itself is a <td>).
     CHECK(count_occurrences(html, "<td ") == 6);
+}
+
+TEST_CASE("render_results: a files search row shows its declared columns and a search_content "
+          "row stays key and value",
+          "[pg][server][dashboard][render_results]") {
+    YUZU_REQUIRE_PG_DB_TPL(db_instr, dashboard_cols_instr_tpl);
+    PgPool instr_pool{{.conninfo = db_instr.dsn(), .size = 2}};
+    InstructionStore is{instr_pool};
+    REQUIRE(is.is_open());
+    // One plugin, both row families: only the definition says which one a row belongs to. Both
+    // outputs start with `match`.
+    InstructionDefinition search;
+    search.name = "Search files";
+    search.version = "1.0.0";
+    search.plugin = "files";
+    search.action = "search";
+    search.type = "question";
+    search.description = "Search the device for files.";
+    search.enabled = true;
+    search.result_schema =
+        R"({"columns":[{"name":"row_kind","type":"string","discriminator":true},)"
+        R"({"name":"field_1","type":"string"},{"name":"field_2","type":"string"}]})";
+    InstructionDefinition content = search;
+    content.name = "Search file content";
+    content.action = "search_content";
+    content.result_schema =
+        R"({"columns":[{"name":"key","type":"string"},{"name":"value","type":"string"}]})";
+    const auto search_id = is.create_definition(search);
+    const auto content_id = is.create_definition(content);
+    REQUIRE(search_id.has_value());
+    REQUIRE(content_id.has_value());
+
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    ResponseStore rs{pool};
+    StoredResponse r;
+    r.agent_id = "agent-1";
+    r.received_at_ms = 1000;
+    r.status = 0;
+    r.plugin = "files";
+    r.instruction_id = "cmd-files-search";
+    r.output = "match|/srv/a.pdf|file";
+    rs.store(r);
+    r.instruction_id = "cmd-files-search-content";
+    r.output = "match|12|alpha";
+    rs.store(r);
+
+    DashboardResultsColumnsTestAccess acc;
+    acc.set_stores(&is, &rs);
+    const std::string searched = acc.render("cmd-files-search", "files", *search_id);
+    CHECK(contains(searched, "<td title=\"match\">match</td>"));
+    CHECK(contains(searched, "<td title=\"/srv/a.pdf\">/srv/a.pdf</td>"));
+    CHECK(contains(searched, "<td title=\"file\">file</td>"));
+
+    const std::string contents = acc.render("cmd-files-search-content", "files", *content_id);
+    CHECK(contains(contents, "<td title=\"match\">match</td>"));
+    CHECK(contains(contents, "<td title=\"12|alpha\">12|alpha</td>"));
+}
+
+TEST_CASE("/fragments/results: a windows_updates installed row shows one cell per declared column",
+          "[pg][server][dashboard][render_results]") {
+    YUZU_REQUIRE_PG_DB_TPL(db_instr, dashboard_cols_instr_tpl);
+    PgPool instr_pool{{.conninfo = db_instr.dsn(), .size = 2}};
+    InstructionStore is{instr_pool};
+    REQUIRE(is.is_open());
+    InstructionDefinition def;
+    def.name = "List Installed Updates";
+    def.version = "1.0.0";
+    def.plugin = "windows_updates";
+    def.action = "installed";
+    def.type = "question";
+    def.description = "Installed updates and packages.";
+    def.enabled = true;
+    def.result_schema =
+        R"({"columns":[{"name":"row_kind","type":"string","discriminator":true},)"
+        R"({"name":"identifier","type":"string"},{"name":"description","type":"string"},)"
+        R"({"name":"install_date","type":"string"},{"name":"source","type":"string"}]})";
+    const auto id = is.create_definition(def);
+    REQUIRE(id.has_value());
+
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    ResponseStore rs{pool};
+    StoredResponse r;
+    r.instruction_id = "cmd-installed";
+    r.received_at_ms = 1000;
+    r.status = 0;
+    r.plugin = "windows_updates";
+    r.agent_id = "agent-1";
+    r.output = "package|bash|5.2-1|2026-09-01T10:22:31Z|dpkg";
+    rs.store(r);
+    r.agent_id = "agent-2";
+    r.output = "status|none|no packages reported";
+    rs.store(r);
+
+    DashboardResultsColumnsTestAccess acc;
+    acc.set_stores(&is, &rs);
+    const std::string body = acc.render("cmd-installed", "windows_updates", *id);
+    for (const char* cell : {"package", "bash", "5.2-1", "2026-09-01T10:22:31Z", "dpkg", "status",
+                             "none", "no packages reported"}) {
+        INFO(cell);
+        CHECK(contains(body, std::string("<td title=\"") + cell + "\">" + cell + "</td>"));
+    }
+    CHECK_FALSE(contains(body, "bash|5.2-1")); // never the plugin's two-cell key and remainder
+
+    // The filter bar names the declared columns; past row_kind the index has no values to offer.
+    const std::string bar = acc.render_filter_bar("cmd-installed", "windows_updates", {}, *id);
+    CHECK(contains(bar, "<input type=\"text\" name=\"f_identifier\""));
+    CHECK(contains(bar, "<select name=\"f_row_kind\""));
+    CHECK_FALSE(contains(bar, "name=\"f_value\""));
+    const std::string one =
+        acc.render_filtered("cmd-installed", "windows_updates", {FacetFilter{1, "bash"}}, *id);
+    CHECK(contains(one, "1 result across 1 agent"));
+    CHECK_FALSE(contains(one, "no packages reported"));
+    // A device whose read gave no list is not one of the devices holding a package.
+    const std::string kind =
+        acc.render_filtered("cmd-installed", "windows_updates", {FacetFilter{0, "package"}}, *id);
+    CHECK(contains(kind, "1 result across 1 agent"));
+    CHECK_FALSE(contains(kind, "no packages reported"));
+
+    // A declared column name is definition content: it is escaped in the control's name.
+    def.name = "Hostile Columns";
+    def.result_schema = R"({"columns":[{"name":"row_kind","type":"string","discriminator":true},)"
+                        R"({"name":"a\"><x","type":"string"}]})";
+    const auto hostile = is.create_definition(def);
+    REQUIRE(hostile.has_value());
+    const std::string escaped =
+        acc.render_filter_bar("cmd-installed", "windows_updates", {}, *hostile);
+    CHECK(contains(escaped, "name=\"f_a&quot;&gt;&lt;x\""));
+    CHECK_FALSE(contains(escaped, "\"><x"));
+
+    // Two column names that spell one parameter get one control, for the first of them.
+    def.name = "Colliding Columns";
+    def.result_schema = R"({"columns":[{"name":"row_kind","type":"string","discriminator":true},)"
+                        R"({"name":"a b","type":"string"},{"name":"A-B","type":"string"}]})";
+    const auto colliding = is.create_definition(def);
+    REQUIRE(colliding.has_value());
+    const std::string one_key =
+        acc.render_filter_bar("cmd-installed", "windows_updates", {}, *colliding);
+    CHECK(count_occurrences(one_key, "name=\"f_a_b\"") == 1);
+    CHECK(contains(one_key, "<label>a b</label>"));
+    CHECK_FALSE(contains(one_key, "<label>A-B</label>"));
+    // The parameter filters that first column only.
+    httplib::Request req;
+    req.params.emplace("f_a_b", "x");
+    const auto parsed =
+        DashboardResultsColumnsTestAccess::parse_filters(req, {"Agent", "a b", "A-B"});
+    REQUIRE(parsed.size() == 1);
+    CHECK(parsed[0].col_idx == 0);
+
+    // A definition that cannot be read shows neither rows nor filters as if it had been.
+    {
+        auto lease = instr_pool.acquire();
+        REQUIRE(lease);
+        yuzu::server::pg::PgResult renamed{PQexec(
+            lease.get(), "ALTER TABLE instruction_store.instruction_definitions RENAME TO gone")};
+        REQUIRE(renamed.status() == PGRES_COMMAND_OK);
+    }
+    const std::string unread =
+        acc.render_filtered("cmd-installed", "windows_updates", {FacetFilter{1, "bash"}}, *id);
+    CHECK(contains(unread, "<b>Results unavailable.</b> The instruction definition"));
+    CHECK_FALSE(contains(unread, "class=\"result-row\""));
+    CHECK_FALSE(contains(unread, "No results match your filters"));
+    const std::string no_bar = acc.render_filter_bar("cmd-installed", "windows_updates", {}, *id);
+    CHECK(contains(no_bar, "Filters unavailable"));
+    CHECK_FALSE(contains(no_bar, "name=\"f_"));
+}
+
+TEST_CASE("/fragments/results: a View's filter on a files search definition selects rows by "
+          "declared column",
+          "[pg][server][dashboard][render_results]") {
+    YUZU_REQUIRE_PG_DB_TPL(db_instr, dashboard_cols_instr_tpl);
+    PgPool instr_pool{{.conninfo = db_instr.dsn(), .size = 2}};
+    InstructionStore is{instr_pool};
+    REQUIRE(is.is_open());
+    InstructionDefinition def;
+    def.name = "Search files";
+    def.version = "1.0.0";
+    def.plugin = "files";
+    def.action = "search";
+    def.type = "question";
+    def.description = "Search the device for files.";
+    def.enabled = true;
+    def.result_schema =
+        R"({"columns":[{"name":"row_kind","type":"string","discriminator":true},)"
+        R"({"name":"field_1","type":"string"},{"name":"field_2","type":"string"}]})";
+    const auto view = [](const std::string& id, const std::string& value) {
+        return R"({"id":")" + id +
+               R"(","name":"v","filters":[{"column":"field_2","op":"equals","value":")" + value +
+               R"("}]})";
+    };
+    def.response_templates_spec = "[" + view("files-only", "file") + "," +
+                                  view("too-long", std::string(kMaxFacetValueBytes + 1, 'z')) + "]";
+    const auto definition_id = is.create_definition(def);
+    REQUIRE(definition_id.has_value());
+
+    // Stored as `files` rows: the facet index holds a key and the rest of the line, no column 2.
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    ResponseStore rs{pool};
+    StoredResponse r;
+    r.instruction_id = "cmd-files-view";
+    r.received_at_ms = 1000;
+    r.status = 0;
+    r.plugin = "files";
+    r.agent_id = "agent-1";
+    r.output = "match|/srv/a.pdf|file";
+    rs.store(r);
+    r.agent_id = "agent-2";
+    r.output = "match|/srv/reports|directory";
+    rs.store(r);
+
+    yuzu::MetricsRegistry metrics;
+    DashboardRoutes::AuthFn auth_fn =
+        [](const httplib::Request&, httplib::Response&) -> std::optional<auth::Session> {
+        auth::Session s;
+        s.username = "testuser";
+        s.role = auth::Role::admin;
+        return s;
+    };
+    DashboardRoutes::PermFn perm_fn = [](const httplib::Request&, httplib::Response&,
+                                         const std::string&, const std::string&) { return true; };
+    DashboardRoutes::AuditFn audit_fn = [](const httplib::Request&, const std::string&,
+                                           const std::string&, const std::string&,
+                                           const std::string&, const std::string&) { return true; };
+    struct SinkHarness {
+        DashboardRoutes routes;
+        yuzu::server::test::TestRouteSink sink;
+    } h;
+    yuzu::server::test::wire_forensics_permissive(h.routes); // #4990: not a tier case
+    h.routes.set_fleet_read_fn(
+        [](const httplib::Request&, httplib::Response&, const std::string&, const std::string&)
+            -> yuzu::server::authz::FleetReadGate { return {true, std::nullopt}; });
+    h.routes.register_routes(h.sink, auth_fn, perm_fn, audit_fn, &rs, /*mgmt_group_store=*/nullptr,
+                             /*registry=*/nullptr, /*tag_store=*/nullptr, /*event_bus=*/nullptr,
+                             /*agents_json_fn=*/[] { return std::string{"[]"}; },
+                             DashboardRoutes::DispatchFn{}, DashboardRoutes::CallerFn{},
+                             DashboardRoutes::ResolveFn{}, &metrics, &is,
+                             /*visible_set_fn=*/{});
+
+    const auto get = [&](const std::string& query) {
+        auto res = h.sink.Get("/fragments/results?command_id=cmd-files-view&plugin=files"
+                              "&definition_id=" +
+                              *definition_id + query);
+        REQUIRE(res != nullptr);
+        CHECK(res->status == 200);
+        return res->body;
+    };
+
+    const auto viewed = get("&template_id=files-only");
+    CHECK(contains(viewed, "<td title=\"/srv/a.pdf\">/srv/a.pdf</td>"));
+    CHECK_FALSE(contains(viewed, "/srv/reports"));
+    CHECK(contains(viewed, "1 result across 1 agent"));
+    // The group routes read the plugin's columns and the facet index, so they could not apply it.
+    CHECK_FALSE(contains(viewed, "btn-create-group"));
+
+    CHECK(contains(get("&template_id=files-only&view_filters=off"), "2 results across 2 agents"));
+    CHECK(contains(get("&template_id=files-only&f_row_kind=match"), "2 results across 2 agents"));
+    // A filter on a declared column past the first selects the row, not the plugin's remainder.
+    const auto by_column = get("&f_field_1=%2Fsrv%2Freports");
+    CHECK(contains(by_column, "1 result across 1 agent"));
+    CHECK_FALSE(contains(by_column, "/srv/a.pdf"));
+
+    // Matched on the stored line, so the facet index's value bound does not apply.
+    const auto too_long = get("&template_id=too-long");
+    CHECK(contains(too_long, "No results match your filters"));
+    CHECK_FALSE(contains(too_long, "data-filter-too-long"));
 }
 
 TEST_CASE("render_results: no definition_id falls back to columns_for_plugin "

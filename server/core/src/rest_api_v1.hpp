@@ -73,6 +73,9 @@
 // declaration-order inaccuracy and the doc was corrected to cite the
 // explicit shutdown sequence.
 namespace yuzu::server {
+namespace stream_revalidate {
+struct StreamAuthorityApi; // #7815: stream_authority_api.hpp
+} // namespace stream_revalidate
 class ExecutionEventBus;
 // Name-anchored per-device Guardian status route borrows the BaselineStore.
 // Forward-declared (used only as a pointer in register_routes); the .cpp includes
@@ -643,7 +646,12 @@ public:
         // #6065 PR-Q: see AuthorizeDispatchFn's doc comment above. Trailing optional
         // dep; `{}` makes POST and DELETE /api/v1/quarantine FAIL CLOSED (500) -- an unwired
         // chokepoint is misconfiguration, not "no gate".
-        AuthorizeDispatchFn authorize_dispatch_fn = {});
+        AuthorizeDispatchFn authorize_dispatch_fn = {},
+        // #7815: the stream authority seam of GET /api/v1/events (recheck, close audit, clock,
+        // cadence). Trailing optional dep; MUST be wired from server.cpp. Null makes the route
+        // answer 503 at attach: an unwired seam is a misconfiguration, never "no recheck".
+        std::shared_ptr<const stream_revalidate::StreamAuthorityApi> stream_authority_api =
+            nullptr);
 
     /// Sink-based overload — used by tests to register routes against an
     /// in-process TestRouteSink so dispatch happens without httplib::Server's
@@ -747,7 +755,12 @@ public:
         // #6065 PR-Q: see AuthorizeDispatchFn's doc comment above. Trailing optional
         // dep; `{}` makes POST and DELETE /api/v1/quarantine FAIL CLOSED (500) -- an unwired
         // chokepoint is misconfiguration, not "no gate".
-        AuthorizeDispatchFn authorize_dispatch_fn = {});
+        AuthorizeDispatchFn authorize_dispatch_fn = {},
+        // #7815: the stream authority seam of GET /api/v1/events (recheck, close audit, clock,
+        // cadence). Trailing optional dep; MUST be wired from server.cpp. Null makes the route
+        // answer 503 at attach: an unwired seam is a misconfiguration, never "no recheck".
+        std::shared_ptr<const stream_revalidate::StreamAuthorityApi> stream_authority_api =
+            nullptr);
 
     /// PR 4.3 — engine-principal lifecycle store backing
     /// `/api/v1/engine-principals`, threaded post-construction. (During the
@@ -892,7 +905,7 @@ public:
     ///   * `verify_current_fn` — `AuthRoutes::password_change_verify_fn()`: the
     ///     ONE lockout-accounted password check `/login` also uses (incl. the
     ///     sso-only gate), so this file never carries a second copy of the
-    ///     striped-lock section.
+    ///     reservation section.
     ///   * `audit_principal_fn` — `AuthRoutes::audit_log_for_principal` (see
     ///     `AuditPrincipalFn`): every REFUSAL row these routes write goes
     ///     through it.

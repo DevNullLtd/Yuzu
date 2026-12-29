@@ -257,11 +257,12 @@ Response (devices with gaps only):
       "missing_tags": ["role", "environment", "location", "service"]
     }
   ],
-  "meta": { "api_version": "v1" }
+  "meta": { "api_version": "v1" },
+  "devices_omitted": 0
 }
 ```
 
-A fully compliant fleet returns an empty array: `{"data": []}`.
+`devices_omitted` is always present. It counts the devices with a gap that the caller's management-group scope withheld (`0` for an unconfined caller). The report evaluates only devices that hold at least one tag row, so a device that is absent from `data` is compliant, holds no tag row at all, or is outside the caller's scope; do not read an absent device as any one of them. A fully compliant fleet returns an empty array: `{"data": [], "devices_omitted": 0}`.
 
 ### Compliance in the Dashboard
 
@@ -376,7 +377,7 @@ The authorization check follows this flow:
 
 Setting a `service` tag on a device does **not** create a management group. The server no longer derives any management group from the `service` tag, and no later tag write adds a device to or removes it from a group. Management groups are created by an operator with `POST /api/v1/management-groups`, and membership is managed with `POST /api/v1/management-groups/{id}/members`.
 
-A dev or UAT stack you built earlier may carry groups named `Service: <value>` that an older build created. They are ordinary management groups now. This is not an upgrade procedure; a supported deployment starts from a fresh database. Tag changes do not update such a group, and its dynamic members are at most the snapshot an older build last wrote (a decommission removes a device from every group), plus any static member an operator added. Any grant held on it keeps reaching those members until an operator deletes the group (a leftover row of a built-in role other than `Operator` or `Viewer` is the exception: it grants nothing), so check grants on groups named `Service: *` in your next periodic access review campaign. Remove one by hand with `DELETE /api/v1/management-groups/{id}` (requires `ManagementGroup:Delete`; the root group cannot be deleted). Before you do, `GET` the group and its roles to record what it held: the delete cascades to child groups, their memberships and their role assignments; and it does not revoke service-scoped API tokens already minted (they are confined by the live `service` tag, not by a group). The delete is audit-first on both routes (REST and the Settings page): a `management_group.delete` `attempted` row naming the group, its direct member count and its descendant-group count (each as read just before the delete) is stored before the delete, and if it cannot be stored the call answers `503` and deletes nothing, so retry once the audit log is available. The role grants the cascade removes (on the group and on every group below it) are read inside the delete's own transaction (a read that fails rolls the delete back: `503`, nothing deleted), and after the delete one `management_group.role_cascade_removed` row per grant records who lost which role (at most 500, then a `roles_truncated=<n>` row). See [Management Groups](user-manual/management-groups.md) "Service Groups (leftover)".
+A dev or UAT stack you built earlier may carry groups named `Service: <value>` that an older build created. They are ordinary management groups now. This is not an upgrade procedure; a supported deployment starts from a fresh database. Tag changes do not update such a group, and its dynamic members are at most the snapshot an older build last wrote (a decommission removes a device from every group), plus any static member an operator added. Any grant held on it keeps reaching those members until an operator deletes the group (a leftover row of a built-in role other than `Operator` or `Viewer` is the exception: it grants nothing), so check grants on groups named `Service: *` in your next periodic access review campaign. Remove one by hand with `DELETE /api/v1/management-groups/{id}` (requires `ManagementGroup:Delete`; the root group cannot be deleted). Before you do, `GET` the group and its roles to record what it held: the delete cascades to child groups, their memberships and their role assignments; and it does not revoke service-scoped API tokens already minted. A token's service is decided by the live `service` tag, but the delete removes the group's role assignments, so a token whose creating account held a permission only through this group is refused (`403`, `minter_grant_missing`) and reaches fewer devices. The delete is audit-first on both routes (REST and the Settings page): a `management_group.delete` `attempted` row naming the group, its direct member count and its descendant-group count (each as read just before the delete) is stored before the delete, and if it cannot be stored the call answers `503` and deletes nothing, so retry once the audit log is available. The role grants the cascade removes (on the group and on every group below it) are read inside the delete's own transaction (a read that fails rolls the delete back: `503`, nothing deleted), and after the delete one `management_group.role_cascade_removed` row per grant records who lost which role (at most 500, then a `roles_truncated=<n>` row). See [Management Groups](user-manual/management-groups.md) "Service Groups (leftover)".
 
 **Two distinct confinement axes.** The group-scoped roles documented above confine a
 management-group-scoped user via RBAC — that is unaffected by, and independent of, a
@@ -428,7 +429,7 @@ All endpoints require an authenticated session. Permissions listed are the RBAC 
 
 | Method | Path | Permission | Description |
 |---|---|---|---|
-| GET | `/api/v1/tag-compliance` | Tag:Read | List devices missing one or more category tags |
+| GET | `/api/v1/tag-compliance` | Tag:Read (global or group-scoped) | List devices missing one or more category tags. A group-scoped holder sees only the devices in its management groups |
 
 ### Tags CRUD
 
@@ -437,6 +438,7 @@ All endpoints require an authenticated session. Permissions listed are the RBAC 
 | GET | `/api/v1/tags?agent_id=X` | Tag:Read | Get all tags for a device |
 | PUT | `/api/v1/tags` | Tag:Write | Set a tag (body: `agent_id`, `key`, `value`) |
 | DELETE | `/api/v1/tags/:agent_id/:key` | Tag:Delete | Remove a tag |
+| POST | `/api/v1/tags/query` | Tag:Read (global or group-scoped) | Find the devices that carry a tag key (and optionally a value). A group-scoped holder sees only the devices in its management groups; a service-scoped token is refused. Returns agent ids only (the complete list, in no defined order), never a tag value; tag values can carry personal data such as an owner or a location |
 
 ### Management Group Role Delegation
 

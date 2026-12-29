@@ -240,6 +240,7 @@ TEST_CASE("enablement units: requirement edges", "[enablement][catalogue]") {
         {"app_usage.summary", "echo"}, {"app_usage.last_used", "echo"}};
     CHECK(ov.requirements == expected);
     CHECK(ov.find("app_usage.foreground") != nullptr);
+    CHECK(ov.find("app_usage.foreground_switch") != nullptr); // no edge: it never touches echo.db
     for (const auto& [u, req] : ov.requirements) {
         CHECK(ov.find(u) != nullptr);
         CHECK(ov.find(req) != nullptr);

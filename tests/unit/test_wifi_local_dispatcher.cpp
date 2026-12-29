@@ -25,6 +25,7 @@
  * hop, or a dropped return) produces neither.
  */
 #include <catch2/catch_test_macros.hpp>
+#include "test_getenv.hpp"
 
 #ifndef _WIN32
 
@@ -36,6 +37,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <optional>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -55,7 +57,7 @@ fs::path find_wifi_plugin() {
     const std::string lib_name = std::string{"wifi"} + kPluginExt;
 
     std::vector<fs::path> candidates;
-    if (auto* build_root = std::getenv("MESON_BUILD_ROOT")) {
+    if (auto* build_root = yuzu::test::get_env("MESON_BUILD_ROOT")) {
         candidates.emplace_back(fs::path{build_root} / "agents" / "plugins" / "wifi" / lib_name);
     }
     // Meson launches tests with CWD=build root; agents/ sits alongside tests/.
@@ -111,6 +113,34 @@ TEST_CASE("wifi plugin: connected reaches the real platform mechanism end to end
     // so this only passes if the real platform mechanism actually ran and
     // emitted something.
     CHECK(result.captured.find("connected|") != std::string::npos);
+}
+
+TEST_CASE("wifi plugin: connected through the real plugin writes a seven-cell row",
+          "[wifi][posix_actions]") {
+    auto plugin = load_wifi_plugin();
+    if (!plugin) {
+        WARN("wifi plugin library not found -- skipping LocalDispatcher round-trip test");
+        return;
+    }
+
+    yuzu::agent::LocalDispatcher dispatcher;
+    auto result = dispatcher.run(plugin->descriptor, "connected");
+    CHECK(result.rc == 0);
+    // A record, `none` and `unknown` rows alike: key + seven cells, so seven unescaped pipes.
+    std::istringstream lines{result.captured};
+    std::string line;
+    std::size_t rows = 0;
+    while (std::getline(lines, line)) {
+        if (!line.starts_with("connected|"))
+            continue;
+        ++rows;
+        std::size_t pipes = 0;
+        for (std::size_t i = 0; i < line.size(); ++i)
+            if (line[i] == '|' && (i == 0 || line[i - 1] != '\\'))
+                ++pipes;
+        CHECK(pipes == 7);
+    }
+    CHECK(rows >= 1);
 }
 
 TEST_CASE("wifi plugin: list_networks reaches the real platform mechanism end to end",
@@ -177,15 +207,23 @@ TEST_CASE("wifi plugin: capability descriptors state the rung this binary can ac
     CHECK(connected->macos_leg.support == YUZU_SUPPORT_CONSTRAINED);
     CHECK(connected->macos_leg.rung == 1);
 
-    // The Linux rung is a build-time fact: without libsystemd the whole
-    // sd-bus body is compiled out and the honest answer is rung 2.
-#if defined(YUZU_HAVE_LIBSYSTEMD)
-    constexpr int kExpectedLinuxRung = 1;
-#else
+    // The Linux rung is a build-time fact: a Linux binary without libsystemd has the whole
+    // sd-bus body compiled out and declares rung 2; every other build declares rung 1.
+#if defined(__linux__) && !defined(YUZU_HAVE_LIBSYSTEMD)
     constexpr int kExpectedLinuxRung = 2;
+    constexpr std::string_view kExpectedLinuxMechanism =
+        "nmcli via the argv runner (built without libsystemd)";
+#else
+    constexpr int kExpectedLinuxRung = 1;
+    constexpr std::string_view kExpectedLinuxMechanism = "NetworkManager D-Bus (sd-bus)";
 #endif
     CHECK(list_networks->linux_leg.rung == kExpectedLinuxRung);
     CHECK(connected->linux_leg.rung == kExpectedLinuxRung);
+    // The mechanism text names the same rung the number does.
+    REQUIRE(list_networks->linux_leg.mechanism != nullptr);
+    REQUIRE(connected->linux_leg.mechanism != nullptr);
+    CHECK(std::string_view{list_networks->linux_leg.mechanism} == kExpectedLinuxMechanism);
+    CHECK(std::string_view{connected->linux_leg.mechanism} == kExpectedLinuxMechanism);
 
     // Both Linux legs are CONSTRAINED, not SUPPORTED: the AP-property
     // traversal has never returned a real access point on any host (the
@@ -202,6 +240,13 @@ TEST_CASE("wifi plugin: capability descriptors state the rung this binary can ac
     CHECK(std::string_view{list_networks->linux_leg.fallback}.find("nmcli") !=
           std::string_view::npos);
     CHECK(std::string_view{connected->linux_leg.fallback}.find("nmcli") != std::string_view::npos);
+#if defined(__linux__) && !defined(YUZU_HAVE_LIBSYSTEMD)
+    // No D-Bus rung is compiled in, so the prose names none of what only that rung does.
+    CHECK(std::string_view{list_networks->linux_leg.fallback}.find("AccessPoints") ==
+          std::string_view::npos);
+    CHECK(std::string_view{connected->linux_leg.fallback}.find("profile name") ==
+          std::string_view::npos);
+#endif
 }
 
 #endif // !_WIN32

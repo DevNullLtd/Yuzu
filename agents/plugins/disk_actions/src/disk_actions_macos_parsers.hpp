@@ -25,12 +25,15 @@
  */
 #pragma once
 
+#include "disk_actions_legs.hpp"       // detail::format_optional_bytes
 #include "disk_actions_partitions.hpp" // Report, Level, finalize, parse_u64
 
 #include <yuzu/agent/bounded_status.hpp>
+#include <yuzu/agent/run_failure_cause.hpp>     // run_failure_cause
 #include <yuzu/agent/subprocess_runner.hpp> // SubprocessResult; nothing here runs a process
+#include <yuzu/string_utils.hpp>            // safe_output_field
 
-#include <subprocess_degradation.hpp>
+#include <constraint_accumulator.hpp>
 
 #include <algorithm>
 #include <cstdint>
@@ -104,13 +107,8 @@ template <class Parse>
                                        std::string_view prefix, Parse parse)
     -> std::expected<typename std::invoke_result_t<Parse, std::string_view>::value_type,
                      std::string> {
-    using yuzu::agent::TerminationReason;
-    const auto why = r.termination_reason;
-    auto cause = yuzu::shared::subprocess_failure_cause(
-        why == TerminationReason::spawn_error,
-        why == TerminationReason::deadline || why == TerminationReason::cancelled,
-        why == TerminationReason::exited, r.exit_code, r.output_truncated,
-        yuzu::agent::bounded_cause(yuzu::agent::BoundedStatus::TimedOut));
+    auto cause = yuzu::agent::run_failure_cause(
+        r, yuzu::agent::bounded_cause(yuzu::agent::BoundedStatus::TimedOut));
     if (cause.empty()) {
         auto parsed = parse(r.output);
         if (parsed)
@@ -232,6 +230,29 @@ build_topology_report(const std::vector<ApfsContainer>& containers,
         rep, acc, acc.any_failure() ? partitions::Level::Constrained : partitions::Level::Ok,
         "topology");
     return rep;
+}
+
+/// The `partitions` answer over a reader: `read_disks()` is a std::expected<std::vector<PhysicalDisk>,
+/// std::string> whose error is the whole provenance token. The shell passes the real `diskutil`
+/// read; a test passes a fixture.
+template <class ReadDisks>
+[[nodiscard]] partitions::Report partitions_report(ReadDisks&& read_disks) {
+    const auto disks = read_disks();
+    return disks ? build_partitions_report(*disks, {}) : build_partitions_report({}, disks.error());
+}
+
+/// The `topology` answer over two readers. The containers are read first; a failed read ends the
+/// answer there, so the disks reader is not called (`diskutil` runs once, not twice, on a fault).
+template <class ReadContainers, class ReadDisks>
+[[nodiscard]] partitions::Report topology_report(ReadContainers&& read_containers,
+                                                 ReadDisks&& read_disks) {
+    const auto containers = read_containers();
+    if (!containers)
+        return build_topology_report({}, {}, containers.error());
+    const auto disks = read_disks();
+    if (!disks)
+        return build_topology_report({}, {}, disks.error());
+    return build_topology_report(*containers, *disks, {});
 }
 
 } // namespace yuzu::disk_actions::macos

@@ -2824,7 +2824,9 @@
       "server/core/src/capability_decls/core_dispatch_capabilities.hpp",
       "server/core/src/capability_decls/plugin_action_catalogue_a.hpp"
     ],
-    "changelog": [],
+    "changelog": [
+      "changelog.d/20261217-echo-store-owner-only-refusal.changed.md"
+    ],
     "definitions": [
       "content/definitions/echo.yaml",
       "content/definitions/echo_warehouse.yaml"
@@ -2897,7 +2899,6 @@
       "agents/plugins/echo/src/echo_source_health.hpp",
       "agents/plugins/echo/src/echo_sql_executor.cpp",
       "agents/plugins/echo/src/echo_sql_executor.hpp",
-      "agents/plugins/echo/src/echo_sqlite_progress.hpp",
       "agents/plugins/echo/src/echo_status_format.hpp",
       "agents/plugins/echo/src/echo_usage.cpp",
       "agents/plugins/echo/src/echo_usage.hpp",

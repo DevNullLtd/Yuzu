@@ -9,6 +9,7 @@
 
 #if defined(__linux__)
 
+#include "certificates_delete.hpp"
 #include "certificates_discover_linux_plan.hpp"
 #include "certificates_file_leg.hpp"
 #include "certificates_firmware.hpp"
@@ -32,18 +33,40 @@ std::vector<Source> build_platform_plan(const PlatformCtx& ctx) {
     // take, refuses every root (linux_store_plan) rather than read as "no network mounts".
     std::vector<Source> plan = linux_store_plan(
         yuzu::shared::fs_walk::read_strict_network_mounts(kMountTableCap), [&ctx](std::vector<std::string> mounts) {
-            return paced(make_posix_file_leg(std::move(mounts), ctx.stop), ctx.pace);
+            return paced(make_posix_file_leg(std::move(mounts), ctx.stop), ctx.pace, ctx.yielding);
         });
 
     // The firmware: the Secure Boot variables and the shim's MOK lists, each read through agent core's bounded read of one
     // variable (the only read of one there is: the plugin opens no firmware path itself), then the TPM endorsement
     // certificate, which is not read on any OS (its source says so).
-    for (Source& s : fw::firmware_sources([](ya::EfiVar var) { return ya::read_efi_variable(var, ya::kEfiVariableDeadline); }))
+    for (Source& s : fw::firmware_sources([](ya::EfiVar var) { return ya::read_efi_variable(var, ya::kEfiVariableDeadline); },
+                                          ctx.stop))
         plan.push_back(std::move(s));
     plan.push_back(fw::tpm_source());
     return plan;
 }
 
 } // namespace yuzu::certificates_discover
+
+namespace yuzu::certificates_delete {
+
+std::vector<DeleteTarget> build_delete_targets(const DeleteCtx& ctx) {
+    namespace cd = ::yuzu::certificates_discover;
+    // The same trust roots over the same strict network mounts as `discover`, read through a leg that is not paced: a delete
+    // is one call, not a walk the governor slices. The file act reads through that leg's own reader, so a path on a network
+    // mount is refused there as it is in the lookup.
+    FileOps ops;
+    ops.unlink_unchanged = unlink_unchanged;
+    ops.now = [] { return std::chrono::steady_clock::now(); };
+    std::vector<cd::Source> plan = cd::linux_store_plan(
+        yuzu::shared::fs_walk::read_strict_network_mounts(cd::kMountTableCap), [&](std::vector<std::string> mounts) {
+            cd::FileLeg leg = cd::make_posix_file_leg(std::move(mounts), ctx.stop);
+            ops.read_chunk = leg.read_chunk;
+            return leg;
+        });
+    return linux_delete_targets(std::move(plan), ops);
+}
+
+} // namespace yuzu::certificates_delete
 
 #endif // __linux__

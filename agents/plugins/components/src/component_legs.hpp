@@ -198,7 +198,7 @@ using MountTableReader = std::function<std::optional<std::vector<std::string>>()
 [[nodiscard]] Targets scan_targets(const std::vector<std::string>& candidates,
                                    const MountTableReader& read_mounts, AccessLog on_access = {});
 
-/// Reads the live mount table (Linux /proc/<pid>/mountinfo through yuzu::shared::network_mount_points,
+/// Reads the live mount table (Linux /proc/<pid>/mountinfo through yuzu::shared::fs_walk::read_network_mounts,
 /// macOS yuzu::shared::read_macos_network_mounts), plans candidate_roots() against it and drops the
 /// unreachable ones.
 [[nodiscard]] Targets scan_targets();

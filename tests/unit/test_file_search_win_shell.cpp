@@ -1,5 +1,5 @@
 /**
- * test_file_search_win_shell.cpp -- the Windows shell of the file_search plugin (file_search_win.cpp) over a
+ * test_file_search_win_shell.cpp -- the Windows shell of the files plugin (file_search_win.cpp) over a
  * salted yuzu_test_ temp tree: the leg's listing, root check and facts, the two ioctls, the volume reader, the
  * name rule, the cursor key, the profile roots and the worker environment. Every DECISION it relies on is
  * unit-tested portably in test_file_search_win_rules.cpp; this file proves the binding.
@@ -26,6 +26,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -87,6 +88,9 @@ void write_file(const fs::path& p, const std::string& content) {
     std::ofstream(p, std::ios::binary) << content;
 }
 
+/// The stop predicate of a reader that is never asked to stop.
+bool never_stop() { return false; }
+
 /// The canonical label of a Windows path, as the rows spell it.
 std::string label_of(const fs::path& p) {
     const auto label = wr::normalise_windows_root(p.string());
@@ -97,7 +101,7 @@ std::string label_of(const fs::path& p) {
 /// The one planned unit of `root`, from the real volume reader and the unchanged plan.
 Unit unit_for(const fs::path& root) {
     const std::string label = label_of(root);
-    const auto table = os_read_mounts(label);
+    const auto table = os_read_mounts(label, &never_stop, false);
     REQUIRE(table.has_value());
     const VolumePlan plan = build_plan(*table, label, Os::windows);
     REQUIRE(plan.valid);
@@ -541,7 +545,7 @@ TEST_CASE("file_search windows shell: the volume reader answers one entry for th
           "[file_search][file_search_win_shell]") {
     Fixture fx{"yuzu_test_fs_win_mounts_"};
     const std::string label = label_of(fx.root);
-    const auto table = os_read_mounts(label);
+    const auto table = os_read_mounts(label, &never_stop, false);
     REQUIRE(table.has_value());
     REQUIRE(table->entries.size() == 1);
     const auto& e = table->entries[0];
@@ -552,7 +556,7 @@ TEST_CASE("file_search windows shell: the volume reader answers one entry for th
     CHECK_FALSE(e.fstype.empty());
 
     // Asked again for the same healthy volume it answers again: a query that returned is never recorded as blocked.
-    const auto again = os_read_mounts(label);
+    const auto again = os_read_mounts(label, &never_stop, false);
     REQUIRE(again.has_value());
     CHECK(again->entries.size() == 1);
 
@@ -560,7 +564,7 @@ TEST_CASE("file_search windows shell: the volume reader answers one entry for th
     // an abandoned worker is recorded under (label, root, type) is one key for both spellings.
     const auto guid_label = wr::normalise_windows_root(e.root);
     REQUIRE(guid_label.has_value());
-    const auto by_guid = os_read_mounts(*guid_label);
+    const auto by_guid = os_read_mounts(*guid_label, &never_stop, false);
     REQUIRE(by_guid.has_value());
     REQUIRE(by_guid->entries.size() == 1);
     const auto& g = by_guid->entries[0];
@@ -581,11 +585,62 @@ TEST_CASE("file_search windows shell: the volume reader answers one entry for th
         WARN("unused-letter case skipped: every letter D to Z is in use");
         return;
     }
-    const auto none = os_read_mounts(std::string("/") + unused + ":");
+    const auto none = os_read_mounts(std::string("/") + unused + ":", &never_stop, false);
     REQUIRE(none.has_value());
     REQUIRE(none->entries.size() == 1);
     CHECK(none->entries[0].fstype == "no_volume");
     CHECK(none->entries[0].root == "-");
+}
+
+TEST_CASE("file_search windows shell: the all-volumes root lists the volume that holds the temp tree, by label",
+          "[file_search][file_search_win_shell]") {
+    Fixture fx{"yuzu_test_fs_win_all_volumes_"};
+    const auto one = os_read_mounts(label_of(fx.root), &never_stop, false);
+    REQUIRE(one.has_value());
+    REQUIRE(one->entries.size() == 1);
+    const auto& mine = one->entries[0];
+
+    const auto all = os_read_mounts(std::string(fsr::kAllVolumesRoot), &never_stop, false);
+    REQUIRE(all.has_value());
+    REQUIRE_FALSE(all->entries.empty());
+    std::set<std::string> labels;
+    const yuzu::shared::MountEntry* found = nullptr;
+    for (const auto& e : all->entries) {
+        CHECK(labels.insert(e.mount_point).second); // one entry per label
+        CHECK(wr::split_label(e.mount_point).has_value()); // each is a label the root parser reads back
+        if (e.root == mine.root)
+            found = &e;
+    }
+    // The volume is found by its GUID path, never by the letter or label its entry carries: the drive layout of the
+    // host is not assumed.
+    REQUIRE(found != nullptr);
+    CHECK(found->fstype == mine.fstype);
+    CHECK(found->dev_minor == mine.dev_minor);
+
+    const VolumePlan plan = build_plan(*all, std::string(fsr::kAllVolumesRoot), Os::windows);
+    CHECK(plan.valid);
+    CHECK_FALSE(plan.units.empty());
+
+    // Every volume the read listed is in the plan exactly once, as a unit or as a refused row. The layout of the host
+    // (how many volumes, which carry a letter, which are fixed) is not assumed: only that none is lost or doubled.
+    std::map<std::string, int> planned;
+    for (const Unit* tree : trees(plan))
+        ++planned[tree->mount_point];
+    for (const Refused& r : plan.refused)
+        ++planned[r.mount_point];
+    REQUIRE(all->entries.size() <= fsr::kMaxVolumes);
+    CHECK(plan.volumes_dropped == 0);
+    CHECK(planned.size() == all->entries.size());
+    for (const auto& e : all->entries) {
+        INFO(e.mount_point);
+        CHECK(planned[e.mount_point] == 1);
+    }
+}
+
+TEST_CASE("file_search windows shell: the all-volumes root reads no table once the agent is stopping",
+          "[file_search][file_search_win_shell]") {
+    const auto stopped = os_read_mounts(std::string(fsr::kAllVolumesRoot), [] { return true; }, false);
+    CHECK_FALSE(stopped.has_value());
 }
 
 TEST_CASE("file_search windows shell: a profile of the volume is a root in the unit's own label namespace, in either label form",

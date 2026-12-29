@@ -141,7 +141,9 @@ _START_HELPER = re.compile(_NOT_ID + r"start_helper\(const SessionTarget&")
 _ACCEPT_PEER = re.compile(_NOT_ID + r"void accept_peer\(")
 _RUN_HELPER = re.compile(_NOT_ID + r"int run_mac_session_helper\(")
 _SET_REQUIREMENT = re.compile(_NOT_ID + r"xpc_connection_set_peer_code_signing_requirement\(listener\.get\(\),")
-_LISTENER_ACTIVATE = re.compile(_NOT_ID + r"xpc_connection_activate\(listener\.get\(\)\)")
+_LISTENER_ACTIVATE = re.compile(_NOT_ID + r"listener\.activate\(\)")
+# The refused-requirement branch of ensure_listener: it returns before the listener is activated.
+_REFUSED_BRANCH = re.compile(r"if\(!accepted\)\{[^{}]*\breturn false;\}")
 _PEER_REQ_CALL = re.compile(_NOT_ID + r"peer_requirement\(")
 _ENSURE_CALL = re.compile(_NOT_ID + r"ensure_listener\(")
 _KNOCK = re.compile(_NOT_ID + r"xpc_connection_send_message\([^;]*xpc_dictionary_create\(nullptr,nullptr,0\)\)")
@@ -374,6 +376,11 @@ def backend_order_problems(backend: str) -> list[tuple[str, str]]:
         found.append(("peer-requirement-order", f"{MAC_BACKEND_MM}: ensure_listener must set the listener's "
                       f"code-signing requirement before it activates the listener: an active listener with "
                       f"no requirement accepts any peer{HINT}"))
+    refused = _REFUSED_BRANCH.search(listener)
+    if not refused or not 0 <= refused.end() <= activate_at:
+        found.append(("refused-listener-unactivated", f"{MAC_BACKEND_MM}: ensure_listener must return from the "
+                      f"branch where the peer requirement was refused before it activates the listener: an "
+                      f"activated listener with no requirement accepts any peer{HINT}"))
     start = function_body(backend, _START_HELPER) or ""
     req_at, listen_at, kick_at = (_first(start, _PEER_REQ_CALL), _first(start, _ENSURE_CALL),
                                   _first(start, _KICK))
@@ -491,7 +498,29 @@ def adhoc_problems(options_text: str, others: dict[str, str]) -> list[tuple[str,
     return found
 
 
+_ROOT_MESON = "meson.build"
+_ADHOC_GUARD = re.compile(
+    r"ifhost_machine\.system\(\)=='darwin'andget_option\('macos_session_peer_identity'\)=='adhoc'and"
+    r"not\(get_option\('buildtype'\)in\['debug','debugoptimized'\]\)error\(")
+
+
+def root_adhoc_guard_problems(meson_text: str) -> list[tuple[str, str]]:
+    """The root meson.build refuses the development peer identity outside a debug build: an allow-list of
+    the two buildtypes, so a new buildtype is refused until someone adds it."""
+    flat = re.sub(r"\s+", "", re.sub(r"\\\n", "", re.sub(r"#[^\n]*", "", meson_text)))
+    if not _ADHOC_GUARD.search(flat):
+        return [("adhoc-release-refused", f"{_ROOT_MESON} must call error() when {PEER_OPTION} is the "
+                 f"development value and the buildtype is neither debug nor debugoptimized: a release "
+                 f"build that accepts any signed helper is the defect{HINT}")]
+    return []
+
+
 _ADHOC_DIRS = (".github/workflows", "scripts", "deploy/packaging")
+
+
+def load_root_meson(root: str = REPO_ROOT) -> str:
+    with open(os.path.join(root, _ROOT_MESON), encoding="utf-8") as fh:
+        return fh.read()
 
 
 def load_adhoc(root: str = REPO_ROOT) -> tuple[str, dict[str, str]]:
@@ -740,13 +769,19 @@ def selftest() -> int:
     expect("peer-requirement-order" in backend_ids(real_backend.replace(setter, "xpc_connection_set_other(", 1)),
            "peer-requirement-order: the setter gone from the listener (stale pin) was NOT detected")
     expect("peer-requirement-order" in backend_ids(
-        real_backend.replace(setter, "xpc_connection_activate(listener.get());" + setter, 1)),
+        real_backend.replace(setter, "listener.activate();" + setter, 1)),
         "peer-requirement-order: the listener activated before its requirement was set was NOT detected")
     expect("peer-requirement-order" in backend_ids(real_backend.replace("bool ensure_listener(", "bool make_listener(")),
            "peer-requirement-order: ensure_listener gone (stale pin) was NOT detected")
+    expect("refused-listener-unactivated" not in backend_ids(real_backend),
+           "refused-listener-unactivated: the real backend returns before activating on a refused requirement")
+    expect("refused-listener-unactivated" in backend_ids(real_backend.replace("if(!accepted){", "if(!accepted){listener.activate();", 1)),
+           "refused-listener-unactivated: the activate moved above the return of the refused branch was NOT detected")
+    expect("refused-listener-unactivated" in backend_ids(real_backend.replace("if(!accepted){", "if(false){", 1)),
+           "refused-listener-unactivated: the refused branch gone (stale pin) was NOT detected")
     listener_ok = ("bool ensure_listener(const std::string& r){ xpc_connection_set_peer_code_signing_re\\\nquirement"
-                   "(listener.get(), r.c_str()); xpc_connection_acti\\\nvate(listener.get()); return true; }")
-    listener_late = ("bool ensure_listener(const std::string& r){ xpc_connection_acti\\\nvate(listener.get()); "
+                   "(listener.get(), r.c_str()); listener.acti\\\nvate(); return true; }")
+    listener_late = ("bool ensure_listener(const std::string& r){ listener.acti\\\nvate(); "
                      "xpc_connection_set_peer_code_signing_re\\\nquirement(listener.get(), r.c_str()); return true; }")
     split_ok, split_late = scan_text(MAC_BACKEND_MM, listener_ok), scan_text(MAC_BACKEND_MM, listener_late)
     expect(split_ok is not None and "peer-requirement-order" not in backend_ids(split_ok),
@@ -951,6 +986,16 @@ def selftest() -> int:
     expect("adhoc-peer-off" not in adhoc_ids(options, dict(others, **{"scripts/x.sh": "# an ad hoc check, adhocracy"})),
            "adhoc-peer-off: 'ad hoc' and a longer word must not count")
 
+    root_meson = load_root_meson()
+    expect(root_adhoc_guard_problems(root_meson) == [], "the real root meson.build must refuse the development peer identity")
+    expect(root_adhoc_guard_problems(root_meson.replace("get_option('buildtype') in ['debug', 'debugoptimized']", "true", 1)) != [],
+           "adhoc-release-refused: a guard that does not test the buildtype was NOT detected")
+    expect(root_adhoc_guard_problems(root_meson.replace("== 'adhoc'", "== 'other'", 1)) != [],
+           "adhoc-release-refused: a guard on another value was NOT detected")
+    expect(root_adhoc_guard_problems(root_meson.replace("error('-Dmacos_session_peer_identity=adhoc", "message('-Dmacos_session_peer_identity=adhoc", 1)) != [],
+           "adhoc-release-refused: a guard that only messages was NOT detected")
+    expect(root_adhoc_guard_problems("") != [], "adhoc-release-refused: no guard (stale pin) was NOT detected")
+
     # ── the release requirement ──
     rules, release = load_release()
     expect(release_problems(rules, release) == [],
@@ -982,7 +1027,8 @@ def selftest() -> int:
 def main() -> int:
     if "--selftest" in sys.argv[1:]:
         return selftest()
-    found = problems(load()) + adhoc_problems(*load_adhoc()) + release_problems(*load_release())
+    found = (problems(load()) + adhoc_problems(*load_adhoc()) + root_adhoc_guard_problems(load_root_meson())
+             + release_problems(*load_release()))
     for rid, msg in found:
         print(f"FAIL [{rid}]: {msg}", file=sys.stderr)
     if found:

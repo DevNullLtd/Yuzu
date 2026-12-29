@@ -20,10 +20,10 @@
 /// terminal job holds no admission capacity. Job status changes only in
 /// `advance_job` and `finish_job`.
 ///
-/// `job_match` holds Forensics-tier rows. Its ONE reader is `read_results_page`, whose one caller
-/// is `FileSearchJobRunner::results` behind the read-time Forensics:Read gate; the store itself
-/// decides no authority. Failures are logged as SQLSTATE only, because a Postgres message can
-/// quote a row.
+/// `job_match` holds the jobs' match rows. Its ONE reader is `read_results_page`, whose one caller
+/// is `FileSearchJobRunner::results`, given the reader's `Response:Read` device scope; the store
+/// itself decides no authority. Failures are logged as SQLSTATE only, because a Postgres message
+/// can quote a row.
 ///
 /// Substrate contract (ADR-0008/0012): holds a `PgPool&`, runs its migration at
 /// construction on a pinned lease, schema-qualifies every runtime statement (the
@@ -39,6 +39,8 @@
 /// A clock that is wrong moves a device toward `unknown` (a wait that ends early or late), never
 /// toward `done`. The retention prune is the one exception: its cutoff is the database clock, read
 /// in SQL by the shared guard, against a 90-day window.
+
+#include "authz_model.hpp" // VisibleSet
 
 #include <atomic>
 #include <cstddef>
@@ -266,12 +268,14 @@ public:
     /// snapshot. The stored row bytes of a page stop at `max_row_bytes`, so the server never loads
     /// more than that; a cap below `file_search_job::kMaxMatchRowBytes` is raised to it, which the
     /// row CHECK makes enough to keep the first entry. A cursor is a plain comparison: one naming a
-    /// device or row retention deleted still resumes. Not scoped to an owner and not gated: the
-    /// caller (`FileSearchJobRunner::results`) has decided who may read. `std::unexpected` is a
-    /// store failure counted on the read degrade metric, never an empty page.
+    /// device or row retention deleted still resumes. `devices` is the reader's device scope:
+    /// nullopt reads every device, an empty set reads nothing, and a cursor on a device outside the
+    /// set resumes at the next one inside it. Not scoped to an owner and not gated: the caller
+    /// (`FileSearchJobRunner::results`) has decided who may read. `std::unexpected` is a store
+    /// failure counted on the read degrade metric, never an empty page.
     [[nodiscard]] std::expected<ResultsPage, StoreReadError>
     read_results_page(const std::string& job_id, const std::optional<ResultsCursor>& after,
-                      int limit, std::size_t max_row_bytes);
+                      int limit, std::size_t max_row_bytes, const authz::VisibleSet& devices);
 
     /// Where a walk of the active jobs resumes: the last job it finished.
     struct ActiveCursor {

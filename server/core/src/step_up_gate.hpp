@@ -30,9 +30,9 @@
 /// value as the response's `X-Correlation-Id`.
 /// The decision is made per request and never cached across requests; the only
 /// state is a one-request thread-local stash (see `detail::StepUpPassStash`) that
-/// lets the still-present in-handler `StepUpFn` skip a second store read and binds
-/// every later session resolution for the request to the principal the check passed
-/// (one principal per request, `detail::step_up_binding_admits`).
+/// lets the still-present in-handler `StepUpFn` skip a second store read. Every later
+/// session resolution for the request is held to the credential the check passed on by
+/// the request credential pin (request_credential_pin.hpp).
 ///
 /// A local enrolled caller is judged on its STORED proof as well (`DurableProofFn`, one primary-key
 /// read per request, never cached): the proof must be bound to the factor enrolled now and inside
@@ -281,7 +281,7 @@ struct StepUpPassIdentity {
 
 /// Fingerprint of `session`. Returns false (and leaves `out` unspecified) if the digest could not
 /// be computed; a caller must then treat the identity as unprovable: the chokepoint refuses the
-/// request (503, fail closed), `consume_step_up_pass` refuses and `step_up_binding_admits` refuses.
+/// request (503, fail closed) and `consume_step_up_pass` refuses.
 [[nodiscard]] bool step_up_identity_of(const auth::Session& session,
                                        StepUpPassIdentity& out) noexcept;
 
@@ -294,32 +294,26 @@ struct StepUpPassIdentity {
     return fault;
 }
 
-/// One request's pass stash and principal binding. Written by the chokepoint on a pass, consumed
-/// by the in-handler `StepUpFn`, and cleared by pre-routing (top), post-routing (end) and the
-/// chokepoint's fail-closed path, so a value left by one request on a worker thread is not seen by
-/// the next. The request address recorded here is NOT a unique key (successive requests on a
-/// worker thread can share a `httplib::Request` address); what protects against a stale pass is
-/// those clears, the action-label match and the identity match in `consume_step_up_pass`.
+/// One request's pass stash. Written by the chokepoint on a pass, consumed by the in-handler
+/// `StepUpFn`, and cleared by pre-routing (top), post-routing (end) and the chokepoint's
+/// fail-closed path, so a value left by one request on a worker thread is not seen by the next.
+/// The request address recorded here is NOT a unique key (successive requests on a worker thread
+/// can share a `httplib::Request` address); what protects against a stale pass is those clears,
+/// the action-label match and the identity match in `consume_step_up_pass`.
 ///
-/// ONE PRINCIPAL PER REQUEST. The stash holds two things with different lifetimes:
-///   - the PASS (`row != nullptr`): single use, spent by `consume_step_up_pass`, honoured only for
-///     the principal that earned it (`identity`);
-///   - the BINDING (`bound`): armed with the pass and kept until the end-of-request clear, even
-///     after the pass is spent. Every later session resolution for the same request
-///     (`AuthRoutes::resolve_session`, through `step_up_binding_admits`) yields the bound
-///     principal or no session. A handler resolves its own session, which is not guaranteed to be
-///     the principal the chokepoint decided on, so the binding keeps the principal that
-///     authorises the request the principal the step-up check was made for.
+/// The PASS (`row != nullptr`) is single use, spent by `consume_step_up_pass` and honoured only
+/// for the principal that earned it (`identity`). Holding the REST of the request to the
+/// credential decided on is not the stash's job: the chokepoint hands that session to the request
+/// credential pin (`request_pin::bind`, request_credential_pin.hpp), which every
+/// `AuthRoutes::resolve_session` consults.
 ///
-/// Thread affinity: the stash and the binding are thread-local. A session resolution made on a
-/// thread other than the one that ran the post-read stage is unbound (admitted, as for any
-/// non-gated request). No kRequired route resolves off the worker thread today.
+/// Thread affinity: the stash is thread-local.
 ///
 /// Chokepoint PR 2: the pass and the in-handler calls (with `consume_step_up_pass`,
 /// `finish_step_up_pass` and the `handler_skipped` outcome) may be deleted once handlers consume
-/// the centrally resolved session or the repeated resolves are removed (#6200); the binding stays
-/// until then, and ideally then carries the resolved session itself. Deleting the binding while
-/// handlers still resolve more than once re-opens the multi-resolution gap.
+/// the centrally resolved session or the repeated resolves are removed (#6200). The request
+/// credential pin is separate and stays; deleting `finish_step_up_pass` must move its
+/// `request_pin::end_request` call to post-routing.
 struct StepUpPassStash {
     const httplib::Request* req{nullptr};
     const StepUpPolicyEntry* row{nullptr}; // non-null only while the pass is unspent
@@ -329,7 +323,6 @@ struct StepUpPassStash {
     /// What the decision admitted for a local account; handed to the handler with the pass, under
     /// the same identity check, so it can never be claimed by another principal.
     StepUpAdmission admission{};
-    bool bound{false}; // the binding: persists after the pass is spent, until the clear
 };
 static_assert(std::is_trivially_destructible_v<StepUpPassStash>,
               "the thread_local stash must stay trivially destructible: it holds only pointers, "
@@ -345,23 +338,13 @@ static_assert(std::is_trivially_destructible_v<StepUpPassStash>,
 /// handler resolved itself; see `StepUpPassStash`). On that earned path ONLY, `*admitted` (when not
 /// null) receives the admission the chokepoint recorded; on a refusal it is left untouched, so an
 /// admission can never reach a principal other than the one the pass was earned by. Spending the
-/// pass clears `row`, so `finish_step_up_pass` does not report a skipped gate, and leaves the
-/// binding armed. An identity mismatch (or an identity that cannot be fingerprinted) refuses,
-/// spends the pass the same way and logs one sampled warning naming only the route; the caller then
-/// evaluates `handler_session` afresh.
+/// pass clears `row`, so `finish_step_up_pass` does not report a skipped gate. An identity mismatch
+/// (or an identity that cannot be fingerprinted) refuses, spends the pass the same way and logs one
+/// sampled warning naming only the route; the caller then evaluates `handler_session` afresh.
 [[nodiscard]] bool consume_step_up_pass(const httplib::Request& req,
                                         const auth::Session& handler_session,
                                         const std::string& action_label,
                                         StepUpAdmission* admitted) noexcept;
-
-/// The binding check. True when no binding is armed for this request address; otherwise true only
-/// if `session` has exactly the bound identity (an identity that cannot be fingerprinted is not
-/// admitted). On false one sampled warning with a fixed message is logged (no username, no
-/// credential). Called by `AuthRoutes::resolve_session` on every path it returns a session on, so
-/// every later resolution for a gated request yields the bound principal or none. The binding is
-/// thread-local: a resolution made on another thread is unbound (admitted).
-[[nodiscard]] bool step_up_binding_admits(const httplib::Request& req,
-                                          const auth::Session& session) noexcept;
 
 inline void clear_step_up_pass() noexcept {
     tls_step_up_pass() = StepUpPassStash{};
@@ -369,7 +352,7 @@ inline void clear_step_up_pass() noexcept {
 
 /// Post-routing: an unspent pass on a 2xx response means the handler never ran its own gate for a
 /// row the chokepoint passed; counted as outcome=handler_skipped (report-only). Always clears the
-/// stash, binding included.
+/// stash and ends the request's credential pin scope (`request_pin::end_request`).
 void finish_step_up_pass(const httplib::Request& req, const httplib::Response& res,
                          yuzu::MetricsRegistry* metrics) noexcept;
 

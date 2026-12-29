@@ -1,0 +1,1 @@
+- Guardian (Spark path, dormant until the Spark flip): a drift that follows a reported compliant edge is no longer folded by the debounce window an earlier drift opened, so a drift, compliant, drift sequence emits both drifts. Repeated drifts with no compliant read between them are still folded. The legacy guards are unchanged.

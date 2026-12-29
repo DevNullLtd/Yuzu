@@ -67,6 +67,7 @@ CERT_DIR="$CONFIG_DIR/certs"
 PLIST="/Library/LaunchDaemons/com.yuzu.agent.plist"
 INCOMING_PLIST="/Library/LaunchDaemons/.com.yuzu.agent.incoming.plist"
 LAUNCH_AGENT_DIR="/Library/LaunchAgents"
+HELPER_LABEL="com.yuzu.session-helper"
 HELPER_PLIST="$LAUNCH_AGENT_DIR/com.yuzu.session-helper.plist"
 INCOMING_HELPER_PLIST="$LAUNCH_AGENT_DIR/.com.yuzu.session-helper.incoming.plist"
 STATE_DIR="/var/db/yuzu-agent"
@@ -323,8 +324,8 @@ carries_acl() {
 # instead of exiting so recovery can decide what to do. $1 is the lane.
 code_directory_chain_trusted() {
     local lane="${1:-bundle}" path owner mode
-    local paths="/usr/local /usr/local/lib /usr/local/lib/yuzu"
-    [[ "$lane" != loose ]] || paths="$paths $LOOSE_BIN $LAUNCH_AGENT_DIR"
+    local paths="/usr/local /usr/local/lib /usr/local/lib/yuzu $LAUNCH_AGENT_DIR"
+    [[ "$lane" != loose ]] || paths="$paths $LOOSE_BIN"
     for path in $paths; do
         [[ -e "$path" || -L "$path" ]] || continue
         [[ -d "$path" && ! -L "$path" ]] || return 1
@@ -377,7 +378,7 @@ reject_untrusted_code_entries() {
 
 # Both checks run and report before either refuses (G8-S1). $1 is the lane.
 require_trusted_code_tree() {
-    local lane="$1" failed=0 directories="/usr/local, /usr/local/lib and /usr/local/lib/yuzu"
+    local lane="$1" failed=0 directories="/usr/local, /usr/local/lib, /usr/local/lib/yuzu and $LAUNCH_AGENT_DIR"
     [[ "$lane" != loose ]] || directories="/usr/local, /usr/local/lib, /usr/local/lib/yuzu, $LAUNCH_AGENT_DIR and /usr/local/bin"
     if ! code_directory_chain_trusted "$lane"; then
         echo "ERROR: $directories must be root-owned and not group/world writable; the active service was left unchanged" >&2
@@ -518,6 +519,31 @@ require_stopped() {
     stop_service || {
         echo "ERROR: Yuzu Agent did not unload within 30 seconds; refusing package transition" >&2
         return 1; }
+}
+
+# The session helper's job is loaded in the gui domain of every signed-in user, and launchd keeps a
+# loaded definition, so install and restore boot the job out and the agent's next call loads the plist
+# now on disk. One bootout per uid that owns a loginwindow process: the process table lists a
+# directory account's session exactly as a local account's, and uid 0 is no GUI session.
+# A user who is not signed in has no job loaded. Returns 1 if a job is still loaded after the wait.
+boot_out_session_helpers() {
+    local uid command waited remaining=0
+    while read -r uid command; do
+        [[ "$uid" =~ ^[1-9][0-9]*$ && "$command" == */loginwindow ]] || continue
+        launchctl bootout "gui/$uid/$HELPER_LABEL" >/dev/null 2>&1 || true
+        # Bootout returns before the job is gone, as the daemon's does: wait for it, bounded at 20 s.
+        waited=0
+        while launchctl print "gui/$uid/$HELPER_LABEL" >/dev/null 2>&1; do
+            if [[ "$waited" -ge 40 ]]; then
+                echo "ERROR: the session helper job of uid $uid is still loaded; it keeps its previous definition until that user signs out" >&2
+                remaining=1
+                break
+            fi
+            sleep 0.5
+            waited=$((waited + 1))
+        done
+    done < <(/bin/ps -axo uid=,comm=)
+    return "$remaining"
 }
 
 require_started() {
@@ -671,6 +697,18 @@ verify_incoming_loose_code() {
         echo "ERROR: incoming session helper LaunchAgent plist is missing or not a regular file; the active service was left unchanged" >&2; return 1; }
 }
 
+# The helper's LaunchAgent plist is delivered by both lanes and must start the lane's own helper: a plist
+# that names another path would load code this package did not verify. $1 is that path.
+require_helper_launch_agent() {
+    local expected="$1" named
+    [[ -f "$INCOMING_HELPER_PLIST" && ! -L "$INCOMING_HELPER_PLIST" ]] || {
+        echo "ERROR: incoming session helper LaunchAgent plist is missing or not a regular file; the active service was left unchanged" >&2; return 1; }
+    named="$(/usr/libexec/PlistBuddy -c 'Print :ProgramArguments:0' "$INCOMING_HELPER_PLIST")" || {
+        echo "ERROR: cannot read the incoming session helper LaunchAgent plist; the active service was left unchanged" >&2; return 1; }
+    [[ "$named" == "$expected" ]] || {
+        echo "ERROR: the incoming session helper LaunchAgent plist starts $named, not $expected; the active service was left unchanged" >&2; return 1; }
+}
+
 # Recovery writes into and deletes from the code directories before this run's
 # trust checks, so it applies them itself first: every directory it touches for
 # the snapshot's lane must be absent, or real, root-owned, not group/world
@@ -684,18 +722,16 @@ require_trusted_restore_targets() {
     local recovery="$1" path
     RESTORE_LANE=bundle
     [[ ! -d "$recovery/loose" ]] || RESTORE_LANE=loose
+    # The per-user helper's LaunchAgent plist is restored into /Library/LaunchAgents on either lane.
     for path in /usr/local /usr/local/lib "$YUZU_LIB" "$PLUGIN_DIR" "$(dirname "$APP_ROOT")" "$APP_ROOT" \
-                "$(dirname "$PLIST")"; do
+                "$(dirname "$PLIST")" "$LAUNCH_AGENT_DIR"; do
         code_directory_trusted "$path" || {
             echo "ERROR: an interrupted Yuzu Agent install was not recovered: $path is not a real, root-owned directory protected from other accounts. The agent may be stopped. Make $path root-owned, remove group/world write and any ACL (chmod -N), then install again." >&2
             return 1; }
     done
-    # The per-user helper's LaunchAgent plist is restored into /Library/LaunchAgents.
-    for path in "$LOOSE_BIN" "$LAUNCH_AGENT_DIR"; do
-        [[ "$RESTORE_LANE" != loose ]] || code_directory_trusted "$path" || {
-            echo "ERROR: an interrupted Yuzu Agent install was not recovered: $path is not a real, root-owned directory protected from other accounts. The agent may be stopped. Fix it, then install again." >&2
-            return 1; }
-    done
+    [[ "$RESTORE_LANE" != loose ]] || code_directory_trusted "$LOOSE_BIN" || {
+        echo "ERROR: an interrupted Yuzu Agent install was not recovered: $LOOSE_BIN is not a real, root-owned directory protected from other accounts. The agent may be stopped. Fix it, then install again." >&2
+        return 1; }
 }
 
 # A directory a restored agent may run code from: absent, or real, root-owned,
@@ -819,11 +855,8 @@ restore_previous() {
     else
         echo "WARNING: left any Yuzu agent files in $LOOSE_BIN in place: the directory is not protected from other accounts" >&2
     fi
-    if [[ "$RESTORE_LANE" == loose ]] || code_directory_trusted "$LAUNCH_AGENT_DIR"; then
-        rm -f "$HELPER_PLIST"
-    else
-        echo "WARNING: left any Yuzu session helper LaunchAgent in $LAUNCH_AGENT_DIR in place: the directory is not protected from other accounts" >&2
-    fi
+    # The validator refused an untrusted /Library/LaunchAgents before this point, on either lane.
+    rm -f "$HELPER_PLIST"
     rm -f /usr/local/lib/libyuzu_agent_core.dylib
     [[ ! -e "$recovery/LaunchDaemons/com.yuzu.agent.plist" ]] || \
         ditto "$recovery/LaunchDaemons/com.yuzu.agent.plist" "$PLIST"
@@ -848,6 +881,7 @@ restore_previous() {
     [[ ! -d "$recovery/yuzu/plugins" ]] || ditto "$recovery/yuzu/plugins" "$PLUGIN_DIR"
     quarantine_legacy_app "$recovery/legacy-retired.app"
     sync
+    boot_out_session_helpers || echo "WARNING: a session helper job is still loaded; restoring anyway" >&2
     restart_restored_service "$recovery"
     finish_recovery "$recovery"
     echo "ERROR: installation failed; the previous package state was restored" >&2
@@ -952,11 +986,15 @@ if [[ "$MODE" == "bundle" ]]; then
         echo "ERROR: incoming bundle executable is missing" >&2; exit 1; }
     [[ -z "$(find "$INCOMING_APP" -type l -print -quit)" ]] || {
         echo "ERROR: incoming bundle contains a symlink" >&2; exit 1; }
+    [[ -x "$INCOMING_APP/Contents/MacOS/yuzu-session-helper" ]] || {
+        echo "ERROR: incoming bundle session helper is missing" >&2; exit 1; }
     codesign --verify --deep --strict --verbose=2 "$INCOMING_APP"
+    require_helper_launch_agent "$APP/Contents/MacOS/yuzu-session-helper" || exit 1
 else
     [[ -x "$LOOSE_BIN/.yuzu-agent.incoming" ]] || {
         echo "ERROR: incoming loose agent executable is missing" >&2; exit 1; }
     verify_incoming_loose_code || exit 1
+    require_helper_launch_agent "$LOOSE_BIN/yuzu-session-helper" || exit 1
 fi
 
 recovery="$(recovery_path)" || {
@@ -996,8 +1034,9 @@ rm -rf "$APP"
 # An updater rollback file belongs to the code being replaced (ch-4, rd-5).
 rm -f "$LOOSE_BIN/yuzu-agent" "$LOOSE_BIN/libyuzu_agent_core.dylib" /usr/local/lib/libyuzu_agent_core.dylib \
       "$LOOSE_BIN/yuzu-agent.old" "$LOOSE_BIN/.yuzu-update-verified"
-# The session helper and its LaunchAgent plist belong to the loose lane alone.
-rm -f "$LOOSE_BIN/yuzu-session-helper" "$HELPER_PLIST"
+# The loose helper binary belongs to the loose lane alone; the LaunchAgent plist is replaced by either
+# lane's incoming one below.
+rm -f "$LOOSE_BIN/yuzu-session-helper"
 if [[ "$MODE" == "bundle" ]]; then
     mv "$INCOMING_APP" "$APP"
     rm -f "$INCOMING_BUNDLE_ARCHIVE"
@@ -1006,8 +1045,11 @@ else
     [[ ! -e "$LOOSE_BIN/.libyuzu_agent_core.incoming.dylib" ]] || \
         mv "$LOOSE_BIN/.libyuzu_agent_core.incoming.dylib" "$LOOSE_BIN/libyuzu_agent_core.dylib"
     mv "$LOOSE_BIN/.yuzu-session-helper.incoming" "$LOOSE_BIN/yuzu-session-helper"
-    mv "$INCOMING_HELPER_PLIST" "$HELPER_PLIST"
 fi
+mv "$INCOMING_HELPER_PLIST" "$HELPER_PLIST"
+# The job is booted out once the plist it loads is the one now on disk, as a restore does after its files
+# are back: a sign-in before this point would load the plist that was just replaced.
+boot_out_session_helpers
 mkdir -p "$PLUGIN_DIR"
 for incoming_plugin in "$INCOMING_PLUGIN_DIR"/*; do
     [[ -e "$incoming_plugin" ]] || continue
@@ -1023,7 +1065,10 @@ mv "$INCOMING_PLIST" "$PLIST"
 if [[ "$MODE" == "bundle" ]]; then
     chown -R root:wheel "$APP"
     chmod -R -N "$APP"
-    chmod -R go-w "$APP"
+    # Explicit modes, not only the removal of write bits: a bundle built under a restrictive umask must
+    # still be traversable, and its session helper runnable, by every signed-in user. X adds execute to
+    # directories and to files that are already executable.
+    chmod -R u=rwX,go=rX "$APP"
     harden_managed_plugins "$MANIFEST"
     bundle_args="$(/usr/libexec/PlistBuddy -c 'Print :ProgramArguments' "$PLIST")"
     # Explicit: on bash 3.2 a failing [[ ]] does not trigger errexit (G8-S5).
@@ -1038,11 +1083,15 @@ else
         chmod -N "$LOOSE_BIN/libyuzu_agent_core.dylib"
         chmod go-w "$LOOSE_BIN/libyuzu_agent_core.dylib"
     fi
-    chown root:wheel "$LOOSE_BIN/yuzu-session-helper" "$HELPER_PLIST"
-    chmod -N "$LOOSE_BIN/yuzu-session-helper" "$HELPER_PLIST"
-    chmod go-w "$LOOSE_BIN/yuzu-session-helper" "$HELPER_PLIST"
+    chown root:wheel "$LOOSE_BIN/yuzu-session-helper"
+    chmod -N "$LOOSE_BIN/yuzu-session-helper"
+    chmod 755 "$LOOSE_BIN/yuzu-session-helper"
     harden_managed_plugins "$MANIFEST"
 fi
+# The helper's LaunchAgent plist is root-owned on both lanes (the bundle's helper is covered by $APP above).
+chown root:wheel "$HELPER_PLIST"
+chmod -N "$HELPER_PLIST"
+chmod go-w "$HELPER_PLIST"
 sync
 
 # Start decision. Only a service that was running is health-gated, and a

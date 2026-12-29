@@ -48,6 +48,7 @@
 #include "dex_score_policy_writer.hpp" // dex_score_policy_in_force_json: the data envelope's keys
 #include "file_search_job_api.hpp"      // the refusal table and the id-list bound the file search job text restates
 #include "guaranteed_state_store.hpp" // kUnrepresentedPendingIdCap: the cap the maxItems literals mirror
+#include "hardware_list_model.hpp" // hardware_ci_scalars_json, hardware_ci_json: the bodies the schemas describe
 #include "guardian_backend_fleet_tags.hpp" // #2240: the closed backend token table the device enum mirrors
 #include "license_store.hpp"
 #include "openapi_body_check.hpp"
@@ -1269,13 +1270,13 @@ TEST_CASE("openapi_spec_json(): the file search job operations are typed, closed
     for (const char* sentence :
          {"STORED role", "complete means every device settled", "not that every device answered",
           "decide on status and never on the counts", "no device pending or in flight",
-          "does not check Forensics:Read", "writes no audit row"})
+          "checks no other permission", "writes no audit row"})
         CHECK(status_text.find(sentence) != std::string::npos);
     for (const char* sentence : {"Stops new claims", "may still be sent", "job_cancelled", "needs Content-Length",
                                  "STORED role", "changed false"})
         CHECK(cancel_text.find(sentence) != std::string::npos);
     for (const char* sentence :
-         {"Forensics:Read grant", "forensics_read_required", "never an empty page", "STORED role",
+         {"and Response:Read", "Response:Read device scope", "never an empty page", "STORED role",
           "the same 404", "not_found", "unavailable", "audit_unavailable", "at most 4 MiB",
           "appears on both pages", "next_cursor", "gate on each device's state and coverage"})
         CHECK(results_text.find(sentence) != std::string::npos);
@@ -2645,7 +2646,7 @@ TEST_CASE("openapi documents: every operation has a unique, well-formed and pinn
     // docs/user-manual/upgrading.md and in the change's changelog fragment. The count is
     // derived from the document (it is the number of operations); the one hand-kept number
     // for it lives in the typed-response test's exclusion list, not here.
-    static const std::string kOperationIdChecksum = "\"b37e82e2cdb05684\"";
+    static const std::string kOperationIdChecksum = "\"c7cdffe03059f051\"";
     static const std::regex kShape("^[a-z][A-Za-z0-9]*$");
     for (const bool with_guides : {false, true}) {
         INFO("form: " << form_name(with_guides));
@@ -2847,7 +2848,7 @@ TEST_CASE("openapi documents: every tag an operation uses is declared in the tag
                 undeclared.insert(t);
         }
         CHECK(undeclared == std::set<std::string>{});
-        CHECK(declared.size() == 48);
+        CHECK(declared.size() == 50);
     }
 }
 
@@ -3503,7 +3504,7 @@ TEST_CASE("openapi documents: the response status set of the hand-checked operat
         // FileSearchJob routes (file_search_job_routes.cpp, sink.Post("/api/v1/file-search/jobs")):
         // 202 (started, joined, pending_approval); 400 (a body the parse refuses, or a refusal of the
         // runner's shape and targets checks); 401 (auth_fn, a changed principal); 403 (service-scoped
-        // token, engine session, Execution:Execute, a cross-site cookie write, Forensics:Read, an
+        // token, engine session, Execution:Execute, a cross-site cookie write, FileRetrieval:Read, an
         // approval that cannot be used); 411 and 413 (the pre-routing body cap of a class that requires a
         // measurable body); 415 (a Content-Encoding the same stage refuses); 429 (the per-account bound
         // on pending approvals); 500 (the approval could not be created, an unknown token); 503 (a
@@ -3519,8 +3520,7 @@ TEST_CASE("openapi documents: the response status set of the hand-checked operat
         {"/file-search/jobs/{id}/cancel", "post", {"200", "401", "403", "404", "411", "413", "415", "500", "503"}},
         // sink.Get(.../jobs/([A-Za-z0-9_-]{1,128})/results): as the status route, plus 400 (a limit
         // outside 1..1000, a malformed cursor, an unknown or repeated query parameter); 403 also covers
-        // a missing Forensics:Read; 503 also covers a Forensics check that cannot be answered and an
-        // audit row that is not stored (nothing is served).
+        // a missing Response:Read; 503 also covers an audit row that is not stored (nothing is served).
         {"/file-search/jobs/{id}/results", "get", {"200", "400", "401", "403", "404", "411", "413", "415", "500", "503"}},
         // register_routes(): sink.Post("/api/v1/quarantine"): 201; 400 (body, whitelist, dispatch
         // check cannot classify); 401 (auth_fn); 403 (scoped gate, dispatch check); 500 (gate or
@@ -4126,6 +4126,96 @@ TEST_CASE("openapi_spec_json(): the compliance schemas and the status table decl
           std::string::npos);
 }
 
+// The Baseline deploy and delete operations: the version token on the deploy answer, the query
+// and header parameters, the result schemas' keys (against what the handlers write), and a 413
+// that claims nothing about when the body is read.
+TEST_CASE(
+    "openapi documents: the Guardian Baseline deploy and delete operations match their handlers",
+    "[openapi][structure][envelope][guardian_baseline][baseline_lifecycle]") {
+    using json = nlohmann::json;
+    for (const bool with_guides : {false, true}) {
+        INFO("form: " << form_name(with_guides));
+        const json spec = json::parse(document_text(with_guides));
+        const json& paths = spec["paths"];
+        const json& deploy =
+            paths.at("/guaranteed-state/baselines/{baseline_id}/deploy").at("post");
+        const json& del = paths.at("/guaranteed-state/baselines/{baseline_id}").at("delete");
+        CHECK(deploy.at("operationId") == "postGuaranteedStateBaselinesByBaselineIdDeploy");
+        CHECK(del.at("operationId") == "deleteGuaranteedStateBaselinesByBaselineId");
+
+        // The deploy answer carries the token the deploy produced.
+        CHECK(deploy.at("responses").at("200").at("headers").contains("ETag"));
+        CHECK(deploy.at("responses").at("200").at("headers").contains("Sec-Audit-Failed"));
+        CHECK(del.at("responses").at("200").at("headers").contains("Sec-Audit-Failed"));
+
+        const auto param_names = [](const json& op) {
+            std::set<std::string> out;
+            for (const auto& prm : op.at("parameters"))
+                out.insert(prm.at("in").get<std::string>() + ":" +
+                           prm.at("name").get<std::string>());
+            return out;
+        };
+        CHECK(param_names(deploy) == std::set<std::string>{"path:baseline_id", "header:If-Match"});
+        CHECK(param_names(del) == std::set<std::string>{"path:baseline_id", "header:If-Match",
+                                                        "query:acknowledge_empty_rule_set"});
+        // The acknowledgement is a body field on the deploy and a query parameter on the DELETE,
+        // which takes no body.
+        CHECK(deploy.at("requestBody").at("required") == false);
+        CHECK(key_set(deploy.at("requestBody")
+                          .at("content")
+                          .at("application/json")
+                          .at("schema")
+                          .at("properties")) ==
+              std::set<std::string>{"acknowledge_empty_rule_set"});
+        CHECK_FALSE(del.contains("requestBody"));
+
+        // Every status the handlers answer is declared, and none claims the cap acts before the
+        // body is read.
+        for (const char* code : {"200", "400", "401", "403", "404", "412", "500", "503"})
+            CHECK(deploy.at("responses").contains(code));
+        for (const char* code : {"200", "400", "401", "403", "404", "412", "503"})
+            CHECK(del.at("responses").contains(code));
+        CHECK(deploy.at("responses")
+                  .at("413")
+                  .at("description")
+                  .get<std::string>()
+                  .find("before the body is read") == std::string::npos);
+
+        // The deploy result is the write-result keys plus the deploy block.
+        const json deploy_result = resolve_ref(spec, deploy.at("responses")
+                                                         .at("200")
+                                                         .at("content")
+                                                         .at("application/json")
+                                                         .at("schema")
+                                                         .at("properties")
+                                                         .at("data"));
+        CHECK(key_set(deploy_result.at("properties")) ==
+              std::set<std::string>{"baseline_id", "name", "description", "lifecycle", "updated_at",
+                                    "member_rule_ids", "members_changed_since_deploy",
+                                    "redeploy_required", "deploy", "audit_persisted"});
+        CHECK(key_set(deploy_result.at("properties").at("deploy").at("properties")) ==
+              std::set<std::string>{"was_deployed", "member_count", "fan_out", "agents",
+                                    "generation_bump"});
+        CHECK(
+            deploy_result.at("properties").at("deploy").at("properties").at("fan_out").at("enum") ==
+            json::array({"dispatched", "not_dispatched", "deferred"}));
+        const json delete_result = resolve_ref(spec, del.at("responses")
+                                                         .at("200")
+                                                         .at("content")
+                                                         .at("application/json")
+                                                         .at("schema")
+                                                         .at("properties")
+                                                         .at("data"));
+        CHECK(key_set(delete_result.at("properties")) ==
+              std::set<std::string>{"baseline_id", "name", "was_deployed", "fan_out", "agents",
+                                    "generation_bump", "audit_persisted"});
+        CHECK(delete_result.at("properties").at("generation_bump").at("enum") ==
+              json::array({"applied", "failed"}));
+        CHECK(delete_result.at("properties").at("fan_out").at("enum") ==
+              json::array({"dispatched", "not_dispatched", "deferred", "not_applicable"}));
+    }
+}
+
 // The Baseline detail schema is an allOf (the summary plus the detail members), so the generic
 // response-pin table cannot read its properties; pin its keys against the handler here.
 TEST_CASE("openapi documents: the Guardian Baseline detail schema names every key the handler writes",
@@ -4141,6 +4231,30 @@ TEST_CASE("openapi documents: the Guardian Baseline detail schema names every ke
         const json& get =
             spec["paths"].at("/guaranteed-state/baselines/{baseline_id}").at("get");
         CHECK(get.at("operationId") == "getGuaranteedStateBaselinesByBaselineId");
+        // The detail answer carries the version token as an ETag header, and so do the writes.
+        CHECK(get.at("responses").at("200").at("headers").contains("ETag"));
+        const json& baseline_paths = spec["paths"];
+        CHECK(baseline_paths.at("/guaranteed-state/baselines")
+                  .at("post")
+                  .at("responses")
+                  .at("201")
+                  .at("headers")
+                  .contains("ETag"));
+        CHECK(baseline_paths.at("/guaranteed-state/baselines/{baseline_id}")
+                  .at("put")
+                  .at("responses")
+                  .at("200")
+                  .at("headers")
+                  .contains("ETag"));
+        // The size cap is not claimed to act before the body is read.
+        for (const char* method : {"post", "put"}) {
+            const json& op = (std::string(method) == "post"
+                                  ? baseline_paths.at("/guaranteed-state/baselines")
+                                  : baseline_paths.at("/guaranteed-state/baselines/{baseline_id}"))
+                                 .at(method);
+            const std::string d = op.at("responses").at("413").at("description");
+            CHECK(d.find("before the body is read") == std::string::npos);
+        }
         const json& schema = get.at("responses")
                                  .at("200")
                                  .at("content")
@@ -4182,4 +4296,155 @@ TEST_CASE("openapi documents: the Guardian Baseline detail schema names every ke
         CHECK(key_set(list["properties"]["pagination"].at("properties")) ==
               std::set<std::string>{"total", "start", "page_size", "truncated"});
     }
+}
+
+// The eight derived hardware keys are declared on both closed record schemas and the bodies the
+// serializers emit validate against them, derivable or not. Kills a schema that lacks a key (the
+// closed checker reports it as undeclared), one that drops a key from `required`, or a key typed
+// differently from what the serializer writes.
+TEST_CASE("openapi_spec_json(): the derived hardware keys are declared and the served bodies conform",
+          "[openapi][value][derived]") {
+    namespace oa = yuzu::test::openapi;
+    const json spec = json::parse(openapi_spec_json());
+    const auto& schemas = spec["components"]["schemas"];
+    constexpr std::array<const char*, 4> value_keys{"device_type", "cpu_family", "cpu_generation",
+                                                    "marketing_name"};
+    for (const char* name : {"HardwareCiRecord", "HardwareCiScalars"}) {
+        INFO(name);
+        const json& schema = schemas[name];
+        for (const char* key : value_keys) {
+            INFO(key);
+            const std::string source = std::string(key) + "_source";
+            const bool integer = std::string(key) == "cpu_generation";
+            REQUIRE(schema["properties"].contains(key));
+            REQUIRE(schema["properties"].contains(source));
+            CHECK(schema["properties"][key]["type"] == (integer ? "integer" : "string"));
+            CHECK(schema["properties"][key]["nullable"] == true);
+            CHECK(schema["properties"][source]["type"] == "string");
+            CHECK(schema["properties"][source]["nullable"] == true);
+            for (const auto& k : {std::string(key), source})
+                CHECK(std::find(schema["required"].begin(), schema["required"].end(), k) !=
+                      schema["required"].end());
+        }
+    }
+
+    const json scalars_schema = {{"$ref", "#/components/schemas/HardwareCiScalars"}};
+    const json record_schema = {{"$ref", "#/components/schemas/HardwareCiRecord"}};
+    DeviceCiSection cpu;
+    cpu.kind = "cpu";
+    cpu.level = "ok";
+    cpu.rows = {{"0", "Apple M4", "10", "10", "-", "-", "-"}};
+    for (const bool derivable : {true, false}) {
+        INFO(derivable);
+        DeviceCiRecord rec;
+        rec.blob_version = 2;
+        if (derivable) {
+            rec.model = "Mac16,10";
+            rec.cpu_model = "Apple M4";
+        }
+        const json scalars = hardware_ci_scalars_json(rec);
+        CHECK(oa::body_violations(spec, scalars_schema, scalars).empty());
+        HardwareCiDetail detail;
+        detail.ci = std::optional<DeviceCiRecord>(rec);
+        detail.ci_sections = std::vector<DeviceCiSection>{cpu};
+        // The inner `ci` object (sections included), never the outer HardwareRecord.
+        const json ci = hardware_ci_json(detail, 0)["ci"];
+        REQUIRE(ci.contains("sections"));
+        CHECK(oa::body_violations(spec, record_schema, ci).empty());
+        // A body with a derived key removed is reported.
+        json missing = scalars;
+        missing.erase("device_type_source");
+        CHECK_FALSE(oa::body_violations(spec, scalars_schema, missing).empty());
+    }
+}
+
+// The refresh contract is stated where a consumer reads it: both change signals on the bulk row
+// say the derived cells are not covered by them.
+TEST_CASE("openapi_spec_json(): HardwareCiPageRow states the derived cells are outside content_hash "
+          "and changed_at",
+          "[openapi][derived]") {
+    const json spec = json::parse(openapi_spec_json());
+    const json& row = spec["components"]["schemas"]["HardwareCiPageRow"]["properties"];
+    for (const char* key : {"content_hash", "changed_at"}) {
+        INFO(key);
+        const std::string d = row[key]["description"].get<std::string>();
+        CHECK(d.find("derived cells") != std::string::npos);
+        CHECK(d.find("not covered by") != std::string::npos);
+    }
+    CHECK(row["content_hash"]["description"].get<std::string>().find(
+              "taken from the row whether or not the hash is equal") != std::string::npos);
+    CHECK(row["changed_at"]["description"].get<std::string>().find("every row of a full walk") !=
+          std::string::npos);
+}
+
+// The outbound credential routes state their answers where a consumer reads them: the 409 tokens
+// of each route, the rule that a credential the scheme refuses is 400 before the numbers are
+// compared, and the numbers a reply holds. `next_staged_at` is a nullable integer.
+TEST_CASE("openapi_spec_json(): the outbound credential routes name their 409 answers and the "
+          "numbers of a reply",
+          "[openapi][outbound]") {
+    const json spec = json::parse(openapi_spec_json(), nullptr, /*allow_exceptions=*/false);
+    REQUIRE_FALSE(spec.is_discarded());
+    const json& staged_at =
+        spec["components"]["schemas"]["OutboundConnection"]["properties"]["next_staged_at"];
+    CHECK(staged_at["type"] == "integer");
+    CHECK(staged_at["nullable"] == true);
+
+    const auto operation = [&](const std::string& path, const char* method) -> const json& {
+        const std::string key = "/outbound/connections/{id}" + path;
+        REQUIRE(spec["paths"].contains(key));
+        REQUIRE(spec["paths"][key].contains(method));
+        return spec["paths"][key][method];
+    };
+    const auto has = [](const json& text, std::string_view needle) {
+        return text.get<std::string>().find(needle) != std::string::npos;
+    };
+    const json& stage = operation("/credential/stage", "post");
+    const json& promote = operation("/credential/promote", "post");
+    const json& discard = operation("/credential/discard", "post");
+    const auto answer_409 = [](const json& op) -> const json& {
+        return op["responses"]["409"]["description"];
+    };
+
+    // Stage: 400 before the numbers are compared, then both 409 tokens.
+    CHECK(has(stage["description"], "answered before the numbers are compared"));
+    CHECK(has(stage["description"], "current_unusable"));
+    CHECK(has(answer_409(stage), "changed"));
+    CHECK(has(answer_409(stage), "current_unusable"));
+    CHECK(has(answer_409(stage), "error.reason"));
+    // Promote and discard name theirs.
+    for (const char* token : {"changed", "next_missing", "next_unusable"})
+        CHECK(has(answer_409(promote), token));
+    for (const char* token : {"changed", "next_missing"})
+        CHECK(has(answer_409(discard), token));
+    CHECK(has(answer_409(promote), "error.reason"));
+    CHECK(has(answer_409(discard), "error.reason"));
+    // Every reply holds the numbers the call committed.
+    for (const json* op : {&stage, &promote, &discard}) {
+        CHECK(has((*op)["responses"]["200"]["description"], "{id, revision, next_revision}"));
+        CHECK(has((*op)["description"], "new_next_revision"));
+    }
+    // A delete takes a staged credential with it.
+    CHECK(has(operation("", "delete")["description"], "staged next credential"));
+
+    // The guide lists the three credential writes under Write and their audit verbs. Only the
+    // document with guides carries it.
+    const json guided = json::parse(yuzu::server::openapi_spec_with_guides_json(), nullptr,
+                                    /*allow_exceptions=*/false);
+    REQUIRE_FALSE(guided.is_discarded());
+    const json* guide = nullptr;
+    for (const auto& tag : guided["tags"]) {
+        if (tag.value("name", "") == "Outbound Connections" && tag.contains("x-yuzu-guide"))
+            guide = &tag["x-yuzu-guide"];
+    }
+    REQUIRE(guide != nullptr);
+    const std::string permissions = (*guide)["access"]["permissions"].dump();
+    CHECK(permissions.find("stage, promote and discard") != std::string::npos);
+    const std::string audit = (*guide)["access"]["audit"].dump();
+    for (const char* verb :
+         {"outbound.connection.credential.stage", "outbound.connection.credential.promote",
+          "outbound.connection.credential.discard"})
+        CHECK(audit.find(verb) != std::string::npos);
+    const std::string notes = (*guide)["access"]["notes"].dump();
+    CHECK(notes.find("outbound.connection.credential.*") != std::string::npos);
 }

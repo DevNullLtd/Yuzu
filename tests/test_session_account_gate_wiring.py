@@ -19,7 +19,7 @@ comment-stripped text, not a proof.
         The ternary is the one allowed shape; it needs no helper.
   (iv)  every session built from a store row passes ONE gate: in `validate_session_durable` each
         `session_from_row(` is followed by `from_store = true;`, and the single
-        `if (from_store && !session_account_admits(key, *session_copy)) return std::nullopt;`
+        `if (from_store && !session_account_admits(key, *session_copy, unreadable)) return std::nullopt;`
         comes after the last of them, after the idle re-read's expiry test, and before the cache
         insert. The account read (`auth_db_->user_exists(`) lives only in
         `session_account_admits`, which counts a degrade, closes on `auth_source` (three
@@ -45,6 +45,17 @@ comment-stripped text, not a proof.
         (everything under server/ except the declaration in rbac_store.hpp): a production
         RbacStore in `kNoSessionStore` mode would answer an Administrator unassign with success
         while the elevation survives. Also: `server.cpp` never names `kNoSessionStore`.
+
+  (xi)  `drop_cached_user_sessions_locked(` is called only from `end_user_sessions_locked`,
+        `revoke_user_elevations` and `drop_local_sessions_of_user`: every other caller ends
+        sessions and must go through `end_user_sessions_locked`, which also withdraws the
+        unreadable-store grace.
+
+  (xii) in `validate_session_durable` a definitively absent row takes the exclusive lock only when
+        the ledger holds a record still to be ended: under the shared lock it looks the key up
+        and returns `std::nullopt` for no record, `GraceState::kEnded` and `GraceState::kSignedOut`,
+        and only then takes `std::unique_lock` for `mark_session_ended_locked(key)`. An unknown
+        cookie must not queue on the writer lock.
 
 Comments and string-literal contents are excluded from every scan except (i), which reads
 literals on purpose. Wired into tests/meson.build (suite 'docs') and docs-lint.yml.
@@ -92,6 +103,12 @@ def function_body(src: str, signature: str):
     return None
 
 
+ABSENT_ROW = re.compile(
+    r"if \(!found->has_value\(\)\) \{ \{ std::shared_lock \w+\(mu_\); "
+    r"const auto rec = session_ledger_\.find\(key\); "
+    r"if \(rec == session_ledger_\.end\(\) \|\| rec->second\.state == GraceState::kEnded "
+    r"\|\| rec->second\.state == GraceState::kSignedOut\) return std::nullopt; \} "
+    r"std::unique_lock \w+\(mu_\); mark_session_ended_locked\(key\); return std::nullopt; \}")
 SOFT_FALSE = re.compile(r"\bis_active\s*=\s*FALSE\b", re.IGNORECASE)
 TERNARY = ("session_store_ ? SessionGenerationMode::kBumpSessionGeneration : "
            "SessionGenerationMode::kNoSessionStore")
@@ -214,7 +231,7 @@ def check_auth(auth_src: str):
     # (iv)
     gates = [m.start() for m in re.finditer(r"session_account_admits\(", body)]
     rows = [m.start() for m in re.finditer(r"session_from_row\(", body)]
-    call = re.search(r"if \(from_store && !session_account_admits\(key, \*session_copy\)\) "
+    call = re.search(r"if \(from_store && !session_account_admits\(key, \*session_copy, unreadable\)\) "
                      r"\{? ?return std::nullopt;", body)
     last_expiry = body.rfind("if (expired_now(*session_copy))")
     insert = body.find("sessions_[key] = *session_copy;")
@@ -223,7 +240,7 @@ def check_auth(auth_src: str):
             or body.count("from_store = true;") != len(rows)
             or not (rows[-1] < last_expiry < gates[0] < insert)):
         fails.append("(iv) validate_session_durable must pass every store-built session through "
-                     "exactly one `if (from_store && !session_account_admits(key, *session_copy)) "
+                     "exactly one `if (from_store && !session_account_admits(key, *session_copy, unreadable)) "
                      "return std::nullopt;`, after the last session_from_row and its expiry test, "
                      "before the cache insert, with `from_store = true;` after each "
                      "session_from_row and no user_exists call of its own")
@@ -240,6 +257,12 @@ def check_auth(auth_src: str):
                          "once, count a store degrade, compare auth_source exactly three times "
                          "(local, oidc, saml), erase the cached entry under `if (!admit)` and "
                          "return admit")
+    # (xii)
+    if not ABSENT_ROW.search(body):
+        fails.append("(xii) in validate_session_durable the absent-row branch must look the key up "
+                     "under `std::shared_lock`, return std::nullopt for no record, kEnded and "
+                     "kSignedOut, and only then take `std::unique_lock` for "
+                     "mark_session_ended_locked(key)")
     # (v)
     inserts = re.findall(r"sessions_\[key\] = \*session_copy;", body)
     guarded = re.findall(
@@ -274,6 +297,21 @@ def check_auth(auth_src: str):
             fails.append(f"(viii) {raw} raw sessions_ erase(s) outside the epoch helpers and the "
                          "validate cache-hygiene drops: use drop_cached_session_locked / "
                          "drop_cached_user_sessions_locked")
+    # (xi) a path that ENDS an account's sessions must also take them out of the unreadable-store
+    # grace: only end_user_sessions_locked does both. The bare cache drop is for the two changes
+    # the sessions survive (elevation clears).
+    rest = flat
+    for sig in ("AuthManager::drop_cached_user_sessions_locked(",
+                "AuthManager::end_user_sessions_locked(",
+                "AuthManager::revoke_user_elevations(",
+                "AuthManager::drop_local_sessions_of_user("):
+        part = function_body(rest, sig)
+        if part is not None:
+            rest = rest.replace(part, "", 1)
+    bare = len(re.findall(r"(?<!::)drop_cached_user_sessions_locked\(", rest))
+    if bare:
+        fails.append(f"(xi) {bare} call(s) of drop_cached_user_sessions_locked outside the "
+                     "elevation clears: a path that ends sessions calls end_user_sessions_locked")
     # (vi)
     if flat.count("sessions_.clear();") != 1 or "sessions_.clear(); ++session_cache_epoch_;" not in flat:
         fails.append("(vi) the single sessions_.clear() must be followed by "
@@ -366,9 +404,14 @@ def _selfcheck() -> None:
             "std::optional<Session> AuthManager::validate_session_durable(const std::string& t) const {\n"
             " { std::shared_lock l(mu_); cache_epoch = session_cache_epoch_; }\n"
             " auto f = session_store_->find(key);\n"
+            " if (!found->has_value()) { { std::shared_lock rlock(mu_);"
+            " const auto rec = session_ledger_.find(key);"
+            " if (rec == session_ledger_.end() || rec->second.state == GraceState::kEnded ||"
+            " rec->second.state == GraceState::kSignedOut) return std::nullopt; }"
+            " std::unique_lock wlock(mu_); mark_session_ended_locked(key); return std::nullopt; }\n"
             " auto s = session_from_row(row, now); from_store = true;\n"
             " if (expired_now(*session_copy)) { return std::nullopt; }\n"
-            " if (from_store && !session_account_admits(key, *session_copy))\n"
+            " if (from_store && !session_account_admits(key, *session_copy, unreadable))\n"
             "  return std::nullopt;\n"
             " { std::unique_lock w(mu_); if (session_cache_epoch_ == cache_epoch)\n"
             "   sessions_[key] = *session_copy; }\n return session_copy; }\n")
@@ -378,13 +421,13 @@ def _selfcheck() -> None:
         "(iii) bare literal": auth.replace(TERNARY, "SessionGenerationMode::kNoSessionStore"),
         "(iii) second mention": auth + "x(SessionGenerationMode::kNoSessionStore);\n",
         "(iv) gate call removed": auth.replace(
-            "if (from_store && !session_account_admits(key, *session_copy))\n  return std::nullopt;",
+            "if (from_store && !session_account_admits(key, *session_copy, unreadable))\n  return std::nullopt;",
             ""),
         "(iv) gate before the expiry test": auth.replace(
-            "if (from_store && !session_account_admits(key, *session_copy))\n  return std::nullopt;\n",
+            "if (from_store && !session_account_admits(key, *session_copy, unreadable))\n  return std::nullopt;\n",
             "").replace(
             " if (expired_now(*session_copy)) { return std::nullopt; }\n",
-            " if (from_store && !session_account_admits(key, *session_copy))\n"
+            " if (from_store && !session_account_admits(key, *session_copy, unreadable))\n"
             "  return std::nullopt;\n if (expired_now(*session_copy)) { return std::nullopt; }\n"),
         "(iv) a store row not marked from_store": auth.replace(" from_store = true;\n", "\n"),
         "(iv) account read outside the helper": auth.replace(
@@ -405,6 +448,17 @@ def _selfcheck() -> None:
                                                     " sessions_.erase(key); }\n",
         "(iv) fourth source arm": auth.replace('s.auth_source == "oidc"',
                                                's.auth_source == "x" || s.auth_source == "oidc"'),
+        "(xii) early return removed": auth.replace(
+            " { std::shared_lock rlock(mu_); const auto rec = session_ledger_.find(key);"
+            " if (rec == session_ledger_.end() || rec->second.state == GraceState::kEnded ||"
+            " rec->second.state == GraceState::kSignedOut) return std::nullopt; }", ""),
+        "(xii) signed-out record not skipped": auth.replace(
+            " || rec->second.state == GraceState::kSignedOut", ""),
+        "(xii) ended record not skipped": auth.replace(
+            " || rec->second.state == GraceState::kEnded", ""),
+        "(xii) no-record case not skipped": auth.replace("rec == session_ledger_.end() || ", ""),
+        "(xii) exclusive lock taken first": auth.replace(
+            "std::shared_lock rlock(mu_);", "std::unique_lock rlock(mu_);"),
         "(v) epoch guard removed": auth.replace("if (session_cache_epoch_ == cache_epoch)", ""),
         "(vi) increment removed": auth.replace("++session_cache_epoch_;", ""),
         "(vi) increment moved": auth.replace("sessions_.clear();\n ++session_cache_epoch_;",

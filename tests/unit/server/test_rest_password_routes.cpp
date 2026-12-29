@@ -68,6 +68,8 @@
 #include <unordered_map>
 #include <vector>
 
+using yuzu::server::auth::SessionTouch;
+
 using namespace yuzu::server;
 using yuzu::server::auth::AuthManager;
 using yuzu::server::auth::Role;
@@ -187,7 +189,7 @@ struct PasswordRoutesHarness {
                               httplib::Response& res) -> std::optional<auth::Session> {
             const auto cookie = req.get_header_value("Cookie");
             if (cookie.starts_with("yuzu_session=")) {
-                auto s = auth_mgr.validate_session(cookie.substr(13));
+                auto s = auth_mgr.validate_session(cookie.substr(13), SessionTouch::kSlide);
                 if (!s)
                     res.status = 401;
                 return s;
@@ -549,8 +551,8 @@ TEST_CASE("password routes: self change revokes EVERY session incl. the caller's
     CHECK(res->get_header_value("Set-Cookie") == kClearCookie);
 
     // Both sessions are dead — including the one that made the request.
-    CHECK_FALSE(h.auth_mgr.validate_session(*mine).has_value());
-    CHECK_FALSE(h.auth_mgr.validate_session(*other).has_value());
+    CHECK_FALSE(h.auth_mgr.validate_session(*mine, SessionTouch::kSlide).has_value());
+    CHECK_FALSE(h.auth_mgr.validate_session(*other, SessionTouch::kSlide).has_value());
     auto again = h.change_with_cookie(*mine, kNew, "third-password-789");
     REQUIRE(again);
     CHECK(again->status == 401);
@@ -743,8 +745,9 @@ TEST_CASE("password routes: a wrong current password is lockout-accounted like /
     CHECK(h.has_audit("user.password_change", "denied", "wrong_current"));
     auto st = h.db->lockout_status("fred");
     REQUIRE(st.has_value());
-    CHECK(st->locked);
-    CHECK(h.metrics.counter("yuzu_auth_lockout_applied_total").value() == 1.0);
+    CHECK(st->locked_sources.size() == 1); // this source; the account threshold is far off
+    CHECK(h.metrics.counter("yuzu_auth_lockout_applied_total", {{"scope", "source"}}).value() ==
+          1.0);
 
     // Locked: even the CORRECT current password is refused, with the same
     // wire answer (no lock-state oracle) and PBKDF2 skipped.
@@ -753,7 +756,8 @@ TEST_CASE("password routes: a wrong current password is lockout-accounted like /
     CHECK(locked->status == 403);
     CHECK(error_message_of(*locked) == "current password is incorrect");
     CHECK(h.has_audit("user.password_change", "denied", "account_locked"));
-    CHECK(h.metrics.counter("yuzu_auth_lockout_blocked_total").value() == 1.0);
+    CHECK(h.metrics.counter("yuzu_auth_lockout_blocked_total", {{"scope", "source"}}).value() ==
+          1.0);
     CHECK(h.stored_hash("fred") == before);
 
     // An admin unlock (lockout cleared) lets the right password through, and
@@ -763,7 +767,8 @@ TEST_CASE("password routes: a wrong current password is lockout-accounted like /
     auto ok = h.change(kOld, kNew);
     REQUIRE(ok);
     CHECK(ok->status == 200);
-    CHECK(h.db->lockout_status("fred")->failed_count == 0);
+    // The success gives back its own source's attempt only; the slip made elsewhere stays.
+    CHECK(h.db->lockout_status("fred")->failed_count == 1);
 }
 
 TEST_CASE("password routes: a store fault or mid-verify credential change is a 503, never a strike",
@@ -874,7 +879,7 @@ TEST_CASE("password routes: a REAL audit fault makes NO change — the caller ke
     CHECK(res->get_header_value("Set-Cookie").empty()); // refusal: the cookie is NOT cleared
     // Nothing changed: same hash, the session still validates, old pw works.
     CHECK(h.stored_hash("ivy") == before);
-    CHECK(h.auth_mgr.validate_session(*token).has_value());
+    CHECK(h.auth_mgr.validate_session(*token, SessionTouch::kSlide).has_value());
     CHECK(h.sessions_of("ivy") == 1);
     CHECK(h.password_works("ivy", kOld));
     CHECK_FALSE(h.password_works("ivy", kNew));
@@ -946,7 +951,7 @@ TEST_CASE("password routes: a refusal under the row lock changes nothing — ses
     CHECK(res->status == 409);
     CHECK(error_message_of(*res).find("sessions were revoked") == std::string::npos);
     CHECK(h.has_audit("user.password_reset", "denied", "not_local"));
-    CHECK(h.auth_mgr.validate_session(lara_session).has_value());
+    CHECK(h.auth_mgr.validate_session(lara_session, SessionTouch::kSlide).has_value());
     CHECK(h.sessions_of("lara") == 1);
     CHECK(h.stored_hash("lara") == before);
     CHECK(h.committed("user.password_reset", "lara") == 0);
@@ -1022,7 +1027,7 @@ TEST_CASE("password routes: a session minted with the OLD credential during the 
     REQUIRE(fired);
     REQUIRE(res);
     CHECK(res->status == 200);
-    CHECK((minted.empty() || !h.auth_mgr.validate_session(minted).has_value()));
+    CHECK((minted.empty() || !h.auth_mgr.validate_session(minted, SessionTouch::kSlide).has_value()));
     CHECK(h.sessions_of("vic") == 0);
     CHECK(h.password_works("vic", kNew));
 }
@@ -1270,6 +1275,70 @@ TEST_CASE("password routes: self change for an account with no row answers wrong
     CHECK(h.has_audit("user.password_change", "denied", "wrong_current"));
 }
 
+TEST_CASE("password routes: self change keeps only the source making it recognised",
+          "[pg][rest][password][lockout]") {
+    PasswordRoutesHarness h(/*lockout_threshold=*/3);
+    h.wire();
+    h.seed("alice", kOld, Role::admin);
+    auto mine = h.auth_mgr.authenticate("alice", kOld);
+    REQUIRE(mine.has_value());
+    REQUIRE(h.db->mark_source_known("alice", "elsewhere", h.db->get_user("alice")->hash_hex)
+                .has_value());
+    for (int i = 0; i < 3; ++i)
+        REQUIRE(h.db->reserve_password_attempt("alice", "guesser", {3, 100, 3600}).has_value());
+
+    h.sink.peer_addr = "198.51.100.9";
+    auto res = h.change_with_cookie(*mine, kOld, kNew);
+    REQUIRE(res);
+    REQUIRE(res->status == 200);
+
+    yuzu::server::pg::PgConn c{PQconnectdb(h.db.dsn().c_str())};
+    yuzu::server::pg::PgResult r{PQexec(
+        c.get(), "SELECT string_agg(source || ':' || failed_count || ':' || "
+                 "(known_at IS NOT NULL)::text, ',') FROM auth.login_source_attempts")};
+    REQUIRE(r.ok());
+    CHECK(std::string(PQgetvalue(r.get(), 0, 0)) == "198.51.100.9:0:true");
+    // Under an account lock the source that made the change is still admitted.
+    REQUIRE(h.db->reserve_password_attempt("alice", "stranger", {1, 1, 3600}).has_value());
+    CHECK(h.db->reserve_password_attempt("alice", "198.51.100.9", {1, 1, 3600})->reserved);
+}
+
+TEST_CASE("password routes: a self change never recognises unattributed and keeps one source",
+          "[pg][rest][password][lockout]") {
+    PasswordRoutesHarness h;
+    h.wire();
+    h.seed("alice", kOld, Role::admin);
+    auto rows = [&](const char* where) {
+        yuzu::server::pg::PgConn c{PQconnectdb(h.db.dsn().c_str())};
+        const std::string sql =
+            std::string("SELECT count(*) FROM auth.login_source_attempts WHERE ") + where;
+        yuzu::server::pg::PgResult r{PQexec(c.get(), sql.c_str())};
+        REQUIRE(r.ok());
+        return std::string(PQgetvalue(r.get(), 0, 0));
+    };
+    auto change = [&](const std::string& keep) {
+        CredentialChangeRequest req;
+        req.kind = CredentialChangeRequest::Kind::kSelf;
+        req.username = "alice";
+        req.expected_current_hash_hex = h.db->get_user("alice")->hash_hex;
+        req.new_salt_hex = "ab";
+        req.new_hash_hex = "cd" + keep;
+        req.keep_source = keep;
+        req.audit_template.principal = "alice";
+        REQUIRE(h.auth_mgr.commit_password_change(req).result == CredentialChangeResult::kOk);
+    };
+    change("unattributed");
+    CHECK(rows("TRUE") == "0");
+    for (int i = 0; i < 16; ++i)
+        REQUIRE(h.db->mark_source_known("alice", "k" + std::to_string(i),
+                                        h.db->get_user("alice")->hash_hex)
+                    .has_value());
+    // The self change forgets the other 16 and keeps the one making it.
+    change("198.51.100.9");
+    CHECK(rows("TRUE") == "1");
+    CHECK(rows("source = '198.51.100.9' AND known_at IS NOT NULL") == "1");
+}
+
 TEST_CASE("password routes: under sso-only a DISARMED break-glass session cannot guess or lock",
           "[pg][rest][password][lockout]") {
     // #5342 Gate 7 (C8): the self route runs /login's sso-only gate. Arm,
@@ -1348,7 +1417,7 @@ TEST_CASE("password routes: admin reset succeeds, revokes the target's sessions,
     CHECK(d["remediation"].get<std::string>().find("NOT revoked") != std::string::npos);
     CHECK(res->get_header_value("Set-Cookie").empty()); // the CALLER's cookie is untouched
 
-    CHECK_FALSE(h.auth_mgr.validate_session(lena_session).has_value());
+    CHECK_FALSE(h.auth_mgr.validate_session(lena_session, SessionTouch::kSlide).has_value());
     CHECK(h.password_works("lena", kNew));
     CHECK_FALSE(h.db->lockout_status("lena")->locked);
     CHECK(h.has_audit("user.password_reset", "ok", "admin_reset target_role=user sessions_revoked="));
@@ -1358,6 +1427,32 @@ TEST_CASE("password routes: admin reset succeeds, revokes the target's sessions,
     h.check_every_row_names("root");
     CHECK(h.changes("admin", "ok") == 1.0);
     h.check_never_echoed(*res, kNew);
+}
+
+TEST_CASE("password routes: admin reset forgets every source address, and one locked address "
+          "alone counts as a lockout cleared",
+          "[pg][rest][password][lockout]") {
+    yuzu::test::ApiTokenStorePg tokens;
+    PasswordRoutesHarness h;
+    h.token_store = tokens.get();
+    h.wire();
+    h.as_admin();
+    h.seed("lena", kOld, Role::user);
+    REQUIRE(h.db->mark_source_known("lena", "home", h.db->get_user("lena")->hash_hex)
+                .has_value());
+    for (int i = 0; i < 3; ++i)
+        REQUIRE(h.db->reserve_password_attempt("lena", "A", {3, 100, 3600}).has_value());
+    REQUIRE_FALSE(h.db->lockout_status("lena")->locked);
+
+    auto res = h.reset("lena", kNew);
+    REQUIRE(res);
+    REQUIRE(res->status == 200);
+    CHECK(data_of(*res)["lockout_cleared"] == true);
+    CHECK(h.db->lockout_status("lena")->locked_sources.empty());
+    // With the account at its threshold, the formerly recognised address is refused like any
+    // other.
+    REQUIRE(h.db->reserve_password_attempt("lena", "B", {1, 1, 3600}).has_value());
+    CHECK_FALSE(h.db->reserve_password_attempt("lena", "home", {1, 1, 3600})->reserved);
 }
 
 TEST_CASE("password routes: admin reset of a never-locked account reports lockout_cleared:false "
@@ -1624,7 +1719,7 @@ TEST_CASE("password routes: admin reset under a REAL audit fault makes no change
     CHECK(nlohmann::json::parse(res->body)["error"]["retry_after_ms"].is_number());
     CHECK(h.stored_hash("nora") == before);
     CHECK(h.password_works("nora", kOld));
-    CHECK(h.auth_mgr.validate_session(nora_session).has_value());
+    CHECK(h.auth_mgr.validate_session(nora_session, SessionTouch::kSlide).has_value());
     auto st = h.db->lockout_status("nora");
     REQUIRE(st.has_value());
     CHECK(st->locked);
@@ -1662,7 +1757,7 @@ TEST_CASE("password routes: a fault on ONLY the auth.lockout.cleared row rolls t
     CHECK(res->get_header_value("Sec-Audit-Failed") == "true");
     CHECK(h.stored_hash("lockd") == before);
     CHECK(h.password_works("lockd", kOld));
-    CHECK(h.auth_mgr.validate_session(lockd_session).has_value());
+    CHECK(h.auth_mgr.validate_session(lockd_session, SessionTouch::kSlide).has_value());
     auto st = h.db->lockout_status("lockd");
     REQUIRE(st.has_value());
     CHECK(st->locked);
@@ -1894,7 +1989,7 @@ TEST_CASE("password routes: a same-account recovery-code sign-in during an audit
     INFO("step2=" << step2->status << " " << step2->body);
     CHECK(step2->status == 200);
     CHECK_FALSE(step2->get_header_value("Set-Cookie").empty());
-    CHECK(h.auth_mgr.validate_session(prior).has_value());
+    CHECK(h.auth_mgr.validate_session(prior, SessionTouch::kSlide).has_value());
     CHECK(h.sessions_of("vic") == 2);
     CHECK(h.scalar("SELECT count(*) FROM auth.mfa_recovery_codes WHERE username = 'vic' AND "
                    "consumed_at IS NOT NULL") == "1");
@@ -1967,4 +2062,54 @@ TEST_CASE("password routes: under sso-only an unreadable break-glass arm state i
     auto ok = h.change(kOld, kNew);
     REQUIRE(ok);
     CHECK(ok->status == 200);
+}
+
+// #8632 Step A: the self-service password change runs the SAME shared arm-state refresh for a
+// session user who is NOT the break-glass account (one read, of the configured break-glass user),
+// and still refuses it as sso_only_local_disabled with nothing hashed. Outside sso-only the gate is
+// open and reads nothing.
+TEST_CASE("password routes: a non-break-glass session user triggers exactly one shared arm read "
+          "under sso-only and none in standard mode",
+          "[pg][rest][password][wp03][work-count]") {
+    for (const bool sso_only : {true, false}) {
+        INFO((sso_only ? "sso-only" : "standard"));
+        PasswordRoutesHarness h(/*lockout_threshold=*/3);
+        h.cfg.auth_mode = sso_only ? "sso-only" : "standard";
+        h.cfg.break_glass_user = "bg";
+        h.wire();
+        h.seed("olga", kOld, Role::user);
+        std::atomic<int> reads{0};
+        std::mutex mu;
+        std::string last_name;
+        h.auth_routes->set_arm_clock_for_test(1'000'000);
+        h.auth_routes->set_break_glass_status_named_hook_for_test(
+            [&](const std::string& name) {
+                ++reads;
+                std::lock_guard lk(mu);
+                last_name = name;
+                yuzu::server::BreakGlassArmRead r;
+                r.ok = true;
+                r.armed = true;
+                r.armed_until = "arm-1";
+                r.remaining_ms = 600'000;
+                return r;
+            });
+        h.auth_routes->reset_break_glass_arm_cache_for_test();
+        h.session_user = "olga";
+        h.session_role = Role::user;
+        const auto pbkdf2_before = h.pbkdf2_runs();
+        auto res = h.change(kOld, kNew);
+        REQUIRE(res);
+        if (sso_only) {
+            CHECK(res->status == 403);
+            CHECK(h.has_audit("user.password_change", "denied", "sso_only_local_disabled"));
+            CHECK(reads.load() == 1);
+            std::lock_guard lk(mu);
+            CHECK(last_name == "bg"); // the configured break-glass user, never the session's name
+            CHECK(h.pbkdf2_runs() == pbkdf2_before);
+            CHECK(h.password_works("olga", kOld));
+        } else {
+            CHECK(reads.load() == 0);
+        }
+    }
 }

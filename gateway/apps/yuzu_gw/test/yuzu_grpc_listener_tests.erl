@@ -880,3 +880,45 @@ up_conns(Chan) ->
 list_agents_def() ->
     #{marshal => fun(M) -> management_pb:encode_msg(M, 'yuzu.server.v1.ListAgentsRequest') end,
       unmarshal => fun(B) -> management_pb:decode_msg(B, 'yuzu.server.v1.ListAgentsResponse') end}.
+
+%% kTLS is the agent listener's alone, in one of its two postures: one-way
+%% (verify_none) or witnessing (witness_client_cert). A mutual-TLS map, the
+%% default when verify is unset, is refused (the NIF verifies no chain), and so
+%% is the management plane and any `ciphers' with no AES-256-GCM suite.
+validate_ktls_test_() ->
+    Mgmt = #{service_protos => [management_pb],
+             services => #{'yuzu.server.v1.ManagementService' => yuzu_grpc_stub_svc}},
+    Both = #{service_protos => [agent_pb, management_pb],
+             services => #{'yuzu.agent.v1.AgentService' => yuzu_grpc_stub_svc,
+                           'yuzu.server.v1.ManagementService' => yuzu_grpc_stub_svc}},
+    OneWay = (?TLS)#{ktls => true, verify => verify_none},
+    Witness = (?TLS)#{ktls => true, verify => verify_peer, fail_if_no_peer_cert => false,
+                      witness_client_cert => true},
+    [?_assertEqual(ok, refused(#{tls => OneWay})),
+     ?_assertEqual(ok, refused(#{tls => OneWay#{fail_if_no_peer_cert => false}})),
+     ?_assertEqual(ok, refused(#{tls => Witness})),
+     ?_assertEqual(ok, refused(#{tls => (?TLS)#{ktls => false}})),
+     ?_assertEqual(ok, refused(#{tls => OneWay#{ciphers => ["ECDHE-ECDSA-AES128-GCM-SHA256",
+                                                            "ECDHE-ECDSA-AES256-GCM-SHA384"]}})),
+     ?_assertEqual(ok, refused(#{tls => OneWay, origin => #{mode => proxy_protocol,
+                                                           sources => [{10, 0, 0, 5}]}})),
+     %% mutual TLS: by default, and spelled out
+     ?_assertEqual({error, ktls_requires_one_way_or_witness}, refused(#{tls => (?TLS)#{ktls => true}})),
+     ?_assertEqual({error, ktls_requires_one_way_or_witness},
+                   refused(#{tls => (?TLS)#{ktls => true, verify => verify_peer,
+                                            fail_if_no_peer_cert => true}})),
+     %% verify_peer that neither requires nor witnesses: OTP ssl would judge the chain
+     ?_assertEqual({error, ktls_requires_one_way_or_witness},
+                   refused(#{tls => (?TLS)#{ktls => true, verify => verify_peer,
+                                            fail_if_no_peer_cert => false}})),
+     ?_assertEqual({error, {bad_tls_values, [ktls]}}, refused(#{tls => (?TLS)#{ktls => yes}})),
+     ?_assertEqual({error, ktls_only_on_agent_listener}, refused(Mgmt#{tls => OneWay})),
+     ?_assertEqual({error, ktls_only_on_agent_listener}, refused(Both#{tls => OneWay})),
+     ?_assertMatch({error, {ktls_no_cipher, _}},
+                   refused(#{tls => OneWay#{ciphers => ["ECDHE-ECDSA-AES128-GCM-SHA256"]}})),
+     %% delay_send would leave the last flight in the driver at TLS_TX install
+     ?_assertEqual({error, ktls_delay_send},
+                   refused(#{tls => OneWay,
+                             listen => #{port => 0, socket_opts => [{delay_send, true}]}})),
+     ?_assertEqual(ok, refused(#{tls => OneWay,
+                                 listen => #{port => 0, socket_opts => [{delay_send, false}]}}))].

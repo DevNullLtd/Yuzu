@@ -42,6 +42,11 @@ RUN --mount=type=cache,target=/root/.cache/rebar3 \
 # ── Stage 2: build — compile app + assemble prod release ──────────────────
 FROM deps AS builder
 COPY gateway/ .
+# The erlang:28 (Debian) image carries gcc, libssl-dev and the kernel UAPI
+# headers the kTLS handshake NIF needs; `required' fails the build rather
+# than ship without it (gateway/apps/yuzu_gw/c_src/build_ktls_nif.sh). The
+# runtime keeps libssl3t64_libs, which provides the libssl.so.3 it links.
+ENV YUZU_GW_KTLS_NIF=required
 RUN rebar3 as prod release \
     && echo "=== release boot script shebang ===" \
     && head -1 _build/prod/rel/yuzu_gw/bin/yuzu_gw \

@@ -127,6 +127,24 @@ describe_dispatch_denial(yuzu::server::detail::DispatchDenialReason reason,
                     " is not valid UTF-8 and cannot be delivered as text",
                 "set the secret again as UTF-8 text (PUT /api/v1/plugin-config/<plugin>/<key>/"
                 "secret), then re-call"};
+    case Reason::SecondPersonRequired:
+        // Four-eyes P1: not a grant verdict. The caller may hold every grant; the server needs a
+        // second person's approval of this exact action and has no way to record one yet (the
+        // request route arrives in a later change), so no remediation route is named.
+        return {cls,
+                "second person required for " + plugin + "." + action +
+                    ": four-eyes is enforcing on this server and this action changes a device",
+                "a second person must approve this exact action before it can be sent; this "
+                "server version has no way to request that approval, so the action cannot be sent "
+                "while four-eyes is enforcing"};
+    case Reason::FourEyesStateUnknown:
+        // Four-eyes P1: fail closed. The server could not read the durable four-eyes state for
+        // longer than the stale limit, so it enforces until a read succeeds.
+        return {cls,
+                "dispatch refused for " + plugin + "." + action +
+                    ": the server could not read its four-eyes state, so it enforces four-eyes",
+                "retry shortly; if it persists, an administrator should check the server's "
+                "database connection (see the YuzuFourEyesStateUnknown alert)"};
     case Reason::SecretUnavailable:
         // ADR-3011: a failed READ, never worded as absent (#2394 class). Server-side fault. It also
         // answers a delivery whose evidence row could not be stored (nothing is sent without it),

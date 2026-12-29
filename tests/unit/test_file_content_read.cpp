@@ -29,6 +29,7 @@
 
 #include "secret_wipe_probe.hpp"
 #include "test_helpers.hpp"
+#include "test_getenv.hpp"
 
 #include <yuzu/agent/file_content_read.hpp>
 
@@ -273,6 +274,22 @@ TEST_CASE("file content read: chunk_of moves the chunk of a completed call, and 
     CHECK(WipeProbe::wiped_once(held, 4));
 }
 
+TEST_CASE("file content read: chunk_of gives an unanswered chunk the cause of the call that did not complete",
+          "[fs_read][file_content_read]") {
+    // the three causes a plugin reports (bounded_cause): a deadline or a refused call, a call in flight, an abandoned worker
+    for (const auto& [status, cause] : {std::pair{BoundedStatus::TimedOut, std::string_view("deadline_exceeded")},
+                                        std::pair{BoundedStatus::Rejected, std::string_view("deadline_exceeded")},
+                                        std::pair{BoundedStatus::Busy, std::string_view("call_in_progress")},
+                                        std::pair{BoundedStatus::Abandoned, std::string_view("abandoned_call_pending")}}) {
+        agent::FileContentRead none{status, fixed_chunk({}, 0, 0)};
+        const fr::Chunk c = agent::chunk_of(std::move(none));
+        CHECK(c.status == fr::ReadStatus::unanswered);
+        CHECK(c.cause == cause);
+    }
+    agent::FileContentRead done{BoundedStatus::Completed, fixed_chunk({}, 0, 0)};
+    CHECK(agent::chunk_of(std::move(done)).cause.empty()); // a call that completed has no cause
+}
+
 #if !defined(_WIN32)
 
 TEST_CASE("file content read: a regular file is read at offsets, eof only on a short read, with its own stamp",
@@ -503,7 +520,7 @@ TEST_CASE("file content read: an unhydrated cloud file is a placeholder and is n
     // The real-host run (not run by CI): YUZU_TEST_CLOUD_PLACEHOLDER names an unhydrated file of a cloud sync
     // root, YUZU_TEST_CLOUD_HYDRATED optionally a hydrated one. The lab run reads the provider's data-fetch and
     // placeholder-fetch counters before and after this case.
-    const char* placeholder = std::getenv("YUZU_TEST_CLOUD_PLACEHOLDER");
+    const char* placeholder = yuzu::test::get_env("YUZU_TEST_CLOUD_PLACEHOLDER");
     if (placeholder == nullptr || *placeholder == '\0')
         SKIP("YUZU_TEST_CLOUD_PLACEHOLDER is not set");
     const fs::path p{placeholder};
@@ -521,7 +538,7 @@ TEST_CASE("file content read: an unhydrated cloud file is a placeholder and is n
     CHECK(r.chunk.bytes.empty());
     CHECK(recall_bits() != 0); // still unhydrated afterwards
 
-    if (const char* hydrated = std::getenv("YUZU_TEST_CLOUD_HYDRATED"); hydrated != nullptr && *hydrated != '\0') {
+    if (const char* hydrated = yuzu::test::get_env("YUZU_TEST_CLOUD_HYDRATED"); hydrated != nullptr && *hydrated != '\0') {
         const agent::FileContentRead h = read_chunk(fs::path{hydrated}, 0, 16);
         WARN("a hydrated cloud file reads as: " << fr::to_token(h.chunk.status));
     }

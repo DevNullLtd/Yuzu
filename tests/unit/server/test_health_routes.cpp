@@ -25,8 +25,14 @@
 
 #include "enablement_store.hpp"
 #include "file_search_job_store.hpp"
+#include "key_provider.hpp"
+#include "outbound_connection_store.hpp"
+#include "outbound_request_store.hpp"
+#include "outbound_pack.hpp"
+#include "pg/secret_codec.hpp"
 #include "health_routes.hpp"
 #include "http_route_sink.hpp"
+#include "test_fake_clock.hpp"
 #include "key_provider.hpp"
 #include "leader_elector.hpp"
 #include "leader_metrics.hpp"
@@ -117,6 +123,8 @@ struct Harness {
     EnablementStore* enablement_store{nullptr}; // null unless a case wires one
     FileSearchJobStore* file_search_job_store{nullptr}; // null unless a case wires one
     CaStore* ca_store{nullptr}; // #6527: null unless a case wires one
+    outbound::OutboundConnectionStore* outbound_connection_store{nullptr}; // null unless wired
+    outbound::OutboundRequestStore* outbound_request_store{nullptr};       // null unless wired
     ExecutionTracker* execution_tracker{nullptr}; // null unless a case wires one
 
     bool session_present{true};
@@ -221,6 +229,8 @@ struct Harness {
         deps.enablement_store = enablement_store;
         deps.file_search_job_store = file_search_job_store;
         deps.ca_store = ca_store;
+        deps.outbound_connection_store = outbound_connection_store;
+        deps.outbound_request_store = outbound_request_store;
         deps.execution_tracker = execution_tracker;
         deps.plaintext_probe_sink =
             plain_override ? plain_override : (plain_wired ? &plain_sink : nullptr);
@@ -1104,6 +1114,127 @@ TEST_CASE("health_routes: a null or not-open file_search_job_store fails /readyz
     }
 }
 
+TEST_CASE("health_routes: a null or not-open outbound_connection_store fails /readyz and shows on "
+          "/health",
+          "[server][routes][health_routes][outbound_connection]") {
+    const auto listed = [](Harness& h) {
+        const auto r = h.sink.Get("/readyz");
+        REQUIRE(r);
+        CHECK(r->status == 503);
+        const auto failed = json::parse(r->body)["failed_stores"].get<std::vector<std::string>>();
+        return std::find(failed.begin(), failed.end(), "outbound_connection_store") != failed.end();
+    };
+    SECTION("null") {
+        Harness h;
+        h.wire();
+        CHECK(listed(h));
+    }
+    SECTION("wired but not open: listed on both, and /health reads degraded") {
+        yuzu::server::pg::PgPool pool{{.conninfo = "this is not a conninfo string"}};
+        yuzu::test::TempDir keys;
+        yuzu::server::FileKeyProvider provider(keys.path);
+        yuzu::server::pg::SecretCodec codec(provider);
+        const outbound::DefinitionCatalogue catalogue{{}};
+        outbound::OutboundConnectionStore store{pool, codec, catalogue};
+        REQUIRE_FALSE(store.is_open());
+        Harness h;
+        h.session_present = false;
+        h.outbound_connection_store = &store;
+        h.wire();
+        CHECK(listed(h));
+        const auto health = h.sink.Get("/health");
+        REQUIRE(health);
+        const auto body = json::parse(health->body);
+        CHECK(body["status"] == "degraded");
+        REQUIRE(body["stores"].contains("outbound_connection_store"));
+        CHECK(body["stores"]["outbound_connection_store"] == "error");
+    }
+}
+
+TEST_CASE("health_routes[pg]: an opened, migrated outbound_connection_store is ok on /health and "
+          "not listed by /readyz",
+          "[server][pg][routes][health_routes][outbound_connection]") {
+    YUZU_REQUIRE_PG_MIGRATION_DB(db);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 2}};
+    yuzu::test::TempDir keys;
+    yuzu::server::FileKeyProvider provider(keys.path);
+    yuzu::server::pg::SecretCodec codec(provider);
+    const outbound::DefinitionCatalogue catalogue{{}};
+    outbound::OutboundConnectionStore store{pool, codec, catalogue};
+    REQUIRE(store.is_open());
+    Harness h;
+    h.session_present = false;
+    h.outbound_connection_store = &store;
+    h.wire();
+    const auto health = h.sink.Get("/health");
+    REQUIRE(health);
+    const auto body = json::parse(health->body);
+    REQUIRE(body["stores"].contains("outbound_connection_store"));
+    CHECK(body["stores"]["outbound_connection_store"] == "ok");
+    // Other stores are not wired in this harness, so /readyz is 503, but not on account of this one.
+    const auto ready = h.sink.Get("/readyz");
+    REQUIRE(ready);
+    const auto failed = json::parse(ready->body)["failed_stores"].get<std::vector<std::string>>();
+    CHECK(std::find(failed.begin(), failed.end(), "outbound_connection_store") == failed.end());
+}
+
+TEST_CASE("health_routes: a null or not-open outbound_request_store fails /readyz and shows on "
+          "/health",
+          "[server][routes][health_routes][outbound_request]") {
+    const auto listed = [](Harness& h) {
+        const auto r = h.sink.Get("/readyz");
+        REQUIRE(r);
+        CHECK(r->status == 503);
+        const auto failed = json::parse(r->body)["failed_stores"].get<std::vector<std::string>>();
+        return std::find(failed.begin(), failed.end(), "outbound_request_store") != failed.end();
+    };
+    SECTION("null") {
+        Harness h;
+        h.wire();
+        CHECK(listed(h));
+    }
+    SECTION("wired but not open: listed on both, and /health reads degraded") {
+        yuzu::server::pg::PgPool pool{{.conninfo = "this is not a conninfo string"}};
+        outbound::OutboundRequestStore store{pool};
+        REQUIRE_FALSE(store.is_open());
+        Harness h;
+        h.session_present = false;
+        h.outbound_request_store = &store;
+        h.wire();
+        CHECK(listed(h));
+        const auto health = h.sink.Get("/health");
+        REQUIRE(health);
+        const auto body = json::parse(health->body);
+        CHECK(body["status"] == "degraded");
+        REQUIRE(body["stores"].contains("outbound_request_store"));
+        CHECK(body["stores"]["outbound_request_store"] == "error");
+    }
+}
+
+TEST_CASE("health_routes[pg]: an opened, migrated outbound_request_store is ok on /health and "
+          "not listed by /readyz",
+          "[server][pg][routes][health_routes][outbound_request]") {
+    YUZU_REQUIRE_PG_MIGRATION_DB(db);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 2}};
+    outbound::OutboundRequestStore store{pool};
+    REQUIRE(store.is_open());
+    Harness h;
+    h.session_present = false;
+    h.outbound_request_store = &store;
+    h.wire();
+    const auto health = h.sink.Get("/health");
+    REQUIRE(health);
+    const auto body = json::parse(health->body);
+    REQUIRE(body["stores"].contains("outbound_request_store"));
+    CHECK(body["stores"]["outbound_request_store"] == "ok");
+    // Other stores are not wired in this harness, so /readyz is 503, but not on account of this
+    // one.
+    const auto ready = h.sink.Get("/readyz");
+    REQUIRE(ready);
+    const auto failed = json::parse(ready->body)["failed_stores"].get<std::vector<std::string>>();
+    CHECK(std::find(failed.begin(), failed.end(), "outbound_request_store") == failed.end());
+}
+
 // ── ADR-3006: the enablement store on /readyz and /healthz ──────────────
 
 namespace {
@@ -1780,20 +1911,22 @@ TEST_CASE("health_routes: wiring -- server.cpp still calls "
     expect("if (yuzu::server::health::is_probe_path(req.path)) {", 1,
            "main pre-routing exempts probes through the one shared predicate");
     // The /health + /api/health per-source budget is checked inside the probe branch, once,
-    // on the `--rate-limit` limiter, before the body cap; the general 429 body has one
+    // on the `--rate-limit` limiter (or its reserved-source instance), before the body cap; the general 429 body has one
     // definition (write_rate_limited_response), not a second literal in server.cpp.
     // The refusal must actually end the request: a call whose result is ignored, or whose
     // `return` was dropped, would still compile and still charge the bucket.
-    expect("if (!yuzu::server::health::admit_probe_request(api_rate_limiter_, req, res)) "
-           "return httplib::Server::HandlerResponse::Handled;",
+    expect("if (!yuzu::server::health::admit_probe_request( client_key::limiter_for( "
+           "rate_limiters, false, client_key::is_reserved_peer(req.remote_addr, "
+           "client_key_cfg_)), req, res)) return httplib::Server::HandlerResponse::Handled;",
            1, "the pre-routing probe branch applies the /health rate limit and returns Handled");
     // The whole probe branch, contiguous: budget (refusal ends the request), then the body cap
     // (refusal ends the request), then the exempt-from-the-rest return. Being one contiguous
     // needle that must occur exactly once, it also fixes the order branch < budget < cap, so
     // no separate position comparison is needed.
     expect("if (yuzu::server::health::is_probe_path(req.path)) { "
-           "if (!yuzu::server::health::admit_probe_request(api_rate_limiter_, req, res)) "
-           "return httplib::Server::HandlerResponse::Handled; "
+           "if (!yuzu::server::health::admit_probe_request( client_key::limiter_for( "
+           "rate_limiters, false, client_key::is_reserved_peer(req.remote_addr, "
+           "client_key_cfg_)), req, res)) return httplib::Server::HandlerResponse::Handled; "
            "if (enforce_pre_auth_body_cap()) "
            "return httplib::Server::HandlerResponse::Handled; "
            "return httplib::Server::HandlerResponse::Unhandled; }",
@@ -2082,12 +2215,38 @@ TEST_CASE("health_routes: resolve_session and request_carries_credential read th
     CHECK(resolve_reads == expected);
 
     // A helper that takes the request could read a header this pin cannot see. The only
-    // functions resolve_session may hand `req` to: extract_session_cookie (checked above) and
+    // functions resolve_session may hand `req` to: extract_session_cookie (checked above),
     // audit_log_for_principal (builds an audit row; reads User-Agent and, through
-    // extract_session_cookie, the session cookie, and no other credential header).
-    const std::set<std::string> req_callees_allowed{"extract_session_cookie",
-                                                    "audit_log_for_principal"};
-    const auto req_callees = req_argument_callees(*resolve);
+    // extract_session_cookie, the session cookie, and no other credential header),
+    // is_sign_out_request and session_touch_for_request (both checked below).
+    const std::set<std::string> req_callees_allowed{
+        "extract_session_cookie", "audit_log_for_principal", "is_sign_out_request",
+        "session_touch_for_request"};
+    const auto sign_out_fn =
+        function_body(auth_code, "is_sign_out_request(const httplib::Request& req)");
+    REQUIRE(sign_out_fn.has_value());
+    CHECK(header_names_read(*sign_out_fn).empty()); // method and path only
+    CHECK(req_argument_callees(*sign_out_fn).empty());
+    const auto activity_code = strip_comments(read_server_src("request_activity.hpp"));
+    const auto activity_fn =
+        function_body(activity_code, "session_touch_for_request(const httplib::Request& req)");
+    REQUIRE(activity_fn.has_value());
+    // Its one header read is the activity marker, which carries no credential.
+    CHECK(activity_fn->find("has_header(kAutomaticRequestHeader)") != std::string::npos);
+    CHECK(header_names_read(*activity_fn) ==
+          std::set<std::string>{"<non-literal argument to has_header>"});
+    // The set above collapses repeats: exactly one has_header call, and `req` goes no further.
+    CHECK(activity_fn->find("has_header") == activity_fn->rfind("has_header"));
+    CHECK(req_argument_callees(*activity_fn).empty());
+
+    // The one use of `req` that is not a call argument: remembering the request's address for
+    // `session_unreadable`. Remove exactly that statement, so any other such use still fails.
+    auto resolve_calls = *resolve;
+    const std::string_view remember = "g_unreadable_session_request = &req;";
+    const auto remembered = resolve_calls.find(remember);
+    REQUIRE(remembered != std::string::npos);
+    resolve_calls.erase(remembered, remember.size());
+    const auto req_callees = req_argument_callees(resolve_calls);
     INFO("resolve_session passes req to: " << join_names(req_callees) << ". " << how_to_fix);
     for (const auto& callee : req_callees)
         CHECK(req_callees_allowed.count(callee) == 1);
@@ -2097,11 +2256,11 @@ TEST_CASE("health_routes: resolve_session and request_carries_credential read th
     CHECK(probe_reads == expected);
 
     // The wrapper reads no credential itself: it walks via `resolve_session_unbound` and applies
-    // the per-request binding to whatever that returns, so no path of the walk can skip it.
+    // the request credential pin to whatever that returns, so no path of the walk can skip it.
     CHECK(header_names_read(*wrapper).empty());
-    const std::set<std::string> wrapper_callees{"resolve_session_unbound",
-                                                "step_up_binding_admits"};
+    const std::set<std::string> wrapper_callees{"resolve_session_unbound"};
     CHECK(req_argument_callees(*wrapper) == wrapper_callees);
+    CHECK(wrapper->find("request_pin::admits(*session)") != std::string::npos);
 }
 
 // ---------------------------------------------------------------------------
@@ -2477,11 +2636,11 @@ TEST_CASE("health_routes: /fragments/dashboard/health agrees with /api/health on
 
 // ── The per-source rate limit on /health and /api/health ───────────────────
 //
-// Timing note: RateLimiter refills continuously (`rate` tokens per second) and has no
-// injectable clock. Every test below that expects a refusal uses a limiter built with a rate
-// of 1, so a refusal can only turn into an admission if the thread is descheduled for more
-// than a full second between two adjacent calls; a larger rate would shrink that margin to
-// `1/rate` seconds.
+// Timing note: RateLimiter refills continuously (`rate` tokens per second) and takes an injectable
+// clock (see test_fake_clock.hpp), but the older cases below still use the real clock. Every
+// test below that expects a refusal on the real clock uses a limiter built with a rate of 1, so
+// a refusal can only turn into an admission if the thread is descheduled for more than a full
+// second between two adjacent calls; a larger rate would shrink that margin to `1/rate` seconds.
 
 namespace {
 httplib::Request probe_request(const char* path, const char* addr = "10.0.0.7",
@@ -2575,6 +2734,27 @@ TEST_CASE("health_routes: a request with no credential header is never charged a
     httplib::Response bare;
     CHECK(health::admit_probe_request(
         limiter, probe_request("/health", "10.3.0.1", /*credential=*/false), bare));
+}
+
+TEST_CASE("health_routes: the probe budget is per IPv6 /64 and a credential-less probe is never charged",
+          "[server][routes][health_routes][ratelimit][8307]") {
+    yuzu::test::FakeClock clk;
+    RateLimiter limiter(1, RateLimiter::kMaxBuckets, clk.fn());
+    httplib::Response r1;
+    CHECK(health::admit_probe_request(limiter, probe_request("/health", "2001:db8:1:2::1"), r1));
+    // Another address of the SAME /64 draws on the same budget...
+    httplib::Response r2;
+    CHECK_FALSE(health::admit_probe_request(
+        limiter, probe_request("/health", "2001:db8:1:2:aaaa:bbbb:cccc:dddd"), r2));
+    CHECK(r2.status == 429);
+    // ...the next /64 has its own...
+    httplib::Response r3;
+    CHECK(health::admit_probe_request(limiter, probe_request("/health", "2001:db8:1:3::1"), r3));
+    // ...and a credential-less probe from the spent /64 is still never charged or refused.
+    httplib::Response r4;
+    CHECK(health::admit_probe_request(
+        limiter, probe_request("/health", "2001:db8:1:2::9", /*credential=*/false), r4));
+    CHECK(limiter.bucket_count() == 2);
 }
 
 TEST_CASE("health_routes: each credential source counts as a credential for the probe budget",

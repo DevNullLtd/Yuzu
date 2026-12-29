@@ -5,9 +5,11 @@
  */
 #include <catch2/catch_test_macros.hpp>
 
+#include <file_search_cursor.hpp>
 #include <file_search_query.hpp>
 #include <wire_utf8.hpp>
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -252,6 +254,29 @@ TEST_CASE("file_search matcher: worst-case work is bounded", "[file_search][quer
     CHECK(m("aaa*?", head + "aaa\xf0"));          // a stray lead byte is the last byte
 }
 
+TEST_CASE("file_search matcher: the free function and the pattern agree on result and work",
+          "[file_search][query]") {
+    // glob_match_counted is the matcher the pattern's evaluate_counted runs: same answer, same step count.
+    const std::array<std::string_view, 5> pats = {"*.txt", "ab?cd", "*abc*d*", "caf\xc3\xa9*", "abc?"};
+    const std::array<std::string_view, 5> names = {"notes.txt", "abXcd", "xabcxd", "caf\xc3\xa9", "abc\xf0\x9f\x98\x80"};
+    for (const auto pat : pats) {
+        const auto p = fs::Pattern::compile(pat, fs::byte_exact());
+        REQUIRE(p);
+        for (const auto name : names) {
+            std::size_t member_steps = 0;
+            std::size_t free_steps = 0;
+            CHECK(p->evaluate_counted(name, member_steps) ==
+                  fs::glob_match_counted(p->canonical(), name, free_steps));
+            CHECK(member_steps == free_steps);
+        }
+    }
+    // A name over the cap is not evaluated and costs nothing, through either entry point.
+    const std::string over(fs::kMaxCanonicalNameBytes + 1, 'a');
+    std::size_t steps = 0;
+    CHECK(fs::glob_match_counted("a*", over, steps) == fs::Match::not_evaluated);
+    CHECK(steps == 0);
+}
+
 TEST_CASE("file_search query_hash: stable, field-sensitive, length-prefixed", "[file_search][query]") {
     const auto base = fs::query_hash(q("*.log", fs::Kinds::files, "/var"));
     CHECK(base == fs::query_hash(q("*.log", fs::Kinds::files, "/var")));
@@ -265,6 +290,40 @@ TEST_CASE("file_search query_hash: stable, field-sensitive, length-prefixed", "[
           fs::query_hash(q("abc*d", fs::Kinds::files, "")));
     CHECK(fs::query_hash(q("abcd", fs::Kinds::files, "ef")) !=
           fs::query_hash(q("abcde", fs::Kinds::files, "f")));
+}
+
+TEST_CASE("file_search query_hash: a regex, a depth, a base directory and a digest bind the cursor",
+          "[file_search][query]") {
+    const fs::Query plain = q("abcd", fs::Kinds::files, "/var");
+    fs::Query regex = plain; // the same pattern text, matched as a regex
+    regex.pattern = *fs::Regex::compile("abcd", fs::byte_exact());
+    fs::Query deep = plain;
+    deep.max_depth = 2;
+    fs::Query based = plain;
+    based.base_dir = "/var";
+    fs::Query digest = plain;
+    digest.sha256 = std::string(64, 'a');
+
+    const auto base = fs::query_hash(plain);
+    std::vector<fs::QueryHash> seen{base};
+    for (const fs::Query* other : {&regex, &deep, &based, &digest}) {
+        const auto h = fs::query_hash(*other);
+        CHECK(std::ranges::find(seen, h) == seen.end());
+        seen.push_back(h);
+        // A cursor issued for the plain query is refused by the other one.
+        fs::Cursor c;
+        c.query_hash = base;
+        const auto decoded = fs::decode_cursor(fs::encode_cursor(c), h);
+        REQUIRE_FALSE(decoded.has_value());
+        CHECK(decoded.error() == fs::CursorError::query_mismatch);
+    }
+    fs::Query deeper = deep;
+    deeper.max_depth = 3;
+    CHECK(fs::query_hash(deep) != fs::query_hash(deeper));
+
+    fs::Query upper = digest;
+    upper.sha256 = std::string(64, 'A');
+    CHECK(fs::query_hash(upper) == fs::query_hash(digest));
 }
 
 TEST_CASE("file_search query_hash: pinned serialisation vectors", "[file_search][query]") {
@@ -379,6 +438,46 @@ TEST_CASE("file_search product filter: grammar and comparison", "[file_search][q
     CHECK(fs::fold_ascii("A\xC3\x89Z") == "a\xC3\x89z"); // only A-Z fold; every other byte is untouched
     CHECK(fs::fold_ascii("Yuzu Fixture") == fs::fold_ascii("YUZU fixture"));
     CHECK(fs::fold_ascii("Yuzu Fixture") != fs::fold_ascii("Yuzu Fixture 2"));
+}
+
+TEST_CASE("file_search product filter: a glob over the ASCII-folded name", "[file_search][query]") {
+    const auto pm = [](std::string_view filter, std::string_view name) {
+        REQUIRE(fs::valid_product_filter(filter));
+        return fs::product_matches(fs::fold_ascii(filter), name);
+    };
+    // A value with no wildcard matches only the name equal to it, case aside.
+    CHECK(pm("Microsoft Office", "Microsoft Office"));
+    CHECK(pm("Microsoft Office", "MICROSOFT office"));
+    CHECK_FALSE(pm("Office", "Microsoft Office"));         // a fragment is not a match
+    CHECK_FALSE(pm("Microsoft", "Microsoft Office"));
+    CHECK_FALSE(pm("Microsoft Office", "Microsoft Office 2")); // nor is a longer name
+    CHECK(pm("*office*", "Microsoft Office Professional"));
+    CHECK(pm("*OFFICE*", "microsoft office"));
+    CHECK(pm("microsoft*", "Microsoft Office"));
+    CHECK_FALSE(pm("*office*", "Microsoft Word"));
+    CHECK(pm("micro?oft office", "Microsoft Office"));
+    CHECK_FALSE(pm("micro?oft office", "Microoft Office")); // '?' is one scalar, not none
+    CHECK(pm("caf?", "CAF\xc3\xa9"));                       // '?' is one UTF-8 scalar
+    CHECK_FALSE(pm("caf\xc3\xa9", "CAF\xc3\x89"));          // only A-Z fold
+    CHECK(pm("*", "Anything"));
+    CHECK(pm("*", "")); // the matcher answers an empty name; the driver skips a file that declares none first
+    // Four stars are admitted, five are not; a star count is of the raw text.
+    CHECK(fs::valid_product_filter("a*b*c*d*e"));
+    CHECK_FALSE(fs::valid_product_filter("a*b*c*d*e*f"));
+    CHECK_FALSE(fs::valid_product_filter("*****"));
+    CHECK(fs::valid_product_filter("????"));
+}
+
+TEST_CASE("file_search product filter: the matcher's work is bounded by 128 x 257", "[file_search][query]") {
+    // The longest filter and the longest declared name (256 bytes, binary_version's kMaxProductNameBytes), the
+    // hostile shape: four stars and a final byte the name never has.
+    const std::string filter = "*a*a*a*a" + std::string(119, 'a') + "b";
+    REQUIRE(filter.size() == fs::kMaxProductFilterBytes);
+    REQUIRE(fs::valid_product_filter(filter));
+    std::size_t steps = 0;
+    CHECK(fs::glob_match_counted(filter, std::string(256, 'a'), steps) == fs::Match::no);
+    CHECK(steps <= 128u * 257u);
+    CHECK(steps > 0);
 }
 
 TEST_CASE("file_search query_hash: a query with no filter keeps the v1 bytes, a filter binds the cursor",

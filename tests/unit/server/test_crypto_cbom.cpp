@@ -9,6 +9,7 @@
 
 #include "crypto_cbom.hpp"
 #include "crypto_library_model.hpp"
+#include "../test_getenv.hpp"
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -86,7 +87,7 @@ std::filesystem::path golden_dir() {
     namespace fs = std::filesystem;
     const std::string rel = "tests/fixtures/cyclonedx/golden";
     std::vector<fs::path> candidates;
-    if (auto* root = std::getenv("MESON_SOURCE_ROOT"))
+    if (auto* root = yuzu::test::get_env("MESON_SOURCE_ROOT"))
         candidates.emplace_back(fs::path{root} / rel);
     candidates.emplace_back(fs::path{rel});
     fs::path cur = fs::current_path();
@@ -136,7 +137,7 @@ void check_golden(const std::string& file, const json& doc) {
     REQUIRE_FALSE(dir.empty());
     const auto path = dir / file;
     const std::string actual = pretty(doc);
-    if (std::getenv("YUZU_UPDATE_GOLDEN") != nullptr) {
+    if (yuzu::test::get_env("YUZU_UPDATE_GOLDEN") != nullptr) {
         std::ofstream(path, std::ios::binary) << actual;
         FAIL("golden regenerated: " << path << " - unset YUZU_UPDATE_GOLDEN and re-run");
     }

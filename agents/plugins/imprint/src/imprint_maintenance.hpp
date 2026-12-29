@@ -5,8 +5,9 @@
  * outlives the plugin (ADR-3019 invariant 7). A tick is a bounded run of batches that checks the
  * stop request between batches, so a join returns within one batch of eviction or trim, or within
  * one coalesce of at most kMaxCoalesceNames names (the one step that deletes more than a batch).
- * In this build a tick reads the settings and enforces the byte budget; it walks nothing, hashes
- * nothing and reads no file outside the data directory.
+ * run_tick reads the settings and enforces the byte budget; it reads no file. The plugin's tick then
+ * runs one step of the baseline (imprint_baseline.hpp), which lists and hashes through the operating
+ * system's side (imprint_fs.hpp) and waits only through TickEnv::nap, so a stop request ends a wait.
  */
 #pragma once
 
@@ -14,10 +15,12 @@
 
 #include <yuzu/plugin.hpp>
 
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <string_view>
@@ -40,11 +43,38 @@ enum class TickOutcome {
     store_error, ///< the settings or the store could not be read or written
 };
 
+/// How often a store that stays over its budget with nothing to evict logs that again.
+inline constexpr int64_t kStuckLogIntervalSeconds = 3600;
+
+/// What a tick says about a store that is over its budget with nothing left to evict: a line on entering the state,
+/// one each kStuckLogIntervalSeconds while it holds and one on leaving it, never one per tick. The wall clock sets
+/// the interval only; a clock that reads behind the last line logs again.
+class StuckLog {
+public:
+    enum class Line { none, warn, cleared };
+    [[nodiscard]] Line note(bool stuck, int64_t now_epoch_seconds) noexcept {
+        if (!stuck) {
+            const bool was = stuck_;
+            stuck_ = false;
+            return was ? Line::cleared : Line::none;
+        }
+        if (stuck_ && now_epoch_seconds >= last_ && now_epoch_seconds - last_ < kStuckLogIntervalSeconds)
+            return Line::none;
+        stuck_ = true;
+        last_ = now_epoch_seconds;
+        return Line::warn;
+    }
+
+private:
+    bool stuck_{false};
+    int64_t last_{0};
+};
+
 /// One tick: up to kMaxBatchesPerTick batches, each reading the stored settings under the store lock
 /// that runs it. Off means no index work and no store write: the settings are read and nothing else.
-/// `stop_requested` is checked between batches.
+/// `stop_requested` is checked between batches. `stuck_log` decides which ticks write the stuck-store line.
 [[nodiscard]] TickOutcome run_tick(ImprintDb& db, const std::function<bool()>& stop_requested,
-                                   int64_t now_epoch_seconds);
+                                   int64_t now_epoch_seconds, StuckLog& stuck_log);
 
 /// The plugin's ABI containment, for every entry the agent calls: init and execute. Runs `leg` so that
 /// no exception leaves it. A throw runs `on_throw` (itself contained: if it throws too, nothing
@@ -74,11 +104,47 @@ int execute_contained(yuzu::CommandContext& ctx, std::string_view token, Leg&& l
     });
 }
 
+/// What the worker gives a tick: the stop request, and a wait that a stop request or a wake ends. A tick that
+/// has to wait (the baseline's governor naps between reads) waits through `nap`, so neither a join nor a
+/// settings change sits out a nap.
+struct TickEnv {
+    std::function<bool()> stop_requested;
+    /// Waits up to the given time; answers true when a stop request or a wake arrived, false when the time ran out.
+    std::function<bool(std::chrono::milliseconds)> nap;
+};
+
+/// The cancel flag every bounded call of one step takes (agent core makes it: a worker can outlive the plugin).
+using CancelFlag = std::shared_ptr<std::atomic<bool>>;
+
+/// The cancel flags of the plugin's steps, shared by the plugin and the worker's tick. Every step runs under a flag
+/// of its own, published BEFORE the step reads its settings, so a settings change committed after that read finds
+/// the flag and ends the step. No flag is ever cleared: a hash worker that outlives its caller keeps the flag of the
+/// step that started it, and reads nothing more once it is set.
+class StepFlags {
+public:
+    /// `shutdown` (made by agent core) is the flag `latch` sets, for the calls that belong to no step.
+    explicit StepFlags(CancelFlag shutdown) : shutdown_{std::move(shutdown)} {}
+    /// Publishes `fresh` as the flag of the step that is about to begin and answers it. It is born set once `latch` ran.
+    [[nodiscard]] CancelFlag begin(CancelFlag fresh);
+    /// A committed settings change: ends the step in flight. A later step reads the new settings.
+    void interrupt() noexcept;
+    /// Shutdown: ends the step in flight, and every step after it begins ended.
+    void latch() noexcept;
+    /// The flag shutdown sets, for a bounded call made outside any step (the free-space probe of a configure).
+    [[nodiscard]] const CancelFlag& shutdown_flag() const noexcept { return shutdown_; }
+
+private:
+    std::mutex mu_;
+    CancelFlag current_;
+    CancelFlag shutdown_;
+    bool latched_{false};
+};
+
 /// The plugin's one worker thread. Runs `tick` at once, then again after each `interval` or sooner
 /// when woken, and at once again while the tick answers `more`.
 class MaintenanceWorker {
 public:
-    using Tick = std::function<TickOutcome(const std::function<bool()>& stop_requested)>;
+    using Tick = std::function<TickOutcome(const TickEnv& env)>;
 
     MaintenanceWorker(Tick tick, std::chrono::milliseconds interval);
     /// Signals the thread and joins it.

@@ -217,6 +217,43 @@ TEST_CASE("fs_read: each non-ok chunk status ends failed with that status and no
     }
 }
 
+TEST_CASE("fs_read: the cause of an unanswered chunk ends the read with it, and no other end carries one", "[fs_read]") {
+    constexpr std::string_view kCause = "call_in_progress";
+    for (const std::size_t good : {std::size_t{0}, std::size_t{2}}) { // the failing chunk is first, or follows good ones
+        Source src{pattern(2 * kMiB), {}, {}, {}};
+        FakeClock clock;
+        src.script = [&](std::size_t n) -> std::optional<fr::Chunk> {
+            if (n == good) {
+                fr::Chunk c = bad(fr::ReadStatus::unanswered);
+                c.cause = kCause;
+                return c;
+            }
+            return std::nullopt;
+        };
+        const fr::ReadResult r = fr::read_bounded(src.fn(), 0, budget(8 * kMiB, clock), clock.fn());
+        CHECK(r.stop == fr::ReadStop::failed);
+        CHECK(r.status == fr::ReadStatus::unanswered);
+        CHECK(r.cause == kCause);
+        CHECK(r.bytes.empty());
+    }
+    { // a failed chunk that gives no cause leaves none
+        Source src{pattern(100), {}, {}, {}};
+        FakeClock clock;
+        src.script = [](std::size_t) -> std::optional<fr::Chunk> { return bad(fr::ReadStatus::unanswered); };
+        CHECK(fr::read_bounded(src.fn(), 0, budget(8 * kMiB, clock), clock.fn()).cause.empty());
+    }
+    { // every end that is not a failed chunk carries none
+        Source src{pattern(2 * kMiB), {}, {}, {}};
+        FakeClock clock;
+        const fr::ReadResult complete = fr::read_bounded(src.fn(), 0, budget(8 * kMiB, clock), clock.fn());
+        CHECK(complete.stop == fr::ReadStop::complete);
+        CHECK(complete.cause.empty());
+        const fr::ReadResult spent = fr::read_bounded(src.fn(), 0, budget(1 * kKiB, clock), clock.fn());
+        CHECK(spent.stop == fr::ReadStop::budget_bytes);
+        CHECK(spent.cause.empty());
+    }
+}
+
 TEST_CASE("fs_read: a chunk whose own status is changed ends the read failed/changed with no bytes (P1)", "[fs_read]") {
     // As a one-chunk read, as the last chunk, and after good chunks.
     for (const std::size_t size : {std::size_t{100}, 256 * kKiB, 3 * 256 * kKiB}) {

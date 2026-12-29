@@ -32,7 +32,12 @@
 #include "app_usage_parsers.hpp"
 #include "app_usage_test_seed.hpp"
 #include "local_dispatcher.hpp"
+#ifdef _WIN32
+#include "session_bridge.hpp" // set_session_router: no bridge is wired for these calls
+#endif
 #include "test_helpers.hpp"
+#include "test_getenv.hpp"
+#include <utf8_path.hpp>
 
 #include <cstdint>
 #include <cstdlib>
@@ -93,7 +98,7 @@ std::vector<std::string> split_fields(const std::string& row) {
 }
 
 void require_plugin_or_skip() {
-    if (std::getenv("MESON_BUILD_ROOT") != nullptr) {
+    if (yuzu::test::get_env("MESON_BUILD_ROOT") != nullptr) {
         FAIL("app_usage plugin library not found under meson test — the plugin did not build, "
              "or link_depends is not forcing it to build before this test runs");
     }
@@ -116,7 +121,7 @@ fs::path find_app_usage_plugin() {
     const std::string lib_name = std::string{"app_usage"} + kPluginExt;
 
     std::vector<fs::path> candidates;
-    if (auto* build_root = std::getenv("MESON_BUILD_ROOT")) {
+    if (auto* build_root = yuzu::test::get_env("MESON_BUILD_ROOT")) {
         candidates.emplace_back(fs::path{build_root} / "agents" / "plugins" / "app_usage" /
                                 lib_name);
     }
@@ -166,7 +171,7 @@ TEST_CASE("app_usage plugin: ABI4 descriptors declare all three OS legs for ever
         return;
     }
 
-    REQUIRE(plugin->descriptor->action_descriptor_count == 3);
+    REQUIRE(plugin->descriptor->action_descriptor_count == 4);
     REQUIRE(plugin->descriptor->action_descriptors != nullptr);
 
     for (std::size_t i = 0; i < plugin->descriptor->action_descriptor_count; ++i) {
@@ -227,8 +232,7 @@ TEST_CASE("app_usage plugin: summary — real echo.db if present, else an explic
         CHECK(rows[i].rfind("usage|", 0) == 0);
 }
 
-TEST_CASE("app_usage plugin: foreground is always constrained, rc 0 -- a permanent "
-         "by-design degraded outcome, never a hard failure",
+TEST_CASE("app_usage plugin: foreground and foreground_switch answer by where the collector runs",
           "[app_usage][actions]") {
     auto plugin = load_app_usage_plugin();
     if (!plugin) {
@@ -236,19 +240,35 @@ TEST_CASE("app_usage plugin: foreground is always constrained, rc 0 -- a permane
         return;
     }
 
+#ifdef _WIN32
+    // The collector is declared for Windows: the daemon serves both actions through the user-session
+    // bridge and never runs them here, so with no bridge wired they are not reachable.
+    yuzu::agent::set_session_router(nullptr);
+#endif
     yuzu::agent::LocalDispatcher dispatcher;
-    auto result = dispatcher.run(plugin->descriptor, "foreground");
-
-    // rc must be 0: agent.cpp derives the wire CommandResponse status purely
-    // from rc (0=SUCCESS, nonzero=FAILURE), independent of this typed status
-    // — a nonzero rc here would record this documented "always constrained"
-    // outcome as a hard failure in the executions history.
-    CHECK(result.rc == 0);
-    CHECK(result.result_status == YUZU_RESULT_STATUS_CONSTRAINED);
-
-    const auto rows = captured_rows(result.captured);
-    REQUIRE(rows.size() == 1);
-    CHECK(rows.front().rfind("constrained|foreground_not_captured|", 0) == 0);
+    for (const char* action : {"foreground", "foreground_switch"}) {
+        INFO("action: " << action);
+        auto result = dispatcher.run(plugin->descriptor, action);
+        const auto rows = captured_rows(result.captured);
+        REQUIRE(rows.size() == 1);
+#ifdef _WIN32
+        CHECK(result.rc == 1);
+        CHECK(result.result_status == YUZU_RESULT_STATUS_UNAVAILABLE);
+        CHECK(result.result_provenance == "bridge:no_backend");
+        CHECK(rows.front() == "status|not_reachable");
+#else
+        // Elsewhere the collector is not declared, so both actions run in the agent and are a
+        // permanent, by-design degraded outcome: rc must be 0 because agent.cpp derives the wire
+        // CommandResponse status purely from rc (0=SUCCESS, nonzero=FAILURE), independent of this
+        // typed status -- a nonzero rc would record the documented "always constrained" outcome as
+        // a hard failure in the executions history.
+        CHECK(result.rc == 0);
+        CHECK(result.result_status == YUZU_RESULT_STATUS_CONSTRAINED);
+        CHECK(result.result_provenance == "foreground time is not collected on this OS");
+        CHECK(rows.front() ==
+              "constrained|foreground_not_captured|foreground time is not collected on this OS");
+#endif
+    }
 }
 
 // ───────────────────── P6: StandalonePluginContext-seeded production path ──
@@ -323,6 +343,73 @@ TEST_CASE("app_usage plugin: StandalonePluginContext-seeded real echo.db — ini
     CHECK(saw_seeded_last_used);
 
     plugin->descriptor->shutdown(ctx.get());
+}
+
+// The agent hands `agent.data_dir` over as UTF-8 text. A data directory named outside ASCII must
+// open the same echo.db the agent made, and the failure row must name it as UTF-8 text. On Windows
+// the active code page spells such a name differently, so the case is discriminating there.
+TEST_CASE("app_usage plugin: a data directory named outside ASCII opens its echo.db and is named "
+          "as UTF-8 text",
+          "[app_usage][actions][utf8]") {
+    auto plugin = load_app_usage_plugin();
+    if (!plugin) {
+        require_plugin_or_skip();
+        return;
+    }
+    yuzu::test::TempDir dir_guard{"yuzu_test_app_usage_utf8_"};
+    const std::string dir_name = "d\xc3\xa9j\xc3\xa0-\xe4\xb8\xad"; // e-acute, a-grave, a CJK character
+    const fs::path data_dir = dir_guard.path / yuzu::shared::path_from_utf8(dir_name);
+    std::error_code ec;
+    fs::create_directories(data_dir, ec);
+    REQUIRE_FALSE(ec);
+
+    constexpr int64_t kSecondsPerDay = 86400;
+    const auto now = static_cast<int64_t>(std::time(nullptr));
+    const int64_t today_ts = now - (now % kSecondsPerDay);
+
+    sqlite3* writer = nullptr;
+    REQUIRE(sqlite3_open(yuzu::shared::path_to_utf8(data_dir / "echo.db").c_str(), &writer) ==
+            SQLITE_OK);
+    seed::exec_or_fail(writer, "PRAGMA journal_mode=WAL");
+    seed::create_schema(writer);
+    seed::insert_usage_daily(writer, today_ts, "utf8_seeded.exe", /*run_count=*/1,
+                             /*total_seconds=*/60, /*first_seen=*/now, /*last_seen=*/now,
+                             /*superseded_runs=*/0, /*expired_runs=*/0);
+    seed::insert_echo_config(writer, "usage_enabled", "true");
+    seed::insert_echo_config(writer, "usage_feeder_enabled", "true");
+    sqlite3_close(writer);
+
+    yuzu::agent::StandalonePluginContext ctx("app_usage",
+                                             {{"agent.data_dir", yuzu::shared::path_to_utf8(data_dir)}});
+    REQUIRE(plugin->descriptor->init(ctx.get()) == 0);
+
+    yuzu::agent::LocalDispatcher dispatcher;
+    const auto summary = dispatcher.run(plugin->descriptor, "summary");
+    CHECK(summary.rc == 0);
+    bool saw_seeded_row = false;
+    for (const auto& row : captured_rows(summary.captured)) {
+        if (row.rfind("usage|utf8_seeded.exe|", 0) == 0)
+            saw_seeded_row = true;
+    }
+    CHECK(saw_seeded_row);
+    plugin->descriptor->shutdown(ctx.get());
+
+    // No echo.db in the directory: the refusal row carries the path as UTF-8 text.
+    const fs::path empty_dir = dir_guard.path / yuzu::shared::path_from_utf8(dir_name + "-empty");
+    fs::create_directories(empty_dir, ec);
+    REQUIRE_FALSE(ec);
+    yuzu::agent::StandalonePluginContext empty_ctx(
+        "app_usage", {{"agent.data_dir", yuzu::shared::path_to_utf8(empty_dir)}});
+    REQUIRE(plugin->descriptor->init(empty_ctx.get()) == 0);
+    const auto refused = dispatcher.run(plugin->descriptor, "summary");
+    bool named_in_utf8 = false;
+    for (const auto& row : captured_rows(refused.captured)) {
+        if (row.rfind("constrained|", 0) == 0 &&
+            row.find(yuzu::shared::path_to_utf8(empty_dir / "echo.db")) != std::string::npos)
+            named_in_utf8 = true;
+    }
+    CHECK(named_in_utf8);
+    plugin->descriptor->shutdown(empty_ctx.get());
 }
 
 #ifdef _WIN32

@@ -1,0 +1,1 @@
+- **`device_identity.domain` reports a failed Windows join read as a failed read (#8801).** A Windows join-information read that fails writes no row and returns 1, with a `CONSTRAINED` result status naming the Win32 error (`windows:device_identity:join_information:win32_<code>`).

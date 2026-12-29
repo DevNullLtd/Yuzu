@@ -46,6 +46,7 @@
 #include "test_execution_tracker_pg_helper.hpp"
 #include "test_response_execution_authz_pg_helper.hpp"
 #include "test_route_sink.hpp"
+#include "test_stream_authority_api_helpers.hpp" // #7815: inert stream authority seam
 
 #include <yuzu/metrics.hpp>
 
@@ -54,6 +55,7 @@
 #include <httplib.h>
 #include <libpq-fe.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <filesystem>
@@ -186,7 +188,10 @@ struct RestEventsHarness {
                 res.set_content(R"({"error":"forbidden"})", "application/json");
                 return {false, authz::deny_all()};
             }
-            return {true, fleet_read_scope};
+            auth::Session s; // the session `auth_fn` above resolves
+            s.username = "tester";
+            s.role = auth::Role::admin;
+            return {true, fleet_read_scope, s};
         };
         if (fleet_read_override)
             fleet_read_fn = std::move(fleet_read_override);
@@ -230,7 +235,15 @@ struct RestEventsHarness {
                             /*engine_principal_store=*/nullptr,
                             /*access_review_store=*/nullptr, /*auth_db=*/nullptr,
                             /*directory_sync=*/nullptr, stream_budget,
-                            /*exec_visible_fn=*/{}, /*list_read_fn=*/{}, fleet_read_fn);
+                            /*exec_visible_fn=*/{}, /*list_read_fn=*/{}, fleet_read_fn,
+                            // #7815: the stream authority seam (a null one answers 503 at attach);
+                            // the defaulted dependencies between are spelled out for the same
+                            // reason as above.
+                            /*agents_fn=*/{}, /*response_visible_set_fn=*/{}, /*verify_api=*/{},
+                            /*device_api=*/{}, /*dex_api=*/{}, /*dex_perf_api=*/{},
+                            /*guardian_api=*/{}, /*tier_policy_fn=*/{},
+                            /*authorize_dispatch_fn=*/{},
+                            yuzu::test::inert_stream_authority_api());
     }
 
     std::string make_exec(const std::string& status,
@@ -845,6 +858,72 @@ TEST_CASE("OpenAPI spec declares ExecutionSseEvent and A4ErrorEnvelope schemas",
             std::string::npos);
     REQUIRE(compact.find(R"("$ref":"#/components/schemas/A4ErrorEnvelope")") !=
             std::string::npos);
+}
+
+TEST_CASE("OpenAPI spec describes the stream-closed and stream-renew final frames (#7815)",
+          "[pg][events][discovery][a2]") {
+    RestEventsHarness h;
+    auto res = h.sink.Get("/api/v1/openapi.json");
+    REQUIRE(res);
+    REQUIRE(res->status == 200);
+    const auto doc = nlohmann::json::parse(res->body);
+    const auto& schemas = doc.at("components").at("schemas");
+
+    // The envelope is one of ExecutionSseEvent's alternatives and is mapped by its discriminator.
+    const auto& sse = schemas.at("ExecutionSseEvent");
+    bool in_one_of = false;
+    for (const auto& alt : sse.at("oneOf"))
+        in_one_of = in_one_of || alt.value("$ref", "") == "#/components/schemas/ExecutionStreamClosedEvent";
+    CHECK(in_one_of);
+    bool renew_in_one_of = false;
+    for (const auto& alt : sse.at("oneOf"))
+        renew_in_one_of = renew_in_one_of ||
+                          alt.value("$ref", "") == "#/components/schemas/ExecutionStreamRenewEvent";
+    CHECK(renew_in_one_of);
+    CHECK(sse.at("discriminator").at("mapping").at("stream-closed") ==
+          "#/components/schemas/ExecutionStreamClosedEvent");
+    CHECK(sse.at("discriminator").at("mapping").at("stream-renew") ==
+          "#/components/schemas/ExecutionStreamRenewEvent");
+
+    // Its fields and closed reason set match the frame the server writes (build_close_frame in
+    // stream_authority_api.cpp; close_reason_text in stream_revalidate.cpp).
+    const auto& frame = schemas.at("ExecutionStreamClosedEvent");
+    CHECK(frame.at("properties").at("type").at("enum") == nlohmann::json::array({"stream-closed"}));
+    CHECK(frame.at("properties").at("reason").at("enum") ==
+          nlohmann::json::array({"credential_revoked", "authority_changed"}));
+    for (const char* field :
+         {"type", "reason", "retry_after_ms", "correlation_id", "execution_id"}) {
+        INFO(field);
+        CHECK(frame.at("properties").contains(field));
+        CHECK(std::find(frame.at("required").begin(), frame.at("required").end(), field) !=
+              frame.at("required").end());
+    }
+    // The 30 minute lifetime end is a different event: stream-renew, reason lifetime_expired only.
+    const auto& renew = schemas.at("ExecutionStreamRenewEvent");
+    CHECK(renew.at("properties").at("type").at("enum") == nlohmann::json::array({"stream-renew"}));
+    CHECK(renew.at("properties").at("reason").at("enum") ==
+          nlohmann::json::array({"lifetime_expired", "auth_unavailable"}));
+    for (const char* field :
+         {"type", "reason", "retry_after_ms", "correlation_id", "execution_id"}) {
+        INFO(field);
+        CHECK(renew.at("properties").contains(field));
+        const auto& req = renew.at("required");
+        CHECK(std::find(req.begin(), req.end(), field) != req.end());
+    }
+    const auto renew_desc = renew.at("description").get<std::string>();
+    CHECK(renew_desc.find("NO `id:` line") != std::string::npos);
+    CHECK(renew_desc.find("reconnect") != std::string::npos);
+
+    const auto desc = frame.at("description").get<std::string>();
+    CHECK(desc.find("NO `id:` line") != std::string::npos);
+    CHECK(desc.find("`retry:`") != std::string::npos);
+
+    // The path entry tells a client the stream is bounded and what the last frame is.
+    const auto path_desc =
+        doc.at("paths").at("/events").at("get").at("description").get<std::string>();
+    CHECK(path_desc.find("`stream-closed`") != std::string::npos);
+    CHECK(path_desc.find("`stream-renew`") != std::string::npos);
+    CHECK(path_desc.find("30 minutes") != std::string::npos);
 }
 
 // ── A4 envelope retry_after_ms overload ─────────────────────────────────────

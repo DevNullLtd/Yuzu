@@ -239,3 +239,52 @@ has no admit path under seeded defaults.
 
 Whether a label with no admit path should read `denied` is a separate decision. This was derived by
 reading the seed and the gate code; no test exercises it.
+
+## Ninth migration: the fleet-wide tag reads (2026-12-15)
+
+`POST /api/tags/query`, `POST /api/v1/tags/query` (new), `GET /api/v1/tag-compliance` and MCP
+`search_agents_by_tag` moved from a bare global `Tag:Read` check onto `require_fleet_read`
+(admit-then-filter, ADR-0017). Premise: this is functional alignment and a REST twin, not a
+disclosure fix. No caller class saw more than it was entitled to before: a scoped-only holder was
+refused (the global-only check never consulted `ManagementGroupStore`). `Tag` is inside the
+`ITServiceOwner` ceiling, so the gate alone would admit a narrowed service-scoped token; the owner
+ruling is that service-scoped tokens stay DENIED, so each REST handler runs the service-scoped deny
+first, `kServiceScopeGlobalSafe` stays empty and the MCP tool stays `ServiceScopeClass::denied`
+(the gate-parity check compares the REST gate pair and confinement class with the MCP row, so both
+agree). The single-agent reads (`GET /api/tags`, `GET /api/v1/tags`, `get_tags`) are not migrated.
+
+| Caller class | Before | After |
+|---|---|---|
+| Global `Tag:Read` holder, RBAC on | 200, every agent | 200, every agent (`devices_omitted` is `0` on `GET /api/v1/tag-compliance`; the queries carry no count) |
+| RBAC enforcement off, non-engine caller | 200, every agent | 200, every agent |
+| Management-group-scoped-only holder (no global grant) | 403 (global-only check) | 200, filtered to the agents in its groups' subtree; `GET /api/v1/tag-compliance` reports `devices_omitted`; `POST /api/v1/tags/query` and MCP report `scope_basis` only; the legacy route reports no count |
+| Service-scoped token | 403 | 403 (unchanged; audit action `tag.query.access_denied` / `tag.compliance.access_denied` on REST, the MCP `denied` class on MCP) |
+| Engine principal | RBAC-only; a degraded read 403 | RBAC-only at the top; a degraded read 503 |
+| Degraded RBAC read, human caller | 403 | 503 with `retry_after_ms` |
+| Management-group store null/not-open, any caller except an engine principal or a JIT-elevated session | answered from the tag store alone (no management-group read on this path) | 503 Degraded: a NEW failure mode, the gate cannot decide scope without the store, and an empty or unfiltered list would be wrong in both directions. A JIT-elevated session returns unrestricted authority at the top of `require_fleet_read` (`authz_gates.cpp`), before the store is consulted, so it is unaffected |
+| Tag store degraded (the read fails) | legacy 503 `tag store unavailable`; v1 compliance 503; MCP `kInternalError` with no retry hint | v1 and MCP: 503 / `kInternalError` with `retry_after_ms: 5000`; never an empty list (#3097); the legacy body is unchanged |
+| Tag store null (not wired) | legacy 503 `tag store not available`; v1 compliance 503; MCP `kInternalError` | unchanged, and it carries NO `retry_after_ms` on REST v1 or MCP (a store that is not wired is not a transient fault); never an empty list |
+
+The existence signal is split by whether the caller chooses the predicate. `GET /api/v1/tag-compliance`
+reports a count of withheld agents with a gap (`devices_omitted`, top level): its output is derived
+from the server's required-tag set, not from a caller-chosen match, so the count is the same bounded
+signal as `GET /api/v1/devices`. The two tag queries (`POST /api/v1/tags/query` and MCP
+`search_agents_by_tag`) take the caller's own `key` and `value`, so a withheld-agent count would let a
+confined caller probe which tags exist on agents outside its scope. They report `scope_basis:
+"authority_scoped"` only (a status, never a count or an identifier), and the legacy route reports
+nothing. Owner ruling 2026-12-15, after an automated security review flagged the count as a count
+oracle. Tests pin the exact id set a scoped caller sees, assert no `devices_omitted` key on the
+queries, and fail if the `in_scope` filter is removed.
+
+The dashboard panel behind Settings, Compliance by tag (`/fragments/settings/tag-compliance`,
+`settings_routes.cpp`) is not part of this migration and keeps its global `Tag:Read` check, so a
+group-scoped operator is admitted to `GET /api/v1/tag-compliance` but refused by that panel. It is
+stricter than the REST twin, so it is safe; it is tracked as a follow-up.
+
+Rulings (owner, 2026-12-15): service-scoped tokens stay DENIED on all four reads; the two tag
+queries return no withheld-agent count (`scope_basis` only); `GET /api/v1/tag-compliance` keeps
+`devices_omitted`.
+
+Tag values can carry personal data (an owner, a location). The queries return agent ids only and
+never a tag value, so a response never discloses a stored value; the caller's own `value` filter is
+the only value in play.

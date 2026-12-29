@@ -9,8 +9,9 @@
  * The attribute calls have no deadline of their own: a stalled volume or a hung filter driver holds them for
  * ever. Bounding the wait needs a detached worker, whose code must not live in a plugin the agent can unload
  * (see bounded_single_flight.hpp). A plugin calls the exported functions and never the driver. No plugin
- * calls them in this build, and a lexical gate (tests/test_bounded_os_call_lexical.py, item (k)) refuses a
- * plugin that names either.
+ * names either call, and a lexical gate (tests/test_bounded_os_call_lexical.py, item (k)) refuses a plugin
+ * that does. Agent core's walk (walk_read.cpp) is the one caller of the two calls, and the same gate holds that
+ * (item (v)).
  *
  * WHAT ONE CALL DOES (Windows)
  * ----------------------------
@@ -26,15 +27,21 @@
  * a parameter: a generic writer could set the attributes other writers own. A read is one NtQueryEaFile for
  * that one name into a fixed, zeroed buffer of kEaQueryBufferBytes, never resized; only the bytes the OS says
  * it returned are decoded, and an attribute that does not fit the buffer, or is longer than
- * kFileTagEaMaxValueBytes, is `truncated` with no bytes returned. A write is one NtSetEaFile of one record,
+ * kFileTagEaMaxValueBytes, is `truncated` with no bytes returned. The record's Flags byte and
+ * NextEntryOffset are not read: the lengths, the name and the value of the first record decide. A write is one NtSetEaFile of one record,
  * so every other attribute of the file is untouched; it removes nothing to make room (a full attribute space
  * is `ea_limit`).
  *
  * WHAT IT REFUSES, BEFORE ANY ATTRIBUTE-RIGHT OPEN
  * ------------------------------------------------
+ * The worker exposes its own thread's cloud-files view first, as the handle hash's worker does, so a file's
+ * recall attributes are judged as they are; a worker that cannot have the view answers `unsupported` and asks
+ * the OS nothing.
  * The attributes of the held handle are judged first (content_read_refusal, fs_walk_win.hpp): a directory, a
- * device or a handle that is not a disk file is `not_regular`; a file with the offline, recall-on-open or
- * recall-on-data-access attribute is `placeholder`; any other reparse point is `link`. The same judgment is
+ * device or a handle that answers its queries and is not a disk file (a pipe) is `not_regular`; a handle whose
+ * attribute or stamp query fails is `unknown` with the OS code, because those queries run before the disk-file
+ * test; a file with the offline, recall-on-open or recall-on-data-access attribute is `placeholder`; any other
+ * reparse point is `link`. The same judgment is
  * made again on the attribute handle before its first query. A write of an empty value, or of more than
  * kFileTagEaMaxValueBytes bytes, is `invalid_value` with no OS call: a zero-length set would delete the
  * attribute.
@@ -62,7 +69,9 @@
  * `ok` carries that stamp. A volume, file id, size or last-write time that is not the one `expected` named
  * is `changed`: the attribute was written, but the file is not the one the digest describes, so the tag
  * cannot verify (it binds size and last-write time) and the caller hashes the file again. A set that fails
- * answers its own outcome with its NTSTATUS, and a call whose stop point has passed makes no set (`timeout`).
+ * answers its own outcome with its NTSTATUS, and a call whose stop point has passed makes no set (`timeout`). A
+ * set that lands and is followed by a stamp query that fails answers that failure with no stamp: the attribute
+ * is already written.
  *
  * AFTER A TimedOut WRITE. A write that answers TimedOut can still land when the OS returns, and the caller
  * records nothing from it. A write that landed moved the file's change time, so a retry with the same
@@ -92,9 +101,12 @@
  * has. The slot is one for the whole process, not one per volume: a call blocked on one volume answers
  * `Abandoned` to the tag calls on every volume until the OS returns. A refusal by the outstanding-call
  * ceiling, and a setup that cannot be made (the call's buffers cannot be allocated), is `Rejected`: no worker
- * runs and the duplicate is closed on the calling thread. A throw inside the worker answers `Completed` with
- * outcome `unknown`, never `TimedOut`. The write has no cancel flag: one short call under a ceiling checks its
- * own stop point before the set.
+ * runs and the duplicate is closed on the calling thread. A duplicate that cannot be made (a null or invalid
+ * handle, or an OS error from DuplicateHandle) is not a setup that failed: the call answers `Completed` with
+ * `unknown` or the mapped refusal and the OS code, before any slot is taken. A throw inside the worker answers `Completed` with
+ * outcome `unknown`, never `TimedOut`. The write takes the caller's stop flag and reads it with its own stop
+ * point immediately before the one set (`cancelled`, nothing written); a set already issued to the OS completes,
+ * and the read has no flag: one short call under a ceiling checks its own stop point.
  *
  * WHO CLOSES THE HANDLES. The duplicate is made on the calling thread, the only thread on which the caller's
  * handle is known to be open, and handed to the worker: once a call is admitted the worker is the sole owner
@@ -116,6 +128,7 @@
  * every OS), and every other call is `unsupported`.
  */
 
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -146,8 +159,11 @@ inline constexpr std::size_t kFileTagEaMaxValueBytes = 128;
 /// longest name the file keeps fit with room to spare. It is never resized.
 inline constexpr std::size_t kEaQueryBufferBytes = 512;
 /// The deadline every call is clamped to. On one local NTFS volume the slowest of 200 reads took 0.65 ms and the
-/// slowest of 200 writes 0.31 ms; ADR-3008 D6 records that run and says what it did not measure (no pass under
-/// load, no ReFS, no network share, no standard-user token).
+/// slowest of 200 writes 0.31 ms (ADR-3008 D6 records that run). A Windows run of the walk's tag leg (one Windows
+/// 11 host, NTFS, debug build, as an elevated administrator and as SYSTEM, idle and under load) kept a tag read or
+/// write under 1 ms, a refused write (access denied) took 1.1 ms, and real-time antivirus scanning made no
+/// measurable difference. Not measured: a release build, the agent's service account or a standard-user token, a
+/// cloud placeholder window, ReFS, a network share.
 inline constexpr std::chrono::milliseconds kFileEaDeadline{5000};
 
 /// Why a Completed call ended. Never collapsed: each cause keeps its own value.
@@ -157,13 +173,14 @@ enum class FileEaOutcome {
     unchanged,         ///< write: the attribute already held exactly these bytes; nothing was written
     changed,           ///< the stamp differs from `expected`, moved during the call, or the attribute handle is another file
     timeout,           ///< the call's own stop point passed before the set; nothing was written
+    cancelled,         ///< write: the caller's stop flag was set before the set; nothing was written
     not_regular,       ///< a directory, a device or not a disk file
     link,              ///< a reparse point that is not a placeholder
     placeholder,       ///< an offline or recall-on-open or recall-on-data-access file
     truncated,         ///< read: the attribute is larger than kFileTagEaMaxValueBytes or than the query buffer; no bytes are returned
     ea_limit,          ///< write: the file's attribute space cannot take the record; nothing was removed to make room
     invalid_value,     ///< write: the value is empty or longer than kFileTagEaMaxValueBytes; no OS call was made
-    unsupported,       ///< this build or this volume keeps no extended attributes
+    unsupported,       ///< this build or this volume keeps no extended attributes, or the worker could not be given the exposed cloud-files view (nothing was asked of the OS)
     read_only,         ///< write: the set answered media-write-protected; a write-protected volume refused at the open is `reopen_failed` (ERROR_WRITE_PROTECT in `os_error`)
     access_denied,     ///< refused for the account's rights, at an open or at the set
     sharing_violation, ///< refused because another handle holds the file
@@ -212,10 +229,14 @@ YUZU_EXPORT FileEaResult read_tag_ea_bounded(void* file_handle, std::chrono::mil
 
 /// Writes `value` (1 to kFileTagEaMaxValueBytes bytes: anything else is `invalid_value` with no OS call) as the
 /// one attribute of the file the caller holds `file_handle` on, if the file still has the stamp `expected`
-/// (what `changed` means, above). No default arguments. A build with no such handle answers Completed with
-/// `invalid_value` for an empty or over-cap value and `unsupported` otherwise.
+/// (what `changed` means, above). `cancel` is the caller's stop flag (a flag from make_hash_cancel_flag(), whose
+/// control block is agent-core's): the worker holds a copy and reads it immediately before the one set, and a set
+/// seen with the flag raised is `cancelled` with nothing written; a null `cancel` never cancels. No default
+/// arguments. A build with no such handle answers Completed with `invalid_value` for an empty or over-cap value
+/// and `unsupported` otherwise.
 YUZU_EXPORT FileEaResult write_tag_ea_bounded(void* file_handle, std::string_view value,
                                               const yuzu::shared::fs_read::FileStamp& expected,
+                                              std::shared_ptr<const std::atomic<bool>> cancel,
                                               std::chrono::milliseconds deadline);
 
 /// Test seams: the same driver, flows and results as the two calls, over ops built by `setup` on the calling
@@ -223,9 +244,14 @@ YUZU_EXPORT FileEaResult write_tag_ea_bounded(void* file_handle, std::string_vie
 /// binaries only. No default arguments (see keychain_read.hpp).
 YUZU_EXPORT FileEaResult read_tag_ea_for_test(SingleFlightSlot& slot, const FileEaSetup& setup,
                                               std::chrono::milliseconds deadline);
+/// The same call as read_tag_ea_for_test on a worker whose thread cannot be given the exposed cloud-files view:
+/// the answer is `unsupported` and not one op ran.
+YUZU_EXPORT FileEaResult read_tag_ea_unexposed_for_test(SingleFlightSlot& slot, const FileEaSetup& setup,
+                                                        std::chrono::milliseconds deadline);
 YUZU_EXPORT FileEaResult write_tag_ea_for_test(SingleFlightSlot& slot, const FileEaSetup& setup,
                                                std::string_view value,
                                                const yuzu::shared::fs_read::FileStamp& expected,
+                                               std::shared_ptr<const std::atomic<bool>> cancel,
                                                std::chrono::milliseconds deadline);
 
 } // namespace yuzu::agent::win

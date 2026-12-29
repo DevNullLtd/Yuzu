@@ -408,9 +408,13 @@ struct ConfinedDispatchOutcome {
     /// five hand-copied legacy cascades, mcp_server.cpp, command_routes.cpp and
     /// server.cpp's legacy forward run an authorize dry run before dispatching,
     /// so there a denial the dry run can judge is only a race; mcp_server.cpp's
-    /// execute_instruction and workflow_routes.cpp's legacy execute read this field
+    /// execute_instruction and workflow_routes.cpp's instruction execute route read this field
     /// for the secret refusals the dry run cannot see (it evaluates no parameters),
-    /// worded by `describe_dispatch_denial`. command_routes.cpp reads none: it builds the
+    /// worded by `describe_dispatch_denial`. workflow_routes.cpp's workflow execute route
+    /// (`POST /api/workflows/{id}/execute`) reads it for the two four-eyes reasons ONLY: a step so
+    /// refused is audited `denied` and answered with the refusal, while every other denial,
+    /// the secret refusals included, still folds into "no agents reached" there.
+    /// command_routes.cpp reads none: it builds the
     /// command itself and answers the denial from that build step, through the same
     /// wording, before any outcome exists. workflow_routes.cpp re-decides its route
     /// gate and the definition's approval mode after its execution row, #7110.

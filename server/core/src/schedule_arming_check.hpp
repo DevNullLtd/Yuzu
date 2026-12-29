@@ -29,6 +29,8 @@
 ///     operator-referencable (`echo.fleet_snapshot`) would otherwise be armed
 ///     and then fail at every fire; refused here, where the operator's
 ///     provenance is still known;
+///   * a `Forensics` row that writes (`forensics_write_names_one_device`): it names exactly one
+///     device, and a schedule or a queued occurrence dispatches by scope, so it is never armed;
 ///   * a missing or unopened `RbacStore` (UNAVAILABLE: the occurrence is held, not denied).
 ///
 /// ONE `rbac_enforcement_label()` snapshot picks the rule. The inputs that arm are those of a
@@ -52,6 +54,7 @@
 /// `principal_is_admin` fresh for the AdminOrApproval pairs. Do not "fix" it a second way.
 
 #include "command_capability.hpp"
+#include "dispatch_destructive_gate.hpp" // forensics_write_names_one_device
 #include "rbac_store.hpp"
 
 #include <yuzu/server/auth_db.hpp>
@@ -92,9 +95,7 @@ inline constexpr std::int64_t kArmingHoldSeconds = 90;
 
 /// The creator's CURRENT legacy admin role, evaluated LAZILY (only when the decision needs it:
 /// RBAC off, a non-Read pair, a non-engine principal), so the auth store is not read for a Read
-/// pair or under enforced RBAC. `unexpected` = the store could not answer. Also the input of
-/// `resolve_forensics_visible_stored` (forensics_visibility_stored.hpp), which needs it with
-/// RBAC off for the floored Forensics:Read pair.
+/// pair or under enforced RBAC. `unexpected` = the store could not answer.
 using LegacyAdminFn = std::function<ArmingResult()>;
 
 /// The arming answer for a creator whose auth-store lookup FAILED with `e`. An account that does
@@ -170,6 +171,9 @@ using StoredUserRead = std::function<std::expected<auth::UserEntry, AuthDBError>
     if (!parameters_well_formed(parameters))
         return false; // UP-1: never arm on a key the agent would truncate
     if (classified->system_reserved)
+        return false;
+    // A Forensics write (the foreground switch) names exactly one device; an occurrence is by scope.
+    if (forensics_write_names_one_device(*classified))
         return false;
     // A missing or unopened store cannot ANSWER: HOLD (never a recorded denial for an
     // infrastructure fault). Nothing is dispatched either way.

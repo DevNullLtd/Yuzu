@@ -4019,3 +4019,36 @@ TEST_CASE("instruction authoring: wiring -- server.cpp registers the v1 routes b
         CHECK_FALSE(bad.empty());
     }
 }
+
+// #7815: the four creating routes stamp `created_by` from a look-up of the caller made after the
+// gate; when it yields nothing they write nothing.
+TEST_CASE("instruction authoring creates write nothing when the caller no longer resolves",
+          "[pg][server][instruction_authoring][7815]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, authoring_tpl);
+    PgWired w{db.dsn()};
+    Harness h;
+    h.store = &w.store;
+    h.wire();
+    h.session_username.clear();
+
+    const std::pair<const char*, std::string> posts[] = {
+        {"/api/v1/instructions",
+         json{{"name", "n"}, {"type", "question"}, {"plugin", "os_info"}, {"action", "os_name"}}
+             .dump()},
+        {"/api/v1/instructions/import", "{}"},
+        {"/api/v1/instructions/yaml", json{{"yaml_source", kYaml}}.dump()},
+        {"/api/v1/instruction-sets", json{{"name", "s"}}.dump()}};
+    for (const auto& [path, payload] : posts) {
+        INFO(path);
+        auto r = h.sink.Post(path, payload);
+        REQUIRE(r);
+        CHECK(r->status == 503);
+        CHECK(error_message(r->body) == "unable to resolve caller identity");
+    }
+    auto definitions = w.store.query_definitions();
+    REQUIRE(definitions.has_value());
+    CHECK(definitions->empty());
+    auto sets = w.store.list_sets();
+    REQUIRE(sets.has_value());
+    CHECK(sets->empty());
+}

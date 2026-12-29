@@ -19,10 +19,12 @@
 
 #include "management_group_store.hpp"
 #include "mcp_policy.hpp"
+#include "oidc_principal.hpp"
 #include "oidc_provider.hpp"
 #include "pg/pg_pool.hpp"
 #include "pg/pg_raii.hpp"
 #include "rbac_store.hpp"
+#include "tag_routes.hpp"
 #include "tag_store.hpp"
 #include "test_api_token_pg_helper.hpp"  // ApiTokenStorePg
 #include "test_mgmt_group_pg_helper.hpp" // ManagementGroupStorePg
@@ -32,6 +34,7 @@
 
 #include <yuzu/metrics.hpp>
 #include <yuzu/server/auth.hpp>
+#include <yuzu/server/scim_store.hpp>
 #include <yuzu/server/server.hpp>
 
 #include <catch2/catch_test_macros.hpp>
@@ -43,12 +46,14 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <shared_mutex>
 #include <stdexcept>
 #include <string>
@@ -1010,9 +1015,12 @@ TEST_CASE("require_fleet_read: Enrollment:Read under seeded defaults => 403 for 
     }
 }
 
-// The eight literal securables fleet-read callers use (all Read). Seeded ITServiceOwner holds
-// seven; Enrollment is the documented exception. Revoking one pair refuses only that pair.
-TEST_CASE("require_fleet_read: ceiling over the eight fleet-read securables - seeded and after "
+// Nine of the literal securables fleet-read callers use (all Read; Tag joined with the tag query
+// routes). Seeded ITServiceOwner holds eight; Enrollment is the documented exception. Revoking one
+// pair refuses only that pair. For Tag the gate itself would admit a service-scoped token narrowed
+// to its ceiling: it is the routes' own deny-first step that keeps such a token out (see the tag
+// query real-gate case below), so this pin is what makes that deny load-bearing.
+TEST_CASE("require_fleet_read: ceiling over the nine fleet-read securables - seeded and after "
           "a single-pair revoke",
           "[pg][auth_routes][authz_gates][service_scope]") {
     YUZU_REQUIRE_PG_DB_TPL(rbac_db_, rbac_gates_tpl);
@@ -1021,7 +1029,7 @@ TEST_CASE("require_fleet_read: ceiling over the eight fleet-read securables - se
     const auto svc = r.mint("printers");
     const std::vector<std::string> securables = {"Execution", "Infrastructure", "Response",
                                                  "Inventory", "Policy",         "GuaranteedState",
-                                                 "Workflow",  "Enrollment"};
+                                                 "Workflow",  "Enrollment",     "Tag"};
     const auto admitted = [&](const std::string& securable) {
         auto req = bearer_request(svc);
         httplib::Response res;
@@ -1043,7 +1051,7 @@ TEST_CASE("require_fleet_read: ceiling over the eight fleet-read securables - se
             ++admits;
         }
     }
-    CHECK(admits == 7);
+    CHECK(admits == 8);
 
     REQUIRE(r.rbac.remove_permission("ITServiceOwner", "Policy", "Read").has_value());
     for (const auto& s : securables) {
@@ -1052,6 +1060,80 @@ TEST_CASE("require_fleet_read: ceiling over the eight fleet-read securables - se
             CHECK_FALSE(admitted(s));
         else
             CHECK(admitted(s));
+    }
+}
+
+// POST /api/tags/query over the REAL gate (the legacy route, registered the way server.cpp wires
+// it: the service-scoped deny closure then `require_fleet_read` as the sole gate). Tags in the rig:
+// service=printers on a_p, a_c1 and a_s. P's subtree is {a_p, a_c1, a_c2}; S is {a_s}.
+TEST_CASE("POST /api/tags/query over the real gate: a group-scoped operator sees exactly its "
+          "subtree, a global holder and RBAC-off see all, a service-scoped token is refused",
+          "[pg][auth_routes][authz_gates][tag]") {
+    YUZU_REQUIRE_PG_DB_TPL(rbac_db_, rbac_gates_tpl);
+    GatesRig r{rbac_db_.dsn()};
+    REQUIRE(r.rbac.create_role({"TagReader", "", false, 0}).has_value());
+    REQUIRE(r.rbac.set_permission({"TagReader", "Tag", "Read", "allow"}).has_value());
+
+    yuzu::server::test::TestRouteSink sink;
+    tag::Deps deps;
+    deps.store = &r.tags;
+    deps.fleet_read_fn = [&r](const httplib::Request& req, httplib::Response& res,
+                              const std::string& type,
+                              const std::string& op) -> authz::FleetReadGate {
+        auto result = r.ar->require_fleet_read(req, res, type, op);
+        if (!result)
+            return {};
+        return {true, result->visible_for_query()};
+    };
+    deps.deny_service_scoped_fn = [&r](const httplib::Request& req, httplib::Response& res,
+                                       const std::string& action, const std::string& message,
+                                       const std::string& target_type,
+                                       const std::string& target_id) -> bool {
+        return r.ar->deny_service_scoped_session(req, res, action, message, target_type,
+                                                 target_id);
+    };
+    // The legacy route's other gates are not under test here; a permissive perm_fn would mask a
+    // stacked global gate only if it were consulted, so make any consultation a hard failure.
+    deps.perm_fn = [](const httplib::Request&, httplib::Response& res, const std::string&,
+                      const std::string&) {
+        res.status = 500;
+        return false;
+    };
+    tag::register_tag_routes(sink, deps);
+
+    const auto ids_for = [&](const std::string& token, int expect_status) {
+        auto res = sink.dispatch("POST", "/api/tags/query", R"({"key":"service"})",
+                                 "application/json", {{"Authorization", "Bearer " + token}});
+        REQUIRE(res);
+        CHECK(res->status == expect_status);
+        std::set<std::string> ids;
+        if (res->status == 200) {
+            for (const auto& a : nlohmann::json::parse(res->body)["agents"])
+                ids.insert(a.get<std::string>());
+        } else {
+            CHECK(res->body.find("a_") == std::string::npos); // no id in any refusal body
+        }
+        return ids;
+    };
+
+    SECTION("a group-scoped holder is admitted and filtered to the group's subtree") {
+        r.group_assign(r.gP, "minter", "TagReader");
+        CHECK(ids_for(r.mint(), 200) == std::set<std::string>{"a_p", "a_c1"});
+    }
+    SECTION("a global holder sees every tagged agent") {
+        REQUIRE(r.rbac.assign_role({"user", "minter", "TagReader"}).has_value());
+        CHECK(ids_for(r.mint(), 200) == std::set<std::string>{"a_p", "a_c1", "a_s"});
+    }
+    SECTION("a caller with no Tag:Read grant is refused") {
+        CHECK(ids_for(r.mint(), 403).empty());
+    }
+    SECTION("a service-scoped token is refused even with a global Tag:Read grant") {
+        REQUIRE(r.rbac.assign_role({"user", "minter", "TagReader"}).has_value());
+        CHECK(ids_for(r.mint("printers"), 403).empty());
+    }
+    SECTION("with RBAC enforcement off the route still answers for an admin session") {
+        REQUIRE(r.rbac.set_rbac_enabled(false).has_value());
+        CHECK(ids_for(r.mint(), 200) == std::set<std::string>{"a_p", "a_c1", "a_s"});
     }
 }
 
@@ -2210,5 +2292,218 @@ TEST_CASE("dashboard live run: process_tree dispatches nothing for a service-sco
         CHECK(d.dispatches.empty());
         CHECK(d.audited.empty());
         CHECK(res->body.find("ITServiceOwner") != std::string::npos);
+    }
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// require_fleet_read and the minting account: a service-scoped token whose
+// account is deactivated or removed is refused. The account's GRANTS are already
+// applied on this gate (authorize_list_read on the minter).
+// ═══════════════════════════════════════════════════════════════════════════
+
+namespace {
+
+double minter_refused(yuzu::MetricsRegistry& metrics, const char* reason) {
+    return metrics.counter("yuzu_auth_service_token_minter_refused_total", {{"reason", reason}})
+        .value();
+}
+
+int count_rows(GatesRig& r, const std::string& action, const std::string& result,
+               const std::string& detail) {
+    auto rows = r.audit_store.query({});
+    REQUIRE(rows.has_value());
+    int n = 0;
+    for (const auto& row : *rows)
+        if (row.action == action && row.result == result &&
+            (row.detail == detail || row.detail.starts_with(detail + "; token=")))
+            ++n;
+    return n;
+}
+
+void check_fleet_minter_inactive(GatesRig& r, const std::string& token) {
+    auto req = bearer_request(token);
+    httplib::Response res;
+    auto result = r.ar->require_fleet_read(req, res, "Response", "Read");
+    REQUIRE_FALSE(result.has_value());
+    CHECK(result.error() == authz::GateFailure::Forbidden);
+    CHECK(res.status == 403);
+    const auto j = nlohmann::json::parse(res.body, nullptr, /*allow_exceptions=*/false);
+    REQUIRE_FALSE(j.is_discarded());
+    CHECK(j.at("error").value("message", "") ==
+          "service-scoped token refused: the account that created it is deactivated, "
+          "no longer exists, or is a single-sign-on account with no account row yet "
+          "(its row is written when the person signs in). Revoke this token and create "
+          "a new one from an active account");
+    CHECK(j.at("error").value("reason", "") == "minter_account_inactive");
+    CHECK_FALSE(j.at("error").contains("permission"));
+}
+
+} // namespace
+
+TEST_CASE("require_fleet_read: service token - a removed minting account is refused although its "
+          "grant survives; a non-service token of the same account is unaffected",
+          "[pg][auth_routes][authz_gates][service_scope][minter]") {
+    YUZU_REQUIRE_PG_DB_TPL(rbac_db_, rbac_gates_tpl);
+    yuzu::MetricsRegistry metrics; // declared before the rig: auth_mgr keeps a raw pointer to it
+    GatesRig r{rbac_db_.dsn()};
+    r.auth_mgr.set_metrics_registry(&metrics);
+    REQUIRE(r.rbac.assign_role({"user", "minter", "RespReader"}).has_value());
+    const auto svc = r.mint("printers");
+    const auto plain = r.mint();
+    {
+        auto req = bearer_request(svc);
+        httplib::Response res;
+        REQUIRE(r.ar->require_fleet_read(req, res, "Response", "Read").has_value());
+    }
+
+    REQUIRE(r.auth_mgr.remove_user("minter"));
+    check_fleet_minter_inactive(r, svc);
+    CHECK(count_rows(r, "auth.fleet_read_required", "denied",
+                     "service-scoped token blocked: minting account is not active") == 1);
+    {
+        // The whole detail, not a prefix: the fleet-read refusal names the refused token (its
+        // 24-hex display id, never the username or an empty string) and the permission asked.
+        const std::string head = "service-scoped token blocked: minting account is not active; token=";
+        const std::string tail = "; permission=Response:Read";
+        auto rows = r.audit_store.query({});
+        REQUIRE(rows.has_value());
+        int matched = 0;
+        for (const auto& row : *rows) {
+            if (row.action != "auth.fleet_read_required" || !row.detail.starts_with(head))
+                continue;
+            ++matched;
+            REQUIRE(row.detail.size() == head.size() + 24 + tail.size());
+            const auto id = row.detail.substr(head.size(), 24);
+            CHECK(std::all_of(id.begin(), id.end(), [](unsigned char c) {
+                return std::isxdigit(c) != 0 && !std::isupper(c);
+            }));
+            CHECK(row.detail.ends_with(tail));
+            CHECK(row.detail.find("minter") == std::string::npos); // never the username
+        }
+        CHECK(matched == 1);
+    }
+    CHECK(minter_refused(metrics, "account_inactive") == 1.0);
+    {
+        auto req = bearer_request(plain);
+        httplib::Response res;
+        auto result = r.ar->require_fleet_read(req, res, "Response", "Read");
+        REQUIRE(result.has_value());
+        CHECK(result->unfiltered());
+    }
+    CHECK(minter_refused(metrics, "account_inactive") == 1.0);
+
+    // The account state is asked before the grant: with no grant either, the answer is still
+    // the account, never "permission denied".
+    REQUIRE(r.rbac.unassign_role("user", "minter", "RespReader").has_value());
+    check_fleet_minter_inactive(r, svc);
+}
+
+TEST_CASE("require_fleet_read: service token - the ceiling's refusal keeps its answer for a "
+          "removed minting account",
+          "[pg][auth_routes][authz_gates][service_scope][minter]") {
+    YUZU_REQUIRE_PG_DB_TPL(rbac_db_, rbac_gates_tpl);
+    yuzu::MetricsRegistry metrics; // declared before the rig: auth_mgr keeps a raw pointer to it
+    GatesRig r{rbac_db_.dsn()};
+    r.auth_mgr.set_metrics_registry(&metrics);
+    const auto svc = r.mint("printers");
+    REQUIRE(r.auth_mgr.remove_user("minter"));
+
+    // The seeded ITServiceOwner role holds no Enrollment:Read, so the ceiling refuses first.
+    auto req = bearer_request(svc);
+    httplib::Response res;
+    auto result = r.ar->require_fleet_read(req, res, "Enrollment", "Read");
+    REQUIRE_FALSE(result.has_value());
+    CHECK(result.error() == authz::GateFailure::Forbidden);
+    CHECK(res.status == 403);
+    CHECK(res.body.find("ITServiceOwner") != std::string::npos);
+    CHECK(res.body.find("minter_account_inactive") == std::string::npos);
+    CHECK(minter_refused(metrics, "account_inactive") == 0.0);
+}
+
+TEST_CASE("require_fleet_read: service token - an SSO minter follows its SCIM record, and a "
+          "failed account read is a retryable 503",
+          "[pg][auth_routes][authz_gates][service_scope][minter]") {
+    YUZU_REQUIRE_PG_DB_TPL(rbac_db_, rbac_gates_tpl);
+    yuzu::MetricsRegistry metrics;
+    GatesRig r{rbac_db_.dsn()};
+    r.auth_mgr.set_metrics_registry(&metrics);
+    r.rbac.set_metrics(&metrics);
+    ScimStore scim{r.pool};
+    REQUIRE(scim.is_open());
+    r.ar->set_scim_store(&scim);
+    // `scim` is destroyed before the rig's AuthRoutes, so unbind it first.
+    struct ScimUnbind {
+        AuthRoutes& ar;
+        ~ScimUnbind() { ar.set_scim_store(nullptr); }
+    } const unbind{*r.ar};
+
+    const std::string sso = oidc::oidc_principal_id("https://idp.example.com/", "sub-1");
+    REQUIRE(r.rbac.assign_role({"user", sso, "RespReader"}).has_value());
+    auto svc = r.api_tokens->create_token("gates-sso", sso, now_epoch() + 3600, "printers");
+    REQUIRE(svc.has_value());
+    auto resource = scim.create_resource("sso-user", "ext-1");
+    REQUIRE(resource);
+    REQUIRE(scim.upsert_link("https://idp.example.com/", "sub-1", resource->scim_id));
+    {
+        auto req = bearer_request(*svc);
+        httplib::Response res;
+        REQUIRE(r.ar->require_fleet_read(req, res, "Response", "Read").has_value());
+    }
+    REQUIRE(scim.set_active(resource->scim_id, false));
+    check_fleet_minter_inactive(r, *svc);
+
+    {
+        yuzu::server::pg::PgConn conn{PQconnectdb(rbac_db_.dsn().c_str())};
+        REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
+        yuzu::server::pg::PgResult d{PQexec(
+            conn.get(), "ALTER TABLE scim_store.identity_links RENAME TO identity_links_gone")};
+        REQUIRE(d.ok());
+    }
+    auto req = bearer_request(*svc);
+    httplib::Response res;
+    auto result = r.ar->require_fleet_read(req, res, "Response", "Read");
+    REQUIRE_FALSE(result.has_value());
+    CHECK(result.error() == authz::GateFailure::Degraded);
+    CHECK(res.status == 503);
+    const auto j = nlohmann::json::parse(res.body, nullptr, /*allow_exceptions=*/false);
+    REQUIRE_FALSE(j.is_discarded());
+    CHECK(j.at("error").value("message", "") ==
+          "authorization store degraded, cannot verify the token minter's authority");
+    CHECK(j.at("error").value("retry_after_ms", nlohmann::json{}) == 5000);
+    CHECK_FALSE(j.at("error").contains("permission"));
+    CHECK(count_rows(r, "auth.fleet_read_required", "denied",
+                     "service-scoped token blocked: read degraded resolving the minting "
+                     "account's authority (source=account)") == 1);
+    CHECK(minter_refused(metrics, "read_degraded") == 1.0);
+    // Not an RBAC read, so the RBAC degrade counter does not move.
+    CHECK(metrics.counter("yuzu_server_rbac_read_degrade_total", {{"reason", "query_error"}})
+              .value() == 0.0);
+}
+
+TEST_CASE("service-token minter refusal counter: described and seeded at 0 for its three reasons",
+          "[authz_gates][service_scope][minter]") {
+    yuzu::MetricsRegistry m;
+    authz::seed_service_scope_unrestricted_refusal_metrics(m);
+    const auto body = m.serialize();
+    const std::string name = "yuzu_auth_service_token_minter_refused_total";
+    CHECK(body.find("# HELP " + name + " ") != std::string::npos);
+    CHECK(body.find("# TYPE " + name + " counter") != std::string::npos);
+    for (const char* reason : {"grant_missing", "account_inactive", "read_degraded"}) {
+        INFO(reason);
+        CHECK(body.find(name + "{reason=\"" + reason + "\"} 0\n") != std::string::npos);
+    }
+}
+
+TEST_CASE("service-token minter reach counter: described and seeded at 0 for its two reasons",
+          "[authz_gates][service_scope][minter]") {
+    yuzu::MetricsRegistry m;
+    authz::seed_service_scope_unrestricted_refusal_metrics(m);
+    const auto body = m.serialize();
+    const std::string name = "yuzu_auth_service_token_minter_reach_refused_total";
+    CHECK(body.find("# HELP " + name + " ") != std::string::npos);
+    CHECK(body.find("# TYPE " + name + " counter") != std::string::npos);
+    for (const char* reason : {"account_inactive", "read_degraded"}) {
+        INFO(reason);
+        CHECK(body.find(name + "{reason=\"" + reason + "\"} 0\n") != std::string::npos);
     }
 }

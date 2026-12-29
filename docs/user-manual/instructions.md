@@ -961,8 +961,12 @@ whose `approvalMode` is not `auto` — there is no operator session on the
 scheduled path, so `role-gated` also requires a ticket) submit one approval
 request per occurrence and hold at the due time. Approving the ticket fires
 the run within one poller cycle; rejecting it skips that occurrence, and the
-next occurrence submits a fresh request. Approvals follow the standard
-four-eyes rule, so the schedule's creator cannot approve their own scheduled
+next occurrence submits a fresh request. While four-eyes is enforcing, a schedule whose action
+changes a device does not fire at all, approved or not: see [Automations that stop while four-eyes
+is enforcing](four-eyes.md#automations-that-stop-while-four-eyes-is-enforcing). Creating or
+enabling such a schedule is still accepted while four-eyes is enforcing, and it then misses every
+due time.
+Approvals follow the standard four-eyes rule, so the schedule's creator cannot approve their own scheduled
 runs under the same account name (the check compares account names, not
 people; see the known limitation under [Who can approve](#who-can-approve)). Poller health is observable via the `yuzu_schedule_fires_total`,
 `yuzu_schedule_fire_failures_total`, `yuzu_schedule_approvals_submitted_total`
@@ -1059,7 +1063,7 @@ pending   (a rerun record: nothing is sent)
 
 On the Executions page a `completed` run shows "N failed" or "Not fully successful" and is never shown as successful; the status filter for it is "Completed, not fully successful".
 
-**Coverage.** `GET /api/v1/executions/{id}` and the MCP tool `get_execution_status` carry a `coverage` object counting the intended devices and what happened to them. It gives counts only. The `?include=agents` expansion and `get_execution_status` list the devices the server gave up on as `timed_out` or `unknown`; no route lists the devices that were never reached. See [the REST reference](rest-api.md#get-apiv1executionsidincludeagents).
+**Coverage.** `GET /api/v1/executions/{id}` and the MCP tool `get_execution_status` carry a `coverage` object counting the intended devices and what happened to them. It gives counts only. The `?include=agents` expansion and `get_execution_status` list the devices the server gave up on as `timed_out` or `unknown`; `GET /api/v1/executions/{id}/targets` (MCP `get_execution_targets`) lists the targets, devices never reached included; the list can be partial (`targets_incomplete`). See [the REST reference](rest-api.md#get-apiv1executionsidincludeagents).
 
 **Response deadline.** A contacted device that sends nothing is marked `timed_out` after the response window: the definition's `gather.ttlSeconds` (300 when none applies; software sync 300 plus `delay_max_s`), never less than 660 seconds without a signal. `timed_out` means the server recorded no result. A longer window does not help a gateway-routed command, which the gateway forward ends at 300 seconds; a command still running then reads `unknown`. An agent does not re-send the result of a command that finishes while it is disconnected.
 
@@ -1414,7 +1418,7 @@ Dispatches the instruction definition to agents. Requires `Execution:Execute` pe
   "command_id": "filesystem-a1b2c3",
   "execution_id": "exec-d4e5f6",
   "agents_reached": 3,
-  "definition_id": "filesystem.exists"
+  "definition_id": "crossplatform.files.exists"
 }
 ```
 
@@ -1426,7 +1430,7 @@ Dispatches the instruction definition to agents. Requires `Execution:Execute` pe
 ```bash
 curl -s -b cookies.txt \
   -H "Origin: http://localhost:8080" \
-  -X POST http://localhost:8080/api/instructions/filesystem.exists/execute \
+  -X POST http://localhost:8080/api/instructions/crossplatform.files.exists/execute \
   -H "Content-Type: application/json" \
   -d '{"params":{"path":"C:\\Windows"}}'
 ```
@@ -1723,7 +1727,7 @@ The Instruction Management page is accessible from the main dashboard. It uses H
 | Tab | Description |
 |---|---|
 | **Definitions** | Browse, search, create, edit, and delete instruction definitions. Supports both form mode and CodeMirror YAML editor. |
-| **Executions** | Execute instructions and view results. The top section provides an execution form: select a definition from the dropdown (grouped by plugin), fill in parameters (auto-populated from the definition's schema), choose a scope (all agents, a group, or an individual agent), and click Execute. Below the form, the execution history table shows each run with a 4-segment status sparkbar (succeeded / failed / running / pending — length encodes count, hue encodes status), the resolved definition name, the wall-clock dispatch time in the operator's local timezone (`HH:MM:SS.mmm <TZ>`, e.g. `12:22:33.251 BST`; full ISO-8601 UTC on hover), and — on failed rows — an 80-character preview of the most recent agent error. The "Fan-out" cell shows succeeded / failed / targeted counts that update in real time as agents respond. Click any row to expand an inline drawer that **live-updates via SSE as responses arrive** — no page reload required. The drawer shows a KPI strip (Total / Succeeded / Failed / p50 / p95 duration), a small-multiples agent grid colored by status (decile-bucketed when the execution targets more than 1024 agents), a per-agent table sorted failed-first with inline duration bars, and a responses table with a **Time** column showing the server-side response arrival time at millisecond precision (same wall-clock format as above). A device the server gave up on (`timed_out` or `unknown`) is counted and listed as failed, with no exit code or duration, and its duration is left out of the p50 and p95 figures (the `kpi` object that REST `?include=agents` and the MCP `get_execution_status` return keeps the stored duration of one that answered late); if those outcomes cannot be read, the drawer says its figures may be incomplete. The drawer re-reads the run when it finishes and when connecting or reconnecting to its live stream is refused. The drawer is keyboard-reachable via Tab and Enter/Space. The Executions page (`/executions`) takes `?definition_id=<id>` and `?status=<s>` to pre-filter the list and `?id=<execution>` to open one. The drawer's responses table, its live updates and the page detail omit the rows of Forensics-tier plugins (`app_usage`, `browser_inventory`, `certificates`, `execution_artifacts`, `file_search`, `interaction`, `privacy_permissions`, `process_introspect`, `remote_access_audit`) for a caller without `Forensics:Read`, with no marker, and the failure preview of such a command is a short machine token; see "Forensics-tier rows" in `rest-api.md`. |
+| **Executions** | Execute instructions and view results. The top section provides an execution form: select a definition from the dropdown (grouped by plugin), fill in parameters (auto-populated from the definition's schema), choose a scope (all agents, a group, or an individual agent), and click Execute. Below the form, the execution history table shows each run with a 4-segment status sparkbar (succeeded / failed / running / pending — length encodes count, hue encodes status), the resolved definition name, the wall-clock dispatch time in the operator's local timezone (`HH:MM:SS.mmm <TZ>`, e.g. `12:22:33.251 BST`; full ISO-8601 UTC on hover), and — on failed rows — an 80-character preview of the most recent agent error. The "Fan-out" cell shows succeeded / failed / targeted counts that update in real time as agents respond. Click any row to expand an inline drawer that **live-updates via SSE as responses arrive** — no page reload required. The drawer shows a KPI strip (Total / Succeeded / Failed / p50 / p95 duration), a small-multiples agent grid colored by status (decile-bucketed when the execution targets more than 1024 agents), a per-agent table sorted failed-first with inline duration bars, and a responses table with a **Time** column showing the server-side response arrival time at millisecond precision (same wall-clock format as above). A device the server gave up on (`timed_out` or `unknown`) is counted and listed as failed, with no exit code or duration, and its duration is left out of the p50 and p95 figures (the `kpi` object that REST `?include=agents` and the MCP `get_execution_status` return keeps the stored duration of one that answered late); if those outcomes cannot be read, the drawer says its figures may be incomplete. The drawer re-reads the run when it finishes and when connecting or reconnecting to its live stream is refused; if a stream that had opened is refused, it retries with a backoff of 1 to 60 seconds, and after 30 tries with no successful open it gives up and shows "Live updates unavailable.". The drawer is keyboard-reachable via Tab and Enter/Space. The Executions page (`/executions`) takes `?definition_id=<id>` and `?status=<s>` to pre-filter the list and `?id=<execution>` to open one. The drawer's responses table, its live updates and the page detail omit the rows of Forensics-tier plugins (`app_usage`, `browser_inventory`, `certificates`, `execution_artifacts`, `interaction`, `privacy_permissions`, `process_introspect`, `remote_access_audit`) for a caller without `Forensics:Read`, with no marker, and the failure preview of such a command is a short machine token; see "Forensics-tier rows" in `rest-api.md`. |
 | **Schedules** | Create, enable/disable, and delete recurring schedules. Shows next and last execution times. |
 | **Approvals** | Review pending approval requests. Approve or reject with comments. The sidebar's Approvals entry shows the pending count. Rows for requests you did not submit are reduced unless you hold `Approval:Approve` (see the next paragraph, and "Who reads approval requests in full" in the RBAC guide for which roles do). A submitting account cannot review its own request (account names are compared; see [Who can approve](#who-can-approve)). A pending row you submitted shows a "You submitted this" hint saying another reviewer must approve, instead of buttons, and any backend denial (self-review, already-reviewed) surfaces as an error toast. |
 
@@ -1793,7 +1797,7 @@ See `docs/yaml-dsl-spec.md` § `spec.visualization` for the chart configuration 
 | `security.antivirus.defender_status` | pie — Defender real-time protection |
 | `security.encryption.state` | pie — volume protection (BitLocker / LUKS / FileVault) |
 | `security.firewall.state` | column (multi-series) — firewall state per profile |
-| `security.certificates.list` | pie — certificates by issuer (top-N + Other) |
+| `security.certificates.discover` | pie — certificates by issuer (top-N + Other) |
 | `device.os_info.os_name` | pie — OS distribution across the fleet |
 
 They are bundled as `InstructionSet demo.visualization.fleet-posture` (`content/definitions/visualization_demo_set.yaml`) and as `ProductPack pack.demo.visualization` (`content/packs/visualization-demo-pack.yaml`) and are **auto-imported on server startup** — no manual import step is required on a fresh install. The 217 InstructionDefinitions and 10 InstructionSets under `content/` are converted to JSON envelopes at build time by `server/core/scripts/embed_content.py` (PyYAML), embedded in the server binary as `kBundledDefinitions` / `kBundledSets`, and upserted on every startup via `import_definition_json` / `create_set`. Conflicts on already-existing IDs are silently skipped — operator-customised definitions are never overwritten by the auto-import. Each successful or errored import emits an `audit_events.action="content.bundled_import"` row with `principal=system` for SOC 2 traceability.
@@ -1811,6 +1815,8 @@ curl -X POST -H "Authorization: Bearer $TOKEN" \
 Then dispatch any of the six from the dashboard "Send" panel — the chart deck auto-renders above the results table.
 
 ### Response Templates (saved views)
+
+The results filter bar offers one control per column in the plugin's built-in column set. For a definition that declares a row discriminator it offers the definition's declared columns instead: each filter is matched exactly on each stored row, a column the response index does not hold is a text box, and **Create Group** is not offered while any column filter is applied to such a definition. If the definition cannot be read, the results and the filter bar say they are unavailable.
 
 A response template is a named bundle of *column subset + sort order + filter presets* attached to an `InstructionDefinition`. When the operator opens the execution results view for a definition, the filter bar's **View** dropdown lists every available template; selecting one re-renders the table with the chosen columns visible, the chosen sort applied, and any equals-op filters auto-populated.
 

@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <deque>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
@@ -37,6 +38,7 @@
 #include "dispatch_caller.hpp"
 #include "dex_types.hpp" // DexObserverState (pure enum)
 #include "dispatch_denial.hpp"
+#include "four_eyes_gate.hpp" // four-eyes P1: FourEyesMode, four_eyes_denial (the pure check)
 #include "dispatch_secrets.hpp" // ADR-3011: SecretOpenFn, attach_dispatch_secrets, wipe_secrets
 #include "event_bus.hpp"
 #include "offline_endpoint_store.hpp" // HA WS-5: PresenceIdentity is a value member (presence_cache_)
@@ -123,13 +125,24 @@ inline constexpr std::string_view kGatewayWireCapabilityDispatchTagV1{"command_d
 /// is NOT excused from is classification itself: an unclassified or
 /// ambiguous `plugin.action` is refused for a system caller exactly as for an
 /// operator one — "route under an identity", never "skip the chokepoint".
+///
+/// Four-eyes arm (P1, `four_eyes_gate.hpp`): `four_eyes` is the server's enforcing state. When it
+/// is `NotEnforcing` (the default) no four-eyes code runs and this function is what it was
+/// before P1. Otherwise `four_eyes_denial` runs BEFORE the system early return for a system
+/// caller and right AFTER the RBAC check for an operator caller (approval never substitutes for
+/// a grant), and a row that changes a device is refused unless the caller's provenance is in the
+/// closed admit set. The default is `NotEnforcing` so the existing tests are unchanged; every
+/// production caller passes the server's state explicitly
+/// (`tests/test_four_eyes_chokepoint_wiring_lexical.py` fails on one that does not; that gate is
+/// best effort: a macro, an alias or a call through a function pointer is invisible to it).
 [[nodiscard]] inline std::expected<CommandCapability, DispatchDenial>
 classify_and_authorize_dispatch(
     const CommandCapabilityRegistry& registry, const DispatchCaller& caller,
     std::string_view plugin, std::string_view action,
     const std::function<bool(std::string_view principal, std::string_view securable,
                              authz::Operation operation)>& has_permission,
-    const std::unordered_map<std::string, std::string>* parameters = nullptr) {
+    const std::unordered_map<std::string, std::string>* parameters = nullptr,
+    FourEyesMode four_eyes = FourEyesMode::NotEnforcing) {
     auto classified = registry.classify(plugin, action);
     if (!classified) {
         return std::unexpected(DispatchDenial{
@@ -165,6 +178,14 @@ classify_and_authorize_dispatch(
     if (cap.execute_gate == ExecuteGate::Unspecified) {
         return std::unexpected(
             DispatchDenial{DispatchDenialReason::Unclassified, {}, authz::Operation::Read});
+    }
+
+    // Four-eyes P1: a system caller is judged BEFORE its early return (owner ruling R-2: no
+    // system-caller bypass). Only the stored-containment replay is admitted, on a containment
+    // pair; the three system-reserved rows are not in scope (`requires_second_person`).
+    if (four_eyes != FourEyesMode::NotEnforcing && caller.system) {
+        if (auto refused = four_eyes_denial(cap, caller, four_eyes))
+            return std::unexpected(std::move(*refused));
     }
 
     if (caller.system) {
@@ -208,6 +229,14 @@ classify_and_authorize_dispatch(
             DispatchDenial{DispatchDenialReason::Forbidden, std::string(cap.securable),
                            cap.operation});
 
+    // Four-eyes P1: an operator caller, after RBAC. No operator provenance admits an in-scope row
+    // at P1 (`StoredContainmentReplay` admits a system caller only); administrator, elevation,
+    // `Ticket` and `GovernedPipeline` are all refused.
+    if (four_eyes != FourEyesMode::NotEnforcing) {
+        if (auto refused = four_eyes_denial(cap, caller, four_eyes))
+            return std::unexpected(std::move(*refused));
+    }
+
     // #1398: the approval-gate dimension, checked LAST — after RBAC, never
     // instead of it. Approval proves an additional decision was made on top
     // of a grant the caller already holds; it can never substitute for a
@@ -216,7 +245,11 @@ classify_and_authorize_dispatch(
     // `POST /api/instructions/:id/execute` path's own `role-gated` bypass);
     // `AlwaysApproval` admits ONLY a caller carrying real provenance,
     // effective-admin or not.
-    const bool has_provenance = caller.approval_provenance != ApprovalProvenance::None;
+    // `StoredContainmentReplay` (four-eyes P1) is deliberately NOT approval provenance here: it
+    // is a system-caller replay marker, never an approval, so an operator caller carrying it is
+    // judged as if it carried none.
+    const bool has_provenance = caller.approval_provenance == ApprovalProvenance::Ticket ||
+                                caller.approval_provenance == ApprovalProvenance::GovernedPipeline;
     // Gate 3 (cpp-expert): a `switch` with no `default:`, not an if-chain —
     // matches `to_string(DispatchDenialReason)`'s own no-`default:` doctrine
     // above, so a future 5th `ExecuteGate` value is a `-Werror=switch` build
@@ -430,6 +463,44 @@ kill_switch_denial(const CommandCapability& cap, const KillSwitchFn& action_allo
                                               std::string(cap.securable), cap.operation});
     }
     return std::move(*decision);
+}
+
+/// Four-eyes P2 (Gate 8r): the reader `four_eyes_denial_or_kill_switch` takes, built from the
+/// three-state `PluginConfigStore::kill_switch_decision_checked` answer. A switch READ as off
+/// stays nullopt (killed for every OS); a failed read answers "allowed" (an empty set), so a store
+/// outage keeps the four-eyes reason instead of reading as a switched-off action. Never use this
+/// as a dispatch gate: an admitted pair takes the fail-closed `kill_switch_decision`.
+template <class Error>
+[[nodiscard]] std::optional<std::unordered_set<std::string>>
+kill_switch_read_as_off(std::expected<std::optional<std::unordered_set<std::string>>, Error> read) {
+    if (!read)
+        return std::unordered_set<std::string>{};
+    return std::move(*read);
+}
+
+/// Four-eyes P2 (F1): the answer a dispatch dry run gives for a pair
+/// `classify_and_authorize_dispatch` refused. When the refusal is four-eyes'
+/// (`second_person_required` or `four_eyes_state_unknown`) and the kill switch ALSO refuses the
+/// pair on every OS, the kill switch's refusal is given instead: four-eyes allowing the pair would
+/// not make it run, so the four-eyes reason would point the operator at the wrong cause. Every
+/// other refusal, an unclassified pair, and a pair the kill switch allows (or withholds on some OS
+/// only) keep `denial`. The result is always a refusal; nothing is admitted here. `action_allowed`
+/// answers nullopt only for a switch it READ as off: the production caller (server.cpp's dry run)
+/// passes a reader that answers "allowed" for a failed read, so a store outage keeps the four-eyes
+/// reason (the fail-closed `kill_switch_decision` would answer nullopt for both).
+[[nodiscard]] inline DispatchDenial
+four_eyes_denial_or_kill_switch(const CommandCapabilityRegistry& registry, std::string_view plugin,
+                                std::string_view action, DispatchDenial denial,
+                                const KillSwitchFn& action_allowed) {
+    if (denial.reason != DispatchDenialReason::SecondPersonRequired &&
+        denial.reason != DispatchDenialReason::FourEyesStateUnknown)
+        return denial;
+    const auto cap = registry.classify(plugin, action);
+    if (!cap)
+        return denial;
+    if (auto killed = kill_switch_denial(*cap, action_allowed); !killed)
+        return std::move(killed.error());
+    return denial;
 }
 
 /// The composition step `ServerImpl::build_classified_command` runs AFTER
@@ -671,6 +742,15 @@ struct AgentSession {
     std::mutex stream_mu;
     /// Serialises writes on `stream`; the only lock held across one (LOCKS, above).
     std::mutex write_mu;
+    /// Governance F2: command ids of CONTAINMENT commands (`is_firewall_control_plugin`; a
+    /// `__guard__` reply never reaches the ingest gate on the direct path, so it is not recorded)
+    /// written to this session's direct stream and not yet answered terminally. The server's own dispatch record:
+    /// `AgentRegistry::take_protective_answer` consumes an id on the first terminal answer, which
+    /// alone may take the ingest gate's protective route. Bounded at
+    /// `kMaxProtectiveAwaiting` (the oldest id is forgotten: its answer then takes the ordinary
+    /// route). A leaf lock: nothing is taken under it.
+    std::mutex protective_mu;
+    std::deque<std::string> protective_awaiting;
 
     /// #5685 follow-up: set once this session's `plugin_names` reached the durable presence row
     /// (a successful `OfflineEndpointStore::upsert` that carried them), so later heartbeats skip
@@ -1087,6 +1167,15 @@ public:
     };
 
     std::vector<GatewayPendingCmd> drain_gateway_pending();
+
+    /// Governance F2: protective command ids remembered per session (`AgentSession::protective_awaiting`).
+    static constexpr std::size_t kMaxProtectiveAwaiting = 64;
+    /// True, once, when `command_id` is a protective command this server wrote to `agent_id`'s
+    /// current direct stream and has not yet seen answered terminally: the caller then admits
+    /// the answer on the ingest gate's protective route. Consumes the record. Never decided from
+    /// the frame's own plugin or action.
+    [[nodiscard]] bool take_protective_answer(const std::string& agent_id,
+                                              const std::string& command_id);
 
     bool has_any() const;
 

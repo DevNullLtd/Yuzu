@@ -188,8 +188,10 @@ TEST_CASE("groups page: the group list and the existing enrolment fragments are 
                            "id=\"token-section\""})
         CHECK_THAT(t, ContainsSubstring(id));
     // Pending refreshes live, as the Settings panel does.
-    CHECK_THAT(t, ContainsSubstring("sse-connect=\"/events\""));
+    CHECK_THAT(t, ContainsSubstring("sse-connect=\"/events\" sse-close=\"stream-closed\""));
     CHECK_THAT(t, ContainsSubstring("sse:pending-agent"));
+    // A dropped-frames marker may have swallowed a pending-agent event: re-read the queue.
+    CHECK_THAT(t, ContainsSubstring("sse:events-dropped delay:1s"));
 }
 
 TEST_CASE("groups page: htmx-config precedes the htmx script (htmx reads it once; at load)",

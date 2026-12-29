@@ -10,8 +10,8 @@
 // integrity checks, certificates_keystore_pkcs.hpp), SQLite (the cert9 reader) or the work budget lives where the
 // unit suites reach it (tests/unit/test_certificates_keystore_*.cpp), not here.
 //
-// The first input byte modulo 2 picks the reader (0 JKS and JCEKS, 1 BKS), the rest is its input. The certificate
-// cap is deliberately small (64) so the over-cap path is reached by a short input.
+// The first input byte modulo 2 picks the reader (0 JKS and JCEKS, 1 BKS), the rest is its input. The read budget's
+// cap on certificates is deliberately small (64) so the over-cap path is reached by a short input.
 //
 // Registered in tests/fuzz/meson.build AND .clusterfuzzlite/build.sh - keep the two in sync when adding sources.
 // A source outside agents/shared/cert_der* and cert_object* needs the path filter of both cflite workflows
@@ -20,13 +20,17 @@
 #include "../../agents/plugins/certificates/src/certificates_keystore_bks.hpp"
 #include "../../agents/plugins/certificates/src/certificates_keystore_java.hpp"
 
+#include <cert_budget.hpp>
+
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <optional>
 #include <span>
 #include <vector>
 
 namespace ks = yuzu::certificates_keystore;
+namespace sc = yuzu::shared::cert;
 
 namespace {
 
@@ -61,14 +65,15 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
     if (size == 0)
         return 0;
     const std::span<const unsigned char> bytes(data + 1, size - 1);
+    sc::Budget budget(sc::BudgetLimits{.objects = kCap}, {}, std::nullopt, {});
     if ((data[0] & 1u) == 0) {
-        if (const auto j = ks::read_java_store(bytes, kCap)) {
+        if (const auto j = ks::read_java_store(bytes, budget)) {
             check_entries(bytes, j->entries);
             require(inside(bytes, j->signed_part) && inside(bytes, j->digest));
             require(j->digest.empty() || j->digest.size() == ks::kJavaDigestBytes);
             require(j->digest.empty() == j->signed_part.empty() || j->end != ks::StoreEnd::complete);
         }
-    } else if (const auto b = ks::read_bks_store(bytes, kCap)) {
+    } else if (const auto b = ks::read_bks_store(bytes, budget)) {
         check_entries(bytes, b->entries);
         require(inside(bytes, b->salt) && inside(bytes, b->signed_part) && inside(bytes, b->mac));
         require(b->salt.size() <= ks::kBksMaxSaltBytes);

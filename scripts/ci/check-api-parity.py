@@ -239,7 +239,7 @@ MCP_REGISTRY_DIR = None
 # with the C++ twin constant `kRegistryDomainFiles` in tests/unit/server/test_mcp_dispatch_coverage.cpp;
 # a new mcp_tool*.hpp header needs `kToolHeaderFiles` there instead (this script does not count headers).
 # tests/test_docs_drift_selftest.py builds its --root fixture from this value, so it self-adjusts.
-MIN_REGISTRY_FILES = 5
+MIN_REGISTRY_FILES = 7
 LEDGER_DOC = ROOT / "docs" / "api-parity-ledger.md"
 
 DOC_BEGIN = ("<!-- BEGIN GENERATED: check-api-parity.py - do not hand-edit; "
@@ -560,7 +560,28 @@ VERBS = ("Get", "Post", "Put", "Delete", "Patch", "Options")
 # 188 -> 189 (execution target list route, ADR-1005 2026-12-13 entry): GET /api/v1/executions/{param}/targets
 # is one more v1-keyed `exception:#5963 revisit:2027-01-31` row. #5963 is the standing tracker for REST routes
 # that have no MCP tool; the row is retired, and this baseline lowered, when the tool lands.
-BASELINE_UNTWINNED = 189
+# 189 -> 188 (execution target list MCP twin): get_execution_targets twins
+# GET /api/v1/executions/{param}/targets, so its exception row and pin are removed.
+# 188 -> 187 (tags query on the fleet-read gate): post.api-tags-query is twinned (POST /api/v1/tags/query,
+# search_agents_by_tag). It was the generic placeholder, so BASELINE_GENERIC_PLANNED moves by one.
+# 187 -> 192 (outbound connections, ADR-1005 2026-12-16 entry): the create, replace, delete, pause and
+# resume routes of /api/v1/outbound/connections are five v1-keyed `exception:#9381 revisit:2027-03-31`
+# rows. MCP has the two reads only, by owner ruling.
+# 192 -> 190 (Guardian baseline create and update twins): post.fragments-guardian-baselines and
+# post.fragments-guardian-baseline-param are twinned (POST /api/v1/guaranteed-state/baselines and
+# PUT .../baselines/{baseline_id}; create_guardian_baseline, update_guardian_baseline). They were the generic
+# placeholder, so BASELINE_GENERIC_PLANNED moves by the same two.
+# 190 -> 190 (Guardian baseline deploy and delete REST twins): post.fragments-guardian-baseline-param-deploy
+# and post.fragments-guardian-baseline-param-delete carry their REST v1 routes (POST
+# .../baselines/{baseline_id}/deploy and DELETE .../baselines/{baseline_id}) as `twinned-rest-only`; they
+# leave the generic placeholder, so BASELINE_GENERIC_PLANNED moves by two, and they count as twinned once
+# the MCP tools join them.
+# 190 -> 188 (Guardian baseline deploy and delete MCP twins): deploy_guardian_baseline and
+# delete_guardian_baseline join the two REST routes above, so both rows become `twinned`.
+# 188 -> 191 (outbound connection credential rotation, ADR-1005 credential rotation entry): POST
+# .../{param}/credential/stage, /promote and /discard are three more v1-keyed
+# `exception:#9381 revisit:2027-03-31` rows. MCP never stages, promotes or discards a credential.
+BASELINE_UNTWINNED = 191
 
 # The generic "planned:#2146" placeholder means "tracked by nobody in particular". It may only
 # SHRINK (a row flipped to a specific issue, a twin, or an exception); a new row names a specific
@@ -581,7 +602,10 @@ GENERIC_PLANNED_ISSUE = 2146
 # 66 -> 63 (generic inventory reads, see the BASELINE_UNTWINNED note): the three legacy /api/inventory
 # rows became twinned.
 # 63 -> 62 (hardware actions read twins): get.fragments-hardware-ci-actions became twinned.
-BASELINE_GENERIC_PLANNED = 62
+# 62 -> 61 (tags query on the fleet-read gate): post.api-tags-query became twinned.
+# 61 -> 59 (Guardian baseline create and update twins, see the BASELINE_UNTWINNED note).
+# 59 -> 57 (Guardian baseline deploy and delete twins, see the BASELINE_UNTWINNED note).
+BASELINE_GENERIC_PLANNED = 57
 
 # A revisit date outside this window is a typo (9999-12-31), a shape error. A date at or before
 # today + REVISIT_WARN_DAYS only produces ONE aggregated warning, never a failure.
@@ -596,6 +620,15 @@ REVISIT_WARN_DAYS = 14
 # recorded ruling, named in ADR-1005. The grandfather set below has no pins: a swap there stays
 # review-enforced.
 STRICT_EXCEPTION_PINS = {
+    # Outbound connection writes and credential rotation: MCP has the reads only (ADR-1005).
+    "post.api-v1-outbound-connections": (9381, "2027-03-31"),
+    "put.api-v1-outbound-connections-param": (9381, "2027-03-31"),
+    "delete.api-v1-outbound-connections-param": (9381, "2027-03-31"),
+    "post.api-v1-outbound-connections-param-pause": (9381, "2027-03-31"),
+    "post.api-v1-outbound-connections-param-resume": (9381, "2027-03-31"),
+    "post.api-v1-outbound-connections-param-credential-stage": (9381, "2027-03-31"),
+    "post.api-v1-outbound-connections-param-credential-promote": (9381, "2027-03-31"),
+    "post.api-v1-outbound-connections-param-credential-discard": (9381, "2027-03-31"),
     # #5955: temporary owner-accepted UI-only fragments (Dashboard, webhooks, General, Access).
     "get.fragments-access-principals-detail": (5955, "2026-11-30"),
     "get.fragments-access-principals-list": (5955, "2026-11-30"),
@@ -682,8 +715,6 @@ STRICT_EXCEPTION_PINS = {
     "get.api-v1-inventory-software-export": (7955, "2027-05-31"),
     # #4334: policy fragment re-approve is a legacy route only; its twins follow the policy-family twin work (ADR-1005 2026-12-02 entry).
     "post.api-policy-fragments-param-reapprove": (4334, "2027-03-31"),
-    # #5963: the standing tracker for REST routes with no MCP tool; the execution target list route has no MCP twin yet; ADR-1005 2026-12-13 entry.
-    "get.api-v1-executions-param-targets": (5963, "2027-01-31"),
 }
 
 # `exception:` rows must read `exception:#<issue> revisit:<YYYY-MM-DD> <reason>`. The rows named

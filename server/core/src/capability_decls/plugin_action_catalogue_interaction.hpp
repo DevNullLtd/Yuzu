@@ -36,7 +36,7 @@
 /// status row in the same store. The stored rows are therefore withheld from every reader that
 /// does not hold a global `Forensics:Read`, with the same set, the same SQL exclusion, the same
 /// live-output and failure-text rules and the same `response.forensics.read` audit row as the
-/// `file_search` plugin; there is no second tier, no second permission check and no new audit
+/// `files` plugin; there is no second tier, no second permission check and no new audit
 /// verb. The consequence is deliberate: an operator who dispatches a dialog or a survey under an
 /// approval cannot read its results unless they also hold `Forensics:Read`. Dispatch stays on
 /// `Infrastructure` (a `Forensics` row is single-target, and a dialog or survey must stay

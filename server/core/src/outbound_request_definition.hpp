@@ -14,24 +14,41 @@
 ///     only be part of a header value or a body leaf.
 ///     The data class is the pack author's own declaration; validation cannot check it.
 ///   - every constant is at most 256 bytes of text without control bytes (UTF-8 in a query value
-///     or the body, ASCII in a header), and a path constant is plain unreserved bytes, so it
-///     needs no encoding and cannot spell a dot segment.
+///     or the body, ASCII in a header), and a path constant is plain unreserved bytes without
+///     "..", so it needs no encoding and cannot spell a dot segment.
 ///   - none of the reserved headers can be set, and no header name repeats (ignoring ASCII case).
-///     A request header name, including the wire key carrier header, may not contain `_`: a
-///     receiver may read it as `-`. A response header name that an extraction reads may.
+///     A request header name, including the wire key carrier header, holds only letters, digits
+///     and `-`: a receiver may read another byte as `-`. A response header name that an
+///     extraction reads may hold any token byte.
+///     A header value has at most kMaxHeaderValueParts parts.
+///     Every declared variable is used, and no extraction shares a variable's name.
 ///     No query name repeats either: two query names are a repeat when they are equal after ASCII
 ///     case-folding and after reading `.`, `-` and space as `_`.
 ///   - on a mutation, the only statuses in 100-199 and 400-599 that an outcome rule may read as
-///     anything but ambiguous, and the only ones the not-processed list may hold, are 400, 401,
-///     403, 404, 405, 406, 410, 411, 412, 413, 414, 415, 422, 428, 429 and 431. Every other status
-///     there (409 included) can only be ambiguous, and a redirect only ambiguous or an assumed
-///     effect. A rule whose range holds a status outside that list and whose outcome is not
-///     ambiguous is refused. A "rejected" verdict on a success status needs a pointer into the body
-///     to justify it: not the empty root pointer, unless the rule also compares a literal.
+///     anything but ambiguous are 400, 401, 403, 404, 405, 406, 410, 411, 412, 413, 414, 415,
+///     422, 428, 429 and 431; the not-processed list may hold the same ones except 401 and 429,
+///     each once. Every other status there (409 included) can only be ambiguous, and a redirect
+///     only ambiguous or an assumed effect. A rule whose range holds a status outside that list and
+///     whose outcome is not ambiguous is refused. A "rejected" verdict on a success status needs a
+///     pointer into the body to justify it: not the empty root pointer, unless the rule also
+///     compares a literal.
 ///   - the wire key (the key a receiver-dedup mutation sends so the vendor can recognise a
-///     repeat) appears only in a receiver-dedup mutation whose key is carried in the body: as a
-///     whole path segment and once in the body at the declared pointer. A header-carrier
+///     repeat, and a probe-and-reconcile one so a check can find the record) appears only in a
+///     mutation of one of those two classes whose key is carried in the body: as a whole path
+///     segment (at most one) and once in the body at the declared pointer. A header-carrier
 ///     mutation may not put it in the path (refused until a pack needs it).
+///   - a probe-and-reconcile mutation (class ProbeReconcile) carries its wire key once in the body
+///     at the declared pointer, and may also carry it as one path segment, as a body-carried dedup
+///     key may. Its `probe` names a read of the same set that declares `matches`, checked by
+///     validate_definitions. That read has method GET, no variables, no body and exactly one key
+///     filter, which is the whole value of one query parameter; a key filter anywhere else is
+///     refused. The filter field is a plain column name (is_key_filter_field). `matches` says where
+///     the answer's array, each element's key and the vendor's record reference sit.
+///   - the request id placeholder {"$request_id":true} is a body leaf only: never a path segment, a
+///     query value or a header part, and it is allowed in a definition of any guarantee class. It
+///     stands for a value the server supplies for the vendor to store, and it is not a variable,
+///     so it has no data class and adds no wire key. Any other value of the key is refused
+///     (BadPlaceholder).
 ///   - an extraction cannot read the response header Set-Cookie, Set-Cookie2, Cookie,
 ///     Authorization, Proxy-Authorization, WWW-Authenticate or Proxy-Authenticate (any letter
 ///     case), or the whole body (an empty pointer).
@@ -42,6 +59,7 @@
 ///   - a fault names the place that failed ("headers[2].name"), and that place never holds a
 ///     value from the pack. The fault also carries the definition's id, but only when it is a
 ///     valid identifier, and for a duplicate id that id.
+///   - validate_definitions refuses more than kMaxDefinitionsPerPack definitions.
 ///
 /// Model here, validation in outbound_request_definition.cpp. Pure: no I/O, no store, no
 /// transport, no secret type. A definition has no field for a credential (the connection supplies
@@ -78,13 +96,16 @@ enum class DefinitionFaultCode : std::uint8_t {
     DuplicateVariable,      ///< two variables share a name
     TooManyVariables,       ///< more than kMaxVariablesPerDefinition
     BadConstant,            ///< a constant is too long, not clean text or breaks its position
-    BadPathConstant,        ///< a path constant is not plain unreserved bytes, or is a dot segment
+    BadPathConstant,        ///< a path constant is empty, holds a byte that is not
+                            ///< unreserved, is `.` or holds `..`
     BadQueryName,           ///< a query name is empty, too long or not unreserved bytes
     DuplicateQueryName,     ///< two query names repeat (case, `.`, `-` and space as `_`)
-    BadHeaderName,          ///< a header name is not a token or is too long
+    BadHeaderName,          ///< a definition header name is not a request header name (see
+                            ///< is_request_header_name), or a carrier header is a token but not one
     ReservedHeader,         ///< a header the engine or transport owns
     DuplicateHeader,        ///< two headers share a name, ignoring case
-    BadPointer,             ///< a JSON pointer is malformed, too long or inconsistent
+    BadPointer,             ///< parse_pack_pointer refused the text, or a rule's pointer is
+                            ///< too long, not clean text or its two halves disagree
     BadPlaceholder,         ///< a template names no declared variable or is not a placeholder
     BodyTemplateFault,      ///< the body template is too large, too deep or not clean
     RuleRange,              ///< a status range outside 100-599 or with lo above hi
@@ -92,27 +113,133 @@ enum class DefinitionFaultCode : std::uint8_t {
     TooManyRules,           ///< more than kMaxRulesPerDefinition
     NotProcessedNotAllowed, ///< a not-processed status that is not allowed, or on a read
     TooManyNotProcessed,    ///< more than kMaxNotProcessed
-    ExtractionFault,        ///< an extraction spec is invalid, repeats a name or is on a read
-    ClassAndRepeatSafe,     ///< a mutation names a class and also says repeat_safe
-    MutationWithoutClass,   ///< a mutation names neither a class nor repeat_safe
-    ReadWithClass,          ///< a read names a guarantee class
-    CarrierFault,           ///< the wire key carrier is not declared consistently
-    KeyPointerFault,        ///< the wire key is not in the body exactly once at its pointer
-    DuplicateId,            ///< two definitions in a set share an id
-    BoundOutOfRange,        ///< a numeric bound is outside what the registry allows
-    WireKeyWithoutClass,    ///< a wire key where no receiver-dedup mutation carries it
-    RepeatSafeOnRead,       ///< repeat_safe on a read
-    LiteralWithoutPointer,  ///< a rule compares a literal but names no pointer
+    ExtractionFault,        ///< an extraction spec is invalid, repeats a name or shares one with a
+                     ///< variable, or is on a read; too many specs or more than one reference
+    ClassAndRepeatSafe,    ///< a mutation names a class and also says repeat_safe
+    MutationWithoutClass,  ///< a mutation names neither a class nor repeat_safe
+    ReadWithClass,         ///< a read names a guarantee class
+    CarrierFault,          ///< the wire key carrier is not declared consistently
+    KeyPointerFault,       ///< the wire key is not in the body exactly once at its pointer, or a
+                           ///< second path segment is a wire key
+    DuplicateId,           ///< two definitions in a set share an id
+    BoundOutOfRange,       ///< a numeric bound is outside what the registry allows
+    WireKeyWithoutClass,   ///< a wire key where no keyed mutation carries it
+    RepeatSafeOnRead,      ///< repeat_safe on a read
+    LiteralWithoutPointer, ///< a rule compares a literal but names no pointer
     RejectedOn2xxNeedsPointer, ///< "rejected" on a success status with no pointer, or the root one
                                ///< and no literal
     RuleOnAmbiguousOnlyStatus, ///< a mutation rule whose range holds a 1xx, 4xx or 5xx status not
                                ///< on the no-effect allow-list, and whose outcome is not ambiguous
     RuleOnRedirect,            ///< a mutation rule on 3xx that is neither ambiguous nor assumed
     EffectAssumedRange,        ///< "effect assumed" outside 300-399 or off a mutation
-    TooManyEntries,            ///< more than kMaxTemplateEntries path segments, params or headers
+    TooManyEntries,            ///< more than kMaxTemplateEntries path segments, params or headers,
+                               ///< kMaxHeaderValueParts parts in a header value, or
+                               ///< kMaxDefinitionsPerPack definitions in one call
+    UnusedVariable,            ///< a declared variable no path, query, header or body uses
+    ProbeMatchFault,           ///< `matches` off a GET read with no variables, or a bad pointer
+    KeyFilterFault,            ///< a key filter not in its one place, not once, or a bad field
+    ProbeReferenceFault,       ///< a class ProbeReconcile `probe` that is no id or no probe read
     Unimplemented,             ///< an enumerator with no validation case (the sweep catches this)
     kCount,
 };
+
+/// Stable snake_case name of a fault code, for logs. "unknown" for kCount and beyond.
+[[nodiscard]] constexpr std::string_view definition_fault_name(DefinitionFaultCode code) noexcept {
+    using C = DefinitionFaultCode;
+    switch (code) {
+    case C::BadId:
+        return "bad_id";
+    case C::BadMethodForEffect:
+        return "bad_method_for_effect";
+    case C::BodyNotAllowed:
+        return "body_not_allowed";
+    case C::BadVariable:
+        return "bad_variable";
+    case C::DuplicateVariable:
+        return "duplicate_variable";
+    case C::TooManyVariables:
+        return "too_many_variables";
+    case C::BadConstant:
+        return "bad_constant";
+    case C::BadPathConstant:
+        return "bad_path_constant";
+    case C::BadQueryName:
+        return "bad_query_name";
+    case C::DuplicateQueryName:
+        return "duplicate_query_name";
+    case C::BadHeaderName:
+        return "bad_header_name";
+    case C::ReservedHeader:
+        return "reserved_header";
+    case C::DuplicateHeader:
+        return "duplicate_header";
+    case C::BadPointer:
+        return "bad_pointer";
+    case C::BadPlaceholder:
+        return "bad_placeholder";
+    case C::BodyTemplateFault:
+        return "body_template_fault";
+    case C::RuleRange:
+        return "rule_range";
+    case C::RuleOutcomeNotAllowed:
+        return "rule_outcome_not_allowed";
+    case C::TooManyRules:
+        return "too_many_rules";
+    case C::NotProcessedNotAllowed:
+        return "not_processed_not_allowed";
+    case C::TooManyNotProcessed:
+        return "too_many_not_processed";
+    case C::ExtractionFault:
+        return "extraction_fault";
+    case C::ClassAndRepeatSafe:
+        return "class_and_repeat_safe";
+    case C::MutationWithoutClass:
+        return "mutation_without_class";
+    case C::ReadWithClass:
+        return "read_with_class";
+    case C::CarrierFault:
+        return "carrier_fault";
+    case C::KeyPointerFault:
+        return "key_pointer_fault";
+    case C::DuplicateId:
+        return "duplicate_id";
+    case C::BoundOutOfRange:
+        return "bound_out_of_range";
+    case C::WireKeyWithoutClass:
+        return "wire_key_without_class";
+    case C::RepeatSafeOnRead:
+        return "repeat_safe_on_read";
+    case C::LiteralWithoutPointer:
+        return "literal_without_pointer";
+    case C::RejectedOn2xxNeedsPointer:
+        return "rejected_on_2xx_needs_pointer";
+    case C::RuleOnAmbiguousOnlyStatus:
+        return "rule_on_ambiguous_only_status";
+    case C::RuleOnRedirect:
+        return "rule_on_redirect";
+    case C::EffectAssumedRange:
+        return "effect_assumed_range";
+    case C::TooManyEntries:
+        return "too_many_entries";
+    case C::UnusedVariable:
+        return "unused_variable";
+    case C::ProbeMatchFault:
+        return "probe_match_fault";
+    case C::KeyFilterFault:
+        return "key_filter_fault";
+    case C::ProbeReferenceFault:
+        return "probe_reference_fault";
+    case C::Unimplemented:
+        return "unimplemented";
+    case C::kCount:
+        break;
+    }
+    return "unknown";
+}
+
+/// `[a-z][a-z0-9_]{0,63}`: the shape of a definition id, a variable name, an extraction name and
+/// a pack name.
+[[nodiscard]] bool is_identifier(std::string_view s) noexcept;
 
 /// A JSON pointer as the pack wrote it and as parsed. `ptr` is built from `text` by
 /// parse_pack_pointer; a hand-built pair whose two halves disagree is refused by validation.
@@ -122,7 +249,8 @@ struct PackPointer {
 };
 
 /// Parse a pack's pointer text (RFC 6901): "" is the root. Malformed text, text over
-/// kMaxConstantBytes bytes and text holding a NUL give `BadPointer`. Never throws a JSON error.
+/// kMaxConstantBytes bytes and text holding a control byte (NUL included) or malformed UTF-8 give
+/// `BadPointer`. Never throws a JSON error.
 [[nodiscard]] std::expected<PackPointer, DefinitionFaultCode>
 parse_pack_pointer(std::string_view text);
 
@@ -138,7 +266,12 @@ struct VariableRef {
 };
 /// The wire key of the request (see the file comment for where it may appear).
 struct WireKeyRef {};
-using TemplatePart = std::variant<Constant, VariableRef, WireKeyRef>;
+/// The filter of a probe read: the whole value of one query parameter, rendered as `field=<wire
+/// key>` and then encoded as a query value. `field` is the vendor's column name for the key.
+struct KeyFilter {
+    std::string field;
+};
+using TemplatePart = std::variant<Constant, VariableRef, WireKeyRef, KeyFilter>;
 
 /// One variable a definition declares. The model has no optional variables. `max_len` bounds a
 /// String's bytes; `min` and `max` bound an Integer; a Boolean has no bound. Each ignores the
@@ -158,7 +291,7 @@ struct QueryParam {
 };
 
 struct HeaderTemplate {
-    std::string name;                ///< a constant: a token, not reserved
+    std::string name;                ///< a constant: letters, digits and `-`, not reserved
     std::vector<TemplatePart> value; ///< concatenated; no wire key here
 };
 
@@ -199,7 +332,17 @@ struct ReceiverDedupDecl {
 };
 /// Class None: nothing protects a repeat; an uncertain send waits for an operator.
 struct NoGuaranteeDecl {};
-using GuaranteeDecl = std::variant<ReceiverDedupDecl, NoGuaranteeDecl>;
+/// Class ProbeReconcile: the vendor keeps no dedup key, so after an uncertain send a read named by
+/// `probe` finds the record by the wire key, which the mutation carries in its body at
+/// `body_pointer`. `settle_delay` is the wait before that check; `on_absent` is what to do when the
+/// check finds nothing.
+struct ProbeReconcileDecl {
+    PackPointer body_pointer;
+    std::string probe; ///< the id of a read with `matches` in the same set
+    std::chrono::seconds settle_delay{kMinProbeSettleDelay};
+    OnAbsent on_absent = OnAbsent::Hold;
+};
+using GuaranteeDecl = std::variant<ReceiverDedupDecl, NoGuaranteeDecl, ProbeReconcileDecl>;
 
 static_assert(std::variant_size_v<GuaranteeDecl> ==
                   static_cast<std::size_t>(GuaranteeClass::kCount),
@@ -207,9 +350,22 @@ static_assert(std::variant_size_v<GuaranteeDecl> ==
 
 /// The class a declaration belongs to.
 [[nodiscard]] inline GuaranteeClass guarantee_class(const GuaranteeDecl& decl) noexcept {
-    return std::holds_alternative<ReceiverDedupDecl>(decl) ? GuaranteeClass::ReceiverDedup
-                                                           : GuaranteeClass::None;
+    if (std::holds_alternative<ReceiverDedupDecl>(decl))
+        return GuaranteeClass::ReceiverDedup;
+    if (std::holds_alternative<ProbeReconcileDecl>(decl))
+        return GuaranteeClass::ProbeReconcile;
+    return GuaranteeClass::None;
 }
+
+/// How a probe read's answer is matched to the key. The answer holds an array at `result_pointer`
+/// (the root pointer is allowed); every element is an object whose string at `key_pointer` is the
+/// key; `reference_pointer`, when set, reads the vendor's record reference out of the one matching
+/// element. Neither of the last two may be the root pointer.
+struct ProbeMatch {
+    PackPointer result_pointer;
+    PackPointer key_pointer;
+    std::optional<PackPointer> reference_pointer;
+};
 
 // --- the definition ---------------------------------------------------------------------------
 
@@ -233,6 +389,8 @@ struct RequestDefinition {
         not_processed;                      ///< statuses that mean "the vendor did not process it"
     std::vector<ExtractionSpec> extraction; ///< mutations only
     std::optional<GuaranteeDecl> guarantee; ///< mutations only
+    /// A probe read only: a GET with no variables, named by a class ProbeReconcile mutation.
+    std::optional<ProbeMatch> matches;
 };
 
 /// Where and why a definition was refused. `definition_id` is the id when it is a valid
@@ -241,19 +399,28 @@ struct DefinitionFault {
     std::string definition_id;
     DefinitionFaultCode code;
     std::string where;
+    /// The member at fault; set by validate_definitions for a fault of one member.
+    std::optional<std::size_t> index = std::nullopt;
 };
 
-/// A request header name that a definition may declare, and that the renderer sends: a token
-/// (1 to 256 bytes, RFC 9110 tchar) without `_`. Some receivers fold `_` to `-` (CGI-style
-/// gateways read X_Api_Key as X-Api-Key), so a name with `_` could reach a header the reserved
-/// list refuses. Response header names that an extraction reads are not held to this.
+/// A request header name that a definition may declare, and that the renderer sends: 1 to 256
+/// bytes of ASCII letters, digits and `-`. Some receivers fold other bytes to `-` (CGI-style
+/// gateways read X_Api_Key as X-Api-Key), so another byte could reach a header the reserved list
+/// refuses. Response header names that an extraction reads are not held to this.
 [[nodiscard]] bool is_request_header_name(std::string_view name) noexcept;
+
+/// The name a connection may use for its API-key header (ApiKeyHeader): a request header name that
+/// is not reserved, or `X-Api-Key` in any letter case. A definition's headers and a key carrier
+/// header may not use any reserved name, `X-Api-Key` included.
+[[nodiscard]] bool connection_header_allowed(std::string_view name) noexcept;
 
 /// The first fault in `def`, or nullopt when it is valid. Never throws a JSON error.
 [[nodiscard]] std::optional<DefinitionFault> validate_definition(const RequestDefinition& def);
 
-/// Each member in order: valid (validate_definition), then its id not already seen
-/// (`DuplicateId`, reported on the first member whose id repeats an earlier one).
+/// More than kMaxDefinitionsPerPack members is `TooManyEntries` before any member is looked at.
+/// Otherwise each member in order: valid (validate_definition), then its id not already seen
+/// (`DuplicateId`, reported on the first member whose id repeats an earlier one). A fault of one
+/// member carries its index.
 [[nodiscard]] std::optional<DefinitionFault>
 validate_definitions(std::span<const RequestDefinition> defs);
 
@@ -265,8 +432,9 @@ validate_definitions(std::span<const RequestDefinition> defs);
 
 /// The only statuses in 100-199 and 400-599 that, on a mutation, may be read as "the vendor did
 /// not act": a rule may map one to an outcome other than `Ambiguous`, and `not_processed` may list
-/// one. Every other status in those two ranges (409, 408, 425, 499 and all 1xx and 5xx among them)
-/// can only be read as ambiguous. 2xx and 3xx have their own rules.
+/// one except 401 and 429 (the validator refuses those two there). A change to this list raises
+/// kOutboundRegistryVersion. Every other status in those two ranges (409, 408, 425, 499 and all 1xx
+/// and 5xx among them) can only be read as ambiguous. 2xx and 3xx have their own rules.
 inline constexpr std::array<unsigned, 16> kNoEffectStatuses = {
     400, 401, 403, 404, 405, 406, 410, 411, 412, 413, 414, 415, 422, 428, 429, 431};
 
@@ -300,8 +468,16 @@ inline constexpr ContractRow kRowsGuaranteeClass[] = {
      "T-SWEEP guarantee class: every class validates", "T-CLS guarantee class: refusals per class"},
     {static_cast<std::uint8_t>(GuaranteeClass::None),
      "T-SWEEP guarantee class: every class validates", "T-CLS guarantee class: refusals per class"},
+    {static_cast<std::uint8_t>(GuaranteeClass::ProbeReconcile),
+     "T-SWEEP guarantee class: every class validates", "T-CLS guarantee class: refusals per class"},
 };
 static_assert(rows_complete<GuaranteeClass>(kRowsGuaranteeClass));
+
+inline constexpr ContractRow kRowsOnAbsent[] = {
+    {static_cast<std::uint8_t>(OnAbsent::Hold), "T-SWEEP on absent: every value validates",
+     "T-ABS on absent: refusals per value"},
+};
+static_assert(rows_complete<OnAbsent>(kRowsOnAbsent));
 
 inline constexpr ContractRow kRowsVariableType[] = {
     {static_cast<std::uint8_t>(VariableType::String), "T-SWEEP variable type: every type validates",

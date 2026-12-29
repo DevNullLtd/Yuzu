@@ -46,6 +46,11 @@ inline constexpr std::chrono::milliseconds kGuiSessionsDeadline{5000};
 /// (agent-core only).
 YUZU_EXPORT GuiSessionsRead read_gui_sessions(std::chrono::milliseconds deadline);
 
+/// Test seam: the row parse alone, over a CFArrayRef passed as `const void*` (this header stays free of
+/// Core Foundation). Anything that is not an array, and a non-Apple build, answers the default struct.
+/// No default arguments.
+YUZU_EXPORT GuiSessionsRead parse_gui_sessions_for_test(const void* cf_array);
+
 /// Test seam: same driver and process-wide slot, injected reader. The reader must own everything it
 /// touches. No default arguments.
 YUZU_EXPORT GuiSessionsRead read_gui_sessions_for_test(

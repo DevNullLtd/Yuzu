@@ -10,6 +10,8 @@
  */
 #include "outbound_registry.hpp"
 
+#include "outbound_header_names.hpp"
+
 #include <catch2/catch_test_macros.hpp>
 
 #include <array>
@@ -55,31 +57,37 @@ constexpr ContractRow kTwoRows[] = {
 
 } // namespace
 
-TEST_CASE("registry: the version is 3 and every enum is closed at its pinned size",
+TEST_CASE("registry: the version is 6 and every enum is closed at its pinned size",
           "[outbound_registry]") {
-    STATIC_REQUIRE(kOutboundRegistryVersion == 3);
+    STATIC_REQUIRE(kOutboundRegistryVersion == 6);
     STATIC_REQUIRE(count_of<Effect>() == 2);
     STATIC_REQUIRE(count_of<HttpMethod>() == 6);
-    STATIC_REQUIRE(count_of<AuthScheme>() == 4);
+    STATIC_REQUIRE(count_of<AuthScheme>() == 5);
     STATIC_REQUIRE(count_of<BodyEncoding>() == 1);
-    STATIC_REQUIRE(count_of<GuaranteeClass>() == 2);
+    STATIC_REQUIRE(count_of<GuaranteeClass>() == 3);
+    STATIC_REQUIRE(count_of<OnAbsent>() == 1);
     STATIC_REQUIRE(count_of<KeyCarrier>() == 2);
     STATIC_REQUIRE(count_of<DedupScope>() == 3);
     STATIC_REQUIRE(count_of<SameKeyDifferentPayload>() == 3);
     STATIC_REQUIRE(count_of<RuleOutcome>() == 6);
     STATIC_REQUIRE(count_of<ExtractionSource>() == 2);
     STATIC_REQUIRE(count_of<ThrottleSource>() == 1);
+    STATIC_REQUIRE(count_of<ResetForm>() == 3);
+    STATIC_REQUIRE(count_of<ThrottleScope>() == 2);
     STATIC_REQUIRE(count_of<EncoderPosition>() == 4);
     STATIC_REQUIRE(count_of<VariableType>() == 3);
     STATIC_REQUIRE(count_of<DataClass>() == 2);
+    STATIC_REQUIRE(count_of<EvidenceSource>() == 2);
 }
 
 TEST_CASE("registry: every enumerator has one stable snake_case name", "[outbound_registry]") {
     check_names<Effect>({"read", "mutation"});
     check_names<HttpMethod>({"get", "post", "put", "patch", "delete", "head"});
-    check_names<AuthScheme>({"none", "basic", "bearer_static", "api_key_header"});
+    check_names<AuthScheme>(
+        {"none", "basic", "bearer_static", "api_key_header", "oauth2_client_credentials"});
     check_names<BodyEncoding>({"json"});
-    check_names<GuaranteeClass>({"receiver_dedup", "none"});
+    check_names<GuaranteeClass>({"receiver_dedup", "none", "probe_reconcile"});
+    check_names<OnAbsent>({"hold"});
     check_names<KeyCarrier>({"header", "body_pointer"});
     check_names<DedupScope>({"credential", "account", "endpoint"});
     check_names<SameKeyDifferentPayload>({"refused", "returns_original", "undocumented"});
@@ -87,9 +95,12 @@ TEST_CASE("registry: every enumerator has one stable snake_case name", "[outboun
         {"delivered", "rejected", "auth_failed", "throttled", "ambiguous", "effect_assumed"});
     check_names<ExtractionSource>({"json_pointer", "response_header"});
     check_names<ThrottleSource>({"retry_after"});
+    check_names<ResetForm>({"epoch_seconds", "delta_seconds", "http_date"});
+    check_names<ThrottleScope>({"group", "definition"});
     check_names<EncoderPosition>({"path_segment", "query_value", "header_value", "json_value"});
     check_names<VariableType>({"string", "integer", "boolean"});
     check_names<DataClass>({"operational", "personal"});
+    check_names<EvidenceSource>({"vendor_documentation", "recorded_test"});
 }
 
 TEST_CASE("registry: rows_complete accepts a complete table and refuses every defect",
@@ -119,7 +130,7 @@ TEST_CASE("registry: rows_complete accepts a complete table and refuses every de
 
 TEST_CASE("registry: header_reserved covers every reserved name, any case, and Proxy-*",
           "[outbound_registry]") {
-    STATIC_REQUIRE(kReservedHeaders.size() == 18);
+    STATIC_REQUIRE(kReservedHeaders.size() == 25);
     std::set<std::string> lowered;
     for (const auto h : kReservedHeaders) {
         std::string lower(h);
@@ -153,16 +164,51 @@ TEST_CASE("registry: header_reserved covers every reserved name, any case, and P
          {"Proxy-Authorization", "proxy-authenticate", "PROXY-X", "Proxy-", "Proxy-Foo"})
         CHECK(header_reserved(h));
     // Near misses and ordinary names are not reserved.
-    for (const std::string_view h :
-         {"",           "X-Request-Id",      "Accept",        "Hostess",
-          "Host2",      "Content-Typ",       "Content-Types", "Proxy",
-          "Proxies",    "XProxy-Foo",        "Tea",           "T",
-          "Vial",       "Forward",           "Forwarded-For", "X-Api-Keys",
-          "X-Api-Key2", "Content-Encodings", "X-HTTP-Method", "X-HTTP-Method-Overrides"})
+    for (const std::string_view h : {"",
+                                     "X-Request-Id",
+                                     "Accept",
+                                     "Hostess",
+                                     "Host2",
+                                     "Content-Typ",
+                                     "Content-Types",
+                                     "X-Forward",
+                                     "Proxies",
+                                     "XProxy-Foo",
+                                     "Tea",
+                                     "T",
+                                     "Vial",
+                                     "Forward",
+                                     "Forwarded-For",
+                                     "X-Api-Keys",
+                                     "X-Api-Key2",
+                                     "Content-Encodings",
+                                     "X-Original",
+                                     "X-HTTP-Method-Overrides",
+                                     "X-Forwardedfor",
+                                     "X-Real-IPs",
+                                     "X_Forwarded_Host"})
         CHECK_FALSE(header_reserved(h));
 }
 
+TEST_CASE("registry: header_reserved covers every override and hop name", "[outbound_registry]") {
+    for (const auto h : yuzu::test::kOverrideAndHopHeaders) {
+        INFO(h);
+        CHECK(header_reserved(h));
+        CHECK(header_reserved(yuzu::test::header_in_case(h, false)));
+        CHECK(header_reserved(yuzu::test::header_in_case(h, true)));
+    }
+    // The X-Forwarded- prefix covers a member nobody listed, and a bare prefix.
+    for (const std::string_view h : {"X-Forwarded-", "x-forwarded-anything"})
+        CHECK(header_reserved(h));
+}
+
 TEST_CASE("registry: bounds are the pinned numbers", "[outbound_registry]") {
+    // Added in PR 1.2 (registry version 4): the pack bounds.
+    STATIC_REQUIRE(kMaxPackBytes == 1024 * 1024);
+    STATIC_REQUIRE(kMaxDefinitionsPerPack == 64);
+    STATIC_REQUIRE(kMaxHeaderValueParts == 16);
+    STATIC_REQUIRE(kMaxEvidenceReferenceBytes == 256);
+    STATIC_REQUIRE(kMaxEvidenceNoteBytes == 1024);
     STATIC_REQUIRE(kMaxRequestBodyBytes == 256 * 1024);
     STATIC_REQUIRE(kMaxStringVariableBytes == 4096);
     STATIC_REQUIRE(kMaxConstantBytes == 256);
@@ -182,4 +228,11 @@ TEST_CASE("registry: bounds are the pinned numbers", "[outbound_registry]") {
     STATIC_REQUIRE(kMaxExtractedBytes == 1024);
     STATIC_REQUIRE(kMinDedupWindow == std::chrono::seconds{1});
     STATIC_REQUIRE(kMaxDedupWindow == std::chrono::seconds{30 * 24 * 3600});
+    // Registry version 5 includes the throttle declaration bounds.
+    STATIC_REQUIRE(kMaxThrottleHeaderNameBytes == 64);
+    STATIC_REQUIRE(kMaxBudgetCount == 1'000'000'000);
+    // Registry version 6 includes the probe settle delay bounds.
+    STATIC_REQUIRE(kMinProbeSettleDelay == std::chrono::seconds{1});
+    STATIC_REQUIRE(kMaxProbeSettleDelay == std::chrono::seconds{3600});
+    STATIC_REQUIRE(kMinProbeSettleDelay < kMaxProbeSettleDelay);
 }

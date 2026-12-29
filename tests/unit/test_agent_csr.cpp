@@ -22,7 +22,9 @@
 #include <string>
 
 #ifndef _WIN32
+#include <sys/ioctl.h>
 #include <sys/stat.h>
+#include <unistd.h>
 #endif
 
 namespace fs = std::filesystem;
@@ -30,6 +32,43 @@ using namespace yuzu::agent;
 using namespace std::chrono_literals;
 
 namespace {
+
+#ifndef _WIN32
+/// Standard input replaced by a pipe that holds one byte nobody has read. A PEM read that prompts for a passphrase
+/// takes that byte (or waits for more); a read that refuses leaves it.
+class UnreadStdin {
+public:
+    UnreadStdin() {
+        if (::pipe(fds_) != 0)
+            return;
+        saved_ = ::dup(STDIN_FILENO);
+        if (saved_ < 0 || ::dup2(fds_[0], STDIN_FILENO) < 0)
+            return;
+        const char sentinel = 'x';
+        armed_ = ::write(fds_[1], &sentinel, 1) == 1;
+    }
+    ~UnreadStdin() {
+        if (saved_ >= 0) {
+            ::dup2(saved_, STDIN_FILENO);
+            ::close(saved_);
+        }
+        ::close(fds_[0]);
+        ::close(fds_[1]);
+    }
+    UnreadStdin(const UnreadStdin&) = delete;
+    UnreadStdin& operator=(const UnreadStdin&) = delete;
+    /// The pipe was set up and its byte is still there.
+    [[nodiscard]] bool untouched() const {
+        int waiting = 0;
+        return armed_ && ::ioctl(fds_[0], FIONREAD, &waiting) == 0 && waiting == 1;
+    }
+
+private:
+    int fds_[2] = {-1, -1};
+    int saved_ = -1;
+    bool armed_ = false;
+};
+#endif
 
 std::string read_all(const fs::path& p) {
     std::ifstream in(p, std::ios::binary);
@@ -256,3 +295,29 @@ TEST_CASE("inspect reports Missing for a leaf that does not match the key on dis
 
     fs::remove_all(dir);
 }
+
+#ifndef _WIN32
+TEST_CASE("inspect treats a leaf with an encryption header as Missing and never asks for a passphrase",
+          "[agent_csr][pki]") {
+    const fs::path dir = yuzu::test::unique_temp_path("agent-csr-prompt-");
+    const auto now = std::chrono::system_clock::now();
+    auto kc = generate_key_and_csr("prompt-1");
+    REQUIRE(kc.has_value());
+    const std::string leaf = self_sign(kc->private_key_pem, now - 1h, now + 24h * 365, "prompt-1");
+    REQUIRE(persist_provisioned_cert(dir, kc->private_key_pem, leaf, ""));
+    REQUIRE(inspect_provisioned_cert(dir, now) == CertState::Valid); // the control: the pair reads
+
+    // the leaf on disk becomes a block that carries an encryption header: OpenSSL would ask for its passphrase
+    // unless the read refuses, and the credential is Missing either way
+    const auto paths = provisioned_cert_paths(dir);
+    const std::string encrypted =
+        "-----BEGIN CERTIFICATE-----\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,00112233445566778899AABBCCDDEEFF\n\n"
+        "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==\n-----END CERTIFICATE-----\n";
+    REQUIRE(yuzu::shared::write_file_atomic(paths.cert_path, encrypted, {}));
+    const UnreadStdin stdin_probe;
+    REQUIRE(stdin_probe.untouched());
+    CHECK(inspect_provisioned_cert(dir, now) == CertState::Missing);
+    CHECK(stdin_probe.untouched());
+    fs::remove_all(dir);
+}
+#endif

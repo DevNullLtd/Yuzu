@@ -30,13 +30,13 @@
  * test_server_ota_options.cpp:59 and test_subprocess_runner.cpp's own
  * `_WIN32` section: `setenv`/`unsetenv` are POSIX and the MSVC CRT supplies
  * neither, so an unconditional call fails to COMPILE on the Windows leg --
- * and this header is included by test_certificates_macos.cpp, which (unlike
- * its __APPLE__-gated sibling test_certificates_macos_actions.cpp) compiles
+ * and this header is included by test_certificates_macos.cpp, which compiles
  * and runs its pure vectors on every platform, Windows included.
  */
 
 #include <cstdlib>
 #include <string>
+#include "test_getenv.hpp"
 
 namespace yuzu::test {
 
@@ -68,7 +68,7 @@ public:
 
 private:
     void capture_prev() {
-        if (const char* cur = std::getenv(name_.c_str())) {
+        if (const char* cur = yuzu::test::get_env(name_.c_str())) {
             had_prev_ = true;
             prev_ = cur;
         }

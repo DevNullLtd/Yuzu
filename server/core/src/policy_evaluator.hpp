@@ -2,6 +2,7 @@
 
 #include "dispatch_confined_arms.hpp" // #3424/#3511: ConfinedDispatchOutcome -- DispatchFn/CommandDispatchFn return type
 #include "policy_dispatch.hpp"       // G01: the refusal seam, its denial type and DispatchOrigin
+#include "four_eyes_automation.hpp"  // four-eyes P2: FourEyesRefusalFn
 
 /// @file policy_evaluator.hpp
 /// Drives the compliance CHECK -> VERDICT pipeline that was previously dead.
@@ -165,6 +166,11 @@ public:
         /// evaluator. UNSET REFUSES EVERY DISPATCH (reason `unwired`): an evaluator with no
         /// registry fails closed, never open.
         const CommandCapabilityRegistry* capability_registry{nullptr};
+        /// Four-eyes P2: the refusal the fix instruction's pair meets while four-eyes is enforcing
+        /// (four_eyes_automation.hpp), asked by `remediate` before any claim is taken. Unset =
+        /// never asked: a remediation takes its claim and sends, and the chokepoint still refuses
+        /// at send.
+        FourEyesRefusalFn four_eyes_refusal;
         /// Optional forensic sink for the `policy.dispatch` / `denied` audit rows written when a
         /// dispatch is refused. Borrowed, nullable (a harness without one writes none), same
         /// shape as `ScheduleRunner::Deps::audit_store`.
@@ -213,6 +219,9 @@ public:
         /// reads an empty id as "nothing to dispatch" is reading the same answer a policy with no
         /// check gives; this flag is how it tells them apart.
         bool instruction_missing{false};
+        /// Four-eyes P2 (CA-M1): the check changes a device and the four-eyes state could not be
+        /// read. Nothing was sent or written; `execution_id` is empty.
+        bool four_eyes_held{false};
     };
 
     [[nodiscard]] std::expected<KickoffOutcome, std::string>
@@ -244,10 +253,14 @@ public:
         std::string message; ///< what to tell the caller
         /// C-g8-4: false for a 503 a retry cannot clear (no authoriser wired): no retry hint.
         bool retryable{true};
+        /// The dispatch dry run's reason token when it refused (`forbidden`,
+        /// `second_person_required`, ...), empty otherwise. Four-eyes P2 reads it to tell a
+        /// four-eyes refusal from every other one before any claim is taken.
+        std::string denial_reason{};
     };
     /// The request-bound authorisation of the FIX instruction, asked once per remediation. It is
     /// invoked after the dispatch gate (so a refusal by the gate keeps its 409 and `blocked` rows)
-    /// and before the snapshot compare (so a caller who may not run the fix never causes a status
+    /// and before the snapshot refusal (so a caller who may not run the fix never causes a status
     /// write). `nullopt` = authorised.
     ///
     /// It is given the (plugin, action) the evaluator has RESOLVED and is about to dispatch, not
@@ -281,6 +294,12 @@ public:
         /// neutral message. The route answers 409 on `denial`, ahead of any matching on
         /// `error`.
         std::optional<PolicyDispatchDenial> denial;
+        /// Four-eyes P2: set when four-eyes refused the fix before any claim was taken. With
+        /// `second_person_required`, `denial` is `fix_blocked_four_eyes` and the unclaimed
+        /// targets that were `non_compliant` or `blocked` were recorded as `blocked` with that
+        /// reason. With `four_eyes_state_unknown`,
+        /// `degraded` is true and nothing was written (a failed read, retryable).
+        std::optional<detail::DispatchDenialReason> four_eyes;
         // Governance (2026-08-24): set explicitly by remediate() at each
         // degrade return point — the caller must not infer this from a
         // string prefix on `error`. A previous route-layer version keyed off
@@ -425,6 +444,10 @@ private:
         /// WP06 F4 (F1): the operator may not run this instruction. `execution_id` is empty and
         /// nothing was sent or written; only an operator remediation can set it.
         std::optional<CallerRefusal> caller_refusal;
+        /// Four-eyes P2 (CA-M1): a check or post-fix check whose action changes a device met a
+        /// four-eyes state that could not be read. Not a verdict: `execution_id` is empty, nothing
+        /// was sent, and the caller writes no status; the policy's next due check asks again.
+        bool four_eyes_held{false};
     };
 
     /// What `record_denial_status` leaves for `emit_denial_audit`: the audit row of a refusal,
@@ -448,16 +471,21 @@ private:
                                                    const std::vector<std::string>& targets,
                                                    const DispatchInstructionResult& r,
                                                    DispatchOrigin origin,
-                                                   std::optional<int64_t> expected_gen);
+                                                   std::optional<int64_t> expected_gen,
+                                                   std::optional<int64_t> unclaimed_stale_seconds =
+                                                       std::nullopt);
 
     /// Write the audit row `record_denial_status` returned, if one is due. Warns once, naming
     /// the policy, phase and reason, when the store does not write it.
     void emit_denial_audit(const DenialAudit& a);
 
     /// `record_denial_status` then `emit_denial_audit`, for a refusal that holds no claim.
+    /// `unclaimed_stale_seconds` selects `mark_blocked`'s unclaimed-only mode (a row a live
+    /// remediation owns, or one at the retry cap, is left alone).
     void record_denial(const std::string& policy_id, std::string_view phase,
                        const std::vector<std::string>& targets, const DispatchInstructionResult& r,
-                       DispatchOrigin origin, std::optional<int64_t> expected_gen);
+                       DispatchOrigin origin, std::optional<int64_t> expected_gen,
+                       std::optional<int64_t> unclaimed_stale_seconds = std::nullopt);
 
     // Resolve scope/groups -> unique agent ids. Must be called WITHOUT mu_
     // held (it does store/registry I/O that must not run under the evaluator
@@ -510,6 +538,18 @@ private:
                          const std::string& snapshot,
                          const CallerAuthorizeFn* caller_authorize = nullptr,
                          bool* send_started = nullptr);
+
+    /// Four-eyes P2: the refusal of a remediation whose fix four-eyes refuses, decided before any
+    /// claim is taken, or `nullopt` to take the claim and send. An operator `caller` is asked first,
+    /// so a refusal for any other reason (no grant, a kill switch) keeps its own answer and an
+    /// operator who may not run the fix causes no status write. A fix whose authorised-pair
+    /// `snapshot` does not match (or is missing) is refused under that snapshot reason instead,
+    /// counted and carrying the approved pair, since four-eyes allowing it would not make it run.
+    std::optional<RemediateResult> refuse_fix_for_four_eyes(const std::string& policy_id,
+                                                            const std::string& fix_instruction,
+                                                            const std::vector<std::string>& targets,
+                                                            const RemediateCaller* caller,
+                                                            const std::string& snapshot);
 
     /// The shared body of both `remediate` overloads. A null `caller` is the system caller.
     RemediateResult remediate_impl(const std::string& policy_id,

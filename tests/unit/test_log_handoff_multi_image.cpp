@@ -44,6 +44,7 @@
 
 #include "log_handoff_test_sinks.hpp"
 #include "test_helpers.hpp"
+#include "test_getenv.hpp"
 
 #include <yuzu/agent/plugin_loader.hpp>
 #include <yuzu/plugin.h>
@@ -107,7 +108,7 @@ long current_pid_for_report() {
 
 void write_topology_report(const std::string& text) {
     fs::path out_dir;
-    if (const auto* build_root = std::getenv("MESON_BUILD_ROOT"))
+    if (const auto* build_root = yuzu::test::get_env("MESON_BUILD_ROOT"))
         out_dir = fs::path{build_root};
     else
         out_dir = fs::current_path();
@@ -143,7 +144,7 @@ fs::path find_agent_actions_plugin() {
     const std::string lib_name = std::string{"agent_actions"} + kPluginExt;
 
     std::vector<fs::path> candidates;
-    if (const auto* build_root = std::getenv("MESON_BUILD_ROOT")) {
+    if (const auto* build_root = yuzu::test::get_env("MESON_BUILD_ROOT")) {
         candidates.emplace_back(fs::path{build_root} / "agents" / "plugins" / "agent_actions" /
                                 lib_name);
     }

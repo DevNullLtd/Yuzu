@@ -2,10 +2,16 @@
 %%% @doc Agent routing registry — ETS + pg.
 %%%
 %%% ETS (`yuzu_gw_agents`): fast O(1) lookup by agent_id. Each row also
-%%%   carries the verbatim `RegisterRequest` the agent first sent, so
+%%%   says where the verbatim `RegisterRequest` the agent first sent is, so
 %%%   `yuzu_gw_upstream` can re-proxy it byte-for-byte when the upstream
 %%%   connection re-establishes (the server comes back with an empty
-%%%   registry and must relearn every agent the gateway already holds).
+%%%   registry and must relearn every agent the gateway already holds). For an
+%%%   agent owner started by yuzu_gw_agent_sup that is `{owner, Key}', the key
+%%%   of its owner-table row, which holds the one stored copy (the row used to
+%%%   hold a second, about 27 KiB for an agent with 69 plugins, measured
+%%%   2026-10-26, before the attested certificate was added); for an owner
+%%%   started directly it is the request itself. The replay reads resolve it
+%%%   through stored_request/1.
 %%% ETS (`yuzu_gw_pending`): pending Register→Subscribe state with TTL.
 %%% ETS (`yuzu_gw_sessions`): session index `{SessionId, AgentId, Pid, ConnKey}`
 %%%   for heartbeat admission. ConnKey is the connection key (see
@@ -209,6 +215,12 @@
 %% stand-in that ignores it.
 -define(UNROUTED(AgentId), {?MODULE, unrouted, AgentId}).
 
+%% Where a registration's RegisterRequest is kept for the replay: the request
+%% itself, or `{owner, Key}' naming the owner-table row that holds it (see the
+%% module doc).
+-type stored_request() :: map() | {owner, reference()}.
+-export_type([stored_request/0]).
+
 %%%===================================================================
 %%% API
 %%%===================================================================
@@ -231,19 +243,23 @@ start_link() ->
 register_agent(AgentId, Pid, SessionId, Plugins, Hostname) ->
     register_agent(AgentId, Pid, SessionId, Plugins, Hostname, #{}).
 
-%% @doc Register an agent process in the routing table.
-%% Called by yuzu_gw_agent:init/1 from the agent process itself.
+%% @doc Register an agent process in the routing table, without a
+%% connection key: the form of register_agent/7 with an undefined key, used
+%% by tests.
 %%
-%% RegisterReq is the verbatim `yuzu.agent.v1.RegisterRequest' map the
-%% agent originally sent; it is stashed so the upstream client can
-%% re-proxy it on reconnect (see all_register_reqs/0).
+%% RegisterReq is a stored_request(): the verbatim
+%% `yuzu.agent.v1.RegisterRequest' map the agent originally sent (an owner
+%% started directly), or `{owner, Key}' naming the owner-table row that holds
+%% it. It is kept so the upstream client can re-proxy the request on reconnect
+%% (see entries_for_sessions/1).
 -spec register_agent(binary(), pid(), binary() | undefined,
-                     [binary()], binary(), map()) ->
+                     [binary()], binary(), stored_request()) ->
           ok | {error, registry_unavailable | session_limit}.
 register_agent(AgentId, Pid, SessionId, Plugins, Hostname, RegisterReq) ->
     register_agent(AgentId, Pid, SessionId, Plugins, Hostname, RegisterReq, undefined).
 
 %% @doc Register an agent process and bind its session to ConnKey.
+%% Called by the agent process itself, from yuzu_gw_agent's registering/3 state.
 %%
 %% ConnKey is the connection key of the Subscribe stream that created the
 %% session (`yuzu_gw_conn:key_from_stream/1'); heartbeat admission admits a
@@ -256,10 +272,12 @@ register_agent(AgentId, Pid, SessionId, Plugins, Hostname, RegisterReq) ->
 %%
 %% Never exits the caller: a registry that is not running, stalls past the call
 %% timeout or dies serving the call gives `{error, registry_unavailable}'. The
-%% exit of a gen_server:call carries the request, which here holds the stored
-%% RegisterRequest (enrollment token, certificate, CSR). See yuzu_gw_safe_call.
+%% exit of a gen_server:call carries the request, which here holds the
+%% stored_request(): for an owner started directly the RegisterRequest itself
+%% (enrollment token, certificate, CSR), for a supervised one `{owner, Key}'.
+%% See yuzu_gw_safe_call.
 -spec register_agent(binary(), pid(), binary() | undefined,
-                     [binary()], binary(), map(), yuzu_gw_conn:key()) ->
+                     [binary()], binary(), stored_request(), yuzu_gw_conn:key()) ->
           ok | {error, registry_unavailable | session_limit}.
 register_agent(AgentId, Pid, SessionId, Plugins, Hostname, RegisterReq, ConnKey) ->
     yuzu_gw_safe_call:call(?SERVER,
@@ -274,8 +292,8 @@ register_agent(AgentId, Pid, SessionId, Plugins, Hostname, RegisterReq, ConnKey)
 %% reconnected while its old owner was being restarted): the answer is then
 %% `{error, superseded}' and nothing is changed. A row of a dead process (the
 %% predecessor's, not yet removed by its DOWN) is replaced as usual.
--spec recover_agent(binary(), pid(), binary() | undefined, [binary()], binary(), map(),
-                    yuzu_gw_conn:key()) ->
+-spec recover_agent(binary(), pid(), binary() | undefined, [binary()], binary(),
+                    stored_request(), yuzu_gw_conn:key()) ->
           ok | {error, registry_unavailable | session_limit | superseded}.
 recover_agent(AgentId, Pid, SessionId, Plugins, Hostname, RegisterReq, ConnKey) ->
     yuzu_gw_safe_call:call(?SERVER,
@@ -535,8 +553,8 @@ entry_for_session(SessionId) ->
     case lookup_session(SessionId) of
         {ok, #{agent_id := AgentId, pid := Pid}} ->
             try ets:lookup(?TABLE, AgentId) of
-                [{_, Pid, _, SessionId, _, _, _, RegisterReq}] ->
-                    {true, {AgentId, SessionId, RegisterReq}};
+                [{_, Pid, _, SessionId, _, _, _, Stored}] ->
+                    {true, {AgentId, SessionId, stored_request(Stored)}};
                 _ ->
                     false
             catch
@@ -547,11 +565,10 @@ entry_for_session(SessionId) ->
     end.
 
 %% @doc Return {AgentId, SessionId, RegisterRequest} for every
-%% currently-registered agent. Used by yuzu_gw_upstream to re-proxy
-%% registrations when the upstream connection re-establishes. Because
-%% this reads straight from ETS at call time, an agent that
-%% deregistered during the outage is already absent — it will not be
-%% replayed.
+%% currently-registered agent. Not used by the replay, which reads
+%% entries_for_sessions/1 (yuzu_gw_upstream); kept for tests. It reads
+%% the table directly at call time, so an agent that has deregistered is
+%% absent.
 %%
 %% SessionId (HA WS-4 4.1) is the session the agent originally
 %% registered with; the replay carries it as `x-yuzu-session-id`
@@ -570,9 +587,15 @@ all_register_reqs() ->
         undefined ->
             [];
         _ ->
-            [{AgentId, SessionId, RegisterReq}
-             || {AgentId, _, _, SessionId, _, _, _, RegisterReq} <- ets:tab2list(?TABLE)]
+            [{AgentId, SessionId, stored_request(Stored)}
+             || {AgentId, _, _, SessionId, _, _, _, Stored} <- ets:tab2list(?TABLE)]
     end.
+
+%% The RegisterRequest a row's last element names (see stored_request()): `#{}'
+%% when the owner row is gone (the agent is ending), which the replay skips.
+stored_request({owner, Key}) -> yuzu_gw_agent_sup:owner_register_req(Key);
+stored_request(Req) when is_map(Req) -> Req;
+stored_request(_Other) -> #{}.
 
 %% @doc Total number of connected agents on this node.
 -spec agent_count() -> non_neg_integer().
@@ -612,7 +635,8 @@ list_agents(Limit, Cursor) ->
     %% the table is a `set` — so we use a guard condition on the key
     %% and fetch Limit+1 to detect whether more pages exist.
     %%
-    %% '$8' (the verbatim RegisterRequest) is matched but deliberately
+    %% '$8' (the stored_request(): the RegisterRequest or `{owner, Key}'
+    %% naming the owner-table row that holds it) is matched but deliberately
     %% not projected — it is an internal replay artifact, not dashboard
     %% data — so we select only the seven display fields explicitly.
     MatchHead = {'$1', '$2', '$3', '$4', '$5', '$6', '$7', '$8'},
@@ -808,15 +832,30 @@ max_sessions_per_connection() ->
 
 %% The slots held on ConnKey other than AgentId's own live row and committed
 %% pending row (its live insert replaces the first and its commit supersedes the
-%% second): one per live session of another agent, one per reservation (each is a
+%% second): one per other agent with a live session or with a session whose owner
+%% is being started (Subscribe took its pending row and its live row is not
+%% written yet: yuzu_gw_owner_admission:starts_on_connection/2; without them a
+%% connection could hold, and send heartbeats for, more sessions than the cap for
+%% as long as the starts wait), one per reservation (each is a
 %% Register in flight, whatever agent holds it), and one per other agent whose
 %% committed pending row is not past its TTL and who has no reservation in flight
 %% (a commit of that reservation supersedes the committed row). In mode `live'
 %% AgentId's reservations are left out too. A table that does not exist counts as
 %% empty: its absence is reported by the calls that need it, not here.
+%%
+%% The three are read in the order a session moves through them: the pending
+%% rows, then the starts, then the live rows. Subscribe takes the pending row
+%% and then writes the start, and the owner removes the start after its live
+%% row is written (all outside this process). A session that moves on after the
+%% table it was in has been read is therefore counted, and one that is read in
+%% the pending rows and again in the starts is counted twice when its agent is
+%% not AgentId (the error is on the side of refusing). The one session these
+%% reads do not find is the one that has left the pending table and has not
+%% written its start yet.
 others_on_connection(ConnKey, AgentId, Mode) ->
-    Live = [A || A <- live_agents(ConnKey), A =/= AgentId],
     {Reserved, Committed} = pending_slots(ConnKey),
+    Starts = yuzu_gw_owner_admission:starts_on_connection(ConnKey, AgentId),
+    Live = lists:usort([A || A <- live_agents(ConnKey), A =/= AgentId] ++ Starts),
     Reservations = case Mode of
         live    -> [A || A <- Reserved, A =/= AgentId];
         reserve -> Reserved
@@ -1029,8 +1068,10 @@ handle_call({admitted_register, AgentId, Pid, SessionId, Plugins, Hostname, Regi
     %% Remove any stale entry for this agent_id, and its monitor.
     State1 = maybe_cleanup(AgentId, Pid, State),
 
-    %% Insert into ETS. The trailing field is the verbatim RegisterRequest,
-    %% kept so yuzu_gw_upstream can re-proxy it on upstream reconnect.
+    %% Insert into ETS. The trailing field says where the verbatim
+    %% RegisterRequest is (stored_request()), so yuzu_gw_upstream can re-proxy
+    %% it on upstream reconnect: for a supervised owner the key of its
+    %% owner-table row, which holds the one copy.
     %% Now is element 6: registered_since/1 reads it by position.
     Now = erlang:system_time(millisecond),
     ets:insert(?TABLE, {AgentId, Pid, node(Pid), SessionId, Plugins, Now,
@@ -1245,6 +1286,14 @@ drop_connection_rows(ConnKey) ->
 %% must not hold one for as long. Run by the sweep; a connection that stores a
 %% row later is monitored again by that call. The same for the grace timer of a
 %% dead connection whose rows are all gone.
+%%
+%% Without `flush', as in drop_agent_monitor/2 and for the same reason: that
+%% option reads past every message queued here, once for each connection
+%% released. A 'DOWN' already queued for a released monitor is harmless:
+%% handle_info/2 acts on a connection's 'DOWN' only when its reference is the
+%% one conn_monitors holds for that connection, so it ignores one for a
+%% connection that is no longer monitored, and one that arrives after the
+%% connection was monitored again under a new reference.
 release_idle_monitors(#state{conn_monitors = ConnMons, dead_conns = Dead} = State) ->
     case persistent_term:get(?PENDING_INDEX_KEY, undefined) of
         undefined ->
@@ -1254,7 +1303,7 @@ release_idle_monitors(#state{conn_monitors = ConnMons, dead_conns = Dead} = Stat
             Kept = maps:filter(fun(Conn, MonRef) ->
                                    case ets:member(Index, Conn) of
                                        true  -> true;
-                                       false -> demonitor(MonRef, [flush]), false
+                                       false -> demonitor(MonRef), false
                                    end
                                end, ConnMons),
             DeadKept = maps:filter(fun(Conn, TRef) ->
@@ -1335,8 +1384,9 @@ add_agent_monitor(AgentId, MonRef, #state{monitor_refs = Mons, agent_mons = ByAg
                 agent_mons = ByAgent#{AgentId => MonRef}}.
 
 %% A DOWN for MonRef: the monitor is spent. The by-agent entry goes only if it
-%% is this monitor (it always is: a replaced monitor is demonitored with its
-%% DOWN flushed).
+%% is this monitor (it always is: a replaced monitor is demonitored and leaves
+%% both maps, so a DOWN it had already queued is ignored by handle_info/2,
+%% which looks the reference up).
 remove_agent_monitor(AgentId, MonRef, #state{monitor_refs = Mons, agent_mons = ByAgent} = State) ->
     ByAgent2 = case ByAgent of
         #{AgentId := MonRef} -> maps:remove(AgentId, ByAgent);
@@ -1344,11 +1394,18 @@ remove_agent_monitor(AgentId, MonRef, #state{monitor_refs = Mons, agent_mons = B
     end,
     State#state{monitor_refs = maps:remove(MonRef, Mons), agent_mons = ByAgent2}.
 
-%% Drop the monitor of AgentId, if any, and any DOWN it already queued.
+%% Drop the monitor of AgentId, if any; a DOWN it already queued is ignored by
+%% handle_info/2.
 drop_agent_monitor(AgentId, #state{monitor_refs = Mons, agent_mons = ByAgent} = State) ->
     case maps:take(AgentId, ByAgent) of
         {MonRef, ByAgent2} ->
-            demonitor(MonRef, [flush]),
+            %% Without `flush': that option reads past every message queued
+            %% here to find a 'DOWN' that is almost never there, which costs
+            %% this process a reduction per queued message, for every agent
+            %% that disconnects. A 'DOWN' already queued for the dropped
+            %% monitor is harmless: its reference is in neither monitor map
+            %% any more, so handle_info/2 ignores it.
+            demonitor(MonRef),
             State#state{monitor_refs = maps:remove(MonRef, Mons), agent_mons = ByAgent2};
         error ->
             State

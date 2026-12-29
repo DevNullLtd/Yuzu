@@ -39,6 +39,7 @@ class DeviceInventoryStore;
 class SoftwareLicensingStore;
 class AppUsageStore;
 class CertificateInventoryStore;
+class ProtectionStore;
 class FleetTopologyStore;
 class HeartbeatIngestion;
 class AnalyticsEventStore;
@@ -52,6 +53,38 @@ namespace yuzu::server::detail {
 
 namespace gw = ::yuzu::gateway::v1;
 namespace pb = ::yuzu::agent::v1;
+
+/// What `ForwardGuardianMessage` answered, per call (gateway path only; the direct Subscribe path
+/// answers nothing). Counted per replica, never per agent, under the label `result`. The label set
+/// is CLOSED and every value a fixed token; `preseed_guardian_forward_answers_metric` creates all
+/// of them at 0 at boot. A call refused before the handler body (a peer-guard denial, an on-behalf
+/// rejection) is not counted here.
+///   acknowledged                 `acknowledged=true`: the report is stored or already stored.
+///   acknowledged_refused         `acknowledged=true` for a frame that was NOT stored and never
+///                                will be. A mislabelled frame counts ONLY here (no reason
+///                                counter; a WARN is logged). An unparseable report, an empty
+///                                rule id, a permanently unstorable report and a non-event action
+///                                each count on `yuzu_server_guardian_events_rejected_total`
+///                                under their reason; an event-id collision counts on
+///                                `events_dropped_total`.
+///   unacknowledged_store_fault   `acknowledged=false`: a store fault no device causes. A gateway
+///                                that carries the Guardian hold holds the report and sends it
+///                                again. Under-reads the gateway's `retried{unacknowledged}` in a
+///                                database outage: a blackholed database can read there as a
+///                                deadline, which this server never gets to answer.
+///   unacknowledged_no_store      `acknowledged=false`: no guaranteed-state store is wired.
+inline constexpr char kGuardianForwardAnswersMetric[] =
+    "yuzu_server_guardian_forward_answers_total";
+/// The closed set of `result` values, one named constant each: the handler counts through these
+/// and the array below pre-seeds from them, so a typo cannot leave a counted series unseeded.
+inline constexpr char kGuardianAnswerAcknowledged[] = "acknowledged";
+inline constexpr char kGuardianAnswerAcknowledgedRefused[] = "acknowledged_refused";
+inline constexpr char kGuardianAnswerStoreFault[] = "unacknowledged_store_fault";
+inline constexpr char kGuardianAnswerNoStore[] = "unacknowledged_no_store";
+inline constexpr const char* kGuardianForwardAnswers[] = {
+    kGuardianAnswerAcknowledged, kGuardianAnswerAcknowledgedRefused, kGuardianAnswerStoreFault,
+    kGuardianAnswerNoStore};
+void preseed_guardian_forward_answers_metric(yuzu::MetricsRegistry& metrics);
 
 // HA WS-4 4.3: `StreamStatusNotification.cluster_id` is gateway-asserted,
 // untrusted input — see gateway_service_impl.cpp's ingest-clamp comment at
@@ -155,6 +188,9 @@ public:
     void set_certificate_inventory_store(CertificateInventoryStore* store) {
         certificate_inventory_store_ = store;
     }
+    /// Typed endpoint protection and disk encryption state (AM-12) — receives the protection
+    /// daily-sync source via ProxyInventory.
+    void set_protection_store(ProtectionStore* store) { protection_store_ = store; }
     // PR 10 / UAT 2026-05-12: gateway-proxied heartbeats carry the
     // same fleet_snapshot_json field as direct heartbeats. Wire the
     // topology store so BatchHeartbeat ingests pushes from agents that
@@ -265,6 +301,7 @@ private:
     SoftwareLicensingStore* software_licensing_store_{nullptr};
     AppUsageStore* app_usage_store_{nullptr};
     CertificateInventoryStore* certificate_inventory_store_{nullptr};
+    ProtectionStore* protection_store_{nullptr};
     FleetTopologyStore* fleet_topology_store_{nullptr};
     HeartbeatIngestion* heartbeat_ingestion_{nullptr};
     std::weak_ptr<AnalyticsEventStore> analytics_store_;

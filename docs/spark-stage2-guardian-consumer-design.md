@@ -240,7 +240,7 @@ history:
     (up to about 15 s after a signal when the verification lane has room, and longer while launches are refused; derived), for a re-pointed registry link, for the ancestors of
     an `HKCR` watch, or for a root-sheltered watch after a hive reload (no notification is promised to
     recover that one, only the sampled check does; with the check off it stays deaf until the next change among the names under the HKU root, with it on the deaf window is bounded by the interval (at least 5 s) plus the sweep wake, probe latency and back-off; a bounded post-reload recheck for root-sheltered watches is a recorded follow-up, #9650). The chain has no switch of its own, and no rate bound is enforced on commits or
-    confirming opens. The per-watch Registry warnings (seven kinds: the last two, a partial chain and owed chain work that stayed unlaunched for three floors while the watch was Idle, are new here) gain a one-hour hold-off per watch and kind. The seventh, the starvation warn, prints a threshold ("for at least N s", 15 at the 5 s floor), gives the cause as "the verification lane had no room, or the sweeper did not reach the watch in time", is not repeated within a starvation episode and is logged at most once an hour per watch; a line the hold-off held off waits until the hour is over, and a line that was never emitted (a failed staging, or a log call that threw and was given back whole) is staged again on the next Idle visit. A launch the lane declines parks the watch Deferred, and that ends the episode, so a persistent launch refusal does not produce the line and is seen only in the test-only counters `chain_verify_refused` and `verify_admission_rejected` (residual (5) in the flip-gate register).
+    confirming opens. The per-watch Registry warnings (six kinds: the last two, a partial chain and owed chain work that stayed unlaunched for three floors while the watch was Idle, are new here) gain a one-hour hold-off per watch and kind. The sixth, the starvation warn, prints a threshold ("for at least N s", 15 at the 5 s floor), gives the cause as "the verification lane had no room, or the sweeper did not reach the watch in time", is not repeated within a starvation episode and is logged at most once an hour per watch; a line the hold-off held off waits until the hour is over, and a line that was never emitted (a failed staging, or a log call that threw and was given back whole) is staged again on the next Idle visit. A launch the lane declines parks the watch Deferred, and that ends the episode, so a persistent launch refusal does not produce the line and is seen only in the test-only counters `chain_verify_refused` and `verify_admission_rejected` (residual (5) in the flip-gate register).
     The chain's cost (handles, thread-pool waits, Security-log events) is not measured. Handles and
     kernel registrations grow with the number of watches times (K-1) ancestors (K path components);
     the pool waits are two per watch and the waiter threads about one per 64 waits, and neither
@@ -254,6 +254,25 @@ history:
     without systemd, or a build without libsystemd), so it stays firing where such agents report. A
     flapping worker or bus restarts the hold on each healthy sample and may never fire (no
     hysteresis, #9508); a worker that wedges in its idle wait is still not detected.
+  - 2026-12-16 - #9604 (status note; Windows only; the Registry mechanism is not enabled in
+    production) - a Registry path verification never arms: it opens, reads the name and closes, and
+    registers no change notification on the key or ancestor handle it opens (ancestor chain nodes
+    are still registered). A verdict that moves a watch's shelter stages an ordinary re-arm instead
+    of committing the verification's result, and a verification that a fire converted into the
+    re-arm is retried, never committed. The periodic check arms the ancestor chain only for a
+    partial chain. The audit cost of a check is derived from a per-operation measurement, not
+    measured on this change.
+  - 2026-12-20 - #9604 (status note; supersedes the last two sentences of the 2026-12-16 entry
+    above; Windows only; the Registry mechanism is not enabled in production) - the audit cost
+    was measured on this change (one box, one run per cell): a periodic check that succeeds and
+    leaves the watch where it is wrote 0 Security-log records with Registry auditing alone and
+    7.6 with Handle Manipulation also on. A periodic check repairs a partial chain at every
+    check for a transient, stale or install-failed cause, and for a permanent cause only while
+    the watch's warning is unclaimed, so once (6 records, 38.6 with Handle Manipulation), and for
+    a chain whose armed nodes have no wait at every check whatever its cause; a
+    permanent cause that later clears is not retried by a periodic check (an hourly retry and the
+    event verification's chain reinstall are owed before the default interval changes). The
+    figures and their limits are in `docs/spark-rebuild-baselines/9604-registry-verify-audit-run.md`.
 
 ---
 
@@ -648,7 +667,9 @@ policy allowance, not a structural bound: successive submissions can reuse relea
 quota while earlier callbacks are still alive, so it is a per-instance backstop that
 can impose cross-class back-pressure. Two disarms behave differently under a refusal:
 the caller-driven R5.2 disarm claim (`submit_disarm_off_lock`) is RETAINED at the head
-of its key entry and re-driven by the next same-key event, never dropped; the drain's
+of its key entry and re-driven by a freed slot of its class (see the #10874 amendment
+below), the next same-key event or the retained-disarm sweep, never dropped by a
+capacity refusal while the runtime is running; the drain's
 own compensating disarm (a subscription nobody adopted) runs as a bounded `run()` on
 the worker and, on a non-timeout refusal at admission, falls back to a direct
 `backend_->disarm` call on that worker: alive-counted for F3, outside the class
@@ -697,6 +718,23 @@ per-key wedge marker is distinct from — and not wired to — the existing
 per-mechanism `mech_quarantined_total` counter (a fleet-alerting signal expected to
 stay at 0); this design's wedge is the ordinary, non-alerting outcome of a single
 wedged key (held and suppressed, never acknowledged), not a mechanism-wide fault.
+
+**Amended for #10874 - a retained disarm takes a freed slot of its class.** Dormant for
+the same reason as the #5168 amendment below. A disarm refused with `CapacityExhausted` or
+`CeilingExhausted` joins a per-class queue, and an announced slot release of that class submits
+the oldest one; the queue is ordered by when a claim was first queued, so one refused again
+keeps its place. A freed slot
+can still wait for the sweep: the taker is refused for another reason, or the same-class
+refill that was to use the slot is parked or does not use it. Other refusals
+(launch failure, key already running, worker threw, a throw while building the
+submission) are left to a same-key event or `redrive_retained_disarms()`. A release serves
+a retained disarm BEFORE a parked arm (a release does not offer the slot to a disarm when a
+same-class refill arm is due it, but a new detach, a retry, the sweep, or a disarm rechecking
+after an earlier release can still be admitted first, and the arm then parks), and a
+release of a compensation permit alone admits only a parked arm. The trade-off is
+deliberate: a standing disarm backlog in a class delays that class's parked arms, which
+keep their deadline, and `arms_expired_behind_retained_disarm` counts only an arm
+waiting behind its own key's disarm. Re-derive this before `prefer_spark_` is turned on.
 
 **Amended for #5168 - a congestion refusal is PARKED, not failed.** This applies to the
 spark arm path only, which is dormant in shipped agents until the ADR-0021 F14 flip
@@ -1584,7 +1622,8 @@ settled via Astra (codex opine) + Fable (advisor) review, both checked against
    `completed_after_stop`/`completion_failures`) stays a **separate follow-up**
    ("PR-3a"), scheduled after PR-3 and before PR-5's fault-validation work - this PR's
    `rejected_ceiling` counter is one narrow, separately-motivated signal (R5.1's own
-   ask), not the start of #3415's general wiring. See
+   ask), not the start of #3415's general wiring. #10874 later added per-class arm and
+   disarm `rejected_capacity` egress; the other fields stay with #3415. See
    `docs/spark-legacy-delta-registry.md` row D10.
 
 Fleet-side rollup: `server/core/src/guardian_arm_fleet_tags.hpp` (SUM of current

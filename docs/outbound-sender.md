@@ -1,0 +1,614 @@
+# Outbound sender: claim, send intent, settle, recovery, retries and the audit reconciler
+
+The server holds a durable queue of outbound requests ([outbound requests](outbound-requests.md)).
+The sender takes one request at a time off that queue on the leader, repeats every check that was
+only advisory at submit time, opens the credential, renders the request, writes a durable record
+that it is about to send, sends it once through the outbound transport, and records what came
+back. If the server stops or loses leadership partway, the next leader recovers the request without
+repeating a mutation whose send may already have started (an ambiguous send is never repeated; a
+read that failed, a not-sent, a refused-credential or a throttled answer waits and is sent again,
+see "What a result does").
+
+Requests reach the queue through the submit surface ([outbound requests](outbound-requests.md)).
+The sender only sends what was submitted there. One outbound pack ships
+([ServiceNow](outbound-servicenow-pack.md)), so data leaves only when an account holding `OutboundConnection:Write` creates a
+connection that allows one of its definitions and a local account holding `OutboundRequest:Execute`
+(an Administrator by default) submits a request for it.
+
+Five things build on that claim and recovery: at most one request is in flight per connection and
+a small pool of workers serves the queue, a request that was not sent waits a backoff (and a
+vendor's `Retry-After`) before the next attempt, a minimum interval is kept between the sends to one
+connection, a throttle answer holds every connection of its quota group and a budget the vendor
+declares in headers is kept ([quota groups](outbound-quota-groups.md)), and a reconciler writes the
+outcome audit row that a failure left missing. There is no
+automatic re-send of a request whose send may have taken effect, whatever its guarantee class
+(known limits below).
+
+## One attempt
+
+The order is fixed. Nothing before step 8 writes a byte to the request's destination (the one
+earlier network call is the token call of an OAuth connection in step 5, to the token endpoint), and
+every refusal before step 8 leaves no `attempt` row.
+
+| Step | What happens |
+|---|---|
+| 1 | The job runs on the leader only (`outbound_request.deliver`, its own thread, which runs four workers). One worker's pass expires requests past their time (when any ended `expired`, the server logs one warning with their number and nothing else: no id, connection or vendor text) and reclaims expired claims; every worker then claims, each pass handling at most 20 requests. |
+| 2 | **Claim**: one statement moves the oldest due `pending` or `retry_wait` request (a `retry_wait` request that still owes its outcome audit row is skipped until the row is stored, see "The audit reconciler") of a connection that has nothing `sending` and is not one the sender names as held (see "Quota groups") or whose circuit is open (see "Circuit breaker") and, for a request with an ordering key, has no earlier request of its key still `pending`, `sending`, `retry_wait`, `needs_resolution` or `dead` (see "Ordering within a key"), to `sending`, gives it a new attempt token and a claim that ends two minutes later, and returns it. The statement carries the leader epoch fence, so a former leader claims nothing. See "One request in flight per connection". |
+| 2a | **Spacing**: when the connection is inside its minimum interval, or is held after a refused credential (see "Spacing"), the claim is given back unsent: the request goes to `retry_wait` with the reason `paced` (the stored reason is kept when an audit row is still owed, which with the claim guard applies to a `pending` request that carries the flag, see "The audit reconciler"), due when the wait ends (rounded up to whole seconds, at least one). No audit row, no `attempt` row, nothing read or sent. |
+| 2b | **Circuit breaker**: when the connection's breaker is open, or half-open with its one test already in flight, the claim is given back unsent like step 2a (`retry_wait`, reason `paced`, due when the wait ends, at least one second). No audit row, no `attempt` row, nothing read or sent. A connection whose breaker is open is normally not claimed at all, so this is the rare case (see "Circuit breaker"). When the wait has ended and no test is in flight, this request becomes the test and the attempt goes on. |
+| 3 | **Reauthorise** on one snapshot of the connection (below). |
+| 4 | **Re-validate** the connection row: host, port, path prefix and scheme are judged again, because rows are not re-validated when read. The URL is always built `https`. |
+| 4a | **Quota admission**: the connection's quota group (its `quota_group`, or the connection alone when it has none) may be held by a throttle answer, or the pack's declared budget may be used up for the current window, or the first answer of a declared pack may still be awaited (see "Quota groups"). Then the claim is given back unsent, as in step 2a: `retry_wait`, the reason `paced`, due when the wait ends (rounded up to whole seconds, at least one); no audit row, no `attempt` row, no credential opened. Otherwise, for a pack that declares a budget, one unit of it is reserved for this attempt. |
+| 5 | **Open the credential** on that snapshot. A scheme `none` connection has none. A connection with the scheme `oauth2_client_credentials` asks for an access token instead (after the quota admission, so a token fault gives the reserved unit back): a cached one when the cache holds a fresh token for exactly this row, otherwise one fetched from the token endpoint, which opens the credential (the client id and secret) to do it. See "OAuth access tokens". |
+| 6 | **Render** from the request's stored variables, the connection's path prefix and a wire key derived from the request id and generation. A render fault is terminal. |
+| 7 | **Prepare and inject**: the transport request is built and the credential header added (for an OAuth connection, `Authorization: Bearer` with the access token). The transport still vets every resolved address. |
+| 8 | **Claim room, then send intent**: first the claim must have room for a whole send (the send deadline, the transport's drain wait and a margin must all fit before the claim ends); if not, the request is held (`claim_too_short`): the claim is released to `retry_wait` and the throttled held row (`outbound.request.authorization_revoked`, result `held`) is written, but no `send_intent` audit row and no `attempt` row. Then the audit row `outbound.request.send_intent` is written first (if it cannot be stored, nothing is sent), then the `attempt` row. The insert checks the token, the claim's expiry and the epoch; zero rows means no send. |
+| 9 | **Pre-send recheck**: still leader, no stop request, and the claim still has room for a whole send, by the same arithmetic as the check before step 8 (the clock moves between the two). This is stricter than the spec, which only needs the claim to be live: a request that starts late is held, not sent. The narrow case where the room runs out only after the intent was written is not a hold: the `attempt` row exists, so the claim expires and the request ends `needs_resolution`. |
+| 10 | **Send** with a 30 second deadline. The unit reserved in step 4a counts as spent from here on; only a transport answer of not sent gives it back. |
+| 11 | **Wipe** the injected header value as soon as the send returns. The next attempt rebuilds and injects again from scratch. |
+| 12 | **Classify** the result and map it to a state and a wait (below). For a definite answer of a pack that declares budget headers they are read here; then the holds are applied: a throttle holds the quota group, a refused credential holds the connection (see "Quota groups" and "Spacing"). |
+| 13 | **Settle**: the new state, the attempt's result and `audit_owed` are written in one transaction. A settle that cannot run, or is stale, writes only the late result to the `attempt` row and counts `stale_settlements_total`; this includes a sender that knows it has lost leadership. |
+| 14 | **Outcome audit** row `outbound.request.outcome`, then the `audit_owed` flag is cleared. If the row cannot be stored the flag stays and the reconciler writes it later. |
+
+An exception after step 8 is treated as an ambiguous send, never as "not sent".
+
+## What is checked at send time
+
+Every row below is checked on the claimed request, not trusted from submit time. A **hold** puts the
+request back to `retry_wait` for 60 seconds and tries again until it expires (a fixed wait, not the
+backoff below). A **denial** ends it
+`dead` with an audit row `outbound.request.authorization_revoked`.
+
+| Check | Outcome |
+|---|---|
+| The submitter is no longer permitted (it no longer holds `OutboundRequest:Execute`, or with RBAC enforcement off its account is no longer admin; its account is deactivated; or it is a federated principal) | denial `submitter_not_permitted` |
+| The submitter check could not be answered | hold `authority_unavailable` |
+| The connection no longer exists | denial `connection_removed` |
+| The connection could not be read | hold `store_unavailable` |
+| The connection is **paused** | hold `connection_paused` (the credential is not opened; resume works) |
+| The connection does not allow the definition | denial `definition_not_allowed` |
+| No loaded pack has the definition | denial `definition_not_shipped` |
+| The pack digest is not the one the request was made against | denial `pack_changed` |
+| The connection row fails the write-time rules | denial `connection_invalid` |
+| The row changed between the read and the credential open | hold `connection_changed` |
+| The credential was sealed for another destination (tamper) | denial `credential_mismatch` |
+| No sealed credential on a scheme that needs one | denial `credential_missing` |
+| The credential cannot be decrypted (the key may recover) | hold `credential_unavailable` |
+| OAuth: the token endpoint is down, answered with a transient status, or answered with something that is not a usable token | hold `token_unavailable` |
+| OAuth: the token endpoint refused the client (`401`, `403` or another `4xx`) | hold `token_refused` |
+| The render refuses the stored variables | denial `render_fault`; the request's reason is `render_<fault name>`, or `render_bad_variables` when the stored variables cannot be read back |
+| The request cannot be prepared, or the credential does not fit its header | denial `prepare_failed`, `inject_failed` |
+| The claim has no room left for a whole send (checked before the intent) | hold `claim_too_short` |
+| The intent audit row could not be stored | hold `audit_unavailable` |
+| An exception before the intent (nothing was sent) | hold `internal_error` |
+
+A promote, a replace or any other write that moves the connection's `revision` between the read and the
+credential open ends in the `connection_changed` hold: the request waits 60 seconds, is read again and
+opens the credential of the new revision. No attempt row is written. Staging or discarding a next credential
+does not move the revision and holds nothing; a send that already holds an OAuth token opens no credential and
+goes out with that token ([credential rotation](outbound-connections.md#credential-rotation)).
+
+The submitter check is "the submitter still holds `OutboundRequest:Execute` (with RBAC enforcement
+off, its account's role is still admin) and, for a local user, has an active account". A grant row survives a deactivation, so the local account must also still exist
+and be active. A submitter whose id contains a colon
+(a federated principal, which has no local account row) is refused without asking: the request ends
+`dead` with `submitter_not_permitted` and one audit row, and the same goes for an empty submitter.
+The submit surface never stores such a row; the rule covers one that reached the queue another way.
+The check fails closed: when the grant or the account state cannot be read, the request is held
+(`authority_unavailable`), not sent. With RBAC enforcement on, the grant is the error-aware
+permission read of `OutboundRequest:Execute`. With enforcement off, nothing grants the securable, so
+the check falls back to the local account's admin role, the same role record that submit admission
+reads with enforcement off (not the `Administrator` grant row); a role read that fails holds the
+request. When the enforcement state itself cannot be confirmed (a degraded view), the request is
+held. Removing the grant (enforcement on) or demoting the account from admin (enforcement off)
+while a request is queued stops its send: it ends `dead`. The
+principal is looked up byte for byte as a `user` principal id. The decision is in
+`outbound_submitter_authority.hpp`.
+
+## What a result does
+
+One table for every guarantee class. The MVP pack is class D (the effect cannot be looked up), and a
+class A (receiver dedup) request is handled the same way: there is no automatic re-send and no probe
+in this release. A class C (`probe_reconcile`) definition can be declared, but the sender does not
+know the class: it sends no check request, and a class C mutation with an unclear outcome goes to
+`needs_resolution` for an operator like any other.
+
+| Result | New state | Reason | Next attempt |
+|---|---|---|---|
+| Delivered | `delivered` | `delivered` | none. The vendor's reference, when the definition extracts one, is stored (at most 256 bytes; a longer one is not stored). |
+| A success whose effect is assumed: a 2xx or a redirect that no rule of the definition decided, a success whose reference could not be read, or a 2xx the transport did not see complete (a body too large, cut short or not identity-encoded) | `delivered` | `delivered_reference_unknown` | none. The effect almost certainly happened, so waiting for an operator would invite a duplicate. The outcome audit row is `recorded`, not `success`, and says `has_ref=false`. |
+| Rejected by the vendor | `dead` | `rejected_by_vendor` | none |
+| The vendor refused the credential (401) | `retry_wait` | `auth_failed` | 15 minutes, and the connection is held for the same time (see "Spacing"). A rotated or wrong credential is an operator's fix, so the request waits (its own expiry still bounds it) and the requests queued behind it are not all burned on one bad credential. The one exception, an OAuth token the vendor stopped accepting, is described in "A rejected token". |
+| The vendor asked to slow down (a throttled answer, or a Retry-After on a no-effect answer) | `retry_wait` | `throttled` | the larger of the backoff and the vendor's `Retry-After`; the quota group is held for that time. See "Backoff and Retry-After" and "Quota groups". |
+| A throttle whose stated wait is longer than the request's life, or a throttle after the request's own expiry | `dead` | `throttle_beyond_horizon` | none for the request. The quota group is still held, for the larger of the backoff and the vendor's stated wait, at most 72 hours, so the requests queued behind it respect it. |
+| Not sent (nothing reached the vendor), or a definite no-effect answer | `retry_wait` | `not_sent` or `no_effect` | backoff |
+| A read that failed | `retry_wait` | `read_failed` | backoff |
+| Ambiguous (a timeout or reset after bytes were written, a 5xx by default, an answer a rule marks ambiguous) | `needs_resolution` | `ambiguous_send` | none. Waits for an operator; never repeated. |
+| The sender threw after the intent | `needs_resolution` | `sender_exception` | none (treated as an ambiguous send) |
+
+The attempt's own result text names what happened: `delivered`, `rejected`, `auth_failed`,
+`throttled`, `not_sent`, `no_effect`, `read_failed`, `delivered_reference_unknown`, `ambiguous` or
+`exception`.
+
+A stale settle (another leader owns the request) changes nothing, including the retry and throttle
+counters.
+
+## OAuth access tokens
+
+A connection with the scheme `oauth2_client_credentials` sends `Authorization: Bearer <access token>`.
+The token comes from an in-memory cache kept per connection in the sender
+([connections](outbound-connections.md#oauth-20-client-credentials) lists the request and the answer
+rules). In step 5:
+
+- **A hit** needs a token that is still fresh (its life less a margin of 2 minutes, or a quarter of
+  its life when that is shorter) and a fingerprint of the connection row that equals the one taken
+  when the token was fetched: the connection's id, revision, host, port, path prefix, token host,
+  token port, token path and scheme. A hit skips the credential open. Any update moves the revision,
+  and a row edited directly in the database moves a covered field, so either drops the token, wipes
+  it and sends the next attempt through the credential open and its destination check.
+- **A miss** makes the token call outside any lock. Another request for the same connection that
+  needs a token meanwhile waits (at most 15 seconds) for that call and takes its result, so one
+  call serves them; a waiter that times out is held and never starts a call of its own.
+- **The token is acquired before the send-intent**, never between the intent and the send. The token
+  call is bounded by a 10 second deadline; the claim's own room check (step 8) still decides whether
+  the claim can carry the send.
+- The token is copied into the request's `Authorization` header at step 7 and wiped with the rest of
+  the header at step 11. The cached copy is held in a wiping buffer and is wiped when its entry is
+  dropped and when the sender is destroyed.
+
+### A token call that fails
+
+A failed token call is a hold before the claim reaches the intent: nothing is sent to the
+destination, no `attempt` row is written, and the claim is released unsent after the usual 60 seconds
+as for any hold. The connection is also held in the spacing table for the token's own wait, so the
+requests queued behind it are given back by the spacer without a read, and the token endpoint is not
+called once per request. The cache keeps the failure and its next allowed time: a later request
+inside that time gets the stored answer and makes no call.
+
+| Token endpoint answer | Hold | Wait |
+|---|---|---|
+| unreachable, timeout, reset, TLS failure, `5xx`, `408`, `425`, `429` | `token_unavailable` | backoff (5 seconds doubling to 15 minutes, with jitter), raised to the endpoint's `Retry-After` when it gave one |
+| `200` with a body that is not a usable token, a `3xx` or a `1xx` | `token_unavailable` | the same backoff |
+| `401`, `403`, any other `4xx` | `token_refused` | 15 minutes |
+| the credential cannot be opened | the existing hold or denial for it (`credential_unavailable`, `credential_mismatch` and so on) | as for those |
+
+The status decides; the `error` and `error_description` of the endpoint are never read for a
+decision, and they, the answer's body and its headers are never put in a log line, a metric label,
+an audit row or an error text. A fixed fault name and the status class are all that is recorded.
+
+### A rejected token
+
+For an OAuth connection, when the contract outcome of the response to a send is `auth_failed`
+**decided by a rule of the pack** (a `401` that no rule decided keeps the 15-minute hold above):
+
+- If the token had been **accepted before** (an earlier response with that token was complete and
+  its outcome was not `auth_failed`) and it is still the cached one, the token is dropped and the request goes to
+  `retry_wait` with the reason `auth_failed` for one second, with no hold on the connection. The
+  next attempt fetches a new token.
+- If the token was **never accepted** (it is new), it is dropped and the usual 15-minute wait and
+  connection hold apply.
+
+So a token that the destination stops accepting costs at most one early retry; a connection whose
+token endpoint hands out tokens that the API always refuses (an access policy, or a scope that does
+not cover the API) retries once and then waits 15 minutes. The retry is a whole new attempt with its
+own send-intent audit row and `attempt` row, under the same wire key; nothing inside one attempt is
+sent twice, and no ambiguity rule changes. A `401` after a mutation is read as "the vendor did not
+act", as for every scheme and guarantee class; the early retry shortens the wait for such a
+request, it adds no new kind of repeat. A response that was not complete never reaches this rule.
+
+## Backoff and Retry-After
+
+The wait before the next attempt of a request that was not sent is capped exponential backoff with
+full jitter: a random whole number of seconds from 0 up to
+`min(15 minutes, 5 seconds * 2^(attempt - 1))`, and never less than one second. The attempt number
+is the request's attempt counter, which counts every claim: a claim given back for spacing or held
+by a send-time check counts too, so the ceiling can grow a little faster than the number of sends.
+There is no attempt cap: a request that keeps failing before it is sent is ended by its own expiry
+(24 hours by default), never by a count.
+
+A vendor's `Retry-After` (seconds or an HTTP date) is a floor: the wait is the larger of the backoff
+and the vendor's stated time. It is never a ceiling, and a stated time above the 15 minute cap is
+honoured whole. The stated time is read from every response, whatever its status. When a throttled
+answer carries no readable `Retry-After` and its pack declares a reset header, the time that header
+gives is used in its place (see "Quota groups").
+
+The vendor's stated time can be longer than the request's remaining life (the evaluator holds the
+life at 72 hours at most). Then the request ends `dead` with the reason `throttle_beyond_horizon`
+instead of waiting for a send that could not happen. A throttled answer that arrives at or after the
+request's own expiry ends the same way (the Retry-After reader states a horizon of 0 at expiry, and
+a date at or before now as a delay of 0, so the sender checks the expiry itself).
+
+The delay is handed to the database as a number of seconds and the next attempt time is computed
+there (`now()` plus the delay); no process clock value reaches a timestamp column.
+
+## One request in flight per connection, and the pool
+
+The server runs four sender workers. The claim takes a short transaction under a claim lock (a
+database advisory lock, not the enqueue lock) and refuses a request whose connection already has a
+request `sending`; without the lock two workers could both pass that check. So one connection holds
+at most one worker, one backlog cannot take every worker, and two connections are served side by
+side. There is no other fairness mechanism: when there are more connections than workers and they
+differ in speed, a slow vendor can still hold workers.
+
+The check counts every `sending` request, including one whose claim has expired and is waiting for
+reclaim: its former sender may still be sending, so the connection is used again only after reclaim
+has resolved it (the delayed-former-sender limit below is unchanged).
+
+A claim that waits on the claim lock past its bound ends that pass with a logged warning (the
+worker tries again on its next pass).
+
+## Ordering within a key
+
+A request submitted with an ordering key ([outbound requests](outbound-requests.md#ordering-key)) is not
+claimed while any earlier request of the same connection, the same submitter and the same key is
+`pending`, `sending`, `retry_wait`, `needs_resolution` or `dead`. The check is part of the claim statement
+and runs under the claim lock, so two workers cannot both pass it. Earlier means a smaller position
+number, taken when the request was stored under the enqueue lock, so the order is the order in which the
+submits committed. A request without an ordering key is not checked and is claimed exactly as before.
+
+- **Only the ended states release a key.** A key is free for the next request once the earlier ones are
+  `delivered`, `cancelled`, `expired` or `abandoned`. `dead` and `needs_resolution` hold it until an
+  operator acts: a `dead` request is released by cancelling it, or sent in its place by replaying it (it then holds the
+  key until it ends), a `needs_resolution`
+  request by resolving it ([operator runbook](outbound-runbook.md#a-key-is-blocked)). An operator's `send_again` returns the request to
+  `pending` with the position it had, so it is sent before the requests queued after it.
+- **A request that is not sent yet holds the key too.** A `retry_wait` request waits out its backoff, and
+  the later requests of its key wait with it. A held connection, an open circuit breaker or a quota group
+  hold that keeps the head back therefore keeps its key's later requests back, and a later request never
+  jumps ahead of its head.
+- **A waiting request still expires.** A blocked request is a normal `pending` or `retry_wait` request:
+  when its own expiry passes, `expire_due` ends it `expired`, and the requests after it then wait on the
+  head, not on it. A key that stays blocked loses its later requests at their lifetime (24 hours by
+  default).
+- **No arrival-order promise at the vendor.** The claim orders when sends start. While an earlier attempt's
+  outcome is unknown (a send that may still be in flight, or whose claim expired), the vendor may act on it
+  after a later request has been sent, once an operator has resolved or abandoned the earlier one. That
+  residual is the delayed-former-sender limit below, not something the key removes.
+- **One scope, not two submitters.** Requests of two submitters with the same key are independent: one
+  account cannot hold up another account's requests.
+
+## Spacing
+
+The sender keeps, in memory and per connection, when the last send ended and until when the
+connection is held (a failed token call also holds the connection, see "A token call that fails"). A send waits at least 250 milliseconds after the previous send to the same
+connection, and the connection is held after a refused credential (15 minutes). A request that
+arrives at a connection that is still waiting is given back unsent (step 2a). A throttle answer
+holds the connection's quota group (next section).
+
+This state is lost on a restart or a change of leader, and it is not shared between replicas. The
+database is the truth for what was sent; spacing only reduces load on a vendor. The table is
+bounded (4096 connections): when it is full of live entries a connection not yet tracked is simply
+not spaced.
+
+## Quota groups
+
+Every connection belongs to a quota group: the text of its `quota_group` field, or the connection
+alone when the field is empty. Connections with the same text share one group, whatever their host.
+The sender keeps, in memory, the groups' holds and, for a pack that declares budget headers, the
+budgets learned from them ([quota groups](outbound-quota-groups.md) has the rules; this section is
+what the sender does with them).
+
+- **A throttle holds the group.** A throttled answer (or a Retry-After on a no-effect answer) holds
+  every connection of the group for the wait the request gets: the larger of the backoff and the
+  vendor's stated time. A hold only ever extends: a later answer asking for less changes nothing.
+  When the request itself ends (`throttle_beyond_horizon`) the group is still held, for the
+  same wait, at most 72 hours. A refused credential does not hold the group; it holds the connection (see
+  "Spacing").
+- **The claim leaves out held connections.** Before each claim the sender names the connections
+  whose quota group a throttle answer holds, and the claim statement does not pick them (a
+  connection with no `quota_group` is its own group, so its own throttle counts). Such a connection
+  is neither claimed nor given back, and its attempt counter does not move; its requests wait in
+  the queue until the hold ends. Only a hold left by a throttle answer leaves a connection out: a
+  connection held after a refused credential, or waiting on a used-up or not yet learned budget, is
+  still claimed and given back (step 2a, step 4a).
+- **Admission, step 4a.** A claim for a connection of a held group, or of a group whose declared
+  budget is used up, is given back unsent. `yuzu_server_outbound_quota_deferred_total` counts it by
+  reason: `group_held`, `budget_exhausted` or `learning`. A pack that declares no budget headers
+  has no budget: only a hold can defer its claims.
+- **Learning.** For a pack that declares budget headers, one send at a time is in flight until the
+  first answer is read; the claims that meet it wait one second (`learning`). An answer that
+  carries none of the declared headers lifts the restriction for that group (and definition, when the pack keeps
+  its budget per definition); a declared header that is present but unreadable changes nothing that
+  was learned.
+- **The unit.** A claim of a pack that declares a budget, once admitted, reserves one unit of it.
+  The unit is given back on every exit before the send (a refusal, a hold, a lost claim, an exception) and when the send was
+  not made (the transport answers not sent). It is spent when the send may have reached the vendor,
+  including an ambiguous send, and the next window or answer corrects the count.
+- **Reading the answer.** Only a definite answer is read, and only the headers its pack names.
+  `yuzu_server_outbound_quota_observations_total` counts each read by result: `budget` (some field
+  was readable), `none` (no declared header was present) or `unreadable` (a declared header was
+  present but none could be read: a duplicate, an empty, oversized or garbled value). Header text
+  is never logged, audited or used as a label.
+- **A reset header as a delay.** A throttled answer that carries no readable Retry-After, from a
+  pack that declares a reset header, is treated as a Retry-After of that time: a time longer than the request's life (at most 72
+  hours) ends the request `dead` with the reason `throttle_beyond_horizon`, and a shorter one is a
+  floor under the wait. The group is held for the same time, at most 72 hours.
+- **A throttled answer and the budget.** A throttled answer from a pack that declares budget headers
+  and carries a readable reset header marks the budget used up until that reset, at most 72 hours,
+  whether or not the answer also carries a Retry-After and whatever remaining count it states.
+- **Counters.** `yuzu_server_outbound_quota_group_holds_total` counts the throttle answers that
+  called for a group hold, including one that changes nothing because it asks for less than the
+  current hold or because the table of holds is full. No quota series carries a connection, group, pack or definition label.
+
+The quota state is kept in memory on the leader. After a restart or a change of leader the first
+answers learn each window again, and a request can meet one more throttle answer before the group is
+held again. A vendor's reset time is read against the server's clock; a difference of a few seconds
+moves the end of a window by that much. A fault in the quota engine after the send is logged and does
+not change how the request settles. A fault before the send (in admission or in noting the group)
+leaves the request unsent and held as an internal error.
+
+## Circuit breaker
+
+The sender keeps, in memory and per connection, a circuit breaker. Five consecutive failed sends to
+one connection (a failure before any byte was written, a timeout or a reset after the request may
+have been written, or a 5xx answer that was not read as a throttle), each within 300 seconds of the
+one before, open it. While it is open the claim leaves that connection's queued requests unclaimed,
+so they get no attempt number, no due-time rewrite and no audit or `attempt` row. After 30 seconds
+(a failed test doubles the wait, up to 240 seconds) one request is claimed as the test and nothing
+else is sent to that connection until the test has a result; a success closes the breaker. A
+throttle answer (429, or any answer read as a throttle) counts for nothing, and so does a failed token
+call of an OAuth connection: it stops the send before it starts (step 5, after the check), so a test
+that meets it frees its slot unresolved. A `401` counts as a success, as for every scheme. The check
+sits at step 2b, before anything is read, so nothing is sent while the breaker is open.
+
+A pause, a resume or an edit does not reset the breaker. While the breaker is open and its wait has not ended, the breaker answers first; once the wait has ended, a pause wins over it. The state is lost
+on a restart or a change of leader (the new leader starts closed), and a request's own expiry still
+ends it `expired` while it waits. The breaker is checked once per claim and never held across a send
+or a store call. If it fails itself, the send goes ahead as if there were no breaker. The page
+[outbound circuit breaker](outbound-circuit-breaker.md) has the signal table, the constants, the
+metrics, the audit rows (`outbound.request.circuit_opened` and `outbound.request.circuit_closed`)
+and the known limits.
+
+## The audit reconciler
+
+An outcome audit row can be missing: the audit store was down, or the process stopped between the
+settle and the audit write. The request then keeps `audit_owed`. A reconciler, a leader-only job
+(`outbound_request.audit_reconcile`, its own thread), passes every 30 seconds:
+
+- it reads up to 100 requests whose `audit_owed` flag is set, oldest first, leaving alone a request
+  that is `sending` (a new attempt owns it) and one that changed in the last 10 seconds (the
+  sender is probably still writing its own row);
+- for each it writes `outbound.request.outcome` built only from the request's stored columns (the
+  request id, the connection id, pack, definition, attempt number, state, reason, and whether a
+  reference is held), with `reconciled=true`, then clears the flag;
+- it stops at the first audit write that fails, or the first flag clear that fails, and tries again
+  at the next pass;
+- it never changes a request's state and never sends: it holds no transport, so no path from an
+  audit failure leads to a second send.
+
+An operator cancel, resolve or replay of a request that owes its row does not wait for the reconciler: it
+writes the same row itself, first, and clears the flag (see [Cancel and
+resolve](outbound-requests.md#cancel-and-resolve)); the store refuses every operator change while the
+row is owed.
+
+It is **at least once**: a stop between the audit write and the flag clear writes the row again at
+the next pass. The second row has the same attempt number and `reconciled=true`, so a reader can
+tell. Making it exactly once would need the audit store and the request store in one transaction,
+which they are not. A request whose stored columns cannot be built into a row (no reason, a state
+with no outcome, a row the checked parser refuses) is counted as skipped and left alone: it is never
+deleted and its flag is never cleared. Only a hand edit of the database or a restore that breaks the
+schema makes such a request, and each one stays among the first rows of its page on every pass: 100
+or more of them stop the reconciler storing any other owed row, so the owed `retry_wait` requests
+are held until they expire. The reconciler's warning names a request whose stored columns give no
+outcome to record. A row the checked parser refuses shows in
+`yuzu_server_outbound_audit_reconciled_total{result="skipped"}`, the owed-row gauges and the store's
+error log, none of which names the request. A request that was given back for a denial writes its
+outcome row through the same path, so its row reads `outbound.request.outcome` with the state
+`dead`.
+
+**A request that owes its row is not retried until the row is stored.** The claim statement skips a
+`retry_wait` request whose `audit_owed` flag is set. The row is stored by the sender's own write, by
+the reconciler, or by an operator cancel or resolve, which writes it first (a replay of it is refused,
+because only a `dead` request can be replayed); a request that is still in `retry_wait` is then
+claimed as usual. When the sender's own write failed, the retry therefore waits for the reconciler's
+first pass after the request has been unchanged for 10 seconds (passes run every 30 seconds), and for
+as long as the audit store cannot take the row. A request with an ordering key held this way holds
+its key, as any earlier request of the key does. Nothing is sent twice, and no request is left
+`sending`: a request that is `sending` always leaves it (settle, release or reclaim). The wait shows
+as `audit_pending` on the single get of the request (and `blocked_by` on the later requests of a held
+key), in `yuzu_server_outbound_audit_owed_oldest_seconds` and in the alert `YuzuOutboundAuditOwedStale`.
+
+An expiry of such a request (it becomes `expired`) keeps the stored reason while the flag is set, so
+the reconciler writes one row for the attempt that ended in `retry_wait`, from the stored columns,
+with that attempt's number. A later claim that ends `dead` or `needs_resolution` writes its own
+reason, and the row describes that outcome. The sender never claims a delivered, dead or
+needs-resolution request. Only an operator can move a `dead` request (replay) or a `needs_resolution`
+request (`send_again`) back to `pending`, as a new generation, and the store does not match either
+change while the request owes its row, so the row is written first. These rows are therefore exact,
+and no send and no state change follows from the reconciler. The `attempt` rows keep every attempt's
+result.
+
+The flag is one boolean per request, and the guard above covers `retry_wait` only: a `pending`
+request that already has the flag set is still claimed, because a `pending` request has no outcome
+row that could be built. No statement of the store leaves a pending request owed (the resolve
+changes and the replay do not match a request that owes its row), so this applies only to a row set
+that way by hand or restored with the flag set. Such a request is claimed, and the later
+attempt's settle replaces the earlier attempt's stored outcome, so the earlier attempt gets no row of
+its own (the reconciler reports a `pending` request that owes a row as `skipped`). The request
+clears itself at that claim or at its expiry, with nothing to do to it, and a cancel of it answers
+`503` until then.
+
+## Recovery
+
+A claim lasts two minutes. When it expires, the request is taken back:
+
+- **An `attempt` row exists** (the intent was written, so the request may have been sent): the
+  request goes to `needs_resolution` with the reason `claim_lost_after_intent` and `audit_owed` set.
+  It waits for an operator, who resolves it ([operator runbook](outbound-runbook.md)). The attempt's result stays empty, so a late result can still be stored.
+- **No `attempt` row**: the request goes back to `retry_wait`, due now, with the reason
+  `claim_lost_before_intent` (the stored reason is kept when an audit row is still owed; with the claim
+  guard that applies to a request claimed from `pending` with the flag set, since a `retry_wait`
+  request that owes its row is not claimed). Nothing was sent.
+
+A request never goes back to `pending`, and a claim is never extended. If a settle arrives after
+the claim was lost, or the sender knows it is no longer the leader, or the settle statement fails,
+the sender stores the result on the `attempt` row as a late result (insert-only) and changes nothing
+else. The request is left to expire and is reclaimed as ambiguous. A stale or leaderless settle is
+counted in `stale_settlements_total`; a settle that failed with a store error is not.
+
+## Audit
+
+| Action | When |
+|---|---|
+| `outbound.request.send_intent` | before the intent insert, once per send that gets that far (not for a `claim_too_short` hold) |
+| `outbound.request.outcome` | after a settle, by the sender, or later by the reconciler (`reconciled=true`). The result is `success` for a clean delivery and `recorded` for everything else, including a delivery whose reference could not be read. The detail carries `has_ref=true` or `has_ref=false`, never the reference. |
+| `outbound.request.authorization_revoked` | a send-time denial (`denied`) or a hold (`held`; held requests are audited too, throttled to at most one row per connection and reason every 5 minutes; the refusal counter is never throttled) |
+| `outbound_connection.credential.binding_mismatch` | a credential sealed for another destination (at most one row per connection and column every 5 minutes on each server process) |
+| `outbound.request.circuit_opened` | a connection's circuit breaker opened, including a re-open after a failed test (at most one row per connection every 5 minutes; see "Circuit breaker") |
+| `outbound.request.circuit_closed` | a test request succeeded and the circuit breaker closed (at most one row per connection every 5 minutes, counted apart from the opened rows) |
+| `outbound.request.token_fetch` | one row per token call of an OAuth connection, written best effort and never blocking a send. The detail is `connection=<id> result=<ok\|refused\|unavailable\|invalid_response> status_class=<2xx\|3xx\|4xx\|5xx\|none>`. A failure row is throttled like a held row (one per connection and result per window); a success is not, since it happens once per token life |
+
+The detail is `key=value` pairs separated by one space. The principal of the first three rows, of the two circuit breaker rows and of the token-fetch row is `system:outbound-sender`. Rows hold ids, pack and definition names, the attempt
+number and fixed reason names. They never hold a variable value, a caller key, a credential, the
+wire key or any text the vendor sent. If the outcome audit row cannot be stored after a settle, the
+request keeps the state the settle gave it (an ambiguous send is never repeated; a request that
+settled to `retry_wait` is sent again once its row is stored) and `audit_owed` stays set.
+
+## Known limits
+
+- **A blocked key holds its later requests back.** A `dead` or `needs_resolution` request with an ordering
+  key blocks every later request of that key, at any age: a `dead` one until an operator cancels it, or replays it and it then ends, a
+  `needs_resolution` one until an operator resolves it. The
+  held requests are still due, so they count in `yuzu_server_outbound_oldest_due_age_seconds`, and when
+  nothing else is claimed they can raise `YuzuOutboundSenderStalled`. They end `expired` at their lifetime.
+  No metric or alert names a blocked key in this release.
+- **No re-send of a request that may have taken effect.** An ambiguous answer always waits for an
+  operator, whatever the guarantee class: the class A re-send inside the vendor's dedup window and
+  the check that class C declares is not sent (the sender does not run a check request), and the lookup
+class B needs is not built, because the one pack in this release is class D.
+  Resending after a lost reply on 404, 410 or 412 (a vendor that answers a repeat with those) is part
+  of that later work. An operator resolves a `needs_resolution` request ([operator runbook](outbound-runbook.md)).
+- **A throttle holds a whole quota group for up to 72 hours.** The wait is the larger of the backoff and the
+  vendor's stated time, so one throttle answer from the vendor delays every connection that shares
+  the group; see "Quota groups".
+- **A refused credential holds the connection for 15 minutes.** A request that gets a 401 waits in
+  `retry_wait` (its own expiry still bounds it) and the whole connection is held for the same time,
+  so a wrong or rotated credential delays every request queued behind it until an operator fixes it
+  or the hold ends; see "Spacing". The hold does not compare the revision the send used, so a `401` for the old
+  secret on a send that was on the wire at a promote holds the connection too, and a promote releases no hold
+  ([credential rotation](outbound-connections.md#credential-rotation)).
+- **A token is cached per process and per connection.** After a restart or a change of leader the
+  first request of each OAuth connection makes one token call; a former leader's tokens stay in its
+  memory until its cache drops or evicts them or it stops. Two connections with the same client credentials fetch
+  separately. The cache is bounded to 1000 connections.
+- **A token that the vendor stops accepting waits at most one early retry** ("A rejected token").
+- **Spacing, holds, budgets and the circuit breaker are memory only.** After a restart or a handover
+  a queued request can get one more throttle answer, and up to five more sends can go to a vendor
+  the former leader had found failing; see "Spacing", "Quota groups" and "Circuit breaker".
+- **The reconciler can write a second row** (at least once), and a request holds one flag, not one
+  per attempt. A `retry_wait` request that owes its row is not claimed until the row is stored, so
+  its retry waits at least for the reconciler's first pass after the request has been unchanged for
+  10 seconds (passes run every 30 seconds), and for as long as the row cannot be stored; a keyed
+  request held this way holds its key. A `pending` request that already has the flag set is still
+  claimed and its earlier attempt gets no row of its own; no statement of the store leaves a pending
+  request owed. See "The audit reconciler".
+- **The attempt counter counts every claim.** A claim given back for spacing, for the quota group or
+  held by a send-time check counts, so the counter can run ahead of the number of sends; see
+  "Backoff and Retry-After".
+- **A long queue behind one held connection or group is claimed and given back repeatedly.** Each
+  claim is returned unsent (`paced`) until the hold ends; no vendor traffic results, but the store
+  does the work each time. The claim leaves out the connections whose quota group a throttle answer
+  holds (see "Quota groups"): such a connection is neither claimed nor given back, and its attempt
+  counter does not move. A connection held after a refused credential, or waiting on a budget, is not
+  left out. The sender learns a connection's group from an attempt it made since it started, so the
+  first claim of a connection after a restart or a change of leader can still be given back once, and
+  a connection moved to another group stays left out of claims until the hold of the group it was
+  last attempted in ends, at most 72 hours. The sender's table of connections lives as long as
+  the sender (one per server process), holds at most 4096 connections and is never cleared or
+  evicted; a connection beyond that is never left out.
+- **Fairness inside a quota group is by age.** The claim is oldest first across the group's
+  connections; no connection gets a share of its own.
+- **Transient causes end a request `dead`.** A changed pack digest, a definition the pack no longer
+  ships, a definition the connection no longer allows, a removed connection and a connection row
+  that fails the write-time rules end the request `dead`, even when the cause is brief (for
+  example a connection edited and edited back). This is the approved table and is kept in
+  this release.
+- **The checks and the send are not one step.** A pause, a role removal or a connection edit that
+  lands after the pre-send checks and before the send does not stop that one send, which runs on
+  the snapshot read before it.
+- **A lost response to the intent insert ends `needs_resolution`.** If the attempt row commits but
+  the answer is lost, the sender stops, nothing was sent, and the reclaim ends the request
+  `needs_resolution` with `claim_lost_after_intent` (conservative: an attempt row means a send may
+  have started).
+- **Audit rows per attempt are not throttled.** Each send writes a `send_intent` and an outcome
+  row. Only the pre-send holds are throttled. A vendor that keeps failing therefore gets two audit
+  rows and an `attempt` row per request for each retry until the request expires. The `attempt`
+  rows are deleted with their request, 180 days after it ended (see [outbound
+  requests](outbound-requests.md#retention)); the audit rows stay on the audit store's retention.
+- **Alert rules are samples.** `docs/prometheus/yuzu-alerts.yml` carries a group `yuzu-outbound`
+  (dead and expired requests, requests waiting for an operator, a filling queue, a sender that is
+  not claiming, an owed audit row, an owed audit row that is holding retries, a refused credential,
+  retention); it fires only when an operator
+  loads that file and routes the alerts, and the [runbook](outbound-runbook.md#alerts-and-what-to-do)
+  says what to do for each. Without it the metrics and the audit rows are the signals; an
+  operator cancels, resolves or replays a stuck, `needs_resolution` or `dead` request through the REST
+  routes or MCP tools described in [outbound requests](outbound-requests.md#cancel-and-resolve) and
+  [Replay and preview](outbound-requests.md#replay-and-preview). A request waiting for an operator holds queue slots until then.
+- **A send in flight is not stopped.** Pausing or deleting a connection lands for the next request,
+  not the current one (up to 30 seconds). The transport has no cancel.
+- **A delayed former leader can still finish an HTTP request.** The fence and the attempt token stop
+  it from changing any state; they cannot stop a request it already sent.
+- A request that ends `dead` or `expired` keeps its caller key: to try again the submitter uses a new
+  key.
+- Request variables are kept in plain text in the queue until they are removed. A request that has
+  ended has its variable values removed 30 days after it ended and is deleted 180 days after it
+  ended, with its `attempt` rows (one per send intent, including each retry of a not-sent answer); a
+  request that has not ended is never changed or deleted, and a `dead` request that has an ordering
+  key counts as not ended until an operator cancels it, or replays it and it then ends, so its payload
+  is erased only after that; there is no age alert for a held key
+  ([outbound requests](outbound-requests.md#retention)).
+- **Real-socket cases beyond the transport tests are not covered.** The sender's tests run it over a
+  scripted transport and the real request store; the transport's own tests use a fake vendor.
+
+## Lifetimes
+
+What the sender and its wiring borrow, and what is cleared or joined before the owner goes
+(`server.cpp`, `stop()`; the seam gate checks 15 to 17 cover the order of the joins and resets).
+
+| Borrower | Borrows | Ended by |
+|---|---|---|
+| The sender thread (and the workers it starts) | the sender, both outbound stores, the audit store, the elector, the transport | the workers are joined by `run()` itself before it returns; the sender thread is joined first, before the sender and the stores are reset |
+| The reconciler thread | the reconciler, the request store, the audit store, the elector | joined beside the sender thread, before the reconciler and the stores are reset |
+| The binding-mismatch sink on the connection store | `ServerImpl this` and the audit throttle | cleared with the store still alive, before the store is reset |
+| The `SecretCodec` decrypt-failure audit hook (set in `server.cpp` for the connection credential) | the audit throttle and `ServerImpl this` | cleared before the codec is destroyed (the hook is set to empty, then the codec is reset) |
+| The OAuth token source (inside the sender) | the transport, the connection store's credential open, the clock and the metrics registry | owned by the sender and destroyed with it, which wipes every cached token; it runs before the stores are reset |
+| The submitter authority and the sender backend | the auth manager and the stores | reset after the sender, which uses them |
+
+## For the operator
+
+- **Network flows**: one outbound HTTPS connection per send, from the server to the connection's
+  host and port; an OAuth connection also calls its token endpoint (its token host and port, which
+  may differ) once per token life. Addresses are vetted on every resolve: loopback, private, link-local, metadata and
+  other non-public ranges are refused. Only `https` is used.
+- **Proxy**: the transport does not use an HTTP proxy.
+- **Trust store**: the server's TLS client uses the operating system's trust store (the transport's
+  `ca_cert_path` is empty).
+- **Headers**: the transport sets no `User-Agent`.
+- **Shutdown**: stopping the server can wait for the sends in flight, designed to be about 31 seconds (the 30
+  second deadline plus the transport's drain wait; all workers send at the same time, so the wait is
+  not longer for more of them). That bound is not asserted on every path, and
+  local work such as a CA bundle load can add to it. The transport cannot cancel. Every worker is
+  joined before the sender thread returns, and the sender and reconciler threads are joined before the
+  request and connection stores are closed.
+- **Restoring a backup or promoting a lagging standby**: the rule that an ambiguous send is never
+  repeated lives in the database (the attempt row and the request state). After a restore to a point
+  before a send, or a failover to an asynchronous standby that lacks the last commits, a request that
+  was already sent can come back queued and be sent again. Stop every replica before a restore and
+  keep them stopped until the restored queue has been inspected (the pause flag is stored in the
+  database, so a restore reverts it and pausing the connections first does not help). Expect requests
+  sent after the backup point to be sent again and check the vendor side. Synchronous commit applies
+  to failover only: it lowers the chance that a standby lacks the last commits, and does nothing for
+  a restore. Requests can be
+  submitted from this release, so this matters now.
+- **Upgrading a fleet**: the deployment contract is a hard cutover (a fresh deployment; no
+  in-place, rolling or mixed-version upgrade), so no drain procedure is given. A replica whose pack digest or definition set differs becomes the leader, ends every queued
+  request of that pack `dead` (a changed digest or a definition change is a denial), and the caller
+  key of a dead request stays bound.
+- **Key trouble**: a credential that cannot be decrypted holds its requests (they are retried every
+  minute until they expire) and writes one audit row per distinct failure every 5 minutes on each server process. A vendor that
+  refuses the credential (401) holds the connection for 15 minutes. A stored key
+  that no longer matches its connection (tamper) ends the request `dead`.
+- **OAuth token endpoint trouble**: requests wait with the holds `token_unavailable` or
+  `token_refused`; see [the operator runbook](outbound-runbook.md#the-token-endpoint-refuses-or-is-down).
+- **Metrics**: [metrics](user-manual/metrics.md) lists the `yuzu_server_outbound_*` series this adds,
+  including the three quota series.

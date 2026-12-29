@@ -3,6 +3,7 @@
 #include "dispatch_confined_arms.hpp" // #3424/#3511: ConfinedDispatchOutcome -- DispatchFn/CommandDispatchFn return type
 
 #include "stream_budget.hpp"
+#include "stream_attach.hpp"
 
 #include <yuzu/metrics.hpp>
 #include <yuzu/server/auth.hpp>
@@ -27,6 +28,7 @@
 #include "workflow_engine.hpp"
 #include "instruction_authority.hpp"
 #include "workflow_execute.hpp"  // WorkflowAuthorizeFn (Deps::authorize_dispatch)
+#include "four_eyes_automation.hpp" // four-eyes P2: FourEyesRefusalFn (Deps::four_eyes_refusal)
 #include "workflow_run_port.hpp" // WorkflowRunFn (Deps::workflow_run)
 
 #include <httplib.h>
@@ -41,6 +43,9 @@
 #include <vector>
 
 namespace yuzu::server {
+namespace stream_revalidate {
+struct StreamAuthorityApi; // #7815: stream_authority_api.hpp
+} // namespace stream_revalidate
 
 class CommandCapabilityRegistry;
 
@@ -201,6 +206,9 @@ public:
         /// = nothing proven = the section is not drawn. Do not wire `perm_fn` here: that gate is loud.
         FleetReadFn response_probe_fn;
         AuditFn audit_fn;
+        /// `AuthRoutes::audit_as_session_fn()`: the `GET /sse/executions/{id}` subscribe rows
+        /// name the admitted session. Unwired (tests): `audit_fn`.
+        yuzu::server::stream_attach::AuditAsSessionFn audit_as_session_fn;
         /// #4990: persist-reporting sink for the drawer's `response.forensics.read` row (set-and-
         /// proceed: a failed persist sets `Sec-Audit-Failed` and the drawer still renders). Unwired
         /// is audit-off, the established `AuditFn` contract (`rest_audit.hpp`): no row is written.
@@ -253,10 +261,19 @@ public:
         /// execute route asks per distinct step pair before anything is sent. Unset ⇒ that
         /// route answers 503 "workflow dispatch not available" (fail closed, never "no gate").
         WorkflowAuthorizeFn authorize_dispatch;
+        /// Four-eyes P2: the legacy `POST /api/workflows/{id}/execute` asks it per step before the
+        /// execution row and step one, so a workflow with any step four-eyes refuses sends nothing.
+        /// Unset = not asked (the send-time refusal still stops the run at the refused step).
+        FourEyesRefusalFn four_eyes_refusal;
         /// The credential liveness check the v1 execute route hands its run (see
         /// `WorkflowExecuteRequest::reauthorize`). Unset == the run makes no per-step credential
         /// check: a test seam only, server.cpp always wires it (a lexical gate pins that).
         RevalidateFn revalidate;
+        /// #7815: the stream authority seam of `GET /sse/executions/{id}` (recheck, close audit,
+        /// clock, cadence). Unwired (null) fails CLOSED: the route answers 503 at attach, before
+        /// it takes a lease or a bus subscription, because an unwired seam must never mean "the
+        /// stream is never rechecked". server.cpp always wires it (a lexical gate pins that).
+        std::shared_ptr<const stream_revalidate::StreamAuthorityApi> stream_authority_api;
         /// ADR-0031 WS-A4 (seventh family): the schedule-read seam — replaces
         /// a direct `ScheduleEngine*` reach for `GET /fragments/schedules` /
         /// `GET /api/v1/schedules` (the seamed read triad; the unversioned

@@ -3,7 +3,9 @@
 
 #include "command_capability.hpp"        // CommandCapability / ClassificationError / CommandCapabilityRegistry
 #include "compliance_eval.hpp"
+#include "stream_attach.hpp" // budget_principal: a service token is its own stream principal
 #include "query_int_parse.hpp" // strict_stoi/strict_stoll (#4644)
+#include "stream_authority_api.hpp" // #7815: the stream authority seam of GET /sse/executions/{id}
 #include "dispatch_denial_text.hpp" // describe_dispatch_denial: the shared wording of a build-time denial (ADR-3011)
 #include "dispatch_secrets.hpp"     // secret_reference_refusal: the one reference check (ADR-3011)
 #include "dispatch_destructive_gate.hpp" // BR-001: evaluate_destructive_targeting / requires_explicit_targets
@@ -24,6 +26,7 @@
 #include "mcp_jsonrpc.hpp" // mcp::json_exceeds_depth / kMcpMaxJsonDepth: shared #2437 depth guard
 #include "mcp_policy.hpp"  // mcp::requires_approval (approval_gated_hint)
 #include "principal_quota_gate.hpp" // detail::adopt_quota_slot_into_stream (UP-1)
+#include "principal_class.hpp" // principal_class_resolved: the attach-time class of the close row (#7815)
 #include "product_pack_model.hpp" // #4029: shared row/detail builders + error classifiers
 #include "rest_a4_envelope.hpp"     // detail::error_json_a4, make_correlation_id
 #include "rest_a4_envelope_http.hpp" // detail::a4_denial (deny_service_scoped_scope_estimate) —
@@ -34,6 +37,7 @@
 #include "schedule_model.hpp" // ADR-0031 WS-A4 (seventh family): schedule_row_json, split out of workflow_model.hpp
 #include "workflow_execution_list_model.hpp" // shared REST+MCP parser/row builder for the run list
 #include "workflow_execute_routes.hpp" // #2146 batch B: POST /api/v1/workflows/{id}/execute
+#include "workflow_four_eyes.hpp"      // four_eyes_stop_error, FourEyesRefusalTracker
 #include "workflow_model.hpp" // #4030: shared workflow/workflow-execution row builders
 
 #include <nlohmann/json.hpp>
@@ -42,6 +46,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <deque>
 #include <chrono>
 #include <cstring>
 #include <expected>
@@ -97,8 +102,7 @@ void fragment_note(httplib::Response& res, const char* attr, std::string_view te
 // call, no row. A hint only; the action routes keep their own gate.
 [[nodiscard]] bool approval_gated_hint(const std::optional<auth::Session>& session,
                                        std::string_view securable_type, std::string_view operation) {
-    return session && !session->mcp_tier.empty() &&
-           mcp::requires_approval(session->mcp_tier, securable_type, operation);
+    return session && mcp::approval_gated_hint(session->mcp_tier, securable_type, operation);
 }
 
 // Operate Executions page (`detail?view=page`): the collapsed responses list of the devices
@@ -1493,11 +1497,24 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
     // first-load remains on /fragments/executions/{id}/detail's
     // `execution.detail.view`.
     auto* stream_budget = deps.stream_budget;
+    const auto stream_authority_api = deps.stream_authority_api;
+    const auto audit_as_session = deps.audit_as_session_fn;
     sink.Get(R"(/sse/executions/([A-Za-z0-9_-]{1,128}))",
              [auth_fn, fleet_read_fn, audit_fn, execution_tracker, execution_event_bus,
-              stream_budget](const httplib::Request& req, httplib::Response& res) {
+              stream_budget, stream_authority_api,
+              audit_as_session](const httplib::Request& req, httplib::Response& res) {
                  if (!fleet_read_fn) {
                      spdlog::error("/sse/executions/{{id}}: fleet_read_fn unwired");
+                     res.status = 503;
+                     res.set_content("live updates not available", "text/plain; charset=utf-8");
+                     return;
+                 }
+                 // #7815: the stream authority seam is the only thing that ends this stream when
+                 // the caller's authority changes. An unwired seam must not mean "never
+                 // rechecked": refuse before the gate, the lease and the bus subscription (a
+                 // lexical test pins this check).
+                 if (!stream_authority_api) {
+                     spdlog::error("/sse/executions/{{id}}: stream_authority_api unwired");
                      res.status = 503;
                      res.set_content("live updates not available", "text/plain; charset=utf-8");
                      return;
@@ -1505,9 +1522,32 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                  auto gate = fleet_read_fn(req, res, "Execution", "Read");
                  if (!gate.admitted)
                      return;
-                 auto session = auth_fn(req, res);
-                 if (!session)
+                 // One credential for the whole attach: ownership, audit, lease and recheck use
+                 // the session the gate admitted. The second lookup only confirms it: a
+                 // credential that died in between must not be replaced by another one.
+                 const std::optional<auth::Session>& session = gate.session;
+                 const auto confirmed = auth_fn(req, res);
+                 if (!confirmed)
                      return;
+                 if (!session || !stream_attach::same_credential(*session, *confirmed)) {
+                     spdlog::warn("/sse/executions/{{id}}: the credential changed during attach");
+                     res.status = 503;
+                     res.set_header("Retry-After", "5");
+                     res.set_content("live updates unavailable, retry shortly",
+                                     "text/plain; charset=utf-8");
+                     return;
+                 }
+                 const auto stream_audit = [&](const std::string& result,
+                                               const std::string& target_id,
+                                               const std::string& detail) {
+                     if (audit_as_session)
+                         (void)audit_as_session(
+                             req, *session, auth::role_to_string(auth::effective_role(*session)),
+                             "execution.live_subscribe", result, "Execution", target_id, detail);
+                     else
+                         audit_fn(req, "execution.live_subscribe", result, "Execution", target_id,
+                                  detail);
+                 };
                  if (!execution_tracker) {
                      res.status = 503;
                      res.set_content("tracker not available", "text/plain; charset=utf-8");
@@ -1577,8 +1617,8 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                      // matching its success row below), but uses the SAME
                      // non-distinguishing detail text so no enumeration oracle
                      // is reopened via query_audit_log.
-                     (void)audit_fn(req, "execution.live_subscribe", "denied", "Execution",
-                                    exec_id, "not found or outside caller's fleet-read scope");
+                     stream_audit("denied", exec_id,
+                                  "not found or outside caller's fleet-read scope");
                      res.status = 404;
                      res.set_content("execution not found", "text/plain; charset=utf-8");
                      return;
@@ -1596,7 +1636,7 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                  // Audit every successful subscribe. Dedup is deferred per
                  // governance Deferred-5 / #700; the comment block above this
                  // route registration explains the contract.
-                 audit_fn(req, "execution.live_subscribe", "success", "Execution", exec_id, "");
+                 stream_audit("success", exec_id, "");
 
                  res.set_header("Cache-Control", "no-cache");
                  res.set_header("X-Accel-Buffering", "no");
@@ -1615,9 +1655,12 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                  // memory leak introduced BY the control that exists to bound resources.
                  auto lease = std::make_shared<detail::StreamBudget::Lease>();
                  if (stream_budget != nullptr) {
-                     auto admitted = stream_budget->try_acquire(detail::SseSurface::kDashboardExec,
-                                                                session->username,
-                                                                detail::kPerPrincipalDashboard);
+                     const auto budget_who = stream_attach::budget_principal(*session);
+                     auto admitted = stream_budget->try_acquire(
+                         detail::SseSurface::kDashboardExec, budget_who.key,
+                         detail::kPerPrincipalDashboard,
+                         detail::StreamBudget::Admission::kEnforceCaps, 0, budget_who.ceiling,
+                         detail::kCreatorCeilingDashboard);
                      if (!admitted.lease) {
                          res.status = 429;
                          res.set_header("Retry-After", "5");
@@ -1629,6 +1672,36 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                  }
 
                  auto sink_state = std::make_shared<detail::SseSinkState>();
+
+                 // #7815: the stream authority watch and the close facts, captured now while the
+                 // credential is still good. Built AFTER the lease (a throw here returns it) and
+                 // BEFORE the bus subscription (nothing below can then leak a listener: a
+                 // subscription pins its channel against GC until the releaser unsubscribes it,
+                 // and the releaser exists only once the provider is installed).
+                 //
+                 // The provider outlives this handler, so it rechecks with its OWN copy of the
+                 // request (credential headers). Never read `matches` on the copy: its iterators
+                 // point into the original request's path.
+                 auto attach_request = std::make_shared<const httplib::Request>(req);
+                 auto watch = std::make_shared<stream_revalidate::StreamAuthorityWatch>(
+                     stream_revalidate::make_stream_watch(
+                         stream_authority_api, attach_request, session->username,
+                         {{"Execution", "Read"}},
+                         std::vector<stream_revalidate::ScopeSet>{gate.scope}, {},
+                         stream_attach::credential_id(*session)));
+                 stream_revalidate::StreamCloseInfo close_info;
+                 close_info.surface = detail::SseSurface::kDashboardExec;
+                 close_info.request = attach_request;
+                 close_info.principal = {session->username,
+                                         auth::role_to_string(auth::effective_role(*session)),
+                                         std::string(principal_class_resolved(req))};
+                 close_info.target_type = "Execution";
+                 close_info.target_id = exec_id; // raw id, as execution.live_subscribe names it
+                 close_info.correlation_id = detail::ensure_correlation_id(res);
+                 // The close ends the body cleanly (done() then true), and the socket must close
+                 // with it rather than idle in keep-alive holding a worker no lease counts.
+                 res.set_header("Connection", "close");
+
                  // Replay ring-buffer events newer than the client's
                  // Last-Event-ID header (browser EventSource sets this on
                  // auto-reconnect). No header = cursor 0 = the whole ring buffer is
@@ -1660,15 +1733,24 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                              detail::SseEvent sse;
                              sse.event_type = served->event_type;
                              sse.data = std::to_string(served->id) + "\n" + served->data;
-                             // Bounded, drop-oldest: the provider writes with the
-                             // connection mutex released, so a slow client's queue is what
-                             // grows, and the cap stops it.
+                             // Bounded, drop-oldest, by count and bytes: the provider writes
+                             // with the connection mutex released, so a slow client's queue is
+                             // what grows, and the bounds stop it. A replay longer than the
+                             // count cap loses its oldest frames and the provider reports the
+                             // gap with an `events-dropped` frame.
                              detail::enqueue_bounded(sink_state, std::move(sse));
                              sink_state->cv.notify_one();
                          } catch (...) {
                              // A projection failure drops the event for this stream.
                          }
                      });
+                 // Until the releaser below is installed, a throw must not leave the listener
+                 // on the bus.
+                 detail::UnwindGuard undo_subscribe{[&]() noexcept {
+                     try {
+                         bus->unsubscribe(exec_id, sink_state->sub_id);
+                     } catch (...) {}
+                 }};
                  std::string captured_exec_id = exec_id;
 
                  // UP-1: adopt any pending engine QuotaSlot into this
@@ -1678,97 +1760,132 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                  // adopt_quota_slot_into_stream in principal_quota_gate.hpp).
                  res.set_chunked_content_provider(
                      "text/event-stream",
-                     [sink_state, stream_budget](size_t offset, httplib::DataSink& s) -> bool {
+                     [sink_state, stream_budget, watch, stream_authority_api, close_info,
+                      captured_exec_id](size_t offset, httplib::DataSink& s) -> bool {
                          // Re-implement the existing sse_content_provider in-line
                          // with id-aware framing. We can't reuse `format_sse`
                          // verbatim because it doesn't emit `id:`; the prefixed
                          // `<id>\n<data>` payload we queued above carries the id
                          // we need to peel off here.
-                         std::unique_lock<std::mutex> lk(sink_state->mu);
-                         // #2703 Gate 7 item 2: shutdown close-signal, same
-                         // predicate shape as the /events and /api/v1/events
-                         // siblings — see StreamBudget::closing()'s doc comment.
-                         sink_state->cv.wait_for(lk, std::chrono::seconds(3), [&] {
-                             return !sink_state->queue.empty() ||
-                                    sink_state->dropped_total.load() > 0 ||
-                                    sink_state->closed.load() ||
-                                    (stream_budget && stream_budget->closing());
-                         });
-                         if (sink_state->closed.load() ||
-                             (stream_budget && stream_budget->closing()))
+                         //
+                         // #7815: drain-swap. The queue is swapped out under the sink mutex and
+                         // everything after (the authority recheck, the audit row, every socket
+                         // write) runs with it released, so a stalled reader or a slow auth store
+                         // never blocks a publisher (publishers take the bus mutex, then this
+                         // one). The wait is shortened to the watch's next check.
+                         // A close is final. httplib does not call a provider again after it
+                         // has ended the body, but a second call must still write nothing and
+                         // audit nothing (one close, one row, one count). Checked first, like the
+                         // /api/v1/events route, before anything is taken from the queue.
+                         if (watch->closed())
                              return false;
-                         // Write with the connection mutex released: a bus listener
-                         // takes it to enqueue, and its publisher may be holding a
-                         // per-run lock (see detail::take_queued_events).
-                         const auto dropped = sink_state->dropped_total.exchange(0);
-                         auto batch = detail::take_queued_events(lk, *sink_state);
-                         if (dropped > 0) {
-                             const std::string frame = detail::events_dropped_frame(dropped);
-                             if (!s.write(frame.data(), frame.size()))
+                         std::deque<detail::SseEvent> batch;
+                         std::uint64_t dropped_now = 0;
+                         {
+                             std::unique_lock<std::mutex> lk(sink_state->mu);
+                             // #2703 Gate 7 item 2: shutdown close-signal, same
+                             // predicate shape as the /events and /api/v1/events
+                             // siblings — see StreamBudget::closing()'s doc comment.
+                             sink_state->cv.wait_for(
+                                 lk, watch->wait_hint(std::chrono::seconds(3)), [&] {
+                                     return !sink_state->queue.empty() ||
+                                            sink_state->dropped_total.load() > 0 ||
+                                            sink_state->closed.load() ||
+                                            (stream_budget && stream_budget->closing());
+                                 });
+                             if (sink_state->closed.load() ||
+                                 (stream_budget && stream_budget->closing()))
                                  return false;
+                             dropped_now = sink_state->dropped_total.exchange(0);
+                             // Swaps the queue out, clears its byte count and releases `lk`.
+                             batch = detail::take_queued_events(lk, *sink_state);
                          }
-                         for (auto& ev : batch) {
-                             // Split <id>\n<data>
-                             std::string id_part, data_part;
-                             if (auto nl = ev.data.find('\n'); nl != std::string::npos) {
-                                 id_part = ev.data.substr(0, nl);
-                                 data_part = ev.data.substr(nl + 1);
-                             } else {
-                                 data_part = std::move(ev.data);
-                             }
-                             std::string out = "id: " + id_part + "\n" + "event: " + ev.event_type +
-                                               "\n" + "data: " + data_part + "\n\n";
-                             const char* p = out.data();
-                             std::size_t rem = out.size();
-                             constexpr std::size_t kMaxSlice = 8192;
-                             while (rem > 0) {
-                                 auto n = std::min(rem, kMaxSlice);
-                                 if (!s.write(p, n))
-                                     return false;
-                                 p += n;
-                                 rem -= n;
-                             }
+                         stream_revalidate::note_frames_dropped(*stream_authority_api,
+                                                                detail::SseSurface::kDashboardExec,
+                                                                dropped_now);
+
+                         // The recheck, only when due, with NO mutex held. A close for lost or
+                         // unconfirmed authority discards the swapped frames unwritten: they
+                         // were projected under the authority that has just been lost or
+                         // changed. They stay in the bus ring, so a reconnect that is still
+                         // authorised replays them under its own scope. A lifetime close found
+                         // nothing wrong, and a reconnect after the execution finished gets 410,
+                         // so it writes them first, for as long as no recheck falls due.
+                         const auto write_pending =
+                             [&](const std::function<bool()>& stop) -> detail::SseBatchWrite {
+                             if (dropped_now > 0 &&
+                                 !detail::write_sse_slices(s, detail::format_dropped_marker(
+                                                                  dropped_now, captured_exec_id)))
+                                 return {false, 0};
+                             return detail::write_sse_batch(s, batch,
+                                                            detail::format_id_prefixed_sse, stop);
+                         };
+                         auto& authority = *watch;
+                         const auto decision = authority.on_pass();
+                         if (decision.action ==
+                             stream_revalidate::StreamAuthorityWatch::Action::kClose) {
+                             // By REASON: auth_unavailable is also a stream-renew.
+                             if (decision.reason ==
+                                 stream_revalidate::StreamCloseReason::kLifetimeExpired)
+                                 (void)write_pending([&] { return authority.authority_due(); });
+                             return stream_revalidate::close_stream(s, *stream_authority_api,
+                                                                    close_info, decision);
+                         }
+
+                         const auto done = write_pending([&] { return authority.due(); });
+                         if (!done.ok) {
+                             stream_revalidate::note_client_disconnect(
+                                 *stream_authority_api, detail::SseSurface::kDashboardExec);
+                             return false;
+                         }
+                         if (done.next < batch.size()) {
+                             // The watch is due: go straight back to it.
+                             detail::requeue_bounded(sink_state, batch, done.next);
+                             return true;
                          }
                          static const char* keepalive = "event: heartbeat\ndata: \n\n";
-                         if (!s.write(keepalive, std::strlen(keepalive)))
+                         if (!s.write(keepalive, std::strlen(keepalive))) {
+                             stream_revalidate::note_client_disconnect(
+                                 *stream_authority_api, detail::SseSurface::kDashboardExec);
                              return false;
+                         }
                          (void)offset;
                          return true;
                      },
                      detail::adopt_quota_slot_into_stream(
-                         [sink_state, bus, captured_exec_id,
-                          lease](bool /*success*/) noexcept {
+                         [sink_state, bus, captured_exec_id, lease](bool /*success*/) noexcept {
                              // noexcept + catch-all: runs from ~Response, a DESTRUCTOR,
                              // so an escaping exception is std::terminate whatever
                              // httplib does (#2037's class). The lock_guard below is
                              // the throw site that made the guard necessary. Matches
                              // the MCP sibling.
                              try {
-                             {
-                                 // Under the sink mutex — `closed` is the provider's wait
-                                 // predicate, and a store between its check and its atomic
-                                 // release-and-block is a lost wakeup. Matches the shared
-                                 // sse_resource_release in event_bus.hpp.
-                                 std::lock_guard<std::mutex> lk(sink_state->mu);
-                                 sink_state->closed.store(true);
-                             }
-                             sink_state->cv.notify_all();
-                             // unsubscribe stays OUTSIDE the sink lock (publishers take the bus mutex
-                             // then the sink mutex, so unsubscribing under `mu` inverts that order) and
-                             // in its OWN try so that unsubscribe's OWN throw cannot skip the steps
-                             // after it (the metrics decrement / lease return). A leaked subscription
-                             // pins the sink for the life of the process; contain it, do not propagate
-                             // it out of this ~Response-invoked releaser.
-                             try {
-                                 bus->unsubscribe(captured_exec_id, sink_state->sub_id);
-                             } catch (...) {
-                             }
-                             // The lease dies with this lambda, returning the worker to the
-                             // one budget every streaming surface shares (ADR-0034).
+                                 {
+                                     // Under the sink mutex — `closed` is the provider's wait
+                                     // predicate, and a store between its check and its atomic
+                                     // release-and-block is a lost wakeup. Matches the shared
+                                     // sse_resource_release in event_bus.hpp.
+                                     std::lock_guard<std::mutex> lk(sink_state->mu);
+                                     sink_state->closed.store(true);
+                                 }
+                                 sink_state->cv.notify_all();
+                                 // unsubscribe stays OUTSIDE the sink lock (publishers take the bus
+                                 // mutex then the sink mutex, so unsubscribing under `mu` inverts
+                                 // that order) and in its OWN try so that unsubscribe's OWN throw
+                                 // cannot skip the steps after it (the metrics decrement / lease
+                                 // return). A leaked subscription pins the sink for the life of the
+                                 // process; contain it, do not propagate it out of this
+                                 // ~Response-invoked releaser.
+                                 try {
+                                     bus->unsubscribe(captured_exec_id, sink_state->sub_id);
+                                 } catch (...) {}
+                                 // The lease dies with this lambda, returning the worker to the
+                                 // one budget every streaming surface shares (ADR-0034).
                              } catch (...) {
                                  // Contained — see the note above.
                              }
                          }));
+                 undo_subscribe.dismiss();
              });
 
     // guardian-confinement-2298: fleet-wide schedule list has no single
@@ -2555,6 +2672,8 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                                                     cmd_dispatch, cmd_dispatch_concurrency,
                                                     caller_fn, approval_manager,
                                                     capability_registry, metrics,
+                                                    four_eyes_precheck = deps.four_eyes_refusal,
+                                                    authorize_step = deps.authorize_dispatch,
                                                     stream_budget = deps.stream_budget,
                                                     draining = deps.draining,
                                                     run_budget = deps.workflow_run_budget](  // BR2-001/BR3-001
@@ -2681,14 +2800,22 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                         blocked = true; // unknown mode — fail closed
                     }
                     if (blocked) {
+                        // Audited and typed as the four-eyes refusal below is, so a refused run
+                        // leaves a row whichever check stopped it.
+                        audit_fn(
+                            req, "workflow.execute", "denied", "workflow", workflow_id,
+                            "reason=approval_required step=" + audit_token(step.instruction_id) +
+                                " action=" + audit_token(step_def.plugin) + "." +
+                                audit_token(step_def.action) + " sent=none");
                         res.status = 403;
                         res.set_content(
                             detail::a4_error(
-                                res, "workflow step '" + step.label +
-                                        "' references instruction '" + step.instruction_id +
-                                        "' which requires approval (mode: " +
-                                        step_def.approval_mode +
-                                        "). Submit each instruction individually for approval."),
+                                res,
+                                "workflow step '" + step.label + "' references instruction '" +
+                                    step.instruction_id +
+                                    "' which requires approval (mode: " + step_def.approval_mode +
+                                    "). Submit each instruction individually for approval.",
+                                {.reason = "approval_required"}),
                             "application/json");
                         return;
                     }
@@ -2772,6 +2899,69 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                     if (!*step_def_result)
                         continue;
                     const auto& step_def = **step_def_result;
+                    // Four-eyes P2 (ADR-1009, owner ruling D2 A): while four-eyes is
+                    // enforcing, a workflow with ANY step that changes a device is refused
+                    // whole, here, before the execution row and before step one, as the v1
+                    // and MCP twins' pre-check (`prepare_workflow_execute`) refuses it.
+                    // Without this, the steps ahead of the refused one were sent first (the
+                    // send-time answer below).
+                    if (const auto four_eyes_refused = yuzu::server::ask_four_eyes(
+                        four_eyes_precheck, step_def.plugin, step_def.action)) {
+                        // The caller's own answer for the step first, as the shared chokepoint
+                        // orders it (permission before four-eyes): a caller who may not run the
+                        // step is told that, not that a second person is needed. Asked only when
+                        // four-eyes refuses, so the cascade below is untouched otherwise.
+                        yuzu::server::detail::DispatchDenial denial{
+                            *four_eyes_refused, {}, yuzu::server::authz::Operation::Execute};
+                        if (authorize_step) {
+                            if (auto decision =
+                                    authorize_step(caller, step_def.plugin, step_def.action);
+                                !decision)
+                                denial = decision.error();
+                        }
+                        const auto refused = std::optional{denial.reason};
+                        const auto text =
+                            describe_dispatch_denial(*refused, step_def.plugin, step_def.action,
+                                                     denial, DenialSurface::kRest);
+                        const bool retryable = yuzu::server::zero_reach_denial(*refused).retryable;
+                        const std::string token(yuzu::server::detail::to_string(*refused));
+                        // Counted as the chokepoint and the v1/MCP pre-check count a refusal.
+                        if (metrics) {
+                            try {
+                                metrics
+                                    ->counter("yuzu_server_dispatch_denied_total",
+                                              {{"reason", token}})
+                                    .increment();
+                            } catch (...) { // NOLINT(bugprone-empty-catch)
+                                // observability must never fail the request
+                            }
+                        }
+                        audit_fn(req, "workflow.execute", "denied", "workflow", workflow_id,
+                                 "reason=" + token + " step=" + audit_token(step.instruction_id) +
+                                     " action=" + audit_token(step_def.plugin) + "." +
+                                     audit_token(step_def.action) + " sent=none");
+                        const int denial_status = denial_http_status(text.cls);
+                        res.set_header("HX-Trigger",
+                                       nlohmann::json({{"showToast", {{"message", text.message},
+                                                                      {"level", "error"}}}})
+                                           .dump());
+                        res.status = denial_status;
+                        res.set_content(
+                            nlohmann::json(
+                                {{"error",
+                                 {{"code", denial_status},
+                                  {"message", text.message},
+                                  {"remediation", text.remediation},
+                                  {"reason", token},
+                                  {"retry_after_ms",
+                                   retryable ? nlohmann::json(kRetryableDenialRetryAfterMs)
+                                             : nlohmann::json(nullptr)},
+                                  {"correlation_id", detail::ensure_correlation_id(res)}}},
+                                 {"meta", {{"api_version", "v1"}}}})
+                                .dump(),
+                            "application/json");
+                        return;
+                    }
                     // SAME chokepoint dispatch_fn's own per-step gate below
                     // uses — evaluate_destructive_targeting from
                     // dispatch_destructive_gate.hpp, not a copy. scope_key_present
@@ -2836,16 +3026,34 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
         bool late_targeting_denied = false;
         std::string late_targeting_reason;
 
+        // Four-eyes refusal at send time (the chokepoint's SecondPersonRequired and
+        // FourEyesStateUnknown). Same capture pattern and the same reason: dispatch_fn cannot
+        // audit or answer, and without this the route below audits "success" and answers 202
+        // for a run whose step was refused. The tracker keeps the refusal the way the engine
+        // keeps its own `refusal_stop`: the one the step's LAST attempt ended on, the last of
+        // them within that attempt, forgotten only when a later attempt of the step is actually
+        // dispatched (workflow_four_eyes.hpp), never by a later send of the same attempt, and
+        // never by an attempt the engine announced but did not make (the run's deadline or a
+        // shutdown stopped it first). The chokepoint has already counted every refusal in
+        // yuzu_server_dispatch_denied_total, so this route counts nothing.
+        yuzu::server::FourEyesRefusalTracker four_eyes;
+        // True once any dispatch of this run sent to an agent, in any step, item or attempt. It
+        // decides whether the refusal answer may invite a retry: a run that sent nothing can be
+        // started again, a run that sent something must not be repeated blind.
+        bool run_sent_any = false;
+
         // Create a dispatch function that uses the real command dispatch.
         // caller is captured by value (workflow_engine->execute invokes this
         // synchronously below, but a value capture is lifetime-safe
         // regardless) so every step narrows to AND identifies the operator.
-        auto dispatch_fn =
-            [instruction_store, &cmd_dispatch, &cmd_dispatch_concurrency, caller,
-             capability_registry, &late_targeting_denied, &late_targeting_reason](  // BR2-001/BR4-001
-                const std::string& instruction_id, const std::string& agent_ids_json,
-                const std::string& parameters_json)
+        auto dispatch_fn = [instruction_store, &cmd_dispatch, &cmd_dispatch_concurrency, caller,
+                            capability_registry, &late_targeting_denied, &late_targeting_reason,
+                            &four_eyes, &run_sent_any]( // BR2-001/BR4-001
+                               const std::string& instruction_id, const std::string& agent_ids_json,
+                               const std::string& parameters_json)
             -> std::expected<std::string, yuzu::server::StepDispatchError> {
+            // The first dispatch of a (step, attempt) forgets the refusal an earlier attempt left.
+            four_eyes.on_dispatch();
             // Look up the instruction definition to get plugin + action
             if (!instruction_store || !instruction_store->is_open())
                 return std::unexpected<std::string>("instruction store not available");
@@ -2967,8 +3175,31 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
             const auto& command_id = dispatch_outcome.command_id;
             const auto sent = dispatch_outcome.sent;
 
+            // A four-eyes refusal is read BEFORE the zero-reach fold below, which would turn it
+            // into "no agents reached" and let the route answer 202 and audit success. The other
+            // denial reasons (the secret refusals) still read as generic zero reach here, as
+            // before. Permanent unless the refusal is a failed state read, which the step's retry
+            // policy may try again.
+            if (dispatch_outcome.denied) {
+                const auto denial = yuzu::server::zero_reach_denial(dispatch_outcome.denied->reason);
+                // Ends the run at this step once its retries are spent, whatever the step's
+                // on_failure policy says: the steps before it stay applied, the later ones are
+                // recorded skipped with the token. The factory answers only for the two
+                // four-eyes reasons.
+                if (auto stop = yuzu::server::four_eyes_stop_error(
+                        dispatch_outcome.denied->reason,
+                        "no agents reached for " + instruction_id + " (" +
+                            std::string(denial.token) + ")",
+                        /*permanent=*/!denial.retryable, std::string(denial.token))) {
+                    four_eyes.refused(
+                        {*dispatch_outcome.denied, instruction_id, def.plugin, def.action});
+                    return std::unexpected(std::move(*stop));
+                }
+            }
+
             if (sent == 0)
                 return std::unexpected<std::string>("no agents reached for " + instruction_id);
+            run_sent_any = true;
 
             return nlohmann::json({{"status", "dispatched"},
                                    {"command_id", command_id},
@@ -2998,6 +3229,18 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                 return true;
             deadline_hit = true;
             return false;
+        };
+        // The engine announces an attempt BEFORE it asks whether the run may go on, so the
+        // announcement only tells the tracker which (step, attempt) the next dispatch belongs to;
+        // the refusal is forgotten by that dispatch, not here.
+        control.on_attempt = [&four_eyes](int step_index, int attempt) {
+            four_eyes.on_attempt(step_index, attempt);
+        };
+        // The engine ended the run because the server is stopping. Recorded so the closing row can
+        // say so; nothing else changes (the engine skips the unstarted steps itself).
+        bool interrupted = false;
+        control.on_interrupted = [&interrupted] {
+            interrupted = true;
         };
         auto result = workflow_engine->execute(workflow_id, agent_ids, dispatch_fn, condition_fn,
                                                control);
@@ -3044,12 +3287,99 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
             }
             audit_fn(req, "workflow.execute", "denied", "workflow", workflow_id,
                      "reason=" + late_targeting_reason + " (late; execution_id=" + *result + ")");
-        } else {
+        }
+        // Why the run ended early, when the route learned it: the run's deadline, or a server
+        // shutdown. Both ends of the closing row (success or denied) name it, so audit agrees
+        // with the stored run.
+        const std::string stop_note = deadline_hit  ? " (run stopped: deadline_exceeded)"
+                                      : interrupted ? " (run stopped: server_shutdown)"
+                                                    : "";
+        // The refusal that STANDS at the end of the run: the one the last attempt of the step the
+        // run stopped on ended on, or one the run's deadline or a shutdown stopped the retries of
+        // before any retry was dispatched (the retry never got past it).
+        const auto& four_eyes_refusal = four_eyes.standing();
+        if (four_eyes_refusal) {
+            // A step was refused by the four-eyes check at send time. docs/user-manual/four-eyes.md
+            // "Who sees a refusal": a request-driven surface answers the caller and writes a denied
+            // audit row naming the reason. The run exists (earlier steps stay applied), so the row
+            // carries its execution id and so does the answer. Like the twins' per-step row it
+            // names the step and the action; `run_outcome=partial` says something was sent first.
+            const auto reason_token = std::string(
+                yuzu::server::detail::to_string(four_eyes_refusal->denial.reason));
+            audit_fn(req, "workflow.execute", "denied", "workflow", workflow_id,
+                     "reason=" + reason_token +
+                         " step=" + audit_token(four_eyes_refusal->instruction_id) +
+                         " action=" + audit_token(four_eyes_refusal->plugin) + "." +
+                         audit_token(four_eyes_refusal->action) +
+                         (run_sent_any ? " run_outcome=partial" : "") +
+                         " (execution_id=" + *result + ")" + stop_note);
+        }
+        if (!late_targeting_denied && !four_eyes_refusal) {
             audit_fn(req, "workflow.execute", "success", "workflow", workflow_id,
-                     "execution_id=" + *result +
-                         (deadline_hit ? " (run stopped: deadline_exceeded)" : ""));
+                     "execution_id=" + *result + stop_note);
         }
         emit_fn("workflow.executed", req);
+        if (four_eyes_refusal) {
+            // The refusal, not "Workflow execution started". A run that sent nothing answers with
+            // the class status (403 permanent, 500 retryable). A refusal that stands stands even
+            // when the run's deadline or a shutdown also ended it: the step was refused and not got
+            // past, and a 202 would hide that.
+            const auto text = describe_dispatch_denial(
+                four_eyes_refusal->denial.reason, four_eyes_refusal->plugin,
+                four_eyes_refusal->action, four_eyes_refusal->denial, DenialSurface::kRest);
+            const bool retryable =
+                yuzu::server::zero_reach_denial(four_eyes_refusal->denial.reason).retryable;
+            if (run_sent_any) {
+                // The run had already sent steps when the refusal stopped it, and they stay
+                // applied. A 403/500 would invite the caller to run it again, which sends them
+                // again, so this answers like the v1 twin's aborted run: 202, status `aborted`, the
+                // refusal token as `reason`, `retryable:false`. A client branches on the body
+                // `status`, not on the HTTP code. The denied audit row above still names the
+                // reason.
+                const auto message =
+                    text.message +
+                    "; the steps before it were already sent and stay applied, the steps after it "
+                    "were skipped, and running the workflow again repeats the sent steps";
+                res.set_header("HX-Trigger",
+                               nlohmann::json({{"showToast", {{"message", message},
+                                                              {"level", "warning"}}}})
+                                   .dump());
+                res.status = 202;
+                res.set_content(
+                    nlohmann::json({{"execution_id", *result},
+                                    {"status", "aborted"},
+                                    {"reason", std::string(yuzu::server::detail::to_string(
+                                                   four_eyes_refusal->denial.reason))},
+                                    {"retryable", false},
+                                    {"message", message},
+                                    {"remediation", text.remediation}})
+                        .dump(),
+                    "application/json");
+                return;
+            }
+            const int denial_status = denial_http_status(text.cls);
+            res.set_header("HX-Trigger",
+                           nlohmann::json({{"showToast", {{"message", text.message},
+                                                          {"level", "error"}}}})
+                               .dump());
+            res.status = denial_status;
+            res.set_content(
+                nlohmann::json(
+                    {{"error",
+                      {{"code", denial_status},
+                       {"message", text.message},
+                       {"remediation", text.remediation},
+                       {"reason", std::string(yuzu::server::detail::to_string(
+                                      four_eyes_refusal->denial.reason))},
+                       {"execution_id", *result},
+                       {"retry_after_ms", retryable ? nlohmann::json(kRetryableDenialRetryAfterMs)
+                                                    : nlohmann::json(nullptr)},
+                       {"correlation_id", detail::ensure_correlation_id(res)}}},
+                     {"meta", {{"api_version", "v1"}}}})
+                    .dump(),
+                "application/json");
+            return;
+        }
         res.set_header(
             "HX-Trigger",
             R"({"showToast":{"message":"Workflow execution started","level":"success"}})");
@@ -4242,7 +4572,7 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                            {"message", text.message},
                            {"remediation", text.remediation},
                            {"reason", std::string(detail::to_string(build_denial->reason))},
-                           {"retry_after_ms", internal ? nlohmann::json(5000) : nlohmann::json(nullptr)},
+                           {"retry_after_ms", internal ? nlohmann::json(kRetryableDenialRetryAfterMs) : nlohmann::json(nullptr)},
                            {"correlation_id", detail::ensure_correlation_id(res)}}},
                          {"meta", {{"api_version", "v1"}}}})
                         .dump(),
@@ -4556,9 +4886,185 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
             else
                 return; // auth_fn answered 401
         }
+        // The dispatch reason of the first fragment the authorizer refused (`second_person_required`,
+        // `forbidden`, ...), so a pack refused for it answers with `error.reason`. install() runs
+        // install_fn synchronously below and reports only a string error, whose prefix keeps the class.
+        std::string authz_refusal_reason;
+        // #10614: the authorization a pack's PolicyFragment and Policy documents need. The pack's
+        // pre-check asks it for every document before anything is stored, so a refusal stores
+        // nothing; install_fn asks it again as each document is stored, which catches an answer
+        // that changed in between (the store then removes what this install stored). A refusal
+        // writes its audit row once: a pre-check refusal ends the install before install_fn runs.
+        // Returns the fragment's pair snapshot ("" when it names no instruction). With
+        // `precheck`, an unknown instruction (a document error, not an authorization one) is
+        // returned unaudited, for install_fn to report.
+        const auto authorize_fragment =
+            [&](const std::string& yaml_source,
+                bool precheck) -> std::expected<std::string, std::string> {
+            // WP06 F4: a pack's PolicyFragment is authorized exactly like
+            // POST /api/policy-fragments: the installing principal must be authorized for the
+            // pair of every instruction it names (resolved NOW, so an instruction that exists
+            // is seen), and the answers are stored as the snapshot, two fields each. Unwired
+            // is refused. The error's prefix carries the HTTP class through the pack's
+            // string-typed error (product_pack_error_status): 403 refused, 503 unavailable,
+            // and an UNKNOWN instruction (400) is a plain validation error, never 403.
+            nlohmann::json pairs = nlohmann::json::object();
+            const auto named = PolicyStore::peek_fragment_instructions(yaml_source);
+            // Every refused fragment leaves its own audit row, named by the fragment, with the
+            // same result and reason token the fragment route records (an outage is `error`,
+            // never `denied`). The pack's own row only counts the failures.
+            const auto audit_refused = [&](std::string_view result, const std::string& detail) {
+                if (audit_fn)
+                    audit_fn(req, "policy_fragment.create", std::string(result), "policy_fragment",
+                             PolicyStore::peek_fragment_name(yaml_source),
+                             detail + " source=product_pack");
+            };
+            if (!named.empty() && !authorize_instruction_fn) {
+                audit_refused("error", "reason=authorize_unwired");
+                return std::unexpected(std::string(kProductPackAuthzMisconfiguredPrefix) +
+                                       "instruction authorization is not available");
+            }
+            for (const auto& n : named) {
+                if (pairs.contains(n.id))
+                    continue; // one id named by two sections is authorized once
+                const auto a = authorize_instruction_fn(req, n.id);
+                if (!a.ok) {
+                    const std::string what = "policy fragment " + n.role + " instruction " + n.id;
+                    const std::string reason = a.message.empty() ? "refused" : a.message;
+                    const auto cls = classify_authority_refusal(a.status == 0 ? 403 : a.status);
+                    std::string detail = "reason=" + std::string(cls.reason) + " role=" + n.role;
+                    if (!a.denial_reason.empty())
+                        detail += " dispatch_reason=" + audit_token(a.denial_reason);
+                    if (!(precheck && a.status == 400)) // the store loop reports and audits it
+                        audit_refused(cls.result, detail);
+                    if (a.status == 503)
+                        return std::unexpected(std::string(kProductPackAuthzUnavailablePrefix) +
+                                               what + " could not be authorized: " + reason);
+                    if (a.status == 400) // unknown instruction: validation, not authorization
+                        return std::unexpected(what + ": " + reason);
+                    if (authz_refusal_reason.empty())
+                        authz_refusal_reason = a.denial_reason;
+                    // fjarvis-3: word the refusal by its dispatch reason. Only `forbidden`
+                    // (or no reason) is about the installer's grants; a gate refusal is not.
+                    const char* why = " is not authorized for the installing principal: ";
+                    if (a.denial_reason == "approval_required")
+                        why = " needs an approval this install does not carry: ";
+                    else if (a.denial_reason == "kill_switched")
+                        why = " is switched off by its kill switch: ";
+                    else if (a.denial_reason == "second_person_required")
+                        why = " needs a second person's approval, which no grant lifts while "
+                              "four-eyes is enforcing: ";
+                    else if (a.denial_reason == "unclassified" || a.denial_reason == "ambiguous")
+                        why = " is not an action policy evaluation can dispatch: ";
+                    return std::unexpected(std::string(kProductPackAuthzDeniedPrefix) + what + why +
+                                           reason);
+                }
+                if (a.plugin.empty() || a.action.empty()) {
+                    audit_refused("error", "reason=authorize_no_pair role=" + n.role);
+                    return std::unexpected(std::string(kProductPackAuthzMisconfiguredPrefix) +
+                                           "instruction authorization returned no plugin and "
+                                           "action for " +
+                                           n.id);
+                }
+                pairs[n.id] = nlohmann::json{{"plugin", a.plugin}, {"action", a.action}};
+            }
+            return pairs.empty() ? std::string{} : pairs.dump();
+        };
+        // A Policy bound to a fragment with pairs is asked the Forensics:Read decision over them
+        // (#9402). `name` is the policy's, for the audit row and the error.
+        const auto authorize_policy_pairs =
+            [&](const std::string& name,
+                const std::string& instruction_pairs) -> std::expected<void, std::string> {
+            if (instruction_pairs.empty())
+                return {};
+            const auto audit_refused = [&](std::string_view result, const std::string& detail) {
+                if (audit_fn)
+                    audit_fn(req, "policy.create", std::string(result), "policy", name,
+                             detail + " source=product_pack");
+            };
+            if (!policy_binding_refusal_fn) {
+                audit_refused("error", "reason=authorize_unwired");
+                return std::unexpected(std::string(kProductPackAuthzMisconfiguredPrefix) +
+                                       "policy authorization is not available");
+            }
+            const auto refusal = policy_binding_refusal_fn(req, instruction_pairs);
+            if (!refusal)
+                return {};
+            const auto cls = classify_authority_refusal(refusal->status);
+            std::string detail = "reason=" + std::string(cls.reason);
+            if (!refusal->denial_reason.empty())
+                detail += " dispatch_reason=" + audit_token(refusal->denial_reason);
+            audit_refused(cls.result, detail);
+            if (refusal->status == 503)
+                return std::unexpected(std::string(kProductPackAuthzUnavailablePrefix) + "policy " +
+                                       name + " could not be authorized: " + refusal->message);
+            // The same `error.reason` the fragment arm gives: the first refusal's dispatch token
+            // (`second_person_required`, `forbidden`, ...).
+            if (authz_refusal_reason.empty())
+                authz_refusal_reason = refusal->denial_reason;
+            return std::unexpected(
+                std::string(kProductPackAuthzDeniedPrefix) + "policy " + name +
+                " is not authorized for the installing principal: " + refusal->message);
+        };
+        // The pre-check (#10614): every authorization the pack needs, before the first document is
+        // stored. Only an authorization answer (a refusal, an outage, a misconfiguration) stops the
+        // install here; any other fault of a document is left to install_fn, which reports it as
+        // that document's error (#3479). A Policy whose fragment is in the pack is asked
+        // over the pairs the pre-check just authorized for it (a fragment's id is its YAML `id:`;
+        // a fragment with none gets a generated id no Policy can name).
+        std::unordered_map<std::string, std::string> pack_fragment_pairs;
+        const auto is_authz_error = [](std::string_view e) {
+            return e.starts_with(kProductPackAuthzDeniedPrefix) ||
+                   e.starts_with(kProductPackAuthzUnavailablePrefix) ||
+                   e.starts_with(kProductPackAuthzMisconfiguredPrefix);
+        };
+        ItemPrecheckFn precheck_fn =
+            [&](const std::string& kind,
+                const std::string& yaml_source) -> std::expected<void, std::string> {
+            if (kind == "PolicyFragment") {
+                auto pairs = authorize_fragment(yaml_source, /*precheck=*/true);
+                if (!pairs)
+                    return is_authz_error(pairs.error()) ? std::unexpected(std::move(pairs.error()))
+                                                         : std::expected<void, std::string>{};
+                if (const auto id = PolicyStore::peek_fragment_id(yaml_source); !id.empty())
+                    pack_fragment_pairs.emplace(id, std::move(*pairs));
+                return {};
+            }
+            if (kind == "Policy") {
+                const auto fragment_ref = PolicyStore::peek_policy_fragment(yaml_source);
+                if (fragment_ref.empty())
+                    return {};
+                std::string instruction_pairs;
+                if (const auto in_pack = pack_fragment_pairs.find(fragment_ref);
+                    in_pack != pack_fragment_pairs.end()) {
+                    instruction_pairs = in_pack->second;
+                } else {
+                    if (!policy_store || !policy_store->is_open())
+                        return {};
+                    const auto frag = policy_store->get_fragment(fragment_ref);
+                    if (!frag) {
+                        // A failed read is an authorization that could not be checked: refused
+                        // here, before anything is stored, with the row install_fn would write.
+                        const auto name = PolicyStore::peek_fragment_name(yaml_source);
+                        if (audit_fn)
+                            audit_fn(req, "policy.create", "error", "policy", name,
+                                     "reason=authorization_unavailable source=product_pack");
+                        return std::unexpected(std::string(kProductPackAuthzUnavailablePrefix) +
+                                               "policy " + name +
+                                               ": its fragment could not be read");
+                    }
+                    if (!*frag)
+                        return {}; // unknown: install_fn answers it
+                    instruction_pairs = (*frag)->instruction_pairs;
+                }
+                return authorize_policy_pairs(PolicyStore::peek_fragment_name(yaml_source),
+                                              instruction_pairs);
+            }
+            return {};
+        };
         auto install_fn =
-            [instruction_store, policy_store, workflow_engine, authorize_instruction_fn,
-             policy_binding_refusal_fn, &audit_fn, &installer, &req](
+            [instruction_store, policy_store, workflow_engine, &audit_fn, &installer, &req,
+             &authorize_fragment, &authorize_policy_pairs](
                 const std::string& kind,
                 const std::string& yaml_source) -> std::expected<std::string, std::string> {
             if (kind == "InstructionDefinition") {
@@ -4596,71 +5102,10 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
             } else if (kind == "PolicyFragment") {
                 if (!policy_store || !policy_store->is_open())
                     return std::unexpected("policy store not available");
-                // WP06 F4: a pack's PolicyFragment is authorized exactly like
-                // POST /api/policy-fragments: the installing principal must be authorized for the
-                // pair of every instruction it names (resolved NOW, so an instruction that exists
-                // is seen), and the answers are stored as the snapshot, two fields each. Unwired
-                // is refused. The error's prefix carries the HTTP class through the pack's
-                // string-typed error (product_pack_error_status): 403 refused, 503 unavailable,
-                // and an UNKNOWN instruction (400) is a plain validation error, never 403.
-                nlohmann::json pairs = nlohmann::json::object();
-                const auto named = PolicyStore::peek_fragment_instructions(yaml_source);
-                // Every refused fragment leaves its own audit row, named by the fragment, with the
-                // same result and reason token the fragment route records (an outage is `error`,
-                // never `denied`). The pack's own row only counts the failures.
-                const auto audit_refused = [&](std::string_view result, const std::string& detail) {
-                    if (audit_fn)
-                        audit_fn(req, "policy_fragment.create", std::string(result),
-                                 "policy_fragment", PolicyStore::peek_fragment_name(yaml_source),
-                                 detail + " source=product_pack");
-                };
-                if (!named.empty() && !authorize_instruction_fn) {
-                    audit_refused("error", "reason=authorize_unwired");
-                    return std::unexpected(std::string(kProductPackAuthzMisconfiguredPrefix) +
-                                           "instruction authorization is not available");
-                }
-                for (const auto& n : named) {
-                    if (pairs.contains(n.id))
-                        continue; // one id named by two sections is authorized once
-                    const auto a = authorize_instruction_fn(req, n.id);
-                    if (!a.ok) {
-                        const std::string what =
-                            "policy fragment " + n.role + " instruction " + n.id;
-                        const std::string reason = a.message.empty() ? "refused" : a.message;
-                        const auto cls = classify_authority_refusal(a.status == 0 ? 403 : a.status);
-                        std::string detail =
-                            "reason=" + std::string(cls.reason) + " role=" + n.role;
-                        if (!a.denial_reason.empty())
-                            detail += " dispatch_reason=" + audit_token(a.denial_reason);
-                        audit_refused(cls.result, detail);
-                        if (a.status == 503)
-                            return std::unexpected(std::string(kProductPackAuthzUnavailablePrefix) +
-                                                   what + " could not be authorized: " + reason);
-                        if (a.status == 400) // unknown instruction: validation, not authorization
-                            return std::unexpected(what + ": " + reason);
-                        // fjarvis-3: word the refusal by its dispatch reason. Only `forbidden`
-                        // (or no reason) is about the installer's grants; a gate refusal is not.
-                        const char* why = " is not authorized for the installing principal: ";
-                        if (a.denial_reason == "approval_required")
-                            why = " needs an approval this install does not carry: ";
-                        else if (a.denial_reason == "kill_switched")
-                            why = " is switched off by its kill switch: ";
-                        else if (a.denial_reason == "unclassified" || a.denial_reason == "ambiguous")
-                            why = " is not an action policy evaluation can dispatch: ";
-                        return std::unexpected(std::string(kProductPackAuthzDeniedPrefix) + what +
-                                               why + reason);
-                    }
-                    if (a.plugin.empty() || a.action.empty()) {
-                        audit_refused("error", "reason=authorize_no_pair role=" + n.role);
-                        return std::unexpected(std::string(kProductPackAuthzMisconfiguredPrefix) +
-                                               "instruction authorization returned no plugin and "
-                                               "action for " + n.id);
-                    }
-                    pairs[n.id] = nlohmann::json{{"plugin", a.plugin}, {"action", a.action}};
-                }
-                return policy_store->create_fragment(yaml_source,
-                                                     pairs.empty() ? std::string{} : pairs.dump(),
-                                                     installer);
+                auto pairs = authorize_fragment(yaml_source, /*precheck=*/false);
+                if (!pairs)
+                    return std::unexpected(std::move(pairs.error()));
+                return policy_store->create_fragment(yaml_source, *pairs, installer);
             } else if (kind == "Policy") {
                 if (!policy_store || !policy_store->is_open())
                     return std::unexpected("policy store not available");
@@ -4674,42 +5119,19 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                 if (const auto fragment_ref = PolicyStore::peek_policy_fragment(yaml_source);
                     !fragment_ref.empty()) {
                     const auto name = PolicyStore::peek_fragment_name(yaml_source);
-                    const auto audit_refused = [&](std::string_view result, const std::string& detail) {
-                        if (audit_fn)
-                            audit_fn(req, "policy.create", std::string(result), "policy", name,
-                                     detail + " source=product_pack");
-                    };
                     const auto frag = policy_store->get_fragment(fragment_ref);
                     if (!frag) {
-                        audit_refused("error", "reason=authorization_unavailable");
+                        if (audit_fn)
+                            audit_fn(req, "policy.create", "error", "policy", name,
+                                     "reason=authorization_unavailable source=product_pack");
                         return std::unexpected(std::string(kProductPackDbErrorPrefix) +
                                                "policy " + name + ": its fragment could not be read");
                     }
                     if (!*frag)
                         return std::unexpected("fragment '" + fragment_ref + "' not found");
-                    if (!(*frag)->instruction_pairs.empty()) {
-                        if (!policy_binding_refusal_fn) {
-                            audit_refused("error", "reason=authorize_unwired");
-                            return std::unexpected(std::string(kProductPackAuthzMisconfiguredPrefix) +
-                                                   "policy authorization is not available");
-                        }
-                        if (const auto refusal =
-                                policy_binding_refusal_fn(req, (*frag)->instruction_pairs)) {
-                            const auto cls = classify_authority_refusal(refusal->status);
-                            std::string detail = "reason=" + std::string(cls.reason);
-                            if (!refusal->denial_reason.empty())
-                                detail += " dispatch_reason=" + audit_token(refusal->denial_reason);
-                            audit_refused(cls.result, detail);
-                            if (refusal->status == 503)
-                                return std::unexpected(std::string(kProductPackAuthzUnavailablePrefix) +
-                                                       "policy " + name + " could not be authorized: " +
-                                                       refusal->message);
-                            return std::unexpected(std::string(kProductPackAuthzDeniedPrefix) +
-                                                   "policy " + name +
-                                                   " is not authorized for the installing principal: " +
-                                                   refusal->message);
-                        }
-                    }
+                    if (auto authorized = authorize_policy_pairs(name, (*frag)->instruction_pairs);
+                        !authorized)
+                        return std::unexpected(std::move(authorized.error()));
                 }
                 return policy_store->create_policy(yaml_source);
             } else if (kind == "Workflow") {
@@ -4732,7 +5154,7 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
         // silently drops which ones and why behind a bare "installed" response.
         InstallPartialResult partial_result;
         auto result = product_pack_store->install(yaml_bundle, install_fn, compensate_fn,
-                                                  idempotency_key, &partial_result);
+                                                  idempotency_key, &partial_result, precheck_fn);
         if (!result) {
             // gov W7.4 R1 UP-1 / compliance CC6.7 / sre B2: SOC 2 CC6.7
             // requires "all access decisions logged". The pack-install
@@ -4762,13 +5184,18 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                 yuzu::server::is_generic_db_error(result.error()) ||
                 std::string_view(result.error()).starts_with(kProductPackAuthzUnavailablePrefix) ||
                 std::string_view(result.error()).starts_with(kProductPackAuthzMisconfiguredPrefix);
-            audit_fn(req, "product_pack.install", outage ? "error" : "denied",
-                     "ProductPack", "",
-                     yuzu::server::genericize_db_error("product_pack.install", result.error()));
+            audit_fn(req, "product_pack.install", outage ? "error" : "denied", "ProductPack", "",
+                     yuzu::server::is_generic_db_error(result.error())
+                         ? product_pack_db_error_text("product_pack.install", result.error())
+                         : result.error());
             res.status = product_pack_error_status(result.error());
             detail::A4ErrorOpts opts;
-            if (std::string_view(result.error()).starts_with(kProductPackAuthzUnavailablePrefix))
+            if (std::string_view(result.error()).starts_with(kProductPackAuthzUnavailablePrefix)) {
                 opts.retry_after_ms = kAuthorizationRetryAfterMs;
+                opts.reason = "authorization_unavailable"; // docs/user-manual/four-eyes.md
+            } else if (std::string_view(result.error()).starts_with(kProductPackAuthzDeniedPrefix)) {
+                opts.reason = authz_refusal_reason; // empty (no token) unless a fragment named one
+            }
             res.set_content(detail::a4_error(res,
                                              product_pack_client_message("POST /api/product-packs",
                                                                          result.error()),

@@ -103,8 +103,9 @@ struct DeviceCiSectionDef {
 // (95 and 110) are set above every width measured (partition: 76 to 85 wire bytes on Windows,
 // 2026-11-04, and about 59 on one macOS host; topology: about 84 on that host), so each floor is
 // the bound and not a macOS measurement; Linux partition rows are ASSUMED. The swap floor is its
-// shortest possible row (about 45 measured on that host). Re-measure these three as the other legs
-// land.
+// shortest possible row, 8 bytes (the kind and three empty fields); a Mac's daily row carries `-`
+// for the total (agents/core/src/sync_source_device_ci.cpp). Re-measure the partition and topology
+// floors as the other legs land.
 //
 // fc_hba and iscsi have no capture (their legs are planned only): their caps, budgets and floors
 // are ASSUMED, to be re-measured as the legs land. The link speed of an fc_hba and the session

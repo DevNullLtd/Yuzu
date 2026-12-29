@@ -59,7 +59,7 @@ struct ApproverRouteFixture {
         };
         deps.resolve_session_fn =
             [&auth_mgr](const httplib::Request& req) -> std::optional<auth::Session> {
-            return auth_mgr.validate_session(AuthRoutes::extract_session_cookie(req));
+            return auth_mgr.validate_session(AuthRoutes::extract_session_cookie(req), yuzu::server::auth::SessionTouch::kSlide);
         };
         deps.audit_fn = [this](const httplib::Request&, const std::string& a, const std::string& r,
                                const std::string&, const std::string&,

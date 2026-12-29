@@ -1,6 +1,7 @@
 ## OS Information Plugin Definitions
 ## Queries operating system name, version, build identifier, CPU
-## architecture, and system uptime from each endpoint.
+## architecture, system uptime, display version, time zone, last boot
+## and install date from each endpoint.
 
 ---
 apiVersion: yuzu.io/v1alpha1
@@ -289,6 +290,241 @@ spec:
 
   gather:
     ttlSeconds: 60
+
+  approval:
+    mode: auto
+
+  permissions:
+    executeRoles: [endpoint-admin, endpoint-operator]
+    authorRoles: [content-author]
+
+  compatibility:
+    minAgentVersion: 0.1.0
+    requiredPlugins: [os_info]
+
+status:
+  phase: active
+
+---
+apiVersion: yuzu.io/v1alpha1
+kind: InstructionDefinition
+metadata:
+  id: device.os_info.os_display_version
+  displayName: OS Display Version
+  version: 1.0.0
+  description: >
+    Returns the release name the vendor shows for the operating system
+    (e.g. "24.04", "14.5", "23H2"). On Windows, reads DisplayVersion, else
+    ReleaseId, from the CurrentVersion registry key through the bounded
+    registry read. On Linux, reads VERSION_ID from /etc/os-release. On
+    macOS, reads ProductVersion from SystemVersion.plist, falling back to
+    the kern.osproductversion sysctl. A system that defines no such field
+    answers "-". A value that could not be read answers "-" with a
+    constrained result status.
+  tags: [os, inventory]
+
+spec:
+  type: question
+  platforms: [windows, linux, darwin]
+
+  execution:
+    plugin: os_info
+    action: os_display_version
+    concurrency: per-device
+
+  parameters:
+    type: object
+    properties: {}
+
+  result:
+    columns:
+      - name: os_display_version
+        type: string
+        description: >-
+          The vendor release name: DisplayVersion else ReleaseId on Windows, VERSION_ID on Linux, ProductVersion on macOS. "-" when the system defines none or the value could not be read. Values: free text, or "-".
+        example: "23H2"
+        platforms: [windows, linux, darwin]
+
+  readablePayload: "Get operating system display version"
+
+  gather:
+    ttlSeconds: 3600
+
+  approval:
+    mode: auto
+
+  permissions:
+    executeRoles: [endpoint-admin, endpoint-operator]
+    authorRoles: [content-author]
+
+  compatibility:
+    minAgentVersion: 0.1.0
+    requiredPlugins: [os_info]
+
+status:
+  phase: active
+
+---
+apiVersion: yuzu.io/v1alpha1
+kind: InstructionDefinition
+metadata:
+  id: device.os_info.timezone
+  displayName: OS Time Zone
+  version: 1.0.0
+  description: >
+    Returns the operating system's own time zone name, never an offset or
+    an abbreviation (those change at a clock change on an unchanged
+    host). On Linux and macOS, the IANA name from the /etc/localtime link
+    target (Linux: UTC when the link is absent, /etc/timezone when
+    /etc/localtime is a regular file). On Windows, TimeZoneKeyName from the
+    TimeZoneInformation registry key, which is a Windows zone name and not
+    an IANA name. "-" with a constrained result status when no name could
+    be read.
+  tags: [os, inventory]
+
+spec:
+  type: question
+  platforms: [windows, linux, darwin]
+
+  execution:
+    plugin: os_info
+    action: timezone
+    concurrency: per-device
+
+  parameters:
+    type: object
+    properties: {}
+
+  result:
+    columns:
+      - name: timezone
+        type: string
+        description: >-
+          The zone name the operating system reports: an IANA name on Linux and macOS (Europe/London), a Windows zone key name on Windows (GMT Standard Time). "-" when none could be read. Values: free text, or "-".
+        example: "Europe/London"
+        platforms: [windows, linux, darwin]
+
+  readablePayload: "Get operating system time zone"
+
+  gather:
+    ttlSeconds: 3600
+
+  approval:
+    mode: auto
+
+  permissions:
+    executeRoles: [endpoint-admin, endpoint-operator]
+    authorRoles: [content-author]
+
+  compatibility:
+    minAgentVersion: 0.1.0
+    requiredPlugins: [os_info]
+
+status:
+  phase: active
+
+---
+apiVersion: yuzu.io/v1alpha1
+kind: InstructionDefinition
+metadata:
+  id: device.os_info.last_boot
+  displayName: Last Boot Time
+  version: 1.0.0
+  description: >
+    Returns the time of the last boot as unix seconds. It is stable
+    between reads and moves only on a restart or when the system clock is
+    stepped. Reads btime from /proc/stat on Linux, the KERN_BOOTTIME
+    sysctl on macOS and SystemTimeOfDayInformation on Windows. "-" with a
+    constrained result status when the read failed.
+  tags: [os, inventory]
+
+spec:
+  type: question
+  platforms: [windows, linux, darwin]
+
+  execution:
+    plugin: os_info
+    action: last_boot
+    concurrency: per-device
+
+  parameters:
+    type: object
+    properties: {}
+
+  result:
+    columns:
+      - name: last_boot_epoch
+        type: int64
+        description: >-
+          Unix seconds of the last boot. "-" when the read failed. Values: integer, or "-".
+        example: "1766000000"
+        platforms: [windows, linux, darwin]
+
+  readablePayload: "Get last boot time"
+
+  gather:
+    ttlSeconds: 3600
+
+  approval:
+    mode: auto
+
+  permissions:
+    executeRoles: [endpoint-admin, endpoint-operator]
+    authorRoles: [content-author]
+
+  compatibility:
+    minAgentVersion: 0.1.0
+    requiredPlugins: [os_info]
+
+status:
+  phase: active
+
+---
+apiVersion: yuzu.io/v1alpha1
+kind: InstructionDefinition
+metadata:
+  id: device.os_info.install_date
+  displayName: OS Install Date
+  version: 1.0.0
+  description: >
+    Returns an operating system install date as unix seconds. On Windows,
+    the registry InstallDate, which Windows rewrites at each feature
+    update. On Linux, the birth time of the root filesystem: not an
+    installer record (an image-deployed host reports when the image
+    filesystem was made, a container when its root layer was made), and
+    "-" where the filesystem keeps no birth time. On macOS, the birth time
+    of /var/db/.AppleSetupDone, which is when Setup Assistant last
+    completed (first setup or the last erase); an OS update does not move
+    it. "-" with a constrained result status when no date could be
+    read.
+  tags: [os, inventory]
+
+spec:
+  type: question
+  platforms: [windows, linux, darwin]
+
+  execution:
+    plugin: os_info
+    action: install_date
+    concurrency: per-device
+
+  parameters:
+    type: object
+    properties: {}
+
+  result:
+    columns:
+      - name: install_date_epoch
+        type: int64
+        description: >-
+          Unix seconds of the install date as each OS keeps it (see the instruction description). "-" when none could be read. Values: integer, or "-".
+        example: "1700000000"
+        platforms: [windows, linux, darwin]
+
+  readablePayload: "Get operating system install date"
+
+  gather:
+    ttlSeconds: 3600
 
   approval:
     mode: auto

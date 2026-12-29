@@ -6,6 +6,13 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#if defined(__APPLE__) && defined(YUZU_HAVE_SECURITY_FRAMEWORK)
+#include <CoreFoundation/CoreFoundation.h>
+#include <Security/Security.h>
+
+#include <yuzu/agent/scoped_cfref.hpp>
+#endif
+
 #include "mac_session_trigger.hpp"
 #include "session_bridge.hpp"
 #include "session_bridge_mac_rules.hpp"
@@ -66,8 +73,10 @@ static_assert(kMacInboxPushBound == std::chrono::seconds{10});
 TEST_CASE("mac rules: the user key round trips and is strict", "[session_bridge][mac_rules]") {
     CHECK(user_key_of_uid(501) == "uid:501");
     CHECK(user_key_of_uid(0) == "uid:0");
-    for (const std::uint32_t uid : {0u, 1u, 501u, 4294967295u})
+    for (const std::uint32_t uid : {1u, 501u, 4294967295u})
         CHECK(uid_of_user_key(user_key_of_uid(uid)) == uid);
+    // Root is spelled, never parsed: a key naming uid 0 reaches no session.
+    CHECK_FALSE(uid_of_user_key("uid:0").has_value());
     // Delete the strict parse and a hostile key selects a uid.
     for (const char* bad :
          {"", "uid:", "uid:-1", "uid:+5", "uid:05", "uid:00", "uid:4294967296", "uid:99999999999",
@@ -418,4 +427,42 @@ TEST_CASE("mac rules: macOS provenance tokens are the closed set", "[session_bri
                 const auto token = trigger_plan(501, runner, runner);
                 CHECK((token.empty() || in_set(token)));
             }
+}
+
+// ── Both requirement strings compile under Security ──────────────────────────
+//
+// The pure rules above only build the text. The daemon hands it to SecRequirementCreateWithString at
+// run time, and a malformed head would answer "no helper is trusted" on a real host only. This case
+// compiles the text a build option selects, so a typo in either form fails here.
+
+#if defined(__APPLE__) && defined(YUZU_HAVE_SECURITY_FRAMEWORK)
+namespace {
+OSStatus compile_requirement(const std::string& text) {
+    const yuzu::agent::ScopedCFRef<CFStringRef> cf{
+        CFStringCreateWithCString(kCFAllocatorDefault, text.c_str(), kCFStringEncodingUTF8)};
+    if (!cf)
+        return errSecParam;
+    SecRequirementRef raw = nullptr;
+    const OSStatus st = SecRequirementCreateWithString(cf.get(), kSecCSDefaultFlags, &raw);
+    const yuzu::agent::ScopedCFRef<SecRequirementRef> req{raw};
+    return st;
+}
+} // namespace
+#endif
+
+TEST_CASE("both peer requirement strings compile under Security", "[session_bridge][mac_rules]") {
+#if defined(__APPLE__) && defined(YUZU_HAVE_SECURITY_FRAMEWORK)
+    const auto dev = peer_requirement("adhoc");
+    REQUIRE(dev.has_value());
+    CHECK(compile_requirement(*dev) == errSecSuccess);
+
+    const auto release = peer_requirement("ABCDE12345");
+    REQUIRE(release.has_value());
+    CHECK(compile_requirement(*release) == errSecSuccess);
+
+    // The compiler is not vacuous: a malformed head is refused.
+    CHECK(compile_requirement("anchor apple generic and and identifier") != errSecSuccess);
+#else
+    SKIP("the Security framework is not available in this build");
+#endif
 }

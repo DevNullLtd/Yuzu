@@ -148,7 +148,8 @@ void send_zero_reach(httplib::Response& res, const ZeroReach& z) {
     nlohmann::json err{{"code", status},
                        {"message", z.message},
                        {"reason", std::string(token)},
-                       {"retry_after_ms", retry ? nlohmann::json(5000) : nlohmann::json(nullptr)},
+                       {"retry_after_ms", retry ? nlohmann::json(kRetryableDenialRetryAfterMs)
+                                           : nlohmann::json(nullptr)},
                        {"correlation_id", detail::ensure_correlation_id(res)},
                        {"command_id", z.command_id},
                        {"execution_id", z.execution_id},

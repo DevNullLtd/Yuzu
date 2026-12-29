@@ -3,9 +3,9 @@ wifi_sources = files('src/wifi_plugin.cpp')
 wifi_objcpp_args = []
 wifi_cpp_args = []
 
-if host_machine.system() == 'windows'
-  wifi_deps += cxx.find_library('wlanapi')
-elif host_machine.system() == 'linux'
+# Windows: the WLAN service is read by agent-core (win_wlan.cpp loads wlanapi on first use); this plugin
+# includes wlanapi.h for its SDK static_asserts and links nothing.
+if host_machine.system() == 'linux'
   # Linux rung 1: list_networks/connected primary via a bounded sd-bus
   # session to NetworkManager (org.freedesktop.NetworkManager), falling
   # back to the nmcli/iw/iwlist/iwconfig argv rungs on ANY sd-bus failure.
@@ -56,7 +56,6 @@ wifi_plugin_lib = shared_library(
   'wifi',
   wifi_sources,
   name_prefix: '',
-  include_directories: include_directories('../../shared'),  # win_str.hpp (#1681)
   dependencies: wifi_deps,
   cpp_args: wifi_cpp_args,
   objcpp_args: wifi_objcpp_args,

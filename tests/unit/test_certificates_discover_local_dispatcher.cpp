@@ -16,12 +16,13 @@
  *    a coverage state or reason outside the closed tables, or a cursor that does not lead to the end fails
  *    the live-host case.
  *  - refusals: an invalid `where` that reads anything, an exit code other than 1, or a forged cursor that is
- *    believed fail the refusal case; list and details keep their own contract (the unknown-action and details
- *    error lines are unchanged).
+ *    believed fail the refusal case; `list` and `details` answer as unknown actions.
  */
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <yuzu/agent/action_slot.hpp>
+#include <yuzu/agent/kv_store.hpp>
 #include <yuzu/agent/plugin_loader.hpp>
 #include <yuzu/plugin.h>
 #include <yuzu/plugin.hpp>
@@ -30,6 +31,8 @@
 #include "local_dispatcher.hpp"
 
 #include "certificates_discover.hpp"
+#include "test_getenv.hpp"
+#include "test_helpers.hpp"
 
 #include <algorithm>
 #include <cstdlib>
@@ -37,6 +40,7 @@
 #include <optional>
 #include <sstream>
 #include <string>
+#include <system_error>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -88,7 +92,7 @@ constexpr const char* kPluginExt = ".so";
 #pragma warning(disable : 4996)
 #endif
 void require_plugin_or_skip() {
-    if (std::getenv("MESON_BUILD_ROOT") != nullptr)
+    if (yuzu::test::get_env("MESON_BUILD_ROOT") != nullptr)
         FAIL("certificates plugin library not found under meson test -- the plugin did not build, or "
              "link_depends is not forcing it to build before this test runs");
     WARN("certificates plugin library not found -- skipping the LocalDispatcher round-trip");
@@ -97,7 +101,7 @@ void require_plugin_or_skip() {
 fs::path find_plugin() {
     const std::string lib_name = std::string{"certificates"} + kPluginExt;
     std::vector<fs::path> candidates;
-    if (auto* build_root = std::getenv("MESON_BUILD_ROOT"))
+    if (auto* build_root = yuzu::test::get_env("MESON_BUILD_ROOT"))
         candidates.emplace_back(fs::path{build_root} / "agents" / "plugins" / "certificates" / lib_name);
     candidates.emplace_back(fs::path{"agents"} / "plugins" / "certificates" / lib_name);
     candidates.emplace_back(fs::path{".."} / "agents" / "plugins" / "certificates" / lib_name);
@@ -153,7 +157,8 @@ TEST_CASE("certificates plugin: discover is declared on all three legs and liste
     std::vector<std::string> actions;
     for (const char* const* a = d->actions; *a != nullptr; ++a)
         actions.emplace_back(*a);
-    CHECK(actions == std::vector<std::string>{"list", "details", "delete", "discover", "protocols", "scan", "walk"});
+    CHECK(actions == std::vector<std::string>{"discover", "protocols", "scan", "walk", "delete"});
+    CHECK(d->action_descriptor_count == 5);
     const YuzuActionDescriptor* found = nullptr;
     for (std::size_t i = 0; i < d->action_descriptor_count; ++i)
         if (std::string_view{d->action_descriptors[i].action} == "discover")
@@ -176,23 +181,18 @@ TEST_CASE("certificates plugin: discover is declared on all three legs and liste
         CHECK(std::string_view(leg->fallback).find("no system OpenPGP keyring location is read") != std::string_view::npos);
 }
 
-TEST_CASE("certificates plugin: list, details and an unknown action keep their contract beside discover",
+TEST_CASE("certificates plugin: list, details and any other name are unknown actions",
           "[certificates_discover][dispatcher]") {
     auto plugin = load_plugin();
     if (!plugin) {
         require_plugin_or_skip();
         return;
     }
-    const auto unknown = run(*plugin, "no_such_action");
-    CHECK(unknown.rc == 1);
-    CHECK(captured_rows(unknown.captured) == std::vector<std::string>{"unknown action: no_such_action"});
-    const auto no_thumbprint = run(*plugin, "details");
-    CHECK(no_thumbprint.rc == 1);
-    CHECK(captured_rows(no_thumbprint.captured) == std::vector<std::string>{"error|thumbprint parameter required"});
-    const auto bad = run(*plugin, "details", {{"thumbprint", "xyz"}});
-    CHECK(bad.rc == 1);
-    CHECK(captured_rows(bad.captured) ==
-          std::vector<std::string>{"error|invalid thumbprint format (expected 40 hex characters)"});
+    for (const char* name : {"no_such_action", "list", "details"}) {
+        const auto r = run(*plugin, name);
+        CHECK(r.rc == 1);
+        CHECK(captured_rows(r.captured) == std::vector<std::string>{std::string("unknown action: ") + name});
+    }
 }
 
 TEST_CASE("certificates plugin: an invalid request or a forged cursor is refused, with exit code 1 and no read",
@@ -254,7 +254,7 @@ TEST_CASE("certificates plugin: discover on the build host answers with coverage
         REQUIRE(trailer.starts_with("discover|"));
         trailers.push_back(trailer);
         const auto t = columns(trailer);
-        REQUIRE(t.size() == 7);
+        REQUIRE(t.size() == 9);
         if (t[1] == "busy") { // a loaded host: the same cursor is returned, nothing was read
             CHECK(t[2] == "device_busy");
             CHECK(t[6] == "coverage=partial");
@@ -264,6 +264,8 @@ TEST_CASE("certificates plugin: discover on the build host answers with coverage
         REQUIRE(t[1] == "ok");
         CHECK(t[4].size() == 10); // q=8hex
         CHECK((t[6] == "coverage=complete" || t[6] == "coverage=partial"));
+        CHECK(t[7].starts_with("gaps="));
+        CHECK(t[8].starts_with("not_attempted="));
         std::string next;
         for (const auto& row : rows) {
             const auto c = columns(row);
@@ -417,7 +419,7 @@ TEST_CASE("certificates plugin: scan is declared on all three legs and its text 
     std::vector<std::string> actions;
     for (const char* const* a = d->actions; *a != nullptr; ++a)
         actions.emplace_back(*a);
-    CHECK(actions == std::vector<std::string>{"list", "details", "delete", "discover", "protocols", "scan", "walk"});
+    CHECK(actions == std::vector<std::string>{"discover", "protocols", "scan", "walk", "delete"});
     const YuzuActionDescriptor* found = nullptr;
     for (std::size_t i = 0; i < d->action_descriptor_count; ++i)
         if (std::string_view{d->action_descriptors[i].action} == "scan")
@@ -488,6 +490,155 @@ TEST_CASE("certificates plugin: an invalid scan request or a forged cursor is re
     plugin->descriptor->shutdown(ctx.get());
 }
 
+TEST_CASE("certificates plugin: discover, scan and walk answer busy|action_in_progress while their family slot is held, reading nothing",
+          "[certificates_discover][certificates_scan][certificates_walk][plugin]") {
+    auto plugin = load_plugin();
+    if (!plugin) {
+        require_plugin_or_skip();
+        return;
+    }
+    const yuzu::test::TempDir dir{"yuzu_test_cert_slot_"};
+    std::error_code ec;
+    fs::create_directories(dir.path, ec);
+    auto kv = yuzu::agent::KvStore::open(dir.path / "kv_store.db");
+    REQUIRE(kv.has_value());
+    yuzu::agent::StandalonePluginContext ctx("certificates", {}, &*kv);
+    REQUIRE(plugin->descriptor->init(ctx.get()) == 0);
+    // the busy answers reach the real host storage: one counter per answer kind, bound and zeroed by init
+    const auto busy_count = [&] { return kv->get("certificates", "heartbeat.busy_slot"); };
+    CHECK_FALSE(busy_count().has_value());
+    int busy = 0;
+    const std::string forged = "cd1.AAAA.00000000000000000000000000000000";
+    for (const auto& [action, family] :
+         {std::pair<std::string_view, yuzu::agent::ActionSlotId>{"discover", yuzu::agent::ActionSlotId::certificates_discover},
+          {"scan", yuzu::agent::ActionSlotId::certificates_scan},
+          {"walk", yuzu::agent::ActionSlotId::certificates_walk}}) {
+        const yuzu::agent::ActionSlotHold held = yuzu::agent::try_hold_action_slot(family);
+        REQUIRE(held);
+        // the slot answers once the request and its cursor are judged: the trailer alone, no plan built, no read, no cursor
+        const auto r = run(*plugin, action, {});
+        CHECK(r.rc == 0);
+        const auto rows = captured_rows(r.captured);
+        REQUIRE(rows.size() == 1);
+        INFO(rows[0]);
+        CHECK(rows[0].starts_with("discover|busy|action_in_progress|seq=0|q="));
+        CHECK(rows[0].contains("|coverage=partial|"));
+        CHECK(busy_count() == std::optional<std::string>{std::to_string(++busy)});
+        // a forged cursor is refused first, as without a held slot
+        const auto bad = run(*plugin, action, {{"cursor", forged}});
+        CHECK(bad.rc == 1);
+        const auto bad_rows = captured_rows(bad.captured);
+        REQUIRE(bad_rows.size() == 1);
+        CHECK(bad_rows[0].starts_with("discover|invalid|bad_cursor|"));
+        // a request the action refuses at parse is answered `invalid`, not `busy`: the slot answers last
+        const auto typo = run(*plugin, action, {{"source_kinds", "dsik"}});
+        CHECK(typo.rc == 1);
+        const auto typo_rows = captured_rows(typo.captured);
+        REQUIRE(typo_rows.size() == 1);
+        CHECK(typo_rows[0].starts_with("discover|invalid|bad_source_kinds|"));
+        CHECK(busy_count() == std::optional<std::string>{std::to_string(busy)}); // refused requests are not busy answers
+    }
+    plugin->descriptor->shutdown(ctx.get());
+}
+
+TEST_CASE("certificates plugin: delete is declared constrained on all three legs and says what it does not act on",
+          "[certificates_delete][plugin][descriptors]") {
+    auto plugin = load_plugin();
+    if (!plugin) {
+        require_plugin_or_skip();
+        return;
+    }
+    const auto* d = plugin->descriptor;
+    const YuzuActionDescriptor* found = nullptr;
+    for (std::size_t i = 0; i < d->action_descriptor_count; ++i)
+        if (std::string_view{d->action_descriptors[i].action} == "delete")
+            found = &d->action_descriptors[i];
+    REQUIRE(found != nullptr);
+    CHECK(found->linux_leg.rung == 1);
+    CHECK(found->macos_leg.rung == 2); // the one delete argv through the bounded runner
+    CHECK(found->windows_leg.rung == 1);
+    for (const auto* leg : {&found->linux_leg, &found->macos_leg, &found->windows_leg}) {
+        CHECK(leg->support == YUZU_SUPPORT_CONSTRAINED);
+        REQUIRE(leg->mechanism != nullptr);
+        REQUIRE(leg->fallback != nullptr);
+        CHECK(std::string_view(leg->mechanism).find("read again in this call") != std::string_view::npos);
+    }
+}
+
+TEST_CASE("certificates plugin: delete answers busy|action_in_progress while the discover family slot is held, reading nothing",
+          "[certificates_delete][plugin]") {
+    auto plugin = load_plugin();
+    if (!plugin) {
+        require_plugin_or_skip();
+        return;
+    }
+    const yuzu::test::TempDir dir{"yuzu_test_cert_delete_slot_"};
+    std::error_code ec;
+    fs::create_directories(dir.path, ec);
+    auto kv = yuzu::agent::KvStore::open(dir.path / "kv_store.db");
+    REQUIRE(kv.has_value());
+    yuzu::agent::StandalonePluginContext ctx("certificates", {}, &*kv);
+    REQUIRE(plugin->descriptor->init(ctx.get()) == 0);
+    const std::string occurrence = "0123456789abcdef0123456789abcdef";
+    {
+        const yuzu::agent::ActionSlotHold held = yuzu::agent::try_hold_action_slot(yuzu::agent::ActionSlotId::certificates_discover);
+        REQUIRE(held);
+        // the slot answers first, ahead of the load check and of any place read: the one trailer, naming the occurrence asked
+        const auto r = run(*plugin, "delete", {{"occurrence", occurrence}});
+        CHECK(r.rc == 1);
+        const auto rows = captured_rows(r.captured);
+        REQUIRE(rows.size() == 1);
+        CHECK(rows[0] == "delete|busy|action_in_progress|seq=0|q=01234567|as_of=-|coverage=partial|gaps=0|not_attempted=0");
+        CHECK(kv->get("certificates", "heartbeat.busy_slot") == std::optional<std::string>{"1"});
+    }
+    plugin->descriptor->shutdown(ctx.get());
+}
+
+TEST_CASE("certificates plugin: delete with no occurrence is refused as invalid, reading nothing", "[certificates_delete][plugin]") {
+    auto plugin = load_plugin();
+    if (!plugin) {
+        require_plugin_or_skip();
+        return;
+    }
+    yuzu::agent::StandalonePluginContext ctx("certificates", {});
+    REQUIRE(plugin->descriptor->init(ctx.get()) == 0);
+    const auto r = run(*plugin, "delete");
+    CHECK(r.rc == 1);
+    const auto rows = captured_rows(r.captured);
+    REQUIRE(rows.size() == 1); // the trailer alone
+    INFO(rows[0]);
+    // a host under load answers busy first, ahead of the request: a valid answer that ends the case
+    if (!rows[0].starts_with("delete|busy|device_busy|"))
+        CHECK(rows[0].starts_with("delete|invalid|bad_occurrence|seq=0|q=00000000|"));
+    plugin->descriptor->shutdown(ctx.get());
+}
+
+TEST_CASE("certificates plugin: delete of an occurrence no source of the build host holds is refused, with nothing acted on",
+          "[certificates_delete][plugin]") {
+    auto plugin = load_plugin();
+    if (!plugin) {
+        require_plugin_or_skip();
+        return;
+    }
+    yuzu::agent::StandalonePluginContext ctx("certificates", {});
+    REQUIRE(plugin->descriptor->init(ctx.get()) == 0);
+    const auto r = run(*plugin, "delete", {{"occurrence", std::string(32, '0')}}); // no certificate has this occurrence id
+    CHECK(r.rc == 1);
+    const auto rows = captured_rows(r.captured);
+    REQUIRE(rows.size() == 1); // the trailer alone: a miss never reaches an act
+    INFO(rows[0]);
+    if (!rows[0].starts_with("delete|busy|device_busy|")) { // a host under load answers busy first: valid, and ends the case
+        const auto t = columns(rows[0]);
+        REQUIRE(t.size() == 9);
+        CHECK(t[0] == "delete");
+        CHECK(t[1] == "refused");
+        // the two reasons the contract leaves for a miss: the places were read whole, or a place could not be
+        CHECK((t[2] == "no_deletable_occurrence" || t[2] == "lookup_incomplete"));
+        CHECK(t[4] == "q=00000000");
+    }
+    plugin->descriptor->shutdown(ctx.get());
+}
+
 TEST_CASE("certificates plugin: scan reads the secret its parameter names, once, by that key, for this plugin only",
           "[certificates_scan][plugin][secret_ref]") {
     auto plugin = load_plugin();
@@ -544,7 +695,7 @@ TEST_CASE("certificates plugin: walk is declared constrained on all three legs a
     std::vector<std::string> actions;
     for (const char* const* a = d->actions; *a != nullptr; ++a)
         actions.emplace_back(*a);
-    CHECK(actions == std::vector<std::string>{"list", "details", "delete", "discover", "protocols", "scan", "walk"});
+    CHECK(actions == std::vector<std::string>{"discover", "protocols", "scan", "walk", "delete"});
     const YuzuActionDescriptor* found = nullptr;
     for (std::size_t i = 0; i < d->action_descriptor_count; ++i)
         if (std::string_view{d->action_descriptors[i].action} == "walk")

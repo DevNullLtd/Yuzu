@@ -6,17 +6,20 @@
 /// (AuthInjection); this is the one place in the engine that puts a credential into a request, as
 /// exactly one more header, at send time. Header only.
 ///
-/// The header is `Authorization` for `Basic` and `BearerStatic`, and `auth.header_name` for
-/// `ApiKeyHeader` (which must pass the request header name rule of a definition,
-/// is_request_header_name, and not be reserved, header_reserved). `None` adds nothing and
-/// succeeds. A header of that name already on the request, in any letter case, is refused: this
-/// never edits or replaces a header.
+/// The header is `Authorization` for `Basic`, `BearerStatic` and `OAuth2ClientCredentials`, and
+/// `auth.header_name` for `ApiKeyHeader` (which must pass connection_header_allowed: a request
+/// header name that is not reserved, or X-Api-Key). `None` adds nothing and succeeds. A header of
+/// that name already on the request, in any letter case, is refused: this never edits or replaces a
+/// header.
 ///
 ///   Basic:         value `Basic ` + base64(user `:` secret), RFC 7617. `user` may be empty and
 ///                  may hold any byte except `:`; `secret` must not be empty.
 ///   BearerStatic:  value `Bearer ` + secret.
+///   OAuth2ClientCredentials: value `Bearer ` + the access token, which the caller passes as
+///                  `secret` (the client id and client secret never come here).
 ///   ApiKeyHeader:  value = secret.
-/// For the last two the secret must be non-empty and every byte in 0x21 to 0x7E.
+/// For the last three the secret must be non-empty and every byte in 0x21 to 0x7E. A header value
+/// over kMaxHeaderValueBytes is refused as BadCredentialBytes.
 ///
 /// All or nothing: on a fault the request is unchanged. No fault carries a credential byte: the
 /// fault is a one-byte code. The credential is read from caller-owned spans. This function builds
@@ -73,8 +76,8 @@ namespace yuzu::server::outbound {
 enum class InjectFault : std::uint8_t {
     BasicUserColon,     ///< a Basic user name holds `:` (RFC 7617)
     HeaderPresent,      ///< the request already has a header of that name
-    BadHeaderName,      ///< the ApiKeyHeader name is not a request header name, or is reserved
-    BadCredentialBytes, ///< an empty secret, or a byte outside what the scheme allows
+    BadHeaderName,      ///< the ApiKeyHeader name fails connection_header_allowed
+    BadCredentialBytes, ///< empty secret, a byte the scheme does not allow, or too long a value
     Unimplemented,      ///< a scheme with no case (the sweep tests catch this)
     kCount,
 };
@@ -141,17 +144,6 @@ inline void append_bytes(std::string& out, std::span<const std::uint8_t> bytes) 
         out.append(reinterpret_cast<const char*>(bytes.data()), bytes.size());
 }
 
-/// A non-empty secret whose every byte is 0x21 to 0x7E (visible ASCII, no space).
-[[nodiscard]] inline bool visible_ascii_secret(std::span<const std::uint8_t> secret) noexcept {
-    if (secret.empty())
-        return false;
-    for (const auto b : secret) {
-        if (b < 0x21 || b > 0x7E)
-            return false;
-    }
-    return true;
-}
-
 [[nodiscard]] inline bool has_header(const Headers& headers, std::string_view name) noexcept {
     for (const auto& h : headers) {
         if (ascii_iequals(h.first, name))
@@ -185,6 +177,7 @@ build_value(AuthScheme scheme, const CredentialView& credential, std::string& va
         return {};
     }
     case AuthScheme::BearerStatic:
+    case AuthScheme::OAuth2ClientCredentials:
         if (!visible_ascii_secret(credential.secret))
             return std::unexpected(InjectFault::BadCredentialBytes);
         value.reserve(7 + credential.secret.size());
@@ -217,10 +210,11 @@ inject_credential(PreparedRequest& request, const AuthInjection& auth,
         return {};
     case AuthScheme::Basic:
     case AuthScheme::BearerStatic:
+    case AuthScheme::OAuth2ClientCredentials:
         name = "Authorization";
         break;
     case AuthScheme::ApiKeyHeader:
-        if (!is_request_header_name(auth.header_name) || header_reserved(auth.header_name))
+        if (!connection_header_allowed(auth.header_name))
             return std::unexpected(InjectFault::BadHeaderName);
         name = auth.header_name;
         break;
@@ -238,6 +232,8 @@ inject_credential(PreparedRequest& request, const AuthInjection& auth,
     const detail::ZeroOnExit wipe_value{value};
     if (auto built = detail::build_value(auth.scheme, credential, value); !built.has_value())
         return built;
+    if (value.size() > kMaxHeaderValueBytes)
+        return std::unexpected(InjectFault::BadCredentialBytes);
     request.headers.emplace_back(std::string{name}, std::move(value));
     return {};
 }
@@ -255,6 +251,8 @@ inline constexpr ContractRow kRowsAuthScheme[] = {
     {static_cast<std::uint8_t>(AuthScheme::BearerStatic),
      "T-SWEEP auth scheme: every scheme injects", "T-AUTH auth scheme: refusals per scheme"},
     {static_cast<std::uint8_t>(AuthScheme::ApiKeyHeader),
+     "T-SWEEP auth scheme: every scheme injects", "T-AUTH auth scheme: refusals per scheme"},
+    {static_cast<std::uint8_t>(AuthScheme::OAuth2ClientCredentials),
      "T-SWEEP auth scheme: every scheme injects", "T-AUTH auth scheme: refusals per scheme"},
 };
 static_assert(rows_complete<AuthScheme>(kRowsAuthScheme));

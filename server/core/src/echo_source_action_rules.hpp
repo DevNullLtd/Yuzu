@@ -34,7 +34,7 @@ inline constexpr std::string_view kReenableTotal = "yuzu_echo_source_reenable_to
 inline constexpr std::string_view kSurfaceDashboard = "dashboard";
 inline constexpr std::string_view kSurfaceRest = "rest";
 
-/// The fixed result tokens. The dispatch-denial tokens (`detail::kAllDispatchDenialReasons`, nine since ADR-3011)
+/// The fixed result tokens. The dispatch-denial tokens (`detail::kAllDispatchDenialReasons`, eleven since the four-eyes pair)
 /// complete the closed set; they are taken from `detail::to_string`, never re-typed here.
 inline constexpr std::array<std::string_view, 9> kFixedResults{
     "success",       "agent_not_connected", "invalid_input",
@@ -66,7 +66,8 @@ inline void describe_and_seed(yuzu::MetricsRegistry& m) {
                "infra_unavailable, audit_unavailable, store_unavailable, or the chokepoint's "
                "refusal reason when the dispatch itself was refused (unclassified, ambiguous, "
                "anonymous_operator, forbidden, approval_required, kill_switched, "
-               "secret_not_configured, secret_unavailable, secret_not_utf8).",
+               "secret_not_configured, secret_unavailable, secret_not_utf8, "
+               "second_person_required, four_eyes_state_unknown).",
                "counter");
     m.describe("yuzu_echo_source_purge_total",
                "Operator-triggered Echo retention-paused source purge (destructive) attempts, by "
@@ -75,7 +76,8 @@ inline void describe_and_seed(yuzu::MetricsRegistry& m) {
                "infra_unavailable, audit_unavailable, store_unavailable, or the chokepoint's "
                "refusal reason when the dispatch itself was refused (unclassified, ambiguous, "
                "anonymous_operator, forbidden, approval_required, kill_switched, "
-               "secret_not_configured, secret_unavailable, secret_not_utf8). rate_limited "
+               "secret_not_configured, secret_unavailable, secret_not_utf8, "
+               "second_person_required, four_eyes_state_unknown). rate_limited "
                "is written by the dashboard only. Counts DISPATCH outcomes; the agent's "
                "rows_deleted / source_not_paused outcome is in the command response record.",
                "counter");

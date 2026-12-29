@@ -232,16 +232,34 @@ TEST_CASE("mcp step-up policy: the pinned baseline list is sorted, unique and mo
 TEST_CASE("mcp step-up policy: every post-baseline (second-list) tool is pending with a kRequired "
           "REST twin and is not in the baseline",
           "[stepup][mcp][policy]") {
-    REQUIRE(kMcpPendingBecauseRestTwinRequired.size() == 7);
+    REQUIRE(kMcpPendingBecauseRestTwinRequired.size() == 15);
     // The removals feed epoch bump, sorted first.
     CHECK(kMcpPendingBecauseRestTwinRequired[0] == "bump_device_removals_epoch");
-    CHECK(kMcpPendingBecauseRestTwinRequired[1] == "raise_guardian_policy_generation");
+    // PR 1.9: the outbound request cancel (REST twin POST /api/v1/outbound/requests/{id}/cancel, kRequired).
+    CHECK(kMcpPendingBecauseRestTwinRequired[1] == "cancel_outbound_request");
+    // Guardian Baseline create (REST twin POST /api/v1/guaranteed-state/baselines, kRequired).
+    CHECK(kMcpPendingBecauseRestTwinRequired[2] == "create_guardian_baseline");
+    // Guardian Baseline delete and deploy (REST twins DELETE /api/v1/guaranteed-state/baselines/{baseline_id}
+    // and POST .../baselines/{baseline_id}/deploy, both kRequired).
+    CHECK(kMcpPendingBecauseRestTwinRequired[3] == "delete_guardian_baseline");
+    CHECK(kMcpPendingBecauseRestTwinRequired[4] == "deploy_guardian_baseline");
+    CHECK(kMcpPendingBecauseRestTwinRequired[5] == "raise_guardian_policy_generation");
     // ADR-0070 R1 (slice 2b-1a): the four revocation-source mutations.
-    CHECK(kMcpPendingBecauseRestTwinRequired[2] == "register_revocation_source");
-    CHECK(kMcpPendingBecauseRestTwinRequired[3] == "remove_revocation_source");
-    CHECK(kMcpPendingBecauseRestTwinRequired[4] == "reset_revocation_source_high_water");
-    CHECK(kMcpPendingBecauseRestTwinRequired[5] == "set_runtime_config");
-    CHECK(kMcpPendingBecauseRestTwinRequired[6] == "update_revocation_source");
+    CHECK(kMcpPendingBecauseRestTwinRequired[6] == "register_revocation_source");
+    CHECK(kMcpPendingBecauseRestTwinRequired[7] == "remove_revocation_source");
+    // PR 2.4: the outbound request replay (REST twin POST /api/v1/outbound/requests/{id}/replay,
+    // kRequired).
+    CHECK(kMcpPendingBecauseRestTwinRequired[8] == "replay_outbound_request");
+    CHECK(kMcpPendingBecauseRestTwinRequired[9] == "reset_revocation_source_high_water");
+    // PR 1.9: the outbound request resolve (REST twin POST /api/v1/outbound/requests/{id}/resolve,
+    // kRequired).
+    CHECK(kMcpPendingBecauseRestTwinRequired[10] == "resolve_outbound_request");
+    CHECK(kMcpPendingBecauseRestTwinRequired[11] == "set_runtime_config");
+    // PR 1.8: the outbound request submit (REST twin POST /api/v1/outbound/requests, kRequired).
+    CHECK(kMcpPendingBecauseRestTwinRequired[12] == "submit_outbound_request");
+    // Guardian Baseline update (REST twin PUT /api/v1/guaranteed-state/baselines/{baseline_id}, kRequired).
+    CHECK(kMcpPendingBecauseRestTwinRequired[13] == "update_guardian_baseline");
+    CHECK(kMcpPendingBecauseRestTwinRequired[14] == "update_revocation_source");
     std::set<std::string_view> baseline(std::begin(kBaselineMcpPending),
                                         std::end(kBaselineMcpPending));
     std::set<std::string_view> seen;
@@ -270,27 +288,32 @@ TEST_CASE("mcp step-up policy: the pending rows are the baseline plus the post-b
     // Many baseline tools ALSO have a kRequired twin (they are pending because no MCP consumer
     // enforces kRequired yet), so the second list is not the only such group. What is checked here
     // is the count identity; the second-list case above checks each entry's twin.
-    // 51 pending rows = 44 baseline + 7 second-list.
+    // 59 pending rows = 44 baseline + 15 second-list.
     CHECK(pending_rows() == kMcpPendingBaselineMax + kMcpPendingBecauseRestTwinRequired.size());
-    CHECK(pending_rows() == 51);
+    CHECK(pending_rows() == 59);
     CHECK(baseline_pending_rows() + second_list_pending_rows() == pending_rows());
     CHECK(second_list_pending_rows() == kMcpPendingBecauseRestTwinRequired.size());
-    // The MCP table shape: 89 rows, 38 exempt, 51 pending (#6087 added the two DEX score policy
+    // The MCP table shape: 100 rows, 41 exempt, 59 pending (#6087 added the two DEX score policy
     // write twins, both exempt kOperationalData; #2146 batch B added the two
     // execution twins, both exempt: cancel_execution kCancelsRecord, record_execution_rerun
     // kCreatesRerunRecord; and execute_instruction_definition and execute_workflow, both exempt
-    // kExecutionDispatch; ADR-0070 R1 added the four revocation-source mutations, all pending; the removals epoch bump
-    // added bump_device_removals_epoch, pending;
-    // #2146 batch C added the seven instruction-definition / instruction-set authoring writes,
-    // all exempt kContentAuthoring; SAM-35 added set_software_collection_settings, exempt
-    // kCollectionSettings; SAM-29 added the five lifecycle-rule and curation writes, all exempt, each
-    // with its REST twin's reason; the file search job create and cancel are exempt,
-    // kExecutionDispatch and kCancelsRecord).
-    CHECK(std::size(kMcpStepUpPolicy) == 91);
+    // kExecutionDispatch; ADR-0070 R1 added the four revocation-source mutations, all pending; the
+    // removals epoch bump added bump_device_removals_epoch, pending; #2146 batch C added the seven
+    // instruction-definition / instruction-set authoring writes, all exempt kContentAuthoring;
+    // SAM-35 added set_software_collection_settings, exempt kCollectionSettings; SAM-29 added the
+    // five lifecycle-rule and curation writes, all exempt, each with its REST twin's reason; the
+    // file search job create and cancel are exempt, kExecutionDispatch and kCancelsRecord). PR 1.8
+    // added submit_outbound_request, pending (its REST twin is kRequired). PR 1.9 added
+    // cancel_outbound_request and resolve_outbound_request, both pending (twins kRequired). PR 2.4
+    // added replay_outbound_request, pending (its twin is kRequired), and preview_outbound_request,
+    // exempt (a read of what the next send would be). The Guardian Baseline create and update twins
+    // added two more, both pending (twins kRequired); the deploy and delete twins added two more,
+    // both pending (twins kRequired).
+    CHECK(std::size(kMcpStepUpPolicy) == 100);
     std::size_t exempt = 0;
     for (const auto& e : kMcpStepUpPolicy)
         exempt += (e.cls == StepUpClass::kExempt) ? 1 : 0;
-    CHECK(exempt == 40);
+    CHECK(exempt == 41);
 }
 
 TEST_CASE("mcp step-up policy: the SAM-29 writes are exempt with their REST twin's reason and pattern",

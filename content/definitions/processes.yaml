@@ -1,6 +1,6 @@
 ## Process Listing Definitions
 ## Enumerates and queries running processes on any platform.
-## Plugin: processes | Actions: list, query
+## Plugin: processes | Actions: list, list_hashed, list_tree, query, detail, open_files
 
 ---
 apiVersion: yuzu.io/v1alpha1
@@ -8,13 +8,15 @@ kind: InstructionDefinition
 metadata:
   id: crossplatform.process.list
   displayName: List Running Processes
-  version: 1.0.0
+  version: 1.3.0
   description: >
     Enumerates all running processes on the endpoint, returning each
     process's PID and executable name. Uses native in-process APIs on
     each platform: CreateToolhelp32Snapshot (Windows), the /proc
     filesystem (Linux), sysctl(KERN_PROC_ALL) (macOS) — no subprocess
-    is spawned on any platform.
+    is spawned on any platform. When the OS gave no listing the answer
+    is the one row error|not_listed|<cause> (os_error_<code> or empty)
+    and the command fails.
   tags: [processes, inventory, diagnostics]
 
 spec:
@@ -28,10 +30,50 @@ spec:
 
   parameters:
     type: object
-    properties: {}
+    properties:
+      pid:
+        type: int64
+        displayName: Process ID
+        description: >
+          Only the process with this numeric identifier, e.g. 1936. Unset
+          lists every process.
+        validation:
+          minimum: 0
+          maximum: 4294967295
+      name:
+        type: string
+        displayName: Process Name Filter
+        description: >
+          Only processes whose name contains this text, compared without
+          regard to ASCII case, e.g. "svchost". Unset lists every process.
+          On Linux and macOS the kernel cuts a long name (on Linux to 15
+          bytes), so the agent reads the whole name from the process's image
+          path when it can and matches against that. A process whose name may
+          have been cut and does not contain this text, and whose image path
+          cannot be read or does not name it whole, is left out and makes the
+          answer partial; on Linux, when the image path of another user's
+          process was refused, the provenance reads
+          processes:exe_unreadable,filter_unevaluated. A Linux kernel thread
+          has no image: it is left out that way only when its cut name ends
+          with the start of this text, and text that lies wholly after its cut
+          is not matched.
+        validation:
+          maxLength: 256
 
   result:
+    # Read by the server (docs/yaml-dsl-spec.md, spec.result): a device whose answer is partial and
+    # satisfies no result-set column matcher on a declared column is counted in the set's
+    # agents_failed. It could not rule the process out.
+    partialWhenConstrained: true
     columns:
+      - name: row_kind
+        type: string
+        discriminator: true
+        description: >-
+          Row shape discriminator (the wire row's leading tag). Values: proc (one per process that passed the filters).
+        values: [proc]
+        example: "proc"
+        platforms: [windows, linux, darwin]
       - name: pid
         type: int64
         description: >-
@@ -75,7 +117,7 @@ kind: InstructionDefinition
 metadata:
   id: crossplatform.process.query
   displayName: Query Processes by Name
-  version: 1.0.0
+  version: 1.3.0
   description: >
     Searches running processes by case-insensitive partial name match.
     Returns a found/not-found indicator followed by matching process
@@ -104,33 +146,51 @@ spec:
           1-256 characters, e.g. "svchost" or "launchd". All processes
           whose name contains this string are returned; an empty
           string is rejected by the plugin as a missing parameter.
+          On Linux and macOS the kernel cuts a long name (on Linux to 15
+          bytes), so the agent reads the whole name from the process's image
+          path when it can and matches against that. A process whose name may
+          have been cut and does not contain this text, and whose image path
+          cannot be read or does not name it whole, cannot be judged: beside a
+          match the answer is partial, and with no match it is the one row
+          error|filter_unevaluated|name; beside a match on Linux, when the
+          image path of another user's process was refused, the provenance
+          reads processes:exe_unreadable,filter_unevaluated. A Linux kernel
+          thread has no image: it cannot be judged only when its cut name ends
+          with the start of this text, and text that lies wholly after its cut
+          is not matched.
         validation:
           minLength: 1
           maxLength: 256
 
   result:
+    # Read by the server (docs/yaml-dsl-spec.md, spec.result): a device whose answer is partial and
+    # satisfies no result-set column matcher on a declared column is counted in the set's
+    # agents_failed. It could not rule a process out.
+    partialWhenConstrained: true
     columns:
-      - name: found
-        type: bool
+      - name: row_kind
+        type: string
+        discriminator: true
         description: >-
-          One leading row: true if at least one process name contains the filter (case-insensitive substring), false otherwise. Values: true, false.
-        example: "true"
+          Row shape discriminator (the wire row's leading tag). Values: found (one leading row of two fields, found|true when at least one process name contains the filter (case-insensitive substring), found|false when none does and every process could be judged; true or false sits under pid, and a result-set column matcher reads no found row), proc (one per matching process). When none matches and a process could not be judged, there is no found row: the answer is the one row error|filter_unevaluated|name and the command fails. When the OS gave no listing there is no found row either: the answer is the one row error|not_listed|<cause> and the command fails.
+        values: [found, proc]
+        example: "proc"
         platforms: [windows, linux, darwin]
       - name: pid
         type: int64
         description: >-
-          The matching process's numeric identifier. Absent (no row) when found=false. Values: integer.
+          The matching process's numeric identifier on a proc row; true or false on the found row. Values: integer (proc), true or false (found).
         example: "1936"
         platforms: [windows, linux, darwin]
       - name: name
         type: string
         description: >-
-          The matching process's short name, same format and truncation rules as processes.list's name column. Absent (no row) when found=false. Values: free text.
+          The matching process's short name, same format and truncation rules as processes.list's name column. Proc rows only. Values: free text.
         example: "svchost.exe"
         platforms: [windows, linux, darwin]
     aggregation:
       groupBy:
-        - found
+        - name
       operations:
         - count
 
@@ -148,6 +208,749 @@ spec:
 
   compatibility:
     minAgentVersion: 0.1.0
+    requiredPlugins: [processes]
+
+status:
+  phase: active
+
+---
+apiVersion: yuzu.io/v1alpha1
+kind: InstructionDefinition
+metadata:
+  id: crossplatform.process.detail
+  displayName: Process Detail
+  version: 1.1.0
+  description: >
+    Returns one row per running process with its owner, start time, state,
+    CPU time, memory, threads, handles and I/O, then one summary row that
+    says whether the answer is whole. Optional filters narrow it by pid,
+    name, owning account or minimum age. An agent without privilege is
+    refused fields of other accounts' processes on most hosts, so its
+    unfiltered answer is usually partial, with the cause in the summary row.
+    Account ids, account names and the elevation flag are personal data.
+  tags: [processes, inventory, diagnostics]
+
+spec:
+  type: question
+  platforms: [windows, linux, darwin]
+
+  execution:
+    plugin: processes
+    action: detail
+    concurrency: per-device
+
+  parameters:
+    type: object
+    properties:
+      pid:
+        type: int64
+        displayName: Process ID
+        description: >
+          Only the process with this numeric identifier, e.g. 1936.
+        validation:
+          minimum: 0
+          maximum: 4294967295
+      name:
+        type: string
+        displayName: Process Name Filter
+        description: >
+          Only processes whose name contains this text, compared without
+          regard to ASCII case, e.g. "sshd". On Linux and macOS the kernel cuts
+          a long name (on Linux to 15 bytes), so the agent reads the whole name
+          from the process's image path when it can and matches against that.
+          A process whose name may have been cut and does not contain this text,
+          and whose image path cannot be read or does not name it whole, is
+          left out and counted as unevaluated. A Linux kernel thread has no
+          image: it is left out that way only when its cut name ends with the
+          start of this text, and text that lies wholly after its cut is not
+          matched. On Windows the name is compared without regard to ASCII case
+          by the OS's own ordinal comparison.
+        validation:
+          maxLength: 256
+      user:
+        type: string
+        displayName: Owning Account
+        description: >
+          Only processes owned by this account: a decimal uid or an account
+          name on Linux and macOS, a SID, DOMAIN\name or name on Windows.
+          An id is compared by its value. A name is resolved once to the
+          account's id, and processes are compared by that id (on Windows by
+          its SID, for a bare name and for DOMAIN\name alike). A name that no account has is compared with
+          each owner's name instead: exactly on Linux and macOS, without
+          regard to ASCII case on Windows. A process whose owner has no name
+          is then counted as unevaluated, so a host with owners that no
+          account has reads partial. A value over 512 bytes is refused.
+        validation:
+          maxLength: 512
+      min_age:
+        type: int64
+        displayName: Minimum Age in Seconds
+        description: >
+          Only processes that started at least this many seconds ago, e.g. 3600.
+        validation:
+          minimum: 0
+
+  result:
+    # Read by the server (docs/yaml-dsl-spec.md, spec.result): a device whose answer is partial or
+    # not listed, and satisfies no result-set column matcher on a declared column, is counted in
+    # the set's agents_failed. It could not rule the process out.
+    partialWhenConstrained: true
+    columns:
+      - name: row_kind
+        type: string
+        discriminator: true
+        description: 'Row shape discriminator (the wire row''s leading tag). Values: process (one per process that passed the filters), summary (exactly one, always last, in an answer that was not refused). Both kinds have every column: a process row leaves the summary columns empty and the summary row leaves the process columns empty, so the summary row is a data row to column matchers, with empty process columns.'
+        values: [process, summary]
+        example: "process"
+        platforms: [windows, linux, darwin]
+      - name: pid
+        type: int64
+        description: 'process rows: the process identifier. Values: integer; empty on the summary row.'
+        example: "1936"
+        platforms: [windows, linux, darwin]
+      - name: ppid
+        type: string
+        description: 'process rows: the parent process identifier. Values: integer as text, or a cause token when not read: unsupported, permission_denied, resource_exhausted, exited, oversized, budget_exhausted, unreadable.'
+        example: "1"
+        platforms: [windows, linux, darwin]
+      - name: name
+        type: string
+        description: 'process rows: the process''s short name (Linux: the kernel''s comm, at most 15 bytes; macOS: the kernel''s process name; Windows: the image file name); empty when the process could not be identified. Values: free text.'
+        example: "sshd"
+        platforms: [windows, linux, darwin]
+      - name: owner_id
+        type: string
+        description: 'process rows: the id of the account the process runs as: the effective uid on Linux and macOS, the SID of the user of the process token on Windows. Values: a decimal uid or an S-1-... SID, or a cause token when not read: unsupported, permission_denied, resource_exhausted, exited, oversized, budget_exhausted, unreadable.'
+        example: "1000"
+        platforms: [windows, linux, darwin]
+      - name: owner_name
+        type: string
+        description: 'process rows: the account name behind owner_id (Windows: DOMAIN\name); empty unless owner_name_status is ok. Values: free text.'
+        example: "www-data"
+        platforms: [windows, linux, darwin]
+      - name: owner_name_status
+        type: string
+        description: 'process rows: why owner_name has or lacks a value. Values: ok, not_found (no account has the id), lookup_failed, oversized, invalid_id, not_attempted (no lookup was made: no owner id, past the id limit or past the time budget), or the cause of the name read when it did not complete: deadline_exceeded, call_in_progress, abandoned_call_pending.'
+        example: "ok"
+        platforms: [windows, linux, darwin]
+      - name: real_uid
+        type: string
+        description: 'process rows: the real uid; unsupported on Windows. Values: integer as text, or a cause token when not read: unsupported, permission_denied, resource_exhausted, exited, oversized, budget_exhausted, unreadable.'
+        example: "1000"
+        platforms: [linux, darwin]
+      - name: start_unix_ms
+        type: string
+        description: 'process rows: when the process started, in milliseconds since the Unix epoch. Values: integer as text, or a cause token when not read: unsupported, permission_denied, resource_exhausted, exited, oversized, budget_exhausted, unreadable.'
+        example: "1765900000000"
+        platforms: [windows, linux, darwin]
+      - name: age_seconds
+        type: string
+        description: 'process rows: whole seconds from the start time to the moment the answer was built, 0 for a start time later than that. Values: integer as text, or a cause token when not read: unsupported, permission_denied, resource_exhausted, exited, oversized, budget_exhausted, unreadable.'
+        example: "3600"
+        platforms: [windows, linux, darwin]
+      - name: state
+        type: string
+        description: 'process rows: the scheduler state. Values: running, sleeping, uninterruptible, idle, stopped, traced, zombie, dead, unknown, or a cause token when not read: unsupported, permission_denied, resource_exhausted, exited, oversized, budget_exhausted, unreadable. Windows answers running, sleeping or stopped, from the states of the threads of the process.'
+        example: "sleeping"
+        platforms: [windows, linux, darwin]
+      - name: cpu_time_100ns
+        type: string
+        description: 'process rows: user plus system CPU time so far, in 100 ns units; unsupported in a macOS agent running translated. Values: integer as text, or a cause token when not read: unsupported, permission_denied, resource_exhausted, exited, oversized, budget_exhausted, unreadable.'
+        example: "125000000"
+        platforms: [windows, linux, darwin]
+      - name: resident_bytes
+        type: string
+        description: 'process rows: resident memory in bytes (Windows: the working set). Values: integer as text, or a cause token when not read: unsupported, permission_denied, resource_exhausted, exited, oversized, budget_exhausted, unreadable.'
+        example: "10485760"
+        platforms: [windows, linux, darwin]
+      - name: private_bytes
+        type: string
+        description: 'process rows: private memory in bytes (Linux: RssAnon; macOS: the physical footprint; Windows: private commit). Values: integer as text, or a cause token when not read: unsupported, permission_denied, resource_exhausted, exited, oversized, budget_exhausted, unreadable.'
+        example: "4194304"
+        platforms: [windows, linux, darwin]
+      - name: threads
+        type: string
+        description: 'process rows: the number of threads. Values: integer as text, or a cause token when not read: unsupported, permission_denied, resource_exhausted, exited, oversized, budget_exhausted, unreadable.'
+        example: "4"
+        platforms: [windows, linux, darwin]
+      - name: handles
+        type: string
+        description: 'process rows: open descriptors on Linux and macOS, open handles on Windows. Values: integer as text, or a cause token when not read: unsupported, permission_denied, resource_exhausted, exited, oversized, budget_exhausted, unreadable.'
+        example: "32"
+        platforms: [windows, linux, darwin]
+      - name: io_read_bytes
+        type: string
+        description: 'process rows: bytes read (Linux: block I/O; macOS: disk I/O; Windows: every read transfer). Values: integer as text, or a cause token when not read: unsupported, permission_denied, resource_exhausted, exited, oversized, budget_exhausted, unreadable.'
+        example: "1048576"
+        platforms: [windows, linux, darwin]
+      - name: io_write_bytes
+        type: string
+        description: 'process rows: bytes written (Linux: block I/O; macOS: disk I/O; Windows: every write transfer). Values: integer as text, or a cause token when not read: unsupported, permission_denied, resource_exhausted, exited, oversized, budget_exhausted, unreadable.'
+        example: "524288"
+        platforms: [windows, linux, darwin]
+      - name: session_id
+        type: string
+        description: 'process rows: the session id (Linux and macOS: the POSIX session; Windows: the logon session number). Values: integer as text, or a cause token when not read: unsupported, permission_denied, resource_exhausted, exited, oversized, budget_exhausted, unreadable.'
+        example: "1"
+        platforms: [windows, linux, darwin]
+      - name: controlling_tty
+        type: string
+        description: 'process rows: the device number of the controlling terminal, 0 when there is none; unsupported on Windows. Values: integer as text, or a cause token when not read: unsupported, permission_denied, resource_exhausted, exited, oversized, budget_exhausted, unreadable.'
+        example: "34816"
+        platforms: [linux, darwin]
+      - name: integrity_rid
+        type: string
+        description: 'process rows: the integrity level of the process token as its RID, e.g. 8192 medium, 12288 high; Windows only, unsupported elsewhere. Values: integer as text, or a cause token when not read: unsupported, permission_denied, resource_exhausted, exited, oversized, budget_exhausted, unreadable.'
+        example: "8192"
+        platforms: [windows]
+      - name: elevated
+        type: string
+        description: 'process rows: whether the process token is elevated; Windows only, unsupported elsewhere. Values: true, false, or a cause token when not read: unsupported, permission_denied, resource_exhausted, exited, oversized, budget_exhausted, unreadable.'
+        example: "false"
+        platforms: [windows]
+      - name: arch
+        type: string
+        description: 'process rows: the architecture the process runs as; unsupported on Linux. Values: x86, x64, arm, arm64, unknown, or a cause token when not read: unsupported, permission_denied, resource_exhausted, exited, oversized, budget_exhausted, unreadable.'
+        example: "arm64"
+        platforms: [windows, darwin]
+      - name: start_token
+        type: string
+        description: 'process rows: an identity stamp for the process in platform-relative units; compare it only with another stamp of the same pid on the same device. Values: integer as text, or a cause token when not read: unsupported, permission_denied, resource_exhausted, exited, oversized, budget_exhausted, unreadable.'
+        example: "133456789012345678"
+        platforms: [windows, linux, darwin]
+      - name: list_verdict
+        type: string
+        description: 'summary row: whether the answer is whole. Values: complete, partial (see list_causes), not_listed (no process could be listed). Empty on process rows.'
+        example: "complete"
+        platforms: [windows, linux, darwin]
+      - name: list_causes
+        type: string
+        description: 'summary row: why the answer is partial or not listed, comma-joined; empty when complete and on process rows. Values: row_cap, cut_time_budget, torn (a pid changed hands and has no row), byte_budget, filter_unevaluated, the cause of any field of a matched process that was not read (permission_denied, resource_exhausted, oversized, budget_exhausted, unreadable), unidentified, owner_names_capped, owner_names_cut_time_budget, owner_names_unread, owner_names:<cause>, and for not_listed os_error_<code>, empty, malformed, over_ceiling, exception, deadline_exceeded, call_in_progress, abandoned_call_pending.'
+        example: "permission_denied"
+        platforms: [windows, linux, darwin]
+      - name: rows_read
+        type: int64
+        description: 'summary row: processes the listing returned, before filters. Values: integer; empty on process rows.'
+        example: "612"
+        platforms: [windows, linux, darwin]
+      - name: rows_matched
+        type: int64
+        description: 'summary row: processes that passed every filter. Values: integer; empty on process rows.'
+        example: "3"
+        platforms: [windows, linux, darwin]
+      - name: rows_written
+        type: int64
+        description: 'summary row: process rows written; less than rows_matched only when the byte budget stopped the answer. Values: integer; empty on process rows.'
+        example: "3"
+        platforms: [windows, linux, darwin]
+      - name: exited
+        type: int64
+        description: 'summary row: listed pids that were gone when they were read. Values: integer; empty on process rows.'
+        example: "0"
+        platforms: [windows, linux, darwin]
+      - name: torn
+        type: int64
+        description: 'summary row: pids that changed hands during the read and have no row. Values: integer; empty on process rows.'
+        example: "0"
+        platforms: [windows, linux, darwin]
+      - name: refused
+        type: int64
+        description: 'summary row: matched processes with at least one field the OS refused. Values: integer; empty on process rows.'
+        example: "2"
+        platforms: [windows, linux, darwin]
+      - name: unidentified
+        type: int64
+        description: 'summary row: matched processes whose identity could not be read: a pid and one cause. Values: integer; empty on process rows.'
+        example: "0"
+        platforms: [windows, linux, darwin]
+      - name: names_unread
+        type: int64
+        description: 'summary row: processes whose owner name could not be read and that no filter ruled out. Values: integer; empty on process rows.'
+        example: "0"
+        platforms: [windows, linux, darwin]
+      - name: filter_unevaluated
+        type: int64
+        description: 'summary row: processes a set filter could not be checked against; they have no row. Values: integer; empty on process rows.'
+        example: "0"
+        platforms: [windows, linux, darwin]
+
+  readablePayload: "Show running processes with their detail"
+
+  gather:
+    ttlSeconds: 120
+
+  approval:
+    mode: auto
+
+  permissions:
+    executeRoles: [endpoint-admin, endpoint-operator]
+    authorRoles: [content-author]
+
+  compatibility:
+    minAgentVersion: 0.17.0
+    requiredPlugins: [processes]
+
+status:
+  phase: active
+
+---
+apiVersion: yuzu.io/v1alpha1
+kind: InstructionDefinition
+metadata:
+  id: crossplatform.process.list_hashed
+  displayName: List Processes with Image Hashes
+  version: 1.0.0
+  description: >
+    Lists running processes with the SHA-256 of each one's on-disk image and
+    its path. Optional filters narrow it by pid, name, image path or image
+    hash. A process the filters could not be checked against is left out and
+    makes the answer partial.
+  tags: [processes, inventory, diagnostics]
+
+spec:
+  type: question
+  platforms: [windows, linux, darwin]
+
+  execution:
+    plugin: processes
+    action: list_hashed
+    concurrency: per-device
+
+  parameters:
+    type: object
+    properties:
+      pid:
+        type: int64
+        displayName: Process ID
+        description: >
+          Only the process with this numeric identifier, e.g. 1936. Unset
+          lists every process.
+        validation:
+          minimum: 0
+          maximum: 4294967295
+      name:
+        type: string
+        displayName: Process Name Filter
+        description: >
+          Only processes whose name contains this text, compared without
+          regard to ASCII case, e.g. "svchost". The agent reads the whole
+          name from the process's image path when it can; a process whose cut
+          name cannot be judged is left out and makes the answer partial.
+        validation:
+          maxLength: 256
+      path:
+        type: string
+        displayName: Image Path Filter
+        description: >
+          Only processes whose image path contains this text, compared
+          without regard to ASCII case, e.g. "/usr/sbin". A process whose
+          image path cannot be read is left out and makes the answer partial.
+        validation:
+          maxLength: 4096
+      sha256:
+        type: string
+        displayName: Image SHA-256 Filter
+        description: >
+          Only processes whose image has this SHA-256, 64 hexadecimal digits
+          in either case. A process whose image could not be hashed is left
+          out and makes the answer partial.
+        validation:
+          pattern: "^[0-9A-Fa-f]{64}$"
+
+  result:
+    # Read by the server (docs/yaml-dsl-spec.md, spec.result): a device whose answer is partial and
+    # satisfies no result-set column matcher on a declared column is counted in the set's
+    # agents_failed. It could not rule a process out.
+    partialWhenConstrained: true
+    columns:
+      - name: row_kind
+        type: string
+        discriminator: true
+        description: >-
+          Row shape discriminator (the wire row's leading tag). Values: proc (one per process that passed the filters).
+        values: [proc]
+        example: "proc"
+        platforms: [windows, linux, darwin]
+      - name: pid
+        type: int64
+        description: >-
+          The process's numeric identifier, as assigned by the OS kernel at process creation. Values: integer.
+        example: "1936"
+        platforms: [windows, linux, darwin]
+      - name: name
+        type: string
+        description: >-
+          The process's short name, as the list action gives it. '|', CR and LF are replaced with a space before the row is emitted. Values: free text.
+        example: "sshd"
+        platforms: [windows, linux, darwin]
+      - name: sha256
+        type: string
+        description: >-
+          SHA-256 of the process's on-disk image, lowercase hex. Empty when the image path could not be resolved or the file is gone. Values: 64 hex digits, empty, or hash_unavailable:<cause> (timeout, skipped, too_large, changed, unverifiable_filesystem, pid_reused, pid_unverified, pid_exited).
+        example: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        platforms: [windows, linux, darwin]
+      - name: path
+        type: string
+        description: >-
+          The process's resolved image path. Empty when it could not be read. Values: free text.
+        example: "/usr/sbin/sshd"
+        platforms: [windows, linux, darwin]
+
+  readablePayload: "List running processes with their image hashes"
+
+  gather:
+    ttlSeconds: 120
+
+  approval:
+    mode: auto
+
+  permissions:
+    executeRoles: [endpoint-admin, endpoint-operator]
+    authorRoles: [content-author]
+
+  compatibility:
+    minAgentVersion: 0.17.0
+    requiredPlugins: [processes]
+
+status:
+  phase: active
+
+---
+apiVersion: yuzu.io/v1alpha1
+kind: InstructionDefinition
+metadata:
+  id: crossplatform.process.list_tree
+  displayName: List Process Tree with Image Hashes
+  version: 1.0.0
+  description: >
+    Lists running processes with each one's parent pid, the SHA-256 of its
+    on-disk image and its path, for rebuilding the process tree. Optional
+    filters narrow it by pid, name, image path or image hash. A process the
+    filters could not be checked against is left out and makes the answer
+    partial.
+  tags: [processes, inventory, diagnostics]
+
+spec:
+  type: question
+  platforms: [windows, linux, darwin]
+
+  execution:
+    plugin: processes
+    action: list_tree
+    concurrency: per-device
+
+  parameters:
+    type: object
+    properties:
+      pid:
+        type: int64
+        displayName: Process ID
+        description: >
+          Only the process with this numeric identifier, e.g. 1936. Unset
+          lists every process.
+        validation:
+          minimum: 0
+          maximum: 4294967295
+      name:
+        type: string
+        displayName: Process Name Filter
+        description: >
+          Only processes whose name contains this text, compared without
+          regard to ASCII case, e.g. "svchost". The agent reads the whole
+          name from the process's image path when it can; a process whose cut
+          name cannot be judged is left out and makes the answer partial.
+        validation:
+          maxLength: 256
+      path:
+        type: string
+        displayName: Image Path Filter
+        description: >
+          Only processes whose image path contains this text, compared
+          without regard to ASCII case, e.g. "/usr/sbin". A process whose
+          image path cannot be read is left out and makes the answer partial.
+        validation:
+          maxLength: 4096
+      sha256:
+        type: string
+        displayName: Image SHA-256 Filter
+        description: >
+          Only processes whose image has this SHA-256, 64 hexadecimal digits
+          in either case. A process whose image could not be hashed is left
+          out and makes the answer partial.
+        validation:
+          pattern: "^[0-9A-Fa-f]{64}$"
+
+  result:
+    # Read by the server (docs/yaml-dsl-spec.md, spec.result): a device whose answer is partial and
+    # satisfies no result-set column matcher on a declared column is counted in the set's
+    # agents_failed. It could not rule a process out.
+    partialWhenConstrained: true
+    columns:
+      - name: row_kind
+        type: string
+        discriminator: true
+        description: >-
+          Row shape discriminator (the wire row's leading tag). Values: proc (one per process that passed the filters).
+        values: [proc]
+        example: "proc"
+        platforms: [windows, linux, darwin]
+      - name: pid
+        type: int64
+        description: >-
+          The process's numeric identifier, as assigned by the OS kernel at process creation. Values: integer.
+        example: "1936"
+        platforms: [windows, linux, darwin]
+      - name: ppid
+        type: int64
+        description: >-
+          The parent process's identifier; 0 for a root or a parent that could not be read. Values: integer.
+        example: "1"
+        platforms: [windows, linux, darwin]
+      - name: name
+        type: string
+        description: >-
+          The process's short name, as the list action gives it. '|', CR and LF are replaced with a space before the row is emitted. Values: free text.
+        example: "sshd"
+        platforms: [windows, linux, darwin]
+      - name: sha256
+        type: string
+        description: >-
+          SHA-256 of the process's on-disk image, lowercase hex. Empty when the image path could not be resolved or the file is gone. Values: 64 hex digits, empty, or hash_unavailable:<cause> (timeout, skipped, too_large, changed, unverifiable_filesystem, pid_reused, pid_unverified, pid_exited).
+        example: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        platforms: [windows, linux, darwin]
+      - name: path
+        type: string
+        description: >-
+          The process's resolved image path. Empty when it could not be read. Values: free text.
+        example: "/usr/sbin/sshd"
+        platforms: [windows, linux, darwin]
+
+  readablePayload: "List the process tree with image hashes"
+
+  gather:
+    ttlSeconds: 120
+
+  approval:
+    mode: auto
+
+  permissions:
+    executeRoles: [endpoint-admin, endpoint-operator]
+    authorRoles: [content-author]
+
+  compatibility:
+    minAgentVersion: 0.17.0
+    requiredPlugins: [processes]
+
+status:
+  phase: active
+
+---
+apiVersion: yuzu.io/v1alpha1
+kind: InstructionDefinition
+metadata:
+  id: crossplatform.process.open_files
+  displayName: Open Files of a Process
+  version: 1.0.0
+  description: >
+    Lists the descriptors (Linux and macOS) or handles (Windows) that
+    running processes hold open: the object each one refers to, its path,
+    the SHA-256 of a regular file's content and, for a socket, its endpoint,
+    then one summary row that says whether the answer is whole. Optional
+    filters narrow it by pid, path text, file hash or descriptor kind, so
+    "which processes hold this file open" is one question to the fleet. An
+    agent without privilege is refused the descriptors of other accounts'
+    processes on most hosts, so its unfiltered answer is usually partial,
+    with the cause in the summary row. Every regular file the filters keep
+    is hashed within the action's 120 second budget. Paths and socket
+    addresses are personal data.
+  tags: [processes, inventory, diagnostics]
+
+spec:
+  type: question
+  platforms: [windows, linux, darwin]
+
+  execution:
+    plugin: processes
+    action: open_files
+    concurrency: per-device
+
+  parameters:
+    type: object
+    properties:
+      pid:
+        type: int64
+        displayName: Process ID
+        description: >
+          Only the descriptors of the process with this numeric identifier,
+          e.g. 1936. Unset covers every process.
+        validation:
+          minimum: 0
+          maximum: 4294967295
+      path:
+        type: string
+        displayName: Path Filter
+        description: >
+          Only descriptors whose path contains this text, compared without
+          regard to ASCII case, e.g. "/var/log". On Windows the path is under
+          its drive letter when a volume maps it, and a value in device form
+          does not match such a path. The text is matched against the path
+          before and after the row rewrites it (CR, LF and NUL as a space, a
+          trailing `\` as `/`). A descriptor whose path could not be read is
+          left out and makes the answer partial.
+        validation:
+          maxLength: 4096
+      sha256:
+        type: string
+        displayName: File SHA-256 Filter
+        description: >
+          Only regular files whose content has this SHA-256, 64 hexadecimal
+          digits in either case. Anonymous memory and objects that are not
+          regular files never match. A file whose content could not be hashed
+          is left out and makes the answer partial.
+        validation:
+          pattern: "^[0-9A-Fa-f]{64}$"
+      kind:
+        type: string
+        displayName: Descriptor Kind
+        description: >
+          Only descriptors of this kind: file, directory, pipe, socket,
+          device or other. Any other value is refused.
+        validation:
+          enum: [file, directory, pipe, socket, device, other]
+
+  result:
+    # Read by the server (docs/yaml-dsl-spec.md, spec.result): a device whose answer is partial or
+    # not listed, and satisfies no result-set column matcher on a declared column, is counted in
+    # the set's agents_failed. It could not rule a descriptor out.
+    partialWhenConstrained: true
+    columns:
+      - name: row_kind
+        type: string
+        discriminator: true
+        description: 'Row shape discriminator (the wire row''s leading tag). Values: descriptor (one per open descriptor that passed the filters, and one per socket endpoint Windows could not tie to a handle), summary (exactly one, always last). Both kinds have every column: a descriptor row leaves the summary columns empty and the summary row leaves the descriptor columns empty.'
+        values: [descriptor, summary]
+        example: "descriptor"
+        platforms: [windows, linux, darwin]
+      - name: pid
+        type: int64
+        description: 'descriptor rows: the identifier of the process that holds the descriptor. Values: integer; empty on the summary row.'
+        example: "1936"
+        platforms: [windows, linux, darwin]
+      - name: descriptor
+        type: string
+        description: 'descriptor rows: the descriptor number (Linux and macOS) or the handle value (Windows). Values: integer; empty on a socket row Windows could not tie to one handle and on the summary row.'
+        example: "3"
+        platforms: [windows, linux, darwin]
+      - name: kind
+        type: string
+        description: 'descriptor rows: what the descriptor refers to. Values: file, directory, pipe, socket, device, other; empty on the summary row.'
+        example: "file"
+        platforms: [windows, linux, darwin]
+      - name: path
+        type: string
+        description: 'descriptor rows: the object''s path as the OS names it (on Windows under its drive letter when a volume maps it, otherwise in device form). When the path was not read this carries the cause token of the field (permission_denied, resource_exhausted, oversized, budget_exhausted, unreadable). Values: free text; empty on the summary row.'
+        example: "/var/log/syslog"
+        platforms: [windows, linux, darwin]
+      - name: link_state
+        type: string
+        description: 'descriptor rows: whether the file the descriptor names has a directory entry. Values: linked, unlinked, unknown; empty on the summary row.'
+        example: "linked"
+        platforms: [windows, linux, darwin]
+      - name: sha256
+        type: string
+        description: 'descriptor rows of kind file: SHA-256 of the file''s content, lowercase hex, taken only for a regular file on a trusted filesystem. Values: 64 hex digits, empty when the row was not hashed, or hash_unavailable:<cause> where <cause> is one of exited, exited_or_hidden, pid_reused, descriptor_closed, descriptor_reused, permission_denied, not_regular, memfd, named_stream, unverifiable_filesystem, too_large, changed, timeout, read_failed, path_unavailable, sharing_violation, stalled, placeholder, unsupported, failed, skipped, deadline_exceeded, call_in_progress, abandoned_call_pending. Empty on the summary row.'
+        example: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        platforms: [windows, linux, darwin]
+      - name: endpoint_state
+        type: string
+        description: 'descriptor rows: how a socket was tied to its endpoint. Values: none (not a socket), joined, not_ip, not_in_tables, unavailable, pid_only (Windows: the process owns the endpoint and no one handle is tied to it); empty on the summary row.'
+        example: "none"
+        platforms: [windows, linux, darwin]
+      - name: proto
+        type: string
+        description: 'socket rows: the transport. Values: free text such as tcp or udp; empty when the descriptor is no joined socket and on the summary row.'
+        example: "tcp"
+        platforms: [windows, linux, darwin]
+      - name: local_addr
+        type: string
+        description: 'socket rows: the local address. Values: free text; empty when the descriptor is no joined socket and on the summary row. Personal data.'
+        example: "10.0.0.5"
+        platforms: [windows, linux, darwin]
+      - name: local_port
+        type: int64
+        description: 'socket rows: the local port. Values: integer; empty when the descriptor is no joined socket and on the summary row.'
+        example: "22"
+        platforms: [windows, linux, darwin]
+      - name: remote_addr
+        type: string
+        description: 'socket rows: the remote address; a listening socket reads the zero address of its family and its remote port is 0. Values: free text; empty when the descriptor is no joined socket and on the summary row. Personal data.'
+        example: "10.0.0.9"
+        platforms: [windows, linux, darwin]
+      - name: remote_port
+        type: int64
+        description: 'socket rows: the remote port. Values: integer; empty when the descriptor is no joined socket and on the summary row.'
+        example: "51234"
+        platforms: [windows, linux, darwin]
+      - name: tcp_state
+        type: string
+        description: 'socket rows: the TCP state of the endpoint. Values: free text such as ESTABLISHED or LISTEN; the names are per OS (Linux spells the closed state CLOSE, macOS and Windows CLOSED, and only Windows has DELETE_TCB), so compare within one OS; empty when the descriptor is no joined socket and on the summary row.'
+        example: "ESTABLISHED"
+        platforms: [windows, linux, darwin]
+      - name: verdict
+        type: string
+        description: 'summary row: whether the answer is whole. Values: complete, partial (see list_causes), not_listed (no process could be listed). Empty on descriptor rows.'
+        example: "complete"
+        platforms: [windows, linux, darwin]
+      - name: list_causes
+        type: string
+        description: 'summary row: why the answer is partial or not listed, comma-joined; empty when complete and on descriptor rows. Values: list_process_cap, list_row_cap, list_time_budget, processes_not_read, descriptors_vanished, descriptors_refused, handles_stalled, endpoint_tables, hash_unavailable, hash_budget, byte_budget, filter_unevaluated, volume_names, process_descriptor_cap, process_row_cap, process_time_budget, process_enumeration_error, process_name_cap, process_refused, process_exited, process_changed, process_leader_exited, process_unreadable, and for not_listed not_listed:<cause>.'
+        example: ""
+        platforms: [windows, linux, darwin]
+      - name: processes
+        type: int64
+        description: 'summary row: processes the listing returned, before filters. Values: integer; empty on descriptor rows.'
+        example: "212"
+        platforms: [windows, linux, darwin]
+      - name: processes_unread
+        type: int64
+        description: 'summary row: processes the OS gave no descriptor list for. Values: integer; empty on descriptor rows.'
+        example: "0"
+        platforms: [windows, linux, darwin]
+      - name: descriptors
+        type: int64
+        description: 'summary row: descriptors the listing returned, before filters. Values: integer; empty on descriptor rows.'
+        example: "1840"
+        platforms: [windows, linux, darwin]
+      - name: descriptors_unread
+        type: int64
+        description: 'summary row: descriptors the OS gave no row for. Values: integer; empty on descriptor rows.'
+        example: "0"
+        platforms: [windows, linux, darwin]
+      - name: hash_unavailable
+        type: int64
+        description: 'summary row: file rows whose digest could not be obtained. Values: integer; empty on descriptor rows.'
+        example: "0"
+        platforms: [windows, linux, darwin]
+      - name: filter_unevaluated
+        type: int64
+        description: 'summary row: rows a set filter could not be checked against; they have no row. Values: integer; empty on descriptor rows.'
+        example: "0"
+        platforms: [windows, linux, darwin]
+
+  readablePayload: "Show the open files of running processes"
+
+  gather:
+    ttlSeconds: 120
+
+  approval:
+    mode: auto
+
+  permissions:
+    executeRoles: [endpoint-admin, endpoint-operator]
+    authorRoles: [content-author]
+
+  compatibility:
+    minAgentVersion: 0.17.0
     requiredPlugins: [processes]
 
 status:

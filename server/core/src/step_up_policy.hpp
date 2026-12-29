@@ -201,6 +201,10 @@ inline constexpr StepUpPolicyEntry kStepUpPolicy[] = {
     {"POST",   R"(/api/v1/guaranteed-state/rules)",                             StepUpClass::kRequired, step_up_detail::kNoReason, "POST /api/v1/guaranteed-state/rules"},
     {"PUT",    R"(/api/v1/guaranteed-state/rules/([A-Za-z0-9._\-]+))",          StepUpClass::kRequired, step_up_detail::kNoReason, "PUT /api/v1/guaranteed-state/rules/{id}"},
     {"DELETE", R"(/api/v1/guaranteed-state/rules/([A-Za-z0-9._\-]+))",          StepUpClass::kRequired, step_up_detail::kNoReason, "DELETE /api/v1/guaranteed-state/rules/{id}"},
+    {"POST",   R"(/api/v1/guaranteed-state/baselines)",                         StepUpClass::kRequired, step_up_detail::kNoReason, "POST /api/v1/guaranteed-state/baselines"},
+    {"PUT",    R"(/api/v1/guaranteed-state/baselines/([^/]+))",                 StepUpClass::kRequired, step_up_detail::kNoReason, "PUT /api/v1/guaranteed-state/baselines/{baseline_id}"},
+    {"POST",   R"(/api/v1/guaranteed-state/baselines/([^/]+)/deploy)",          StepUpClass::kRequired, step_up_detail::kNoReason, "POST /api/v1/guaranteed-state/baselines/{baseline_id}/deploy"},
+    {"DELETE", R"(/api/v1/guaranteed-state/baselines/([^/]+))",                 StepUpClass::kRequired, step_up_detail::kNoReason, "DELETE /api/v1/guaranteed-state/baselines/{baseline_id}"},
     {"POST",   R"(/api/v1/guaranteed-state/push)",                              StepUpClass::kRequired, step_up_detail::kNoReason, "POST /api/v1/guaranteed-state/push"},
     {"POST",   R"(/api/v1/guaranteed-state/policy-generation/raise)",           StepUpClass::kRequired, step_up_detail::kNoReason, "POST /api/v1/guaranteed-state/policy-generation/raise"},
     // ADR-0070 R1 (slice 2b-1a): registered CRL sources. Registering adds an egress target the server
@@ -210,6 +214,27 @@ inline constexpr StepUpPolicyEntry kStepUpPolicy[] = {
     {"PUT",    R"(/api/v1/crypto/revocation-sources/([0-9]+))",                 StepUpClass::kRequired, step_up_detail::kNoReason, "PUT /api/v1/crypto/revocation-sources/{id}"},
     {"DELETE", R"(/api/v1/crypto/revocation-sources/([0-9]+))",                 StepUpClass::kRequired, step_up_detail::kNoReason, "DELETE /api/v1/crypto/revocation-sources/{id}"},
     {"POST",   R"(/api/v1/crypto/revocation-sources/([0-9]+)/reset-high-water)", StepUpClass::kRequired, step_up_detail::kNoReason, "POST /api/v1/crypto/revocation-sources/{id}/reset-high-water"},
+    // Outbound connections (outbound_connection_routes.cpp): each route changes where the server
+    // may send, or a stored credential, or the stop switch.
+    {"POST",   R"(/api/v1/outbound/connections)",                                StepUpClass::kRequired, step_up_detail::kNoReason, "POST /api/v1/outbound/connections"},
+    {"PUT",    R"(/api/v1/outbound/connections/([0-9]+))",                       StepUpClass::kRequired, step_up_detail::kNoReason, "PUT /api/v1/outbound/connections/{id}"},
+    {"DELETE", R"(/api/v1/outbound/connections/([0-9]+))",                       StepUpClass::kRequired, step_up_detail::kNoReason, "DELETE /api/v1/outbound/connections/{id}"},
+    {"POST",   R"(/api/v1/outbound/connections/([0-9]+)/pause)",                 StepUpClass::kRequired, step_up_detail::kNoReason, "POST /api/v1/outbound/connections/{id}/pause"},
+    {"POST",   R"(/api/v1/outbound/connections/([0-9]+)/resume)",                StepUpClass::kRequired, step_up_detail::kNoReason, "POST /api/v1/outbound/connections/{id}/resume"},
+    // The next credential (stage, promote, discard): a stage stores a secret and a promote changes
+    // the credential every later send uses.
+    {"POST",   R"(/api/v1/outbound/connections/([0-9]+)/credential/stage)",      StepUpClass::kRequired, step_up_detail::kNoReason, "POST /api/v1/outbound/connections/{id}/credential/stage"},
+    {"POST",   R"(/api/v1/outbound/connections/([0-9]+)/credential/promote)",    StepUpClass::kRequired, step_up_detail::kNoReason, "POST /api/v1/outbound/connections/{id}/credential/promote"},
+    {"POST",   R"(/api/v1/outbound/connections/([0-9]+)/credential/discard)",    StepUpClass::kRequired, step_up_detail::kNoReason, "POST /api/v1/outbound/connections/{id}/credential/discard"},
+    // Outbound requests (outbound_request_routes.cpp): a submit can cause an external write.
+    // The reads have no row.
+    {"POST",   R"(/api/v1/outbound/requests)",                                   StepUpClass::kRequired, step_up_detail::kNoReason, "POST /api/v1/outbound/requests"},
+    // Cancel, resolve and replay (outbound_resolution_routes.cpp): each ends a customer-visible
+    // request for good or queues another send of one, and a resolve may allow a second send. The
+    // request id is a uuid.
+    {"POST",   R"(/api/v1/outbound/requests/([0-9A-Za-z-]{1,64})/cancel)",       StepUpClass::kRequired, step_up_detail::kNoReason, "POST /api/v1/outbound/requests/{id}/cancel"},
+    {"POST",   R"(/api/v1/outbound/requests/([0-9A-Za-z-]{1,64})/resolve)",      StepUpClass::kRequired, step_up_detail::kNoReason, "POST /api/v1/outbound/requests/{id}/resolve"},
+    {"POST",   R"(/api/v1/outbound/requests/([0-9A-Za-z-]{1,64})/replay)",       StepUpClass::kRequired, step_up_detail::kNoReason, "POST /api/v1/outbound/requests/{id}/replay"},
     // Device removals feed epoch bump (hardware_routes.cpp): every removals consumer holding the old epoch
     // is refused and re-baselines, and a bump cannot be undone by the caller alone - admin-only, kRequired.
     {"POST",   R"(/api/v1/inventory/removals/epoch-bump)",                      StepUpClass::kRequired, step_up_detail::kNoReason, "POST /api/v1/inventory/removals/epoch-bump"},
@@ -406,6 +431,7 @@ inline constexpr StepUpPolicyEntry kStepUpPolicy[] = {
     step_up_detail::exempt("DELETE",R"(/api/v1/result-sets/(rs_[0-9a-f]+))",                                      step_up_detail::kOperationalData),
     step_up_detail::exempt("POST",  R"(/api/v1/scope/validate)",                                                  step_up_detail::kReadShaped),
     step_up_detail::exempt("POST",  R"(/api/v1/scope/preview)",                                                   step_up_detail::kReadShaped),
+    step_up_detail::exempt("POST",  R"(/api/v1/tags/query)",                                                      step_up_detail::kReadShaped),
     step_up_detail::pending("POST",  R"(/api/v1/device-tokens)"),
     step_up_detail::pending("DELETE",R"(/api/v1/device-tokens/([a-f0-9]+))"),
     step_up_detail::pending("POST",  R"(/api/v1/software-deployments)"),

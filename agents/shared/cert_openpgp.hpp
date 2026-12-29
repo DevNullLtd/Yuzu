@@ -16,11 +16,20 @@
  * certificate is emitted: a header that does not frame (a partial or indeterminate length, a length past the end), a
  * trailing byte or an empty stream means no certificate from that stream. A tag 5 (secret key) or 7 (secret subkey)
  * packet anywhere in a framed stream means no certificate from it, so a stop at a cap or at an unsupported packet
- * cannot hide one. A certificate is emitted only after `parse_openpgp_certificate` accepted it: a key or signature
- * version other than 4, a public-key algorithm or a signature hash algorithm this table does not know, is `unsupported`;
- * a length that does not close exactly, and an MPI whose bit count is not the count its leading octet gives, are
- * `refused`. An armor block with any label other than the public key label is never decoded, and what it holds is
- * not examined.
+ * cannot hide one. A certificate is emitted unless `parse_openpgp_certificate` refuses it: a length that does not
+ * close exactly, and an MPI whose bit count is not the count its leading octet gives, are `refused`. A key or
+ * signature version other than 4, a public-key algorithm or a signature hash algorithm this table does not know
+ * parses as `unsupported`, and such a certificate is emitted all the same, to be delivered with its bytes and no decoded
+ * field. `OpenPgpSplit::unsupported` counts only what is no certificate at all: a lead that is not a public key, a
+ * packet of another kind and a stream of markers only. An armor block with any label other than the public key label is
+ * never decoded, and what it holds is not examined.
+ *
+ * THE BUDGET. Every pass spends the caller's Budget (cert_budget.hpp): one step per armor line, per packet header of
+ * the framing and per packet of the split, and one admitted object per certificate, so the cap on certificates is the
+ * budget's (kMaxCertsPerSource). A budget that ends the FRAMING (`stopped`) leaves the stream neither proven whole nor
+ * refused and unchecked for a secret packet, so no certificate is delivered from it (`capped`, nothing kept): a secret
+ * check that was cut is never taken for a clean one. A budget that ends the SPLIT, after the stream framed whole with no
+ * secret seen, keeps the certificates already split and sets `capped`. The reason is the budget's (`stopped()`).
  *
  * SELECTION RULES (one place, so packet order never decides by accident; each has a test):
  *  1. A signature's creation time (2), key expiration (9) and key flags (27) are read from its HASHED area only.
@@ -46,6 +55,7 @@
 #pragma once
 
 #include <base64.hpp>
+#include <cert_budget.hpp>
 #include <cert_object.hpp>
 #include <secret_bytes.hpp>
 
@@ -64,7 +74,8 @@
 
 namespace yuzu::shared::cert {
 
-/// The most packets one certificate may hold; a longer one is refused.
+/// The most packets one certificate may hold; a longer one is refused. A count of packets of ONE certificate, a different
+/// quantity from the certificates of a source (kMaxCertsPerSource).
 inline constexpr std::size_t kMaxCertPackets = 4096;
 
 /// SHA-1 of the bytes as 40 lowercase hex digits, or nullopt when the library cannot (injected: no libcrypto here).
@@ -94,14 +105,19 @@ struct ArmorBlock {
     return crc & 0xFFFFFFu;
 }
 
+/// The two armor lines of an OpenPGP public key block, the only armor label this reader decodes.
+inline constexpr std::string_view kArmorBegin = "-----BEGIN PGP PUBLIC KEY BLOCK-----";
+inline constexpr std::string_view kArmorEnd = "-----END PGP PUBLIC KEY BLOCK-----";
+
 /// Decodes every public key block of `text` into `out` (one block after another; `blocks` says where each is).
 /// Only a line-start public key BEGIN marker starts a block; any other armor label is not read and the lines of
 /// such a block are not examined. A block is refused for a header line without a colon, a body line that is not
 /// strict base64 of whole groups, data after the padded last line, a CRC-24 line that does not match, or no END
-/// marker. A body is decoded a line at a time straight into `out`. Returns true when no block was refused.
-[[nodiscard]] inline bool dearmor_public_blocks(std::string_view text, SecretBytes& out, std::vector<ArmorBlock>& blocks) {
-    constexpr std::string_view kBegin = "-----BEGIN PGP PUBLIC KEY BLOCK-----";
-    constexpr std::string_view kEnd = "-----END PGP PUBLIC KEY BLOCK-----";
+/// marker. A body is decoded a line at a time straight into `out`. Returns true when no block was refused. Each line
+/// is one step of `budget`: a refusal ends the read and returns false with `budget.stopped()` set, and the caller
+/// delivers nothing from a text whose blocks were not all read.
+[[nodiscard]] inline bool dearmor_public_blocks(std::string_view text, SecretBytes& out, std::vector<ArmorBlock>& blocks,
+                                                Budget& budget) {
     out.reserve(out.size() + text.size()); // the decoded bytes are fewer than the text: reserved once, so no append grows `out`
     const auto rtrim = [](std::string_view s) {
         while (!s.empty() && (s.back() == '\r' || s.back() == ' ' || s.back() == '\t'))
@@ -112,7 +128,7 @@ struct ArmorBlock {
     std::size_t pos = 0;
     std::size_t line_start = 0;
     const auto next_line = [&](std::string_view& line) {
-        if (pos >= text.size())
+        if (pos >= text.size() || !budget.step())
             return false;
         line_start = pos;
         const auto nl = text.find('\n', pos);
@@ -125,7 +141,7 @@ struct ArmorBlock {
 
     std::string_view line;
     while (next_line(line)) {
-        if (rtrim(line) != kBegin)
+        if (rtrim(line) != kArmorBegin)
             continue;
         ArmorBlock block;
         block.begin = out.size();
@@ -135,11 +151,11 @@ struct ArmorBlock {
         bool padded = false;
         std::optional<std::uint32_t> crc;
         while (next_line(line)) {
-            if (rtrim(line) == kEnd) {
+            if (rtrim(line) == kArmorEnd) {
                 ended = true;
                 break;
             }
-            if (rtrim(line) == kBegin) { // a new block starts: this one has no END marker
+            if (rtrim(line) == kArmorBegin) { // a new block starts: this one has no END marker
                 pos = line_start;
                 break;
             }
@@ -185,7 +201,7 @@ struct ArmorBlock {
         clean = clean && !refused;
         blocks.push_back(block);
     }
-    return clean;
+    return clean && budget.stopped() == BudgetStop::none; // a stop leaves lines unread: not every block was read
 }
 
 // ---- packet framing ----
@@ -249,13 +265,18 @@ struct PgpPacket {
 struct OpenPgpFraming {
     bool whole{false};       ///< every packet framed and the last one ends exactly at the end of the buffer
     bool secret_seen{false}; ///< a tag 5 or 7 packet was met before the walk stopped
+    bool stopped{false};     ///< the budget ended the walk: the stream is neither proven whole nor refused
 };
 
-/// Walks EVERY packet header from the first byte to the last, storing nothing.
-[[nodiscard]] inline OpenPgpFraming frame_openpgp_stream(std::span<const unsigned char> in) noexcept {
+/// Walks EVERY packet header from the first byte to the last, storing nothing. Each packet is one step of `budget`.
+[[nodiscard]] inline OpenPgpFraming frame_openpgp_stream(std::span<const unsigned char> in, Budget& budget) {
     OpenPgpFraming r;
     std::size_t at = 0;
     while (at < in.size()) {
+        if (!budget.step()) {
+            r.stopped = true;
+            return r;
+        }
         const auto p = next_packet(in, at);
         if (!p)
             return r;
@@ -698,19 +719,24 @@ struct PgpCertBytes {
 struct OpenPgpSplit {
     std::vector<PgpCertBytes> certs;
     std::size_t refused{0};     ///< a stream that does not frame, or a certificate that is malformed or has too many packets
-    std::size_t unsupported{0}; ///< a version or algorithm this decoder does not read, or a packet of another kind
+    std::size_t unsupported{0}; ///< a lead that is not a public key, a packet of another kind, or a stream of markers only
     bool secret_seen{false};    ///< a tag 5 or 7 packet: no certificate is delivered from the stream
-    bool capped{false};         ///< a further certificate did not fit max_certs
+    bool capped{false};         ///< the budget refused: the cap on certificates, or a stop (`budget.stopped()` says which)
 };
 
 /// Splits a keyring (a binary file, or one decoded armor block) into certificates. The stream is framed whole
-/// FIRST: nothing is emitted unless it is whole and holds no secret packet.
-[[nodiscard]] inline OpenPgpSplit split_openpgp_keyring(std::span<const unsigned char> in, std::size_t max_certs) {
+/// FIRST: nothing is emitted unless it is whole and holds no secret packet. A budget stop in the framing delivers
+/// nothing (`capped`, no certificate); a stop or the cap in the split keeps the certificates split so far.
+[[nodiscard]] inline OpenPgpSplit split_openpgp_keyring(std::span<const unsigned char> in, Budget& budget) {
     OpenPgpSplit out;
-    const auto framing = frame_openpgp_stream(in);
+    const auto framing = frame_openpgp_stream(in, budget);
     out.secret_seen = framing.secret_seen;
     if (framing.secret_seen)
         return out;
+    if (framing.stopped) {
+        out.capped = true;
+        return out;
+    }
     if (!framing.whole) {
         out.refused = 1;
         return out;
@@ -732,10 +758,8 @@ struct OpenPgpSplit {
         const auto parsed = parse_openpgp_certificate({reinterpret_cast<const unsigned char*>(cur.data()), cur.size()});
         if (parsed.status == PgpParse::malformed) {
             ++out.refused;
-        } else if (parsed.status == PgpParse::unsupported) {
-            ++out.unsupported;
-        } else {
-            if (out.certs.size() >= max_certs) {
+        } else { // a certificate this decoder does not read (a version or algorithm) is delivered with its bytes, undecoded
+            if (!budget.admit_object(cur.size())) {
                 out.capped = true;
                 return false;
             }
@@ -746,6 +770,10 @@ struct OpenPgpSplit {
 
     std::size_t at = 0;
     while (at < in.size()) {
+        if (!budget.step()) { // the stream framed whole with no secret seen: what is split so far is kept
+            out.capped = true;
+            return out;
+        }
         const auto p = next_packet(in, at); // cannot fail: the stream was framed whole
         if (!p)
             break;
@@ -865,7 +893,8 @@ template <class Pred>
 } // namespace detail
 
 /// Decodes one certificate's bytes. A refused one is a failed decode that is not a certificate (a driver delivers
-/// nothing of it); an unsupported one likewise with decode `unsupported`; a certificate whose fingerprint cannot be
+/// nothing of it). An unsupported one (a version or an algorithm this decoder does not read) IS a certificate with decode
+/// `unsupported` and no field: a driver delivers its row and its bytes. A certificate whose fingerprint cannot be
 /// computed is a failed decode that IS a certificate, noted `sha1_unavailable`, so the failure is visible.
 [[nodiscard]] inline ObjectRecord decode_openpgp(std::span<const unsigned char> bytes, const Sha1HexFn& sha1) {
     ObjectRecord rec;
@@ -876,9 +905,10 @@ template <class Pred>
         return rec;
     if (parsed.status == PgpParse::unsupported) {
         rec.decode = DecodeStatus::unsupported;
+        rec.walked_as_object = true; // recognised, not decoded: the row and the bytes are still delivered
         return rec;
     }
-    rec.walked_as_certificate = true;
+    rec.walked_as_object = true;
     const PgpCertFacts& c = parsed.cert;
     std::string fingerprint;
     const auto primary_fp = detail::pgp_fingerprint(bytes, c.primary, sha1, fingerprint);

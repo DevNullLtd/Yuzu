@@ -15,6 +15,7 @@
 #include "test_execution_owner_engine.hpp"
 #include "test_execution_owner_scope_rig.hpp"
 #include "test_route_sink.hpp"
+#include "test_stream_authority_api_helpers.hpp" // #7815: inert stream authority seam
 #include "workflow_routes.hpp"
 
 #include <catch2/catch_test_macros.hpp>
@@ -127,6 +128,7 @@ struct Dash {
         };
         d.execution_tracker = &r.tracker;
         d.execution_event_bus = &bus;
+        d.stream_authority_api = yuzu::test::inert_stream_authority_api(); // #7815
         routes.register_routes(sink, std::move(d));
     }
 

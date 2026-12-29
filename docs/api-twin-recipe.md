@@ -400,9 +400,9 @@ so the record is not a single point of truth: keep the two in step. (A confined 
 6. **Regenerate the ledger block** (the MCP tool count changes): run
    `python3 scripts/ci/check-api-parity.py --render-doc` and splice its output between the BEGIN and END
    markers of `docs/api-parity-ledger.md` (see §7 step 12 for the full ledger procedure).
-7. **Decide `requires_approval()`.** It lives in `mcp_policy.hpp`, is NOT a `ToolRecord` field and is
-   not boot-enforced, so a destructive twin needs it decided here exactly as on the legacy path
-   (see "A fifth registration point" below).
+7. **Check `requires_approval()`.** It lives in `mcp_policy.hpp`, is NOT a `ToolRecord` field and is
+   not boot-enforced; at the supervised tier a new non-read pair is ticketed by default, so a twin needs
+   an edit only to be exempt (see "A fifth registration point" below).
 8. **Complete the twin set.** A registry tool also needs a `kExpectedTwins[]` row (the
    twin-completeness test, `tests/unit/server/test_twin_completeness.cpp`, fails a registry record with
    no row or no ledger `mcp_twin`), and a domain test file `tests/unit/server/test_mcp_tools_<domain>.cpp`
@@ -415,7 +415,7 @@ so the record is not a single point of truth: keep the two in step. (A confined 
    in `tests/unit/server/test_mcp_dispatch_coverage.cpp`, and a new `mcp_tool*.hpp` sets
    `kToolHeaderFiles` there, in the same change. The seam-closure CI gate
    (`scripts/ci/check-seam-closure.py`, "MCP registry lane") additionally include-closure-checks every
-   `mcp_tools_*.cpp`, the three shared `mcp_tool*.hpp` headers and the seven store-free `*_types.hpp`
+   `mcp_tools_*.cpp`, the three shared `mcp_tool*.hpp` headers and the nine store-free `*_types.hpp`
    headers against its store-header patterns, pins the file count (`MCP_REGISTRY_EXPECTED_TU_COUNT`, with
    `EXPECTED_MCP_REGISTRY_TU_COUNT` and `EXPECTED_MCP_REGISTRY_CPPS` in its self-test — and
    `MCP_REGISTRY_HEADERS` / `MCP_REGISTRY_TYPES_HEADERS` for a new shared or types header — which also
@@ -488,28 +488,36 @@ by something broader, the fix is always a new operation string — never a tool-
 `tier_allows()` decides *whether* a supervised-tier token may call a tool at all; a separate
 function, `requires_approval(mcp_tier, securable_type, operation)` (in `mcp_policy.hpp`), decides
 *whether that call must go through the maker-checker approval workflow first* — checked, per its
-own doc comment, "AFTER `tier_allows()` returns true." **It is not derived from anything else — it
-is its own hard-coded, exact-match `(securable_type, operation)` list** (supervised tier:
-`Execution:Execute`, any `Delete`, `Policy:Write`, `Security:Write`, `Security:Execute`,
-`UserManagement:Write`, `ManagementGroup:Write`, `Workflow:Execute`, `ApiToken:Write`, `RevocationSource:Write`; operator
-tier: `Tag:Delete` only; read the supervised branch of `requires_approval()` in `mcp_policy.hpp`
-for the current list, which this paragraph can fall behind). A pair that is destructive in the
-everyday sense but **absent** from this list runs un-approved at supervised tier, full stop: there
-is no fallback heuristic ("Write implies approval" is not the rule; `ApiToken:Rotate` is
-deliberately absent from the list, with its rationale in the comment after the `ApiToken:Write` line in that branch).
+own doc comment, "AFTER `tier_allows()` returns true." **At the supervised tier it is one rule keyed on the
+`(securable_type, operation)` pair: every operation that is not `Read` needs a ticket, unless the pair is
+on the closed exempt table `kApprovalExemptPairs` (`AccessReview:Attest` and `Approval:Approve`) or the tool
+is on the closed list `kApprovalExemptTools`** (operator tier: `Tag:Delete` only; read
+`requires_approval()` in `mcp_policy.hpp` for the current rule, which this paragraph can fall behind). A new
+pair is therefore ticketed by default, and an unrecognised operation string is ticketed too (the rule fails
+closed); a pair is exempt only through a row added to one of the two closed lists, which is a security
+decision recorded where the row is declared. A pair is ticketed at the supervised tier like every non-read pair (see the supervised-rule bullet in
+`docs/mcp-server.md`), and the REST mirror applies the same pair rule to a supervised token.
 
-**This means a twin PR for a destructive action-twin must explicitly decide, and state in the tool
-description, whether its `(securable_type, operation)` pair belongs in `requires_approval()`** — not
-assume it inherits the REST route's own gate. A REST route's MFA step-up (`step_up_fn`) and MCP's
+**This means a twin PR for a destructive action-twin must state in the tool description that its
+`(securable_type, operation)` pair is ticketed at the supervised tier (the default), or add a row to one of
+the two exempt lists with the reason**, not assume it inherits the REST route's own gate. A REST route's MFA step-up (`step_up_fn`) and MCP's
 approval workflow are two different mechanisms answering the same "is this consequential enough to
 need extra friction" question for two different callers (an interactive human vs. a non-interactive
-token); one does not imply the other is wired. If the twin PR adds the pair to `requires_approval()`,
-say so explicitly and reference the existing entries' rationale style (most entries carry a short
-"why" comment, and the deliberately-absent `ApiToken:Rotate` case is documented at length as the
-worked precedent for reasoning through the decision either way). Treat this as a genuine fifth thing
-to register alongside the four tables in §3's checklist — `docs/mcp-server.md:38`'s checklist does
+token); one does not imply the other is wired. If the twin PR adds an exempt row,
+say so explicitly and reference the existing rows' rationale style (each carries a short "why" comment,
+and the `ApiToken:Rotate` operator-tier allowance in `tier_allows()` is the worked precedent for reasoning
+through a tier decision). Treat this as a genuine fifth thing
+to check alongside the four tables in §3's checklist — `docs/mcp-server.md:38`'s checklist does
 not name it, and neither did the four-table framing this document opened with, which is itself a
 correction worth carrying forward from writing this recipe.
+
+When the decision is that ONE tool needs a ticket although its pair does not, or must not have one although its pair does, the
+answer is a tool-name list, never a pair-level entry: `AuthRoutes::require_permission` mirrors the pair-keyed rule on every non-MCP
+transport, so a pair entry also changes every REST route that shares the pair. `mcp_policy.hpp` has two such closed lists,
+`kApprovalExemptTools` and `kApprovalForcedTools` (the latter holds `deploy_guardian_baseline`, whose ticket is waived per call when
+every member Guard and, on a redeploy, every dropped previous member is in `audit` mode), both read only through `requires_approval_for_tool()`. Adding a name to either is a
+security decision. A tool that needs a ticket also needs a gate that refuses what the operation would refuse anyway before it mints or
+spends one (`mcp_baseline_lifecycle_gate.hpp` is the reference), so an approval is not used up by a call the gate refuses.
 
 ### Superseding, not duplicating, `docs/mcp-server.md`
 
@@ -525,36 +533,52 @@ RBAC + test + docs steps a *twin* additionally needs (§7's full checklist folds
 ## 4. The per-surface audit fail-mode table
 
 **This is the section most likely to be gotten wrong, and getting it wrong breaks a SOC 2 control
-rather than failing a test.** `server/core/src/rest_audit.hpp:28-40` states the three postures
+rather than failing a test.** `server/core/src/rest_audit.hpp:28-41` states the postures
 explicitly:
 
 > "HTTP routes wrap it with `emit_behavioral_audit`, which sets the `Sec-Audit-Failed: true`
 > response header on failure. The caller then picks its posture from the returned bool — HTML
-> dashboard fragments PROCEED and render (a transient audit hiccup must not blank the operator's
-> lens; the header carries the signal), REST JSON integrations FAIL CLOSED (503) so a downstream
-> CMDB never records evidence-less PII as audited. MCP wraps the kernel itself (JSON-RPC has no
-> response-header channel) and surfaces the gap through its own body field."
+> dashboard fragments that render a lens PROCEED and render (a transient audit hiccup must not
+> blank the operator's lens; the header carries the signal), REST JSON integrations FAIL CLOSED
+> (503) so a downstream CMDB never records evidence-less PII as audited. A fragment that carries a
+> REST route's whole JSON document in a script tag, rather than rendered HTML, takes the REST
+> posture: the two viz topology fragments FAIL CLOSED (503, the same envelope as their REST
+> routes). MCP wraps the kernel itself (JSON-RPC has no response-header channel) and surfaces the
+> gap through its own body field, or, for the tools that take the fail-closed posture (the viz
+> topology tools among them), answers a retryable error with no data."
 
 | Surface | On audit-persist failure | Mechanism |
 |---|---|---|
 | **REST JSON** | Fails closed: `503` + `Sec-Audit-Failed: true` header, body never sent | `emit_behavioral_audit` return value checked; caller returns before reading the store |
-| **HTML dashboard fragment** | Proceeds anyway, renders the data | `emit_behavioral_audit` return value explicitly discarded with `(void)` |
-| **MCP** | Proceeds anyway, flags the gap in the body | `try_persist_audit` (the lower-level, header-free kernel) return value captured and surfaced as `"audit_persisted": false` in the JSON-RPC result payload |
+| **HTML dashboard fragment** (renders a lens) | Proceeds anyway, renders the data | `emit_behavioral_audit` return value explicitly discarded with `(void)` |
+| **Fragment that carries the REST route's whole JSON document** (the two viz topology fragments) | Fails closed like the REST route: `503` + `Sec-Audit-Failed: true`, JSON envelope, no data | `emit_behavioral_audit` return value checked before any body is set (see the exception paragraph below) |
+| **MCP** | Proceeds anyway, flags the gap in the body (a behavioural-PII twin may fail closed: see the footnote) | `try_persist_audit` (the lower-level, header-free kernel) return value captured and surfaced as `"audit_persisted": false` in the JSON-RPC result payload |
 
-**A twin PR must implement all three postures on its own surface — never pick one and apply it to
+**A twin PR must implement the posture of each of its own surfaces — never pick one and apply it to
 the others.** Concretely: a REST route must check the bool and fail closed; the same data's MCP
 twin must, by default, check the bool and add `audit_persisted:false` on failure rather than fail the
 whole call (a behavioural-PII twin may fail closed instead: see the footnote beneath this paragraph); and
-if a dashboard fragment already exists for the same data, its `(void)`-discard must not be
-"fixed" to also fail closed.
+if a dashboard fragment that renders a lens already exists for the same data, its `(void)`-discard must
+not be "fixed" to also fail closed (the two topology fragments, which carry the REST route's whole JSON
+document and not rendered HTML, are the stated exception: see the paragraph after the footnote).
 
 **Footnote: behavioural-PII MCP twins may fail closed.** The MCP row above is the default, not a
 rule for every tool. A twin whose data is behavioural PII (ADR-0016: serial, system UUID and MAC)
 and whose REST route already fails closed may do the same: it withholds the data when either audit
 row drops and answers a retryable `kInternalError`, with no `audit_persisted` key.
-`get_agent_app_usage`, the hardware CI twins (`list_hardware_ci`, `get_hardware_ci`, `list_hardware_ci_records`), `list_device_removals` (the removals feed; device identifiers tied to a decommission event) and `get_device_live` take this
-posture; `get_device_live`, `get_dex_device_perf_live` and `get_dex_device_procperf_live` take a narrower form of it (only the `requested` row is fail-closed, so no probe is sent without durable evidence, while their generic row stays set-and-proceed and no audit row withholds an answer), and a twin that dispatches a command to a device and stores the result is labelled not read-only and not idempotent (through the closed `kDispatchProbeTools` override) even when its security row is a read. State the choice explicitly in the PR, and do not copy it onto a tool whose data is not
-behavioural PII.
+`get_agent_app_usage`, `get_fleet_topology` and `get_host_topology` (the per-host process, user and connection data), the hardware CI twins (`list_hardware_ci`, `get_hardware_ci`, `list_hardware_ci_records`), `list_device_removals` (the removals feed; device identifiers tied to a decommission event) and `get_device_live` take this
+posture (for the two topology tools the gating row is the success row; the cache-invalidate row of `fresh:true` does not gate); `get_device_live`, `get_dex_device_perf_live` and `get_dex_device_procperf_live` take a narrower form of it (only the `requested` row is fail-closed, so no probe is sent without durable evidence, while their generic row stays set-and-proceed and no audit row withholds an answer), and a twin that dispatches a command to a device and stores the result is labelled not read-only and not idempotent (through the closed `kDispatchProbeTools` override) even when its security row is a read. `get_execution_targets` takes the full posture by owner ruling: its page names the
+devices an execution targeted, and its REST route fails closed on the same audit row. State the
+choice explicitly in the PR, and do not copy it onto a tool whose data is not behavioural PII without
+such a ruling.
+
+**Exception: a fragment that carries the REST route's whole JSON document fails closed.** The two topology
+fragments, `GET /fragments/viz/fleet/topology` and `GET /fragments/viz/host/{id}/topology`, are not a
+rendered lens: each returns the same JSON document as its REST route inside a
+`<script type="application/json">` tag, so a reader gets the full data from the fragment alone. They check the `emit_behavioral_audit` bool before any body is set and answer the REST route's
+503 A4 envelope (`retry_after_ms`, `Sec-Audit-Failed: true`) with no topology, so a refused fragment
+carries nothing a reader could use. A fragment that renders a lens and holds no copy of the REST body
+keeps the `(void)`-discard row above.
 
 ### The two functions involved
 
@@ -728,6 +752,37 @@ held-open streaming response. If it does: lease from the existing `StreamBudget`
 parallel counter — httplib is thread-per-connection, so an unleased stream silently pins a worker
 nobody is counting against the shared cap.
 
+### Preconditions on writes
+
+A twin whose write can lose to a concurrent write carries a version precondition. The Guardian
+Baseline `PUT` and `update_guardian_baseline` are the reference (`guardian_baseline_ops.hpp`).
+
+- **A stale precondition is `412`, never `409`.** `409` stays for name and state conflicts (a name
+  already taken). A missing precondition that the route requires is `428`. Both use the A4
+  envelope, and neither carries `retry_after_ms`: repeating the request as sent cannot succeed.
+  The older DEX score-policy and instruction routes answer `409` for a stale token (and `428` when
+  the header is missing); they predate this rule and are not changed here, so a client of both
+  families handles the two codes.
+- **When a write replaces a whole set (a member list), the precondition is REQUIRED**, an empty
+  replacement included. Otherwise a caller that never read the set silently replaces what another
+  client changed, and a required precondition cannot be added after release without breaking
+  callers. For a write that touches only scalar fields it is optional, and the doc says that the last
+  write wins when it is omitted. A create has no precondition and ignores the header.
+- **The token is the row's `updated_at`**, advanced by at least one second on every write (so it is
+  monotonic and can run slightly ahead of the wall clock), returned as the `ETag` header and in the
+  response and read bodies. Treat the `ETag` as opaque: it comes from a read after the commit, so it
+  can describe a later version than the write that returned it. The compare runs inside the SQL of
+  the first write, not as a read followed by a compare.
+- **MCP carries it as the string `if_match`.** A stale or missing value is `-32602`, so a caller
+  tells it from a name conflict only by the message; there is no machine-readable reason code.
+- **One shared operation** decides the precondition for REST, MCP and the dashboard, and a refusal
+  made before the `attempted` audit row writes one `denied` closing row (`precondition failed`,
+  `precondition required`) and spends no `attempted` row.
+- **An optional precondition still compares.** The Baseline deploy and delete accept `If-Match` as optional, and
+  without it they compare the token of the row they read themselves, inside the write, so a change made after that read is refused
+  (`412`, MCP `-32602`) and nothing is written. The token covers only the row it is the version of: it does not move when a related
+  row (a Guard) changes, so a doc says what it does not cover instead of implying it does.
+
 ---
 
 ## 6. Test recipe
@@ -830,16 +885,17 @@ see §5 for which chokepoints apply.
    fails closed unless it is in `GATE_PARITY_NO_GATE_ALLOWED`; that table and `GATE_PARITY_KNOWN_MISMATCHES` are each pinned to an exact size, `GATE_PARITY_NO_GATE_MAX` and `GATE_PARITY_KNOWN_MISMATCHES_MAX`: a pin is lowered in the change that retires an entry and raised only under a ruling recorded in ADR-1005) and `scripts/ci/check-mcp-retry-hints.py` (a new tool's handler
    block, and a new or changed `mcp_tool*.hpp`: a store/query-fault branch needs a retry hint or a
    `// retry-hint-exempt:` comment).
-   For a destructive action-twin, also decide `requires_approval()` (§3's "fifth registration
-   point") explicitly — it is **not** boot-enforced, so a missed decision here fails silently, not
-   loudly. Run the server locally after wiring the four tables — `validate_tool_security_registration`
+   For a destructive action-twin, also check `requires_approval()` (§3's "fifth registration
+   point"): a new non-read pair is ticketed at the supervised tier by default, and only an exemption needs
+   an edit, which is **not** boot-enforced. Run the server locally after wiring the four tables — `validate_tool_security_registration`
    will refuse to boot on any mismatch, which is the fastest way to find a missed table. A tool
    with an `ecosystem` enum writes the token, not an array, and joins the closed lists in
    `test_mcp_server.cpp` (`docs/mcp-server.md`, "Adding a tool (checklist)").
 7. **Audit verb.** Pick (or reuse, if a REST/fragment twin already has one) a `noun.verb` action
    string per `docs/observability-conventions.md`'s audit envelope shape. Apply the correct posture
-   per surface (§4) — fail-closed REST, set-and-proceed fragment, `audit_persisted:false` MCP, with
-   the read-vs-mutate distinction from §4's closing note.
+   per surface (§4) — fail-closed REST, set-and-proceed fragment (fail-closed when the fragment carries the
+   REST route's whole JSON document), `audit_persisted:false` MCP (a behavioural-PII
+   twin may fail closed), with the read-vs-mutate distinction from §4's closing note.
 8. **`kExpectedTwins[]` test row.** Add one row per new tool (legacy or registry) to the shared table in
    `tests/unit/server/test_expected_twins.hpp` (§6); the twin-completeness test fails a registry tool
    that has no row or no ledger `mcp_twin`.
@@ -1019,25 +1075,21 @@ plumbing on its own construction path — this is usually the first thing a twin
 before any of the table edits below.
 
 Next, the decision §3's "fifth registration point"
-calls out explicitly: `SoftwareDeployment:Execute` is **not** in `requires_approval()`'s hard-coded
-supervised-tier list today (verified; the list at the time of writing is `Execution:Execute`,
-any `Delete`, `Policy:Write`, `Security:Write`, `Security:Execute`, `UserManagement:Write`,
-`ManagementGroup:Write`, `Workflow:Execute`, `ApiToken:Write`, `RevocationSource:Write`; read the supervised branch of
-`requires_approval()` in `mcp_policy.hpp` for the current one). Starting a deployment pushes a package to live
+calls out explicitly. `SoftwareDeployment:Execute` is ticketed at the supervised tier like every non-read
+pair (the worked example below was written when a pair needed its own line in a list; it is kept for the
+rationale, and no edit to `requires_approval()` is needed now; read the supervised branch of
+`requires_approval()` in `mcp_policy.hpp` for the current rule). Starting a deployment pushes a package to live
 endpoints — REST gates the equivalent action behind an MFA step-up (`step_up_fn`,
-`rest_api_v1.cpp:9053`) precisely because it is consequential. The twin PR's job is to make that
-call explicitly rather than silently ship an unapproved supervised-tier action: add
-`if (securable_type == "SoftwareDeployment" && operation == "Execute") return true;` to the
-supervised-tier block in `requires_approval()` (`mcp_policy.hpp`), with a short comment
-recording the REST-parity rationale (matching the style of the existing entries there) — this is
+`rest_api_v1.cpp:9053`) precisely because it is consequential. The twin PR's job is to state that
+call in the tool description: the supervised tier already tickets the pair, so the description records the
+REST-parity rationale; this is
 the MCP-native answer to a step-up gate MCP tokens cannot satisfy interactively (they're
 non-interactive; see the engine-principal tools' "platform-wide MCP step-up exemption" note,
 `mcp_server.cpp:970-975`, for the precedent of stating this reasoning explicitly rather than
 leaving it implicit).
 
 ```cpp
-// mcp_policy.hpp -- add to the supervised-tier block in requires_approval():
-if (securable_type == "SoftwareDeployment" && operation == "Execute") return true;
+// mcp_policy.hpp -- no edit: requires_approval() tickets every non-Read pair at the supervised tier.
 // Deployment start pushes a package to live endpoints -- REST parity with its
 // step_up_fn MFA gate (rest_api_v1.cpp POST .../start); MCP tokens are non-interactive,
 // so maker-checker approval is the equivalent friction for this transport.
@@ -1057,8 +1109,8 @@ if (securable_type == "SoftwareDeployment" && operation == "Execute") return tru
 {"start_software_deployment",
  "Start a pending software deployment, pushing its package to the target scope. Requires "
  "SoftwareDeployment:Execute. Destructive/irreversible against live endpoints -- gated at the "
- "supervised MCP tier through maker-checker approval (added to requires_approval() by this PR "
- "as the MCP-native equivalent of REST's MFA step-up gate, which MCP tokens cannot satisfy "
+ "supervised MCP tier through maker-checker approval (the supervised tier's rule for every "
+ "non-read pair, the MCP-native equivalent of REST's MFA step-up gate, which MCP tokens cannot satisfy "
  "interactively).",
  R"({"type":"object","properties":{"deployment_id":{"type":"string","minLength":1}},
      "required":["deployment_id"]})",
@@ -1091,9 +1143,9 @@ if (tool_name == "list_software_deployments") {
 }
 if (tool_name == "start_software_deployment") {
     if (!tier_allows(tier, "SoftwareDeployment", "Execute")) { /* a4_error kTierDenied */ }
-    // requires_approval("supervised", "SoftwareDeployment", "Execute") now gates this in the
-    // approval workflow at the supervised tier, per the requires_approval() edit above -- the
-    // MCP-native equivalent of REST's step_up_fn gate, added by this PR, not inherited for free.
+    // requires_approval("supervised", "SoftwareDeployment", "Execute") gates this in the
+    // approval workflow at the supervised tier by the one supervised rule -- the
+    // MCP-native equivalent of REST's step_up_fn gate, not inherited from REST.
     if (!perm_fn(req, res, "SoftwareDeployment", "Execute")) return;
     auto dep_id = param_str(args, "deployment_id");
     if (dep_id.empty()) { /* a4_error kInvalidParams */ }

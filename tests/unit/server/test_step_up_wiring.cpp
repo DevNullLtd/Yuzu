@@ -21,6 +21,7 @@
 #include "../../../server/core/src/approval_routes.hpp"
 #include "../../../server/core/src/http_route_sink.hpp"
 #include "../../../server/core/src/same_site_write_gate.hpp"
+#include "../../../server/core/src/request_credential_pin.hpp"
 #include "../../../server/core/src/step_up_policy.hpp"
 #include "../../../server/core/src/step_up_wiring.hpp"
 #include "post_read_stage_test_support.hpp"
@@ -261,7 +262,7 @@ struct WiringServer {
             std::lock_guard lk(mu);
             resolved = (n >= later_from.load() && later_session) ? later_session : session;
         }
-        if (resolved && apply_binding.load() && !detail::step_up_binding_admits(req, *resolved))
+        if (resolved && apply_binding.load() && !request_pin::admits(*resolved))
             return std::nullopt;
         return resolved;
     };
@@ -278,8 +279,10 @@ struct WiringServer {
         // thread must not be seen by this one.
         svr.set_pre_routing_handler([this](const httplib::Request&, httplib::Response&) {
             resolutions.store(0);
-            if (pre_routing_clears.load())
+            if (pre_routing_clears.load()) {
                 detail::clear_step_up_pass();
+                request_pin::begin_request();
+            }
             return httplib::Server::HandlerResponse::Unhandled;
         });
         // The SAME function server.cpp's PostReadStageRegistry::install lambda calls. The deps are built
@@ -370,7 +373,7 @@ struct WiringServer {
                  [this](const httplib::Request& req, httplib::Response& res) {
                      unclassified_handler_calls.fetch_add(1);
                      unclassified_req_addr.store(&req);
-                     unclassified_saw_binding.store(detail::tls_step_up_pass().bound);
+                     unclassified_saw_binding.store(request_pin::first_actor() != nullptr);
                      unclassified_thread.store(std::this_thread::get_id());
                      const auto handler_session = resolver(req);
                      unclassified_resolved.store(handler_session.has_value());
@@ -1869,6 +1872,14 @@ TEST_CASE("wiring: server.cpp clears the pass stash at the pre-routing top and p
     REQUIRE(quota_reset != std::string::npos);
     CHECK(clear - quota_reset < 1200);
 
+    // One credential per request (request_credential_pin.hpp): the scope opens at the
+    // pre-routing top and nowhere else; finish_step_up_pass, in post-routing, ends it.
+    constexpr std::string_view kBegin = "request_pin::begin_request();";
+    REQUIRE(count_of(src, kBegin) == 1);
+    const auto begin = src.find(kBegin);
+    CHECK(clear < begin);
+    CHECK(begin - clear < 400);
+
     // The stage is called from the install, not from anywhere else, and the install precedes the
     // first route registered on the web server: the sink reads the stage at registration time.
     CHECK(pre_request < stage);
@@ -2277,7 +2288,9 @@ TEST_CASE("wiring: every direct session or token validator is either the resolve
     // Everything else, by file. auth_routes.cpp (outside the walk): revalidate_stream (stream
     // liveness, not a handler gate; its token check is the one `validate_token_checked`), the
     // login and SSO callbacks that mint a session (pre-session), POST /api/v1/elevate (kOwnGate)
-    // and POST /api/v1/elevate/revoke (kExempt), all validating their own cookie only.
+    // and POST /api/v1/elevate/revoke (kExempt), all validating their own cookie only; and POST
+    // /logout, which reads the cookie only to name the account it signs out when the request also
+    // carries a token header (the pinned walk could name the token's account; it gates nothing).
     // settings_routes.cpp: the MFA enrolment confirm (kExempt), which compares the cookie
     // session's username and auth source with the resolved session before stamping proof on it.
     // scim_routes.cpp: the SCIM bearer store (SCIM rows are kExempt). Its one call is
@@ -2285,7 +2298,7 @@ TEST_CASE("wiring: every direct session or token validator is either the resolve
     // not a 401); it is a different class from `ApiTokenStore`, authorises no gated handler and
     // mints no session.
     std::map<std::string, Count> allowed{
-        {"auth_routes.cpp", {1 + 5, 2, 1}},
+        {"auth_routes.cpp", {1 + 6, 2, 1}},
         {"settings_routes.cpp", {1, 0, 0}},
         {"scim_routes.cpp", {0, 0, 1}},
     };
@@ -2339,7 +2352,7 @@ TEST_CASE("wiring: server.cpp's in-handler StepUpFn and the post-read deps name 
     CHECK(db < window);
     CHECK(window < enforcement);
     CHECK(enforcement < metrics);
-    // ...then the stored-proof read and no out-parameter (the 41 kRequired rows ignore the
+    // ...then the stored-proof read and no out-parameter (the kRequired rows ignore the
     // admission; the two factor-credential rows get theirs from the pass the chokepoint armed).
     const auto durable = args.find("&durable,");
     REQUIRE(durable != std::string::npos);

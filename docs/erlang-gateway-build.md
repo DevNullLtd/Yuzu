@@ -46,7 +46,7 @@ opt in explicitly.
 
 ## The malloc_trim NIF
 
-The gateway's only C is `apps/yuzu_gw/c_src/yuzu_gw_mem_trim_nif.c`: one function, `malloc_trim(0)`, with no input, no state and no allocation, which `yuzu_gw_mem_reclaim` calls after a memory-reclaim pass (operator description: `docs/user-manual/gateway.md`, "Giving memory back after a drop").
+The simpler of the gateway's two NIFs is `apps/yuzu_gw/c_src/yuzu_gw_mem_trim_nif.c` (the other is the kTLS NIF below): one function, `malloc_trim(0)`, with no input, no state and no allocation, which `yuzu_gw_mem_reclaim` calls after a memory-reclaim pass (operator description: `docs/user-manual/gateway.md`, "Giving memory back after a drop").
 
 - **Where it is built.** `apps/yuzu_gw/rebar.config` has a `pre_hooks` entry keyed `"-linux-gnu-"`. rebar3 matches that as a regex against the Erlang target (`<otp>-<system_architecture>-<wordsize>`, e.g. `28.5.0.2-x86_64-pc-linux-gnu-64`), so the hook runs on glibc Linux and not on Alpine/musl (`-linux-musl-`), macOS (`-apple-darwin`) or Windows (`win32`). No Docker, Meson or CI change: the glibc builders (`Dockerfile.gateway.chisel`, `Dockerfile.ci-gateway`, the Meson `.gateway_built` target on Linux, `release.yml`'s gateway job) all have a C compiler, and the Alpine builder, macOS and Windows never need one. The `.so` lands in `apps/yuzu_gw/priv/` (gitignored, kept out of Docker contexts by `.dockerignore`) and ships in the release's `lib/yuzu_gw-*/priv`.
 - **It fails hard on glibc Linux.** The hook runs `c_src/build_mem_trim_nif.sh`, which fails `rebar3 compile` when no compiler is found (`CC` overrides it): a soft skip would ship a `.deb`, `.rpm` or chiselled image without the trim and nobody would notice. `yuzu_gw_mem_trim_tests:loaded_exactly_on_glibc_linux_test/0` fails on a glibc Linux eunit run whose NIF did not load. The script writes to a temporary name and renames, so the parallel Meson eunit shards (one rebar3 each, one shared `priv/`) never load a half-written file.
@@ -54,6 +54,16 @@ The gateway's only C is `apps/yuzu_gw/c_src/yuzu_gw_mem_trim_nif.c`: one functio
 - **Loading is optional.** `yuzu_gw_mem_trim`'s `-on_load` always returns `ok`, so a missing or unloadable `.so` never stops the module (or, in an embedded release, the boot); `malloc_trim/0` then raises `error:nif_not_loaded`, which the reclaim pass turns into "garbage collection only" with one notice line.
 - **Why not `port_compiler` or a Makefile.** `pc` would be a new Hex plugin (supply-chain review, a pin, a PLT interaction) for one file; a Makefile adds a `make` requirement. A compiler alone is enough.
 - **Memory safety.** The C gets `cpp-safety` review. It was built once with `-fsanitize=address,undefined` and loaded into a BEAM with the sanitizer runtimes preloaded (gcc 14.2, Debian, 2026-10-29: 8,000 calls from four processes while eight others churned the heap, no report). It is not fuzzed: there is no input to fuzz (arity 0). Gateway C that handles peer input would need fuzzing as well; this function handles none.
+
+## The kTLS NIF
+
+`apps/yuzu_gw/c_src/yuzu_gw_ktls_nif.c` runs the server side of the agent listener's TLS handshake in OpenSSL over memory BIOs, derives the traffic keys, programs kernel TLS on the socket and frees OpenSSL, for a listener with `tls => #{ktls => true}` (operator description: `docs/user-manual/gateway.md`, "Kernel TLS on the agent listener"). Erlang (`yuzu_gw_ktls`) does all socket I/O and hands it one TLS record at a time; the NIF never reads or writes the socket and no secret becomes an Erlang term. Unlike the malloc_trim NIF it parses bytes from unauthenticated peers.
+
+- **Where it is built.** A second `pre_hooks` entry keyed `"-linux-"` (glibc AND musl) runs `c_src/build_ktls_nif.sh`. It needs a C compiler, `<linux/tls.h>` and OpenSSL 3 headers, links `-lssl -lcrypto` (`pkg-config openssl` when present) and builds with `-D_FORTIFY_SOURCE=2 -fstack-protector-strong -Wl,-z,relro,-z,now`. The Alpine builder of `Dockerfile.gateway` installs `build-base openssl-dev linux-headers` for it; the Debian `erlang:28` builders (`Dockerfile.gateway.chisel`, `Dockerfile.ci-gateway`) already carry them.
+- **Missing headers skip, unless required.** Without the headers the script prints a NOTICE and builds nothing, and a `ktls => true` listener then refuses to start (`ktls_nif_not_loaded`): nothing falls back to OTP ssl, so the absence is loud where it matters. `YUZU_GW_KTLS_NIF=required` (set by both gateway Dockerfiles) turns the skip into a build failure; `YUZU_GW_KTLS_NIF=disabled` (set by the release workflow's package build) builds no NIF whatever the host has; any other value fails the build. With the headers present, a compile error always fails the build. macOS and Windows never run the hook.
+- **Loading is optional.** As for the malloc_trim NIF: `-on_load` always returns `ok`, `yuzu_gw_ktls_nif:loaded/0` reports the outcome. `yuzu_gw_ktls_tests:built_nif_loads_test/0` fails when a `.so` is in `priv/` but does not load.
+- **The live tests need the kernel.** `yuzu_gw_ktls_tests` runs the witness, one-way and PROXY-protocol listeners over real kernel TLS only when the NIF is loaded and the kernel takes `TCP_ULP "tls"` (the `tls` module loaded; a container needs it loaded on the host, or `--privileged`); otherwise they are skipped with a line on stdout, and `YUZU_REQUIRE_KTLS_TESTS=1` makes the skip a failure. No CI leg is set up to run them yet (nothing sets `YUZU_REQUIRE_KTLS_TESTS`): a real-kernel job on Big Tam is deferred to wave 2 (`docs/ci-architecture.md`, "Gateway kTLS fuzzing").
+- **Fuzzing.** `c_src/fuzz/ktls_fuzz.c` is a libFuzzer harness over the handshake core (the NIF built with `-DKTLS_FUZZ`, no erl_nif glue): MODE 1 feeds raw peer bytes cut into records exactly as `yuzu_gw_ktls:recv_record/2` cuts them; MODE 2 drives a real OpenSSL client through memory and mutates its records, reaching key exchange, Finished, key derivation and the witnessing (client certificate) path. `seedgen.c` writes MODE 1 seeds from complete handshakes; `corpus_runner.c` replays a corpus for gcov line coverage. Build lines are in each file's header (clang, `-fsanitize=fuzzer,address,undefined`). `scripts/ci/gateway-ktls-fuzz.sh <seconds> <work-dir>` builds both modes and seedgen under ASan + UBSan (UBSan non-recovering, LSan on), runs the two modes side by side, fails on any crash, leak, sanitizer report or timeout and on a hollow run (no runs, or a client run that completed no handshake), then merge-minimises the corpus. CI runs it from `.github/workflows/gateway-ktls-fuzz.yml` (see `docs/ci-architecture.md`, "Gateway kTLS fuzzing"); by hand it needs clang with libFuzzer, OpenSSL 3 headers and `<linux/tls.h>` (an `ubuntu:24.04` container with `clang-18 llvm-18 libclang-rt-18-dev libssl-dev linux-libc-dev openssl pkg-config` works).
 
 ## The gRPC layer and how listeners are started
 
@@ -185,7 +195,10 @@ A working `erl` of the wrong version on PATH is not success: the helper
 reports it, keeps searching, and if nothing passes the pin it says so and
 leaves PATH unchanged - so `command -v erl` alone can pass with the wrong OTP.
 It **always returns 0**, including under a caller's `set -euo pipefail`, so it
-can't kill the caller; callers verify the version. Native `cmd.exe`/PowerShell is out of scope; the
+can't kill the caller; callers verify the version. Source it from bash or zsh
+5.3+ (from zsh it re-sources itself under `emulate -R sh` and then restores your
+zsh options, so it must be a readable regular file, not `source <(...)`; otherwise
+it says so and leaves PATH unchanged), not run it as a subprocess. Native `cmd.exe`/PowerShell is out of scope; the
 documented Windows build path is MSYS2 bash.
 
 Erlang/OTP 28.4 or later 28.x is the only supported toolchain for the gateway test gates:
@@ -232,10 +245,32 @@ The shard's module list reaches rebar3 through
 because `--module m1,m2` runs every listed module in one shared process.
 `tests/test_gateway_eunit_shards.py` pins this. `python3 scripts/test_gateway.py
 gateway eunit` with no `--shard` still runs the whole suite in one go, which is
-what you want locally. One thing is different: the modules run in a different
-order, sorted within each shard rather than in `--dir`'s order. A module that
-leaks VM state can therefore fail in a shard and pass in the whole run, or the
-other way round (see the canonical-name pitfall below).
+what you want locally. Two things are different. The modules run in a
+different order, sorted within each shard rather than in `--dir`'s order, so a
+module that leaks VM state can fail in a shard and pass in the whole run, or the
+other way round (see the canonical-name pitfall below). And every shard first
+runs one more test, `yuzu_gw_eunit_prelude:warm_up/0` (#10979). It loads the
+gRPC stack's modules (gun, cowboy, cowlib, ranch, ssl, public_key, crypto,
+yuzu_gw) and makes one TLS handshake, under a 150 s bound of its own, so the
+first module in the shard to use that stack no longer pays the one-off cost
+inside its own tests. On a loaded runner that cost alone used to outlast
+EUnit's 5 s default, and a cancelled case cancels the rest of its fixture.
+So a shard's count is its modules' tests plus one, which the wrapper leaves out
+of its zero-executed check. A shard also starts with ssl running and those
+modules loaded. A module that relies on that without starting ssl itself passes
+in every shard and in `scripts/ci/check-gateway-eunit-order.sh`, and can fail only
+in the whole-suite run. That run includes the release gate in
+`.github/workflows/release.yml`, which runs `rebar3 eunit --dir` without the
+prelude.
+
+The per-case budgets in `yuzu_grpc_client_tls_tests` and `yuzu_gw_mtls_tests`
+(#10979) trade speed of failure for a named failure. A slow case now fails on
+its own bound, with an assertion, instead of being cancelled at 5 s together
+with every later case in its fixture. The cost shows when the TLS client really
+breaks: on Linux, a channel that never comes up made the client TLS module take
+155 s instead of 5 s, and its shard 492 s of the wrapper's 540 s. On a slower
+leg such a shard can hit the wrapper deadline. It still fails, never passes,
+and the streamed log names every failed case.
 
 ## Standing Erlang pitfalls
 
@@ -280,7 +315,7 @@ the multinode eunit suite uses.
 | Circuit breaker dead code | `on_success/1` and `on_failure/1` only receive states `closed` or `half_open` (never `open`, because `check_circuit/1` rejects before the RPC runs). Don't add catchall clauses for states that are structurally unreachable — dialyzer knows the type is fully covered. |
 | `gpb` plugin warning | `Plugin gpb does not export init/1` is a benign warning from rebar3 — gpb is used via `grpc` config, not as a rebar3 plugin. Ignore it. |
 | Stray `.beam` / crash dumps | `erl_crash.dump` and loose `.beam` files in the gateway root are artifacts. They should be gitignored or deleted, never committed. |
-| Metric HELP strings are ASCII-only (#4707, #5177) | `yuzu_gw_telemetry.erl` is UTF-8, so an em dash or smart quote in a `{help, ...}` string becomes a charlist element > 255; `prometheus_text_format` calls `iolist_to_binary/1` on it and raises `badarg` on **every** scrape, so `:9568/metrics` returns a bare inets HTTP 500 for the whole registry. `yuzu_gw_telemetry_tests:metrics_scrape_renders_test_/0` renders the real registry to catch it in eunit; the rule across all components is in `docs/observability-conventions.md`. |
+| Metric HELP strings are ASCII-only (#4707, #5177) | `yuzu_gw_telemetry.erl` is UTF-8, so an em dash or smart quote in a `{help, ...}` string becomes a charlist element > 255; `prometheus_text_format` calls `iolist_to_binary/1` on it and raises `badarg` on **every** scrape, so `:9568/metrics` returns a bare inets HTTP 500 for the whole registry. `yuzu_gw_telemetry_tests:metrics_scrape_renders_test_/0` renders the real registry to catch it in eunit. A HELP string also states what its metrics.md row states: the HELP of `yuzu_gw_guardian_forward_accepted_total` and `..._recovered_total` is pinned by a scrape test (recovery follows a counter repair as well as a restart, and a recovered report may never have been counted accepted), so change the row, the HELP and that test together; the rule across all components is in `docs/observability-conventions.md`. |
 | Adding a gateway metric | Declare it as an entry of `yuzu_gw_telemetry:metric_specs/0` (the one list `declare_metrics/0` declares), give it a series at start in `seed_metrics/0` or an entry with a reason in `unseeded_metrics/0`, and give it a row in `docs/user-manual/metrics.md`. `yuzu_gw_metrics_scrape_tests` starts the gateway from `gateway/config/sys.config`, fetches `/metrics` over HTTP, and fails on a declared metric that is not rendered with HELP and TYPE, has no series and no reason, or is not in metrics.md, on a `yuzu_gw_` metric metrics.md names that is not declared, on a family rendered outside the list, and on an alert expression in `docs/prometheus/yuzu-alerts.yml` that reads an undeclared `yuzu_gw_` metric. A periodic sample goes in `yuzu_gw_gauge`: a FIXED list of named processes (`sampled_processes/0`), never a walk of every process or connection. |
 | Gauges named `*_seconds` (prometheus library) | `prometheus_gauge:declare/1` reads a `_seconds` suffix as a duration unit and converts every value set from native time units, so a Unix timestamp set on such a gauge read back as about 1.76. Declare a timestamp or plain-seconds gauge with `{duration_unit, false}` (counters ending `_seconds_total` are not affected). `yuzu_gw_telemetry_tests:cert_gauges_test_/0` reads the value back. |
 | WSL epmd shadows Windows epmd (dev hosts running both) | With WSL localhost forwarding, `wslrelay` owns `127.0.0.1:4369`/`::1:4369` and forwards to a Linux `epmd` (started by any WSL-side distributed test, e.g. the multinode eunit modules), while Windows `epmd.exe` only holds `0.0.0.0:4369`. Windows nodes then register and resolve through the Linux epmd, and Windows multinode eunit fails with `peer:start_it` timeouts / `System NOT running to use fully qualified hostnames`. Before a Windows-side run: `epmd -names` in WSL, and `epmd -kill` there if nothing is registered. CI is unaffected (the Linux and Windows pools are separate boxes). |

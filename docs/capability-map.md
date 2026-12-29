@@ -27,12 +27,12 @@ Each capability is rated on two axes:
 | Default | As shipped | Row | Issue |
 |---|---|---|---|
 | RBAC | RBAC ships disabled (`rbac_store.cpp` seeds `rbac_enabled='false'`), so the legacy admin/user model is in force until an administrator enables it. | §18.2 | — |
-| MFA step-up | Step-up is enforced on 43 REST/dashboard routes only (41 `kRequired` and 2 `kFactorCredential`); 73 `kPendingRuling` routes and every MCP tool are not step-up gated. | §18.10 | — |
+| MFA step-up | Step-up is enforced on 59 REST/dashboard routes only (57 `kRequired` and 2 `kFactorCredential`); 73 `kPendingRuling` routes and every MCP tool are not step-up gated. | §18.10 | — |
 | Gateway agent listener | Every gateway release artefact (tarball, .deb/.rpm, both GHCR images) serves `:50051` in plaintext on `0.0.0.0` with no boot guard; TLS is only in `sys.config.prod` and the docker reference config. | §37.5 | #6598 |
 | Plugin signatures | An unsigned plugin loads on a default agent install, because the trust bundle and `--plugin-require-signature` both default off. | §24.1 | #4915 |
 | Gateway management-plane CRL | The CRL check is opt-in: `gateway/config/sys.config.prod` sets no `mgmt_crl_source`, so withdrawal is the serial deny-list plus a restart. | §37.7 | — |
 | Echo capture sources | Every Echo capture source is on by default on every OS where it is supported, including the usage-class PII sources (DNS per ADR-3016, application usage), since PR #6360. An operator's opt-out of a source sticks, unless the agent's `echo.db` is quarantined as corrupt or its data is reset, which switches every source back on (`echo_db.cpp`, #559). | §27.2, §28.4 | — |
-| `app_usage` | Machine-scope application usage is collected and synced daily by default; the Forensics gate controls who reads it, not whether it is collected. | §27.2, §35.6 | — |
+| `app_usage` | Machine-scope application usage is collected and synced daily by default; the Forensics gate controls who reads it, not whether it is collected. On Windows, foreground time per signed-in user is kept on the device, read on demand, and collected only after `foreground_switch` is sent to one device. | §27.2, §35.6 | — |
 | API token expiry | A plain API token may be minted with no expiry; service-scoped and MCP-tier tokens must expire, and MCP-tier and engine-principal tokens are capped at 90 days (`api_token_store.cpp`). | §18.7, §18.16 | — |
 
 ---
@@ -246,11 +246,11 @@ Multi-step workflows (`WorkflowEngine`) can be started over REST v1 (`POST /api/
 
 ### 3.2 Hardware Inventory :white_check_mark: `T1`
 
-`hardware` plugin (cross-platform): `baseboard`, `bios`, `chassis`, `disks`, `drivers`, `drivers_inventory`, `machine_id`, `manufacturer`, `memory`, `model`, `processors`, `swap`, `system`.
+`hardware` plugin (cross-platform): `baseboard`, `bios`, `chassis`, `disks`, `drivers`, `drivers_inventory`, `machine_id`, `manufacturer`, `memory`, `model`, `model_name`, `processors`, `swap`, `system`.
 
 ### 3.3 Device Identity :white_check_mark: `T1`
 
-`device_identity` plugin (`device_name`, `domain`, `ou`). `agent_id` (UUID) in protocol.
+`device_identity` plugin (`device_name`, `domain`, `ou`, and `site` on Windows). `agent_id` (UUID) in protocol.
 
 > **Gap:** No FQDN-based server-side lookup.
 
@@ -363,11 +363,11 @@ Not implemented. Legacy reverse lookup on IP addresses.
 
 ### 5.1 Process Enumeration :white_check_mark: `T1`
 
-`processes` plugin (cross-platform). `procfetch` for formatted view with executable hash.
+`processes` plugin (cross-platform): listing, name query, image hashes, parent ids and, with the `detail` action, owner, times, memory, I/O and state per process, and, with the `open_files` action, the descriptors a process holds open (files, directories, pipes, sockets and devices) with the SHA-256 of each file. `procfetch` for formatted view with executable hash.
 
 ### 5.2 Process Termination :x: `T1` *(verified 2026-09-07)*
 
-**Corrected 2026-09-08 (external audit, Codex Astra C1):** the `processes` plugin has no `kill` action. Its full and only action set, quoted from the dispatcher, is `acts[] = {"list", "list_hashed", "list_tree", "query", nullptr}` (`agents/plugins/processes/src/processes_plugin.cpp:301`); an unrecognized action is rejected (`:331`). *(Line cites re-checked 2026-11-14.)* No other plugin declares a process-kill action (`grep -rl '"kill"' agents/plugins/*/src/*.cpp` → 0 hits). **Generic scripting can terminate a process** — `taskkill`/`Stop-Process` (Windows) or `kill` (POSIX) via the `script_exec` plugin's `exec`, `powershell` and `bash` actions — but that is a different contract from a native, governed, RBAC-scoped `processes.kill` action: no dedicated action descriptor, no typed parameters, no per-action authorization classification. *(Evidence: `processes_plugin.cpp:301,331`; previously mis-graded Done.)*
+**Corrected 2026-09-08 (external audit, Codex Astra C1):** the `processes` plugin has no `kill` action. Its full and only action set, quoted from the dispatcher, is `acts[] = {"list", "list_hashed", "list_tree", "query", "detail", "open_files", nullptr}` (`actions()` in `agents/plugins/processes/src/processes_plugin.cpp`); `execute()` rejects an unrecognized action. No other plugin declares a process-kill action (`grep -rl '"kill"' agents/plugins/*/src/*.cpp` → 0 hits). **Generic scripting can terminate a process** — `taskkill`/`Stop-Process` (Windows) or `kill` (POSIX) via the `script_exec` plugin's `exec`, `powershell` and `bash` actions — but that is a different contract from a native, governed, RBAC-scoped `processes.kill` action: no dedicated action descriptor, no typed parameters, no per-action authorization classification. *(Evidence: `actions()` and `execute()` in `processes_plugin.cpp`.)*
 
 ### 5.3 Service Enumeration :white_check_mark: `T1`
 
@@ -469,7 +469,7 @@ Not implemented. Desktop interaction to enumerate visible application windows.
 
 ### 8.1 Installed Update Enumeration :white_check_mark: `T1`
 
-`windows_updates` plugin with `installed` action. Cross-platform: Windows (bounded WMI `Win32_QuickFixEngineering` query, capped at 512 rows, unsorted — WQL has no `ORDER BY` for a data-class query, a disclosed behaviour change from the retired PowerShell path's 50-most-recent-sorted output), Linux (rpm/apt), macOS (system_profiler).
+`windows_updates` plugin with `installed` action. Cross-platform: Windows (the Windows Update Agent install history, merged with a bounded WMI `Win32_QuickFixEngineering` query capped at 512 rows), Linux (every package of the dpkg and rpm databases, read in-process with the time each last changed), macOS (the `system_profiler` install history, JSON output). *(Evidence: `agents/plugins/windows_updates/README.md`; `content/definitions/windows_updates.yaml`.)*
 
 ### 8.2 Pending Reboot Detection :white_check_mark: `T1`
 
@@ -560,6 +560,8 @@ Remediator/MRT engine versions (`security.antivirus.xprotect_status`). `av_exclu
 an unreadable field to `"unknown"` rather than guessing — the honest-empty pattern
 this claim describes is real in the source. Claim holds.)*
 
+The `protection` daily-sync source reads the `products` and `status` actions once a day and stores the answer per device on the server (`protection_store`), with a status per section; it is switched off with the plugin's kill switch. Rows are stored only from an answer in the protection row schema, which neither plugin gives in this build, so the store holds section status only.
+
 ### 9.2 Firewall Status and Rule Enumeration :white_check_mark: `T1`
 
 `firewall` plugin (cross-platform). macOS `state` reports the Application
@@ -593,6 +595,8 @@ enumeration + plain `/sys/class/block/dm-*/dm/uuid` reads (`list_luks_volumes`,
 rung 1, no subprocess), and macOS FileVault (`fdesetup` + per-APFS-volume
 `diskutil apfs list`, direct argv through the bounded subprocess runner,
 rung 2) — all three dispatched from the plugin's `state` action.
+
+The `protection` daily-sync source reads the `state` action once a day and stores the per-volume state and method per device on the server (`protection_store`); it is switched off with the plugin's kill switch. Rows are stored only from an answer in the protection row schema, which neither plugin gives in this build, so the store holds section status only.
 
 ### 9.4 Vulnerability Scanning :large_orange_diamond: `T1`
 
@@ -642,7 +646,7 @@ The `firewall` plugin's four containment actions (cross-platform). `quarantine` 
 
 ### 9.8 Certificate Inventory (Get/Delete) :white_check_mark: `T2`
 
-`certificates` plugin with `list`, `details`, and `delete` actions. Enumerates certificates in system stores with thumbprint, subject, issuer, expiry, and key usage. Windows: CryptoAPI (CertOpenStore, CertEnumCertificatesInStore). Linux: PEM files in /etc/ssl/certs/, parsed in-process via libcrypto (no `openssl` shell-out). macOS: System.keychain and SystemRootCertificates.keychain are read natively via SecItem (`SecItemCopyMatching`, no shell-out); the current console user's login keychain still goes through the `launchctl asuser <uid> sudo -n -u <user> security` hop (selectable per query with the `store` param: `System`/`root`/`login`/`all`; the LaunchDaemon has no login keychain of its own). Delete on macOS verifies the certificate is actually absent from the target keychain afterward before reporting success (a tri-state safe delete — command failure, still-present, and an unreadable re-enumeration each block a false "deleted"); `store=root` is rejected as unsupported because SystemRootCertificates.keychain is sealed by System Integrity Protection and cannot be modified. The plugin README grades macOS `delete` constrained (it runs `security delete-certificate` through the subprocess runner); `list`/`details` are supported on all three OSes.
+`certificates` plugin with five actions: `discover`, `protocols`, `scan`, `walk` and `delete`. `discover` reads, per OS, the certificates of the system and per-user stores and the files of the trust directories, and answers one `occ` row for each place a certificate sits in. Windows: CryptoAPI (`CertEnumSystemStore`, `CertEnumCertificatesInStore`). Linux: the distribution trust directories, parsed in-process via libcrypto (no `openssl` shell-out). macOS: System.keychain and SystemRootCertificates.keychain are read natively via SecItem (no shell-out); the current console user's login keychain goes through the `launchctl asuser <uid> sudo -n -u <user> security` hop (the LaunchDaemon has no login keychain of its own). `protocols` reports what the device's TLS, SSH, IPsec and VPN software is configured to present; `scan` and `walk` read certificate-bearing files by location and by a paged walk of the disks. `delete` removes the one occurrence named by the `occ_id` of a `discover` row, and only from a system place: a certificate of a Windows LocalMachine system store, a certificate of macOS System.keychain (the answer is `ok` only when a read of the keychain afterwards does not find it, a tri-state safe delete: a command failure, a certificate still present and an unreadable re-read each block a false "deleted"), or a Linux trust-directory file that holds that one certificate and nothing else; every other place is refused and left as it was. Every row is in the Forensics read tier (ADR-3010). The plugin README grades every action constrained and records the limits of each leg.
 
 ### 9.9 Quarantine Status Tracking :white_check_mark: `T2`
 
@@ -668,47 +672,47 @@ Partial — read-only posture only (Wave 8 PR8.6; refs #282, `docs/roadmap.md` I
 
 ### 10.1 File and Directory Listing :white_check_mark: `T1`
 
-`filesystem` plugin (cross-platform, admin-required).
+`files` plugin (cross-platform, admin-required).
 
 ### 10.2 File Search by Name :white_check_mark: `T1`
 
-`filesystem` plugin.
+`files` plugin.
 
-`file_search` plugin `search`: on-demand, resumable search of the local disks of a device by leaf-name glob under one absolute root, one slice per call with a cursor the agent authenticates and seals and a per-volume coverage verdict, reporting each match's type, size, modification time and extents (names, types, sizes, times and extents; a matched file is opened and read only when a `version` or `product` filter is present, and then only its executable header, through one bounded agent-core read that reports the version and product the file declares, signature not checked; no file content is returned or hashed). `FileRetrieval` securable, `AdminOrApproval`, on by default (the kill switch turns it off), not single-target; the rows it stores are read in the Forensics tier (global `Forensics:Read`). Linux, macOS and Windows constrained (Windows: fixed volumes, one per search; the product filter is Windows only; a whole-volume search by an elevated agent of an NTFS volume on a device with no seek penalty on a reported bus other than USB, FireWire, SD or MMC reads the volume's NTFS file records, every other search walks). *(Evidence: `agents/plugins/file_search/README.md`.)*
+`files` plugin `search`: on-demand, resumable search of the local disks of a device by leaf-name glob under one absolute root, one slice per call with a cursor the agent authenticates and seals and a per-volume coverage verdict, reporting each match's type, size, modification time and extents (names, types, sizes, times and extents; a matched file is opened and read only when a `version` or `product` filter is present, and then only its executable header, through one bounded agent-core read that reports the version and product the file declares, signature not checked; no file content is returned or hashed). `FileRetrieval` securable, `AdminOrApproval`, on by default (the kill switch turns it off), not single-target; the rows it stores are ordinary rows (`Response:Read`). Linux, macOS and Windows constrained (Windows: fixed volumes, one per search; the product filter is Windows only; a whole-volume search by an elevated agent of an NTFS volume on a device with no seek penalty on a reported bus other than USB, FireWire, SD or MMC reads the volume's NTFS file records, every other search walks). *(Evidence: `agents/plugins/files/README.md`.)*
 
-`file_search` plugin `package_files`: where the files of one installed package are, from the dpkg and rpm databases: the package's instances, and the size, modification time and extents of each listed regular file, under the search's own contract (files are opened and never read; links are counted and never followed, the merged-usr alias, accepted by its link text, aside), one package name per call, paged by offset, with the same securable, gate and stored-row tier but one approval per call. Linux constrained; macOS and Windows planned. *(Evidence: `agents/plugins/file_search/README.md`.)*
+`files` plugin `package_files`: where the files of one installed package are, from the dpkg and rpm databases: the package's instances, and the size, modification time and extents of each listed regular file, under the search's own contract (files are opened and never read; links are counted and never followed, the merged-usr alias, accepted by its link text, aside), one package name per call, paged by offset, with the same securable, gate and stored-row tier but one approval per call. Linux constrained; macOS and Windows planned. *(Evidence: `agents/plugins/files/README.md`.)*
 
 ### 10.3 File Content Read (by Line) :white_check_mark: `T1`
 
-`filesystem` plugin `read` action with `offset` (1-based line number) and `limit` (max lines, configurable) parameters for line-range access.
+`files` plugin `read` action with `offset` (1-based line number) and `limit` (max lines, configurable) parameters for line-range access.
 
 ### 10.4 File Hash Computation :white_check_mark: `T1`
 
-`filesystem` plugin.
+`files` plugin.
 
 ### 10.5 File Deletion :x: `T1` *(verified 2026-09-07)*
 
-**Corrected 2026-09-08 (external audit, Codex Astra C1):** the `filesystem` plugin has no whole-file delete action. Its full and only action set, quoted from the dispatcher, is `acts[] = {"exists", "list_dir", "file_hash", "create_temp", "create_temp_dir", "read", "get_acl", "get_signature", "find_by_hash", "search_dir", "get_version_info", "search", "replace", "write_content", "append", "delete_lines", nullptr}` (`agents/plugins/filesystem/src/filesystem_plugin.cpp:720-725`, unrecognized actions rejected at `:791`; line cites re-checked 2026-11-14). `delete_lines` removes matching lines *from within* a file's content — it does not delete the file itself. No other plugin declares a generic file-delete action (agent-core's handle-relative `confined_fs` deletion primitive exists, but its consumers delete certificate and scratch files, not arbitrary paths; `disk_actions` is read-only: `smart`/`volumes`/`partitions`/`topology`; `content_dist` stages/executes, it does not delete arbitrary paths). **Generic scripting can delete a file** — `rm`/`Remove-Item` via `script_exec` — but that is a different contract from a native, governed, RBAC-scoped delete action. *(Evidence: `filesystem_plugin.cpp:720-725,791`; previously mis-graded Done — no action named at all in the prior row text.)*
+**Corrected 2026-09-08 (external audit, Codex Astra C1):** the `files` plugin has no whole-file delete action. Its full and only action set, quoted from the dispatcher, is `acts[] = {"search", "package_files", "find_by_hash", "search_dir", "exists", "list_dir", "file_hash", "create_temp", "create_temp_dir", "read", "get_acl", "get_signature", "get_version_info", "search_content", "replace", "write_content", "append", "delete_lines", nullptr}` (`agents/plugins/files/src/file_search_plugin.cpp`, `actions()`; unrecognized actions are refused). `delete_lines` removes matching lines *from within* a file's content — it does not delete the file itself. No other plugin declares a generic file-delete action (agent-core's handle-relative `confined_fs` deletion primitive exists, but its consumers delete certificate and scratch files, not arbitrary paths; `disk_actions` is read-only: `smart`/`volumes`/`partitions`/`topology`; `content_dist` stages/executes, it does not delete arbitrary paths). **Generic scripting can delete a file** — `rm`/`Remove-Item` via `script_exec` — but that is a different contract from a native, governed, RBAC-scoped delete action. *(Evidence: `files_actions.cpp`, `file_search_plugin.cpp`; previously mis-graded Done — no action named at all in the prior row text.)* <!-- cutover-ok: an earlier grade of this table row, not an earlier build -->
 
 ### 10.6 Path Existence Check :white_check_mark: `T1`
 
-`filesystem` plugin.
+`files` plugin.
 
 ### 10.7 File Permissions Inspection :white_check_mark: `T2`
 
-`filesystem` plugin `get_acl` action. Windows: full DACL enumeration via GetNamedSecurityInfo — returns each ACE with trustee, access mask, and ace type. Linux/macOS: owner, group and permission bits from `stat()`, plus the extended ACL — the POSIX access/default ACL entries on Linux (`system.posix_acl_*` extended attributes) and the allow/deny entries with principal, rights and inheritance flags on macOS (`acl_get_file`); a filesystem that cannot carry an ACL reports `acl|unsupported`.
+`files` plugin `get_acl` action. Windows: full DACL enumeration via GetNamedSecurityInfo — returns each ACE with trustee, access mask, and ace type. Linux/macOS: owner, group and permission bits from `stat()`, plus the extended ACL — the POSIX access/default ACL entries on Linux (`system.posix_acl_*` extended attributes) and the allow/deny entries with principal, rights and inheritance flags on macOS (`acl_get_file`); a filesystem that cannot carry an ACL reports `acl|unsupported`.
 
 ### 10.8 Digital Signature Verification :white_check_mark: `T2`
 
-`filesystem` plugin `get_signature` action. Windows: Authenticode verification via WinVerifyTrust — reports signature status (valid, invalid, unsigned, untrusted), signer name, and timestamp. macOS: runs `codesign --verify --deep --strict` and reports an honest macOS status (`valid` = intact seal, `unsigned`, `invalid` = a proven broken seal / bad requirement / corrupt sealed resource, `unknown` = trust/policy/notarization failure or unrecognised diagnostic) — a different vocabulary from Authenticode, since codesign/Gatekeeper model trust differently than WinVerifyTrust; `valid` attests seal integrity, not Gatekeeper/notarization trust. Linux: returns platform-unsupported status.
+`files` plugin `get_signature` action. Windows: Authenticode verification via WinVerifyTrust — reports signature status (valid, invalid, unsigned, untrusted), signer name, and timestamp. macOS: runs `codesign --verify --deep --strict` and reports an honest macOS status (`valid` = intact seal, `unsigned`, `invalid` = a proven broken seal / bad requirement / corrupt sealed resource, `unknown` = trust/policy/notarization failure or unrecognised diagnostic) — a different vocabulary from Authenticode, since codesign/Gatekeeper model trust differently than WinVerifyTrust; `valid` attests seal integrity, not Gatekeeper/notarization trust. Linux: returns platform-unsupported status.
 
 ### 10.9 File Version Info :white_check_mark: `T2`
 
-`get_version_info` action in `filesystem` plugin. Windows: GetFileVersionInfoW/VerQueryValueW for VS_FIXEDFILEINFO + string table. Returns file_version, product_version, company_name, file_description, etc. macOS: reads CFBundleShortVersionString and CFBundleVersion from an app bundle's Info.plist via `plutil -extract` (handles both binary and XML plists), reporting `version_status|not_available` when the target carries no Info.plist or version keys rather than failing. Returns platform-unsupported on Linux.
+`get_version_info` action in `files` plugin. Windows: GetFileVersionInfoW/VerQueryValueW for VS_FIXEDFILEINFO + string table. Returns file_version, product_version, company_name, file_description, etc. macOS: reads CFBundleShortVersionString and CFBundleVersion from an app bundle's Info.plist via `plutil -extract` (handles both binary and XML plists), reporting `version_status|not_available` when the target carries no Info.plist or version keys rather than failing. Returns platform-unsupported on Linux.
 
 ### 10.10 File Content Search and Replace :white_check_mark: `T2`
 
-Five new actions in `filesystem` plugin: `search` (line-by-line pattern matching, literal or regex), `replace` (atomic temp+rename), `write_content`, `append`, `delete_lines`. All enforce base_dir restrictions. Pattern capped at 256 chars. Binary detection.
+Five actions of the `files` plugin: `search_content` (line-by-line pattern matching, literal or regex), `replace` (atomic temp+rename), `write_content`, `append`, `delete_lines`. All enforce base_dir restrictions. Pattern capped at 256 chars. Binary detection.
 
 ### 10.11 Directory Hash (Recursive) :x: `T3`
 
@@ -716,7 +720,7 @@ Not implemented. Integrity verification of directory trees.
 
 ### 10.12 Temp File Creation :white_check_mark: `T1`
 
-`yuzu_create_temp_file()` and `yuzu_create_temp_dir()` in SDK with secure permissions (POSIX mkstemps 0600, Windows owner-only DACL). Exposed via filesystem plugin `create_temp`/`create_temp_dir` actions.
+`yuzu_create_temp_file()` and `yuzu_create_temp_dir()` in SDK with secure permissions (POSIX mkstemps 0600, Windows owner-only DACL). Exposed via files plugin `create_temp`/`create_temp_dir` actions.
 
 ### 10.13 File Retrieval (Upload to Server) :large_orange_diamond: `T2` *(verified 2026-11-14)*
 
@@ -724,11 +728,11 @@ Not implemented. Integrity verification of directory trees.
 
 ### 10.14 Find File by Size and Hash :white_check_mark: `T2`
 
-`filesystem` plugin `find_by_hash` action. Searches directory trees for files matching a SHA-256 hash. Used for malware hunting and file integrity verification. Recursive search with configurable root path.
+`files` plugin `find_by_hash` action. Searches directory trees for files matching a SHA-256 hash. Used for malware hunting and file integrity verification. Recursive search with configurable root path.
 
 ### 10.15 Directory Search by Name :white_check_mark: `T2`
 
-`search_dir` action in `filesystem` plugin. `fs::recursive_directory_iterator` (the plugin's one bounded walker, shared with `find_by_hash`) with glob or regex name matching. Parameters: root, pattern, match_type (directories/files/both), max_depth, max_results. Respects base_dir. Bounded at 20 seconds (checked between entries: a single blocked read or listing is not interrupted), 400,000 entries visited and `max_results` matches; a symlink or junction below the root is never followed or matched, a root on a network mount is refused on its spelling before it is touched, a regex lookahead is refused, and what was skipped or cut short is reported in a `truncated` trailer row and a `CONSTRAINED`/`PARTIAL` status (#6478; residuals in the plugin README, Caveat 2).
+`search_dir` action in `files` plugin: the on-demand search walk (`search`) with `kinds` defaulting to `directories`. Parameters: root, pattern (glob, or regular expression with `regex`), kinds, max_depth, base_dir, cursor. One call is one bounded slice resumed by the cursor; a slice that did not search everything answers `CONSTRAINED`/`PARTIAL` (plugin README).
 
 ### 10.16 Upload Grants and Server Blob Store :large_orange_diamond: `T2` *(new row, v4.1)*
 
@@ -964,7 +968,7 @@ Session-cookie auth with PBKDF2-hashed passwords.
 
 ### 18.3 Granular RBAC :white_check_mark: `T2`
 
-`RbacStore` (`server/core/src/rbac_store.cpp`, 3356 LOC, PostgreSQL ADR-0041): principals, custom roles, **39 securable types** (the `kRbacSecurables` catalogue in `mcp_server.cpp`, mirrored by `rbac_store.cpp` — from Infrastructure, UserManagement, InstructionDefinition, InstructionSet, Execution, Schedule, Approval, Tag, AuditLog and Response through Forensics, Decommission and RevocationSource) and **8 operations** (Read, Write, Execute, Delete, Approve, Push, Attest, Rotate). RBAC administration (fleet-wide role assignment, the enforcement toggle) is gated by a single administrator predicate with a last-Administrator guard (`rbac_admin_predicate.hpp`). Deny-override, system roles, group-based assignments. Global enable/disable toggle. The dashboard's **Access → Users and roles** page (`/access/users`) lists the server's accounts and lets an administrator add, remove, change the role of and revoke the sessions of an account. The same page shows the role catalogue with each role's permissions, the fleet-wide role assignments (with Assign and Remove), the RBAC enforcement switch, and gives every signed-in user a Your account panel (change password, sign out everywhere), a temporary Your elevation panel and a Check your own permission panel.
+`RbacStore` (`server/core/src/rbac_store.cpp`, 3356 LOC, PostgreSQL ADR-0041): principals, custom roles, **40 securable types** (the `kRbacSecurables` catalogue in `mcp_server.cpp`, mirrored by `rbac_store.cpp` — from Infrastructure, UserManagement, InstructionDefinition, InstructionSet, Execution, Schedule, Approval, Tag, AuditLog and Response through Forensics, Decommission, RevocationSource and OutboundConnection) and **8 operations** (Read, Write, Execute, Delete, Approve, Push, Attest, Rotate). RBAC administration (fleet-wide role assignment, the enforcement toggle) is gated by a single administrator predicate with a last-Administrator guard (`rbac_admin_predicate.hpp`). Deny-override, system roles, group-based assignments. Global enable/disable toggle. The dashboard's **Access → Users and roles** page (`/access/users`) lists the server's accounts and lets an administrator add, remove, change the role of and revoke the sessions of an account. The same page shows the role catalogue with each role's permissions, the fleet-wide role assignments (with Assign and Remove), the RBAC enforcement switch, and gives every signed-in user a Your account panel (change password, sign out everywhere), a temporary Your elevation panel and a Check your own permission panel.
 
 ### 18.4 Management-Group-Scoped Roles :white_check_mark: `T2`
 
@@ -992,7 +996,7 @@ Session-cookie auth with PBKDF2-hashed passwords.
 
 ### 18.10 Two-Factor Authentication :white_check_mark: `T2` *(verified 2026-09-07)*
 
-Shipped (SOC 2 CC6.6 privileged-access MFA ladder). RFC 6238 TOTP + RFC 4648 base32 + `otpauth://` URI builder (`totp.cpp`), per-user enrolment with QR code (`mfa_qr.cpp`), and a step-up gate (`mfa_step_up.cpp`) that blocks high-risk REST/Settings handlers unless `Session::mfa_verified_at` is fresh within `mfa_step_up_window_secs` - API-token/MCP-token principals pass step-up on the 41 ordinary rows by design (the bearer credential is the step-up moment; the two factor-credential rows refuse them). Retitled from "...for Approvals" - the shipped scope is login-time TOTP + step-up on privileged handlers generally. The instruction-approval workflow (#285) is now covered as well: approve/reject require an interactive session and an enrolled MFA factor with a fresh proof (#6061, #6079), under their own stricter rule on top of the generic gate. Email-based OTP fallback not found; scope narrower than the original row's aspiration in that respect. The step-up check is now one central chokepoint (`step_up_gate.cpp`, table `step_up_policy.hpp`) enforcing 43 named REST/dashboard routes; it is REST/dashboard only, so MCP tools and the 73 routes still classified `kPendingRuling` are not step-up gated (`docs/auth-architecture.md` "MFA step-up chokepoint"). An MCP step-up table exists (`step_up_mcp_policy.hpp`) but is data only: no production code consults it. **A SAML session cannot satisfy step-up** — it is refused `403` at every step-up-gated route, approvals included (`saml_mfa_unsupported`, #4935), unless the window is disabled, which lets SAML through the 41 ordinary rows only (the two factor-credential rows and approve and reject still refuse it); SAML deployments rely on IdP MFA. *(Evidence: `server/core/src/totp.{hpp,cpp}`, `mfa_qr.{hpp,cpp}`, `mfa_step_up.{hpp,cpp}`; verified 2026-09-07 - previously mis-graded Not Started.)*
+Shipped (SOC 2 CC6.6 privileged-access MFA ladder). RFC 6238 TOTP + RFC 4648 base32 + `otpauth://` URI builder (`totp.cpp`), per-user enrolment with QR code (`mfa_qr.cpp`), and a step-up gate (`mfa_step_up.cpp`) that blocks high-risk REST/Settings handlers unless `Session::mfa_verified_at` is fresh within `mfa_step_up_window_secs` - API-token/MCP-token principals pass step-up on the 57 ordinary rows by design (the bearer credential is the step-up moment; the two factor-credential rows refuse them). Retitled from "...for Approvals" - the shipped scope is login-time TOTP + step-up on privileged handlers generally. The instruction-approval workflow (#285) is now covered as well: approve/reject require an interactive session and an enrolled MFA factor with a fresh proof (#6061, #6079), under their own stricter rule on top of the generic gate. Email-based OTP fallback not found; scope narrower than the original row's aspiration in that respect. The step-up check is now one central chokepoint (`step_up_gate.cpp`, table `step_up_policy.hpp`) enforcing 59 named REST/dashboard routes; it is REST/dashboard only, so MCP tools and the 73 routes still classified `kPendingRuling` are not step-up gated (`docs/auth-architecture.md` "MFA step-up chokepoint"). An MCP step-up table exists (`step_up_mcp_policy.hpp`) but is data only: no production code consults it. **A SAML session cannot satisfy step-up** — it is refused `403` at every step-up-gated route, approvals included (`saml_mfa_unsupported`, #4935), unless the window is disabled, which lets SAML through the 57 ordinary rows only (the two factor-credential rows and approve and reject still refuse it); SAML deployments rely on IdP MFA. *(Evidence: `server/core/src/totp.{hpp,cpp}`, `mfa_qr.{hpp,cpp}`, `mfa_step_up.{hpp,cpp}`; verified 2026-09-07 - previously mis-graded Not Started.)*
 
 ### 18.11 SAML 2.0 SSO :white_check_mark: `T2` *(new row, v4.1)*
 
@@ -1008,7 +1012,7 @@ Operator sessions are durable Postgres rows in `SessionStore` (`server/core/src/
 
 ### 18.14 Just-in-Time Privilege Elevation :white_check_mark: `T2` *(new row, v4.1)*
 
-`POST /api/v1/elevate` and `POST /api/v1/elevate/revoke`, surfaced as the dashboard's "Your elevation" panel (§18.3). Elevation windows are bounded (`kMaxElevationWindow`; a future-dated proof is rejected). Not available to SAML users, who have no local `users` row. *(Evidence: `server/core/src/auth_routes.cpp`, `auth.cpp`.)*
+`POST /api/v1/elevate` and `POST /api/v1/elevate/revoke`, surfaced as the dashboard's "Your elevation" panel (§18.3). Elevation windows are bounded (`kMaxElevationWindow`; a future-dated proof is rejected). Not available to SAML users: the endpoint refuses every SAML session. *(Evidence: `server/core/src/auth_routes.cpp`, `auth.cpp`.)*
 
 ### 18.15 Periodic Access Reviews (SOC 2 CC6.2) :white_check_mark: `T2` *(new row, v4.1)*
 
@@ -1016,11 +1020,11 @@ Fleet-wide grant export and attestation campaigns: `/api/v1/access-reviews` (ope
 
 ### 18.16 API Token Rotation and Service-Scoped Confinement :white_check_mark: `T2` *(new row, v4.1)*
 
-Token rotation: `POST /api/v1/tokens/{id}/rotate` and its confirm step (`ApiToken:Rotate`), with MCP twins `rotate_api_token` and `confirm_api_token_rotation`. Service-scoped tokens are default-deny: a token scoped to a service never reaches fleet-wide data or actions unfiltered, and the global-safe allowlist (`kServiceScopeGlobalSafe`, `service_scope_policy.hpp`) is seeded empty. *(Evidence: `docs/auth-architecture.md` "Service-scoped token fleet-wide confinement"; `docs/adr/1006-service-scope-default-deny.md`.)*
+Token rotation: `POST /api/v1/tokens/{id}/rotate` and its confirm step (`ApiToken:Rotate`), with MCP twins `rotate_api_token` and `confirm_api_token_rotation`. Service-scoped tokens are default-deny: a token scoped to a service never reaches fleet-wide data or actions unfiltered, and the global-safe allowlist (`kServiceScopeGlobalSafe`, `service_scope_policy.hpp`) is seeded empty. Such a token is also bounded by what the account that created it can do (`service_minter_authority.{hpp,cpp}`). *(Evidence: `docs/auth-architecture.md` "Service-scoped token fleet-wide confinement"; `docs/adr/1006-service-scope-default-deny.md`.)*
 
 ### 18.17 Plugin Configuration, Secrets and Kill Switches :white_check_mark: `T2` *(new row, v4.1)*
 
-`/api/v1/plugin-config` (list, get, set per key, and the per-plugin `kill-switch` with optional `action`/`os`) on the `PluginConfig` and `PluginSecret` securables, with MCP twins `list_plugin_config`, `get_plugin_config`, `set_plugin_config`, `delete_plugin_config`, `set_plugin_secret`, `delete_plugin_secret`, `get_plugin_kill_switch` and `set_plugin_kill_switch`. The Forensics-tier plugins `browser_inventory`, `execution_artifacts`, `privacy_permissions`, `process_introspect` and `remote_access_audit` are seeded default-off; `file_search` (also Forensics-tier for what it stores) is on by default. *(Evidence: `server/core/src/plugin_config_parsers.hpp`, `PluginConfigStore::seed_kill_switch_default_off`.)*
+`/api/v1/plugin-config` (list, get, set per key, and the per-plugin `kill-switch` with optional `action`/`os`) on the `PluginConfig` and `PluginSecret` securables, with MCP twins `list_plugin_config`, `get_plugin_config`, `set_plugin_config`, `delete_plugin_config`, `set_plugin_secret`, `delete_plugin_secret`, `get_plugin_kill_switch` and `set_plugin_kill_switch`. The Forensics-tier plugins `browser_inventory`, `execution_artifacts`, `privacy_permissions`, `process_introspect` and `remote_access_audit` are seeded default-off; `files` is on by default. *(Evidence: `server/core/src/plugin_config_parsers.hpp`, `PluginConfigStore::seed_kill_switch_default_off`.)*
 
 ### 18.18 KEK Rotation and Secrets Rewrap :white_check_mark: `T2` *(new row, v4.1)*
 
@@ -1062,7 +1066,7 @@ Recursive-descent `ScopeEngine` parser (`scope_engine.cpp`, 859 lines). 10 binar
 
 ### 19.8 Agent Decommission and Data Erasure :white_check_mark: `T2` *(new row, v4.1)*
 
-`DELETE /api/v1/sle/agents/{agent_id}` erases a decommissioned device's stored rows across ten per-agent stores (generic, software and device inventory, app-perf daily, software licensing, app usage, offline endpoint presence, certificate inventory, the Guardian compliance census, and the device's management-group memberships) on one scoped `Decommission:Delete` grant (Administrator and ITServiceOwner by default). Audit-before-erase and fail-closed: if the attempt row cannot persist nothing is erased (503 + `Sec-Audit-Failed`); a rolled-back store is reported as a partial 500, never a false success. Erasure does not unenroll — a still-enrolled agent re-creates its rows, and a returning agent id is, best effort, added back to the All Devices group only (its other group memberships are removed). REST only, by recorded ADR-1005 exception (#2102): no MCP twin until MCP has a destructive-operation gate. *(Evidence: `server/core/src/agent_decommission.{hpp,cpp}`, `sle_routes.hpp`.)*
+`DELETE /api/v1/sle/agents/{agent_id}` erases a decommissioned device's stored rows across eleven per-agent stores (generic, software and device inventory, app-perf daily, software licensing, app usage, offline endpoint presence, certificate inventory, the Guardian compliance census, the device's protection record, and the device's management-group memberships) on one scoped `Decommission:Delete` grant (Administrator and ITServiceOwner by default). Audit-before-erase and fail-closed: if the attempt row cannot persist nothing is erased (503 + `Sec-Audit-Failed`); a rolled-back store is reported as a partial 500, never a false success. Erasure does not unenroll — a still-enrolled agent re-creates its rows, and a returning agent id is, best effort, added back to the All Devices group only (its other group memberships are removed). REST only, by recorded ADR-1005 exception (#2102): no MCP twin until MCP has a destructive-operation gate. *(Evidence: `server/core/src/agent_decommission.{hpp,cpp}`, `sle_routes.hpp`.)*
 
 ---
 
@@ -1104,7 +1108,7 @@ The `command_id → execution_id` map + `ExecutionEventBus` SSE stream unifying 
 
 ### 20.9 Forensics Tier on Stored-Response Reads :white_check_mark: `T2` *(new row, v4.1)*
 
-Rows written by plugins on the `Forensics` securable, and by a plugin whose catalogue row carries the stored-row flag (`file_search`, `interaction`, `certificates`), are served only to a caller holding GLOBAL `Forensics:Read` (#4990). `ResponseTierFilter` (`server/core/src/response_tier_filter.hpp`) is a required, default-less parameter on every `ResponseStore` read and is pushed into the SQL, so a filtered row is absent, never marked. The Forensics plugin set is derived from the capability catalogue (`forensics_plugin_set.hpp`: both of those groups); an unresolved visibility decision fails closed as a retryable 503 for every caller class; provenance is server-authored per frame (`response_provenance.hpp`); Forensics failure text reaches every sink only through one sanitizer. The system role `ForensicsAnalyst` holds four fleet-wide read pairs and never gains Execute or Write. There is no management-group-scoped Forensics read tier. Deployment contract: fresh database only, every writer on this build (`docs/user-manual/upgrading.md` "Deployment contract"). *(Evidence: `docs/authz-model.md` §4 "Reading the stored rows"; `tests/test_forensics_tier_wiring_lexical.py`.)*
+Rows written by plugins on the `Forensics` securable, and by a plugin whose catalogue row carries the stored-row flag (`interaction`, `certificates`), are served only to a caller holding GLOBAL `Forensics:Read` (#4990). `ResponseTierFilter` (`server/core/src/response_tier_filter.hpp`) is a required, default-less parameter on every `ResponseStore` read and is pushed into the SQL, so a filtered row is absent, never marked. The Forensics plugin set is derived from the capability catalogue (`forensics_plugin_set.hpp`: both of those groups); an unresolved visibility decision fails closed as a retryable 503 for every caller class; provenance is server-authored per frame (`response_provenance.hpp`); Forensics failure text reaches every sink only through one sanitizer. The system role `ForensicsAnalyst` holds four fleet-wide read pairs and never gains Execute or Write. There is no management-group-scoped Forensics read tier. Deployment contract: fresh database only, every writer on this build (`docs/user-manual/upgrading.md` "Deployment contract"). *(Evidence: `docs/authz-model.md` §4 "Reading the stored rows"; `tests/test_forensics_tier_wiring_lexical.py`.)*
 
 ---
 
@@ -1318,7 +1322,7 @@ Partial. `ProductRegistryStore` (`server/core/src/product_registry_store.{hpp,cp
 
 ### 27.2 Software Usage Tracking :large_orange_diamond: `T2` *(verified 2026-11-14)*
 
-**Regraded 2026-11-14: Not Started → Partial.** Shipped: the `app_usage` agent plugin (`summary`, `last_used`, `foreground`; Windows and Linux supported, macOS constrained), which reads Echo's `usage` fold read-only and is **machine-scope** (no pid, command line or user name); the ADR-0016 daily-sync source `app_usage` (`agents/core/src/sync_source_app_usage.{hpp,cpp}`) feeding the server `AppUsageStore` (§35.6); and the Forensics-gated read `GET /api/v1/forensics/agents/{id}/app-usage` plus MCP `get_agent_app_usage` (`Forensics:Read` scoped to the device, per-open `app_usage.agent.view` audit that fails closed, 503 on a degraded store); and the fleet aggregate per Apps application `GET /api/v1/dex/apps/usage` (served by the REST route, the MCP tool `get_dex_apps_usage` and the Apps tab Usage view; `Forensics:Read` and `GuaranteedState:Read`, audited `dex.apps.usage.view` once parameters validate, fails closed). **Collected by default, not opt-in** *(verified 2026-11-14)*: Echo's `usage` source ships `default_enabled = true` (`agents/plugins/echo/src/echo_schema_registry.cpp`, every source on by default since PR #6360), the daily-sync source pushes it every 24 hours, and `app_usage` is not among the five plugins `server.cpp` seeds kill-switched off (`seed_kill_switch_default_off`: `execution_artifacts`, `browser_inventory`, `privacy_permissions`, `remote_access_audit`, `process_introspect`). The opt-out is the Echo `usage` source switch (`usage_enabled=false` via `echo.configure`). The Forensics gate controls who can READ the data, not whether it is collected: the plugin's actions are `Forensics` Read with an `AdminOrApproval` dispatch gate, its stored responses are served only to `Forensics:Read` holders, and the server read is the audited route above. The formerly cited `--usage-sync-enable` flag does not exist. **Still missing:** the Used / Rarely / Unused / Unreported categorisation and the reclamation verdicts derived from it, which are SAM use-case-engine work (ADR-3018 "Placement under ADR-1005"). *(Evidence: `agents/plugins/app_usage/README.md`, `server/core/src/app_usage_routes.hpp`, `app_usage_store.*`.)* <!-- cutover-ok: names a flag that never existed, not a build -->
+**Regraded 2026-11-14: Not Started → Partial.** Shipped: the `app_usage` agent plugin (`summary`, `last_used`, `foreground` and `foreground_switch`), whose `summary` and `last_used` (Windows and Linux supported, macOS constrained) read Echo's `usage` fold read-only and are **machine-scope** (no pid, command line or user name); on Windows `foreground` answers foreground seconds per application per signed-in user per UTC day (application name only, never window text), kept on the device for 30 days after the UTC day ends and read on demand, and it collects nothing until `foreground_switch` with `state=on` is sent to one explicit device (macOS and Linux answer constrained; ADR-3020); the ADR-0016 daily-sync source `app_usage` (`agents/core/src/sync_source_app_usage.{hpp,cpp}`) feeding the server `AppUsageStore` (§35.6); and the Forensics-gated read `GET /api/v1/forensics/agents/{id}/app-usage` plus MCP `get_agent_app_usage` (`Forensics:Read` scoped to the device, per-open `app_usage.agent.view` audit that fails closed, 503 on a degraded store); and the fleet aggregate per Apps application `GET /api/v1/dex/apps/usage` (served by the REST route, the MCP tool `get_dex_apps_usage` and the Apps tab Usage view; `Forensics:Read` and `GuaranteedState:Read`, audited `dex.apps.usage.view` once parameters validate, fails closed). **Machine-scope usage is collected by default, not opt-in** *(verified 2026-11-14)*: Echo's `usage` source ships `default_enabled = true` (`agents/plugins/echo/src/echo_schema_registry.cpp`, every source on by default since PR #6360), the daily-sync source pushes it every 24 hours, and `app_usage` is not among the five plugins `server.cpp` seeds kill-switched off (`seed_kill_switch_default_off`: `execution_artifacts`, `browser_inventory`, `privacy_permissions`, `remote_access_audit`, `process_introspect`). The opt-out is the Echo `usage` source switch (`usage_enabled=false` via `echo.configure`). The Forensics gate controls who can READ the data, not whether it is collected: the plugin's read actions are `Forensics` Read and `foreground_switch` is `Forensics` Write, each with an `AdminOrApproval` dispatch gate, its stored responses are served only to `Forensics:Read` holders, and the server read is the audited route above. The formerly cited `--usage-sync-enable` flag does not exist. **Still missing:** the Used / Rarely / Unused / Unreported categorisation and the reclamation verdicts derived from it, which are SAM use-case-engine work (ADR-3018 "Placement under ADR-1005"). *(Evidence: `agents/plugins/app_usage/README.md`, `docs/adr/3020-per-session-foreground-application-time.md`, `server/core/src/app_usage_routes.hpp`, `app_usage_store.*`.)* <!-- cutover-ok: names a flag that never existed, not a build -->
 
 ### 27.3 License Entitlements & Compliance :x: `T2`
 
@@ -1812,7 +1816,7 @@ ADR-0070 D5/R1: operators register third-party CRL sources through `/api/v1/cryp
 
 ### 42.3 Management-Plane Posture :white_check_mark: `T2` *(new row, v4.1)*
 
-`mgmt_posture` plugin `posture`: which management plane controls the device, as facts only — macOS MDM enrolment (supported) and Linux sssd/IPA/keytab (constrained); Windows planned (`Inventory:Read`). *(Evidence: `agents/plugins/mgmt_posture/README.md`.)*
+`mgmt_posture` plugin `posture`: which management plane controls the device, as facts only — macOS MDM enrolment (supported) and Linux sssd/IPA/keytab (constrained); Windows join status, Entra tenant and MDM enrolment records (constrained) (`Inventory:Read`). *(Evidence: `agents/plugins/mgmt_posture/README.md`.)*
 
 ### 42.4 Remote Desktop Control :white_check_mark: `T2` *(new row, v4.1)*
 
@@ -1909,9 +1913,8 @@ ADR-0070 D5/R1: operators register third-party CRL sources through `/api/v1/cryp
 | local_security_policy | 🟡 | 🟡 | 🟡 | Security |
 | privacy_permissions | 🟡 | 🟡 | 🟡 | Security |
 | system_hardening | Y | Y | Y | Security |
-| filesystem | Y | Y | Y | File System |
+| files | 🟡 | 🟡 | 🟡 | File System |
 | filesystem_posture | 🟡 | 🟡 | Y | File System |
-| file_search | 🟡 | 🟡 | 🟡 | File System |
 | registry | Y | - | - | System Config |
 | wmi | Y | - | - | System Config |
 | windows_optional_features | Y | - | - | System Config |
@@ -1924,7 +1927,7 @@ ADR-0070 D5/R1: operators register third-party CRL sources through `/api/v1/cryp
 | tags | Y | Y | Y | Device Mgmt |
 | printing | Y | Y | Y | Device Mgmt |
 | update_source_trust | - | Y | - | Security |
-| mgmt_posture | - | 🟡 | Y | Security |
+| mgmt_posture | 🟡 | 🟡 | Y | Security |
 | remote_access_audit | - | 🟡 | Y | Security |
 | process_introspect | 🟡 | 🟡 | 🟡 | Security |
 | shares | Y | Y | Y | Network |
@@ -1936,7 +1939,7 @@ ADR-0070 D5/R1: operators register third-party CRL sources through `/api/v1/cryp
 | chargen | Y | Y | Y | Test/Debug |
 | example | Y | Y | Y | Test/Debug |
 
-**77 plugin directories: 75 production plugins plus the two test/debug plugins (`chargen`, `example`)**, which appear in the table but are excluded from the headline count (`ls -d agents/plugins/*/` = 77 at HEAD, 2026-12-13; device containment is the `firewall` plugin's four actions). Coverage spans hardware, peripherals, network, security posture, filesystem, registry, WMI, WiFi, WoL, IOC, device containment, certificates, content distribution, user interaction and more, across cross-platform and Windows-only plugins. `pkg_inventory` Windows is supported, constrained legs are shown `🟡`, and usage metering is `app_usage` (§27.2, §35.6). The recount history (51 → 71 between 2026-09-15 and 2026-11) is in git history.
+**76 plugin directories: 74 production plugins plus the two test/debug plugins (`chargen`, `example`)**, which appear in the table but are excluded from the headline count (`ls -d agents/plugins/*/` = 76 at HEAD, 2026-12-17; device containment is the `firewall` plugin's four actions). Coverage spans hardware, peripherals, network, security posture, filesystem, registry, WMI, WiFi, WoL, IOC, device containment, certificates, content distribution, user interaction and more, across cross-platform and Windows-only plugins. `pkg_inventory` Windows is supported, constrained legs are shown `🟡`, and usage metering is `app_usage` (§27.2, §35.6). The recount history (51 → 71 between 2026-09-15 and 2026-11) is in git history.
 ---
 
 ## Appendix B: Foundation Tier Status
@@ -1946,7 +1949,7 @@ ADR-0070 D5/R1: operators register third-party CRL sources through `/api/v1/cryp
 - **1.4** Agent OTA updates -- `agents/core/src/updater.cpp`
 - **1.8** Connection diagnostics -- `connection_info` action in diagnostics plugin
 - **4.5** DNS cache dump -- `dns_cache` action in network_config plugin (Windows and Linux; macOS unsupported, see §4.5)
-- **10.3** File read by line range -- `offset`/`limit` params in filesystem plugin
+- **10.3** File read by line range -- `offset`/`limit` params in files plugin
 - **10.12** Temp file creation -- `yuzu_create_temp_file()` in SDK
 - **18.9** HTTPS for dashboard -- `httplib::SSLServer` with OpenSSL
 - **24.6** SDK utility functions -- 4 conversion functions in plugin.h

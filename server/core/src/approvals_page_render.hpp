@@ -100,6 +100,13 @@ struct ApprovalRowView {
     /// unverifiable request, unreadable excluded roots): the controller offers Reject only.
     /// Emitted as `data-unreadable="1"`, alongside the same flag derived from the request.
     bool unapprovable{false};
+    /// The viewing session lacks a permission this row's ticket needs of its approver beyond
+    /// Approval:Approve (`kApproverPermissions`, outbound_submit_ticket.hpp: an outbound submit
+    /// ticket needs OutboundRequest:Execute). false is emitted as `data-can-decide="0"` on the row,
+    /// which tells the page to offer neither Approve nor Reject; true emits nothing, so the page
+    /// follows the list's own `data-can-decide`. A render hint only: the decision route refuses
+    /// either way.
+    bool can_decide{true};
     /// REDUCED row (#4654, see the contract above): the withheld fields are not rendered.
     bool redacted{false};
     /// Size of a reduced bound row's frozen `targets` array (`ReducedBoundFacts`, the JSON

@@ -96,7 +96,9 @@ inline constexpr std::array<std::string_view, 15> kExecInstrBoundReasons{
 // RBAC session or a non-MCP-tiered API token the same way any REST route
 // does, so that caller class never reached C8 at all, on ANY tool (since #4309
 // admission refuses an empty tier, mcp_admission.hpp). 11 of the
-// 19 are ALSO never approval-gated even at a non-empty tier; 3
+// 19 were ALSO not approval-gated at a non-empty tier when this was written; since then
+// every pair whose operation is not Read is ticketed at the supervised tier
+// (mcp_policy.hpp), so of those 11 only the tools on a Read pair stay unticketed; 3
 // (`create_result_set_from_echo_query`, `create_result_set_from_instruction_result`,
 // `reevaluate_result_set`) are approval-gated at supervised tier only, so an
 // operator-tier call skipped validate() too; the remaining 5

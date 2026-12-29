@@ -1,5 +1,5 @@
 /**
- * hardware_estate_win.hpp -- declaration of the Windows leg of the four estate actions.
+ * hardware_estate_win.hpp -- declaration of the Windows leg of the five estate actions.
  *
  * Defined in hardware_estate_win.cpp (Windows builds only); hardware_plugin.cpp calls it from
  * the one dispatch line that used to answer `windows:planned`.

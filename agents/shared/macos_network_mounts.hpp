@@ -19,8 +19,10 @@
 // `macos_mount_entries` is the same table as full MountEntry rows, for the on-demand file search's volume
 // plan: a statfs entry has no mountinfo `root` field, so every entry reads root "/" and the plan's identity
 // of a mount is its filesystem id alone (`f_fsid`, whose first word is the device number: two mounts of the
-// same filesystem share it, two filesystems never do). Entries are returned in table order; a later entry
-// for a mount point covers an earlier one, which is the plan's rule and the caller's to apply.
+// same filesystem share it, two filesystems never do). The kernel's `removable` and `do not browse` mount flags
+// are carried as plain booleans (the plan's rule for volumes that are not fixed local disks). Entries are returned
+// in table order; a later entry for a mount point covers an earlier one, which is the plan's rule and the caller's
+// to apply.
 //
 // Apple only: `f_fstypename` / `f_mntonname` are BSD `statfs` members. Header-only, no state.
 #pragma once
@@ -74,6 +76,8 @@ namespace yuzu::shared {
         e.source = text(table[i].f_mntfromname);
         e.dev_major = static_cast<std::uint32_t>(table[i].f_fsid.val[0]);
         e.dev_minor = static_cast<std::uint32_t>(table[i].f_fsid.val[1]);
+        e.removable = (table[i].f_flags & MNT_REMOVABLE) != 0;
+        e.hidden = (table[i].f_flags & MNT_DONTBROWSE) != 0;
         out.entries.push_back(std::move(e));
     }
     return out;

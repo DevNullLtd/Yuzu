@@ -288,6 +288,10 @@ bool flag_is_true(const nlohmann::json& j, const char* key) {
 
 } // namespace
 
+bool result_schema_has_row_discriminator(const std::string& result_schema_json) {
+    return declares_row_discriminator(result_schema_json);
+}
+
 std::optional<std::string> validate_matcher(std::string_view matcher_json) {
     if (matcher_json.empty())
         return std::nullopt;
@@ -358,8 +362,8 @@ void bind_declared_columns(nlohmann::json& matcher, const std::string& result_sc
     matcher[kPluginKey] = plugin;
     if (declares_row_discriminator(result_schema_json))
         matcher[kRowDiscriminatorKey] = true;
-    // `partialWhenConstrained: true` on the result schema (object form; search_dir): opt-in only,
-    // so a definition without it, a stored one that predates the key included, binds as before.
+    // `partialWhenConstrained: true` on the result schema (object form): opt-in only, so a
+    // definition without the key binds without it.
     if (flag_is_true(nlohmann::json::parse(result_schema_json, nullptr, false),
                      "partialWhenConstrained"))
         matcher[kPartialWhenConstrainedKey] = true;
@@ -412,7 +416,9 @@ bool ParsedMatcher::answer_lacks_matcher_column(std::string_view output) const {
 }
 
 bool ParsedMatcher::constrained_answer_is_unresolved(int plugin_result_status) const {
-    return plugin_result_status == kPluginResultConstrained &&
+    return (plugin_result_status == kPluginResultConstrained ||
+            plugin_result_status == kPluginResultUnavailable ||
+            plugin_result_status == kPluginResultPermissionDenied) &&
            flag_is_true(*matcher_, kPartialWhenConstrainedKey);
 }
 

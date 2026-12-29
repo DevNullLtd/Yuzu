@@ -126,6 +126,17 @@ namespace detail {
     return v;
 }
 
+/// Unsigned decimal only: a sign, a space or a value above UINT64_MAX is refused.
+[[nodiscard]] inline std::optional<std::uint64_t> parse_u64(std::string_view s) noexcept {
+    if (s.empty())
+        return std::nullopt;
+    std::uint64_t v = 0;
+    const auto [p, ec] = std::from_chars(s.data(), s.data() + s.size(), v);
+    if (ec != std::errc{} || p != s.data() + s.size())
+        return std::nullopt;
+    return v;
+}
+
 [[nodiscard]] inline bool is_rfc3339_utc(std::string_view s) noexcept {
     if (s.size() != 20 || s[4] != '-' || s[7] != '-' || s[10] != 'T' || s[13] != ':' || s[16] != ':' || s[19] != 'Z')
         return false;
@@ -138,13 +149,6 @@ namespace detail {
 [[nodiscard]] inline bool is_hex_even(std::string_view s) noexcept {
     return !s.empty() && s.size() % 2 == 0 &&
            std::ranges::all_of(s, [](char c) { return std::isxdigit(static_cast<unsigned char>(c)) != 0; });
-}
-
-[[nodiscard]] inline std::string lower(std::string_view s) {
-    std::string out(s);
-    for (char& c : out)
-        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    return out;
 }
 
 /// Whether `value` is a value this key's type can be compared with (a known key only).
@@ -399,7 +403,7 @@ inline constexpr std::pair<std::string_view, std::string_view> kEkuNames[] = {
             break;
         }
         case Rewrite::boolean: {
-            const std::string l = detail::lower(v);
+            const std::string l = ascii_lower(v);
             if (l != "true" && l != "false") {
                 out.error = "bad_value";
                 return out;
@@ -408,7 +412,7 @@ inline constexpr std::pair<std::string_view, std::string_view> kEkuNames[] = {
             break;
         }
         case Rewrite::eku: {
-            const std::string l = detail::lower(v);
+            const std::string l = ascii_lower(v);
             const auto named = std::ranges::find(kEkuNames, l, &std::pair<std::string_view, std::string_view>::first);
             if (named != std::end(kEkuNames)) {
                 p.value = std::string(named->second);
@@ -448,7 +452,7 @@ inline constexpr std::pair<std::string_view, std::string_view> kEkuNames[] = {
             break;
         }
         case Rewrite::kind: {
-            const auto k = kind_from_name(detail::lower(v));
+            const auto k = kind_from_name(ascii_lower(v));
             if (!k) {
                 out.error = "bad_value";
                 return out;
@@ -457,7 +461,7 @@ inline constexpr std::pair<std::string_view, std::string_view> kEkuNames[] = {
             break;
         }
         case Rewrite::key_present: {
-            const std::string l = detail::lower(v);
+            const std::string l = ascii_lower(v);
             if (l == "true" || l == "present") p.value = "present";
             else if (l == "false" || l == "none") p.value = "none";
             else if (l == "unknown") p.value = "unknown";
@@ -533,7 +537,7 @@ namespace detail {
             const auto a = parse_i64(v), b = parse_i64(want);
             return a && b && *a == *b;
         }
-        case FieldType::bytes: return v == lower(want);
+        case FieldType::bytes: return v == ascii_lower(want);
         default: return v == want;
         }
     };
@@ -542,7 +546,7 @@ namespace detail {
     case Op::in: return std::ranges::any_of(p.list, [&](const std::string& e) { return eq(e); });
     case Op::contains:
         if (type == FieldType::bytes)
-            return hex_contains(v, lower(p.value));
+            return hex_contains(v, ascii_lower(p.value));
         if (type == FieldType::text || type == FieldType::oid)
             return contains_ascii_ci(v, p.value);
         return false;

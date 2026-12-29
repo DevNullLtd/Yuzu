@@ -253,7 +253,74 @@ effective_securable(const CommandCapability& cap,
     return cap.securable;
 }
 
+/// Four-eyes P1 (ADR-1009, two-person integrity MVP). The catalogue rows that change a device
+/// but are EXEMPT from the second-person requirement: the system-reserved Mutating rows, which
+/// only the server itself dispatches (`system_reserved`, never caller-attributable) and which a
+/// four-eyes refusal would break. This table is the ROW half of the four-eyes exemption table;
+/// the provenance half (`ApprovalProvenance::StoredContainmentReplay`) and the full table are
+/// in `four_eyes_gate.hpp`, and `test_four_eyes_gate.cpp` pins the whole table to its exact
+/// content. A new entry is a reviewed security decision, never a drive-by edit; the per-fragment
+/// sweep (`detail::four_eyes_rows_well_formed`) refuses an entry for a row that is not
+/// `system_reserved`, so this table can never exempt an operator-reachable row.
+struct FourEyesExemptRow {
+    std::string_view plugin;
+    std::string_view action;
+    std::string_view reason;
+};
+
+inline constexpr std::array<FourEyesExemptRow, 3> kFourEyesExemptRows{{
+    {"__guard__", "push_rules",
+     "protective action: delivers the stored Guardian rule set; refusing it would stop "
+     "enforcement on the device. Approval of rule content is the Guardian milestone (M2)"},
+    {"asset_tags", "sync",
+     "server-state convergence: pushes tags already held on the server; the operator change "
+     "behind it is server-side (M3)"},
+    {"__sync__", "settings",
+     "server-state convergence: pushes collection settings already held on the server; the "
+     "operator change behind it is server-side (M3)"},
+}};
+
+/// True when `(plugin, action)` is a row of `kFourEyesExemptRows`. Exact spelling: every caller
+/// passes the catalogue-resolved row (`CommandCapability::plugin` / `action`).
+[[nodiscard]] constexpr bool four_eyes_exempt_row(std::string_view plugin,
+                                                  std::string_view action) noexcept {
+    for (const auto& e : kFourEyesExemptRows) {
+        if (e.plugin == plugin && e.action == action)
+            return true;
+    }
+    return false;
+}
+
+/// Four-eyes P1: the ONE rule for whether a catalogue row needs a second person while four-eyes
+/// is enforcing. True for every row that changes a device (`dispatch_class != ReadOnly`) unless
+/// it is in `kFourEyesExemptRows`. A new Mutating or Destructive row is therefore in scope
+/// automatically. Read-only rows stay free (owner ruling R-1). Consulted only by the dispatch
+/// chokepoint's four-eyes check (`four_eyes_gate.hpp`).
+[[nodiscard]] constexpr bool requires_second_person(const CommandCapability& cap) noexcept {
+    return cap.dispatch_class != DispatchClass::ReadOnly &&
+           !four_eyes_exempt_row(cap.plugin, cap.action);
+}
+
 namespace detail {
+/// Four-eyes P1: the per-row compile-time rules, run by `all_gates_specified` below so every
+/// fragment's existing sweep covers them. (1) An exempt row must be a `system_reserved` row that
+/// changes a device: the exemption can never cover an operator-reachable row or a read. (2) A
+/// `system_reserved` row that changes a device must be exempt, so adding one is a recorded
+/// decision (a system dispatch of a row that is neither would be refused at every send while
+/// enforcing). (3) No row that needs a second person declares a `continuation_param`: one
+/// approval covering many sends is a read-only concept (`approval_continuation.hpp`).
+[[nodiscard]] constexpr bool four_eyes_row_well_formed(const CommandCapability& row) noexcept {
+    const bool exempt = four_eyes_exempt_row(row.plugin, row.action);
+    const bool changes_device = row.dispatch_class != DispatchClass::ReadOnly;
+    if (exempt && !(row.system_reserved && changes_device))
+        return false;
+    if (row.system_reserved && changes_device && !exempt)
+        return false;
+    if (requires_second_person(row) && !row.continuation_param.empty())
+        return false;
+    return true;
+}
+
 /// The per-fragment compile-time sweep every `capability_decls/*.hpp` file
 /// must invoke via `static_assert` immediately after its `constexpr` array —
 /// see `ExecuteGate`'s doc comment above. `std::span`'s constructor from a
@@ -271,6 +338,9 @@ all_gates_specified(std::span<const CommandCapability> rows) {
         // ADR-3011: a row that takes a delivered secret must carry the approval gate and the
         // PluginSecret escalation, or the build fails.
         if (!row.secret_param.empty() && !secret_row_well_formed(row))
+            return false;
+        // Four-eyes P1: see `four_eyes_row_well_formed`.
+        if (!four_eyes_row_well_formed(row))
             return false;
     }
     return true;

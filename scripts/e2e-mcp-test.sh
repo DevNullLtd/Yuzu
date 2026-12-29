@@ -1039,7 +1039,7 @@ log ""
 # method-not-found (-32601) they returned before they were wired, proving they
 # are now recognised and gated rather than invisible.
 #
-# At the supervised tier delete_tag, execute_instruction and quarantine_device
+# At the supervised tier set_tag, delete_tag, execute_instruction and quarantine_device
 # are approval-gated (requires_approval), but the input-schema check runs BEFORE
 # any ticket is minted, so empty arguments still return a validation error
 # (-32602) and no ticket (-32006) is created. A valid-arguments call to one of

@@ -65,31 +65,32 @@
 /// widening the matcher itself (case folding, separators, substrings) is a security decision.
 ///
 /// A SECOND list, `kUnretainedInstructionParamKeys`, holds parameters that are NOT secrets but are
-/// never kept: an agent-issued resume token (`cursor`, the continuation parameter the capability
-/// catalogue declares) is meaningful only to the dispatch it continues, so a stored copy of a
-/// request carries no use and only widens what a reader of the history can see. They are erased
+/// never kept: an agent-issued resume token (`cursor`, the resume parameter of every paged action of
+/// the `files`, `certificates` and `components` plugins, whether or not the action's catalogue row
+/// declares it as its `continuation_param`) is meaningful only to the dispatch it continues, so a stored copy of a
+/// request carries no use and only widens what a reader of the history can see; and the digests an
+/// `imprint.find` request names (`digests`), which say what the operator is hunting for. They are erased
 /// from the execution record (every create-before-dispatch site calls the redactor below) and
 /// refused in a schedule exactly like the secrets above; every approval's bound subject leaves them
-/// out too, at any depth (`redact_tool_args_for_ticket`, so a direct `execute_instruction`, a bundle
-/// step and a definition run alike; `approval_continuation.hpp`'s `ticket_subject` is the covered
-/// rows' own form of the same rule).
-/// They are deliberately NOT in `kRedactedInstructionParamKeys`: that list is the SECRET
-/// classification, and four other consumers read it (the Console mask `YUZU_OX_SECRET_PARAMS`, the
-/// `secret_params` hint in `instruction_definition_model.cpp`, the sensitive flag in
-/// `hardware_action_form.hpp`, and the wording of the schedule refusal). A resume token must not
-/// make a form mask its field or a definition advertise a secret. Every `continuation_param` the
-/// catalogue declares MUST be listed here (`test_capability_catalogue.cpp` pins it). A name on this
-/// second list is reserved for every plugin: it is keyed by bare parameter name, so any instruction
-/// parameter with that name is erased from the execution record and refused in a schedule,
-/// whichever plugin declares it.
+/// out too (except `create_result_set`, which binds a marker), at any depth (`redact_tool_args_for_ticket`, so a direct `execute_instruction`, a
+/// bundle step and a definition run alike; `approval_continuation.hpp`'s `ticket_subject` is the
+/// covered rows' own form of the same rule). They are deliberately NOT in
+/// `kRedactedInstructionParamKeys`: that list is the SECRET classification, and four other
+/// consumers read it (the Console mask `YUZU_OX_SECRET_PARAMS`, the `secret_params` hint in
+/// `instruction_definition_model.cpp`, the sensitive flag in `hardware_action_form.hpp`, and the
+/// wording of the schedule refusal). A resume token must not make a form mask its field or a
+/// definition advertise a secret. Every `continuation_param` the catalogue declares MUST be listed
+/// here (`test_capability_catalogue.cpp` pins it). A name on this second list is reserved for every
+/// plugin: it is keyed by bare parameter name, so any instruction parameter with that name is
+/// erased from the execution record and refused in a schedule, whichever plugin declares it.
 ///
-/// SCOPE: the approval-subject erase is keyed on the bare name, so it also applies to an approval-gated tool
-/// argument named `cursor` that is not an instruction parameter (a paging argument): two calls that differ only
-/// in it bind one subject. Add a name here only knowing that.
+/// SCOPE: the approval-subject erase is keyed on the bare name, so it also applies to an
+/// approval-gated tool argument named `cursor` that is not an instruction parameter (a paging
+/// argument): two calls that differ only in it bind one subject. Add a name here only knowing that.
 ///
-/// What still holds a token: the cursor each slice issues is stored as its `cursor` result row (in the
-/// Forensics tier for `file_search` and `certificates`, outside it for `components`, whose rows are not in that tier).
-/// The agent seals the token, so no stored copy of it shows a name the search found.
+/// What still holds a token: the cursor each slice issues is stored as its `cursor` result row (in
+/// the Forensics tier for `certificates`, outside it for `files` and `components`). The agent
+/// seals the token, so no stored copy of it shows a name the search found.
 
 #include "sha256_hex.hpp"
 
@@ -107,8 +108,9 @@ inline constexpr std::string_view kRedactedInstructionParamKeys[] = {"grant_secr
 
 /// Parameters that are never retained and are not secrets (see the file header). The agent's resume
 /// token: the server dispatches it to the agent unchanged and erases it from the execution record
-/// in the redactor below; the file header says what still holds it.
-inline constexpr std::string_view kUnretainedInstructionParamKeys[] = {"cursor"};
+/// in the redactor below; the file header says what still holds it. `digests`: the hashes `imprint.find` is asked
+/// for are an indicator list, kept by no record and no approval, so one approval covers a lookup of any digests.
+inline constexpr std::string_view kUnretainedInstructionParamKeys[] = {"cursor", "digests"};
 
 [[nodiscard]] inline bool is_redacted_instruction_param_key(std::string_view key) {
     for (auto redacted : kRedactedInstructionParamKeys)
@@ -138,6 +140,21 @@ inline constexpr std::string_view kRedactedToolArgKeys[] = {"secret"};
     return false;
 }
 
+/// The credential-bearing top-level argument of a ticket-gated tool whose argument name is not a
+/// key `kRedactedToolArgKeys` can hold globally (`value` is an ordinary argument of other tools).
+/// The ticket subject binds a SHA-256 marker of it instead, exactly like `secret`, so
+/// `approvals.scope_expression` and every approvals read hold no credential (ADR-0010). A NEW
+/// ticket-gated tool that takes a credential adds its row here in the same change.
+struct TicketSecretArg {
+    std::string_view tool;
+    std::string_view key;
+};
+inline constexpr TicketSecretArg kTicketSecretArgs[] = {
+    {"set_plugin_secret", "value"},
+    {"create_offload_target", "auth_credential"},
+    {"activate_platform_license", "license_key"},
+};
+
 inline constexpr int kTicketRedactMaxDepth = 64;
 
 namespace detail {
@@ -158,16 +175,33 @@ namespace detail {
 [[nodiscard]] inline bool ticket_depth_exceeded(const nlohmann::json& node) {
     return ticket_depth_exceeded_impl(node, 0);
 }
-[[nodiscard]] inline bool redact_ticket_node(nlohmann::json& node, int depth) {
+[[nodiscard]] inline bool redact_ticket_node(nlohmann::json& node, int depth,
+                                             bool mark_unretained = false) {
     if (depth > kTicketRedactMaxDepth)
         return false;
     if (node.is_object()) {
-        // An unretained key (the agent's resume token) is ERASED, not marked: a marker would bind
-        // the token, and the point is that no stored copy holds it and every slice of one read
-        // carries the same subject. At any depth, so a bundle step and a definition run are covered
-        // like a direct `execute_instruction`.
-        for (const auto unretained : kUnretainedInstructionParamKeys)
-            node.erase(std::string(unretained));
+        // An unretained key (for example the agent's resume token) is ERASED: a marker would
+        // bind the token, and no stored copy may hold it, so every slice of one read carries the
+        // same subject.
+        // The exception is `mark_unretained` (`create_result_set`), which keeps a marker. At any
+        // depth, so a bundle step and a definition run are covered like a direct
+        // `execute_instruction`.
+        for (const auto unretained : kUnretainedInstructionParamKeys) {
+            const auto it = node.find(std::string(unretained));
+            if (it == node.end())
+                continue;
+            if (!mark_unretained) {
+                node.erase(it);
+                continue;
+            }
+            // A tool that keeps its payload as sent: the approval must cover this value, so it is
+            // bound as a marker (skipped by the walk below, being a marker already).
+            auto h = sha256_hex(std::string("yuzu-ticket-arg-v1\0", 19) +
+                                it->dump(-1, ' ', false, nlohmann::json::error_handler_t::replace));
+            if (!h)
+                return false;
+            *it = "<redacted:sha256:" + *h + ">";
+        }
         for (auto it = node.begin(); it != node.end(); ++it) {
             if (it.key() == "url" && it.value().is_string()) {
                 // A destination URL may embed credentials (`https://user:pass@host/..`). The
@@ -200,13 +234,13 @@ namespace detail {
                 if (!h)
                     return false;
                 it.value() = "<redacted:sha256:" + *h + ">";
-            } else if (!redact_ticket_node(it.value(), depth + 1)) {
+            } else if (!redact_ticket_node(it.value(), depth + 1, mark_unretained)) {
                 return false;
             }
         }
     } else if (node.is_array()) {
         for (auto& el : node)
-            if (!redact_ticket_node(el, depth + 1))
+            if (!redact_ticket_node(el, depth + 1, mark_unretained))
                 return false;
     }
     return true;
@@ -218,8 +252,8 @@ namespace detail {
 /// mint, never fall back to the raw arguments. `*over_depth` (optional) is set when the cause is
 /// the caller's nesting (a request fault, not retryable) rather than a digest fault.
 ///
-/// An unretained key (`kUnretainedInstructionParamKeys`) is erased at any depth, so two calls that
-/// differ only in the resume token bind one subject and the token is never stored.
+/// An unretained key (`kUnretainedInstructionParamKeys`) is erased at any depth (`create_result_set`
+/// binds a marker of it instead), so two calls that differ only in the resume token bind one subject and the token is never stored.
 ///
 /// SCOPE OF THE REDACTION: keys are matched in the JSON structure. A secret embedded as text
 /// INSIDE a string value (a JSON or YAML document passed as one string argument) is NOT parsed:
@@ -227,11 +261,43 @@ namespace detail {
 /// string-typed document arguments are `yaml_source`/`features_json`-style definitions, which hold
 /// no secret keys), and a NEW tool that does must pass the credential as its own key. This is a
 /// documented residual, pinned by tests/unit/server/test_sensitive_instruction_params.cpp.
+[[nodiscard]] inline std::optional<nlohmann::json>
+redact_tool_args_for_ticket(std::string_view tool, nlohmann::json args, bool* over_depth,
+                            std::string_view extra_secret_key);
+
 [[nodiscard]] inline std::optional<nlohmann::json> redact_tool_args_for_ticket(nlohmann::json args,
                                                                                bool* over_depth = nullptr) {
+    return redact_tool_args_for_ticket(std::string_view{}, std::move(args), over_depth,
+                                       std::string_view{});
+}
+
+/// As above for the named tool: its `kTicketSecretArgs` row (and `extra_secret_key`, for a tool
+/// whose credential depends on another argument, e.g. `set_runtime_config` on a secret key) is
+/// replaced by a typed SHA-256 marker first.
+[[nodiscard]] inline std::optional<nlohmann::json>
+redact_tool_args_for_ticket(std::string_view tool, nlohmann::json args, bool* over_depth = nullptr,
+                            std::string_view extra_secret_key = {}) {
     if (over_depth)
         *over_depth = false;
-    if (!detail::redact_ticket_node(args, 0)) {
+    if (args.is_object()) {
+        const auto mark = [&](std::string_view key) -> bool {
+            const auto it = args.find(std::string(key));
+            if (it == args.end())
+                return true;
+            const std::string raw = it->dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
+            auto h = sha256_hex(std::string("yuzu-ticket-arg-v1\0", 19) + raw);
+            if (!h)
+                return false;
+            *it = "<redacted:sha256:" + *h + ">";
+            return true;
+        };
+        for (const auto& row : kTicketSecretArgs)
+            if (!tool.empty() && row.tool == tool && !mark(row.key))
+                return std::nullopt;
+        if (!extra_secret_key.empty() && !mark(extra_secret_key))
+            return std::nullopt;
+    }
+    if (!detail::redact_ticket_node(args, 0, /*mark_unretained=*/tool == "create_result_set")) {
         if (over_depth)
             *over_depth = detail::ticket_depth_exceeded(args);
         return std::nullopt;

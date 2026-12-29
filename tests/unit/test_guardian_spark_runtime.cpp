@@ -8,6 +8,9 @@
 
 #include "guardian_spark_runtime.hpp"
 
+#include "guardian_spark_bridge.hpp" // the File default reaches the runtime through the bridge (ruling 118)
+#include "guaranteed_state.pb.h"
+
 #include "guardian_arm_ack.hpp" // rung 9c PR-5e (#4221): ledger-level insertion-gate regression
 #include "guardian_convergence_scheduler.hpp" // up-5 (#4221): scheduler integration test
 #include "guardian_lifecycle_journal.hpp"
@@ -202,6 +205,33 @@ struct FakeBackend : ISparkBackend {
     /// #5322: the NEXT disarm() call throws (consumed once), after it is counted at entry.
     /// SparkEngine::disarm is non-throwing by design; this stands in for a backend that is not.
     std::atomic<bool> throw_next_disarm{false};
+    /// #10874: while true, every disarm() call waits (after it is counted at entry) for one
+    /// permit, so a test releases exactly one held call at a time.
+    std::atomic<bool> hold_disarms{false}; ///< applies to calls entering from now on
+    bool disarms_opened_{false};
+    std::vector<std::uint64_t> disarm_entry_ids_; ///< permit_mu_; order of entry
+    std::vector<std::uint64_t> disarm_entry_ids() {
+        std::lock_guard<std::mutex> lk{permit_mu_};
+        return disarm_entry_ids_;
+    }
+    std::mutex permit_mu_;
+    std::condition_variable permit_cv_;
+    int disarm_permits_{0};
+    void release_disarms(int n) {
+        {
+            std::lock_guard<std::mutex> lk{permit_mu_};
+            disarm_permits_ += n;
+        }
+        permit_cv_.notify_all();
+    }
+    void open_disarms() {
+        {
+            std::lock_guard<std::mutex> lk{permit_mu_};
+            hold_disarms.store(false);
+            disarms_opened_ = true;
+        }
+        permit_cv_.notify_all();
+    }
     // #2233 item 3: park the NEXT arm() call (on whichever thread calls it - the
     // GuardianIoExecutor detached worker in production/these tests) until
     // release_hang() is called. Mirrors FakeServiceMechanism's hang idiom in
@@ -270,9 +300,21 @@ struct FakeBackend : ISparkBackend {
         return id;
     }
     void disarm(std::uint64_t sub) override {
+        // Read before the entry is published: a test clears the flag once it sees the entry.
+        const bool hold = hold_disarms.load();
+        {
+            std::lock_guard<std::mutex> lk{permit_mu_};
+            disarm_entry_ids_.push_back(sub);
+        }
         disarm_entries.fetch_add(1);
         if (throw_next_disarm.exchange(false))
             throw std::runtime_error("disarm boom");
+        if (hold) {
+            std::unique_lock<std::mutex> lk{permit_mu_};
+            permit_cv_.wait(lk, [this] { return disarms_opened_ || disarm_permits_ > 0; });
+            if (!disarms_opened_)
+                --disarm_permits_;
+        }
         if (hang_next_disarm.exchange(false)) {
             std::unique_lock<std::mutex> lk{disarm_gate_mu_};
             disarm_entered_hang_ = true;
@@ -6986,32 +7028,17 @@ TEST_CASE("rung 9c R5.2: rapid attaches on distinct keys all commit (the callbac
     for (int i = 0; i < 200; ++i)
         CHECK(rt->claim_queue_depth_for_test(spark_key(file_spec("/k" + std::to_string(i)))) == 0);
     rt->detach_all();
-    // rung 9c R5.2 (governance qe-303): detach_all() submits each key's disarm
-    // sequentially and does NOT redrive an admission-refused claim - there is no
-    // redrive timer in PR-1, and nothing else touches these 200 distinct keys again
-    // after this call, so a claim refused at admission (CapacityExhausted etc, the
-    // class quota exhausted by workers still draining under contention) stays
-    // retained forever rather than eventually landing in disarms. The two counters
-    // are a strict partition of the 200 claims: every claim's disarm either actually
-    // ran (disarms) or was refused-and-retained with nothing to re-drive it
-    // (disarm_retained()) - CHECK(disarms == 200) is a guarantee this design never
-    // made and is a proven false invariant under CPU contention (observed under
-    // TSan+starvation: as few as 4/200 actually dispatched). Asserting the sum
-    // pins the real contract instead of masking ch-202's retention mechanism.
-    //
-    // rung 9c PR-2 Unit 3: detach_all() dispatches every disarm off-lock
-    // (submit_disarm_off_lock) and returns once each is ADMITTED, not once its
-    // backend call physically finishes - a disarm that was admitted but has not
-    // yet completed is in NEITHER bucket for a brief window (not in `disarms`
-    // until its own completion callback runs, not in disarm_retained() since it
-    // was never refused). The partition above is still exactly right; it just
-    // is not necessarily true the INSTANT detach_all() returns any more. Settle
-    // on it rather than asserting immediately - once true it stays true (the
-    // comment above already establishes neither bucket ever un-counts a claim).
+    // detach_all() submits each key's disarm off-lock and returns before they finish. A
+    // claim refused for class capacity is retained and resubmitted when a slot of its class
+    // frees (#10874); the sweep is the backstop, so drive it while settling. A claim is
+    // counted by disarm_retained() until its completion, so a resubmitted one can be in
+    // both counters for a moment: the settled state is every disarm run and none retained.
     REQUIRE(yuzu::test::spin_until(
-        [&] { return b->disarms.load() + rt->disarm_retained() == 200; },
-        std::chrono::seconds(10)));
-    CHECK(b->disarms.load() + rt->disarm_retained() == 200);
+        [&] {
+            rt->redrive_retained_disarms();
+            return b->disarms.load() == 200 && rt->disarm_retained() == 0;
+        },
+        std::chrono::seconds(30)));
     CHECK(rt->armed_key_count() == 0);
 }
 
@@ -17466,4 +17493,1071 @@ TEST_CASE("#5718 case 20: a rule that cannot emit a compliant verdict is never m
     // A skip that marked a rule wakes the drain worker exactly once.
     CHECK(wakes->load() - wakes_before == 1);
     rig.rt->set_pending_initial_waker({});
+}
+
+// ── Ruling 108 / #9907 item 1 (Spark half): a drift that follows a REPORTED compliant edge is
+// not folded by the window an earlier drift opened. The outbox coalesces Compliance entries to
+// the latest per rule, so every step DRAINS before the next: that makes every intermediate verdict
+// (each drift and each compliant edge) observable, where an undrained sequence leaves only the
+// last queued payload (a size-only check cannot tell the fixed decider from the broken one). The
+// clock is a SettableClock, so each step sits inside the 72 s debounce window (the
+// Registry/Service default) by construction.
+
+namespace {
+struct DriftAfterCompliantRig {
+    std::shared_ptr<FakeReader> reader = std::make_shared<FakeReader>();
+    std::shared_ptr<FakeBackend> backend = std::make_shared<FakeBackend>();
+    SettableClock clock;
+    std::shared_ptr<GuardianSparkRuntime> rt;
+    SparkSpec spec = reg_spec("HKLM", "Software\\Yuzu9907");
+    std::string key = spark_key(spec);
+    DriftAfterCompliantRig() { rt = make_rt_with_clock(reader, backend, clock); }
+    std::uint64_t gen = 0; // the armed generation, for mark_fixed / report_fix
+    void arm(bool enforce) {
+        auto a = registry_rule("r1", "v", "good");
+        a.debounce_ms = 72000;
+        a.enforce = enforce;
+        const auto armed = rt->attach_rule("r1", spec, a, true);
+        REQUIRE(armed.has_value());
+        gen = *armed;
+        (void)drain_all(*rt); // arm-time entries are not what these tests assert on
+    }
+    /// Set the registry value, advance the clock, run one event pass, drain, return the entries.
+    std::vector<OutboxEntry> pass(const char* value, std::int64_t advance_ms,
+                                  EvalReason reason = EvalReason::Event) {
+        reader->reg_snap = read_known(RegistrySnapshot{.present = true, .value = value});
+        clock.advance(advance_ms);
+        rt->evaluate_key(key, reason);
+        return drain_all(*rt);
+    }
+};
+} // namespace
+
+TEST_CASE("drift after a reported compliant edge inside the window is reported (audit rule)",
+          "[spark][runtime][9907]") {
+    DriftAfterCompliantRig rig;
+    rig.arm(/*enforce=*/false);
+    const auto d1 = rig.pass("bad", 1000);
+    REQUIRE(d1.size() == 1);
+    CHECK_FALSE(d1[0].drift.compliant);
+    const auto ok = rig.pass("good", 10000);
+    REQUIRE(ok.size() == 1);
+    CHECK(ok[0].drift.compliant);
+    const auto d2 = rig.pass("bad", 10000); // 20 s after the first drift: inside 72 s
+    REQUIRE(d2.size() == 1);
+    CHECK_FALSE(d2[0].drift.compliant);
+    CHECK(d2[0].event_id != d1[0].event_id);
+    CHECK(d2[0].seq > d1[0].seq);
+}
+
+TEST_CASE("drift after a reported compliant edge inside the window is reported (enforce, no fix observer)",
+          "[spark][runtime][9907]") {
+    DriftAfterCompliantRig rig; // no set_fix_observer: --spark-fix-disable shape
+    rig.arm(/*enforce=*/true);
+    REQUIRE(rig.pass("bad", 1000).size() == 1);
+    REQUIRE(rig.pass("good", 10000).size() == 1);
+    const auto d2 = rig.pass("bad", 10000);
+    REQUIRE(d2.size() == 1);
+    CHECK_FALSE(d2[0].drift.compliant);
+}
+
+TEST_CASE("persistent drift with no compliant read between still folds inside the window (#3388 guard)",
+          "[spark][runtime][9907]") {
+    DriftAfterCompliantRig rig;
+    rig.arm(/*enforce=*/false);
+    REQUIRE(rig.pass("bad", 1000).size() == 1);
+    // Repeated reads arrive as convergence sweeps, the reason the scheduler dispatches.
+    CHECK(rig.pass("bad", 60000, EvalReason::Convergence).empty()); // +60 s: inside 72 s, folded
+    const auto later = rig.pass("bad", 12000, EvalReason::Convergence); // +72 s: window elapsed
+    REQUIRE(later.size() == 1);
+    CHECK_FALSE(later[0].drift.compliant);
+}
+
+TEST_CASE("drifts folded before a compliant edge are carried into the next reported drift (audit rule)",
+          "[spark][runtime][9907]") {
+    DriftAfterCompliantRig rig;
+    rig.arm(/*enforce=*/false);
+    REQUIRE(rig.pass("bad", 1000).size() == 1);
+    CHECK(rig.pass("bad", 10000).empty()); // folded: suppressed = 1
+    const auto ok = rig.pass("good", 10000);
+    REQUIRE(ok.size() == 1);
+    CHECK(ok[0].drift.compliant);
+    CHECK(ok[0].drift.collapsed_count == 0); // the edge never carries the count
+    const auto d2 = rig.pass("bad", 10000); // inside the window of the first drift
+    REQUIRE(d2.size() == 1);
+    CHECK_FALSE(d2[0].drift.compliant);
+    CHECK(d2[0].drift.collapsed_count == 1);
+}
+
+// Ruling 118: the File default must reach the runtime THROUGH THE BRIDGE, not through a debounce
+// the test sets by hand (the Registry cases above author `debounce_ms = 72000` themselves). One
+// File rule with no authored event_debounce_ms, built by the real bridge converters: an Event
+// drift is reported, a convergence sweep 30 s later folds, and one 72 s after the report reports
+// with the folded count. A File-only regression that drops the shared last_emit anchor, or a
+// bridge default that moves back towards the 600 s sweep, goes red here. The last read lands
+// exactly 72 s after the report and is reported, because the fold test is strict (`<`).
+TEST_CASE("a File rule with no authored debounce folds a sweep 30 s after an Event drift and reports "
+          "the folded count at 72 s",
+          "[spark][runtime][9907]") {
+    yuzu::guardian::v1::GuaranteedStateRule rule;
+    rule.set_rule_id("r1");
+    rule.mutable_spark()->set_type("file-change");
+    rule.mutable_assertion()->set_type("file-exists");
+    (*rule.mutable_assertion()->mutable_params())["path"] = "/yuzu9907";
+    const auto spec = spark_spec_from_rule(rule);
+    auto assertion = rule_assertion_from_rule(rule);
+    REQUIRE(spec.has_value());
+    REQUIRE(assertion.has_value());
+    REQUIRE(assertion->debounce_ms == 72'000); // the bridge default, nothing authored
+
+    auto reader = std::make_shared<FakeReader>();
+    auto backend = std::make_shared<FakeBackend>();
+    SettableClock clock;
+    auto rt = make_rt_with_clock(reader, backend, clock);
+    REQUIRE(rt->attach_rule("r1", *spec, *assertion, true));
+    // Discard what the attach queued; the first drift below emits because last_emit is empty.
+    (void)drain_all(*rt);
+
+    const auto key = spark_key(*spec);
+    reader->file = read_known(FileSnapshot{.exists = false});
+    clock.advance(1000);
+    rt->evaluate_key(key, EvalReason::Event);
+    const auto first = drain_all(*rt);
+    REQUIRE(first.size() == 1);
+    CHECK_FALSE(first[0].drift.compliant);
+
+    clock.advance(30'000); // +30 s: inside 72 s, folded
+    rt->evaluate_key(key, EvalReason::Convergence);
+    CHECK(drain_all(*rt).empty());
+
+    clock.advance(42'000); // +72 s after the report: the window has elapsed
+    rt->evaluate_key(key, EvalReason::Convergence);
+    const auto later = drain_all(*rt);
+    REQUIRE(later.size() == 1);
+    CHECK_FALSE(later[0].drift.compliant);
+    CHECK(later[0].drift.collapsed_count == 1);
+}
+
+// ── #10543: a successful fix write is the server hearing "compliant" too, so the next drift is
+// reported inside the window WITHOUT a fix observer or a built signal (the observer's own
+// folded_edge rescue is absent in these rigs). Every step drains (see the note above).
+
+namespace {
+GuardDrift successful_fix_record() {
+    GuardDrift rec;
+    rec.rule_id = "r1";
+    rec.remediation_attempted = true;
+    rec.remediation_success = true;
+    return rec;
+}
+} // namespace
+
+TEST_CASE("drift after mark_fixed inside the window is reported (no fix observer)",
+          "[spark][runtime][10543]") {
+    DriftAfterCompliantRig rig;
+    rig.arm(/*enforce=*/true);
+    REQUIRE(rig.pass("bad", 1000).size() == 1);
+    rig.rt->mark_fixed("r1", rig.gen);
+    const auto d2 = rig.pass("bad", 10000); // 10 s after the first drift: inside 72 s
+    REQUIRE(d2.size() == 1);
+    CHECK_FALSE(d2[0].drift.compliant);
+}
+
+TEST_CASE("drift after a successful report_fix inside the window is reported (no fix observer)",
+          "[spark][runtime][10543]") {
+    DriftAfterCompliantRig rig;
+    rig.arm(/*enforce=*/true);
+    REQUIRE(rig.pass("bad", 1000).size() == 1);
+    REQUIRE(rig.rt->report_fix("r1", rig.gen, successful_fix_record(), 1));
+    const auto fixed = drain_all(*rig.rt);
+    REQUIRE(fixed.size() == 1);
+    const auto d2 = rig.pass("bad", 10000);
+    REQUIRE(d2.size() == 1);
+    CHECK_FALSE(d2[0].drift.compliant);
+    CHECK(d2[0].seq > fixed[0].seq); // UP-14: the drift is ordered after the fix result
+}
+
+TEST_CASE("drift after a dispatcher-path write inside the window is reported (mark_fixed runs first)",
+          "[spark][runtime][10543]") {
+    DriftAfterCompliantRig rig;
+    rig.arm(/*enforce=*/true);
+    REQUIRE(rig.pass("bad", 1000).size() == 1);
+    // The dispatcher path: mark_fixed, THEN the pre-read pass, whose own emit re-sets the anchor.
+    rig.rt->mark_fixed("r1", rig.gen);
+    FixPreRead pre;
+    pre.written["r1"] = {rig.gen, read_known(RegistrySnapshot{.present = true, .value = "bad"}),
+                         std::nullopt, 0, true};
+    // The live value is "good" so only the pre-read can say "bad": the intermediate drift
+    // proves the pre-read pass ran and was used. Both halves are needed: asserting the
+    // intermediate emission alone passes with a live read, and "good" alone would emit a
+    // compliant edge that also clears the anchor.
+    rig.reader->reg_snap = read_known(RegistrySnapshot{.present = true, .value = "good"});
+    rig.clock.advance(10000);
+    rig.rt->evaluate_key(rig.key, EvalReason::Event, std::nullopt, &pre);
+    const auto mid = drain_all(*rig.rt);
+    REQUIRE(mid.size() == 1);
+    CHECK_FALSE(mid[0].drift.compliant);
+    CHECK(mid[0].drift.detected_value == "bad");
+    const auto d2 = rig.pass("bad", 10000);
+    REQUIRE(d2.size() == 1);
+    CHECK_FALSE(d2[0].drift.compliant);
+}
+
+TEST_CASE("folded drifts are carried into the drift reported after a fix write",
+          "[spark][runtime][10543]") {
+    DriftAfterCompliantRig rig;
+    rig.arm(/*enforce=*/true);
+    REQUIRE(rig.pass("bad", 1000).size() == 1);
+    CHECK(rig.pass("bad", 10000).empty()); // folded: suppressed = 1
+    rig.rt->mark_fixed("r1", rig.gen);
+    const auto d2 = rig.pass("bad", 10000);
+    REQUIRE(d2.size() == 1);
+    CHECK(d2[0].drift.collapsed_count == 1);
+}
+
+TEST_CASE("a failed write or a stale generation does not clear the debounce anchor (#3388 guard)",
+          "[spark][runtime][10543]") {
+    {
+        DriftAfterCompliantRig rig;
+        rig.arm(/*enforce=*/true);
+        REQUIRE(rig.pass("bad", 1000).size() == 1);
+        GuardDrift failed = successful_fix_record();
+        failed.remediation_success = false;
+        REQUIRE(rig.rt->report_fix("r1", rig.gen, failed, 1));
+        (void)drain_all(*rig.rt);
+        CHECK(rig.pass("bad", 10000).empty()); // persistent drift under a failing fix: folded
+    }
+    {
+        DriftAfterCompliantRig rig;
+        rig.arm(/*enforce=*/true);
+        REQUIRE(rig.pass("bad", 1000).size() == 1);
+        rig.rt->mark_fixed("r1", rig.gen + 1); // not this generation
+        CHECK(rig.pass("bad", 10000).empty());
+    }
+}
+
+TEST_CASE("drift after a fix write is reported when the signal build fails (observer present)",
+          "[spark][runtime][10543]") {
+    DriftAfterCompliantRig rig;
+    rig.rt->set_fix_observer([](const std::vector<FixSignal>&) {});
+    rig.arm(/*enforce=*/true);
+    // The observer owns a signalled drift's report; here it reports nothing, so only the
+    // unsignalled path (a failed build) can put the drift in the outbox.
+    (void)rig.pass("bad", 1000);
+    rig.rt->mark_fixed("r1", rig.gen);
+    rig.rt->fail_next_fix_signal_for_test();
+    const auto d2 = rig.pass("bad", 10000);
+    REQUIRE(d2.size() == 1);
+    CHECK_FALSE(d2[0].drift.compliant);
+}
+
+// #10874 Part A: a disarm refused at admission (class quota full) is redriven when a slot of
+// its class frees, not only by the periodic sweep.
+namespace {
+
+/// Detached workers log; none may still be running when a test (or the process) ends.
+void await_redrive_workers(const GuardianSparkRuntime& rt) {
+    if (!yuzu::test::spin_until(
+            [&] { return rt.io_executor_stats_for_test().active_total == 0; },
+            std::chrono::seconds(10)))
+        WARN("io workers still running at test teardown");
+}
+
+struct RedriveClass {
+    const char* name;
+    IoClass cls;
+    int quota;
+    SparkSpec (*spec)(int);
+    RuleAssertion (*rule)(const std::string&);
+};
+
+const RedriveClass kRedriveFile{
+    "File", IoClass::File, 4,
+    [](int i) { return file_spec("/q" + std::to_string(i)); },
+    [](const std::string& id) { return file_exists_rule(id); }};
+const RedriveClass kRedriveRegistry{
+    "Registry", IoClass::Registry, 3,
+    [](int i) { return reg_spec("HKLM", "SOFTWARE\\q" + std::to_string(i)); },
+    [](const std::string& id) { return registry_rule(id, "v", "1"); }};
+const RedriveClass kRedriveService{
+    "Service", IoClass::Service, 3,
+    [](int i) { return svc_spec("svc" + std::to_string(i)); },
+    [](const std::string& id) { return svc_running_rule(id); }};
+
+/// `count` rules armed on distinct keys of one class, with the backend's disarm held.
+struct RedriveRig {
+    const RedriveClass& k;
+    std::shared_ptr<FakeReader> r = std::make_shared<FakeReader>();
+    std::shared_ptr<FakeBackend> b = std::make_shared<FakeBackend>();
+    std::shared_ptr<GuardianSparkRuntime> rt;
+
+    RedriveRig(const RedriveClass& klass, int count,
+               std::chrono::milliseconds op_deadline = GuardianSparkRuntime::Config{}
+                                                           .backend_op_deadline)
+        : k(klass),
+          rt(make_rt(r, b, GuardianSparkRuntime::Config{.backend_op_deadline = op_deadline})) {
+        for (int i = 0; i < count; ++i)
+            REQUIRE(rt->attach_rule(id(i), k.spec(i), k.rule(id(i)), true));
+        b->hold_disarms.store(true);
+    }
+    ~RedriveRig() {
+        // A test that failed part-way may leave a hook armed that reads its locals.
+        rt->set_disarm_post_submit_hook_for_test(nullptr);
+        b->open_disarms(); // and must not strand held workers
+        await_redrive_workers(*rt);
+    }
+
+    static std::string id(int i) { return "q" + std::to_string(i); }
+    std::uint64_t rejected_capacity() const {
+        return rt->io_executor_stats_for_test()
+            .counters[static_cast<std::size_t>(k.cls)]
+            .rejected_capacity;
+    }
+    /// Detach `quota` rules; their disarms hold every slot of the class.
+    void fill_quota() {
+        for (int i = 0; i < k.quota; ++i)
+            rt->detach_rule(id(i));
+        REQUIRE(yuzu::test::spin_until([&] { return b->disarm_entries.load() == k.quota; },
+                                       std::chrono::seconds(10)));
+    }
+    /// The fault is reached: one more disarm, refused for capacity and retained.
+    void refuse_one() {
+        const auto before = rejected_capacity();
+        rt->detach_rule(id(k.quota));
+        REQUIRE(rejected_capacity() == before + 1);
+        REQUIRE(rt->disarm_retained() == 1);
+        REQUIRE(b->disarm_entries.load() == k.quota);
+    }
+};
+
+void check_release_redrives(const RedriveClass& k) {
+    INFO(k.name);
+    RedriveRig rig{k, k.quota + 1};
+    rig.fill_quota();
+    rig.refuse_one();
+    rig.b->release_disarms(1);
+    // No sweep, no attach, no detach from here on.
+    REQUIRE(yuzu::test::spin_until([&] { return rig.b->disarm_entries.load() == k.quota + 1; },
+                                   std::chrono::seconds(10)));
+    CHECK(rig.rt->disarm_redrives_on_release() == 1);
+    // The redriven disarm is held like the others and stays counted until it completes.
+    CHECK(rig.rt->disarm_retained() == 1);
+    rig.b->open_disarms();
+    REQUIRE(yuzu::test::spin_until([&] { return rig.rt->disarm_retained() == 0; },
+                                   std::chrono::seconds(10)));
+}
+
+} // namespace
+
+TEST_CASE("#10874: a File disarm refused for capacity is redriven when a slot frees",
+          "[spark][runtime][liveness][10874]") {
+    check_release_redrives(kRedriveFile);
+}
+
+TEST_CASE("#10874: a Registry or Service disarm refused for capacity is redriven when a slot "
+          "frees",
+          "[spark][runtime][liveness][10874]") {
+    SECTION("Registry") { check_release_redrives(kRedriveRegistry); }
+    SECTION("Service") { check_release_redrives(kRedriveService); }
+}
+
+TEST_CASE("#10874: the arm behind a refused disarm commits without a sweep",
+          "[spark][runtime][liveness][10874]") {
+    using RT = GuardianSparkRuntime;
+    const auto& k = kRedriveFile;
+    RedriveRig rig{k, k.quota + 1};
+    rig.fill_quota();
+    rig.refuse_one();
+    const std::string rid = RedriveRig::id(k.quota);
+    const auto res = rig.rt->attach_rule(RT::NonWaiting{}, rid, k.spec(k.quota),
+                                         file_exists_rule_redeployed(rid), true);
+    REQUIRE(res.has_value());
+    REQUIRE(rig.rt->claim_queue_depth_for_test(spark_key(k.spec(k.quota))) == 2);
+    rig.b->release_disarms(1);
+    CHECK(yuzu::test::spin_until([&] { return rig.b->disarm_entries.load() == k.quota + 1; },
+                                 std::chrono::seconds(10)));
+    rig.b->open_disarms();
+    CHECK(yuzu::test::spin_until(
+        [&] { return rig.rt->receipt_status(res->receipt) == RT::ReceiptStatus::Committed; },
+        std::chrono::seconds(10)));
+    CHECK(rig.rt->expire_overdue_claims_at_for_test(std::chrono::steady_clock::now() +
+                                                    std::chrono::seconds(6)) == 0);
+}
+
+TEST_CASE("#10874 control: with no slot freed a refused disarm stays retained, and the sweep "
+          "still redrives it",
+          "[spark][runtime][liveness][10874]") {
+    const auto& k = kRedriveFile;
+    RedriveRig rig{k, k.quota + 1};
+    rig.fill_quota();
+    rig.refuse_one();
+    CHECK_FALSE(yuzu::test::spin_until(
+        [&] { return rig.b->disarm_entries.load() != k.quota; }, std::chrono::milliseconds(200)));
+    rig.b->open_disarms();
+    REQUIRE(yuzu::test::spin_until(
+        [&] {
+            (void)rig.rt->redrive_retained_disarms();
+            return rig.b->disarm_entries.load() == k.quota + 1 && rig.rt->disarm_retained() == 0;
+        },
+        std::chrono::seconds(10)));
+}
+
+TEST_CASE("#10874: a burst of same-class rebuilds past the quota all commit without a sweep",
+          "[spark][runtime][liveness][10874]") {
+    using RT = GuardianSparkRuntime;
+    constexpr int kRules = 100;
+    const auto& k = kRedriveFile;
+    RedriveRig rig{k, kRules};
+    std::vector<RT::ArmReceipt> receipts;
+    for (int i = 0; i < kRules; ++i) {
+        const std::string rid = RedriveRig::id(i);
+        rig.rt->detach_rule(rid);
+        const auto res = rig.rt->attach_rule(RT::NonWaiting{}, rid, k.spec(i),
+                                             file_exists_rule_redeployed(rid), true);
+        REQUIRE(res.has_value());
+        receipts.push_back(res->receipt);
+    }
+    REQUIRE(rig.rejected_capacity() > 0); // the fault is reached
+    for (int step = 0; step < 8; ++step)
+        rig.b->release_disarms(1);
+    rig.b->open_disarms();
+    CHECK(yuzu::test::spin_until(
+        [&] {
+            return rig.rt->disarm_retained() == 0 &&
+                   std::all_of(receipts.begin(), receipts.end(), [&](const RT::ArmReceipt& r) {
+                       return rig.rt->receipt_status(r) == RT::ReceiptStatus::Committed;
+                   });
+        },
+        std::chrono::seconds(20)));
+    CHECK(rig.rt->disarm_retained() == 0);
+    CHECK(rig.rt->arms_parked() == 0);
+    CHECK(rig.rt->armed_key_count() == kRules);
+    CHECK(rig.rt->expire_overdue_claims_at_for_test(std::chrono::steady_clock::now() +
+                                                    std::chrono::seconds(6)) == 0);
+}
+
+namespace {
+
+/// Claims still queued on the first `n` rules' keys (one per unfinished disarm).
+std::size_t redrive_pending(RedriveRig& rig, int n) {
+    std::size_t total = 0;
+    for (int i = 0; i < n; ++i)
+        total += rig.rt->claim_queue_depth_for_test(spark_key(rig.k.spec(i)));
+    return total;
+}
+
+/// Release one held disarm and wait until its completion callback has popped its claim.
+/// `pending_after` counts the claims left on the first `n` keys.
+bool release_one_and_settle(RedriveRig& rig, int n, std::size_t pending_after) {
+    rig.b->release_disarms(1);
+    return yuzu::test::spin_until([&] { return redrive_pending(rig, n) == pending_after; },
+                                  std::chrono::seconds(10));
+}
+
+bool never(std::function<bool()> pred) {
+    return !yuzu::test::spin_until(std::move(pred), std::chrono::milliseconds(200));
+}
+
+} // namespace
+
+TEST_CASE("#10874: only capacity and ceiling refusals are redrivable",
+          "[spark][runtime][liveness][10874]") {
+    using F = IoFailure;
+    for (const auto f : {F::Timeout, F::Stopped, F::CapacityExhausted, F::AlreadyRunning,
+                         F::LaunchFailed, F::WorkerThrew, F::CeilingExhausted})
+        CHECK(is_redrivable_refusal(f) == (f == F::CapacityExhausted || f == F::CeilingExhausted));
+}
+
+TEST_CASE("#10874: a slot freed between the refusal and its re-lock is not missed",
+          "[spark][runtime][liveness][10874]") {
+    RedriveRig rig{kRedriveFile, 5};
+    rig.fill_quota();
+    bool settled = false;
+    rig.rt->set_disarm_post_submit_hook_for_test(
+        [&] { settled = release_one_and_settle(rig, 4, 3); });
+    rig.rt->detach_rule(RedriveRig::id(4));
+    REQUIRE(settled);
+    REQUIRE(rig.rejected_capacity() == 1);
+    CHECK(yuzu::test::spin_until([&] { return rig.b->disarm_entries.load() == 5; },
+                                 std::chrono::seconds(10)));
+    CHECK(rig.rt->disarm_redrives_on_release() == 0); // the re-lock recheck, not a take
+    CHECK(rig.rt->retained_disarm_waiter_depth_for_test() == 0);
+}
+
+TEST_CASE("#10874: a second refusal can race a second slot release and is not missed",
+          "[spark][runtime][liveness][10874]") {
+    RedriveRig rig{kRedriveFile, 6};
+    rig.fill_quota();
+    bool first = false, second = false;
+    rig.rt->set_disarm_post_submit_hook_for_test([&] {
+        first = release_one_and_settle(rig, 4, 3);
+        rig.rt->detach_rule(RedriveRig::id(5)); // a competing disarm takes the freed slot
+        first = first && yuzu::test::spin_until([&] { return rig.b->disarm_entries.load() == 5; },
+                                                std::chrono::seconds(10));
+        rig.rt->set_disarm_post_submit_hook_for_test(
+            [&] { second = release_one_and_settle(rig, 6, 4); }); // q5 may be the one released
+    });
+    rig.rt->detach_rule(RedriveRig::id(4));
+    REQUIRE(first);
+    REQUIRE(second);
+    REQUIRE(rig.rejected_capacity() == 2);
+    CHECK(yuzu::test::spin_until([&] { return rig.b->disarm_entries.load() == 6; },
+                                 std::chrono::seconds(10)));
+}
+
+TEST_CASE("#10874: a disarm never queued before does not go ahead of older waiters",
+          "[spark][runtime][liveness][10874]") {
+    const auto& k = kRedriveFile;
+    RedriveRig rig{k, k.quota + 3};
+    rig.fill_quota();
+    rig.rt->detach_rule(RedriveRig::id(4)); // waiter A
+    rig.rt->detach_rule(RedriveRig::id(5)); // waiter B
+    REQUIRE(rig.rt->retained_disarm_waiter_depth_for_test() == 2);
+    // C's first refusal races a release that A takes, so C is refused twice before it has
+    // ever been queued.
+    bool a_entered = false;
+    rig.rt->set_disarm_post_submit_hook_for_test([&] {
+        rig.b->release_disarms(1);
+        a_entered = yuzu::test::spin_until([&] { return rig.b->disarm_entries.load() == 5; },
+                                           std::chrono::seconds(10));
+    });
+    rig.rt->detach_rule(RedriveRig::id(6));
+    REQUIRE(a_entered);
+    REQUIRE(rig.rt->retained_disarm_waiter_depth_for_test() == 2);
+    rig.b->release_disarms(1);
+    REQUIRE(yuzu::test::spin_until([&] { return rig.b->disarm_entries.load() == 6; },
+                                   std::chrono::seconds(10)));
+    CHECK(rig.b->disarm_entry_ids()[5] == rig.b->armed_ids()[5]); // B, not C
+    rig.b->open_disarms();
+    REQUIRE(yuzu::test::spin_until([&] { return rig.rt->disarm_retained() == 0; },
+                                   std::chrono::seconds(10)));
+}
+
+TEST_CASE("#10874: a disarm taken on release has exactly one submitter",
+          "[spark][runtime][liveness][10874]") {
+    RedriveRig rig{kRedriveFile, 5};
+    rig.fill_quota();
+    rig.refuse_one();
+    rig.b->release_disarms(1);
+    REQUIRE(yuzu::test::spin_until([&] { return rig.b->disarm_entries.load() == 5; },
+                                   std::chrono::seconds(10)));
+    CHECK(rig.rt->redrive_retained_disarms() == 0); // it is not a Queued head any more
+    CHECK(rig.rt->io_executor_stats_for_test().counters[0].rejected_key == 0);
+}
+
+TEST_CASE("#10874: a disarm whose worker threw is left to the sweep",
+          "[spark][runtime][liveness][10874]") {
+    auto r = std::make_shared<FakeReader>();
+    auto b = std::make_shared<FakeBackend>();
+    auto rt = make_rt(r, b);
+    REQUIRE(rt->attach_rule("r1", file_spec("/a"), file_exists_rule("r1"), true));
+    b->throw_next_disarm.store(true);
+    rt->detach_rule("r1");
+    REQUIRE(yuzu::test::spin_until([&] { return rt->disarm_retained() == 1; },
+                                   std::chrono::seconds(10)));
+    CHECK(never([&] { return b->disarm_entries.load() > 1; }));
+    CHECK(rt->retained_disarm_waiter_depth_for_test() == 0);
+    CHECK(rt->redrive_retained_disarms() == 1);
+    CHECK(yuzu::test::spin_until([&] { return rt->disarm_retained() == 0; },
+                                 std::chrono::seconds(10)));
+    await_redrive_workers(*rt);
+}
+
+TEST_CASE("#10874: a disarm refused at launch is not redriven by a slot release",
+          "[spark][runtime][liveness][10874]") {
+    RedriveRig rig{kRedriveFile, 4};
+    for (int i = 0; i < 3; ++i) // one slot stays free, so the refusal is not for capacity
+        rig.rt->detach_rule(RedriveRig::id(i));
+    REQUIRE(yuzu::test::spin_until([&] { return rig.b->disarm_entries.load() == 3; },
+                                   std::chrono::seconds(10)));
+    rig.rt->set_io_executor_fail_launch_for_test(true);
+    rig.rt->detach_rule(RedriveRig::id(3));
+    rig.rt->set_io_executor_fail_launch_for_test(false);
+    REQUIRE(rig.rt->disarm_retained() == 1);
+    REQUIRE(rig.rejected_capacity() == 0);
+    CHECK(rig.rt->retained_disarm_waiter_depth_for_test() == 0);
+    REQUIRE(release_one_and_settle(rig, 3, 2));
+    CHECK(never([&] { return rig.b->disarm_entries.load() != 3; }));
+    CHECK(rig.rt->disarm_redrives_on_release() == 0);
+}
+
+TEST_CASE("#10874: a disarm re-refused at launch loses its place in the release queue",
+          "[spark][runtime][liveness][10874]") {
+    RedriveRig rig{kRedriveFile, 6};
+    rig.fill_quota();
+    rig.rt->detach_rule(RedriveRig::id(4));
+    rig.rt->detach_rule(RedriveRig::id(5));
+    REQUIRE(rig.rt->retained_disarm_waiter_depth_for_test() == 2);
+    // One slot frees and the release takes q4; its launch fails, so the slot stays free
+    // while q5 is still queued for it.
+    rig.rt->set_io_executor_fail_launch_for_test(true);
+    REQUIRE(release_one_and_settle(rig, 4, 3));
+    REQUIRE(yuzu::test::spin_until(
+        [&] { return rig.rt->io_executor_stats_for_test().counters[0].launch_failures == 1; },
+        std::chrono::seconds(10)));
+    // q4 is back to Queued a moment after that count; once it is, the sweep takes both and
+    // both are refused at launch.
+    REQUIRE(yuzu::test::spin_until([&] { return rig.rt->redrive_retained_disarms() == 2; },
+                                   std::chrono::seconds(10)));
+    rig.rt->set_io_executor_fail_launch_for_test(false);
+    CHECK(rig.rt->retained_disarm_waiter_depth_for_test() == 0);
+    REQUIRE(release_one_and_settle(rig, 4, 2));
+    CHECK(never([&] { return rig.b->disarm_entries.load() != 4; }));
+    CHECK(rig.rt->disarm_redrives_on_release() == 1);
+}
+
+TEST_CASE("source tripwire: the disarm drive copies nothing between the Dispatching flip and "
+          "its try (#10874)",
+          "[spark][runtime][liveness][source_tripwire][10874]") {
+    // The claim is already Dispatching here: a throw outside the try would leave it with no
+    // submitter. test_guardian_spark_disarm_alloc.cpp injects the failure, on unsanitised
+    // Linux only; this check covers the other builds.
+    std::ifstream input(std::filesystem::path(YUZU_AGENT_SRC_DIR) / "guardian_spark_runtime.cpp");
+    REQUIRE(input.is_open());
+    const std::string source((std::istreambuf_iterator<char>(input)),
+                             std::istreambuf_iterator<char>());
+    const auto def = source.find("void GuardianSparkRuntime::drive_dispatching_disarm_off_lock(");
+    REQUIRE(def != std::string::npos);
+    const auto first_try = source.find("try {", def);
+    REQUIRE(first_try != std::string::npos);
+    const auto head = source.substr(def, first_try - def);
+    CHECK(head.find("const std::string& key = claim->key;") != std::string::npos);
+    CHECK(head.find("const std::string key") == std::string::npos);
+}
+
+TEST_CASE("#10874: begin_stop drops queued retained disarms", "[spark][runtime][liveness][10874]") {
+    RedriveRig rig{kRedriveFile, 5};
+    rig.fill_quota();
+    rig.refuse_one();
+    REQUIRE(rig.rt->retained_disarm_waiter_depth_for_test() == 1);
+    rig.rt->begin_stop();
+    CHECK(rig.rt->claims_dropped_at_stop() == 1);
+    CHECK(rig.rt->disarm_retained() == 0);
+    CHECK(rig.rt->retained_disarm_waiter_depth_for_test() == 0);
+    rig.b->open_disarms();
+    CHECK(yuzu::test::spin_until(
+        [&] { return rig.rt->io_executor_stats_for_test().active_total == 0; },
+        std::chrono::seconds(10)));
+}
+
+TEST_CASE("#10874: a stop landing between a refusal and its re-lock drops the claim",
+          "[spark][runtime][liveness][10874]") {
+    RedriveRig rig{kRedriveFile, 5};
+    rig.fill_quota();
+    rig.rt->set_disarm_post_submit_hook_for_test([&] { rig.rt->begin_stop(); });
+    rig.rt->detach_rule(RedriveRig::id(4));
+    REQUIRE(rig.rejected_capacity() == 1);
+    CHECK(rig.rt->claims_dropped_at_stop() == 1);
+    CHECK(rig.rt->disarm_retained() == 0);
+    CHECK(rig.rt->retained_disarm_waiter_depth_for_test() == 0);
+}
+
+TEST_CASE("#10874: retained disarms go oldest first, then the parked arm, before its deadline",
+          "[spark][runtime][liveness][10874]") {
+    using RT = GuardianSparkRuntime;
+    constexpr int kRetained = 3;
+    const auto& k = kRedriveFile;
+    RedriveRig rig{k, 4 + kRetained};
+    rig.fill_quota();
+    for (int i = 4; i < 4 + kRetained; ++i)
+        rig.rt->detach_rule(RedriveRig::id(i));
+    REQUIRE(rig.rt->disarm_retained() == kRetained);
+    const auto arms_before = rig.b->arm_entries.load();
+    const auto t0 = std::chrono::steady_clock::now();
+    const auto res = rig.rt->attach_rule(RT::NonWaiting{}, "late", file_spec("/late"),
+                                         file_exists_rule("late"), true);
+    REQUIRE(res.has_value());
+    REQUIRE(rig.rt->arms_parked() == 1);
+    for (int i = 0; i < kRetained; ++i) {
+        rig.b->release_disarms(1);
+        REQUIRE(yuzu::test::spin_until([&] { return rig.b->disarm_entries.load() == 5 + i; },
+                                       std::chrono::seconds(10)));
+        CHECK(rig.b->arm_entries.load() == arms_before);
+    }
+    REQUIRE(rig.rt->arms_parked() == 1);
+    CHECK(rig.rt->expire_overdue_claims_at_for_test(t0 + std::chrono::milliseconds(4999)) == 0);
+    rig.b->release_disarms(1);
+    CHECK(yuzu::test::spin_until(
+        [&] { return rig.rt->receipt_status(res->receipt) == RT::ReceiptStatus::Committed; },
+        std::chrono::seconds(10)));
+    const auto entered = rig.b->disarm_entry_ids();
+    const auto armed = rig.b->armed_ids();
+    REQUIRE(entered.size() == 4 + kRetained);
+    for (int i = 4; i < 4 + kRetained; ++i)
+        CHECK(entered[i] == armed[i]);
+}
+
+TEST_CASE("#10874: a slot a same-class refill arm will use is not offered to a disarm",
+          "[spark][runtime][liveness][10874]") {
+    using RT = GuardianSparkRuntime;
+    const auto& k = kRedriveFile;
+    RedriveRig rig{k, 5};
+    struct Gates {
+        FakeBackend& b;
+        ~Gates() { b.release_all_key_gates(); }
+    } gates{*rig.b};
+    std::vector<RT::ArmReceipt> receipts;
+    for (int i = 0; i < 4; ++i) {
+        rig.b->park_next_arm_for_key(spark_key(k.spec(i)));
+        const std::string rid = RedriveRig::id(i);
+        rig.rt->detach_rule(rid);
+        const auto res = rig.rt->attach_rule(RT::NonWaiting{}, rid, k.spec(i),
+                                             file_exists_rule_redeployed(rid), true);
+        REQUIRE(res.has_value());
+        receipts.push_back(res->receipt);
+    }
+    REQUIRE(yuzu::test::spin_until([&] { return rig.b->disarm_entries.load() == 4; },
+                                   std::chrono::seconds(10)));
+    rig.refuse_one();
+    const auto arms_before = rig.b->arm_entries.load();
+    rig.b->release_disarms(1);
+    REQUIRE(yuzu::test::spin_until([&] { return rig.b->arm_entries.load() == arms_before + 1; },
+                                   std::chrono::seconds(10)));
+    CHECK(rig.rejected_capacity() == 1);
+    CHECK(rig.b->disarm_entries.load() == 4);
+    rig.b->release_all_key_gates();
+    CHECK(yuzu::test::spin_until([&] { return rig.b->disarm_entries.load() == 5; },
+                                 std::chrono::seconds(10)));
+    CHECK(rig.rejected_capacity() == 1);
+}
+
+TEST_CASE("#10874: a refusal does not recheck into a slot set aside for a refill arm",
+          "[spark][runtime][liveness][10874]") {
+    using RT = GuardianSparkRuntime;
+    const auto& k = kRedriveFile;
+    std::atomic<bool> refill_held{false};
+    std::atomic<bool> go{false};
+    RedriveRig rig{k, 5};
+    struct Go {
+        std::atomic<bool>& flag;
+        ~Go() { flag.store(true); }
+    } let_go{go};
+    for (int i = 0; i < 4; ++i) {
+        const std::string rid = RedriveRig::id(i);
+        rig.rt->detach_rule(rid);
+        REQUIRE(rig.rt->attach_rule(RT::NonWaiting{}, rid, k.spec(i),
+                                    file_exists_rule_redeployed(rid), true));
+    }
+    REQUIRE(yuzu::test::spin_until([&] { return rig.b->disarm_entries.load() == 4; },
+                                   std::chrono::seconds(10)));
+    const auto arms_before = rig.b->arm_entries.load();
+    // Hold the refill arm before it is admitted, with its slot already freed.
+    rig.rt->set_dispatch_entry_hook_for_test([&] {
+        refill_held.store(true);
+        (void)yuzu::test::spin_until([&] { return go.load(); }, std::chrono::seconds(10));
+    });
+    bool held = false;
+    rig.rt->set_disarm_post_submit_hook_for_test([&] {
+        rig.b->release_disarms(1);
+        held = yuzu::test::spin_until([&] { return refill_held.load(); }, std::chrono::seconds(10));
+    });
+    rig.rt->detach_rule(RedriveRig::id(4));
+    REQUIRE(held);
+    CHECK(rig.b->disarm_entries.load() == 4);
+    CHECK(rig.rejected_capacity() == 1);
+    CHECK(rig.rt->retained_disarm_waiter_depth_for_test() == 1);
+    go.store(true);
+    CHECK(yuzu::test::spin_until([&] { return rig.b->arm_entries.load() == arms_before + 1; },
+                                 std::chrono::seconds(10)));
+}
+
+TEST_CASE("#10874: retries that settle out of order keep first-queueing order",
+          "[spark][runtime][liveness][10874]") {
+    using RT = GuardianSparkRuntime;
+    const auto& k = kRedriveFile;
+    RedriveRig rig{k, 7};
+    rig.fill_quota();
+    rig.rt->detach_rule(RedriveRig::id(4)); // older waiter
+    rig.rt->detach_rule(RedriveRig::id(5)); // newer waiter
+    REQUIRE(rig.rt->retained_disarm_waiter_depth_for_test() == 2);
+    // A same-key attach retries a retained disarm. The older claim's retry runs inside the
+    // newer one's, so it settles first; a release pops both entries while they are in flight.
+    const auto retry = [&](int i) {
+        const std::string rid = "again" + std::to_string(i);
+        return rig.rt->attach_rule(RT::NonWaiting{}, rid, k.spec(i), file_exists_rule(rid), true)
+            .has_value();
+    };
+    bool older = false, newer = false, popped = false;
+    rig.rt->set_disarm_post_submit_hook_for_test([&] {
+        rig.rt->set_disarm_post_submit_hook_for_test([&] {
+            rig.b->release_disarms(1);
+            popped = yuzu::test::spin_until(
+                [&] { return rig.rt->retained_disarm_waiter_depth_for_test() == 0; },
+                std::chrono::seconds(10));
+            rig.rt->detach_rule(RedriveRig::id(6)); // a fresh disarm takes the freed slot
+            popped =
+                popped && yuzu::test::spin_until([&] { return rig.b->disarm_entries.load() == 5; },
+                                                 std::chrono::seconds(10));
+        });
+        older = retry(4);
+    });
+    newer = retry(5);
+    REQUIRE(older);
+    REQUIRE(newer);
+    REQUIRE(popped);
+    REQUIRE(rig.rt->retained_disarm_waiter_depth_for_test() == 2);
+    rig.b->release_disarms(1);
+    REQUIRE(yuzu::test::spin_until([&] { return rig.b->disarm_entries.load() == 6; },
+                                   std::chrono::seconds(10)));
+    CHECK(rig.b->disarm_entry_ids()[5] == rig.b->armed_ids()[4]);
+}
+
+TEST_CASE("#10874: a retry that settles between two waiters is queued between them",
+          "[spark][runtime][liveness][10874]") {
+    using RT = GuardianSparkRuntime;
+    const auto& k = kRedriveFile;
+    RedriveRig rig{k, 8};
+    rig.fill_quota();
+    rig.rt->detach_rule(RedriveRig::id(4)); // A
+    rig.rt->detach_rule(RedriveRig::id(5)); // B
+    REQUIRE(rig.rt->retained_disarm_waiter_depth_for_test() == 2);
+    const auto retry = [&](int i) {
+        const std::string rid = "again" + std::to_string(i);
+        return rig.rt->attach_rule(RT::NonWaiting{}, rid, k.spec(i), file_exists_rule(rid), true)
+            .has_value();
+    };
+    // Both retries are in flight when a release pops their entries; C is queued then. A
+    // settles first and goes ahead of C, then B has to land between the two.
+    bool older = false, newer = false, ready = false;
+    rig.rt->set_disarm_post_submit_hook_for_test([&] {
+        rig.rt->set_disarm_post_submit_hook_for_test([&] {
+            rig.b->release_disarms(1);
+            ready = yuzu::test::spin_until(
+                [&] { return rig.rt->retained_disarm_waiter_depth_for_test() == 0; },
+                std::chrono::seconds(10));
+            rig.rt->detach_rule(RedriveRig::id(6)); // takes the freed slot
+            ready =
+                ready && yuzu::test::spin_until([&] { return rig.b->disarm_entries.load() == 5; },
+                                                std::chrono::seconds(10));
+            rig.rt->detach_rule(RedriveRig::id(7)); // C
+            ready = ready && rig.rt->retained_disarm_waiter_depth_for_test() == 1;
+        });
+        older = retry(4);
+    });
+    newer = retry(5);
+    REQUIRE(older);
+    REQUIRE(newer);
+    REQUIRE(ready);
+    REQUIRE(rig.rt->retained_disarm_waiter_depth_for_test() == 3);
+    for (int taken = 6; taken <= 8; ++taken) {
+        rig.b->release_disarms(1);
+        REQUIRE(yuzu::test::spin_until([&] { return rig.b->disarm_entries.load() == taken; },
+                                       std::chrono::seconds(10)));
+    }
+    const auto entered = rig.b->disarm_entry_ids();
+    const auto armed = rig.b->armed_ids();
+    CHECK(entered[5] == armed[4]);
+    CHECK(entered[6] == armed[5]);
+    CHECK(entered[7] == armed[7]);
+}
+
+TEST_CASE("#10874: a redrive that throws before submitting keeps its place",
+          "[spark][runtime][liveness][10874]") {
+    RedriveRig rig{kRedriveFile, 6};
+    rig.fill_quota();
+    rig.rt->detach_rule(RedriveRig::id(4));
+    rig.rt->detach_rule(RedriveRig::id(5));
+    REQUIRE(rig.rt->retained_disarm_waiter_depth_for_test() == 2);
+    const auto failures = rig.rt->claim_drain_failures();
+    rig.rt->set_drain_fault_point_for_test(10);
+    REQUIRE(release_one_and_settle(rig, 4, 3));
+    REQUIRE(yuzu::test::spin_until([&] { return rig.rt->claim_drain_failures() == failures + 1; },
+                                   std::chrono::seconds(10)));
+    CHECK(
+        yuzu::test::spin_until([&] { return rig.rt->retained_disarm_waiter_depth_for_test() == 2; },
+                               std::chrono::seconds(10)));
+    CHECK(rig.b->disarm_entries.load() == 4);
+    rig.b->release_disarms(1);
+    REQUIRE(yuzu::test::spin_until([&] { return rig.b->disarm_entries.load() == 5; },
+                                   std::chrono::seconds(10)));
+    CHECK(rig.b->disarm_entry_ids()[4] == rig.b->armed_ids()[4]);
+}
+
+TEST_CASE("#10874: releasing only a compensation permit takes a parked arm, never a disarm",
+          "[spark][runtime][liveness][10874]") {
+    using RT = GuardianSparkRuntime;
+    auto r = std::make_shared<FakeReader>();
+    auto b = std::make_shared<FakeBackend>();
+    auto rt = make_rt(r, b);
+    struct Release {
+        FakeBackend& b;
+        const GuardianSparkRuntime& rt;
+        ~Release() {
+            b.release_all_key_gates();
+            b.open_disarms();
+            await_redrive_workers(rt);
+        }
+    } release{*b, *rt};
+    for (int i = 0; i < 4; ++i)
+        REQUIRE(rt->attach_rule(RedriveRig::id(i), kRedriveFile.spec(i),
+                                kRedriveFile.rule(RedriveRig::id(i)), true));
+    b->hold_disarms.store(true);
+    const auto gate = b->park_next_arm_for_key(spark_key(file_spec("/hung")));
+    REQUIRE(rt->attach_rule(RT::NonWaiting{}, "hung", file_spec("/hung"), file_exists_rule("hung"),
+                            true));
+    REQUIRE(gate->wait_entered(std::chrono::seconds(10)));
+    for (int i = 0; i < 4; ++i)
+        rt->detach_rule(RedriveRig::id(i)); // three held, the fourth refused
+    REQUIRE(yuzu::test::spin_until([&] { return b->disarm_entries.load() == 3; },
+                                   std::chrono::seconds(10)));
+    REQUIRE(rt->retained_disarm_waiter_depth_for_test() == 1);
+    const auto parked = rt->attach_rule(RT::NonWaiting{}, "parked", file_spec("/parked"),
+                                        file_exists_rule("parked"), true);
+    REQUIRE(parked.has_value());
+    REQUIRE(rt->arms_parked() == 1);
+    const auto redrives_before = rt->arm_redrives(); // parking already retried it once
+    rt->detach_rule("hung");
+    b->hold_disarms.store(false); // the direct fallback must not block; the held three stay
+    rt->set_io_executor_fail_launch_for_test(true); // the compensating disarm is refused
+    // The next arm dispatch is the parked arm's, taken by the permit release: let it launch.
+    rt->set_dispatch_entry_hook_for_test(
+        [&] { rt->set_io_executor_fail_launch_for_test(false); });
+    const auto parked_gate = b->park_next_arm_for_key(spark_key(file_spec("/parked")));
+    gate->release();
+    // Held inside the backend: admitted, and its own completion has freed no slot yet.
+    REQUIRE(parked_gate->wait_entered(std::chrono::seconds(10)));
+    CHECK(rt->arm_redrives() == redrives_before + 1);
+    CHECK(rt->disarm_redrives_on_release() == 0);
+    CHECK(rt->retained_disarm_waiter_depth_for_test() == 1);
+    parked_gate->release();
+    CHECK(yuzu::test::spin_until(
+        [&] { return rt->receipt_status(parked->receipt) == RT::ReceiptStatus::Committed; },
+        std::chrono::seconds(10)));
+}
+
+TEST_CASE("#10874: a claim whose queue entry was dropped as stale can be queued again",
+          "[spark][runtime][liveness][10874]") {
+    RedriveRig rig{kRedriveFile, 6};
+    rig.fill_quota();
+    rig.refuse_one();
+    bool ok = false;
+    rig.rt->set_disarm_post_submit_hook_for_test([&] {
+        // The sweep holds the claim: the release pops its queue entry as stale.
+        ok = release_one_and_settle(rig, 4, 3);
+        rig.rt->detach_rule(RedriveRig::id(5)); // takes the freed slot
+    });
+    CHECK(rig.rt->redrive_retained_disarms() == 1);
+    REQUIRE(ok);
+    REQUIRE(yuzu::test::spin_until([&] { return rig.b->disarm_entries.load() == 5; },
+                                   std::chrono::seconds(10)));
+    REQUIRE(rig.rt->retained_disarm_waiter_depth_for_test() == 1);
+    rig.b->release_disarms(1);
+    CHECK(yuzu::test::spin_until([&] { return rig.b->disarm_entries.load() == 6; },
+                                 std::chrono::seconds(10)));
+}
+
+TEST_CASE("#10874: the per-class refusal counters add up to the executor's capacity refusals",
+          "[spark][runtime][liveness][10874]") {
+    using RT = GuardianSparkRuntime;
+    auto r = std::make_shared<FakeReader>();
+    auto b = std::make_shared<FakeBackend>();
+    auto rt = make_rt(r, b);
+    struct Release {
+        FakeBackend& b;
+        const GuardianSparkRuntime& rt;
+        ~Release() {
+            b.release_all_key_gates();
+            b.open_disarms();
+            await_redrive_workers(rt);
+        }
+    } release{*b, *rt};
+    for (int i = 0; i < 4; ++i)
+        REQUIRE(rt->attach_rule(RedriveRig::id(i), kRedriveFile.spec(i),
+                                kRedriveFile.rule(RedriveRig::id(i)), true));
+    b->hold_disarms.store(true);
+    const auto gate = b->park_next_arm_for_key(spark_key(file_spec("/hung")));
+    REQUIRE(rt->attach_rule(RT::NonWaiting{}, "hung", file_spec("/hung"),
+                            file_exists_rule("hung"), true));
+    REQUIRE(gate->wait_entered(std::chrono::seconds(10)));
+    for (int i = 0; i < 3; ++i)
+        rt->detach_rule(RedriveRig::id(i));
+    REQUIRE(yuzu::test::spin_until([&] { return b->disarm_entries.load() == 3; },
+                                   std::chrono::seconds(10)));
+    // A refused arm (parked, and refused again by its one-shot retry).
+    REQUIRE(rt->attach_rule(RT::NonWaiting{}, "parked", file_spec("/parked"),
+                            file_exists_rule("parked"), true));
+    const auto file = static_cast<std::size_t>(IoClass::File);
+    CHECK(rt->arm_capacity_refusals()[file] > 0);
+    CHECK(rt->disarm_capacity_refusals()[file] == 0);
+    // The late arm of a withdrawn rule owes a compensating disarm; fill the slot its arm
+    // freed just before that disarm is submitted, so it is refused.
+    bool filled = false;
+    rt->set_drain_gap_hook_for_test([&] {
+        rt->detach_rule(RedriveRig::id(3));
+        filled = yuzu::test::spin_until([&] { return b->disarm_entries.load() == 4; },
+                                        std::chrono::seconds(10));
+        b->hold_disarms.store(false); // the direct fallback must not block
+    });
+    rt->detach_rule("hung");
+    const auto before = rt->disarm_capacity_refusals()[file];
+    gate->release();
+    CHECK(yuzu::test::spin_until(
+        [&] { return rt->disarm_capacity_refusals()[file] == before + 1; },
+        std::chrono::seconds(10)));
+    b->open_disarms();
+    REQUIRE(yuzu::test::spin_until(
+        [&] { return rt->io_executor_stats_for_test().active_total == 0; },
+        std::chrono::seconds(10)));
+    CHECK(filled);
+    const auto arm = rt->arm_capacity_refusals();
+    const auto disarm = rt->disarm_capacity_refusals();
+    const auto stats = rt->io_executor_stats_for_test();
+    for (std::size_t c = 0; c < kIoClassCount; ++c)
+        CHECK(arm[c] + disarm[c] == stats.counters[c].rejected_capacity);
+}
+
+TEST_CASE("#10874: an arm that expires behind a retained disarm is counted, and no other expiry",
+          "[spark][runtime][liveness][10874]") {
+    using RT = GuardianSparkRuntime;
+    const auto& k = kRedriveFile;
+    RedriveRig rig{k, k.quota + 1};
+    rig.fill_quota();
+    rig.refuse_one();
+    const auto later = [] { return std::chrono::steady_clock::now() + std::chrono::seconds(6); };
+    // An arm behind an ADMITTED (held) disarm expires too, and is not counted.
+    const auto admitted = rig.rt->attach_rule(RT::NonWaiting{}, "behind-held", k.spec(0),
+                                              file_exists_rule("behind-held"), true);
+    REQUIRE(admitted.has_value());
+    CHECK(rig.rt->expire_overdue_claims_at_for_test(later()) == 1);
+    CHECK(rig.rt->arms_expired_behind_retained_disarm() == 0);
+    // The attach on the retained key redrives its head; the class is still full, so the
+    // disarm stays retained and the arm waits behind it.
+    const std::string rid = RedriveRig::id(k.quota);
+    const auto res = rig.rt->attach_rule(RT::NonWaiting{}, rid, k.spec(k.quota),
+                                         file_exists_rule_redeployed(rid), true);
+    REQUIRE(res.has_value());
+    REQUIRE(rig.rt->disarm_retained() == 1);
+    CHECK(rig.rt->expire_overdue_claims_at_for_test(later()) == 1);
+    CHECK(rig.rt->arms_expired_behind_retained_disarm() == 1);
+    CHECK(rig.rt->expire_overdue_claims_at_for_test(later()) == 0);
+    CHECK(rig.rt->arms_expired_behind_retained_disarm() == 1);
+}
+
+TEST_CASE("#10874: an expiry behind a retained disarm's admitted redrive is still counted",
+          "[spark][runtime][liveness][10874]") {
+    using RT = GuardianSparkRuntime;
+    const auto& k = kRedriveFile;
+    RedriveRig rig{k, k.quota + 1};
+    rig.fill_quota();
+    rig.refuse_one();
+    rig.b->release_disarms(1);
+    REQUIRE(yuzu::test::spin_until([&] { return rig.b->disarm_entries.load() == k.quota + 1; },
+                                   std::chrono::seconds(10)));
+    const std::string rid = RedriveRig::id(k.quota);
+    REQUIRE(rig.rt->attach_rule(RT::NonWaiting{}, rid, k.spec(k.quota),
+                                file_exists_rule_redeployed(rid), true));
+    CHECK(rig.rt->expire_overdue_claims_at_for_test(std::chrono::steady_clock::now() +
+                                                    std::chrono::seconds(6)) == 1);
+    CHECK(rig.rt->arms_expired_behind_retained_disarm() == 1);
+}
+
+TEST_CASE("#10874: a blocking attach that times out behind a retained disarm is counted",
+          "[spark][runtime][liveness][10874]") {
+    const auto& k = kRedriveFile;
+    RedriveRig rig{k, k.quota + 1, std::chrono::milliseconds(500)};
+    rig.fill_quota();
+    rig.refuse_one();
+    const std::string rid = RedriveRig::id(k.quota);
+    CHECK_FALSE(rig.rt->attach_rule(rid, k.spec(k.quota), file_exists_rule_redeployed(rid), true));
+    CHECK(rig.rt->arms_expired_behind_retained_disarm() == 1);
 }

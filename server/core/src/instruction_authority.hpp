@@ -41,8 +41,8 @@ struct InstructionAuthority {
     bool ok{false};
     int status{403};     ///< HTTP status to answer when !ok (400 unknown, 401, 403 refused, 503)
     std::string message; ///< operator-facing refusal text when !ok
-    std::string plugin;  ///< the plugin the instruction id resolved to (when ok)
-    std::string action;  ///< the action the instruction id resolved to (when ok)
+    std::string plugin;  ///< the plugin the instruction id resolved to (when ok, or a 403 refusal)
+    std::string action;  ///< the action the instruction id resolved to (when ok, or a 403 refusal)
     /// When `status` is 403 from the dispatch dry run: its reason token (`forbidden`,
     /// `kill_switched`, ...), for the audit row. Empty otherwise.
     std::string denial_reason;
@@ -70,8 +70,9 @@ struct AuthorityRefusalAudit {
 
 /// Whether a dispatch dry-run refusal is really an outage: a `forbidden` answer while the RBAC
 /// read behind it could not be confirmed, or a `kill_switched` answer while the kill-switch read
-/// could not be confirmed (the shared gate reads a degraded config store as "disabled"). Every
-/// other reason is a definite answer.
+/// could not be confirmed (the shared gate reads a degraded config store as "disabled"), or a
+/// `four_eyes_state_unknown` answer (the four-eyes state could not be read). Every other reason
+/// is a definite answer.
 [[nodiscard]] constexpr bool dispatch_denial_is_outage(detail::DispatchDenialReason reason,
                                                        bool rbac_read_unavailable,
                                                        bool kill_switch_read_unavailable) noexcept {
@@ -88,6 +89,10 @@ struct AuthorityRefusalAudit {
         case detail::DispatchDenialReason::SecretNotConfigured:
         case detail::DispatchDenialReason::SecretUnavailable:
         case detail::DispatchDenialReason::SecretNotUtf8: return false;
+        // Four-eyes P1: a second-person refusal is a definite answer; an unreadable four-eyes
+        // state is an outage (the server enforces until a read of the state succeeds).
+        case detail::DispatchDenialReason::SecondPersonRequired: return false;
+        case detail::DispatchDenialReason::FourEyesStateUnknown: return true;
     }
     return false;
 }
@@ -117,9 +122,9 @@ struct CallerVisibility {
 };
 using CallerVisibleFn = std::function<CallerVisibility(const httplib::Request&)>;
 
-/// WP06 F4: the RBAC reads `derive_exec_visible` makes for a session that is not service-scoped,
-/// each as a lazy callable, so `decide_exec_visible_reads_available` can tell an outage from a
-/// definite answer from the SAME reads. It never takes the cached enforcement label
+/// WP06 F4: the reads `derive_exec_visible` makes for a session, each as a lazy callable, so
+/// `decide_exec_visible_reads_available` can tell an outage from a definite answer from the SAME
+/// reads. It never takes the cached enforcement label
 /// (`rbac_enforcement_label()` is reserved by routed A2/A1 clause 4): `enforcement_in_effect` is
 /// `rbac_enforcement_in_effect()`, the input `derive_exec_visible` itself uses.
 struct ExecVisibleReads {
@@ -131,18 +136,38 @@ struct ExecVisibleReads {
     std::function<std::optional<bool>()> global_grant;
     /// `visible_agents_for_permission(...)` answered (an empty set is an answer).
     std::function<bool()> scoped_read_ok;
+    /// A service-scoped session. The grant reads above are then the minting account's, and the
+    /// two reads below come first.
+    bool service_scoped{false};
+    /// The service's tagged agents could be read.
+    std::function<bool()> tag_read_ok;
+    /// The minting account's state: true active, false not active, nullopt = the read failed.
+    std::function<std::optional<bool>()> minter_active;
 };
 
 /// True when the answer `derive_exec_visible` would give rests on reads that succeeded, so the
 /// remediate route may use it; false is an outage (503 `visibility_unavailable`). It can only
 /// refuse a request `derive_exec_visible` would have decided: when it returns true the route uses
-/// `derive_exec_visible`'s own answer unchanged. A read is made only when the decision needs it.
+/// `derive_exec_visible`'s own answer unchanged. A read is made only when the decision needs it;
+/// for a service-scoped session the tag read and the minting account's read come first, before
+/// the enforcement check.
 [[nodiscard]] inline bool decide_exec_visible_reads_available(const ExecVisibleReads& r) {
+    if (r.service_scoped) {
+        if (!r.tag_read_ok || !r.tag_read_ok())
+            return false;
+        if (!r.minter_active)
+            return false;
+        const auto active = r.minter_active();
+        if (!active)
+            return false;
+        if (!*active)
+            return true; // a definite "none": no grant read can change it
+    }
     if (!r.enforcement_in_effect)
         return true; // legacy-open: decided without a read
     if (!r.store_open)
         return false; // a missing or closed store refuses everyone, an elevated human included
-    if (!r.engine && r.elevated)
+    if (!r.service_scoped && !r.engine && r.elevated)
         return true; // a human admitted by JIT elevation is unfiltered without a read
     if (!r.global_grant)
         return false;

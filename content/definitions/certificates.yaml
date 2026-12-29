@@ -1,26 +1,23 @@
-## Certificate Inventory and Management Definitions
-## Enumerates and manages certificates in system stores.
-## Windows: CryptoAPI (MY, ROOT, CA, Trust stores)
-## Linux: PEM files in /etc/ssl/certs/ parsed in-process via libcrypto
-##        (cert_x509.hpp); no subprocess
-## macOS: System.keychain and SystemRootCertificates.keychain read in-process
-##        via SecItemCopyMatching, plus the current console user's login
-##        keychain (store=login/all) via a bounded pre-split argv `launchctl
-##        asuser <uid> sudo -n -u <user> -- security find-certificate` (the
-##        LaunchDaemon has no login keychain of its own); delete uses
-##        `security delete-certificate` through the bounded subprocess runner.
-##
-## `security.certificates.protocols` (plugin action `protocols`) reports what a device is configured to speak
-## (TLS, SSH, IPsec and VPN settings, each scoped to the source it was read from) and the certificate each
-## service is configured to present, resolved to the id discover reports (ADR-3010). Read-only, key-free,
-## one source at a time under an agent-sealed cursor.
+## Certificate Definitions
+## `security.certificates.discover`, `protocols`, `scan`, `walk` and `delete` are the five actions of the
+## certificates plugin, one definition each.
 ##
 ## `security.certificates.discover` (plugin action `discover`) is the on-demand, filterable discovery
 ## of every certificate in the stores of one device, with every data point the certificate holds, the
 ## places it was found and the exact bytes (ADR-3010): Windows system stores of every location, Linux
 ## trust directories and p11-kit source files, macOS keychains and trust settings, and SSH and OpenPGP
 ## public keys. It is read-only, parses and returns no private key; one call is one slice, continued by
-## the cursor row.
+## the cursor row. It carries the certificates-by-issuer chart.
+##
+## `security.certificates.protocols` (plugin action `protocols`) reports what a device is configured to speak
+## (TLS, SSH, IPsec and VPN settings, each scoped to the source it was read from) and the certificate each
+## service is configured to present, resolved to the id discover reports (ADR-3010). Read-only, key-free,
+## one source at a time under an agent-sealed cursor.
+##
+## `security.certificates.delete` (plugin action `delete`) removes the one certificate a discover row names by
+## its occ_id, found again in the same call, from a system store, the System keychain or a trust directory file
+## that holds that certificate alone.
+##
 ## Every row any certificates action stores is readable only with a global Forensics:Read (the plugin's
 ## catalogue rows all carry StoredRowTier::ForensicsRead), so no definition or set under content/ may
 ## seed a result set from this plugin (tests/test_certificates_definition.py pins that).
@@ -29,277 +26,42 @@
 apiVersion: yuzu.io/v1alpha1
 kind: InstructionDefinition
 metadata:
-  id: security.certificates.list
-  displayName: List Certificates
-  version: 1.1.0
-  description: >
-    Enumerate certificates in system certificate stores. On Windows this
-    queries the CryptoAPI stores (MY, ROOT, CA, Trust). On Linux it parses
-    PEM files in /etc/ssl/certs/. On macOS it reads System.keychain and
-    SystemRootCertificates.keychain, plus the current console user's login
-    keychain when one is logged in. Results can be filtered by store name
-    and by expiration window. The certificates-by-issuer chart reads the
-    stored certificates results, which are served only with a global
-    Forensics:Read: a reader without it sees that chart empty.
-  tags: [security, certificates, compliance, inventory]
-
-spec:
-  type: question
-  platforms: [windows, linux, darwin]
-
-  execution:
-    plugin: certificates
-    action: list
-    concurrency: per-device
-
-  parameters:
-    type: object
-    properties:
-      store:
-        type: string
-        displayName: Certificate Store
-        description: >
-          Filter by store name. On Windows: MY, ROOT, CA, Trust, or "all"
-          for all stores. On macOS: "login" (the current console user's
-          login keychain -- returns not_available|no console session
-          when nobody is logged in at the console, or
-          not_available|<reason> when the console user could not be
-          determined, e.g. the directory lookup timed out; the two are
-          deliberately distinct, a degraded lookup is never reported as
-          an empty console), "System"
-          (/Library/Keychains/System.keychain), "root"
-          (SystemRootCertificates.keychain), or "all" (System and root,
-          plus login when a console user is present). Ignored on Linux,
-          which always enumerates every available certificate. Defaults
-          to "all".
-        default: "all"
-      expiring_within_days:
-        type: int32
-        displayName: Expiring Within Days
-        description: >
-          Only return certificates expiring within this many days. Set to
-          0 to return all certificates regardless of expiry. Useful for
-          compliance audits of soon-to-expire certificates.
-        default: 0
-        validation:
-          minimum: 0
-
-  result:
-    columns:
-      - name: subject
-        type: string
-        description: >-
-          The certificate's Subject distinguished name, rendered by the OS's own name printer (CryptoAPI simple display name on Windows, OpenSSL/libcrypto's default name rendering on Linux and macOS System/root reads, the `security find-certificate` subprocess's `subject=` line on the macOS login keychain). Values: free text (distinguished name).
-        example: "Logitech Inc"
-        platforms: [windows, linux, darwin]
-      - name: issuer
-        type: string
-        description: >-
-          The certificate's Issuer distinguished name, rendered the same way as subject. Values: free text (distinguished name).
-        example: "DigiCert Trusted G4 Code Signing RSA4096 SHA384 2021 CA1"
-        platforms: [windows, linux, darwin]
-      - name: thumbprint
-        type: string
-        description: >-
-          SHA-1 fingerprint of the certificate's DER encoding, uppercase hex with no separators -- the identifier `details`/`delete` match against (the request parameter is case-insensitive, this column is always uppercase). "(unknown)" when the row's identity could not be established (a failed/timed-out per-block parse) and "(skipped)" for a Linux file that could not be read at all. Values: 40 uppercase hex characters, or "(unknown)"/"(skipped)".
-        example: "FBD3B2C0991549EC5FB12FA1A994D2E0C32D8057"
-        platforms: [windows, linux, darwin]
-      - name: not_before
-        type: string
-        description: 'Validity-period start date, YYYY-MM-DD (no time-of-day). Values: date (YYYY-MM-DD), or "(unknown)" when the source date could not be parsed.'
-        example: "2025-01-09"
-        platforms: [windows, linux, darwin]
-      - name: not_after
-        type: string
-        description: >-
-          Validity-period end date, YYYY-MM-DD. Also the field `expiring_within_days` filters on. Values: date (YYYY-MM-DD), or "(unknown)" when the source date could not be parsed.
-        example: "2026-01-09"
-        platforms: [windows, linux, darwin]
-      - name: serial
-        type: string
-        description: >-
-          Certificate serial number as hex text, via the OS's own serial renderer (Windows: little-endian byte reversal; Linux/macOS: `i2a_ASN1_INTEGER` or the openssl `-serial` line). Values: free text (hex).
-        example: "09CFB6DE3AB5124757FFEFDF3759BBF2"
-        platforms: [windows, linux, darwin]
-      - name: store
-        type: string
-        description: 'Which store/keychain/directory the row was read from. Values: Windows: MY, ROOT, CA, Trust. macOS: System.keychain, SystemRootCertificates.keychain, login.keychain-db. Linux: the literal path "/etc/ssl/certs" for every row..'
-        example: "ROOT"
-        platforms: [windows, linux, darwin]
-      - name: key_usage
-        type: string
-        description: >-
-          Comma-separated X.509 Key Usage extension names, or "(none)" when the extension is absent, empty, or could not be read. Values: comma-separated usage names, or "(none)".
-        example: "Digital Signature"
-        platforms: [windows, linux, darwin]
-    aggregation:
-      groupBy: [store, issuer]
-      operations: [count]
-
-  visualization:
-    # Best demoed with `expiring_within_days: 90` to focus the chart on
-    # certs that need renewal attention. With the default expiry filter
-    # of 0 the same chart shows top issuers across the entire estate.
-    type: pie
-    processor: single_series
-    title: Certificates by issuer
-    labelField: 1       # issuer — typically a CA distinguished name
-    maxCategories: 8    # collapse the long tail into "Other"
-    valueLabel: Certificates
-
-  readablePayload: "List certificates (store=${store}, expiring within ${expiring_within_days} days)"
-
-  gather:
-    ttlSeconds: 120
-
-  approval:
-    mode: auto
-
-  permissions:
-    executeRoles: [endpoint-admin, endpoint-operator, security-admin]
-    authorRoles: [content-author]
-
-  compatibility:
-    minAgentVersion: 0.1.0
-    requiredPlugins: [certificates]
-
-status:
-  phase: active
-
----
-apiVersion: yuzu.io/v1alpha1
-kind: InstructionDefinition
-metadata:
-  id: security.certificates.details
-  displayName: Certificate Details
-  version: 1.1.0
-  description: >
-    Retrieve full details for a specific certificate identified by its
-    SHA-1 thumbprint. Searches all available certificate stores on the
-    device.
-  tags: [security, certificates, diagnostics]
-
-spec:
-  type: question
-  platforms: [windows, linux, darwin]
-
-  execution:
-    plugin: certificates
-    action: details
-    concurrency: per-device
-
-  parameters:
-    type: object
-    required: [thumbprint]
-    properties:
-      thumbprint:
-        type: string
-        displayName: Certificate Thumbprint
-        description: >
-          SHA-1 thumbprint (hex string, no colons) of the certificate
-          to retrieve. Case-insensitive.
-      store:
-        type: string
-        displayName: Certificate Store
-        description: >
-          On macOS, restrict the search to one store: "login" (the
-          current console user's login keychain -- returns
-          not_available|no console session when nobody is logged in at
-          the console, or not_available|<reason> when the console user
-          could not be determined; in the latter case the search result
-          is PARTIAL and never a definitive status|not_found, because
-          the login keychain was not opened), "System" (/Library/Keychains/System.keychain),
-          "root" (SystemRootCertificates.keychain), or "all" (System
-          and root, plus login when a console user is present). Ignored
-          on Windows and Linux, which always search every store.
-          Defaults to "all".
-        default: "all"
-
-  result:
-    columns:
-      - name: subject
-        type: string
-        description: >-
-          The certificate's Subject distinguished name, rendered by the OS's own name printer (CryptoAPI simple display name on Windows, OpenSSL/libcrypto's default name rendering on Linux and macOS System/root reads, the `security find-certificate` subprocess's `subject=` line on the macOS login keychain). Values: free text (distinguished name).
-        example: "CN=com.apple.systemdefault, O=System Identity"
-        platforms: [windows, linux, darwin]
-      - name: issuer
-        type: string
-        description: >-
-          The certificate's Issuer distinguished name, rendered the same way as subject. Values: free text (distinguished name).
-        example: "CN=com.apple.systemdefault, O=System Identity"
-        platforms: [windows, linux, darwin]
-      - name: thumbprint
-        type: string
-        description: >-
-          SHA-1 fingerprint of the certificate's DER encoding, uppercase hex with no separators -- always equal to the request's `thumbprint` parameter (canonicalized to uppercase) on a matching row. Values: 40 uppercase hex characters.
-        example: "0C24DA5DE02640D8924F5C7BCB7D5F734815228D"
-        platforms: [windows, linux, darwin]
-      - name: not_before
-        type: string
-        description: 'Validity-period start date, YYYY-MM-DD (no time-of-day). Values: date (YYYY-MM-DD), or "(unknown)" when the source date could not be parsed.'
-        example: "2026-07-18"
-        platforms: [windows, linux, darwin]
-      - name: not_after
-        type: string
-        description: 'Validity-period end date, YYYY-MM-DD. Values: date (YYYY-MM-DD), or "(unknown)" when the source date could not be parsed.'
-        example: "2046-07-13"
-        platforms: [windows, linux, darwin]
-      - name: serial
-        type: string
-        description: >-
-          Certificate serial number as hex text, via the OS's own serial renderer (Windows: little-endian byte reversal; Linux/macOS: `i2a_ASN1_INTEGER` or the openssl `-serial` line). Values: free text (hex).
-        example: "076C11D1"
-        platforms: [windows, linux, darwin]
-      - name: store
-        type: string
-        description: 'Which store/keychain/directory the matching row was found in. Values: Windows: MY, ROOT, CA, Trust. macOS: System.keychain, SystemRootCertificates.keychain, login.keychain-db. Linux: the literal path "/etc/ssl/certs"..'
-        example: "System.keychain"
-        platforms: [windows, linux, darwin]
-      - name: key_usage
-        type: string
-        description: >-
-          Comma-separated X.509 Key Usage extension names, or "(none)" when the extension is absent, empty, or could not be read. Values: comma-separated usage names, or "(none)".
-        example: "Digital Signature, Key Encipherment, Data Encipherment"
-        platforms: [windows, linux, darwin]
-
-  readablePayload: "Get certificate details (thumbprint=${thumbprint})"
-
-  gather:
-    ttlSeconds: 60
-
-  approval:
-    mode: auto
-
-  permissions:
-    executeRoles: [endpoint-admin, endpoint-operator, security-admin]
-    authorRoles: [content-author]
-
-  compatibility:
-    minAgentVersion: 0.1.0
-    requiredPlugins: [certificates]
-
-status:
-  phase: active
-
----
-apiVersion: yuzu.io/v1alpha1
-kind: InstructionDefinition
-metadata:
   id: security.certificates.delete
   displayName: Delete Certificate
-  version: 1.1.0
+  version: 2.0.0
   description: >
-    Delete a certificate from a system store by SHA-1 thumbprint. On
-    Windows this targets a specific named store (defaults to MY). On
-    Linux it removes the matching PEM/CRT file from /etc/ssl/certs/.
-    On macOS it uses the security CLI to delete from System.keychain by
-    default; store=root is rejected as unsupported (returns a non-zero
-    exit code) because SystemRootCertificates.keychain is sealed by
-    System Integrity Protection on modern macOS and cannot actually be
-    modified. A macOS delete verifies the certificate is actually absent
-    from the target keychain afterward before reporting success.
-    This is a destructive action and requires approval.
+    Removes one certificate from the place it sits on one device: the occurrence a discover row names in
+    its occ_id column, given as the occurrence parameter (32 lowercase hex digits). The agent finds the
+    occurrence again in this call, from the first position of each place it may act on, and acts only
+    when the same certificate bytes are found at the same place now; nothing a discover call kept is used.
+    Places it removes from: Windows, a certificate of a LocalMachine system store (one bounded delete call
+    of agent core); macOS, a certificate of /Library/Keychains/System.keychain (one security
+    delete-certificate command, believed only when a read of the keychain does not find the certificate
+    afterwards); Linux, a file of the distribution trust directories (/etc/ssl/certs,
+    /usr/share/ca-certificates, /usr/local/share/ca-certificates, /etc/pki/tls/certs,
+    /etc/pki/ca-trust/source/anchors, /etc/pki/ca-trust/extracted/pem, /etc/pki/ca-trust/extracted/openssl,
+    /usr/share/pki/ca-trust-source/anchors, /etc/ca-certificates/trust-source/anchors,
+    /etc/ca-certificates/extracted, /etc/pki/trust/anchors, /usr/share/pki/trust/anchors and
+    /var/lib/ca-certificates/pem), removed with one unlink of the file the read stamped. A file is
+    removed only when it holds that one certificate and nothing else: a file that holds another object or other
+    content, or that changed between the read and the unlink, is refused and left as it was. An occurrence in any
+    other place (a user, service or policy store, a keychain other than System, a p11-kit, SSH or OpenPGP file, a
+    firmware variable) is not in a place delete acts on. Every call is one lookup and at most one act, and
+    writes one trailer row that states the answer; the exit code is 0 for status ok alone. The statuses and
+    reasons are closed. ok: the occurrence was removed. refused, with nothing changed:
+    no_deletable_occurrence (the occurrence is not in a place delete acts on, and every place was read to its end),
+    lookup_incomplete (a place was not read to its end and the occurrence was not found before it),
+    not_a_certificate (the occurrence is a key, a request or another kind of object), multiple_objects (the file
+    holds more than this one object, a private key block included), other_content (the file holds bytes
+    beside the certificate that are not a block, such as a comment or p11-kit attributes), place_unreadable (the place could not be opened or read), place_changed (the
+    file, directory or store is not what the read showed), deadline_exceeded (the call's time ran out before the
+    act). failed: delete_failed (the delete answered an error), delete_unverified (the delete may have run and
+    nothing proves its result), still_present (the command exited 0 and the keychain still holds the
+    certificate), capture_orphaned (the unlink set the file aside, could not put it back, and left it in the
+    directory under a capture name). invalid: bad_occurrence. busy: action_in_progress (a certificates action of this
+    family is running on the device) or device_busy (the device is too loaded to start one); nothing was read.
+    internal_error: action_failed. Nothing of the removed certificate is kept and the plugin has no restore
+    action. This is a destructive action and requires approval.
   tags: [security, certificates, remediation]
 
 spec:
@@ -313,45 +75,69 @@ spec:
 
   parameters:
     type: object
-    required: [thumbprint]
+    required: [occurrence]
     properties:
-      thumbprint:
+      occurrence:
         type: string
-        displayName: Certificate Thumbprint
+        displayName: Certificate Occurrence
         description: >
-          SHA-1 thumbprint (hex string, no colons) of the certificate
-          to delete. Case-insensitive.
-      store:
-        type: string
-        displayName: Certificate Store
-        description: >
-          The certificate store to delete from. On Windows: MY, ROOT, CA,
-          or Trust. Defaults to "MY". On macOS: "MY" (the default) or
-          "System" deletes from /Library/Keychains/System.keychain,
-          matching prior behaviour. "root" is REJECTED (non-zero exit,
-          unsupported) -- SystemRootCertificates.keychain is sealed by
-          System Integrity Protection on modern macOS and cannot actually
-          be modified, so attempting it would report a change that never
-          took effect. "login" and "all" are also not supported for
-          delete and are rejected with an error rather than silently
-          deleting from an unintended store, as is any other unrecognized
-          value. Ignored on Linux. On Windows the named store is opened
-          under the LocalMachine hive only; if it cannot be opened there
-          the action reports error|<store> store could not be opened;
-          nothing removed (non-zero exit) and never falls back to the
-          CurrentUser hive.
-        default: "MY"
+          The occ_id column of the occ row of a discover call that names the certificate in the place
+          to remove it from: 32 lowercase hex digits. A value of any other shape is answered invalid with the
+          reason bad_occurrence before anything is read.
+        validation:
+          pattern: "^[0-9a-f]{32}$"
+          maxLength: 32
 
   result:
     columns:
-      - name: status
+      - name: row_kind
         type: string
-        description: >-
-          A successful macOS delete emits status|deleted; a delete targeting a certificate already provably absent from the keychain emits status|not_found (rc 0), matching the Windows/Linux contract for an absent cert. store=root is rejected with error|MESSAGE (SystemRootCertificates.keychain is sealed by System Integrity Protection). Every other macOS rejection or failure -- an unsupported store, a failed delete command, or a post-delete verification that still finds the certificate or could not re-read the keychain -- also emits error|MESSAGE. Windows and Linux emit status|deleted, status|delete_failed, or status|not_found on a store that opened successfully; either OS instead emits error|<store> store could not be opened; nothing removed if every open attempt for the target store fails. Values: status|deleted, status|not_found, status|delete_failed (Windows/Linux only), error|<message> (any OS: bad thumbprint, unsupported/rejected store, an unopenable Windows/Linux store, or a macOS delete that could not be verified), not_available|<reason> (macOS only, pre-validation).
-        example: "error|thumbprint parameter required"
+        values: [delete]
+        description: 'Row shape discriminator (field 0). Every call writes exactly one row, the trailer, of the kind delete.'
+        example: delete
+        platforms: [windows, linux, darwin]
+      - name: field_1
+        type: string
+        description: 'The status: ok (the occurrence was removed), refused (nothing was changed), failed (the delete call answered an error or the result could not be verified), invalid (the occurrence parameter is not 32 lowercase hex digits), busy (nothing was read) or internal_error.'
+        example: ok
+        platforms: [windows, linux, darwin]
+      - name: field_2
+        type: string
+        description: 'The reason, or "-" for ok: bad_occurrence, no_deletable_occurrence, lookup_incomplete, not_a_certificate, multiple_objects, other_content, place_unreadable, place_changed, deadline_exceeded, delete_failed, delete_unverified, still_present or capture_orphaned; action_in_progress or device_busy on busy; action_failed on internal_error.'
+        example: "-"
+        platforms: [windows, linux, darwin]
+      - name: field_3
+        type: string
+        description: 'seq=0: a delete call is one answer and has no further slice.'
+        example: seq=0
+        platforms: [windows, linux, darwin]
+      - name: field_4
+        type: string
+        description: 'q=<the first eight digits of the occurrence parameter>, or eight zeros when it is not a valid occurrence id.'
+        example: q=0123abcd
+        platforms: [windows, linux, darwin]
+      - name: field_5
+        type: string
+        description: 'as_of=-: delete takes no instant.'
+        example: as_of=-
+        platforms: [windows, linux, darwin]
+      - name: field_6
+        type: string
+        description: 'coverage=complete when every place read before the occurrence was found, or before the lookup ended, was read to its end; coverage=partial otherwise, and on every answer written before a lookup (busy, invalid, internal_error).'
+        example: coverage=complete
+        platforms: [windows, linux, darwin]
+      - name: field_7
+        type: string
+        description: 'gaps=<n>: the places read in this call that ended with a gap.'
+        example: gaps=0
+        platforms: [windows, linux, darwin]
+      - name: field_8
+        type: string
+        description: 'not_attempted=<n>: always 0 for delete, which reads every place it may act on from its first position.'
+        example: not_attempted=0
         platforms: [windows, linux, darwin]
 
-  readablePayload: "Delete certificate ${thumbprint} from store ${store}"
+  readablePayload: "Delete certificate occurrence ${occurrence}"
 
   gather:
     ttlSeconds: 60
@@ -390,8 +176,14 @@ metadata:
     host name are never reported, and a secret key packet in a public key block or a binary keyring means no
     object from that file. No private key is parsed or returned: the public key of an SSH or OpenPGP object is
     in its bytes rows. Read-only:
-    nothing is changed. Bounds: an object over 4 MiB is reported skipped with the note over_object_bound and
-    its bytes are not returned, a Linux file is read in a window of at most 16 MiB, and a file
+    nothing is changed. Bounds: a certificate or a revocation list over 4 MiB and up to 16 MiB is returned in
+    ordered pieces of 4,080 KiB, each piece a bytes-row chunk of its own at its absolute offset and addressed
+    through the cursor, so a resume continues at the same offset; its cert row is skipped with the note
+    delivered_in_pieces, and it is delivered only when its opening reads as a certificate or a list. Any other
+    object over 4 MiB, and one over 16 MiB, is reported skipped with the note over_object_bound and its bytes are
+    not returned. A property over 64 KiB is returned whole as propbytes rows while the long properties of one
+    place total at most 4 MiB; one past that is a prop row with a dash and its real length, and the source is
+    partial with prop_over_bound. A Linux file is read in a window of at most 16 MiB, and a file
     that is neither PEM with a certificate block nor exactly one DER certificate is skipped as not
     a certificate, without a gap, except that a file of the machine's SSH directory or of a system
     keyring directory, opened by its name, that holds no key is reported unsupported with format_unsupported (a
@@ -400,7 +192,8 @@ metadata:
     complete answer is evidence only of what each coverage row states. Stores read: Windows, the system stores of every location (machine, group policy,
     enterprise, services, users, current user); no store of a user profile whose registry hive is
     not loaded is read (no hive is mounted and no file of the profile is opened), and each such
-    profile is named in one coverage row, not_attempted with the reason profile_hive_not_loaded;
+    profile is named in one coverage row, not_attempted with the reason profile_hive_not_loaded, and a loaded
+    profile whose stores the Users location did not carry in one row, partial with user_stores_absent;
     Linux, the distribution trust directories and
     p11-kit source files, /etc/ssh and the system OpenPGP keyring directories; macOS, the System and root keychains, the keychains of the system and common domain
     search lists and of /Library/Keychains, the console user's login keychain, and the trust settings of the
@@ -412,18 +205,37 @@ metadata:
     certificate is a source of the kind firmware that is unsupported on every OS, and macOS and Windows
     report the two variable sources unsupported, each with the reason not_supported_here; a variable that
     cannot be read says why in its coverage row (absent, permission_denied, deadline_exceeded and the other
-    closed reasons), and no answer reports an unread variable as empty. Because the TPM source is never
-    read, the coverage field of an answer that reads the firmware kind is partial on every OS; the
-    coverage rows say what was left out. Filters run on the device (source_kinds, where and sixteen convenience
+    closed reasons), and no answer reports an unread variable as empty. A source the OS does not have is
+    unsupported and is not a gap, so the coverage field of an answer that reads the firmware kind can
+    say complete; the coverage rows say what was read. Filters run on the device (source_kinds, where and sixteen convenience
     parameters, all of which must hold); a filter only narrows what is reported and never what is
     read. One call is one slice of the discovery: repeat the call with the token of the cursor row
-    of the previous slice until a slice answers without one. Every answer ends with one discover
+    of the previous slice until a slice answers without one.
+    A second call of the action, or a device that reads busy, is answered busy with the reason action_in_progress
+    or device_busy and the cursor it was given, and reads nothing.
+    A later call with a cursor is also answered busy, with the reason deadline_exceeded, call_in_progress or
+    abandoned_call_pending, when a read its list of sources needs did not answer and the list differs from the
+    cursor's: it reads nothing and returns the cursor it was given. Start again with no cursor if that persists;
+    a cursor made while such a read was unanswered is read against the list the answered read gives, and the
+    difference is reported as plan_changed.
+    Every answer ends with one discover
     row stating whether the slice ran, and every source read carries a coverage row stating whether
     all of it was read, so an empty result is never confusable with an unread one; a cursor is valid
-    only in the agent process that issued it, and a slice is not a snapshot. The same certificate
+    only in the agent process that issued it and names the source it stands in, not the list of sources: a source
+    that left the list ends with its own coverage row, partial with plan_changed, sources before the cursor's that
+    are not the ones it was issued over are one coverage row of their own (plan, partial with plan_changed, counted
+    once), and the call reads on at the next source; a source added before the cursor is read by the next
+    discovery, not this one. A source that three slices in a row leave where they found it is partial with
+    no_progress, and the next source is read. A file source whose directory or file is replaced before each of three slices
+    in a row gives up the changed directory as partial with walk_budget and reads on above it. A slice resumed from a
+    cursor does not read again what the slice before it paid for: the rest of a read that filled the slice is written by
+    the next slice from memory the agent keeps for at most five minutes, so a certificate added or a file changed after
+    that read is seen by the next discovery. A slice is not a snapshot. The same certificate
     found in several places is one cert row with several occ rows (join on id and occ_id). On by
     default on every OS, dispatched under Security:Read with no approval; what it stores is
     readable only with a global Forensics:Read, as is every certificates action's stored result.
+    The certificates-by-issuer chart reads the stored cert rows of a discover result, which are served only with a
+    global Forensics:Read: a reader without it sees that chart empty.
     Certificate subjects, SSH principals and OpenPGP user ids (names and e-mail addresses) and store
     paths can name people and machines; the answer is personal data to the extent they do.
   tags: [security, certificates, inventory, compliance, forensics]
@@ -447,8 +259,8 @@ spec:
           Optional comma-separated list of the source kinds to read, from machine, user, service,
           policy, enterprise, trust and firmware (a kind the OS has no source for reads nothing and is
           not an error; the firmware sources of an OS that cannot read firmware variables are named in
-          coverage rows as unsupported, and so is the TPM source on every OS, so an answer that reads the
-          firmware kind is partial). Empty reads every source the OS has. A name outside the list is
+          coverage rows as unsupported, and so is the TPM source on every OS; an unsupported source is not a
+          gap). Empty reads every source the OS has. A name outside the list is
           refused with bad_source_kinds.
         validation:
           maxLength: 128
@@ -488,7 +300,8 @@ spec:
           the first slice. A cursor is valid only in the agent process that issued it, for this
           request (source kinds, filters and as_of): a token the agent did not issue, one from
           before an agent restart and one carried to a changed request are refused with bad_cursor
-          before any certificate is read.
+          before any certificate is read. A changed list of sources is not refused: the sources it
+          changed are reported as plan_changed in the coverage rows and the discovery goes on.
         validation:
           maxLength: 12288
       issuer:
@@ -606,48 +419,48 @@ spec:
     columns:
       - name: row_kind
         type: string
-        values: [cert, ext, name, san, field, occ, prop, bytes, coverage, cursor, discover]
-        description: 'Row shape discriminator (field 0). Values: cert (one per certificate), ext, name, san and field (the decoded data points of a certificate), occ (one place a certificate was found), prop (a store property of a place), bytes (the exact encoded bytes, in chunks), coverage (one per source read), cursor (the token to continue) and discover (the last row of every slice).'
+        values: [cert, ext, name, san, field, occ, prop, propbytes, bytes, coverage, gap, cursor, discover]
+        description: 'Row shape discriminator (field 0). Values: cert (one per certificate), ext, name, san and field (the decoded data points of a certificate), occ (one place a certificate was found), prop (a store property of a place), propbytes (the raw value of a property over 64 KiB, in chunks), bytes (the exact encoded bytes, in chunks), coverage (one per source read), gap (one place a source could not read), cursor (the token to continue) and discover (the last row of every slice).'
         example: cert
         platforms: [windows, linux, darwin]
       - name: field_1
         type: string
-        description: 'cert, ext, name, san, field, prop and bytes: the object id, the SHA-256 of the exact bytes (lowercase hex). occ: the object id as well. coverage: the source id. cursor: the token to pass back as the cursor parameter. discover: the status, ok, invalid, busy or internal_error.'
+        description: 'cert, ext, name, san, field, prop, propbytes and bytes: the object id, the SHA-256 of the exact bytes (lowercase hex). occ: the object id as well. coverage: the source id. gap: the source id. cursor: the token to pass back as the cursor parameter. discover: the status, ok, invalid, busy or internal_error.'
         example: 0f7c2a51e9d3b6a84c1d0e5f7a9b2c3d4e6f8091a2b3c4d5e6f708192a3b4c5d
         platforms: [windows, linux, darwin]
       - name: field_2
         type: string
-        description: 'cert: the object kind (x509, ssh_cert, ssh_key, openpgp, crl, ctl, csr, attr_cert, ocsp_response, timestamp_token, cvc or jwk). ext: the order of the extension in the certificate. name: subject or issuer. san: subject or issuer. field: the key. occ: the occurrence id (occ_id), 32 hex digits naming one place the object sits; (id, occ_id) is the key of an occ row and the join key of its prop rows. prop: the occurrence id. bytes: the offset of this chunk. coverage: the source kind (machine, user, service, policy, enterprise, trust, firmware or file). discover: the reason, or "-".'
+        description: 'cert: the object kind (x509, ssh_cert, ssh_key, openpgp, crl, ctl, csr, attr_cert, ocsp_response, timestamp_token, cvc or jwk). ext: the order of the extension in the certificate. name: subject or issuer. san: subject or issuer. field: the key. occ: the occurrence id (occ_id), 32 hex digits naming one place the object sits; (id, occ_id) is the key of an occ row and the join key of its prop rows. prop and propbytes: the occurrence id. bytes: the offset of this chunk. coverage: the source kind (machine, user, service, policy, enterprise, trust, firmware or file). gap: the reason, one token of the closed list. discover: the reason, or "-".'
         example: x509
         platforms: [windows, linux, darwin]
       - name: field_3
         type: string
-        description: 'cert: how far the object decoded (ok, failed, skipped, unsupported or raw). ext: the extension OID. name: the RDN index. san: the index of the name. field: the value type (text, int, time, oid, bytes or bool). occ: the source kind of the place. prop: the property key. bytes: the total length of the object. coverage: the state (complete, partial, inaccessible, unsupported or not_attempted). discover: seq=<n>, the slice number.'
+        description: 'cert: how far the object decoded (ok, failed, skipped, unsupported or raw). ext: the extension OID. name: the RDN index. san: the index of the name. field: the value type (text, int, time, oid, bytes or bool). occ: the source kind of the place. prop and propbytes: the property key. bytes: the total length of the object. coverage: the state (complete, partial, inaccessible, unsupported, not_attempted or continuing). gap: the path of the file, directory or link the source could not read, cut at 1024 bytes. discover: seq=<n>, the slice number.'
         example: ok
         platforms: [windows, linux, darwin]
       - name: field_4
         type: string
-        description: 'cert: the subject name (for an SSH certificate its key id, for an OpenPGP key its first user id, "-" for a plain SSH key), or "-" when it is over 4096 bytes (then the field row x509.subject_name locates it). ext: critical, true or false. name: the attribute index. san: the name type. field: the value, or "-" when it is over 4096 bytes and located by its span. occ: the source id. prop: the property type. bytes: the chunk as base64. coverage: the closed reason, or "-". discover: q=<8 hex>, a short name for this request that reveals neither its filters nor its cursor.'
+        description: 'cert: the subject name (for an SSH certificate its key id, for an OpenPGP key its first user id, "-" for a plain SSH key), or "-" when it is over 4096 bytes (then the field row x509.subject_name locates it). ext: critical, true or false. name: the attribute index. san: the name type. field: the value, or "-" when it is over 4096 bytes and located by its span. occ: the source id. prop: the property type. propbytes: the offset of this chunk of the raw value of the property. bytes: the chunk as base64. coverage: the reasons the source met in this slice, in the order met (at most eight, each followed by *<count> when met more than once, then more_reasons), or "-". discover: q=<8 hex>, a short name for this request that reveals neither its filters nor its cursor.'
         example: CN=Example Root CA,O=Example
         platforms: [windows, linux, darwin]
       - name: field_5
         type: string
-        description: 'cert: the issuer name (for an SSH certificate the fingerprint of its signing key, "-" for a plain SSH key and for an OpenPGP key), or "-". ext: how the extension decoded. name: the attribute OID. san: the name value. field: the offset of the value in the object, or "-" for a computed value. occ: the store id. prop: the value, text as text and bytes as lowercase hex, never a key. coverage: objects=<n>, the objects read from the source in this slice. discover: as_of=<RFC 3339 or "-">.'
+        description: 'cert: the issuer name (for an SSH certificate the fingerprint of its signing key, "-" for a plain SSH key and for an OpenPGP key), or "-". ext: how the extension decoded. name: the attribute OID. san: the name value. field: the offset of the value in the object, or "-" for a computed value. occ: the store id. prop: the value, text as text and bytes as lowercase hex, never a key, or "-" for a property over 64 KiB. propbytes: the total length of the raw value of the property. coverage: objects=<n>, the objects read from the source in this slice. discover: as_of=<RFC 3339 or "-">.'
         example: CN=Example Root CA,O=Example
         platforms: [windows, linux, darwin]
       - name: field_6
         type: string
-        description: 'cert: not_before as RFC 3339 UTC (for an SSH certificate the start of its validity, for an OpenPGP key its creation time), or "-". ext: the length of the extension value. name: the string type of the attribute. san: the offset of the value in the object, or "-". field: the length of the value in the object, or "-". occ: the store or path. prop: the raw length of the property. discover: coverage=complete or partial; partial when any source so far was not read in full (it does not say whether more slices follow: the cursor row does).'
+        description: 'cert: not_before as RFC 3339 UTC (for an SSH certificate the start of its validity, for an OpenPGP key its creation time), or "-". ext: the length of the extension value. name: the string type of the attribute. san: the offset of the value in the object, or "-". field: the length of the value in the object, or "-". occ: the store or path. prop: the raw length of the property. propbytes: the chunk of the raw value of the property as base64, text and bytes alike. discover: coverage=complete or partial; complete only on the slice that finishes the plan with no source ended in a gap or left unattempted (a source that is unsupported is neither), so a slice that leaves a cursor is partial.'
         example: "2024-01-09T00:00:00Z"
         platforms: [windows, linux, darwin]
       - name: field_7
         type: string
-        description: 'cert: not_after as RFC 3339 UTC (for an SSH certificate the end of its validity, "-" for one past year 9999; for an OpenPGP key its expiry, "-" for one that never expires), or "-". ext: the extension value as lowercase hex, or "-" when it is over 2048 bytes (the bytes rows carry it). name: the attribute value. san: the length of the value in the object, or "-". occ: the user the place belongs to, or "-".'
+        description: 'cert: not_after as RFC 3339 UTC (for an SSH certificate the end of its validity, "-" for one past year 9999; for an OpenPGP key its expiry, "-" for one that never expires), or "-". ext: the extension value as lowercase hex, or "-" when it is over 2048 bytes (the bytes rows carry it). name: the attribute value. san: the length of the value in the object, or "-". occ: the user the place belongs to, or "-". discover: gaps=<n>, the sources that ended partial or inaccessible, counted once each over the whole call.'
         example: "2034-01-09T00:00:00Z"
         platforms: [windows, linux, darwin]
       - name: field_8
         type: string
-        description: 'cert: the public key algorithm, or "-". ext: the offset of the extension value in the object. name: the offset of the value in the object, or "-". occ: the container (a keychain or a file within a bundle), or "-".'
+        description: 'cert: the public key algorithm, or "-". ext: the offset of the extension value in the object. name: the offset of the value in the object, or "-". occ: the container (a keychain or a file within a bundle), or "-". discover: not_attempted=<n>, the sources left unattempted, counted once each over the whole call.'
         example: rsaEncryption
         platforms: [windows, linux, darwin]
       - name: field_9
@@ -670,6 +483,18 @@ spec:
         - row_kind
       operations:
         - count
+
+  visualization:
+    # One pie over the cert rows of a discover answer (field 0 is the row kind, field 5 the issuer). Best demoed
+    # with a narrowing `where` filter; with none, the same chart shows the top issuers of the whole estate.
+    type: pie
+    processor: single_series
+    title: Certificates by issuer
+    whereField: 0
+    whereEquals: cert
+    labelField: 5       # issuer: typically a CA distinguished name
+    maxCategories: 8    # collapse the long tail into "Other"
+    valueLabel: Certificates
 
   readablePayload: "Discover certificates (sources=${source_kinds}, where=${where})"
 
@@ -727,9 +552,14 @@ metadata:
     a packaged JDK, stock macOS ssh) meets one on every call and reads partial every time. A source that cannot
     be read on this OS is a coverage row with the state unsupported and a closed reason; it does
     not make the answer partial. One call is one slice of the report: repeat the call with the token
-    of the cursor row of the previous slice until a slice answers without one; the report is read
-    one source at a time, a cursor is valid only in the agent process that issued it, and a slice is
-    not a snapshot. On by default on every OS, dispatched under Security:Read with no approval;
+    of the cursor row of the previous slice until a slice answers without one. A second call of the action, or
+    a device that reads busy, is answered busy with the reason action_in_progress or device_busy and the cursor it
+    was given, and reads nothing. The report is read one source at a time, a cursor is valid only in the agent
+    process that issued it and names the source it stands in (a source that left the list ends with its own
+    coverage row, partial with plan_changed, and the report reads on), a source that three slices in a row leave
+    where they found it is partial with no_progress, and a slice is not a snapshot. A source is collected once and
+    its next slices are served from the collection (at most 20,000 rows and 16 MiB): a source over that bound is read
+    in windows, and one a slice cannot reach the cursor's row of within its 30 seconds is partial with source_work_budget. On by default on every OS, dispatched under Security:Read with no approval;
     what it stores is readable only with a global Forensics:Read, as is every certificates action's
     stored result. Connection, site, instance and listener names and certificate paths appear in
     the rows as written (a profile file name of NetworkManager or OpenVPN is replaced by its
@@ -762,9 +592,9 @@ spec:
         displayName: Implementation
         description: >
           Optional: report the sources of one implementation (openssl, nginx, sshd, schannel and the
-          like; the README lists them). An implementation no OS has is refused with
-          unknown_implementation; one only another OS has answers ok with the reason no_source_here
-          and no coverage row.
+          like; the README lists them). An implementation no OS has, in the family named by
+          `family`, is refused with unknown_implementation; one only another OS has answers ok with
+          the reason no_source_here and no coverage row.
         validation:
           maxLength: 64
       cursor:
@@ -775,7 +605,8 @@ spec:
           first slice. A cursor is valid only in the agent process that issued it, for this request
           (family and implementation): a token the agent did not issue, one from before an agent
           restart and one carried to a changed request are refused with bad_cursor before anything is
-          read: start the report again with no cursor.
+          read: start the report again with no cursor. A changed list of sources is not refused: the
+          sources it changed are reported as plan_changed in the coverage rows and the report goes on.
         validation:
           maxLength: 1024
 
@@ -789,42 +620,42 @@ spec:
         platforms: [windows, linux, darwin]
       - name: field_1
         type: string
-        description: 'proto and binding: the family (tls, ssh or ipsec). coverage: the source id. cursor: the token to pass back as the cursor parameter. protocols: the status, ok, invalid, busy or internal_error.'
+        description: 'proto and binding: the family (tls, ssh or ipsec). coverage: the source id, or plan for the one row a plan that changed since the cursor was issued gets. cursor: the token to pass back as the cursor parameter. protocols: the status, ok, invalid, busy or internal_error.'
         example: tls
         platforms: [windows, linux, darwin]
       - name: field_2
         type: string
-        description: 'proto and binding: the implementation (the software the source is the configuration of). coverage: the source kind (file, registry or unsupported). protocols: the reason, or "-" (bad_family, unknown_implementation, bad_cursor, device_busy, key_unavailable, boundaries_failed, cursor_unavailable, action_failed, or no_source_here, whose trailer reads coverage=complete because no source of that implementation exists on this OS).'
+        description: 'proto and binding: the implementation (the software the source is the configuration of). coverage: the source kind (file, registry or unsupported), or plan on the plan row. protocols: the reason, or "-" (bad_family, unknown_implementation, bad_cursor, device_busy, action_in_progress, key_unavailable, plan_failed, slice_failed, cursor_unavailable, action_failed, or no_source_here, whose trailer reads coverage=complete because no source of that implementation exists on this OS).'
         example: nginx
         platforms: [windows, linux, darwin]
       - name: field_3
         type: string
-        description: 'proto and binding: the role of the setting or service (client, server, both or unknown). coverage: the state (complete, partial, inaccessible, unsupported or not_attempted). protocols: seq=<n>, the slice number.'
+        description: 'proto and binding: the role of the setting or service (client, server, both or unknown). coverage: the state (complete, partial, inaccessible, unsupported, not_attempted or continuing). protocols: seq=<n>, the slice number.'
         example: server
         platforms: [windows, linux, darwin]
       - name: field_4
         type: string
-        description: 'proto: the origin (explicit when the source sets it, default when it does not, or unknown). binding: the source id. coverage: the closed reason, or "-": absent, unreadable, refused_mount, mount_table_unreadable, link_not_followed, not_regular, config_over_parse_bound, value_over_bound, include_depth, include_files, include_entries, include_unsupported, include_path_refused, unsupported_layout, named_file_absent, unsupported_encoding, registry_child_cap, malformed_config, malformed_xml, block_ref_cap, path_unresolved, binary_plist_unsupported, no_fixed_location, implicit_certificate_selection, no_system_policy_file, ipsec_policy_format, profiles_not_readable, winrm_listener_format, permission_denied, changed, source_row_cap, binding_unresolved, source_changed, source_work_budget, slice_continues, source_failed, no_source_here, deadline_exceeded, call_in_progress or abandoned_call_pending. protocols: q=<8 hex>, a short name for this request that reveals neither its filters nor its cursor.'
+        description: 'proto: the origin (explicit when the source sets it, default when it does not, or unknown). binding: the source id. coverage: the reasons the source met in this slice, in the order met (at most eight, each followed by *<count> when met more than once, then more_reasons; each reason is one of the closed set after the dash, or plan_changed, on the row of a source or of the plan that changed since the cursor was issued, or no_progress, on the row of a source that three slices in a row left where they found it), or "-": absent, unreadable, refused_mount, mount_table_unreadable, link_not_followed, not_regular, config_over_parse_bound, value_over_bound, include_depth, include_files, include_entries, include_unsupported, include_path_refused, unsupported_layout, named_file_absent, unsupported_encoding, registry_child_cap, malformed_config, malformed_xml, block_ref_cap, path_unresolved, binary_plist_unsupported, no_fixed_location, implicit_certificate_selection, no_system_policy_file, ipsec_policy_format, profiles_not_readable, winrm_listener_format, permission_denied, changed, source_row_cap, binding_unresolved, source_changed, source_work_budget, source_failed, no_source_here, deadline_exceeded, call_in_progress or abandoned_call_pending. protocols: q=<8 hex>, a short name for this request that reveals neither its filters nor its cursor.'
         example: explicit
         platforms: [windows, linux, darwin]
       - name: field_5
         type: string
-        description: 'proto: the source id. binding: the locator, the file and line or the registry key of the reference (a per-profile source gives its directory and the profile position instead of a file name). coverage: rows=<n>, the rows written from the source in this slice. protocols: coverage=complete or partial; complete only when the whole report has been read and no source ended with a gap (a source that is unsupported, or has no system policy file to read, is not a gap).'
+        description: 'proto: the source id. binding: the locator, the file and line or the registry key of the reference (a per-profile source gives its directory and the profile position instead of a file name). coverage: rows=<n>, the rows written from the source in this slice. protocols: as_of=-, always a dash (the action has no time).'
         example: linux.nginx
         platforms: [windows, linux, darwin]
       - name: field_6
         type: string
-        description: 'proto: the locator, the file and line or the registry key and value the setting was read from. binding: the scope, the block or listener the binding sits in.'
+        description: 'proto: the locator, the file and line or the registry key and value the setting was read from. binding: the scope, the block or listener the binding sits in. protocols: coverage=complete or partial; complete only on the slice that finishes the report with no source ended in a gap or left unattempted (a source that is unsupported, or has no system policy file to read, is neither), so a slice that leaves a cursor is partial.'
         example: /etc/nginx/nginx.conf:12
         platforms: [windows, linux, darwin]
       - name: field_7
         type: string
-        description: 'proto: the scope, the block the setting sits in (global, a server block, a Match or Host section); a field of the row over its bound is a dash and its length is appended here as ;<field>_bytes=<n> (a locator, scope or key over 4 KiB is bounded the same way). binding: the endpoint the certificate is for.'
+        description: 'proto: the scope, the block the setting sits in (global, a server block, a Match or Host section); a field of the row over its bound is a dash and its length is appended here as ;<field>_bytes=<n> (a locator, scope or key over 4 KiB is bounded the same way). binding: the endpoint the certificate is for. protocols: gaps=<n>, the sources that ended partial or inaccessible, counted once each over the whole call.'
         example: http
         platforms: [windows, linux, darwin]
       - name: field_8
         type: string
-        description: 'proto: the key, as the source spells it, lower case. binding: the reference kind (sha1, path or none).'
+        description: 'proto: the key, as the source spells it, lower case. binding: the reference kind (sha1, path or none). protocols: not_attempted=<n>, the sources left unattempted, counted once each over the whole call.'
         example: ssl_protocols
         platforms: [windows, linux, darwin]
       - name: field_9
@@ -950,7 +781,8 @@ metadata:
     Mach-O header is never read whole: its headers and the region that holds its code signature are read,
     each signature region twice and compared (a PE table entry of another type than PKCS#7 makes the file
     partial with format_unsupported; more than 16 PKCS#7 entries, a universal Mach-O image of more than 16
-    architectures and more than 4,096 certificates in one image make it partial with walk_budget), and each
+    architectures make it partial with walk_budget, and more than 4,096 certificates in one image,
+    across its signatures or inside one, make it partial with resource_exhausted), and each
     certificate the signature carries is reported with
     sign.role (signer, chain, timestamp_signer or timestamp_chain) and sign.format (authenticode or macho); a
     cat catalogue is read in full and reported the same way, with the format catalogue. A signature is read
@@ -976,7 +808,12 @@ metadata:
     trust lists (ctl), OCSP responses (ocsp_response), timestamp tokens (timestamp_token) and
     card-verifiable certificates (cvc) in DER; a trust list or timestamp token that carries certificates
     yields them as x509 objects too. A file under a relatives' extension (crl, csr, req, p10, stl, tsr, tst, ocsp, cvcert, cvc)
-    that holds none of these is partial with unreadable_file (over_object_bound when it is over 4 MiB). A
+    that holds none of these is partial with unreadable_file (over_object_bound when it is over 4 MiB; a
+    revocation list over 4 MiB and up to 16 MiB is delivered in pieces). A certificate over 4 MiB and up to
+    16 MiB is delivered in pieces too, each piece a bytes-row chunk of its own at its absolute offset, and a
+    property over 64 KiB (a PKCS#12 friendly name or a JWK kid, for one) is returned whole as propbytes rows
+    while the long properties of one place total at most 4 MiB; any other object over 4 MiB is
+    over_object_bound. A
     certificate request is reported with its decoded data points and without bytes rows, because its
     attributes can hold a challenge password in clear text; its object id is the SHA-256 of the whole
     request, attributes included, and a value of it over 4,096 bytes is written as a dash with the note
@@ -988,17 +825,31 @@ metadata:
     reason format_unsupported and never parsed: NSS cert8, BCFKS, IBM KDB, BouncyCastle UBER and the
     Windows serialized store (sst). A PKCS#12 safe that needs a legacy cipher is reported partial with
     legacy_cipher_unavailable on every OS, and a keystore no candidate password opens is partial with
-    keystore_locked. Key derivation work is bounded for each file, and a file that would exceed the
-    bound is partial with kdf_over_bound; at most 4096 certificates are read from one file and a
+    keystore_locked. Key derivation work is bounded for each file and for the whole scan, and a file that would exceed the
+    bound is partial with kdf_over_bound (one derivation over the per-derivation limit), resource_exhausted (the file's total or safe count) or walk_budget (the scan has spent all its derivation work); at most 4,096 certificates are read from one file (past
+    that the file is partial with resource_exhausted, a PKCS#12 file included), the nested reads and
+    delivered octets of one file are bounded by the same read budget (resource_exhausted), and a
     directory over its entry cap is partial with walk_budget. A file whose content changed while it was
     read is partial with store_changed_during_read and nothing from it is reported. Filters run on the
     device (source_kinds, where and sixteen convenience parameters, all of which must hold); a filter
     only narrows what is reported and never what is read. One call is one slice of the scan: repeat the
-    call with the token of the cursor row of the previous slice until a slice answers without one. Every
-    answer ends with one discover row (the row kind both actions end with) stating whether the slice ran, and every root read carries a coverage
+    call with the token of the cursor row of the previous slice until a slice answers without one.
+    A second call of the action, or a device that reads busy, is answered busy with the reason action_in_progress
+    or device_busy and the cursor it was given, and reads nothing.
+    A later call with a cursor is also answered busy, with the reason deadline_exceeded, call_in_progress or
+    abandoned_call_pending, when a read its list of sources needs did not answer and the list differs from the
+    cursor's: it reads nothing and returns the cursor it was given. Start again with no cursor if that persists;
+    a cursor made while such a read was unanswered is read against the list the answered read gives, and the
+    difference is reported as plan_changed.
+    Every answer ends with one discover row (the row kind both actions end with) stating whether the slice ran, and every root read carries a coverage
     row stating whether all of it was read, so an empty result is never confusable with an unread one; a
-    cursor is valid only in the agent process that issued it and for the same list of local users, and a
-    slice is not a snapshot. The same certificate found in several places is one cert row with several
+    cursor is valid only in the agent process that issued it and names the root it stands in: a root added or
+    removed since it was issued (a changed list of local users) is reported as plan_changed in the coverage rows
+    and the scan reads on, and a root that three slices in a row leave where they found it is partial with
+    no_progress and the next is read. A directory or file replaced before each of three slices in a row is given up
+    as partial with walk_budget and the scan reads on above it. A slice resumed from a cursor does not read again what the
+    slice before it paid for: the rest of a read that filled the slice is written by the next slice from memory the agent
+    keeps for at most five minutes. A slice is not a snapshot. The same certificate found in several places is one cert row with several
     occ rows (join on id and occ_id). On by default on every OS; dispatched under Security:Read, or under PluginSecret:Read
     when keystore_secret_ref is named, and gated to an administrator or an approval; what it stores is readable only with a global
     Forensics:Read, as is every certificates action's stored result. File paths, aliases and
@@ -1063,9 +914,9 @@ spec:
           The token of the cursor row of the previous slice of this same scan; leave empty for
           the first slice. A cursor is valid only in the agent process that issued it, for this
           request (source kinds, filters and as_of): a token the agent did not issue, one from
-          before an agent restart, one from the discover action and one carried to a changed request or to a
-          changed list of local users are refused with bad_cursor
-          before any certificate is read.
+          before an agent restart, one from the discover action and one carried to a changed request are
+          refused with bad_cursor before any certificate is read. A changed list of local users is not
+          refused: the roots it changed are reported as plan_changed in the coverage rows and the scan goes on.
         validation:
           maxLength: 12288
       keystore_secret_ref:
@@ -1209,48 +1060,48 @@ spec:
     columns:
       - name: row_kind
         type: string
-        values: [cert, ext, name, san, field, occ, prop, bytes, coverage, cursor, discover]
-        description: 'Row shape discriminator (field 0). Values: cert (one per certificate), ext, name, san and field (the decoded data points of a certificate), occ (one place a certificate was found), prop (a store property of a place), bytes (the exact encoded bytes, in chunks), coverage (one per source read), cursor (the token to continue) and discover (the last row of every slice).'
+        values: [cert, ext, name, san, field, occ, prop, propbytes, bytes, coverage, gap, cursor, discover]
+        description: 'Row shape discriminator (field 0). Values: cert (one per certificate), ext, name, san and field (the decoded data points of a certificate), occ (one place a certificate was found), prop (a store property of a place), propbytes (the raw value of a property over 64 KiB, in chunks), bytes (the exact encoded bytes, in chunks), coverage (one per source read), gap (one place a source could not read), cursor (the token to continue) and discover (the last row of every slice).'
         example: cert
         platforms: [windows, linux, darwin]
       - name: field_1
         type: string
-        description: 'cert, ext, name, san, field, prop and bytes: the object id, the SHA-256 of the exact bytes (lowercase hex). occ: the object id as well. coverage: the source id. cursor: the token to pass back as the cursor parameter. discover: the status, ok, invalid, busy or internal_error.'
+        description: 'cert, ext, name, san, field, prop, propbytes and bytes: the object id, the SHA-256 of the exact bytes (lowercase hex). occ: the object id as well. coverage: the source id. gap: the source id. cursor: the token to pass back as the cursor parameter. discover: the status, ok, invalid, busy or internal_error.'
         example: 0f7c2a51e9d3b6a84c1d0e5f7a9b2c3d4e6f8091a2b3c4d5e6f708192a3b4c5d
         platforms: [windows, linux, darwin]
       - name: field_2
         type: string
-        description: 'cert: the object kind (x509, ssh_cert, ssh_key, openpgp, crl, ctl, csr, attr_cert, ocsp_response, timestamp_token, cvc or jwk). ext: the order of the extension in the certificate. name: subject or issuer. san: subject or issuer. field: the key. occ: the occurrence id (occ_id), 32 hex digits naming one place the object sits; (id, occ_id) is the key of an occ row and the join key of its prop rows. prop: the occurrence id. bytes: the offset of this chunk. coverage: the source kind (machine, user, service, policy, enterprise, trust, firmware or file). discover: the reason, or "-".'
+        description: 'cert: the object kind (x509, ssh_cert, ssh_key, openpgp, crl, ctl, csr, attr_cert, ocsp_response, timestamp_token, cvc or jwk). ext: the order of the extension in the certificate. name: subject or issuer. san: subject or issuer. field: the key. occ: the occurrence id (occ_id), 32 hex digits naming one place the object sits; (id, occ_id) is the key of an occ row and the join key of its prop rows. prop and propbytes: the occurrence id. bytes: the offset of this chunk. coverage: the source kind (machine, user, service, policy, enterprise, trust, firmware or file). gap: the reason, one token of the closed list. discover: the reason, or "-".'
         example: x509
         platforms: [windows, linux, darwin]
       - name: field_3
         type: string
-        description: 'cert: how far the object decoded (ok, failed, skipped, unsupported or raw). ext: the extension OID. name: the RDN index. san: the index of the name. field: the value type (text, int, time, oid, bytes or bool). occ: the source kind of the place. prop: the property key. bytes: the total length of the object. coverage: the state (complete, partial, inaccessible, unsupported or not_attempted). discover: seq=<n>, the slice number.'
+        description: 'cert: how far the object decoded (ok, failed, skipped, unsupported or raw). ext: the extension OID. name: the RDN index. san: the index of the name. field: the value type (text, int, time, oid, bytes or bool). occ: the source kind of the place. prop and propbytes: the property key. bytes: the total length of the object. coverage: the state (complete, partial, inaccessible, unsupported, not_attempted or continuing). gap: the path of the file, directory or link the source could not read, cut at 1024 bytes. discover: seq=<n>, the slice number.'
         example: ok
         platforms: [windows, linux, darwin]
       - name: field_4
         type: string
-        description: 'cert: the subject name (for an SSH certificate its key id, for an OpenPGP key its first user id, "-" for a plain SSH key), or "-" when it is over 4096 bytes (then the field row x509.subject_name locates it). ext: critical, true or false. name: the attribute index. san: the name type. field: the value, or "-" when it is over 4096 bytes and located by its span. occ: the source id. prop: the property type. bytes: the chunk as base64. coverage: the closed reason, or "-". discover: q=<8 hex>, a short name for this request that reveals neither its filters nor its cursor.'
+        description: 'cert: the subject name (for an SSH certificate its key id, for an OpenPGP key its first user id, "-" for a plain SSH key), or "-" when it is over 4096 bytes (then the field row x509.subject_name locates it). ext: critical, true or false. name: the attribute index. san: the name type. field: the value, or "-" when it is over 4096 bytes and located by its span. occ: the source id. prop: the property type. propbytes: the offset of this chunk of the raw value of the property. bytes: the chunk as base64. coverage: the reasons the source met in this slice, in the order met (at most eight, each followed by *<count> when met more than once, then more_reasons), or "-". discover: q=<8 hex>, a short name for this request that reveals neither its filters nor its cursor.'
         example: CN=Example Root CA,O=Example
         platforms: [windows, linux, darwin]
       - name: field_5
         type: string
-        description: 'cert: the issuer name (for an SSH certificate the fingerprint of its signing key, "-" for a plain SSH key and for an OpenPGP key), or "-". ext: how the extension decoded. name: the attribute OID. san: the name value. field: the offset of the value in the object, or "-" for a computed value. occ: the store id. prop: the value, text as text and bytes as lowercase hex, never a key. coverage: objects=<n>, the objects read from the source in this slice. discover: as_of=<RFC 3339 or "-">.'
+        description: 'cert: the issuer name (for an SSH certificate the fingerprint of its signing key, "-" for a plain SSH key and for an OpenPGP key), or "-". ext: how the extension decoded. name: the attribute OID. san: the name value. field: the offset of the value in the object, or "-" for a computed value. occ: the store id. prop: the value, text as text and bytes as lowercase hex, never a key, or "-" for a property over 64 KiB. propbytes: the total length of the raw value of the property. coverage: objects=<n>, the objects read from the source in this slice. discover: as_of=<RFC 3339 or "-">.'
         example: CN=Example Root CA,O=Example
         platforms: [windows, linux, darwin]
       - name: field_6
         type: string
-        description: 'cert: not_before as RFC 3339 UTC (for an SSH certificate the start of its validity, for an OpenPGP key its creation time), or "-". ext: the length of the extension value. name: the string type of the attribute. san: the offset of the value in the object, or "-". field: the length of the value in the object, or "-". occ: the store or path. prop: the raw length of the property. discover: coverage=complete or partial; partial when any source so far was not read in full (it does not say whether more slices follow: the cursor row does).'
+        description: 'cert: not_before as RFC 3339 UTC (for an SSH certificate the start of its validity, for an OpenPGP key its creation time), or "-". ext: the length of the extension value. name: the string type of the attribute. san: the offset of the value in the object, or "-". field: the length of the value in the object, or "-". occ: the store or path. prop: the raw length of the property. propbytes: the chunk of the raw value of the property as base64, text and bytes alike. discover: coverage=complete or partial; complete only on the slice that finishes the plan with no source ended in a gap or left unattempted (a source that is unsupported is neither), so a slice that leaves a cursor is partial.'
         example: "2024-01-09T00:00:00Z"
         platforms: [windows, linux, darwin]
       - name: field_7
         type: string
-        description: 'cert: not_after as RFC 3339 UTC (for an SSH certificate the end of its validity, "-" for one past year 9999; for an OpenPGP key its expiry, "-" for one that never expires), or "-". ext: the extension value as lowercase hex, or "-" when it is over 2048 bytes (the bytes rows carry it). name: the attribute value. san: the length of the value in the object, or "-". occ: the user the place belongs to, or "-".'
+        description: 'cert: not_after as RFC 3339 UTC (for an SSH certificate the end of its validity, "-" for one past year 9999; for an OpenPGP key its expiry, "-" for one that never expires), or "-". ext: the extension value as lowercase hex, or "-" when it is over 2048 bytes (the bytes rows carry it). name: the attribute value. san: the length of the value in the object, or "-". occ: the user the place belongs to, or "-". discover: gaps=<n>, the sources that ended partial or inaccessible, counted once each over the whole call.'
         example: "2034-01-09T00:00:00Z"
         platforms: [windows, linux, darwin]
       - name: field_8
         type: string
-        description: 'cert: the public key algorithm, or "-". ext: the offset of the extension value in the object. name: the offset of the value in the object, or "-". occ: the container (a keychain or a file within a bundle), or "-".'
+        description: 'cert: the public key algorithm, or "-". ext: the offset of the extension value in the object. name: the offset of the value in the object, or "-". occ: the container (a keychain or a file within a bundle), or "-". discover: not_attempted=<n>, the sources left unattempted, counted once each over the whole call.'
         example: rsaEncryption
         platforms: [windows, linux, darwin]
       - name: field_9
@@ -1318,16 +1169,21 @@ metadata:
     variables and the shim's MOK lists; macOS and Windows report those two sources, and every OS the TPM
     source, unsupported with the reason not_supported_here), then the fixed locations of the scan action,
     then the disks. The disks are every local mount that the file search's volume plan keeps on Linux and macOS (the
-    local filesystems on its allow-list) and every fixed drive on Windows, each walked to 45 directory
+    local filesystems on its allow-list; in a container the overlay mounted at / when every layer it names is a
+    local directory, and on macOS the volumes of one APFS container as one unit) and every fixed drive on
+    Windows, each walked to 45 directory
     levels below its root, so a directory deeper than that is partial with walk_budget. A directory over
     50,000 entries is read in pages when its listing reports the identity of the directory; a listing that
     reports none is partial with walk_budget and none of its entries is read. Each mount the walk refuses
     has a coverage row: a network or pseudo filesystem, a private namespace, a second mount of one
-    filesystem, a filesystem mounted beneath a network mount and, on macOS, the data volume (it is read
-    through the system volume) are not walked and each has a row, not_attempted (partial for the data
+    filesystem, a filesystem mounted beneath a network mount, on macOS an APFS snapshot mounted away from the
+    root and the data volume (it is read through the system volume, and the part of it that no firmlink names
+    is not walked) are not walked and each has a row, not_attempted (partial for the data
     volume) with the reason network_mount, fstype_not_allowed, private_namespace, duplicate_mount,
-    behind_network_mount or firmlinks_only, so a walk from the root of a system is partial wherever a mount
-    is refused. A drive that is not fixed is not walked on Windows. The per-user profile directories of
+    behind_network_mount, snapshot or firmlinks_only, so a walk from the root of a system is partial wherever
+    a mount is refused. A drive that is not fixed is not walked on Windows. A volume reached by two drive
+    letters is walked once, from its first letter, and each later letter has a row with duplicate_mount; a
+    fixed drive letter that no volume names has a row with volume_unidentified and is not walked. The per-user profile directories of
     Windows and macOS are not read and are named in one coverage row, not_attempted with the reason
     user_dir_unmeasured; on macOS that is a path rule (/Users/<name> except /Users/Shared, /private/var/root
     and the same paths below a volume mounted at /Volumes/<name>), so a macOS home kept anywhere else is
@@ -1358,11 +1214,15 @@ metadata:
     is not opened. Formats read: PEM and DER certificates, PKCS#7, PKCS#12, JKS, JCEKS, BKS and NSS cert9,
     SSH public keys and SSH certificates (authorized_keys, known_hosts and public key lines), OpenPGP public
     keyrings (binary or armored) and the OpenPGP keys of GnuPG keyboxes (a .kbx keybox is read, its X.509
-    blobs are format_unsupported); at most 4096 certificates are read from one file. The relatives of a
+    blobs are format_unsupported); at most 4,096 certificates are read from one file (resource_exhausted past it). The relatives of a
     certificate are read as the scan action reads them, each as an object of its own kind (revocation lists,
     certificate requests and attribute certificates in PEM or DER; certificate trust lists, OCSP responses,
     timestamp tokens and card-verifiable certificates in DER), and a file under a relatives' extension that holds none of these is partial with unreadable_file
-    (over_object_bound when it is over 4 MiB). A certificate request is reported with its decoded data
+    (over_object_bound when it is over 4 MiB; a revocation list over 4 MiB and up to 16 MiB is delivered in
+    pieces). A certificate over 4 MiB and up to 16 MiB is delivered in pieces too, each piece a bytes-row chunk
+    of its own at its absolute offset, and a property over 64 KiB (a PKCS#12 friendly name or a JWK kid, for one)
+    is returned whole as propbytes rows while the long properties of one place total at most 4 MiB; any other
+    object over 4 MiB is over_object_bound. A certificate request is reported with its decoded data
     points and without bytes rows, because its attributes can hold a challenge password in clear text; its
     object id is the SHA-256 of the whole request, attributes included, and a value of it over 4,096 bytes is
     written as a dash and the notes column of its cert row says so. A key comment, an
@@ -1371,21 +1231,35 @@ metadata:
     format_unsupported and never parsed: NSS cert8, BCFKS, IBM KDB, BouncyCastle UBER and the Windows
     serialized store (sst). A PKCS#12 safe that needs a legacy cipher is reported partial with
     legacy_cipher_unavailable on every OS, a keystore no candidate password opens is partial with
-    keystore_locked, and a file that would exceed the key derivation bound is partial with kdf_over_bound. A
+    keystore_locked, and a file that would exceed the key derivation bound is partial with kdf_over_bound or resource_exhausted, or with walk_budget when the walk has spent all its derivation work. A
     file whose content changed while it was read is partial with store_changed_during_read and nothing from
     it is reported. One walk runs at a time on a device: a second call, or a device that is busy, answers
-    busy with the cursor it was given and reads nothing (the call that is the first use of an approval
+    busy with the cursor it was given, the reason action_in_progress or device_busy, and reads nothing (the call that is the first use of an approval
     spends it even when it reads nothing, busy or a refused cursor; a slice that rides an already-spent
-    approval consumes none). A slice ends after 60 seconds: a file the clock cut is read again by the next
-    slice, and its third cut is partial with deadline_exceeded; a directory whose listing cannot finish in
-    time is skipped after three tries and is partial with no_progress, and is not named. Filters run on the
+    approval consumes none). A later slice is also answered busy, with the reason deadline_exceeded, call_in_progress or
+    abandoned_call_pending, when a read its list of sources needs did not answer and the list differs from the
+    cursor's: it reads nothing and returns the cursor it was given. Start again with no cursor if that persists;
+    a cursor made while such a read was unanswered is read against the list the answered read gives, and the
+    difference is reported as plan_changed.
+    A slice ends after 60 seconds: a file the clock cut as the first read of a slice is read again by the next
+    slice, and its third such cut is partial with deadline_exceeded (a cut after other files of the slice were read,
+    after the slice held files, and one the device's load made, spends no try); a directory whose listing cannot finish in
+    time is skipped after three tries: the source is partial with no_progress and a gap row names the directory. A directory
+    a pass of the walk keeps reading across slices is progress for sixteen slices in a row and then partial with walk_budget,
+    and a directory or file replaced before each of three slices in a row is given up as partial with walk_budget with the walk
+    going on above it. The rest of a read that filled a slice is written by the next slice from memory the agent keeps for
+    at most five minutes.
+    A source that three slices in a row leave where they found it is partial with no_progress, and the next source is
+    read; a slice the device's load cuts before it has moved is answered busy with the reason device_busy and the cursor
+    it was given, and counts toward none of the three. Filters run on the
     device (source_kinds, where and sixteen convenience parameters, all of which must hold); a filter only
     narrows what is reported and never what is read. One call is one slice of the walk: repeat the call with
     the token of the cursor row of the previous slice until a slice answers without one. Every answer ends
     with one discover row (the row kind all three actions end with) stating whether the slice ran, and every
     source read carries a coverage row stating whether all of it was read, so an empty result is never
-    confusable with an unread one; a cursor is valid only in the agent process that issued it and while the
-    list of local disks is the one it was issued for, and a slice is not a snapshot. The same certificate
+    confusable with an unread one; a cursor is valid only in the agent process that issued it and names the
+    source it stands in: a disk added or removed since it was issued is reported as plan_changed in the coverage
+    rows and the walk reads on, and a slice is not a snapshot. The same certificate
     found in several places is one cert row with several occ rows (join on id and occ_id). On by default on
     every OS; dispatched under Security:Read and gated to an administrator or an approval. Over raw MCP one
     approval covers the slices of one walk on one device for twenty-four hours from its first use or until
@@ -1459,8 +1333,9 @@ spec:
           the first slice. A cursor is valid only in the agent process that issued it, for this
           request (source kinds, filters and as_of): a token the agent did not issue, one sealed
           under a key this agent process does not hold (an agent restart draws a new key), one from the
-          discover or scan action and one carried to a changed request or to a changed list of local
-          disks are refused with bad_cursor before any certificate is read.
+          discover or scan action and one carried to a changed request are refused with bad_cursor before
+          any certificate is read. A changed list of local disks is not refused: the units it changed are
+          reported as plan_changed in the coverage rows and the walk goes on.
         validation:
           maxLength: 65408
       issuer:
@@ -1578,48 +1453,48 @@ spec:
     columns:
       - name: row_kind
         type: string
-        values: [cert, ext, name, san, field, occ, prop, bytes, coverage, cursor, discover]
-        description: 'Row shape discriminator (field 0). Values: cert (one per certificate), ext, name, san and field (the decoded data points of a certificate), occ (one place a certificate was found), prop (a store property of a place), bytes (the exact encoded bytes, in chunks), coverage (one per source read), cursor (the token to continue) and discover (the last row of every slice).'
+        values: [cert, ext, name, san, field, occ, prop, propbytes, bytes, coverage, gap, cursor, discover]
+        description: 'Row shape discriminator (field 0). Values: cert (one per certificate), ext, name, san and field (the decoded data points of a certificate), occ (one place a certificate was found), prop (a store property of a place), propbytes (the raw value of a property over 64 KiB, in chunks), bytes (the exact encoded bytes, in chunks), coverage (one per source read), gap (one place a source could not read), cursor (the token to continue) and discover (the last row of every slice).'
         example: cert
         platforms: [windows, linux, darwin]
       - name: field_1
         type: string
-        description: 'cert, ext, name, san, field, prop and bytes: the object id, the SHA-256 of the exact bytes (lowercase hex). occ: the object id as well. coverage: the source id. cursor: the token to pass back as the cursor parameter. discover: the status, ok, invalid, busy or internal_error.'
+        description: 'cert, ext, name, san, field, prop, propbytes and bytes: the object id, the SHA-256 of the exact bytes (lowercase hex). occ: the object id as well. coverage: the source id. gap: the source id. cursor: the token to pass back as the cursor parameter. discover: the status, ok, invalid, busy or internal_error.'
         example: 0f7c2a51e9d3b6a84c1d0e5f7a9b2c3d4e6f8091a2b3c4d5e6f708192a3b4c5d
         platforms: [windows, linux, darwin]
       - name: field_2
         type: string
-        description: 'cert: the object kind (x509, ssh_cert, ssh_key, openpgp, crl, ctl, csr, attr_cert, ocsp_response, timestamp_token, cvc or jwk). ext: the order of the extension in the certificate. name: subject or issuer. san: subject or issuer. field: the key. occ: the occurrence id (occ_id), 32 hex digits naming one place the object sits; (id, occ_id) is the key of an occ row and the join key of its prop rows. prop: the occurrence id. bytes: the offset of this chunk. coverage: the source kind (machine, user, service, policy, enterprise, trust, firmware, file or disk). discover: the reason, or "-".'
+        description: 'cert: the object kind (x509, ssh_cert, ssh_key, openpgp, crl, ctl, csr, attr_cert, ocsp_response, timestamp_token, cvc or jwk). ext: the order of the extension in the certificate. name: subject or issuer. san: subject or issuer. field: the key. occ: the occurrence id (occ_id), 32 hex digits naming one place the object sits; (id, occ_id) is the key of an occ row and the join key of its prop rows. prop and propbytes: the occurrence id. bytes: the offset of this chunk. coverage: the source kind (machine, user, service, policy, enterprise, trust, firmware, file or disk). gap: the reason, one token of the closed list. discover: the reason, or "-".'
         example: x509
         platforms: [windows, linux, darwin]
       - name: field_3
         type: string
-        description: 'cert: how far the object decoded (ok, failed, skipped, unsupported or raw). ext: the extension OID. name: the RDN index. san: the index of the name. field: the value type (text, int, time, oid, bytes or bool). occ: the source kind of the place. prop: the property key. bytes: the total length of the object. coverage: the state (complete, partial, inaccessible, unsupported or not_attempted). discover: seq=<n>, the slice number.'
+        description: 'cert: how far the object decoded (ok, failed, skipped, unsupported or raw). ext: the extension OID. name: the RDN index. san: the index of the name. field: the value type (text, int, time, oid, bytes or bool). occ: the source kind of the place. prop and propbytes: the property key. bytes: the total length of the object. coverage: the state (complete, partial, inaccessible, unsupported, not_attempted or continuing). gap: the path of the file, directory or link the source could not read, cut at 1024 bytes. discover: seq=<n>, the slice number.'
         example: ok
         platforms: [windows, linux, darwin]
       - name: field_4
         type: string
-        description: 'cert: the subject name (for an SSH certificate its key id, for an OpenPGP key its first user id, "-" for a plain SSH key), or "-" when it is over 4096 bytes (then the field row x509.subject_name locates it). ext: critical, true or false. name: the attribute index. san: the name type. field: the value, or "-" when it is over 4096 bytes and located by its span. occ: the source id. prop: the property type. bytes: the chunk as base64. coverage: the closed reason, or "-". discover: q=<8 hex>, a short name for this request that reveals neither its filters nor its cursor.'
+        description: 'cert: the subject name (for an SSH certificate its key id, for an OpenPGP key its first user id, "-" for a plain SSH key), or "-" when it is over 4096 bytes (then the field row x509.subject_name locates it). ext: critical, true or false. name: the attribute index. san: the name type. field: the value, or "-" when it is over 4096 bytes and located by its span. occ: the source id. prop: the property type. propbytes: the offset of this chunk of the raw value of the property. bytes: the chunk as base64. coverage: the reasons the source met in this slice, in the order met (at most eight, each followed by *<count> when met more than once, then more_reasons), or "-". discover: q=<8 hex>, a short name for this request that reveals neither its filters nor its cursor.'
         example: CN=Example Root CA,O=Example
         platforms: [windows, linux, darwin]
       - name: field_5
         type: string
-        description: 'cert: the issuer name (for an SSH certificate the fingerprint of its signing key, "-" for a plain SSH key and for an OpenPGP key), or "-". ext: how the extension decoded. name: the attribute OID. san: the name value. field: the offset of the value in the object, or "-" for a computed value. occ: the store id. prop: the value, text as text and bytes as lowercase hex, never a key. coverage: objects=<n>, the objects read from the source in this slice. discover: as_of=<RFC 3339 or "-">.'
+        description: 'cert: the issuer name (for an SSH certificate the fingerprint of its signing key, "-" for a plain SSH key and for an OpenPGP key), or "-". ext: how the extension decoded. name: the attribute OID. san: the name value. field: the offset of the value in the object, or "-" for a computed value. occ: the store id. prop: the value, text as text and bytes as lowercase hex, never a key, or "-" for a property over 64 KiB. propbytes: the total length of the raw value of the property. coverage: objects=<n>, the objects read from the source in this slice. discover: as_of=<RFC 3339 or "-">.'
         example: CN=Example Root CA,O=Example
         platforms: [windows, linux, darwin]
       - name: field_6
         type: string
-        description: 'cert: not_before as RFC 3339 UTC (for an SSH certificate the start of its validity, for an OpenPGP key its creation time), or "-". ext: the length of the extension value. name: the string type of the attribute. san: the offset of the value in the object, or "-". field: the length of the value in the object, or "-". occ: the store or path. prop: the raw length of the property. discover: coverage=complete or partial; partial when any source so far was not read in full (it does not say whether more slices follow: the cursor row does).'
+        description: 'cert: not_before as RFC 3339 UTC (for an SSH certificate the start of its validity, for an OpenPGP key its creation time), or "-". ext: the length of the extension value. name: the string type of the attribute. san: the offset of the value in the object, or "-". field: the length of the value in the object, or "-". occ: the store or path. prop: the raw length of the property. propbytes: the chunk of the raw value of the property as base64, text and bytes alike. discover: coverage=complete or partial; complete only on the slice that finishes the plan with no source ended in a gap or left unattempted (a source that is unsupported is neither), so a slice that leaves a cursor is partial.'
         example: "2024-01-09T00:00:00Z"
         platforms: [windows, linux, darwin]
       - name: field_7
         type: string
-        description: 'cert: not_after as RFC 3339 UTC (for an SSH certificate the end of its validity, "-" for one past year 9999; for an OpenPGP key its expiry, "-" for one that never expires), or "-". ext: the extension value as lowercase hex, or "-" when it is over 2048 bytes (the bytes rows carry it). name: the attribute value. san: the length of the value in the object, or "-". occ: the user the place belongs to, or "-".'
+        description: 'cert: not_after as RFC 3339 UTC (for an SSH certificate the end of its validity, "-" for one past year 9999; for an OpenPGP key its expiry, "-" for one that never expires), or "-". ext: the extension value as lowercase hex, or "-" when it is over 2048 bytes (the bytes rows carry it). name: the attribute value. san: the length of the value in the object, or "-". occ: the user the place belongs to, or "-". discover: gaps=<n>, the sources that ended partial or inaccessible, counted once each over the whole call.'
         example: "2034-01-09T00:00:00Z"
         platforms: [windows, linux, darwin]
       - name: field_8
         type: string
-        description: 'cert: the public key algorithm, or "-". ext: the offset of the extension value in the object. name: the offset of the value in the object, or "-". occ: the container (a keychain or a file within a bundle), or "-".'
+        description: 'cert: the public key algorithm, or "-". ext: the offset of the extension value in the object. name: the offset of the value in the object, or "-". occ: the container (a keychain or a file within a bundle), or "-". discover: not_attempted=<n>, the sources left unattempted, counted once each over the whole call.'
         example: rsaEncryption
         platforms: [windows, linux, darwin]
       - name: field_9

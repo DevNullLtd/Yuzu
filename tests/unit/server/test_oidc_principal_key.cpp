@@ -68,8 +68,8 @@ TEST_CASE("AuthManager: two OIDC logins with same display name but different "
     auto token_a = mgr.create_oidc_session("Alex Kim", "alex.k@corp.example", "sub-AAA", iss);
     auto token_b = mgr.create_oidc_session("Alex Kim", "alex.kim2@corp.example", "sub-BBB", iss);
 
-    auto sess_a = mgr.validate_session(token_a);
-    auto sess_b = mgr.validate_session(token_b);
+    auto sess_a = mgr.validate_session(token_a, SessionTouch::kSlide);
+    auto sess_b = mgr.validate_session(token_b, SessionTouch::kSlide);
     REQUIRE(sess_a.has_value());
     REQUIRE(sess_b.has_value());
 
@@ -111,7 +111,7 @@ TEST_CASE("AuthManager: OIDC rename (same sub, changed name) keeps the stable "
     const std::string iss = "https://idp.example.com/";
 
     auto token1 = mgr.create_oidc_session("Pat Original", "pat@corp.example", "sub-PAT", iss);
-    auto sess1 = mgr.validate_session(token1);
+    auto sess1 = mgr.validate_session(token1, SessionTouch::kSlide);
     REQUIRE(sess1.has_value());
     const std::string stable_username = sess1->username;
 
@@ -124,7 +124,7 @@ TEST_CASE("AuthManager: OIDC rename (same sub, changed name) keeps the stable "
     // Same sub, changed display name and email (legal name change / IdP
     // profile update) — simulates a second login.
     auto token2 = mgr.create_oidc_session("Pat Renamed", "pat.renamed@corp.example", "sub-PAT", iss);
-    auto sess2 = mgr.validate_session(token2);
+    auto sess2 = mgr.validate_session(token2, SessionTouch::kSlide);
     REQUIRE(sess2.has_value());
 
     // Stable username is UNCHANGED across the rename.
@@ -335,7 +335,7 @@ TEST_CASE("AuthManager: the OIDC session-created log line neutralizes IdP line b
     check_no_line_breaks(logs);
 
     // The VALUES used for the session are never folded.
-    auto sess = mgr.validate_session(token);
+    auto sess = mgr.validate_session(token, SessionTouch::kSlide);
     REQUIRE(sess.has_value());
     CHECK(sess->username == "oidc:" + iss + "#" + sub);
     CHECK(sess->oidc_sub == sub);

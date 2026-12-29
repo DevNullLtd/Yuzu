@@ -95,8 +95,8 @@ const YuzuActionDescriptor kActionDescriptors[] = {
         {YUZU_SUPPORT_SUPPORTED, 1,
          "/proc/self/mountinfo + /sys/class/block/<name>/{dev,size,partition,slaves,dm/name}",
          "one row per mounted block device, with the whole disks under it (a partition's disk; "
-         "the disks under a logical volume or md array, walked through slaves) and every mount "
-         "point; total_bytes is the raw media size from sysfs. Network mounts, pseudo "
+         "the disks under a logical volume or md array, walked through slaves) and its mount "
+         "points, at most 32 (more answers constrained, mount_points_capped); total_bytes is the raw media size from sysfs. Network mounts, pseudo "
          "filesystems, loop-backed image mounts and zfs datasets are not listed, and nothing "
          "under a mount point is opened. A source or attribute that cannot be read answers a "
          "constrained or unavailable status, never an empty success"},
@@ -120,13 +120,17 @@ const YuzuActionDescriptor kActionDescriptors[] = {
     {
         /* .action      = */ "partitions",
         /* .linux_leg   = */
-        {YUZU_SUPPORT_SUPPORTED, 1, "/proc/self/mountinfo + /sys/class/block/<name>/{dev,size,partition}",
-         "one row per block device that has a partition number, with its disk, size, the mounted "
-         "filesystem type and mount points; the partition type is the mounted filesystem or '-' "
+        {YUZU_SUPPORT_SUPPORTED, 1,
+         "/proc/self/mountinfo + /sys/class/block/<name>/{dev,size,partition,dm/uuid,slaves}",
+         "one row per block device that has a partition number, and per device-mapper partition map "
+         "(uuid part<N>-, listed under its one underlying device; one with none or several "
+         "underlying devices has disk '-' and constrains the answer), with its disk, size, the "
+         "mounted filesystem type and mount points, at most 32 (more answers constrained, "
+         "mount_points_capped); the partition type is the mounted filesystem or '-' "
          "(no partition table is read); the partitions of a loop device are not listed. A source or attribute that cannot be read answers a "
          "constrained or unsupported status row, never an empty success"},
         /* .macos_leg   = */
-        {YUZU_SUPPORT_SUPPORTED, 2,
+        {YUZU_SUPPORT_CONSTRAINED, 2,
          "run_bounded_subprocess(diskutil list -plist internal physical)",
          "one row per partition of an internal physical disk; external disks and disk images are "
          "not listed, and a partition that backs an APFS container shows no mount point (the "
@@ -144,11 +148,14 @@ const YuzuActionDescriptor kActionDescriptors[] = {
         /* .linux_leg   = */
         {YUZU_SUPPORT_CONSTRAINED, 1, "/sys/class/block/dm-*/dm/{name,uuid}, md*/md/{level,uuid}, slaves",
          "LVM logical volumes and volume groups, md arrays and multipath maps, from sysfs only; "
-         "constrained because no LVM, md or multipath layout has been captured on real hardware. "
-         "Other device-mapper targets are not listed, and a physical volume with no active "
-         "logical volume is not listed (sysfs has no volume-group object)"},
+         "the members of a logical volume are the physical volumes under its hidden device-mapper "
+         "layers, and a cycle in the layer graph or a path of more than 32 devices constrains the "
+         "answer (linux:topology:unresolved_member). Constrained because no LVM, md or multipath "
+         "layout has been captured on real hardware. Other device-mapper targets are not listed, "
+         "and a physical volume with no active logical volume is not listed (sysfs has no "
+         "volume-group object)"},
         /* .macos_leg   = */
-        {YUZU_SUPPORT_SUPPORTED, 2,
+        {YUZU_SUPPORT_CONSTRAINED, 2,
          "run_bounded_subprocess(diskutil apfs list -plist; diskutil list -plist internal "
          "physical)",
          "one row per APFS container on internal physical disks; containers on external disks or "

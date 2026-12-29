@@ -128,6 +128,7 @@ CALL_ASSIGNED_GUARD_PREFIX = re.compile(
 ERROR_CALL = re.compile(r"(error_response|a4_error|error_response_a4)\s*\(")
 EXEMPT_COMMENT = re.compile(r"//\s*retry-hint-exempt:\s*\S")
 LINE_COMMENT = re.compile(r"//[^\n]*")
+CALLEE = re.compile(r"\b(\w+)\s*\(")
 TOOL_BLOCK_START = "if (tool_name == \"{name}\") {{"
 
 
@@ -322,6 +323,18 @@ def registry_block_or_fail(files: dict[str, str], owners: dict[str, str], name: 
     return block
 
 
+def _answering_lambda_body(block: str, guard_body: str) -> str | None:
+    """The body of the first same-block `auto NAME = [..](..) {..}` lambda that the guard body calls
+    and whose own body makes an error call, else None. The guard then inherits its verdict."""
+    for callee in CALLEE.finditer(guard_body):
+        m = re.search(r"auto\s+" + re.escape(callee.group(1)) + r"\s*=\s*\[[^\]]*\][^{;]*\{", block)
+        if m:
+            lam = find_balanced_block(block, m.end())
+            if ERROR_CALL.search(lam):
+                return lam
+    return None
+
+
 def scan_block(name: str, block: str) -> list[tuple[str, str]]:
     """Return (varname, status) for every call-assigned error guard in one
     tool's handler block."""
@@ -330,7 +343,10 @@ def scan_block(name: str, block: str) -> list[tuple[str, str]]:
         varname = m.group(1)
         body = find_balanced_block(block, m.end())
         if not ERROR_CALL.search(body):
-            continue
+            # The guard may answer through a lambda defined in the same block: judge that body.
+            body = _answering_lambda_body(block, body)
+            if body is None:
+                continue
         # Strip line comments before the retry_after_ms substring check so a
         # stray `// TODO: retry_after_ms` note can't spoof an "ok" verdict --
         # real code only. EXEMPT_COMMENT below deliberately checks the
@@ -549,6 +565,52 @@ def selftest() -> int:
             "}",
             "exempt",
         ),
+        (
+            "guard answers through a same-block lambda that carries the hint -> ok",
+            'if (tool_name == "fake_tool") {\n'
+            "    const auto degraded = [&] {\n"
+            '        res.set_content(a4_error(kInternalError, "down", {}, retry_after_ms),\n'
+            '                        "application/json");\n'
+            "    };\n"
+            "    auto rows = store->call();\n"
+            "    if (!rows) {\n"
+            "        degraded();\n"
+            "        return;\n"
+            "    }\n"
+            "}",
+            "ok",
+        ),
+        (
+            "guard answers through a same-block lambda with no hint -> gap",
+            'if (tool_name == "fake_tool") {\n'
+            "    const auto degraded = [&] {\n"
+            '        res.set_content(a4_error(kInternalError, "down", {}),\n'
+            '                        "application/json");\n'
+            "    };\n"
+            "    auto rows = store->call();\n"
+            "    if (!rows) {\n"
+            "        degraded();\n"
+            "        return;\n"
+            "    }\n"
+            "}",
+            "gap",
+        ),
+        (
+            "guard answers through a same-block lambda marked exempt -> exempt",
+            'if (tool_name == "fake_tool") {\n'
+            "    const auto degraded = [&] {\n"
+            "        // retry-hint-exempt: terminal\n"
+            '        res.set_content(a4_error(kInternalError, "down", {}, -1),\n'
+            '                        "application/json");\n'
+            "    };\n"
+            "    auto rows = store->call();\n"
+            "    if (!rows) {\n"
+            "        degraded();\n"
+            "        return;\n"
+            "    }\n"
+            "}",
+            "exempt",
+        ),
     ]
     failures = 0
     for label, src, expected in cases:
@@ -566,6 +628,12 @@ def selftest() -> int:
         if status != expected:
             print(f"selftest FAIL [{label}]: expected status={expected!r}, got {status!r}")
             failures += 1
+    # A guard that calls something with no lambda definition in the block stays unjudged.
+    unknown = ('if (tool_name == "fake_tool") {\n    auto rows = store->call();\n    if (!rows) {\n'
+               "        elsewhere();\n        return;\n    }\n}")
+    if scan_block("fake_tool", find_tool_block(unknown, "fake_tool") or ""):
+        print("selftest FAIL [unknown callee must stay unjudged]")
+        failures += 1
     # The tool-name set unions kTools[] with the registry's kToolRecords[] (and only that array),
     # and a handler for another tool is never mistaken for this one's.
     legacy = 'static const ToolDef kTools[] = {\n    {"old_tool", "d"},\n};\n'
