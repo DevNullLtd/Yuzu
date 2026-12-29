@@ -53,8 +53,9 @@ Routes that serve per-person behavioural / compliance PII (the `dex.device.view`
 - **REST JSON endpoints fail closed:** they return `503` + `Sec-Audit-Failed: true` and serve **no** data, so a machine integration (CMDB / ServiceNow / agentic worker) never records evidence-less PII as audited. Distinguish this transient, retryable `503` from a non-transient misconfiguration `503` by the presence of the `Sec-Audit-Failed` header.
 - **Dashboard HTMX fragments set-and-proceed:** they set `Sec-Audit-Failed: true` but **still render**, so a transient audit hiccup never blanks a human operator's lens.
 - **MCP tools set-and-proceed** with an `audit_persisted: false` field in the result (absent on success) — JSON-RPC has no response-header channel.
+- **Exceptions that fail closed:** the two viz topology fragments carry the REST route's whole JSON document, so they answer `503` + `Sec-Audit-Failed: true` with no topology, like their REST routes. Some MCP tools answer a retryable internal error with no data and no `audit_persisted` field; `get_fleet_topology` and `get_host_topology` are among them.
 
-This is intentional cross-surface behaviour: during an audit-store blip a browsing operator sees data while a wired REST integration receives `503`. Alert on `Sec-Audit-Failed: true` (or `audit_persisted: false`) from any surface as a SOC 2 CC7.2 evidence-gap signal. (Mutating routes such as token/session revoke use the related `audit_emitted` body field — see those endpoints.)
+This is intentional cross-surface behaviour: during an audit-store blip a browsing operator sees data while a wired REST integration receives `503`. Alert on `Sec-Audit-Failed: true` (or `audit_persisted: false`) from any surface as a SOC 2 CC7.2 evidence-gap signal. The two topology tools send neither when they refuse for this reason: alert on the error message `audit subsystem unavailable, request not served`, which the hardware CI tools also use. (Mutating routes such as token/session revoke use the related `audit_emitted` body field — see those endpoints.)
 
 A separate, narrower shape applies to ordinary mutation routes that audit a change **after** it already durably committed (not the behavioural-PII read routes above): `POST /api/v1/software-packages`, `POST /api/v1/software-deployments`, and its `.../start`, `.../rollback`, `.../cancel` actions. These **always set-and-proceed** — the mutation cannot be un-committed, so the response stays `2xx` and only `Sec-Audit-Failed: true` signals a dropped audit row, with no `audit_emitted`/`audit_persisted` body field (the Guardian rule writes below add one). The Integrations writes share the shape for their OUTCOME row: `POST`/`DELETE /api/webhooks`, `POST`/`DELETE /api/v1/offload-targets`, `POST /api/directory/sync` and `PUT /api/directory/group-mappings` write a `result=attempted` row first (a failure there is a `503` and nothing changes), and if the later outcome row cannot be stored they keep their `2xx` and set `Sec-Audit-Failed: true`, which means the change WAS made and only the `attempted` row stands — do not retry the create. `PUT` and `DELETE /api/v1/dex/score-policy` share the shape too: a `200` that carries the header means the outcome row is missing and only the `attempted` row stands: for a `PUT`, or a `DELETE` that removed a policy, the change was applied, and a retry with the old `If-Match` answers `409` unless the stored policy is again at the revision you sent, in which case it is applied again (a `PUT` writes your document, a `DELETE` removes the stored policy), while a `DELETE` of a policy that was never written changed nothing and may be repeated. `POST /api/v1/guaranteed-state/rules` and `PUT`/`DELETE /api/v1/guaranteed-state/rules/{id}` share the shape for their success row, with one addition: a `2xx` that carries the header also carries `data.audit_persisted: false`, which means the rule WAS created, changed or removed and only its audit row is missing, so do not retry (a create retry answers `409`, a delete retry `404`, an update retry raises the version again). A refusal or failure row of those routes that cannot be stored sets the same header and leaves the refusal as it was (the refusal row for a service-scoped API token is the exception: it never sets the header); on a `4xx` the header only says that the refusal's own row was lost, and the status decides whether to retry. Treat the header the same way as the behavioural-PII surfaces: a CC7.2 evidence-gap signal, not an error.
 
@@ -12583,7 +12584,8 @@ To suppress process-level visibility for specific agents (privacy-sensitive host
 | `401` | "Session expired. Please reload the page." |
 | `403` | "Access denied. Your role no longer permits viewing the fleet topology." |
 | `413` | "Fleet exceeds the configured `machines_max` cap. Ask an administrator to raise `--viz-machines-max` or scope the request via a management group." |
-| `503` | "Fleet visualization is currently disabled by an administrator." |
+| `503` with `Sec-Audit-Failed: true` | "Your access could not be recorded, so no topology is shown. Retry shortly." |
+| Any other `503` | "Fleet visualization is currently disabled by an administrator." |
 | Other 4xx/5xx | "Failed to fetch fleet topology (HTTP <status>). Try reloading." |
 | Network failure | "Cannot reach server: <message>" |
 | Truncated JSON / malformed body | "Malformed JSON from server (truncated response or proxy issue): <message>" |
@@ -12616,7 +12618,7 @@ Returns the full topology as JSON.
 | `400` | `machines_max` non-numeric, out of `[1, 100000]`, or overflows `int` | `{"error":{"code":400,"message":"..."}, "meta":{"api_version":"v1"}}` |
 | `403` | RBAC denied | Standard auth error envelope |
 | `413` | Snapshot exceeds `machines_max` | `{"error":{"code":413,"message":"fleet topology exceeds machines_max..."}, "meta":{"api_version":"v1"}}` |
-| `503` | Kill switch on (`--viz-disable`) or store unavailable | `{"error":{"code":503,"message":"..."}, "meta":{"api_version":"v1"}}` |
+| `503` | Kill switch on (`--viz-disable`), store unavailable, or the access record could not be saved. In the last case the answer carries `Sec-Audit-Failed: true`, `retry_after_ms: 5000` and no topology, and the call is safe to retry | `{"error":{"code":503,"message":"..."}, "meta":{"api_version":"v1"}}` |
 
 **Schema (`fleet_topology.v1`)**
 
@@ -12656,7 +12658,7 @@ Returns the full topology as JSON.
 
 `schema_minor` is bumped (not `schema`) on additive evolution; renderers MUST ignore unknown keys.
 
-Optional top-level key `offline_roster_degraded: true` is present only when the durable offline-host read failed; `machines` is then live-only. It is a request-time, envelope-level annotation like the MCP twin's `audit_persisted` (set per request, outside the cached snapshot document), not a `schema_minor` change. `offline_roster_truncated: true` is the same kind of annotation: present only when more offline hosts existed than the durable read returns (the newest 100,000 are merged), and reachable as a `200` only with `machines_max=100000` and every live host already inside the roster (a `413` otherwise, #7550).
+Optional top-level key `offline_roster_degraded: true` is present only when the durable offline-host read failed; `machines` is then live-only. It is a request-time, envelope-level annotation (set per request, outside the cached snapshot document), not a `schema_minor` change. `offline_roster_truncated: true` is the same kind of annotation: present only when more offline hosts existed than the durable read returns (the newest 100,000 are merged), and reachable as a `200` only with `machines_max=100000` and every live host already inside the roster (a `413` otherwise, #7550).
 
 **`schema_minor` history:**
 
@@ -12669,11 +12671,11 @@ Optional top-level key `offline_roster_degraded: true` is present only when the 
 
 **Audit emissions**
 
-Every request produces a `viz.fleet_topology` row (target_type `FleetTopology`, target_id empty). `?fresh=1` additionally produces a `viz.fleet_topology.invalidate` row immediately before the get. See [Audit Log](audit-log.md) for the full vocabulary.
+Every request produces a `viz.fleet_topology` row (target_type `FleetTopology`, target_id empty). `?fresh=1` additionally produces a `viz.fleet_topology.invalidate` row immediately before the get. The `success` row is saved before the body is set: when it cannot be saved the answer is the `503` above with no topology (a server running with audit off serves). See [Audit Log](audit-log.md) for the full vocabulary.
 
 **Metrics**
 
-- `yuzu_viz_topology_request_seconds` (histogram) — end-to-end request latency on the success path (auth + RBAC + store + serialisation + response).
+- `yuzu_viz_topology_request_seconds` (histogram) — end-to-end request latency on the success path (auth + RBAC + store + serialisation + response). A reply refused because its access record could not be saved is not observed.
 - `yuzu_viz_topology_fetch_duration_seconds` (histogram) — duration of the inner agent-dispatch path (`echo.fleet_snapshot` fan-out + response aggregation), measured only on cache-miss refills. Use to distinguish slow agent dispatch from slow auth / serialisation. Observed even on fetcher exception so a hung fetcher produces a visible upper-bound observation. (PR 6 / OBS-2.)
 - `yuzu_viz_cache_hit_total` / `yuzu_viz_cache_miss_total` (counters).
 - `yuzu_viz_oversize_response_total` (counter) — 413 cap-check fires.
@@ -12700,7 +12702,7 @@ curl -H 'Authorization: Bearer <token>' \
 
 Identical data, wrapped in `<script type="application/json" id="viz-data">...</script>` for HTMX-driven swap-and-parse rendering. The `<` characters in JSON strings are escaped (`<\/`) before wrapping so an agent-controlled hostname or `cmdline` containing `</script>` cannot break out of the script element.
 
-**Permission, query params, status codes:** identical to the JSON route above.
+**Permission, query params, status codes:** identical to the JSON route above. When the access record cannot be saved the answer is the same `503` JSON envelope with `Sec-Audit-Failed: true`, never the script tag.
 
 **Content-Type:** `text/html; charset=utf-8` (the body is HTML wrapping JSON, not JSON proper).
 
@@ -12720,7 +12722,7 @@ current fleet snapshot — for the per-host IPC-graph drill-down page. The
 | `404` | No machine with that `agent_id` in the current snapshot | `{"error":{"code":404,"message":"host not found"}, ...}` |
 | `403` | RBAC denied | Standard auth error envelope |
 | `500` | Topology fetch threw or returned null | `{"error":{"code":500,"message":"..."}, ...}` |
-| `503` | Kill switch on (`--viz-disable`) or store unavailable | `{"error":{"code":503,"message":"..."}, ...}` |
+| `503` | Kill switch on (`--viz-disable`), store unavailable, or the access record could not be saved (`Sec-Audit-Failed: true`, `retry_after_ms: 5000`, no topology; safe to retry) | `{"error":{"code":503,"message":"..."}, ...}` |
 
 **Schema (`host_topology.v1`)**
 
@@ -12742,7 +12744,10 @@ renderer can decide whether to show a stale banner without reaching into
 **Audit emissions:** every request produces a `viz.host_topology` row
 (target_type `HostTopology`, target_id = `agent_id`), with result
 `success` / `denied` / `failure` and a detail of `kill_switch`,
-`store_null`, `fetch_threw`, `snap_null`, `not_found`, or `fragment=1`.
+`store_null`, `fetch_threw`, `snap_null`, `not_found`, or `fragment=1`. The
+`success` row is saved before the body is set: when it cannot be saved the
+answer is the `503` above with no topology (a server running with audit off
+serves).
 
 **Example**
 
@@ -12756,7 +12761,8 @@ curl -H 'Authorization: Bearer <token>' \
 Identical data, wrapped in `<script type="application/json" id="viz-data">...</script>`
 for HTMX rendering — same escaping and `Content-Type` posture as
 `/fragments/viz/fleet/topology`. Permission and status codes identical to
-the JSON route above.
+the JSON route above, including the `503` JSON envelope when the access record
+cannot be saved.
 
 #### `GET /viz/host/<agent_id>`
 
