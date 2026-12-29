@@ -2105,6 +2105,8 @@ bool GuardianEngine::retry_one_arm_locked(const std::string& rule_id) {
         outcome = reconcile_rule_locked(rule, /*emit_verdicts=*/false);
     } catch (...) {
         arm_retries_.fetch_add(1, std::memory_order_relaxed);
+        // Keeps the state like an unread attempt, and says so if this was the last one.
+        ack_ledger_->note_retry_result(rule_id, Result::Unread);
         throw;
     }
     if (retry_seed_unread_) { // nothing was attempted, so it is not counted

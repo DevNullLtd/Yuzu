@@ -14961,6 +14961,7 @@ TEST_CASE("#10874 dormant (prefer_spark=true): a retry does not arm a file rule 
     CongestedFollowerRig10874 r{std::chrono::milliseconds{60'000}, SparkType::File};
     r.seed_path = t.file("seed.txt").string();
     r.pair_path = t.file("pair.txt").string();
+    r.followers = 2;
     r.use_fake_clock();
     r.congest(CongestedFollowerRig10874::kHeld);
     r.refuse_head();
@@ -14977,8 +14978,9 @@ TEST_CASE("#10874 dormant (prefer_spark=true): a retry does not arm a file rule 
     r.step(1);
     CHECK(r.f.mechanism->watch_call_count() == 2);
     CHECK(r.attempts("r2") == std::size_t{1});
+    CHECK(r.attempts("r3") == std::size_t{0}); // the batch ended, so r3 was not charged
     CHECK(r.f.engine->arm_retries() == 0);
-    CHECK(r.failed() == 2);
+    CHECK(r.failed() == 3);
     exec_trigger_ddl_for_test(r.f.db_.path, "DROP VIEW IF EXISTS kv_store");
     exec_trigger_ddl_for_test(r.f.db_.path, "ALTER TABLE kv_store_away RENAME TO kv_store");
     r.step(4);
@@ -15012,4 +15014,116 @@ TEST_CASE("#10874 dormant (prefer_spark=true): a throw from a retry is counted a
         CHECK(r.attempts("r2") == std::size_t{0});
         r.use_fake_clock();
     }
+}
+
+TEST_CASE("#10874 dormant (prefer_spark=true): after a retry tick, a push still arms a file rule "
+          "whose stored baseline cannot be read",
+          "[spark][guardian][reconcile][claim][baseline][10874]") {
+    Spark4045Target t;
+    CongestedFollowerRig10874 r{std::chrono::milliseconds{60'000}, SparkType::File};
+    r.seed_path = t.file("seed.txt").string();
+    r.pair_path = t.file("pair.txt").string();
+    r.use_fake_clock();
+    r.congest(CongestedFollowerRig10874::kHeld);
+    r.refuse_head();
+    gpb::GuaranteedStatePush p;
+    p.set_full_sync(false);
+    p.set_policy_generation(CongestedFollowerRig10874::kHeld);
+    *p.add_rules() = make_file_hash_rule("r9", t.file("other.txt").string());
+    const auto push_r9 = [&] {
+        REQUIRE(yuzu::agent::guardian_dispatch_push_bytes_for_test(*r.f.engine,
+                                                                   p.SerializeAsString())
+                    .exit_code == 0);
+    };
+    push_r9(); // stores the rule, so the same push again writes no rule row
+    r.step(1);
+    REQUIRE(r.f.engine->arm_retries() == 1); // a tick retry has run
+    r.runtime().detach_rule("r9");
+    r.tick_and_settle();
+    const auto armed = r.f.engine->spark_armed_rule_count();
+    REQUIRE(r.f.kv->set("__guardian__", "baseline:r9", "x"));
+    exec_trigger_ddl_for_test(r.f.db_.path, "ALTER TABLE kv_store RENAME TO kv_store_away");
+    exec_trigger_ddl_for_test(
+        r.f.db_.path,
+        "CREATE VIEW IF NOT EXISTS kv_store AS SELECT plugin, key, CASE WHEN key = "
+        "'baseline:r9' THEN abs(-9223372036854775807 - 1) ELSE value END AS value, updated_at "
+        "FROM kv_store_away");
+    REQUIRE_FALSE(r.f.kv->get_entry("__guardian__", "baseline:r9").has_value());
+    push_r9();
+    r.tick_and_settle();
+    CHECK(r.f.engine->spark_armed_rule_count() == armed + 1);
+    exec_trigger_ddl_for_test(r.f.db_.path, "DROP VIEW IF EXISTS kv_store");
+    exec_trigger_ddl_for_test(r.f.db_.path, "ALTER TABLE kv_store_away RENAME TO kv_store");
+}
+
+TEST_CASE("#10874 dormant (prefer_spark=true): a last retried arm that expires behind "
+          "congestion reports that no attempts are left",
+          "[spark][guardian][reconcile][claim][10874]") {
+    using namespace std::chrono_literals;
+    CongestedFollowerRig10874 r;
+    r.use_fake_clock();
+    r.congest(CongestedFollowerRig10874::kHeld);
+    for (int i = 0; i < 40 && r.attempts("r2") < std::size_t{4}; ++i)
+        r.step(1);
+    REQUIRE(r.attempts("r2") == std::size_t{4});
+    r.refuse_head();
+    // Fill the Service class's quota (3) with parked arms, so the fifth arm waits for a slot.
+    r.f.mechanism->set_park_all_watches();
+    gpb::GuaranteedStatePush delta;
+    delta.set_full_sync(false);
+    delta.set_policy_generation(CongestedFollowerRig10874::kHeld);
+    for (const char* id : {"x1", "x2", "x3"})
+        *delta.add_rules() = make_service_rule(id, true, std::string("Svc-") + id);
+    REQUIRE(yuzu::agent::guardian_dispatch_push_bytes_for_test(*r.f.engine,
+                                                               delta.SerializeAsString())
+                .exit_code == 0);
+    REQUIRE(yuzu::test::spin_until(
+        [&] {
+            return r.f.mechanism->parked_watch_count() >= 1 &&
+                   r.f.engine->active_io_workers() == 3;
+        },
+        10s));
+    const auto watches = r.f.mechanism->watch_call_count();
+    yuzu::test::LogCapture cap;
+    for (int i = 0; i < 40 && r.attempts("r2") < std::size_t{5}; ++i) {
+        *r.ack_now += std::chrono::seconds{60};
+        r.f.engine->journal_maintenance_tick();
+    }
+    REQUIRE(r.attempts("r2") == std::size_t{5});
+    REQUIRE(r.f.mechanism->watch_call_count() == watches); // waiting, never dispatched
+    r.runtime().expire_overdue_claims_at_for_test(std::chrono::steady_clock::now() + 600s);
+    REQUIRE(yuzu::test::spin_until(
+        [&] {
+            r.f.engine->journal_maintenance_tick();
+            return r.f.engine->ack_pending_count_for_test() == 0;
+        },
+        10s));
+    r.f.mechanism->release_park_all();
+    REQUIRE(yuzu::test::spin_until([&] { return r.f.engine->active_io_workers() == 0; }, 10s));
+    if (!sees_agent_core_logs_10874(cap))
+        SKIP("the log capture cannot see the agent library");
+    cap.stop();
+    CHECK(count_of_10874(cap.text(), "failed again (status=CongestionExpired)") == 1);
+    CHECK(count_of_10874(cap.text(), "no retry attempts left for rule 'r2'") == 1);
+}
+
+TEST_CASE("#10874 dormant (prefer_spark=true): a throw on the last attempt still reports that "
+          "no attempts are left",
+          "[spark][guardian][reconcile][claim][10874]") {
+    CongestedFollowerRig10874 r;
+    r.use_fake_clock();
+    r.congest(CongestedFollowerRig10874::kHeld); // the head stays wedged
+    for (int i = 0; i < 40 && r.attempts("r2") < std::size_t{4}; ++i)
+        r.step(1);
+    REQUIRE(r.attempts("r2") == std::size_t{4});
+    r.f.engine->set_post_attach_hook_for_test(
+        [](const std::string&) { throw std::runtime_error("injected"); });
+    yuzu::test::LogCapture cap;
+    r.step(20);
+    r.f.engine->set_post_attach_hook_for_test({});
+    REQUIRE(r.attempts("r2") == std::size_t{5});
+    if (!sees_agent_core_logs_10874(cap))
+        SKIP("the log capture cannot see the agent library");
+    cap.stop();
+    CHECK(count_of_10874(cap.text(), "no retry attempts left for rule 'r2'") == 1);
 }

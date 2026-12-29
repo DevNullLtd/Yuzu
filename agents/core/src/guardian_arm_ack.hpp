@@ -552,7 +552,7 @@ public:
         KeyWedged, ///< refused behind another rule's retained wedge: temporary, keep retrying
         NoRule,    ///< no enabled rule is stored under the id: stop retrying, keep the failure
         Inert,     ///< the rule arms on no backend: stop retrying, keep the failure
-        Unread,    ///< the stored rule or its baseline could not be read: keep retrying
+        Unread,    ///< no outcome (a read of the rule or baseline failed, or a throw): keep retrying
     };
 
     /// #10874: the rule ids to re-arm on THIS tick (the tick is the number of drain_locked()

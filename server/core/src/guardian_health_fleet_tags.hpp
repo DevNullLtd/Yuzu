@@ -354,9 +354,10 @@ inline constexpr GuardianHealthMetric kGuardianHealthMetrics[] = {
      "runtime's expiry and reaper pass; this source is live only while prefer_spark is on), "
      "that tick's retry of congestion-expired arms (#10874, same condition), and "
      "the content-hash, push-rule indexing (duplicate-id check) and begin-application "
-     "steps of applying a push (not gated on prefer_spark). Steady state 0. A caught throw skips "
-     "the rest of that tick's ack drain, "
-     "and one that recurs every tick repeats the skip. Cumulative per agent process "
+     "steps of applying a push (not gated on prefer_spark). Steady state 0. A caught drain throw "
+     "skips the rest of that tick's ack drain; a caught retry throw skips one rule's attempt or "
+     "the rest of that tick's retries. "
+     "A throw that recurs every tick repeats the skip. Cumulative per agent process "
      "(resets on restart). MONITOR-ONLY, same posture as the rest of this family"},
     {"yuzu.guardian_fix_writes_stalled", "yuzu_fleet_guardian_fix_writes_stalled",
      "Fleet sum of Spark fix writes (a registry write or a service control call) not finished "
