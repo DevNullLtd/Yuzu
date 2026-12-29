@@ -293,6 +293,7 @@ TEST_CASE("macos products: a listing that was not read whole is a failed read", 
 
 TEST_CASE("macos products: a listing of no extensions is an answer", "[antivirus][legs]") {
     Rig rig;
+    rig.runs(kPlistBuddy + kXProtectPlist, Rig::exited("5351\n"));
     const auto a = macos_products(rig.host());
     CHECK(a.level == StatusLevel::supported);
     CHECK(a.token.empty());
@@ -368,6 +369,7 @@ TEST_CASE("process probes name the exact process: no command-line match on eithe
     Rig linux_rig;
     CHECK(linux_products(linux_rig.host()).level == StatusLevel::supported);
     Rig mac_rig;
+    mac_rig.runs(kPlistBuddy + kXProtectPlist, Rig::exited("5351\n"));
     CHECK(macos_products(mac_rig.host()).level == StatusLevel::supported);
 
     CHECK(std::count(linux_rig.calls.begin(), linux_rig.calls.end(),
@@ -459,8 +461,10 @@ TEST_CASE("macos products: XProtect version readable is active, unreadable is un
 
     Rig bare;
     a = macos_products(bare.host());
-    CHECK(a.level == StatusLevel::supported);
+    CHECK(a.level == StatusLevel::constrained);
+    CHECK(a.token == "xprotect:bundle_unreadable");
     CHECK(a.rows == std::vector<std::string>{"av_product|XProtect|unknown"});
+    CHECK(read_back(a, "av_product", "products").rows.empty());
 }
 
 TEST_CASE("macos: a pipe in a bundle version cannot add a field", "[antivirus][legs]") {
@@ -484,6 +488,7 @@ TEST_CASE("macos products: a version from a failed or multi-line bundle read is 
         rig.runs(kPlistBuddy + kXProtectPlist, reply);
         const auto a = macos_products(rig.host());
         CHECK(a.rows == std::vector<std::string>{"av_product|XProtect|unknown"});
+        CHECK(a.token == "xprotect:bundle_unreadable");
     }
 }
 

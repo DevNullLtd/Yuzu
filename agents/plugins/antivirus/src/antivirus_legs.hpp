@@ -6,8 +6,8 @@
  * Every function answers one action as an `Answer`: the level and token of the leading
  * `status|<action>|...` row (inventory_status_row.hpp), then the schema rows
  * (protection_row_schema.hpp) and any detail lines. antivirus_plugin.cpp owns the OS calls (the
- * bounded runner and agent-core's bounded stat) and writes the Answer; this header owns what they mean, so the POSIX
- * legs run in the unit suites over fixture runners and file times (RunFn, the
+ * bounded runner and agent-core's bounded stat) and writes the Answer; this header owns what they
+ * mean, so the POSIX legs run in the unit suites over fixture runners and file times (RunFn, the
  * remote_access_audit_legs.hpp precedent). A leg never runs a vendor binary: a product is
  * `active` when its process runs, `installed` when only its files exist.
  *
@@ -16,12 +16,13 @@
  * does a read that did not answer, `antivirus:probe_failed`: a path that could not be examined (a
  * stat error other than not-found), pgrep exiting with anything but 0 (running) or 1 (not running),
  * and `systemextensionsctl list` exiting non-zero or with its output capped (the output is then not
- * parsed), or listing other than as many rows as its `N extension(s)` line announces. Such a read is
- * never "nothing installed", because an `ok` answer with fewer rows clears the stored rows, and a
- * product is `active` only when pgrep exited 0. A stat that did not answer inside its deadline is
- * forwarded ahead of all of them, as `antivirus:<cause>`. A PlistBuddy run
- * that did not exit 0 is not a failed read: it is the answer for an unreadable bundle, which leaves the
- * version off.
+ * parsed), or listing other than as many rows as its `N extension(s)` line announces. Such a read
+ * is never "nothing installed", because an `ok` answer with fewer rows clears the stored rows, and
+ * a product is `active` only when pgrep exited 0. A stat that did not answer inside its deadline is
+ * forwarded ahead of all of them, as `antivirus:<cause>`. A PlistBuddy run that did not exit 0, was
+ * capped or printed no version leaves the version off; for the XProtect bundle in `products` it
+ * also makes the answer `constrained`, `xprotect:bundle_unreadable`, so `XProtect unknown` is never
+ * stored over the rows already held.
  */
 
 #include "antivirus_parsers.hpp"
@@ -388,7 +389,13 @@ wmi_failure(std::string_view error, const char* unavailable, const char* denied)
         bundle_ids.push_back(ext.bundle_id);
     }
     detail::probe_vendors(tools, detail::kMacosProbes, bundle_ids, found);
-    return products_answer(found, tools.failure(), std::move(detail_rows));
+    auto a = products_answer(found, tools.failure(), std::move(detail_rows));
+    // An `ok` answer replaces the stored rows, so an unread bundle must not be one.
+    if (xprotect.empty() && a.level == yuzu::shared::StatusLevel::supported) {
+        a.level = yuzu::shared::StatusLevel::constrained;
+        a.token = std::string(kTokenBundleUnreadable);
+    }
+    return a;
 }
 
 /// Linux `antivirus.status`: realtime is not readable, the definitions date is the newer of
