@@ -587,6 +587,11 @@ template <typename F> struct ScopeExit {
 };
 template <typename F> ScopeExit(F) -> ScopeExit<F>;
 
+/// Whether expiry `a` is later than expiry `b`; 0 means never.
+bool expires_after(int64_t a, int64_t b) noexcept {
+    return b != 0 && (a == 0 || a > b);
+}
+
 // #2963: the authority-inheritance guard used by rotate_token/
 // confirm_token_rotation (three call sites — the pre-txn mirror and the
 // authoritative check in rotate_token, plus confirm_token_rotation's own
@@ -1064,9 +1069,7 @@ ApiTokenStore::create_token_impl(const IssuanceCaller& caller, const std::string
                                      caller_row->scope_service, caller_row->mcp_tier,
                                      caller_row->lifetime_origin(), caller_row->expires_at,
                                      sso_admin_token_policy_) != TokenAdminEligibility::kEligible ||
-             // 0 = never expires, which only a limit of 0 lets reach here.
-             (caller_row->expires_at != 0 &&
-              (expires_at == 0 || expires_at > caller_row->expires_at)))) {
+             expires_after(expires_at, caller_row->expires_at))) {
             issuance_bearer_admin_ineligible_.fetch_add(1, std::memory_order_relaxed);
             error_msg = kIssuanceBearerIneligibleMsg;
             return false;
@@ -2584,9 +2587,6 @@ ApiTokenStore::rotate_token_impl(const IssuanceCaller& caller,
         // bearer a credential that reads as short-lived. Tiered / service-scoped successors are
         // exempt (their authority is capped by the tier). Placed ahead of the arm split so the
         // re-serve arm is covered. Folded into the no-such-token wording (no oracle).
-        // It is also why rotation needs no administrator-eligibility check of its own, unlike
-        // create: with the tier guard above, a bearer cannot obtain an eligible successor it
-        // could not have held itself.
         if (caller_row && caller_row->token_id != predecessor.token_id &&
             predecessor.mcp_tier.empty() && predecessor.scope_service.empty()) {
             const auto caller_life = token_lifetime::lineage_lifetime(caller_row->lifetime_origin(),
@@ -2601,6 +2601,27 @@ ApiTokenStore::rotate_token_impl(const IssuanceCaller& caller,
                 return false;
             }
         }
+
+        // The create rule, for rotation: a successor that may carry administrator authority
+        // may not expire later than the bearer asking for it. That covers a sibling that
+        // expires later and a self-rotation that asks for a later expiry. The class half of the
+        // create rule holds already (the tier guard and the lifetime rule above).
+        const auto outlives_bearer = [&](int64_t successor_expires) {
+            if (!caller_row || !expires_after(successor_expires, caller_row->expires_at) ||
+                token_admin_eligibility(predecessor.principal_kind, predecessor.principal_id,
+                                        predecessor.scope_service, predecessor.mcp_tier,
+                                        predecessor.lifetime_origin(), successor_expires,
+                                        sso_admin_token_policy_) !=
+                    TokenAdminEligibility::kEligible)
+                return false;
+            issuance_bearer_lifetime_refused_.fetch_add(1, std::memory_order_relaxed);
+            if (bearer_lifetime_refused)
+                *bearer_lifetime_refused = true;
+            error_msg = "no such token to rotate";
+            return true;
+        };
+        if (outlives_bearer(candidate_expires_at))
+            return false;
 
         if (predecessor.rotation_group.empty()) {
             // ── Mint arm: no rotation in flight for THIS token yet ────────
@@ -2735,6 +2756,10 @@ ApiTokenStore::rotate_token_impl(const IssuanceCaller& caller,
                        "resolve via revoke, not rotate";
             return false;
         }
+
+        // The successor being re-served keeps its own expiry, whatever this call asked for.
+        if (outlives_bearer(succ_row->expires_at))
+            return false;
 
         if (now - succ_row->created_at > kRotationGraceSecs.count()) {
             error_msg = "rotation grace window elapsed; confirm or revoke";

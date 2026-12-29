@@ -1192,7 +1192,7 @@ TEST_CASE("OIDC route: a refused sign-in whose minted session cannot be deleted 
                   "FOR EACH ROW EXECUTE FUNCTION session_store.yuzu_test_refuse()");
 
     Browser b;
-    const auto flow = f.rig.start(b, sub, groups_claim({"some-other-group"}));
+    const auto flow = f.rig.start(b, sub, groups_claim({"grp-admin"}));
     auto r = f.rig.callback(b, flow);
     CHECK(r->get_header_value("Location") == "/login?error=sso_failed");
     CHECK_FALSE(has_cookie_named(*r, "yuzu_session="));
@@ -1201,7 +1201,7 @@ TEST_CASE("OIDC route: a refused sign-in whose minted session cannot be deleted 
     REQUIRE_FALSE(events.empty());
     CHECK(events.front().action == "auth.oidc_login_failed");
     CHECK(events.front().detail ==
-          "reason=identity_fact_write_failed;fact=cleared;db_persisted=false");
+          "reason=identity_fact_write_failed;fact=asserted;db_persisted=false");
 }
 
 TEST_CASE("OIDC route: a principal id the store cannot hold still signs in and has no row",

@@ -1305,6 +1305,50 @@ TEST_CASE("issuance: a bearer that may not carry administrator authority cannot 
     }
 }
 
+TEST_CASE("issuance: a bearer cannot rotate its way to a later-expiring administrator-capable "
+          "token",
+          "[pg][token][issuance][eligibility]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, yuzu::test::token_issuance_pg_template);
+    PgPool pool{{.conninfo = db.dsn(), .size = 6}};
+    ApiTokenStore store{pool};
+
+    const std::string principal = "oidc:rita-rotate";
+    const int64_t now = now_s();
+    const ApiToken bearer = seed_token(store, principal, "bearer", now + 30 * kDay);
+    const auto rotate_as_bearer = [&](const std::string& target, std::optional<int64_t> expires) {
+        return store.rotate_token_for(IssuanceCaller::bearer(bearer.token_id), target, 7 * kDay,
+                                      now_s(), principal, "", "", expires);
+    };
+    const auto refused = [&](const std::string& target, std::optional<int64_t> expires) {
+        const auto before = all_rows(store, principal).size();
+        const auto counted = store.issuance_bearer_lifetime_refused();
+        const auto r = rotate_as_bearer(target, expires);
+        REQUIRE_FALSE(r.has_value());
+        CHECK(r.error() == "no such token to rotate");
+        CHECK(all_rows(store, principal).size() == before);
+        CHECK(store.issuance_bearer_lifetime_refused() == counted + 1);
+    };
+
+    SECTION("a sibling that expires later") {
+        const ApiToken later = seed_token(store, principal, "later", now + 60 * kDay);
+        refused(later.token_id, std::nullopt);
+    }
+    SECTION("a later expiry asked for on itself") {
+        refused(bearer.token_id, now + 60 * kDay);
+    }
+    SECTION("itself, expiry unchanged") {
+        CHECK(rotate_as_bearer(bearer.token_id, std::nullopt).has_value());
+    }
+    SECTION("re-serving an in-flight successor that expires later") {
+        const ApiToken sibling = seed_token(store, principal, "sibling", now + 30 * kDay);
+        REQUIRE(store
+                    .rotate_token(sibling.token_id, 7 * kDay, now_s(), principal, "", "",
+                                  now + 60 * kDay)
+                    .has_value());
+        refused(sibling.token_id, std::nullopt);
+    }
+}
+
 TEST_CASE("issuance: a local principal's bearer is not subject to the eligibility refusal",
           "[pg][token][issuance][eligibility]") {
     YUZU_REQUIRE_PG_DB_TPL(db, yuzu::test::token_issuance_pg_template);

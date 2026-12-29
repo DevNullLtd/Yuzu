@@ -292,12 +292,44 @@ TEST_CASE("token admin authority: a row that changed under the cache is not admi
               "WHERE token_id = '" +
               id + "'");
     }
+    SECTION("now MCP-tiered") {
+        r.sql("UPDATE api_token_store.api_tokens SET mcp_tier = 'readonly' WHERE token_id = '" +
+              id + "'");
+    }
+    SECTION("now longer-lived than the limit") {
+        r.sql("UPDATE api_token_store.api_tokens SET lifetime_origin_at = lifetime_origin_at - "
+              "200 * 86400 WHERE token_id = '" +
+              id + "'");
+    }
     SECTION("now another principal's") {
         r.sql("UPDATE api_token_store.api_tokens SET principal_id = 'oidc:x#other' "
               "WHERE token_id = '" +
               id + "'");
     }
     r.expect(token, auth::Role::user, "token_changed");
+}
+
+TEST_CASE("token admin authority: the configured limit bounds the age of the sign-in record",
+          "[pg][auth][token_authority]") {
+    Rig r;
+    r.enable_alice();
+    const auto token = r.mint(r.alice);
+    const auto age = [&](int days) {
+        r.sql("UPDATE auth.users SET idp_admin_asserted_at = now() - interval '" +
+              std::to_string(days) + " days' WHERE username = '" + r.alice + "'");
+    };
+    SECTION("a shorter limit than the default") {
+        r.cfg.sso_admin_token_max_lifetime_days = 30;
+        age(31);
+        r.expect(token, auth::Role::user, "no_group_fact");
+        age(29);
+        r.expect(token, auth::Role::admin, "admin");
+    }
+    SECTION("a longer limit than the default") {
+        r.cfg.sso_admin_token_max_lifetime_days = 365;
+        age(100);
+        r.expect(token, auth::Role::admin, "admin");
+    }
 }
 
 TEST_CASE("token admin authority: which tokens the rule covers", "[pg][auth][token_authority]") {

@@ -15,11 +15,12 @@ CHECK 2 (one token row read). Outside the token store, the only member call of
 CHECK 3 (no borrowed authority). That function names none of `is_rbac_administrator`,
   `is_elevated`, `effective_role`, and handles the service-scoped token before either read.
 CHECK 4 (one predicate). `token_admin_eligibility(` is called exactly once in auth_routes.cpp (a
-  lambda, used for the cached token and for the row just read), twice in api_token_store.cpp (the
-  requested token and the calling bearer), and nowhere else outside its header.
+  lambda, used for the cached token and for the row just read), three times in api_token_store.cpp (the
+  requested token, the calling bearer and a rotation successor), and nowhere else outside its header.
 CHECK 5 (one setting, asserted). server.cpp passes
   `make_token_admin_policy(cfg_.sso_admin_token_max_lifetime_days)` to the token store and
-  asserts `sso_admin_token_policy_wired()` in run() before the web server starts; auth_routes.cpp
+  asserts `sso_admin_token_policy_wired()` in run() before the web server starts; main.cpp calls
+  `token_authority_options_error(` once; auth_routes.cpp
   builds its policy from the same field.
 
 LIMITS: a call through an alias, a pointer to member or a macro, and any control-flow path that
@@ -45,6 +46,7 @@ SRC = "server/core/src/"
 AUTH_ROUTES_CPP = SRC + "auth_routes.cpp"
 STORE_CPP = SRC + "api_token_store.cpp"
 SERVER_CPP = SRC + "server.cpp"
+MAIN_CPP = SRC + "main.cpp"
 ELIGIBILITY_HPP = SRC + "token_admin_eligibility.hpp"
 _EXTS = (".cpp", ".hpp", ".h", ".cc")
 
@@ -52,7 +54,7 @@ OWNER_READ_HOMES = {SRC + n for n in ("rbac_store.cpp", "rbac_store.hpp",
                                       "rbac_admin_authority_owner.cpp",
                                       "rbac_admin_authority_owner.hpp")}
 ROW_READ_HOMES = {STORE_CPP, SRC + "api_token_store.hpp"}
-ELIGIBILITY_CALLS = {AUTH_ROUTES_CPP: 1, STORE_CPP: 2}
+ELIGIBILITY_CALLS = {AUTH_ROUTES_CPP: 1, STORE_CPP: 3}
 POLICY_FIELD = r"make_token_admin_policy\s*\(\s*cfg_\s*\.\s*sso_admin_token_max_lifetime_days\s*\)"
 
 
@@ -147,6 +149,8 @@ def check(code: dict[str, str]) -> list[str]:
     if wired < 0 or serve < 0 or wired > serve:
         fails.append("CHECK 5: run() must assert sso_admin_token_policy_wired() before "
                      "start_web_server(")
+    if len(re.findall(r"\btoken_authority_options_error\s*\(", code.get(MAIN_CPP, ""))) != 1:
+        fails.append("CHECK 5: main.cpp must call token_authority_options_error( exactly once")
     if not re.search(POLICY_FIELD, body):
         fails.append("CHECK 5: synthesize_token_session must build its policy from "
                      "cfg_.sso_admin_token_max_lifetime_days")
@@ -179,6 +183,15 @@ def _selftest(code: dict[str, str]) -> list[str]:
                              "make_token_admin_policy(90)", 1), "CHECK 5"),
         ("the boot assertion removed", SERVER_CPP,
          lambda s: s.replace("sso_admin_token_policy_wired()", "true", 1), "CHECK 5"),
+        ("the boot option check removed", MAIN_CPP,
+         lambda s: s.replace("token_authority_options_error(", "removed(", 1), "CHECK 5"),
+        ("the row read before the owner read", AUTH_ROUTES_CPP,
+         lambda s: s.replace("->sso_principal_admin_authority(", "->removed(", 1).replace(
+             "synth.role = auth::Role::admin;",
+             "rbac_store_->sso_principal_admin_authority();", 1), "CHECK 2"),
+        ("the synthesis policy fed from a constant", AUTH_ROUTES_CPP,
+         lambda s: s.replace("make_token_admin_policy(cfg_.sso_admin_token_max_lifetime_days)",
+                             "make_token_admin_policy(90)", 1), "CHECK 5"),
     ]
     for name, rel, mutate, want in mutations:
         mutated = dict(code)

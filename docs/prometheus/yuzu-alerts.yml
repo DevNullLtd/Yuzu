@@ -10516,7 +10516,9 @@ groups:
     # The rule has the shape of YuzuTokenIssuanceGateUnavailable: the 5 minute increase must stay
     # above zero for 10 minutes, so one failed read or a short burst never pages.
     #
-    # Known blind spots: nothing is counted while no such token is in use; a stream recheck is not counted;
+    # Known blind spots: nothing is counted while no such token is in use; in a total database
+    # outage tokens are refused once the 60 s validate cache lapses, so the rule may not reach its
+    # hold; a stream recheck is not counted;
     # the count is per replica.
     rules:
       - alert: YuzuTokenAdminAuthorityUnavailable

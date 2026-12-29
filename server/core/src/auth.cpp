@@ -3317,8 +3317,14 @@ bool AuthManager::clear_sso_admin_fact(const std::string& principal,
     if (!auth_db_)
         return true;
     auto result = auth_db_->clear_sso_admin_fact(principal);
-    if (!result)
-        return result.error() == yuzu::server::AuthDBError::InvalidUsername; // no row can exist
+    if (!result) {
+        if (result.error() == yuzu::server::AuthDBError::InvalidUsername)
+            return true; // no row can exist
+        if (metrics_)
+            metrics_->counter("yuzu_auth_sso_admin_fact_write_total", {{"result", "failed"}})
+                .increment();
+        return false;
+    }
     if (fact_change)
         *fact_change = std::move(*result);
     return true;

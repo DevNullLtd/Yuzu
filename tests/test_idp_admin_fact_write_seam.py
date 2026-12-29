@@ -7,7 +7,8 @@ only because ONE statement writes it: the `upsert_sso_identity` upsert in
 `server/core/src/auth_db.cpp`, run on every OIDC sign-in, in both the insert arm and the
 `ON CONFLICT ... DO UPDATE` arm. A second writer (an admin route, a SCIM handler, a fixture
 helper shipped in production code, a second upsert in another store) could assert the fact
-without a sign-in. The one other allowed write is the CLEAR on deactivation: the soft delete
+without a sign-in. The other allowed writes are CLEARs: `clear_sso_admin_fact` (auth_db.cpp, a
+sign-in that resolved `user`) and, on deactivation, the soft delete
 `soft_delete_user_in_txn` in `server/core/src/auth_db_sql_helpers.hpp` sets both columns to NULL.
 This test fails when any of four parts regresses:
 

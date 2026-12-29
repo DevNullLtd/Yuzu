@@ -531,8 +531,8 @@ AuthRoutes::OidcAdminBinding AuthRoutes::current_oidc_admin_binding() const {
     // way the sign-in callback reads the group.
     yuzu::server::oidc::OidcWriterGate::instance().reader_pass();
     std::shared_lock oidc_lock(oidc_mu_);
-    // The condition under which the server builds a provider. Without one nobody can sign in,
-    // so no recorded sign-in counts.
+    // Without an issuer and a client id there is no OIDC configuration for a recorded sign-in
+    // to belong to.
     if (cfg_.oidc_issuer.empty() || cfg_.oidc_client_id.empty())
         return {};
     return {cfg_.oidc_admin_group, cfg_.oidc_issuer};
@@ -5367,17 +5367,6 @@ void AuthRoutes::register_routes(HttpRouteSink& sink) {
             audit_log_for_principal(req, "auth.oidc_admin_fact", "ok", principal, role, "User",
                                     principal, fact_detail);
         };
-        // #5182: a sign-in that resolves `user` removes an earlier administrator record now,
-        // before any check below can refuse it. A failure here does not refuse by itself: the
-        // identity write below repeats the clear and refuses the sign-in if it cannot.
-        if (result && auth::resolve_role_from_groups(result.value().groups,
-                                                     admin_group_setting) != auth::Role::admin) {
-            const std::string principal =
-                oidc::oidc_principal_id(result.value().iss, result.value().sub);
-            auth::SsoAdminFactChange cleared;
-            if (auth_mgr_.clear_sso_admin_fact(principal, &cleared))
-                audit_fact_change(principal, "user", cleared);
-        }
         if (!result || superseded)
             provider = oidc::OidcProvider::Lease{};
         else if (after_first_provider_check_for_test_)
@@ -5390,6 +5379,33 @@ void AuthRoutes::register_routes(HttpRouteSink& sink) {
         // to NOT clearing.
         if (binding_verified)
             res.set_header("Set-Cookie", oidc_bind_cookie_clear(cfg_.https_enabled));
+
+        // #5182: a sign-in that resolves `user` removes an earlier administrator record now,
+        // before any check below can refuse it. If the record cannot be removed the sign-in is
+        // refused here, as a failed identity write is.
+        if (result && auth::resolve_role_from_groups(result.value().groups,
+                                                     admin_group_setting) != auth::Role::admin) {
+            const std::string principal =
+                oidc::oidc_principal_id(result.value().iss, result.value().sub);
+            auth::SsoAdminFactChange cleared;
+            if (auth_mgr_.clear_sso_admin_fact(principal, &cleared)) {
+                audit_fact_change(principal, "user", cleared);
+            } else {
+                audit_log_for_principal(req, "auth.oidc_login_failed", "failure", principal,
+                                        "user", "", "",
+                                        "reason=identity_fact_write_failed;fact=cleared");
+                emit_event("auth.oidc_login_failed", req,
+                           {{"source_ip", req.remote_addr},
+                            {"error", "identity_fact_write_failed"}},
+                           {}, Severity::kWarn);
+                if (auto* m = auth_mgr_.metrics_registry()) {
+                    m->counter("yuzu_auth_oidc_login_total", {{"result", "error"}, {"role", "none"}})
+                        .increment();
+                }
+                res.set_redirect("/login?error=sso_failed");
+                return;
+            }
+        }
         if (!result) {
             // A binding refusal keeps the generic user-facing shape; only the audit detail and
             // the analytics event name it, by a fixed token (never the provider's free text).

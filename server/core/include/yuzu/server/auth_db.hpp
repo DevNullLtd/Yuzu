@@ -421,7 +421,7 @@ public:
     /// `ON CONFLICT` arm: an inactive row holds no fact (both columns NULL), and an asserting
     /// sign-in whose transaction began before the one that last wrote the row keeps the newer
     /// fact. A clearing sign-in always clears.
-    /// The only other writer is the soft delete, which clears both columns
+    /// The other writers are `clear_sso_admin_fact` and the soft delete, which clears both columns
     /// (`auth_sql::soft_delete_user_in_txn`). The default is empty ("not attested"), the safe
     /// direction for a caller that has no admin decision to record.
     ///

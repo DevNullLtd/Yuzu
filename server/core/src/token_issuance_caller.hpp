@@ -87,7 +87,8 @@ inline constexpr const char* kIssuanceRefusedMsg =
 inline constexpr const char* kIssuanceBearerIneligibleMsg =
     "token issuance refused: this API token cannot create that token; a token that can carry "
     "administrator authority needs a calling token that can carry it too and may not expire "
-    "later than it. Request an earlier expiry or create it from a signed-in dashboard session";
+    "later than it. Create it from a signed-in dashboard session, or, if only the expiry is "
+    "later, request an earlier one";
 inline constexpr const char* kIssuanceGateUnavailableMsg =
     "token issuance check unavailable, try again";
 inline constexpr const char* kIssuanceLockUnavailableMsg =
