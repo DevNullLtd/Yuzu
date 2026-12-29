@@ -693,7 +693,8 @@ serial + UUID), `device_identity`, `os_info`, and `network_config` plugins, with
 sections. It
 **excludes volatile telemetry** — free disk space, uptime, the device's own IP addresses —
 deliberately: those change between cycles and would flip the content hash every
-sync, defeating the hash-skip protocol.
+sync, defeating the hash-skip protocol. `last_boot` is carried, so a restart changes the content
+hash and `changed_at`; uptime itself is not sent.
 
 - **Windows domain, OU and adapter reads.** On Windows, if the domain-join read, the
   computer object read behind `ou` (made only for a host joined to a domain) or the
