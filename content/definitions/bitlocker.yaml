@@ -52,7 +52,7 @@ spec:
         discriminator: true
         values: [status, encryption]
         description: >-
-          `encryption` for a volume row, `status` for the leading status row. The status row is as wide as a volume row: there `volume` is `state`, `state` is the level (`supported`, `constrained` or `unsupported`) and `method` is the reason tokens, `-` when there are none. Only a result-set matcher on `row_kind` reads the status row.
+          `encryption` for a volume row, `status` for the leading status row. The status row is as wide as a volume row: there `volume` is `state`, `state` is the level (`supported`, `constrained` or `unsupported`) and `method` is the reason tokens, `-` when there are none. A result-set matcher, a dashboard column filter and a stored facet on the other columns skip the status row.
         example: "encryption"
         platforms: [windows, linux, darwin]
       - name: volume
