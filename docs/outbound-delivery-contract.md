@@ -56,9 +56,10 @@ delivery, for every generation, with the same check request (a `GET` with no var
 rendered with that generation's wire key. It only reads.
 
 A request is looked at when it is `delivered`, its definition is class C, its mutation was sent more
-than once, and no duplicate is recorded. A send that was settled as not sent does not count (one whose not-sent result arrived after its claim was
-lost does, and costs at most one more look). An automatic
-retry after an answer that had no effect does, so such a request is read too, for its one generation. The rows of every generation are added up:
+than once, and no duplicate is recorded. A send that was settled as not sent does not count (one
+whose not-sent result arrived after its claim was lost does, and costs at most one more look). An
+automatic retry after an answer that had no effect does, so such a request is read too, for its one
+generation. The rows of every generation are added up:
 
 | The look finds | What happens |
 |---|---|
@@ -96,9 +97,10 @@ Limits:
   does. A request that arrives just after a look was chosen can overlap it by one read. On an OAuth
   connection a look can also wait for the token endpoint, which the 10 seconds do not count.
 - A look's answer feeds the same holds as a check's: a refused credential holds the connection for 15
-  minutes, and failed reads count toward its circuit breaker, so a look can delay the connection's sends.
-- A look reads the connection as it is at that time. After a change of host or path prefix it asks the new
-  one, and can end as `clear`.
+  minutes, and failed reads count toward its circuit breaker, so a look can delay the connection's
+  sends.
+- A look reads the connection as it is at that time. After a change of host or path prefix it asks
+  the new one, and can end as `clear`.
 - No shipped pack uses class C, so no look is made with a shipped pack.
 
 See [outbound sender](outbound-sender.md#the-duplicate-look-of-a-delivered-class-c-request) for the
@@ -748,9 +750,10 @@ secret; this is the one place a credential is put into a request.
   indexes slowly, or that lists a record only after the check, answers the same way. The sender
   holds such a request for an operator and sends nothing again.
 - The sender sends the check after an unclear send and asks again, until the deadline, only for an
-  answer that decided nothing. A check covers the generation of the request it belongs to; a later record of an earlier
-  generation is looked for only by the duplicate look of a delivered request (see "The duplicate
-  look" above). A finding of `none` is final for that check; a later `one` does not replace it.
+  answer that decided nothing. A check covers the generation of the request it belongs to; a later
+  record of an earlier generation is looked for only by the duplicate look of a delivered request
+  (see "The duplicate look" above). A finding of `none` is final for that check; a later `one` does
+  not replace it.
 - A paged answer is read as one page. An empty first page with a next-page link, a filter the vendor
   ignored that happens to show no visible rows, and an error field beside an empty list all read
   as `none` unless the pack's rules say otherwise; none of them sends anything again.

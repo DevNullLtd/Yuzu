@@ -1566,7 +1566,7 @@ private:
     std::optional<BreakerSignal> circuit_signal_; ///< noted, not yet reported
     CircuitTransition circuit_transition_;        ///< noted, not yet reported
     const DuplicateLook* look_ = nullptr;         ///< set for a look, null for a send or a check
-    LookExit look_exit_ = LookExit::Halt;         ///< what the look's last store step came to
+    LookExit look_exit_ = LookExit::Halt;         ///< how the look's last step left the pass
     bool look_sent_ = false;                      ///< the look's read was handed to the transport
 };
 
@@ -1949,8 +1949,8 @@ std::size_t OutboundSender::tick() {
         return 0;
     housekeeping(*first);
     const std::size_t attempted = claim_loop();
-    // A pass that found nothing to send or check may look at a delivered request. Real work always
-    // goes first, and a look is not counted in what the pass returns.
+    // A pass whose claims returned no request may look at a delivered one. Claiming always goes
+    // first, and a look is not counted in what the pass returns.
     if (attempted == 0)
         duplicate_pass();
     return attempted;

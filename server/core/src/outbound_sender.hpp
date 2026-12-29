@@ -7,7 +7,7 @@
 /// recovers a claim a crash left behind and does not repeat a mutation whose send may already have
 /// started. Up to kSenderWorkers workers run at once, but the store hands a connection to one
 /// worker at a time (at most one request `sending` per connection). A duplicate look holds no
-/// claim: its read can overlap one send of the same connection.
+/// claim: sends of the same connection can overlap its read, one at a time.
 ///
 /// ORDER OF ONE ATTEMPT (docs/outbound-sender.md has the table): claim; the spacing check (a
 /// connection that is still waiting gets the claim back unsent); the circuit check (a connection
@@ -428,7 +428,8 @@ public:
     /// none is due, `kMaxClaimsPerTick` were attempted, the stop flag is set or leadership is
     /// lost. When that attempted nothing, one pass of duplicate looks follows (see the duplicate
     /// look above). Returns the number of requests attempted; a look is not counted. Catches
-    /// nothing: a caller that must not die on an exception wraps it.
+    /// nothing: a caller that must not die on an exception wraps it. One caller at a time (the
+    /// housekeeping worker of `run()`): the least time between two look reads relies on it.
     std::size_t tick();
 
     /// The claiming half of tick(): no housekeeping. What the other workers run.

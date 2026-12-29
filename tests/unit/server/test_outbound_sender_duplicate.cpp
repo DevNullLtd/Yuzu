@@ -177,9 +177,9 @@ const char* kind_name(DuplicateStep::Kind k) {
 
 /// The store, as far as the sender sees it. The look queue behaves as the store's does: a deferred
 /// look is not found again at once (unless `hide_on_defer` is off), an advanced one is read at its
-/// next generation, a finished one is gone, and a step the store would refuse before any SQL is
-/// refused here too. Every call that could change a request is logged in
-/// `writes`: a look must leave it empty.
+/// next generation, a finished one is gone, and a step whose fields do not fit its kind is
+/// refused as the store refuses it. Every call that could change a request is logged in `writes`: a
+/// look must leave it empty.
 class LookBackend final : public SenderBackend {
 public:
     struct Entry {
@@ -320,9 +320,13 @@ public:
     }
     RequestResult<std::int64_t> count_audit_owed() const override { return 0; }
     RequestResult<std::int64_t> oldest_audit_owed_age_seconds() const override { return 0; }
-    std::expected<Connection, ConnectionError> connection(std::int64_t) const override {
+    /// The one stored connection under the id asked for: the token cache is keyed on that id.
+    std::expected<Connection, ConnectionError> connection(std::int64_t id) const override {
         ++const_cast<LookBackend*>(this)->connection_reads;
-        return conn;
+        auto answer = conn;
+        if (answer)
+            answer->id = id;
+        return answer;
     }
     std::expected<OpenedCredential, ConnectionError>
     open_credential(const Connection&) const override {
@@ -1682,6 +1686,7 @@ TEST_CASE("duplicate look: a step that does not take effect counts nothing and l
         CHECK(rig.transport.sends == 1);
         REQUIRE(rig.backend.steps.size() == 1);
         CHECK(rig.counter(kChecks, "result", "duplicate") == 0.0);
+        capture.stop();
         CHECK(capture.text().find("found more than one record") == std::string::npos);
     }
     {
@@ -1693,6 +1698,7 @@ TEST_CASE("duplicate look: a step that does not take effect counts nothing and l
         rig.tick();
         REQUIRE(rig.backend.steps.size() == 1);
         CHECK(rig.counter(kChecks, "result", "duplicate") == 0.0);
+        capture.stop();
         CHECK(capture.text().find("found more than one record") == std::string::npos);
     }
     {
@@ -1881,6 +1887,7 @@ TEST_CASE("duplicate look: only a duplicate is an error line",
     REQUIRE(rig.backend.steps.size() == 2);
     CHECK(finished(rig, 0) == DuplicateResult::Clear);
     CHECK(finished(rig, 1) == DuplicateResult::NotChecked);
+    capture.stop();
     CHECK(capture.text().find("found more than one record") == std::string::npos);
 }
 

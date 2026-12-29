@@ -366,14 +366,14 @@ The store holds the state of a class C request's check (ADR-0079 decisions 19 to
 
 The store holds the state of the look that ADR-0079 decisions 24 to 27 describe.
 
-1. **Schema (migration 7).** The `request` table holds `effect_sends` (the class C mutation sends, less
-   the ones that ended as not sent: `record_send_intent` adds 1 for a send claim that stores a settle delay, and `settle`
-   takes it back when the settled result is `not_sent` (a late result does not), judged on the row as it was before the same statement
-   cleared the settle delay), `dup_next_at` (the next try; empty means one hour after `updated_at`),
-   `dup_generation` (the next generation to read), `dup_rows` (the rows seen so far) and `dup_result`
-   (`clear`, `duplicate` or `not_checked`), with four named checks and a partial index on `updated_at`
-   for delivered requests with two sends or more, no result and no duplicate. `duplicate_found` is
-   reused.
+1. **Schema (migration 7).** The `request` table holds `effect_sends` (the class C mutation sends,
+   less the ones that ended as not sent: `record_send_intent` adds 1 for a send claim that stores a
+   settle delay, and `settle` takes it back when the settled result is `not_sent` (a late result
+   does not), judged on the row as it was before the same statement cleared the settle delay),
+   `dup_next_at` (the next try; empty means one hour after `updated_at`), `dup_generation` (the next
+   generation to read), `dup_rows` (the rows seen so far) and `dup_result` (`clear`, `duplicate` or
+   `not_checked`), with four named checks and a partial index on `updated_at` for delivered requests
+   with two sends or more, no result and no duplicate. `duplicate_found` is reused.
 2. **Two calls, both fenced and on the database's clock.** `next_duplicate_look` gives the due look
    (earliest first) or none, leaving out the excluded connections and a connection with a request
    `sending`, except for a look that is past its end, which is always given. It claims nothing.
