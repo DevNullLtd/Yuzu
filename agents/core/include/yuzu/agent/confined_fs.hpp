@@ -25,27 +25,29 @@
  * exists to close.
  *
  * ── Recorded exception: read-only, selection-only target resolution ──────
- * One sibling consumer of this design -- the certificates plugin's Linux
- * store scan (agents/plugins/certificates/src/certificates_linux_store.hpp,
- * read_cert_entry) -- deliberately performs ONE string-resolved open below
- * its held root: a symlinked store entry is `readlinkat`-resolved and its
- * target re-opened read-only, solely to parse certificate CONTENT for
- * SELECTION. That is a recognised, bounded deviation from the rule above,
+ * One consumer of this design -- the certificates plugin's `delete`
+ * (agents/plugins/certificates/src/certificates_delete.hpp, `unlink_unchanged`)
+ * -- reads the file it is about to remove BY PATH, through agent-core's
+ * bounded content read, before this primitive holds anything, solely to
+ * judge the file's CONTENT for SELECTION (that it holds one certificate and
+ * nothing else). That is a recognised, bounded deviation from the rule above,
  * not a licence for it, and it is safe only because the two halves of that
  * flow carry different contracts -- exactly the "confinement absolute,
  * selection best-effort" split confined_fs_posix.cpp documents above its
- * capture-then-measure step. CONFINEMENT stays absolute: the only
- * destructive syscall in that flow (`unlinkat`) is dirfd + validated-name
- * relative and removes the entry's OWN name, never anything the resolved
- * target handle reached. SELECTION is best-effort: the read-only open is
- * O_RDONLY|O_NONBLOCK, its handle is never acted on destructively, and a
- * pre-unlink identity recheck (link inode + target text + target inode)
- * refuses (kChanged) any retarget or replacement it OBSERVES -- which
- * narrows the residual recheck-to-unlink window to microseconds but does
- * not close it (delete_cert_linux's own comment records why the rename
- * step is not adopted against a live trust store). A new consumer wanting
- * the same latitude must meet all of those conditions and record them at
- * its own open site.
+ * capture-then-measure step. CONFINEMENT stays absolute: the directory is
+ * opened once by `open_root` (a link or a missing directory is refused) and the
+ * only destructive syscall (`unlinkat`, inside `unlink_at`) is dirfd +
+ * validated-name relative and removes the entry's OWN name, never anything the
+ * path read reached. SELECTION is best-effort: the entry is compared, from the
+ * held descriptor and without following a link, with the stamp the read
+ * returned, and `unlink_at` compares the entry it captured with that stamp
+ * again (device, inode, size, modification time) and puts back any other
+ * entry. Both checks narrow the window in which another file can take the
+ * name; neither closes it. Whoever can write the directory and watches it can
+ * still put another file over the capture name between the second check and
+ * the removal, and a rewrite of the same inode that keeps its size and
+ * modification time is not seen. A new consumer wanting the same latitude must
+ * meet all of those conditions and record them at its own site.
  *
  * ── InvalidName rule (PLAN-015, adopted) ─────────────────────────────────
  * A name is refused BEFORE any syscall touches it -- never partially
@@ -137,6 +139,10 @@
 #include <unistd.h>
 
 #include <yuzu/agent/scoped_fd.hpp>
+
+namespace yuzu::shared::fs_read {
+struct FileStamp; // agents/shared/fs_read.hpp: the stamp `unlink_at` may be given to check
+}
 #endif
 
 namespace yuzu::agent::confined_fs {
@@ -382,8 +388,18 @@ YUZU_EXPORT void set_ntcreatefile_for_test(void* fn, bool enable) noexcept;
 /// referenced by `dir_fd`, via `unlinkat`. POSIX `unlinkat` is name-level
 /// and opens nothing, so unlike the Windows twin it needs no root-identity
 /// parameter -- see the asymmetry note above `unlink_at`'s Windows overload.
+///
+/// `expect` (a File only; null: no check, which is what the walk passes) is the stamp the caller judged the
+/// entry by. The entry is captured under an unpredictable name first, so the check reads the captured
+/// inode: when it is not a regular file with `expect`'s device, inode, size and modification time it is
+/// put back under its name and the outcome is Skipped / StampMismatch (CaptureOrphaned when the put-back
+/// fails). The change time is not compared: the capture rename itself moves it. This narrows the window
+/// between the caller's own check and the removal to the capture and the measure that follows it; it does
+/// not close it (see the honest-limit note above the capture name in confined_fs_posix.cpp), and a rewrite
+/// of the same inode that keeps its size and modification time is not seen.
 [[nodiscard]] YUZU_EXPORT UnlinkOutcome unlink_at(int dir_fd, const std::string& name,
-                                                   UnlinkKind kind, std::uint64_t max_bytes_remaining);
+                                                   UnlinkKind kind, std::uint64_t max_bytes_remaining,
+                                                   const yuzu::shared::fs_read::FileStamp* expect = nullptr);
 
 namespace detail {
 /// POSIX metadata-syscall seams, declared here rather than left as an undeclared

@@ -25391,8 +25391,9 @@ struct RegVerifyHarness {
 };
 
 /// The controls every Registry rename case starts from. `verify` is the verification
-/// interval; the retry base is wide enough that the Faulted state outlasts the 5 ms poll
-/// of eventually() on a loaded runner (a commit of the retry clears the fault).
+/// interval; the retry base is wide enough that a backend-retry Faulted state outlasts the
+/// 5 ms poll of eventually() on a loaded runner (a commit of the retry clears the fault).
+/// A decided key move does not wait for it (#10167), so assert such a fault on the event.
 RegistryMechanismTestControls rename_controls(std::chrono::milliseconds verify) {
     RegistryMechanismTestControls ctl;
     ctl.health_grace = 100ms;
@@ -25470,6 +25471,9 @@ void skip_or_fail_registry(const std::string& why) {
         FAIL(why << " (YUZU_REQUIRE_WINDOWS_REGISTRY_TESTS is set)");
     SKIP(why);
 }
+
+/// Declared here for the cases above its definition, which sits with the inconclusive tally.
+void chain_inconclusive_skip(const std::string& why);
 
 using NameHookFn = decltype(RegistryMechanismTestControls::name_hook);
 using NameResult = std::optional<std::pair<long, std::wstring>>;
@@ -26592,7 +26596,8 @@ TEST_CASE("Registry spark (real mechanism): an operator-enabled interval detects
                                     &SparkRegistryVerifyStats::verify_launched_total));
     }
 
-    CHECK(eventually([&] { return h.engine.stats().armed_faulted == 1; }, kDeafBound * 2));
+    // Latched: a lost path is re-established at once (#10167), so the faulted level is brief.
+    CHECK(eventually([&] { return faulted_events(h) >= 1; }, kDeafBound * 2));
     CHECK(h.counters().verify_launched >= 1);
     CHECK(h.counters().verify_lost >= 1);
     {
@@ -26627,7 +26632,8 @@ TEST_CASE("Registry spark (real mechanism): a parent key renamed away faults the
 
     // Oracle: the watch no longer covers its path, so it must be reported
     // faulted rather than left Healthy and silent.
-    const bool faulted = eventually([&] { return h.engine.stats().armed_faulted == 1; }, kDeafBound);
+    // Latched: a lost path is re-established at once (#10167), so the faulted level is brief.
+    const bool faulted = eventually([&] { return faulted_events(h) >= 1; }, kDeafBound);
     INFO("coverage after the rename: " << deaf_coverage_text(h.engine, h.subs[0]));
     CHECK(faulted);
     CHECK(h.counters().verify_lost >= 1);
@@ -26947,6 +26953,192 @@ TEST_CASE("Registry spark (real mechanism): a parent renamed away with nothing r
     h.engine.stop();
 }
 
+// ── #10167: a decided move is re-established at once, within a per-watch budget ──────────────
+//
+// Where backend_retry_base is 60 s it is far past kDeafBound: a watch that waited the backend
+// retry out could not meet the bound.
+TEST_CASE("Registry chain (real mechanism): a decided key move is re-established at once, not "
+          "after the backend retry (#10167)",
+          "[spark][mechanism][windows][5719][7877][r3chain]") {
+    RegRenameRig rig("move10167_once");
+    REQUIRE(rig.ok);
+    const auto ctl = [](std::chrono::milliseconds verify) {
+        auto c = pre_chain(rename_controls(verify));
+        c.backend_retry_base = 60'000ms;
+        return c;
+    };
+    RegVerifyHarness h({rig.child}, ctl(60s));
+    const auto fired0 = h.fired();
+    const auto rsyn0 = h.counters().synthetic_fires;
+    const auto failed0 = h.counters().probe_backend_failed;
+    REQUIRE(rig.rename_parent() == ERROR_SUCCESS);
+    REQUIRE(rig.create_child()); // a decoy at the watched path
+    h.apply(ctl(50ms));
+
+    CHECK(eventually([&] { return h.counters().synthetic_fires > rsyn0; }, kDeafBound));
+    CHECK(faulted_events(h) >= 1);
+    CHECK(first_fault_reason(h) == kRegReasonMoved);
+    // Settled first: the resync's own Fired must not stand in for the write's below.
+    REQUIRE(eventually([&] { return h.settled(fired0, rsyn0); }, kDeafBound));
+    CHECK(h.counters().probe_backend_failed == failed0); // not a backend failure
+    CHECK(write_fires(h, rig, 1));                       // armed on the key now at the path
+    h.engine.stop();
+}
+
+TEST_CASE("Registry chain (real mechanism): a watch re-establishes three moves at once and the "
+          "fourth waits for the backend retry (#10167)",
+          "[spark][mechanism][windows][5719][7877][r3chain]") {
+    RegRenameRig rig("move10167_burst");
+    REQUIRE(rig.ok);
+    const auto ctl = [](std::chrono::milliseconds verify) {
+        auto c = pre_chain(rename_controls(verify));
+        c.backend_retry_base = 60'000ms; // no token refills during the case
+        return c;
+    };
+    RegVerifyHarness h({rig.child}, ctl(60s));
+    const auto move = [&] {
+        h.apply(ctl(60s)); // no verification between the rename and the decoy
+        REQUIRE(rig.rename_parent() == ERROR_SUCCESS);
+        REQUIRE(rig.create_child());
+        h.apply(ctl(50ms));
+    };
+    for (int i = 0; i < 3; ++i) {
+        INFO("move " << i);
+        const auto rsyn0 = h.counters().synthetic_fires;
+        const auto failed0 = h.counters().probe_backend_failed;
+        move();
+        REQUIRE(eventually([&] { return h.counters().synthetic_fires > rsyn0; }, kDeafBound));
+        REQUIRE(
+            eventually([&] { return h.all_notification() && h.engine.stats().armed_faulted == 0; },
+                       kDeafBound));
+        CHECK(h.counters().probe_backend_failed == failed0);
+        // The watch now holds the new key: clear the renamed tree for the next rename.
+        REQUIRE(::RegDeleteTreeA(HKEY_CURRENT_USER, rig.renamed_sub.c_str()) == ERROR_SUCCESS);
+    }
+    const auto failed0 = h.counters().probe_backend_failed;
+    move();
+    CHECK(eventually([&] { return h.counters().probe_backend_failed > failed0; }, kDeafBound));
+    CHECK(eventually([&] { return h.engine.stats().armed_faulted == 1; }, kDeafBound));
+    h.engine.stop();
+}
+
+TEST_CASE("Registry chain (real mechanism): a path lost with nothing replacing it is "
+          "re-established at once, not after the backend retry (#10167)",
+          "[spark][mechanism][windows][5719][7877][r3chain]") {
+    RegRenameRig rig("move10167_lost");
+    REQUIRE(rig.ok);
+    const auto ctl = [](std::chrono::milliseconds verify) {
+        auto c = pre_chain(rename_controls(verify));
+        c.backend_retry_base = 60'000ms;
+        return c;
+    };
+    RegVerifyHarness h({rig.child}, ctl(60s));
+    const auto rsyn0 = h.counters().synthetic_fires;
+    const auto failed0 = h.counters().probe_backend_failed;
+    REQUIRE(rig.rename_parent() == ERROR_SUCCESS);
+    REQUIRE(rig.original_path_gone());
+    h.apply(ctl(50ms));
+
+    // The re-arm commits on the nearest existing ancestor and pushes the owed resync.
+    CHECK(eventually([&] { return h.counters().synthetic_fires > rsyn0; }, kDeafBound));
+    CHECK(eventually([&] { return faulted_events(h) >= 1; }, kDeafBound));
+    CHECK(first_fault_reason(h) == kRegReasonPathLost);
+    CHECK(h.counters().verify_lost >= 1);
+    CHECK(h.counters().probe_backend_failed == failed0); // not a backend failure
+    CHECK(eventually([&] { return h.engine.stats().armed_faulted == 0; }, kDeafBound));
+    CHECK(eventually([&] { return deaf_coverage(h.engine, h.subs.at(0)) == SparkCoverage::None; },
+                     kDeafBound));
+    h.engine.stop();
+}
+
+TEST_CASE("Registry chain (real mechanism): no at-once re-arm is earned while the watch waits "
+          "out the backend retry (#10167)",
+          "[spark][mechanism][windows][5719][7877][r3chain]") {
+    RegRenameRig rig("move10167_hold");
+    REQUIRE(rig.ok);
+    // The refill period and the first backend retry delay are both this base. Without
+    // hold_moves() the wait below would refill a token and the fifth move would re-arm at once.
+    constexpr auto kBase = 6000ms;
+    const auto ctl = [&](std::chrono::milliseconds verify) {
+        auto c = pre_chain(rename_controls(verify));
+        c.backend_retry_base = kBase;
+        return c;
+    };
+    RegVerifyHarness h({rig.child}, ctl(60s));
+    const auto move = [&] {
+        h.apply(ctl(60s)); // no verification between the rename and the decoy
+        REQUIRE(rig.rename_parent() == ERROR_SUCCESS);
+        REQUIRE(rig.create_child());
+        h.apply(ctl(50ms));
+    };
+    const auto healthy = [&] {
+        return h.all_notification() && h.engine.stats().armed_faulted == 0;
+    };
+    const auto first_move = std::chrono::steady_clock::now();
+    for (int i = 0; i < 3; ++i) {
+        INFO("move " << i);
+        const auto rsyn0 = h.counters().synthetic_fires;
+        const auto failed0 = h.counters().probe_backend_failed;
+        move();
+        REQUIRE(eventually([&] { return h.counters().synthetic_fires > rsyn0; }, kDeafBound));
+        REQUIRE(eventually(healthy, kDeafBound));
+        CHECK(h.counters().probe_backend_failed == failed0);
+        REQUIRE(::RegDeleteTreeA(HKEY_CURRENT_USER, rig.renamed_sub.c_str()) == ERROR_SUCCESS);
+    }
+    const auto failed_before_fourth = h.counters().probe_backend_failed;
+    const auto rsyn_before_fourth = h.counters().synthetic_fires;
+    move();
+    // Either outcome ends the wait: a refusal counts a backend failure, an at-once re-arm pushes
+    // a resync without one.
+    REQUIRE(eventually(
+        [&] {
+            const auto c = h.counters();
+            return c.probe_backend_failed > failed_before_fourth ||
+                   c.synthetic_fires > rsyn_before_fourth;
+        },
+        kDeafBound));
+    // Premise of the fourth being refused: no refill period passed since the first spend. A
+    // refusal is judged at any speed. An at-once re-arm seen after that period is not judged,
+    // because a token may have been free.
+    const bool fourth_seen_late = std::chrono::steady_clock::now() - first_move >= kBase;
+    if (h.counters().probe_backend_failed == failed_before_fourth && fourth_seen_late) {
+        h.engine.stop();
+        chain_inconclusive_skip("#10167 hold: a refill period passed before the fourth move "
+                                "was seen to be decided, with no refusal");
+    }
+    REQUIRE(h.counters().probe_backend_failed > failed_before_fourth);
+    // The failure count can rise before the fault reaches the engine, so healthy() alone could
+    // pass before the delayed retry ran. Its commit pushes the resync the refused move owes.
+    REQUIRE(eventually([&] { return h.counters().synthetic_fires > rsyn_before_fourth; },
+                       kBase + kDeafBound));
+    REQUIRE(eventually(healthy, kBase + kDeafBound)); // the delayed retry committed
+    REQUIRE(::RegDeleteTreeA(HKEY_CURRENT_USER, rig.renamed_sub.c_str()) == ERROR_SUCCESS);
+
+    const auto failed_before_fifth = h.counters().probe_backend_failed;
+    const auto rsyn_before_fifth = h.counters().synthetic_fires;
+    move();
+    REQUIRE(eventually(
+        [&] {
+            const auto c = h.counters();
+            return c.probe_backend_failed > failed_before_fifth ||
+                   c.synthetic_fires > rsyn_before_fifth;
+        },
+        kDeafBound));
+    // Premise of the fifth: under two periods since the first spend. The retry delay held one of
+    // them, so less than one period has accrued (the part period before the delay counts towards
+    // it) and no token is free. A refusal is judged at any speed. An at-once re-arm is not judged
+    // when it is seen after two periods, or when the fourth refusal was seen after one: a period
+    // can then end between that refusal and the start of its retry delay, which keeps the token.
+    if (h.counters().probe_backend_failed == failed_before_fifth &&
+        (fourth_seen_late || std::chrono::steady_clock::now() - first_move >= 2 * kBase)) {
+        h.engine.stop();
+        chain_inconclusive_skip("#10167 hold: a refill premise had passed before the fifth move "
+                                "was seen to be decided, with no refusal");
+    }
+    CHECK(h.counters().probe_backend_failed > failed_before_fifth);
+    h.engine.stop();
+}
+
 // T2, the case a fresh-versus-held compare alone is blind to: the re-created key refuses
 // KEY_NOTIFY to this user, so the verification's own open fails with ERROR_ACCESS_DENIED
 // (`!r.ok`), yet the HELD key's name has still moved. The held name is read on that failure
@@ -26981,6 +27173,7 @@ TEST_CASE("Registry spark (real mechanism): a re-created path whose open is refu
                                   std::to_string(rc) + ")");
     }
 
+    const auto backend_failed0 = h.counters().probe_backend_failed; // before the check is on
     h.apply(pre_chain(rename_controls(50ms)));
     CHECK(eventually([&] { return faulted_events(h) >= 1; }, kDeafBound));
     CHECK(first_fault_reason(h) == kRegReasonMoved);
@@ -26991,20 +27184,20 @@ TEST_CASE("Registry spark (real mechanism): a re-created path whose open is refu
     // though the held-name verdict then decided.
     CHECK(h.counters().verify_undecided >= 1);
     REQUIRE(eventually([&] { return h.engine.stats().armed_faulted == 1; }, kDeafBound));
-    // Hold PAST the backend retry (rename_controls sets its base to 500 ms) and prove the retry
-    // really ran and failed: every failed backend attempt, the name verdict itself included,
-    // counts in probe_backend_failed. The retry's open of the same path is refused too, so the
-    // watch must stay faulted throughout, not recover onto a key it cannot watch.
-    const auto backend_failed0 = h.counters().probe_backend_failed;
+    // Hold PAST the backend retry (rename_controls sets its base to 500 ms) and prove it really
+    // ran and failed. The name verdict re-arms at once and counts no backend failure (#10167);
+    // that re-arm's refused open is the first failure and the delayed retry is the second. The
+    // open of the same path is refused each time, so the watch must stay faulted throughout, not
+    // recover onto a key it cannot watch.
     bool stays_faulted = true;
     const auto retry_deadline = std::chrono::steady_clock::now() + kDeafBound;
-    while (h.counters().probe_backend_failed <= backend_failed0 &&
+    while (h.counters().probe_backend_failed < backend_failed0 + 2 &&
            std::chrono::steady_clock::now() < retry_deadline) {
         if (h.engine.stats().armed_faulted != 1)
             stays_faulted = false;
         std::this_thread::sleep_for(5ms);
     }
-    CHECK(h.counters().probe_backend_failed > backend_failed0); // the retry ran and failed
+    CHECK(h.counters().probe_backend_failed >= backend_failed0 + 2); // the retry ran and failed
     const auto until = std::chrono::steady_clock::now() + 300ms;
     while (std::chrono::steady_clock::now() < until) {
         if (h.engine.stats().armed_faulted != 1)
@@ -27035,8 +27228,8 @@ TEST_CASE("Registry spark (real mechanism): a re-created path whose open is refu
 //     renamed tree and AGREE, so a fresh-versus-held compare alone would call it healthy.
 //   held_side == true: the worker is parked between the two queries (fresh name already read
 //     at the old name); the parent is renamed (no re-creation) before the held query. This is
-//     the accepted true-but-unlucky straddle: one fault for a real rename, then the ordinary
-//     retry, which finds the path absent and resolves the ancestor.
+//     the accepted true-but-unlucky straddle: one fault for a real rename, then an at-once
+//     re-arm (#10167), which finds the path absent and resolves the ancestor.
 TEST_CASE("Registry spark (real mechanism): a rename landing inside a verification, around its "
           "name queries, is caught by the held-name compare (#7877 item 31)",
           "[spark][mechanism][windows][5719][7877]") {
@@ -27286,23 +27479,29 @@ TEST_CASE("Registry spark (real mechanism): STATUS_HIVE_UNLOADED on the held han
           "[spark][mechanism][windows][5719][7877]") {
     RegRenameRig rig("name_hive");
     REQUIRE(rig.ok);
-    auto st = std::make_shared<NameInject>();
+    // ONE answer only: the first held-name query says unloaded and every later one is real.
+    ScriptedNameHook names;
     auto ctl = [&](std::chrono::milliseconds verify) {
         auto c = rename_controls(verify);
         c.chain = false; // pre-chain oracle (A-6c audit)
-        c.name_hook = inject_hook(st);
+        c.name_hook = names.hook();
         return c;
     };
     RegVerifyHarness h({rig.child}, ctl(60s));
     const auto rsyn_pre = h.counters().synthetic_fires;
-    st->set(std::nullopt, NameResult{std::in_place, kNtHiveUnloaded, std::wstring{}});
+    const auto failed_pre = h.counters().probe_backend_failed;
+    names.push(rig.child, /*held=*/true, nt_status(kNtHiveUnloaded));
     h.apply(ctl(20ms));
     CHECK(eventually([&] { return faulted_events(h) >= 1; }, kDeafBound));
     CHECK(first_fault_reason(h) == kRegReasonHiveUnloaded);
     CHECK(h.counters().verify_name_lost >= 1);
     CHECK(h.counters().verify_lost == 0);
-    st->clear(); // the hive is readable again: the retry commits and the next verification agrees
+    // The retry commits; the next verification reads the real name and agrees.
     CHECK(eventually([&] { return h.counters().synthetic_fires > rsyn_pre; }, kDeafBound));
+    CHECK(names.consumed(rig.child, true) == 1);
+    // The 'hive unloaded' name verdict takes the backend retry, not the at-once re-arm (#10167):
+    // exactly one backend failure is counted. An at-once re-arm would count none.
+    CHECK(h.counters().probe_backend_failed == failed_pre + 1);
     const auto fired0 = h.fired();
     const auto rsyn0 = h.counters().synthetic_fires;
     REQUIRE(eventually([&] { return h.settled(fired0, rsyn0); }, kDeafBound));
@@ -27338,7 +27537,9 @@ TEST_CASE("Registry spark (real mechanism): a fresh key whose name differs from 
     CHECK(first_fault_reason(h) == kRegReasonRepointed);
     CHECK(h.counters().verify_name_lost >= 1);
     CHECK(h.counters().verify_lost == 0);
-    st->clear(); // before the retry's commit records the injected name as the committed one
+    // The at-once re-arm (#10167) may commit before this and record the injected name; the next
+    // verification then faults it as moved and the re-arm after that records the real one.
+    st->clear();
     CHECK(eventually([&] { return h.counters().synthetic_fires > rsyn_pre; }, kDeafBound));
     const auto fired0 = h.fired();
     const auto rsyn0 = h.counters().synthetic_fires;
@@ -27970,7 +28171,7 @@ TEST_CASE("Registry spark (real mechanism): a name past the 64 KiB cap is a prov
         CHECK(h.counters().verify_name_undecided == 0);
         CHECK(h.counters().verify_lost == 0);
     }
-    names.clear(); // before any retry commits (2 s): later captures are real
+    names.clear(); // a decided mismatch re-arms at once (#10167): assert nothing after this
     h.engine.stop();
 }
 
@@ -28327,9 +28528,8 @@ TEST_CASE("Registry spark (real mechanism): a held name that differs only in cas
     REQUIRE(rig.ok);
     // ONE-SHOT injection: the variant is answered to the FIRST held-name query only and every
     // later query is real, so nothing here depends on how soon the test thread clears a state
-    // (the retry that heals the watch runs 500 ms after the fault, and a loaded runner can make
-    // the test thread later than that; an injection that was still set would then fault the
-    // healed watch again and make the "one false fault" count flaky).
+    // (the re-arm that heals the watch runs at once, #10167; an injection that was still set would
+    // fault the healed watch again and make the "one false fault" count wrong).
     struct OneShot {
         std::mutex mu;
         std::optional<std::wstring> variant; ///< set before verification is enabled

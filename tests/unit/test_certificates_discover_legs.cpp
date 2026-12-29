@@ -2011,6 +2011,71 @@ TEST_CASE("discover windows plan: a location that lists no stores is complete an
     CHECK(rows[1].contains("|coverage=complete|"));
 }
 
+namespace {
+/// A store location's name listing as the system answered it.
+yuzu::agent::win::CertStoreNames names_of(yuzu::agent::BoundedStatus status, std::uint32_t error, bool cut,
+                                           std::vector<std::string> names) {
+    yuzu::agent::win::CertStoreNames n;
+    n.status = status;
+    n.win_error = error;
+    n.truncated = cut;
+    n.names = std::move(names);
+    return n;
+}
+
+/// The id and the status a status-only source answers with, as one string: `id|state|reason`.
+std::string status_line(const cd::Source& s) {
+    const cd::Chunk c = s.read("", 0, 0);
+    const cd::SourceStatus& st = c.ok ? c.gaps.at(0) : c.failure;
+    return s.id + "|" + std::string(yuzu::shared::cert::token(st.state)) + "|" + std::string(st.reason.view());
+}
+} // namespace
+
+TEST_CASE("discover windows plan: one rule turns a location's name listing into status sources and a stores decision",
+          "[certificates_discover_legs][windows_blob]") {
+    using yuzu::agent::BoundedStatus;
+    const auto listing = [](const yuzu::agent::win::CertStoreNames& n) { return win::location_listing("LocalMachine", "machine", n); };
+    // the call never answered: the location is one failed source, nothing is opened
+    for (const auto bounded : {BoundedStatus::TimedOut, BoundedStatus::Rejected}) {
+        const auto l = listing(names_of(bounded, 0, false, {"My"}));
+        REQUIRE(l.status.size() == 1);
+        CHECK_FALSE(l.open_stores);
+        CHECK(l.status[0].id == "win:LocalMachine");
+        CHECK(l.status[0].kind == "machine");
+        CHECK_FALSE(l.status[0].unanswered.empty());
+    }
+    // the system failed the listing: that failure, nothing opened; a listing with no store name: complete, absent
+    auto l = listing(names_of(BoundedStatus::Completed, 5, false, {}));
+    REQUIRE(l.status.size() == 1);
+    CHECK_FALSE(l.open_stores);
+    CHECK(status_line(l.status[0]) == "win:LocalMachine|inaccessible|permission_denied");
+    l = listing(names_of(BoundedStatus::Completed, 0, false, {}));
+    REQUIRE(l.status.size() == 1);
+    CHECK_FALSE(l.open_stores);
+    CHECK(status_line(l.status[0]) == "win:LocalMachine|complete|absent");
+    // error 2 with no name is that same row, and a failure that came with names still opens no store
+    l = listing(names_of(BoundedStatus::Completed, 2, false, {}));
+    REQUIRE(l.status.size() == 1);
+    CHECK_FALSE(l.open_stores);
+    CHECK(status_line(l.status[0]) == "win:LocalMachine|complete|absent");
+    l = listing(names_of(BoundedStatus::Completed, 5, false, {"My", "Root"}));
+    REQUIRE(l.status.size() == 1);
+    CHECK_FALSE(l.open_stores);
+    CHECK(status_line(l.status[0]) == "win:LocalMachine|inaccessible|permission_denied");
+    // a cut list names its own partial row beside the stores it did list, and stores are opened even when it lists none
+    l = listing(names_of(BoundedStatus::Completed, 0, true, {"My"}));
+    REQUIRE(l.status.size() == 1);
+    CHECK(l.open_stores);
+    CHECK(status_line(l.status[0]) == "win:LocalMachine:names|partial|walk_budget");
+    l = listing(names_of(BoundedStatus::Completed, 0, true, {}));
+    CHECK(l.open_stores);
+    CHECK(l.status.size() == 1);
+    // a plain listing adds no row: its stores are the whole answer
+    l = listing(names_of(BoundedStatus::Completed, 0, false, {"My", "Root"}));
+    CHECK(l.status.empty());
+    CHECK(l.open_stores);
+}
+
 TEST_CASE("discover windows profile plan: a loaded profile is skipped only when the Users names carry it",
           "[certificates_discover_legs][windows_blob]") {
     auto f = facts_of({kSid1});

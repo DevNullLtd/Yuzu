@@ -94,7 +94,7 @@ const GROUPS = [
     ['firewall state', 1],
     ['firewall rules', 1],
     ['bitlocker state', 1],
-    ['certificates list', 1],
+    ['certificates discover', 1],
     ['firewall quarantine_status', 1],
   ]],
   ['Windows Updates', [

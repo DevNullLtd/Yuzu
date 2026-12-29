@@ -95,6 +95,10 @@ enum class Reason : std::uint8_t {
     /// open at once than DeleteLimits::max_open_dirs permits. A cap stop, not a
     /// failure: the tree was NOT fully visited.
     OpenDirCap,
+    /// A POSIX `unlink_at` was given an expected stamp and the entry it captured is not a regular file with
+    /// that device, inode, size and modification time. The entry was put back under its name and nothing was
+    /// deleted (a Skipped outcome); when the put-back fails the outcome is CaptureOrphaned instead.
+    StampMismatch,
 };
 
 /// Terminal per-entry disposition recorded in a `DeleteResult`.
