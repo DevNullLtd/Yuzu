@@ -202,19 +202,18 @@ struct SysExtension {
 /// the real-time-protection status, and the low byte (hex digits 5-6, i.e.
 /// `state & 0xFF`) is the definitions-freshness status.
 ///
-///   mid byte 0x10 -> protection on
-///   mid byte 0x11 -> protection on, temporarily snoozed by the user
+///   mid byte 0x10 or 0x11 -> protection on
 ///   mid byte 0x00 or 0x01 -> protection off
 ///   anything else -> not a recognised code: the state is unknown
 ///   low byte 0x00 -> definitions up to date
 ///   anything else -> definitions stale
 ///
-/// This is a widely-corroborated convention, not an officially documented
-/// Win32 contract — MEDIUM confidence, not the HIGH confidence a
-/// header-published Microsoft struct would carry.
+/// This is a community convention, not a documented Win32 contract. 0x11 was
+/// read beside Defender's own `RealTimeProtectionEnabled` on one Windows host
+/// (397568, real-time protection on); the other codes rest on community
+/// references only.
 struct WscProductState {
     bool enabled = false;
-    bool snoozed = false; // enabled, but the user has temporarily paused it
     bool definitions_up_to_date = false;
     bool recognised = false; // the protection byte is one of the four codes above
 };
@@ -224,7 +223,6 @@ struct WscProductState {
     const std::uint32_t rtp_byte = (state >> 8) & 0xFFu;
     const std::uint32_t definitions_byte = state & 0xFFu;
     out.enabled = (rtp_byte == 0x10u || rtp_byte == 0x11u);
-    out.snoozed = (rtp_byte == 0x11u);
     out.recognised = out.enabled || rtp_byte == 0x00u || rtp_byte == 0x01u;
     out.definitions_up_to_date = (definitions_byte == 0x00u);
     return out;
@@ -233,8 +231,8 @@ struct WscProductState {
 // ── Product and status rows in the protection schema ────────────────────────
 
 /// The av_product state of a WSC `productState` given as the WMI row's decimal text: protection
-/// on -> "active", on but snoozed -> "snoozed", off -> "inactive". A missing or non-numeric value,
-/// or an unrecognised protection code, is "unknown", never a guess.
+/// on -> "active", off -> "inactive". A missing or non-numeric value, or an unrecognised
+/// protection code, is "unknown", never a guess.
 [[nodiscard]] inline std::string_view wsc_product_state(std::string_view text) noexcept {
     std::uint32_t state = 0;
     const auto [ptr, ec] = std::from_chars(text.data(), text.data() + text.size(), state);
@@ -243,7 +241,7 @@ struct WscProductState {
     const auto decoded = decode_wsc_product_state(state);
     if (!decoded.recognised)
         return "unknown";
-    return decoded.enabled ? (decoded.snoozed ? "snoozed" : "active") : "inactive";
+    return decoded.enabled ? "active" : "inactive";
 }
 
 /// One product as a plugin leg found it. `state` is a protection_row_schema.hpp product state.

@@ -290,7 +290,7 @@ TEST_CASE("protection parse: the antivirus plugin's own rows read back as av_pro
     const auto products = parse_products(text);
     CHECK(products.level == "ok");
     CHECK(products.rows == std::vector<std::vector<std::string>>{
-                               {"Evil|AV", "snoozed"}, {"Old AV", "inactive"},
+                               {"Evil|AV", "active"}, {"Old AV", "inactive"},
                                {"Windows Defender", "active"}});
 
     // Status: Defender's row and the detail line that follows it.

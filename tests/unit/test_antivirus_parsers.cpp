@@ -145,7 +145,6 @@ TEST_CASE("decode_wsc_product_state: enabled + current definitions", "[antivirus
     // mid byte 0x10 (on), low byte 0x00 (current).
     const auto d = decode_wsc_product_state(0x001000);
     CHECK(d.enabled);
-    CHECK_FALSE(d.snoozed);
     CHECK(d.definitions_up_to_date);
 }
 
@@ -153,7 +152,6 @@ TEST_CASE("decode_wsc_product_state: enabled + stale definitions", "[antivirus]"
     // mid byte 0x10 (on), low byte 0x01 (nonzero -> stale).
     const auto d = decode_wsc_product_state(0x001001);
     CHECK(d.enabled);
-    CHECK_FALSE(d.snoozed);
     CHECK_FALSE(d.definitions_up_to_date);
 }
 
@@ -161,15 +159,14 @@ TEST_CASE("decode_wsc_product_state: disabled", "[antivirus]") {
     // mid byte 0x00 (off), low byte 0x00.
     const auto d = decode_wsc_product_state(0x000000);
     CHECK_FALSE(d.enabled);
-    CHECK_FALSE(d.snoozed);
     CHECK(d.definitions_up_to_date);
 }
 
-TEST_CASE("decode_wsc_product_state: enabled but snoozed", "[antivirus]") {
-    // mid byte 0x11 (on, snoozed), low byte 0x00.
-    const auto d = decode_wsc_product_state(0x001100);
+TEST_CASE("decode_wsc_product_state: mid byte 0x11 is on", "[antivirus]") {
+    // 397568 as read from an enabled Defender; low byte 0x00.
+    const auto d = decode_wsc_product_state(0x061100);
+    CHECK(d.recognised);
     CHECK(d.enabled);
-    CHECK(d.snoozed);
     CHECK(d.definitions_up_to_date);
 }
 
@@ -187,9 +184,9 @@ namespace {
 using Row = std::map<std::string, std::string>;
 } // namespace
 
-TEST_CASE("wsc_product_state: on, snoozed, off and unparsable", "[antivirus]") {
+TEST_CASE("wsc_product_state: on, off and unparsable", "[antivirus]") {
     CHECK(wsc_product_state("266240") == "active");   // 0x041000
-    CHECK(wsc_product_state("397568") == "snoozed");  // 0x061100
+    CHECK(wsc_product_state("397568") == "active");   // 0x061100
     CHECK(wsc_product_state("262144") == "inactive"); // 0x040000
     CHECK(wsc_product_state("") == "unknown");
     CHECK(wsc_product_state("not-a-number") == "unknown");
