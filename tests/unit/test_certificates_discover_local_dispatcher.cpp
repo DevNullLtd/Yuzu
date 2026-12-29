@@ -158,7 +158,7 @@ TEST_CASE("certificates plugin: discover is declared on all three legs and liste
     for (const char* const* a = d->actions; *a != nullptr; ++a)
         actions.emplace_back(*a);
     CHECK(actions == std::vector<std::string>{"discover", "login_keychain", "protocols", "scan", "walk", "delete"});
-    CHECK(d->action_descriptor_count == 5);
+    CHECK(d->action_descriptor_count == 6);
     const YuzuActionDescriptor* found = nullptr;
     for (std::size_t i = 0; i < d->action_descriptor_count; ++i)
         if (std::string_view{d->action_descriptors[i].action} == "discover")
@@ -179,6 +179,32 @@ TEST_CASE("certificates plugin: discover is declared on all three legs and liste
     CHECK(std::string_view(found->linux_leg.mechanism).find("OpenPGP") != std::string_view::npos);
     for (const auto* leg : {&found->macos_leg, &found->windows_leg})
         CHECK(std::string_view(leg->fallback).find("no system OpenPGP keyring location is read") != std::string_view::npos);
+}
+
+TEST_CASE("certificates plugin: login_keychain is its one session action, for macOS, and unsupported elsewhere",
+          "[certificates_login_keychain][descriptors]") {
+    auto plugin = load_plugin();
+    if (!plugin) {
+        require_plugin_or_skip();
+        return;
+    }
+    const auto* d = plugin->descriptor;
+    REQUIRE(d->session_actions != nullptr);
+    REQUIRE(d->session_action_count == 1);
+    CHECK(std::string_view{d->session_actions[0].action} == "login_keychain");
+    CHECK(d->session_actions[0].os_mask == YUZU_SESSION_OS_MACOS);
+    CHECK(d->session_actions[0].deadline_seconds == 90);
+    CHECK(d->session_actions[0].deferred_collector == nullptr);
+
+    const YuzuActionDescriptor* found = nullptr;
+    for (std::size_t i = 0; i < d->action_descriptor_count; ++i)
+        if (std::string_view{d->action_descriptors[i].action} == "login_keychain")
+            found = &d->action_descriptors[i];
+    REQUIRE(found != nullptr);
+    CHECK(found->macos_leg.support == YUZU_SUPPORT_CONSTRAINED);
+    CHECK(found->macos_leg.rung == 1);
+    CHECK(found->linux_leg.support == YUZU_SUPPORT_UNSUPPORTED);
+    CHECK(found->windows_leg.support == YUZU_SUPPORT_UNSUPPORTED);
 }
 
 TEST_CASE("certificates plugin: list, details and any other name are unknown actions",
@@ -302,7 +328,7 @@ TEST_CASE("certificates plugin: discover on the build host answers with coverage
     plugin->descriptor->shutdown(ctx.get());
 }
 
-TEST_CASE("certificates plugin: login_keychain answers for this OS's login keychain, never an empty success",
+TEST_CASE("certificates plugin: the daemon never runs login_keychain itself, and another OS answers unsupported",
           "[certificates_login_keychain][dispatcher]") {
     auto plugin = load_plugin();
     if (!plugin) {
@@ -312,8 +338,13 @@ TEST_CASE("certificates plugin: login_keychain answers for this OS's login keych
     yuzu::agent::StandalonePluginContext ctx("certificates", {});
     REQUIRE(plugin->descriptor->init(ctx.get()) == 0);
     const auto r = run(*plugin, "login_keychain");
-    CHECK(r.rc == 0);
     const auto rows = captured_rows(r.captured);
+#if defined(__APPLE__)
+    // declared for this OS: the daemon's one caller of execute() hands it to the session bridge, and there is none here
+    CHECK(r.rc == 1);
+    CHECK(rows == std::vector<std::string>{"status|not_reachable"});
+#else
+    CHECK(r.rc == 0);
     REQUIRE_FALSE(rows.empty());
     INFO(rows.back());
     const auto t = columns(rows.back());
@@ -327,15 +358,12 @@ TEST_CASE("certificates plugin: login_keychain answers for this OS's login keych
                 continue;
             ++login;
             CHECK(c[1] == "mac:login");
-#if defined(__APPLE__)
-            CHECK(std::ranges::find(cd::kCoverageStates, std::string_view(c[3])) != cd::kCoverageStates.end());
-#else
             CHECK(c[3] == "unsupported");
             CHECK(c[4].starts_with("not_supported_here"));
-#endif
         }
         CHECK(login == 1);
     }
+#endif
     plugin->descriptor->shutdown(ctx.get());
 }
 

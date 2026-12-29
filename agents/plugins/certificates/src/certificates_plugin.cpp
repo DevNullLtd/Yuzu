@@ -844,6 +844,11 @@ int run_action(const ActionDescriptor& action, YuzuPluginContext* plugin_ctx, yu
 }
 
 
+// The actions that run in a signed-in user's session, never in the daemon (ADR-3003): the login keychain is the user's.
+const YuzuSessionAction kSessionActions[] = {{"login_keychain", YUZU_SESSION_OS_MACOS, 90, nullptr}};
+
+constexpr const char* kLoginKeychainOsNote = "the login keychain is a macOS store; this action is macOS only";
+
 // ── ABI4 capability declarations (#2204) ────────────────────────────────────
 //
 // Each leg declares the rung of the DEEPEST interpreter its call path intentionally invokes, not the shallowest. Windows
@@ -879,6 +884,16 @@ const YuzuActionDescriptor kActionDescriptors[] = {
          "the stores of a profile whose hive is not loaded are not read and are reported not_attempted; no "
          "system OpenPGP keyring location is read; the Secure Boot and MOK firmware sources and the TPM "
          "source are reported unsupported (not_supported_here)"},
+    },
+    {
+        /* .action      = */ "login_keychain",
+        /* .linux_leg   = */ {YUZU_SUPPORT_UNSUPPORTED, 0, nullptr, kLoginKeychainOsNote},
+        /* .macos_leg   = */
+        {YUZU_SUPPORT_CONSTRAINED, 1,
+         "user_session_bridge+SecItem keychain pages of the calling user's own login keychain (in process, bounded)",
+         "it reads only in a signed-in user's session: run as root it reports not_attempted (needs_user_session); the "
+         "user trust domain is not read"},
+        /* .windows_leg = */ {YUZU_SUPPORT_UNSUPPORTED, 0, nullptr, kLoginKeychainOsNote},
     },
     {
         /* .action      = */ "protocols",
@@ -1059,6 +1074,11 @@ public:
     }
     size_t action_descriptor_count() const noexcept override {
         return sizeof(kActionDescriptors) / sizeof(kActionDescriptors[0]);
+    }
+
+    const YuzuSessionAction* session_actions() const noexcept override { return kSessionActions; }
+    size_t session_action_count() const noexcept override {
+        return sizeof(kSessionActions) / sizeof(kSessionActions[0]);
     }
 
     yuzu::Result<void> init(yuzu::PluginContext& ctx) override {

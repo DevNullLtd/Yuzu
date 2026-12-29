@@ -7,6 +7,7 @@
 #include "session_helper.hpp"
 #include "test_getenv.hpp"
 
+#include <cert_coverage.hpp>
 #include <session_bridge_wire.hpp>
 #include <yuzu/agent/kv_store.hpp>
 #include <yuzu/agent/plugin_loader.hpp>
@@ -57,10 +58,26 @@ fs::path fixture_path(std::string_view base_name) {
     return fs::absolute(fixture);
 }
 
-wire::PluginFile listed(std::string_view base_name, std::string sha256 = {}) {
-    const auto path = fixture_path(base_name);
+wire::PluginFile listed_file(const fs::path& path, std::string sha256 = {}) {
     const auto u8 = path.u8string();
     return {std::string{u8.begin(), u8.end()}, sha256.empty() ? sha256_file(path) : sha256};
+}
+
+wire::PluginFile listed(std::string_view base_name, std::string sha256 = {}) {
+    return listed_file(fixture_path(base_name), std::move(sha256));
+}
+
+/// The real certificates plugin of this build, which the test executable depends on.
+fs::path certificates_library() {
+    fs::path root;
+    if (const auto* build_root = yuzu::test::get_env("MESON_BUILD_ROOT"))
+        root = fs::path{build_root};
+    else
+        root = current_executable_path().parent_path().parent_path();
+    const auto library = root / "agents" / "plugins" / "certificates" / (std::string{"certificates"} + kPluginExt);
+    INFO("Required compiled plugin: " << library.string());
+    REQUIRE(fs::is_regular_file(library));
+    return fs::absolute(library);
 }
 
 /// The two ends of one in-memory pipe. The helper's end is a HelperChannel; the test's end is below.
@@ -586,3 +603,80 @@ TEST_CASE("session helper: the first frame is Hello, once", "[session_helper][pr
         CHECK(garbage.finish().end == HelperEnd::protocol_error);
     }
 }
+
+// ---- the real certificates plugin: certificates.login_keychain runs in the helper (ADR-3003) ----
+
+#if defined(__APPLE__)
+namespace {
+
+/// The non-empty lines of a call's captured output.
+std::vector<std::string> output_rows(const wire::Result& r) {
+    std::vector<std::string> rows;
+    for (std::size_t at = 0; at < r.output.size();) {
+        const auto end = (std::min)(r.output.find('\n', at), r.output.size());
+        if (end > at)
+            rows.push_back(r.output.substr(at, end - at));
+        at = end + 1;
+    }
+    return rows;
+}
+
+} // namespace
+
+// Both calls read the test account's own login keychain, read only; the rows stay in this process.
+TEST_CASE("session helper: login_keychain answers in the helper, inside the call's capture cap",
+          "[session_helper][certificates_login_keychain]") {
+    Run run;
+    REQUIRE(run.hello({listed_file(certificates_library())}) == std::vector<std::string>{"certificates"});
+    const auto result = run.call(1, "login_keychain", {}, {}, 90, "certificates");
+    CHECK(result.rc == 0);
+    CHECK(result.truncated == 0);
+    CHECK(result.output.size() <= wire::kCallCaptureCap);
+    const auto rows = output_rows(result);
+    REQUIRE_FALSE(rows.empty());
+    INFO(rows.back());
+    if (rows.back().starts_with("discover|busy|")) // a loaded host answers busy and reads nothing
+        return;
+    CHECK(rows.back().starts_with("discover|ok|"));
+    const auto is_login = [](const std::string& row) { return row.starts_with("coverage|mac:login|"); };
+    REQUIRE(std::ranges::count_if(rows, is_login) == 1);
+    // coverage|<id>|<kind>|<state>|...: the state is one of the closed tokens
+    const auto& login = *std::ranges::find_if(rows, is_login);
+    std::size_t at = 0;
+    for (int column = 0; column < 3; ++column)
+        at = login.find('|', at) + 1;
+    const std::string_view state = std::string_view{login}.substr(at, login.find('|', at) - at);
+    CHECK(std::ranges::find(yuzu::shared::cert::kCoverageStateTokens, state) !=
+          yuzu::shared::cert::kCoverageStateTokens.end());
+}
+
+// A call with no time left for a read: the 2 s the plugin holds back leave a budget of zero, whatever the clock says.
+TEST_CASE("session helper: login_keychain with no time left answers a cursor and reads no certificate",
+          "[session_helper][certificates_login_keychain]") {
+    Run run{HelperTimes{60s, 60s}}; // the grace outlasts the call, so the helper never calls it wedged
+    REQUIRE(run.hello({listed_file(certificates_library())}) == std::vector<std::string>{"certificates"});
+    const auto result = run.call(1, "login_keychain", {}, {}, 1, "certificates");
+    CHECK(result.truncated == 0);
+    const auto rows = output_rows(result);
+    REQUIRE_FALSE(rows.empty());
+    INFO(rows.back());
+    if (rows.back().starts_with("discover|busy|"))
+        return;
+    CHECK(rows.back().starts_with("discover|ok|"));
+    CHECK(rows.back().find("|coverage=partial|") != std::string::npos);
+    CHECK(std::ranges::any_of(rows, [](const std::string& row) { return row.starts_with("cursor|"); }));
+    // no row of a certificate: only coverage, the cursor and the trailer
+    CHECK(std::ranges::all_of(rows, [](const std::string& row) {
+        return row.starts_with("coverage|") || row.starts_with("cursor|") || row.starts_with("discover|");
+    }));
+}
+#else
+TEST_CASE("session helper: certificates declares nothing for this OS, so login_keychain is refused",
+          "[session_helper][certificates_login_keychain]") {
+    Run run;
+    CHECK(run.hello({listed_file(certificates_library())}).empty());
+    const auto refused = run.call(1, "login_keychain", {}, {}, 30, "certificates");
+    CHECK(refused.rc == 1);
+    CHECK(refused.output == "status|error|not a session action");
+}
+#endif
