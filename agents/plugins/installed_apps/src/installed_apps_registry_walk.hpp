@@ -156,8 +156,7 @@ HiveRead enumerate_uninstall_key(const UninstallRoot& r, std::vector<AppInfo>& a
         app.name = std::move(display_name);
         app.version = read_str("DisplayVersion", false);
         app.publisher = read_str("Publisher", false);
-        // Recorded as YYYYMMDD; any other text is not a date and reads empty.
-        app.install_date = yuzu::shared::iso_date_from_yyyymmdd(read_str("InstallDate", false));
+        app.install_date = read_str("InstallDate", false);
         app.install_location = read_str("InstallLocation", /*accept_expand_sz=*/true);
         apps.push_back(std::move(app));
     }
@@ -198,7 +197,9 @@ int list_inventory(Ctx& ctx, std::span<const UninstallRoot> roots, const Ops& op
         r.name = std::move(app.name);
         r.version = std::move(app.version);
         r.publisher = std::move(app.publisher);
-        r.install_date = std::move(app.install_date);
+        // Recorded as YYYYMMDD; any other text is not a date and reads empty. Only the `inv|`
+        // row converts: `list` and `list_per_user` report the registry text.
+        r.install_date = yuzu::shared::iso_date_from_yyyymmdd(app.install_date);
         r.install_location = std::move(app.install_location);
         r.kind = "app";
         r.ecosystem = "windows";

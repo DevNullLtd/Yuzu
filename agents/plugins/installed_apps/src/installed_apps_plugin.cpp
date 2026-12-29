@@ -28,9 +28,9 @@
  * `list`/`query`/`list_per_user` output is a stable operator-facing contract
  * (content/definitions/installed_apps.yaml et al.). `list`'s two trailing
  * columns were added under ADR-0028's binding condition; its `app` tag, name,
- * version, publisher and install_date keep their position (format_app_row
- * escapes every field; a Windows install_date is YYYY-MM-DD) and `list` rows are
- * never hashed; never widen `query`/`list_per_user` — extend `list_inventory` for
+ * version, publisher and install_date keep their position and value for every
+ * real value (format_app_row now escapes every field) and `list` rows are never
+ * hashed; never widen `query`/`list_per_user` — extend `list_inventory` for
  * anything the daily sync needs.
  */
 
