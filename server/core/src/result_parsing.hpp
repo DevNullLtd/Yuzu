@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -203,11 +204,18 @@ inline std::vector<std::string> split_fields(const std::string& plugin,
 }
 
 /// The typed status row of a protection-style answer (`status|<action>|<level>|<tokens>`), split
-/// into cells. It says how the read went and can be exactly as wide as a data row, so only a
-/// matcher, filter or facet on the first column reads it.
+/// into cells. It says how the read went and can be exactly as wide as a data row, so a
+/// row-discriminator matcher reads it on the first column only.
 inline bool is_typed_status_row(const std::vector<std::string>& cells) {
     return cells.size() == 4 && cells[0] == "status" &&
            (cells[2] == "supported" || cells[2] == "constrained" || cells[2] == "unsupported");
+}
+
+/// Whether a row answers only the first column of the dashboard filter and the stored facets.
+/// The facet index knows a row by its plugin alone; `bitlocker`'s typed status row is the one kept
+/// out of the other columns. Every other plugin's row filters and facets on every column.
+inline bool first_column_only_row(std::string_view plugin, const std::vector<std::string>& cells) {
+    return plugin == "bitlocker" && is_typed_status_row(cells);
 }
 
 // -- Output line iteration ----------------------------------------------------

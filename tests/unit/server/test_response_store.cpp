@@ -2648,7 +2648,7 @@ TEST_CASE("ResponseStore: a filter with a NUL or invalid UTF-8 byte finds the st
     CHECK(*none == 0);
 }
 
-TEST_CASE("ResponseStore: a typed status row is faceted on its first column only",
+TEST_CASE("ResponseStore: bitlocker's status row is faceted on its first column only",
           "[pg][response_store][facets]") {
     YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
     PgPool pool{{.conninfo = db.dsn(), .size = 4}};
@@ -2669,6 +2669,19 @@ TEST_CASE("ResponseStore: a typed status row is faceted on its first column only
         store.facet_agent_ids("cmd-facet-statusrow", kAllRows, {FacetFilter{0, "status"}});
     REQUIRE(by_kind.has_value());
     CHECK(*by_kind == std::vector<std::string>{"agent-1"});
+
+    // Another plugin's status row is faceted on every column.
+    resp.instruction_id = "cmd-facet-otherstatus";
+    resp.plugin = "pkg_inventory";
+    resp.output = "status|managers|constrained|brew:unreadable\n";
+    store.store(resp);
+    for (const auto& f : {FacetFilter{0, "status"}, FacetFilter{1, "managers"},
+                          FacetFilter{2, "constrained"}, FacetFilter{3, "brew:unreadable"}}) {
+        CAPTURE(f.col_idx);
+        auto ids = store.facet_agent_ids("cmd-facet-otherstatus", kAllRows, {f});
+        REQUIRE(ids.has_value());
+        CHECK(*ids == std::vector<std::string>{"agent-1"});
+    }
 }
 
 // #2691 (Doomgoose finding #7): facet_agent_count/facet_line_count were a

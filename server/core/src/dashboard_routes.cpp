@@ -3172,15 +3172,15 @@ static int64_t distinct_agent_count(const std::vector<StoredResponse>& responses
 
 /// The per-line predicate of the results table: every column filter (compared in the stored
 /// form the facet lookups bind) AND the free-text Search term (any field, or the agent name).
-static bool result_line_matches(const std::vector<std::string>& fields,
+static bool result_line_matches(const std::string& plugin,
+                                const std::vector<std::string>& fields,
                                 const std::string& agent_name,
                                 const std::vector<FacetFilter>& filters,
                                 const std::vector<std::string>& filter_stored_values,
                                 const std::string& text_query) {
     for (std::size_t fi = 0; fi < filters.size(); ++fi) {
         const auto& f = filters[fi];
-        // The typed status row answers only a filter on the first column.
-        if (f.col_idx > 0 && is_typed_status_row(fields))
+        if (f.col_idx > 0 && first_column_only_row(plugin, fields))
             return false;
         if (f.col_idx >= 0 && f.col_idx < static_cast<int>(fields.size())) {
             if (fields[f.col_idx] != filter_stored_values[fi])
@@ -3266,8 +3266,8 @@ DashboardRoutes::agents_matching_text(const std::string& command_id, const Respo
             continue;
         const auto agent_name = registry_ ? registry_->display_name(resp.agent_id) : resp.agent_id;
         for (const auto& line : split_output_lines(resp.output)) {
-            if (result_line_matches(split_fields(plugin, line), agent_name, filters, stored_values,
-                                    text_query)) {
+            if (result_line_matches(plugin, split_fields(plugin, line), agent_name, filters,
+                                    stored_values, text_query)) {
                 seen.insert(resp.agent_id);
                 match.ids.push_back(resp.agent_id);
                 break;
@@ -3406,8 +3406,8 @@ std::string DashboardRoutes::render_results(
         for (const auto& line : lines) {
             auto fields = split_fields(plugin, line);
 
-            if (!result_line_matches(fields, agent_name, index_filters, filter_stored_values,
-                                     text_query))
+            if (!result_line_matches(plugin, fields, agent_name, index_filters,
+                                     filter_stored_values, text_query))
                 continue;
             if (match_declared) {
                 // A line that has no such column does not match.
@@ -3416,7 +3416,8 @@ std::string DashboardRoutes::render_results(
                                          [&](const FacetFilter& f) {
                                              return f.col_idx < static_cast<int>(cells.size());
                                          }) ||
-                    !result_line_matches(cells, agent_name, filters, filter_stored_values, {}))
+                    !result_line_matches(plugin, cells, agent_name, filters, filter_stored_values,
+                                         {}))
                     continue;
             }
 

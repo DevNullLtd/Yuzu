@@ -98,6 +98,20 @@ TEST_CASE("the typed status row is told apart from a data row", "[result_parsing
     CHECK_FALSE(is_typed_status_row({"status", "not_found"}));
 }
 
+TEST_CASE("only bitlocker's status row is kept to the first column by filters and facets",
+          "[result_parsing][bitlocker]") {
+    using yuzu::server::first_column_only_row;
+    using yuzu::server::split_fields;
+    const auto status = split_fields("bitlocker", "status|state|constrained|-");
+    CHECK(first_column_only_row("bitlocker", status));
+    CHECK_FALSE(first_column_only_row("bitlocker", {"encryption", "C:", "encrypted", "-"}));
+    for (const char* plugin : {"pkg_inventory", "components", "disk_actions", "middleware",
+                               "runtimes", "processes", "windows_updates"}) {
+        CAPTURE(plugin);
+        CHECK_FALSE(first_column_only_row(plugin, {"status", "managers", "constrained", "-"}));
+    }
+}
+
 TEST_CASE("installed_apps rows split as key|remainder (pre-existing server decode; a "
           "definition-aware splitter is a tracked follow-up)",
           "[result_parsing]") {
