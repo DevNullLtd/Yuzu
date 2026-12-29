@@ -4,8 +4,7 @@
 // ADR-0028's binding condition, the `list` action's bundle_id -- now read by the
 // agent-core bounded pass, see installed_apps_bundle_ids.hpp):
 // per-app bundle identifier + signer + integrity, read NATIVELY (CFBundle +
-// Security.framework's SecStaticCode API), and the added time (read by agent-core's
-// added_time_read.hpp) that gives a `list_inventory` row its install_date, never a subprocess. Modeled on
+// Security.framework's SecStaticCode API), never a subprocess. Modeled on
 // certificates_plugin.cpp's read_keychain_secitem() for the
 // Security/CoreFoundation linkage + ScopedCFRef discipline (the ESTABLISHED
 // pattern for real CF/Security API calls in this tree); filesystem_macos_sig.hpp
@@ -59,17 +58,10 @@
 
 #if defined(__APPLE__)
 
-#include <cstddef>
 #include <string>
-#include <utility>
 
-#include <iso_date.hpp> // yuzu::shared::iso_date_from_epoch_utc
-
-#include <yuzu/agent/added_time_read.hpp>
 #include <yuzu/agent/cf_bundle_id.hpp>
 #include <yuzu/agent/scoped_cfref.hpp>
-
-#include "installed_apps_inventory.hpp"
 
 #ifdef YUZU_HAVE_SECURITY_FRAMEWORK
 #include <CoreFoundation/CoreFoundation.h>
@@ -86,11 +78,7 @@ struct EnrichResult {
                                   // empty, matching installed_apps_inventory.hpp's
                                   // "fields an ecosystem does not store are EMPTY,
                                   // never synthesised" contract)
-    std::string install_date;     // the date the bundle was added to its folder, UTC YYYY-MM-DD
-    yuzu::agent::AddedTime::State added_time = yuzu::agent::AddedTime::State::failed;
 };
-
-namespace detail {
 
 #ifdef YUZU_HAVE_SECURITY_FRAMEWORK
 
@@ -99,7 +87,7 @@ namespace detail {
 // Every CoreFoundation object here is ScopedCFRef-owned (scoped_cfref.hpp) --
 // read that header's reset()/same-identity contract before touching this
 // function, exactly as certificates_plugin.cpp's own header comment directs.
-inline EnrichResult read_signing(const std::string& app_path) {
+inline EnrichResult enrich_app(const std::string& app_path) {
     EnrichResult out;
 
     yuzu::agent::ScopedCFRef<CFURLRef> url(CFURLCreateFromFileSystemRepresentation(
@@ -198,65 +186,11 @@ inline EnrichResult read_signing(const std::string& app_path) {
 #else // !YUZU_HAVE_SECURITY_FRAMEWORK
 
 // A box missing the Security framework at build time compiles an honest
-// no-op -- every signing field stays empty, matching certificates/meson.build's own
+// no-op -- every field stays empty, matching certificates/meson.build's own
 // `required: false` fallback contract.
-inline EnrichResult read_signing(const std::string& /*app_path*/) { return EnrichResult{}; }
+inline EnrichResult enrich_app(const std::string& /*app_path*/) { return EnrichResult{}; }
 
 #endif // YUZU_HAVE_SECURITY_FRAMEWORK
-
-} // namespace detail
-
-// Enrich one app bundle: the signing facts and the date added. `added` is this bundle's answer
-// from the agent-core pass (added_time_read.hpp). The modification time is never a substitute: it
-// moves when the bundle changes.
-inline EnrichResult enrich_app(const std::string& app_path,
-                               const yuzu::agent::AddedTime& added = {}) {
-    EnrichResult out = detail::read_signing(app_path);
-    out.added_time = added.state;
-    if (added.state == yuzu::agent::AddedTime::State::read)
-        out.install_date = yuzu::shared::iso_date_from_epoch_utc(added.seconds);
-    return out;
-}
-
-// What the budgeted enrichment pass over the app rows did and did not read.
-struct EnrichPass {
-    std::size_t enriched = 0;    // apps enriched
-    std::size_t undated = 0;     // enriched apps whose added time could not be read
-    std::size_t not_stored = 0;  // enriched apps whose volume stores no added time
-    bool budget_exhausted = false; // an app was left un-enriched because the time budget ran out
-};
-
-// One app row of the pass: a row with a bundle path is enriched while fewer than `max_apps` have
-// been and `over_budget()` is false; otherwise it keeps empty publisher, signature and date.
-template <class OverBudget, class Enrich>
-void enrich_row(inventory::InvRecord& r, std::size_t max_apps, OverBudget&& over_budget,
-                Enrich&& enrich, EnrichPass& pass) {
-    if (r.install_location.empty() || pass.enriched >= max_apps)
-        return;
-    if (over_budget()) {
-        pass.budget_exhausted = true;
-        return;
-    }
-    ++pass.enriched;
-    EnrichResult found = enrich(r.install_location);
-    if (found.added_time == yuzu::agent::AddedTime::State::failed)
-        ++pass.undated;
-    else if (found.added_time == yuzu::agent::AddedTime::State::not_stored)
-        ++pass.not_stored;
-    r.install_date = std::move(found.install_date);
-    if (!found.publisher.empty())
-        r.publisher = std::move(found.publisher);
-    if (!found.signature_status.empty())
-        r.signature_status = std::move(found.signature_status);
-}
-
-// The InvCollection reason the added-time read gives: empty when every answer was read or
-// not_stored.
-inline std::string added_time_reason(yuzu::agent::BoundedStatus status, const EnrichPass& pass) {
-    if (status != yuzu::agent::BoundedStatus::Completed)
-        return "added_time:" + std::string{yuzu::agent::bounded_cause(status)};
-    return pass.undated > 0 ? "added_time:read_failed" : std::string{};
-}
 
 } // namespace yuzu::installed_apps::macos_enrich
 

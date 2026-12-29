@@ -32,7 +32,6 @@
 // ISO C++ diagnostic. Matches the sibling no-op TUs
 // (test_installed_apps_actions.cpp, test_msi_packages_actions.cpp,
 // test_bitlocker_local_dispatcher.cpp).
-#include <cerrno>
 #include <catch2/catch_test_macros.hpp>
 
 #if defined(__APPLE__)
@@ -43,8 +42,6 @@
 
 #include <filesystem>
 #include <fstream>
-#include <optional>
-#include <string>
 
 namespace {
 
@@ -129,65 +126,6 @@ TEST_CASE("macOS enrich: bundle_id is empty for a non-bundle path or a bundle wi
     // Non-existent path: honest-empty, never a fabricated id.
     CHECK(enrich_app(missing).bundle_id.empty());
     CHECK(enrich_app("").bundle_id.empty());
-}
-
-TEST_CASE("macOS enrich: the pass's answer gives the row's date and the collection's reason",
-          "[installed_apps][macos]") {
-    namespace enrich = yuzu::installed_apps::macos_enrich;
-    using yuzu::agent::AddedTime;
-    using yuzu::agent::BoundedStatus;
-    // The pass's answer is passed in, so no case here reads a real bundle's time.
-    const auto at = [](AddedTime added) {
-        return [added](const std::string& path) { return enrich::enrich_app(path, added); };
-    };
-    const AddedTime read{AddedTime::State::read, 1767225600};
-    const auto never = [] { return false; };
-    yuzu::installed_apps::inventory::InvRecord row;
-    row.install_location = "/nonexistent/yuzu-test.app";
-    enrich::EnrichPass pass;
-
-    SECTION("an added time becomes the UTC date") {
-        enrich::enrich_row(row, 1, never, at(read), pass);
-        CHECK(row.install_date == "2026-01-01");
-        CHECK(pass.enriched == 1);
-        CHECK(enrich::added_time_reason(BoundedStatus::Completed, pass).empty());
-    }
-    SECTION("not_stored leaves the date empty and the collection full") {
-        enrich::enrich_row(row, 1, never, at({AddedTime::State::not_stored}), pass);
-        CHECK(row.install_date.empty());
-        CHECK(pass.not_stored == 1);
-        CHECK(pass.undated == 0);
-        CHECK(enrich::added_time_reason(BoundedStatus::Completed, pass).empty());
-    }
-    SECTION("a failed read withholds the collection") {
-        enrich::enrich_row(row, 1, never, at({AddedTime::State::failed, 0, EACCES}), pass);
-        CHECK(row.install_date.empty());
-        CHECK(pass.undated == 1);
-        CHECK(enrich::added_time_reason(BoundedStatus::Completed, pass) ==
-              "added_time:read_failed");
-    }
-    SECTION("a pass that did not complete names its cause") {
-        CHECK(enrich::added_time_reason(BoundedStatus::TimedOut, pass) ==
-              "added_time:deadline_exceeded");
-        CHECK(enrich::added_time_reason(BoundedStatus::Busy, pass) ==
-              "added_time:call_in_progress");
-        CHECK(enrich::added_time_reason(BoundedStatus::Abandoned, pass) ==
-              "added_time:abandoned_call_pending");
-        CHECK(enrich::added_time_reason(BoundedStatus::Rejected, pass) ==
-              "added_time:deadline_exceeded");
-    }
-    SECTION("an app past the time budget gets no date and is reported") {
-        enrich::enrich_row(row, 2, [] { return true; }, at(read), pass);
-        CHECK(row.install_date.empty());
-        CHECK(pass.enriched == 0);
-        CHECK(pass.budget_exhausted);
-    }
-    SECTION("an app past the app guard gets no date") {
-        pass.enriched = 2;
-        enrich::enrich_row(row, 2, never, at(read), pass);
-        CHECK(row.install_date.empty());
-        CHECK(pass.enriched == 2);
-    }
 }
 
 #endif // __APPLE__
