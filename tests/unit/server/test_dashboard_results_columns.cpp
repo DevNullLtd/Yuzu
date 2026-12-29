@@ -410,6 +410,18 @@ TEST_CASE("/fragments/results: a windows_updates installed row shows one cell pe
     CHECK(contains(escaped, "name=\"f_a&quot;&gt;&lt;x\""));
     CHECK_FALSE(contains(escaped, "\"><x"));
 
+    // Two column names that spell one parameter get one control, for the first of them.
+    def.name = "Colliding Columns";
+    def.result_schema = R"({"columns":[{"name":"row_kind","type":"string","discriminator":true},)"
+                        R"({"name":"a b","type":"string"},{"name":"A-B","type":"string"}]})";
+    const auto colliding = is.create_definition(def);
+    REQUIRE(colliding.has_value());
+    const std::string one_key =
+        acc.render_filter_bar("cmd-installed", "windows_updates", {}, *colliding);
+    CHECK(count_occurrences(one_key, "name=\"f_a_b\"") == 1);
+    CHECK(contains(one_key, "<label>a b</label>"));
+    CHECK_FALSE(contains(one_key, "<label>A-B</label>"));
+
     // A definition that cannot be read shows neither rows nor filters as if it had been.
     {
         auto lease = instr_pool.acquire();

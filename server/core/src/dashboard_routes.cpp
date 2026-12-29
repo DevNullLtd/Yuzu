@@ -129,6 +129,18 @@ static std::string render_forensics_unknown_results() {
            "unavailable</span></div>";
 }
 
+/// A column name as the dashboard's request parameters spell it: lower case, spaces and dashes as
+/// underscores. The filter parameter is `f_<key>`.
+static std::string column_key(std::string_view name) {
+    std::string key;
+    key.reserve(name.size());
+    for (const char c : name)
+        key += (c == ' ' || c == '-')
+                   ? '_'
+                   : static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return key;
+}
+
 /// The results fragment when the definition could not be read: its columns and filters are unknown,
 /// so nothing is shown rather than rows that look filtered, or none.
 static std::string render_definition_unreadable_results() {
@@ -611,13 +623,7 @@ void DashboardRoutes::register_routes(HttpRouteSink& sink,
                         // The dashboard sort param uses lowercased,
                         // space-as-underscore column keys (matches
                         // the convention in render_results below).
-                        std::string key;
-                        for (char c : resolved.sort_column) {
-                            if (c == ' ' || c == '-')
-                                key += '_';
-                            else
-                                key += static_cast<char>(std::tolower(c));
-                        }
+                        const std::string key = column_key(resolved.sort_column);
                         sort_col = key;
                         sort_dir = resolved.sort_dir.empty() ? "asc" : resolved.sort_dir;
                     }
@@ -3077,14 +3083,14 @@ void DashboardRoutes::register_routes(HttpRouteSink& sink,
 std::vector<FacetFilter> DashboardRoutes::parse_filters(const httplib::Request& req,
                                                         const std::vector<std::string>& cols) {
     std::vector<FacetFilter> filters;
-    // cols[0] is "Agent" — skip it, field indices are 0-based after Agent
+    // cols[0] is "Agent" — skip it, field indices are 0-based after Agent. Two columns with one
+    // key share one parameter: it filters the first of them.
+    std::set<std::string> keys;
     for (size_t i = 1; i < cols.size(); ++i) {
-        std::string param_name = "f_";
-        // Lowercase the column name for the param key
-        for (char c : cols[i]) {
-            if (c == ' ' || c == '-') param_name += '_';
-            else param_name += static_cast<char>(std::tolower(c));
-        }
+        const std::string key = column_key(cols[i]);
+        if (!keys.insert(key).second)
+            continue;
+        const std::string param_name = "f_" + key;
         auto val = req.get_param_value(param_name);
         if (val.empty()) {
             // Also try form-encoded body
@@ -3585,11 +3591,7 @@ std::string DashboardRoutes::render_results(
     // Other column headers
     for (size_t i = 1; i < col_names.size(); ++i) {
         if (!is_visible(i)) continue;
-        std::string col_key;
-        for (char c : col_names[i]) {
-            if (c == ' ' || c == '-') col_key += '_';
-            else col_key += static_cast<char>(std::tolower(c));
-        }
+        const std::string col_key = column_key(col_names[i]);
         auto new_dir = (sort_col == col_key && sort_dir == "asc") ? "desc" : "asc";
         html += "<th class=\"sortable\" hx-get=\"" +
                 base_url(col_key, new_dir, 1) + "\"" + sort_page_attrs +
@@ -3653,11 +3655,7 @@ std::string DashboardRoutes::render_results(
             std::string filter_params;
             for (const auto& f : filters) {
                 if (f.col_idx >= 0 && f.col_idx + 1 < static_cast<int>(col_names.size())) {
-                    std::string pname = "f_";
-                    for (char c : col_names[f.col_idx + 1]) {
-                        if (c == ' ' || c == '-') pname += '_';
-                        else pname += static_cast<char>(std::tolower(c));
-                    }
+                    const std::string pname = "f_" + column_key(col_names[f.col_idx + 1]);
                     filter_params += "&amp;" + url_query_value(pname) + "=" + url_query_value(f.value);
                 }
             }
@@ -3831,15 +3829,15 @@ std::string DashboardRoutes::render_filter_bar(const std::string& command_id,
         }
     }
 
-    // Per-column filter controls (skip Agent at index 0)
+    // Per-column filter controls (skip Agent at index 0): one per parameter key, as parse_filters
+    // reads them.
+    std::set<std::string> keys;
     for (size_t i = 1; i < cols.size(); ++i) {
-        std::string param_name = "f_";
-        for (char c : cols[i]) {
-            if (c == ' ' || c == '-') param_name += '_';
-            else param_name += static_cast<char>(std::tolower(c));
-        }
+        const std::string key = column_key(cols[i]);
+        if (!keys.insert(key).second)
+            continue;
         // A declared column name is definition content, so escape it for the attribute.
-        param_name = html_escape(param_name);
+        const std::string param_name = html_escape("f_" + key);
 
         // Get distinct facet values for this column
         int col_idx = static_cast<int>(i - 1);
@@ -3922,11 +3920,7 @@ std::string DashboardRoutes::render_create_group_form(
     // Include current filter values as hidden fields
     for (const auto& f : filters) {
         if (f.col_idx >= 0 && f.col_idx + 1 < static_cast<int>(col_names.size())) {
-            std::string pname = "f_";
-            for (char c : col_names[f.col_idx + 1]) {
-                if (c == ' ' || c == '-') pname += '_';
-                else pname += static_cast<char>(std::tolower(c));
-            }
+            const std::string pname = "f_" + column_key(col_names[f.col_idx + 1]);
             html += "<input type=\"hidden\" name=\"" + pname + "\" value=\"" +
                     html_escape(f.value) + "\">";
         }
