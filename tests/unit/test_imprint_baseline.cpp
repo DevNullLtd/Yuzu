@@ -4739,6 +4739,48 @@ TEST_CASE("imprint baseline: the walk is served in the same step as the journal"
     CHECK(r.progress().phase == BaselinePhase::enumerated); // the walk of the new pass ran too
 }
 
+TEST_CASE("imprint baseline: a waiting lookup is served before the records the journal holds",
+          "[imprint][baseline][notify][lookup]") {
+    Rig r;
+    r.listing_ids["/r"] = 77;
+    r.add_file("/r/big", 2, 300);
+    Journal journal{r};
+    REQUIRE(r.db->begin_pass(r.fence, r.volume_id, "", r.now, "p0").value() == FencedWrite::stored);
+    (void)r.step(); // walked: the file waits for a digest
+    LookupQueue queue;
+    r.step_state.lookups = &queue;
+    const auto ticket = *queue.post({300}, {});
+    journal.queue({{"", false}}, "p1", true); // records wait, and the journal holds more
+    const auto asked = journal.asked.size();
+    CHECK(r.step() == TickOutcome::more);
+    CHECK(r.hashed_paths == std::vector<std::string>{"/r/big"});
+    CHECK(journal.asked.size() == asked); // the lookup took the step
+    CHECK(r.step() == TickOutcome::more);
+    CHECK(queue.wait(ticket, std::chrono::steady_clock::now()).end == TicketEnd::finished);
+    CHECK(position_of(r, r.unit.volume_key) == "p1");
+}
+
+TEST_CASE("imprint baseline: a change batch read under settings that have changed stores nothing",
+          "[imprint][baseline][notify][fence]") {
+    Rig r;
+    r.listing_ids["/r"] = 77;
+    r.add_file("/r/a", 11);
+    Journal journal{r};
+    walked_from(r);
+    r.add_file("/r/b", 12);
+    journal.queue({{"", false}}, "p1");
+    r.boundary.notify_read = [&r, read = r.boundary.notify_read](const ImprintUnit& unit, const std::string& position,
+                                                                 const NotifyExcluded& excluded,
+                                                                 const std::function<bool()>& out_of_time) {
+        NotifyBatch batch = read(unit, position, excluded, out_of_time);
+        set_excluded(r, {host_dir("/srv/x")}); // committed after the step read the settings
+        return batch;
+    };
+    CHECK(r.step() == TickOutcome::more);
+    CHECK(position_of(r, r.unit.volume_key) == "p0");
+    CHECK(*r.db->entry_count() == 1);
+}
+
 TEST_CASE("imprint baseline: a change made after the capture is read from the captured position",
           "[imprint][baseline][notify]") {
     Rig r;
@@ -4854,7 +4896,7 @@ TEST_CASE("imprint baseline: records of the store's own directory, or of attribu
                 win::UsnJournalBatch batch;
                 batch.status = yuzu::agent::BoundedStatus::Completed;
                 batch.end = win::UsnJournalEnd::ok;
-                batch.next_usn = from + 100;
+                batch.next_usn = 200;
                 yuzu::shared::ntfs::UsnJournalRecord record;
                 record.usn = from;
                 record.parent_lo = 5;
