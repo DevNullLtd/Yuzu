@@ -7,7 +7,8 @@
 /// audit gates; this module adds no write route and no dispatch path.
 ///
 /// GATE, in order, on the fragment: `admin_fn` (it writes its own refusal), then `perm_fn` for
-/// `OutboundConnection:Read`, then `perm_fn` for `OutboundRequest:Read` (each writes its own 403).
+/// `OutboundConnection:Read`, then `perm_fn` for `OutboundRequestAll:Read`, because the panel
+/// shows every submitter's requests (each writes its own 403).
 /// Nothing is read before all three pass. Every answer after the gate is 200 HTML, never cached:
 /// a failed read is a failure box inside the body, never an empty list and never a 4xx/5xx that
 /// htmx would not swap. The fragment writes no audit row.

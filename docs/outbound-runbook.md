@@ -12,6 +12,23 @@ Background: [outbound requests](outbound-requests.md), [outbound sender](outboun
 `resolve_outbound_request` and `replay_outbound_request`; `GET /api/v1/outbound/requests/{id}/preview`
 (MCP `preview_outbound_request`) shows what the next send would be.
 
+## What your account needs to read and to act
+
+- **`OutboundRequest:Read`** lists and gets the requests your account submitted. It shows no other
+  submitter's request, so an empty list does not mean nothing happened. Another submitter's id
+  answers `404`, as an unknown id does.
+- **`OutboundRequest:Read` with `OutboundRequestAll:Read`** lists and gets every submitter's
+  requests. Every step below that lists or reads requests assumes this pair.
+- **`OutboundConnection:Read` with `OutboundRequestAll:Read`** shows the connection health read and
+  the Outbound connections panel of the Integrations page.
+- **Acting on another submitter's request.** `resolve` and `replay` take the `attempt_no` that
+  the get shows, so a role that resolves or replays another submitter's request needs
+  `OutboundRequest:Read` and `OutboundRequestAll:Read` besides `OutboundRequest:Write`, the one
+  permission those calls check. A preview of another submitter's request needs `OutboundRequest:Write`
+  and `OutboundRequestAll:Read`; without the second it answers `404`.
+- Only the Administrator role holds these as shipped. How to give them to another role is under
+  [Who to ask](#who-to-ask).
+
 ## The rule to remember
 
 **Sending a request again can deliver it twice.** If the first attempt reached the vendor, the
@@ -100,7 +117,8 @@ the connection's next claim finds its wait over, so a connection with nothing qu
 above 0. The log line is not throttled and shows each time the circuit opened. What to do:
 
 1. Find the connection from the audit row or the log line, and check the vendor. In the Outbound
-   connections panel of the Integrations page the connection's state reads **Circuit open**, with the
+   connections panel of the Integrations page (it needs `OutboundConnection:Read` and
+   `OutboundRequestAll:Read`) the connection's state reads **Circuit open**, with the
    seconds until the next test. The panel shows the leader's breaker: on a replica that is not the
    leader it reads **Not available on this replica**, so use the leader's panel or the leader's gauge
    `yuzu_server_outbound_circuit_connections{state}` (0 on any other replica). The leader is the
@@ -159,7 +177,8 @@ Two things to know:
 
 Do not guess. Look at the vendor first.
 
-1. Get the request: `GET /api/v1/outbound/requests/{id}`. For a request in
+1. Get the request: `GET /api/v1/outbound/requests/{id}` (another submitter's request needs
+   `OutboundRequestAll:Read`). For a request in
    `needs_resolution` it lists the attempts: attempt number, when the send was started, the result,
    when it was settled, and whether a result arrived late (after the claim was lost). Only the REST get
    lists them; the MCP tool `get_outbound_request` does not. Note the latest `attempt_no`: you need it to
@@ -180,6 +199,7 @@ Yuzu does not verify your answer. "Delivered" is your word, and the view and the
 resolved by an operator.
 
 In the panel, the **Held requests** table of the Outbound connections section on the Integrations page
+(it needs `OutboundConnection:Read` and `OutboundRequestAll:Read`)
 lists each request waiting here, oldest first, with a **Resolve** button that opens the same three
 choices. A resolve needs the same fresh second factor as the REST call (an account with an enrolled factor
 is asked for its code in the dialog; an OIDC account is sent to its provider; a SAML session is
@@ -328,7 +348,8 @@ only after every earlier request of the same connection, submitter and key has e
 
 **Find what blocks a request.**
 
-1. `GET /api/v1/outbound/requests/{id}` (or `get_outbound_request`) for the request that is not moving.
+1. `GET /api/v1/outbound/requests/{id}` (or `get_outbound_request`; another submitter's request needs
+   `OutboundRequestAll:Read`) for the request that is not moving.
    `has_ordering_key` is `true`, and `blocked_by` is the id of the earliest earlier request of its key
    that has not ended. Only a waiting request has `blocked_by`; a request that is the head of its key has
    none.
@@ -342,7 +363,7 @@ only after every earlier request of the same connection, submitter and key has e
    | `dead` | it was refused by the vendor or ended by a send-time check, and the order cannot skip it | `cancel` it (below), or `replay` it to send it again in its place, after the vendor search that [the replay steps](#a-dead-request-is-to-be-sent-again) ask for (refused `409` `duplicate_found` when a check found more than one row for it): the key stays held until the replayed request ends |
 
 3. To find keyed `dead` requests that may be blocking, list `GET /api/v1/outbound/requests?state=dead`
-   and read each one: only the single get shows `has_ordering_key`, and `accepted_actions` is `["cancel", "replay"]` for
+   (every submitter's requests need `OutboundRequestAll:Read`) and read each one: only the single get shows `has_ordering_key`, and `accepted_actions` is `["cancel", "replay"]` for
    a keyed `dead` request (and `["replay"]` for an unkeyed one); when a check found more than one row for it, `replay` is not listed. A request that is waiting past its due
    time with nothing else wrong is usually this. A blocked request is still due, so it counts in
    `yuzu_server_outbound_oldest_due_age_seconds`, and `YuzuOutboundSenderStalled` can fire when nothing else
@@ -428,7 +449,8 @@ check refused it, the vendor's answer was read as a rejection, or a throttle out
 fixed you can send it again as the same request. It keeps its caller key, its submitter and, if it has
 one, its ordering key and its place in the key's order.
 
-1. Read the request: `GET /api/v1/outbound/requests/{id}`. Note `attempt_no`, the reason, `generation`
+1. Read the request: `GET /api/v1/outbound/requests/{id}` (another submitter's request needs
+   `OutboundRequestAll:Read`). Note `attempt_no`, the reason, `generation`
    and that `accepted_actions` lists `replay`. That list is by the request's state alone: it still lists
    `replay` for a `dead` request whose variables were removed, which is then refused (`payload_expired`).
    A request that is not `dead` is refused (`wrong_state`). If `generation` is above 1 an operator sent the
@@ -655,7 +677,9 @@ search the vendor for the record before either. If the `dead` request has an ord
 cancel it first: a new request on the same key queues behind it ([A key is blocked](#a-key-is-blocked)). Every alert is a count or a gauge over all replicas of one
 server job; none names a request, a connection or a submitter. Read the requests themselves for
 the detail: `GET /api/v1/outbound/requests?state=<state>` (or `list_outbound_requests`), then
-`GET /api/v1/outbound/requests/{id}`.
+`GET /api/v1/outbound/requests/{id}`. The list holds every submitter's requests only for a reader
+with `OutboundRequestAll:Read` (administrators hold it). Without it the list holds only your own
+requests, and an empty list does not mean nothing happened.
 
 | Alert | Severity | Fires when | Section |
 |---|---|---|---|
@@ -689,7 +713,8 @@ first scrape interval after a restart is therefore not seen by them; the alerts 
   waiting for another try). Neither state is sent again by itself (an operator can replay a `dead` request) and no other alert reports the request
   itself: the action its submitter asked for did not happen through this request (if an operator used
   `send_again` on it, an earlier attempt may have taken effect).
-- **Read.** `GET /api/v1/outbound/requests?state=dead` (or `state=expired`). The reason is on the
+- **Read.** `GET /api/v1/outbound/requests?state=dead` (or `state=expired`), with
+  `OutboundRequestAll:Read` to see every submitter's. The reason is on the
   request. The alert does not split by reason; the request read is where the reason is. An `expired` request writes no audit row of its own when it
   ends (see [What the audit trail records](#what-the-audit-trail-records)).
 - **Do.** Decide whether the action still matters. If it does and the reason is `rejected_by_vendor` or
@@ -734,7 +759,8 @@ when it began.
   failing or slow for a while. The overdue alert says the oldest has waited over 4 hours: a possible
   duplicate or lost action is ageing, and the request holds queue capacity. While the oldest has waited over 4 hours, the first alert does not fire.
 - **Read.** `GET /api/v1/outbound/requests?state=needs_resolution`, or the Held requests table in the
-  Outbound connections panel (the first 100); the gauges
+  Outbound connections panel (the first 100); both need `OutboundRequestAll:Read` to show every
+  submitter's requests, and the panel also needs `OutboundConnection:Read`. The gauges
   `yuzu_server_outbound_needs_resolution` and
   `yuzu_server_outbound_needs_resolution_oldest_age_seconds` (both leave out requests whose check is
   open and before its deadline; `yuzu_server_outbound_probes_open` counts those, and
@@ -764,7 +790,8 @@ when it began.
   The refused alert fires when any submit was refused as `queue_full` (the global request cap, one
   submitter's cap, or the 64 MiB body-byte cap, which can be reached with fewer requests); the
   submitter cap shows only in this counter, because no metric carries a submitter.
-- **Read.** `yuzu_server_outbound_queue_depth{state}`; `GET /api/v1/outbound/requests?state=...` for
+- **Read.** `yuzu_server_outbound_queue_depth{state}`; `GET /api/v1/outbound/requests?state=...`
+  (with `OutboundRequestAll:Read`, so that it shows every submitter's requests) for
   the state that holds the most. Each replica refreshes the depth gauges every 30 seconds, so the
   reading is at most that stale.
 - **Do.** A large `needs_resolution` count is the usual cause: decide each one (see above). Do not abandon
@@ -1106,12 +1133,49 @@ and the rows of any attempt that was made).
 
 ## Who to ask
 
+- **A request answers `404` that you know exists**: with `OutboundRequest:Read` alone you read the
+  requests you submitted. Reading every submitter's requests, the connection health and the
+  Integrations panel needs `OutboundRequestAll:Read`, which only the Administrator role holds as
+  shipped. A list that shows fewer requests than you expect, or none, has the same cause.
+- **Giving a role the wider read.** No route, tool or page edits the permissions of a custom
+  role. Adding `OutboundRequestAll:Read` to one is a direct database write to the role, followed by a
+  restart of every server, and the write leaves no audit row. An added grant row shows at once for a list or
+  get; the health read, the panel and engine principals need the restart. The statement and the check are
+  under "Custom Roles" in the [RBAC guide](user-manual/rbac.md#custom-roles-planned). If the Administrator
+  role itself lacks the grant, restart that server and then every other server: the start-up seed adds
+  it again unless it was recorded as revoked, and a server that already answered "no grant" keeps that
+  answer for the health read, the panel and engine principals until it restarts. A grant recorded as
+  revoked is restored with the same statement, using `Administrator` as the role.
 - **Cannot act (`403`)**: you need `OutboundRequest:Write`, which only the Administrator role
-  holds by default. An engine principal, a service-scoped token and an MCP operator-tier or read-only
+  holds by default. No other permission is checked, but to resolve or replay another submitter's request
+  you also need `OutboundRequest:Read` and `OutboundRequestAll:Read` to read the `attempt_no` that both
+  calls take. An engine principal, a service-scoped token and an MCP operator-tier or read-only
   token cannot resolve or cancel. Ask the administrator who manages roles.
 - **Cannot decide**: ask the owner of the ticket or record in the vendor system.
 - **Rows that do not clear, repeated `503`s, `unreadable_row`**: ask the server administrator;
-  the logs name the request id.
+  the logs name the request id. A get answers `503` with a retry hint when the store cannot be
+  read, so repeat it. It answers `422` `unreadable_row` only for a stored row that cannot be
+  parsed: cancel or abandon still reaches such a row by id, except while it owes the sender's audit row.
+- **Repeated `503`s on a list, a get or a preview (an internal error with `retry_after_ms` on MCP) that are not a store outage**: the stored RBAC setting may not read
+  as on (turned off elsewhere and not yet adopted here, or missing or non-canonical), or the token owner's
+  role may not be readable. Read `GET /api/v1/rbac/enforcement` on each server (`unconfirmed` reports that
+  server's cached view, so it can read `false` while the stored setting is not on; compare `enabled` between
+  servers), `yuzu_server_rbac_read_degrade_total` by `reason`, `yuzu_server_rbac_breaker_open`, the
+  `YuzuRbacReadDegraded` alert and `yuzu_auth_get_user_role_store_error_total`. If the `503`s continue after
+  a database promotion or restore, follow "RBAC after a restore or promotion" in
+  [Server administration](user-manual/server-admin.md#backing-up-postgresql-state): it sets enforcement before the restart. The scope
+  check writes no audit row for any caller; the server log says `outbound request read scope could not
+  be resolved` with `reason=authority_unconfirmed`, at most one line in 60 seconds for each reason on each server.
+  It names no route and no account. `reason=unwired` is a server defect, not a store fault: report it.
+- **A request that stays held with `authority_unavailable`** (counted under that reason in
+  `yuzu_server_outbound_authorization_refused_total`): the sender could not confirm that its submitter may
+  still send. Read `GET /api/v1/rbac/enforcement` on each server (`unconfirmed` reports that server's cached
+  view, so it can read `false`; compare `enabled` between servers), check `yuzu_server_rbac_breaker_open` and
+  the `YuzuRbacReadDegraded` alert, and repair what they point to: the stored `rbac_enabled` setting, or the
+  store that holds the account and its grants. If the hold continues after a database promotion or restore,
+  follow "RBAC after a restore or promotion" in
+  [Server administration](user-manual/server-admin.md#backing-up-postgresql-state). The request is tried again
+  once the check answers, and it still expires at its own expiry time, so a long hold ends it `expired`.
 
 ## Known limits
 

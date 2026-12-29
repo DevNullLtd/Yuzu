@@ -11,8 +11,13 @@
 /// ticket, every other MCP tier is refused); a federated principal (an id containing a colon,
 /// including a token owned by one) is refused; the same-site check of a cookie session; MFA
 /// step-up (`step_up_fn`; the kRequired row is in step_up_policy.hpp); then the service (503 when
-/// it or the store is not open). A read is `auth_fn` then `perm_fn` for `OutboundRequest:Read`.
-/// An unwired `auth_fn` or `perm_fn` answers 503.
+/// it or the store is not open). A read is, in order: `auth_fn`; `perm_fn` for
+/// `OutboundRequest:Read`; the service and store are open (503 when not); then `read_scope_fn`,
+/// which gives the caller's scope (outbound_request_visibility.hpp): every submitter's requests
+/// for a caller who holds `OutboundRequestAll:Read`, else the caller's own. The username it is
+/// given is the session's from `auth_fn`. An unwired `auth_fn` or `perm_fn` answers 503, and so
+/// does a missing `read_scope_fn` or a scope that could not be decided, with the answer of a
+/// store that is unavailable and with no read of the store.
 ///
 /// ANSWERS of a submit: 202 new, 200 the same caller key and payload again (`existing`), 400 a
 /// caller fault (the body, a definition, a variable, the key, the lifetime, an unknown connection),
@@ -27,17 +32,28 @@
 /// attempted, then success or failure; a lost success row keeps the 2xx, sets `Sec-Audit-Failed`
 /// and `audit_persisted: false`). This route writes one row of its own only for what it refuses
 /// itself before the service runs: a federated principal, an engine principal and a body that does
-/// not parse (result `denied`); the permission and tier gates write their own. Reads write no row.
+/// not parse (result `denied`); the permission and tier gates write their own. A read writes no
+/// `outbound.request.*` row. The scope check of a list or get (`resolve_request_read_scope`)
+/// writes no row for the permission decision, for every credential class: the scope is a
+/// projection choice, not an access attempt. A refused `OutboundRequest:Read` writes its denied
+/// `auth.permission_required` row. A caller with own scope reads only their own requests.
 ///
-/// READ OF A REQUEST THE STORE CANNOT PARSE (PR 1.9). When the checked read of one request fails
-/// with a store fault, the route reads the classifying columns; when they read, the request exists
-/// but its row is not readable and the answer is 422 `unreadable_row` (the id is logged), so an
-/// operator can still cancel or abandon it by id. When they do not read either, it is a store
-/// fault (503).
+/// READ OF A REQUEST THE STORE CANNOT PARSE (PR 1.9). When the checked read of one request
+/// fetches a row that fails the checked parse (`RequestError::UnreadableRow`), the route reads the
+/// classifying columns with the same scope; when they read, the request exists and is the
+/// caller's to see but its row is not readable, and the answer is 422 `unreadable_row` (the id is
+/// logged), so an operator can still cancel or abandon it by id. When they do not read either, it
+/// is a store fault (503). A failed query (`RequestError::DbError`) is a store fault (503) without
+/// that second read. A request the scope does not admit is never read in full or by its columns,
+/// so it answers 404 exactly as an unknown id does, whatever its state and even when its row is
+/// unreadable.
 ///
-/// Reads are administrator-only for now (the securable is seeded to Administrator only). A later
-/// grant to other roles needs per-submitter scoping first (the owner filter in the store query,
-/// before paging); until then a grant of `OutboundRequest:Read` shows every request.
+/// WHO READS WHAT. A caller holding `OutboundRequest:Read` reads the requests they submitted. A
+/// caller who also holds `OutboundRequestAll:Read` reads every submitter's. Only the
+/// Administrator role holds either by default, so the default is administrator-only. The scope is
+/// applied in the store's own statements, before ordering and paging, so a page and its cursor
+/// hold only the caller's rows. The attempts of a request are read after a scoped read admitted
+/// it, with the same scope. Ownership is the account name stored when the request was submitted.
 ///
 /// Every response is `Cache-Control: no-store, private`. Errors are the A4 envelope.
 
@@ -59,7 +75,9 @@
 #include "outbound_enqueue_service.hpp"
 #include "outbound_registry.hpp"
 #include "outbound_request.hpp"
+#include "outbound_request_read_scope.hpp"
 #include "outbound_request_types.hpp"
+#include "outbound_request_visibility.hpp" // ReadScopeFn
 #include "outbound_submit_common.hpp"
 
 namespace yuzu {
@@ -201,20 +219,22 @@ public:
     /// the other routes carry it. Empty = none recorded (a test seam; server.cpp wires it).
     using AttributionFn = std::function<outbound::SubmitAttribution(const httplib::Request&)>;
     using GetFn = std::function<std::expected<outbound::RequestRecord, outbound::RequestError>(
-        std::string_view id)>;
+        std::string_view id, const outbound::RequestReadScope&)>;
     using ListFn = std::function<std::expected<outbound::ListPage, outbound::RequestError>(
-        const outbound::ListFilter&, const std::optional<outbound::ListCursor>&,
-        std::size_t limit)>;
+        const outbound::RequestReadScope&, const outbound::ListFilter&,
+        const std::optional<outbound::ListCursor>&, std::size_t limit)>;
     /// The slug of a connection id, or nullopt when it is gone or could not be read. Opens no
     /// credential.
     using SlugFn = std::function<std::optional<std::string>(std::int64_t connection_id)>;
-    /// The attempts of a request (evidence of a needs_resolution request; PR 1.9).
+    /// The attempts of a request (evidence of a needs_resolution request; PR 1.9), read with the
+    /// scope the get resolved for itself.
     using AttemptsFn = std::function<std::expected<std::vector<outbound::AttemptEvidence>,
-                                                   outbound::RequestError>(std::string_view id)>;
+                                                   outbound::RequestError>(
+        std::string_view id, const outbound::RequestReadScope&)>;
     /// The classifying columns of a request, read without parsing the rest of the row: answers
     /// whether a request the checked read refused exists (PR 1.9).
     using HeadFn = std::function<std::expected<outbound::RequestHead, outbound::RequestError>(
-        std::string_view id)>;
+        std::string_view id, const outbound::RequestReadScope&)>;
 
     struct Deps {
         AuthFn auth_fn;
@@ -227,6 +247,8 @@ public:
         SubmitFn submit_fn;
         GetFn get_fn;
         ListFn list_fn;
+        /// The scope of a read (outbound_request_visibility.hpp). A read answers 503 without it.
+        outbound::ReadScopeFn read_scope_fn;
         SlugFn slug_fn;
         /// Answers whether the service and the request store are open. Empty = not ready (503).
         std::function<bool()> ready_fn;
