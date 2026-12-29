@@ -30,6 +30,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -1002,6 +1003,7 @@ struct CiFake {
     std::map<std::string, std::string> out;
     std::map<std::string, int> rc;
     std::map<std::string, std::pair<YuzuResultStatus, std::string>> typed;
+    std::set<std::string> partial; // typed actions that declare PARTIAL completeness
 };
 CiFake g_ci[9];
 std::vector<std::string> g_dispatched;
@@ -1013,7 +1015,10 @@ int ci_fake_execute(YuzuCommandContext* ctx, const char* action, const YuzuParam
     if (auto it = g_ci[I].out.find(action); it != g_ci[I].out.end())
         yuzu_ctx_write_output(ctx, it->second.c_str());
     if (auto t = g_ci[I].typed.find(action); t != g_ci[I].typed.end())
-        yuzu_ctx_set_result_status(ctx, t->second.first, YUZU_RESULT_COMPLETENESS_UNKNOWN,
+        yuzu_ctx_set_result_status(ctx, t->second.first,
+                                   g_ci[I].partial.contains(action)
+                                       ? YUZU_RESULT_COMPLETENESS_PARTIAL
+                                       : YUZU_RESULT_COMPLETENESS_UNKNOWN,
                                    t->second.second.c_str());
     auto rc = g_ci[I].rc.find(action);
     return rc == g_ci[I].rc.end() ? 0 : rc->second;
@@ -1053,6 +1058,7 @@ void reset_ci_fakes() {
         f.out.clear();
         f.rc.clear();
         f.typed.clear();
+        f.partial.clear();
     }
     g_dispatched.clear();
     const auto in = all_ok_inputs();
@@ -1386,6 +1392,20 @@ TEST_CASE("device_ci collect(): a plugin's own tool deadline skips the cycle",
     CHECK_FALSE(collect_ci().has_value());
     CHECK(dispatched("state"));
     CHECK_FALSE(dispatched("posture"));
+}
+
+TEST_CASE("device_ci collect(): a truncated volume listing gives no encryption summary",
+          "[sync][device_ci][v2][collect]") {
+    reset_ci_fakes();
+    g_ci[8].out["state"] = "volume|C:|FullyEncrypted|100|XTS_AES_128|Protection On";
+    g_ci[8].typed["state"] = {YUZU_RESULT_STATUS_OK, "bitlocker:volume_enumeration_truncated"};
+    g_ci[8].partial.insert("state");
+    const auto r = collect_ci();
+    REQUIRE(r.has_value());
+    const auto p = parse_blob(r->first);
+    CHECK(p.scalar.at(38).empty());
+    CHECK(p.status.at("encryption") ==
+          Rec{"constrained", "agent:encryption_unknown;bitlocker:volume_enumeration_truncated"});
 }
 
 TEST_CASE("device_ci collect(): a failed OS or posture read blanks its values and sends the record",
