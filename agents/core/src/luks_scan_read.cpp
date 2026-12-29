@@ -14,6 +14,8 @@
 #include <fcntl.h>
 #include <linux/cdrom.h>
 #include <sys/ioctl.h>
+#include <sys/stat.h>
+#include <sys/sysmacros.h>
 #include <unistd.h>
 
 #include <cerrno>
@@ -107,6 +109,14 @@ LuksProbe probe_block_device(const std::string& name) {
     const ScopedFd fd{raw};
     if (!fd)
         return {LuksProbeResult::unread, open_error};
+    struct stat node{};
+    if (::fstat(fd.get(), &node) != 0)
+        return {LuksProbeResult::unread, errno};
+    // A node that is not the listed device says nothing about it.
+    if (!S_ISBLK(node.st_mode) ||
+        !detail::has_device_number("/sys/class/block", name, major(node.st_rdev),
+                                   minor(node.st_rdev)))
+        return {LuksProbeResult::unread, ENODEV};
 
     return detail::judge_device(
         [&fd](std::uint64_t offset, unsigned char* out, std::size_t size) -> long {

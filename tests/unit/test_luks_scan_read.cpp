@@ -177,6 +177,20 @@ TEST_CASE("luks scan: the node of a listed name", "[luks_scan_read][agent]") {
     CHECK(yuzu::agent::detail::device_node("cciss!c0d0") == "/dev/cciss/c0d0");
 }
 
+TEST_CASE("luks scan: a node is the listed device only at the number sysfs gives it",
+          "[luks_scan_read][agent]") {
+    const yuzu::test::TempDir sys{"yuzu_test_sys_dev_"};
+    std::filesystem::create_directories(sys.path / "sda1");
+    std::filesystem::create_directories(sys.path / "sdb");
+    std::ofstream(sys.path / "sda1" / "dev") << "8:1\n";
+
+    using yuzu::agent::detail::has_device_number;
+    CHECK(has_device_number(sys.path, "sda1", 8, 1));
+    CHECK_FALSE(has_device_number(sys.path, "sda1", 8, 2));
+    CHECK_FALSE(has_device_number(sys.path, "sda1", 9, 1));
+    CHECK_FALSE(has_device_number(sys.path, "sdb", 8, 1)); // no attribute to compare with
+}
+
 TEST_CASE("luks scan: which failed read is a drive with no medium", "[luks_scan_read][agent]") {
     using yuzu::agent::detail::is_empty_drive;
     using yuzu::agent::detail::kCdNoDisc;

@@ -162,6 +162,16 @@ inline std::string md_array_holding(const std::filesystem::path& root, const std
     return {};
 }
 
+/// Whether sysfs under @p root gives @p name the device number @p major_number:@p minor_number,
+/// so a node opened by that name is this device. A `dev` attribute that cannot be read is not.
+inline bool has_device_number(const std::filesystem::path& root, const std::string& name,
+                              unsigned major_number, unsigned minor_number) {
+    std::ifstream attribute(root / name / "dev");
+    std::string held;
+    return attribute >> held &&
+           held == std::to_string(major_number) + ':' + std::to_string(minor_number);
+}
+
 /// The /dev node of the sysfs name @p name: sysfs writes the '/' of a node name as '!'.
 inline std::string device_node(std::string name) {
     std::replace(name.begin(), name.end(), '!', '/');
