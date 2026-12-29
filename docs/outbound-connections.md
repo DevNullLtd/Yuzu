@@ -353,7 +353,9 @@ ASCII and spaces. These names are refused: `grant_type`, `client_id`, `client_se
 `token`, `authorization`, `bearer`, `api_key` or `apikey` in any letter case. When the client
 secret is 8 bytes or longer, a value that equals or contains it is refused if the request carries
 the credential; a shorter secret is not compared (a replace that keeps the stored credential does
-not read it, so it makes no such check). Settings sent with another authentication scheme, or missing with this one, are refused.
+not read it, so it makes no such check). The comparison is byte for byte, so an encoded copy of the
+secret is not caught: the check catches a mistake and guarantees nothing. Settings sent with another
+authentication scheme, or missing with this one, are refused.
 
 **The token request** is `POST` to `https://<token host>:<token port><token path>` with
 `Content-Type: application/x-www-form-urlencoded` and `Accept: application/json`. The body is

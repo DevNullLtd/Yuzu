@@ -1,8 +1,9 @@
 # Outbound HTTP transport: outcome semantics
 
 Developer reference for `OutboundTransport` (namespace `yuzu::server::outbound`), the server's
-transport for one outbound HTTP or HTTPS request. It is an internal building block for the later
-outbound REST engine. No call site uses it yet, and operators cannot configure it.
+transport for one outbound HTTP or HTTPS request. It is an internal building block of the
+outbound REST engine: the request sender and the OAuth token source send through it. Operators cannot
+configure it.
 
 The code lives in `server/core/src/`:
 
@@ -74,9 +75,10 @@ The allow-list of pre-write errors is closed. A change to it needs review. It is
 `httplib::Error` values: `Connection`, `ConnectionTimeout`, `BindIPAddress`, `SSLConnection`,
 `SSLServerVerification`, `SSLServerHostnameVerification`, `SSLLoadingCerts`, `InvalidHeaders`.
 An error outside the list never makes a call `not_sent` under this rule; what it becomes depends on
-the rest of the call (see the tables below). One case is decided outside this rule: when the header
-writer finds the deadline reached, httplib reports `Write`, which is not on the list, and the outcome
-is `not_sent` (`deadline_during_connect`), because no request byte was written. An allow-listed error
+the rest of the call (see the tables below). The deadline refusal is decided outside this rule: when
+the header writer finds the deadline reached, httplib reports `Write`, which is not on the list, and
+the outcome is `not_sent` (`deadline_during_connect`), because no request byte was written.
+`local_resource_unavailable` is also decided outside it, without reading the httplib error. An allow-listed error
 that does not meet the `pre_write_error` conditions, for example because the header writer fired, is
 `ambiguous` (`error_after_header_writer`) unless an earlier rule in the tables below matches.
 
