@@ -29,6 +29,8 @@ Alex Young's five ADRs that sat in the platform block carry `3xxx` numbers too. 
 | `0020` | `3017-echo-netqual-windows-retrospective.md` |
 | `0024` | `3018-software-licensing-entitlements.md` |
 
+One platform ADR was renumbered within the block, after a number collision: governance ledger rows for PR #6703 that cite ADR-0077 for enrollment packages mean `0080-enrollment-packages-and-bootstrap-credential.md`. Every other citation of ADR-0077 means `0077-outbound-connection-store.md`.
+
 ### Picking your next number
 
 ```bash
