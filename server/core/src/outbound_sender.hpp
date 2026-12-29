@@ -44,7 +44,7 @@
 /// decides nothing asks again until the check's deadline. A check never ends in `pending`,
 /// `retry_wait` or `dead`, and nothing here sends the mutation again.
 ///
-/// THE DUPLICATE LOOK: a delivered class C request whose mutation may have been sent more than once
+/// THE DUPLICATE LOOK: a delivered class C request whose mutation was sent more than once
 /// is read once more, an hour after it was delivered, for every generation (each has its own wire
 /// key), with the read its declaration names. The housekeeping worker makes it, only on a pass
 /// whose claim loop attempted nothing, and at most one vendor read per `kDuplicateLookInterval`.
