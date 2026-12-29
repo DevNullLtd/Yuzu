@@ -76,7 +76,7 @@ void ingest_os_support_report(SoftwareLifecycleStore& store, const std::string& 
     auto fact = parse_blob(bit->second);
     if (!fact) {
         spdlog::warn("os_support: report from agent={} refused — dropping", agent_id);
-        emit("rejected");
+        emit("dropped"); // `rejected` counts only a report over the 64-source cap
         return;
     }
     fact->agent_id = agent_id;

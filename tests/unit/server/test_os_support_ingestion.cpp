@@ -1,6 +1,6 @@
 // The `os_support` ingest seam (ADR-0016): the trust boundary for the support-end date an operating
 // system declares. The refusal cases run over a store that never opened, so a report that reached
-// the store would count `error` instead of `rejected`; the storing case runs over a real store [pg].
+// the store would count `error` instead of `dropped`; the storing case runs over a real store [pg].
 
 #include "agent.pb.h"
 #include "os_support_ingestion.hpp"
@@ -123,7 +123,8 @@ TEST_CASE("ingest_os_support_report: a malformed report is a terminal reject",
     for (const auto& blob : bad)
         ingest_os_support_report(store, "a1", report_of(blob), ack, &m);
     CHECK(need_full(ack).empty());
-    CHECK(outcome(m, "rejected") == static_cast<double>(bad.size()));
+    CHECK(outcome(m, "dropped") == static_cast<double>(bad.size()));
+    CHECK(outcome(m, "rejected") == 0);
     CHECK(outcome(m, "error") == 0); // none reached the store
 }
 
