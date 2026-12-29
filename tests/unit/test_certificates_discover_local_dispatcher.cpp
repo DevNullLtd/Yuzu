@@ -407,8 +407,8 @@ TEST_CASE("certificates plugin: a filter that matches nothing returns coverage a
 }
 
 #if defined(__APPLE__)
-TEST_CASE("certificates plugin: macOS discover reads the system stores in the daemon and reports mac:login as needing a "
-          "user session",
+TEST_CASE("certificates plugin: macOS discover reports the login keychains and the user trust domain as needing a user "
+          "session",
           "[certificates_discover][dispatcher][certificates_login_keychain]") {
     auto plugin = load_plugin();
     if (!plugin) {
@@ -417,15 +417,36 @@ TEST_CASE("certificates plugin: macOS discover reads the system stores in the da
     }
     yuzu::agent::StandalonePluginContext ctx("certificates", {});
     REQUIRE(plugin->descriptor->init(ctx.get()) == 0);
-    // one source kind and a filter nothing matches: the login keychain's row and the SSH directory's, no certificate
-    const auto r = run(*plugin, "discover",
-                       {{"source_kinds", "user"}, {"where", "x509.subject_name eq CN=no-such-certificate-yuzu-test"}});
-    CHECK(r.rc == 0);
-    const auto rows = captured_rows(r.captured);
-    REQUIRE_FALSE(rows.empty());
-    INFO(rows.back());
-    if (columns(rows.back())[1] != "busy") // a loaded host answers busy and reads nothing
-        CHECK(std::ranges::count(rows, std::string("coverage|mac:login|user|not_attempted|needs_user_session|objects=0")) == 1);
+    // the user and trust kinds under a filter nothing matches: coverage rows, and no certificate
+    constexpr int kMaxSlices = 2;
+    std::string cursor;
+    std::vector<std::string> seen;
+    for (int i = 0; i < kMaxSlices; ++i) {
+        std::vector<std::pair<std::string, std::string>> params = {
+            {"source_kinds", "user,trust"}, {"where", "x509.subject_name eq CN=no-such-certificate-yuzu-test"}};
+        if (!cursor.empty())
+            params.emplace_back("cursor", cursor);
+        const auto r = run(*plugin, "discover", params);
+        CHECK(r.rc == 0);
+        const auto rows = captured_rows(r.captured);
+        REQUIRE_FALSE(rows.empty());
+        INFO(rows.back());
+        if (columns(rows.back())[1] == "busy") { // a loaded host answers busy and reads nothing
+            plugin->descriptor->shutdown(ctx.get());
+            return;
+        }
+        seen.insert(seen.end(), rows.begin(), rows.end());
+        cursor.clear();
+        for (const auto& row : rows)
+            if (row.starts_with("cursor|"))
+                cursor = row.substr(7);
+        if (cursor.empty())
+            break;
+    }
+    for (const char* row : {"coverage|mac:login|user|not_attempted|needs_user_session|objects=0",
+                            "coverage|mac:other-users-login-keychains|user|not_attempted|needs_user_session|objects=0",
+                            "coverage|mac:trust:user|trust|not_attempted|needs_user_session|objects=0"})
+        CHECK(std::ranges::count(seen, std::string(row)) == 1);
     plugin->descriptor->shutdown(ctx.get());
 }
 #endif
