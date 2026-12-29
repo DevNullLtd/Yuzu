@@ -241,7 +241,7 @@ change of leader the new leader starts with every circuit closed (see
 [the circuit breaker](../outbound-circuit-breaker.md#leadership-and-restarts)).
 
 **Held requests.** The requests waiting in `needs_resolution`, oldest first, at most 100 (a note says
-when more exist; list them with `GET /api/v1/outbound/requests?state=needs_resolution`). Each row
+when more exist; list them with `GET /api/v1/outbound/requests?state=needs_resolution`, which shows every submitter's requests only with `OutboundRequestAll:Read`). Each row
 shows its connection, pack and definition, request id, attempt number, the fixed reason, how long it
 has waited and a **Resolve** button. The vendor's reference, the submitter, the caller key and the
 variables are never shown. A read that fails shows a box that says it is not an empty list; the other

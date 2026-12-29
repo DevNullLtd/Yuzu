@@ -10894,7 +10894,7 @@ groups:
           description: >-
             One or more outbound requests ended dead in the last 15 minutes. A dead request is not
             sent again by itself. Read them with GET /api/v1/outbound/requests?state=dead for the
-            reason. Once the cause is fixed, preview a request (GET
+            reason. The list shows every submitter's requests only with OutboundRequestAll:Read (administrators hold it); without it the list holds only your own, and an empty list does not mean nothing happened. Once the cause is fixed, preview a request (GET
             /api/v1/outbound/requests/{id}/preview) and replay it, or cancel one that has an
             ordering key, or submit a new request when it cannot be replayed (its payload is
             gone, the attempt of its latest claim may have reached the vendor, or the payload
@@ -10917,7 +10917,7 @@ groups:
           summary: "An outbound request expired before it was delivered ({{ $labels.job }})"
           description: >-
             In the last 15 minutes one or more outbound requests passed their expiry before they
-            were delivered. Read them with GET /api/v1/outbound/requests?state=expired. A connection that
+            were delivered. Read them with GET /api/v1/outbound/requests?state=expired. The list shows every submitter's requests only with OutboundRequestAll:Read (administrators hold it); without it the list holds only your own, and an empty list does not mean nothing happened. A connection that
             stays paused, held or unreachable for longer than the request lifetime can cause this,
             and so can a replayed request whose connection stayed paused for its 24 hour lifetime:
             it cannot be replayed, and if it has an ordering key the key is released. Resume a
@@ -10940,7 +10940,7 @@ groups:
             The oldest outbound request waiting for resolution is {{ $value | printf "%.0f" }}
             seconds old. Its send outcome is unknown. Find it with
             GET /api/v1/outbound/requests?state=needs_resolution, check the vendor for the record,
-            and resolve it.
+            and resolve it. The list shows every submitter's requests only with OutboundRequestAll:Read (administrators hold it); without it the list holds only your own, and an empty list does not mean nothing happened.
           runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/outbound-runbook.md#alerts-and-what-to-do"
 
       - alert: YuzuOutboundNeedsResolution
@@ -10965,7 +10965,7 @@ groups:
           description: >-
             {{ $value | printf "%.0f" }} outbound requests are waiting for resolution, and for at
             least the last 30 minutes the count has stayed between 1 and 99. Read them with GET
-            /api/v1/outbound/requests?state=needs_resolution and resolve each one.
+            /api/v1/outbound/requests?state=needs_resolution and resolve each one. The list shows every submitter's requests only with OutboundRequestAll:Read (administrators hold it); without it the list holds only your own, and an empty list does not mean nothing happened.
           runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/outbound-runbook.md#alerts-and-what-to-do"
 
       - alert: YuzuOutboundNeedsResolutionBacklog
@@ -11017,7 +11017,7 @@ groups:
           summary: "Outbound submits are being refused because the queue is full ({{ $labels.job }})"
           description: >-
             Outbound submits were refused with queue_full in the last 10 minutes. Read the queue
-            with GET /api/v1/outbound/requests and find what is holding it.
+            with GET /api/v1/outbound/requests and find what is holding it. The list shows every submitter's requests only with OutboundRequestAll:Read (administrators hold it); without it the list holds only your own, and an empty list does not mean nothing happened.
           runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/outbound-runbook.md#alerts-and-what-to-do"
 
       - alert: YuzuOutboundSenderStalled

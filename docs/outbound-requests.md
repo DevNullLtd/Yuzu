@@ -91,7 +91,7 @@ they submitted; ownership is the account name stored at submit. A caller who als
 enforcement off, administrators read all. The get answers another submitter's id exactly as it
 answers an unknown id (`404`, not found), and the `422` unreadable-row answer is given only for a
 row the caller may read. The scope is part of the store's `get`, `list` and `head_of` queries, so a
-hidden row is not read. A scope that cannot be decided answers `503` and no row is read. A scope
+hidden row is not read. A scope that cannot be decided answers `503` with a retry hint and no row is read: the authorization store cannot be read, this server cannot confirm whether RBAC enforcement is on, or, with RBAC off, the role of the token's owner cannot be read. A scope
 that is decided as own by a token caller writes an audit row: an API token, an MCP token or an engine
 principal without `OutboundRequestAll:Read` leaves one `auth.permission_required` row with result
 `denied`, naming `OutboundRequestAll:Read`, on each list or get, and the read succeeds. This is
@@ -99,7 +99,9 @@ expected, and polling writes one row per call. A cookie session writes none, and
 who holds the permission. The per-connection health read and the
 Integrations panel show every submitter's queue counts, so they need `OutboundRequestAll:Read` as
 well as `OutboundConnection:Read`. An account deleted and created again under the same name reads the
-requests of the earlier account. Run every server of a deployment on the same build.
+requests of the earlier account. Run every server of a deployment on the same build. A role that
+resolves or replays another submitter's request needs `OutboundRequest:Read`, `OutboundRequest:Write` and
+`OutboundRequestAll:Read`, because both calls take the attempt number that the get shows.
 
 What a list entry shows: id, connection id and slug, pack, definition, state, outcome, a neutral
 outcome reason, the attempt number, the created, updated, expiry and next-attempt times in

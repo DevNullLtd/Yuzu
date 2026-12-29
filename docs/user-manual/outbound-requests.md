@@ -10,7 +10,7 @@ the queue are described for developers in [`docs/outbound-requests.md`](../outbo
 ## Who can submit
 
 - A **local** administrator: a user who holds `OutboundRequest:Execute` (given to the Administrator
-  role only, and `OutboundRequest:Read` for the list and get of the requests the account submitted). Over REST a browser session needs MFA
+  role only). The list and get of the requests the account submitted need `OutboundRequest:Read`. Over REST a browser session needs MFA
   step-up for the submit.
 - Not a user who signed in through SAML or OIDC, not a token owned by such a user, not an engine
   principal and not a service-scoped token. If your administrators use single sign-on, create a
@@ -44,8 +44,21 @@ the queue are described for developers in [`docs/outbound-requests.md`](../outbo
 - **`OutboundConnection:Read` with `OutboundRequestAll:Read`** shows the connection health read and
   the Integrations page's **Outbound connections** section, whose counts and held requests cover
   every submitter's requests.
-- Only the Administrator role holds these by default. A role meant to see every submitter's
+- Only the Administrator role holds these as shipped. A role meant to see every submitter's
   requests, connection health or the outbound settings panel needs `OutboundRequestAll:Read`.
+- A role that resolves or replays another submitter's request needs `OutboundRequest:Read`,
+  `OutboundRequest:Write` and `OutboundRequestAll:Read`, because both calls take the attempt number
+  that the get shows.
+- A federated account or an engine principal cannot submit, so with the own read alone its list is
+  empty. It needs `OutboundRequestAll:Read` to read other submitters' requests.
+- **Giving a custom role the wider read.** No route, tool or page edits a custom role's permissions.
+  Adding `OutboundRequestAll:Read` is a direct database write to the role followed by a restart of every
+  server, and the write leaves no audit row (see "Custom Roles" in [RBAC](rbac.md)). A restart adds the
+  Administrator grant if the seed did not complete; a grant recorded as revoked stays revoked until it is
+  written back. See [upgrading](upgrading.md#behaviour-change-outbound-request-reads-cover-the-callers-own-requests-and-outboundrequestallread-covers-every-submitters).
+- A scope that cannot be decided answers `503` with a retry hint and no request is read: the
+  authorization store cannot be read, this server cannot confirm whether RBAC enforcement is on, or, with
+  RBAC off, the role of the token's owner cannot be read.
 - With RBAC enforcement off, only administrators read, and they read all.
 - An API token, an MCP token or an engine principal without `OutboundRequestAll:Read` that lists or
   gets requests leaves one `auth.permission_required` audit row with result `denied`, naming

@@ -14963,13 +14963,13 @@ retry. Audited as `outbound.request.submit`.
 
 #### `GET /api/v1/outbound/requests`
 
-List requests, newest first. **Permission:** `OutboundRequest:Read`: a caller reads the requests they submitted, and a caller who also holds `OutboundRequestAll:Read` reads every submitter's. With RBAC off, administrators read all. A read scope that cannot be decided answers `503` and no request is read. Query: `state`, `connection_id`,
+List requests, newest first. **Permission:** `OutboundRequest:Read`: a caller reads the requests they submitted, and a caller who also holds `OutboundRequestAll:Read` reads every submitter's. With RBAC off, administrators read all. A read scope that cannot be decided answers `503` with a retry hint and no request is read: the authorization store cannot be read, this server cannot confirm whether RBAC enforcement is on, or, with RBAC off, the role of the token's owner cannot be read. Query: `state`, `connection_id`,
 `limit` (1 to 100, default 50) and `cursor` (opaque, from `next_cursor`, which is `null` on the last
 page); a bad or repeated parameter is `400` `bad_query`. `data` is `{requests, next_cursor}`. Writes no `outbound.request.*` row. For an API token, an MCP token or an engine principal without `OutboundRequestAll:Read`, the check of that permission writes one `auth.permission_required` audit row with result `denied`, naming `OutboundRequestAll:Read`, on each call, and the read still succeeds with the caller's own requests. This is expected, and a client that polls writes one row per call. A cookie session writes no such row, and neither does a caller who holds the permission. A snapshot, not live.
 
 #### `GET /api/v1/outbound/requests/{id}`
 
-One request. **Permission:** `OutboundRequest:Read`, for a request the caller submitted, or any request with `OutboundRequestAll:Read`. `404` for an unknown id, for another submitter's request (the answer is the same as for an unknown id) and for a request that
+One request. **Permission:** `OutboundRequest:Read`, for a request the caller submitted, or any request with `OutboundRequestAll:Read`. A read scope that cannot be decided answers `503` with a retry hint and no request is read: the authorization store cannot be read, this server cannot confirm whether RBAC enforcement is on, or, with RBAC off, the role of the token's owner cannot be read. `404` for an unknown id, for another submitter's request (the answer is the same as for an unknown id) and for a request that
 retention deleted: a request that has ended has its variable values removed 30 days after it ended
 and is deleted 180 days after it ended, with its attempt records, and a repeat submit with its
 caller key still returns the original id and final state for another 30 days. The exception is a `dead`
@@ -15025,7 +15025,8 @@ supervised tier or lower is refused with `403`; use `cancel_outbound_request`. A
 #### `POST /api/v1/outbound/requests/{id}/resolve`
 
 Settle a request in `needs_resolution`. **Permission:** `OutboundRequest:Write`, MFA step-up on a
-browser session. **Sending again can deliver the request twice**: if the first attempt reached the
+browser session. The call needs the attempt number the get shows, so a role that settles another
+submitter's request also needs `OutboundRequest:Read` and `OutboundRequestAll:Read`. **Sending again can deliver the request twice**: if the first attempt reached the
 vendor, the vendor may already have acted on it. The body (at most 4 KiB, strict JSON; an unknown or
 repeated key is refused):
 
@@ -15107,7 +15108,9 @@ so a replay needs no duplicate-risk confirmation. The `effect_unknown` check rea
 latest claim: when an operator sent the request again earlier (`generation` above 1 after a `send_again`),
 read the earlier attempts in the audit rows of the request and search the vendor before you replay. The request goes back to `pending` with the generation raised by
 one (so the vendor sees a new idempotency key) and a full default lifetime. It keeps its submitter, its caller key,
-its ordering key and its place in the key's order. Read the preview first. The body (at most 4 KiB, strict JSON; an
+its ordering key and its place in the key's order. Read the preview first. The call needs the attempt number the get
+shows, so a role that replays another submitter's request also needs `OutboundRequest:Read` and
+`OutboundRequestAll:Read`. The body (at most 4 KiB, strict JSON; an
 unknown or repeated key is refused):
 
 | Field | Required | Notes |

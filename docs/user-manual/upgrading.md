@@ -536,7 +536,7 @@ both. There is no schema change, flag or configuration. See
 
 - **One new OpenAPI operation.** The document gains `getOutboundConnectionsHealth`, typed. No existing `operationId` changed, so a generated client only gains one method.
 
-## Outbound request reads: what `OutboundRequest:Read` and `OutboundRequestAll:Read` cover
+## Behaviour change: outbound request reads cover the caller's own requests, and `OutboundRequestAll:Read` covers every submitter's
 
 `OutboundRequestAll` is a securable type (42 in all). Only its `Read` operation is used, and the
 Administrator role holds it, so the default stays administrator-only. See
@@ -552,9 +552,9 @@ Administrator role holds it, so the default stays administrator-only. See
   (`GET /api/v1/outbound/connections/health`, the MCP tool `list_outbound_connection_health`) and the
   Integrations page's **Outbound connections** section need, because their counts and held requests
   cover every submitter's requests.
-- **A role meant to see every submitter's requests, connection health or the outbound settings panel
-  needs `OutboundRequestAll:Read`.** `OutboundRequest:Read` alone does not give it. To read
-  the requests, such a role needs both.
+- **A role that acts on other submitters' requests** needs `OutboundRequest:Read`,
+  `OutboundRequest:Write` and `OutboundRequestAll:Read`. Resolve and replay take the attempt number that
+  the get shows, and the get shows another submitter's request only with `OutboundRequestAll:Read`.
 - With RBAC enforcement off, only administrators read these, and they read all.
 - Cancel, resolve, replay, preview, submit, the approvals, the metrics and the sender are not changed
   by either read, and a list or get writes no `outbound.request.*` audit row. The scope check of a list
@@ -563,10 +563,26 @@ Administrator role holds it, so the default stays administrator-only. See
   permission; the read still succeeds with the caller's own requests. This is expected, and a client
   that polls writes one row per call. A cookie session writes no such row, and neither does a caller
   who holds the permission.
-- **Limits.** Ownership is the account name, so an account that is deleted and created again under the
-  same name reads the earlier account's requests. Run every server of a deployment on the same build.
-  The RBAC seed runs at every server start. It adds the securable and the Administrator grant when
-  they are missing (a seeded grant that was revoked stays revoked) and leaves existing rows alone.
+- A federated account or an engine principal cannot submit, so with the own read alone it lists
+  nothing. To read other submitters' requests it needs `OutboundRequestAll:Read`.
+
+**Giving a role the wider read.** Only the Administrator role holds `OutboundRequestAll:Read` as shipped.
+No REST route, MCP tool or dashboard page edits the permissions of a custom role. Adding
+`OutboundRequestAll:Read` to one is a direct database write to the role, followed by a restart of every
+server, and the write leaves no audit row. [RBAC](rbac.md#custom-roles-planned) describes the same limit for every custom role.
+A restart also adds the Administrator grant if the seed did not complete on an earlier start. A grant
+recorded as revoked stays revoked until it is written back.
+
+**Limits.**
+- Ownership is the account name, so an account that is deleted and created again under the
+  same name reads the earlier account's requests.
+- While servers of one deployment run different builds, the answers differ by server. A server without
+  this read shows every submitter's requests to a role with `OutboundRequest:Read`, and one with it shows
+  only the caller's own. A role without `OutboundRequestAll:Read` can read the connection health on one
+  server and be refused on another. Finish the rollout before relying on either. Going back to a build
+  without this read gives a role with `OutboundRequest:Read` every submitter's requests.
+- The RBAC seed runs at every server start. It adds the securable and the Administrator grant when
+  they are missing (a grant recorded as revoked stays revoked) and leaves existing rows alone.
 
 ## ⚠️ Breaking: the files on the local disks are one plugin, `files`, and what it stores is read with `Response:Read` alone
 
