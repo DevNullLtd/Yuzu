@@ -1379,6 +1379,13 @@ TEST_CASE("device_ci collect(): a plugin's own tool deadline skips the cycle",
     CHECK_FALSE(collect_ci().has_value());
     CHECK(dispatched("state"));
     CHECK_FALSE(dispatched("posture")); // the cycle ended there
+
+    reset_ci_fakes(); // the Windows bitlocker query at its WMI deadline: rc 1 and a bounded cause
+    g_ci[8].rc["state"] = 1;
+    g_ci[8].typed["state"] = {YUZU_RESULT_STATUS_CONSTRAINED, "bitlocker:wmi:deadline_exceeded"};
+    CHECK_FALSE(collect_ci().has_value());
+    CHECK(dispatched("state"));
+    CHECK_FALSE(dispatched("posture"));
 }
 
 TEST_CASE("device_ci collect(): a failed OS or posture read blanks its values and sends the record",

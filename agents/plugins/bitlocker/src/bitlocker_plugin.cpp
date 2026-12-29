@@ -42,6 +42,7 @@
                             // (Windows-only; agents/shared, authored in
                             // parallel on PR3.3a — see bitlocker_windows_wmi.hpp)
 #include "bitlocker_windows_wmi.hpp"
+#include <yuzu/agent/bounded_status.hpp> // forward_bounded_failure
 #elif defined(__linux__)
 #include <blkid/blkid.h>
 
@@ -123,6 +124,11 @@ bool report_bitlocker_status(yuzu::CommandContext& ctx) {
         } else {
             ctx.write_output(
                 std::format("error|{}", yuzu::util::safe_output_field(*query.error)));
+            // A query that hit its deadline did not answer: report the bounded cause, so the
+            // daily sync skips the cycle and the stored answer stands (ADR-3008 D4).
+            if (*query.error == yuzu::shared::wmi::error_tokens::kWmiDeadlineExceeded)
+                yuzu::agent::forward_bounded_failure(ctx, yuzu::agent::BoundedStatus::TimedOut,
+                                                     "bitlocker:wmi");
         }
         return false;
     }
