@@ -109,8 +109,7 @@ len16(nonce)     nonce                     (the challenge, as issued)
 - **Binding the CSR** stops a relaying party from replacing the CSR in a request whose proof it
   copied, so a renewal cannot be redirected to a key the relayer chose. The server hashes the CSR
   it actually received, never a value the request states.
-- The install is bound through the leaf: D4 step 3 checks it chains to a CA this install trusts for
-  agent leaves.
+- The install is bound through the leaf: D4 step 3 checks it chains to this install's CA root.
   Tenant binding (ADR-0074 D3) is added to the statement, as a new version, when tenants exist.
 
 Signature: ECDSA with SHA-256 for a P-256 leaf, SHA-384 for P-384 (the curve decides the hash,
@@ -208,10 +207,11 @@ true), in this order:
    id.
 3. The certificate in the proof parses, names this agent id the way Yuzu agent leaves do, has an
    accepted key type, is inside its validity period widened by the 30 s skew allowance (the database
-   clock decides at step 6.2), and chains to a CA in exactly the set the TLS layer trusts for agent
-   leaves on this install (`attested_leaf_proves`' trust set, one shared accessor), checked in
-   memory. During a planned CA rollover both CAs are in that set, so agents keep proving through it;
-   once the old CA leaves the set its leaves fail here and on proof 1 alike, as today. No database
+   clock decides at step 6.2), and chains to this install's CA root, the same anchor
+   `attested_leaf_proves_identity` uses (`agent_ca_cert_pem_`, never the TLS layer's multi-CA
+   bundle, which may hold foreign CAs), checked in memory through one shared accessor. So the key
+   proof and proof 1 trust exactly the same anchor. No CA rollover set exists today; when one is
+   added it is added to that accessor, and both proofs follow it. No database
    read happens here. A certificate is public, so carrying it costs the agent nothing.
 4. The signature verifies over D2's statement (which binds the certificate's SHA-256) with that
    certificate's public key.
@@ -258,10 +258,14 @@ implementation splits it, on the certificate path and the token path too:
    for revoked rows, so a CA-signed serial with no row reads as not revoked. That is harmless while
    such a leaf never leaves the server (only the CSR's key holder could use it), and the
    implementation makes the agent-leaf admission refuse an agent-purpose serial with no row, closing
-   it outright.
+   it outright. Until then a discarded signed leaf is valid by its chain until it expires, so it
+   never leaves the process and is never logged.
 2. **Record under the lock**, in the transaction above: re-check that the issuance decision still
    holds (the proving leaf is still the newest proven live leaf, and nothing else was recorded for
-   the agent since the decision) and insert the row. If it no longer holds, the signed leaf is
+   the agent since the decision), run today's revoked-identity check (`sign_agent_csr`'s HIGH-2) and
+   the agent DENY check on this connection under the lock, as ADR-0074 D6 requires of issuance, and
+   insert the row. A revocation or DENY that commits while the leaf was being signed is therefore
+   seen here. If it no longer holds, the signed leaf is
    discarded and the answer is `accepted` without a certificate.
 3. **Audit after commit**, as today.
 
