@@ -41,6 +41,7 @@
 #include "result_set_matcher.hpp" // result_schema_has_row_discriminator
 #include "tag_store.hpp"
 #include "web_utils.hpp"
+#include "group_agent_count_preview.hpp"
 
 namespace yuzu::server {
 
@@ -127,18 +128,6 @@ static std::string render_forensics_unknown_results() {
            "<div id=\"result-summary\" hx-swap-oob=\"true\">"
            "<span class=\"result-degrade-banner\">permission check incomplete; count "
            "unavailable</span></div>";
-}
-
-/// A column name as the dashboard's request parameters spell it: lower case, spaces and dashes as
-/// underscores. The filter parameter is `f_<key>`.
-static std::string column_key(std::string_view name) {
-    std::string key;
-    key.reserve(name.size());
-    for (const char c : name)
-        key += (c == ' ' || c == '-')
-                   ? '_'
-                   : static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    return key;
 }
 
 /// The results fragment when the definition could not be read: its columns and filters are unknown,
@@ -623,7 +612,7 @@ void DashboardRoutes::register_routes(HttpRouteSink& sink,
                         // The dashboard sort param uses lowercased,
                         // space-as-underscore column keys (matches
                         // the convention in render_results below).
-                        const std::string key = column_key(resolved.sort_column);
+                        const std::string key = mangle_column_key(resolved.sort_column);
                         sort_col = key;
                         sort_dir = resolved.sort_dir.empty() ? "asc" : resolved.sort_dir;
                     }
@@ -3087,7 +3076,7 @@ std::vector<FacetFilter> DashboardRoutes::parse_filters(const httplib::Request& 
     // key share one parameter: it filters the first of them.
     std::set<std::string> keys;
     for (size_t i = 1; i < cols.size(); ++i) {
-        const std::string key = column_key(cols[i]);
+        const std::string key = mangle_column_key(cols[i]);
         if (!keys.insert(key).second)
             continue;
         const std::string param_name = "f_" + key;
@@ -3591,7 +3580,7 @@ std::string DashboardRoutes::render_results(
     // Other column headers
     for (size_t i = 1; i < col_names.size(); ++i) {
         if (!is_visible(i)) continue;
-        const std::string col_key = column_key(col_names[i]);
+        const std::string col_key = mangle_column_key(col_names[i]);
         auto new_dir = (sort_col == col_key && sort_dir == "asc") ? "desc" : "asc";
         html += "<th class=\"sortable\" hx-get=\"" +
                 base_url(col_key, new_dir, 1) + "\"" + sort_page_attrs +
@@ -3655,7 +3644,7 @@ std::string DashboardRoutes::render_results(
             std::string filter_params;
             for (const auto& f : filters) {
                 if (f.col_idx >= 0 && f.col_idx + 1 < static_cast<int>(col_names.size())) {
-                    const std::string pname = "f_" + column_key(col_names[f.col_idx + 1]);
+                    const std::string pname = "f_" + mangle_column_key(col_names[f.col_idx + 1]);
                     filter_params += "&amp;" + url_query_value(pname) + "=" + url_query_value(f.value);
                 }
             }
@@ -3833,7 +3822,7 @@ std::string DashboardRoutes::render_filter_bar(const std::string& command_id,
     // reads them.
     std::set<std::string> keys;
     for (size_t i = 1; i < cols.size(); ++i) {
-        const std::string key = column_key(cols[i]);
+        const std::string key = mangle_column_key(cols[i]);
         if (!keys.insert(key).second)
             continue;
         // A declared column name is definition content, so escape it for the attribute.
@@ -3920,7 +3909,7 @@ std::string DashboardRoutes::render_create_group_form(
     // Include current filter values as hidden fields
     for (const auto& f : filters) {
         if (f.col_idx >= 0 && f.col_idx + 1 < static_cast<int>(col_names.size())) {
-            const std::string pname = "f_" + column_key(col_names[f.col_idx + 1]);
+            const std::string pname = "f_" + mangle_column_key(col_names[f.col_idx + 1]);
             html += "<input type=\"hidden\" name=\"" + pname + "\" value=\"" +
                     html_escape(f.value) + "\">";
         }
