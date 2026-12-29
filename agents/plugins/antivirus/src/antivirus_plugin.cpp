@@ -228,7 +228,6 @@ yuzu::antivirus::Host posix_host() {
         return yuzu::antivirus::file_stat(r.status, r.err, r.mtime);
     };
 #if defined(__linux__)
-    h.pgrep = yuzu::agent::probe_tool_path({"/usr/bin/pgrep", "/bin/pgrep"});
     // A kernel file, which ADR-3008 D7 lets a plugin read itself.
     h.read_stat = [](const std::string& pid) -> std::optional<std::string> {
         auto r = yuzu::shared::read_file_no_follow("/proc/" + pid + "/stat", 4096);
@@ -303,7 +302,10 @@ public:
 #ifdef _WIN32
             list_av_products_win(ctx);
 #elif defined(__linux__)
-            emit(ctx, "products", yuzu::antivirus::linux_products(posix_host()));
+            // Looked for here only: `status` runs no pgrep.
+            auto host = posix_host();
+            host.pgrep = yuzu::agent::probe_tool_path({"/usr/bin/pgrep", "/bin/pgrep"});
+            emit(ctx, "products", yuzu::antivirus::linux_products(host));
 #elif defined(__APPLE__)
             emit(ctx, "products", yuzu::antivirus::macos_products(posix_host()));
 #endif
