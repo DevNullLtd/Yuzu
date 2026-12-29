@@ -1,14 +1,13 @@
 /**
  * test_bitlocker_linux_parsers.cpp -- bitlocker_linux_parsers.hpp: the AM-12 row of a LUKS block
- * device, the row cap and the refused-open rule. Portable and unguarded: pure string handling and
- * an injected open, no filesystem I/O.
+ * device, the row cap and the rule for a device that was not probed. Portable and unguarded: pure
+ * string and errno handling, no filesystem I/O.
  */
 #include "bitlocker_linux_parsers.hpp"
 
 #include <catch2/catch_test_macros.hpp>
 
 #include <cerrno>
-#include <map>
 #include <string>
 #include <vector>
 
@@ -65,44 +64,31 @@ TEST_CASE("luks_state_rows: the row cap holds at the schema's limit and constrai
     CHECK(over_cap.reason() == "bitlocker:volume_rows_capped");
 }
 
-TEST_CASE("devices_refused: only EACCES or EPERM on an existing device is a refusal",
+TEST_CASE("record_unread: only EACCES or EPERM on a listed device is a refusal",
           "[agent][bitlocker_linux_parsers]") {
-    const auto refused = [](std::vector<std::string> names, std::map<std::string, int> errnos) {
+    yuzu::shared::ConstraintAccumulator nothing;
+    CHECK_FALSE(record_unread(false, {}, nothing));
+    CHECK_FALSE(nothing.any_failure());
+
+    for (const int err : {EACCES, EPERM}) {
+        CAPTURE(err);
         yuzu::shared::ConstraintAccumulator constraint;
-        return devices_refused(names, [&](const std::string& n) { return errnos[n]; }, constraint);
-    };
-    CHECK_FALSE(refused({"sda", "sda1"}, {}));                    // every device opened
-    CHECK_FALSE(refused({}, {}));                                 // no devices
-    CHECK(refused({"sda", "sda1"}, {{"sda1", EACCES}}));          // one of them refused
-    CHECK(refused({"sda"}, {{"sda", EPERM}}));
-    CHECK_FALSE(refused({"sda", "sr0", "ram0"}, {{"sda", ENOENT}, {"sr0", ENXIO}, {"ram0", EBUSY}}));
+        CHECK(record_unread(false, {err}, constraint));
+    }
 }
 
-TEST_CASE("devices_refused: an open that fails any other way is a device not read, and constrains",
+TEST_CASE("record_unread: every part of the scan that did not complete is its own closed token",
           "[agent][bitlocker_linux_parsers]") {
-    const auto reason_of = [](std::vector<std::string> names, std::map<std::string, int> errnos) {
+    const auto reason_of = [](bool listing_failed, std::vector<int> unread) {
         yuzu::shared::ConstraintAccumulator constraint;
-        CHECK_FALSE(
-            devices_refused(names, [&](const std::string& n) { return errnos[n]; }, constraint));
+        CHECK_FALSE(record_unread(listing_failed, unread, constraint));
         return constraint.reason();
     };
-    CHECK(reason_of({"sda", "sda1"}, {}).empty());
-    CHECK(reason_of({"sda"}, {{"sda", ENOENT}}).empty()); // the node vanished: nothing to read
-    CHECK(reason_of({"sr0"}, {{"sr0", ENXIO}}) == "bitlocker:device_open_failed");
-    CHECK(reason_of({"sda", "sdb"}, {{"sda", EBUSY}, {"sdb", EIO}}) == "bitlocker:device_open_failed");
-}
-
-TEST_CASE("record_scan_failures: every read that did not complete is its own closed token",
-          "[agent][bitlocker_linux_parsers]") {
-    const auto reason_of = [](ScanFacts facts) {
-        yuzu::shared::ConstraintAccumulator constraint;
-        record_scan_failures(facts, constraint);
-        return constraint.reason();
-    };
-    CHECK(reason_of({}).empty());
-    CHECK(reason_of({.listing_failed = true}) == "bitlocker:block_listing_failed");
-    CHECK(reason_of({.probe_failed = true}) == "bitlocker:blkid_probe_failed");
-    CHECK(reason_of({.device_dropped = true}) == "bitlocker:luks_device_dropped");
-    CHECK(reason_of({true, true, true}) ==
-          "bitlocker:block_listing_failed,bitlocker:blkid_probe_failed,bitlocker:luks_device_dropped");
+    CHECK(reason_of(true, {}) == "bitlocker:block_listing_failed");
+    CHECK(reason_of(false, {0}) == "bitlocker:blkid_probe_failed");
+    // A listed device with no /dev node is a device not read.
+    CHECK(reason_of(false, {ENOENT}) == "bitlocker:device_open_failed");
+    CHECK(reason_of(false, {EIO, ENXIO}) == "bitlocker:device_open_failed");
+    CHECK(reason_of(true, {EBUSY, 0}) == "bitlocker:block_listing_failed,"
+                                         "bitlocker:device_open_failed,bitlocker:blkid_probe_failed");
 }

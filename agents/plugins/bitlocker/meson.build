@@ -15,12 +15,8 @@ if host_machine.system() == 'windows'
   bitlocker_deps += cxx.find_library('wbemuuid')
   bitlocker_deps += cxx.find_library('ole32')
   bitlocker_deps += cxx.find_library('oleaut32')
-elif host_machine.system() == 'linux'
-  # crypto_LUKS TYPE enumeration promoted from an `lsblk` shell-out to
-  # genuine rung-1 in-process libblkid (util-linux) -- a system pkg-config
-  # library, not vcpkg.
-  bitlocker_deps += dependency('blkid', required: true)
 endif
+# The Linux scan is agent-core's (agents/core/src/luks_scan_read.cpp), which links libblkid.
 
 bitlocker_plugin_lib = shared_library(
   'bitlocker',
