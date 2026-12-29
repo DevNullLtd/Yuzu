@@ -1361,18 +1361,80 @@ TEST_CASE("device_ci collect(): a posture plugin the fleet settings switch off i
         const auto r = make_ci(&kCiHw, true, std::make_shared<CollectorWorkers>(), {}, &kCiDisk,
                                &kCiSan, enabled)
                            .collect();
-        CHECK(r.has_value());
+        REQUIRE(r.has_value());
         CHECK_FALSE(dispatched(action));
+        const auto p = parse_blob(r->first);
+        const char* section = std::string_view(action) == "state"     ? "encryption"
+                              : std::string_view(action) == "posture" ? "mgmt"
+                                                                      : "virt";
+        CHECK(p.status.at(section) == Rec{"disabled", "switched_off"});
     }
 }
 
 TEST_CASE("device_ci collect(): a plugin's own tool deadline skips the cycle",
           "[sync][device_ci][v2][collect]") {
     reset_ci_fakes();
+    g_ci[2].rc["timezone"] = 1; // an earlier failure does not hide a later deadline
     g_ci[8].typed["state"] = {YUZU_RESULT_STATUS_CONSTRAINED, "subprocess_runner:deadline"};
     CHECK_FALSE(collect_ci().has_value());
     CHECK(dispatched("state"));
     CHECK_FALSE(dispatched("posture")); // the cycle ended there
+}
+
+TEST_CASE("device_ci collect(): a failed OS or posture read blanks its values and sends the record",
+          "[sync][device_ci][v2][collect]") {
+    struct Read {
+        int slot; // g_ci slot of the plugin
+        const char* action;
+        const char* section;
+        std::size_t first, n; // its scalar positions
+    };
+    const Read reads[] = {
+        {2, "os_display_version", "os_display_version", 33, 1},
+        {2, "timezone", "timezone", 34, 1},
+        {2, "last_boot", "last_boot", 35, 1},
+        {2, "install_date", "install_date", 36, 1},
+        {1, "site", "site", 37, 1},
+        {8, "state", "encryption", 38, 1},
+        {6, "posture", "mgmt", 39, 2},
+        {7, "host", "virt", 41, 2},
+    };
+    for (const auto& r : reads) {
+        for (const bool failed_rc : {true, false}) {
+            CAPTURE(r.action, failed_rc);
+            reset_ci_fakes();
+            if (failed_rc)
+                g_ci[r.slot].rc[r.action] = 1;
+            else
+                g_ci[r.slot].typed[r.action] = {YUZU_RESULT_STATUS_UNAVAILABLE, "linux:planned"};
+            const auto got = collect_ci();
+            REQUIRE(got.has_value());
+            const auto p = parse_blob(got->first);
+            CHECK(p.status.at(r.section) ==
+                  Rec{"unavailable", failed_rc ? "agent:rc=1" : "linux:planned"});
+            REQUIRE(p.scalar.size() == 43);
+            for (std::size_t i = r.first; i < r.first + r.n; ++i)
+                CHECK(p.scalar[i].empty());
+            CHECK(p.scalar[0] == "Dell Inc."); // the rest of the record is there
+        }
+    }
+}
+
+TEST_CASE("device_ci collect(): a posture plugin that is not loaded sends the record",
+          "[sync][device_ci][v2][collect]") {
+    reset_ci_fakes();
+    const auto got = make_ci(&kCiHw, true, std::make_shared<CollectorWorkers>(), {}, &kCiDisk,
+                             &kCiSan, std::make_shared<CollectorEnabledSet>(), {})
+                         .collect();
+    REQUIRE(got.has_value());
+    const auto p = parse_blob(got->first);
+    for (const char* k : {"encryption", "mgmt", "virt"}) {
+        CAPTURE(k);
+        CHECK(p.status.at(k) == Rec{"unavailable", "agent:plugin_not_loaded"});
+    }
+    REQUIRE(p.scalar.size() == 43);
+    for (std::size_t i = 38; i < 43; ++i)
+        CHECK(p.scalar[i].empty());
 }
 
 TEST_CASE("device_ci blob ceiling is the literal 100 KiB, equal to the server's",
