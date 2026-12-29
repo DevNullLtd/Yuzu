@@ -406,7 +406,7 @@ SwEntry v3_normal_form(const SwEntry& in) {
     e.name = clamp(in.name);
     e.version = clamp(in.version);
     e.publisher = clamp(in.publisher);
-    // Only YYYY-MM-DD is a date; the server applies the same rule (its normalize()).
+    // Only YYYY-MM-DD is a date; the server refuses a section holding any other non-empty value.
     e.install_date = clamp(in.install_date);
     if (!yuzu::shared::is_iso_date(e.install_date))
         e.install_date.clear();

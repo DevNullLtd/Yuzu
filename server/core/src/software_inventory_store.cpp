@@ -11,7 +11,6 @@
 #include "pg/pg_raii.hpp"
 #include "product_normalize.hpp"
 #include "software_catalog_rules.hpp"
-#include "software_lifecycle_rules.hpp" // is_lifecycle_date
 #include "utf8_sanitize.hpp"
 
 #include <yuzu/metrics.hpp>
@@ -604,12 +603,8 @@ bool entry_equal(const SoftwareEntry& a, const SoftwareEntry& b) {
 
 // Sort + dedup in place so both the canonical hash and the persisted rows are
 // order- and duplicate-independent (the 64-bit/WOW6432 hive can list a package
-// twice; that is not a content change). An install_date that is not YYYY-MM-DD (year 1970..2999)
-// is stored and hashed as empty, the agent's v3_normal_form rule; it runs before the sort, as there.
+// twice; that is not a content change).
 void normalize(std::vector<SoftwareEntry>& entries) {
-    for (auto& e : entries)
-        if (!is_lifecycle_date(e.install_date))
-            e.install_date.clear();
     std::sort(entries.begin(), entries.end(), entry_less);
     entries.erase(std::unique(entries.begin(), entries.end(), entry_equal), entries.end());
 }

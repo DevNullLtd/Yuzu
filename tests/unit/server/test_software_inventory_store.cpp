@@ -159,7 +159,7 @@ void swinv_reset() {
 // by one byte, one of the two assertions fails and the hash-skip optimisation is
 // broken before it ships.
 constexpr const char* kCrossPinHash =
-    "587ae4325ffd007e1b799c480f1917f3c5af756f7d0464f941bfb3dffb60c86d";
+    "430dc97e02b5d217276a9558393d702366bcd3b5415d5867c9efd4e95a02c848";
 
 // v1-form wire blob for one entry (4 fields 0x1F-separated, entry terminated
 // 0x1E). Post-v2 this doubles as the MIXED-VERSION fixture: a v1 agent's
@@ -176,7 +176,7 @@ SoftwareEntry full_v2_entry() {
     e.name = "bash";
     e.version = "5.2.21";
     e.publisher = "Fedora Project";
-    e.install_date = "2026-01-01";
+    e.install_date = "Mon 01 Jan 2026";
     e.kind = "package";
     e.ecosystem = "rpm";
     e.epoch = "0";
@@ -225,11 +225,11 @@ std::string wire_record_reserved(const SoftwareEntry& e, const std::string& inst
 }
 
 // SERVER CONTRACT PIN (16 fields, slots 13-14 empty). sha256 of wire_record(full_extended_entry(), 16) bytes:
-//   printf 'bash\0375.2.21\037Fedora Project\0372026-01-01\037package\037rpm\0370\0373.fc40\037x86_64\037signed\037fedora\03740\037\037\037bash-5.2.21-3.fc40.x86_64\037installed_apps.list_inventory\036' | shasum -a 256
+//   printf 'bash\0375.2.21\037Fedora Project\037Mon 01 Jan 2026\037package\037rpm\0370\0373.fc40\037x86_64\037signed\037fedora\03740\037\037\037bash-5.2.21-3.fc40.x86_64\037installed_apps.list_inventory\036' | shasum -a 256
 // This pins the server's v2-shape parser. The agent now writes only blob v3 (installed_software_v3.cpp),
 // whose cross-side byte pins are the golden vectors in tests/unit/test_installed_software_v3.cpp.
 constexpr const char* kCrossPinHashExtended =
-    "1c22941e19b367c533b5c27fc9a10871dbc73fd7d760c0d8625f2d5964356874";
+    "371b647c95b0f48a039ff98790c6085947ef71fcfd40a399c3cd70d70321291d";
 
 // Ascending tail-order pin: full_extended_entry() and a copy whose source is
 // "installed_apps.list_apps" (sorts first), hashed as the two 16-field records in that
@@ -237,25 +237,25 @@ constexpr const char* kCrossPinHashExtended =
 // distinctness checks in the hash test prove the other three arms. Recipe as above, two records:
 //   printf '<b: fields 1-15 as above>\037installed_apps.list_apps\036<a: as above>' | shasum -a 256
 constexpr const char* kTailOrderPinHash =
-    "2fc37f9ca46b8246d1afc4c2b96ff5b67caa58c39b790f5bacd11a9cc0a6595b";
+    "ab2abf993a2b0868b9c69397497799920773fd44c29cde86380e8c4369ccbe8d";
 
 // sha256 of the mixed-shape blob built in the mixed-shape test below (12-field
 // "alpha", 16-field full_extended_entry "bash", 16-field source-only "zed"), computed
 // over the raw wire bytes.
 constexpr const char* kMixedBlobHash =
-    "0487dd548486a72079133c4b7498d51b27cf4fca94b9b0fc520a2443d33b24af";
+    "7b37bca935f3ae92a042949ef4280d69b25edc8ee6e518f993ded0eeec7e76f3";
 
 // sha256 of the raw wire bytes a NEWER agent would claim for a 17-field record: the 16-field
 // full_extended_entry() record with a 17th token "ignored" before the terminator. The server
 // drops the 17th token, so its re-hash differs: a bounded need_full per cycle (ADR-0016's
 // inherited mixed-version trait), never an error loop.
 constexpr const char* kSeventeenFieldHash =
-    "eb31b596caaea3713f03ec24a99243660c6eb84253b0357eff9d7e7fff44623f";
+    "f4a4c78f6118451baca197fb103c1765cf17417429916d0f8a26a45c76082aca";
 
 // sha256 of wire_record_reserved(full_extended_entry(), "/Users/alice/Applications/Bash",
 // "bash --uninstall --key=ABC123"): what an agent that fills slots 13-14 would claim.
 constexpr const char* kReservedValuesHash =
-    "81b2a1e5470cd8e7df6b67a5f166585b608c8768aeed10af3493f4a055f83280";
+    "5b66424c685875906e1a9b214bcb5678af4abed07ae3191a3736edc6c008c11f";
 } // namespace
 
 TEST_CASE("SoftwareInventoryStore canonical_hash is the cross-pinned value",
@@ -4436,18 +4436,6 @@ const std::string kUpgradeCodeRecord =
                 "x64\x1f\x1f\x1f\x1f" "C:\\Program Files\\Alpha\x1f") +
     kUpgradeCode + "\x1f" "pkg-a\x1f" "installed_apps.list_inventory\x1e";
 
-// The same row with a date that is not YYYY-MM-DD: the date slot is empty. Pinned identically in
-// tests/unit/test_installed_software_v3.cpp (kBadDateRowHash).
-constexpr const char* kBadDateRowHash =
-    "5cde754d81d61689db962bf75414bb05fbce677d282f371c96239ed66522b092";
-
-// The date grammar of both sides (is_iso_date on the agent, is_lifecycle_date here), pinned
-// identically in tests/unit/test_installed_software_v3.cpp.
-constexpr const char* kDatesKept[] = {"1970-01-01", "2024-02-29", "2999-12-31"};
-constexpr const char* kDatesBlanked[] = {
-    "1969-12-31", "1968-07-18", "3000-01-01", "2024-02-31", "2026-02-30",
-    "20260101",   "2026-01-01 ", "1767225600", "Thu Jan  1 00:00:00 1970"};
-
 SqlTable sql_rows(PgPool& pool, const std::string& sql,
                   const std::vector<std::string>& params = {}) {
     auto lease = pool.try_acquire_for(std::chrono::seconds{5});
@@ -4572,11 +4560,12 @@ std::string w_sec(const std::string& facet, const std::string& status, const std
     return w_rec({"S", facet, status, base, token, dur, bytes});
 }
 // A `+` record matching v3_entry(name, source, "1.0", loc) slot for slot (slot 14, the attribute
-// field, empty unless given).
+// field, empty unless given; `date` other than the default departs from it).
 std::string w_plus(const std::string& name, const std::string& source,
-                   const std::string& loc = "", const std::string& slot14 = "") {
-    return w_rec({"+", name, "1.0", "Pub", "2026-01-01", "app", "windows", "", "", "x64", "", "",
-                  "", loc, slot14, "pkg-" + name, source});
+                   const std::string& loc = "", const std::string& slot14 = "",
+                   const std::string& date = "2026-01-01") {
+    return w_rec({"+", name, "1.0", "Pub", date, "app", "windows", "", "", "x64", "", "", "", loc,
+                  slot14, "pkg-" + name, source});
 }
 
 } // namespace
@@ -5006,53 +4995,6 @@ TEST_CASE("v2 ingest stamps the derived keys; one MSI product listed twice store
     // The v2 hash bytes are untouched by any of it.
     CHECK(stored_hash(pool, "agent-msi") == SoftwareInventoryStore::canonical_hash(rows));
     CHECK(facet_count(pool, "agent-msi") == "0");
-}
-
-TEST_CASE("a date that is not YYYY-MM-DD hashes as empty, to the agent's digest",
-          "[software_inventory][v3][hash]") {
-    SoftwareEntry a = v3_entry("Alpha", kV3Apps, "1.0", "C:\\Program Files\\Alpha");
-    a.attributes = kUpgradeCode;
-    a.package_id = "pkg-a";
-    CHECK(SoftwareInventoryStore::canonical_section_hash({a}) == kUpgradeCodeRowHash);
-    for (const char* good : kDatesKept) {
-        CAPTURE(good);
-        a.install_date = good;
-        CHECK(SoftwareInventoryStore::canonical_section_hash({a}) != kBadDateRowHash);
-    }
-    for (const char* bad : kDatesBlanked) {
-        CAPTURE(bad);
-        a.install_date = bad;
-        CHECK(SoftwareInventoryStore::canonical_section_hash({a}) == kBadDateRowHash);
-    }
-    // Blanked before the sort and de-duplication: two rows differing only in a bad date are one.
-    SoftwareEntry other = a;
-    other.install_date = "1968-07-18";
-    CHECK(SoftwareInventoryStore::canonical_section_hash({a, other}) == kBadDateRowHash);
-}
-
-TEST_CASE("v3: a row with a date that is not YYYY-MM-DD is stored with an empty date",
-          "[pg][software_inventory][v3]") {
-    SWINV_SHARED(store, pool);
-    SoftwareEntry bad = v3_entry("Alpha", kV3Apps);
-    bad.install_date = "Mon 01 Jan 2026";
-    SoftwareEntry blank = bad;
-    blank.install_date.clear();
-
-    const auto res = store.apply_installed_software_v3("agent-date",
-                                                       v3_report({v3_full(kV3Apps, {bad})}));
-    REQUIRE(res.size() == 1);
-    CHECK(res[0].outcome == V3SectionOutcome::kStored);
-    const auto stored = sql_rows(pool, "SELECT install_date FROM "
-                                       "software_inventory_store.installed_software "
-                                       "WHERE agent_id = 'agent-date'");
-    REQUIRE(stored.size() == 1);
-    CHECK(stored[0][0].empty());
-    // The held section hash is the one an agent computes over its blanked row.
-    const auto facet = sql_rows(pool, "SELECT section_hash FROM "
-                                      "software_inventory_store.software_facet_state "
-                                      "WHERE agent_id = 'agent-date'");
-    REQUIRE(facet.size() == 1);
-    CHECK(facet[0][0] == section_hash_of({blank}));
 }
 
 TEST_CASE("v3: a full section replaces only its own facet and records its facet state",
@@ -7140,6 +7082,36 @@ TEST_CASE("ingest_inventory_report v3: slot 14 rides the wire as the attribute f
     CHECK(metrics
               .counter("yuzu_inventory_section_ingest_total",
                        {{"facet", kV3Pkgs}, {"outcome", "rejected"}})
+              .value() == 1.0);
+}
+
+TEST_CASE("ingest_inventory_report v3: a date that is not YYYY-MM-DD refuses the section and the "
+          "stored rows stay",
+          "[pg][software_inventory][seam][v3]") {
+    SWINV_SHARED(store, pool);
+    yuzu::MetricsRegistry metrics;
+    const auto ingest = [&](const std::string& blob) {
+        agentpb::InventoryReport rep;
+        (*rep.mutable_content_hashes())["installed_software"] = "claimed-and-ignored";
+        (*rep.mutable_plugin_data())["installed_software"] = blob;
+        agentpb::InventoryAck ack;
+        yuzu::server::ingest_inventory_report(store, "agent-date", rep, ack, &metrics);
+        return std::vector<std::string>(ack.need_full().begin(), ack.need_full().end());
+    };
+    const std::string stored = "SELECT name, install_date FROM "
+                               "software_inventory_store.installed_software "
+                               "WHERE agent_id = 'agent-date'";
+    CHECK(ingest(w_hdr() + w_sec(kV3Apps, "full") + w_plus("Alpha", kV3Apps)).empty());
+
+    CHECK(ingest(w_hdr() + w_sec(kV3Apps, "full") +
+                 w_plus("Beta", kV3Apps, "", "", "21/05/2026, 10:04")) ==
+          std::vector<std::string>{"installed_software:installed_apps.list_inventory"});
+    CHECK(sql_rows(pool, stored) == SqlTable{{"Alpha", "2026-01-01"}});
+    CHECK(facet_status(pool, "agent-date", kV3Apps) ==
+          "full/" + section_hash_of({v3_entry("Alpha", kV3Apps)}));
+    CHECK(metrics
+              .counter("yuzu_inventory_section_ingest_total",
+                       {{"facet", kV3Apps}, {"outcome", "rejected"}})
               .value() == 1.0);
 }
 
