@@ -1685,3 +1685,11 @@ subject which is the agent id, SAN, status, dates, issuer) and the no-grant wide
 `docs/user-manual/upgrading.md`.
 
 **Approval.** The maintainer, Dave Rae, approved applying this Update on 2026-10-24. The ADR author's confirmation is not recorded in the repository.
+
+## Update (2026-12-29): core grades end of support for software and operating systems
+
+D3 asked for a ruling on whether grading an operating system version as out of support belongs to
+core. The product owner ruled on 2026-11-26 that core grades end of support for software and for
+operating systems. As D3 itself sets out for that ruling, D3's engine-territory class narrows to
+third-party libraries: whether a library version is supported, end-of-life, current or out of date
+stays engine territory. D10 and the slice 1 rule for crypto libraries are unchanged.
