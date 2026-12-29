@@ -654,11 +654,6 @@ read, the panel and engine principals until it restarts. A grant recorded as rev
   answers `503` (or holds the request) after 250 ms per attempt, and the failure counts toward the shared breaker.
 - Ownership is the account name, so an account that is deleted and created again under the
   same name reads the earlier account's requests.
-- While servers of one deployment run different builds, the answers differ by server. A server without
-  this read shows every submitter's requests to a role with `OutboundRequest:Read`, and one with it shows
-  only the caller's own. A role without `OutboundRequestAll:Read` can read the connection health on one
-  server and be refused on another. Finish the rollout before relying on either. Going back to a build
-  without this read gives a role with `OutboundRequest:Read` every submitter's requests.
 - The RBAC seed runs at every server start. It adds the securable and the Administrator grant when
   they are missing (a grant recorded as revoked stays revoked) and leaves existing rows alone.
 
