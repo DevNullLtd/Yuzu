@@ -92,6 +92,7 @@
 #include "compliance_eval.hpp"
 #include "custom_properties_store.hpp"
 #include "data_export.hpp"
+#include "connection_fleet_tags.hpp"
 #include "dedup_fleet_tags.hpp" // agent command-dedup store fleet gauge names + HELP (#3663)
 #include "deployment_store.hpp"
 #include "developer_routes.hpp" // System > Developer and API page + fragments (read-only)
@@ -3267,6 +3268,8 @@ public:
         // gauges AgentHealthStore::recompute_metrics publishes. Fully qualified: yuzu::detail
         // also exists in this file.
         namespace dedup = yuzu::server::detail;
+        for (const auto& metric : yuzu::server::detail::ConnectionFleet::metrics)
+            metrics_.describe(metric.name, metric.help, "gauge");
         for (const auto& m : dedup::kDedupAgentCountMetrics)
             metrics_.describe(m.gauge, m.help, "gauge");
         metrics_.describe(dedup::kDedupReportingGauge, dedup::kDedupReportingHelp, "gauge");

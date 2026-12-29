@@ -611,6 +611,26 @@ int do_connections(yuzu::CommandContext& ctx, yuzu::Params params) {
             return 1;
         }
     }
+    if (params.has("history_seconds")) {
+        const auto value = params.get("history_seconds");
+        std::uint32_t seconds_back{};
+        const auto [end,ec] = std::from_chars(value.data(),value.data()+value.size(),seconds_back);
+        if (ec != std::errc{} || end != value.data()+value.size() || !seconds_back ||
+            seconds_back>300 || window) {
+            ctx.write_output("error|filter_invalid|history_seconds");
+            return 1;
+        }
+        const auto batch = connections::recent(seconds(seconds_back),pid);
+        // Historic PIDs may have been reused. Never attach today's executable or owner.
+        for (const auto& row : batch.rows)
+            ctx.write_output(std::format("{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|||||||{}",
+                row.event,row.source,row.observed_ms,row.proto,row.local_addr,row.local_port,
+                row.remote_addr,row.remote_port,row.state,row.pid,row.pid?"unverified":"unknown",batch.coverage));
+        if (batch.rows.empty()) ctx.write_output("coverage|partial|" + batch.coverage);
+        ctx.set_result_status(YUZU_RESULT_STATUS_CONSTRAINED,YUZU_RESULT_COMPLETENESS_PARTIAL,
+            "processes:connections:" + batch.coverage);
+        return 0;
+    }
     const auto left = ctx.time_left_ms();
     const auto budget = connections::kConnectionDeadline;
     const auto deadline = Clock::now() + (left < 0 ? budget : std::min(milliseconds(left), budget));

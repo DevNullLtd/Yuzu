@@ -1,0 +1,1 @@
+- Added opt-in continuous TCP event history, bounded batch reads through `processes.connections` and aggregate connection telemetry on the server's Prometheus endpoint.

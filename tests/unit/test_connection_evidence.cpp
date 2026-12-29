@@ -64,3 +64,33 @@ TEST_CASE("A destroy event only corroborates a unique complete perf tuple",
     REQUIRE(rows[1].source == "perf");
     REQUIRE(rows.front().pid == 0);
 }
+
+#include "../../agents/core/src/connection_batches.hpp"
+
+TEST_CASE("History is bounded and repeatable even after an event burst", "[agent][connections]") {
+    using namespace yuzu::connections;
+    using namespace std::chrono_literals;
+    Batches buffer;
+    buffer.source(true);
+    Observation row{"netlink", "destroy", "tcp", "127.0.0.1", 1, "127.0.0.1", 443, "", 0};
+    for(std::size_t i=0;i<Batches::capacity+2;++i) {
+        row.local_port=static_cast<int>(i+1);
+        buffer.add(row);
+    }
+    const auto before=buffer.heartbeat();
+    CHECK(before.starts_with("1,1,10002,0,10002,10002,2,0,10000,0,0,"));
+    const auto batch=buffer.history(60s,0);
+    REQUIRE(batch.rows.size()==1024);
+    CHECK(batch.truncated);
+    CHECK(batch.coverage=="history+partial+loss+page_limit");
+    CHECK(batch.rows.front().local_port==8979);
+    CHECK(batch.rows.back().local_port==10002);
+    CHECK(buffer.history(60s,123).rows.empty());
+    CHECK(buffer.history(60s,0).rows.size()==1024);
+    CHECK(buffer.heartbeat()==before);
+    row.pid=123;
+    buffer.add(row);
+    CHECK(buffer.history(60s,123).rows.size()==1);
+    buffer.source(false,true);
+    CHECK(buffer.history(60s,123).coverage=="history+source_unavailable+partial+loss");
+}

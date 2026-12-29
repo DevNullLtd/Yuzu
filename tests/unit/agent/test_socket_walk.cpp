@@ -113,6 +113,7 @@ TEST_CASE("walk_sockets dedup collapses a duplicated fd", "[agent][socket_walk]"
 
     auto deduped = walk_sockets(/*dedup=*/true);
     CHECK(count_matching(deduped) == 1);
+    CHECK(count_matching(walk_sockets(/*dedup=*/true, 4096, self)) == 1);
 }
 
 TEST_CASE("walk_sockets lists a connected UDP socket with remote * and port 0",

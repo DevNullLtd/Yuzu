@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "custom_properties_store.hpp"
+#include "connection_fleet_tags.hpp"
 #include "dedup_fleet_tags.hpp" // agent command-dedup store fleet telemetry (#3663)
 #include "dex_perf_rules.hpp"
 #include "guardian_backend_fleet_tags.hpp" // yuzu.guardian_backend fleet rollup + device accessors (#2240)
@@ -3799,6 +3800,8 @@ void AgentHealthStore::recompute_metrics(yuzu::MetricsRegistry& metrics,
     int dedup_tag_rejected = 0;
     unsigned long long dedup_rows_max = 0;
     bool dedup_rows_reported = false;
+    ConnectionFleet connections;
+    static const std::string connection_tag{"yuzu.connections.v1"};
     // std::string twins of the table's C-string tag keys: unordered_map::find takes the key
     // type, so passing the char* would heap-construct a temporary key per lookup, per agent,
     // per sweep. Built once; same pattern, and the same static-destruction reasoning, as
@@ -3816,6 +3819,8 @@ void AgentHealthStore::recompute_metrics(yuzu::MetricsRegistry& metrics,
 
     for (const auto& [id, snap] : snapshots_) {
         ++healthy_count;
+        if (auto it = snap.status_tags.find(connection_tag); it != snap.status_tags.end())
+            connections.add(it->second);
 
         auto get = [&](const std::string& key) -> std::string {
             auto it = snap.status_tags.find(key);
@@ -4465,6 +4470,7 @@ void AgentHealthStore::recompute_metrics(yuzu::MetricsRegistry& metrics,
     for (std::size_t i = 0; i < kNDedupAgentCountMetrics; ++i)
         metrics.gauge(kDedupAgentCountMetrics[i].gauge)
             .set(static_cast<double>(dedup_agent_counts[i]));
+    connections.publish(metrics);
     metrics.gauge(kDedupReportingGauge).set(static_cast<double>(dedup_reporting));
     metrics.gauge(kDedupTagRejectedGauge).set(static_cast<double>(dedup_tag_rejected));
     if (dedup_rows_reported)

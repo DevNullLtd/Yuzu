@@ -28,3 +28,18 @@ if meson.can_run_host_binaries()
     depends: [plugin_capture_exe, processes_plugin_lib],
   )
 endif
+
+if meson.can_run_host_binaries()
+  connection_monitor_check = executable(
+    'check-connection-monitor',
+    'check_connection_monitor.cpp',
+    include_directories: [include_directories('../../agents/core/src')],
+    dependencies: [yuzu_sdk_dep, yuzu_agent_core_dep, spdlog_dep],
+    build_by_default: false,
+    install: false,
+  )
+  run_target('check-connection-batches',
+    command: [yuzu_python, files('check_connections.py'), meson.project_build_root(), '--monitor'],
+    depends: [connection_monitor_check, plugin_capture_exe, processes_plugin_lib],
+  )
+endif

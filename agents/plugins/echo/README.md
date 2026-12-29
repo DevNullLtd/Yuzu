@@ -14,6 +14,11 @@
 
 ## How it works
 
+The optional connection monitor uses the numeric socket walker and a separate
+macOS nstat client. Active counts deduplicate shared macOS sockets and skip
+Linux process ownership lookups. The monitor never drains Echo's queue or changes Echo's cadence.
+See [continuous TCP history](../processes/README.md#how-it-works).
+
 Echo is the agent's local telemetry warehouse. Each capture source has a collector that reads current
 OS state on a timer, compares it with the baseline saved at the previous tick and folds only the
 differences, as change events, into hourly, daily and monthly roll-up tiers in a SQLite database

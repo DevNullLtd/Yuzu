@@ -6162,3 +6162,32 @@ TEST_CASE("REAL AgentHealthStore: a Registry verification set does not disturb t
         for (const auto& f : sfv_all_gauges())
             CHECK(g != f);
 }
+
+TEST_CASE("REAL AgentHealthStore: connection reports replace samples and expire",
+          "[health_store][connections][real]") {
+    yuzu::server::detail::AgentHealthStore store;
+    yuzu::MetricsRegistry registry;
+    const auto sweep=[&] {
+        store.recompute_metrics(registry,std::chrono::seconds{300});
+        return registry.serialize();
+    };
+    const std::string key="yuzu.connections.v1";
+    beat_tags(store,"a",{{key,"1,1,55,15,40,0,0,0,55,11,0,1"}});
+    beat_tags(store,"b",{{key,"1,1,20,0,20,20,1,1,19,3,2,0"}});
+    beat_tags(store,"c",{{key,std::string(200,'9')}});
+    for(int i=0;i<2;++i) {
+        const auto text=sweep();
+        CHECK(series_val(text,"yuzu_fleet_connections_reporting ")==2);
+        CHECK(series_val(text,"yuzu_fleet_connections_rejected ")==1);
+        CHECK(series_val(text,"yuzu_fleet_connections_observed ")==75);
+        CHECK(series_val(text,"yuzu_fleet_connections_established ")==15);
+        CHECK(series_val(text,"yuzu_fleet_connections_active ")==12);
+        CHECK(series_val(text,"yuzu_fleet_connections_dropped_agents ")==1);
+    }
+    beat_tags(store,"a",{{key,"1,1,1,0,1,1,0,0,1,0,0,0"}});
+    CHECK(series_val(sweep(),"yuzu_fleet_connections_observed ")==21);
+    store.recompute_metrics(registry,std::chrono::seconds{-1});
+    const auto empty=registry.serialize();
+    CHECK(series_val(empty,"yuzu_fleet_connections_reporting ")==0);
+    CHECK(empty.find("\nyuzu_fleet_connections_observed ")==std::string::npos);
+}

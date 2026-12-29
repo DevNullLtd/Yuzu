@@ -21,6 +21,8 @@ __declspec(allocate(".CRT$XCB"))
 #include <yuzu/agent/guardian_engine.hpp>
 #include <yuzu/agent/kv_store.hpp>
 #include <yuzu/agent/plugin_loader.hpp>
+#include <yuzu/agent/connection_evidence.hpp>
+#include <cstdlib>
 #include <yuzu/agent/reconnect_backoff.hpp>
 #include <yuzu/agent/server_address_parsers.hpp>
 #include <yuzu/agent/server_address_resolver.hpp>
@@ -1591,7 +1593,8 @@ public:
         start_time_ = std::chrono::steady_clock::now();
         spdlog::info("Loaded {} plugin(s)", plugins_.size());
 
-        ScopeExit cleanup{[this]() {
+        bool monitor_started = false;
+        ScopeExit cleanup{[this, &monitor_started]() {
             // #2233 item 3 ("S+"): armed first, covers this whole ScopeExit body —
             // guardian_/spark_engine_ teardown (the confirmed hazard), the worker joins,
             // trigger_engine_, every plugin's shutdown() callback (arbitrary third-party
@@ -1699,6 +1702,8 @@ public:
             // universal backstop. The reconnect-loop final teardown repeats the
             // pump join to order it ahead of plugins_.clear() on the normal path.
             quiesce_run_workers();
+            if (monitor_started)
+                yuzu::connections::stop_monitor();
             // No plugin is shut down or unloaded under a detached collector worker.
             drain_detached_collectors_or_exit();
             // Stop the trigger engine FIRST — before plugins are torn down —
@@ -1720,6 +1725,20 @@ public:
             thread_pool_.reset();
             spdlog::info("Yuzu agent stopped");
         }};
+
+        // Deployment opt-in only. A read-only Instruction cannot arm host-wide monitoring.
+#ifdef _WIN32
+        char enabled[2]{};
+        std::size_t required{};
+        const bool collect_connections =
+            getenv_s(&required, enabled, sizeof(enabled), "YUZU_CONNECTION_MONITOR") == 0 &&
+            required == 2 && enabled[0] == '1';
+#else
+        const auto* enabled = std::getenv("YUZU_CONNECTION_MONITOR");
+        const bool collect_connections = enabled && std::string_view{enabled} == "1";
+#endif
+        if (collect_connections && !(monitor_started = yuzu::connections::start_monitor()))
+            spdlog::warn("Connection monitor could not start");
 
         // NOTE: constructed AFTER the ScopeExit above is armed. The failure path below
         // returns early, and before this reorder that return escaped WITHOUT the guard —
@@ -3560,6 +3579,13 @@ public:
                             // duplicate terminal) — NOT the eviction double-execute,
                             // which is not separately detectable. "replays" counts
                             // served terminal replays.
+                            try {
+                                auto batch = yuzu::connections::monitor_heartbeat();
+                                if (!batch.empty())
+                                    tags["yuzu.connections.v1"] = std::move(batch);
+                            } catch (...) {
+                                // Telemetry must never terminate heartbeat delivery.
+                            }
                             tags["yuzu.dedup_degraded"] = command_dedup_ ? "0" : "1";
                             // ADR-2005: the command pool's in-flight gauge (tasks executing now,
                             // "running/workers", plus "queued"): a wedge (every ordinary worker
