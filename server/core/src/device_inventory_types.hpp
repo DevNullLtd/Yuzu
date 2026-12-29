@@ -101,6 +101,17 @@ struct DeviceCiRecord {
     std::string machine_id_hash;
     std::string machine_id_algorithm;
     std::string machine_id_source; ///< wire position 32
+    // OS and posture values, wire positions 33-42. Blank = the agent sent no value.
+    std::string os_display_version;
+    std::string timezone;
+    std::string last_boot;       ///< decimal unix seconds, floored to a whole minute
+    std::string os_install_date; ///< decimal unix seconds
+    std::string directory_site;
+    std::string encryption_summary; ///< "full" | "partial" | "none"
+    std::string mdm_enrolled;       ///< "true" | "false"
+    std::string mdm_provider;
+    std::string vm_flag; ///< "yes" | "no"
+    std::string hypervisor;
     /// v2 only: per-section statuses + list rows, in `kDeviceCiSections` order (only
     /// sections the blob mentioned). Empty on v1. Not populated by `get_device_ci`; populated
     /// by `get_device_ci_with_sections` (one snapshot with the scalars) and readable alone via

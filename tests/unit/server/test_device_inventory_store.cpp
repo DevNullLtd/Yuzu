@@ -343,6 +343,16 @@ DeviceCiRecord distinct_v2_record(const std::string& g) {
     r.machine_id_hash = "machine-id-hash-" + g;
     r.machine_id_algorithm = "machine-id-algo-" + g;
     r.machine_id_source = "machine-id-source-" + g;
+    r.os_display_version = "os-display-version-" + g;
+    r.timezone = "timezone-" + g;
+    r.last_boot = "last-boot-" + g;
+    r.os_install_date = "os-install-date-" + g;
+    r.directory_site = "directory-site-" + g;
+    r.encryption_summary = "encryption-summary-" + g;
+    r.mdm_enrolled = "mdm-enrolled-" + g;
+    r.mdm_provider = "mdm-provider-" + g;
+    r.vm_flag = "vm-flag-" + g;
+    r.hypervisor = "hypervisor-" + g;
     for (const auto& d : yuzu::server::kDeviceCiSections) {
         DeviceCiSection s;
         s.kind = d.section;
@@ -365,7 +375,7 @@ DeviceCiRecord distinct_v2_record(const std::string& g) {
 }
 
 // Every persisted scalar of a record by name (the 22 frozen v1 fields, blob_version and the
-// 11 appended ones).
+// appended ones).
 std::vector<std::pair<const char*, std::string>> scalar_fields(const DeviceCiRecord& r) {
     return {{"manufacturer", r.manufacturer},
             {"model", r.model},
@@ -400,7 +410,17 @@ std::vector<std::pair<const char*, std::string>> scalar_fields(const DeviceCiRec
             {"board_source", r.board_source},
             {"machine_id_hash", r.machine_id_hash},
             {"machine_id_algorithm", r.machine_id_algorithm},
-            {"machine_id_source", r.machine_id_source}};
+            {"machine_id_source", r.machine_id_source},
+            {"os_display_version", r.os_display_version},
+            {"timezone", r.timezone},
+            {"last_boot", r.last_boot},
+            {"os_install_date", r.os_install_date},
+            {"directory_site", r.directory_site},
+            {"encryption_summary", r.encryption_summary},
+            {"mdm_enrolled", r.mdm_enrolled},
+            {"mdm_provider", r.mdm_provider},
+            {"vm_flag", r.vm_flag},
+            {"hypervisor", r.hypervisor}};
 }
 
 void check_scalars_equal(const DeviceCiRecord& got, const DeviceCiRecord& want) {
@@ -1131,21 +1151,23 @@ TEST_CASE("device_ci schema created by the frozen migrations matches the section
     CHECK(live_columns(pool, "retention_meta") ==
           std::vector<std::string>{"key:text:NO", "value:text:NO"});
 
-    // The 11 scalars appended to device_ci at wire positions 22-32, after the 26 v1 columns
-    // (v1 ends at last_seen) and blob_version; v5's changed_at is the last column.
+    // The scalars appended to device_ci: wire positions 22-32 (v2) after the 26 v1 columns (v1 ends
+    // at last_seen) and blob_version, then v5's changed_at, then wire positions 33-42 (v9).
     const auto dev = live_columns(pool, "device_ci");
-    // 26 v1 columns, blob_version, then the appended scalars, then changed_at (v5): tied to the wire
-    // constant, so a new scalar (kDeviceCiScalarFields grows) fails here until a migration adds its
-    // column.
-    REQUIRE(dev.size() == 26 + 1 + (yuzu::server::kDeviceCiScalarFields - 22) + 1);
-    CHECK(dev.back() == "changed_at:bigint:NO");
+    REQUIRE(dev.size() == 26 + 1 + 11 + 1 + 10);
     CHECK(dev[26] == "blob_version:smallint:NO");
+    CHECK(dev[38] == "changed_at:bigint:NO");
     const std::vector<std::string> scalars{
-        "chassis_type",    "chassis_serial",      "chassis_asset_tag", "chassis_source",
-        "board_vendor",    "board_product",       "board_serial",      "board_source",
+        "chassis_type",    "chassis_serial",       "chassis_asset_tag", "chassis_source",
+        "board_vendor",    "board_product",        "board_serial",      "board_source",
         "machine_id_hash", "machine_id_algorithm", "machine_id_source"};
     for (std::size_t i = 0; i < scalars.size(); ++i)
         CHECK(dev[27 + i] == scalars[i] + ":text:NO");
+    const std::vector<std::string> posture{
+        "os_display_version", "timezone",     "last_boot",    "os_install_date", "directory_site",
+        "encryption_summary", "mdm_enrolled", "mdm_provider", "vm_flag",         "hypervisor"};
+    for (std::size_t i = 0; i < posture.size(); ++i)
+        CHECK(dev[39 + i] == posture[i] + ":text:NO");
 }
 
 // #7164: a database the runner calls current but whose schema lacks something this binary reads
@@ -5290,6 +5312,21 @@ TEST_CASE("migration v8 creates the fc_hba and iscsi child tables with text pinn
     const auto d = yuzu::server::sha256_hex(sql);
     REQUIRE(d.has_value());
     CHECK(*d == "075003b55a1cbfedc7c481ba0e32400d588a9b94e35a8ca7a267a12eecd8cbc3");
+}
+
+// Kills: a v9 whose text drifts (its hash is recorded in every database that ran it), or a v9 that
+// is not re-runnable over a database that already has the columns.
+TEST_CASE("migration v9 adds the OS and posture columns with text pinned by SHA-256",
+          "[device_ci][v2][migration]") {
+    const auto& all = yuzu::server::device_inventory_migrations();
+    REQUIRE(all.size() >= 9);
+    REQUIRE(all[8].version == 9);
+    const std::string& sql = all[8].sql;
+    CHECK(sql.find("ADD COLUMN IF NOT EXISTS hypervisor") != std::string::npos);
+    CHECK(sql.find("DROP") == std::string::npos);
+    const auto d = yuzu::server::sha256_hex(sql);
+    REQUIRE(d.has_value());
+    CHECK(*d == "77fa950f8b39b2c8cde51b52c74f8a2c804bd3cc0da793337a707475b43ee2d4");
 }
 
 TEST_CASE("migration v7 schema: tombstone columns, identity key, removed_at index, seeded complete_since",
