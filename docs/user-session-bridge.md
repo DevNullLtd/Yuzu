@@ -264,7 +264,7 @@ build option `macos_session_peer_identity`:
 does not bind the embedded Info.plist) and proves the signed file against the same requirement with
 `codesign --verify -R`; the route gate pins that the two requirement texts are one. A build whose
 signing secrets are absent carries no Team ID, so its agent refuses every helper and the four
-interaction actions answer `not_reachable` (`macos:peer_identity_unset`) on macOS. The bundle lane's helper is
+interaction actions and `certificates.login_keychain` answer `not_reachable` (`macos:peer_identity_unset`) on macOS. The bundle lane's helper is
 signed with a development identity, so it meets the `adhoc` row and never the Team ID row: an agent built with a
 Team ID refuses it (the listener refuses the peer and the start ends `macos:helper_connect_timeout`), and a bundle
 install is reached only by an agent built with `adhoc`.
@@ -1243,7 +1243,7 @@ strong as the Windows session and pipe-ownership guarantees.
 | Can another user's process connect to the Mach service? | Only code that meets the code-signing requirement, and then only for the uid and audit session the daemon is waiting for: the accept handler reads the peer's user id and audit session id from the public getters, a different user id or a different audit session id finds no wait slot that takes it and is dropped with a warning. |
 | Can another process claim the service name first? | No: launchd registers the name for the daemon from its LaunchDaemon plist, in the system domain, which only root can load into. |
 | Can a process of that same user in that same session connect first? | Only if its code meets the requirement. In a release that means code signed by the release's Developer ID Team under the helper's identifier, so a script or other program of the user cannot. In a development build that passes `adhoc` it means any program that signs itself under the identifier: that value is for development, any other build type stops at configure when given it, and a test pins that no workflow, script or packaging file passes it. |
-| What does a build with no signing identity do? | It refuses every helper (`macos:peer_identity_unset`) before it opens XPC or runs anything: the four interaction actions answer `status|not_reachable` on macOS. A release built without the Team ID secret is such a build. |
+| What does a build with no signing identity do? | It refuses every helper (`macos:peer_identity_unset`) before it opens XPC or runs anything: the four interaction actions and `certificates.login_keychain` answer `status|not_reachable` on macOS. A release built without the Team ID secret is such a build. |
 | Can a call reach a user who is not at the console? | Only a call whose `session_user` names that account's short name; a call that names nobody and every survey reach the console session. The reach changes who is asked, not how the peer is proved: the same code-signing requirement, the same user id and the same audit session id of that user's session. A form drawn in that session is not seen until the user switches back to it, so the call ends at its deadline (`status|timeout`, or `status|unavailable|dialog timed out` for a form). |
 | Can a user start or end the job in their own session? | Yes: `launchctl` lets a user kickstart or stop their own job. A helper started that way finds no wait slot and is refused; ending one ends the call that was using it (`not_reachable` or `timeout` by its phase). The user can already close any form they see. |
 | What can root do? | Root can replace the agent, the helper and the plist, so root is outside the model, as on Windows. Root cannot make a helper meet the Developer ID requirement without the Team's certificate. |
@@ -1608,6 +1608,10 @@ agent library's own wait driven by a small program in place of the daemon, and a
   or less spawns nothing), the row keys and the failed-read paths, and read the session declaration
   from the built plugin. The spawn itself is compiled and exercised only on Windows. No run of it in a
   signed-in user's session has been taken: the worst healthy time of ten is not measured.
+- **`certificates.login_keychain` (macOS).** Unit tests on every OS cover the plan of a read, its slice
+  limits and cursor, the declaration read from the built plugin, and the built plugin served by the helper
+  loop through the listed load; the keychain page read is compiled and exercised only on macOS. The
+  real-host results are in the real-host table of the pull request body, not in this guide.
 - **macOS, unit tests on every OS.** The pure rules (account key, session resolution including the
   background targets and their one-per-user-id rule, the named-call selection, the peer
   requirement, message and reply classification, the `launchctl` command lines and exit codes, the
@@ -1679,7 +1683,8 @@ agent library's own wait driven by a small program in place of the daemon, and a
 | macOS backend | `agents/core/src/session_bridge_mac.mm`, `session_bridge_mac_rules.hpp`, `session_bridge_mac_state.hpp`, `mac_gui_sessions.{hpp,cpp}`, `mac_session_trigger.{hpp,cpp}`, `session_helper_mac_main.mm`, `session_helper_mac.plist`; the listed load through the held descriptor is `plugin_loader.cpp` (`load_listed`) |
 | Native forms | `agents/plugins/interaction/src/interaction_form_model.hpp`, `interaction_form_win.cpp`, `interaction_form_mac.mm`, `interaction_form_tools.hpp` (the Linux tool argv, display check and classification, portable), `interaction_form_linux.cpp`, `interaction_form_run.hpp` (the settle-once state of one form, portable) |
 | Installers and CLI | `deploy/packaging/windows/yuzu-agent.iss`, `agents/core/src/main.cpp`, `deploy/packaging/macos/` (`com.yuzu.session-helper.plist`, `com.yuzu.agent.plist`, `build-pkg.sh`, `preinstall`, `postinstall`, `uninstall.sh`), `deploy/packaging/debian/` and `deploy/packaging/rpm/` (the helper, the user units and the sign-in reach scripts), `.github/workflows/release.yml` (signing, the requirement check, the Linux archive) and `pre-release.yml` (the install check) |
+| macOS per-user read | `agents/plugins/certificates/src/certificates_plugin.cpp` (`login_keychain`, declared in a macOS-only session-action table), `certificates_login_keychain.hpp` (its limits and plan), `certificates_discover_macos.cpp` (the account and the keychain source) |
 | Windows per-user reads | `agents/plugins/network_config/src/network_config_plugin.cpp` (`proxy`, `mapped_drives`), `agents/plugins/printing/src/printing_plugin.cpp` (`printer_connections`); each declares its action in a Windows-only session-action table |
-| Server rows | `server/core/src/capability_decls/plugin_action_catalogue_interaction.hpp`, `plugin_action_catalogue_c.hpp` (`network_config`), `plugin_action_catalogue_printing.hpp`, `enablement_units.hpp` |
+| Server rows | `server/core/src/capability_decls/plugin_action_catalogue_interaction.hpp`, `plugin_action_catalogue_c.hpp` (`network_config`), `plugin_action_catalogue_printing.hpp`, `plugin_action_catalogue_certificates.hpp`, `enablement_units.hpp` |
 | Other consumers | `agents/plugins/software_actions/src/software_actions_plugin.cpp` (`kSessionActions`, the Windows leg of `do_list_upgradable`), `software_actions_parsers.hpp` (`winget_path_from`, `winget_child_env`, `winget_child_deadline`) |
 | Gates | `tests/test_session_route_wiring_lexical.py` (including the macOS rules and the release requirement), `deploy/packaging/macos/build-app.py --check-deployment-target`, `tests/test_macos_app_packaging.py`, `tests/test_linux_session_units.py`, `scripts/ci/check-plugin-spawn-lexical.sh`, `tests/test_bounded_os_call_lexical.py`, `tests/test_stored_row_tier_tripwire.py` |
