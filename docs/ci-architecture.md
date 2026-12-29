@@ -3800,11 +3800,19 @@ background halves and waits on both:
 
 | Half | What it runs | Slot gate |
 |---|---|---|
-| non-pg | `--num-processes 4` over `agent docs proto echo gateway platform`, then `--num-processes 2` over server shards A to D plus the four named checks (cheap first; the second does not start if the first fails) | none, as before |
+| non-pg | `--num-processes 8 --no-suite server-pg --no-suite server-pg-smoke` (everything else, one run, start order from meson `priority:`; see below) | none, as before |
 | pg, `pg_mode=full` | `--num-processes 4 --suite server-pg` | `with-test-slot.sh 3`, as before |
 | pg, `pg_mode=smoke` | `"server pg smoke"` by name | none, as before |
 
-Selections, widths, the slot gate and the `Resolve pg_mode + assert Postgres DSN`
+Since 2026-12-29 the non-pg half is one 8-wide run. Before that it was two runs
+back to back (cheap suites 4 wide, then server shards 2 wide, cheap first), and
+it was the longer half: about 1,150 s against 730 s for the pg half on
+`gcc-15`/`debug` jobs from 2026-12-22. The sections below on Push 2a, 2b and 2d
+describe that earlier shape. The one run also includes `drogon build canary` and
+`reregistration audit budget allocation failure`, which the old name lists
+omitted. A failure in a quick entry no longer stops the half early.
+
+The slot gate and the `Resolve pg_mode + assert Postgres DSN`
 step are unchanged; the step also rejects a `pg_mode` other than `full` or
 `smoke`. Both halves always run to the end. Each half's output is printed, in
 one collapsed group, as soon as that half ends; a failing half gets an

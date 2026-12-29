@@ -159,16 +159,15 @@ out_has() { grep -qF -- "$1" "$TMP/stub/stdout"; }
 echo "-- both halves green --"
 run_step
 check "rc 0" 0 "$rc"
-check "all three invocations ran" "3" "$(grep -c '^end ' "$TMP/stub/order")"
+check "both invocations ran" "2" "$(grep -c '^end ' "$TMP/stub/order")"
 check "non-pg wall seconds printed" yes "$(yes_no grep -qE 'non-pg half: exit 0 in [0-9]+s' "$TMP/stub/stdout")"
 check "pg wall seconds printed" yes "$(yes_no grep -qE 'pg half \(pg_mode=full\): exit 0 in [0-9]+s' "$TMP/stub/stdout")"
 check "job summary has the timing table" yes "$(yes_no grep -qF '| Linux test half | result | wall s |' "$TMP/summary.md")"
 
 echo "-- non-pg half fails while the pg half is still running --"
-run_step STUB_FAIL=testlog-nonpg-cheap STUB_SLEEP_testlog_pg=7
+run_step STUB_FAIL=testlog-nonpg STUB_SLEEP_testlog_pg=7
 check "rc 1" 1 "$rc"
 check "non-pg failure printed before the pg half finished" yes "$(yes_no test -e "$TMP/stub/pg-saw-nonpg-error")"
-check "fail-fast inside the non-pg half (server shards not run)" no "$(yes_no grep -q 'start testlog-nonpg-server' "$TMP/stub/order")"
 check "pg half still ran to completion" yes "$(yes_no grep -q 'end testlog-pg' "$TMP/stub/order")"
 
 echo "-- pg half fails --"
@@ -177,7 +176,7 @@ check "rc 1" 1 "$rc"
 check "names the pg half" yes "$(yes_no out_has '::error::pg half (pg_mode=full) failed (exit 3')"
 
 echo "-- both halves fail --"
-run_step STUB_FAIL="testlog-nonpg-server testlog-pg"
+run_step STUB_FAIL="testlog-nonpg testlog-pg"
 check "rc 1" 1 "$rc"
 check "both exit codes printed" yes "$(yes_no grep -qE 'non-pg half: exit 3 in [0-9]+s; pg half \(pg_mode=full\): exit 3' "$TMP/stub/stdout")"
 
@@ -194,7 +193,7 @@ echo "-- stale logbase files are removed before the halves start --"
 run_step_with_stale() { # run_step_with_stale [ENV=VAL ...]
   rm -rf "$TMP/stub"; mkdir -p "$TMP/stub"; : > "$TMP/stub/order"
   rm -rf "$TMP/work/build"; mkdir -p "$TMP/work/build/meson-logs"
-  touch "$TMP/work/build/meson-logs/testlog-nonpg-server.junit.xml" \
+  touch "$TMP/work/build/meson-logs/testlog-nonpg.junit.xml" \
         "$TMP/work/build/meson-logs/testlog-pg-flake-retry.json" \
         "$TMP/work/build/meson-logs/testlog-pg-flake-retry-enum-x.junit.xml" \
         "$TMP/work/build/meson-logs/testlog.junit.xml" \
@@ -203,9 +202,9 @@ run_step_with_stale() { # run_step_with_stale [ENV=VAL ...]
     step_cmd "$@" >"$TMP/stub/stdout" 2>&1 )
   rc=$?
 }
-run_step_with_stale STUB_FAIL=testlog-nonpg-cheap
+run_step_with_stale STUB_FAIL=testlog-nonpg
 check "rc 1" 1 "$rc"
-check "never-run invocation's stale junit removed" no "$(yes_no test -e "$TMP/work/build/meson-logs/testlog-nonpg-server.junit.xml")"
+check "never-run invocation's stale junit removed" no "$(yes_no test -e "$TMP/work/build/meson-logs/testlog-nonpg.junit.xml")"
 check "stale flake-retry files removed" "0" "$(ls "$TMP/work/build/meson-logs" | grep -c '^testlog-pg-flake-retry')"
 check "legacy default testlog.* removed" "0" "$(ls "$TMP/work/build/meson-logs" | grep -c '^testlog\.')"
 run_step_with_stale PG_MODE=bogus
@@ -213,22 +212,22 @@ check "rc 1 (bad pg_mode)" 1 "$rc"
 check "stale files removed even when the step fails before any half" "0" "$(ls "$TMP/work/build/meson-logs" | grep -c '^testlog')"
 
 echo "-- kill switch: YUZU_CI_SEQUENTIAL_HALVES=1 --"
-run_step YUZU_CI_SEQUENTIAL_HALVES=1 STUB_SLEEP_testlog_nonpg_server=1
+run_step YUZU_CI_SEQUENTIAL_HALVES=1 STUB_SLEEP_testlog_nonpg=1
 check "rc 0" 0 "$rc"
 check "non-pg finished before pg started" \
-  "start testlog-nonpg-cheap,end testlog-nonpg-cheap,start testlog-nonpg-server,end testlog-nonpg-server,start testlog-pg,end testlog-pg" \
+  "start testlog-nonpg,end testlog-nonpg,start testlog-pg,end testlog-pg" \
   "$(paste -sd, "$TMP/stub/order")"
-run_step YUZU_CI_SEQUENTIAL_HALVES=1 STUB_FAIL=testlog-nonpg-cheap
+run_step YUZU_CI_SEQUENTIAL_HALVES=1 STUB_FAIL=testlog-nonpg
 check "rc 1 after a non-pg failure" 1 "$rc"
 check "pg half skipped" no "$(yes_no grep -q 'start testlog-pg' "$TMP/stub/order")"
 check "skip reported" yes "$(yes_no out_has 'pg half (pg_mode=full): skipped')"
 
 echo "-- kill switch set to something other than 1 --"
-run_step YUZU_CI_SEQUENTIAL_HALVES=true STUB_SLEEP_testlog_nonpg_cheap=2
+run_step YUZU_CI_SEQUENTIAL_HALVES=true STUB_SLEEP_testlog_nonpg=2
 check "rc 0" 0 "$rc"
 check "warning says only 1 enables it" yes "$(yes_no out_has "::warning::YUZU_CI_SEQUENTIAL_HALVES='true' is not '1'")"
 check "halves still concurrent (pg started before non-pg ended)" yes \
-  "$(yes_no awk '/^start testlog-pg$/{s=NR} /^end testlog-nonpg-cheap$/{e=NR} END{exit !(s && e && s < e)}' "$TMP/stub/order")"
+  "$(yes_no awk '/^start testlog-pg$/{s=NR} /^end testlog-nonpg$/{e=NR} END{exit !(s && e && s < e)}' "$TMP/stub/order")"
 run_step
 check "no kill-switch warning when unset" no "$(yes_no out_has "::warning::YUZU_CI_SEQUENTIAL_HALVES")"
 
@@ -236,7 +235,7 @@ echo "-- clone strategy: the pg half clones with file_copy --"
 run_step
 check "rc 0" 0 "$rc"
 check "pg invocation sees file_copy" "testlog-pg file_copy" "$(grep '^testlog-pg ' "$TMP/stub/clone")"
-check "non-pg invocations do not" "testlog-nonpg-cheap <unset>,testlog-nonpg-server <unset>" \
+check "non-pg invocation does not" "testlog-nonpg <unset>" \
   "$(grep '^testlog-nonpg' "$TMP/stub/clone" | sort | paste -sd,)"
 check "no clone-strategy warning when unset" no "$(yes_no out_has "::warning::YUZU_TEST_PG_CLONE_STRATEGY")"
 run_step PG_MODE=smoke
@@ -250,8 +249,8 @@ check "warning says it is overridden" yes "$(yes_no out_has "the pg half overrid
 check "pg invocation still sees file_copy" "testlog-pg file_copy" "$(grep '^testlog-pg ' "$TMP/stub/clone")"
 
 echo "-- a half's own shell is SIGKILLed: its children are stopped --"
-start_step STUB_SLEEP_testlog_nonpg_cheap=60 STUB_SLEEP_testlog_pg=4
-wait_lines "$TMP/stub/pids-testlog-nonpg-cheap" 2
+start_step STUB_SLEEP_testlog_nonpg=60 STUB_SLEEP_testlog_pg=4
+wait_lines "$TMP/stub/pids-testlog-nonpg" 2
 half_pid="$(sed -n 's/^started non-pg half (pid \([0-9][0-9]*\))$/\1/p' "$TMP/stub/stdout")"
 check "non-pg half shell PID read from the step output" yes "$( [ -n "$half_pid" ] && echo yes || echo no)"
 [ -n "$half_pid" ] && kill -KILL "$half_pid"
@@ -259,12 +258,12 @@ wait "$step_pid"; rc=$?
 check "rc 1" 1 "$rc"
 check "killed half reported" yes "$(yes_no out_has '::error::non-pg half failed (exit 137')"
 left=""
-for _ in $(seq 1 30); do left="$(survivors "$TMP/stub/pids-testlog-nonpg-cheap")"; [ -z "$left" ] && break; sleep 0.1; done
+for _ in $(seq 1 30); do left="$(survivors "$TMP/stub/pids-testlog-nonpg")"; [ -z "$left" ] && break; sleep 0.1; done
 check "the killed half's stub children are gone" "" "$left"
 reap_ours "$TMP/stub/pids"
 
 echo "-- SIGTERM to the step shell stops both halves --"
-start_step STUB_SLEEP_testlog_nonpg_cheap=60 STUB_SLEEP_testlog_pg=60 STUB_TERM_DELAY=1
+start_step STUB_SLEEP_testlog_nonpg=60 STUB_SLEEP_testlog_pg=60 STUB_TERM_DELAY=1
 wait_lines "$TMP/stub/pids" 4
 check "both halves were running (4 stub PIDs recorded)" 4 "$(grep -c . "$TMP/stub/pids" 2>/dev/null || echo 0)"
 t0=$(now_ms); kill -TERM "$step_pid"; wait "$step_pid"; rc=$?; dt=$(( $(now_ms) - t0 ))
@@ -275,7 +274,7 @@ check "step exited within 6 s (took ${dt} ms)" yes "$( [ "$dt" -le 6000 ] && ech
 reap_ours "$TMP/stub/pids"
 
 echo "-- SIGTERM: the wait is bounded when a half outlives it --"
-start_step STUB_SLEEP_testlog_nonpg_cheap=60 STUB_SLEEP_testlog_pg=60 STUB_TERM_DELAY=20
+start_step STUB_SLEEP_testlog_nonpg=60 STUB_SLEEP_testlog_pg=60 STUB_TERM_DELAY=20
 wait_lines "$TMP/stub/pids" 4
 t0=$(now_ms); kill -TERM "$step_pid"; wait "$step_pid"; rc=$?; dt=$(( $(now_ms) - t0 ))
 check "step exits non-zero" yes "$( [ "$rc" -ne 0 ] && echo yes || echo no)"
@@ -287,7 +286,7 @@ echo "-- abnormal exit of the step shell (injected failure) stops both halves --
 # The only edit to the extracted step: a failing command right after the launches.
 awk '{print} /^ *if \[\[ "\$sequential" -eq 0 \]\]; then launch pg; fi$/{print "sleep 1; false"; n++} END{exit n != 1}' \
   "$TMP/step.sh" > "$TMP/step-false.sh" || { echo "injection point not found" >&2; exit 2; }
-STEP_SH="$TMP/step-false.sh" start_step STUB_SLEEP_testlog_nonpg_cheap=60 STUB_SLEEP_testlog_pg=60
+STEP_SH="$TMP/step-false.sh" start_step STUB_SLEEP_testlog_nonpg=60 STUB_SLEEP_testlog_pg=60
 wait "$step_pid"; rc=$?
 check "rc 1" 1 "$rc"
 left=""

@@ -735,7 +735,7 @@ class WorkflowWiringTests(unittest.TestCase):
         """docs runs on the Linux leg only; the OS-contract entries live in suite
         `platform` and run on every leg (#4884)."""
         self.assertIn(
-            "--suite agent --suite docs --suite proto --suite echo --suite gateway --suite platform",
+            "--num-processes 8 --no-suite server-pg --no-suite server-pg-smoke",
             self.job("ci.yml", "linux"),
         )
         self.assertIn("--no-suite docs", self.job("ci.yml", "macos"))
@@ -797,9 +797,9 @@ class WorkflowWiringTests(unittest.TestCase):
         """meson overwrites testlog.json on each invocation, so the summary runs
         once per flake-retry Test step, against that step's own build dir."""
         ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
-        self.assertEqual(5, len(re.findall(r"scripts/ci/test-durations-summary\.py --builddir", ci)))
+        self.assertEqual(4, len(re.findall(r"scripts/ci/test-durations-summary\.py --builddir", ci)))
         for job_name, labels in (
-            ("linux", ["Linux non-pg (cheap suites)", "Linux non-pg (server shards)", "Linux pg shards"]),
+            ("linux", ["Linux non-pg", "Linux pg shards"]),
             ("windows", ["Windows non-pg"]),
             ("macos", ["macOS"]),
         ):
@@ -825,7 +825,7 @@ class WorkflowWiringTests(unittest.TestCase):
         job = self.job("ci.yml", "linux")
         self.assertIn("meson-test-prereq", job)
         runs = re.findall(r"flake-retry\.py --builddir \S+ -- (.*)", job)
-        self.assertEqual(4, len(runs))  # cheap, server shards, pg full, pg smoke
+        self.assertEqual(3, len(runs))  # non-pg, pg full, pg smoke
         bases = []
         for args in runs:
             with self.subTest(args=args[:60]):
@@ -835,12 +835,12 @@ class WorkflowWiringTests(unittest.TestCase):
                 bases.append(m.group(1))
         # full and smoke are exclusive branches of the pg half, so they share one.
         self.assertEqual(
-            ["testlog-nonpg-cheap", "testlog-nonpg-server", "testlog-pg", "testlog-pg"], bases
+            ["testlog-nonpg", "testlog-pg", "testlog-pg"], bases
         )
         summary_bases = re.findall(
             r'test-durations-summary\.py --builddir \S+ --label "[^"]+" --logbase (\S+)', job
         )
-        self.assertEqual(bases[:3], summary_bases)
+        self.assertEqual(bases[:2], summary_bases)
         self.assertEqual(
             sorted(set(bases)), sorted(re.findall(r"^\s*--logbase (\S+)\s*$", job, re.M))
         )

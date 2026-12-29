@@ -1549,8 +1549,8 @@ jobs:
         # min, gcc-15/debug only) or 'Test (pg smoke)' (the other push legs).
         # They share no state but the build dir, so they now run as two
         # background halves of ONE step and the step `wait`s on both:
-        #   - NON-PG half: the two cheap-first flake-retry.py invocations,
-        #     unchanged in selection and width, still OUTSIDE with-test-slot.sh;
+        #   - NON-PG half: one flake-retry.py invocation, 8 wide, over everything
+        #     but the server-pg suites, OUTSIDE with-test-slot.sh;
         #   - PG half: pg_mode=full -> with-test-slot.sh 3 + --suite server-pg at
         #     --num-processes 4 (unchanged); pg_mode=smoke -> 'server pg smoke' by
         #     name, ungated (unchanged). pg_mode was asserted by 'Resolve pg_mode
@@ -1559,9 +1559,8 @@ jobs:
         # (smoke legs' pg half takes seconds) — an estimate, not yet measured; the
         # measurement plan and the revert triggers are in docs/ci-architecture.md
         # "Linux test step: concurrent non-pg and pg halves". Both halves now
-        # share the job's 16 CPUs: up to 4 non-pg workers (the cheap suites; the
-        # server-shard invocation runs 2) alongside up to 4 pg shards, where it
-        # used to be one or the other — watch the #2093 per-shard watchdog and
+        # share the job's 16 CPUs: up to 8 non-pg workers alongside up to 4 pg
+        # shards, where it used to be one or the other — watch the #2093 per-shard watchdog and
         # the spin_until timing flakes.
         #
         # Kill switch: repository variable YUZU_CI_SEQUENTIAL_HALVES=1 runs the
@@ -1572,9 +1571,8 @@ jobs:
         #
         # Failure semantics (concurrent mode): BOTH halves always run to
         # completion (a red non-pg half does not cancel the pg half — the extra
-        # signal is worth the minutes on a run that is red anyway). Within the
-        # non-pg half the cheap-first fail-fast still holds (each half runs under
-        # bash -e). Each half's output is printed, in its own ::group::, the
+        # signal is worth the minutes on a run that is red anyway). Each half
+        # runs under bash -e. Each half's output is printed, in its own ::group::, the
         # moment that half ends (a failing half gets an ::error:: line naming it
         # first), so a red half is visible while the other is still running. The
         # step fails if EITHER half exits non-zero; both exit codes and wall
@@ -1595,8 +1593,8 @@ jobs:
         # Isolation of the two halves inside one build dir (each is load-bearing):
         #   1. meson-logs/testlog.* — two concurrent `meson test` runs would
         #      overwrite each other's testlog.{txt,json,junit.xml}; each
-        #      invocation passes its own --logbase (testlog-nonpg-cheap,
-        #      testlog-nonpg-server, testlog-pg). flake-retry.py reads --logbase
+        #      invocation passes its own --logbase (testlog-nonpg,
+        #      testlog-pg). flake-retry.py reads --logbase
         #      back from its passthrough args and keys its junit classification,
         #      its retry report (<logbase>-flake-retry.json) and its preserved
         #      enumeration junit + stale-file sweep (<logbase>-flake-retry-enum-*)
@@ -1622,6 +1620,16 @@ jobs:
         #      print time, not when a test line was written. On a job
         #      timeout/cancel those logs are NOT printed, but they ride the
         #      'Upload meson-logs on test failure or cancel' artifact.
+        #
+        # ═══ NON-PG half ═══
+        # 2026-12-29: ONE invocation at --num-processes 8, replacing two run back
+        # to back (cheap suites 4 wide, then server shards 2 wide), which made
+        # this half the longer one (about 1,150 s against 730 s for the pg half,
+        # gcc-15/debug jobs from 2026-12-22). --no-suite selection also runs two
+        # entries the old name lists omitted ('drogon build canary',
+        # 'reregistration audit budget allocation failure'). Watch the revert
+        # triggers in docs/ci-architecture.md; the width is this one number.
+        # The history below describes the two-invocation shape.
         #
         # ═══ NON-PG half: history (carried over from 'Test (non-pg suites)') ═══
         # Split into 2 invocations, cheap-first (fail-fast — bash -e aborts
@@ -1999,7 +2007,7 @@ jobs:
           # here can fail. The default-base testlog.* (written by this leg before
           # the per-invocation --logbase names existed) goes too, so the uploaded
           # meson-logs artifact never carries a months-old run's log.
-          for base in testlog-nonpg-cheap testlog-nonpg-server testlog-pg testlog; do
+          for base in testlog-nonpg testlog-nonpg-cheap testlog-nonpg-server testlog-pg testlog; do
             rm -f "$LOGS/$base.txt" "$LOGS/$base.json" "$LOGS/$base.junit.xml" "$LOGS/$base"-flake-retry*
           done
           case "$PG_MODE" in
@@ -2029,16 +2037,18 @@ jobs:
             # and are not captured. Remove once #7872 is root-caused.
             export YUZU_TEST_CRASH_BACKTRACE=1
             rm -f "$YUZU_TEST_PROGRESS_FILE"
-            # docs suite is OS-independent and runs on the Linux leg only; OS-contract
-            # entries carry suite platform (tests/meson.build) and run on every leg.
-            # Duration summary per invocation, not end-of-job (its <logbase>.json was
-            # removed above, so a run that selects no tests warns and skips instead of
-            # re-reporting a stale log). On a red invocation bash -e stops before its
-            # summary; use the uploaded meson-logs artifact locally (#4884).
-            python3 scripts/ci/flake-retry.py --builddir "$BUILDDIR" -- --no-rebuild --logbase testlog-nonpg-cheap --print-errorlogs --num-processes 4 --suite agent --suite docs --suite proto --suite echo --suite gateway --suite platform
-            python3 scripts/ci/test-durations-summary.py --builddir "$BUILDDIR" --label "Linux non-pg (cheap suites)" --logbase testlog-nonpg-cheap
-            python3 scripts/ci/flake-retry.py --builddir "$BUILDDIR" -- --no-rebuild --logbase testlog-nonpg-server --print-errorlogs --num-processes 2 "server unit tests shard A" "server unit tests shard B" "server unit tests shard C" "server unit tests shard D" "mcp bridge teardown allocation budget" "guardian cache allocation-failure sweep" "outbound credential injection freed blocks" "server pg shard partition invariant" "dex link no presentation symbols"
-            python3 scripts/ci/test-durations-summary.py --builddir "$BUILDDIR" --label "Linux non-pg (server shards)" --logbase testlog-nonpg-server
+            # One invocation for everything that is not a [pg] half entry, 8 wide,
+            # so long entries share the workers with short ones; start order comes
+            # from the meson `priority:` values (tests/meson.build). docs suite is
+            # OS-independent and runs on the Linux leg only; OS-contract entries
+            # carry suite platform and run on every leg. There is no cheap-first
+            # fail-fast any more: the whole half runs to the end.
+            # The duration summary reads this invocation's <logbase>.json (removed
+            # above, so a run that selects no tests warns and skips). On a red
+            # invocation bash -e stops before it; use the uploaded meson-logs
+            # artifact locally (#4884).
+            python3 scripts/ci/flake-retry.py --builddir "$BUILDDIR" -- --no-rebuild --logbase testlog-nonpg --print-errorlogs --num-processes 8 --no-suite server-pg --no-suite server-pg-smoke
+            python3 scripts/ci/test-durations-summary.py --builddir "$BUILDDIR" --label "Linux non-pg" --logbase testlog-nonpg
           }
 
           pg_half() {
@@ -2494,7 +2504,7 @@ jobs:
       # the failing test name when an Erlang eunit run reports
       # `Failed: 1. Passed: 144.` with no surviving `*failed*` marker.
       # Without this artifact we cannot identify which gateway test failed.
-      # Carries the per-invocation testlog-{nonpg-cheap,nonpg-server,pg}.* files
+      # Carries the per-invocation testlog-{nonpg,pg}.* files
       # and each concurrent half's full output (ci-half-{nonpg,pg}.log), which
       # is the only copy of that output when the job is cancelled or times out.
       - name: Upload meson-logs on test failure or cancel
@@ -2540,7 +2550,7 @@ jobs:
           fi
           exit 0
 
-      # --logbase, once per base: the Linux test step's three meson test
+      # --logbase, once per base: the Linux test step's two meson test
       # invocations each run under their own --logbase (see 'Test (non-pg + pg
       # halves, concurrent)'); each base's junit + flake-retry report is imported.
       - name: Finish persistent CI telemetry
@@ -2554,8 +2564,7 @@ jobs:
           --job-name "Linux ${{ matrix.compiler }} ${{ matrix.build_type }}"
           --triplet x64-linux
           --builddir build-linux-${{ matrix.compiler }}-${{ matrix.build_type }}
-          --logbase testlog-nonpg-cheap
-          --logbase testlog-nonpg-server
+          --logbase testlog-nonpg
           --logbase testlog-pg
           --conclusion "$YUZU_CI_CONCLUSION"
 
