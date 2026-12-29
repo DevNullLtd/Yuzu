@@ -302,6 +302,37 @@ bool SoftwareLifecycleStore::upsert_declared(const std::vector<DeclaredFact>& fa
     return true;
 }
 
+bool SoftwareLifecycleStore::delete_agent(std::string_view agent_id) {
+    if (agent_id.empty()) {
+        spdlog::warn("SoftwareLifecycleStore: delete_agent refused an empty agent_id");
+        return false;
+    }
+    if (!open_) {
+        if (note_degrade(metrics_, kWriteFamily, kReasonStoreNotOpen))
+            spdlog::warn("SoftwareLifecycleStore: delete_agent degraded - store not open");
+        return false;
+    }
+    auto lease = pool_.try_acquire_for(timeout_);
+    if (!lease) {
+        if (note_degrade(metrics_, kWriteFamily, kReasonPoolTimeout))
+            spdlog::warn("SoftwareLifecycleStore: delete_agent degraded - no connection ({})",
+                         pool_.last_error());
+        return false;
+    }
+    // One autocommit statement: a command-ok answer is the commit.
+    pg::PgResult res = pg::exec_params(
+        lease.get(), "DELETE FROM software_lifecycle_store.lifecycle_declared WHERE agent_id = $1",
+        std::vector<std::string>{std::string{agent_id}});
+    if (res.status() != PGRES_COMMAND_OK) {
+        if (note_degrade(metrics_, kWriteFamily, kReasonQueryError))
+            spdlog::warn("SoftwareLifecycleStore: delete_agent degraded - query failed "
+                         "(SQLSTATE {})",
+                         sqlstate(res));
+        return false;
+    }
+    return true;
+}
+
 std::optional<std::vector<LifecycleRule>>
 SoftwareLifecycleStore::rules_for(const std::vector<std::string>& product_keys) {
     if (!open_) {

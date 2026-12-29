@@ -116,6 +116,11 @@ public:
     /// passing `validate_declared_fact`. False = nothing was written.
     [[nodiscard]] bool upsert_declared(const std::vector<DeclaredFact>& facts);
 
+    /// Decommission erasure of the endpoint's declared facts. False on an empty id, a closed store
+    /// or a delete not confirmed committed (the cascade records that as a failed erasure). True
+    /// also when the endpoint had no row.
+    [[nodiscard]] bool delete_agent(std::string_view agent_id);
+
     /// Every rule of the given product keys (at most `kLifecycleBatchMax`; more is refused).
     /// nullopt = degraded or refused; an empty vector = no rows.
     [[nodiscard]] std::optional<std::vector<LifecycleRule>>

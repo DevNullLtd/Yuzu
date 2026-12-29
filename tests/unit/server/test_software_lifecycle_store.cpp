@@ -406,6 +406,7 @@ TEST_CASE("SoftwareLifecycleStore: a store whose schema drifted does not open an
     CHECK(ev.error().kind == Kind::Unavailable);
     CHECK_FALSE(closed.replace_rules(LifecycleSource::shipped, {}).has_value());
     CHECK_FALSE(closed.upsert_declared({fact("16", LifecycleEvent::end_of_life, "2027-01-01", 1)}));
+    CHECK_FALSE(closed.delete_agent("agent-a"));
     CHECK(metrics
               .counter("yuzu_server_software_lifecycle_store_read_degrade_total",
                        {{"reason", "store_not_open"}})
@@ -413,7 +414,7 @@ TEST_CASE("SoftwareLifecycleStore: a store whose schema drifted does not open an
     CHECK(metrics
               .counter("yuzu_server_software_lifecycle_store_write_degrade_total",
                        {{"reason", "store_not_open"}})
-              .value() == 1.0);
+              .value() == 2.0);
 }
 
 TEST_CASE("SoftwareLifecycleStore: declared_for selects exact (key, version) pairs, never a cross product",
@@ -455,6 +456,21 @@ TEST_CASE("SoftwareLifecycleStore: one endpoint's fact is not returned for anoth
     batch = store.evaluate_batch({{kKey, "16", "agent-b"}}, kToday, 100);
     REQUIRE(batch.has_value());
     CHECK((*batch)[0].end_of_life->source == LifecycleSource::shipped);
+}
+
+TEST_CASE("SoftwareLifecycleStore: delete_agent erases one endpoint's declared facts only",
+          "[pg][store][lifecycle]") {
+    LIFECYCLE_STORE(store);
+    REQUIRE(store.upsert_declared(
+        {fact("16", LifecycleEvent::end_of_life, "2027-01-01", 100),
+         fact("16", LifecycleEvent::end_of_support, "2026-06-01", 100),
+         fact("16", LifecycleEvent::end_of_life, "2027-01-01", 100, kKey, "agent-b")}));
+    CHECK(store.delete_agent("agent-a"));
+    CHECK(scalar(lifecycle_db_fx_.dsn(), "SELECT string_agg(agent_id, ',') FROM "
+                                         "software_lifecycle_store.lifecycle_declared") ==
+          "agent-b");
+    CHECK(store.delete_agent("agent-a")); // nothing left to erase is still erased
+    CHECK_FALSE(store.delete_agent(""));
 }
 
 TEST_CASE("SoftwareLifecycleStore: a failed replace_rules rolls back and leaves the stored rows alone",
