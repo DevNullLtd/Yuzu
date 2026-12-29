@@ -7,7 +7,8 @@
  * What a value holds: the device the file was read from, its file id, its incarnation when the filesystem
  * reports one (the birth time in seconds), and the continuity blob (the size, the modification time and the
  * change time, in the layout `continuity_of` writes). Evidence is the operating system's own statement about
- * one file; this build keeps no notification stream, so nothing else can say a file is unchanged.
+ * one file; a change-journal record (Windows) only makes a directory be listed again, so nothing else can say
+ * a file is unchanged.
  */
 #pragma once
 
