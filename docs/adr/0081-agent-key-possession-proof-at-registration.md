@@ -269,6 +269,14 @@ implementation splits it, on the certificate path and the token path too:
    discarded and the answer is `accepted` without a certificate.
 3. **Audit after commit**, as today.
 
+What today's signer does stays, placed explicitly: the CSR size cap (`kMaxCsrPemBytes`) and the
+`not_after` clamp to the root's `not_after` stay in step 1; the root and its `key_ref` come from the
+in-memory anchor in step 1 (no database read), and step 2 re-checks that the root is unchanged; the
+per-agent 30 s issuance interval is checked before step 1 and stamped only after commit; and the
+`ca.cert.reissue_blocked` audit row and metric move with the HIGH-2 check and are written after the
+rollback. The refusal of an agent-purpose serial with no row is folded into `is_revoked`'s existing
+per-accept query, so the mTLS accept path gains no second database read.
+
 So issuance, retirement and the proven-leaf stamp are serialised per agent across replicas, and the
 signing work is outside every transaction. This is a change to the single signer, under the PKI row;
 the lock order against today's `ca_store` writers is tested at implementation.
