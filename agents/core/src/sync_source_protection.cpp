@@ -6,6 +6,7 @@
 #include <yuzu/agent/bounded_status.hpp> // carries_bounded_cause
 
 #include <inventory_status_row.hpp>
+#include <pipe_rows.hpp>
 
 #include <spdlog/spdlog.h>
 
@@ -28,50 +29,8 @@ namespace yuzu::agent {
 namespace {
 
 namespace schema = yuzu::shared;
-
-// ── Escape-aware pipe splitting ─────────────────────────────────────────────
-// A plugin writes a literal '|' inside a free-text field as `\|`. The same three helpers as
-// sync_source_app_usage.cpp (that file keeps them local).
-
-std::size_t find_unescaped_pipe(std::string_view s, std::size_t pos) {
-    while (pos < s.size()) {
-        const std::size_t p = s.find('|', pos);
-        if (p == std::string_view::npos)
-            return std::string_view::npos;
-        if (p > 0 && s[p - 1] == '\\') {
-            pos = p + 1;
-            continue;
-        }
-        return p;
-    }
-    return std::string_view::npos;
-}
-
-std::string unescape_pipes(std::string_view s) {
-    std::string out;
-    out.reserve(s.size());
-    for (std::size_t i = 0; i < s.size(); ++i) {
-        if (s[i] == '\\' && i + 1 < s.size() && s[i + 1] == '|')
-            continue;
-        out += s[i];
-    }
-    return out;
-}
-
-std::vector<std::string_view> split_pipe(std::string_view line, std::size_t max_tokens) {
-    std::vector<std::string_view> tok;
-    std::size_t fp = 0;
-    while (tok.size() < max_tokens) {
-        const std::size_t bar = find_unescaped_pipe(line, fp);
-        if (bar == std::string_view::npos) {
-            tok.push_back(line.substr(fp));
-            break;
-        }
-        tok.push_back(line.substr(fp, bar - fp));
-        fp = bar + 1;
-    }
-    return tok;
-}
+using yuzu::shared::split_pipe;
+using yuzu::shared::unescape_pipes;
 
 constexpr std::size_t kMaxTokens = 6; // a row is at most four fields; a longer line is refused
 
