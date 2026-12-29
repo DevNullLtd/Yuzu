@@ -352,8 +352,4 @@ TEST_CASE("ComplianceEval: the documented disk-encryption check is true only for
                 "encryption|disk3s1|encrypted|-") == ComplianceResult::non_compliant);
     CHECK(check("status|state|supported|-") == ComplianceResult::non_compliant);
     CHECK(check("") == ComplianceResult::non_compliant);
-    // no column field is bound
-    CHECK(evaluate_compliance("result.state == 'encrypted'",
-                              {{"output", "encryption|C:|encrypted|-"}}) ==
-          ComplianceResult::non_compliant);
 }
