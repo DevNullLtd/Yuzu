@@ -174,14 +174,12 @@ TEST_CASE("SoftwareLifecycleStore: replace_rules is idempotent and replaces only
     }
 }
 
-TEST_CASE("SoftwareLifecycleStore: upsert_declared keeps one fact per endpoint per event, the newest",
+TEST_CASE("SoftwareLifecycleStore: upsert_declared keeps one fact per endpoint per event",
           "[pg][store][lifecycle]") {
     LIFECYCLE_STORE(store);
     REQUIRE(store.upsert_declared({fact("16", LifecycleEvent::end_of_life, "2027-01-01", 100),
                                    fact("16", LifecycleEvent::end_of_life, "2027-01-01", 300),
                                    fact("16", LifecycleEvent::end_of_support, "2026-06-01", 100)}));
-    // An older report never replaces a newer one.
-    REQUIRE(store.upsert_declared({fact("15", LifecycleEvent::end_of_life, "2029-01-01", 200)}));
     const auto got = store.declared_for({{kKey, "16", "agent-a"}});
     REQUIRE(got.has_value());
     REQUIRE(got->size() == 2);
@@ -216,22 +214,33 @@ TEST_CASE("SoftwareLifecycleStore: upsert_declared keeps one fact per endpoint p
     SECTION("an empty batch is a successful no-op") { CHECK(store.upsert_declared({})); }
 }
 
-TEST_CASE("SoftwareLifecycleStore: an endpoint's later declaration replaces its earlier one",
+TEST_CASE("SoftwareLifecycleStore: the report received last replaces an endpoint's declaration",
           "[pg][store][lifecycle]") {
     LIFECYCLE_STORE(store);
+    const auto stored = [&] {
+        return scalar(lifecycle_db_fx_.dsn(),
+                      "SELECT version || ' ' || event_date || ' ' || last_seen "
+                      "FROM software_lifecycle_store.lifecycle_declared");
+    };
     const auto first = fact("16", LifecycleEvent::end_of_life, "2026-08-01", 1000);
     const auto later = fact("17", LifecycleEvent::end_of_life, "2026-12-01", 9'900'000);
-    SECTION("written in report order") {
+    SECTION("with a later stamp") {
         REQUIRE(store.upsert_declared({first}));
         REQUIRE(store.upsert_declared({later}));
+        CHECK(stored() == "17 2026-12-01 9900000");
     }
-    SECTION("written in the other order") {
+    SECTION("with an earlier stamp") {
         REQUIRE(store.upsert_declared({later}));
         REQUIRE(store.upsert_declared({first}));
+        CHECK(stored() == "16 2026-08-01 1000");
     }
-    CHECK(scalar(lifecycle_db_fx_.dsn(),
-                 "SELECT version || ' ' || event_date || ' ' || last_seen "
-                 "FROM software_lifecycle_store.lifecycle_declared") == "17 2026-12-01 9900000");
+    SECTION("over a row stamped a year ahead of it") {
+        REQUIRE(store.upsert_declared(
+            {fact("16", LifecycleEvent::end_of_life, "2026-08-01", kNow + 365 * 86400)}));
+        REQUIRE(store.upsert_declared(
+            {fact("17", LifecycleEvent::end_of_life, "2026-12-01", kNow)}));
+        CHECK(stored() == "17 2026-12-01 " + std::to_string(kNow));
+    }
 }
 
 TEST_CASE("SoftwareLifecycleStore: reads are empty VALUES on no rows and nullopt on a degrade",

@@ -40,10 +40,9 @@
 ///   - `error`: a `replace_rules` transaction failure. It refuses the boot (the seed load is
 ///     fail-closed), so it is the line an operator reads to learn why the server did not start.
 ///
-/// `lifecycle_declared` holds one fact per endpoint per event: the endpoint's newer declaration
-/// replaces its older one in one statement. There is no prune, because the evaluator uses a stale
-/// declared fact when nothing else is known; the key bounds the table
-/// (docs/clock-guarded-retention.md).
+/// `lifecycle_declared` holds one fact per endpoint per event: the latest report received replaces
+/// it in one statement. There is no prune, because the evaluator uses a stale declared fact when
+/// nothing else is known; the key bounds the table (docs/clock-guarded-retention.md).
 ///
 /// Time: `loaded_at` is the database clock, authored in-SQL. Shipped rows are re-inserted at every
 /// start, so `loaded_at` (and `rule_id`) is when this server last loaded the rule, not when its
@@ -111,9 +110,10 @@ public:
     [[nodiscard]] std::expected<std::size_t, std::string>
     replace_rules(LifecycleSource source, const std::vector<LifecycleRule>& rules);
 
-    /// Record host-declared facts, one row per (agent_id, event): a fact with a `last_seen` at or
-    /// after the stored one replaces it, an older one changes nothing. At most `kLifecycleDeclaredBatchMax` facts, each
-    /// passing `validate_declared_fact`. False = nothing was written.
+    /// Record host-declared facts, one row per (agent_id, event): a call replaces the stored row
+    /// whatever its `last_seen`; among repeated keys in one call the greatest `last_seen` is kept.
+    /// At most `kLifecycleDeclaredBatchMax` facts, each passing `validate_declared_fact`. False =
+    /// nothing was written.
     [[nodiscard]] bool upsert_declared(const std::vector<DeclaredFact>& facts);
 
     /// Decommission erasure of the endpoint's declared facts. False on an empty id, a closed store

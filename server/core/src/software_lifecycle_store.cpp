@@ -276,7 +276,8 @@ bool SoftwareLifecycleStore::upsert_declared(const std::vector<DeclaredFact>& fa
                          pool_.last_error());
         return false;
     }
-    // An endpoint's newer declaration replaces its older one; an older one changes nothing.
+    // The latest report received replaces the stored row. Each replica stamps last_seen from its
+    // own clock, so the stamps of two reports do not order them.
     pg::PgResult res = pg::exec_params(
         lease.get(),
         "INSERT INTO software_lifecycle_store.lifecycle_declared "
@@ -286,8 +287,7 @@ bool SoftwareLifecycleStore::upsert_declared(const std::vector<DeclaredFact>& fa
         "  AS t(a, k, v, e, d, s) "
         "ON CONFLICT (agent_id, event) DO UPDATE SET product_key = EXCLUDED.product_key, "
         "  version = EXCLUDED.version, event_date = EXCLUDED.event_date, "
-        "  last_seen = EXCLUDED.last_seen "
-        "WHERE EXCLUDED.last_seen >= lifecycle_declared.last_seen",
+        "  last_seen = EXCLUDED.last_seen",
         std::vector<std::string>{pg::to_text_array(views(agents)), pg::to_text_array(views(keys)),
                                  pg::to_text_array(views(versions)),
                                  pg::to_text_array(views(events)), pg::to_text_array(views(dates)),
