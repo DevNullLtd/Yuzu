@@ -32,9 +32,14 @@ namespace yuzu::shared {
 /// The schema version the report's `cfg` record carries.
 inline constexpr int kProtectionSchemaVersion = 1;
 
+/// The section names, each also the kind of its schema rows.
+inline constexpr std::string_view kProtectionAvProductSection = "av_product";
+inline constexpr std::string_view kProtectionAvStatusSection = "av_status";
+inline constexpr std::string_view kProtectionEncryptionSection = "encryption";
+
 /// The three sections of a report, in the fixed order the blob carries them.
-inline constexpr std::array<std::string_view, 3> kProtectionSections = {"av_product", "av_status",
-                                                                        "encryption"};
+inline constexpr std::array<std::string_view, 3> kProtectionSections = {
+    kProtectionAvProductSection, kProtectionAvStatusSection, kProtectionEncryptionSection};
 
 /// Rows per section and bytes per field. The blob cap (16 KiB, sync_source_protection.hpp) holds
 /// the worst case at or under 80 %.

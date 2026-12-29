@@ -43,9 +43,9 @@ ProtectionSection status_only(std::string_view level, std::string reason) {
 }
 
 std::size_t row_cap_of(std::string_view section) {
-    if (section == schema::kProtectionSections[0])
+    if (section == schema::kProtectionAvProductSection)
         return schema::kProtectionMaxAvProducts;
-    if (section == schema::kProtectionSections[1])
+    if (section == schema::kProtectionAvStatusSection)
         return schema::kProtectionMaxAvStatusRows;
     return schema::kProtectionMaxVolumes;
 }
@@ -53,7 +53,7 @@ std::size_t row_cap_of(std::string_view section) {
 // One schema row from its tokens, or nullopt when the row is not of `section`'s shape.
 std::optional<std::vector<std::string>> read_row(std::string_view section,
                                                  std::span<const std::string_view> t) {
-    if (section == schema::kProtectionSections[0]) { // av_product|<name>|<state>
+    if (section == schema::kProtectionAvProductSection) { // av_product|<name>|<state>
         if (t.size() != 3)
             return std::nullopt;
         std::string name = clamp_field(unescape_pipes(t[1]), schema::kProtectionMaxNameBytes);
@@ -61,13 +61,13 @@ std::optional<std::vector<std::string>> read_row(std::string_view section,
             return std::nullopt;
         return std::vector<std::string>{std::move(name), std::string(t[2])};
     }
-    if (section == schema::kProtectionSections[1]) { // av_status|<realtime>|<date or ->
+    if (section == schema::kProtectionAvStatusSection) { // av_status|<realtime>|<date or ->
         if (t.size() != 3 || !schema::protection_in(schema::kProtectionRealtimeStates, t[1]) ||
             (t[2] != "-" && !schema::protection_date_ok(t[2])))
             return std::nullopt;
         return std::vector<std::string>{std::string(t[1]), std::string(t[2])};
     }
-    if (section == schema::kProtectionSections[2]) { // encryption|<volume>|<state>|<method>
+    if (section == schema::kProtectionEncryptionSection) { // encryption|<volume>|<state>|<method>
         // The volume id is judged as the plugin wrote it, before any clamp or hash: a path, a
         // label or a UNC name never becomes a row.
         if (t.size() != 4 || !schema::protection_volume_id_ok(t[1]) ||
@@ -88,7 +88,7 @@ bool is_runner_deadline(std::string_view provenance) {
 
 // The identity of a row inside its section: the product name; the one av_status row shares a key.
 std::string key_of(std::string_view section, const std::vector<std::string>& row) {
-    return section == schema::kProtectionSections[1] ? std::string{} : row.front();
+    return section == schema::kProtectionAvStatusSection ? std::string{} : row.front();
 }
 
 } // namespace
@@ -251,9 +251,9 @@ SyncSource make_protection_source(ProtectionPlugins plugins,
             std::string_view action;
         };
         const std::array<Leg, 3> legs = {{
-            {plugins.antivirus, "antivirus", yuzu::shared::kProtectionSections[0], "products"},
-            {plugins.antivirus, "antivirus", yuzu::shared::kProtectionSections[1], "status"},
-            {plugins.bitlocker, "bitlocker", yuzu::shared::kProtectionSections[2], "state"},
+            {plugins.antivirus, "antivirus", yuzu::shared::kProtectionAvProductSection, "products"},
+            {plugins.antivirus, "antivirus", yuzu::shared::kProtectionAvStatusSection, "status"},
+            {plugins.bitlocker, "bitlocker", yuzu::shared::kProtectionEncryptionSection, "state"},
         }};
         std::array<ProtectionSection, 3> sections;
         for (std::size_t i = 0; i < legs.size(); ++i) {
