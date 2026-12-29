@@ -23,7 +23,7 @@ This describes the build in a fresh deployment (see "Deployment contract (hard c
 - A change in any of the ten stored values sends the full record again. `last_boot` changes at each restart.
 - The record ceiling is 100 KiB on the agent and the server.
 - The fleet switches of `mgmt_posture`, `virtualization` and `bitlocker` also gate these reads.
-- A reconnect waits for a device collection in progress: at most 1,020 seconds when every section action answers just inside its 60-second limit.
+- A reconnect waits for a device collection in progress. The section reads take at most 1,020 seconds when every section action answers just inside its 60-second limit; the fifteen required actions have no limit and are not in that figure.
 
 ## ⚠️ Breaking: `device_identity.ou` and `device_identity.domain` write no row and return 1 when their read fails, Linux `domain` is the directory join only, and `site` is a Windows action
 
