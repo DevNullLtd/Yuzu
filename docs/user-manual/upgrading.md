@@ -11,6 +11,20 @@ A statement elsewhere on this page that a rollback, a mixed fleet or an in-place
 
 Running `dev` between releases? Some entries below describe changes on `dev` that are not in a release yet. For what a `git pull` of `dev` changed, run the repository script `python3 scripts/whats-new.py` (`--versions` for the version bumps, rebuild notes and Docker image bumps); see `changelog.d/README.md`.
 
+## Behaviour change: the device record carries OS and posture values, and its ceiling is 100 KiB
+
+This describes the build in a fresh deployment (see "Deployment contract (hard cutover)" in the Forensics section of this page): every writer runs this build.
+
+**In short.** Affected: anything that reads the hardware record. To do: nothing is required.
+
+**What this build does.**
+
+- The daily device record carries `os_display_version`, `timezone`, `last_boot`, `os_install_date`, `directory_site`, `encryption_summary`, `mdm_enrolled`, `mdm_provider`, `vm_flag` and `hypervisor`, and the server derives `vm_role` when it serves the record. See [Device-identity inventory](inventory.md#device-identity-inventory-device_ci).
+- A change in any of the ten stored values sends the full record again. `last_boot` changes at each restart.
+- The record ceiling is 100 KiB on the agent and the server.
+- The fleet switches of `mgmt_posture`, `virtualization` and `bitlocker` also gate these reads.
+- A reconnect waits for a device collection in progress: at most 1,020 seconds when every section action answers just inside its 60-second limit.
+
 ## ⚠️ Breaking: `device_identity.ou` and `device_identity.domain` write no row and return 1 when their read fails, Linux `domain` is the directory join only, and `site` is a Windows action
 
 This describes the build in a fresh deployment (see "Deployment contract (hard cutover)" in the Forensics section of this page): every writer runs this build.

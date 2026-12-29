@@ -2360,6 +2360,32 @@ and levels the agent sends.
   one. A consumer takes the
   derived cells from every row of a full walk; a delta pull does not deliver them on a record
   whose stored content did not change (see [REST API](rest-api.md)).
+  Ten OS and posture values ride in the same `ci` object, each `null` when the agent sent no
+  value, and each with a status-only section that says why:
+
+  | Field | Windows | Linux | macOS | Section |
+  |---|---|---|---|---|
+  | `os_display_version` | `DisplayVersion`, else `ReleaseId` | `VERSION_ID` of `/etc/os-release` | product version | `os_display_version` |
+  | `timezone` | the Windows zone name | the zoneinfo name | the zoneinfo name | `timezone` |
+  | `last_boot` | unix seconds, floored to a minute | the same | the same | `last_boot` |
+  | `os_install_date` | unix seconds, the registry `InstallDate` | the creation time of `/` | the Setup Assistant completion time | `install_date` |
+  | `directory_site` | the directory site | `null` (not read) | `null` (not read) | `site` |
+  | `encryption_summary` | `full`, `partial` or `none` | `none` when no encrypted volume is listed, else `null` | `full` or `none` (FileVault) | `encryption` |
+  | `mdm_enrolled` | `true` or `false` | `null` | `true` or `false` | `mgmt` |
+  | `mdm_provider` | the host of the discovery URL | `null` | the management server host | `mgmt` |
+  | `vm_flag` | `yes` or `no` | `yes` or `no` | `yes` or `no` | `virt` |
+  | `hypervisor` | the hypervisor of a guest or hypervisor host | the same | the same | `virt` |
+
+  `timezone` is the operating system's own name, so a Windows name and an IANA name for one place
+  are different strings. `encryption_summary` is `null` with `agent:encryption_unknown` when a
+  volume's protection reads unknown or the listing is partial, and on Linux, where the listing
+  names encrypted containers only, with `agent:encryption_summary_not_derivable`. A failed read
+  replaces the stored value with `null`; a read that does not complete keeps the stored record.
+  `vm_role` is derived by the server when the record is served: `physical`, `vm`, `cloud_pc` (a
+  virtual machine whose model contains `Cloud PC` or `Windows 365`) or `unknown` (no `vm_flag`).
+  The two model names follow the vendor's device-filter guide and were not checked on such a
+  host. It is not stored and does not change `content_hash` or `changed_at`. The Hardware page
+  does not show these eleven fields; read them from REST or MCP.
   `blob_version` says which format an agent last sent. A device whose agent is still on
   the original format has **no** section rows stored — read that as "not stored", not
   "the device has none". A section reported `constrained` with reason `server_cap:<n>`

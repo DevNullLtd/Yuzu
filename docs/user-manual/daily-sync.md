@@ -148,7 +148,7 @@ status or token changes and again after Sync now, a server request, or a restart
 the agent, not on every quiet day. The component walk has its own 45-second budget inside the
 60-second stop of the sync thread (see "Bounds, per collection cycle").
 
-**`device_ci` sections.** The nine optional section actions of `device_ci` each run on a detached
+**`device_ci` sections.** The seventeen optional section actions of `device_ci` each run on a detached
 worker under 60 seconds, one at a time, through the same call and the same agent-lifetime set of
 single-flight flags as the installed-software actions:
 
@@ -158,6 +158,15 @@ single-flight flags as the installed-software actions:
 | `volumes`, `partitions`, `topology` | `disk_actions` | Worker | 60 seconds |
 | `fc_hba` (every OS answers `planned`) | `san_inventory` | Worker | 60 seconds |
 | `iscsi` (every OS answers `planned`) | `san_inventory` | Worker | 60 seconds |
+| `os_display_version`, `timezone`, `last_boot`, `install_date` | `os_info` | Worker | 60 seconds |
+| `site` | `device_identity` | Worker | 60 seconds |
+| `state` | `bitlocker` | Worker | 60 seconds |
+| `posture` | `mgmt_posture` | Worker | 60 seconds |
+| `host` | `virtualization` | Worker | 60 seconds |
+
+A `bitlocker`, `mgmt_posture` or `virtualization` plugin that the fleet settings switch off is not
+dispatched: its section (`encryption`, `mgmt` or `virt`) reads `disabled` with the reason
+`switched_off`. A device that has not yet received a settings document reads every switch as on.
 
 On Windows the `volumes` action makes its OS calls on a separate bounded worker in the agent core,
 under a 15-second deadline for the whole walk of the host's volumes.
@@ -170,7 +179,8 @@ complete (its answer ends `windows:volumes:deadline_exceeded`, `windows:volumes:
 `topology` passed its deadline or was cancelled (its answer ends
 `macos:diskutil_list:deadline_exceeded` or `macos:diskutil_apfs_list:deadline_exceeded`), or, on a
 Mac, the `system_profiler` run of `memory` passed its deadline or was cancelled (its answer ends
-`macos:system_profiler_memory:deadline_exceeded`). The agent
+`macos:system_profiler_memory:deadline_exceeded`), or an answer of any section action reads
+`subprocess_runner:deadline` (a tool the plugin runs passed its deadline). The agent
 logs a warning that names the action and the
 cause (`sync: device_ci section action '<action>' did not complete (<cause>) — skipping this cycle`
 for a section, and `sync: device_ci action 'memory' did not complete (<cause>) — skipping this cycle`
@@ -191,7 +201,7 @@ whose action answers with a failure, a truncation or an absent plugin is sent as
 The flag is per plugin and shared across sources. A stuck `hardware` section worker makes the
 `hardware.drivers_inventory` action of installed software report `timeout` with the token `busy`,
 and a stuck `drivers_inventory` worker makes `device_ci` skip its collection at its first `hardware`
-section. The flag keeps out the other bounded collector calls; the fifteen required `device_ci`
+section. The `bitlocker` flag is shared with the `protection` source in the same way. The flag keeps out the other bounded collector calls; the fifteen required `device_ci`
 actions and the operator-triggered dispatch do not take it.
 
 The other three sources and the fifteen required `device_ci` actions are not collected on workers:
@@ -202,7 +212,7 @@ interval later.
 
 **Reconnect wait.** The sync thread is joined when the agent reconnects, so a reconnect waits for a
 `device_ci` collection in progress. A section that does not answer ends the collection after its own
-60-second limit; when every section answers just inside its limit the wait is at most 540 seconds. A `protection`
+60-second limit; when every section answers just inside its limit the wait is at most 1,020 seconds. A `protection`
 collection in progress is waited out too: at most 180 seconds, three calls of 60 seconds.
 These figures come on top of the installed-software collection: the
 `hardware` flag is shared by both sources, so one stalled `hardware` worker is waited out once per
@@ -673,7 +683,9 @@ on a few at-limit devices to see which walk is largest.
 The `device_ci` source collects the machine's stable hardware and OS identity as one record. What the server stores and how it is read is in [Installed-software inventory](inventory.md#device-identity-inventory-device_ci); this is the agent's side, one contiguous block.
 
 It is collected via the existing `hardware` (incl. a new `system` action for
-serial + UUID), `device_identity`, `os_info`, and `network_config` plugins. It
+serial + UUID), `device_identity`, `os_info`, and `network_config` plugins, with
+`disk_actions`, `san_inventory`, `bitlocker`, `mgmt_posture` and `virtualization` for the optional
+sections. It
 **excludes volatile telemetry** — free disk space, uptime, the device's own IP addresses —
 deliberately: those change between cycles and would flip the content hash every
 sync, defeating the hash-skip protocol.
@@ -706,14 +718,15 @@ sync, defeating the hash-skip protocol.
   adapter name does not move the MAC column (#8152).
 - **What the agent sends.** The agent always sends the versioned
   record; there is no flag that selects another format, and `--inventory-disable`
-  still stops the collection. Each section reports one of four levels:
-  `ok`, `constrained` (partial: read the reason), `unavailable` (the data could not be
+  still stops the collection. Each section reports one of five levels:
+  `disabled` (the fleet settings switch the plugin off), `ok`, `constrained` (partial: read the reason), `unavailable` (the data could not be
   read on this host) and `permission_denied` (the agent was refused). A section that is
   `unavailable` or `permission_denied` carries **no rows**, so an empty list under those
   levels means "not collected", not "the device has none". A reason of the form
   `<os>:planned` means the collector for that OS is not shipped yet; `agent:action_absent`
   means the loaded plugin does not have the action; `agent:plugin_not_loaded` means the plugin
-  that serves the section (`disk_actions` or `san_inventory`) is not loaded on that host;
+  that serves the section (`disk_actions`, `san_inventory`, `bitlocker`, `mgmt_posture` or
+  `virtualization`) is not loaded on that host;
   `agent:mount_points_redacted` means at least one mount point under a user profile, under
   `/Volumes`, or under `/media` or `/run/media` was replaced with `[redacted]` and the rest of the row is unchanged. A Windows volume
   read that does not complete is not a section state: the agent skips that day's collection and the
@@ -870,7 +883,7 @@ Every number in this document, with the named constant it comes from, where the 
 | 3 MiB per report | `kV3MaxBlobBytes` | `agents/core/src/installed_software_v3.hpp` |
 | 32 sections per report | `kV3MaxSections` | `agents/core/src/installed_software_v3.hpp` |
 | The section's byte budget (the report less its header and a 256-byte status record for each of the 32 sections) | `kV3SectionByteBudget`, `kV3StatusRecordReserve` | `agents/core/src/installed_software_v3.hpp` |
-| 96 KiB, the `device_ci` report | `kDeviceCiMaxBlobBytes` | `agents/core/src/sync_source_device_ci.hpp` |
+| 100 KiB, the `device_ci` report | `kDeviceCiMaxBlobBytes` | `agents/core/src/sync_source_device_ci.hpp` |
 | 5,000 executables and 512 KiB, the `app_usage` report | `kMaxRecords`, `kMaxBlobBytes`; the plugin's `kMaxLastUsedRows` (5000) | `agents/core/src/sync_source_app_usage.cpp`; `agents/plugins/app_usage/src/app_usage_parsers.hpp` |
 | 30 days, the `app_usage` window | `kDefaultDays` | `agents/plugins/app_usage/src/app_usage_parsers.hpp` |
 | 1 MiB, the `app_perf` report; 2 completed UTC days | `kMaxBlobBytes`; `window_start = today_start - 2 * 86400` | `agents/core/src/sync_source_app_perf.cpp` |
