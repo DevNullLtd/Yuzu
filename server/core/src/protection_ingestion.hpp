@@ -6,7 +6,7 @@
 /// `ReportInventory` and the gateway `ProxyInventory`), so the two persist identically.
 ///
 /// The report is untrusted external input. Its wire form is the agent's
-/// (agents/core/src/sync_source_protection.hpp, row schema v1 in
+/// (agents/core/src/sync_source_protection.hpp, row schema v2 in
 /// agents/shared/protection_row_schema.hpp): a `cfg` record, then four `st` status records in a
 /// fixed order, each followed by its rows at level `ok` only; 0x1F between fields and 0x1E after
 /// each record. The server does not include the agent's headers, so the caps, vocabularies and
