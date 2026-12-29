@@ -87,6 +87,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <format>
 #include <functional>
 #include <limits>
 #include <memory>
@@ -138,6 +139,7 @@ struct WorkResult {
     bool cancelled{false};         // the stop flag ended the walk
     fsr::LoadReport load;          // the slice's device load check
     std::optional<SourceEnd> source_end; // the NTFS source's own end; the walk has none
+    bool read_given_up{false};           // NtfsEnumResult::read_given_up
 };
 
 /// Everything the driver needs, as references that live as long as the call.
@@ -193,7 +195,34 @@ struct SliceResult {
     // The worker's load check, `yielded` only for a walk that did not complete; untouched where no worker
     // result exists.
     fsr::LoadReport load;
+    std::optional<fsr::UnitSource> source; // how the slice's unit is searched; unset when the slice chose none
+    bool read_given_up{false};             // NtfsEnumResult::read_given_up, from a worker that returned a result
 };
+
+/// The token a log line names a slice's source by: `walk`, `ntfs_enum`, or `none` when the slice chose no unit.
+[[nodiscard]] inline std::string_view log_source_token(const std::optional<fsr::UnitSource>& source) {
+    if (!source)
+        return "none";
+    return *source == fsr::UnitSource::ntfs_enum ? fsr::kNtfsEnumSource : std::string_view{"walk"};
+}
+
+/// The agent log's text for a failed slice: the action, the query prefix, the reason and the source of its unit (never
+/// a path or a pattern). Empty when the slice did not fail.
+[[nodiscard]] inline std::string failed_slice_log_text(std::string_view action, const SliceResult& r) {
+    if (r.status != Status::failed)
+        return {};
+    return std::format("files: {} {} slice failed: {}, source={}", action, r.query, r.reason,
+                       log_source_token(r.source));
+}
+
+/// The agent log's text for a slice that gave up on a read whose slot stayed busy or abandoned (the two are not told
+/// apart). Empty otherwise.
+[[nodiscard]] inline std::string given_up_log_text(std::string_view action, const SliceResult& r) {
+    if (!r.read_given_up)
+        return {};
+    return std::format("files: {} {} gave up on a read whose slot stayed busy or abandoned, source={}", action, r.query,
+                       log_source_token(r.source));
+}
 
 namespace driver_detail {
 
@@ -627,6 +656,7 @@ inline void add_bounded_gap(std::vector<fsr::Gap>& gaps, std::size_t& dropped, s
                                stop_requested, [&gov] { gov.pace(); }, in.now, in.sleep);
             out.walk = std::move(found.walk);
             out.source_end = found.end;
+            out.read_given_up = found.read_given_up;
         } else {
             out.walk = fsw::walk_ordered(in.walk_root, in.resume, in.walk, ops, gov.deadline(), visit,
                                         fsw::kMaxOrderedRetainedBytes, stop_requested);
@@ -656,6 +686,8 @@ inline void add_bounded_gap(std::vector<fsr::Gap>& gaps, std::size_t& dropped, s
 /// Runs one slice of the search `req` over `b`. Never throws and never blocks past the slice time plus
 /// grace (plus the measuring window when there is a load check, and the header read limit when the query
 /// carries a filter): a worker that does not return is abandoned and recorded.
+/// The mount read and the plan of step 4 run before the worker, on the calling thread, and are outside that bound:
+/// their limits are the mount read's own, the plan's kept-mount cap and overlay step limit, and the stop flag.
 [[nodiscard]] inline SliceResult run_slice(const Request& req, Boundaries& b) {
     using driver_detail::WorkInput;
     SliceResult out;
@@ -726,16 +758,19 @@ inline void add_bounded_gap(std::vector<fsr::Gap>& gaps, std::size_t& dropped, s
 
     // 4. the mount table, the plan, the cursor against the plan
     const auto table = b.read_mounts ? b.read_mounts(req.query.root) : std::nullopt;
-    if (!table && b.stop_requested && b.stop_requested()) // the reader ended on the stop flag: not a read fault
+    // The stop flag is set: the slice ends cancelled, whether or not the read also failed.
+    if (b.stop_requested && b.stop_requested())
         return conclude(seed_envelope(inner, VolumePlan{}), {}, Status::failed,
                         fsr::to_token(fsr::Reason::cancelled), {}, 0);
     if (!table || table->malformed > 0)
         return conclude(seed_envelope(inner, VolumePlan{}), {}, Status::failed,
                         fsr::to_token(fsr::Reason::mount_table_unreadable), {}, 0);
-    const VolumePlan plan = build_plan(*table, req.query.root, b.os);
-    if (!plan.valid)
+    const VolumePlan plan = build_plan(*table, req.query.root, b.os, b.stop_requested);
+    if (!plan.valid) {
+        const bool stopped = b.stop_requested && b.stop_requested();
         return conclude(seed_envelope(inner, plan), {}, Status::failed,
-                        fsr::to_token(fsr::Reason::mount_table_unreadable), {}, 0);
+                        fsr::to_token(stopped ? fsr::Reason::cancelled : fsr::Reason::mount_table_unreadable), {}, 0);
+    }
     if (outer && outer->units_hash != plan.units_hash) {
         // the same mounts under the other source (a facts read that did not answer this time, an agent no longer
         // elevated) is retryable with the same cursor; any other difference is a changed mount table, terminal
@@ -767,6 +802,7 @@ inline void add_bounded_gap(std::vector<fsr::Gap>& gaps, std::size_t& dropped, s
         return conclude(env, {}, Status::ok, fsr::to_token(fsr::Reason::none), {}, 0);
     }
     const Unit& unit = *tree_list[index];
+    out.source = unit.source;
     const bool last_unit = index + 1 >= tree_list.size();
     const Lineage lineage{qh, inner.sequence, inner.generation};
 
@@ -914,6 +950,7 @@ inline void add_bounded_gap(std::vector<fsr::Gap>& gaps, std::size_t& dropped, s
     // Every answer built from a worker's result carries what that worker checked.
     b.state.set_load_latched(w.load.latched);
     out.load = w.load;
+    out.read_given_up = w.read_given_up;
     env.load_busy = fsr::load_signals_token(w.load.busy);
     env.load_unchecked = fsr::load_signals_token(w.load.unchecked);
     // Device busy: the trailer alone, no cursor, nothing recorded or counted, so the same cursor is retried.
