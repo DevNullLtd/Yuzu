@@ -571,10 +571,17 @@ VERBS = ("Get", "Post", "Put", "Delete", "Patch", "Options")
 # post.fragments-guardian-baseline-param are twinned (POST /api/v1/guaranteed-state/baselines and
 # PUT .../baselines/{baseline_id}; create_guardian_baseline, update_guardian_baseline). They were the generic
 # placeholder, so BASELINE_GENERIC_PLANNED moves by the same two.
-# 190 -> 193 (outbound connection credential rotation, ADR-1005 credential rotation entry): POST
+# 190 -> 190 (Guardian baseline deploy and delete REST twins): post.fragments-guardian-baseline-param-deploy
+# and post.fragments-guardian-baseline-param-delete carry their REST v1 routes (POST
+# .../baselines/{baseline_id}/deploy and DELETE .../baselines/{baseline_id}) as `twinned-rest-only`; they
+# leave the generic placeholder, so BASELINE_GENERIC_PLANNED moves by two, and they count as twinned once
+# the MCP tools join them.
+# 190 -> 188 (Guardian baseline deploy and delete MCP twins): deploy_guardian_baseline and
+# delete_guardian_baseline join the two REST routes above, so both rows become `twinned`.
+# 188 -> 191 (outbound connection credential rotation, ADR-1005 credential rotation entry): POST
 # .../{param}/credential/stage, /promote and /discard are three more v1-keyed
 # `exception:#9381 revisit:2027-03-31` rows. MCP never stages, promotes or discards a credential.
-BASELINE_UNTWINNED = 193
+BASELINE_UNTWINNED = 191
 
 # The generic "planned:#2146" placeholder means "tracked by nobody in particular". It may only
 # SHRINK (a row flipped to a specific issue, a twin, or an exception); a new row names a specific
@@ -597,7 +604,8 @@ GENERIC_PLANNED_ISSUE = 2146
 # 63 -> 62 (hardware actions read twins): get.fragments-hardware-ci-actions became twinned.
 # 62 -> 61 (tags query on the fleet-read gate): post.api-tags-query became twinned.
 # 61 -> 59 (Guardian baseline create and update twins, see the BASELINE_UNTWINNED note).
-BASELINE_GENERIC_PLANNED = 59
+# 59 -> 57 (Guardian baseline deploy and delete twins, see the BASELINE_UNTWINNED note).
+BASELINE_GENERIC_PLANNED = 57
 
 # A revisit date outside this window is a typo (9999-12-31), a shape error. A date at or before
 # today + REVISIT_WARN_DAYS only produces ONE aggregated warning, never a failure.
