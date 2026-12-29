@@ -175,7 +175,8 @@ inline constexpr OtherSignature kOtherSignatures[]{
 /// The bytes read from the front of a device with a valid header: past every place above.
 inline constexpr std::size_t kLuksFrontBytes = 0x200000 + 512;
 
-/// Whether @p front, the first bytes of a device, holds a signature of kOtherSignatures.
+/// Whether @p front, the first bytes of a device, holds a signature of kOtherSignatures or a ZFS
+/// uberblock.
 inline bool shows_another_format(std::string_view front) {
     for (const auto& [places, magics] : kOtherSignatures)
         for (const std::size_t at : places)
@@ -183,6 +184,13 @@ inline bool shows_another_format(std::string_view front) {
                 if (at != 0 && !magic.empty() && at < front.size() &&
                     front.substr(at).starts_with(magic))
                     return true;
+    // ZFS writes its uberblock at the transaction number modulo the slot count, so the newest can
+    // be in any slot: the first label's ring is 128 KiB at 128 KiB, in steps of 1 KiB, and the
+    // magic 0x00bab10c is held in either byte order.
+    for (std::size_t at = 0x20000; at < 0x40000 && at < front.size(); at += 1024)
+        if (front.substr(at).starts_with("\x0c\xb1\xba\x00\x00\x00\x00\x00"sv) ||
+            front.substr(at).starts_with("\x00\x00\x00\x00\x00\xba\xb1\x0c"sv))
+            return true;
     return false;
 }
 

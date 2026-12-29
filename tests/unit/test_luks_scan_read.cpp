@@ -229,6 +229,17 @@ TEST_CASE("luks signature: a header beside another filesystem's signature is dam
             }
         }
     }
+    // ZFS: any slot of the first label's uberblock ring, either byte order
+    for (const std::string_view magic : {"\x0c\xb1\xba\x00\x00\x00\x00\x00"sv,
+                                         "\x00\x00\x00\x00\x00\xba\xb1\x0c"sv}) {
+        for (const std::uint64_t slot : {0, 4, 127}) {
+            CAPTURE(slot);
+            const std::uint64_t at = 0x20000 + slot * 1024;
+            CHECK(probe(luks_header(1, 0), at, magic, kDevice).result == LuksProbeResult::damaged);
+            CHECK(probe(luks_header(1, 0), at + 1, magic, kDevice).result == LuksProbeResult::luks);
+        }
+        CHECK(probe(luks_header(1, 0), 0x40000, magic, kDevice).result == LuksProbeResult::luks);
+    }
     // a device that ends before the signature's place is a LUKS device still
     CHECK(probe(luks_header(1, 0), 1080, "\x53\xef", 1024).result == LuksProbeResult::luks);
     // a place that cannot be read is not an absence of another filesystem
