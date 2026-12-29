@@ -3192,10 +3192,12 @@ public:
                         // the services list, read on the shared collector workers and gated by the
                         // same fleet switches as the plugins themselves. The watch list is the
                         // applied fleet settings', read on the sync thread at each collect.
-                        const auto watched_services = [this] {
+                        const auto watched_services =
+                            [this]() -> std::optional<std::vector<std::string>> {
                             std::lock_guard<std::mutex> lk(settings_mu_);
-                            return applied_settings_ ? applied_settings_->watched_services
-                                                     : std::vector<std::string>{};
+                            if (!applied_settings_)
+                                return std::nullopt; // no document applied: the list is unknown
+                            return applied_settings_->watched_services;
                         };
                         scheduler.add_source(
                             make_protection_source(protection_plugins, collector_workers_,

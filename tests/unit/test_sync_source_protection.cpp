@@ -828,7 +828,8 @@ struct Rig {
     std::shared_ptr<CollectorWorkers> workers = std::make_shared<CollectorWorkers>();
     std::shared_ptr<CollectorEnabledSet> enabled = std::make_shared<CollectorEnabledSet>();
     Calls calls;
-    std::vector<std::string> watched; // the applied watch list
+    // The applied watch list; nullopt while no settings document is applied.
+    std::optional<std::vector<std::string>> watched = std::vector<std::string>{};
     yuzu::agent::SyncSource source(ProtectionPlugins p = {&kFakeAv, &kFakeBl, &kFakeSvc}) {
         return make_protection_source(
             p, workers, enabled, [this] { return watched; }, calls.runner());
@@ -982,6 +983,28 @@ TEST_CASE("protection collect: an empty watch list is ok with no rows and reads 
                                "ok\x1f"
                                "-\x1e"));
     CHECK_FALSE(dispatched("list"));
+}
+
+TEST_CASE("protection collect: with no settings applied the service section keeps the stored rows",
+          "[sync][protection][collect]") {
+    reset_protection_fakes();
+    Rig rig;
+    rig.watched = std::nullopt;
+    const auto got = rig.source().collect();
+    REQUIRE(got.has_value());
+    CHECK(got->first.ends_with("st\x1f"
+                               "service\x1f"
+                               "unavailable\x1f"
+                               "agent:awaiting_settings\x1e"));
+    CHECK_FALSE(dispatched("list"));
+    // The other three sections are sent with their rows.
+    CHECK(got->first.find("av_product\x1f"
+                          "Acme Guard\x1f") != std::string::npos);
+    CHECK(got->first.find("av_status\x1f"
+                          "enabled\x1f") != std::string::npos);
+    CHECK(got->first.find("encryption\x1f"
+                          "C:\x1f") != std::string::npos);
+    CHECK(rig.calls.limits.size() == 3);
 }
 
 TEST_CASE("protection collect: each watched service gets exactly one row",

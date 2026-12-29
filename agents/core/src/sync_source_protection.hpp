@@ -23,6 +23,7 @@
 #include <cstddef>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -127,8 +128,9 @@ struct ProtectionPlugins {
     const YuzuPluginDescriptor* services{nullptr};
 };
 
-/// The watched service names now applied (ascending, each once), read once per cycle.
-using WatchedServices = std::function<std::vector<std::string>()>;
+/// The watched service names now applied (ascending, each once), read once per cycle; nullopt
+/// while no settings document has been applied.
+using WatchedServices = std::function<std::optional<std::vector<std::string>>()>;
 
 /// Build the `protection` SyncSource (24 h). Each of `antivirus.products`, `antivirus.status`,
 /// `bitlocker.state` and, only while `watched` names a service, `services.list` runs on a detached
@@ -138,7 +140,9 @@ using WatchedServices = std::function<std::vector<std::string>()>;
 /// rows only from an answer declared OK with FULL completeness; switched off, not loaded, rc != 0,
 /// a typed failure, PARTIAL and an undeclared result are status-only as protection_section_of
 /// documents, and a truncated `services.list` capture is `constrained|agent:truncated`. With no
-/// watched name the service section is `ok` with no rows, which clears the stored ones. A plugin the fleet settings switch off
+/// watched name the service section is `ok` with no rows, which clears the stored ones. While
+/// `watched` answers nullopt the section is `unavailable|agent:awaiting_settings` with no rows and
+/// `services.list` is not called, so the stored rows stand. A plugin the fleet settings switch off
 /// (`enabled`, keyed by plugin name; absent = on) is not dispatched and reads `disabled`; a plugin
 /// that is not loaded reads `unavailable|agent:plugin_not_loaded`, so a host without either plugin
 /// still sends a status-only report. `runner`, when set, replaces the real bounded call (a test

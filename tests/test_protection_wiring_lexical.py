@@ -146,10 +146,11 @@ def problems(files: dict) -> list:
                                      "collector_enabled_", "watched_services"]:
         found.append("agent.cpp: make_protection_source is not given the plugins, the shared "
                      "collector workers, the fleet switch and the watch list")
-    if sq("const auto watched_services = [this] { std::lock_guard<std::mutex> lk(settings_mu_); "
-          "return applied_settings_ ? applied_settings_->watched_services") not in agent:
+    if sq("const auto watched_services = [this]() -> std::optional<std::vector<std::string>> { "
+          "std::lock_guard<std::mutex> lk(settings_mu_); if (!applied_settings_) "
+          "return std::nullopt; return applied_settings_->watched_services; };") not in agent:
         found.append("agent.cpp: watched_services does not read the applied watch list under "
-                     "settings_mu_")
+                     "settings_mu_, or answers a list while no document is applied")
     return found
 
 
@@ -233,6 +234,8 @@ class ProtectionWiring(unittest.TestCase):
                 "agent.cpp", "protection_plugins.services = handle.descriptor();", ""),
             "the watch list is not read": mutated(
                 "agent.cpp", "applied_settings_->watched_services", "std::vector<std::string>{}"),
+            "no applied settings reads as an empty list": mutated(
+                "agent.cpp", "if (!applied_settings_)", "if (false)"),
             "the source is not registered": mutated(
                 "agent.cpp", "make_protection_source(protection_plugins",
                 "make_other_source(protection_plugins"),

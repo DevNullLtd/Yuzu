@@ -343,7 +343,7 @@ SyncSource make_protection_source(ProtectionPlugins plugins,
                    watched = std::move(watched), runner = std::move(runner),
                    last_skip]() -> std::optional<std::pair<std::string, std::string>> {
         last_skip->clear();
-        const std::vector<std::string> names = watched();
+        const std::optional<std::vector<std::string>> names = watched();
         struct Leg {
             const YuzuPluginDescriptor* descriptor;
             std::string_view plugin;
@@ -360,8 +360,11 @@ SyncSource make_protection_source(ProtectionPlugins plugins,
         for (std::size_t i = 0; i < legs.size(); ++i) {
             const Leg& leg = legs[i];
             const bool services = leg.section == yuzu::shared::kProtectionServiceSection;
-            if (services && names.empty()) { // nothing to read: the stored rows clear
-                sections[i] = watched_service_rows(kServiceListOs, {}, names);
+            // No call without a name to look for. An empty list clears the stored rows; no
+            // applied settings leaves them.
+            if (services && (!names || names->empty())) {
+                sections[i] = names ? watched_service_rows(kServiceListOs, {}, *names)
+                                    : status_only("unavailable", "agent:awaiting_settings");
                 continue;
             }
             const YuzuPluginDescriptor* d =
@@ -412,7 +415,7 @@ SyncSource make_protection_source(ProtectionPlugins plugins,
             }
             auto failed = unanswered_section(d != nullptr, on, result, "constrained");
             sections[i] = failed ? std::move(*failed)
-                                 : watched_service_rows(kServiceListOs, result.captured, names);
+                                 : watched_service_rows(kServiceListOs, result.captured, *names);
         }
         std::string blob = render_protection_blob(sections);
         std::string hash = sha256_hex(blob);
