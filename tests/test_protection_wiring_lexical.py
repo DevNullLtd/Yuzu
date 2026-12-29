@@ -234,11 +234,11 @@ class ProtectionWiring(unittest.TestCase):
             "the watch list is not read": mutated(
                 "agent.cpp", "applied_settings_->watched_services", "std::vector<std::string>{}"),
             "the source is not registered": mutated(
-                "agent.cpp", "scheduler.add_source(make_protection_source(",
-                "(void)(make_protection_source("),
+                "agent.cpp", "make_protection_source(protection_plugins",
+                "make_other_source(protection_plugins"),
             "the source loses the fleet switch": mutated(
-                "agent.cpp", "protection_plugins, collector_workers_, collector_enabled_,",
-                "protection_plugins, collector_workers_, nullptr,"),
+                "agent.cpp", "collector_enabled_, watched_services));",
+                "nullptr, watched_services));"),
         }
         for label, files in cases.items():
             self.assertTrue(problems(files), f"mutation not reported: {label}")
