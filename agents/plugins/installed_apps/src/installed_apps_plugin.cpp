@@ -683,54 +683,51 @@ InvCollection get_inventory_macos_uncached() {
             degraded = true;
         }
 
-        std::size_t enriched = 0;
-        bool enrich_budget_exhausted = false;
+        namespace enrich = yuzu::installed_apps::macos_enrich;
+        enrich::EnrichPass pass;
         for (auto& app : apps) {
             inv::InvRecord r;
             r.name = std::move(app.name);
             r.version = std::move(app.version);
-            r.install_date = std::move(app.install_date); // Last Modified
             r.install_location = app.location; // the .app path; read again below for enrichment
             r.kind = "app";
             r.ecosystem = "macos";
-            // #2273 native enrichment: CFBundle + SecStaticCode, in-process,
-            // no subprocess (installed_apps_macos_enrich.hpp). Fills ONLY the
-            // pre-existing, currently-honest-empty publisher/signature_status
-            // fields -- ADR-0016: the hashed 13-field row is NEVER
-            // added-to/reordered. bundle_id has no home in this row; see that
-            // header's comment.
-            if (!app.location.empty() && enriched < kMaxEnrichApps) {
-                // The budget stopping enrichment is NOT a benign partial: every
-                // remaining row's publisher/signature_status silently flips from
-                // a real value to empty, which reads downstream as "we looked and
-                // could not tell". That is precisely the security-posture field
-                // this PR exists to populate, so it degrades the cycle rather
-                // than publishing a quietly hollowed-out inventory.
-                if (over_budget()) {
-                    enrich_budget_exhausted = true;
-                } else {
-                    ++enriched;
-                    auto enrich = yuzu::installed_apps::macos_enrich::enrich_app(app.location);
-                    if (!enrich.publisher.empty())
-                        r.publisher = std::move(enrich.publisher);
-                    if (!enrich.signature_status.empty())
-                        r.signature_status = std::move(enrich.signature_status);
-                }
-            }
+            // #2273 native enrichment: CFBundle + SecStaticCode, plus the bundle's date added,
+            // in-process, no subprocess (installed_apps_macos_enrich.hpp). Fills ONLY the
+            // pre-existing publisher/signature_status/install_date fields -- ADR-0016: the hashed
+            // 13-field row is NEVER added-to/reordered. bundle_id has no home in this row; see
+            // that header's comment. system_profiler's "Last Modified" is not an install date and
+            // is not used.
+            //
+            // The budget stopping enrichment is NOT a benign partial: every remaining row's
+            // publisher/signature_status/install_date silently flips from a real value to empty,
+            // which reads downstream as "we looked and could not tell". So it degrades the cycle
+            // rather than publishing a quietly hollowed-out inventory.
+            enrich::enrich_row(
+                r, kMaxEnrichApps, over_budget,
+                [](const std::string& path) { return enrich::enrich_app(path); }, pass);
             recs.push_back(std::move(r));
+        }
+        // An app whose added time was not read keeps an empty install_date, and the collection is
+        // partial.
+        if (pass.undated > 0) {
+            spdlog::warn("installed_apps: the date added could not be read for {} of {} apps -- "
+                         "reporting a degraded collection",
+                         pass.undated, pass.enriched);
+            degraded = true;
         }
         // An un-enriched row's empty signature_status is indistinguishable from
         // "we looked and could not tell", so say when the cap bit rather than
         // leaving the gap silent.
-        if (enrich_budget_exhausted) {
+        if (pass.budget_exhausted) {
             spdlog::warn("installed_apps: enrichment exceeded the {}s collection budget after {} "
                          "of {} apps -- reporting a degraded collection rather than publishing "
                          "rows whose publisher/signature_status silently went empty. If this "
                          "recurs the inventory will stop updating: raise the budget or "
                          "investigate the host.",
-                         kCollectionBudget.count(), enriched, apps.size());
+                         kCollectionBudget.count(), pass.enriched, apps.size());
             degraded = true;
-        } else if (apps.size() > enriched && enriched >= kMaxEnrichApps) {
+        } else if (apps.size() > pass.enriched && pass.enriched >= kMaxEnrichApps) {
             spdlog::warn("installed_apps: enrichment hit the {}-app guard ({} present) -- the "
                          "remainder would carry empty publisher/signature_status, so this "
                          "collection is reported degraded rather than published with the "

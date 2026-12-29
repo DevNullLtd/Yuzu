@@ -58,10 +58,21 @@
 
 #if defined(__APPLE__)
 
+#include <cstddef>
+#include <cstdint>
+#include <optional>
 #include <string>
+#include <utility>
+
+#include <sys/attr.h>
+#include <unistd.h>
+
+#include <iso_date.hpp> // yuzu::shared::iso_date_from_epoch_utc
 
 #include <yuzu/agent/cf_bundle_id.hpp>
 #include <yuzu/agent/scoped_cfref.hpp>
+
+#include "installed_apps_inventory.hpp"
 
 #ifdef YUZU_HAVE_SECURITY_FRAMEWORK
 #include <CoreFoundation/CoreFoundation.h>
@@ -78,7 +89,29 @@ struct EnrichResult {
                                   // empty, matching installed_apps_inventory.hpp's
                                   // "fields an ecosystem does not store are EMPTY,
                                   // never synthesised" contract)
+    std::string install_date;     // the date the bundle was added to its folder, UTC YYYY-MM-DD
+    bool added_time_unread = false; // the call failed, or the filesystem returned no added time
 };
+
+// The bundle's date added (ATTR_CMN_ADDEDTIME) in UNIX seconds: one getattrlist, the final
+// component not followed. nullopt when the call fails or the attribute is not returned. The
+// modification time is never a substitute: it moves when the bundle changes.
+inline std::optional<std::int64_t> read_added_time(const std::string& path) {
+    attrlist want{};
+    want.bitmapcount = ATTR_BIT_MAP_COUNT;
+    want.commonattr = ATTR_CMN_RETURNED_ATTRS | ATTR_CMN_ADDEDTIME;
+    struct __attribute__((aligned(4), packed)) {
+        std::uint32_t length;
+        attribute_set_t returned;
+        timespec added;
+    } got{};
+    if (::getattrlist(path.c_str(), &want, &got, sizeof(got), FSOPT_NOFOLLOW) != 0 ||
+        (got.returned.commonattr & ATTR_CMN_ADDEDTIME) == 0)
+        return std::nullopt;
+    return static_cast<std::int64_t>(got.added.tv_sec);
+}
+
+namespace detail {
 
 #ifdef YUZU_HAVE_SECURITY_FRAMEWORK
 
@@ -87,7 +120,7 @@ struct EnrichResult {
 // Every CoreFoundation object here is ScopedCFRef-owned (scoped_cfref.hpp) --
 // read that header's reset()/same-identity contract before touching this
 // function, exactly as certificates_plugin.cpp's own header comment directs.
-inline EnrichResult enrich_app(const std::string& app_path) {
+inline EnrichResult read_signing(const std::string& app_path) {
     EnrichResult out;
 
     yuzu::agent::ScopedCFRef<CFURLRef> url(CFURLCreateFromFileSystemRepresentation(
@@ -186,11 +219,55 @@ inline EnrichResult enrich_app(const std::string& app_path) {
 #else // !YUZU_HAVE_SECURITY_FRAMEWORK
 
 // A box missing the Security framework at build time compiles an honest
-// no-op -- every field stays empty, matching certificates/meson.build's own
+// no-op -- every signing field stays empty, matching certificates/meson.build's own
 // `required: false` fallback contract.
-inline EnrichResult enrich_app(const std::string& /*app_path*/) { return EnrichResult{}; }
+inline EnrichResult read_signing(const std::string& /*app_path*/) { return EnrichResult{}; }
 
 #endif // YUZU_HAVE_SECURITY_FRAMEWORK
+
+} // namespace detail
+
+// Enrich one app bundle: the signing facts and the date added. `read_added` is read_added_time;
+// a test passes its own.
+template <class ReadAdded = decltype(&read_added_time)>
+inline EnrichResult enrich_app(const std::string& app_path,
+                               ReadAdded&& read_added = &read_added_time) {
+    EnrichResult out = detail::read_signing(app_path);
+    if (const std::optional<std::int64_t> added = read_added(app_path))
+        out.install_date = yuzu::shared::iso_date_from_epoch_utc(*added);
+    else
+        out.added_time_unread = true;
+    return out;
+}
+
+// What the budgeted enrichment pass over the app rows did and did not read.
+struct EnrichPass {
+    std::size_t enriched = 0;    // apps enriched
+    std::size_t undated = 0;     // enriched apps whose added time was not read
+    bool budget_exhausted = false; // an app was left un-enriched because the time budget ran out
+};
+
+// One app row of the pass: a row with a bundle path is enriched while fewer than `max_apps` have
+// been and `over_budget()` is false; otherwise it keeps empty publisher, signature and date.
+template <class OverBudget, class Enrich>
+void enrich_row(inventory::InvRecord& r, std::size_t max_apps, OverBudget&& over_budget,
+                Enrich&& enrich, EnrichPass& pass) {
+    if (r.install_location.empty() || pass.enriched >= max_apps)
+        return;
+    if (over_budget()) {
+        pass.budget_exhausted = true;
+        return;
+    }
+    ++pass.enriched;
+    EnrichResult found = enrich(r.install_location);
+    if (found.added_time_unread)
+        ++pass.undated;
+    r.install_date = std::move(found.install_date);
+    if (!found.publisher.empty())
+        r.publisher = std::move(found.publisher);
+    if (!found.signature_status.empty())
+        r.signature_status = std::move(found.signature_status);
+}
 
 } // namespace yuzu::installed_apps::macos_enrich
 

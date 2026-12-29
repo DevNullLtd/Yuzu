@@ -42,6 +42,8 @@
 
 #include <filesystem>
 #include <fstream>
+#include <optional>
+#include <string>
 
 namespace {
 
@@ -126,6 +128,48 @@ TEST_CASE("macOS enrich: bundle_id is empty for a non-bundle path or a bundle wi
     // Non-existent path: honest-empty, never a fabricated id.
     CHECK(enrich_app(missing).bundle_id.empty());
     CHECK(enrich_app("").bundle_id.empty());
+}
+
+TEST_CASE("macOS enrich: the added time is the row's date; an unread one leaves it empty and counts",
+          "[installed_apps][macos]") {
+    namespace enrich = yuzu::installed_apps::macos_enrich;
+    // The attribute reader is injected, so no case here reads a real bundle's time.
+    const auto at = [](std::optional<std::int64_t> added) {
+        return [added](const std::string& path) {
+            return enrich::enrich_app(path, [added](const std::string&) { return added; });
+        };
+    };
+    const auto never = [] { return false; };
+    yuzu::installed_apps::inventory::InvRecord row;
+    row.install_location = "/nonexistent/yuzu-test.app";
+
+    SECTION("an added time becomes the UTC date") {
+        enrich::EnrichPass pass;
+        enrich::enrich_row(row, 1, never, at(1767225600), pass);
+        CHECK(row.install_date == "2026-01-01");
+        CHECK(pass.enriched == 1);
+        CHECK(pass.undated == 0);
+    }
+    SECTION("a failed read leaves the date empty and counts toward the partial status") {
+        enrich::EnrichPass pass;
+        enrich::enrich_row(row, 1, never, at(std::nullopt), pass);
+        CHECK(row.install_date.empty());
+        CHECK(pass.undated == 1);
+    }
+    SECTION("an app past the time budget gets no date and is reported") {
+        enrich::EnrichPass pass;
+        enrich::enrich_row(row, 2, [] { return true; }, at(1767225600), pass);
+        CHECK(row.install_date.empty());
+        CHECK(pass.enriched == 0);
+        CHECK(pass.budget_exhausted);
+    }
+    SECTION("an app past the app guard gets no date") {
+        enrich::EnrichPass pass;
+        pass.enriched = 2;
+        enrich::enrich_row(row, 2, never, at(1767225600), pass);
+        CHECK(row.install_date.empty());
+        CHECK(pass.enriched == 2);
+    }
 }
 
 #endif // __APPLE__
