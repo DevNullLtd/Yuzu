@@ -56,10 +56,16 @@ spec:
     properties: {}
 
   result:
+    # A device whose answer is partial and satisfies no result-set column matcher is counted as
+    # unresolved, not as a non-match.
+    partialWhenConstrained: true
+    # The status row (`status|<action>|<level>|<tokens>`) has four fields, one more than declared, so
+    # a column matcher never reads it.
     columns:
       - name: row_kind
         type: string
-        description: 'Row shape discriminator. Values: status (exactly one per result, always first), av_product (one per distinct product), xprotect_version and edr (macOS detail rows).'
+        discriminator: true
+        description: 'Row shape discriminator. Values: status (exactly one per result, always first; four fields, the fourth the comma-joined constraint tokens or "-"), av_product (one per distinct product), xprotect_version and edr (macOS detail rows).'
         values: [status, av_product, xprotect_version, edr]
         example: av_product
         platforms: [windows, linux, darwin]
@@ -73,11 +79,6 @@ spec:
         description: 'av_product rows: the product state. Status rows: the completeness level. edr rows: the extension version. Values: active, snoozed, inactive, installed, unknown; supported, constrained, unsupported.'
         values: [active, snoozed, inactive, installed, unknown, supported, constrained, unsupported]
         example: "active"
-        platforms: [windows, linux, darwin]
-      - name: tokens
-        type: string
-        description: 'Status rows only: the comma-joined tokens that say why the read is constrained, or "-" when none (for example subprocess_runner:deadline, antivirus:products_truncated, antivirus:securitycenter2_unavailable).'
-        example: "-"
         platforms: [windows, linux, darwin]
     aggregation:
       groupBy: [name]
@@ -135,10 +136,16 @@ spec:
     properties: {}
 
   result:
+    # A device whose answer is partial and satisfies no result-set column matcher is counted as
+    # unresolved, not as a non-match.
+    partialWhenConstrained: true
+    # The status row (`status|<action>|<level>|<tokens>`) has four fields, one more than declared, so
+    # a column matcher never reads it.
     columns:
       - name: row_kind
         type: string
-        description: 'Row shape discriminator. Values: status (exactly one per result, always first), av_status (one), definition_version and last_quick_scan (detail rows).'
+        discriminator: true
+        description: 'Row shape discriminator. Values: status (exactly one per result, always first; four fields, the fourth the comma-joined constraint tokens or "-"), av_status (one), definition_version and last_quick_scan (detail rows).'
         values: [status, av_status, definition_version, last_quick_scan]
         example: av_status
         platforms: [windows]
@@ -151,11 +158,6 @@ spec:
         type: string
         description: 'av_status rows: the date of the last signature update, YYYY-MM-DD, or "-". Status rows: the completeness level (supported, constrained, unsupported).'
         example: "2026-09-06"
-        platforms: [windows]
-      - name: tokens
-        type: string
-        description: 'Status rows only: the comma-joined tokens that say why the read is constrained (for example defender:no_status_instance or antivirus:defender_namespace_unavailable), or "-" when none.'
-        example: "-"
         platforms: [windows]
 
   visualization:
@@ -222,10 +224,16 @@ spec:
     properties: {}
 
   result:
+    # A device whose answer is partial and satisfies no result-set column matcher is counted as
+    # unresolved, not as a non-match.
+    partialWhenConstrained: true
+    # The status row (`status|<action>|<level>|<tokens>`) has four fields, one more than declared, so
+    # a column matcher never reads it.
     columns:
       - name: row_kind
         type: string
-        description: 'Row shape discriminator. Values: status (exactly one per result, always first), av_status (one), definition_version, remediator_version and mrt_version (detail rows).'
+        discriminator: true
+        description: 'Row shape discriminator. Values: status (exactly one per result, always first; four fields, the fourth the comma-joined constraint tokens or "-"), av_status (one), definition_version, remediator_version and mrt_version (detail rows).'
         values: [status, av_status, definition_version, remediator_version, mrt_version]
         example: av_status
         platforms: [darwin]
@@ -238,11 +246,6 @@ spec:
         type: string
         description: 'av_status rows: the XProtect bundle Info.plist modification date, YYYY-MM-DD, in UTC. Status rows: the completeness level (supported, constrained).'
         example: "2026-08-28"
-        platforms: [darwin]
-      - name: tokens
-        type: string
-        description: 'Status rows only: the comma-joined tokens that say why a read is constrained (for example xprotect:bundle_unreadable or subprocess_runner:deadline), or "-" when none.'
-        example: "-"
         platforms: [darwin]
 
   readablePayload: "Query macOS XProtect status"
