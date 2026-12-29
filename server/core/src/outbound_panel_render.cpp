@@ -108,9 +108,16 @@ std::string connections_table(const HealthReport& report) {
                "</td><td>" + state_cell(c) + "</td><td class=\"r\">" + num(c.queue.pending) +
                "</td><td class=\"r\">" + num(c.queue.sending) + "</td><td class=\"r\">" +
                num(c.queue.retry_wait) + "</td><td class=\"r\">";
-        if (c.queue.needs_resolution > 0) {
-            out += pill("warn", num(c.queue.needs_resolution) + " held");
-        } else {
+        // `checking` is the part of `needs_resolution` whose check is open: the sender is asking
+        // the vendor, so those requests are not held for an operator.
+        const std::int64_t held = c.queue.needs_resolution - c.queue.checking;
+        if (held > 0) {
+            out += pill("warn", num(held) + " held");
+        }
+        if (c.queue.checking > 0) {
+            out += (held > 0 ? " " : "") + pill("idle", num(c.queue.checking) + " checking");
+        }
+        if (held <= 0 && c.queue.checking <= 0) {
             out += "0";
         }
         out += "</td><td>";
@@ -137,6 +144,30 @@ held_connection_cell(const HealthResult& health,
         return "<span class=\"mut\">connection removed</span>";
     }
     return text(it->second->slug);
+}
+
+/// The reason of a held request, with the sentence for a check's reason and a "checking" pill while
+/// its check is open. A request whose check found more than one row says so even when its reason
+/// has changed.
+std::string reason_cell(const RequestRecord& r) {
+    std::string out;
+    if (r.outcome_reason) {
+        const std::string_view shown = neutral_outcome_reason(*r.outcome_reason);
+        out += "<span class=\"mono\">" + text(shown) + "</span>";
+        if (const auto sentence = check_reason_text(shown); !sentence.empty()) {
+            out += " <span class=\"mut\">" + text(sentence) + "</span>";
+        }
+    } else {
+        out += "<span class=\"mut\">not recorded</span>";
+    }
+    if (r.probe_deadline_ms) {
+        out += " " + pill("idle", "checking");
+    }
+    if (r.duplicate_found && r.outcome_reason.value_or("") != reason::kProbeFoundMany) {
+        out +=
+            " <span class=\"mut\">" + text(check_reason_text(reason::kProbeFoundMany)) + "</span>";
+    }
+    return out;
 }
 
 std::string held_table(const HealthResult& health, const HeldResult& held, std::int64_t now_ms) {
@@ -168,10 +199,7 @@ std::string held_table(const HealthResult& health, const HeldResult& held, std::
         }
         out += "<tr><td>" + held_connection_cell(health, by_id, r.connection_id) + "</td><td>" +
                text(r.pack) + " / " + text(r.definition_id) + " <code>" + text(r.id) +
-               "</code></td><td class=\"r\">" + num(r.attempt_no) + "</td><td>" +
-               (r.outcome_reason ? "<span class=\"mono\">" +
-                                       text(neutral_outcome_reason(*r.outcome_reason)) + "</span>"
-                                 : std::string{"<span class=\"mut\">not recorded</span>"}) +
+               "</code></td><td class=\"r\">" + num(r.attempt_no) + "</td><td>" + reason_cell(r) +
                "</td><td>waiting " + wait_text(now_ms, r.updated_at_ms) + "</td><td>" +
                action_button("resolve", "Resolve", r.id,
                              " data-attempt=\"" + num(r.attempt_no) + "\"") +

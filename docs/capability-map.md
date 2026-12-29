@@ -469,7 +469,7 @@ Not implemented. Desktop interaction to enumerate visible application windows.
 
 ### 8.1 Installed Update Enumeration :white_check_mark: `T1`
 
-`windows_updates` plugin with `installed` action. Cross-platform: Windows (bounded WMI `Win32_QuickFixEngineering` query, capped at 512 rows, unsorted — WQL has no `ORDER BY` for a data-class query, a disclosed behaviour change from the retired PowerShell path's 50-most-recent-sorted output), Linux (rpm/apt), macOS (system_profiler).
+`windows_updates` plugin with `installed` action. Cross-platform: Windows (the Windows Update Agent install history, merged with a bounded WMI `Win32_QuickFixEngineering` query capped at 512 rows), Linux (every package of the dpkg and rpm databases, read in-process with the time each last changed), macOS (the `system_profiler` install history, JSON output). *(Evidence: `agents/plugins/windows_updates/README.md`; `content/definitions/windows_updates.yaml`.)*
 
 ### 8.2 Pending Reboot Detection :white_check_mark: `T1`
 

@@ -10931,7 +10931,11 @@ groups:
         # A send whose outcome is unknown waits for a person: sending again could create a second
         # record, so the server does not. Four hours is a working half day. Past it the operator is
         # probably not looking, a duplicate or a lost record is aging, and the row holds queue
-        # capacity.
+        # capacity. The gauge leaves out a request whose automatic check (class C) is open and before
+        # its deadline: that request waits for the sender, whose sweep ends the check at its deadline.
+        # A check past its deadline that the sweep has not ended counts as held, with its age taken
+        # from the deadline; the overdue clock of a request whose check ended runs from the check's
+        # end. With the sender not running, YuzuOutboundSenderStalled fires on the due checks.
         expr: |
           max by (job) (yuzu_server_outbound_needs_resolution_oldest_age_seconds) > 14400
         for: 5m
@@ -10941,9 +10945,10 @@ groups:
           summary: "An outbound request has waited over 4 hours for an operator ({{ $labels.job }})"
           description: >-
             The oldest outbound request waiting for resolution is {{ $value | printf "%.0f" }}
-            seconds old. Its send outcome is unknown. Find it with
-            GET /api/v1/outbound/requests?state=needs_resolution, check the vendor for the record,
-            and resolve it.
+            seconds old. Its send outcome is unknown. A request whose automatic check is open and before
+            its deadline is not counted. Find it
+            with GET /api/v1/outbound/requests?state=needs_resolution, check the vendor for the
+            record, and resolve it. A finding of none by a check is not proof that no record exists.
           runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/outbound-runbook.md#alerts-and-what-to-do"
 
       - alert: YuzuOutboundNeedsResolution
@@ -10952,7 +10957,8 @@ groups:
         # at before this is raised. It covers 1 to 99 waiting requests; 100 or more is the
         # YuzuOutboundNeedsResolutionBacklog band, so only one of the two fires at a time. It
         # does not fire while the oldest waiting request has waited over 4 hours: the critical
-        # YuzuOutboundNeedsResolutionOverdue alert covers that case.
+        # YuzuOutboundNeedsResolutionOverdue alert covers that case. The gauge leaves out a request
+        # whose automatic check (class C) is open and before its deadline.
         expr: |
           (
             max by (job) (yuzu_server_outbound_needs_resolution) > 0
@@ -10967,14 +10973,16 @@ groups:
           summary: "Outbound requests are waiting for an operator ({{ $labels.job }})"
           description: >-
             {{ $value | printf "%.0f" }} outbound requests are waiting for resolution, and for at
-            least the last 30 minutes the count has stayed between 1 and 99. Read them with GET
+            least the last 30 minutes the count has stayed between 1 and 99. A request whose automatic
+            check is open and before its deadline is not counted. Read them with GET
             /api/v1/outbound/requests?state=needs_resolution and resolve each one.
           runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/outbound-runbook.md#alerts-and-what-to-do"
 
       - alert: YuzuOutboundNeedsResolutionBacklog
         # 100 waiting requests is 1 percent of the global queue cap (10,000) and 4 percent of one
         # submitter's cap (2,500): many sends are ending ambiguously at once, which is a vendor
-        # outage or a network fault rather than a few unlucky requests.
+        # outage or a network fault rather than a few unlucky requests. The gauge leaves out a
+        # request whose automatic check (class C) is open and before its deadline.
         expr: |
           max by (job) (yuzu_server_outbound_needs_resolution) >= 100
         for: 10m
@@ -10985,7 +10993,8 @@ groups:
           description: >-
             {{ $value | printf "%.0f" }} outbound requests are waiting for resolution. Many sends
             ended with an unknown outcome at once: check the vendor and the network path before
-            resolving them one by one.
+            resolving them one by one. A request whose automatic check is open and before its deadline
+            is not counted.
           runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/outbound-runbook.md#alerts-and-what-to-do"
 
       - alert: YuzuOutboundQueueNearCap
@@ -11031,10 +11040,11 @@ groups:
         # gauge keeps rising and nothing is claimed, so it fires. If the store cannot be read, the
         # gauge keeps its last value, so this rule may not fire for that. It overlaps YuzuLeaderNoLeader on purpose (that one says why, this
         # one says the effect); the runbook says to check leadership first. The due-age gauge
-        # counts only due, unexpired work, so a paused connection or an authentication hold does
-        # not raise it. A request held back by its ordering key is due and does raise it, until the
+        # counts only due, unexpired work (a queued request, or an automatic check that is due and
+        # before its deadline, so a stopped sender with only checks waiting raises it), so a paused
+        # connection or an authentication hold does not raise it. A request held back by its ordering key is due and does raise it, until the
         # key is released or the waiting request expires (a keyed dead request holds its key until
-        # an operator cancels it, or replays it and it then ends). A retry_wait request that still owes its outcome audit row is
+        # an operator cancels it, or replays it and it then ends). A retry_wait request, or a due check, that still owes its outcome audit row is
         # due and counts too, although the claim skips it until the row is stored, so an audit
         # store outage can fire this alert with that as the only cause (YuzuOutboundAuditOwedStale
         # fires beside it and names it).
@@ -11048,14 +11058,15 @@ groups:
         annotations:
           summary: "The outbound sender is not claiming due work ({{ $labels.job }})"
           description: >-
-            Outbound work has been due for {{ $value | printf "%.0f" }} seconds and nothing has been
-            claimed for sending in 5 minutes. Check yuzu_server_leader_is_leader and
+            Outbound work (a queued request or an automatic check) has been due for
+            {{ $value | printf "%.0f" }} seconds and nothing has been claimed for sending in 5
+            minutes. Check yuzu_server_leader_is_leader and
             YuzuLeaderNoLeader first, then the server log for the sender. If the leader and the
             sender are healthy, look for a request held back by its ordering key (blocked_by on the
             single get): a dead request that has an ordering key holds its key until it is cancelled, or replayed
             and then ends.
-            A retry_wait request that owes its outcome audit row is due but is not claimed until
-            the row is stored (audit_pending on its single get, and YuzuOutboundAuditOwedStale);
+            A retry_wait request, or a due check, that owes its outcome audit row is counted as due
+            but is not claimed until the row is stored (audit_pending on its single get, and YuzuOutboundAuditOwedStale);
             see "An owed audit row is holding retries" in the runbook,
             outbound-runbook.md#an-owed-audit-row-is-holding-retries.
           runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/outbound-runbook.md#alerts-and-what-to-do"

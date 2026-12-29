@@ -2,14 +2,15 @@
  * windows_updates_plugin.cpp — Windows updates / package updates plugin for Yuzu
  *
  * Actions:
- *   "installed"          — List recently installed updates/packages.
+ *   "installed"          — List the installed updates (Windows, macOS) or package changes (Linux),
+ *                          each with its install date.
  *   "missing"            — List available updates/packages that can be installed.
  *   "pending_reboot"     — Detect if the endpoint requires a reboot after updates.
  *   "patch_connectivity" — Test connectivity to patch/update servers (DNS, TCP, HTTPS).
  *
  * Output is pipe-delimited, one record per line via write_output():
- *   update|kb_id|description|date
- *   package|name|version
+ *   <kind>|identifier|description|install_date|source   (installed: kind is update or package;
+ *                                                         install_date is ISO 8601 UTC or `-`)
  *   available|title|severity
  *   source_name|true/false|detail          (per-check rows)
  *   reboot_required|true/false|reasons    (summary row)
@@ -59,6 +60,11 @@
 #include <wmi_bounded.hpp> // shared yuzu::shared::wmi::run_bounded_wmi_query (bounded, never WBEM_INFINITE)
 #include <wuapi.h>         // IUpdateSession/IUpdateSearcher/ISearchJob (Windows Update Agent COM API)
 #include <yuzu/agent/wua_noop_callback.hpp> // process-lifetime BeginSearch callback singleton
+
+// The history values windows_updates_parsers.hpp filters on are the wuapi.h ones.
+static_assert(uoInstallation == yuzu::windows_updates::kOpInstallation);
+static_assert(orcSucceeded == yuzu::windows_updates::kResultSucceeded);
+static_assert(orcSucceededWithErrors == yuzu::windows_updates::kResultSucceededWithErrors);
 #pragma comment(lib, "ws2_32.lib")
 #else
 #include <sys/types.h>
@@ -108,8 +114,8 @@ std::string run_command(const char* cmd) {
 // migration and are intentionally left as-is (raw popen, no bound).
 
 #ifndef _WIN32
-// Per-call wall-clock bound for the installed/missing tool probes (rpm/apt/
-// yum/system_profiler). Generous enough never to fire in practice, short
+// Per-call wall-clock bound for the installed/missing tool probes (apt/yum/
+// system_profiler/softwareupdate). Generous enough never to fire in practice, short
 // enough that a wedged tool cannot pin the instruction worker indefinitely
 // -- same ceiling as the users plugin's kUsersCmdDeadline.
 constexpr std::chrono::seconds kUpdatesCmdDeadline{10};
@@ -194,31 +200,31 @@ using BStrGuard = std::unique_ptr<std::remove_pointer_t<BSTR>, decltype(&::SysFr
 
 // ── installed action ───────────────────────────────────────────────────────
 
+/// Writes the rows of an `installed` answer and its status, one path for every OS. An answer that is
+/// OK and complete sets no status.
+void write_installed(yuzu::CommandContext& ctx, const yuzu::windows_updates::InstalledAnswer& answer) {
+    if (answer.status != YUZU_RESULT_STATUS_OK ||
+        answer.completeness != YUZU_RESULT_COMPLETENESS_FULL)
+        ctx.set_result_status(answer.status, answer.completeness, answer.provenance);
+    for (const auto& line : answer.lines)
+        ctx.write_output(line);
+}
+
 int do_installed(yuzu::CommandContext& ctx) {
 #ifdef _WIN32
-    // In-process bounded WMI query (ADR-3002 rung 1: a daemon-mediated call
-    // through the WMI service, same status as the registry/wevtapi calls
-    // elsewhere in this Wave -- no child process spawned at all) replacing
-    // the old `powershell -Command Get-HotFix` interpreter shell-out.
-    //
-    // The old PowerShell pipeline sorted by InstalledOn descending and took
-    // the first 50. WQL SELECT gives no equivalent ordering guarantee for a
-    // data class query (ORDER BY is an event-query-only WQL feature), so
-    // that sort+cap is deliberately dropped here rather than faked: this
-    // returns every row WMI hands back, bounded only by
-    // BoundedQueryOptions::row_cap (default 512) -- a disclosed behaviour
-    // change, not an oversight.
+    // Two sources, read independently: the Windows Update Agent's install history (one bounded
+    // agent-core call, so a stopped update service cannot hold the worker) and the in-process
+    // bounded WMI query of Win32_QuickFixEngineering (ADR-3002 rung 1, no child process). The pure
+    // merge decides the rows and the status when either one fails or is cut at its cap.
+    const auto history =
+        yuzu::agent::win::read_update_history(yuzu::agent::win::kUpdateHistoryDeadline);
+
     auto res = yuzu::shared::wmi::run_bounded_wmi_query(
         L"root\\cimv2", L"SELECT HotFixID, Description, InstalledOn FROM Win32_QuickFixEngineering");
-    if (res.error) {
-        const auto fail = yuzu::windows_updates::classify_wmi_error(*res.error);
-        ctx.set_result_status(fail.status, fail.completeness, fail.provenance);
-        ctx.write_output(std::format("update|none|WMI query failed: {}", *res.error));
-        return 0;
-    }
-
-    std::vector<yuzu::windows_updates::HotfixRow> hotfixes;
-    hotfixes.reserve(res.rows.size());
+    yuzu::windows_updates::QfeRead qfe;
+    qfe.error = res.error;
+    qfe.truncated = res.truncated;
+    qfe.rows.reserve(res.rows.size());
     for (const auto& row : res.rows) {
         yuzu::windows_updates::HotfixRow h;
         if (auto it = row.find("HotFixID"); it != row.end())
@@ -227,78 +233,33 @@ int do_installed(yuzu::CommandContext& ctx) {
             h.description = it->second;
         if (auto it = row.find("InstalledOn"); it != row.end())
             h.installed_on = it->second;
-        hotfixes.push_back(std::move(h));
+        qfe.rows.push_back(std::move(h));
     }
 
-    if (res.truncated) {
-        // Not a failure -- an honest partial (the row cap was hit): OK,
-        // PARTIAL, same shape runner_status.hpp uses for line_limit.
-        ctx.set_result_status(YUZU_RESULT_STATUS_OK, YUZU_RESULT_COMPLETENESS_PARTIAL,
-                              "wmi_bounded:row_cap_truncated");
-    }
-
-    auto lines = yuzu::windows_updates::format_hotfix_rows(hotfixes);
-    if (lines.empty()) {
-        ctx.write_output("update|none|No updates found|-");
-        return 0;
-    }
-    for (const auto& line : lines) {
-        ctx.write_output(line);
-    }
+    const auto answer = yuzu::windows_updates::installed_answer_windows(history, qfe);
+    write_installed(ctx, answer);
 
 #elif defined(__linux__)
-    // Try rpm first, then apt -- direct argv via the bounded runner (ADR-3002
-    // rung 2), replacing the old `| head -50` shell pipeline (max_lines=50,
-    // stop_after_max_lines=true is the in-process equivalent).
-    // sink: windows_updates/do_installed#1 -- rpm -qa --last, no rung-1 API
-    // for this data on Linux (see docs/agent-spawn-sink-manifest.md)
-    auto rpm = run_tool({"/usr/bin/rpm", "-qa", "--last"}, 50);
-    if (!rpm.lines.empty()) {
-        // Forward rpm's own outcome (e.g. the 50-line cap truncating a
-        // longer install history) even though it returned data.
-        yuzu::agent::forward_runner_failure(ctx, rpm.res);
-        for (const auto& line : yuzu::windows_updates::parse_rpm_last(rpm.lines)) {
-            ctx.write_output(line);
-        }
-    } else {
-        // sink: windows_updates/do_installed#2 -- apt list --installed
-        // fallback when rpm produces no output, no rung-1 API on Linux
-        auto apt = run_tool({"/usr/bin/apt", "list", "--installed"}, 50);
-        yuzu::agent::forward_runner_failure(ctx, apt.res);
-        if (apt.lines.empty()) {
-            ctx.write_output("package|none|No packages found");
-            return 0;
-        }
-        for (const auto& line : yuzu::windows_updates::parse_apt_installed(apt.lines)) {
-            ctx.write_output(line);
-        }
-    }
+    // The package databases are read in-process, in one bounded agent-core call (ADR-3008): every
+    // installed package with the time it last changed. No package manager is run.
+    const auto read = yuzu::agent::read_package_changes_bounded(yuzu::agent::kPackageChangesDeadline);
+    const auto answer = yuzu::windows_updates::installed_answer_linux(read);
+    write_installed(ctx, answer);
 
 #elif defined(__APPLE__)
-    // The old `| grep -E '^ {4}\w|Install Date:' | head -100` filtering
-    // stage moved into parse_install_history_macos (no shell to pipe
-    // through once this is direct argv) -- max_lines=2000 here is a
-    // generous RAW-output safety cap only; the real 100-MATCHED-line cap is
-    // enforced by the pure parser, matching the old pipeline's semantics
-    // (head -100 acted on the already-grepped stream, not the raw one).
-    // sink: windows_updates/do_installed#3 -- system_profiler
-    // SPInstallHistoryDataType, no rung-1 API for this data on macOS
-    auto sp = run_tool({"/usr/sbin/system_profiler", "SPInstallHistoryDataType"}, 2000);
-    // Forward sp's outcome before branching on its output -- a deadline-cut
-    // run can still have produced some (incomplete) rows.
-    yuzu::agent::forward_runner_failure(ctx, sp.res);
-    if (sp.lines.empty()) {
-        ctx.write_output("update|none|No update history found");
-        return 0;
-    }
-    auto lines = yuzu::windows_updates::parse_install_history_macos(sp.lines);
-    if (lines.empty()) {
-        ctx.write_output("update|none|No update history found");
-        return 0;
-    }
-    for (const auto& line : lines) {
-        ctx.write_output(line);
-    }
+    // The whole install history as one JSON document: no line cap, because a cut document is
+    // no document (a run that did not finish, or was cut at the runner's output cap, is a failure).
+    // sink: windows_updates/do_installed#3 -- system_profiler SPInstallHistoryDataType -json, no
+    // rung-1 API for this data on macOS
+    const auto sp = run_tool({"/usr/sbin/system_profiler", "SPInstallHistoryDataType", "-json"});
+    std::string failure;
+    if (const auto f = yuzu::agent::classify_runner_failure(sp.res))
+        failure = f->provenance;
+    else if (!sp.res.tool_ran || sp.res.exit_code != 0)
+        failure = "windows_updates:system_profiler:exit_nonzero";
+    else if (sp.res.output_truncated)
+        failure = "windows_updates:system_profiler:output_cap";
+    write_installed(ctx, yuzu::windows_updates::installed_answer_macos(failure, sp.lines));
 
 #else
     ctx.write_output("error|platform not supported");
@@ -1123,15 +1084,15 @@ int do_patch_connectivity(yuzu::CommandContext& ctx, yuzu::Params params) {
 
 // ── ABI4 capability declarations (#2204) ────────────────────────────────────
 //
-// installed/missing (this migration): Linux/macOS moved off popen shell
-// strings onto direct argv through yuzu::agent::run_bounded_subprocess (no
-// shell, ADR-3002 rung 2 -- rpm/apt on Linux, system_profiler/softwareupdate
-// on macOS). Windows moved off `powershell -Command` (an interpreter shell-
-// out, rung 3) onto in-process calls with no child process at all: a bounded
-// WMI query (installed) and the async WUA COM search API (missing) -- both
-// daemon-mediated broker calls, same rung-1 status as the registry/wevtapi
-// calls elsewhere in this Wave (see runner_status.hpp's EvtNext comment for
-// the precedent).
+// installed: Linux reads the dpkg and rpm databases in-process in one bounded agent-core call (ADR-3008;
+// no child process, rung 1); macOS runs `system_profiler SPInstallHistoryDataType -json` as a direct
+// argv through yuzu::agent::run_bounded_subprocess (no shell, ADR-3002 rung 2); Windows reads the
+// Windows Update Agent's install history in one bounded agent-core call and the
+// Win32_QuickFixEngineering rows through a bounded in-process WMI query (rung 1, no child process).
+// missing: Linux runs apt and yum, and macOS runs softwareupdate, as direct argv through
+// run_bounded_subprocess (no shell, rung 2); Windows runs the async WUA COM search API in-process (rung
+// 1, no child process). The Windows calls are daemon-mediated broker calls, rung-1 status like the
+// registry/wevtapi calls elsewhere (see runner_status.hpp's EvtNext comment for the precedent).
 // pending_reboot: Windows is pure Reg*A presence checks (rung 1, untouched).
 // Linux combines a filesystem::exists probe with uname/ls/needs-restarting
 // shell calls (rung 3, untouched -- out of scope for this migration, see the
@@ -1143,9 +1104,9 @@ int do_patch_connectivity(yuzu::CommandContext& ctx, yuzu::Params params) {
 // select) on all three OSes -- rung 1 everywhere, untouched.
 const YuzuActionDescriptor kActionDescriptors[] = {
     {"installed",
-     /* linux   = */ {YUZU_SUPPORT_SUPPORTED, 2, "rpm+apt", nullptr},
-     /* macos   = */ {YUZU_SUPPORT_SUPPORTED, 2, "system_profiler", nullptr},
-     /* windows = */ {YUZU_SUPPORT_SUPPORTED, 1, "wmi_bounded_query", nullptr}},
+     /* linux   = */ {YUZU_SUPPORT_SUPPORTED, 1, "pkgdb_in_process_read", nullptr},
+     /* macos   = */ {YUZU_SUPPORT_SUPPORTED, 2, "system_profiler_json", nullptr},
+     /* windows = */ {YUZU_SUPPORT_SUPPORTED, 1, "wua_history+wmi_bounded_query", nullptr}},
     {"missing",
      /* linux   = */ {YUZU_SUPPORT_SUPPORTED, 2, "apt+yum", nullptr},
      /* macos   = */ {YUZU_SUPPORT_SUPPORTED, 2, "softwareupdate", nullptr},
