@@ -2465,14 +2465,18 @@ ImprintDb::apply_enumeration(const WriteFence& fence, int64_t volume_id,
 
     // The names the listings do not hold: each goes with the file it leaves without a name, and a
     // directory is marked, to be purged in bounded batches.
-    std::vector<int64_t> doomed;
     for (const auto& gone : removals) {
         if (gone.is_dir) {
-            doomed.push_back(gone.row);
+            if (auto r = stmts.write("UPDATE dirs SET doomed = 1 WHERE dir_row = ?1 AND parent_dir_row = ?2 "
+                                     "AND name = ?3 AND volume_id = ?4",
+                                     gone.row, gone.parent_row, std::string_view{gone.name}, volume_id);
+                !r)
+                return fail(std::move(r.error()));
             continue;
         }
-        const auto freed = stmts.select("DELETE FROM paths WHERE path_row = ?1 AND name = ?2 RETURNING file_row, 0",
-                                        gone.row, std::string_view{gone.name});
+        const auto freed = stmts.select("DELETE FROM paths WHERE path_row = ?1 AND dir_row = ?2 AND name = ?3 "
+                                        "RETURNING file_row, 0",
+                                        gone.row, gone.parent_row, std::string_view{gone.name});
         if (!freed)
             return fail(std::move(freed.error()));
         for (const auto& [file_row, unused] : *freed) {
@@ -2483,8 +2487,6 @@ ImprintDb::apply_enumeration(const WriteFence& fence, int64_t volume_id,
                 return fail(std::move(r.error()));
         }
     }
-    if (auto r = doom_dirs_locked(volume_id, doomed); !r)
-        return fail(std::move(r.error()));
 
     // A scope the slice lists again from its start: this pass's counts for it and below are written afresh.
     for (const auto& scope : recount) {
@@ -2648,7 +2650,7 @@ ImprintDb::absent_in_range(int64_t volume_id, std::string_view rel_dir, const Na
         while (out.size() <= limit && (rc = sqlite3_step(stmt->get())) == SQLITE_ROW) {
             const std::string name = column_text(stmt->get(), 1).value_or("");
             if (!holds(name, dirs))
-                out.push_back({dirs, sqlite3_column_int64(stmt->get(), 0), name});
+                out.push_back({dirs, sqlite3_column_int64(stmt->get(), 0), name, dir_row});
         }
         if (out.size() > limit)
             break;

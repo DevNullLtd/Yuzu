@@ -327,11 +327,14 @@ struct NameRange {
     std::optional<std::string> through;
 };
 
-/// A stored name (`row` is its path row) or child directory (`row` is its directory row) that a listing lacks.
+/// A stored name (`row` is its path row) or child directory (`row` is its directory row) that a listing lacks, in the
+/// directory `parent_row`. A removal matches all three: the store gives the row id a delete freed to a later insert,
+/// so `row` alone can name another directory's entry by the time the removal is applied.
 struct AbsentName {
     bool is_dir{false};
     int64_t row{0};
     std::string name;
+    int64_t parent_row{0};
 };
 
 /// A file waiting for its digest, with one name to read it by (`path`, '/'-separated, in the walk's
@@ -687,7 +690,8 @@ public:
     /// Stores one slice in ONE transaction: the entries (each name a paths row, a hard link has
     /// several, its directories created as needed), the coverage notes and the volume's next walk
     /// position. `removals` (from `absent_in_range`) go in the same transaction: each absent name is deleted
-    /// with the file it leaves without a name, and each absent child directory is marked for removal.
+    /// with the file it leaves without a name, and each absent child directory is marked for removal. One whose row
+    /// no longer holds its name in its directory removes nothing.
     /// `recount` names scopes (a scope and everything under it) whose count rows of this pass are deleted first,
     /// because the slice lists them again from their start. `listed` names single directories (not what is under them)
     /// whose count rows of this pass are deleted first the same way. `fence` is checked first and `next.policy` must equal it. Every failure keeps

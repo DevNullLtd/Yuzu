@@ -7,6 +7,7 @@
  * smallest workable budget and padded names, so a full store is a few thousand rows.
  */
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include "imprint_db.hpp"
 #include "imprint_exclusions.hpp"
@@ -1739,6 +1740,37 @@ TEST_CASE("imprint db: absent_in_range answers the stored names and directories 
     REQUIRE(doomed.size() == 1);
     REQUIRE(*s.db->doom_dirs(fence, s.volume, doomed, 1) == FencedWrite::stored);
     CHECK(absent({}, {a, c, sub}) == "b,dir:linked");
+}
+
+TEST_CASE("imprint db: a removal held while its row id went to another directory's entry removes nothing",
+          "[imprint][db][enumeration][notify]") {
+    Store s{"yuzu_test_imprint_reused_row_"};
+    const auto fence = fence_now(*s.db);
+    const bool dir = GENERATE(false, true);
+    const auto store = [&](std::vector<EnumeratedFile> entries, std::span<const AbsentName> removals = {}) {
+        REQUIRE(*s.db->apply_enumeration(fence, s.volume, entries, {}, position(fence, "c"), 100, removals) ==
+                EnumerationStore::stored);
+    };
+    // The entry under `z` is stored last, so it holds the highest row of its table.
+    store({enumerated("a", "x", 1, 1)});
+    store({enumerated(dir ? "z/d" : "z", "f", 2, 1)});
+    const auto held = s.db->absent_in_range(s.volume, "z", {}, {}, 10);
+    REQUIRE(held.has_value());
+    REQUIRE(held->size() == 1);
+    const std::string row_of = dir ? "SELECT dir_row FROM dirs WHERE name = 'd'"
+                                   : "SELECT path_row FROM paths WHERE name = 'f'";
+    const std::string freed = count_of(s, row_of);
+    if (dir)
+        REQUIRE(s.db->purge_dir(fence, s.volume, held->front().row, false, 10)->done);
+    else
+        REQUIRE(s.db->remove_path(held->front().row).has_value());
+    // Another directory's entry of the same name takes the freed row.
+    store({enumerated(dir ? "a/d" : "a", "f", 3, 1)});
+    REQUIRE(count_of(s, row_of) == freed);
+
+    store({}, *held);
+    CHECK(count_of(s, "SELECT count(*) FROM paths WHERE name = 'f'") == "1");
+    CHECK(count_of(s, "SELECT count(*) FROM dirs WHERE doomed = 1") == "0");
 }
 
 TEST_CASE("imprint db: a placeholder entry is stored skipped and never costs a digest",
