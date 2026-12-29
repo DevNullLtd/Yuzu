@@ -161,11 +161,20 @@ TEST_CASE("is_permission_denied is false for an unrelated error or no error",
 
 TEST_CASE("a failed volume query is typed by its cause", "[agent][bitlocker_windows_wmi]") {
     using Answer = std::pair<YuzuResultStatus, std::string_view>;
-    CHECK(query_failure("wmi_deadline_exceeded") ==
+    CHECK(query_failure("wmi_deadline_exceeded", 0) ==
           Answer{YUZU_RESULT_STATUS_UNAVAILABLE, "bitlocker:deadline_exceeded"});
-    CHECK(query_failure("wmi_query_failed_0x80041003") ==
+    CHECK(query_failure("wmi_query_failed_0x80041003", 0) ==
           Answer{YUZU_RESULT_STATUS_PERMISSION_DENIED, "bitlocker:access_denied"});
-    CHECK(query_failure("wmi_query_failed_0x80041010") ==
+    for (const char* absent : {"wmi_connect_failed_0x8004100e", "wmi_query_failed_0x80041010",
+                               "wmi_next_failed_0x80041010"}) {
+        CAPTURE(absent);
+        CHECK(query_failure(absent, 0) ==
+              Answer{YUZU_RESULT_STATUS_UNAVAILABLE, "bitlocker:wmi_class_absent"});
+    }
+    // after a row came back the class is not missing
+    CHECK(query_failure("wmi_next_failed_0x80041010", 1) ==
+          Answer{YUZU_RESULT_STATUS_UNAVAILABLE, "bitlocker:wmi_query_failed"});
+    CHECK(query_failure("wmi_query_failed_0x80041001", 0) ==
           Answer{YUZU_RESULT_STATUS_UNAVAILABLE, "bitlocker:wmi_query_failed"});
 }
 

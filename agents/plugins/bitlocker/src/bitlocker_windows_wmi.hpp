@@ -255,13 +255,18 @@ inline bool is_permission_denied(const std::optional<std::string>& error) {
 inline constexpr std::string_view kWmiDeadlineToken = "wmi_deadline_exceeded";
 
 /// A failed volume query as the answer's typed status and token. A deadline ends in a
-/// bounded_cause() token, on which the daily sync skips its cycle.
+/// bounded_cause() token, on which the daily sync skips its cycle. A namespace or class that WMI
+/// reports missing has its own token; @p rows_before_error tells a missing class from a fault
+/// after a row came back.
 [[nodiscard]] inline std::pair<YuzuResultStatus, std::string_view>
-query_failure(const std::optional<std::string>& error) {
+query_failure(const std::optional<std::string>& error, std::size_t rows_before_error) {
     if (error == kWmiDeadlineToken)
         return {YUZU_RESULT_STATUS_UNAVAILABLE, "bitlocker:deadline_exceeded"};
     if (is_permission_denied(error))
         return {YUZU_RESULT_STATUS_PERMISSION_DENIED, "bitlocker:access_denied"};
+    if (error && yuzu::shared::wmi_token::classify_wmi_error_token(*error, rows_before_error) ==
+                     yuzu::shared::wmi_token::WmiReadOutcome::absent)
+        return {YUZU_RESULT_STATUS_UNAVAILABLE, "bitlocker:wmi_class_absent"};
     return {YUZU_RESULT_STATUS_UNAVAILABLE, "bitlocker:wmi_query_failed"};
 }
 

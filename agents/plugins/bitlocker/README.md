@@ -83,6 +83,7 @@ The schema carries no percentage encrypted, recovery protector, TPM or LUKS deta
 | `CONSTRAINED` | `PARTIAL` | `bitlocker:volume_rows_capped` | more volumes than the schema's 64-row cap; the rest are not reported |
 | `CONSTRAINED` | `PARTIAL` | `bitlocker:volume_method_failed` | Windows: `GetConversionStatus` or `GetEncryptionMethod` did not answer for a volume (a failed call, a non-zero return value or no value), so its state or method is `unknown` or `-` |
 | `PERMISSION_DENIED` | `PARTIAL` | `bitlocker:access_denied` | Windows: the WMI namespace refused the caller |
+| `UNAVAILABLE` | `PARTIAL` | `bitlocker:wmi_class_absent` | Windows: WMI reports the BitLocker namespace or the `Win32_EncryptableVolume` class as missing |
 | `UNAVAILABLE` | `PARTIAL` | `bitlocker:wmi_query_failed` | Windows: the volume query failed for another reason |
 | `UNAVAILABLE` | `PARTIAL` | `bitlocker:deadline_exceeded` | Windows: the volume query hit the WMI deadline; no row |
 | `CONSTRAINED` | `PARTIAL` | `bitlocker:deadline_exceeded` | Windows: a per-volume method call hit the WMI deadline and no further one is made; every volume keeps its row, `unknown` or `-` where not read |

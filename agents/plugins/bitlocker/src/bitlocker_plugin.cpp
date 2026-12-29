@@ -107,7 +107,7 @@ void report_bitlocker_status(yuzu::CommandContext& ctx) {
         // This namespace is admin-only: an unprivileged run is a typed permission_denied, not a
         // raw COM failure. The failure text goes to the log, never to the answer.
         spdlog::warn("bitlocker: Win32_EncryptableVolume query failed: {}", *query.error);
-        const auto [status, token] = yuzu::bitlocker::windows::query_failure(query.error);
+        const auto [status, token] = yuzu::bitlocker::windows::query_failure(query.error, query.rows_before_error);
         emit_unanswered(ctx, status, token);
         return;
     }
@@ -122,6 +122,13 @@ void report_bitlocker_status(yuzu::CommandContext& ctx) {
     // sink: bitlocker/report_bitlocker_status#2 and #3 -- rung 1, in-process WMI method calls
     // (GetConversionStatus, GetEncryptionMethod), one of each per enumerated volume, through
     // acquire_state_rows' injected-executor seam (bitlocker_windows_wmi.hpp).
+    // classify_wmi_error_token spells the stage prefixes as literals.
+    static_assert(std::string_view{yuzu::shared::wmi::error_tokens::kWmiConnectFailedPrefix} ==
+                      "wmi_connect_failed_" &&
+                  std::string_view{yuzu::shared::wmi::error_tokens::kWmiQueryFailedPrefix} ==
+                      "wmi_query_failed_" &&
+                  std::string_view{yuzu::shared::wmi::error_tokens::kWmiNextFailedPrefix} ==
+                      "wmi_next_failed_");
     static_assert(yuzu::bitlocker::windows::kWmiDeadlineToken ==
                   yuzu::shared::wmi::error_tokens::kWmiDeadlineExceeded);
     bool deadline_hit = false;
