@@ -1743,7 +1743,8 @@ TEST_CASE("build_device_ci_record parses + aggregates plugin outputs", "[sync][d
 TEST_CASE("device_ci source idles when a required plugin is missing", "[sync][device_ci]") {
     SECTION("all descriptors null → collect returns nullopt (no partial CI record)") {
         auto src = make_device_ci_source(nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, {},
-                                         std::make_shared<CollectorWorkers>());
+                                         std::make_shared<CollectorWorkers>(),
+                                         std::make_shared<CollectorEnabledSet>());
         CHECK(src.name == "device_ci");
         CHECK(src.interval == std::chrono::hours{24});
         CHECK(!src.collect().has_value());
