@@ -1776,7 +1776,7 @@ TEST_CASE("request store[pg]: after a late finding of more than one row, send ag
     CHECK(f.column(lost.id, "generation") == "1");
 }
 
-TEST_CASE("request store[pg]: after a late result that found none, send again is allowed as before",
+TEST_CASE("request store[pg]: send again is allowed after a late result that found none",
           "[pg][outbound_request][outbound_probe]") {
     Fixture f;
     const auto lost = lost_check(f, "k1");
@@ -1827,6 +1827,80 @@ TEST_CASE("request store[pg]: a late finding of more than one row after send aga
     CHECK(snapshot() == before);
     CHECK(f.column(lost.id, "state") == "pending"); // the queued resend is not withdrawn
     CHECK(f.column(lost.id, "generation") == "2");
+}
+
+/// The real sequence to a `dead` request that an operator sent again: a check is lost, the next
+/// check finds none, the operator sends the request again, and the resend is rejected and ends
+/// `dead` (its outcome row stored). `lost` is the first check's claim, whose late answer can still
+/// arrive; `attempt_no` is the attempt of the resend.
+struct DeadResend {
+    LostCheck lost;
+    std::int32_t attempt_no = 0;
+};
+
+DeadResend dead_after_resend(Fixture& f, const std::string& key) {
+    const auto lost = lost_check(f, key);
+    const auto check = f.claim_check_with_intent(lost.id);
+    REQUIRE(f.store
+                ->settle(lost.id, *check.attempt_token,
+                         settle_to(S::NeedsResolution, "probe_found_none", ProbeStep::End), fence())
+                .value());
+    REQUIRE(f.store->mark_audit_written(lost.id, check.attempt_no, "probe_found_none").value());
+    const auto again =
+        f.store->resolve_send_again(lost.id, check.attempt_no, std::chrono::hours{1});
+    REQUIRE(again.has_value());
+    REQUIRE(again->applied);
+    const auto resend = f.claim_with_intent();
+    REQUIRE(resend.id == lost.id);
+    REQUIRE(f.store
+                ->settle(lost.id, *resend.attempt_token, settle_to(S::Dead, "rejected_by_vendor"),
+                         fence())
+                .value());
+    REQUIRE(f.store->mark_audit_written(lost.id, resend.attempt_no, "rejected_by_vendor").value());
+    REQUIRE(f.column(lost.id, "state") == "dead");
+    REQUIRE(f.column(lost.id, "audit_owed") == "false");
+    return DeadResend{lost, resend.attempt_no};
+}
+
+TEST_CASE("request store[pg]: a replay is refused once a late finding of more than one row marked "
+          "a request that ended dead after send again, and a replay without that finding goes on",
+          "[pg][outbound_request][outbound_probe]") {
+    Fixture f;
+    const auto flagged = dead_after_resend(f, "flagged");
+    REQUIRE(f.column(flagged.lost.id, "duplicate_found") == "false");
+    // The first check's answer arrives after the resend ended dead.
+    REQUIRE(f.store->record_late_result(flagged.lost.id, flagged.lost.token, "probe_found_many")
+                .value());
+    CHECK(f.column(flagged.lost.id, "duplicate_found") == "true");
+    const std::vector<std::string> kept = {"state",      "outcome_reason", "audit_owed",
+                                           "generation", "attempt_no",     "updated_at",
+                                           "expires_at", "next_attempt_at"};
+    const auto snapshot = [&] {
+        std::string out;
+        for (const auto& col : kept)
+            out += f.column(flagged.lost.id, col) + "|";
+        return out;
+    };
+    const auto before = snapshot();
+    const auto refused =
+        f.store->replay_dead(flagged.lost.id, flagged.attempt_no, std::chrono::hours{1});
+    REQUIRE(refused.has_value());
+    CHECK_FALSE(refused->applied);
+    CHECK(snapshot() == before);
+    CHECK(f.column(flagged.lost.id, "state") == "dead");
+    CHECK(f.column(flagged.lost.id, "generation") == "2");
+    const auto head = f.store->head_of(flagged.lost.id);
+    REQUIRE(head.has_value());
+    CHECK(head->duplicate_found);
+
+    // Control: the same sequence with no late finding is replayed.
+    const auto clean = dead_after_resend(f, "clean");
+    const auto replayed =
+        f.store->replay_dead(clean.lost.id, clean.attempt_no, std::chrono::hours{1});
+    REQUIRE(replayed.has_value());
+    CHECK(replayed->applied);
+    CHECK(f.column(clean.lost.id, "state") == "pending");
+    CHECK(f.column(clean.lost.id, "generation") == "3");
 }
 
 TEST_CASE("request store[pg]: the due age counts a check that is due and before its deadline, "

@@ -117,13 +117,14 @@ was given, never its value.
   that the check did not find a record this account can see, never that no record exists (the account
   may not be able to see it, above all after the connection's credential changed, and a vendor may
   index slowly). A check that finds more than one row ends with `duplicate_found` set and
-  `send_again` is refused for good (`409` `duplicate_found`); read the vendor's records and mark the
-  request `delivered` or `abandon` it. Each check raises the attempt number, so a resolve that names
+  `send_again` is refused (`409` `duplicate_found`), and so is a `replay` of a `dead` request; read the
+  vendor's records and mark a request in `needs_resolution` `delivered` or `abandon` it. Each check raises the attempt number, so a resolve that names
   an attempt read before a check ran is answered `attempt_mismatch`: read the request again. The steps
   are in the [operator runbook](../outbound-runbook.md#a-request-waits-for-its-check). A late answer that
-  found more than one row also sets `duplicate_found`; a late single match stays on the attempt, so after
+  found more than one row also sets `duplicate_found` (a `send_again` accepted before it arrived is not
+  withdrawn, and a `replay` of that resend is refused if it ends `dead`); a late single match stays on the attempt, so after
   `probe_timed_out` read the attempts and search the vendor before you send again. No shipped pack uses
-  class C today, so the ServiceNow pack's requests still wait for you after an unclear send.
+  class C today, so the ServiceNow pack's requests wait for you after an unclear send.
 - **Sending again can deliver the request twice.** If the first attempt reached the vendor, the
   vendor may already have acted on it. You must confirm this (`confirm_duplicate_risk: true`), and a
   browser session needs MFA step-up. Over MCP the call is held for an approval ticket (supervised

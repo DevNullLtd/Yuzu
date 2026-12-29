@@ -51,8 +51,8 @@ steps with the differences listed in "The automatic check of a class C request".
 | 10 | **Send** with a 30 second deadline. The unit reserved in step 4a counts as spent from here on; only a transport answer of not sent gives it back. |
 | 11 | **Wipe** the injected header value as soon as the send returns. The next attempt rebuilds and injects again from scratch. |
 | 12 | **Classify** the result and map it to a state and a wait (below). For a definite answer of a pack that declares budget headers they are read here; then the holds are applied: a throttle holds the quota group, a refused credential holds the connection (see "Quota groups" and "Spacing"). |
-| 13 | **Settle**: the new state, the attempt's result and `audit_owed` are written in one transaction. A settle that cannot run, or is stale, writes only the late result to the `attempt` row and counts `stale_settlements_total`; this includes a sender that knows it has lost leadership. |
-| 14 | **Outcome audit** row `outbound.request.outcome`, then the `audit_owed` flag is cleared, only while the request still holds the reason the row was written for. If the row cannot be stored, or the request's reason changed meanwhile (the sweep or a reclaim ended a check), the flag stays and the reconciler writes the row for the reason the request holds. |
+| 13 | **Settle**: the new state, the attempt's result and `audit_owed` are written in one transaction. A settle that cannot run, or is stale, writes only the late result to the `attempt` row and counts `stale_settlements_total`; this includes a sender that knows it has lost leadership. A late finding of more than one row also sets `duplicate_found` on the request. |
+| 14 | **Outcome audit** row `outbound.request.outcome`, then the `audit_owed` flag is cleared, only while the request still holds the reason the row was written for. If the row cannot be stored, or the request's reason changed meanwhile (the sweep ended a check), the flag stays and the reconciler writes the row for the reason the request holds. |
 
 An exception after step 8 is treated as an ambiguous send, never as "not sent".
 
@@ -208,7 +208,7 @@ short or over the body cap, a result that disagrees with itself) is a failed rea
 |---|---|---|---|
 | One row carries the key | `delivered`, the row's reference stored when declared and read | `probe_found`, or `probe_found_reference_unknown` when a reference was declared and could not be read or is over the 256 byte bound | the check ends. The outcome audit row is `recorded` rather than `success` for `probe_found_reference_unknown`. |
 | No row | `needs_resolution`, check closed | `probe_found_none` | the check ends and an operator decides. It is not asked again: a later record is not looked for. |
-| More than one row | `needs_resolution`, check closed, `duplicate_found` set | `probe_found_many` | the check ends and an operator decides. `send_again` is refused for good. The sender logs one error line with the ids and counts the finding. When the settle is stale or fails, the same finding is kept as a late result and still sets `duplicate_found` (below). |
+| More than one row | `needs_resolution`, check closed, `duplicate_found` set | `probe_found_many` | the check ends and an operator decides. `send_again` and `replay` are refused. The sender logs one error line with the ids and counts the finding. When the settle is stale or fails, the same finding is kept as a late result and still sets `duplicate_found` (below). |
 | A failed read, an undecidable answer (a status other than 200, a body that is not usable, a row that does not carry the key, a bare object, an `error` field the pack's rules call rejected, a 404 or 204), a `401`, a throttle | `needs_resolution`, check open | `probe_retry` | asked again after the backoff of the checks made so far (5 seconds doubling to 15 minutes, as "Backoff and Retry-After"), raised to a vendor's `Retry-After`. A `401` (a refused credential) is asked again after 15 minutes and holds the connection for the same time; a throttle is asked again after the backoff or the vendor's wait and holds the quota group as for a send. The deadline does not move: the next check is never due after it, and a check due at or after it is never sent. |
 
 The attempt row of a check keeps the reason as its result text (for example `probe_found_none`),
@@ -223,9 +223,10 @@ When the settle is stale (leadership was lost) or fails, the answer is stored on
 result, and the request is left as it is (reclaimed or swept, usually `probe_timed_out`). A late
 `probe_found_many` also sets `duplicate_found` on the request, in the same transaction and only when the
 attempt took the late result, and changes nothing else on it: no state, reason, time or audit flag.
-`send_again` is then refused for good, as for a finding that settled. "For good" holds for a recorded
-finding: a `send_again` accepted before the late result arrived, and the resend it queued, are not
-withdrawn, and if the late write itself fails, nothing records the finding. A late single match stays on
+`send_again` and `replay` are then refused, as for a finding that settled. The refusal holds for a
+recorded finding: a `send_again` accepted before the late result arrived, and the resend it queued, are
+not withdrawn (the sender sends it as any queued request; if it ends `dead`, a `replay` of it is refused
+`duplicate_found`), and if the late write itself fails, nothing records the finding. A late single match stays on
 the attempt only: it does not mark the request `delivered`, so an operator who finds `probe_timed_out`
 reads the attempts and the vendor before sending again.
 
@@ -267,8 +268,8 @@ While a check is open and the request waits in `needs_resolution`, `delivered` a
 allowed, and either one closes the check. While a check is being sent the request is `sending`:
 `delivered` and `abandon` are refused `wrong_state`, and the request is in neither
 `yuzu_server_outbound_probes_open` nor the Outbound connections panel's "checking" figure. `send_again` and its preview are refused with `check_open`; after a check found more than one
-row they are refused with `duplicate_found`, for good ([outbound
-requests](outbound-requests.md#the-check-of-an-unclear-class-c-send)). `cancel` does not match a
+row they are refused with `duplicate_found`, and so are `replay` and its preview of a `dead` request
+([outbound requests](outbound-requests.md#the-check-of-an-unclear-class-c-send)). `cancel` does not match a
 request in `needs_resolution`, and `expire_due` and `replay_dead` do not touch it, with or without a
 check.
 
@@ -616,8 +617,8 @@ A claim lasts two minutes. When it expires, the request is taken back:
 A request never goes back to `pending`, and a claim is never extended. A check's lost claim never goes
 to `retry_wait`. If a settle arrives after
 the claim was lost, or the sender knows it is no longer the leader, or the settle statement fails,
-the sender stores the result on the `attempt` row as a late result (insert-only) and changes nothing
-else. The request is left to expire and is reclaimed as ambiguous. A stale or leaderless settle is
+the sender stores the result on the `attempt` row as a late result (insert-only). A late finding of more
+than one row also sets `duplicate_found` on the request and changes nothing else on it. The request is left to expire and is reclaimed as ambiguous. A stale or leaderless settle is
 counted in `stale_settlements_total`; a settle that failed with a store error is not.
 
 ## Audit

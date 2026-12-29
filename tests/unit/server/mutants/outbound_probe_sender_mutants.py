@@ -443,6 +443,9 @@ T_HELD = ("request store[pg]: a check past its deadline counts as held, from its
           "every request is in exactly one of held and checking")
 T_DUE = ("request store[pg]: the due age counts a check that is due and before its deadline, and "
          "a check past its deadline is held, not due")
+T_REPLAY_DUPLICATE = ("request store[pg]: a replay is refused once a late finding of more than one "
+                      "row marked a request that ended dead after send again, and a replay "
+                      "without that finding goes on")
 MUTANTS += [
     # 40 the flag clear ignores the reason: a sweep that changed it is not noticed
     ("40-mark-audit-written-ignores-the-reason", ("store",), T_MARK, [
@@ -464,6 +467,13 @@ MUTANTS += [
             "AND next_attempt_at <= now() AND expires_at > now()) OR (state = 'needs_resolution' ",
             "AND next_attempt_at <= now() AND expires_at > now()) OR (false AND state = "
             "'needs_resolution' "))]),
+    # 44 replay_dead takes a dead request on which a check found more than one row: both the test of
+    # the locked head and the guard of the UPDATE are dropped, so the mutant is not equivalent
+    ("44-replay-takes-a-dead-request-with-a-duplicate-found", ("store",), T_REPLAY_DUPLICATE, [
+        (STORE_CPP, replace_once("dropped || owed || duplicate)",
+                                 "dropped || owed || (duplicate && false))")),
+        (STORE_CPP, replace_once("\"AND NOT duplicate_found RETURNING state, generation\",",
+                                 "\"RETURNING state, generation\","))]),
 ]
 assert len({m[0] for m in MUTANTS}) == len(MUTANTS)
 

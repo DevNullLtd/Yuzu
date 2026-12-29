@@ -315,9 +315,10 @@ with the repeats below.
   vendor sees changes. It gets a fresh lifetime of the default length (the original lifetime is not
   kept), its attempt number keeps counting, and it keeps its original submitter, whose permission is
   checked at send time as for any request. Reason `operator_resend`. It is refused `409` `check_open`
-  while the request's check is open and `409` `duplicate_found`, for good, after the check found more
-  than one row (see [the check](#the-check-of-an-unclear-class-c-send)); the request's
-  `accepted_actions` then list `delivered` and `abandon` only.
+  while the request's check is open and `409` `duplicate_found` after the check found more than one row
+  (see [the check](#the-check-of-an-unclear-class-c-send)); the request's `accepted_actions` then list
+  `delivered` and `abandon` only. A `replay` of a `dead` request is refused `409` `duplicate_found` for
+  the same finding.
 - `abandon`: the request ends `abandoned` with reason `operator_abandoned`, which frees its queue slot
   and, if the request has an ordering key, releases the key. It is allowed while a check waits and
   closes the check.
@@ -392,7 +393,7 @@ more than one row:
 |---|---|
 | `open` | a check is open: the request is in `needs_resolution` and the check waits for its time or for its next try. While the check is being sent the request's state is `sending` and the `check` object shows `open` as true |
 | `deadline_ms` | present while the check is open: when it ends if it has no usable answer, in milliseconds since the epoch. Fixed when the unclear send is recorded (the settle delay plus one hour) and never moved |
-| `duplicate_found` | an earlier check found more than one row for the request's key; `send_again` is then refused for good |
+| `duplicate_found` | an earlier check found more than one row for the request's key; `send_again` and `replay` are then refused (`409` `duplicate_found`) |
 
 An open check can be read on the single get (REST and MCP), on the `yuzu_server_outbound_probes_open`
 gauge and on the Outbound connections panel (the "checking" count and the mark on a held row). It cannot be
@@ -410,15 +411,19 @@ name (the check ended before it was sent; a refusal for a credential fault shows
 
 **What an operator can do.** While the check is open and the request waits in `needs_resolution`,
 `delivered` and `abandon` stay allowed and either one closes the check; `send_again` and its preview
-are refused `409` `check_open`. While the check is being sent the request is `sending`, and `delivered`
+are refused `409` `check_open`. Between the check's deadline and the sweep that ends it, the counts treat
+the request as held, while the single get still shows `check.open` true and `send_again` answers
+`check_open`; `delivered` and `abandon` work. While the check is being sent the request is `sending`, and `delivered`
 and `abandon` are refused `409` `wrong_state` until the send ends. When the
 check ended without finding a row the request waits for an operator as any `needs_resolution`
 request does. When the deadline passes with an audit row still owed for the unclear send, the request keeps
 that send's reason (`ambiguous_send`, `sender_exception` or `claim_lost_after_intent`); the only trace of the
 timeout is then a count in the server log, with no audit row and no metric of its own. A finding of `none` says only that the check did not find a record this account can
 see; it is never proof that none exists, and the mutation is never sent again automatically. When the check
-found more than one row, `send_again` is refused `409` `duplicate_found` for good: read the vendor's
-records, then mark the request `delivered` or `abandon` it. The refusals write no change. Each
+found more than one row, `send_again` is refused `409` `duplicate_found`, and so is a `replay` of a
+`dead` request: read the vendor's records, then mark a request in `needs_resolution` `delivered` or
+`abandon` it. A `dead` request lists `cancel` only, and only when it has an ordering key. The refusals
+write no change. Each
 check raises the request's attempt number, so a resolve that names an attempt read before a check
 is answered `409` `attempt_mismatch`: read the request again. The runbook has the steps
 ([a request waits for its check](outbound-runbook.md#a-request-waits-for-its-check)).
@@ -427,9 +432,11 @@ is answered `409` `attempt_mismatch`: read the request again. The runbook has th
 effect. When the settle is stale (leadership was lost) or fails, the answer is kept on the attempt as a late
 result. A late `probe_found_many` also sets `duplicate_found` on the request and changes nothing else on
 it: its state, reason and times stay as the sweep or the reclaim left them, so a request can show
-`probe_timed_out` with `duplicate_found` true, and `send_again` is refused for good as above. "For good"
-holds for a finding that was recorded. A `send_again` accepted before the late result arrived, and the
-resend it queued, are not withdrawn, and if the late write itself fails, nothing records the finding. A late
+`probe_timed_out` with `duplicate_found` true, and `send_again` is refused as above. The refusal holds for
+a finding that was recorded. A `send_again` accepted before the late result arrived, and the resend it
+queued, are not withdrawn; if that resend ends `dead`, a `replay` of it is refused `409`
+`duplicate_found` and the vendor can hold two records, so search it first. If the late write itself fails,
+nothing records the finding. A late
 single match stays on the attempt only: it does not mark the request `delivered`. So after
 `probe_timed_out`, read the attempts for a late result and search the vendor before you send again.
 
@@ -479,7 +486,8 @@ credential, resolves no name and sends nothing, and it writes no `outbound.reque
   whose remediation names one fixed refusal token: `connection_removed`, `definition_not_allowed`,
   `definition_not_shipped`, `pack_changed`, `connection_invalid`, `render_fault` or `prepare_failed`. A
   paused connection is not a refusal. A request in another state is `409` `wrong_state`. A request in `needs_resolution` whose check is open is refused
-  `409` `check_open`, and one whose check found more than one row is refused `409` `duplicate_found`.
+  `409` `check_open`, and a request in `needs_resolution` or `dead` whose check found more than one row is
+  refused `409` `duplicate_found`.
 - **The token.** `preview_token` is 32 hexadecimal characters. It binds a confirmation to what the next
   send depends on: the request id, its attempt number, the next generation, the digest of its variables,
   the pack digest stored on the request and the connection's id and revision. It changes when the
@@ -539,6 +547,7 @@ The refusals of a replay, in the order they are made (the first that applies is 
 | `bad_request`, `bad_body` | `400` | a malformed id, body, attempt number, token or note: the request is not read and nothing changes (a malformed body writes one `denied` row) |
 | `not_found` | `404` | no such request |
 | `wrong_state` | `409` | the request is not `dead` |
+| `duplicate_found` | `409` | a check found more than one row for the request, even when a `send_again` was accepted before the finding arrived |
 | `attempt_mismatch` | `409` | `expected_attempt_no` is not the request's current attempt number |
 | `payload_expired` | `409` | the request's variables were removed 30 days after it ended; submit a new request |
 | `effect_unknown` | `409` | the attempt of the request's latest claim may have reached the vendor (an attempt of an earlier claim is not checked) |
@@ -829,7 +838,7 @@ system row marked `reconciled=true`) before the change. The outcome row follows,
 
 - `success` when the change was applied;
 - `denied` when the request is refused because of what it is or what the caller sent: `wrong_state`,
-  `attempt_mismatch`, `in_flight`, `check_open` and `duplicate_found` (for a `send_again` refused on its second read, below), and, for a replay, `payload_expired`, `effect_unknown`,
+  `attempt_mismatch`, `in_flight`, `check_open` and `duplicate_found` (for a `send_again` or a replay refused on its second read, below), and, for a replay, `payload_expired`, `effect_unknown`,
   `not_replayable` (with the fixed refusal token) and `preview_stale`, with the reason (a `send_again`
   that carries a preview token can be refused `preview_stale` or `not_replayable` too);
 - `failure` when the store fails, when the sender's owed row could not be written (nothing changed), or
@@ -844,7 +853,7 @@ system row marked `reconciled=true`) before the change. The outcome row follows,
   itself to see whether the change was made.
 
 A request that does not exist when it is first read (`not_found`), a request store that is not open, a repeat of an action
-that already took effect when the request is first read (see the repeats under Cancel and resolve) and a `send_again` refused on that first read as `check_open` or `duplicate_found` write no row. A `send_again` that is refused as one of those only on the second read, because the check opened or found more than one row in between, writes the `attempted` row and then a `denied` row with the reason.
+that already took effect when the request is first read (see the repeats under Cancel and resolve) and a `send_again` or replay refused on that first read as `check_open` or `duplicate_found` write no row. A `send_again` or replay that is refused as one of those only on the second read, because the check opened or found more than one row in between, writes the `attempted` row and then a `denied` row with the reason.
 The detail names the request id, generation, the states before and after, the attempt number, the surface
 and the note; it holds whether a reference was given and its length, never the reference. A replay's row
 names the same fields and never the preview token. A preview served over REST writes no audit row by design:

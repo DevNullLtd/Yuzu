@@ -228,7 +228,7 @@ that finds the record carrying the request's wire key. The sender sends it.
 21. **The answer is read by `evaluate_probe`, and only a complete answer counts.** One row is
     `delivered` (`probe_found`, or `probe_found_reference_unknown`); none ends the check and an
     operator decides (`probe_found_none`); more than one ends it with `duplicate_found` set, which
-    refuses `send_again` for good (`probe_found_many`); any answer that decides nothing asks again
+    refuses `send_again` and `replay` (`probe_found_many`); any answer that decides nothing asks again
     (`probe_retry`) until the deadline. Nothing sends the mutation again. A finding of none says the
     check did not find a record this account can see; it is not proof that none exists.
 22. **The deadline holds whatever the connection is doing.** Housekeeping ends the checks past their
@@ -238,8 +238,8 @@ that finds the record carrying the request's wire key. The sender sends it.
     `claim_lost_after_intent` are kept. A lost check claim goes back to `needs_resolution`
     with its check open. A check that finds more than one row but whose settle is stale or fails is
     recorded as a late result and, alone among the late results, also sets `duplicate_found`, so
-    "refused for good" holds for every finding that was recorded; a resend queued before the late result
-    arrived is not withdrawn, and if that write fails nothing records the finding. A late single match
+    the refusal of `send_again` and `replay` holds for every finding that was recorded; a resend queued before the late result
+    arrived is not withdrawn (if it ends `dead`, a replay of it is refused), and if that write fails nothing records the finding. A late single match
     stays on the attempt only.
 23. **Audit and metrics.** The rows of a check carry ` probe=true`, and an outcome row with a finding
     ends ` finding=<none|one|many>`, both built from the stored reason so the sender's row and the
@@ -251,7 +251,7 @@ that finds the record carrying the request's wire key. The sender sends it.
 ### Consequences of the check
 
 - A request with an open check holds its ordering key, as any `needs_resolution` request does.
-- `send_again` is refused while a check is open and for good after a check found more than one row.
+- `send_again` is refused while a check is open. After a check found more than one row `send_again` and `replay` are both refused.
   `delivered` and `abandon` stay allowed and close the check.
 - The check covers the current generation only, finds nothing after a vendor that indexes slowly, and
   is blind to a record the connection's account cannot see (above all after the credential changed).

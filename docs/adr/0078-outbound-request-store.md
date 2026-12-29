@@ -349,7 +349,7 @@ The store holds the state of a class C request's check (ADR-0079 decisions 19 to
 4. **The sweep.** `end_overdue_probes` closes the checks past their deadline, fenced, whatever the
    connection's state. A row that owes its audit row keeps its reason unless that reason is the
    check's own (`probe_retry`, `probe_lost`), which become `probe_timed_out`. `resolve_send_again` matches only a request with no open check and no
-   `duplicate_found`; `resolve_delivered` and `resolve_abandon` match while a check waits and close
+   `duplicate_found`, and `replay_dead` matches only a `dead` request with no `duplicate_found`; `resolve_delivered` and `resolve_abandon` match while a check waits and close
    it. Cancel, `expire_due`, replay and retention do not match a request in `needs_resolution`.
    While a check is being sent the request is `sending`, and `resolve_delivered` and
    `resolve_abandon` do not match it.

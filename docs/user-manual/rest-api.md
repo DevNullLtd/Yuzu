@@ -14999,7 +14999,7 @@ until its row is stored. It does not cover a lost submit row, which the reconcil
 separately.
 
 A single get also returns `accepted_actions`, by the request's state alone (`["cancel"]` for `pending` and `retry_wait`; `["cancel", "replay"]` for a `dead` request that has an
-ordering key and `["replay"]` for one that has none, even when its variables were removed and a replay would be refused `payload_expired`; `["delivered", "send_again", "abandon"]` for `needs_resolution`, without `send_again` while its check is open or after the check found more than one row; empty otherwise) and `resolved_by_operator` (true when
+ordering key and `["replay"]` for one that has none, even when its variables were removed and a replay would be refused `payload_expired`; `["delivered", "send_again", "abandon"]` for `needs_resolution`, without `send_again` while its check is open or after the check found more than one row; for a `dead` request on which a check found more than one row, `["cancel"]` when it has an ordering key and empty when it has none, with no `replay`; empty otherwise) and `resolved_by_operator` (true when
 an operator ended or moved the request). For a request in `needs_resolution` it returns `attempts`:
 each with `attempt_no`, `send_intent_at_ms`, `late_result` and, when set, `result` and `settled_at_ms`,
 so the operator can decide. A stored row the server cannot read answers `422` with the reason
@@ -15057,7 +15057,7 @@ action that already took effect is `200` and changes nothing.
 | `409` `wrong_state` | the request is not in `needs_resolution` (and is not already in the requested end state) |
 | `409` `attempt_mismatch` | `expected_attempt_no` is not the request's current attempt number. Each check of a class C request raises the attempt number |
 | `409` `check_open` | `send_again` of a request whose automatic check is open: wait for the check to end, then read the request again; `delivered` and `abandon` are allowed meanwhile and close the check. No retry hint |
-| `409` `duplicate_found` | `send_again` of a request whose check found more than one row, for good: read the vendor's records and mark the request `delivered` or `abandon` it. No retry hint |
+| `409` `duplicate_found` | `send_again` of a request whose check found more than one row: read the vendor's records and mark the request `delivered` or `abandon` it. No retry hint |
 | `409` `preview_stale` | `send_again` with a `preview_token` that does not match the request or its connection's revision as they are now: read the preview again and repeat the call with the new token |
 | `422` `duplicate_risk_unconfirmed` | `send_again` without `confirm_duplicate_risk: true` |
 | `422` `not_replayable` | `send_again` with a `preview_token` for a request that fails a check the preview runs (for example its connection was deleted or its pack changed); the remediation names the refusal token, as for the preview |
@@ -15101,7 +15101,7 @@ token, an engine principal and an MCP-tier token are refused with `403`. A previ
 | `401`, `403` | unauthenticated; no `OutboundRequest:Write`, an engine principal, a service-scoped token or an MCP-tier token |
 | `404` | no such request (`not_found`) |
 | `409` `wrong_state` | the request is not `dead` or `needs_resolution` |
-| `409` `check_open`, `duplicate_found` | the request is in `needs_resolution` and its check is open, or found more than one row: it cannot be sent again, so it has no preview |
+| `409` `check_open`, `duplicate_found` | the request is in `needs_resolution` and its check is open, or in `needs_resolution` or `dead` and its check found more than one row: it cannot be sent again or replayed, so it has no preview |
 | `409` `payload_expired` | the request's variables were removed 30 days after it ended |
 | `422` `not_replayable` | the request fails a check the preview runs; the remediation names the fixed refusal token (`connection_removed`, `definition_not_allowed`, `definition_not_shipped`, `pack_changed`, `connection_invalid`, `render_fault` or `prepare_failed`). A paused connection is not a refusal |
 | `503` | the request store is unavailable: `Retry-After: 5` and `retry_after_ms: 5000` |
@@ -15138,6 +15138,7 @@ nothing. A replay counts toward the queue limits as a submit does.
 | `409` `attempt_mismatch` | `expected_attempt_no` is not the request's current attempt number |
 | `409` `payload_expired` | the request's variables were removed 30 days after it ended: submit a new request |
 | `409` `effect_unknown` | the attempt of the request's latest claim may have reached the vendor: the request is not replayed (an attempt of an earlier claim is not checked) |
+| `409` `duplicate_found` | a check found more than one row for the request, even when a `send_again` was accepted before the finding arrived: the request is not replayed, and its `accepted_actions` list no `replay` |
 | `409` `preview_stale` | the request or its connection's revision changed since the preview: preview again |
 | `413` | the body is over 4 KiB |
 | `422` `not_replayable` | the request fails a check the preview runs (a changed pack is `pack_changed`, not `preview_stale`); the remediation names the refusal token, as for the preview |

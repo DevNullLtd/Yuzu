@@ -533,7 +533,7 @@ When the send of a class C mutation (a pack that declares guarantee class `probe
 request waits in `needs_resolution` with an open check. After the pack's settle delay the sender sends the
 pack's check request, a `GET` that looks for the record, and one row found marks the request `delivered`.
 The sender never sends the mutation again. No shipped pack declares the class (the ServiceNow pack is class
-D), so with only that pack no check opens, none of the new `409` reasons, `check` values or gauge changes
+D), so with only that pack no check opens, none of the `409` reasons, `check` values or gauge changes
 below occurs. There is nothing to configure and no switch. See [outbound
 sender](../outbound-sender.md#the-automatic-check-of-a-class-c-request) and the [operator
 runbook](../outbound-runbook.md#a-request-waits-for-its-check). What this build does:
@@ -548,23 +548,20 @@ runbook](../outbound-runbook.md#a-request-waits-for-its-check). What this build 
   Forensics section of this page), where the table is small. A request with no check has empty check times
   and delay, 0 checks and both flags false. The server checks at start that the columns, the four checks
   (validated) and the index exist and refuses to start without them.
-- **Rollback and older builds:** the schema change is one-way. Migration 6 has no down-migration. A build
-  without migration 6 cannot be used with a version 6 database: it is not supported (see "Deployment
-  contract (hard cutover)" in the Forensics section of this page). Such a build does not refuse to start,
-  because the migration runner only logs a warning that the database is ahead of it, but it does not know
-  the check: it has no sweep, and its resolve actions fail on the new checks while a check is open. Its
-  reclaim of expired claims also fails for the whole batch while any row has `claim_is_probe`,
-  `probe_delay_s` or `probe_deadline` set, so no connection's expired claims recover. Before such a build
-  runs on a database, no row may have any of the three set: let every open check end first (resolve it as
-  `delivered` or `abandon`, or wait for its deadline) and every claim finish. A mixed fleet is not supported
-  either.
-- **Metrics and alerts:** new are `yuzu_server_outbound_probes_total{finding}`, the gauge
+- **Rollback:** the schema change is one-way: migration 6 has no down-migration, and a build without it is
+  not supported on a version 6 database (see "Deployment contract (hard cutover)" in the Forensics section
+  of this page). Before such a build runs on a database, no row may have `claim_is_probe`, `probe_delay_s`
+  or `probe_deadline` set; otherwise expired claims are not recovered. To get there, let every open check end
+  (resolve it as `delivered` or `abandon`, or wait for its deadline) and let every claim finish. A mixed fleet
+  is not supported either.
+- **Metrics and alerts:** this build exports `yuzu_server_outbound_probes_total{finding}`, the gauge
   `yuzu_server_outbound_probes_open` and `check` on `yuzu_server_outbound_reclaimed_total{kind}`.
   `yuzu_server_outbound_needs_resolution`, its oldest-age gauge and the three `YuzuOutboundNeedsResolution*`
   alerts leave out a request whose check is open and before its deadline. The due-age gauge behind
   `YuzuOutboundSenderStalled` also counts a check that is due. See [metrics](metrics.md).
 - **API:** `send_again` and its preview are refused `409` `check_open` while a check is open and `409`
-  `duplicate_found` for good after a check found more than one row, on REST and MCP. The single get gains a
+  `duplicate_found` after a check found more than one row, on REST and MCP; a `replay` of a `dead` request and
+  its preview are refused `409` `duplicate_found` for the same finding. The single get carries a
   `check` object while a check is open or after it found more than one row. A request's `outcome_reason` can
   be `probe_found`, `probe_found_reference_unknown`, `probe_found_none`, `probe_found_many`, `probe_retry`,
   `probe_timed_out`, `probe_lost`, `probe_credential_problem` or `probe_` and the name of a refusal. No route

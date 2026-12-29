@@ -168,7 +168,7 @@ Do not guess. Look at the vendor first.
 | What you found | Action | Result |
 |---|---|---|
 | The record exists | `resolve` with `action: "delivered"`, and the vendor's reference as `external_ref` if you have it | `delivered`, reason `operator_delivered`. Marked as resolved by an operator |
-| No record, and you are sure the request never took effect | `resolve` with `action: "send_again"` and `confirm_duplicate_risk: true` | `pending` with a new generation (a new wire key); the sender sends it again. Refused while a check is open (`check_open`) and for good after a check found more than one row (`duplicate_found`) |
+| No record, and you are sure the request never took effect | `resolve` with `action: "send_again"` and `confirm_duplicate_risk: true` | `pending` with a new generation (a new wire key); the sender sends it again. Refused while a check is open (`check_open`) and after a check found more than one row (`duplicate_found`) |
 | No record, and it should not be sent at all | `resolve` with `action: "abandon"` | `abandoned`, reason `operator_abandoned`. Frees the queue slot |
 | You cannot tell | wait, or abandon | Waiting costs queue capacity only. Send again only if you accept a possible duplicate |
 
@@ -202,7 +202,9 @@ connection health read do not show it: there a request with an open check looks 
 requests waiting for an operator do not count a request whose check is open and before its deadline.
 
 What you can do meanwhile: wait, or resolve it as `delivered` or `abandon` (either closes the check).
-`send_again` and its preview are refused `409` `check_open` until the check ends. While a check is
+`send_again` and its preview are refused `409` `check_open` until the check ends. Between a check's
+deadline and the sweep that ends it, the counts treat the request as held, while the single get still
+shows `check.open` true and `send_again` answers `check_open`; `delivered` and `abandon` work. While a check is
 being sent the request is `sending`, not `needs_resolution`: `delivered` and `abandon` are then refused
 `wrong_state`, the request is not in `yuzu_server_outbound_probes_open` and the panel does not count it
 under "checking"; read it again after the send ends (a send's claim lasts two minutes at most).
@@ -212,10 +214,10 @@ What the check decides, as the reason `outcome_reason` shows:
 | Reason | What it means | What to do |
 |---|---|---|
 | `probe_retry` | the last answer decided nothing (the vendor failed, refused the credential, throttled, or answered something that is not a complete list); the check asks again until its deadline | wait, and fix the cause (see the credential, circuit and throttle sections). Nothing needs resolving yet. A refused credential (`401`) on the check holds the connection for 15 minutes, as it does for a send, and the check is asked again as the hold ends, so a vendor that accepts the send but refuses the check slows that connection's other sends until the deadline |
-| `probe_found` | the check found one row: the request is `delivered`, with its reference when the pack reads one. A pack whose check asks the vendor for only one row would read two records as one, which is why the pack format requires a limit of at least two | none |
+| `probe_found` | the check found one row: the request is `delivered`, with its reference when the pack reads one. A pack whose check asks the vendor for only one row would read two records as one, which is why the pack format asks for a limit of at least two (documented, not enforced) | none |
 | `probe_found_reference_unknown` | the check found one row, but its reference could not be read: `delivered`, and the audit row is `recorded`, not `success` | none; look the record up if you need its reference |
 | `probe_found_none` | the check **did not find a record this account can see**; the request waits for you | judge it (below) |
-| `probe_found_many` | the check found more than one row for the request's key; `duplicate_found` is true and `send_again` is refused for good (`409` `duplicate_found`) | read the vendor's records, then resolve as `delivered` (with the reference you choose) or `abandon`; close the extra records at the vendor |
+| `probe_found_many` | the check found more than one row for the request's key; `duplicate_found` is true and `send_again` and `replay` are refused (`409` `duplicate_found`) | read the vendor's records, then resolve as `delivered` (with the reference you choose) or `abandon`; close the extra records at the vendor |
 | `probe_timed_out` | the deadline passed with no usable answer; the request waits for you. It can also mean that no check was sent at all (no leader, a paused connection, an open circuit, a held quota group, or an audit row still owed kept it from being claimed until the deadline) | read the attempts: a check that ran has a result starting `probe_`, and a late answer is on its attempt (see "A finding that arrives late" below). Then as a request that waits for an operator, below |
 | `probe_lost` | a check was lost before it ended (the server stopped or lost leadership mid-check); the check is still open and tried again | wait |
 | `probe_` and a refusal's name (for example `probe_connection_removed`) | the check was refused before it was sent (a send-time check, see [outbound sender](outbound-sender.md#what-is-checked-at-send-time)); it ended and the request waits for you. A refusal for a credential fault (unavailable, mismatch or missing) shows as the one reason `probe_credential_problem` | fix the cause, then judge it |
@@ -268,9 +270,10 @@ operator, runs from the end of its check, or from its deadline while the sweep h
 **A finding that arrives late.** A check's answer reaches the request only when its settle takes effect.
 If leadership was lost or the write failed, the answer is kept on the attempt as a late result. A late
 `probe_found_many` also sets `duplicate_found` on the request (nothing else on it changes), so
-`send_again` is refused for good even when the request shows `probe_timed_out`. That refusal holds for a
+`send_again` is refused even when the request shows `probe_timed_out`. That refusal holds for a
 finding that was recorded: a `send_again` accepted before the late result arrived, and the resend it queued,
-are not withdrawn, and if the late write itself fails nothing records the finding. A late single match
+are not withdrawn. If that resend ends `dead`, a `replay` of it is refused `409` `duplicate_found` too, so
+search the vendor for the extra record. If the late write itself fails nothing records the finding. A late single match
 stays on the attempt and does not mark the request `delivered`: after `probe_timed_out`, read the attempts
 for a late result and search the vendor before you send again.
 
@@ -463,6 +466,7 @@ the requests behind it are sent without it. Resume the connection first, then re
 | Answer | What to do |
 |---|---|
 | `effect_unknown` | the attempt of the latest claim may have reached the vendor. Do not replay: look at the vendor, then submit a new request if it is needed (cancel a keyed `dead` request first) |
+| `duplicate_found` | a check found more than one row for the request, and a `send_again` was accepted before the finding arrived. Do not replay: look at the vendor, close the extra records, then submit a new request if it is needed (cancel a keyed `dead` request first). The request lists no `replay` among its `accepted_actions` |
 | `preview_stale` | the request or its connection's revision changed since the preview. Preview again and use the new token. A pack that changed is `not_replayable` (`pack_changed`), not this answer |
 | `attempt_mismatch` | the request moved on. Read it again |
 | `queue_full` | a queue cap would be passed. Retry after the wait given, or free capacity ([The queue is filling](#the-queue-is-filling)). For a keyed `dead` request whose followers fill the cap, waiting does not help: cancel one of the waiting requests |
@@ -715,7 +719,7 @@ when it began.
   `pending` or `retry_wait` request, or check that is due and before its deadline, has waited, 0 when
   none) and the server log of the leader. A check that nobody claims or ends (a stopped sender with only
   checks waiting) raises this alert through that gauge.
-  Another cause is a `retry_wait` request that still owes its outcome audit row: it is due and
+  Another cause is a `retry_wait` request, or a due check, that still owes its outcome audit row: it is due and
   counts in that gauge, but the claim skips it until the row is stored (`audit_pending` on its
   single get, and `YuzuOutboundAuditOwedStale`; see [An owed audit row is holding
   retries](#an-owed-audit-row-is-holding-retries)).
@@ -729,7 +733,7 @@ when it began.
   (see "When the vendor throttles"). A request held back by its ordering key is also due and also counts
   toward the oldest due age, until the key is released or the waiting request expires: when the age rises and nothing else is
   claimed, check whether the request that is not moving has a `blocked_by` (see [A key is
-  blocked](#a-key-is-blocked)). A `retry_wait` request that owes its outcome audit row is also due
+  blocked](#a-key-is-blocked)). A `retry_wait` request, or a due check, that owes its outcome audit row is also due
   and counts toward the oldest due age while the claim skips it, so an audit store outage with
   nothing else to send can fire this alert with that as its only cause: check `audit_pending` on
   the request that is not moving and `YuzuOutboundAuditOwedStale`, and repair the audit store (see
@@ -987,7 +991,7 @@ After the change it writes the outcome row. The rows name the
 action, the request id, the generation, the state before and after, the attempt number and the
 operator. The free-text `note` you may add goes to the audit row only. The vendor reference is never
 written to the audit row (only whether one was given and its length), and neither is the preview token of a
-replay. A `send_again` refused as `check_open` or `duplicate_found` on the first read of the request writes no row; one refused only on the second read writes `attempted` and then a `denied` row. A replay refused as `wrong_state`, `attempt_mismatch`, `payload_expired`, `effect_unknown`,
+replay. A `send_again` or replay refused as `check_open` or `duplicate_found` on the first read of the request writes no row; one refused only on the second read writes `attempted` and then a `denied` row. A replay refused as `wrong_state`, `attempt_mismatch`, `payload_expired`, `effect_unknown`,
 `not_replayable` (with the refusal) or `preview_stale` writes an `attempted` row and then a `denied`
 row with the reason. A replay refused as `queue_full` writes `attempted` and then a `failure` row
 (`reason=queue_full`). An action whose commit failed after its statement matched writes a `failure` row

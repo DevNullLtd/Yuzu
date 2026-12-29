@@ -1001,6 +1001,35 @@ TEST_CASE("outbound request tools: get shows has_ordering_key and blocked_by, ne
     }
 }
 
+TEST_CASE("outbound request tools: a dead request on which a check found more than one row "
+          "offers no replay",
+          "[mcp][outbound_request][outbound_probe]") {
+    Harness h;
+    auto plain = make_record(kRequestId, ob::RequestState::Dead);
+    auto flagged = make_record("0b0c4f60-1111-4222-8333-000000000004", ob::RequestState::Dead);
+    flagged.duplicate_found = true;
+    auto keyed = make_record("0b0c4f60-1111-4222-8333-000000000005", ob::RequestState::Dead);
+    keyed.duplicate_found = true;
+    keyed.ordering_key = "k";
+    keyed.ordering_seq = 1;
+    h.records = {plain, flagged, keyed};
+    const auto schema = h.served_tool(kGet)["outputSchema"];
+
+    const auto a = structured_of(h.call(kGet, {{"id", plain.id}}));
+    CHECK(yuzu::test::schema_violation(schema, a) == "");
+    CHECK(a["accepted_actions"] == json::array({"replay"}));
+
+    const auto b = structured_of(h.call(kGet, {{"id", flagged.id}}));
+    CHECK(yuzu::test::schema_violation(schema, b) == "");
+    CHECK(b["accepted_actions"] == json::array());
+    REQUIRE(b.contains("check"));
+    CHECK(b["check"] == json{{"open", false}, {"duplicate_found", true}});
+
+    const auto c = structured_of(h.call(kGet, {{"id", keyed.id}}));
+    CHECK(yuzu::test::schema_violation(schema, c) == "");
+    CHECK(c["accepted_actions"] == json::array({"cancel"}));
+}
+
 TEST_CASE("outbound request tools: get shows the check only while it is open or found more than "
           "one row",
           "[mcp][outbound_request][outbound_probe]") {

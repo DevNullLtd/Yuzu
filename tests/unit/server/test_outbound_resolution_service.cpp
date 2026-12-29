@@ -188,11 +188,11 @@ struct FakeBackend final : ResolutionBackend {
             log("change:replay");
             return std::unexpected(RequestError::QueueFull);
         }
-        // As the store's guarded change: a `dead` request at the attempt, whose payload is held
-        // and that does not owe the sender's row.
+        // As the store's guarded change: a `dead` request at the attempt, whose payload is held,
+        // that does not owe the sender's row and on which no check found more than one row.
         return finish("replay",
                       !head.audit_owed && head.state == S::Dead && head.attempt_no == attempt &&
-                          !dropped,
+                          !dropped && !head.duplicate_found,
                       S::Pending, reason::kOperatorReplayed, true);
     }
     Result<bool> mark_audit_written(std::string_view id, std::int32_t attempt,
@@ -2473,6 +2473,81 @@ TEST_CASE("resolution service: a preview of a request whose check is open or fou
         h.backend.head_error = RequestError::Unavailable;
         CHECK(error_of_preview(h.service.preview(h.actor, kId)) == Err::Unavailable);
     }
+}
+
+TEST_CASE("resolution service: replay and preview of a dead request whose check found more than "
+          "one row are duplicate_found, before anything is written",
+          "[outbound_resolution][outbound_replay][outbound_probe]") {
+    // Control: the same dead request without the finding is previewed and replayed.
+    {
+        Harness h;
+        h.make_dead();
+        CHECK(h.service.preview(h.actor, kId).has_value());
+        CHECK(h.service.replay(h.actor, h.replay_command()).has_value());
+    }
+    Harness h;
+    h.make_dead();
+    h.backend.head.duplicate_found = true;
+    const auto command = h.replay_command();
+    h.events.clear();
+    const auto r = h.service.replay(h.actor, command);
+    REQUIRE_FALSE(r.has_value());
+    CHECK(r.error().error == Err::DuplicateFound);
+    REQUIRE(r.error().current_state.has_value());
+    CHECK(*r.error().current_state == S::Dead);
+    CHECK(h.events.empty());
+    CHECK(h.rows.empty());
+    CHECK(h.backend.changes == 0);
+    CHECK(h.counter("replay", "refused") == "1");
+    CHECK(h.counter("replay", "failed") == "0");
+
+    const auto p = h.service.preview(h.actor, kId);
+    REQUIRE_FALSE(p.has_value());
+    CHECK(error_of_preview(p) == Err::DuplicateFound);
+    CHECK(h.events.empty());
+    CHECK(h.rows.empty());
+    CHECK(h.counter("preview", "refused") == "1");
+    // The request stays as it was.
+    CHECK(h.backend.head.state == S::Dead);
+    CHECK(h.backend.head.generation == 1);
+}
+
+TEST_CASE("resolution service: a finding of more than one row that arrives between the first and "
+          "the second read refuses the replay from the fresh read",
+          "[outbound_resolution][outbound_replay][outbound_probe]") {
+    Harness h;
+    h.make_dead();
+    h.backend.after_first_read = [](FakeBackend& b) {
+        b.head.duplicate_found = true;
+    };
+    const auto r = h.service.replay(h.actor, h.replay_command());
+    REQUIRE_FALSE(r.has_value());
+    CHECK(r.error().error == Err::DuplicateFound);
+    REQUIRE(r.error().current_state.has_value());
+    CHECK(*r.error().current_state == S::Dead);
+    // The store's guard was asked once and matched nothing; the service did not try again.
+    CHECK(h.backend.changes == 1);
+    REQUIRE_FALSE(h.events.empty());
+    CHECK(h.events.back() == "audit:denied");
+    REQUIRE_FALSE(h.rows.empty());
+    CHECK(h.rows.back().result == "denied");
+    CHECK(h.rows.back().detail.find("reason=duplicate_found") != std::string::npos);
+    CHECK(h.backend.head.state == S::Dead);
+    CHECK(h.counter("replay", "refused") == "1");
+}
+
+TEST_CASE("resolution service: a replay already applied answers as a repeat even when a check "
+          "found more than one row since",
+          "[outbound_resolution][outbound_replay][outbound_probe]") {
+    Harness h;
+    h.make_dead();
+    const auto command = h.replay_command();
+    REQUIRE(h.service.replay(h.actor, command).has_value());
+    h.backend.head.duplicate_found = true; // the late finding arrives after the replay
+    const auto again = h.service.replay(h.actor, command);
+    REQUIRE(again.has_value());
+    CHECK(again->repeat);
+    CHECK(again->state == S::Pending);
 }
 
 TEST_CASE("resolution service: the two check refusals have fixed names, messages and no retry "

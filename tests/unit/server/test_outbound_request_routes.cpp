@@ -1286,6 +1286,34 @@ TEST_CASE("views: a dead request accepts replay, and cancel as well when it has 
     CHECK(j["accepted_actions"] == json::array({"replay"}));
 }
 
+TEST_CASE("views: a dead request on which a check found more than one row offers no replay, and "
+          "keeps cancel only when it holds an ordering key",
+          "[outbound_request_routes][views][resolution][outbound_probe]") {
+    Harness h;
+    h.start();
+    auto r = sample_record();
+    r.state = RequestState::Dead;
+    r.outcome_reason = "rejected_by_vendor";
+    // Without the finding: replay.
+    h.get_answer = r;
+    auto j = body_of(*h.call("GET", std::string{kBase} + "/abc"))["data"];
+    CHECK(j["accepted_actions"] == json::array({"replay"}));
+    CHECK_FALSE(j.contains("check"));
+
+    // The finding arrived after the resend ended dead: unkeyed, nothing; keyed, cancel only.
+    r.duplicate_found = true;
+    h.get_answer = r;
+    j = body_of(*h.call("GET", std::string{kBase} + "/abc"))["data"];
+    CHECK(j["accepted_actions"] == json::array());
+    REQUIRE(j.contains("check"));
+    CHECK(j["check"] == json{{"open", false}, {"duplicate_found", true}});
+    r.ordering_key = "k";
+    r.ordering_seq = 1;
+    h.get_answer = r;
+    j = body_of(*h.call("GET", std::string{kBase} + "/abc"))["data"];
+    CHECK(j["accepted_actions"] == json::array({"cancel"}));
+}
+
 TEST_CASE("views: accepted actions follow the state, and an operator's reason is marked",
           "[outbound_request_routes][views][resolution]") {
     using std::string_view;
@@ -1332,8 +1360,11 @@ TEST_CASE("views: the check is shown only while it is open or found more than on
           std::vector<string_view>{"delivered", "abandon"});
     CHECK(accepted_actions(RequestState::NeedsResolution, false, false) ==
           std::vector<string_view>{"delivered", "send_again", "abandon"});
-    // The flag changes nothing for another state.
-    CHECK(accepted_actions(RequestState::Dead, false, true) == std::vector<string_view>{"replay"});
+    // The flag changes nothing for another state, except that a dead request is not replayed
+    // (it can still release its key).
+    CHECK(accepted_actions(RequestState::Dead, false, true).empty());
+    CHECK(accepted_actions(RequestState::Dead, true, true) == std::vector<string_view>{"cancel"});
+    CHECK(accepted_actions(RequestState::Dead, false, false) == std::vector<string_view>{"replay"});
     CHECK(accepted_actions(RequestState::Pending, false, true) ==
           std::vector<string_view>{"cancel"});
 

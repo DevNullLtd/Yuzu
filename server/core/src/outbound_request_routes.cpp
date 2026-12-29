@@ -272,8 +272,12 @@ std::vector<std::string_view> accepted_actions(RequestState state, bool has_orde
             return {"delivered", "abandon"};
         return {"delivered", "send_again", "abandon"};
     case RequestState::Dead:
-        // A dead request can always be sent again by an operator. A keyed one also accepts the
-        // release of its key (cancel); an unkeyed dead request blocks nothing.
+        // A dead request is sent again by an operator's replay, unless a check found more than
+        // one row (`send_again_refused`): then no replay is accepted. A keyed one also accepts
+        // the release of its key (cancel); an unkeyed dead request blocks nothing.
+        if (send_again_refused)
+            return has_ordering_key ? std::vector<std::string_view>{"cancel"}
+                                    : std::vector<std::string_view>{};
         if (has_ordering_key)
             return {"cancel", "replay"};
         return {"replay"};

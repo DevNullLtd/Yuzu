@@ -27,7 +27,7 @@ the answer with `evaluate_probe`:
 |---|---|---|
 | One row | the request is `delivered`; the reference is stored when the row's reference could be read | `probe_found`, or `probe_found_reference_unknown` when a reference was declared and could not be read |
 | No row | the check ends; the request stays in `needs_resolution` for an operator | `probe_found_none` |
-| More than one row | the check ends, `duplicate_found` is set and the request can never be sent again; an operator decides | `probe_found_many` |
+| More than one row | the check ends and `duplicate_found` is set; `send_again` and `replay` are refused; an operator decides | `probe_found_many` |
 | No usable answer (a failed read, a refused credential, a throttle, an answer that is not a complete list) | the check asks again later, until its deadline | `probe_retry` |
 
 The deadline is the settle delay plus one hour, fixed on the database clock when the unclear send is
@@ -36,8 +36,9 @@ reason `probe_timed_out`. A request that still owes its outcome audit row keeps 
 A check that is already being sent at the deadline finishes: at most the 120 second claim.
 
 Nothing in the check sends the mutation again. No path moves a request with an open check to
-`pending`, `retry_wait` or `dead`, and `send_again` is refused while a check is open and for good
-after a check found more than one row. A finding of `none` says only that the check did not find a
+`pending`, `retry_wait` or `dead`, and `send_again` is refused while a check is open. After a check
+found more than one row, `send_again` and `replay` are both refused (`duplicate_found`); a resend
+accepted before that finding arrived is not withdrawn, and if it ends `dead` it is not replayed. A finding of `none` says only that the check did not find a
 record this account can see; it never proves that no record exists (see "Probe evaluation" below).
 An operator can still mark a request delivered or abandon it while its check waits, and either ends
 the check. A finding of more than one row whose settle was stale or failed is kept as a late result

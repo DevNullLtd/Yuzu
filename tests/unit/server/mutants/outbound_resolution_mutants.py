@@ -164,8 +164,8 @@ MUTANTS = [
          "\"updated_at = now() WHERE id = $1::uuid AND \"\n        \"((state IN")]),
     # 29: after the owed row is stored the change is not made again
     ("29-change-not-made-again-after-the-owed-row", SERVICE, [
-        ("        if (step == Step::Refuse)\n            return deny(now->state, now->attempt_no,",
-         "        if (step != Step::Retry)\n            return deny(now->state, now->attempt_no,")]),
+        ("        if (step == Step::Refuse)\n            return deny(\n                now->state, now->attempt_no,",
+         "        if (step != Step::Retry)\n            return deny(\n                now->state, now->attempt_no,")]),
     # 30 to 32: a resolve statement takes a request that still owes the sender's outcome row
     ("30-delivered-takes-a-request-that-owes-its-row", STORE, [
         (DELIVERED_TAIL, DELIVERED_TAIL.replace("AND NOT audit_owed AND ", "AND ", 1))]),

@@ -177,7 +177,7 @@ TOKEN_FN = "std::string preview_token(const RequestRecord& record, const Connect
 
 # The pre-check of the store: the state, the attempt number, the payload and the owed row.
 PRECHECK_LINE = ("if (*state != RequestState::Dead || *attempt != attempt_no || dropped || "
-                 "owed)")
+                 "owed || duplicate)")
 UPDATE_ATTEMPT = ('"AND attempt_no = $2::integer AND payload_dropped_at IS NULL AND NOT audit_owed "')
 
 
@@ -190,16 +190,17 @@ MUTANTS = [
     # 1 the payload predicate is dropped, in the read and in the UPDATE: a request whose payload
     # was dropped is moved to pending
     ("01-replay-ignores-the-dropped-payload", T_STORE_PAYLOAD, [
-        store(PRECHECK_LINE, "if (*state != RequestState::Dead || *attempt != attempt_no || owed)"),
+        store(PRECHECK_LINE,
+              "if (*state != RequestState::Dead || *attempt != attempt_no || owed || duplicate)"),
         store(UPDATE_ATTEMPT, '"AND attempt_no = $2::integer AND NOT audit_owed "')]),
     # 2 the state guard is dropped, in the read and in the UPDATE: any state is moved to pending
     ("02-replay-ignores-the-state", T_STORE_GUARDS, [
-        store(PRECHECK_LINE, "if (*attempt != attempt_no || dropped || owed)"),
+        store(PRECHECK_LINE, "if (*attempt != attempt_no || dropped || owed || duplicate)"),
         store("updated_at = now() WHERE id = $1::uuid AND state = 'dead' \"",
               "updated_at = now() WHERE id = $1::uuid AND true \"")]),
     # 3 the attempt guard is dropped, in the read and in the UPDATE: a stale screen replays
     ("03-replay-ignores-the-attempt-number", T_STORE_GUARDS, [
-        store(PRECHECK_LINE, "if (*state != RequestState::Dead || dropped || owed)"),
+        store(PRECHECK_LINE, "if (*state != RequestState::Dead || dropped || owed || duplicate)"),
         store(UPDATE_ATTEMPT,
               '"AND $2::integer = $2::integer AND payload_dropped_at IS NULL AND NOT audit_owed "')]),
     # 4 a keyed request is counted twice against its submitter's cap: the replay of the head that
@@ -325,7 +326,7 @@ MUTANTS = [
     # 25 the replay takes a request that still owes the sender's outcome row, in the read and in
     # the UPDATE (either alone leaves the other guard standing)
     ("25-replay-takes-a-request-that-owes-its-row", T_STORE_OWED, [
-        store("|| dropped || owed)", "|| dropped)"),
+        store("|| dropped || owed ||", "|| dropped ||"),
         store(" AND NOT audit_owed \"", " \"")]),
     # 26 the generation refusal is kept for a cancel only: a replay or a resolve of a request at
     # another generation than the one read is made a second change
@@ -335,9 +336,9 @@ MUTANTS = [
                                    "now.generation != head->generation)\n"))]),
     # 27 a replay is not made again after its owed row is stored
     ("27-replay-not-made-again-after-the-owed-row", T_SVC_REPLAY_OWED, [
-        (SERVICE_CPP, replace_once("        if (step == Step::Refuse)\n            return deny(now->state, now->attempt_no,",
+        (SERVICE_CPP, replace_once("        if (step == Step::Refuse)\n            return deny(\n                now->state, now->attempt_no,",
                                    "        if (step == Step::Refuse || plan.kind == Kind::Replay)\n"
-                                   "            return deny(now->state, now->attempt_no,"))]),
+                                   "            return deny(\n                now->state, now->attempt_no,"))]),
     # 28 the replay does not mark its change as one whose commit is unconfirmed: a commit that
     # fails after the statement matched is answered as a plain failure (the service then says
     # nothing was changed)

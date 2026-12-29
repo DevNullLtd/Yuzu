@@ -79,7 +79,8 @@ bool effect_unknown(const std::vector<AttemptEvidence>& attempts, std::int32_t c
 
 /// Why a request in `needs_resolution` cannot be sent again because of its check: the check found
 /// more than one row (DuplicateFound, for good) or is still open (CheckOpen). Any other request,
-/// and a request in another state, has no such refusal. Only `send_again` and the preview use this.
+/// and a request in another state, has no such refusal. Only `send_again` and the preview use this;
+/// dead_duplicate_refusal is the twin for a `dead` request.
 std::optional<ResolutionError> open_check_refusal(RequestState state, bool duplicate_found,
                                                   bool check_open) noexcept {
     if (state != RequestState::NeedsResolution)
@@ -93,6 +94,21 @@ std::optional<ResolutionError> open_check_refusal(RequestState state, bool dupli
 
 std::optional<ResolutionError> open_check_refusal(const RequestHead& head) noexcept {
     return open_check_refusal(head.state, head.duplicate_found, head.check_open);
+}
+
+/// Why a `dead` request cannot be replayed: a check found more than one row (DuplicateFound, for
+/// good). A late answer can set that on a request an operator already sent again, which then ends
+/// `dead`; a replay is a send again, so it is refused as a send_again is. Any other request, and a
+/// request in another state, has no such refusal. Only the replay and the preview use this.
+std::optional<ResolutionError> dead_duplicate_refusal(RequestState state,
+                                                      bool duplicate_found) noexcept {
+    if (state == RequestState::Dead && duplicate_found)
+        return ResolutionError::DuplicateFound;
+    return std::nullopt;
+}
+
+std::optional<ResolutionError> dead_duplicate_refusal(const RequestHead& head) noexcept {
+    return dead_duplicate_refusal(head.state, head.duplicate_found);
 }
 
 /// A read failure of the store as the service reports it.
@@ -403,12 +419,14 @@ ResolutionService::Result<ReplayPreview> ResolutionService::preview(const Actor&
     if (!backend_.open())
         return refuse({ResolutionError::Unavailable, std::nullopt, std::nullopt});
     // A request whose check is open, or found more than one row, is not previewed: it cannot be
-    // sent again, so no token is made for it.
+    // sent again or replayed, so no token is made for it.
     const auto head = backend_.head_of(id);
     if (!head)
         return refuse(read_fault(head.error()));
     if (const auto open_check = open_check_refusal(*head))
         return refuse({*open_check, head->state, std::nullopt});
+    if (const auto duplicate = dead_duplicate_refusal(*head))
+        return refuse({*duplicate, head->state, std::nullopt});
     // The store's word on the payload, so a dropped payload is told from a record that has none.
     const auto dropped = backend_.payload_dropped(id);
     if (!dropped)
@@ -510,12 +528,17 @@ ResolutionService::Result<ResolutionResult> ResolutionService::run(const Actor& 
     if (is_repeat(*head))
         return repeat_result(*head);
 
-    // A send_again of a request whose check is open, or found more than one row, is refused before
-    // anything is written. The store's guard is the authority: a request that reaches it in this
-    // state anyway matches nothing, and the fresh read below answers the same.
+    // A send_again of a request whose check is open, or found more than one row, and a replay of a
+    // `dead` request on which a check found more than one row, are refused before anything is
+    // written. The store's guard is the authority: a request that reaches it in this state anyway
+    // matches nothing, and the fresh read below answers the same.
     if (plan.kind == Kind::SendAgain) {
         if (const auto open_check = open_check_refusal(*head))
             return fail(*open_check, head->state, "refused");
+    }
+    if (plan.kind == Kind::Replay) {
+        if (const auto duplicate = dead_duplicate_refusal(*head))
+            return fail(*duplicate, head->state, "refused");
     }
 
     // Audit first. The principal and correlation id pass `audit_token` (CWE-117); the note is one
@@ -581,7 +604,9 @@ ResolutionService::Result<ResolutionResult> ResolutionService::run(const Actor& 
     // not show the dropped payload, so it is asked here). A resolve works on `needs_resolution`:
     // at another attempt number it is AttemptMismatch. Any other state is WrongState.
     // A send_again of a request whose check is open (or found more than one row) is CheckOpen
-    // (DuplicateFound) whatever its attempt number; `open_check` carries that from the read.
+    // (DuplicateFound) whatever its attempt number, and a replay of a `dead` request on which a
+    // check found more than one row is DuplicateFound likewise; `open_check` carries that from the
+    // read.
     const auto deny = [&](RequestState state, std::int32_t attempt_no,
                           std::optional<ResolutionError> open_check =
                               std::nullopt) -> Result<ResolutionResult> {
@@ -646,10 +671,12 @@ ResolutionService::Result<ResolutionResult> ResolutionService::run(const Actor& 
             return fail(ResolutionError::Unavailable, std::nullopt, "failed");
         }
         // The flag clears only while the request still holds the reason the row was built from.
-        // A false answer leaves it set, and the change below then matches nothing (the store's
-        // guards refuse a request that owes its row): the second pass of the loop reads the
-        // request again, writes the row for the reason it holds, and a request that still owes
-        // is refused, never resolved.
+        // A false answer has two causes. The request holds another reason: the flag stays set,
+        // and the change below then matches nothing (the store's guards refuse a request that
+        // owes its row), so the second pass of the loop reads the request again, writes the row
+        // for the reason it holds, and a request that still owes is refused, never resolved. Or
+        // the flag was already clear (the reconciler stored the row and cleared it first): the
+        // change below then goes on.
         const auto cleared = backend_.mark_audit_written(plan.id, owed->attempt_no,
                                                          owed->outcome_reason.value_or(""));
         if (!cleared) {
@@ -717,6 +744,9 @@ ResolutionService::Result<ResolutionResult> ResolutionService::run(const Actor& 
         // is refused; a second change would match nothing.
         if (plan.kind == Kind::SendAgain && open_check_refusal(now))
             return Step::Refuse;
+        // A request on which a check found more than one row since the first read is not replayed.
+        if (plan.kind == Kind::Replay && dead_duplicate_refusal(now))
+            return Step::Refuse;
         // Only an operator's replay or send again raises the generation, so a request at another
         // generation is no longer the one this operator read: a second cancel would end what
         // another operator just replayed, and a preview token checked against the first read names
@@ -777,8 +807,11 @@ ResolutionService::Result<ResolutionResult> ResolutionService::run(const Actor& 
                 return *std::move(refused);
         }
         if (step == Step::Refuse)
-            return deny(now->state, now->attempt_no,
-                        plan.kind == Kind::SendAgain ? open_check_refusal(*now) : std::nullopt);
+            return deny(
+                now->state, now->attempt_no,
+                plan.kind == Kind::SendAgain
+                    ? open_check_refusal(*now)
+                    : (plan.kind == Kind::Replay ? dead_duplicate_refusal(*now) : std::nullopt));
         // The second change is made from this read. When this read shows another state or attempt
         // than the first, every later row names them.
         if (now->state != head->state || now->attempt_no != head->attempt_no)

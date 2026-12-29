@@ -958,8 +958,12 @@ struct E2e {
                                  return false;
                              if (row.action == "outbound.request.outcome") {
                                  outcome_details.push_back(row.detail);
-                                 if (on_outcome_audit)
-                                     on_outcome_audit();
+                                 if (on_outcome_audit) {
+                                     // Moved out first, so the hook runs once and may be replaced.
+                                     const auto hook = std::move(on_outcome_audit);
+                                     on_outcome_audit = nullptr;
+                                     hook();
+                                 }
                              }
                              audits.push_back(row.action);
                              return true;
@@ -2082,7 +2086,7 @@ void make_check_overdue(E2e& e, const std::string& id) {
 }
 
 /// The result of attempt `n` of the request ("" when it has none).
-std::string attempt_result(E2e& e, const std::string& id, int n) {
+std::string result_of_attempt(E2e& e, const std::string& id, int n) {
     return e.f.value("SELECT coalesce(result, '') FROM outbound_request_store.attempt WHERE "
                      "request_id = '" +
                      id + "' AND attempt_no = " + std::to_string(n));
@@ -2138,7 +2142,8 @@ TEST_CASE("sender over the store[pg]: a check of an unclear send ends delivered 
     }
     CHECK(e.sender.tick() == 0);
 
-    // The operator's send again: allowed only after none; the sender then sends once more.
+    // The operator's send again: allowed only after none. It queues the resend; the sender is not
+    // ticked again here, so the transport count stays at the mutation and the check.
     const auto attempt = std::stoi(e.f.column(id, "attempt_no"));
     const auto again = e.f.store->resolve_send_again(id, attempt, kDefaultTtl);
     REQUIRE(again.has_value());
@@ -2172,7 +2177,7 @@ TEST_CASE("sender over the store[pg]: a check that found more than one row but s
     CHECK(e.sender.tick() == 1);
     e.transport.during_send = nullptr;
     CHECK(e.f.column(id, "state") == "sending"); // the former leader changed no state
-    CHECK(attempt_result(e, id, 2) == "probe_found_many");
+    CHECK(result_of_attempt(e, id, 2) == "probe_found_many");
     CHECK(e.f.column(id, "duplicate_found") == "true"); // the finding is recorded all the same
 
     // The new leader recovers the claim: the check is reclaimed and still open.
@@ -2214,7 +2219,6 @@ TEST_CASE("sender over the store[pg]: a check that runs out while its row is bei
         const auto ended = e.f.store->end_overdue_probes(10, fence());
         REQUIRE(ended.has_value());
         CHECK(*ended == 1);
-        e.on_outcome_audit = nullptr;
     };
     CHECK(e.sender.tick() == 1);
     REQUIRE(e.outcome_details.size() == 2);
@@ -2269,7 +2273,6 @@ TEST_CASE("sender over the store[pg]: a sweep that keeps the reason of the uncle
         const auto ended = e.f.store->end_overdue_probes(10, fence());
         REQUIRE(ended.has_value());
         CHECK(*ended == 1);
-        e.on_outcome_audit = nullptr;
     };
     CHECK(e.sender.tick() == 1);
     CHECK(e.f.column(id, "state") == "needs_resolution");

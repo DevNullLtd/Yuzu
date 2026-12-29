@@ -47,8 +47,9 @@
 /// `audit_persisted: false` (and `Sec-Audit-Failed: true`) means the change committed and its
 /// outcome audit row could not be stored. Refusals, fixed text: 400 `bad_body` or `bad_request`,
 /// 403, 404 `not_found`, 409 `wrong_state` / `attempt_mismatch` / `in_flight` / `preview_stale` /
-/// `payload_expired` / `effect_unknown` / `check_open` / `duplicate_found` (the last two only for
-/// `send_again` and its preview; the request's current state is named in the remediation), 413, 422
+/// `payload_expired` / `effect_unknown` / `check_open` / `duplicate_found` (`check_open` only
+/// for `send_again` and its preview, `duplicate_found` for `send_again`, `replay` and the preview;
+/// the request's current state is named in the remediation), 413, 422
 /// `duplicate_risk_unconfirmed` / `not_replayable` (the remediation names the refusal a send would
 /// meet), 429 `queue_full` with `Retry-After` and `retry_after_ms` (30 seconds), 503 `unavailable`
 /// with `Retry-After` and `retry_after_ms` (5 seconds; nothing was changed), 503 `outcome_unknown`
@@ -215,10 +216,12 @@ struct ResolutionRefusal {
                      "wait for the check to end, then read the request again; it can be marked "
                      "delivered or abandoned meanwhile, but not sent again");
     case ResolutionError::DuplicateFound:
-        // For good: the request is never sent again.
+        // For good: no send_again or replay is accepted, whether the request waits in
+        // needs_resolution or is dead. One text serves both states: the request names the actions
+        // it accepts.
         return fault(409,
-                     "the request cannot be sent again; read the vendor's records and mark the "
-                     "request delivered or abandoned");
+                     "the request cannot be sent again; read the vendor's records, and take only "
+                     "an action the request lists in accepted_actions");
     case ResolutionError::Unavailable:
         return ResolutionRefusal{503,
                                  resolution_error_name(error),

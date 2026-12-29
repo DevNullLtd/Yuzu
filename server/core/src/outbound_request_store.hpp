@@ -24,8 +24,8 @@
 /// Nothing in this store moves a request with an open check to `pending`, `retry_wait` or `dead`:
 /// the check claim ends in `needs_resolution`, or in `delivered` when the check found one row (an
 /// operator can also end the request as `delivered` or `abandoned`),
-/// and `resolve_send_again` is refused while a check is open and for good once a check found more
-/// than one row.
+/// and `resolve_send_again` is refused while a check is open. Once a check found more than one row
+/// `resolve_send_again` and `replay_dead` are both refused, whatever state the request is in.
 ///
 /// Writes here: enqueue (a new `pending` request, deduplicated by caller key, under a global queue
 /// cap), expire_due (a `pending` or `retry_wait` request past its expiry becomes `expired`) and,
@@ -441,9 +441,10 @@ public:
     /// keyed `dead` request already counts toward its submitter's cap, an unkeyed one toward none.
     /// A request that is not `dead`, whose attempt number differs, whose payload was dropped or
     /// that still owes the sender's outcome row (`audit_owed`; the flag is never changed here, see
-    /// cancel) answers `applied = false` and is left as it was, with no cap check (the caller reads
-    /// `head_of` and `payload_dropped` to tell which). NotFound when no request has the id; Busy
-    /// when the lock or a statement waited past its bound.
+    /// cancel) or on which a check found more than one row (`duplicate_found`, which a late answer
+    /// can set on a request already sent again) answers `applied = false` and is left as it was,
+    /// with no cap check (the caller reads `head_of` and `payload_dropped` to tell which). NotFound
+    /// when no request has the id; Busy when the lock or a statement waited past its bound.
     [[nodiscard]] Result<TransitionOutcome>
     replay_dead(std::string_view id, std::int32_t attempt_no, std::chrono::seconds ttl);
     /// Whether the request's payload has been dropped (`payload_dropped_at` is set). NotFound for

@@ -202,8 +202,9 @@ later; a sender must judge every address again when it sends.
 `retry_in_seconds`) and one `health` word, with the list's `total` and `circuit_known`. It needs
 `OutboundConnection:Read` and `OutboundRequest:Read`, writes no audit row and is a snapshot of the
 moment it is read. The panel, this route and the MCP tool read the same figures. The number of requests
-whose check is open is shown on the panel only: this route, the MCP tool and the request list do not carry
-it, so read a request's single get for its `check`.
+whose check is open on each connection is shown on the panel only: this route, the MCP tool and the request
+list do not carry it. The gauge `yuzu_server_outbound_probes_open` counts them across all connections, and a
+request's single get shows its own `check`.
 
 `health` is the first that applies of `paused`, `circuit_open`, `circuit_half_open` and
 `needs_resolution` (a request is held for an operator: a request in `needs_resolution` whose automatic check is open and before its deadline is waiting for the server, not for you, and does not count), else `ok`. **The circuit state is the leader replica's.** The

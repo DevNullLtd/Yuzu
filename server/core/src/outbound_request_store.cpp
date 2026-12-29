@@ -1643,8 +1643,9 @@ OutboundRequestStore::claim_next(const LeaderFence& fence, std::chrono::seconds 
         // has come (`probe_next_at`) and whose deadline has not. The check arm ignores `expires_at`
         // (a check is a read) and the ordering rule (the request is the head of its key itself);
         // the one-sending rule and the exclusion set apply to both. The claim of a check sets
-        // `claim_is_probe`; the outer WHERE repeats each arm's guards, so a row that changed since
-        // the pick is not claimed.
+        // `claim_is_probe`; the outer WHERE repeats the check arm's guards and the send arm's state
+        // and owed-row guards (not its time and expiry tests), so a row whose state or owed flag
+        // changed since the pick is not claimed.
         const std::string send_arm =
             "r.state IN ('pending','retry_wait') AND r.next_attempt_at <= now() AND r.expires_at > "
             "now() AND NOT (r.audit_owed AND r.state = 'retry_wait')";
@@ -2675,8 +2676,8 @@ OutboundRequestStore::replay_dead(std::string_view id, std::int32_t attempt_no,
         const pg::PgResult head = pg::exec_params(
             conn,
             "SELECT state, attempt_no, submitter, body_bytes, ordering_key IS NOT NULL, "
-            "payload_dropped_at IS NOT NULL, audit_owed FROM outbound_request_store.request "
-            "WHERE id = $1::uuid FOR UPDATE",
+            "payload_dropped_at IS NOT NULL, audit_owed, duplicate_found FROM "
+            "outbound_request_store.request WHERE id = $1::uuid FOR UPDATE",
             std::vector<std::string>{std::string{id}});
         const auto head_rows = returning_rows(head, "replay read failed", fault);
         if (!head_rows)
@@ -2696,10 +2697,12 @@ OutboundRequestStore::replay_dead(std::string_view id, std::int32_t attempt_no,
         const bool keyed = text_at(head, 0, 4) == "t";
         const bool dropped = text_at(head, 0, 5) == "t";
         const bool owed = text_at(head, 0, 6) == "t";
+        const bool duplicate = text_at(head, 0, 7) == "t";
         // Not applied, before the cap check: the row is left as it was. A request that owes the
         // sender's outcome row is refused as the other operator changes refuse it (the owed row is
-        // stored and the flag cleared first).
-        if (*state != RequestState::Dead || *attempt != attempt_no || dropped || owed)
+        // stored and the flag cleared first). A request on which a check found more than one row
+        // is refused too, whichever generation the finding arrived in: a replay is a send again.
+        if (*state != RequestState::Dead || *attempt != attempt_no || dropped || owed || duplicate)
             return true;
 
         // The caps, as for an enqueue. The replayed row is read by the count only when it is keyed
@@ -2727,7 +2730,8 @@ OutboundRequestStore::replay_dead(std::string_view id, std::int32_t attempt_no,
         // generation + 1 changes the wire key the vendor sees. `attempt_no` keeps counting, and
         // `expires_at` is reset so the expiry pass does not end the request at once. The ordering
         // key and sequence, the caller key and the payload digest are not touched, and a request
-        // whose payload was dropped or that owes the sender's outcome row never matches.
+        // whose payload was dropped, that owes the sender's outcome row or on which a check found
+        // more than one row never matches.
         const pg::PgResult res = pg::exec_params(
             conn,
             "UPDATE outbound_request_store.request SET state = 'pending', outcome_reason = $3, "
@@ -2735,7 +2739,7 @@ OutboundRequestStore::replay_dead(std::string_view id, std::int32_t attempt_no,
             "next_attempt_at = now(), expires_at = now() + make_interval(secs => "
             "$4::double precision), updated_at = now() WHERE id = $1::uuid AND state = 'dead' "
             "AND attempt_no = $2::integer AND payload_dropped_at IS NULL AND NOT audit_owed "
-            "RETURNING state, generation",
+            "AND NOT duplicate_found RETURNING state, generation",
             std::vector<std::optional<std::string>>{std::string{id}, std::to_string(attempt_no),
                                                     std::string{reason::kOperatorReplayed},
                                                     std::to_string(ttl.count())});

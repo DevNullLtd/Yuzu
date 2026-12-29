@@ -100,12 +100,15 @@
 ///
 /// OPEN CHECK. A request whose class C mutation left an unclear send waits in `needs_resolution`
 /// while the sender's check is open. `send_again`, and the preview of it, are refused while
-/// the check is open (CheckOpen) and, for good, after it found more than one row (DuplicateFound):
-/// the service reads both from the request's head before it writes anything, and the store's guard
-/// is the authority, so a request whose check opened or whose duplicate was found after the first
-/// read is refused with the same answer from a fresh read. `delivered` and `abandon` are allowed
-/// while the check waits (the request is in `needs_resolution`); while a check is being sent the
-/// state is `sending`, a cancel is refused as InFlight and every other action as WrongState.
+/// the check is open (CheckOpen) and, for good, after it found more than one row (DuplicateFound).
+/// A `replay` of a `dead` request, and the preview of it, are refused DuplicateFound too when a
+/// check found more than one row: a late answer can set that on a request an operator already sent
+/// again. The service reads both from the request's head before it writes anything, and the
+/// store's guard is the authority, so a request whose check opened or whose duplicate was found
+/// after the first read is refused with the same answer from a fresh read. `delivered` and
+/// `abandon` are allowed while the check waits (the request is in `needs_resolution`); while a
+/// check is being sent the state is `sending`, a cancel is refused as InFlight and every other
+/// action as WrongState.
 ///
 /// The service opens no credential, resolves no name and sends nothing. The caller authorises the
 /// operator; the service records who it was told. A re-sent request keeps its original submitter:
@@ -205,7 +208,7 @@ enum class ResolutionError : std::uint8_t {
     EffectUnknown,            ///< replay: the attempt of the latest claim may have had an effect
     OutcomeUnknown,           ///< the change matched but its commit is not confirmed
     CheckOpen,                ///< send_again: the request's check is still open
-    DuplicateFound,           ///< send_again: the check found more than one row
+    DuplicateFound,           ///< send_again or replay: the check found more than one row
     kCount,
 };
 
@@ -486,7 +489,9 @@ public:
 
     /// Replay a `dead` request as a new generation; see REPLAY above and ReplayCommand. The
     /// request gets a full default lifetime (kDefaultTtl) from now and keeps its submitter, its
-    /// ordering key and its place in the key's order. Refusals, in order: BadRequest (no row), then
+    /// ordering key and its place in the key's order. A request on which a check found more than
+    /// one row is DuplicateFound, with nothing written (see OPEN CHECK). Refusals, in order:
+    /// BadRequest (no row), then
     /// after the `attempted` row: WrongState, AttemptMismatch, PayloadExpired, EffectUnknown,
     /// NotReplayable, PreviewStale, then QueueFull, and WrongState, AttemptMismatch or
     /// PayloadExpired again when the request moved between the checks and the change. NotFound and
@@ -497,7 +502,8 @@ public:
     /// What the next send of request `id` would be, with personal values masked, and the token a
     /// replay or `send_again` must carry. Works on a `dead` or `needs_resolution` request (any
     /// other state is WrongState); a `needs_resolution` request whose check is open is CheckOpen,
-    /// and one whose check found more than one row DuplicateFound. A request that could not be sent
+    /// and a `needs_resolution` or `dead` request whose check found more than one row
+    /// DuplicateFound. A request that could not be sent
     /// as it stands is NotReplayable (PayloadExpired when its payload is gone); a paused connection
     /// is not a refusal. The service writes no audit row and counts the action `preview`.
     [[nodiscard]] Result<ReplayPreview> preview(const Actor& actor, std::string_view id);
