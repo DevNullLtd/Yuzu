@@ -19,8 +19,6 @@
   "asset_tags.sync": "None",
   "bitlocker.state": "None",
   "certificates.delete": "AdminOrApproval",
-  "certificates.details": "None",
-  "certificates.list": "None",
   "chargen.chargen_start": "AdminOrApproval",
   "chargen.chargen_stop": "None",
   "content_dist.cleanup": "AdminOrApproval",

@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <limits>
 
+#include "outbound_encoders.hpp" // is_wire_key: the wire key charset
 #include "outbound_strict_json.hpp"
 #include "outbound_url_policy.hpp" // url_has_control_bytes: the one C0/DEL rule
 
@@ -244,6 +245,48 @@ bool extract_all(const RequestDefinition& def, LazyBody& body, HeaderView header
     return reference_failed;
 }
 
+// --- probe --------------------------------------------------------------------------------------
+
+/// A 2xx answer that is not a complete, checked list, or a refused definition or wire key at any
+/// status: a read that failed, undecidable. No rule decided the verdict, so no rule is named.
+void probe_unreadable(Evaluation& e) {
+    e.outcome = Out::ReadFailed;
+    e.by_rule = false;
+    e.rule_index.reset();
+    e.undecidable = true;
+}
+
+/// How many rows `list` holds, when it is an array and every element is an object whose `key`
+/// pointer is a string equal to `wire_key`; nullopt otherwise.
+std::optional<std::size_t> count_our_rows(const Json& list, const ProbeMatch& m,
+                                          std::string_view wire_key) {
+    if (!list.is_array())
+        return std::nullopt;
+    for (const auto& row : list) {
+        if (!row.is_object())
+            return std::nullopt;
+        const Json* key = pointer_get(row, m.key_pointer.ptr);
+        if (key == nullptr || !key->is_string() || key->get_ref<const std::string&>() != wire_key)
+            return std::nullopt;
+    }
+    return list.size();
+}
+
+/// The reference of the one matching row, by extract_one's rules for a reference.
+void read_probe_reference(const PackPointer& pointer, const Json& row, HeaderView headers,
+                          ProbeVerdict& out) {
+    ExtractionSpec spec;
+    spec.name = "reference";
+    spec.source = ExtractionSource::JsonPointer;
+    spec.pointer = pointer;
+    spec.is_reference = true;
+    auto value = extract_one(spec, &row, headers);
+    if (value.has_value())
+        out.reference = std::move(*value);
+    else
+        out.reference_fault = value.error();
+}
+
 } // namespace
 
 std::expected<std::string, ExtractFault>
@@ -291,10 +334,54 @@ ResponseVerdict evaluate_response(const RequestDefinition& def, const CompleteRe
     LazyBody body{response};
     decide(def, response, body, mutation, e);
 
+    // A read with `matches` is answered by evaluate_probe; a plain verdict of Delivered for it
+    // would read an unchecked list as a finding.
+    if (def.matches.has_value() && e.outcome == Out::Delivered) {
+        probe_unreadable(e);
+        return verdict;
+    }
+
     if (mutation && e.outcome == Out::Delivered &&
         extract_all(def, body, response.headers, verdict.extracted)) {
         e.outcome = Out::EffectAssumed;
     }
+    return verdict;
+}
+
+ProbeVerdict evaluate_probe(const RequestDefinition& def, std::string_view wire_key,
+                            const CompleteResponse& response, const EvalContext& ctx) {
+    ProbeVerdict verdict;
+    Evaluation& e = verdict.evaluation;
+    e.retry_after = read_throttle(ThrottleSource::RetryAfter, response.headers, ctx);
+
+    // Fail closed, as evaluate_response does: no finding without a valid definition that declares
+    // `matches` and a valid wire key.
+    if (validate_definition(def).has_value() || !def.matches.has_value() ||
+        !is_wire_key(wire_key)) {
+        probe_unreadable(e);
+        return verdict;
+    }
+
+    LazyBody body{response};
+    decide(def, response, body, /*mutation=*/false, e);
+    if (e.outcome != Out::Delivered)
+        return verdict; // the rules or the table said something else (or the body was unusable)
+
+    // Only a 200 is a complete list; the body must be usable and hold our answer.
+    const Json* doc = response.status == 200 ? body.get() : nullptr;
+    const ProbeMatch& m = *def.matches;
+    const Json* list = doc != nullptr ? pointer_get(*doc, m.result_pointer.ptr) : nullptr;
+    const auto count = list != nullptr ? count_our_rows(*list, m, wire_key) : std::nullopt;
+    if (!count.has_value()) {
+        probe_unreadable(e);
+        return verdict;
+    }
+
+    verdict.finding = *count == 0   ? ProbeFinding::None
+                      : *count == 1 ? ProbeFinding::One
+                                    : ProbeFinding::Many;
+    if (*verdict.finding == ProbeFinding::One && m.reference_pointer.has_value())
+        read_probe_reference(*m.reference_pointer, list->front(), response.headers, verdict);
     return verdict;
 }
 

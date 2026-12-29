@@ -1084,6 +1084,38 @@ used. When the quota is what failed, the alert job's own API call can fail too,
 so the red run may be the only sign. `build_fuzzers` still pages for the
 coverage report, but only when a live one exists, so that walk ends.
 
+### Gateway kTLS fuzzing (`gateway-ktls-fuzz.yml`)
+
+libFuzzer over the gateway's kTLS handshake NIF (`gateway/apps/yuzu_gw/c_src/yuzu_gw_ktls_nif.c`, the C that parses
+TLS records from unauthenticated agents), under ASan + UBSan + LSan, via `scripts/ci/gateway-ktls-fuzz.sh` (its header
+and `docs/erlang-gateway-build.md`, "The kTLS NIF"). It is separate from ClusterFuzzLite because the NIF needs OpenSSL 3
+and a current `<linux/tls.h>`, which the pinned OSS-Fuzz base-builder lacks; a hosted `ubuntu-24.04` runner gets both
+from apt. Not a required status check.
+
+| Trigger | Seconds per mode (two modes run concurrently) |
+|---|---|
+| `pull_request` to dev/main touching the NIF, `c_src/fuzz/`, the script or the workflow | 240 |
+| push to dev on the same paths | 900 |
+| `schedule`, 03:17 UTC daily, checks out **dev** (main lags and lacks the NIF until a release) | 1800 |
+| `workflow_dispatch` (`seconds`, 1..3000) | 900 by default |
+
+`schedule` and `workflow_dispatch` fire only once the workflow file is on main; until then the PR and push-to-dev legs
+are the only live ones. The corpus persists in the GHA cache as an additive cache (daily time-bucket key, restored from
+the three named previous days, saved only by non-PR runs whose fuzz step passed, after the merge-minimise). The
+repository is public and the NIF parses unauthenticated bytes, so no run, of any trigger, publishes a reproducer or a
+crash location (`SECURITY.md`): nothing is uploaded, the step log carries only each mode's statistics, never a sanitizer
+report, and the logs left on the runner are redacted of input bytes (`KTLS_FUZZ_REDACT_INPUTS=1`). Reproduce locally
+with the script, which prints the reports when run by hand. A red non-PR run opens or comments on a
+`gateway-ktls-fuzz-broken` issue, which a human closes after the fix; a memory-safety finding is triaged under
+`SECURITY.md`, not in that issue. Each mode's statistics and corpus size go to the job summary.
+
+Accepted residual (owner Nathan, 2026-12-06): a red run, and the issue it opens, is public, so anyone can see THAT a
+failure exists and when; not where or how. No CI leg is set up to run the live kernel-TLS eunit tests or the NIF's
+kernel paths on a real kernel (nothing sets `YUZU_REQUIRE_KTLS_TESTS`): a self-hosted Big Tam job (needs `libssl-dev`
+and the `tls` module) is deferred to wave 2. Installing `libssl-dev` on Big Tam does not change what the release
+packages carry: `release.yml` `build-gateway` sets `YUZU_GW_KTLS_NIF=disabled`, and its "Assert no kTLS NIF in the
+gateway packages" step fails the release if the NIF is in the tarball, `.deb` or `.rpm`.
+
 ### Capability matrix drift gate (`check-capability-matrix.sh`, #2204)
 
 Runs on every Linux CI leg immediately after `Build`, once
@@ -2879,7 +2911,7 @@ root-key case), by `test_spark_mechanism.cpp` through its `skip_or_fail_registry
 user: a key directly under `bam` was allowed, `bam\State\UserSettings` was refused; LOCAL SYSTEM could write both on that host; the Windows CI leg's own account is not LOCAL SYSTEM and was refused at `bam\State\UserSettings` in CI run 43294719354, #7637), and then
 the case SKIPs even with the flag set. The exclusion is proven live only where the account may write (e.g. a LOCAL SYSTEM
 host), so while the Windows runner's account stays refused CI does not run it (#7637; the missing test of the skip
-decision is #7638). Any other failure of that case still fails the job, including a refusal to open `bam\State` for reading, which has not been measured (#7637). The other two are deliberate bare SKIPs in the Spark Registry `[7877]` cases (`test_spark_mechanism.cpp`, header of the `[7877]` helpers): `skip_hkcr_case_under_local_system` (a LocalSystem token has no per-user class view) and `skip_unless_root_serial_host`, which skips cases N15 and N15m unless `YUZU_REGISTRY_ROOT_SERIAL=1` is set. No workflow sets that variable (it is a property of a host that runs one job at a time), so N15 and N15m never run in CI, and N14's exact-count half is gated by `root_serial_host()` (a query, not a skip: the rest of N14 runs in CI): the exact-count proof of the predefined-root guards is rig-only, and CI covers the guards through N15c (a bounded count) and `tests/test_registry_root_guard_lexical.py`. Two classes were added with the Registry ancestor chain (#7877 R3 PR-A). The fourth is the hive-privilege skip: the scratch-hive cases (W9c, W20a, W20b) are BARE SKIPs when the token cannot enable SeBackupPrivilege or SeRestorePrivilege (`skip_hive_case`), even with the flag set, because an account without those privileges cannot load a scratch hive. On PR #9660's CI run 47676308782 (head 8a85db83ed, Windows MSVC debug) W20b, W20a and W9c ran for real, so the CI leg's account holds both privileges and CI does prove those three cases there; the skip stays correct for a runner whose account lacks the privileges, and how often it happens on the shared pool is unmeasured (#9657). The rig also runs them, under an elevated Administrator and under NT AUTHORITY\SYSTEM; the SYSTEM run is rig-only and is NOT the CI identity. The fifth is the inconclusive-noise class: a chain case that cannot reach its assertion (a shared-node signal between a case's mutation and the end of its 700 ms quiet window, a premise the box did not meet, a slow box) is a bare SKIP on CI, counted in a process tally that a tally case reports as the count so far (the order of the cases is random by default and no shard passes `--order`, so that case is not last; Catch2's own skipped total is the complete figure) (a case that only loses its exact-count checks WARNs and continues; that is not a skip; the A-6a cases judge the window quiet only if the mechanism saw no chain signal since it was built, so a signal during set-up, whose verification can land inside the window, also takes that path and is not a failure), and a FAILURE on a box where `YUZU_R3_REQUIRE_QUIET=1` is set. Quiet-window proofs are serial-only: the operator of a rig sets the variable for serial single-filter runs, and a concurrent whole-suite run leaves it unset and reports the tally, because sibling shards write under HKCU\Software (node 1 of every chain) and the concurrent arrangement cannot be quiet. The job-level
+decision is #7638). Any other failure of that case still fails the job, including a refusal to open `bam\State` for reading, which has not been measured (#7637). The other two are deliberate bare SKIPs in the Spark Registry `[7877]` cases (`test_spark_mechanism.cpp`, header of the `[7877]` helpers): `skip_hkcr_case_under_local_system` (a LocalSystem token has no per-user class view) and `skip_unless_root_serial_host`, which skips cases N15 and N15m unless `YUZU_REGISTRY_ROOT_SERIAL=1` is set. No workflow sets that variable (it is a property of a host that runs one job at a time), so N15 and N15m never run in CI, and N14's exact-count half is gated by `root_serial_host()` (a query, not a skip: the rest of N14 runs in CI): the exact-count proof of the predefined-root guards is rig-only, and CI covers the guards through N15c (a bounded count) and `tests/test_registry_root_guard_lexical.py`. Two classes were added with the Registry ancestor chain (#7877 R3 PR-A). The fourth is the hive-privilege skip: the scratch-hive cases (W9c, W20a, W20b) are BARE SKIPs when the token cannot enable SeBackupPrivilege or SeRestorePrivilege (`skip_hive_case`), even with the flag set, because an account without those privileges cannot load a scratch hive. On PR #9660's CI run 47676308782 (head 8a85db83ed, Windows MSVC debug) W20b, W20a and W9c ran for real, so the CI leg's account holds both privileges and CI does prove those three cases there; the skip stays correct for a runner whose account lacks the privileges, and how often it happens on the shared pool is unmeasured (#9657). The rig also runs them, under an elevated Administrator and under NT AUTHORITY\SYSTEM; the SYSTEM run is rig-only and is NOT the CI identity. The fifth is the inconclusive-noise class: a chain case that cannot reach its assertion (a shared-node signal between a case's mutation and the end of its 700 ms quiet window, a premise the box did not meet, a slow box) is a bare SKIP on CI, counted in a process tally that a tally case reports as the count so far (the order of the cases is random by default and no shard passes `--order`, so that case is not last; Catch2's own skipped total is the complete figure) (a case that only loses its exact-count checks WARNs and continues; that is not a skip; the A-6a cases judge the window quiet only if the shared-node canary saw no change since the mechanism was built, so a signal during set-up, whose verification can land inside the window, also takes that path and is not a failure), and a FAILURE on a box where `YUZU_R3_REQUIRE_QUIET=1` is set. Quiet-window proofs are serial-only: the operator of a rig sets the variable for serial single-filter runs, and a concurrent whole-suite run leaves it unset and reports the tally, because sibling shards write under HKCU\Software (node 1 of every chain) and the concurrent arrangement cannot be quiet. Whether a run was disturbed is decided by a shared-node canary in the test harness (an independent watch on HKCU\Software, armed before the mechanism), never by the mechanism's own `chain_signals`. Where a case checks for quiet since the mechanism was built, a run whose mechanism counted more chain signals than the case's own while the canary saw no change FAILS (#9604 governance, UP-6); a window measured from a later baseline is decided by the canary alone, and a change landing while the canary re-arms can make such a window read quiet, which can only fail an exact check, never hide one. Each test process that runs a chain case (an `[r3chain]` case, or a "Registry held check (real mechanism)" case; the held-check cases run in shard B) or records an inconclusive run writes one line, `cases=<M> inconclusive=<N>`, to `r3chain-inconclusive.<pid>.txt` in `YUZU_R3CHAIN_REPORT_DIR` when that variable is set; the Windows job sets it to its `meson-logs` directory, and its "Surface the r3chain inconclusive rate" step lists every such file and the totals in the job summary, with a note when the totals are above 25%. It adds no annotation: the 25% threshold is not yet calibrated against CI history (light churn on a rig already reaches about 35%), and the step never fails the job. N counts records (a case with sections can record more than once), M counts chain cases, and a flake-retry rerun of one case writes its own file; a process that crashes or times out writes none. The four runner agents share one workspace, so a concurrent run of the same build type can clear or add files in the directory the step lists. The job-level
 `YUZU_TEST_REGISTRY_SCOPE` (`<run id>-<attempt>-<build type>`) puts every scratch key under
 `YuzuTest-<scope>-`, so two test phases sharing a box through the 2-slot gate judge only their own keys. The script
 scans only the direct children named `YuzuTest-*` of `HKLM\SOFTWARE`, its `Wow6432Node`, `HKCU\Software` and (for the
@@ -4958,10 +4990,11 @@ tests at a time and the gates four on Linux and Windows, so expect longer times 
 
 Linux selects `--suite docs … --suite platform`; Windows selects `--suite agent
 --suite platform --suite proto --suite echo --suite gateway` (not `docs`) with `--exclude-suite docs --exclude-suite trial` on its coverage guard; macOS runs
-everything but `--no-suite docs --no-suite trial`. The six dual-labelled node tests
+everything but `--no-suite docs --no-suite trial`. The seven dual-labelled node tests
 (`shell bell script behaviour`, `tokens page rotate behaviour`,
 `echo timeline script behaviour`, `mcp http adapter behaviour`,
-`swagger page behaviour` and `executions drawer script behaviour`; `['server', 'docs']`)
+`swagger page behaviour`, `executions drawer script behaviour` and
+`session activity marker`; `['server', 'docs']`)
 therefore no longer run on Windows or macOS, by intent. Like its siblings, the
 `mcp http adapter behaviour` test skips (exit 77) wherever `node` is absent.
 Before moving an entry, grep the docs-suite tests, Python and shell, for a
@@ -5572,9 +5605,9 @@ E under four overlapping test phases is an ESTIMATE, about 139 s (58% of 240 s),
 the agent shards degrade like the server suite, not a measurement.
 Shard F (#7877 R3 PR-A) is the dedicated `[r3chain]` shard for the Registry ancestor-chain
 cases, carved after E and before D. A new Registry chain case MUST carry `[r3chain]` (a case that
-does not runs in shard D, which has almost no headroom). F holds the 67 Windows chain cases of
-`test_spark_mechanism.cpp` and the 52 cross-platform pure model cases of
-`test_spark_registry_chain.cpp`, 119 cases in all, so it is non-empty on Linux and macOS (52
+does not runs in shard D, which has almost no headroom). F holds the 71 Windows chain cases of
+`test_spark_mechanism.cpp` and the 59 cross-platform pure model cases of
+`test_spark_registry_chain.cpp`, 130 cases in all, so it is non-empty on Linux and macOS (59
 cases) and the checker's `matched ZERO cases` guard holds there. The chain cases keep `[7877]`
 and every other tag; shards A, B, C and D carry `~[r3chain]`, so a `[r3chain]` case runs in F
 only, and F carries `~[f2sentinel]`, so E stays first. Shard D measured 118 s standalone on the
@@ -5638,6 +5671,10 @@ all four whole-suite runs were clean (the A-6a failures of the earlier four did 
 does not establish that the failures are fixed. F ran 122.39 to 122.95 s here against 120.17 to 121.19 s in the previous
 burst at the same case count; the cause of the difference is not established. The trigger above has fired on the rig in
 this burst as well.
+At 127 cases (commit d9dac21658, #10167; one Windows rig, weecolin; a release build, where a PR or `dev` push CI run
+builds Windows in debug), three serial runs of the shard alone took 134.8, 134.5 and 133.3 s wall, all
+passing, over the 120 s split trigger. The three model cases added after that commit (130 in all) are not
+in those timings.
 The rig figures are single-rig and author-run; the one CI sample (run 47676308782) is marked as
 such. The budget for each shard is at most 120 s, and past that the shard is split, never given a
 longer timeout.

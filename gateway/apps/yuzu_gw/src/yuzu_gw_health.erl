@@ -35,7 +35,7 @@
 
 %% API
 -export([start_link/0, port/0]).
--export([check_upstream_tls_files/0]). %% for testing
+-export([check_upstream_tls_files/0, check_ktls/0]). %% for testing
 
 %% gen_server callbacks
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2]).
@@ -193,6 +193,7 @@ readiness_check() ->
         check_process(<<"agent_sup">>, yuzu_gw_agent_sup),
         check_process(<<"router">>, yuzu_gw_router),
         check_listeners(),
+        check_ktls(),
         check_upstream_tls_files(),
         check_circuit_breaker()
     ],
@@ -231,6 +232,19 @@ listeners_ready([_ | _] = Listeners) ->
                  orelse allow_no_listeners());
 listeners_ready(_) ->
     false.
+
+%% A listener configured `ktls => true' is served only while the kTLS NIF is
+%% loaded and a live listener owns the handshake context
+%% (yuzu_gw_ktls_transport:ready/0). Without them ranch still accepts and every
+%% handshake is refused, which listener_running/1 cannot see.
+check_ktls() ->
+    Listeners = application:get_env(yuzu_gw, grpc_listeners, []),
+    Ktls = yuzu_grpc_listener:proper_list(Listeners)
+        andalso lists:any(fun ktls_listener/1, Listeners),
+    {<<"ktls">>, (not Ktls) orelse yuzu_gw_ktls_transport:ready()}.
+
+ktls_listener(#{tls := #{ktls := true}}) -> true;
+ktls_listener(_) -> false.
 
 allow_no_listeners() ->
     application:get_env(yuzu_gw, allow_no_listeners, false) =:= true.

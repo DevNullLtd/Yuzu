@@ -165,6 +165,18 @@ Each case also checks invariants that involve no timing:
 | `guardian_replay_wave` | every agent was marked owed and replayed (the agent answers `hold` with `held` and `replay` with a full tail of frames and `done`), nothing was owed, asked or held at the end within the cap, no report was refused or given up, no more replays were out at once than the bounds hold full tails of 384 entries and 768 KiB (literals, so a smaller counted tail in the gateway fails it), and the hold never passed half of its limits or one address's share when that is less. At 5,000 agents with 1,792-byte frames: 1.92 million frames, drained in 160 s, about 31 agents a second, peak held 65.3 MB of a 67.1 MB bound (an estimate of the gateway's pacing, with a fast server answering in 1 to 2 ms and simulated agents, measured during the review of the work (the commit it ran at is not recorded) and not re-measured since; every agent was on one address, so the one-address share was the bound) |
 | every case that registers its agents first | no registration is replayed during that setup (the server lost nothing) |
 
+`gateway_crash` counts every `Register` attempt to the new gateway that did not
+succeed as a failure. Because of the bound on agent sessions being started
+(`owner_start_backlog_max`, default 4000; see the Gateway guide), the gateway
+refuses `Register` on purpose (`UNAVAILABLE`) while that many sessions are being
+started, and the simulated fleet reconnects in step. The CI size is 500 agents,
+below the default bound of 4000. At a size above the bound
+`no_register_failures_after_restart` can fail for refusals that are intended:
+the report's `register_failure_reasons_after_restart` gives the gRPC status of
+each failed attempt, so this refusal reads there as any other `UNAVAILABLE`, and
+the suite does not yet count these refusals apart from other failures. The 5,000
+and 25,000 agent figures on this page were measured before the bound existed.
+
 Several of these fail on the gateway as of commit 29a8e655b (see the numbers
 below). The suite therefore has two groups with the same cases:
 
@@ -327,9 +339,10 @@ Each simulated agent:
 - registers with the 69-plugin `RegisterRequest` (about 9 KB encoded, as for
   every case);
 - holds `Subscribe` open;
-- sends `Heartbeat` every 30 s (`YUZU_GW_SCALE_HB_MS`) with `sent_at`, the 97
-  `yuzu.*` status tags of `heartbeat_tags.eterm` (every tag key the agent core
-  names, with healthy-agent values; the upper end of the core set) and a
+- sends `Heartbeat` every 30 s (`YUZU_GW_SCALE_HB_MS`) with `sent_at`, the
+  `yuzu.*` status tags of `heartbeat_tags.eterm` (healthy-agent values; most of the keys
+  in `status_tag_classes.hpp`, not all of them; dated results below state their own count)
+  and a
   `fleet_snapshot_json` on every heartbeat.
 
 The fleet snapshot. `agents/core/src/agent.cpp` runs `tar.fleet_snapshot` every

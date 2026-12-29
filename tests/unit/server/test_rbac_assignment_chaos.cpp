@@ -215,6 +215,13 @@ MutualRace race_mutual_removal(RbacRoleHarness& h) {
 /// are inside the guard. The sessions' query text and state are NOT used: pg_stat_activity reads a
 /// backend's fields non-atomically, so a waiter can briefly show its previous statement.
 int guard_waiters(PGconn* conn) {
+    // The poll runs on the lock holder's connection, INSIDE its open transaction, and Postgres
+    // reads pg_stat_activity once per transaction and serves that snapshot to every later read in
+    // it. Without discarding it, a first poll that ran before either worker reached the lock
+    // (common on a loaded host) answered 0 for the whole 5 s window: neither park was seen, both
+    // workers hit their lock_timeout, and the race read as lost.
+    if (!pg::exec_params(conn, "SELECT pg_stat_clear_snapshot()", std::vector<std::string>{}).ok())
+        return -1;
     auto r = pg::exec_params(conn,
                              "SELECT count(*) FROM pg_stat_activity "
                              "WHERE datname = current_database() AND pid <> pg_backend_pid() "

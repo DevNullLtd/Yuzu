@@ -70,10 +70,12 @@
 #include "../test_log_capture.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iterator>
 #include <memory>
 #include <optional>
@@ -81,6 +83,7 @@
 #include <regex>
 #include <stdexcept>
 #include <string>
+#include <atomic>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -384,6 +387,308 @@ TEST_CASE("process_gateway_response: FAILURE preserves error_detail and executio
     CHECK(rows[0].error_detail == "plugin returned non-zero");
     CHECK(rows[0].execution_id == "exec-fail");
     CHECK(rows[0].status == static_cast<int>(apb::CommandResponse::FAILURE));
+}
+
+// ── Response ingest admission (response_ingest_gate.hpp) ───────────────────
+//
+// A gateway frame's store and tracker writes run only once an ingest permit is free: with the
+// one permit held elsewhere, process_gateway_response WAITS (nothing stored, one waiter) and
+// stores the frame once the permit is released, never drops it. The direct Subscribe twin has no
+// unit harness; tests/test_response_ingest_gate_wiring_lexical.py pins it.
+TEST_CASE("process_gateway_response: waits for an ingest permit and then stores the frame",
+          "[pg][agent_service][ingest_gate]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GatewayResponseHarness h(pool);
+    TrackerScope ts{h.svc, pool};
+    h.svc.record_command_dispatch("cmd-gate", "echo", "", "exec-gate");
+    h.svc.set_response_ingest_capacity(1);
+
+    auto held = h.svc.response_ingest_gate().enter(yuzu::server::IngestPath::kGateway);
+    std::atomic<bool> returned{false};
+    std::thread frame_thread([&] {
+        auto resp = GatewayResponseHarness::make_response("cmd-gate", apb::CommandResponse::SUCCESS);
+        h.svc.process_gateway_response("agent-1", resp);
+        returned = true;
+    });
+    for (int i = 0; i < 200 && h.svc.response_ingest_gate().waiting() == 0; ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds{5});
+    CHECK(h.svc.response_ingest_gate().waiting() == 1);
+    CHECK_FALSE(returned.load());
+    {
+        auto rows = h.responses.query_by_execution("exec-gate", kAllRows);
+        REQUIRE(rows.has_value());
+        CHECK(rows->empty()); // not stored while waiting
+    }
+    { auto release = std::move(held); }
+    frame_thread.join();
+    CHECK(returned.load());
+    auto rows = h.responses.query_by_execution("exec-gate", kAllRows);
+    REQUIRE(rows.has_value());
+    REQUIRE(rows->size() == 1);
+    CHECK((*rows)[0].status == static_cast<int>(apb::CommandResponse::SUCCESS));
+    CHECK(h.svc.response_ingest_gate().in_use() == 0);
+}
+
+// A gateway frame that gets no permit within the wait budget is dropped on the counted path:
+// nothing stored, ingest_dropped_total{reason=ingest_gate_timeout} incremented, and the pair is
+// recorded as not fully stored (the in-memory unverified-frame record), with no database work.
+TEST_CASE("process_gateway_response: a frame past the ingest wait budget is dropped and counted",
+          "[pg][agent_service][ingest_gate]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GatewayResponseHarness h(pool);
+    TrackerScope ts{h.svc, pool};
+    h.svc.record_command_dispatch("cmd-late", "echo", "", "exec-late");
+    h.svc.set_response_ingest_capacity(1);
+    h.svc.set_response_ingest_wait_budget(std::chrono::milliseconds{100});
+
+    auto held = h.svc.response_ingest_gate().enter(yuzu::server::IngestPath::kDirect);
+    std::thread frame_thread([&] {
+        auto resp = GatewayResponseHarness::make_response("cmd-late", apb::CommandResponse::SUCCESS);
+        h.svc.process_gateway_response("agent-1", resp);
+    });
+    frame_thread.join(); // returns after the budget, without the permit
+    { auto release = std::move(held); }
+    CHECK(h.metrics
+              .counter("yuzu_server_response_ingest_dropped_total",
+                       {{"reason", "ingest_gate_timeout"}})
+              .value() == 1);
+    CHECK(h.svc.response_recorded_unverified("cmd-late", "agent-1"));
+    auto rows = h.responses.query_by_execution("exec-late", kAllRows);
+    REQUIRE(rows.has_value());
+    CHECK(rows->empty());
+}
+
+// Gate 3 F5: a batch end's synthetic outcomes give their protective permit back every
+// kSyntheticOutcomesPerPermit outcomes, so another protective answer waiting behind them is
+// admitted part-way through (FIFO), not after the whole set; and none of the set is dropped.
+TEST_CASE("process_gateway_synthetic_outcomes: gives its permit back part-way, drops nothing",
+          "[pg][agent_service][ingest_gate][f5]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GatewayResponseHarness h(pool);
+    TrackerScope ts{h.svc, pool};
+    h.svc.record_command_dispatch("cmd-chunk", "firewall", "", "exec-chunk");
+    constexpr std::size_t kN = 100;
+    std::vector<yuzu::server::GatewaySyntheticOutcome> outcomes;
+    for (std::size_t i = 0; i < kN; ++i)
+        outcomes.push_back({"agent-" + std::to_string(i),
+                            yuzu::server::build_gateway_forward_terminal_failure(
+                                "cmd-chunk", "gateway_no_response", "no answer")});
+    h.svc.set_response_ingest_capacity(1); // 0 = unbounded: the gate would admit everyone
+    auto& gate = h.svc.response_ingest_gate();
+    const auto poll = [](auto&& pred) {
+        for (int i = 0; i < 2000 && !pred(); ++i)
+            std::this_thread::sleep_for(std::chrono::milliseconds{5});
+        return pred();
+    };
+
+    // Both protective permits are held by two holder threads (a thread re-entering the gate
+    // reuses its own permit, so each holder needs its own thread).
+    std::array<std::atomic<bool>, 2> release_holder{};
+    std::atomic<int> holders_in{0};
+    std::atomic<bool> abandon{false};
+    std::atomic<bool> release_other{false};
+    std::vector<std::thread> holders;
+    std::thread batch;
+    std::thread other;
+    // A failed REQUIRE unwinds through here: every thread is released and joined (bounded).
+    struct Joiner {
+        std::function<void()> fn;
+        ~Joiner() { fn(); }
+    } const joiner{[&] {
+        for (auto& r : release_holder)
+            r = true;
+        release_other = true;
+        abandon = true;
+        for (auto* t : {&batch, &other})
+            if (t->joinable())
+                t->join();
+        for (auto& t : holders)
+            if (t.joinable())
+                t.join();
+    }};
+    for (int k = 0; k < 2; ++k)
+        holders.emplace_back([&, k] {
+            auto p = gate.enter(yuzu::server::IngestPath::kProtective);
+            if (p.admitted())
+                ++holders_in;
+            for (int i = 0; i < 6000 && !release_holder[k]; ++i) // bounded: 30 s
+                std::this_thread::sleep_for(std::chrono::milliseconds{5});
+        });
+    REQUIRE(poll([&] { return holders_in.load() == 2; }));
+
+    std::atomic<bool> batch_done{false};
+    batch = std::thread([&] {
+        h.svc.process_gateway_synthetic_outcomes(outcomes, /*protective=*/true, abandon);
+        batch_done = true;
+    });
+    REQUIRE(poll([&] { return gate.waiting() == 1; }));
+    // Another protective answer queues behind the batch end.
+    std::atomic<bool> other_admitted{false};
+    std::atomic<std::size_t> rows_when_admitted{0};
+    other = std::thread([&] {
+        auto p = gate.enter_until_admitted(yuzu::server::IngestPath::kProtective, abandon);
+        if (p.admitted()) {
+            auto rows = h.responses.query_by_execution("exec-chunk", kAllRows);
+            rows_when_admitted = rows ? rows->size() : 0;
+            other_admitted = true;
+        }
+        for (int i = 0; i < 6000 && !release_other; ++i) // bounded: 30 s
+            std::this_thread::sleep_for(std::chrono::milliseconds{5});
+    });
+    REQUIRE(poll([&] { return gate.waiting() == 2; }));
+    // ONE permit free: the batch takes it (FIFO first); `other` waits until the batch gives it
+    // back after its first chunk, then is admitted ahead of the batch's re-entry. Without the
+    // give-back `other` would be admitted only after all kN outcomes.
+    release_holder[0] = true;
+    holders[0].join();
+    REQUIRE(poll([&] { return other_admitted.load(); }));
+    CHECK(rows_when_admitted.load() ==
+          AgentServiceImpl::kSyntheticOutcomesPerPermit);
+    CHECK_FALSE(batch_done.load());
+    release_other = true;
+    other.join();
+    release_holder[1] = true;
+    holders[1].join();
+    REQUIRE(poll([&] { return batch_done.load(); }));
+    batch.join();
+    auto rows = h.responses.query_by_execution("exec-chunk", kAllRows);
+    REQUIRE(rows.has_value());
+    CHECK(rows->size() == kN); // nothing dropped
+    CHECK(gate.in_use(yuzu::server::IngestPath::kProtective) == 0);
+}
+
+TEST_CASE("process_gateway_synthetic_outcomes: at shutdown past the shared apply budget, the "
+          "rest are counted and not written (Gate 4 UP-4)",
+          "[pg][agent_service][ingest_gate][g4]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GatewayResponseHarness h(pool);
+    TrackerScope ts{h.svc, pool};
+    h.svc.record_command_dispatch("cmd-stop", "firewall", "", "exec-stop");
+    std::vector<yuzu::server::GatewaySyntheticOutcome> outcomes;
+    for (int i = 0; i < 50; ++i)
+        outcomes.push_back({"agent-" + std::to_string(i),
+                            yuzu::server::build_gateway_forward_terminal_failure(
+                                "cmd-stop", "gateway_forward_shutdown", "stopped")});
+    std::atomic<bool> abandon{false};
+    // Not stopping: the budget does not apply, everything is written.
+    h.svc.process_gateway_synthetic_outcomes({outcomes.begin(), outcomes.begin() + 10}, true,
+                                             abandon);
+    // Stopping, budget spent: the rest are dropped at once, none written, each counted.
+    abandon = true;
+    h.svc.spend_stop_budget_for_test();
+    const auto t0 = std::chrono::steady_clock::now();
+    h.svc.process_gateway_synthetic_outcomes({outcomes.begin() + 10, outcomes.end()}, true,
+                                             abandon);
+    CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::seconds{2});
+    auto rows = h.responses.query_by_execution("exec-stop", kAllRows);
+    REQUIRE(rows.has_value());
+    CHECK(rows->size() == 10);
+    CHECK(h.svc.response_recorded_unverified("cmd-stop", "agent-10"));
+    CHECK(h.svc.response_recorded_unverified("cmd-stop", "agent-49"));
+    CHECK_FALSE(h.svc.response_recorded_unverified("cmd-stop", "agent-0"));
+}
+
+TEST_CASE("process_gateway_synthetic_outcomes: the bounded mode waits one budget for one "
+          "permit, then counts every outcome as dropped (Gate 5 M2)",
+          "[pg][agent_service][ingest_gate][g5]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GatewayResponseHarness h(pool);
+    TrackerScope ts{h.svc, pool};
+    h.svc.record_command_dispatch("cmd-bounded", "echo", "", "exec-bounded");
+    std::vector<yuzu::server::GatewaySyntheticOutcome> outcomes;
+    for (int i = 0; i < 100; ++i)
+        outcomes.push_back({"agent-" + std::to_string(i),
+                            yuzu::server::build_gateway_forward_terminal_failure(
+                                "cmd-bounded", "gateway_unknown_cluster", "no cluster")});
+    h.svc.set_response_ingest_capacity(1);
+    h.svc.set_response_ingest_wait_budget(std::chrono::milliseconds{300});
+    auto& gate = h.svc.response_ingest_gate();
+    std::atomic<bool> abandon{false};
+    // Admitted: ONE permit for the whole set (one admission, not one per 32), all written.
+    h.svc.process_gateway_synthetic_outcomes(
+        {outcomes.begin(), outcomes.begin() + 50}, false, abandon,
+        AgentServiceImpl::SyntheticApply::kBounded);
+    // The only shared permit is held: the bounded call gives up after one budget, all counted.
+    std::atomic<bool> release{false};
+    std::atomic<bool> holding{false};
+    std::thread holder([&] {
+        auto p = gate.enter(yuzu::server::IngestPath::kDirect);
+        holding = p.admitted();
+        for (int i = 0; i < 6000 && !release; ++i) // bounded: 30 s
+            std::this_thread::sleep_for(std::chrono::milliseconds{5});
+    });
+    for (int i = 0; i < 2000 && !holding; ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds{5});
+    REQUIRE(holding.load());
+    const auto t0 = std::chrono::steady_clock::now();
+    h.svc.process_gateway_synthetic_outcomes(
+        {outcomes.begin() + 50, outcomes.end()}, false, abandon,
+        AgentServiceImpl::SyntheticApply::kBounded);
+    const auto took = std::chrono::steady_clock::now() - t0;
+    release = true;
+    holder.join();
+    CHECK(took >= std::chrono::milliseconds{250});
+    CHECK(took < std::chrono::seconds{3});
+    auto rows = h.responses.query_by_execution("exec-bounded", kAllRows);
+    REQUIRE(rows.has_value());
+    CHECK(rows->size() == 50);
+    CHECK(h.svc.response_recorded_unverified("cmd-bounded", "agent-50"));
+    CHECK(h.svc.response_recorded_unverified("cmd-bounded", "agent-99"));
+    CHECK_FALSE(h.svc.response_recorded_unverified("cmd-bounded", "agent-0"));
+}
+
+TEST_CASE("process_gateway_synthetic_outcomes: in the bounded mode a slot lost in a retry yield "
+          "is not re-entered with a fresh budget; the rest are counted (re-review G8-S1)",
+          "[pg][agent_service][ingest_gate][g5]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GatewayResponseHarness h(pool);
+    TrackerScope ts{h.svc, pool};
+    std::vector<yuzu::server::GatewaySyntheticOutcome> outcomes;
+    for (int i = 0; i < 10; ++i)
+        outcomes.push_back({"agent-" + std::to_string(i),
+                            yuzu::server::build_gateway_forward_terminal_failure(
+                                "cmd-lost", "gateway_unknown_cluster", "no cluster")});
+    h.svc.set_response_ingest_capacity(1);
+    h.svc.set_response_ingest_wait_budget(std::chrono::milliseconds{400});
+    auto& gate = h.svc.response_ingest_gate();
+    std::atomic<bool> abandon{false};
+    std::atomic<int> applied{0};
+    std::atomic<bool> lost{false};
+    std::thread other;
+    // The first outcome's "store" yields for a retry while another frame waits; that frame takes
+    // the slot and keeps it past this call's deadline (600 ms after it is admitted), so the yield
+    // loses the slot. Before the fix the loop then re-entered with a fresh 400 ms budget, was
+    // admitted when the other frame let go, and applied the next outcome.
+    h.svc.set_synthetic_apply_for_test([&](const yuzu::server::GatewaySyntheticOutcome&) {
+        if (applied++ > 0)
+            return;
+        other = std::thread([&] {
+            auto p = gate.enter(yuzu::server::IngestPath::kDirect);
+            if (p.admitted())
+                std::this_thread::sleep_for(std::chrono::milliseconds{600});
+        });
+        for (int i = 0; i < 2000 && gate.waiting() == 0; ++i)
+            std::this_thread::sleep_for(std::chrono::milliseconds{1});
+        lost = !gate.yield_for_retry();
+    });
+    const auto t0 = std::chrono::steady_clock::now();
+    h.svc.process_gateway_synthetic_outcomes(outcomes, false, abandon,
+                                             AgentServiceImpl::SyntheticApply::kBounded);
+    const auto took = std::chrono::steady_clock::now() - t0;
+    if (other.joinable())
+        other.join();
+    h.svc.set_synthetic_apply_for_test({});
+    REQUIRE(lost.load());
+    CHECK(applied.load() == 1); // never re-admitted for the second outcome
+    CHECK(took < std::chrono::milliseconds{700}); // one budget, not two
+    for (int i = 1; i < 10; ++i)
+        CHECK(h.svc.response_recorded_unverified("cmd-lost", "agent-" + std::to_string(i)));
 }
 
 // ── #4672 — gateway-forward terminal-failure synthesis resolves the
@@ -4727,6 +5032,10 @@ struct HookProbe {
     bool witnessed_proves = false; // what attested_leaf_proves answers
     bool witness_throws = false;
     bool supersede_fails = false;
+    bool csr_matches = false; // does recorded_leaf_for_csr find the leaf
+    bool csr_throws = false;
+    bool csr_lookup_fails = false;
+    int csr_calls = 0;
     int lookups = 0;
     int witness_calls = 0;
     std::vector<std::string> witnessed_pems;
@@ -4747,6 +5056,17 @@ std::shared_ptr<AgentIdentityHooks> make_hooks(HookProbe& p) {
         if (p.witness_throws)
             throw std::runtime_error("boom");
         return p.witnessed_proves;
+    };
+    hooks->recorded_leaf_for_csr = [&p](const std::string&, const std::string& id)
+        -> std::expected<std::optional<std::pair<std::string, std::string>>, std::string> {
+        ++p.csr_calls;
+        if (p.csr_throws)
+            throw std::runtime_error("boom");
+        if (p.csr_lookup_fails)
+            return std::unexpected(std::string("ca store down"));
+        if (!p.csr_matches)
+            return std::nullopt;
+        return std::make_pair("RECORDED-" + id, "CHAIN");
     };
     hooks->supersede_older_leaves = [&p](const std::string& id, const std::string& pem) {
         p.superseded.emplace_back(id, pem);
@@ -4832,6 +5152,131 @@ TEST_CASE("WP01 Register: a certificate-less re-registration of an id with a liv
     REQUIRE(h.svc.Register(nullptr, &req, &old_resp).ok());
     CHECK(old_resp.accepted());
     CHECK(old_resp.issued_certificate() == "LEAF-victim-1");
+}
+
+TEST_CASE("WP01: a Register repeated with the same CSR after a lost answer gets its certificate again on both "
+          "paths, opens no session and spends no token; every other CSR is still refused",
+          "[pg][agent_service][register][gateway][wp01][reregistration]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GatewayResponseHarness h(pool);
+    wp01::GatewayUpstreamServiceImpl gw{h.registry, h.bus, h.auth_mgr, h.auto_approve, &h.metrics};
+    wp01::HookProbe probe;
+    int signed_count = 0;
+    auto hooks = wp01::make_hooks(probe);
+    h.svc.set_require_client_identity(true);
+    h.svc.set_agent_identity_hooks(hooks);
+    h.svc.set_reregistration_proof_mode(wp01::ReregistrationProofMode::Enforce);
+    h.svc.set_agent_cert_signer(wp01::counting_signer(signed_count));
+    gw.set_agent_identity_hooks(hooks);
+    gw.set_reregistration_proof_mode(wp01::ReregistrationProofMode::Enforce);
+    gw.set_agent_cert_signer(wp01::counting_signer(signed_count));
+    wp01::enroll(h, "lost-1");
+
+    const auto call = [&](bool gateway, bool attests, const std::string& token, const std::string& csr,
+                          apb::RegisterResponse& resp) {
+        auto req = wp01::request("lost-1", token, csr);
+        if (gateway) {
+            req.set_gateway_attests_peer_cert(attests);
+            return gw.ProxyRegister(nullptr, &req, &resp);
+        }
+        return h.svc.Register(nullptr, &req, &resp);
+    };
+    for (const bool gateway : {false, true}) {
+        const char* path = gateway ? "gateway_proxy" : "direct";
+        DYNAMIC_SECTION(path) {
+            SECTION("the key of the recorded leaf: that certificate and nothing else") {
+                probe.csr_matches = true;
+                // A token that does not exist: it would be refused if anything tried to use it.
+                apb::RegisterResponse resp;
+                REQUIRE(call(gateway, true, std::string(64, 'a'), "CSR", resp).ok());
+                CHECK(resp.accepted());
+                CHECK(resp.issued_certificate() == "RECORDED-lost-1");
+                CHECK(resp.issued_ca_chain() == "CHAIN");
+                CHECK(signed_count == 0); // no second leaf
+                // A copied CSR is worth nothing: no session id, and the live session is untouched.
+                CHECK(resp.session_id().empty());
+                CHECK(h.registry.agent_count() == 0);
+                CHECK(probe.superseded.empty()); // nothing was replaced
+                CHECK(wp01::reregistration_count(h.metrics, path, "certificate_resent", "enforce") == 1.0);
+            }
+            SECTION("audit mode answers the same: admitting would issue a second leaf") {
+                probe.csr_matches = true;
+                h.svc.set_reregistration_proof_mode(wp01::ReregistrationProofMode::Audit);
+                gw.set_reregistration_proof_mode(wp01::ReregistrationProofMode::Audit);
+                apb::RegisterResponse resp;
+                REQUIRE(call(gateway, true, {}, "CSR", resp).ok());
+                CHECK(resp.issued_certificate() == "RECORDED-lost-1");
+                CHECK(resp.session_id().empty());
+                CHECK(signed_count == 0);
+                CHECK(wp01::reregistration_count(h.metrics, path, "certificate_resent", "audit") == 1.0);
+            }
+            SECTION("audit mode admits another key and a failed lookup as before, never with the recorded leaf") {
+                h.svc.set_reregistration_proof_mode(wp01::ReregistrationProofMode::Audit);
+                gw.set_reregistration_proof_mode(wp01::ReregistrationProofMode::Audit);
+                for (const bool fails : {false, true}) {
+                    probe.csr_lookup_fails = fails;
+                    apb::RegisterResponse resp;
+                    REQUIRE(call(gateway, true, {}, "CSR", resp).ok());
+                    CHECK(resp.issued_certificate() == "LEAF-lost-1");
+                    CHECK_FALSE(resp.session_id().empty());
+                }
+                CHECK(wp01::reregistration_count(h.metrics, path, "no_proof", "audit") == 1.0);
+                CHECK(wp01::reregistration_count(h.metrics, path, "lookup_failed", "audit") == 1.0);
+                CHECK(wp01::reregistration_count(h.metrics, path, "certificate_resent", "audit") == 0.0);
+            }
+            SECTION("a real single-use token sent with the CSR is still unused afterwards") {
+                probe.csr_matches = true;
+                const auto token = mint_enrollment_token(h.auth_mgr, "unspent", 1, std::chrono::hours(1));
+                apb::RegisterResponse resp;
+                REQUIRE(call(gateway, true, token, "CSR", resp).ok());
+                CHECK(resp.issued_certificate() == "RECORDED-lost-1");
+                probe.csr_matches = false; // the same token now does its own job
+                apb::RegisterResponse again;
+                REQUIRE(call(gateway, true, token, "OTHER-CSR", again).ok());
+                CHECK(again.issued_certificate() == "LEAF-lost-1");
+                CHECK_FALSE(again.session_id().empty());
+            }
+            SECTION("a failed lookup is a retryable store outage, not missing proof") {
+                probe.csr_matches = true;
+                for (const bool throws : {true, false}) {
+                    probe.csr_throws = throws;
+                    probe.csr_lookup_fails = !throws;
+                    apb::RegisterResponse resp;
+                    CHECK(call(gateway, true, std::string(64, 'a'), "CSR", resp).error_code() ==
+                          grpc::StatusCode::UNAVAILABLE);
+                    CHECK(resp.issued_certificate().empty());
+                }
+                CHECK(wp01::reregistration_count(h.metrics, path, "lookup_failed", "enforce") == 2.0);
+            }
+            SECTION("another key and a missing CSR are refused") {
+                apb::RegisterResponse resp;
+                CHECK(call(gateway, true, {}, "CSR", resp).error_code() ==
+                      grpc::StatusCode::UNAUTHENTICATED);
+                CHECK(probe.csr_calls == 1);
+                probe.csr_matches = true;
+                CHECK(call(gateway, true, {}, {}, resp).error_code() ==
+                      grpc::StatusCode::UNAUTHENTICATED);
+                CHECK(probe.csr_calls == 1); // no CSR: never asked
+                CHECK(signed_count == 0);
+                CHECK(h.registry.agent_count() == 0);
+            }
+            SECTION("a revoked identity is refused and the CSR is never looked at") {
+                probe.csr_matches = true;
+                probe.state = {.has_live = true, .has_revoked_unexpired = true};
+                apb::RegisterResponse resp;
+                CHECK(call(gateway, true, {}, "CSR", resp).error_code() ==
+                      grpc::StatusCode::UNAUTHENTICATED);
+                CHECK(probe.csr_calls == 0);
+            }
+        }
+    }
+    SECTION("a gateway listener that cannot witness certificates: refused, never looked at") {
+        probe.csr_matches = true;
+        apb::RegisterResponse resp;
+        CHECK(call(true, false, {}, "CSR", resp).error_code() == grpc::StatusCode::UNAUTHENTICATED);
+        CHECK(probe.csr_calls == 0);
+    }
 }
 
 TEST_CASE("WP01 ProxyRegister: no witnessed proof, a cert for another id, and a listener that "
