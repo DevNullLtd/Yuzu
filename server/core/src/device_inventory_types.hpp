@@ -48,8 +48,8 @@ struct DeviceCiSection {
 /// ADDITIONALLY persisted to BIGINT columns (`apply` parses them). Field order here
 /// IS the canonical-blob order (see the agent's `CiRecord` /
 /// `device_ci_ingestion.cpp`) — adding/reordering is a coordinated cross-side change.
-/// Wire positions 0-21 (manufacturer..arch) are frozen; v2 blobs append positions 22-32
-/// (the chassis/board/machine-id scalars below); list-kind rows follow as separate
+/// Wire positions 0-21 (manufacturer..arch) are frozen; v2 blobs append positions 22-42
+/// (the chassis/board/machine-id, OS and posture scalars below); list-kind rows follow as separate
 /// records (see `DeviceCiSection`, `device_ci_kinds.hpp`).
 ///
 /// PERSONAL DATA: `chassis_serial`, `board_serial` and the DIMM `serial` column join

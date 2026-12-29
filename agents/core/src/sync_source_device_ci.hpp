@@ -109,8 +109,11 @@ YUZU_EXPORT std::string device_ci_canonical_blob(const CiRecord& rec);
 // ── v2 wire layout (ADR-0016 update "device_ci blob v2") ─────────────────────
 //
 //   0x02  scalar_record  section*          (section := status_record row_record*)
-//   scalar_record := 33 clamp-joined fields (the 22 frozen v1 positions, then 11 appended
-//                    chassis / baseboard / machine-id scalars), 0x1F-separated, 0x1E-terminated
+//   scalar_record := 43 clamp-joined fields (the 22 frozen v1 positions, then 11 appended
+//                    chassis / baseboard / machine-id scalars, then 10 OS and posture scalars:
+//                    os_display_version, timezone, last_boot, os_install_date, directory_site,
+//                    encryption_summary, mdm_enrolled, mdm_provider, vm_flag, hypervisor),
+//                    0x1F-separated, 0x1E-terminated
 //   status_record := "status" 1F <section> 1F <level> 1F <reason> 1E
 //   row_record    := <kind> 1F c1 1F ... 1F cn 1E
 //
@@ -248,7 +251,7 @@ inline constexpr const char* kCiV2TrimOrder[] = {"topology", "partition", "volum
 
 namespace detail {
 inline constexpr std::size_t kCiClampField = 1024;
-inline constexpr std::size_t kCiScalarFields = 33;
+inline constexpr std::size_t kCiScalarFields = 43;
 
 /// The part of a blob the sender never trims, at its clamp-bound worst case: version byte, a
 /// scalar record with every field at the clamp, and one status record per section with level and

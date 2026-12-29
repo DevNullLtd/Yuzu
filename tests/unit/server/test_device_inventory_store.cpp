@@ -142,7 +142,7 @@ std::string sample_blob() { return build_blob(clean_fields()); }
 // fields — the forward contract the agent-side device_ci_canonical_blob_v2 must reproduce.
 // Placeholder serials only; the DIMM serial is '-'.
 constexpr const char* kCrossPinHashV2 =
-    "48446c6d434da4be7a5d538a787a32740a3b466cfe4e2d66df50f1af82f74131";
+    "af2ca9feac8d50cf653f279f51acffa3f56acf894232a2a9a500a8852513b913";
 
 // One 0x1F-joined, 0x1E-terminated record.
 std::string join_rec(const std::vector<std::string>& f) {
@@ -156,14 +156,16 @@ std::string join_rec(const std::vector<std::string>& f) {
     return b;
 }
 
-// 33 scalar positions: the 22 clean v1 fields + the 11 appended identity scalars.
+// 43 scalar positions: the 22 clean v1 fields + the 21 appended identity, OS and posture scalars.
 std::vector<std::string> v2_scalars() {
     auto base = clean_fields();
     std::vector<std::string> f(base.begin(), base.end());
     for (const char* v : {"laptop", "CHS-0001", "AT-0001", "dmi", "Dell Inc.", "0K3CM7",
                           "BRD-0001", "dmi",
                           "aabbccddeeff00112233445566778899aabbccddeeff00112233445566778899",
-                          "sha256-hmac", "etc_machine_id"})
+                          "sha256-hmac", "etc_machine_id", "23H2", "GMT Standard Time",
+                          "1700000040", "1650000000", "HQ", "full", "true", "MS DM Server", "yes",
+                          "hyperv"})
         f.emplace_back(v);
     return f;
 }
@@ -305,10 +307,10 @@ constexpr KindExpect kKindExpect[] = {{"cpu", 32, 7, 96, 54},       {"dimm", 64,
 constexpr std::size_t kScalarStatusBudget = 4096;
 constexpr std::size_t kRegistryTotal = 79664;
 // The clamp-bound worst case of the part a sender never trims: the version byte, a scalar record
-// of 33 fields at the 1,024-byte field clamp (33 x 1024 + 32 separators + 1E), and one status
+// of 43 fields at the 1,024-byte field clamp (43 x 1024 + 42 separators + 1E), and one status
 // record per section at the clamp (20 x ("status" 1F section 1F 1024 1F 1024 1E) + the 144 bytes
-// of section names): 1 + 33,825 + 41,304 = 75,130, under the ceiling.
-constexpr std::size_t kUntrimmedWorstCase = 75130;
+// of section names): 1 + 44,075 + 41,304 = 85,380, under the ceiling.
+constexpr std::size_t kUntrimmedWorstCase = 85380;
 
 // Comma-separated registry column list -> names.
 std::vector<std::string> column_names(const char* columns) {
@@ -524,7 +526,7 @@ TEST_CASE("v2 canonical hash is the sha256 of the received blob (kCrossPinHashV2
     }
 }
 
-TEST_CASE("v2 scalars land positionally in the 33 fields", "[device_ci][parse][v2]") {
+TEST_CASE("v2 scalars land positionally in the 43 fields", "[device_ci][parse][v2]") {
     DeviceCiRecord r = parse_device_ci_blob(fixture_blob_v2());
     CHECK(r.blob_version == 2);
     CHECK(r.manufacturer == "Dell Inc.");
@@ -540,7 +542,38 @@ TEST_CASE("v2 scalars land positionally in the 33 fields", "[device_ci][parse][v
     CHECK(r.machine_id_hash.size() == 64);
     CHECK(r.machine_id_algorithm == "sha256-hmac");
     CHECK(r.machine_id_source == "etc_machine_id");
+    CHECK(r.os_display_version == "23H2");
+    CHECK(r.timezone == "GMT Standard Time");
+    CHECK(r.last_boot == "1700000040");
+    CHECK(r.os_install_date == "1650000000");
+    CHECK(r.directory_site == "HQ");
+    CHECK(r.encryption_summary == "full");
+    CHECK(r.mdm_enrolled == "true");
+    CHECK(r.mdm_provider == "MS DM Server");
+    CHECK(r.vm_flag == "yes");
+    CHECK(r.hypervisor == "hyperv");
 
+    SECTION("a 33-field scalar record leaves the OS and posture scalars blank") {
+        auto f = v2_scalars();
+        f.resize(33);
+        DeviceCiRecord p = parse_device_ci_blob(build_blob_v2(f, {}));
+        CHECK(p.machine_id_source == "etc_machine_id");
+        for (const std::string* v :
+             {&p.os_display_version, &p.timezone, &p.last_boot, &p.os_install_date,
+              &p.directory_site, &p.encryption_summary, &p.mdm_enrolled, &p.mdm_provider,
+              &p.vm_flag, &p.hypervisor})
+            CHECK(v->empty());
+    }
+    SECTION("an OS value is scrubbed and clamped like every other field") {
+        auto f = v2_scalars();
+        f[34] = "a|b\\c\xFF"
+                "d";                    // timezone: the agent has already unescaped the pipe
+        f[37] = std::string(1100, 'Z'); // directory_site
+        DeviceCiRecord p = parse_device_ci_blob(build_blob_v2(f, {}));
+        CHECK(p.timezone == "a|b\\c\xEF\xBF\xBD"
+                            "d");
+        CHECK(p.directory_site == std::string(1024, 'Z'));
+    }
     SECTION("a v2 blob with only the 22 base fields leaves the appended scalars blank") {
         auto base = clean_fields();
         DeviceCiRecord p = parse_device_ci_blob(
@@ -563,6 +596,7 @@ TEST_CASE("v2 scalars land positionally in the 33 fields", "[device_ci][parse][v
         f.emplace_back("extra");
         DeviceCiRecord p = parse_device_ci_blob(build_blob_v2(f, {}));
         CHECK(p.machine_id_source == "etc_machine_id");
+        CHECK(p.hypervisor == "hyperv");
     }
 }
 
@@ -966,7 +1000,7 @@ TEST_CASE("v2 parse names what it ignored in ONE debug line per blob, bounded an
         CHECK(count_of(logs, kLine) == 1);
         CHECK(logs.find("unregistered tokens [] and extra columns on kinds [scalar]") !=
               std::string::npos);
-        CHECK(r.machine_id_source == "etc_machine_id"); // position 32 is the last one kept
+        CHECK(r.hypervisor == "hyperv"); // position 42 is the last one kept
         CHECK(r.arch == "x86_64");
         REQUIRE(r.sections.size() == 20);
         CHECK(find_section(r, "chassis")->level == "ok");
@@ -1154,7 +1188,8 @@ TEST_CASE("device_ci schema created by the frozen migrations matches the section
     // The scalars appended to device_ci: wire positions 22-32 (v2) after the 26 v1 columns (v1 ends
     // at last_seen) and blob_version, then v5's changed_at, then wire positions 33-42 (v9).
     const auto dev = live_columns(pool, "device_ci");
-    REQUIRE(dev.size() == 26 + 1 + 11 + 1 + 10);
+    // Tied to the wire constant, so a new scalar fails here until a migration adds its column.
+    REQUIRE(dev.size() == 26 + 1 + (yuzu::server::kDeviceCiScalarFields - 22) + 1);
     CHECK(dev[26] == "blob_version:smallint:NO");
     CHECK(dev[38] == "changed_at:bigint:NO");
     const std::vector<std::string> scalars{

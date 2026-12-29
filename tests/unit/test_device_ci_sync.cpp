@@ -116,15 +116,15 @@ CiRecord dirty() {
 }
 
 // v2 forward pin (server twin: kCrossPinHashV2 in test_device_inventory_store.cpp). The v2
-// agent's canonical bytes ARE the blob: 0x02, a 33-position scalar record (the 22 frozen
-// v1 fields + 11 appended chassis/board/machine-id scalars), then a status record per
-// registered section and one row per list kind, each 0x1F-joined and 0x1E-terminated. The
+// agent's canonical bytes ARE the blob: 0x02, a 43-position scalar record (the 22 frozen
+// v1 fields + 21 appended chassis/board/machine-id, OS and posture scalars), then a status record
+// per registered section and one row per list kind, each 0x1F-joined and 0x1E-terminated. The
 // section id is the row-kind token ('partition', never the action name 'partitions').
 // Placeholder serials only; the DIMM serial is '-'. The literals here MUST be
 // byte-identical to the server twin; this is the layout the agent-side
 // device_ci_canonical_blob_v2 must reproduce.
 constexpr const char* kCrossPinHashV2 =
-    "48446c6d434da4be7a5d538a787a32740a3b466cfe4e2d66df50f1af82f74131";
+    "af2ca9feac8d50cf653f279f51acffa3f56acf894232a2a9a500a8852513b913";
 
 std::string rec_bytes(const std::vector<std::string>& f) {
     std::string b;
@@ -148,7 +148,10 @@ std::string v2_blob_by_hand() {
         // appended positions 22-32
         "laptop", "CHS-0001", "AT-0001", "dmi", "Dell Inc.", "0K3CM7", "BRD-0001", "dmi",
         "aabbccddeeff00112233445566778899aabbccddeeff00112233445566778899", "sha256-hmac",
-        "etc_machine_id"};
+        "etc_machine_id",
+        // appended positions 33-42
+        "23H2", "GMT Standard Time", "1700000040", "1650000000", "HQ", "full", "true",
+        "MS DM Server", "yes", "hyperv"};
     const std::vector<std::vector<std::string>> recs = {
         {"status", "chassis", "ok", ""},
         {"status", "baseboard", "ok", ""},
@@ -412,7 +415,21 @@ TEST_CASE("device_ci v2: a failing section action leaves every other section int
         CHECK(p.status.at(k) == base.status.at(k));
     for (const char* k : {"cpu", "dimm", "disk", "volume"})
         CHECK(p.rows.at(k) == base.rows.at(k));
-    CHECK(p.scalar == base.scalar); // the 22 base fields and the 11 appended are unchanged
+    CHECK(p.scalar == base.scalar); // the 22 base fields and the appended are unchanged
+}
+
+// The server twin (test_device_inventory_store.cpp) pins the same output bytes for the parse.
+TEST_CASE("device_ci v2: an OS value is unescaped, scrubbed and clamped like every other field",
+          "[sync][device_ci][v2]") {
+    auto in = all_ok_inputs();
+    in.timezone = cap("timezone|a\\|b\\c\xFF"
+                      "d");
+    in.site = cap("site|" + std::string(1100, 'Z'));
+    const auto p = parse_blob(device_ci_canonical_blob_v2(sample(), in));
+    REQUIRE(p.scalar.size() == 43);
+    CHECK(p.scalar[34] == "a|b\\c\xEF\xBF\xBD"
+                          "d");
+    CHECK(p.scalar[37] == std::string(1024, 'Z'));
 }
 
 TEST_CASE("device_ci v2: nothing from a failed capture is projected", "[sync][device_ci][v2]") {
@@ -645,7 +662,7 @@ TEST_CASE("device_ci v2: an escaped pipe stays inside its field and shifts no co
     SECTION("scalar rows: a pipe in the chassis serial leaves the later fields in place") {
         in.chassis = cap("chassis|laptop|CHS\\|0001|AT-0001|dmi");
         const auto p = parse_blob(device_ci_canonical_blob_v2(sample(), in));
-        REQUIRE(p.scalar.size() == 33);
+        REQUIRE(p.scalar.size() == 43);
         CHECK(p.scalar[22] == "laptop");
         CHECK(p.scalar[23] == "CHS|0001");
         CHECK(p.scalar[24] == "AT-0001");

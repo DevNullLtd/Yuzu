@@ -7,11 +7,13 @@
 /// section is declared exactly once.
 ///
 /// Wire layout (v2): `0x02 scalar_record list_record*`
-///   scalar_record := f0 1F ... 1F f21 [1F f22 ... 1F f32] 1E
+///   scalar_record := f0 1F ... 1F f21 [1F f22 ... 1F f42] 1E
 ///   list_record   := "status" 1F section 1F level 1F reason 1E
 ///                  | kind 1F c1 1F ... 1F cn 1E
 /// Positions 0-21 are the frozen v1 order; 22-32 are appended (chassis, board,
-/// machine-id scalars, each with its `source` kept for provenance).
+/// machine-id scalars, each with its `source` kept for provenance) and 33-42 are the OS and
+/// posture scalars (os_display_version, timezone, last_boot, os_install_date, directory_site,
+/// encryption_summary, mdm_enrolled, mdm_provider, vm_flag, hypervisor).
 ///
 /// The section identifier on the wire is ALWAYS the row-kind token, never the
 /// plugin action name (the one rename is `partitions` -> `partition`).
@@ -26,8 +28,8 @@ namespace yuzu::server {
 /// First byte of a v2 blob. A blob that does not start with it is v1.
 inline constexpr char kDeviceCiVersionByte = '\x02';
 
-/// Scalar positions in a v2 scalar record: 22 frozen v1 + 11 appended.
-inline constexpr std::size_t kDeviceCiScalarFields = 33;
+/// Scalar positions in a v2 scalar record: 22 frozen v1 + 21 appended.
+inline constexpr std::size_t kDeviceCiScalarFields = 43;
 
 /// The per-field clamp, in bytes, applied after the UTF-8 scrub to every v1 and v2 field. The one
 /// server-side source of truth (the ingest parser and the budget checks below both use it); the

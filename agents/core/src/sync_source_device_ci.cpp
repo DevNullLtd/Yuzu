@@ -407,8 +407,9 @@ std::string device_ci_canonical_blob_v2(const CiRecord& rec, const CiSectionInpu
         b.render(def.token);
     }
 
-    // Scalar record: the 22 v1 fields, then positions 22-32 from the first chassis / baseboard /
-    // machine_id row, only when that section is readable (blank = not reported).
+    // Scalar record: the 22 v1 fields, positions 22-32 from the first chassis / baseboard /
+    // machine_id row and 33-42 from the OS and posture reads, each only when its section is
+    // readable (blank = not reported).
     std::array<std::string, detail::kCiScalarFields> f;
     {
         auto v1 = v1_fields(rec);
@@ -417,7 +418,8 @@ std::string device_ci_canonical_blob_v2(const CiRecord& rec, const CiSectionInpu
     constexpr std::size_t kChassisFirst = kV1Fields;
     constexpr std::size_t kBaseboardFirst = kChassisFirst + 4;
     constexpr std::size_t kMachineIdFirst = kBaseboardFirst + 4;
-    static_assert(kMachineIdFirst + 3 == detail::kCiScalarFields,
+    constexpr std::size_t kPostureFirst = kMachineIdFirst + 3;
+    static_assert(kPostureFirst + 10 == detail::kCiScalarFields,
                   "device_ci v2: the appended scalar groups must exactly fill the scalar record");
     const auto fill = [&](std::size_t sec, std::string_view kind, std::size_t first,
                           std::size_t n) {
@@ -431,6 +433,26 @@ std::string device_ci_canonical_blob_v2(const CiRecord& rec, const CiSectionInpu
     fill(0, "chassis", kChassisFirst, 4);     // type, serial, asset_tag, source
     fill(1, "baseboard", kBaseboardFirst, 4); // vendor, product, serial, source
     fill(2, "machine_id", kMachineIdFirst, 3); // hash, algorithm, source
+    // By registry index (12-19), "" for a section that is not readable.
+    const auto text = [&](std::size_t sec) -> std::string_view {
+        if (!rows_allowed(sections[sec].st))
+            return {};
+        return srcs[sec].res->captured;
+    };
+    const CiVmFacts vm = ci_vm_facts(text(19));
+    const std::string posture[] = {
+        ci_fact_value(text(12), "os_display_version"),
+        ci_fact_value(text(13), "timezone"),
+        ci_epoch_value(text(14), "last_boot_epoch", 60),
+        ci_epoch_value(text(15), "install_date_epoch", 1),
+        ci_fact_value(text(16), "site"),
+        text(17).empty() ? std::string{} : encryption.summary,
+        ci_mdm_enrolled(text(18)),
+        ci_fact_value(text(18), "mdm_provider"),
+        vm.vm_flag,
+        vm.hypervisor,
+    };
+    std::copy(std::begin(posture), std::end(posture), f.begin() + kPostureFirst);
     const std::string scalar_record = clamp_join_record(f.data(), f.size());
 
     std::size_t total = 1 + scalar_record.size();

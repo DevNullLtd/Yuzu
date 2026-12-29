@@ -159,7 +159,7 @@ DeviceCiRecord parse_v2(const std::string& blob) {
         return r;
     };
 
-    // Record 0: the 33 scalar positions (missing trailing stay blank, extras ignored).
+    // Record 0: the 43 scalar positions (missing trailing stay blank, extras ignored).
     // A blob that is only the version byte, or whose first record is empty, still yields
     // an (all-blank) v2 record.
     {
@@ -182,6 +182,16 @@ DeviceCiRecord parse_v2(const std::string& blob) {
         rec.machine_id_hash = std::move(f[30]);
         rec.machine_id_algorithm = std::move(f[31]);
         rec.machine_id_source = std::move(f[32]);
+        rec.os_display_version = std::move(f[33]);
+        rec.timezone = std::move(f[34]);
+        rec.last_boot = std::move(f[35]);
+        rec.os_install_date = std::move(f[36]);
+        rec.directory_site = std::move(f[37]);
+        rec.encryption_summary = std::move(f[38]);
+        rec.mdm_enrolled = std::move(f[39]);
+        rec.mdm_provider = std::move(f[40]);
+        rec.vm_flag = std::move(f[41]);
+        rec.hypervisor = std::move(f[42]);
     }
 
     struct Acc {
