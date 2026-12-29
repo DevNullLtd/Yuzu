@@ -4645,15 +4645,18 @@ TEST_CASE("imprint baseline: a directory replaced below a subtree listing starts
     r.listing_ids["/r/top/b"] = 5;
     r.add_file("/r/top/a/gone", 11);
     r.add_file("/r/top/a/kept", 12);
+    r.add_file("/r/top/a/back", 13);
     for (std::uint64_t i = 0; i < kSliceEntries + 50; ++i)
         r.add_file("/r/top/b/f" + std::to_string(1000 + i), 100 + i);
     Journal journal{r};
     walked_from(r);
     r.remove("/r/top/a/gone");
+    r.remove("/r/top/a/back");
     journal.queue({{"top", true}}, "p1");
     cut_after(r, 100); // a is listed and holds the name it lacks; the slice ends inside b
     (void)r.step();
     REQUIRE(position_of(r, r.unit.volume_key) == "p0");
+    r.add_file("/r/top/a/back", 14); // the name is there again before the listing starts again
     r.listing_ids["/r/top/b"] = 6; // b is another directory
     r.on_stamp = {};
     for (int i = 0; i < 20 && position_of(r, r.unit.volume_key) != "p1"; ++i)
@@ -4661,6 +4664,7 @@ TEST_CASE("imprint baseline: a directory replaced below a subtree listing starts
     CHECK(position_of(r, r.unit.volume_key) == "p1");
     CHECK(r.text("SELECT count(*) FROM paths WHERE name = 'gone'") == "0");
     CHECK(r.text("SELECT count(*) FROM paths WHERE name = 'kept'") == "1");
+    CHECK(r.text("SELECT count(*) FROM paths WHERE name = 'back'") == "1"); // its held name was dropped
 }
 
 TEST_CASE("imprint baseline: a listing a replaced directory starts again a fourth time is lost records",
