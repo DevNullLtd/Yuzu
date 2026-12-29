@@ -15252,7 +15252,7 @@ nothing. A replay counts toward the queue limits as a submit does.
 | `404` | no such request (`not_found`) |
 | `409` `wrong_state` | the request is not `dead` (the answer names the current state) |
 | `409` `attempt_mismatch` | `expected_attempt_no` is not the request's current attempt number |
-| `409` `payload_expired` | the request's variables were removed 30 days after it ended: submit a new request, but first search the vendor for the record if the reason is `rejected_by_vendor` or `throttle_beyond_horizon`, or if `generation` is above 1 |
+| `409` `payload_expired` | the request's variables were removed 30 days after it ended: submit a new request, but first search the vendor for the record if `outcome` is `rejected` or `throttled`, or if `generation` is above 1 |
 | `409` `effect_unknown` | the attempt of the request's latest claim may have reached the vendor: the request is not replayed (an attempt of an earlier claim is not checked) |
 | `409` `duplicate_found` | a check found more than one row for the request, even when a `send_again` was accepted before the finding arrived: the request is not replayed, and its `accepted_actions` list no `replay` |
 | `409` `preview_stale` | the request or its connection's revision changed since the preview: preview again |

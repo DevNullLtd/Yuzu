@@ -190,10 +190,10 @@ struct ResolutionRefusal {
                           "confirm_duplicate_risk to true to accept the risk of a duplicate");
     case ResolutionError::PayloadExpired:
         return fault(409, "the request's data was removed when its retention period ended, so it "
-                          "cannot be sent again; submit a new request, but first search the vendor "
-                          "for the record if the request's reason is rejected_by_vendor or "
-                          "throttle_beyond_horizon, or if its generation is above 1, and do not "
-                          "submit if it is there");
+                          "cannot be sent again. Submit a new request, but first search the vendor "
+                          "for the record if this one's outcome is rejected or throttled, or if "
+                          "its generation is above 1. Do not submit if the record is there; a "
+                          "search that finds nothing is not proof that it is not");
     case ResolutionError::PreviewStale:
         return fault(409, "the request or its connection's settings (revision) changed after the "
                           "preview was made; read the preview again and repeat the call with the "
@@ -205,9 +205,10 @@ struct ResolutionRefusal {
                           "be corrected: submit a new request, after cancelling this one if it is "
                           "dead with an ordering key, which releases its key. Before the new "
                           "request, search the vendor for the record if this one is in "
-                          "needs_resolution, if its reason is rejected_by_vendor or "
-                          "throttle_beyond_horizon, or if its generation is above 1, and do not "
-                          "submit if it is there");
+                          "needs_resolution, if its outcome is rejected or throttled (a cancel "
+                          "keeps the outcome and replaces the reason), or if its generation is "
+                          "above 1. Do not submit if the record is there; a search that finds "
+                          "nothing is not proof that it is not");
     case ResolutionError::EffectUnknown:
         return fault(409, "the attempt of the request's latest claim may have reached the vendor, "
                           "so it is not replayed; check the vendor, and submit a new request if "

@@ -22,6 +22,7 @@
 #include <iterator>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -777,34 +778,41 @@ TEST_CASE("every refusal of the service has its fixed status, reason, text and h
 
 TEST_CASE("every refusal that advises a new request asks for the vendor search first",
           "[outbound_resolution_routes][errors][replay]") {
-    std::size_t advising = 0;
+    std::set<std::string> advising;
     for (std::size_t i = 0; i < static_cast<std::size_t>(ResolutionError::kCount); ++i) {
         const auto refusal = resolution_refusal_of(static_cast<ResolutionError>(i));
-        for (const auto part : {refusal.message, refusal.remediation}) {
-            const std::string text{part};
-            if (!has(text, "submit a new request"))
-                continue;
-            INFO(refusal.reason << ": " << text);
-            ++advising;
-            // An unknown outcome is not one of the two reasons: its text sends every caller to the
-            // vendor.
-            if (refusal.reason == "effect_unknown") {
-                CHECK(has(text, "check the vendor"));
-                continue;
-            }
-            CHECK(has(text, "vendor for the record"));
-            CHECK(has(text, reason::kRejectedByVendor));
-            CHECK(has(text, reason::kThrottleBeyondHorizon));
-            CHECK(has(text, "generation is above 1"));
+        const std::string text = std::string{refusal.message} + " | " +
+                                 std::string{refusal.remediation};
+        if (!has(text, "submit a new request") && !has(text, "Submit a new request"))
+            continue;
+        INFO(refusal.reason << ": " << text);
+        advising.insert(std::string{refusal.reason});
+        // An unknown outcome sends every caller to the vendor, whatever the request shows.
+        if (refusal.reason == "effect_unknown") {
+            CHECK(has(text, "check the vendor"));
+            continue;
         }
+        const std::string advice{refusal.remediation};
+        CHECK(has(advice, "search the vendor for the record"));
+        // The condition uses the outcome, which a cancel keeps, not the reason, which it replaces.
+        CHECK(has(advice, "outcome is rejected or throttled"));
+        CHECK_FALSE(has(text, reason::kRejectedByVendor));
+        CHECK_FALSE(has(text, reason::kThrottleBeyondHorizon));
+        CHECK(has(advice, "generation is above 1"));
+        CHECK(has(advice, "Do not submit if the record is there"));
+        CHECK(has(advice, "finds nothing is not proof"));
     }
-    // The message and the remediation of payload_expired, and the remediations of not_replayable
-    // and effect_unknown.
-    CHECK(advising == 4);
+    CHECK(advising == std::set<std::string>{"effect_unknown", "not_replayable", "payload_expired"});
+    const std::string expired{resolution_refusal_of(ResolutionError::PayloadExpired).message};
+    CHECK(has(expired, "search of the vendor for the record if the outcome is rejected or "
+                       "throttled or the generation is above 1"));
     // A preview or a send_again can meet not_replayable in needs_resolution, where the vendor may
-    // have acted whatever the reason is.
-    CHECK(has(std::string{resolution_refusal_of(ResolutionError::NotReplayable).remediation},
-              "if this one is in needs_resolution"));
+    // have acted whatever the outcome says. The search comes after the step that ends the request.
+    const std::string blocked{resolution_refusal_of(ResolutionError::NotReplayable).remediation};
+    CHECK(has(blocked, "if this one is in needs_resolution"));
+    const auto ends = blocked.find("after cancelling this one");
+    REQUIRE(ends != std::string::npos);
+    CHECK(ends < blocked.find("search the vendor for the record"));
 }
 
 TEST_CASE("a refusal that found the request in a state names that state in the remediation",

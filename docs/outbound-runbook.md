@@ -391,8 +391,9 @@ key stays blocked until the audit store is back. Restore the audit store first, 
 the requests were queued; each of them is sent only after the one before it has ended. A cancelled
 request is not sent and is not repeated, so decide first whether the work it asked for still matters: if
 it does, submit it again with a new caller key, and it will queue behind the requests already waiting. If
-the request was `dead` with the reason `rejected_by_vendor` or `throttle_beyond_horizon`, or its
-`generation` is above 1, search the vendor for the record before you submit the work again.
+the request's `outcome` is `rejected` or `throttled` (the cancel keeps `outcome` and replaces the reason
+with `operator_cancelled`), if its `generation` is above 1, or if you cannot read the request, search the
+vendor for the record before you submit the work again.
 If you need the work done before the requests that waited, cancel those waiting requests too and submit
 them again in the order you want.
 
@@ -1200,9 +1201,9 @@ and the rows of any attempt that was made).
   hint until the row is readable or the audit debt is cleared. Mitigation: contact the administrator
   of the platform.
 - A cancelled, abandoned, dead or expired request keeps its caller key; a retry as a new request needs
-  a new key (a `dead` request can instead be replayed as the same request). When the vendor's answer ended
-  the request (`rejected_by_vendor` or `throttle_beyond_horizon`), search the vendor for the record before
-  either.
+  a new key (a `dead` request can instead be replayed as the same request). When the request's `outcome`
+  is `rejected` or `throttled` (a cancel keeps it and replaces the reason), or its `generation` is above 1,
+  search the vendor for the record before either.
 - A `503` `outcome_unknown` from `cancel`, `resolve` or `replay` means the commit failed and it is not
   known whether the change was made. It has no `Retry-After`, the server does not retry it, and it is not
   the `503` of an audit or request store that is down (that one changed nothing). Read the request: its

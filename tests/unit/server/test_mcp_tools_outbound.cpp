@@ -3013,34 +3013,63 @@ TEST_CASE("outbound replay tools: a supervised replay with no approval manager r
     CHECK(h.replay_calls == 0);
 }
 
+namespace {
+
+bool has_text(const std::string& text, std::string_view needle) {
+    return text.find(needle) != std::string::npos;
+}
+
+// What a new submit of the same work needs, in every text that advises one: a search of the vendor
+// that depends on fields a cancel keeps. `outcome_reason` is not one of them.
+void check_search_before_new_submit(const std::string& text) {
+    INFO(text);
+    CHECK(has_text(text, "search the vendor for the record if outcome is rejected or throttled"));
+    CHECK(has_text(text, "generation is above 1"));
+}
+
+void check_cancel_text(const std::string& text) {
+    check_search_before_new_submit(text);
+    const auto replaced = text.find("replaces outcome_reason with " +
+                                    std::string{ob::reason::kOperatorCancelled} +
+                                    " and keeps outcome and generation");
+    const auto after = text.find("After the cancel and before that new");
+    const auto search = text.find("search the vendor for the record");
+    REQUIRE(replaced != std::string::npos);
+    REQUIRE(after != std::string::npos);
+    REQUIRE(search != std::string::npos);
+    // The search comes after the cancel: Yuzu may still retry a request that is not cancelled yet.
+    CHECK(replaced < after);
+    CHECK(after < search);
+    // The condition is not the reason, which the cancel has replaced.
+    CHECK_FALSE(has_text(text, ob::reason::kRejectedByVendor));
+    CHECK_FALSE(has_text(text, ob::reason::kThrottleBeyondHorizon));
+    CHECK(has_text(text, "finds nothing is not proof"));
+}
+
+void check_replay_text(const std::string& text) {
+    check_search_before_new_submit(text);
+    CHECK(has_text(text, "Yuzu treats a dead request as having had no effect in its current "
+                         "generation"));
+    CHECK_FALSE(has_text(text, "ended without an effect"));
+    CHECK(has_text(text, ob::reason::kRejectedByVendor));
+    CHECK(has_text(text, ob::reason::kThrottleBeyondHorizon));
+    CHECK(has_text(text, "does not check that the vendor created nothing before it answered"));
+    CHECK(has_text(text, "neither replay the request nor submit the work again"));
+    CHECK(has_text(text, "finds nothing is not proof"));
+}
+
+} // namespace
+
 TEST_CASE("outbound resolution tools: the replay, preview and cancel descriptions ask for the "
           "vendor search before a dead request is sent or submitted again",
           "[mcp][outbound_replay][outbound_resolution]") {
     Harness h;
-    const auto has_text = [](const std::string& text, std::string_view needle) {
-        return text.find(needle) != std::string::npos;
+    const auto description_of = [&h](const char* tool) {
+        return h.served_tool(tool)["description"].get<std::string>();
     };
-    for (const char* tool : {kReplay, kPreview, kCancel}) {
-        INFO(tool);
-        const auto text = h.served_tool(tool)["description"].get<std::string>();
-        // The two reasons where the vendor's answer ended the request, by their stored tokens.
-        CHECK(has_text(text, ob::reason::kRejectedByVendor));
-        CHECK(has_text(text, ob::reason::kThrottleBeyondHorizon));
-        CHECK(has_text(text, "search the vendor for the record"));
-        CHECK_FALSE(has_text(text, "ended without an effect"));
-    }
-    const auto replay = h.served_tool(kReplay)["description"].get<std::string>();
-    CHECK(has_text(replay, "Yuzu treats a dead request as having had no effect in its current "
-                           "generation"));
-    CHECK(has_text(replay, "does not check that the vendor created nothing before it answered"));
-    CHECK(has_text(replay, "neither replay the request nor submit the work again"));
-    CHECK(has_text(replay, "submit a new request, after the same vendor search"));
-    const auto preview = h.served_tool(kPreview)["description"].get<std::string>();
-    CHECK(has_text(preview, "submit a new request, but first search the vendor for the record"));
-    CHECK(has_text(preview, "generation is above 1, and do not submit if it is there"));
-    const auto cancel = h.served_tool(kCancel)["description"].get<std::string>();
-    CHECK(has_text(cancel, "Before that new submit, search the vendor for the record"));
-    CHECK(has_text(cancel, "generation is above 1; if the record is there, do not submit again"));
+    check_replay_text(description_of(kReplay));
+    check_search_before_new_submit(description_of(kPreview));
+    check_cancel_text(description_of(kCancel));
 }
 
 TEST_CASE("outbound resolution routes: the OpenAPI replay and cancel descriptions ask for the "
@@ -3050,25 +3079,8 @@ TEST_CASE("outbound resolution routes: the OpenAPI replay and cancel description
     const auto description_of = [&spec](const char* path) {
         return spec.at("paths").at(path).at("post").at("description").get<std::string>();
     };
-    const auto has_text = [](const std::string& text, std::string_view needle) {
-        return text.find(needle) != std::string::npos;
-    };
-    const auto replay = description_of("/outbound/requests/{id}/replay");
-    const auto cancel = description_of("/outbound/requests/{id}/cancel");
-    for (const auto& text : {replay, cancel}) {
-        INFO(text);
-        CHECK(has_text(text, ob::reason::kRejectedByVendor));
-        CHECK(has_text(text, ob::reason::kThrottleBeyondHorizon));
-        CHECK(has_text(text, "search the vendor for the record"));
-        CHECK_FALSE(has_text(text, "ended without an effect"));
-    }
-    CHECK(has_text(replay, "Yuzu treats a dead request as having had no effect in its current "
-                           "generation"));
-    CHECK(has_text(replay, "does not check that the vendor created nothing before it answered"));
-    CHECK(has_text(replay, "neither replay the request nor submit the work again"));
-    CHECK(has_text(replay, "submit a new request, after the same vendor search"));
-    CHECK(has_text(cancel, "Before that new request, search the vendor for the record"));
-    CHECK(has_text(cancel, "generation is above 1; if the record is there, do not submit again"));
+    check_replay_text(description_of("/outbound/requests/{id}/replay"));
+    check_cancel_text(description_of("/outbound/requests/{id}/cancel"));
 }
 
 TEST_CASE("outbound replay tools: the schemas and descriptions answer the agentic questions",

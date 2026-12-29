@@ -275,8 +275,8 @@ enum class ResolutionError : std::uint8_t {
         return "the request queue or the audit record is unavailable, so nothing was changed";
     case ResolutionError::PayloadExpired:
         return "the request's payload is no longer held, so it cannot be sent again: submit a "
-               "new request, after a search of the vendor for the record if the reason is "
-               "rejected_by_vendor or throttle_beyond_horizon, or the generation is above 1";
+               "new request, after a search of the vendor for the record if the outcome is "
+               "rejected or throttled or the generation is above 1";
     case ResolutionError::PreviewStale:
         return "the request or its connection's settings (revision) has changed since the "
                "preview: preview it again";

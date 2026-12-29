@@ -1071,6 +1071,13 @@ TEST_CASE("sender: the attempt's result text names what happened", "[outbound_se
     CHECK(map_result(input(C::NoEffect, T::Definite), kCeiling).spec.result == "no_effect");
     CHECK(map_result(input(C::AuthFailed, T::Definite), kCeiling).spec.result == "auth_failed");
     CHECK(map_result(input(C::Throttled, T::Definite), kCeiling).spec.result == "throttled");
+    // The texts that ask for a vendor search name these two values as `outcome`, also for the two
+    // ways a vendor's answer ends a request dead.
+    CHECK(map_result(input(C::Rejected, T::Definite), kCeiling).spec.result == "rejected");
+    auto ended = input(C::Throttled, T::Definite);
+    ended.expired = true;
+    CHECK(map_result(ended, kCeiling).spec.to == S::Dead);
+    CHECK(map_result(ended, kCeiling).spec.result == "throttled");
     CHECK(map_result(input(C::EffectAssumed, T::EffectAssumed), kCeiling).spec.result ==
           "delivered_reference_unknown");
 }

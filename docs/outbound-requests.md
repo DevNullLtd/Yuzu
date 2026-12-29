@@ -577,7 +577,7 @@ The refusals of a replay, in the order they are made (the first that applies is 
 | `wrong_state` | `409` | the request is not `dead` |
 | `duplicate_found` | `409` | a check found more than one row for the request, even when a `send_again` was accepted before the finding arrived |
 | `attempt_mismatch` | `409` | `expected_attempt_no` is not the request's current attempt number |
-| `payload_expired` | `409` | the request's variables were removed 30 days after it ended; submit a new request, but first search the vendor for the record if the reason is `rejected_by_vendor` or `throttle_beyond_horizon`, or if `generation` is above 1 |
+| `payload_expired` | `409` | the request's variables were removed 30 days after it ended; submit a new request, but first search the vendor for the record if `outcome` is `rejected` or `throttled`, or if `generation` is above 1 |
 | `effect_unknown` | `409` | the attempt of the request's latest claim may have reached the vendor (an attempt of an earlier claim is not checked) |
 | `not_replayable` | `422` | the preview would be refused (a fixed refusal token is named) |
 | `preview_stale` | `409` | the token no longer matches the request or its connection's revision |
