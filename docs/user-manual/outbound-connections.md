@@ -576,10 +576,12 @@ with `reason=next_unusable` and uses up no part of the minute. The rows name the
 endpoint. To find the endpoint that was asked, read the `success` row of the last `create` or `update`
 with the same `target_id` that was written before the test's `attempted` row (by audit id): it holds the scheme
 and host of the token endpoint and a fingerprint of its full URL. The row
-stays after a delete, until the audit retention removes it. If a later `update` before the test has an `attempted` row
-but no `success` or `denied` row, or a `failure` row with `reason=db_error`, that change may have been applied, and
-its `attempted` row names the endpoint the test then asked. The `attempted` row of a `create` has the `target_id`
-`new` and holds the slug; use it when the `success` row of the `create` was not stored.
+stays after a delete, until the audit retention removes it. If a later `update` before the test has an
+`attempted` row but no `success` or `denied` row, or a `failure` row with `reason=db_error`, that change may
+have been applied, and if it was, the test asked the endpoint that its `attempted` row names. The `attempted`
+row of a `create` has the `target_id` `new` and holds the slug; use it when the `success` row of the `create`
+was not stored, and skip an `attempted` row whose outcome row, with the same `cid`, is `denied` (a refused
+`create` with the same slug).
 
 If the outcome row is lost the reply keeps its `200`, with `Sec-Audit-Failed: true` and `audit_persisted: false`;
 for a refusal after the `attempted` row only the header shows the loss. An `attempted` row with no outcome row
