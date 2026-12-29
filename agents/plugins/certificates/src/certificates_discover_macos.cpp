@@ -12,6 +12,7 @@
 #include "certificates_file_leg.hpp"
 #include "certificates_firmware.hpp"
 #include "certificates_keychain_page.hpp"
+#include "certificates_login_keychain.hpp"
 #include "certificates_ssh_openpgp.hpp"
 
 #if defined(__APPLE__)
@@ -20,7 +21,11 @@
 #include <macos_network_mounts.hpp>
 #include <macos_console_user.hpp> // the system and root keychain paths (override-aware, as the existing reads)
 
+#include <yuzu/agent/account_name_read.hpp>
 #include <yuzu/agent/keychain_read.hpp>
+#include <yuzu/agent/passwd_lookup.hpp>
+
+#include <unistd.h>
 
 #include <algorithm>
 #include <cstdlib>
@@ -117,7 +122,28 @@ Source login_source(const PlatformCtx& ctx) {
     return s;
 }
 
+/// The account this process runs as and its home directory from the password database (never $HOME). Uid 0 has no login
+/// keychain session of its own.
+LoginTarget own_login_target() {
+    const uid_t uid = ::geteuid();
+    if (uid == 0)
+        return {LoginTarget::Kind::superuser, {}};
+    const ya::AccountNameRead names = ya::read_account_names({std::to_string(uid)}, ya::kAccountNameDeadline);
+    if (names.status != ya::BoundedStatus::Completed || names.list.names.size() != 1 || !names.list.names.front().name)
+        return {LoginTarget::Kind::unresolved, {}};
+    const ya::PasswdLookupResult account = ya::resolve_passwd_bounded(*names.list.names.front().name, ya::kAccountNameDeadline);
+    if (!account.ok())
+        return {LoginTarget::Kind::unresolved, {}};
+    return {LoginTarget::Kind::account, account.record.home_dir};
+}
+
 } // namespace
+
+std::vector<Source> build_login_keychain_plan() {
+    return login_plan(own_login_target(), [](const std::string& path) {
+        return keychain_source(path, "user", std::string(kLoginSourceId));
+    });
+}
 
 std::vector<Source> build_platform_plan(const PlatformCtx& ctx) {
     std::vector<Source> plan;

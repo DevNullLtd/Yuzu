@@ -78,4 +78,14 @@ template <class MakeSource>
     return held;
 }
 
+/// The plan of this process's own login keychain read: the macOS shell resolves the account
+/// (certificates_discover_macos.cpp); another OS has no login keychain.
+#if defined(__APPLE__)
+[[nodiscard]] std::vector<Source> build_login_keychain_plan();
+#else
+[[nodiscard]] inline std::vector<Source> build_login_keychain_plan() {
+    return login_plan({LoginTarget::Kind::other_os, {}}, [](const std::string&) { return Source{}; });
+}
+#endif
+
 } // namespace yuzu::certificates_discover

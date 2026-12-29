@@ -4,6 +4,9 @@
  * Finds the certificates of a device and removes one of them.
  *
  * Actions:
+ *   "login_keychain" — macOS: the certificates of the login keychain of the account the action runs as, read in process
+ *               (certificates_login_keychain.hpp) with `discover`'s rows, filters and cursor; declared for a user's
+ *               session, which is where it runs.
  *   "discover" — Every certificate in the OS stores of the device and, on Linux, in the UEFI Secure Boot and MOK
  *               variables, with every decoded data point, as typed pipe-delimited rows (certificates_discover.hpp,
  *               certificates_firmware.hpp; ADR-3010).
@@ -93,6 +96,7 @@
 #include "certificates_discover.hpp"
 #include "certificates_governor.hpp" // the one admission rule: the action family's slot, then the device load
 #include "certificates_file_leg.hpp" // the walker leg the `walk` action keeps between slices
+#include "certificates_login_keychain.hpp" // the `login_keychain` action: its limits, its plan and its carry
 #include "protocols_action.hpp" // the `protocols` action (ADR-3010): its driver, over the three OS shells
 #include "certificates_scan.hpp" // the `scan` action: its candidate rule, readers and per-OS plan
 #include "certificates_ssh_openpgp.hpp" // the decode seam: one decoder per object kind
@@ -607,6 +611,14 @@ yuzu::certificates_discover::SliceResult run_discover(const ActionCall& call) {
                           [](const cd::PlatformCtx& platform) { return cd::build_platform_plan(platform); });
 }
 
+yuzu::certificates_discover::SliceResult run_login_keychain(const ActionCall& call) {
+    namespace cd = yuzu::certificates_discover;
+    const cd::Request req = cd::parse_request(call.param(), std::span<const std::string_view>(cd::kSourceKinds));
+    return run_plan_slice(call, req, "login_keychain", cd::kLoginKeychainCursor, cd::login_keychain_carry(),
+                          cd::login_slice_limits(call.ctx.time_left_ms()),
+                          [](const cd::PlatformCtx&) { return cd::build_login_keychain_plan(); });
+}
+
 yuzu::certificates_discover::SliceResult run_scan(const ActionCall& call) {
     namespace cd = yuzu::certificates_discover;
     cd::Request req = cd::parse_request(call.param(), std::span<const std::string_view>(cd::kScanSourceKinds));
@@ -800,13 +812,14 @@ struct ActionDescriptor {
 
 constexpr ActionDescriptor kPagedActions[] = {
     {"discover", yuzu::agent::ActionSlotId::certificates_discover, "discover", &run_discover},
+    {"login_keychain", yuzu::agent::ActionSlotId::certificates_discover, "discover", &run_login_keychain},
     {"scan", yuzu::agent::ActionSlotId::certificates_scan, "discover", &run_scan},
     {"walk", yuzu::agent::ActionSlotId::certificates_walk, "discover", &run_walk},
     {"protocols", yuzu::agent::ActionSlotId::certificates_protocols, "protocols", &run_protocols},
     {"delete", yuzu::agent::ActionSlotId::certificates_discover, "delete", &run_delete},
 };
 
-/// The one route of `discover`, `scan`, `walk`, `protocols` and `delete`: the family's slot is taken first, held for the whole call and
+/// The one route of `discover`, `login_keychain`, `scan`, `walk`, `protocols` and `delete`: the family's slot is taken first, held for the whole call and
 /// ahead of any request parse (a second call is answered `busy` before anything is built), the body runs the driver, and the
 /// answer is governed (its log line and its counter). The call is contained at the plugin ABI seam under the one template all
 /// the paged actions share (certificates_contained.hpp): a request parse before the slice's own catch, and the coverage,
@@ -1037,7 +1050,7 @@ public:
     }
 
     const char* const* actions() const noexcept override {
-        static const char* acts[] = {"discover", "protocols", "scan", "walk", "delete", nullptr};
+        static const char* acts[] = {"discover", "login_keychain", "protocols", "scan", "walk", "delete", nullptr};
         return acts;
     }
 
@@ -1069,6 +1082,7 @@ public:
         g_heartbeat.unbind();
         // what an action's slice kept of a read is dropped the same way: only when shutdown takes that action's slot
         for (const auto& [slot, kept] : {std::pair{yuzu::agent::ActionSlotId::certificates_discover, &cd::discover_carry()},
+                                         std::pair{yuzu::agent::ActionSlotId::certificates_discover, &cd::login_keychain_carry()},
                                          std::pair{yuzu::agent::ActionSlotId::certificates_scan, &cd::scan_carry()}}) {
             const yuzu::agent::ActionSlotHold hold = yuzu::agent::try_hold_action_slot(slot);
             const cd::KeptRelease<cd::CarryHolder> release(*kept, static_cast<bool>(hold));

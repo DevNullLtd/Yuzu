@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Lexical gate: the certificate actions run through ONE pipeline (ADR-3010, certificate remediation row 15).
 
-`discover`, `scan`, `walk` and `protocols` are four callers of one driver (certificates_discover.hpp's run_slice), one
+`discover`, `login_keychain`, `scan`, `walk` and `protocols` are five callers of one driver (certificates_discover.hpp's run_slice), one
 coverage model (agents/shared/cert_coverage.hpp), one trailer builder (agents/shared/cert_rows.hpp) and one
-status-only source constructor. A second copy of any of them lets the four answers differ, so
+status-only source constructor. A second copy of any of them lets those answers differ, so
 this gate pins, over the C++ files under agents/ (comments removed, strings kept, a name built at run time or
 reached by indirection is not caught):
   1. no run_protocols_slice, ProtoCursor, protocols_trailer_row or `cp1` cursor prefix spelling exists under agents/, and
@@ -28,9 +28,10 @@ reached by indirection is not caught):
      and nowhere else; the argv literal `"delete-certificate"` appears once under agents/plugins/certificates; `unlink_at(` is
      called once under the plugin's src, in certificates_delete.hpp; certificates_delete.hpp never names `discover_carry`
      (it resolves an occurrence live, never from a carried walker); and the plugin's actions() lists exactly discover,
-     protocols, scan, walk and delete.
+     login_keychain, protocols, scan, walk and delete.
   6. a paged action's slice limits come from its caller: run_plan_slice takes `limits` with no default, its deadline
-     from limits.budget, calls cd::apply_limits(env, limits) and does not name kDiscoverActionBudget.
+     from limits.budget, calls cd::apply_limits(env, limits) and does not name kDiscoverActionBudget; and
+     run_login_keychain reaches the driver through it (no run_slice of its own) with cd::login_slice_limits.
 A definition is a function named so whose parameter list is followed by a body.
 The self-test plants each forbidden spelling, each second definition, each second act and a table token with no emit site
 and requires each be named.
@@ -116,7 +117,7 @@ CERT_DIR = "agents/plugins/certificates/"
 STORE_DELETE_TU = "agents/core/src/win_cert_store_delete.cpp"
 DELETE_HEADER = f"{CERT_SRC}/certificates_delete.hpp"
 PLUGIN_TU = f"{CERT_SRC}/certificates_plugin.cpp"
-ACTIONS = ["delete", "discover", "protocols", "scan", "walk"]
+ACTIONS = ["delete", "discover", "login_keychain", "protocols", "scan", "walk"]
 _STORE_CALL = re.compile(r"\bCertDeleteCertificateFromStore\s*\(")
 _ARGV_LITERAL = re.compile(r'"delete-certificate"')
 _UNLINK_CALL = re.compile(r"\bunlink_at\s*\(")
@@ -201,6 +202,13 @@ def limits_errors(plugin_text: str) -> list[str]:
         errs.append("run_plan_slice must call cd::apply_limits(env, limits)")
     if re.search(r"\bkDiscoverActionBudget\b", body):
         errs.append("run_plan_slice must not name kDiscoverActionBudget: the caller names its budget")
+    login = _function(plugin_text, "run_login_keychain")
+    if not login:
+        return errs + [f"{PLUGIN_TU}: no run_login_keychain definition found"]
+    if not re.search(r"\brun_plan_slice\s*\(", login[1]) or re.search(r"\brun_slice\s*\(", login[1]):
+        errs.append("run_login_keychain must reach the driver through run_plan_slice and no run_slice of its own")
+    if not re.search(r"\bcd::login_slice_limits\s*\(", login[1]):
+        errs.append("run_login_keychain must pass cd::login_slice_limits(...) to run_plan_slice")
     return errs
 
 
@@ -343,12 +351,17 @@ def _limits_self_check() -> list[str]:
              '    const auto deadline = std::chrono::steady_clock::now() + limits.budget;\n'
              '    cd::apply_limits(env, limits);\n'
              '}\n'
-             'R run_discover(C c) { return run_plan_slice(c, cd::SliceLimits{kDiscoverActionBudget}, m); }\n')
+             'R run_discover(C c) { return run_plan_slice(c, cd::SliceLimits{kDiscoverActionBudget}, m); }\n'
+             'R run_login_keychain(C c) { return run_plan_slice(c, cd::login_slice_limits(c.ctx.time_left_ms()), m); }\n')
     errs = [f"self-check: flagged the clean limits shape: {e}" for e in limits_errors(clean)]
     mutants = [("run_plan_slice without the apply_limits call", "    cd::apply_limits(env, limits);\n", "", "apply_limits"),
                ("run_plan_slice reading kDiscoverActionBudget", "now() + limits.budget", "now() + kDiscoverActionBudget",
                 "kDiscoverActionBudget"),
-               ("a default argument on limits", "SliceLimits& limits", "SliceLimits& limits = cd::SliceLimits{}", "no default")]
+               ("a default argument on limits", "SliceLimits& limits", "SliceLimits& limits = cd::SliceLimits{}", "no default"),
+               ("run_login_keychain passing the daemon's budget", "cd::login_slice_limits(c.ctx.time_left_ms())",
+                "cd::SliceLimits{kDiscoverActionBudget}", "login_slice_limits"),
+               ("run_login_keychain with a driver of its own", "return run_plan_slice(c, cd::login",
+                "return run_slice(c, cd::login", "no run_slice of its own")]
     for name, old, new, expect in mutants:
         if not any(expect in e for e in limits_errors(clean.replace(old, new, 1))):
             errs.append(f"self-check: did not name {name}")
@@ -364,7 +377,7 @@ def _delete_self_check() -> list[str]:
         return ROOT / rel
     clean = {
         at(STORE_DELETE_TU): "void f() { CertDeleteCertificateFromStore(c); }\n",
-        at(PLUGIN_TU): 'static const char* acts[] = {"discover", "protocols", "scan", "walk", "delete", nullptr};\n'
+        at(PLUGIN_TU): 'static const char* acts[] = {"discover", "login_keychain", "protocols", "scan", "walk", "delete", nullptr};\n'
                        'void g() { run({"/usr/bin/security", "delete-certificate", "-Z"}); }\n',
         at(DELETE_HEADER): "void h() { cfs::unlink_at(d, n, k, s); }\n",
         at(f"{CERT_SRC}/certificates_scan.hpp"): "int ok();\n",
@@ -384,10 +397,13 @@ def _delete_self_check() -> list[str]:
     plant(f"{CERT_SRC}/certificates_scan.hpp", "void z() { unlink_at(d, n); }\n", "unlink_at( is called only in")
     plant(DELETE_HEADER, "void w() { unlink_at(d, n); }\n", "2 unlink_at( calls")
     plant(DELETE_HEADER, "auto& c = discover_carry();\n", "delete names discover_carry")
-    for listing, why in (('"discover", "protocols", "scan", "walk", nullptr', "a missing delete"),
-                         ('"discover", "protocols", "scan", "walk", "delete", "list", nullptr', "a sixth action")):
+    listed = '"discover", "login_keychain", "protocols", "scan", "walk", "delete", nullptr'
+    for listing, why in (('"discover", "login_keychain", "protocols", "scan", "walk", nullptr', "a missing delete"),
+                         ('"discover", "protocols", "scan", "walk", "delete", nullptr', "a missing login_keychain"),
+                         ('"discover", "login_keychain", "protocols", "scan", "walk", "delete", "list", nullptr',
+                          "a seventh action")):
         files = dict(clean)
-        files[at(PLUGIN_TU)] = files[at(PLUGIN_TU)].replace('"discover", "protocols", "scan", "walk", "delete", nullptr', listing)
+        files[at(PLUGIN_TU)] = files[at(PLUGIN_TU)].replace(listed, listing)
         if not any("actions() lists" in e for e in run(files)):
             errs.append(f"self-check: did not name {why} in actions()")
     files = dict(clean)
