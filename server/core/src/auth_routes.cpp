@@ -5381,30 +5381,19 @@ void AuthRoutes::register_routes(HttpRouteSink& sink) {
             res.set_header("Set-Cookie", oidc_bind_cookie_clear(cfg_.https_enabled));
 
         // #5182: a sign-in that resolves `user` removes an earlier administrator record now,
-        // before any check below can refuse it. If the record cannot be removed the sign-in is
-        // refused here, as a failed identity write is.
+        // before any check below can refuse it. A failure does not refuse here (that would not
+        // remove the record): it is counted and audited, and the identity write below tries
+        // again and refuses the sign-in if it cannot.
         if (result && auth::resolve_role_from_groups(result.value().groups,
                                                      admin_group_setting) != auth::Role::admin) {
             const std::string principal =
                 oidc::oidc_principal_id(result.value().iss, result.value().sub);
             auth::SsoAdminFactChange cleared;
-            if (auth_mgr_.clear_sso_admin_fact(principal, &cleared)) {
+            if (auth_mgr_.clear_sso_admin_fact(principal, &cleared))
                 audit_fact_change(principal, "user", cleared);
-            } else {
-                audit_log_for_principal(req, "auth.oidc_login_failed", "failure", principal,
-                                        "user", "", "",
-                                        "reason=identity_fact_write_failed;fact=cleared");
-                emit_event("auth.oidc_login_failed", req,
-                           {{"source_ip", req.remote_addr},
-                            {"error", "identity_fact_write_failed"}},
-                           {}, Severity::kWarn);
-                if (auto* m = auth_mgr_.metrics_registry()) {
-                    m->counter("yuzu_auth_oidc_login_total", {{"result", "error"}, {"role", "none"}})
-                        .increment();
-                }
-                res.set_redirect("/login?error=sso_failed");
-                return;
-            }
+            else
+                audit_log_for_principal(req, "auth.oidc_admin_fact", "failure", principal, "user",
+                                        "User", principal, "transition=clear_failed");
         }
         if (!result) {
             // A binding refusal keeps the generic user-facing shape; only the audit detail and

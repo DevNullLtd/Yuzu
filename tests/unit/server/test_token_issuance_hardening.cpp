@@ -1341,6 +1341,10 @@ TEST_CASE("issuance: a bearer cannot rotate its way to a later-expiring administ
     }
     SECTION("re-serving an in-flight successor that expires later") {
         const ApiToken sibling = seed_token(store, principal, "sibling", now + 30 * kDay);
+        // Same lineage as the bearer, so the lifetime rule admits it and only the expiry
+        // rule can refuse.
+        set_instants(pool, bearer.token_id, now, now, now + 30 * kDay);
+        set_instants(pool, sibling.token_id, now, now, now + 30 * kDay);
         REQUIRE(store
                     .rotate_token(sibling.token_id, 7 * kDay, now_s(), principal, "", "",
                                   now + 60 * kDay)

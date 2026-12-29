@@ -2605,7 +2605,8 @@ ApiTokenStore::rotate_token_impl(const IssuanceCaller& caller,
         // The create rule, for rotation: a successor that may carry administrator authority
         // may not expire later than the bearer asking for it. That covers a sibling that
         // expires later and a self-rotation that asks for a later expiry. The class half of the
-        // create rule holds already (the tier guard and the lifetime rule above).
+        // create rule holds on the routes (the tier guard and the lifetime rule above; none
+        // passes a successor expiry).
         const auto outlives_bearer = [&](int64_t successor_expires) {
             if (!caller_row || !expires_after(successor_expires, caller_row->expires_at) ||
                 token_admin_eligibility(predecessor.principal_kind, predecessor.principal_id,

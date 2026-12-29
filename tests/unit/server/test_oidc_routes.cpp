@@ -1139,7 +1139,7 @@ TEST_CASE("OIDC route: a sign-in whose identity fact cannot be written is refuse
     CHECK(f.rig.fix.counter("yuzu_auth_sso_admin_fact_write_total", {{"result", "cleared"}}) ==
           0.0);
     CHECK(f.rig.fix.counter("yuzu_auth_sso_admin_fact_write_total", {{"result", "failed"}}) ==
-          1.0);
+          2.0);
 }
 
 TEST_CASE("OIDC route: a first sign-in whose identity row cannot be inserted is refused - no "

@@ -3826,7 +3826,8 @@ public:
                           "counter");
         metrics_.describe("yuzu_server_token_issuance_bearer_lifetime_refused_total",
                           "Bearer-token rotations refused by the lifetime rule (a longer-lived "
-                          "bearer rotating a shorter-lived plain sibling).",
+                          "bearer rotating a shorter-lived plain sibling, or an SSO administrator-capable "
+                          "successor outliving the bearer).",
                           "counter");
         metrics_.describe("yuzu_server_token_issuance_bearer_admin_ineligible_total",
                           "Bearer-token creates refused because the calling token may not carry "
