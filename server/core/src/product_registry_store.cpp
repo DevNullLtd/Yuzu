@@ -44,8 +44,8 @@ const std::vector<pg::PgMigration>& migrations() {
     // Unqualified DDL: the runner sets `search_path` to the store schema for
     // the migration transaction, so these tables land in
     // `product_registry_store`. Runtime statements below schema-qualify
-    // explicitly. v2 is the SAM.4 normalisation layer; the product_tags
-    // migration (PR4) is the next version, not part of v2.
+    // explicitly. v2 is the SAM.4 normalisation layer and v3 the governance
+    // columns on `products`.
     static const std::vector<pg::PgMigration> kMigrations = {
         {1,
          // Canonical product identities (roadmap §7.1). norm_key is the
