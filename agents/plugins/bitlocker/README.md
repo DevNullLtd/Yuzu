@@ -60,7 +60,7 @@ Every OS answers the same shape, the AM-12 row schema (`agents/shared/protection
 - **state**: `encrypted`, `suspended`, `encrypting`, `decrypting`, `not_encrypted` or `unknown`. Windows maps the conversion status and protection status together: a fully encrypted volume with protection on is `encrypted`, with protection off `suspended`; a failed call is `unknown` and constrains the answer. Every LUKS device on Linux is `encrypted`. macOS reads each volume's `FileVault:` line by its exact values (`unknown` for any other, or none, and the answer is constrained) and skips the Preboot, Recovery and VM volumes, which read `FileVault: No` on an encrypted Mac.
 - **method**: one lower-case token from `GetEncryptionMethod` on Windows (`xts_aes_128`, `aes_256`, `hardware`), `-` when the call failed or names none, and always `-` on Linux and macOS.
 
-The schema carries no percentage encrypted, recovery protector, TPM or LUKS detail, so none is reported. A host with no encryptable volume answers a supported status row and no encryption row. No `error|`, `volume|` or `filevault|` line is written; the detail of a failure goes to the agent log and never into the answer.
+The schema carries no percentage encrypted, recovery protector, TPM or LUKS detail, so none is reported. A host with no encryptable volume answers a supported status row and no encryption row. No `error|`, `volume|` or `filevault|` line is written; the detail of a failure goes to the agent log and never into the answer (on Linux, a device that was not probed is logged with its name and errno, and the debug log names each device before it is probed).
 
 <!-- BEGIN GENERATED: plugin-doc-gen outputs -->
 **`security.encryption.state` — `row_kind|volume|state|method`**

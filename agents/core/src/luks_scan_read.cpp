@@ -5,6 +5,8 @@
 
 #include "bounded_run.hpp"
 
+#include <spdlog/spdlog.h>
+
 #include <algorithm>
 #include <utility>
 
@@ -42,12 +44,15 @@ LuksScan scan(const LuksScanOps& ops, std::chrono::steady_clock::time_point unti
             out.failure = cause_token(BoundedStatus::TimedOut);
             break;
         }
+        spdlog::debug("luks scan: probing {}", name); // the last one names a device that hangs
         const LuksProbe probe = ops.probe(name);
         if (probe.result == LuksProbeResult::luks)
             out.devices.push_back(name);
         // A device that left the list while it was being probed is not a device this host has.
-        else if (probe.result == LuksProbeResult::unread && ops.listed(name))
+        else if (probe.result == LuksProbeResult::unread && ops.listed(name)) {
+            spdlog::warn("luks scan: {} not probed (errno {})", name, probe.error);
             out.unread.push_back(probe.error);
+        }
     }
     return out;
 }
@@ -62,6 +67,7 @@ LuksScan bounded_scan(std::chrono::milliseconds deadline, LuksScanOps ops) {
             try {
                 return scan(ops, until);
             } catch (...) {
+                spdlog::warn("luks scan: a read threw");
                 LuksScan failed;
                 failed.failure = "luks:unreadable";
                 return failed;
