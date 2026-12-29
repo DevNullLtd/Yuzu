@@ -34,6 +34,7 @@
  * anything the daily sync needs.
  */
 
+#include <iso_date.hpp> // yuzu::shared::iso_date_from_epoch_digits
 #include <yuzu/plugin.hpp>
 #include <yuzu/string_utils.hpp> // yuzu::util::sanitize_utf8
 
@@ -827,11 +828,8 @@ InvCollection get_inventory_macos_uncached() {
             r.name = id; // honest reverse-domain identifier -- never a
                          // derived "friendly" name (msi_packages precedent)
             r.version = info.version;
-            r.install_date = info.install_time; // raw UNIX-epoch-seconds string --
-                                                 // pkgutil's only time representation
-                                                 // for a receipt; not reformatted so as
-                                                 // not to synthesise a shape it doesn't
-                                                 // natively carry.
+            // The receipt's install time is UNIX seconds as digits.
+            r.install_date = yuzu::shared::iso_date_from_epoch_digits(info.install_time);
             r.kind = "pkg";
             r.ecosystem = "macos_pkgutil";
             recs.push_back(std::move(r));
