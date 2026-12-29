@@ -88,6 +88,33 @@ TEST_CASE("parse_diskutil_apfs_list reports unknown, never guesses, when no "
 
     REQUIRE(volumes.size() == 1);
     CHECK(volumes[0].encrypted_state == "unknown");
+    CHECK(volumes[0].unreadable);
+}
+
+TEST_CASE("parse_diskutil_apfs_list reads the encryption values exactly", "[bitlocker][macos]") {
+    const auto record = [](const std::string& lines) {
+        const auto volumes = parse_diskutil_apfs_list(
+            "+-> Volume disk4s1 11112222-3333-4444-5555-666677778888\n"
+            "|   APFS Volume Disk (Role):   disk4s1 (Data)\n" +
+            lines);
+        REQUIRE(volumes.size() == 1);
+        return std::pair{volumes[0].encrypted_state, volumes[0].unreadable};
+    };
+    for (const char* value : {"Yes", "Yes (Unlocked)", "Yes (Locked)"})
+        CHECK(record(std::string("|   FileVault: ") + value + "\n") ==
+              std::pair{std::string("encrypted"), false});
+    for (const char* value : {"No", "No (Encrypted at rest)"})
+        CHECK(record(std::string("|   FileVault: ") + value + "\n") ==
+              std::pair{std::string("not_encrypted"), false});
+    for (const char* value : {"Not Available", "Yesterday", "No key", "yes", ""}) {
+        CAPTURE(value);
+        CHECK(record(std::string("|   FileVault: ") + value + "\n") ==
+              std::pair{std::string("unknown"), true});
+        // An `Encrypted:` line never stands in for a FileVault value that could not be read.
+        CHECK(record(std::string("|   FileVault: ") + value + "\n|   Encrypted: No\n") ==
+              std::pair{std::string("unknown"), true});
+    }
+    CHECK(record("|   Encrypted: Yes\n") == std::pair{std::string("encrypted"), false});
 }
 
 TEST_CASE("parse_diskutil_apfs_list on empty/garbled input yields an empty vector, "
@@ -225,6 +252,7 @@ const char* kApfsShape = R"(APFS Containers (2 found)
     +-> Volume disk5s2 00000000-0000-0000-0000-000000000052
         APFS Volume Disk (Role):   disk5s2 (No specific role)
         Name:                      Scratch
+        FileVault:                 No (Encrypted at rest)
 )";
 
 std::vector<std::string> state_rows_of(const char* transcript) {
@@ -238,12 +266,12 @@ std::vector<std::string> state_rows_of(const char* transcript) {
 
 } // namespace
 
-TEST_CASE("APFS rows: FileVault Yes is encrypted, No is not_encrypted, neither key is unknown",
+TEST_CASE("APFS rows: FileVault Yes is encrypted, No is not_encrypted",
           "[bitlocker][macos][apfs]") {
     CHECK(state_rows_of(kApfsShape) ==
           std::vector<std::string>{"encryption|disk3s1|encrypted|-", "encryption|disk3s5|encrypted|-",
                                    "encryption|disk5s1|not_encrypted|-",
-                                   "encryption|disk5s2|unknown|-"});
+                                   "encryption|disk5s2|not_encrypted|-"});
 }
 
 TEST_CASE("APFS rows: the Preboot, Recovery and VM volumes are support volumes in any case",
@@ -315,7 +343,8 @@ std::string many_volumes(std::size_t n) {
     std::string t = "+-- Container disk3 00000000-0000-0000-0000-000000000003\n";
     for (std::size_t i = 0; i < n; ++i)
         t += "    +-> Volume disk3s" + std::to_string(i + 1) +
-             " 00000000-0000-0000-0000-000000000000\n    |   FileVault:                 Yes (Unlocked)\n";
+             " 00000000-0000-0000-0000-000000000000\n    |   APFS Volume Disk (Role):   disk3s" +
+             std::to_string(i + 1) + " (Data)\n    |   FileVault:                 Yes (Unlocked)\n";
     return t;
 }
 
@@ -330,7 +359,7 @@ TEST_CASE("macOS leg: a clean run reads both tools and returns the rows in disk 
     CHECK(leg.rows == std::vector<std::string>{"encryption|disk3s1|encrypted|-",
                                                "encryption|disk3s5|encrypted|-",
                                                "encryption|disk5s1|not_encrypted|-",
-                                               "encryption|disk5s2|unknown|-"});
+                                               "encryption|disk5s2|not_encrypted|-"});
     CHECK_FALSE(leg.constraint.any_failure());
     CHECK_FALSE(leg.failure.has_value());
 }
@@ -426,7 +455,7 @@ TEST_CASE("macOS leg: a cut-off fdesetup output constrains the answer",
     CHECK_FALSE(leg.failure.has_value());
 }
 
-TEST_CASE("macOS leg: fdesetup's exit code is part of its verdict and constrains nothing",
+TEST_CASE("macOS leg: `FileVault is Off.` with exit 1 constrains nothing",
           "[bitlocker][macos][leg]") {
     auto off = exited("FileVault is Off.\n");
     off.exit_code = 1;
@@ -444,7 +473,7 @@ TEST_CASE("macOS leg: a volume header with no disk id gets no row and constrains
                                 std::string(kApfsShape);
     ScriptedRunner run{{exited("FileVault is On.\n"), exited(listing)}, {}};
     const auto leg = run_state_leg(std::ref(run));
-    CHECK(leg.constraint.reason() == "bitlocker:volume_id_unreadable");
+    CHECK(leg.constraint.reason() == "diskutil:volume_unreadable,bitlocker:volume_id_unreadable");
     CHECK(leg.rows.size() == 4);
 }
 
@@ -463,4 +492,43 @@ TEST_CASE("macOS leg: the row cap holds at the schema's limit and constrains pas
     const auto b = run_state_leg(std::ref(over_cap));
     CHECK(b.rows.size() == yuzu::shared::kProtectionMaxVolumes);
     CHECK(b.constraint.reason() == "bitlocker:volume_rows_capped");
+}
+
+TEST_CASE("macOS leg: a record that cannot be read in full constrains the answer",
+          "[bitlocker][macos][leg]") {
+    const std::string good = "+-> Volume disk3s1 00000000-0000-0000-0000-000000000031\n"
+                             "|   APFS Volume Disk (Role):   disk3s1 (Data)\n"
+                             "|   FileVault:                 Yes (Unlocked)\n";
+    const std::string_view listings[] = {
+        // a damaged header: the role line names another disk
+        "|   APFS Volume Disk (Role):   disk3s5 (Data)\n|   FileVault:                 No\n",
+        // a damaged header with no role line: a second FileVault line
+        "|   FileVault:                 No\n",
+        // a listing cut after a header
+        "+-> Volume disk3s5 00000000-0000-0000-0000-000000000035\n",
+    };
+    for (const auto tail : listings) {
+        CAPTURE(tail);
+        ScriptedRunner run{{exited("FileVault is On.\n"), exited(good + std::string(tail))}, {}};
+        const auto leg = run_state_leg(std::ref(run));
+        CHECK(leg.constraint.reason().find("diskutil:volume_unreadable") != std::string::npos);
+        // the record read before it keeps its own state
+        REQUIRE_FALSE(leg.rows.empty());
+        CHECK(leg.rows.front() == "encryption|disk3s1|encrypted|-");
+    }
+}
+
+TEST_CASE("macOS leg: a settled FileVault line with an error exit constrains the answer",
+          "[bitlocker][macos][leg]") {
+    const std::pair<const char*, int> cases[] = {
+        {"FileVault is On.\n", 1}, {"FileVault is On.\n", 38}, {"FileVault is Off.\n", 2}};
+    for (const auto& [output, code] : cases) {
+        CAPTURE(output, code);
+        auto failed = exited(output);
+        failed.exit_code = code;
+        ScriptedRunner run{{failed, exited(kApfsShape)}, {}};
+        const auto leg = run_state_leg(std::ref(run));
+        CHECK(leg.constraint.reason() == "fdesetup:exit_nonzero");
+        CHECK(leg.rows.size() == 4);
+    }
 }

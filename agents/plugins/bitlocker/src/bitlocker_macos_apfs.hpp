@@ -36,6 +36,7 @@ struct ApfsVolumeStatus {
     std::string disk_id;         // e.g. "disk3s1"
     std::string role;            // e.g. "Data", "System", "Preboot" (raw case)
     std::string encrypted_state; // "encrypted" | "not_encrypted" | "unknown"
+    bool unreadable = false;     // the record was not read in full; the answer must say so
 };
 
 namespace detail {
@@ -105,14 +106,12 @@ inline bool split_key_value(std::string_view line, std::string& key, std::string
     return true;
 }
 
-/// Classify a "Yes"/"No" (optionally with trailing "(Unlocked)" etc.) field
-/// value into our tri-state. Empty/unrecognized input stays unclassified
-/// (caller leaves the field as-is so an earlier/later key can still win).
-inline std::string classify_yes_no(const std::string& value) {
-    std::string v = to_lower(value);
-    if (v.rfind("yes", 0) == 0)
+/// The values `diskutil apfs list` prints for `FileVault:` and `Encrypted:`, matched exactly.
+/// Anything else is empty: no state is read from a word a value merely starts with.
+inline std::string classify_yes_no(std::string_view value) {
+    if (value == "Yes" || value == "Yes (Unlocked)" || value == "Yes (Locked)")
         return "encrypted";
-    if (v.rfind("no", 0) == 0)
+    if (value == "No" || value == "No (Encrypted at rest)")
         return "not_encrypted";
     return {};
 }
@@ -126,16 +125,30 @@ inline std::string classify_yes_no(const std::string& value) {
 /// text is honestly reported as "unknown", never guessed. A volume header with
 /// no disk id is still a record (empty `disk_id`), so the caller reports it as
 /// unreadable instead of the listing silently lacking it.
+///
+/// A record is `unreadable` when it has no role or no recognised encryption value, repeats
+/// `FileVault:`, or starts with no volume header (a role line naming another disk, or a role or
+/// `FileVault:` line outside any record).
 inline std::vector<ApfsVolumeStatus> parse_diskutil_apfs_list(const std::string& output) {
     std::vector<ApfsVolumeStatus> volumes;
     ApfsVolumeStatus current;
     bool have_current = false;
+    bool have_filevault = false;
 
     auto flush = [&]() {
-        if (have_current)
+        if (have_current) {
+            current.unreadable |= current.role.empty() || current.encrypted_state.empty();
             volumes.push_back(current); // an empty disk_id is kept: format_state_row refuses it
+        }
         current = ApfsVolumeStatus{};
         have_current = false;
+        have_filevault = false;
+    };
+    // The lines of a volume whose header was not read start a record of their own.
+    auto open_headerless = [&]() {
+        flush();
+        have_current = true;
+        current.unreadable = true;
     };
 
     std::istringstream iss(output);
@@ -156,8 +169,10 @@ inline std::vector<ApfsVolumeStatus> parse_diskutil_apfs_list(const std::string&
             continue;
         }
 
-        if (!have_current)
-            continue; // key/value lines before any volume header — ignore
+        if (trimmed.rfind("Container ", 0) == 0) {
+            flush();
+            continue;
+        }
 
         std::string key, value;
         if (!detail::split_key_value(trimmed, key, value))
@@ -165,17 +180,19 @@ inline std::vector<ApfsVolumeStatus> parse_diskutil_apfs_list(const std::string&
 
         if (key.find("Role") != std::string::npos) {
             // "APFS Volume Disk (Role):   disk3s1 (Data)" — pull the role.
+            if (!have_current || (!current.disk_id.empty() &&
+                                  detail::extract_disk_id(value) != current.disk_id))
+                open_headerless();
             auto role = detail::extract_parenthetical(value);
             if (!role.empty())
                 current.role = role;
         } else if (key == "FileVault") {
-            auto state = detail::classify_yes_no(value);
-            if (!state.empty())
-                current.encrypted_state = state;
-        } else if (key == "Encrypted" && current.encrypted_state.empty()) {
-            auto state = detail::classify_yes_no(value);
-            if (!state.empty())
-                current.encrypted_state = state;
+            if (!have_current || have_filevault)
+                open_headerless();
+            have_filevault = true;
+            current.encrypted_state = detail::classify_yes_no(value); // the verdict, even if unread
+        } else if (key == "Encrypted" && have_current && !have_filevault) {
+            current.encrypted_state = detail::classify_yes_no(value);
         }
     }
     flush();

@@ -51,11 +51,17 @@ template <typename Runner>
     const auto fdesetup = run(std::vector<std::string>{"/usr/bin/fdesetup", "status"});
     if (cut_short(fdesetup))
         return out;
-    // fdesetup's exit code is part of its answer (`FileVault is Off.` exits 1), so only its output
-    // is judged; a cut-off output is not a whole answer.
+    // A cut-off output is not a whole answer.
     if (fdesetup.output_truncated)
         out.constraint.add_failure("fdesetup:output_truncated");
-    switch (classify_fdesetup_status(fdesetup.output)) {
+    const auto verdict = classify_fdesetup_status(fdesetup.output);
+    // A settled line counts only with the exit code that goes with it: 0, or 1 for
+    // `FileVault is Off.`.
+    if ((verdict == FdesetupStatus::settled_on && fdesetup.exit_code != 0) ||
+        (verdict == FdesetupStatus::settled_off && fdesetup.exit_code != 0 &&
+         fdesetup.exit_code != 1))
+        out.constraint.add_failure("fdesetup:exit_nonzero");
+    switch (verdict) {
     case FdesetupStatus::changing:
         out.constraint.add_failure("filevault:change_in_progress");
         break;
@@ -78,6 +84,8 @@ template <typename Runner>
     if (volumes.empty())
         out.constraint.add_failure("diskutil:no_volumes_parsed");
     for (const auto& vol : volumes) {
+        if (vol.unreadable)
+            out.constraint.add_failure("diskutil:volume_unreadable");
         if (is_support_volume(vol))
             continue;
         if (out.rows.size() >= yuzu::shared::kProtectionMaxVolumes) {
