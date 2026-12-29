@@ -1,7 +1,7 @@
 # The daily sync
 
 Every agent sends a small, bounded, read-only summary of its machine once a day. That is the
-**daily sync** (ADR-0016): six **sources**, each on its own schedule, each answered by the server
+**daily sync** (ADR-0016): seven **sources**, each on its own schedule, each answered by the server
 with either "stored" or "send that in full". This page is the reference for how it behaves. The
 data each source produces is described in its own manual page; this page says what is collected and
 sent, when, under which bounds, how to steer it and how to switch it off.
@@ -204,12 +204,13 @@ interval later.
 **Reconnect wait.** The sync thread is joined when the agent reconnects, so a reconnect waits for a
 `device_ci` collection in progress. A section that does not answer ends the collection after its own
 60-second limit; when every section answers just inside its limit the wait is at most 540 seconds. A `protection`
-collection in progress is waited out too: at most 180 seconds, three calls of 60 seconds.
+collection in progress is waited out too: at most 180 seconds, three calls of 60 seconds. So is an
+`os_support` collection: at most 60 seconds, one call.
 These figures come on top of the installed-software collection: the
 `hardware` flag is shared by both sources, so one stalled `hardware` worker is waited out once per
 pass, by whichever source reaches it first. The fifteen required actions have no limit of their own.
 
-**Shutdown with a worker still inside a plugin.** A worker abandoned at its limit, of either
+**Shutdown with a worker still inside a plugin.** A worker abandoned at its limit, of any
 source, is left to finish inside its plugin. At shutdown the agent waits up to 3 seconds for such
 workers, then exits with code 3 rather than unload a plugin under one (the log carries a critical
 `collector worker(s) still inside a plugin` line). A stop that lands while a source is still
