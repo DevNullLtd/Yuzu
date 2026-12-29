@@ -3,6 +3,8 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <os_info_parsers.hpp> // support_end_rows: the plugin's own answer
+
 #include "bounded_collectors.hpp"
 #include "sync_canonical.hpp" // sha256_hex
 #include "sync_source_os_support.hpp"
@@ -13,6 +15,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 
 using yuzu::agent::CollectorCallResult;
@@ -55,13 +58,27 @@ void answer(std::string text, YuzuResultStatus status = YUZU_RESULT_STATUS_OK) {
     g_os_support_status = status;
 }
 
-constexpr const char* kDeclared =
-    "os_id|fedora\nos_version_id|41\nsupport_end|2026-12-15\n";
+// What the plugin answers on a host with `os_release`: its own rows, joined as the capture joins
+// them.
+std::string plugin_answer(std::string_view os_release) {
+    std::string text;
+    for (const auto& row :
+         yuzu::os_info::support_end_rows(yuzu::os_info::support_end_facts(os_release))) {
+        if (!text.empty())
+            text += '\n';
+        text += row;
+    }
+    return text;
+}
+
+std::string declared_answer() {
+    return plugin_answer("ID=fedora\nVERSION_ID=41\nSUPPORT_END=2026-12-15\n");
+}
 
 } // namespace
 
 TEST_CASE("os_support: the three values become the report bytes", "[sync][os_support]") {
-    answer(kDeclared);
+    answer(declared_answer());
     auto src = make_os_support_source(&kFakeOsInfo, std::make_shared<CollectorWorkers>(),
                                       scripted());
     const auto got = src.collect();
@@ -76,7 +93,7 @@ TEST_CASE("os_support: the three values become the report bytes", "[sync][os_sup
 }
 
 TEST_CASE("os_support: no declared date sends nothing", "[sync][os_support]") {
-    answer("os_id|debian\nos_version_id|13\nsupport_end|-\n");
+    answer(plugin_answer("ID=debian\nVERSION_ID=13\n"));
     auto src = make_os_support_source(&kFakeOsInfo, std::make_shared<CollectorWorkers>(),
                                       scripted());
     CHECK_FALSE(src.collect().has_value());
@@ -94,7 +111,7 @@ TEST_CASE("os_support: an unsupported answer sends nothing", "[sync][os_support]
 
 TEST_CASE("os_support: a call that does not answer sends nothing and says why",
           "[sync][os_support]") {
-    answer(kDeclared);
+    answer(declared_answer());
     auto workers = std::make_shared<CollectorWorkers>();
 
     auto rejected = make_os_support_source(&kFakeOsInfo, workers,

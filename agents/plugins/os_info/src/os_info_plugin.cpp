@@ -232,13 +232,18 @@ void set_constrained(yuzu::CommandContext& ctx, std::string_view fact, std::stri
                           yuzu::os_info::fact_token(kOsLeg, fact, cause));
 }
 
-// A fact action's answer: exactly one key|value row (`-` for no value), then the typed status.
-void emit_fact(yuzu::CommandContext& ctx, std::string_view fact, const yuzu::os_info::Fact& f) {
-    ctx.write_output(yuzu::os_info::fact_row(fact, f.value));
+void set_fact_status(yuzu::CommandContext& ctx, std::string_view fact,
+                     const yuzu::os_info::Fact& f) {
     if (f.cause.empty())
         ctx.set_result_status(YUZU_RESULT_STATUS_OK, YUZU_RESULT_COMPLETENESS_FULL);
     else
         set_constrained(ctx, fact, f.cause);
+}
+
+// A fact action's answer: exactly one key|value row (`-` for no value), then the typed status.
+void emit_fact(yuzu::CommandContext& ctx, std::string_view fact, const yuzu::os_info::Fact& f) {
+    ctx.write_output(yuzu::os_info::fact_row(fact, f.value));
+    set_fact_status(ctx, fact, f);
 }
 
 // ── os_name action ──────────────────────────────────────────────────────────
@@ -461,9 +466,9 @@ int do_support_end(yuzu::CommandContext& ctx) {
         f = yuzu::os_info::support_end_facts(r.data);
     else if (!(r.error == yuzu::shared::ReadError::io && r.err == ENOENT))
         f.support_end.cause = read_failure_cause(r);
-    ctx.write_output(yuzu::os_info::fact_row("os_id", f.os_id));
-    ctx.write_output(yuzu::os_info::fact_row("os_version_id", f.version_id));
-    emit_fact(ctx, "support_end", f.support_end);
+    for (const auto& row : yuzu::os_info::support_end_rows(f))
+        ctx.write_output(row);
+    set_fact_status(ctx, "support_end", f.support_end);
 #else
     const auto token = yuzu::os_info::fact_token(kOsLeg, "support_end", "unsupported");
     ctx.write_output(yuzu::shared::format_status_row(

@@ -17,6 +17,7 @@
  */
 
 #include <algorithm>
+#include <array>
 #include <charconv>
 #include <cstdint>
 #include <cstring>
@@ -282,6 +283,12 @@ struct SupportEndFacts {
     else if (!date.empty())
         f.support_end.cause = "bad_value";
     return f;
+}
+
+/// The three rows the `support_end` action writes. The `os_support` sync source reads them by key.
+[[nodiscard]] inline std::array<std::string, 3> support_end_rows(const SupportEndFacts& f) {
+    return {fact_row("os_id", f.os_id), fact_row("os_version_id", f.version_id),
+            fact_row("support_end", f.support_end.value)};
 }
 
 // ---- time zone ---------------------------------------------------------------------------------
