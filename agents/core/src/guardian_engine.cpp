@@ -2051,9 +2051,17 @@ void GuardianEngine::retry_one_arm_locked(const std::string& rule_id) {
     using Result = GuardianArmAckLedger::RetryResult;
     gpb::GuaranteedStateRule rule;
     bool have_rule = false;
-    if (const auto raw = kv_->get(kKvNamespace, make_rule_key(rule_id))) {
+    // get_entry, not get: a read that fails says nothing about whether the rule is stored.
+    const auto raw = kv_->get_entry(kKvNamespace, make_rule_key(rule_id));
+    if (!raw) {
+        spdlog::warn("Guardian: arm retry for rule '{}' could not read the stored rule: {}",
+                     yuzu::log_id_token(rule_id), raw.error().message);
+        ack_ledger_->note_retry_result(rule_id, Result::Unread);
+        return;
+    }
+    if (raw->has_value()) {
         try {
-            have_rule = json_to_rule(nlohmann::json::parse(*raw), rule) && rule.enabled();
+            have_rule = json_to_rule(nlohmann::json::parse(**raw), rule) && rule.enabled();
         } catch (const nlohmann::json::exception&) {
         }
     }

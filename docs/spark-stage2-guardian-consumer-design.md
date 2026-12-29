@@ -966,9 +966,10 @@ now pins the skip, not the old cascade.
 drain and before the `can_advance()` check, re-arms through `reconcile_rule_locked()` the rules
 whose arm ended `CongestionExpired` (`retry_scope_admits()`, the one statement of the scope).
 The ledger holds the per-rule retry state in the application: five attempts at +1, +2, +4, +8
-and +16 ticks from the observing tick, a 10 s floor, at most 32 rules per tick. A commit
+and +16 ticks from the observing tick, a 10 s floor after the previous attempt, at most 32 rules per tick. A commit
 removes the counted failure; a retried arm that wedges moves from `failed_ids` to the retained
-wedges without being counted again; a refusal on a wedged key (seen as a move of
+wedges without being counted again, and retrying ends if it later settles as a failure; a failed
+read of the stored rule consumes an attempt and keeps the state; a refusal on a wedged key (seen as a move of
 `wedged_refusals()` across the call) consumes an attempt and keeps the state; any other
 synchronous or drained non-expiry outcome ends retrying and leaves the failure counted. A delta
 carries the state of a carried failure and keeps watching its retried arm in flight, a full application starts with none, and nothing is

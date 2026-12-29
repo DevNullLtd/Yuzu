@@ -432,6 +432,8 @@ std::size_t GuardianArmAckLedger::drain_locked(GuardianSparkRuntime& runtime,
             // resolved_failed == failed_receipts.size() + failed_ids.size().
             if (!added && current_->resolved_failed > 0)
                 --current_->resolved_failed;
+            // #10874: a retried arm that wedged and then failed, so retrying ends here.
+            current_->retries.erase(it->first);
             it = current_->failed_receipts.erase(it);
             break;
         }
@@ -826,9 +828,13 @@ void GuardianArmAckLedger::note_retry_result(const std::string& rule_id,
     const auto state = app.retries.find(rule_id);
     if (state == app.retries.end())
         return;
+    // The time floor runs from here, when the attempt is over: one batch shares a single
+    // selection time, and earlier rules in it can take seconds.
+    state->second.last_attempt_at = clock_();
     switch (result) {
     case RetryResult::Accepted:
     case RetryResult::KeyWedged:
+    case RetryResult::Unread:
         return;
     case RetryResult::Armed:
         if (app.failed_ids.erase(rule_id) != 0 && app.resolved_failed > 0)
