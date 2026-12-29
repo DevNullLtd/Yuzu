@@ -233,7 +233,7 @@ only after every earlier request of the same connection, submitter and key has e
    | `pending`, `retry_wait` | it is not being sent now: it is waiting its turn, or out a backoff, a hold or an open breaker (a `retry_wait` request has been tried before) | nothing to do: it is sent first (see the other sections for what holds a connection; a `retry_wait` request with `audit_pending` set waits for its audit row, see [An owed audit row is holding retries](#an-owed-audit-row-is-holding-retries)), or `cancel` it if it should not be sent |
    | `sending` | being sent now | nothing: wait for the attempt to finish |
    | `needs_resolution` | the outcome is unknown | decide and `resolve` it (`delivered` or `abandon` releases the key; `send_again` keeps its place and is sent before the requests behind it) |
-   | `dead` | it was refused or ended by a check, and the order cannot skip it | `cancel` it (below), or `replay` it to send it again in its place: the key stays held until the replayed request ends |
+   | `dead` | it was refused or ended by a check, and the order cannot skip it | `cancel` it (below), or `replay` it to send it again in its place, after the vendor search that [the replay steps](#a-dead-request-is-to-be-sent-again) ask for: the key stays held until the replayed request ends |
 
 3. To find keyed `dead` requests that may be blocking, list `GET /api/v1/outbound/requests?state=dead`
    and read each one: only the single get shows `has_ordering_key`, and `accepted_actions` is `["cancel", "replay"]` for
@@ -263,7 +263,9 @@ key stays blocked until the audit store is back. Restore the audit store first, 
 **What happens next.** The sender sends the next waiting request of the key at its next pass, in the order
 the requests were queued; each of them is sent only after the one before it has ended. A cancelled
 request is not sent and is not repeated, so decide first whether the work it asked for still matters: if
-it does, submit it again with a new caller key, and it will queue behind the requests already waiting.
+it does, submit it again with a new caller key, and it will queue behind the requests already waiting. If
+the request was `dead` with the reason `rejected_by_vendor` or `throttle_beyond_horizon`, or its
+`generation` is above 1, search the vendor for the record before you submit the work again.
 If you need the work done before the requests that waited, cancel those waiting requests too and submit
 them again in the order you want.
 
@@ -279,8 +281,9 @@ the cancel, the 30 and 180 day retention windows run from the cancel.
 
 **A new request does not clear a held key.** A request submitted with the same ordering key, from the
 same account and on the same connection, queues behind the `dead` head and waits for it. To make the
-work go out, replay the `dead` head or cancel it first. Submitting another request is not the fix for a keyed `dead`
-head.
+work go out, replay the `dead` head or cancel it first (search the vendor before you send the work again
+when [the replay steps](#a-dead-request-is-to-be-sent-again) ask for it). Submitting another request is
+not the fix for a keyed `dead` head.
 
 **A removed connection.** The sender ends a request for a removed connection as `dead` when it claims it.
 For each keyed request that is claimed this way the `dead` request holds its key, and the next waiting
@@ -329,7 +332,10 @@ one, its ordering key and its place in the key's order.
    that is missing or was sealed for another destination, a vendor that rejected the payload (a
    replay sends the same variables: it cannot correct them, so submit a new request for that, after you
    have searched the vendor for the record).
-3. Preview it: `GET /api/v1/outbound/requests/{id}/preview` (or `preview_outbound_request`). Read what the
+3. Search the vendor for the record if the reason is `rejected_by_vendor` or `throttle_beyond_horizon`, or
+   if `generation` is above 1. If the record is there, do not replay the request and do not submit the work
+   again. The text after these steps says why.
+4. Preview it: `GET /api/v1/outbound/requests/{id}/preview` (or `preview_outbound_request`). Read what the
    next send would be: the method, URL, headers and body, with personal values replaced by a stand-in
    (`masked` names them) and the credential header named as `[credential]`. `next_generation` is the
    generation it would send with, so the vendor sees a new idempotency key. `paused: true` means the
@@ -341,8 +347,6 @@ one, its ordering key and its place in the key's order.
    variables were removed 30 days after the request ended: submit a new request. Over MCP the preview
    needs `OutboundRequest:Write` and its own approval ticket, so one replay costs two approvals. If the
    connection is paused, resume it before the replay (see below).
-4. Search the vendor if the reason is `rejected_by_vendor` or `throttle_beyond_horizon`, or if
-   `generation` is above 1: if the record is there, do not replay. The text after these steps says why.
 5. Replay it: `POST /api/v1/outbound/requests/{id}/replay` with `expected_attempt_no` (the `attempt_no`
    you read) and `preview_token` (from the preview), or `replay_outbound_request`. It needs
    `OutboundRequest:Write`, MFA step-up on a browser session and, over MCP, an approval ticket from a second
@@ -381,7 +385,7 @@ A repeat of a replay that already took effect answers `200` with `repeat: true` 
 the reply to a replay was lost, a retry can answer `wrong_state` or `attempt_mismatch` instead once the
 sender has claimed the request (for example the state is `sending`, `retry_wait` or `delivered`): the replay was made,
 so read the request before you decide. If the request ends `dead` again the cause was not fixed: read its
-reason, fix it and replay again. No count limit is set on replays; stop when the vendor's
+reason, fix it and follow the steps again from the first, the vendor search included. No count limit is set on replays; stop when the vendor's
 refusal is permanent. The rows `outbound.request.replay` in the audit trail show each replay and who made
 it.
 
@@ -1010,7 +1014,9 @@ and the rows of any attempt that was made).
   hint until the row is readable or the audit debt is cleared. Mitigation: contact the administrator
   of the platform.
 - A cancelled, abandoned, dead or expired request keeps its caller key; a retry as a new request needs
-  a new key (a `dead` request can instead be replayed as the same request).
+  a new key (a `dead` request can instead be replayed as the same request). When the vendor's answer ended
+  the request (`rejected_by_vendor` or `throttle_beyond_horizon`), search the vendor for the record before
+  either.
 - A `503` `outcome_unknown` from `cancel`, `resolve` or `replay` means the commit failed and it is not
   known whether the change was made. It has no `Retry-After`, the server does not retry it, and it is not
   the `503` of an audit or request store that is down (that one changed nothing). Read the request: its
@@ -1022,7 +1028,9 @@ and the rows of any attempt that was made).
   keeps them until an operator cancels it, or replays it and it then ends. A replay sends the stored variables, so it cannot correct
   them. A request whose latest claim's attempt may have reached the vendor is refused (`effect_unknown`);
   the check does not cover the attempts of earlier claims, so after an earlier `send_again` read those
-  attempts and search the vendor first. There is no bulk replay and no count limit on the replays of
+  attempts and search the vendor first. Search it first too when the reason is `rejected_by_vendor` or
+  `throttle_beyond_horizon`, for each request of a backlog: Yuzu cannot check that the vendor created
+  nothing before it answered. There is no bulk replay and no count limit on the replays of
   one request. A replay on a paused connection waits at most the request's 24 hour lifetime, then the
   request ends `expired`: resume the connection first. After an outage, replay a large `dead` backlog
   in batches. Check that the connection is unpaused, then replay one request first: when nothing is queued

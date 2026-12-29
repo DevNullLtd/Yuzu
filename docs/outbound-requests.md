@@ -478,7 +478,7 @@ A repeat of a replay that already took effect (the request is `pending` with the
 changes nothing, even though its token is now stale. A reply that is lost can be followed by `wrong_state`
 or `attempt_mismatch` instead, once the sender has claimed the request: the replay was made, so read the
 request before deciding. A request that ends `dead` again after a replay can be previewed and replayed
-again. No count limit is set on the replays of one request (only the range of the generation counter ends
+again, after a search of the vendor for the record. No count limit is set on the replays of one request (only the range of the generation counter ends
 them), and each one raises the generation and
 adds audit rows, so stop when the vendor's refusal is permanent. The attempt number keeps counting too,
 and the wait before a retry grows with it (see [Backoff](outbound-sender.md#backoff-and-retry-after)): from

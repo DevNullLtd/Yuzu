@@ -101,7 +101,8 @@ was given, never its value.
   may already have received it: that releases the key, so the requests waiting behind it can be sent. A
   `dead` request without an ordering key cannot be cancelled. To resubmit work whose earlier request
   ended `dead` with an ordering key, cancel that request first (or replay it): a new request on the same
-  key queues behind it.
+  key queues behind it. When the vendor's answer ended it, search the vendor for the record first (see
+  [Preview and replay](#preview-and-replay)).
 - **Resolve** acts on a request in `needs_resolution` (the outcome is unknown). Choose `delivered`
   (you found the record in the vendor; give its reference if you have it), `send_again` or `abandon`.
   Every resolve names the attempt number you read (`expected_attempt_no`), so a request that has moved
