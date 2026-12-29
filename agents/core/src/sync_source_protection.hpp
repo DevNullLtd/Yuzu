@@ -144,7 +144,7 @@ using WatchedServices = std::function<std::optional<std::vector<std::string>>()>
 /// `watched` answers nullopt the section is `unavailable|agent:awaiting_settings` with no rows and
 /// `services.list` is not called, so the stored rows stand. A plugin the fleet settings switch off
 /// (`enabled`, keyed by plugin name; absent = on) is not dispatched and reads `disabled`; a plugin
-/// that is not loaded reads `unavailable|agent:plugin_not_loaded`, so a host without either plugin
+/// that is not loaded reads `unavailable|agent:plugin_not_loaded`, so a host without those plugins
 /// still sends a status-only report. `runner`, when set, replaces the real bounded call (a test
 /// seam). `workers`, `enabled` and `watched` must be non-null.
 YUZU_EXPORT SyncSource make_protection_source(ProtectionPlugins plugins,
