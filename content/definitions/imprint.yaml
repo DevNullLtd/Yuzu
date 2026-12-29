@@ -206,7 +206,9 @@ metadata:
     time it was hashed, its volume and the position that finds it. At most 200 match rows are shown,
     shared equally among the digests; a digest with more stored names marks its last shown row more=1
     and the answer reads partial. While Imprint is switched off on the device nothing is read from the
-    index: the answer has no match row and its coverage row reads partial with off=1. On by default
+    index: the answer has no match row and its coverage row reads partial with off=1. While a volume's
+    lost change records are not stored it reads reconciling and the coverage row reads partial with
+    loss_unrecorded. On by default
     (an operator can switch it off with the plugin kill switch); a non-administrator needs an
     approval. Stored results are read at Forensics:Read.
   tags: [filesystem, security, ioc, compliance, hash, file-identity]
@@ -386,7 +388,8 @@ metadata:
     (notify). It reads the
     store and starts no walk and hashes nothing. Every answer ends with one status row, the trailer, which counts the rows
     before it, so a reader can tell a whole answer from a cut one. The coverage row reads partial while
-    anything is left out, and always while Imprint is switched off (off=1). On by default (an operator can
+    anything is left out, and always while Imprint is switched off (off=1) or while a volume's lost
+    change records are not stored (loss_unrecorded; that volume reads reconciling). On by default (an operator can
     switch it off with the plugin kill switch); it needs no approval. Stored results are read at
     Forensics:Read.
   tags: [filesystem, inventory, file-identity]
