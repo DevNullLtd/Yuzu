@@ -999,10 +999,12 @@ and the rows of any attempt that was made).
   shipped. A list that shows fewer requests than you expect, or none, has the same cause.
 - **Giving a role the wider read.** No route, tool or page edits the permissions of a custom
   role. Adding `OutboundRequestAll:Read` to one is a direct database write to the role, followed by a
-  restart of every server, and the write leaves no audit row (see "Custom Roles" in the
-  [RBAC guide](user-manual/rbac.md)). If the Administrator role itself lacks the grant, restart
-  the server: the start-up seed adds it again unless it was recorded as revoked, and a grant recorded
-  as revoked stays revoked until it is written back.
+  restart of every server, and the write leaves no audit row. The statement and the check are under
+  "Custom Roles" in the [RBAC guide](user-manual/rbac.md#custom-roles-planned). If the Administrator
+  role itself lacks the grant, restart that server and then every other server: the start-up seed adds
+  it again unless it was recorded as revoked, and a server that already answered "no grant" keeps that
+  answer until it restarts. A grant recorded as revoked is restored with the same statement, using
+  `Administrator` as the role.
 - **Cannot act (`403`)**: you need `OutboundRequest:Write`, which only the Administrator role
   holds by default. To resolve or replay another submitter's request you also need
   `OutboundRequest:Read` and `OutboundRequestAll:Read`, because both calls take the `attempt_no`

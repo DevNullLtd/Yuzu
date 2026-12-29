@@ -634,10 +634,15 @@ Administrator role holds it, so the default stays administrator-only. See
 
 **Giving a role the wider read.** Only the Administrator role holds `OutboundRequestAll:Read` as shipped.
 No REST route, MCP tool or dashboard page edits the permissions of a custom role. Adding
-`OutboundRequestAll:Read` to one is a direct database write to the role, followed by a restart of every
-server, and the write leaves no audit row. [RBAC](rbac.md#custom-roles-planned) describes the same limit for every custom role.
-A restart also adds the Administrator grant if the seed did not complete on an earlier start. A grant
-recorded as revoked stays revoked until it is written back.
+`OutboundRequestAll:Read` to one is a direct database write, followed by a restart of every server, and
+the write leaves no audit row. The statement, its prerequisite and the check are under "Custom Roles" in
+[RBAC](rbac.md#custom-roles-planned).
+
+**The Administrator grant.** The first start of this build adds it. If that start could not write it,
+restart that server, then restart every other server: the seed adds the row and does not bump the
+permission generation, so a server that has already answered "no grant" keeps that answer until it
+restarts. A grant recorded as revoked (in `revoked_seed_defaults`) is not added again; write the same
+`role_permissions` row for `Administrator` with the statement under "Custom Roles".
 
 **Limits.**
 - Ownership is the account name, so an account that is deleted and created again under the

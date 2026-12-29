@@ -2394,7 +2394,13 @@ groups:
         # rbac_enabled_non_canonical, stale_beyond_accepted_bound, and
         # generation_refresh_failed_within_bound are OBSERVE-ONLY — the read
         # still PROCEEDS (served from cache / the last-known-good enabled
-        # value), nothing is denied. generation_refresh_failed_within_bound in
+        # value) and the read itself denies nobody. One consequence outlasts
+        # it: while the enforcement flag stays unconfirmed (its stored row is
+        # missing or not exactly true or false, so the view is not refreshed
+        # for about 5 s), the four retryable checks (Forensics tier, approval
+        # reads, outbound request reads, software collection settings of one
+        # group) answer 503 to a caller without the grant, and none of these
+        # three reasons alerts on that. generation_refresh_failed_within_bound in
         # particular exists BECAUSE of this exclusion rule: once the bounded
         # ~5s stale-serve window (ADR-0041 Update) let a failed refresh keep
         # serving cached decisions instead of denying, the original single
@@ -2403,8 +2409,8 @@ groups:
         # this rule exists to prevent, just via a different reason value.
         # Splitting it keeps generation_refresh_failed denial-only. Folding
         # any of the three observe-only reasons into this alert's reason=~match
-        # would page "requests being denied" for a condition that denies
-        # nobody — a false alarm during exactly the kind of incident this
+        # would page "requests being denied" for a condition whose read
+        # denies nobody — a false alarm during exactly the kind of incident this
         # alert exists to page accurately for. If any ever needs its own
         # alert, it must NOT claim that anything is being denied.
         expr: |
@@ -11049,7 +11055,8 @@ groups:
             claimed for sending in 5 minutes. Check yuzu_server_leader_is_leader and
             YuzuLeaderNoLeader first, then the server log for the sender. If the leader and the
             sender are healthy, look for a request held back by its ordering key (blocked_by on the
-            single get): a dead request that has an ordering key holds its key until it is cancelled, or replayed
+            single get; the single get shows another submitter's request only with
+            OutboundRequestAll:Read): a dead request that has an ordering key holds its key until it is cancelled, or replayed
             and then ends.
             A retry_wait request that owes its outcome audit row is due but is not claimed until
             the row is stored (audit_pending on its single get, and YuzuOutboundAuditOwedStale);
@@ -11106,7 +11113,8 @@ groups:
             {{ $value | printf "%.0f" }} seconds. An owed request in retry_wait waits for that row
             before it is retried, and a request with an ordering key holds its key meanwhile; the
             runbook covers the other states. Check that the audit store is reachable and writable,
-            then read the request views for audit_pending and blocked_by.
+            then read the request views for audit_pending and blocked_by (the single get shows
+            another submitter's request only with OutboundRequestAll:Read).
           runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/outbound-runbook.md#an-owed-audit-row-is-holding-retries"
 
       - alert: YuzuOutboundCredentialRefused

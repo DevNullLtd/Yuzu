@@ -53,12 +53,13 @@ the queue are described for developers in [`docs/outbound-requests.md`](../outbo
   empty. It needs `OutboundRequestAll:Read` to read other submitters' requests.
 - **Giving a custom role the wider read.** No route, tool or page edits a custom role's permissions.
   Adding `OutboundRequestAll:Read` is a direct database write to the role followed by a restart of every
-  server, and the write leaves no audit row (see "Custom Roles" in [RBAC](rbac.md)). A restart adds the
-  Administrator grant if the seed did not complete; a grant recorded as revoked stays revoked until it is
-  written back. See [upgrading](upgrading.md#behaviour-change-outbound-request-reads-cover-the-callers-own-requests-and-outboundrequestallread-covers-every-submitters).
+  server, and the write leaves no audit row. The statement and the check are under "Custom Roles" in
+  [RBAC](rbac.md#custom-roles-planned). If the first start of this build could not write the Administrator
+  grant, restart that server and then every other server; a grant recorded as revoked is not added again
+  and is restored with the same statement. See [upgrading](upgrading.md#behaviour-change-outbound-request-reads-cover-the-callers-own-requests-and-outboundrequestallread-covers-every-submitters).
 - A scope that cannot be decided answers `503` with a retry hint and no request is read: the
   authorization store cannot be read, this server cannot confirm whether RBAC enforcement is on, or, with
-  RBAC off, the role of the token's owner cannot be read.
+  RBAC off, the role of the token's owner cannot be read. With RBAC off and the account store failing, the first permission check of the route can answer `403` before the scope is decided.
 - With RBAC enforcement off, only administrators read, and they read all.
 - An API token, an MCP token or an engine principal without `OutboundRequestAll:Read` that lists or
   gets requests leaves one `auth.permission_required` audit row with result `denied`, naming

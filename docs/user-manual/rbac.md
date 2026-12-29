@@ -1035,6 +1035,16 @@ curl -s -b cookies.txt \
 
 Custom roles can be created programmatically via `RbacStore::create_role()` and permissions assigned via `RbacStore::set_permission()`. REST API endpoints for role **creation** are planned but **not yet implemented** — there is no HTMX Settings UI fragment for this either (`settings_routes.cpp` has no RBAC role-CRUD registration). Currently, a genuinely NEW custom role can only be created directly against the shared PostgreSQL `rbac_store` schema (see the "Storage (ADR-0041)" callout above — one `psql` session, not a per-node file). The same holds for adding a permission to a custom role: it is a direct database write, it is not written to the audit log, and it does not bump the RBAC generation, so restart every serving replica for it to take effect.
 
+**Giving a custom role the wider outbound request read.** Run this once in a `psql` session against the shared database, after a server of this build has started once (that start adds the `OutboundRequestAll` securable the row refers to). The role must already exist:
+
+```sql
+INSERT INTO rbac_store.role_permissions (role_name, securable_type, operation, effect)
+  VALUES ('<role>', 'OutboundRequestAll', 'Read', 'allow')
+  ON CONFLICT (role_name, securable_type, operation) DO UPDATE SET effect = 'allow';
+```
+
+Then restart every server. The effect is `allow` or `deny`, and a `deny` that an account holds through another of its roles still wins. To check it, read as an account of that role: `GET /api/v1/outbound/connections/health` answers `200` (it also needs `OutboundConnection:Read`), or a list shows another submitter's request. The write leaves no audit row, so record it in your change process. The next access review export shows a changed `effective_permission_count` for the role's holders, and not which permission was added, by whom or when. The same statement with `Administrator` as the role restores that role's grant if it was recorded as revoked; the start-up seed does not re-add a revoked grant.
+
 **Assigning one of the 7 fleet-wide-assignable built-in roles to a human user is implemented — see "Fleet-Wide Role Assignment" below** (At management-group scope only `Operator` and `Viewer` can be assigned: the role routes accept only those two, and the management-group store refuses every other built-in role. `ITServiceOwner`, the 8th built-in role, is not assignable to a person at all. The seeded role remains the authority ceiling for service-scoped API tokens; see "Service-scoped tokens and `ITServiceOwner`" above). Only AUTHORING a brand-new custom role (and narrowing/widening a seeded system role's own permission set) remains planned.
 
 **Planned endpoints (not yet available):**
