@@ -14668,7 +14668,7 @@ TEST_CASE("#10874 dormant (prefer_spark=true): a retry that is refused outright 
 }
 
 TEST_CASE("#10874 dormant (prefer_spark=true): a delta while a retried arm is outstanding keeps "
-          "the rule retried until it commits, without restarting fix policies",
+          "watching it: no second attempt, and it commits",
           "[spark][guardian][reconcile][claim][10874]") {
     CongestedFollowerRig10874 r;
     r.use_fake_clock();
@@ -14681,24 +14681,66 @@ TEST_CASE("#10874 dormant (prefer_spark=true): a delta while a retried arm is ou
     }
     REQUIRE(yuzu::test::spin_until([&] { return r.f.mechanism->parked_watch_count() == 1; },
                                    std::chrono::seconds{10}));
-    gpb::GuaranteedStatePush delta; // drops the ledger's pending copy of the retried arm
+    gpb::GuaranteedStatePush delta; // omits the retried rule
     delta.set_full_sync(false);
     delta.set_policy_generation(CongestedFollowerRig10874::kHeld);
     REQUIRE(yuzu::agent::guardian_dispatch_push_bytes_for_test(*r.f.engine,
                                                                delta.SerializeAsString())
                 .exit_code == 0);
-    const auto marks_after_delta = r.f.engine->last_fix_repush_marks_for_test();
     for (int i = 0; i < 2; ++i) {
         *r.ack_now += std::chrono::seconds{60};
         r.f.engine->journal_maintenance_tick();
     }
-    CHECK(r.f.engine->arm_retries() == 2);
-    CHECK(r.f.engine->last_fix_repush_marks_for_test() == marks_after_delta);
+    CHECK(r.f.engine->arm_retries() == 1);
+    CHECK(r.f.engine->ack_pending_count_for_test() == 1);
     r.f.mechanism->release_park_all();
     REQUIRE(yuzu::test::spin_until([&] { return r.f.engine->active_io_workers() == 0; },
                                    std::chrono::seconds{10}));
     r.step(2);
     CHECK(r.f.mechanism->watch_call_count() == 3); // one arm, not one per retry
     CHECK(r.failed() == 1);
+    CHECK_FALSE(r.attempts("r2").has_value());
+}
+
+TEST_CASE("#10874 dormant (prefer_spark=true): a push that replaces the application while any "
+          "of the five retried arms is outstanding still sees that arm commit",
+          "[spark][guardian][reconcile][claim][10874]") {
+    const int k = GENERATE(1, 2, 3, 4, 5); // which attempt is in flight
+    const bool full = GENERATE(false, true);
+    CAPTURE(k, full);
+    CongestedFollowerRig10874 r;
+    r.use_fake_clock();
+    r.congest(CongestedFollowerRig10874::kHeld);
+    // The first k-1 attempts are refused behind the retained wedge (no watch()).
+    for (int i = 0; i < 40 && r.attempts("r2") < static_cast<std::size_t>(k - 1); ++i)
+        r.step(1);
+    REQUIRE(r.attempts("r2") == static_cast<std::size_t>(k - 1));
+    r.refuse_head();
+    r.f.mechanism->set_park_all_watches();
+    for (int i = 0; i < 40 && r.attempts("r2") < static_cast<std::size_t>(k); ++i) {
+        *r.ack_now += std::chrono::seconds{60};
+        r.f.engine->journal_maintenance_tick();
+    }
+    REQUIRE(r.attempts("r2") == static_cast<std::size_t>(k));
+    REQUIRE(yuzu::test::spin_until([&] { return r.f.mechanism->parked_watch_count() == 1; },
+                                   std::chrono::seconds{10}));
+
+    if (full) {
+        r.push(CongestedFollowerRig10874::kHeld, /*with_pair=*/true);
+    } else {
+        gpb::GuaranteedStatePush delta;
+        delta.set_full_sync(false);
+        delta.set_policy_generation(CongestedFollowerRig10874::kHeld);
+        REQUIRE(yuzu::agent::guardian_dispatch_push_bytes_for_test(*r.f.engine,
+                                                                   delta.SerializeAsString())
+                    .exit_code == 0);
+    }
+    r.f.mechanism->release_park_all();
+    REQUIRE(yuzu::test::spin_until([&] { return r.f.engine->active_io_workers() == 0; },
+                                   std::chrono::seconds{10}));
+    r.step(20);
+    REQUIRE(r.f.mechanism->is_watching(r.key));
+    REQUIRE(r.f.engine->spark_armed_rule_count() == (full ? 3u : 2u));
+    CHECK(r.failed() == (full ? 0u : 1u)); // the delta still carries the refused head
     CHECK_FALSE(r.attempts("r2").has_value());
 }

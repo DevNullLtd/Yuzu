@@ -179,8 +179,11 @@ void GuardianArmAckLedger::begin_delta_application(
             if (omitted(id) && !old.sync_failed_ids.contains(id) && !old.failed_ids.contains(id))
                 next->failed_receipts.emplace(id, receipt);
         }
+        // #10874: a retried arm in flight is BOTH a counted failure and a pending receipt.
+        // Keep the pending copy: after the last attempt nothing else would observe the arm.
         for (const auto& [id, receipt] : old.pending) {
-            if (omitted(id) && !old.sync_failed_ids.contains(id) && !old.failed_ids.contains(id) &&
+            if (omitted(id) && !old.sync_failed_ids.contains(id) &&
+                (!old.failed_ids.contains(id) || old.retries.contains(id)) &&
                 !old.failed_receipts.contains(id))
                 next->pending.emplace(id, receipt);
         }
@@ -193,8 +196,7 @@ void GuardianArmAckLedger::begin_delta_application(
         // Set from what was actually carried, so the counter agrees with the sets by
         // construction (never copied from the old application).
         next->resolved_failed = next->failed_receipts.size() + next->failed_ids.size();
-        // #10874: retry state rides with the carried failure, attempts and all. A pending
-        // copy of a retried id was not carried above (failed_ids wins).
+        // #10874: retry state rides with the carried failure, attempts and all.
         for (const auto& [id, state] : old.retries) {
             if (next->failed_ids.contains(id) || next->failed_receipts.contains(id))
                 next->retries.emplace(id, state);

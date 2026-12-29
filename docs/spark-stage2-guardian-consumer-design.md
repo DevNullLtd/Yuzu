@@ -971,7 +971,7 @@ removes the counted failure; a retried arm that wedges moves from `failed_ids` t
 wedges without being counted again; a refusal on a wedged key (seen as a move of
 `wedged_refusals()` across the call) consumes an attempt and keeps the state; any other
 synchronous or drained non-expiry outcome ends retrying and leaves the failure counted. A delta
-carries the state of a carried failure, a full application starts with none, and nothing is
+carries the state of a carried failure and keeps watching its retried arm in flight, a full application starts with none, and nothing is
 retried while the boot application is open. The tick takes no baseline persist pass and holds
 no `ApplyScope`, so a retry of a baseline-on-arm file rule can wait on the persist fence for one
 in-flight write. Scope is `CongestionExpired` only.

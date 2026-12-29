@@ -4568,7 +4568,7 @@ TEST_CASE("#10874 ledger: nothing is due while an arm of the rule is pending",
     CHECK(r.attempts("r1") == std::size_t{1});
 }
 
-TEST_CASE("#10874 ledger: a delta carries the retry state and drops the pending copy; a full "
+TEST_CASE("#10874 ledger: a delta carries the retry state and the retried arm in flight; a full "
           "application and retire() drop the state",
           "[spark][ack][10874]") {
     Retry10874 r;
@@ -4578,12 +4578,16 @@ TEST_CASE("#10874 ledger: a delta carries the retry state and drops the pending 
     SECTION("delta omitting the rule") {
         r.f.open_delta({"other"});
         CHECK(r.attempts("r1") == std::size_t{1});
-        CHECK(r.f.ledger.pending_count_for_test() == 0);
+        CHECK(r.f.ledger.pending_count_for_test() == 1); // still watched
         CHECK(r.f.failed_gauge() == 1);
-        std::size_t due = 0;
-        for (int i = 0; i < 40; ++i)
-            due += r.next().size();
-        CHECK(due == 4); // the remaining attempts only
+        CHECK(r.next().empty()); // not due while it is in flight
+        r.f.b->release_path("/p");
+        REQUIRE(yuzu::test::spin_until(
+            [&] { return r.f.rt->claim_queue_depth_for_test(Rig5459::key_of("/p")) == 0; },
+            std::chrono::seconds(10)));
+        r.tick();
+        CHECK(r.f.failed_gauge() == 0);
+        CHECK_FALSE(r.attempts("r1").has_value());
     }
     SECTION("delta naming the rule") {
         r.f.open_delta({"r1"});
