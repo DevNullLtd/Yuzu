@@ -39,15 +39,16 @@ namespace ya = ::yuzu::agent;
 
 constexpr std::string_view kKeychainDir = "/Library/Keychains";
 
-Source keychain_source(const std::string& path, const std::string& kind, const std::string& id) {
+Source keychain_source(const std::string& path, const std::string& kind, const std::string& id,
+                       const std::string& user) {
     Source s;
     s.id = id;
     s.kind = kind;
-    s.read = keyed_reader([path, kind, id](const std::string& floor, std::size_t items, std::size_t bytes,
-                                          const std::string& piece_id, std::size_t piece_offset) {
+    s.read = keyed_reader([path, kind, id, user](const std::string& floor, std::size_t items, std::size_t bytes,
+                                                const std::string& piece_id, std::size_t piece_offset) {
         return keyed_page_of(ya::read_keychain_page_bounded(path, floor, items, bytes, piece_id, piece_offset,
                                                             ya::kKeychainPageDeadline),
-                             kind, id, path);
+                             kind, id, path, user);
     });
     return s;
 }
@@ -100,14 +101,14 @@ LoginTarget own_login_target() {
     const ya::PasswdLookupResult account = ya::resolve_passwd_bounded(*names.list.names.front().name, ya::kAccountNameDeadline);
     if (!account.ok())
         return {LoginTarget::Kind::unresolved, {}};
-    return {LoginTarget::Kind::account, account.record.home_dir};
+    return {LoginTarget::Kind::account, account.record.home_dir, *names.list.names.front().name};
 }
 
 } // namespace
 
 std::vector<Source> build_login_keychain_plan() {
-    return login_plan(own_login_target(), [](const std::string& path) {
-        return keychain_source(path, "user", std::string(kLoginSourceId));
+    return login_plan(own_login_target(), [](const std::string& path, const std::string& user) {
+        return keychain_source(path, "user", std::string(kLoginSourceId), user);
     });
 }
 
@@ -148,7 +149,7 @@ std::vector<Source> build_platform_plan(const PlatformCtx& ctx) {
             plan.push_back(status_source("mac:/Library/Keychains:names", "machine", {CoverageState::partial, "walk_budget"}));
     }
     for (const std::string& p : paths)
-        plan.push_back(keychain_source(p, p == root_keychain ? "trust" : "machine", "mac:" + p));
+        plan.push_back(keychain_source(p, p == root_keychain ? "trust" : "machine", "mac:" + p, {}));
 
     plan.push_back(status_source(std::string(kLoginSourceId), "user", {CoverageState::not_attempted, "needs_user_session"}));
     plan.push_back(status_source("mac:other-users-login-keychains", "user", {CoverageState::not_attempted, "needs_user_session"}));
@@ -185,13 +186,13 @@ std::vector<DeleteTarget> build_delete_targets(const DeleteCtx& ctx) {
     namespace cd = ::yuzu::certificates_discover;
     const std::string path = yuzu::macos::system_keychain_path();
     DeleteTarget target;
-    target.source = cd::keychain_source(path, "machine", "mac:" + path);
+    target.source = cd::keychain_source(path, "machine", "mac:" + path, {});
     target.act = [path, run = ctx.run_keychain_delete](const cd::Item& item, const std::function<bool()>& stop) {
         KeychainOps ops;
         ops.run_delete = run;
         ops.still_present = [&]() -> std::optional<bool> {
             DeleteTarget fresh;
-            fresh.source = cd::keychain_source(path, "machine", "mac:" + path);
+            fresh.source = cd::keychain_source(path, "machine", "mac:" + path, {});
             return presence_in(find_occurrence(std::span<const DeleteTarget>(&fresh, 1), sc::occ_id(item.id, item.occ), stop));
         };
         return delete_keychain_item(item, ops);

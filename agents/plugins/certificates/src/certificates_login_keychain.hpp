@@ -46,10 +46,11 @@ struct LoginTarget {
     enum class Kind { account, unresolved, superuser };
     Kind kind = Kind::unresolved;
     std::string home; ///< the account's home directory from the password database
+    std::string user{}; ///< its account name, the `occ.user` of every certificate read
 };
 
-/// The plan of one login_keychain slice: the account's login keychain (`make_source(path)`), or the one coverage row
-/// that says why it is not read. Root has no login keychain session of its own and is not read.
+/// The plan of one login_keychain slice: the account's login keychain (`make_source(path, user)`), or the one coverage
+/// row that says why it is not read. Root has no login keychain session of its own and is not read.
 template <class MakeSource>
 [[nodiscard]] std::vector<Source> login_plan(const LoginTarget& target, const MakeSource& make_source) {
     const auto not_read = [](SourceStatus status) {
@@ -62,7 +63,7 @@ template <class MakeSource>
         // the path is written into rows: a home that could forge one is not read
         if (target.home.find_first_of("\n\r|\\") == std::string::npos)
             if (const auto path = yuzu::macos::login_keychain_path(target.home))
-                return {make_source(*path)};
+                return {make_source(*path, target.user)};
         break;
     case LoginTarget::Kind::unresolved:
         break;

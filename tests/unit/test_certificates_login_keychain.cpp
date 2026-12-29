@@ -38,7 +38,9 @@ ya::KeychainPage readable_page() {
 
 constexpr const char* kPath = "/Users/sam/Library/Keychains/login.keychain-db";
 
-cd::KeyedPage map_page(const ya::KeychainPage& read) { return cd::keyed_page_of(read, "user", "mac:login", kPath); }
+cd::KeyedPage map_page(const ya::KeychainPage& read, const std::string& user = "sam") {
+    return cd::keyed_page_of(read, "user", "mac:login", kPath, user);
+}
 
 struct Cert {
     std::string id, der;
@@ -192,6 +194,19 @@ TEST_CASE("keychain page mapping: a completed page keeps its certificates, marks
     CHECK(page.items[0].occ.alias == "one");
 }
 
+TEST_CASE("keychain page mapping: every certificate names the account it was read for", "[certificates][login_keychain]") {
+    ya::KeychainPage read = readable_page();
+    read.items.resize(2);
+    read.items[0].id = "a1";
+    read.items[1].id = "b1";
+    for (const std::string user : {"sam", ""}) { // empty: a keychain of the machine
+        const cd::KeyedPage page = map_page(read, user);
+        REQUIRE(page.items.size() == 2);
+        CHECK(page.items[0].occ.user == user);
+        CHECK(page.items[1].occ.user == user);
+    }
+}
+
 TEST_CASE("slice limits: a budget alone carries the default row bytes and apply_limits sets both", "[certificates][login_keychain]") {
     const cd::SliceLimits defaults{std::chrono::seconds{60}};
     CHECK(defaults.budget == std::chrono::seconds{60});
@@ -311,15 +326,16 @@ TEST_CASE("a cursor of another key or action reads nothing", "[certificates][log
 TEST_CASE("the login plan reads the account's own keychain or says why it does not", "[certificates][login_keychain]") {
     using Kind = cd::LoginTarget::Kind;
     std::vector<std::string> asked;
-    const auto make = [&asked](const std::string& path) {
+    const auto make = [&asked](const std::string& path, const std::string& user) {
         asked.push_back(path);
+        asked.push_back(user);
         return keychain_of({});
     };
-    const auto plan = cd::login_plan({Kind::account, "/Users/sam"}, make);
+    const auto plan = cd::login_plan({Kind::account, "/Users/sam", "sam"}, make);
     REQUIRE(plan.size() == 1);
     CHECK(plan[0].id == "mac:login");
     CHECK(plan[0].kind == "user");
-    CHECK(asked == std::vector<std::string>{kPath});
+    CHECK(asked == std::vector<std::string>{kPath, "sam"});
 
     const auto row_of = [&make](const cd::LoginTarget& target) {
         const auto one = cd::login_plan(target, make);
