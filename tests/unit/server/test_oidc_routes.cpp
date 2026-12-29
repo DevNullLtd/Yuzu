@@ -1174,6 +1174,36 @@ TEST_CASE("OIDC route: a first sign-in whose identity row cannot be inserted is 
           0.0);
 }
 
+TEST_CASE("OIDC route: a failed early record removal is audited and the sign-in goes on",
+          "[pg][oidc][oidc_binding][auth_routes][idp_admin_fact]") {
+    FactRig f;
+    const std::string sub = "fern-sub";
+    const std::string p = f.principal(sub);
+    {
+        auto ok = f.sign_in(sub, groups_claim({"grp-admin"}));
+        REQUIRE(ok->get_header_value("Location") == "/home");
+    }
+    REQUIRE(f.group_of(p) == "grp-admin");
+    // Refuses only the first update; a sequence is not rolled back with the transaction.
+    f.run_auth("CREATE SEQUENCE auth.yuzu_test_once");
+    f.run_auth("CREATE FUNCTION auth.yuzu_test_refuse() RETURNS trigger LANGUAGE plpgsql AS "
+               "$$ BEGIN IF nextval('auth.yuzu_test_once') = 1 THEN RAISE EXCEPTION 'injected'; "
+               "END IF; RETURN NEW; END $$");
+    f.run_auth("CREATE TRIGGER yuzu_test_refuse BEFORE UPDATE ON auth.users "
+               "FOR EACH ROW EXECUTE FUNCTION auth.yuzu_test_refuse()");
+
+    auto r = f.sign_in(sub, groups_claim({"some-other-group"}));
+    CHECK(r->get_header_value("Location") == "/home");
+    CHECK(f.group_of(p) == "<null>");
+    CHECK(f.rig.fix.counter("yuzu_auth_sso_admin_fact_write_total", {{"result", "failed"}}) ==
+          1.0);
+    const auto events = f.rig.fix.audit_events(20);
+    CHECK(std::any_of(events.begin(), events.end(), [](const auto& e) {
+        return e.action == "auth.oidc_admin_fact" && e.result == "failure" &&
+               e.detail == "transition=clear_failed";
+    }));
+}
+
 TEST_CASE("OIDC route: a refused sign-in whose minted session cannot be deleted says so in the "
           "audit row",
           "[pg][oidc][oidc_binding][auth_routes][idp_admin_fact]") {

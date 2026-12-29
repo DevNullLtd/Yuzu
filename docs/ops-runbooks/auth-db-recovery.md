@@ -2394,6 +2394,11 @@ could not be written`.
 write fails, the sign-in is refused: the session just minted is ended by its own token (the user's other sessions are
 left alone) and no cookie is set.
 
+**A removal that failed without a refusal.** A sign-in that resolved `user` first removes an earlier administrator
+record. If that removal fails, it is counted as `failed` and audited as `auth.oidc_admin_fact`, `result=failure`,
+`transition=clear_failed`; the identity write tries again. If the identity write also fails or is never reached, the
+earlier record stays: for a demoted administrator, unassign the grant or revoke the tokens.
+
 **Where to look.**
 
 - Audit: `auth.oidc_login_failed` rows with `detail=reason=identity_fact_write_failed` (`;db_persisted=false` is
@@ -2421,8 +2426,8 @@ left alone) and no cookie is set.
    clears once it ends, with no repair. Any other code, or `none`, points to the row or the store.
 3. Do not edit `auth.users` by hand to clear the alert. Nothing needs repairing afterwards.
 
-**Recovery.** There is no `auth.users` state to repair. When group provisioning applied, the refused sign-in has already synced this user's identity-provider group memberships (additions and removals), which is correct and needs no repair. Sign-ins succeed again as soon as the write can land, and each refused user
-only needs to sign in again. The alert clears once no refusal has occurred for 10 minutes.
+**Recovery.** A refused sign-in leaves nothing to repair in `auth.users`, apart from an administrator record a demoting sign-in could not remove (above). When group provisioning applied, the refused sign-in has already synced this user's identity-provider group memberships (additions and removals), which is correct and needs no repair. Sign-ins succeed again as soon as the write can land, and each refused user
+only needs to sign in again. The alert clears once no write has failed for 10 minutes.
 
 **SAML sign-ins.** A SAML sign-in writes the principal's `auth.users` row before the session is minted, and the same failure refuses it: no session is created, and the browser lands on `/login?error=saml`. The server log carries `SAML callback refused before a session was minted: the identity row for '<principal>' could not be written`. The audit row is `auth.saml_login_failed` with `detail=reason=identity_fact_write_failed`, and the metric is `yuzu_auth_saml_login_total{result="error"}`. `YuzuOidcSignInAuthStoreWriteFailed` watches only the OIDC counter `yuzu_auth_sso_admin_fact_write_total` and does not fire for SAML, so watch the SAML counter or the audit row. Triage and recovery are as above. A principal id the account store cannot hold (a NameID with a space, `=`, `;`, a backslash, a quote or a backtick, or a principal over 255 bytes) is not refused: it gets no row and signs in.
 

@@ -784,10 +784,10 @@ public:
     ///   lineage origin is the predecessor's `lifetime_origin()`, so a rotation never resets
     ///   the lineage clock. A refusal is folded into `no such token to rotate` (no oracle).
     ///   Applies to every account, not only SSO ones. The folded text hides the cause from the
-    ///   The same refusal answers a successor that may carry SSO administrator authority and
-    ///   would expire later than the calling token.
     ///   client only: a non-null `bearer_lifetime_refused` is set true on exactly this refusal
     ///   (never cleared by the store), so the route can audit `refused=bearer_lifetime`.
+    ///   The same refusal answers a successor that may carry SSO administrator authority and
+    ///   would expire later than the calling token.
     ///
     /// Lifetime is measured on the LINEAGE (`lifetime_origin_at` .. `expires_at`), not
     /// `expires_at - created_at`, which a rotation resets.
