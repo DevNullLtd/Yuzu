@@ -10,7 +10,7 @@ the queue are described for developers in [`docs/outbound-requests.md`](../outbo
 ## Who can submit
 
 - A **local** administrator: a user who holds `OutboundRequest:Execute` (given to the Administrator
-  role only, and `OutboundRequest:Read` for the list and get). Over REST a browser session needs MFA
+  role only). The list and get of the requests the account submitted need `OutboundRequest:Read`. Over REST a browser session needs MFA
   step-up for the submit.
 - Not a user who signed in through SAML or OIDC, not a token owned by such a user, not an engine
   principal and not a service-scoped token. If your administrators use single sign-on, create a
@@ -34,19 +34,55 @@ the queue are described for developers in [`docs/outbound-requests.md`](../outbo
   the grant. With enforcement off, demoting the account from admin or deactivating it stops them.
   Turning enforcement on creates no grants: a queued request from an admin account that holds no
   `OutboundRequest:Execute` grant ends `dead` the next time the sender claims it. A check that
-  cannot be completed holds the request instead of sending it.
+  cannot be completed holds the request instead of sending it, and so does a missing grant while
+  the stored RBAC setting, read with the grant, is not on.
+
+## Who can read
+
+- **`OutboundRequest:Read`** reads the requests the account submitted. Ownership is the account name
+  stored when the request was submitted. A request id that belongs to another submitter answers as an
+  unknown id does (`404`; not found on MCP).
+- **`OutboundRequest:Read` with `OutboundRequestAll:Read`** reads every submitter's requests.
+- **`OutboundConnection:Read` with `OutboundRequestAll:Read`** shows the connection health read and
+  the Integrations page's **Outbound connections** section, whose counts and held requests cover
+  every submitter's requests.
+- Only the Administrator role holds these as shipped. A role meant to see every submitter's
+  requests, connection health or the outbound settings panel needs `OutboundRequestAll:Read`.
+- The one permission that cancel, resolve and replay check is `OutboundRequest:Write`, whoever
+  submitted the request.
+  A role that resolves or replays another submitter's request also needs `OutboundRequest:Read` and
+  `OutboundRequestAll:Read` to read the attempt number that both calls take.
+- A preview needs `OutboundRequest:Write` and shows the requests the account submitted, or every
+  submitter's with `OutboundRequestAll:Read`. Another submitter's id answers as an unknown id does.
+- From the answers of cancel, resolve and replay, a holder of `OutboundRequest:Write` can learn whether another submitter's request exists, the state it is in, its attempt number, its generation and why an action was refused. They show no variable, URL, header or body.
+- A federated account or an engine principal cannot submit, so with the own read alone its list is
+  empty. It needs `OutboundRequestAll:Read` to read other submitters' requests.
+- **Giving a custom role the wider read.** No route, tool or page edits a custom role's permissions.
+  Adding `OutboundRequestAll:Read` is a direct database write to the role followed by a restart of every
+  server, and the write leaves no audit row. The statement and the check are under "Custom Roles" in
+  [RBAC](rbac.md#custom-roles-planned). If the first start of this build could not write the Administrator
+  grant, restart that server and then every other server; a grant recorded as revoked is not added again
+  and is restored with the same statement. See [upgrading](upgrading.md#behaviour-change-outbound-request-reads-cover-the-callers-own-requests-and-outboundrequestallread-covers-every-submitters).
+- A scope that cannot be decided answers `503` with a retry hint and no request is read: the
+  authorization store cannot be read, this server cannot confirm whether RBAC enforcement is on, or, with
+  RBAC off, the role of the token's owner cannot be read. With RBAC off and the account store failing, the first permission check of the route can answer `403` before the scope is decided.
+- With RBAC enforcement off, only administrators read, and they read all.
+- The check that decides whose requests are shown writes no audit row, for any caller. A caller refused
+  `OutboundRequest:Read` gets the standard `auth.permission_required` denied row.
+- An account that is deleted and created again under the same name reads the earlier account's
+  requests.
 
 ## Submit and read
 
 | Call | MCP twin | Permission |
 |---|---|---|
 | `POST /api/v1/outbound/requests` | `submit_outbound_request` | `OutboundRequest:Execute` |
-| `GET /api/v1/outbound/requests` | `list_outbound_requests` | `OutboundRequest:Read` |
-| `GET /api/v1/outbound/requests/{id}` | `get_outbound_request` | `OutboundRequest:Read` |
+| `GET /api/v1/outbound/requests` | `list_outbound_requests` | `OutboundRequest:Read` (own requests; every submitter's with `OutboundRequestAll:Read`) |
+| `GET /api/v1/outbound/requests/{id}` | `get_outbound_request` | `OutboundRequest:Read` (own requests; every submitter's with `OutboundRequestAll:Read`) |
 | `POST /api/v1/outbound/requests/{id}/cancel` | `cancel_outbound_request` | `OutboundRequest:Write` |
 | `POST /api/v1/outbound/requests/{id}/resolve` | `resolve_outbound_request` | `OutboundRequest:Write` |
 | `POST /api/v1/outbound/requests/{id}/replay` | `replay_outbound_request` | `OutboundRequest:Write` |
-| `GET /api/v1/outbound/requests/{id}/preview` | `preview_outbound_request` | `OutboundRequest:Write` |
+| `GET /api/v1/outbound/requests/{id}/preview` | `preview_outbound_request` | `OutboundRequest:Write` (own requests; every submitter's with `OutboundRequestAll:Read`) |
 
 Fields, states, answers and retry hints are in [REST API](rest-api.md#outbound-requests). The
 body is `connection_id`, `pack`, `definition_id`, `variables` (string values) and optionally
@@ -205,7 +241,8 @@ metrics, and the reference is not written to the audit row.
   that an engine principal's refused call writes. Over MCP the generic `mcp.preview_outbound_request`
   row is written as for any MCP call, and over REST a refused permission writes the standard
   `auth.permission_required` row (`auth.approval_required` for a supervised MCP-tier token). It needs
-  `OutboundRequest:Write`, because it shows rendered values the read views never show.
+  `OutboundRequest:Write`, because it shows rendered values the read views never show, and
+  `OutboundRequestAll:Read` as well for a request that another account submitted.
 - **What a replay refuses.** A request that is not `dead` (`wrong_state`); one whose variables were removed
   30 days after it ended (`payload_expired`); one whose latest claim's attempt may have reached the vendor
   (`effect_unknown`; earlier attempts are not checked); one for which a check found more than one row
@@ -237,6 +274,7 @@ The steps are in the [operator runbook](../outbound-runbook.md#a-dead-request-is
   and the gauge `yuzu_server_outbound_retention_payloads_overdue` (ended requests that still hold
   their variable values more than 31 days after they ended; 0 when retention keeps up).
 - The audit actions `outbound.request.submit`, `outbound.request.cancel`, `outbound.request.resolve` and `outbound.request.replay` are written for each submit, cancel, resolve and replay (see [audit log](audit-log.md)).
+- Reads write no `outbound.request.*` row.
 - A read shows `audit_pending`: the audit row for the latest finished attempt is not yet confirmed.
   It is advisory, not a delivery state.
 

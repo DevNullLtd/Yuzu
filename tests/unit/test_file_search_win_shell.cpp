@@ -592,6 +592,16 @@ TEST_CASE("file_search windows shell: the volume reader answers one entry for th
     CHECK(none->entries[0].root == "-");
 }
 
+TEST_CASE("file_search windows shell: a named root reads no table once the agent is stopping",
+          "[file_search][file_search_win_shell]") {
+    Fixture fx{"yuzu_test_fs_win_named_stop_"};
+    const std::string label = label_of(fx.root);
+    const auto running = os_read_mounts(label, &never_stop, false); // positive control
+    REQUIRE(running.has_value());
+    REQUIRE(running->entries.size() == 1);
+    CHECK_FALSE(os_read_mounts(label, [] { return true; }, false).has_value());
+}
+
 TEST_CASE("file_search windows shell: the all-volumes root lists the volume that holds the temp tree, by label",
           "[file_search][file_search_win_shell]") {
     Fixture fx{"yuzu_test_fs_win_all_volumes_"};

@@ -40,8 +40,10 @@ the Administrator role only, by `RbacStore::seed_defaults` in `server/core/src/r
 user who signed in through SAML or OIDC (their id contains a colon) cannot submit over REST or MCP.
 Neither can a token owned by one, nor an engine principal. The sender also refuses to send a queued
 request whose submitter is such a principal: it ends it `dead` with the reason
-`submitter_not_permitted` and one audit row. The workaround is a separate local administrator account
-used for outbound requests. Service-scoped tokens are refused.
+`submitter_not_permitted` and one audit row. A missing `OutboundRequest:Execute` grant that is not
+confirmed (the stored RBAC setting, read with the grant, is not on) holds the request instead. The
+workaround is a separate local administrator account used for outbound requests. Service-scoped
+tokens are refused.
 
 **REST.** `POST /api/v1/outbound/requests` with a JSON body. Variable values are strings on the wire.
 
@@ -85,7 +87,25 @@ a `403` that names the MCP tool; operator and readonly tier tokens are refused b
 filters `state` and `connection_id`, a `limit` (default 50) and a cursor made of the creation
 time in milliseconds and the id. `GET /api/v1/outbound/requests/{id}` returns one request. `list_outbound_requests` and
 `get_outbound_request` are the MCP twins. All reads need `OutboundRequest:Read` (Administrator
-only by default) and are snapshots, not live.
+only by default) and are snapshots, not live. A caller with `OutboundRequest:Read` reads the requests
+they submitted; ownership is the account name stored at submit. A caller who also holds
+`OutboundRequestAll:Read` (Administrator only by default) reads every submitter's requests. With RBAC
+enforcement off, administrators read all. The get answers another submitter's id exactly as it
+answers an unknown id (`404`, not found), and the `422` unreadable-row answer is given only for a
+row the caller may read. The scope is part of the store's `get`, `list`, `head_of` and `attempts_for` queries, so a
+hidden row is not read. A scope that cannot be decided answers `503` with a retry hint and no row is read: the authorization store cannot be read, this server cannot confirm whether RBAC enforcement is on (the stored setting, read with the grant, is not on), or, with RBAC off, the role of the token's owner cannot be read. With RBAC off and the account store failing, the first permission check of the route can answer `403` before the scope is decided. The
+check that decides the scope writes no audit row. The per-connection health read and the
+Integrations panel show every submitter's queue counts, so they need `OutboundRequestAll:Read` as
+well as `OutboundConnection:Read`. An account deleted and created again under the same name reads the
+requests of the earlier account.
+
+**Acting.** The one permission that cancel, resolve and replay check is `OutboundRequest:Write`, whoever
+submitted the request. The preview checks `OutboundRequest:Write` too, and it has the scope of a read: a
+caller previews the requests they submitted, and every submitter's with `OutboundRequestAll:Read`; another
+submitter's id answers as an unknown id, and a scope that cannot be decided answers `503`. A role that
+resolves or replays another submitter's request also needs `OutboundRequest:Read` and
+`OutboundRequestAll:Read` to read the attempt number that both calls take, and a replay needs the token of
+a preview. From the answers of cancel, resolve and replay, a holder of `OutboundRequest:Write` can learn whether another submitter's request exists, the state it is in, its attempt number, its generation and why an action was refused. They show no variable, URL, header or body.
 
 What a list entry shows: id, connection id and slug, pack, definition, state, outcome, a neutral
 outcome reason, the attempt number, the created, updated, expiry and next-attempt times in
@@ -371,7 +391,10 @@ The get view lists the actions a request accepts (`accepted_actions`, by the req
 `payload_expired`) and marks a request an operator
 ended or moved (`resolved_by_operator`). For a request in `needs_resolution` it also lists the attempts
 (number, when the send started, result, when it settled, and whether a result arrived late). A row the
-server cannot read answers `422` `unreadable_row` instead of a server fault. Cancel and abandon read only the row's classifying columns and work on such a
+server cannot parse answers `422` `unreadable_row` instead of a server fault, but only when the
+request's classifying columns still read and the caller may read the request. A get whose query fails,
+or whose classifying columns do not read either, answers `503` with a retry hint and no `unreadable_row`
+text. Cancel and abandon read only the row's classifying columns and work on such a
 row, except when it still owes its sender audit row: the server must then read the whole record to write that
 row and answers `503` with a retry hint until the row is readable or the audit debt is cleared (a known limit;
 the mitigation is to contact the administrator of the platform).
@@ -519,7 +542,9 @@ credential, resolves no name and sends nothing, and it writes no `outbound.reque
   `definition_not_shipped`, `pack_changed`, `connection_invalid`, `render_fault` or `prepare_failed`. A
   paused connection is not a refusal. A request in another state is `409` `wrong_state`. A request in `needs_resolution` whose check is open is refused
   `409` `check_open`, and a request in `needs_resolution` or `dead` whose check found more than one row is
-  refused `409` `duplicate_found`.
+  refused `409` `duplicate_found`. These answers, `wrong_state` included, are given only for a request the
+  caller's scope admits: another submitter's id is `404` whatever its state or its check, and no read of its
+  state, check or payload comes before that answer.
 - **The token.** `preview_token` is 32 hexadecimal characters. It binds a confirmation to what the next
   send depends on: the request id, its attempt number, the next generation, the digest of its variables,
   the pack digest stored on the request and the connection's id and revision. It changes when the
@@ -897,7 +922,7 @@ The detail names the request id, generation, the states before and after, the at
 and the note; it holds whether a reference was given and its length, never the reference. A replay's row
 names the same fields and never the preview token. A preview served over REST writes no audit row by design:
 the preview masks personal values and never opens the credential, and any other value is shown in clear to
-a `Write` holder. A preview writes no `outbound.request.*` audit row, except the `outbound.request.preview` denied row that an engine principal's refused call writes. The system also writes the rows it writes for any call: over MCP the generic `mcp.preview_outbound_request` row, and over REST the standard `auth.permission_required` denied row when the permission gate refuses the caller (`auth.approval_required` for a supervised MCP-tier token). A failure to store the outcome row after the change is counted in
+a `Write` holder who submitted the request or holds `OutboundRequestAll:Read`. A preview writes no `outbound.request.*` audit row, except the `outbound.request.preview` denied row that an engine principal's refused call writes. The system also writes the rows it writes for any call: over MCP the generic `mcp.preview_outbound_request` row, and over REST the standard `auth.permission_required` denied row when the permission gate refuses the caller (`auth.approval_required` for a supervised MCP-tier token). A failure to store the outcome row after the change is counted in
 `yuzu_server_outbound_audit_failures_total` and does not undo the change.
 
 The REST and MCP surfaces, not the service, refuse a federated principal (an id containing a
@@ -908,6 +933,11 @@ The detail names the connection id, pack, definition and the first 16
 characters of the payload digest, the surface (`rest` or `mcp`), the id of the API token and the approval id when there are any, and, on
 success, the state, whether the request already existed, whether a caller key was given (`keyed`) and whether an ordering key was given (`ordered=true` or `ordered=false`, never the key). Only the live `success` row carries `ordered`: the `attempted` and `failure` rows and a row the reconciler writes later do not. The principal on the row is cut to 128 bytes. A submit refused before it is stored by the route (a federated principal, a malformed body) writes one `denied` row. It never holds a
 variable value or the caller key (only whether there was one).
+
+A list or get writes no `outbound.request.*` row. The check that decides whose requests a list, a get or
+a preview shows writes no audit row for any caller, because it only chooses whose requests are shown: a caller without
+`OutboundRequestAll:Read` gets their own requests. A caller refused `OutboundRequest:Read` (or, for a
+preview, `OutboundRequest:Write`) gets the standard `auth.permission_required` denied row.
 
 ## Start-up and observability
 

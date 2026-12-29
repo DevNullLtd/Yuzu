@@ -941,7 +941,7 @@ TEST_CASE("request store[pg]: a finish stores the result once, and a duplicate a
         CHECK(f.column(id, "dup_result") == name);
         CHECK(f.column(id, "duplicate_found") ==
               (result == DuplicateResult::Duplicate ? "true" : "false"));
-        const auto head = f.store->head_of(id);
+        const auto head = f.store->head_of(id, RequestReadScope::all());
         REQUIRE(head.has_value());
         CHECK(head->duplicate_found == (result == DuplicateResult::Duplicate));
         // Once: every later step of that request is refused, and the row is as it was.
@@ -964,7 +964,7 @@ TEST_CASE("request store[pg]: a step changes the look's own columns and no other
           "attempt_no = 4 WHERE id = '" +
           id + "'");
     const std::string outside = f.outside_look(id);
-    const auto updated = f.store->get(id, true);
+    const auto updated = f.store->get(id, RequestReadScope::all(), true);
     REQUIRE(updated.has_value());
     const auto steps = {defer_step(1, kHour), advance_step(1, 0), advance_step(2, 1),
                         finish_step(3, DuplicateResult::Duplicate)};
@@ -972,7 +972,7 @@ TEST_CASE("request store[pg]: a step changes the look's own columns and no other
         CHECK(f.stepped(id, step));
         CHECK(f.outside_look(id) == outside);
     }
-    const auto after = f.store->get(id, true);
+    const auto after = f.store->get(id, RequestReadScope::all(), true);
     REQUIRE(after.has_value());
     CHECK(after->updated_at_ms == updated->updated_at_ms);
     CHECK(after->state == S::Delivered);

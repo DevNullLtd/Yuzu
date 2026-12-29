@@ -323,7 +323,8 @@ decisions below hold for the replay and the preview.
    by a stand-in and the credential header named without a value; it opens no credential and sends nothing.
    A preview served over REST writes no audit row by design, because personal values are masked and the
    credential is never opened; other values are shown in clear to a holder of `OutboundRequest:Write`, the
-   permission the preview needs. The MCP twin writes the generic row every MCP call writes.
+   permission the preview needs, for a request the caller submitted, or any request with
+   `OutboundRequestAll:Read`; another submitter's id answers as an unknown id. The MCP twin writes the generic row every MCP call writes.
 6. **Retention and ordering follow the replay.** A replayed request is not ended while it is sent again,
    so its retention windows restart at its last end, and no count limit is set on replays. A keyed
    `dead` request holds its key until it is cancelled, or replayed and it then ends.

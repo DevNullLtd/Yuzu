@@ -9284,7 +9284,7 @@ not marked: there is no extra field or flag, and the row cap, the truncation fla
 counts and the agent counts are all computed over the rows the caller may read, so **an empty or
 short result does not imply that no data exists**. The one error is the unresolved case: if the
 server cannot determine whether the caller may read Forensics rows (the authorization store is
-unavailable; this applies to sessions, API tokens, MCP tokens and engine principals (an engine principal once its cached RBAC view is older than 5 seconds: an explicit grant is then admitted and a missing one is `403`; the authorization model reference has the condition), while a service-scoped token is
+unavailable, or this server cannot confirm whether RBAC enforcement is on (the stored setting, read with the grant, is not on), or, with RBAC off, the role of the token's owner cannot be read; this applies to sessions, API tokens, MCP tokens and engine principals (an engine principal when its server's cached RBAC view is older than 5 seconds and the cached setting is off; with the cached setting on, an explicit grant is admitted and a missing one is `403`; the authorization model reference has the condition), while a service-scoped token is
 default-denied with a definitive `403`), the route answers a retryable A4 `503` (`retry_after_ms` 5000, no
 `permission` field) instead of a result with those rows silently missing; that shape is the Forensics check's own, and
 when a whole-store outage fails the route's earlier `Response:Read` gate first, that gate's own answer is returned
@@ -10557,7 +10557,7 @@ Per-management-group settings for the daily installed-software collection: how o
 
 Any other top-level key is a `400`. `version` is the SHA-256 of the stored document including its priority, so a concurrent priority-only edit is caught by `expected_version`.
 
-**Authority.** Settings are managed by fleet administrators. A write needs the global `ManagementGroup:Write` grant while RBAC enforcement is on, and the administrator role while it is off (the default). The list and a group's document follow the same `ManagementGroup:Read` gate as the other management-group routes: the global grant while RBAC enforcement is on, and any signed-in user session or API token while it is off. A service-scoped token is refused with `403` in both modes, an engine principal needs an explicit RBAC grant, and an MCP-tier token is also held to its tier. Group-scoped delegation (a group owner managing its own branch) is not part of this build: a management-group role assignment admits nothing on these routes. The device route is gated differently: `Inventory:Read` scoped to the device (below). For the per-group `GET` and the `PUT`, an authority read that cannot be completed (the RBAC store) is a `503` with `retry_after_ms`, never a `403` and never an admit; the list and the device route use the shared deny-on-degrade gate (ADR-0041), so the same outage answers `403` there.
+**Authority.** Settings are managed by fleet administrators. A write needs the global `ManagementGroup:Write` grant while RBAC enforcement is on, and the administrator role while it is off (the default). The list and a group's document follow the same `ManagementGroup:Read` gate as the other management-group routes: the global grant while RBAC enforcement is on, and any signed-in user session or API token while it is off. A service-scoped token is refused with `403` in both modes, an engine principal needs an explicit RBAC grant, and an MCP-tier token is also held to its tier. Group-scoped delegation (a group owner managing its own branch) is not part of this build: a management-group role assignment admits nothing on these routes. The device route is gated differently: `Inventory:Read` scoped to the device (below). For the per-group `GET` and the `PUT`, an authority read that cannot be completed (the RBAC store cannot be read, this server cannot confirm whether RBAC enforcement is on, or, with RBAC off, the role of the token's owner cannot be read) is a `503` with `retry_after_ms`, never a `403` and never an admit; the list and the device route use the shared deny-on-degrade gate (ADR-0041), so the same outage answers `403` there.
 
 **Stored copies.** Each save also adds a row to the store's own change history (the newest 200 rows per group, readable with SQL only). That history is a capped, secondary copy: the audit log is the record of who changed what and when. The document's `updated_by` and each history row carry the writer's user name; they are kept with the document, which no route deletes on request. When its group is deleted, the server removes the document and its history after the delete is confirmed, for the group and every group below it (best effort: a pass that fails is logged and the rows are removed by a later group delete or a restart once a non-root group exists; a pass that declines a very large set as a would-wipe leaves the rows in place, and later deletes are declined too, until that stops holding, which time alone can bring about as live rows age, and then the next pass removes the set; at most 200 groups per pass; irreversible except from a backup; no audit row is written), and right after a save that raced the delete. A retried delete that finds the group already gone removes that group's rows too.
 
@@ -14837,7 +14837,7 @@ cause on the refusals that a connection route makes itself, reads included, exce
 | Method and path | MCP twin | Permission |
 |---|---|---|
 | `GET /api/v1/outbound/connections` | `list_outbound_connections` | `OutboundConnection:Read` |
-| `GET /api/v1/outbound/connections/health` | `list_outbound_connection_health` | `OutboundConnection:Read` and `OutboundRequest:Read` |
+| `GET /api/v1/outbound/connections/health` | `list_outbound_connection_health` | `OutboundConnection:Read` and `OutboundRequestAll:Read` |
 | `GET /api/v1/outbound/connections/{id}` | `get_outbound_connection` | `OutboundConnection:Read` |
 | `POST /api/v1/outbound/connections` | none | `OutboundConnection:Write` |
 | `PUT /api/v1/outbound/connections/{id}` | none | `OutboundConnection:Write` |
@@ -14856,7 +14856,7 @@ List every connection (at most 1000, not paged). **Permission:** `OutboundConnec
 #### `GET /api/v1/outbound/connections/health`
 
 The health of every connection: its queue depth, circuit state and one health word. **Permission:**
-`OutboundConnection:Read` and `OutboundRequest:Read`, because the counts cover every submitter's
+`OutboundConnection:Read` and `OutboundRequestAll:Read`, because the counts cover every submitter's
 requests. Not audited; `Cache-Control: no-store, private`. `data` is `{connections, total,
 circuit_known}`; each connection has `id`, `slug`, `origin` (scheme, host and port, no path),
 `auth_scheme` (the scheme's name only), `paused`, `quota_group`, `queue` (`pending`, `sending`,
@@ -15017,11 +15017,11 @@ service-scoped token are refused.
 | Method and path | MCP twin | Permission |
 |---|---|---|
 | `POST /api/v1/outbound/requests` | `submit_outbound_request` | `OutboundRequest:Execute` |
-| `GET /api/v1/outbound/requests` | `list_outbound_requests` | `OutboundRequest:Read` |
-| `GET /api/v1/outbound/requests/{id}` | `get_outbound_request` | `OutboundRequest:Read` |
+| `GET /api/v1/outbound/requests` | `list_outbound_requests` | `OutboundRequest:Read` (own requests; every submitter's with `OutboundRequestAll:Read`) |
+| `GET /api/v1/outbound/requests/{id}` | `get_outbound_request` | `OutboundRequest:Read` (own requests; every submitter's with `OutboundRequestAll:Read`) |
 | `POST /api/v1/outbound/requests/{id}/cancel` | `cancel_outbound_request` | `OutboundRequest:Write` |
 | `POST /api/v1/outbound/requests/{id}/resolve` | `resolve_outbound_request` | `OutboundRequest:Write` |
-| `GET /api/v1/outbound/requests/{id}/preview` | `preview_outbound_request` | `OutboundRequest:Write` |
+| `GET /api/v1/outbound/requests/{id}/preview` | `preview_outbound_request` | `OutboundRequest:Write` (own requests; every submitter's with `OutboundRequestAll:Read`) |
 | `POST /api/v1/outbound/requests/{id}/replay` | `replay_outbound_request` | `OutboundRequest:Write` |
 
 #### `POST /api/v1/outbound/requests`
@@ -15072,18 +15072,18 @@ retry. Audited as `outbound.request.submit`.
 
 #### `GET /api/v1/outbound/requests`
 
-List requests, newest first. **Permission:** `OutboundRequest:Read`. Query: `state`, `connection_id`,
+List requests, newest first. **Permission:** `OutboundRequest:Read`: a caller reads the requests they submitted, and a caller who also holds `OutboundRequestAll:Read` reads every submitter's. With RBAC off, administrators read all. A read scope that cannot be decided answers `503` with a retry hint and no request is read: the authorization store cannot be read, this server cannot confirm whether RBAC enforcement is on, or, with RBAC off, the role of the token's owner cannot be read. With RBAC off and the account store failing, the first permission check of the route can answer `403` before the scope is decided. Query: `state`, `connection_id`,
 `limit` (1 to 100, default 50) and `cursor` (opaque, from `next_cursor`, which is `null` on the last
-page); a bad or repeated parameter is `400` `bad_query`. `data` is `{requests, next_cursor}`. Not audited. A snapshot, not live.
+page); a bad or repeated parameter is `400` `bad_query`. `data` is `{requests, next_cursor}`. Writes no `outbound.request.*` row. The check that decides whose requests are shown writes no audit row; a caller refused `OutboundRequest:Read` gets the standard `auth.permission_required` denied row. A snapshot, not live.
 
 #### `GET /api/v1/outbound/requests/{id}`
 
-One request. **Permission:** `OutboundRequest:Read`. `404` for an unknown id, and for a request that
+One request. **Permission:** `OutboundRequest:Read`, for a request the caller submitted, or any request with `OutboundRequestAll:Read`. A read scope that cannot be decided answers `503` with a retry hint and no request is read: the authorization store cannot be read, this server cannot confirm whether RBAC enforcement is on, or, with RBAC off, the role of the token's owner cannot be read. With RBAC off and the account store failing, the first permission check of the route can answer `403` before the scope is decided. `404` for an unknown id, for another submitter's request (the answer is the same as for an unknown id) and for a request that
 retention deleted: a request that has ended has its variable values removed 30 days after it ended
 and is deleted 180 days after it ended, with its attempt records, and a repeat submit with its
 caller key still returns the original id and final state for another 30 days. The exception is a `dead`
 request that has an ordering key: it is never removed or deleted until an operator cancels it, or replays it and it then ends, and its
-windows then run from the cancel or from that end. Not audited.
+windows then run from the cancel or from that end. Writes no `outbound.request.*` row. The check that decides whose requests are shown writes no audit row; a caller refused `OutboundRequest:Read` gets the standard `auth.permission_required` denied row.
 
 Fields of a list entry: `id`, `connection_id`, `connection_slug`, `pack`, `definition_id`, `state`,
 `outcome`, `outcome_reason`, `attempt_no`, `created_at_ms`, `updated_at_ms`, `expires_at_ms`,
@@ -15111,8 +15111,10 @@ A single get also returns `accepted_actions`, by the request's state alone (`["c
 ordering key and `["replay"]` for one that has none, even when its variables were removed and a replay would be refused `payload_expired`; `["delivered", "send_again", "abandon"]` for `needs_resolution`, without `send_again` while its check is open or after the check found more than one row; for a `dead` request on which a check found more than one row, `["cancel"]` when it has an ordering key and empty when it has none, with no `replay`; empty otherwise) and `resolved_by_operator` (true when
 an operator ended or moved the request). For a request in `needs_resolution` it returns `attempts`:
 each with `attempt_no`, `send_intent_at_ms`, `late_result` and, when set, `result` and `settled_at_ms`,
-so the operator can decide. A stored row the server cannot read answers `422` with the reason
-`unreadable_row`, not a server fault. Cancel and abandon read only the row's classifying columns and work on such a row, except when it still owes its sender audit row: the server must then read the whole record to write that row and answers `503` with a retry hint until the row is readable or the audit debt is cleared (a known limit; contact the administrator of the platform).
+so the operator can decide. A stored row the server cannot parse answers `422` with the reason
+`unreadable_row`, not a server fault, only to a caller who may read that row and only when the row's
+classifying columns still read. A get whose query fails, or whose classifying columns do not read either,
+answers `503` with `Retry-After: 5` and no `unreadable_row` text. Cancel and abandon read only the row's classifying columns and work on such a row, except when it still owes its sender audit row: the server must then read the whole record to write that row and answers `503` with a retry hint until the row is readable or the audit debt is cleared (a known limit; contact the administrator of the platform).
 
 #### `POST /api/v1/outbound/requests/{id}/cancel`
 
@@ -15124,6 +15126,7 @@ can then be sent). A `dead` request without an ordering key is `409` `wrong_stat
 `Sec-Audit-Failed: true`) when the change committed and its outcome audit row could not be stored. A token of the
 supervised tier or lower is refused with `403`; use `cancel_outbound_request`. Audited as
 `outbound.request.cancel`; an `outcome_unknown` answer leaves a `failure` row with `reason=outcome_unknown`.
+From the answers of cancel, resolve and replay, a holder of `OutboundRequest:Write` can learn whether another submitter's request exists, the state it is in, its attempt number, its generation and why an action was refused. They show no variable, URL, header or body.
 
 | Status | When |
 |---|---|
@@ -15139,7 +15142,9 @@ supervised tier or lower is refused with `403`; use `cancel_outbound_request`. A
 #### `POST /api/v1/outbound/requests/{id}/resolve`
 
 Settle a request in `needs_resolution`. **Permission:** `OutboundRequest:Write`, MFA step-up on a
-browser session. **Sending again can deliver the request twice**: if the first attempt reached the
+browser session. The call needs the attempt number the get shows, so a role that settles another
+submitter's request also needs `OutboundRequest:Read` and `OutboundRequestAll:Read` to read it there. What the answers tell a
+holder of `OutboundRequest:Write` is stated under the cancel route above. **Sending again can deliver the request twice**: if the first attempt reached the
 vendor, the vendor may already have acted on it. The body (at most 4 KiB, strict JSON; an unknown or
 repeated key is refused):
 
@@ -15184,7 +15189,7 @@ Audited as `outbound.request.resolve` (a `preview_stale` or `not_replayable` ref
 What the next send of a request would be, as the sender would build it now, without sending anything and
 without opening a credential. It runs the sender's connection and pack checks and renders the request; it does not run the submitter's re-authorisation, spacing, the circuit breaker, quota, the credential or the transport checks, so a send of a request that passes can still be refused or held. The request must be `dead` or `needs_resolution` (another state is `409`
 `wrong_state`). **Permission:** `OutboundRequest:Write` (not `Read`: the preview shows rendered values that
-the read views never show); no MFA step-up and no same-site check, because it changes nothing. A service-scoped
+the read views never show), for a request the caller submitted, or any request with `OutboundRequestAll:Read`; a scope that cannot be decided answers `503` with a retry hint and nothing is rendered; no MFA step-up and no same-site check, because it changes nothing. A service-scoped
 token, an engine principal and an MCP-tier token are refused with `403`. A preview writes no `outbound.request.*` audit row, except the `outbound.request.preview` denied row that an engine principal's refused call writes; a caller refused by the permission gate gets the standard `auth.permission_required` denied row (`auth.approval_required` for a supervised MCP-tier token) (over MCP the call writes the generic `mcp.preview_outbound_request` row). `data` is:
 
 | Field | Meaning |
@@ -15208,12 +15213,12 @@ token, an engine principal and an MCP-tier token are refused with `403`. A previ
 | `200` | the preview |
 | `400` | a malformed id (`bad_request`) |
 | `401`, `403` | unauthenticated; no `OutboundRequest:Write`, an engine principal, a service-scoped token or an MCP-tier token |
-| `404` | no such request (`not_found`) |
+| `404` | no such request, or another submitter made it and the caller lacks `OutboundRequestAll:Read` (`not_found`): the answer is the same for both, whatever the state or the check of that request |
 | `409` `wrong_state` | the request is not `dead` or `needs_resolution` |
 | `409` `check_open`, `duplicate_found` | the request is in `needs_resolution` and its check is open, or in `needs_resolution` or `dead` and its check found more than one row: it cannot be sent again or replayed, so it has no preview |
 | `409` `payload_expired` | the request's variables were removed 30 days after it ended |
 | `422` `not_replayable` | the request fails a check the preview runs; the remediation names the fixed refusal token (`connection_removed`, `definition_not_allowed`, `definition_not_shipped`, `pack_changed`, `connection_invalid`, `render_fault` or `prepare_failed`). A paused connection is not a refusal |
-| `503` | the request store is unavailable: `Retry-After: 5` and `retry_after_ms: 5000` |
+| `503` | the request store is unavailable, or the caller's read scope cannot be decided: `Retry-After: 5` and `retry_after_ms: 5000` |
 
 #### `POST /api/v1/outbound/requests/{id}/replay`
 
@@ -15226,7 +15231,10 @@ record before you replay: Yuzu does not check that the vendor created nothing be
 latest claim: when an operator sent the request again earlier (`generation` above 1 after a `send_again`),
 read the earlier attempts in the audit rows of the request and search the vendor before you replay. The request goes back to `pending` with the generation raised by
 one (so the vendor sees a new idempotency key) and a full default lifetime. It keeps its submitter, its caller key,
-its ordering key and its place in the key's order. Read the preview first. The body (at most 4 KiB, strict JSON; an
+its ordering key and its place in the key's order. Read the preview first. The call needs the attempt number the get
+shows, so a role that replays another submitter's request also needs `OutboundRequest:Read` and
+`OutboundRequestAll:Read` to read it there. What the answers tell a holder of `OutboundRequest:Write` is stated under the
+cancel route above. The body (at most 4 KiB, strict JSON; an
 unknown or repeated key is refused):
 
 | Field | Required | Notes |
@@ -16315,7 +16323,7 @@ Fetch a single approval by id. This is the **A4 `status_url` target**: when an o
 
 These fields are not confined by management group: a frozen request can name devices in its `targets`. What a reader sees of them depends on the read tier below: a full row carries all three, a reduced row carries only `request_digest` and `target_count`.
 
-**Read tier (#4654).** Every approval row is returned at one of two tiers, decided per row. A reader gets the **full** row when their current credential passes `Approval:Approve` (the check is made for the credential in use, so a readonly or operator MCP token is not full on other people's tickets even when its owner could approve) or when they are the submitter of the ticket. Every other reader the gate admits gets a **reduced** row: `review_comment`, `scope_expression`, `request` and `excluded_roots` are absent, `redacted` is `true`, and a bound ticket carries `target_count` (the number of entries in the frozen request's `targets` array, `null` when that request has no readable `targets` array; never a live resolution) next to `request_digest`. `request_unreadable` and `excluded_roots_unreadable` stay on a reduced row because they name no content. Everything else (`id`, `definition_id`, `status`, `submitted_by`, `submitted_at`, `reviewed_by`, `reviewed_at`) is the same at both tiers, and the tier never hides a row. A user holding a global approver role still reads every row in full; no group-scoped approver exists. With RBAC off, a non-admin is reduced except on their own tickets, and an administrator is full. If the tier cannot be decided because the permission store cannot be read, or the permission check cannot confirm the caller's session, the route answers `503` `approval read tier unavailable` (an A4 envelope, `retry_after_ms: 5000`) and returns no row.
+**Read tier (#4654).** Every approval row is returned at one of two tiers, decided per row. A reader gets the **full** row when their current credential passes `Approval:Approve` (the check is made for the credential in use, so a readonly or operator MCP token is not full on other people's tickets even when its owner could approve) or when they are the submitter of the ticket. Every other reader the gate admits gets a **reduced** row: `review_comment`, `scope_expression`, `request` and `excluded_roots` are absent, `redacted` is `true`, and a bound ticket carries `target_count` (the number of entries in the frozen request's `targets` array, `null` when that request has no readable `targets` array; never a live resolution) next to `request_digest`. `request_unreadable` and `excluded_roots_unreadable` stay on a reduced row because they name no content. Everything else (`id`, `definition_id`, `status`, `submitted_by`, `submitted_at`, `reviewed_by`, `reviewed_at`) is the same at both tiers, and the tier never hides a row. A user holding a global approver role still reads every row in full; no group-scoped approver exists. With RBAC off, a non-admin is reduced except on their own tickets, and an administrator is full. If the tier cannot be decided because the permission store cannot be read, the permission check cannot confirm the caller's session, or this server cannot confirm whether RBAC enforcement is on, or, with RBAC off, the role of the token's owner cannot be read, the route answers `503` `approval read tier unavailable` (an A4 envelope, `retry_after_ms: 5000`) and returns no row.
 
 ```json
 {
@@ -16333,7 +16341,7 @@ These fields are not confined by management group: a frozen request can name dev
 }
 ```
 
-**Owner admission (#4654).** A caller who does not hold `Approval:Read` is not refused on the list and count routes. They are served as the owner of their own tickets: the list holds only tickets they submitted and the count is their own pending count, so a caller who has submitted nothing receives `200` with an empty list or a count of `0`, not `403`. The status code of these routes therefore does not show whether the caller holds `Approval:Read`. An owner-admitted answer carries a top-level `"admission": "owner"` field (beside `data` and `meta` on the v1 routes, beside `approvals` on the legacy list, beside `count` on the legacy count); an `Approval:Read` holder's answer never carries it. An empty list or a count of `0` with that field means "you submitted nothing", never "the queue is empty". This single-ticket route answers `200` with the full row (and the field) only for a ticket the caller submitted. For any other ticket id, and for an id that does not exist, the answer is the standard `403` `permission denied: Approval:Read`, so the caller cannot tell the two apart. An ordinary user-scoped API or MCP token reads its owner's own tickets this way. A service-scoped token and an engine principal are refused before the owner check and never read through it. The Approvals page and the Instructions tab do not do owner admission. An owner-admitted read is audited as a successful `approval.read` row ending `admission=owner`, and no `auth.permission_required` denial row is written for that caller (see the `approval.read` row in the audit log reference). If the permission check cannot be completed (the permission store cannot be read, or the check cannot confirm the caller's session because it expired or the session store is degraded between authentication and the check), the answer is `503` `approval read tier unavailable`, never an owner view and never a reduced row.
+**Owner admission (#4654).** A caller who does not hold `Approval:Read` is not refused on the list and count routes. They are served as the owner of their own tickets: the list holds only tickets they submitted and the count is their own pending count, so a caller who has submitted nothing receives `200` with an empty list or a count of `0`, not `403`. The status code of these routes therefore does not show whether the caller holds `Approval:Read`. An owner-admitted answer carries a top-level `"admission": "owner"` field (beside `data` and `meta` on the v1 routes, beside `approvals` on the legacy list, beside `count` on the legacy count); an `Approval:Read` holder's answer never carries it. An empty list or a count of `0` with that field means "you submitted nothing", never "the queue is empty". This single-ticket route answers `200` with the full row (and the field) only for a ticket the caller submitted. For any other ticket id, and for an id that does not exist, the answer is the standard `403` `permission denied: Approval:Read`, so the caller cannot tell the two apart. An ordinary user-scoped API or MCP token reads its owner's own tickets this way. A service-scoped token and an engine principal are refused before the owner check and never read through it. The Approvals page and the Instructions tab do not do owner admission. An owner-admitted read is audited as a successful `approval.read` row ending `admission=owner`, and no `auth.permission_required` denial row is written for that caller (see the `approval.read` row in the audit log reference). If the permission check cannot be completed (the permission store cannot be read, the check cannot confirm the caller's session because it expired or the session store is degraded between authentication and the check, or this server cannot confirm whether RBAC enforcement is on, or, with RBAC off, the role of the token's owner cannot be read), the answer is `503` `approval read tier unavailable`, never an owner view and never a reduced row.
 
 **An aged `approved` ticket (#6098):** `status` is only rewritten to `expired` by the next accepted approval submission, so an approved ticket whose `reviewed_at` is more than 7 days old keeps showing `approved` until then, although consuming it and `ScheduleRunner` already refuse it. Read `reviewed_at` as well as `status` before treating an approved ticket as usable.
 
