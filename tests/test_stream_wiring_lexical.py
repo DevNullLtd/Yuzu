@@ -226,6 +226,26 @@ def check_server(files):
         if last != "stream_authority_api":
             fails.append("C: the LAST argument of rest_api_v1_->register_routes( must be "
                          "stream_authority_api (found %r)" % last[:40])
+    # The order. Each of the three sites takes the seam by value, so a site that ran before the
+    # seam was built would hold the null default and answer every attach with a 503. The seam is
+    # built once, as a `const auto` initialised where it is declared (so it cannot be built
+    # empty and assigned later), textually before the three sites.
+    decl = re.search(r"const\s+auto\s+stream_authority_api\s*=\s*[^;]*?"
+                     r"make_stream_authority_api\s*\(", code)
+    if not decl:
+        fails.append("C: the seam must be declared `const auto stream_authority_api = "
+                     "...make_stream_authority_api(`")
+    else:
+        uses = {
+            "the legacy_events::Deps block":
+                r"\.stream_authority_api\s*=\s*stream_authority_api\s*,",
+            "wf_deps": r"wf_deps\.stream_authority_api\s*=\s*stream_authority_api\s*;",
+            "rest_api_v1_->register_routes(": r"rest_api_v1_\s*->\s*register_routes\s*\(",
+        }
+        for name, pat in uses.items():
+            for use in re.finditer(pat, code):
+                if use.start() < decl.start():
+                    fails.append("C: %s comes before the seam is built" % name)
     return fails
 
 
@@ -446,10 +466,21 @@ def selftest():
     mutate("server: legacy audit writer unwired", srv,
            ".audit_as_session_fn = auth_routes_->audit_as_session_fn(),\n                             .event_bus",
            ".event_bus")
+    # check C, the order: the seam built after the sites that take it, and built non-const.
+    seam = re.search(r"const auto stream_authority_api =.*?&metrics_\);", base[srv], re.S)
+    if not seam:
+        failures.append("selftest cannot find the seam declaration in server.cpp")
+    else:
+        moved = dict(base)
+        moved[srv] = base[srv].replace(seam.group(0), "", 1) + "\n" + seam.group(0)
+        if not check(moved):
+            failures.append("mutation not caught: the seam built after its sites")
+    mutate("server: seam no longer a const initialiser", srv,
+           "const auto stream_authority_api =", "auto stream_authority_api =")
     if failures:
         print("\n".join(failures))
         return 1
-    print("OK: 34 mutations caught, check B is not vacuous")
+    print("OK: 36 mutations caught, check B is not vacuous")
     return 0
 
 

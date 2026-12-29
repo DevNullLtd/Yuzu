@@ -343,7 +343,7 @@ TEST_CASE("app shell: each raw literal in the renderer stays under MSVC's string
             CHECK(e + close.size() - b < 16000);
             ++blocks;
         }
-        CHECK(blocks == (open == "<script>" ? 3u : 2u)); // shell + bell, and the theme boot script
+        CHECK(blocks == (open == "<script>" ? 4u : 2u)); // shell + bell, theme boot, activity
     }
 }
 
@@ -443,7 +443,7 @@ TEST_CASE("app shell: re-baking keeps exactly one bell, style and script", "[nav
     CHECK(count_of(twice, "id=\"shell-bell\"") == 1);
     CHECK(count_of(twice, "(function(){\n  var POLL_MS=") == 1);
     CHECK(count_of(twice, "<style>") == 2);
-    CHECK(count_of(twice, "<script>") == 3); // theme boot, identity/online, header bell
+    CHECK(count_of(twice, "<script>") == 4); // theme boot, activity, identity/online, header bell
     CHECK(count_of(twice, "localStorage.getItem('yuzu-theme')") == 1);
     // The bell script sits inside the marker pair, before the end marker.
     CHECK(twice.find("var POLL_MS=") < twice.find(kShellEnd));

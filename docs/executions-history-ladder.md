@@ -386,7 +386,7 @@ dispatched itself from a fixed non-Forensics plugin (the pre-flight check collat
 containment poll, the `echo.fleet_snapshot` topology poll and the deployment collect), none of which returns raw rows
 to an operator. The server-side consumers apply the tier
 through a real filter: the policy evaluator refuses a gated Forensics check at dispatch (every action of six of these
-plugins has an execute gate, and so do `certificates.scan`, `walk` and `delete` and `imprint.configure` and `find`; the policy shows `blocked`) and reads the stored answer of an ungated one (the `certificates` actions `list`, `details`, `discover` and `protocols`, `imprint.status` and `interaction.survey_result`) through `ResponseTierFilter::policy_verdict_read`, which admits the Forensics plugins to the evaluator for the check phase only, because it reduces each row to a verdict and stores the fixed token `{"reason":"restricted_answer"}` in `policy_status.check_result`; that factory has one production call site, frozen by `tests/test_response_store_read_tripwire.py` (CHECK 2c), and the read of a fix's own answer excludes the tier; the post-fix check is read as a check. The result-set materializer excludes the tier outright (and the result-set producers refuse
+plugins has an execute gate, and so do `certificates.scan`, `walk` and `delete` and `imprint.configure` and `find`; the policy shows `blocked`) and reads the stored answer of an ungated one (the `certificates` actions `discover` and `protocols`, `imprint.status` and `interaction.survey_result`) through `ResponseTierFilter::policy_verdict_read`, which admits the Forensics plugins to the evaluator for the check phase only, because it reduces each row to a verdict and stores the fixed token `{"reason":"restricted_answer"}` in `policy_status.check_result`; that factory has one production call site, frozen by `tests/test_response_store_read_tripwire.py` (CHECK 2c), and the read of a fix's own answer excludes the tier; the post-fix check is read as a check. The result-set materializer excludes the tier outright (and the result-set producers refuse
 such a command as a source), and bundle collation applies the caller's own decision
 (approval to dispatch a step does not imply reading its output; a step the caller may not read stays
 `pending` with an empty output; a collation that serves a Forensics-tier step's output writes the
@@ -951,7 +951,9 @@ A stream lives on the replica that accepted it and rechecks against the shared s
 committed on another replica is seen by the same bound. The bound is for a reachable store; an
 unreadable one is covered by the outage grace above, then the close. That includes a cookie session
 whose store read fails: the stream recheck counts it as unreadable, not as revoked. The MCP stream pump
-and the workflow step boundary share the credential walk and still treat it as revoked.
+and the workflow step boundary share the credential walk and still treat it as revoked. A cookie
+session this server was told to end, or has read as ended, gets no grace and closes at the next
+recheck (see "Open streams" in `docs/auth-architecture.md`).
 
 **The bound when a store cannot answer.** The grace deadline is judged on every pass of the stream, not
 only on a recheck, so the close (`auth_unavailable`) lands about 30 to 35 s after the last authoritative
@@ -980,12 +982,10 @@ revoked credential, a refusal or a changed scope, can still close the stream wit
 row.
 
 A recheck of a cookie session does **not** slide its idle window: the session read used for rechecks
-adjudicates expiry exactly as a request does and skips only the activity update. A reconnect is a
-request, and does slide it. With `--session-inactivity-secs` shorter than a stream's lifetime (27 to 30
-minutes), one open stream alone no longer keeps a session alive (the recheck that finds it idle closes the
-stream as `credential_revoked`). With a longer idle timeout, each renewal reconnect slides the window, so
-an unattended page can stay signed in up to the 8 hour session lifetime. Requests a page makes on its own,
-such as a detail refresh after an event, count as activity too.
+adjudicates expiry exactly as a request does and skips only the activity update. Opening or
+reconnecting an event stream does not slide it either, and nor does a request the page makes by itself
+(see `server/core/src/request_activity.hpp`). With `--session-inactivity-secs` set, an unattended page
+idles out and its stream closes as `credential_revoked`.
 
 **Why a lifetime at all.** The server does not end these streams when the execution completes: the
 provider returns only when the subscription is closed, the server is shutting down or a write fails.
@@ -1051,10 +1051,13 @@ the response routes.
   retries. After 30 tries with no successful open a watch ends, and the Executions page
   and the drawer show "Live updates unavailable.". A session that has really expired looks the same as an
   outage, so the Executions page shows "Reconnecting" until then. Each read that reaches the server writes
-  an `execution.detail.view` row and counts as session activity. A stream that never opened is not retried.
+  an `execution.detail.view` row; it counts as session activity only when operator input caused it. A stream that never opened is not retried.
 - The legacy `/events` markup carries `sse-close="stream-closed"` (the dashboard console, the groups page
   and the Settings pending-agents section), so it stops on that frame, whatever its reason, and otherwise
-  reconnects, with the htmx extension's own backoff if refused. On the dashboard console's element
+  reconnects, with the htmx extension's own backoff if refused. When it stops on that frame the shell's
+  activity script also asks `/api/me`, marked automatic so it does not slide the window: a `401` sends
+  the page to sign-in, any other answer leaves it where it is, and the stream stays stopped (the
+  console, below, is the exception). On the dashboard console's element
   `sse-connect` must stay the last attribute: its 10 s heartbeat watchdog removes and re-adds it, and any
   other order makes htmx open a second stream. The console is also the exception to stopping: the
   watchdog re-attaches, and the refused connection carries no frame to stop on. A live browser run saw it

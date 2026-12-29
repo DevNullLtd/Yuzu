@@ -1721,7 +1721,15 @@ function mount() {
         }
         if (r.status === 503) {
           clearFleet();
-          setError('Fleet visualization is currently disabled by an administrator.');
+          // A 503 that carries Sec-Audit-Failed: true is a refusal because the access record
+          // could not be saved: the server returned no topology. Anything else is the
+          // kill switch (or an unavailable store).
+          if (r.headers.get('Sec-Audit-Failed') === 'true') {
+            setError('Your access could not be recorded, so no topology is shown. ' +
+                     'Retry shortly.');
+          } else {
+            setError('Fleet visualization is currently disabled by an administrator.');
+          }
           return null;
         }
         if (r.status === 413) {
