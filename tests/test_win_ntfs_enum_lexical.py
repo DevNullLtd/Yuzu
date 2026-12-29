@@ -277,17 +277,21 @@ def selftest() -> int:
 
     fifth = "DeviceIoControl(h, {}, nullptr, 0, nullptr, 0, &n, nullptr);"
     expect(ids(planted(fifth.format("FSCTL_SET_SPARSE"))) == {"control-code", "device-io-control"},
-           "a fifth control code is named by the code set and by the site pin")
-    expect("control-code" in ids(planted("(void)IOCTL_DISK_GET_DRIVE_GEOMETRY;")), "a fifth ioctl is named")
+           "a sixth control code is named by the code set and by the site pin")
+    expect("control-code" in ids(planted("(void)IOCTL_DISK_GET_DRIVE_GEOMETRY;")), "a sixth ioctl is named")
+    expect(ids(planted(fifth.format("FSCTL_CREATE_USN_JOURNAL"))) == {"control-code", "device-io-control"},
+           "a journal create is named")
+    expect(ids(planted(fifth.format("FSCTL_READ_USN_JOURNAL"))) == {"device-io-control"},
+           "a second journal read site is named")
     expect("control-code" in ids(raw.replace("FSCTL_QUERY_USN_JOURNAL", "FSCTL_ENUM_USN_DATA")),
            "a missing control code is named")
-    # Routes to a fifth control code that the code-name set cannot see: a number, a variable, a
+    # Routes to a sixth control code that the code-name set cannot see: a number, a variable, a
     # duplicate of an allowed name, the native control-file calls, and a lookup in ntdll.
     expect(ids(planted(fifth.format("0x00090018"))) == {"device-io-control"}, "a numeric control code is named")
     expect(ids(planted("const DWORD code = 0x00090018; " + fifth.format("code"))) == {"device-io-control"},
            "a control code held in a variable is named")
     expect(ids(planted(fifth.format("FSCTL_QUERY_USN_JOURNAL"))) == {"device-io-control"},
-           "a fifth call that names an allowed code is named")
+           "a sixth call that names an allowed code is named")
     expect(ids(planted("(void)&DeviceIoControl;")) == {"device-io-control"}, "DeviceIoControl named without a call is named")
     expect(ids(planted('(void)"DeviceIoControl";')) == {"device-io-control"}, "DeviceIoControl in a string is named")
     for name in ("NtFsControlFile", "NtDeviceIoControlFile", "ZwFsControlFile", "ZwDeviceIoControlFile"):
