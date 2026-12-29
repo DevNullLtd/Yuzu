@@ -713,7 +713,12 @@ hash and `changed_at`; uptime itself is not sent.
   or partition mount point under a user profile, under `/Volumes`, or under `/media` or
   `/run/media` is replaced with `[redacted]` before it is sent. That removes one route to a personal name and is not a
   consent mechanism; other folder mounts, free text in the other columns, and the device
-  name, domain and OU are sent as the machine reports them.
+  name, domain and OU are sent as the machine reports them. The record also carries ten OS and
+  posture values, collected by default: the OS release name, the time zone and the directory site
+  (both location-indicative), the last boot time (activity-indicative), the OS install date, an
+  encryption summary, MDM enrolment and MDM server host, a virtual-machine flag and the
+  hypervisor. The `bitlocker`, `mgmt_posture` and `virtualization` fleet switches stop their five
+  posture values; `--inventory-disable` is the only opt-out for the other five.
 - **Pipes in firmware text.** The `hardware` plugin writes a literal `|` in a CPU model or a
   memory slot as `\|` and a backslash as `/`, on every OS, so the record's cores, threads and RAM are
   summed from the right columns whatever the firmware text holds (#7040). A pipe, backslash or line
