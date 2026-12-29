@@ -281,6 +281,7 @@ TEST_CASE("imprint fs win: the system drive's journal is captured and read by th
     if (!elevated) {
         CHECK(capture.kind == NotifyCapture::Kind::unavailable);
         CHECK(capture.cause == "access_denied");
+        CHECK(capture.position.empty()); // nothing to read from
         return;
     }
     REQUIRE(capture.kind == NotifyCapture::Kind::captured);
@@ -289,9 +290,10 @@ TEST_CASE("imprint fs win: the system drive's journal is captured and read by th
     const NotifyBatch read = notify_read_of_unit(
         system, capture.position, [](std::string_view) { return false; }, [] { return false; });
     WARN("journal read with its names: " << milliseconds_since(started) << " ms");
-    CHECK(read.kind != NotifyBatch::Kind::unanswered); // changes, or an answer that names what is missing
-    if (read.kind == NotifyBatch::Kind::gap)
-        CHECK_FALSE(read.cause.empty());
+    // Nothing is lost from a position captured a moment earlier: the answer is changes, or `stalled` where the first
+    // record has no place yet. A gap here is a read that does not work.
+    INFO("cause: " << read.cause);
+    CHECK((read.kind == NotifyBatch::Kind::changes || read.kind == NotifyBatch::Kind::stalled));
 }
 
 TEST_CASE("imprint fs win: a journal page and a names answer through agent core's seams give the directory to list",
