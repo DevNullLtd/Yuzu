@@ -545,6 +545,7 @@ struct NotifyListing {
     bool child_seen{false};
     std::optional<std::size_t> gone_from{}; ///< where this listing's held names begin in NotifyState::gone
     CountedThrough counts_to{};             ///< set by the page that replaces a directory's counts
+    int restarts{0}; ///< times a directory replaced under it began it again: kNotifyStuckSteps of them are lost records
 };
 
 /// A volume's change notifications between steps, in memory only: after a restart the stored position is read again

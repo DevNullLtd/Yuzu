@@ -4638,6 +4638,53 @@ TEST_CASE("imprint baseline: a change listing that starts again drops its own he
     CHECK(r.text("SELECT count(*) FROM paths WHERE name = 'f1000'") == "1");
 }
 
+TEST_CASE("imprint baseline: a directory replaced below a subtree listing starts it again and no held name is lost",
+          "[imprint][baseline][notify]") {
+    Rig r;
+    r.listing_ids["/r"] = 77;
+    r.listing_ids["/r/top/b"] = 5;
+    r.add_file("/r/top/a/gone", 11);
+    r.add_file("/r/top/a/kept", 12);
+    for (std::uint64_t i = 0; i < kSliceEntries + 50; ++i)
+        r.add_file("/r/top/b/f" + std::to_string(1000 + i), 100 + i);
+    Journal journal{r};
+    walked_from(r);
+    r.remove("/r/top/a/gone");
+    journal.queue({{"top", true}}, "p1");
+    cut_after(r, 100); // a is listed and holds the name it lacks; the slice ends inside b
+    (void)r.step();
+    REQUIRE(position_of(r, r.unit.volume_key) == "p0");
+    r.listing_ids["/r/top/b"] = 6; // b is another directory
+    r.on_stamp = {};
+    for (int i = 0; i < 20 && position_of(r, r.unit.volume_key) != "p1"; ++i)
+        (void)r.step();
+    CHECK(position_of(r, r.unit.volume_key) == "p1");
+    CHECK(r.text("SELECT count(*) FROM paths WHERE name = 'gone'") == "0");
+    CHECK(r.text("SELECT count(*) FROM paths WHERE name = 'kept'") == "1");
+}
+
+TEST_CASE("imprint baseline: a listing a replaced directory starts again a fourth time is lost records",
+          "[imprint][baseline][notify]") {
+    Rig r;
+    r.listing_ids["/r"] = 77;
+    for (std::uint64_t i = 0; i < kSliceEntries; ++i)
+        r.add_file("/r/d/f" + std::to_string(1000 + i), 100 + i);
+    Journal journal{r};
+    walked_from(r);
+    journal.queue({{"d", false}}, "p1");
+    std::uint64_t id = 5;
+    for (int restart = 0; restart < kNotifyStuckSteps; ++restart) {
+        r.listing_ids["/r/d"] = ++id;
+        cut_after(r, 100); // listed from its start, cut part way
+        (void)r.step();
+        CHECK_FALSE(has(r.coverage_of_volume(), "gap notify_gap /r"));
+        r.listing_ids["/r/d"] = ++id;
+        cut_after(r, 100); // resumed on another directory: it starts again
+        (void)r.step();
+    }
+    CHECK(has(r.coverage_of_volume(), "gap notify_gap /r"));
+}
+
 TEST_CASE("imprint baseline: a move to a directory listed later keeps the file's row and digest",
           "[imprint][baseline][notify]") {
     Rig r;

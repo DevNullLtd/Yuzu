@@ -138,6 +138,18 @@ void note_gap(WalkedRows& rows, const std::string& path, fsr::GapCause cause) {
     rows.notes.add(path, c.kind, c.reason, 1);
 }
 
+/// The rows for what a walk could not take: its gaps, those it dropped, a replaced directory and the entry counts.
+void note_walked(WalkedRows& rows, const std::string& mount) {
+    for (const auto& gap : rows.walked.gaps)
+        note_gap(rows, gap.path, gap.cause);
+    if (rows.walked.gaps_dropped > 0)
+        rows.notes.add(mount, CoverageKind::gap, std::string{kReasonGapsDropped},
+                       static_cast<int64_t>(rows.walked.gaps_dropped));
+    if (rows.walked.restarted)
+        rows.notes.add(mount, CoverageKind::gap, std::string{kReasonDirectoryReplaced}, 0);
+    note_counts(rows);
+}
+
 /// The one walk of a volume's directories: the files stamped, what the listing skipped and the stored names it lacks.
 void walk_rows(const StepCtx& ctx, int64_t volume_id, const ImprintUnit& unit, const ExclusionPolicy& policy,
                fsr::SliceGovernor& governor, const WalkFrom& from, WalkedRows& out) {
@@ -429,14 +441,7 @@ SliceOutcome enumerate_slice(const StepCtx& ctx, int64_t volume_id, const Imprin
         }
     }
 
-    for (const auto& gap : walked.gaps)
-        note_gap(rows, gap.path, gap.cause);
-    if (walked.gaps_dropped > 0)
-        rows.notes.add(unit.mount_path, CoverageKind::gap, std::string{kReasonGapsDropped},
-                       static_cast<int64_t>(walked.gaps_dropped));
-    if (walked.restarted)
-        rows.notes.add(unit.mount_path, CoverageKind::gap, std::string{kReasonDirectoryReplaced}, 0);
-    note_counts(rows);
+    note_walked(rows, unit.mount_path);
 
     const bool ended_by_us = ctx.stop() || governor.yield_due();
     SliceOutcome outcome = SliceOutcome::more;
@@ -1403,6 +1408,27 @@ Drained list_pending(const StepCtx& ctx, const SyncedUnit& volume, const Baselin
         return ctx.stop() ? Drained::busy : notify_stuck(ctx, volume, held, kNotifyCauseUnanswered, state);
     if (another_volume(rows, volume.dev)) // nothing of it is stored under this one
         return notify_gap(ctx, volume, held, kNotifyCauseReplaced, state);
+    if (rows.walked.restarted) {
+        // A directory was replaced under this listing: a name it lacks, in this slice or an earlier one, may be one the
+        // new directory has, and the walker does not name every directory it restarts. The slice stores what it found
+        // and no removal, and the listing starts again with no name held. A count bounds it: the stall rule counts
+        // steps in a row, which a listing replaced every few steps never reaches.
+        if (++listing.restarts >= kNotifyStuckSteps)
+            return notify_gap(ctx, volume, held, kNotifyCauseStalled, state);
+        // ponytail: the whole listing starts again; keep each held name's directory and drop only what lies under the
+        // replaced one if a subtree replaced again and again shows up.
+        state.gone.erase(state.gone.begin() + static_cast<std::ptrdiff_t>(*listing.gone_from), state.gone.end());
+        listing.resume = {};
+        listing.counts_to = {};
+        listing.child_seen = false;
+        note_walked(rows, unit.mount_path);
+        const Drained stored = store_batch(ctx, volume.volume_id, rows, {}, held, {}, state);
+        if (stored != Drained::idle)
+            return stored;
+        entries = entries || !rows.entries.empty();
+        state.stuck = 0;
+        return Drained::busy;
+    }
     if (over_batch(rows)) {
         std::vector<AbsentName> batch = absent_names(rows);
         batch.resize(static_cast<std::size_t>(kPurgeBatchRows));
@@ -1417,22 +1443,12 @@ Drained list_pending(const StepCtx& ctx, const SyncedUnit& volume, const Baselin
         return Drained::busy;
     }
     listing.child_seen = listing.child_seen || rows.sought;
-    for (const auto& gap : rows.walked.gaps)
-        note_gap(rows, gap.path, gap.cause);
-    if (rows.walked.gaps_dropped > 0)
-        rows.notes.add(unit.mount_path, CoverageKind::gap, std::string{kReasonGapsDropped},
-                       static_cast<int64_t>(rows.walked.gaps_dropped));
-    note_counts(rows);
+    note_walked(rows, unit.mount_path);
     const bool done = rows.walked.stop == fsw::Stop::complete;
     if (done && listing.child_seen)
         note_gap(rows, fsw::walk_detail::join(root, listing.child), listing.child_cause);
     // The names the batch's listings lack go with its last write, so each new path is stored before an old one goes.
     // ponytail: at most kPurgeBatchRows names are held; a listing past that removes its own in its own write.
-    if (rows.walked.restarted) { // as the walk does: what was listed before is another directory's
-        rows.notes.add(unit.mount_path, CoverageKind::gap, std::string{kReasonDirectoryReplaced}, 0);
-        // This listing starts again, and a name it held may be one the new directory has. The others' stand.
-        state.gone.erase(state.gone.begin() + static_cast<std::ptrdiff_t>(*listing.gone_from), state.gone.end());
-    }
     const std::vector<AbsentName> own = absent_names(rows);
     const bool last = done && state.pending.size() == 1;
     const bool hold = !last && state.gone.size() + own.size() <= static_cast<std::size_t>(kPurgeBatchRows);
@@ -1457,7 +1473,7 @@ Drained list_pending(const StepCtx& ctx, const SyncedUnit& volume, const Baselin
     }
     // The step's first listing that did not move counts toward `stuck`; a later one is tried again while the slice
     // lasts. One cut by a stop or by the device's load is no stall.
-    if (!rows.walked.advanced && !rows.walked.restarted) {
+    if (!rows.walked.advanced) {
         if (ctx.stop())
             return Drained::busy;
         if (governor.yield_due())
