@@ -214,7 +214,8 @@ that finds the record carrying the request's wire key. The sender sends it.
 19. **A class C request waits in `needs_resolution` with an open check.** An unclear send of such a
     mutation (an ambiguous answer, an exception after the intent, or a claim lost after the intent)
     settles to `needs_resolution`, and the settle opens a check: due after the declaration's
-    settle delay, with a deadline of that delay plus one hour, fixed when the unclear send is recorded
+    settle delay, with a deadline of that delay plus one hour, fixed when the unclear send is recorded (by the
+    settle, or by the reclaim of a claim lost after the intent)
     and never extended. The request waits in `needs_resolution`, not in `retry_wait`: `retry_wait`
     means "send this again": a request in it is claimed and its mutation is sent, which
     is the duplicate this class exists to prevent. No statement moves a request with an open check to `pending`, `retry_wait` or `dead`.

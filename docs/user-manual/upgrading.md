@@ -489,7 +489,8 @@ Requests that share a key, on the same connection and from the same submitter, a
 were queued: Yuzu does not start sending a keyed request until every earlier request of its key has ended
 (`delivered`, `cancelled`, `expired` or `abandoned`). A request that ended `dead` and one in
 `needs_resolution` hold the key until an operator acts, or until the sender's check of a class C request finds
-the record and marks it `delivered`. A request submitted without an ordering key behaves as before.
+the record and marks it `delivered`. A request submitted without an ordering key is not ordered against any
+other.
 There is nothing to configure and no switch. See [outbound requests](../outbound-requests.md#ordering-key)
 and the [operator runbook](../outbound-runbook.md#a-key-is-blocked). What this build does:
 
@@ -602,12 +603,8 @@ runbook](../outbound-runbook.md#a-request-waits-for-its-check). What this build 
   Forensics section of this page), where the table is small. A request with no check has empty check times
   and delay, 0 checks and both flags false. The server checks at start that the columns, the four checks
   (validated) and the index exist and refuses to start without them.
-- **Rollback:** the schema change is one-way: migration 6 has no down-migration, and a build without it is
-  not supported on a version 6 database (see "Deployment contract (hard cutover)" in the Forensics section
-  of this page). Before such a build runs on a database, no row may have `claim_is_probe`, `probe_delay_s`
-  or `probe_deadline` set. To get there, let every open check end
-  (resolve it as `delivered` or `abandon`, or wait for its deadline) and let every claim finish. A mixed fleet
-  is not supported either.
+- **Deployment:** migration 6 has no down-migration. This describes the build in a fresh deployment (see
+  "Deployment contract (hard cutover)" in the Forensics section of this page): every writer runs this build.
 - **Metrics and alerts:** this build exports `yuzu_server_outbound_probes_total{finding}`, the gauge
   `yuzu_server_outbound_probes_open` and `check` on `yuzu_server_outbound_reclaimed_total{kind}`.
   `yuzu_server_outbound_needs_resolution`, its oldest-age gauge and the three `YuzuOutboundNeedsResolution*`

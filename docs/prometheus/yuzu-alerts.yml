@@ -10942,7 +10942,8 @@ groups:
           summary: "An outbound request has waited over 4 hours for an operator ({{ $labels.job }})"
           description: >-
             The oldest outbound request waiting for resolution is {{ $value | printf "%.0f" }}
-            seconds old. Its send outcome is unknown and no check is open before its deadline. Find it
+            seconds old. Its send outcome is unknown. A request whose automatic check is open and before
+            its deadline is not counted. Find it
             with GET /api/v1/outbound/requests?state=needs_resolution, check the vendor for the
             record, and resolve it. A finding of none by a check is not proof that no record exists.
           runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/outbound-runbook.md#alerts-and-what-to-do"
@@ -10988,8 +10989,9 @@ groups:
           summary: "100 or more outbound requests are waiting for an operator ({{ $labels.job }})"
           description: >-
             {{ $value | printf "%.0f" }} outbound requests are waiting for resolution. Many sends
-            ended with an unknown outcome at once and no check is open before its deadline: check the
-            vendor and the network path before resolving them one by one.
+            ended with an unknown outcome at once: check the vendor and the network path before
+            resolving them one by one. A request whose automatic check is open and before its deadline
+            is not counted.
           runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/outbound-runbook.md#alerts-and-what-to-do"
 
       - alert: YuzuOutboundQueueNearCap
