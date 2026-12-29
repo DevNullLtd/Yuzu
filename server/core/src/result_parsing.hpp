@@ -57,6 +57,8 @@ inline const std::vector<std::string>& columns_for_plugin(const std::string& plu
         {"netstat",     {"Agent", "Proto", "Local Addr", "Local Port",
                          "Remote Addr", "Remote Port", "State", "PID"}},
         {"vuln_scan",   {"Agent", "Severity", "Category", "Title", "Detail"}},
+        // bitlocker.state: every row, the leading status row included, is four cells.
+        {"bitlocker",   {"Agent", "Row Kind", "Volume", "State", "Method"}},
         {"echo",         {"Agent", "Output"}}, // Dynamic: overridden by __schema__ protocol
     };
     static const std::vector<std::string> kKeyValue{"Agent", "Key", "Value"};
@@ -65,7 +67,7 @@ inline const std::vector<std::string>& columns_for_plugin(const std::string& plu
         "users",           "installed_apps",  "msi_packages",  "network_config",
         "diagnostics",     "agent_actions",   "processes",     "services",
         "files",           "network_diag",    "network_actions","firewall",
-        "antivirus",       "bitlocker",       "windows_updates","event_logs",
+        "antivirus",       "windows_updates","event_logs",
         "sccm",            "script_exec",     "software_actions","interaction"};
 
     auto it = kSchemas.find(plugin);

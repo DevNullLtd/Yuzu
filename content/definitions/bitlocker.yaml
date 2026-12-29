@@ -86,11 +86,10 @@ spec:
       operations: [count]
 
   visualization:
-    # The definition declares a row discriminator, so every output line
-    # splits at every pipe and the field indices count the columns above:
-    # 0 is row_kind, 2 is state. The filter keeps the volume rows and each
-    # bucket is one encryption state. A device whose answer is partial still
-    # contributes the volume rows it returned.
+    # The server splits every bitlocker line into the four columns above, so
+    # the field indices count them: 0 is row_kind, 2 is state. The filter
+    # keeps the volume rows and each bucket is one encryption state. A device
+    # whose answer is partial still contributes the volume rows it returned.
     type: pie
     processor: single_series
     title: Volumes by encryption state across the fleet (partial answers included)

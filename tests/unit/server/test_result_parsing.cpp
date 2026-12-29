@@ -80,6 +80,15 @@ TEST_CASE("cell_hint_for is safe against a field_index past the end of a short "
     CHECK(cell_hint_for("autoruns", fields, 7).empty());
 }
 
+TEST_CASE("bitlocker rows split into the four columns the facets index", "[result_parsing][bitlocker]") {
+    using Cells = std::vector<std::string>;
+    CHECK(columns_for_plugin("bitlocker") == Cells{"Agent", "Row Kind", "Volume", "State", "Method"});
+    CHECK(split_fields("bitlocker", "encryption|C:|encrypted|xts_aes_128") ==
+          Cells{"encryption", "C:", "encrypted", "xts_aes_128"});
+    CHECK(split_fields("bitlocker", "status|state|constrained|bitlocker:volume_method_failed") ==
+          Cells{"status", "state", "constrained", "bitlocker:volume_method_failed"});
+}
+
 TEST_CASE("installed_apps rows split as key|remainder (pre-existing server decode; a "
           "definition-aware splitter is a tracked follow-up)",
           "[result_parsing]") {

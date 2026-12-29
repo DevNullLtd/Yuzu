@@ -59,14 +59,10 @@ public:
     ///   * index is out of range
     ///
     /// `plugin` selects the column schema (see result_parsing.hpp) used to
-    /// split each StoredResponse.output into fields. `row_discriminator` is set
-    /// for a definition whose first column is declared the row discriminator
-    /// (result_schema_has_row_discriminator): its rows split at every pipe, so
-    /// the spec's field indices count the declared columns.
+    /// split each StoredResponse.output into fields.
     [[nodiscard]] Result transform_at(std::string_view spec_json, int index,
                                        const std::string& plugin,
-                                       const std::vector<StoredResponse>& responses,
-                                       bool row_discriminator = false) const;
+                                       const std::vector<StoredResponse>& responses) const;
 
     /// Convenience: render the chart at index 0. Equivalent to
     /// `transform_at(spec, 0, plugin, responses)`. Kept for the common

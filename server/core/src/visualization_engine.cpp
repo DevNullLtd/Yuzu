@@ -234,15 +234,6 @@ double to_number_or_one(std::string_view s) {
 // chart but small enough to bound a std::map<string,double>'s working set.
 constexpr int kEngineLabelHardCap = 10000;
 
-/// How a definition's output lines split into the fields the spec's indices count.
-struct RowShape {
-    const std::string& plugin;
-    bool row_discriminator{false};
-    [[nodiscard]] std::vector<std::string> split(const std::string& line) const {
-        return row_discriminator ? split_all_pipes(line) : split_fields(plugin, line);
-    }
-};
-
 // ── Single-series processor (Pie / Bar / Column / Line / Area) ──────────
 //
 // Walks every response, splits its output into rows, groups by the
@@ -255,7 +246,7 @@ struct LabelTotal {
 };
 
 std::vector<LabelTotal>
-group_single(const RowShape& shape, int label_field, int value_field,
+group_single(const std::string& plugin, int label_field, int value_field,
              const WhereSpec& where,
              const std::vector<StoredResponse>& responses) {
     // Use std::map for deterministic ordering — operator dashboards benefit
@@ -266,7 +257,7 @@ group_single(const RowShape& shape, int label_field, int value_field,
         if (r.output.empty()) continue;
         for (const auto& line : split_output_lines(r.output)) {
             if (is_echo_protocol_line(line)) continue;
-            auto fields = shape.split(line);
+            auto fields = split_fields(plugin, line);
             if (!where.matches(fields)) continue;
             auto label = field_or_empty(fields, label_field);
             if (label.empty()) continue;
@@ -303,7 +294,7 @@ void apply_max_categories(std::vector<LabelTotal>& buckets, int max_n) {
 // ── Multi-series processor ──────────────────────────────────────────────
 
 std::vector<LabelTotal>
-group_multi(const RowShape& shape, int label_field, int series_field, int value_field,
+group_multi(const std::string& plugin, int label_field, int series_field, int value_field,
             const WhereSpec& where,
             const std::vector<StoredResponse>& responses,
             std::map<std::string, std::map<std::string, double>>& by_series) {
@@ -316,7 +307,7 @@ group_multi(const RowShape& shape, int label_field, int series_field, int value_
         if (r.output.empty()) continue;
         for (const auto& line : split_output_lines(r.output)) {
             if (is_echo_protocol_line(line)) continue;
-            auto fields = shape.split(line);
+            auto fields = split_fields(plugin, line);
             if (!where.matches(fields)) continue;
             auto label = field_or_empty(fields, label_field);
             auto series = field_or_empty(fields, series_field);
@@ -349,7 +340,7 @@ struct DtPoint {
     double y{0.0};
 };
 
-void render_datetime_series(const json& spec, const RowShape& shape,
+void render_datetime_series(const json& spec, const std::string& plugin,
                              const std::vector<StoredResponse>& responses,
                              std::string& out) {
     auto x_field = parse_x_field(spec);
@@ -365,7 +356,7 @@ void render_datetime_series(const json& spec, const RowShape& shape,
         if (r.output.empty()) continue;
         for (const auto& line : split_output_lines(r.output)) {
             if (is_echo_protocol_line(line)) continue;
-            auto fields = shape.split(line);
+            auto fields = split_fields(plugin, line);
             int64_t x_val = 0;
             if (x_field.from_response_timestamp) {
                 x_val = r.timestamp;
@@ -437,7 +428,7 @@ void render_labels_array(const std::vector<LabelTotal>& buckets, std::string& ou
     out += "]";
 }
 
-void render_single_series(const json& spec, const RowShape& shape,
+void render_single_series(const json& spec, const std::string& plugin,
                            const std::vector<StoredResponse>& responses, std::string& out) {
     int label_field = parse_field_index(spec, "labelField", "label_field");
     int value_field = parse_field_index(spec, "valueField", "value_field");
@@ -445,7 +436,7 @@ void render_single_series(const json& spec, const RowShape& shape,
     auto where = parse_where_spec(spec);
     if (label_field < 0) label_field = 0; // sensible default
 
-    auto buckets = group_single(shape, label_field, value_field, where, responses);
+    auto buckets = group_single(plugin, label_field, value_field, where, responses);
     apply_max_categories(buckets, max_n);
 
     std::string series_name = "Count";
@@ -463,7 +454,7 @@ void render_single_series(const json& spec, const RowShape& shape,
     out += "]}]";
 }
 
-void render_multi_series(const json& spec, const RowShape& shape,
+void render_multi_series(const json& spec, const std::string& plugin,
                           const std::vector<StoredResponse>& responses, std::string& out) {
     int label_field = parse_field_index(spec, "labelField", "label_field");
     int series_field = parse_field_index(spec, "seriesField", "series_field");
@@ -473,7 +464,7 @@ void render_multi_series(const json& spec, const RowShape& shape,
     if (series_field < 0) series_field = 1;
 
     std::map<std::string, std::map<std::string, double>> by_series;
-    auto labels = group_multi(shape, label_field, series_field, value_field, where,
+    auto labels = group_multi(plugin, label_field, series_field, value_field, where,
                               responses, by_series);
 
     render_labels_array(labels, out);
@@ -547,7 +538,7 @@ std::optional<json> chart_at(std::string_view spec_json, int index) {
     return std::nullopt;
 }
 
-VisualizationEngine::Result render_chart(const json& spec, const RowShape& shape,
+VisualizationEngine::Result render_chart(const json& spec, const std::string& plugin,
                                           const std::vector<StoredResponse>& responses) {
     auto type = spec.value("type", std::string{});
     auto processor = spec.value("processor", std::string{});
@@ -571,11 +562,11 @@ VisualizationEngine::Result render_chart(const json& spec, const RowShape& shape
 
     out += ',';
     if (processor == "single_series") {
-        render_single_series(spec, shape, responses, out);
+        render_single_series(spec, plugin, responses, out);
     } else if (processor == "multi_series") {
-        render_multi_series(spec, shape, responses, out);
+        render_multi_series(spec, plugin, responses, out);
     } else if (processor == "datetime_series") {
-        render_datetime_series(spec, shape, responses, out);
+        render_datetime_series(spec, plugin, responses, out);
     } else {
         return {false, error_payload("unknown processor: " + processor)};
     }
@@ -610,8 +601,7 @@ int VisualizationEngine::count(std::string_view spec_json) {
 VisualizationEngine::Result
 VisualizationEngine::transform_at(std::string_view spec_json, int index,
                                    const std::string& plugin,
-                                   const std::vector<StoredResponse>& responses,
-                                   bool row_discriminator) const {
+                                   const std::vector<StoredResponse>& responses) const {
     if (count(spec_json) == 0) {
         return {false, error_payload("no visualization configured")};
     }
@@ -619,7 +609,7 @@ VisualizationEngine::transform_at(std::string_view spec_json, int index,
     if (!chart) {
         return {false, error_payload("visualization index out of range")};
     }
-    return render_chart(*chart, {plugin, row_discriminator}, responses);
+    return render_chart(*chart, plugin, responses);
 }
 
 VisualizationEngine::Result

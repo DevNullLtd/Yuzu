@@ -381,7 +381,7 @@ TEST_CASE("VisualizationEngine: the shipped disk-encryption chart counts volumes
         make_resp("a2", "status|state|constrained|bitlocker:volume_method_failed\n"
                         "encryption|C:|encrypted|-")};
     VisualizationEngine eng;
-    const auto r = eng.transform_at(spec, 0, "bitlocker", responses, true);
+    const auto r = eng.transform_at(spec, 0, "bitlocker", responses);
     REQUIRE(r.ok);
     const auto j = nlohmann::json::parse(r.json);
     CHECK(j["labels"] == nlohmann::json::array({"encrypted", "not_encrypted"}));

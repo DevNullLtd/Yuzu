@@ -17308,9 +17308,8 @@ void RestApiV1::register_routes(
             }
 
             VisualizationEngine engine;
-            auto result = engine.transform_at(
-                def.visualization_spec, chart_index, def.plugin, responses,
-                rs_matcher::result_schema_has_row_discriminator(def.result_schema));
+            auto result =
+                engine.transform_at(def.visualization_spec, chart_index, def.plugin, responses);
             if (!result.ok) {
                 res.status = 500;
                 auto parsed = nlohmann::json::parse(result.json, nullptr, false);
