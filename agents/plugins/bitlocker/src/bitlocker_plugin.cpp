@@ -72,10 +72,11 @@ void emit_state(yuzu::CommandContext& ctx, const std::vector<std::string>& rows,
 
 #if defined(_WIN32) || defined(__linux__)
 // A read that produced no answer: the status row and the typed status both carry the one token.
-void emit_unanswered(yuzu::CommandContext& ctx, YuzuResultStatus status, std::string_view token) {
+void emit_unanswered(yuzu::CommandContext& ctx, YuzuResultStatus status, std::string_view token,
+                     YuzuResultCompleteness completeness = YUZU_RESULT_COMPLETENESS_PARTIAL) {
     ctx.write_output(
         yuzu::shared::format_status_row("state", yuzu::shared::StatusLevel::constrained, token));
-    ctx.set_result_status(status, YUZU_RESULT_COMPLETENESS_PARTIAL, token);
+    ctx.set_result_status(status, completeness, token);
 }
 #endif
 
@@ -154,7 +155,7 @@ void list_luks_volumes(yuzu::CommandContext& ctx) {
     yuzu::shared::ConstraintAccumulator constraint;
     if (const auto refusal = yuzu::bitlocker::linux_dm::scan_refusal(
             scan.failure, scan.listing_failed, scan.unread, constraint)) {
-        emit_unanswered(ctx, refusal->first, refusal->second);
+        emit_unanswered(ctx, refusal->status, refusal->token, refusal->completeness);
         return;
     }
     const auto rows = yuzu::bitlocker::linux_dm::luks_state_rows(scan.devices, constraint);
