@@ -173,6 +173,8 @@ assemble_windows_mapped(std::uint32_t pid, std::optional<std::uint64_t> listed_c
             note_unlisted(kWinGenFailure);
             continue;
         }
+        // ponytail: one attribute open per image mapping. A per-listing cache keyed by name is unsound
+        // across processes; add one only with a re-bind per hit and a measured need.
         std::optional<WinFileIdentity> identity;
         if (nt_name_on_local_disk(*name)) {
             if (time_spent(budget)) {
