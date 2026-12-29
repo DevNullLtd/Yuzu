@@ -797,7 +797,7 @@ void reset_protection_fakes() {
     g_pa[0]["products"] = {std::string(kProductsOk) + "av_product|Acme Guard|active\n"};
     g_pa[0]["status"] = {std::string(kStatusOk) + "av_status|enabled|2026-12-01\n"};
     g_pa[1]["state"] = {std::string(kStateOk) + "encryption|C:|encrypted|xts_aes_128\n"};
-    // sshd running, in this host's `services.list` format. The plugin declares no typed result.
+    // sshd running, in this host's `services.list` format.
 #if defined(_WIN32)
     const char* list = "svc|sshd|OpenSSH SSH Server|running|automatic\n";
 #elif defined(__APPLE__)
@@ -805,7 +805,7 @@ void reset_protection_fakes() {
 #else
     const char* list = "svc|sshd.service|running|OpenSSH server daemon\n";
 #endif
-    g_pa[2]["list"] = {list, YUZU_RESULT_STATUS_UNDECLARED, YUZU_RESULT_COMPLETENESS_UNKNOWN};
+    g_pa[2]["list"] = {list};
 }
 
 // A scripted bounded call: every limit it was handed, and a fixed outcome per call number.
@@ -1028,6 +1028,10 @@ TEST_CASE("protection collect: a service read that cannot answer is status-only"
     g_pa[2]["list"].rc = 1;
     CHECK(tail() == status("unavailable", "agent:rc=1"));
     g_pa[2]["list"].rc = 0;
+    // Rows the plugin did not declare complete are never read, so no name reads not_found.
+    g_pa[2]["list"].status = YUZU_RESULT_STATUS_UNDECLARED;
+    g_pa[2]["list"].completeness = YUZU_RESULT_COMPLETENESS_UNKNOWN;
+    CHECK(tail() == status("unavailable", "agent:result_undeclared"));
     g_pa[2]["list"].text = std::string(LocalDispatcher::kCaptureMaxBytes + 1, 'x');
     CHECK(tail() == status("constrained", "agent:truncated"));
 }

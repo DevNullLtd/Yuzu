@@ -96,16 +96,14 @@ enum class ServiceListOs { windows, systemd, launchd };
 /// The `service` section from the text of `services.list`: exactly one `{name as watched, state}`
 /// row per watched name, in `watched` order, with state `running`, `stopped` or `not_found`.
 ///   windows  `svc|<name>|<display name>|<status>|<startup>`: the name compares ignoring ASCII
-///            case and the status is the second-to-last cell, so a `|` in the display name does
-///            not move it
+///            case and the status is the second-to-last cell
 ///   systemd  `svc|<unit>|<sub state>|<description>`: the unit is the watched name, or the watched
 ///            name plus `.service`
 ///   launchd  `svc|<label>|<pid or ->|<last exit>|<startup>`: a pid means running
 /// The launchd `svc|__truncated__|..` sentinel gives `constrained|agent:truncated`; a `svc` row of
 /// the wrong width gives `unavailable|agent:rows_dropped=<n>`; a list with no `svc` row gives
-/// `unavailable|agent:empty_list`, because a failed enumeration can answer that way and must not
-/// read as every watched service missing. None of those carries rows. An empty `watched` is `ok`
-/// with no rows. Pure.
+/// `unavailable|agent:empty_list`: a list of no services is not read as every watched service
+/// missing. None of those carries rows. An empty `watched` is `ok` with no rows. Pure.
 YUZU_EXPORT ProtectionSection watched_service_rows(ServiceListOs os, std::string_view text,
                                                    std::span<const std::string> watched);
 
@@ -136,11 +134,11 @@ using WatchedServices = std::function<std::vector<std::string>()>;
 /// `bitlocker.state` and, only while `watched` names a service, `services.list` runs on a detached
 /// worker under kProtectionActionLimit through `workers` (the agent-lifetime CollectorWorkers every
 /// collector shares: one single-flight flag per plugin), and answers one section: the first three
-/// through protection_section_of, `services.list` through watched_service_rows. The services plugin
-/// declares no typed result on success, so an undeclared one is an answer there; switched off, not
-/// loaded, rc != 0, a typed failure and PARTIAL read as for the others, and a truncated capture as
-/// `constrained|agent:truncated`. With no watched name the service section is `ok` with no rows,
-/// which clears the stored ones. A plugin the fleet settings switch off
+/// through protection_section_of, `services.list` through watched_service_rows. All four read
+/// rows only from an answer declared OK with FULL completeness; switched off, not loaded, rc != 0,
+/// a typed failure, PARTIAL and an undeclared result are status-only as protection_section_of
+/// documents, and a truncated `services.list` capture is `constrained|agent:truncated`. With no
+/// watched name the service section is `ok` with no rows, which clears the stored ones. A plugin the fleet settings switch off
 /// (`enabled`, keyed by plugin name; absent = on) is not dispatched and reads `disabled`; a plugin
 /// that is not loaded reads `unavailable|agent:plugin_not_loaded`, so a host without either plugin
 /// still sends a status-only report. `runner`, when set, replaces the real bounded call (a test

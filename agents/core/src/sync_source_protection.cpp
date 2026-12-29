@@ -86,8 +86,9 @@ bool is_runner_deadline(std::string_view provenance) {
     return provenance == classify_runner_failure(r)->provenance;
 }
 
-// The section of a call that gave no readable answer (switched off, not loaded, failed or typed as
-// degraded), or nullopt. `truncated_level` is the section's level for a cut capture.
+// The section of a call that gave no readable answer (switched off, not loaded, failed, typed as
+// degraded or not declared OK and FULL), or nullopt: rows are read only after it. `truncated_level`
+// is the section's level for a cut capture.
 std::optional<ProtectionSection> unanswered_section(bool loaded, bool enabled,
                                                     const LocalDispatcher::Result& r,
                                                     std::string_view truncated_level) {
@@ -114,6 +115,9 @@ std::optional<ProtectionSection> unanswered_section(bool loaded, bool enabled,
     if (r.result_completeness == YUZU_RESULT_COMPLETENESS_PARTIAL)
         return status_only("constrained",
                            r.result_provenance.empty() ? "agent:partial" : r.result_provenance);
+    if (r.result_status != YUZU_RESULT_STATUS_OK ||
+        r.result_completeness != YUZU_RESULT_COMPLETENESS_FULL)
+        return status_only("unavailable", "agent:result_undeclared");
     return std::nullopt;
 }
 
@@ -280,9 +284,6 @@ ProtectionSection protection_section_of(bool loaded, bool enabled,
                                         std::string_view action) {
     if (auto s = unanswered_section(loaded, enabled, r, "unavailable"))
         return std::move(*s);
-    if (r.result_status != YUZU_RESULT_STATUS_OK ||
-        r.result_completeness != YUZU_RESULT_COMPLETENESS_FULL)
-        return status_only("unavailable", "agent:result_undeclared");
     return parse_protection_rows(section, action, r.captured);
 }
 
