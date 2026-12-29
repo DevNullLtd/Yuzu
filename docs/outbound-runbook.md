@@ -1015,6 +1015,11 @@ and the rows of any attempt that was made).
   the logs name the request id. A get answers `503` with a retry hint when the store cannot be
   read, so repeat it. It answers `422` `unreadable_row` only for a stored row that cannot be
   parsed: cancel or abandon still reaches such a row by id.
+- **Repeated `503`s on a list or get that are not a store outage**: this server may be unable to confirm
+  that RBAC is on, or to read the token owner's role. Read `GET /api/v1/rbac/enforcement` (`unconfirmed`),
+  `yuzu_server_rbac_read_degrade_total` by `reason` and `yuzu_auth_get_user_role_store_error_total`. A token
+  caller also leaves audit rows that begin `RBAC enforcement unconfirmed denied:` or
+  `account role unread denied:`; a cookie session leaves none.
 
 ## Known limits
 

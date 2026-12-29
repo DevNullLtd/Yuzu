@@ -2395,12 +2395,16 @@ groups:
         # generation_refresh_failed_within_bound are OBSERVE-ONLY — the read
         # still PROCEEDS (served from cache / the last-known-good enabled
         # value) and the read itself denies nobody. One consequence outlasts
-        # it: while the enforcement flag stays unconfirmed (its stored row is
-        # missing or not exactly true or false, so the view is not refreshed
-        # for about 5 s), the four retryable checks (Forensics tier, approval
-        # reads, outbound request reads, software collection settings of one
-        # group) answer 503 to a caller without the grant, and none of these
-        # three reasons alerts on that. generation_refresh_failed_within_bound in
+        # it: the enforcement flag is unconfirmed once the view has gone about
+        # 5 s without a confirmation, and stays so until its stored row reads
+        # as exactly true or false again. While it lasts, the four retryable
+        # checks (Forensics tier, approval reads, outbound request reads,
+        # software collection settings of one group) answer 503 to a caller
+        # without the grant. A missing or non-canonical row causes it with no
+        # refresh failing (rbac_enabled_non_canonical, not alerted); a refresh
+        # that keeps failing causes it too, and that one is
+        # generation_refresh_failed, which this alert covers.
+        # generation_refresh_failed_within_bound in
         # particular exists BECAUSE of this exclusion rule: once the bounded
         # ~5s stale-serve window (ADR-0041 Update) let a failed refresh keep
         # serving cached decisions instead of denying, the original single
@@ -5017,7 +5021,9 @@ groups:
             REST and legacy routes, a JSON-RPC internal error carrying retry_after_ms on MCP)
             or show a notice (dashboard); no Forensics row is served and no partial result is
             returned. rbac_unavailable: the authorization store answered
-            unavailable. unwired: a dependency of the resolver was never wired, which a running
+            unavailable, this server could not confirm that RBAC enforcement is on
+            (the check found no grant), or, with RBAC off, the role of the token's
+            owner could not be read. unwired: a dependency of the resolver was never wired, which a running
             server should not show. Usually PostgreSQL pool saturation or a store outage:
             correlate with yuzu_server_rbac_read_degrade_total, the pool metrics and the
             server log line "Forensics-tier visibility could not be resolved".
