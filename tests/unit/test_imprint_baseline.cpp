@@ -5157,13 +5157,21 @@ TEST_CASE("imprint baseline: lost change records are one coverage row and one pa
     CHECK(r.volume_state(r.unit.volume_key) == "current");
 }
 
-TEST_CASE("imprint baseline: a refused write of lost records leaves the position and the volume as they were",
+TEST_CASE("imprint baseline: lost records the store refuses hold their volume while the others are drained",
           "[imprint][baseline][notify]") {
     Rig r;
+    const ImprintUnit second{"ext4\x1f/\x1f/s", "/s", "ext4", "/s", {}};
+    r.plan.units.push_back(second);
     r.listing_ids["/r"] = 77;
+    r.listing_ids["/s"] = 88;
     r.add_file("/r/a", 11);
+    r.add_file("/s/b", 12);
+    LossCell losses;
+    r.step_state.loss_cell = &losses;
     Journal journal{r};
-    walked_from(r);
+    for (int i = 0; i < 20; ++i) // a fixed count: both volumes are walked and digested well inside it
+        (void)r.step();
+    REQUIRE(r.text("SELECT group_concat(phase) FROM baseline_progress") == "enumerated,enumerated");
     const std::string position = position_of(r, r.unit.volume_key);
     const std::string state = r.volume_state(r.unit.volume_key);
     sqlite3* raw = nullptr;
@@ -5171,17 +5179,23 @@ TEST_CASE("imprint baseline: a refused write of lost records leaves the position
     const auto exec = [&](const char* sql) { REQUIRE(sqlite3_exec(raw, sql, nullptr, nullptr, nullptr) == SQLITE_OK); };
     exec("CREATE TRIGGER yuzu_test_refused BEFORE INSERT ON coverage WHEN NEW.reason = 'notify_gap' BEGIN "
          "SELECT RAISE(ABORT, 'refused'); END");
-    journal.queue(NotifyBatch::Kind::gap, "entry_deleted");
+    journal.queue(NotifyBatch::Kind::gap, "entry_deleted"); // the first volume
+    journal.queue({{"", false}}, "n");                      // the second
     CHECK(r.step() == TickOutcome::store_error);
+    CHECK(position_of(r, second.volume_key) == "n");
     CHECK(position_of(r, r.unit.volume_key) == position);
     CHECK(r.volume_state(r.unit.volume_key) == state);
     CHECK(r.coverage_of_volume().empty());
+    CHECK(losses.get() == std::vector<int64_t>{r.volume_id});
+
+    const std::size_t reads = journal.asked.size();
+    CHECK(r.step() == TickOutcome::store_error);
+    CHECK(journal.asked.size() == reads + 1); // the second volume only: the first writes its row and reads nothing
 
     exec("DROP TRIGGER yuzu_test_refused");
-    journal.queue(NotifyBatch::Kind::gap, "entry_deleted"); // the journal answers the same from the same position
     CHECK(r.step() == TickOutcome::more);
-    CHECK(journal.asked.back() == position);
     CHECK(has(r.coverage_of_volume(), "gap notify_gap /r"));
+    CHECK(losses.get().empty());
     sqlite3_close(raw);
 }
 

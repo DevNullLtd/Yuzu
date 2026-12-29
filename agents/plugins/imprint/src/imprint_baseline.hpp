@@ -548,6 +548,12 @@ struct NotifyListing {
     int restarts{0}; ///< times a directory replaced under it began it again: kNotifyStuckSteps of them are lost records
 };
 
+/// Lost change records whose coverage row the store would not take.
+struct UnrecordedLoss {
+    int64_t volume_id{0};
+    std::string_view cause; ///< the closed token the row carries (static storage)
+};
+
 /// A volume's change notifications between steps, in memory only: after a restart the stored position is read again
 /// and the same directories are listed again.
 struct NotifyState {
@@ -562,6 +568,7 @@ struct NotifyState {
     int stuck{0};           ///< drain steps in a row that ended unanswered or stalled
     bool pass_owed{false};  ///< records were lost and the pass for it waits for a walk or for the interval
     bool debt_read{false};  ///< `pass_owed` was read back from the store once
+    std::optional<UnrecordedLoss> unrecorded; ///< written before the volume is read or listed again
     std::optional<yuzu::shared::file_search::Clock::time_point> gap_pass_at; ///< when lost records last started a pass
 };
 using NotifyStates = std::map<std::string /*volume_key*/, NotifyState>;
@@ -746,6 +753,24 @@ private:
     std::string state_{"pending"};
 };
 
+/// The volumes whose lost change records are not stored yet, for the answers: written by the worker, read by any
+/// thread.
+class LossCell {
+public:
+    void set(std::vector<int64_t> volumes) {
+        std::lock_guard lock(mu_);
+        volumes_ = std::move(volumes);
+    }
+    [[nodiscard]] std::vector<int64_t> get() const {
+        std::lock_guard lock(mu_);
+        return volumes_;
+    }
+
+private:
+    mutable std::mutex mu_;
+    std::vector<int64_t> volumes_;
+};
+
 /// The tag key the baseline holds (ADR-3019 D10, D14). Opened on the worker at the first step whose settings have
 /// tags on, held while the plugin lives, and tried again only after a committed configure (a new settings
 /// generation) when the open gave no key.
@@ -765,6 +790,7 @@ struct StepState {
     std::vector<int64_t> rehash_left;
     TagKeyHold tag_key;
     TagKeyCell* tag_key_cell{nullptr}; ///< set by the owner; where the key's state is published (null: nowhere)
+    LossCell* loss_cell{nullptr};      ///< set by the owner; where unstored losses are published (null: nowhere)
     NotifyStates notify;
 };
 

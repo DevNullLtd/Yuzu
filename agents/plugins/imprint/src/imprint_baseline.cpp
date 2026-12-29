@@ -1283,8 +1283,20 @@ const fsw::OrderedGap* unlisted_root(const fsw::OrderedResult& walked, const std
     return nullptr;
 }
 
-/// How a volume's turn at its change journal ended: `busy` when more is at hand now.
-enum class Drained { idle, busy, stale, no_space, store_error };
+/// How a volume's turn at its change journal ended: `busy` when more is at hand now; `unrecorded` when the store would
+/// not take the row for lost records.
+enum class Drained { idle, busy, stale, no_space, store_error, unrecorded };
+
+/// Publishes the volumes whose lost change records are not stored yet.
+void publish_losses(const StepState& state) {
+    if (state.loss_cell == nullptr)
+        return;
+    std::vector<int64_t> volumes;
+    for (const auto& [key, journal] : state.notify)
+        if (journal.unrecorded)
+            volumes.push_back(journal.unrecorded->volume_id);
+    state.loss_cell->set(std::move(volumes));
+}
 
 /// Whether lost records may start a pass now: at most one a volume an interval.
 bool gap_pass_allowed(const StepCtx& ctx, const NotifyState& state) {
@@ -1299,10 +1311,12 @@ Drained notify_gap(const StepCtx& ctx, const SyncedUnit& volume, const BaselineP
     const auto lost = ctx.db.record_notify_gap(ctx.fence, volume.volume_id, volume.unit->mount_path, ctx.now);
     if (!lost) {
         spdlog::warn("Imprint: lost change records could not be recorded: {}", lost.error());
-        return Drained::store_error;
+        state.unrecorded = UnrecordedLoss{volume.volume_id, cause};
+        return Drained::unrecorded;
     }
     if (*lost == FencedWrite::stale)
         return Drained::stale;
+    state.unrecorded.reset();
     spdlog::warn("Imprint: change records of volume {} were lost ({}); it is walked again", volume.volume_id, cause);
     state.pending.clear();
     state.stored.clear();
@@ -1497,6 +1511,8 @@ Drained drain_volume(const StepCtx& ctx, const SyncedUnit& volume, const Exclusi
                      !record ? record.error() : progress.error());
         return Drained::store_error;
     }
+    if (state.unrecorded && *progress) // the row first: nothing is read or listed until it is stored
+        return notify_gap(ctx, volume, **progress, state.unrecorded->cause, state);
     if (!record->notify_position_set || !*progress || (*progress)->policy != ctx.fence.policy)
         return Drained::idle;
     if (state.stored != record->notify_position) { // a pass or a sync captured anew: what was in hand is dropped
@@ -1722,7 +1738,8 @@ TickOutcome step_with_load(const StepCtx& ctx, StepState& state, fsr::LoadTracke
     // A volume with a journal position is read every step: only the read says whether there is anything to do.
     const bool journals = ctx.boundary.notify_read && std::ranges::any_of(synced.units, [&](const SyncedUnit& u) {
         const auto held = std::ranges::find(*volumes, u.volume_id, &VolumeRecord::volume_id);
-        return !u.whole && held != volumes->end() && held->notify_position_set;
+        return !u.whole && (state.notify[u.unit->volume_key].unrecorded ||
+                            (held != volumes->end() && held->notify_position_set));
     });
     if (walking.empty() && !digest_due && !lookup_waiting && state.rehash_left.empty() && !journals)
         return TickOutcome::idle;
@@ -1757,12 +1774,19 @@ TickOutcome step_with_load(const StepCtx& ctx, StepState& state, fsr::LoadTracke
 
     // Then what the journals name, one batch a volume, before any walk.
     bool more_named = false;
+    bool unrecorded = false;
     for (const SyncedUnit& unit : synced.units) {
-        if (!ctx.boundary.notify_read || unit.whole || ctx.stop())
+        if (!ctx.boundary.notify_read || ctx.stop())
             continue;
+        NotifyState& journal = state.notify[unit.unit->volume_key];
+        if (unit.whole) { // the operator's list holds it: no record of it is wanted
+            journal.unrecorded.reset();
+            publish_losses(state);
+            continue;
+        }
         bool entries = false;
-        const Drained drained =
-            drain_volume(ctx, unit, policy, limits, load, state.notify[unit.unit->volume_key], entries);
+        const Drained drained = drain_volume(ctx, unit, policy, limits, load, journal, entries);
+        publish_losses(state); // at once: no answer reads a volume current while its records are lost
         state.entries_since_pass = state.entries_since_pass || entries;
         switch (drained) {
         case Drained::idle:
@@ -1780,11 +1804,16 @@ TickOutcome step_with_load(const StepCtx& ctx, StepState& state, fsr::LoadTracke
         }
         case Drained::store_error:
             return TickOutcome::store_error;
+        case Drained::unrecorded:
+            unrecorded = true; // the other volumes and the walk go on; the step ends as a failed write
+            break;
         }
     }
 
     const TickOutcome rest = walk_or_digest(ctx, state, load, limits, walking, synced.units, policy,
                                             digest_due || state.entries_since_pass); // what a drain stored too
+    if (unrecorded)
+        return TickOutcome::store_error;
     return rest == TickOutcome::idle && more_named ? TickOutcome::more : rest;
 }
 
