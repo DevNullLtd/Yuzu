@@ -199,8 +199,9 @@ metadata:
     profile whose stores the Users location did not carry in one row, partial with user_stores_absent;
     Linux, the distribution trust directories and
     p11-kit source files, /etc/ssh and the system OpenPGP keyring directories; macOS, the System and root keychains, the keychains of the system and common domain
-    search lists and of /Library/Keychains, the console user's login keychain, and the trust settings of the
-    system and admin domains, and /private/etc/ssh; Windows also reads the SSH directory under
+    search lists and of /Library/Keychains, and the trust settings of the
+    system and admin domains, and /private/etc/ssh (a login keychain is reported not_attempted with
+    needs_user_session here: the login_keychain action reads the signed-in user's); Windows also reads the SSH directory under
     ProgramData. Linux also reads the UEFI Secure Boot variables (PK, KEK, db and dbx) and the shim's MOK
     lists (MokListRT and MokListXRT), each by one bounded read of the variable, as sources of the kind
     firmware: every certificate in a signature list is a cert row whose occurrence is the variable and whose
@@ -532,7 +533,8 @@ metadata:
     every name and subject alternative name, the exact encoded bytes, and where it was found. The read
     runs in the user's own session, in the user-session helper, never in the agent daemon: each session
     the call reaches answers with a user row and a session row written by the agent, then that user's
-    rows. Only the login keychain is read, as one source (mac:login, kind user): not other keychains of
+    rows. discover and walk report mac:login as not_attempted with needs_user_session: this action reads it.
+    Only the login keychain is read, as one source (mac:login, kind user): not other keychains of
     the search list, not the user trust domain. No unlock dialog is raised: a keychain that cannot be
     read is named in its coverage row, never an empty success. No private key is parsed or returned.
     Read-only: nothing is changed. Nobody signed in, or no session helper installed, is answered

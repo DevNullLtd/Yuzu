@@ -31,11 +31,9 @@
  *   Linux   — PEM files in the system trust directories parsed in-process via libcrypto (cert_x509.hpp) -- no
  *             subprocess; delete removes a file through confined_fs.
  *   macOS   — System.keychain / SystemRootCertificates.keychain read via a bounded, in-process SecItem query in
- *             agent-core (yuzu/agent/keychain_read.hpp; cert_x509.hpp's DER parse backs the result); the login
- *             keychain reads via a `security find-certificate` subprocess routed through the per-user launchd/Aqua
- *             session, as a pre-split argv through the bounded runner (rung 2, #3406 -- see
- *             build_login_keychain_read_argv()); delete runs one `security delete-certificate` argv through the
- *             same runner.
+ *             agent-core (yuzu/agent/keychain_read.hpp; cert_x509.hpp's DER parse backs the result); the
+ *             signed-in user's login keychain is read the same way by `login_keychain`, in that user's session;
+ *             delete runs one `security delete-certificate` argv through the bounded runner.
  */
 
 #include <yuzu/plugin.hpp>
@@ -490,47 +488,10 @@ bool device_refuses_call(std::string_view action) {
     return yuzu::certificates_governor::refused_by_load(action, busy, watch);
 }
 
-/// What a slice of `discover`, of `scan` and of `walk` shares: the action's stop predicate and, on macOS, the console
-/// user's login keychain (`scan` never reads a keychain), read through the launchctl/sudo session hop: the console
-/// owner is resolved and re-confirmed, and the argv runs through the bounded runner (pre-split, no shell, rung 2).
+/// What a slice of `discover`, of `walk` and of `delete` shares: the action's stop predicate.
 yuzu::certificates_discover::PlatformCtx slice_platform(std::chrono::steady_clock::time_point deadline) {
-    namespace cd = yuzu::certificates_discover;
-    cd::PlatformCtx platform;
+    yuzu::certificates_discover::PlatformCtx platform;
     platform.stop = [deadline] { return std::chrono::steady_clock::now() >= deadline; };
-#ifdef __APPLE__
-    // The console user's login keychain, through the launchctl/sudo session hop: the console owner is resolved and
-    // re-confirmed, and the argv runs through the bounded runner (pre-split, no shell, rung 2).
-    platform.login_keychain = [deadline]() -> cd::LoginKeychain {
-        cd::LoginKeychain lk;
-        auto cu = resolve_console_user(deadline);
-        if (cu.outcome == ConsoleUserOutcome::kNoSession) {
-            lk.state = cd::LoginKeychain::State::no_session;
-            return lk;
-        }
-        if (cu.outcome != ConsoleUserOutcome::kResolved || !cu.user || cu.user->home_dir.empty())
-            return lk; // degraded
-        auto owner = snapshot_console_owner();
-        if (classify_console_owner_recheck(owner.ok, owner.uid, cu.user->uid) != ConsoleOwnerRecheck::kUnchanged)
-            return lk;
-        auto argv = yuzu::macos::build_login_keychain_read_argv(cu.user->uid, cu.user->username, cu.user->home_dir,
-                                                                caller_is_root());
-        auto read_deadline = clamp_to_action_budget(deadline, kKeychainReadDeadline);
-        if (argv.empty() || read_deadline <= std::chrono::milliseconds::zero())
-            return lk;
-        // sink: certificates/discover_macos#1 — rung-2 runner argv (launchctl asuser + sudo -u session hop), see manifest
-        auto injected = injected_login_keychain_read_failure();
-        auto result = injected ? std::move(*injected)
-                               : run_bounded_checked(argv, yuzu::agent::SubprocessOptions{.deadline = read_deadline},
-                                                     "discover login keychain read");
-        if (!result.ok)
-            return lk;
-        lk.state = cd::LoginKeychain::State::read;
-        lk.user = cu.user->username;
-        lk.path = cu.user->home_dir + "/Library/Keychains/login.keychain-db";
-        lk.pem = std::move(result.output);
-        return lk;
-    };
-#endif
     return platform;
 }
 
@@ -853,9 +814,8 @@ constexpr const char* kLoginKeychainOsNote = "the login keychain is a macOS stor
 //
 // Each leg declares the rung of the DEEPEST interpreter its call path intentionally invokes, not the shallowest. Windows
 // reads and deletes through CryptoAPI natively (rung 1); Linux reads files in process through libcrypto (rung 1); macOS
-// reads System.keychain and SystemRootCertificates.keychain through the in-process SecItem query (rung 1 on its own) and
-// the login keychain through the launchctl/sudo session hop, a PRE-SPLIT argv through the bounded runner (rung 2, #3406,
-// see build_login_keychain_read_argv()), so the actions that reach that hop declare rung 2 there. macOS delete runs one
+// reads keychains through the in-process SecItem query (rung 1), a login keychain only in its user's session. macOS delete
+// runs one
 // `/usr/bin/security delete-certificate` argv through the bounded subprocess runner (rung 2) and acts on the System keychain
 // only: SystemRootCertificates.keychain is sealed under System Integrity Protection.
 const YuzuActionDescriptor kActionDescriptors[] = {
@@ -870,13 +830,12 @@ const YuzuActionDescriptor kActionDescriptors[] = {
          "that reads the firmware kind can say coverage=complete; a firmware variable that cannot be read is named in "
          "its coverage row and is never reported as empty"},
         /* .macos_leg   = */
-        {YUZU_SUPPORT_CONSTRAINED, 2,
-         "SecItem keychain pages + trust settings (in-process, bounded) + security find-certificate argv "
-         "via subprocess runner (login) + bounded content read of the machine's SSH directory with the in-tree "
-         "SSH decoder",
-         "other users' login keychains and the user trust domain need a user session and are reported "
-         "not_attempted; no system OpenPGP keyring location is read; the Secure Boot and MOK firmware sources "
-         "and the TPM source are reported unsupported (not_supported_here)"},
+        {YUZU_SUPPORT_CONSTRAINED, 1,
+         "SecItem keychain pages + trust settings (in-process, bounded) + bounded content read of the machine's SSH "
+         "directory with the in-tree SSH decoder",
+         "the login keychains and the user trust domain need a user session and are reported not_attempted "
+         "(login_keychain reads the signed-in user's); no system OpenPGP keyring location is read; the Secure Boot "
+         "and MOK firmware sources and the TPM source are reported unsupported (not_supported_here)"},
         /* .windows_leg = */
         {YUZU_SUPPORT_CONSTRAINED, 1,
          "CryptoAPI (CertEnumSystemStore, CertEnumCertificatesInStore, bounded) + bounded content read of the "
@@ -998,10 +957,9 @@ const YuzuActionDescriptor kActionDescriptors[] = {
          "and the Java default (walk takes no keystore_secret_ref); a directory over 50,000 entries is read in "
          "pages; one walk at a time per device"},
         /* .macos_leg   = */
-        {YUZU_SUPPORT_CONSTRAINED, 2,
-         "discover's stores (SecItem keychain pages and trust settings in process, the login keychain through a "
-         "security find-certificate argv via the subprocess runner), then bounded content read + ordered walker "
-         "over scan's places and every local mount, libcrypto, the in-tree DER walk, the in-tree CMS, JWK and "
+        {YUZU_SUPPORT_CONSTRAINED, 1,
+         "discover's stores (SecItem keychain pages and trust settings in process), then bounded content read + "
+         "ordered walker over scan's places and every local mount, libcrypto, the in-tree DER walk, the in-tree CMS, JWK and "
          "profile readers, the in-tree SSH, OpenPGP and certificate-relative decoders and an in-memory SQLite image",
          "a profile directory under /Users/<name> (not /Users/Shared), /private/var/root or the same paths below "
          "/Volumes/<volume> is not read (not_attempted, user_dir_unmeasured) and a home kept elsewhere is read; "

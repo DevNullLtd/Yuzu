@@ -1453,13 +1453,12 @@ def budget_construction_findings(name: str, src: str) -> list[str]:
 
 
 # ---- the read budget is built only at the named containers (ADR-3010 D7) ----
-# One container is one budget: a file, an image, the login keychain export, a firmware variable, a protocols file and
+# One container is one budget: a file, an image, a firmware variable, a protocols file and
 # the decode of one delivered row each build exactly one, and a decoder takes the caller's. A call anywhere else is a
 # second budget over a read that already has one, and a call that has gone from a named file means a container lost its
 # budget: either way this table is the thing to update, with the ADR-3010 D7 container list.
 BUDGET_SITES = {
     "certificates_discover.hpp": 3,        # the image's regions, each file, the decode of one delivered row
-    "certificates_discover_macos.cpp": 1,  # the login keychain export
     "certificates_delete.hpp": 2,          # a file's parse, and the framing check that reads the same bytes once more
     "certificates_firmware.hpp": 1,        # one firmware variable
     "protocols_action.hpp": 1,             # the protocols file

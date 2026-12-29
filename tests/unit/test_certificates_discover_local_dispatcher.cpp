@@ -167,7 +167,7 @@ TEST_CASE("certificates plugin: discover is declared on all three legs and liste
     CHECK(found->linux_leg.support == YUZU_SUPPORT_CONSTRAINED); // the TPM source is never read
     CHECK(found->linux_leg.rung == 1);
     CHECK(found->macos_leg.support == YUZU_SUPPORT_CONSTRAINED);
-    CHECK(found->macos_leg.rung == 2);
+    CHECK(found->macos_leg.rung == 1);
     CHECK(found->windows_leg.support == YUZU_SUPPORT_CONSTRAINED);
     CHECK(found->windows_leg.rung == 1);
     CHECK(found->macos_leg.mechanism != nullptr);
@@ -405,6 +405,30 @@ TEST_CASE("certificates plugin: a filter that matches nothing returns coverage a
     CHECK(coverage_rows >= 1); // every source the slices entered is named, whether or not it held a match
     plugin->descriptor->shutdown(ctx.get());
 }
+
+#if defined(__APPLE__)
+TEST_CASE("certificates plugin: macOS discover reads the system stores in the daemon and reports mac:login as needing a "
+          "user session",
+          "[certificates_discover][dispatcher][certificates_login_keychain]") {
+    auto plugin = load_plugin();
+    if (!plugin) {
+        require_plugin_or_skip();
+        return;
+    }
+    yuzu::agent::StandalonePluginContext ctx("certificates", {});
+    REQUIRE(plugin->descriptor->init(ctx.get()) == 0);
+    // one source kind and a filter nothing matches: the login keychain's row and the SSH directory's, no certificate
+    const auto r = run(*plugin, "discover",
+                       {{"source_kinds", "user"}, {"where", "x509.subject_name eq CN=no-such-certificate-yuzu-test"}});
+    CHECK(r.rc == 0);
+    const auto rows = captured_rows(r.captured);
+    REQUIRE_FALSE(rows.empty());
+    INFO(rows.back());
+    if (columns(rows.back())[1] != "busy") // a loaded host answers busy and reads nothing
+        CHECK(std::ranges::count(rows, std::string("coverage|mac:login|user|not_attempted|needs_user_session|objects=0")) == 1);
+    plugin->descriptor->shutdown(ctx.get());
+}
+#endif
 
 TEST_CASE("certificates plugin: discover names this OS's machine SSH directory in one coverage row, and the kind names are checked",
           "[certificates_discover][dispatcher][ssh]") {
@@ -766,9 +790,8 @@ TEST_CASE("certificates plugin: walk is declared constrained on all three legs a
         if (std::string_view{d->action_descriptors[i].action} == "walk")
             found = &d->action_descriptors[i];
     REQUIRE(found != nullptr);
-    // the macOS leg spawns the login-keychain argv in its discover stage (the hop discover's own leg declares, rung 2)
     CHECK(found->linux_leg.rung == 1);
-    CHECK(found->macos_leg.rung == 2);
+    CHECK(found->macos_leg.rung == 1);
     CHECK(found->windows_leg.rung == 1);
     for (const auto* leg : {&found->linux_leg, &found->macos_leg, &found->windows_leg}) {
         CHECK(leg->support == YUZU_SUPPORT_CONSTRAINED);

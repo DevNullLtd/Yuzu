@@ -1,11 +1,11 @@
 // certificates_discover_macos.cpp -- the macOS shell of the certificates `discover` action (ADR-3010): the
 // system keychains, every keychain the system and common search lists name and every `*.keychain` and
-// `*.keychain-db` under /Library/Keychains (each a keyed source over the bounded keychain page read), the
-// console user's login keychain through the plugin's existing argv hop, and the trust settings of the system
-// and admin domains. The loop, the keyed adapter and the cursor are in certificates_discover.hpp.
+// `*.keychain-db` under /Library/Keychains (each a keyed source over the bounded keychain page read) and the trust
+// settings of the system and admin domains. The loop, the keyed adapter and the cursor are in
+// certificates_discover.hpp.
 //
-// Other users' login keychains and the user trust domain need a user session and are never attempted: one
-// coverage row each, `not_attempted: needs_user_session`.
+// The login keychains and the user trust domain need a user session: one coverage row each here,
+// `not_attempted: needs_user_session`. `login_keychain` reads the signed-in user's own, in that user's session.
 
 #include "certificates_delete.hpp"
 #include "certificates_discover.hpp"
@@ -88,40 +88,6 @@ Source trust_source(ya::TrustDomain domain) {
     return s;
 }
 
-/// The console user's login keychain: one chunk, the PEM output of the existing argv hop framed by scan_pem.
-Source login_source(const PlatformCtx& ctx) {
-    Source s;
-    s.id = "mac:login";
-    s.kind = "user";
-    s.read = [login = ctx.login_keychain, stop = ctx.stop](const std::string& position, std::size_t, std::size_t) {
-        Chunk chunk;
-        if (!login) {
-            chunk.ok = false;
-            chunk.failure = {CoverageState::not_attempted, "needs_user_session"};
-            return chunk;
-        }
-        LoginKeychain lk = login();
-        if (lk.state == LoginKeychain::State::no_session) {
-            chunk.ok = false;
-            chunk.failure = {CoverageState::not_attempted, "needs_user_session"};
-            return chunk;
-        }
-        if (lk.state != LoginKeychain::State::read) {
-            chunk.ok = false;
-            chunk.failure = {CoverageState::inaccessible, "read_failed"};
-            return chunk;
-        }
-        sc::Budget budget = sc::production_budget(stop); // the login keychain's own read: one budget for its framing
-        const sc::PemScan scan = sc::scan_pem(lk.pem, budget);
-        if (scan.cut)
-            chunk.gaps.push_back(budget_gap(budget));
-        // the position names an index and the occurrence there: a list that shifted between two slices is found by id
-        pem_list_chunk(chunk, scan, lk.pem, position, {"user", "mac:login", lk.path, lk.user});
-        return chunk;
-    };
-    return s;
-}
-
 /// The account this process runs as and its home directory from the password database (never $HOME). Uid 0 has no login
 /// keychain session of its own.
 LoginTarget own_login_target() {
@@ -184,7 +150,7 @@ std::vector<Source> build_platform_plan(const PlatformCtx& ctx) {
     for (const std::string& p : paths)
         plan.push_back(keychain_source(p, p == root_keychain ? "trust" : "machine", "mac:" + p));
 
-    plan.push_back(login_source(ctx));
+    plan.push_back(status_source(std::string(kLoginSourceId), "user", {CoverageState::not_attempted, "needs_user_session"}));
     plan.push_back(status_source("mac:other-users-login-keychains", "user", {CoverageState::not_attempted, "needs_user_session"}));
     plan.push_back(trust_source(ya::TrustDomain::System));
     plan.push_back(trust_source(ya::TrustDomain::Admin));

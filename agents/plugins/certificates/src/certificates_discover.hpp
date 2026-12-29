@@ -3328,15 +3328,6 @@ inline void read_stage_sources(SliceRun& s, const std::vector<Source>& plan, std
 
 // ---- the OS shells ----
 
-/// The login keychain of the console user, read through the existing argv hop (macOS only; the plugin builds
-/// it from its own console-user resolution and bounded runner).
-struct LoginKeychain {
-    enum class State { read, no_session, degraded } state = State::degraded;
-    std::string user;
-    std::string path; ///< the login keychain's path
-    std::string pem;  ///< `security find-certificate -a -p` output
-};
-
 /// What a shell needs of the plugin.
 struct PlatformCtx {
     std::function<bool()> stop; ///< the action's deadline; empty: never
@@ -3346,7 +3337,6 @@ struct PlatformCtx {
     /// True while the device's load cuts the slice (the governor's yield): a file read it cut spends no try. A shell builds
     /// its file leg through `paced(leg, ctx.pace, ctx.yielding)`. Empty: never.
     std::function<bool()> yielding;
-    std::function<LoginKeychain()> login_keychain; ///< macOS only
 };
 
 /// The sources of this OS, in plan order. Defined by the one shell compiled for it
