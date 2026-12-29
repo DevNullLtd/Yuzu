@@ -358,7 +358,8 @@ that does not parse, counted in the entry's `unlisted`; `partial_name_cap` cover
 
 The hash of a mapped row (`hash_mapped_file`) answers `path_unavailable` for a row with no identity (nothing is opened),
 for a path that is gone or goes through a link and for a file of another identity. On Windows a name off the local disks
-is `unverifiable_filesystem` with nothing opened, and a refused attribute open is `permission_denied`. Its other causes
+is `unverifiable_filesystem` with nothing opened (the name is judged before the identity, which a listing does not
+record for such a name), and a refused attribute open is `permission_denied`. Its other causes
 are those of `hash_open_descriptor` over a regular file.
 
 ### D6. Caps and the time budget
