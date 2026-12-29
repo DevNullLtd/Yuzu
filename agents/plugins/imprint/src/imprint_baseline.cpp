@@ -29,6 +29,21 @@ std::string relative_dir(const std::string& dir, const std::string& mount) {
     return dir.substr(mount.size() + (mount.back() == '/' ? 0 : 1));
 }
 
+/// The position to read a volume's journal from, captured before the volume is walked; empty when there is none. Why
+/// there is none is logged when it changes.
+std::string capture_position(const StepCtx& ctx, const ImprintUnit& unit) {
+    if (!ctx.boundary.notify_capture)
+        return {};
+    NotifyCapture answer = ctx.boundary.notify_capture(unit);
+    if (ctx.notify != nullptr && answer.kind != NotifyCapture::Kind::unanswered) {
+        NotifyState& state = (*ctx.notify)[unit.volume_key];
+        if (answer.kind == NotifyCapture::Kind::unavailable && state.cause != answer.cause)
+            spdlog::info("Imprint: change notifications of a volume are not available: {}", answer.cause);
+        state.cause = answer.cause;
+    }
+    return std::move(answer.position);
+}
+
 } // namespace
 
 SliceOutcome enumerate_slice(const StepCtx& ctx, int64_t volume_id, const ImprintUnit& unit,
@@ -892,6 +907,10 @@ SyncResult sync_volumes(const StepCtx& ctx, const ImprintPlan& plan, const std::
             learned.volume_identity = identity;
             sync.progress = std::move(learned);
         }
+        // A walk that starts over reads the journal from here on: the position is taken before its first listing, in
+        // the write that starts it. A volume held whole has none.
+        if (ctx.boundary.notify_capture && (restart || whole))
+            sync.notify_position = whole ? std::string{} : capture_position(ctx, unit);
         const auto synced = ctx.db.apply_volume_sync(ctx.fence, sync, ctx.now);
         if (!synced)
             return failed(synced.error());
@@ -1171,7 +1190,9 @@ TickOutcome step_with_load(const StepCtx& ctx, StepState& state, fsr::LoadTracke
             if (ended == volumes->end() ||
                 !reconcile_due(ctx.now, ended->last_reconcile_at, kReconcileIntervalSeconds))
                 continue;
-            const auto begun = ctx.db.begin_pass(ctx.fence, unit.volume_id, (*progress)->volume_identity, ctx.now);
+            const std::string position = unit.whole ? std::string{} : capture_position(ctx, *unit.unit);
+            const auto begun =
+                ctx.db.begin_pass(ctx.fence, unit.volume_id, (*progress)->volume_identity, ctx.now, position);
             if (!begun) {
                 spdlog::warn("Imprint: a reconcile pass could not be started: {}", begun.error());
                 return TickOutcome::store_error;
@@ -1331,8 +1352,8 @@ TickOutcome baseline_step(ImprintDb& db, const Boundary& boundary, StepState& st
     if (!load.precheck(boundary.nap)) {
         auto tag_key = hold_tag_key(boundary, state, *settings, read->fence);
         outcome = step_with_load(
-            StepCtx{db, boundary, read->fence, now, stop, &state.note, state.lookups, std::move(tag_key)}, state, load,
-            *settings);
+            StepCtx{db, boundary, read->fence, now, stop, &state.note, state.lookups, std::move(tag_key), &state.notify},
+            state, load, *settings);
     }
     if (outcome == TickOutcome::store_error && state.note == BaselineNote::running)
         state.note = BaselineNote::store_error; // a scope or plan note says more than the store's failure does

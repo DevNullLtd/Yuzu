@@ -35,6 +35,7 @@
 #include <format>
 #include <functional>
 #include <limits>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -523,6 +524,14 @@ enum class BaselineNote : std::uint8_t {
     return "store_error";
 }
 
+// ---- the change journal of one volume ----
+
+/// A volume's change notifications between steps, in memory only: after a restart the stored position is read again.
+struct NotifyState {
+    std::string_view cause; ///< why they are not available, as last logged (a closed token); empty when they are
+};
+using NotifyStates = std::map<std::string /*volume_key*/, NotifyState>;
+
 class LookupQueue; // imprint_find.hpp: the lookups waiting for the worker
 
 /// What every baseline step reads and writes through: the store, the boundary, the settings fence it holds, the
@@ -538,6 +547,7 @@ struct StepCtx {
     /// The device tag key while the tag switch is on and the key opened; empty otherwise, and every unit this step
     /// opens then carries no tag leg (D14).
     std::shared_ptr<const yuzu::agent::TagKey> tag_key;
+    NotifyStates* notify{nullptr}; ///< what the change notifications keep between steps; null keeps nothing
 };
 
 /// Records why a step could not go on, when the step has somewhere to record it.
@@ -717,6 +727,7 @@ struct StepState {
     std::vector<int64_t> rehash_left;
     TagKeyHold tag_key;
     TagKeyCell* tag_key_cell{nullptr}; ///< set by the owner; where the key's state is published (null: nowhere)
+    NotifyStates notify;
 };
 
 /// One step of the baseline, run after the budget's own maintenance: reads the settings (off means nothing

@@ -11,6 +11,7 @@
 #include "tag_key_format.hpp"
 #include <yuzu/agent/walk_tag.hpp>
 #include "test_helpers.hpp"
+#include "test_log_capture.hpp"
 
 #include <sqlite3.h>
 
@@ -4245,4 +4246,81 @@ TEST_CASE("imprint baseline: a new key makes every tag a mismatch, the files are
     r.rewalk();
     r.enumerate_all();
     CHECK(disk.lead_of_row("a") == TagDisk::hex_of(TagDisk::digest_of("alpha")));
+}
+
+// ---- change notifications ---------------------------------------------------------------------
+
+namespace {
+
+/// Steps until the volume's walk has ended (bounded).
+void walk_to_end(Rig& r) {
+    (void)r.step();
+    for (int i = 0; i < 50 && r.progress().phase == BaselinePhase::enumerating; ++i)
+        (void)r.step();
+    REQUIRE(r.progress().phase == BaselinePhase::enumerated);
+}
+
+std::string position_of(Rig& r, const std::string& key) {
+    for (const auto& v : *r.db->volumes())
+        if (v.volume_key == key)
+            return v.notify_position_set ? v.notify_position : std::string{"none"};
+    return "absent";
+}
+
+} // namespace
+
+TEST_CASE("imprint baseline: a position is captured before a volume is walked and stored with the pass that walks it",
+          "[imprint][baseline][notify]") {
+    Rig r;
+    r.listing_ids["/r"] = 77;
+    r.add_file("/r/a", 11);
+    int captures = 0;
+    std::vector<int> stamped_before;
+    r.boundary.notify_capture = [&](const ImprintUnit&) {
+        stamped_before.push_back(r.stamp_calls);
+        return NotifyCapture{NotifyCapture::Kind::captured, "p" + std::to_string(++captures), {}};
+    };
+
+    SECTION("a volume the store does not hold") {
+        r.plan.units[0].volume_key = "a-new-volume";
+        (void)r.sync();
+        CHECK(stamped_before == std::vector<int>{0});
+        CHECK(position_of(r, "a-new-volume") == "p1");
+    }
+    SECTION("a reconcile pass") {
+        walk_to_end(r);
+        const int walked = r.stamp_calls;
+        r.now += kReconcileIntervalSeconds;
+        walk_to_end(r);
+        CHECK(stamped_before == std::vector<int>{walked});
+        CHECK(position_of(r, r.unit.volume_key) == "p1");
+        CHECK(r.progress().pass == 2);
+    }
+}
+
+TEST_CASE("imprint baseline: a volume with no journal is walked, reads current and says why once",
+          "[imprint][baseline][notify]") {
+    Rig r;
+    r.listing_ids["/r"] = 77;
+    r.add_file("/r/a", 11);
+    int captures = 0;
+    r.boundary.notify_capture = [&](const ImprintUnit&) {
+        ++captures;
+        return NotifyCapture{NotifyCapture::Kind::unavailable, {}, "access_denied"};
+    };
+    yuzu::test::LogCapture log;
+    walk_to_end(r);
+    for (int pass = 0; pass < 2; ++pass) {
+        r.now += kReconcileIntervalSeconds;
+        walk_to_end(r);
+    }
+    log.stop();
+    CHECK(captures == 2);
+    CHECK(position_of(r, r.unit.volume_key) == "none");
+    CHECK(r.coverage_of_volume().empty());
+    CHECK(r.volume_state(r.unit.volume_key) == "current");
+    const std::string said = "change notifications of a volume are not available: access_denied";
+    const std::string text = log.text();
+    REQUIRE(text.find(said) != std::string::npos);
+    CHECK(text.find(said, text.find(said) + 1) == std::string::npos);
 }
