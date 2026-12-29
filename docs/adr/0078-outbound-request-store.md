@@ -286,8 +286,9 @@ Alternatives rejected:
 
 Accepted limits: a key blocked by `dead` or `needs_resolution` stays blocked until an operator acts or the
 check of a class C request finds the record and marks it `delivered`, and its later requests expire at
-their lifetime; an unreleased keyed `dead` request keeps its row and its variable values at any age and holds its submitter's share of the queue cap; no metric or alert names a blocked key; ordering is within one
-connection and one submitter only.
+their lifetime; an unreleased keyed `dead` request keeps its row and its variable values
+at any age and holds its submitter's share of the queue cap; no metric or alert names a blocked key; ordering is
+within one connection and one submitter only.
 
 ## Update (2026-12-26): replay and preview of a `dead` request
 

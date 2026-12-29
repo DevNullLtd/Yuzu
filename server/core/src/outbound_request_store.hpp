@@ -98,11 +98,12 @@ namespace yuzu::server::outbound {
 /// submitter and ordering key is not claimed while an earlier one is in any of them. `dead` and
 /// `needs_resolution` are in the list because neither is final for ordering: an operator ends them
 /// (a release, a resolution or a replay), or the check of a class C request finds the record and
-/// marks it `delivered`; until then the key is held. The one spelling of the list: the claim and the `blocked_by` read take it from here, as a comma-separated list of
-/// quoted state names to put between parentheses. Migration 5 built its partial index from a frozen
-/// copy of this text and does not read this constant, so a later change here cannot move the
-/// recorded hash of that migration; a later change needs a new migration that recreates the index.
-/// A test pins the copy to this text today.
+/// marks it `delivered`; until then the key is held. The one spelling of the list: the claim and
+/// the `blocked_by` read take it from here, as a comma-separated list of quoted state names to put
+/// between parentheses. Migration 5 built its partial index from a frozen copy of this text and
+/// does not read this constant, so a later change here cannot move the recorded hash of that
+/// migration; a later change needs a new migration that recreates the index. A test pins the copy
+/// to this text today.
 inline constexpr const char* kOrderingBlockingStatesSql =
     "'pending','sending','retry_wait','needs_resolution','dead'";
 
