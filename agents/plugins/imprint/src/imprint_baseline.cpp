@@ -1343,6 +1343,10 @@ Drained list_pending(const StepCtx& ctx, const SyncedUnit& volume, const Baselin
         state.pending.pop_back();
         return Drained::busy;
     }
+    // Listings are taken from the back one at a time and none is queued mid-listing, so what `gone` gains from here
+    // on is this listing's.
+    if (!listing.gone_from)
+        listing.gone_from = state.gone.size();
     const bool subtree = listing.scope.subtree;
     const bool from_start = listing.resume.dirs.empty() && listing.resume.after.empty();
     WalkedRows rows;
@@ -1392,7 +1396,8 @@ Drained list_pending(const StepCtx& ctx, const SyncedUnit& volume, const Baselin
     // ponytail: at most kPurgeBatchRows names are held; a listing past that removes its own in its own write.
     if (rows.walked.restarted) { // as the walk does: what was listed before is another directory's
         rows.notes.add(unit.mount_path, CoverageKind::gap, std::string{kReasonDirectoryReplaced}, 0);
-        state.gone.clear(); // the listing starts again, and a held name may be one of its own
+        // This listing starts again, and a name it held may be one the new directory has. The others' stand.
+        state.gone.erase(state.gone.begin() + static_cast<std::ptrdiff_t>(*listing.gone_from), state.gone.end());
     }
     const std::vector<AbsentName> own = absent_names(rows);
     const bool last = done && state.pending.size() == 1;

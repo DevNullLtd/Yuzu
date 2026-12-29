@@ -539,6 +539,7 @@ struct NotifyListing {
     std::string child;
     yuzu::shared::file_search::GapCause child_cause{}; ///< why `child` could not be listed
     bool child_seen{false};
+    std::optional<std::size_t> gone_from{}; ///< where this listing's held names begin in NotifyState::gone
 };
 
 /// A volume's change notifications between steps, in memory only: after a restart the stored position is read again

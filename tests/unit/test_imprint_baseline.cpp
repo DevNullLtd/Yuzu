@@ -4381,6 +4381,15 @@ void walked_from(Rig& r) {
     REQUIRE(r.progress().phase == BaselinePhase::enumerated);
 }
 
+/// Ends the slice running after `stamps` more stamps: the clock jumps past its deadline.
+void cut_after(Rig& r, int stamps) {
+    const int at = r.stamp_calls + stamps;
+    r.on_stamp = [&r, at] {
+        if (r.stamp_calls == at)
+            r.tree.clock += std::chrono::seconds{20};
+    };
+}
+
 /// The count the coverage row of `reason` on `path` holds, "none" without a row.
 std::string counted(Rig& r, std::string_view reason, std::string_view path) {
     const std::string sql = "SELECT COALESCE((SELECT entries FROM coverage WHERE reason = '" + std::string{reason} +
@@ -4577,6 +4586,33 @@ TEST_CASE("imprint baseline: a directory replaced while a change lists it leaves
     CHECK(position_of(r, r.unit.volume_key) == "p1");
     CHECK(has(r.coverage_of_volume(), "gap directory_replaced /r"));
     CHECK(r.volume_state(r.unit.volume_key) != "current");
+}
+
+TEST_CASE("imprint baseline: a change listing that starts again drops its own held names and no other listing's",
+          "[imprint][baseline][notify]") {
+    Rig r;
+    r.listing_ids["/r"] = 77;
+    r.listing_ids["/r/big"] = 5;
+    r.add_file("/r/a/gone", 11);
+    r.add_file("/r/a/kept", 12);
+    for (std::uint64_t i = 0; i < kSliceEntries + 50; ++i)
+        r.add_file("/r/big/f" + std::to_string(1000 + i), 100 + i);
+    Journal journal{r};
+    walked_from(r);
+    r.remove("/r/a/gone");
+    r.remove("/r/big/f1000");
+    journal.queue({{"big", false}, {"a", false}}, "p1"); // `a` is listed first
+    cut_after(r, 100); // part way through big: each listing holds a name it lacks
+    (void)r.step();
+    REQUIRE(position_of(r, r.unit.volume_key) == "p0");
+    r.add_file("/r/big/f1000", 100); // the name is there again
+    r.listing_ids["/r/big"] = 6;     // and the directory is another one
+    r.on_stamp = {};
+    for (int i = 0; i < 20 && position_of(r, r.unit.volume_key) != "p1"; ++i)
+        (void)r.step();
+    CHECK(position_of(r, r.unit.volume_key) == "p1");
+    CHECK(r.text("SELECT count(*) FROM paths WHERE name = 'gone'") == "0");
+    CHECK(r.text("SELECT count(*) FROM paths WHERE name = 'f1000'") == "1");
 }
 
 TEST_CASE("imprint baseline: a move to a directory listed later keeps the file's row and digest",
