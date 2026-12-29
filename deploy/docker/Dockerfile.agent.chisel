@@ -137,8 +137,7 @@ RUN set -eux; \
 #   libsqlite3-0_libs       agent KV / identity store.
 #   libsystemd0_libs        sd-bus, for the Linux Guardian systemd service guard
 #                           (libyuzu_agent_core.so DT_NEEDED libsystemd.so.0).
-#   libblkid1_libs          the bitlocker plugin's in-process LUKS probe
-#                           (libyuzu_agent_core.so DT_NEEDED libblkid.so.1).
+#   libblkid1_libs          no Yuzu code links libblkid; the slice stays in the list.
 #   busybox-static_bins     single static binary; PRE-EMPTIVE for a compose
 #                           healthcheck (no compose healthchecks an agent image
 #                           today — the agent has no HTTP endpoint). Gated anyway

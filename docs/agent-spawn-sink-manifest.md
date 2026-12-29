@@ -372,7 +372,7 @@ presence-only — replacing the previous hardcoded `not_available`) and
 in-process Win32_EncryptableVolume WMI query + per-volume
 GetConversionStatus() method call, rung 1, 0 spawn sites. Linux:
 `lsblk`+`cryptsetup status` shell-outs replaced by agent-core's in-process
-libblkid probe of each block device `/sys/class/block` lists, rung 1, 0 spawn
+LUKS header read of each block device `/sys/class/block` lists, rung 1, 0 spawn
 sites. macOS: `fdesetup`/`diskutil` stay on the bounded runner, promoted
 from a `/bin/sh -c` shell wrapper to direct argv, rung 2 — see Registered
 sites above).

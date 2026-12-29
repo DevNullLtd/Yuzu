@@ -4,7 +4,7 @@
 ##
 ## Sources by platform:
 ##   Windows: Win32_EncryptableVolume WMI, in-process (BitLocker)
-##   Linux:   libblkid (LUKS)
+##   Linux:   LUKS header of each block device
 ##   macOS:   fdesetup status + diskutil apfs list, bounded subprocess (FileVault)
 
 ---
@@ -18,8 +18,8 @@ metadata:
     Query disk encryption status on the endpoint. One row per volume:
     the volume, its encryption state and its encryption method. On
     Windows, queries Win32_EncryptableVolume in-process via WMI
-    (BitLocker). On Linux, enumerates LUKS devices in-process via
-    libblkid. On macOS, reads the APFS volumes with diskutil, with the
+    (BitLocker). On Linux, reads the LUKS header of each block device
+    in-process. On macOS, reads the APFS volumes with diskutil, with the
     FileVault verdict from fdesetup. The first line of the answer is a
     status row (status|state|<supported, constrained or unsupported>|<reason>)
     that says whether the read completed. A policy check reads the whole

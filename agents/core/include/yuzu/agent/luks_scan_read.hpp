@@ -2,8 +2,8 @@
 
 /**
  * luks_scan_read.hpp -- the bounded scan of the Linux block devices for LUKS superblocks: every
- * device the kernel lists in /sys/class/block is opened read-only and probed with libblkid on its
- * own open descriptor. No libblkid cache is read or written.
+ * device the kernel lists in /sys/class/block is opened read-only and read for a LUKS header on its
+ * own open descriptor. No cache is consulted, and no library beyond the C library is needed.
  *
  * WHY THIS LIVES IN AGENT-CORE (ADR-3008): an open or a read of a device whose storage stopped
  * answering never returns, so bounding the wait needs a detached thread, and a detached thread whose
@@ -20,7 +20,11 @@
  * With `failure` set, `devices` says nothing about the host.
  */
 
+#include <array>
 #include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -37,7 +41,7 @@ enum class LuksProbeResult { unread, not_luks, luks };
 
 struct LuksProbe {
     LuksProbeResult result = LuksProbeResult::unread;
-    int error = 0; ///< errno of a failed open or read; 0 when libblkid could not tell
+    int error = 0; ///< errno of a failed open or read
 };
 
 struct LuksScan {
@@ -69,6 +73,44 @@ inline bool list_sysfs_block(const std::filesystem::path& root, std::vector<std:
             names.push_back(it->path().filename().string());
     }
     return !ec;
+}
+
+/// Bytes of a LUKS2 binary header; a LUKS1 header's magic and version sit at the same place.
+inline constexpr std::size_t kLuksHeaderBytes = 512;
+
+/// Where a LUKS2 secondary header can start (util-linux LUKS2_HDR2_OFFSETS).
+inline constexpr std::array<std::uint64_t, 9> kLuks2SecondaryOffsets{
+    0x4000, 0x8000, 0x10000, 0x20000, 0x40000, 0x80000, 0x100000, 0x200000, 0x400000};
+
+/// Whether @p header, read at @p offset, is a LUKS header, by libblkid's rule: the primary magic at
+/// offset 0, the LUKS2 secondary magic elsewhere, and a version 2 header must name the offset it
+/// sits at (big-endian, byte 256).
+inline bool is_luks_header(const std::array<unsigned char, kLuksHeaderBytes>& header,
+                           std::uint64_t offset) {
+    if (std::memcmp(header.data(), offset == 0 ? "LUKS\xba\xbe" : "SKUL\xba\xbe", 6) != 0)
+        return false;
+    if (header[6] != 0 || header[7] != 2) // version, big-endian
+        return true;
+    std::uint64_t named = 0;
+    for (std::size_t i = 256; i < 264; ++i)
+        named = (named << 8) | header[i];
+    return named == offset;
+}
+
+/// Looks for a LUKS header at offset 0 and then at each secondary offset. @p read(offset, buffer,
+/// size) is pread-shaped: the bytes read, or -errno. A short read is past the end of the device, so
+/// nothing is there; a failed read is `unread` with its errno.
+template <class Read> LuksProbe probe_luks_signature(Read&& read) {
+    std::array<unsigned char, kLuksHeaderBytes> header{};
+    for (std::size_t i = 0; i <= kLuks2SecondaryOffsets.size(); ++i) {
+        const std::uint64_t offset = i == 0 ? 0 : kLuks2SecondaryOffsets[i - 1];
+        const long got = read(offset, header.data(), header.size());
+        if (got < 0)
+            return {LuksProbeResult::unread, static_cast<int>(-got)};
+        if (static_cast<std::size_t>(got) == header.size() && is_luks_header(header, offset))
+            return {LuksProbeResult::luks, 0};
+    }
+    return {LuksProbeResult::not_luks, 0};
 }
 
 } // namespace detail

@@ -591,7 +591,7 @@ reports `unknown`, never a false-safe guess, and each backend emits its own `rul
 `bitlocker` plugin (cross-platform): Windows BitLocker via an in-process
 Win32_EncryptableVolume WMI query + per-volume `GetConversionStatus()` and
 `GetEncryptionMethod()` method calls (rung 1, no subprocess), Linux LUKS via
-agent-core's bounded in-process libblkid probe of each block device
+agent-core's bounded in-process LUKS header read of each block device
 (`read_luks_devices_bounded`, rung 1, no subprocess),
 and macOS FileVault (`fdesetup` + per-APFS-volume
 `diskutil apfs list`, direct argv through the bounded subprocess runner,

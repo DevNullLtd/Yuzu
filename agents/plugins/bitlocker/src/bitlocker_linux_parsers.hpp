@@ -2,7 +2,7 @@
  * bitlocker_linux_parsers.hpp -- the pure part of the bitlocker plugin's Linux leg.
  *
  * Acquisition is agent-core's bounded scan (yuzu/agent/luks_scan_read.hpp), in-process, no
- * subprocess: each device the kernel lists in /sys/class/block is opened and probed with libblkid.
+ * subprocess: each device the kernel lists in /sys/class/block is opened and read for a LUKS header.
  *
  * Everything past those reads lives here and is testable without root, a block device or a LUKS
  * volume: the AM-12 `encryption|<device>|encrypted|-` row (agents/shared/protection_row_schema.hpp),
@@ -54,9 +54,8 @@ luks_state_rows(const std::vector<std::string>& dev_names,
 }
 
 /// Records a closed token for every part of the scan that did not complete: a listing cut short,
-/// and each device still listed that was not probed (`unread` holds its errno, 0 when libblkid
-/// could not tell). Returns true at the first EACCES or EPERM: the OS refuses the caller, so a scan
-/// that found no LUKS device has not shown there is none.
+/// and each device still listed that was not probed (`unread` holds its errno). Returns true at the first EACCES or EPERM: the OS
+/// refuses the caller, so a scan that found no LUKS device has not shown there is none.
 [[nodiscard]] inline bool record_unread(bool listing_failed, const std::vector<int>& unread,
                                         yuzu::shared::ConstraintAccumulator& constraint) {
     if (listing_failed)
@@ -64,8 +63,7 @@ luks_state_rows(const std::vector<std::string>& dev_names,
     for (const int err : unread) {
         if (err == EACCES || err == EPERM)
             return true;
-        constraint.add_failure(err == 0 ? "bitlocker:blkid_probe_failed"
-                                        : "bitlocker:device_open_failed");
+        constraint.add_failure("bitlocker:device_open_failed");
     }
     return false;
 }

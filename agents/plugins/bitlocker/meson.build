@@ -16,7 +16,7 @@ if host_machine.system() == 'windows'
   bitlocker_deps += cxx.find_library('ole32')
   bitlocker_deps += cxx.find_library('oleaut32')
 endif
-# The Linux scan is agent-core's (agents/core/src/luks_scan_read.cpp), which links libblkid.
+# The Linux scan is agent-core's (agents/core/src/luks_scan_read.cpp).
 
 bitlocker_plugin_lib = shared_library(
   'bitlocker',

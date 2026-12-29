@@ -320,7 +320,7 @@ One Linux scan of the block devices (`yuzu::agent`, the `bitlocker` plugin) runs
 
 | Function (`yuzu::agent`) | Header | Constant | Deadline | Slot | One deadline covers |
 |---|---|---|---|---|---|
-| `read_luks_devices_bounded` | `luks_scan_read.hpp` | `kLuksScanDeadline` | 9500 ms | `g_luks_scan_slot` | the wait for the slot, the listing of `/sys/class/block` and, per listed device, a read-only open, one read and a libblkid superblock probe on that descriptor; the scan checks the deadline between two devices |
+| `read_luks_devices_bounded` | `luks_scan_read.hpp` | `kLuksScanDeadline` | 9500 ms | `g_luks_scan_slot` | the wait for the slot, the listing of `/sys/class/block` and, per listed device, a read-only open and a read of the LUKS header offsets on that descriptor; the scan checks the deadline between two devices |
 
 `kLuksScanDeadline` is the value of `kPackageFilesDeadline`, the nearest bounded read of a Linux database; no scan time is measured against it.
 

@@ -13,7 +13,7 @@
  *   - windows: Win32_EncryptableVolume WMI query + per-volume GetConversionStatus() and
  *     GetEncryptionMethod() calls, in-process (rung 1). No subprocess.
  *   - linux: agent-core's bounded scan (luks_scan_read.hpp): each block device the kernel lists
- *     is opened read-only and probed with libblkid, no cache (rung 1). No subprocess.
+ *     is opened read-only and its LUKS header read, no cache (rung 1). No subprocess.
  *   - macos: `fdesetup status` and `diskutil apfs list` through the bounded subprocess runner as
  *     direct argv (rung 2), driven by bitlocker_macos_leg.hpp.
  */
@@ -195,12 +195,12 @@ void report_filevault_status(yuzu::CommandContext& ctx) {
 //
 // windows: Win32_EncryptableVolume WMI query + per-volume GetConversionStatus() and
 //   GetEncryptionMethod() calls, in-process -- rung 1, no subprocess.
-// linux: agent-core's bounded libblkid probe of each block device, in-process -- rung 1, no
+// linux: agent-core's bounded LUKS header read of each block device, in-process -- rung 1, no
 //   subprocess.
 // macos: fdesetup status + diskutil apfs list via the bounded runner, direct argv -- rung 2.
 const YuzuActionDescriptor kActionDescriptors[] = {
     {"state",
-     /* linux   = */ {YUZU_SUPPORT_SUPPORTED, 1, "libblkid", nullptr},
+     /* linux   = */ {YUZU_SUPPORT_SUPPORTED, 1, "luks_header", nullptr},
      /* macos   = */ {YUZU_SUPPORT_SUPPORTED, 2, "fdesetup+diskutil", nullptr},
      /* windows = */ {YUZU_SUPPORT_SUPPORTED, 1, "wmi_encryptable_volume", nullptr}},
 };

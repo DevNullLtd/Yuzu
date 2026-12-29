@@ -14,7 +14,7 @@
 
 ## How it works
 
-The plugin has one action, `state`, which answers in the row schema of the daily-sync `protection` source (ADR-0016): one `status|state|<level>|<reasons>` row first, then one `encryption|<volume>|<state>|<method>` row per volume. It branches to a different acquisition path per OS behind `#ifdef`. On Windows it queries `Win32_EncryptableVolume` in-process over WMI for every BitLocker-encryptable volume, then makes two further in-process WMI method calls per volume, `GetConversionStatus` and `GetEncryptionMethod`; either call failing degrades only that one field (`unknown` state, `-` method) rather than aborting the scan, and the answer is constrained. On Linux agent-core's bounded scan (`agents/core/src/luks_scan_read.cpp`, ADR-3008) opens every block device the kernel lists in `/sys/class/block` without the `hidden` mark (a hidden disk, such as an NVMe multipath path device, has no device node and lsblk skips it too) read-only and probes that open descriptor with libblkid for a `crypto_LUKS` superblock, with no libblkid cache; a listed device that was not probed constrains the answer, and one that left the list during the scan is not counted. The scan has a 9.5-second deadline; no subprocess. On macOS it runs `fdesetup status` for the machine-wide FileVault verdict, judged by its exact lines, and `diskutil apfs list` for one row per APFS volume, both as direct argv through the bounded subprocess runner with a 20-second deadline; a tool that is cut short ends the read and the second tool is not run. It is deliberately not an encrypt, decrypt or enable action: every leg is a pure status read, and it never fabricates a value it cannot verify.
+The plugin has one action, `state`, which answers in the row schema of the daily-sync `protection` source (ADR-0016): one `status|state|<level>|<reasons>` row first, then one `encryption|<volume>|<state>|<method>` row per volume. It branches to a different acquisition path per OS behind `#ifdef`. On Windows it queries `Win32_EncryptableVolume` in-process over WMI for every BitLocker-encryptable volume, then makes two further in-process WMI method calls per volume, `GetConversionStatus` and `GetEncryptionMethod`; either call failing degrades only that one field (`unknown` state, `-` method) rather than aborting the scan, and the answer is constrained. On Linux agent-core's bounded scan (`agents/core/src/luks_scan_read.cpp`, ADR-3008) opens every block device the kernel lists in `/sys/class/block` without the `hidden` mark (a hidden disk, such as an NVMe multipath path device, has no device node and lsblk skips it too) read-only and reads that descriptor for a LUKS header (the primary one at offset 0, else a LUKS2 secondary copy at the offsets `cryptsetup` uses), with no cache; a listed device that was not probed constrains the answer, and one that left the list during the scan is not counted. The scan has a 9.5-second deadline; no subprocess. On macOS it runs `fdesetup status` for the machine-wide FileVault verdict, judged by its exact lines, and `diskutil apfs list` for one row per APFS volume, both as direct argv through the bounded subprocess runner with a 20-second deadline; a tool that is cut short ends the read and the second tool is not run. It is deliberately not an encrypt, decrypt or enable action: every leg is a pure status read, and it never fabricates a value it cannot verify.
 
 ```mermaid
 flowchart LR
@@ -22,7 +22,7 @@ flowchart LR
   SRV -- gRPC mTLS --> HOST[Agent plugin host] --> EX[bitlocker.execute]
   EX --> WIN[Windows leg<br/>Win32_EncryptableVolume WMI +<br/>GetConversionStatus / GetEncryptionMethod]
   EX --> MAC[macOS leg<br/>fdesetup status + diskutil apfs list]
-  EX --> LIN[Linux leg<br/>agent-core bounded scan:<br/>open + libblkid probe per device]
+  EX --> LIN[Linux leg<br/>agent-core bounded scan:<br/>open + LUKS header read per device]
   WIN & MAC & LIN --> ROWS[status row + encryption rows + typed result status] --> RS[(ResponseStore)] --> API[REST /api/responses]
 ```
 
@@ -31,7 +31,7 @@ flowchart LR
 <!-- BEGIN GENERATED: plugin-doc-gen capability -->
 | Action | Windows | macOS | Linux |
 |---|---|---|---|
-| `state` | ✅ supported · rung 1 · wmi_encryptable_volume | ✅ supported · rung 2 · fdesetup+diskutil | ✅ supported · rung 1 · libblkid |
+| `state` | ✅ supported · rung 1 · wmi_encryptable_volume | ✅ supported · rung 2 · fdesetup+diskutil | ✅ supported · rung 1 · luks_header |
 <!-- END GENERATED -->
 
 ## Privileges and prerequisites
@@ -42,7 +42,7 @@ flowchart LR
 | macOS | root: the shipped LaunchDaemon has no `UserName` key (`docs/agent-privilege-model.md`) | none in this plugin's code: `fdesetup status` and `diskutil apfs list` are reads | Read as a non-root interactive account on a Mac host (root not measured); sample output below (capture stamp) | no distinct denial path: the answer carries the volumes `diskutil` lists for the calling account, and a listing that yields none is constrained (`diskutil:no_volumes_parsed`); a run as a non-root account reads only what that account may list |
 | Linux | `yuzu-agent` with `CAP_DAC_READ_SEARCH` and `CAP_SYS_PTRACE` (`deploy/systemd/yuzu-agent.service`) | read access to the block devices: their nodes are normally readable by root and the `disk` group only, and `CAP_DAC_READ_SEARCH` grants it | Read in a container on an arm64 host with a loopback LUKS volume and block nodes set to `root:disk` mode 0660: an account with the two capabilities and root opened all 43 nodes and answered OK; an account with no capabilities was refused on all 43 and answered `PERMISSION_DENIED`; sample output below (capture stamp) | a read-only open of a listed block device refused with `EACCES` or `EPERM` is typed `PERMISSION_DENIED` with provenance `bitlocker:block_devices_unreadable`, because a probe that found no LUKS device there has not shown there is none |
 
-Binaries/subprocesses: macOS only, `/usr/bin/fdesetup status` and `/usr/sbin/diskutil apfs list`, both invoked as direct argv through the bounded subprocess runner (`run_bounded_subprocess`) with a 20-second deadline (`bitlocker_macos_leg.hpp`). Windows and Linux use no subprocess at all: in-process WMI/COM, and `open(2)`, `pread(2)` and libblkid only. No network access on any OS.
+Binaries/subprocesses: macOS only, `/usr/bin/fdesetup status` and `/usr/sbin/diskutil apfs list`, both invoked as direct argv through the bounded subprocess runner (`run_bounded_subprocess`) with a 20-second deadline (`bitlocker_macos_leg.hpp`). Windows and Linux use no subprocess at all: in-process WMI/COM, and `open(2)` and `pread(2)` only. No network access on any OS.
 
 ## Data contract
 
@@ -87,7 +87,6 @@ The schema carries no percentage encrypted, recovery protector, TPM or LUKS deta
 | `PERMISSION_DENIED` | `PARTIAL` | `bitlocker:block_devices_unreadable` | Linux: the OS refused a read-only open of a block device |
 | `CONSTRAINED` | `PARTIAL` | `bitlocker:block_listing_failed` | Linux: opening or walking `/sys/class/block` failed (a missing directory included), so the device list may be short |
 | `CONSTRAINED` | `PARTIAL` | `bitlocker:device_open_failed` | Linux: a listed block device could not be opened or read (an error other than `EACCES` or `EPERM`, a missing `/dev` node included), so it was not probed |
-| `CONSTRAINED` | `PARTIAL` | `bitlocker:blkid_probe_failed` | Linux: libblkid could not say what a listed device holds (a probe error, or more than one signature) |
 | `CONSTRAINED` | `PARTIAL` | `luks:timeout` | Linux: the scan did not end within 9.5 seconds; no row |
 | `CONSTRAINED` | `PARTIAL` | `luks:busy` | Linux: an earlier scan still holds the one scan slot, or no scan could be started; no row |
 | `CONSTRAINED` | `PARTIAL` | `luks:unreadable` | Linux: the scan failed part way; no row |
@@ -118,7 +117,7 @@ Reasons join with commas when more than one applies. On macOS a tool cut short e
 ## Sample output
 
 <!-- BEGIN GENERATED: plugin-doc-gen samples -->
-**Windows** — captured: windows Windows 10.0.26300 x86_64 · bare-metal · 2026-12-29 · SYSTEM · leg-hash c7f0965e7efe
+**Windows** — captured: windows Windows 10.0.26300 x86_64 · bare-metal · 2026-12-29 · SYSTEM · leg-hash cad6c59bcfec
 
 ```
 == action=state
@@ -127,7 +126,7 @@ encryption|C:|suspended|xts_aes_128
 [result_status] OK / FULL
 ```
 
-**macOS** — captured: macos macOS 27.3.1 arm64 · bare-metal · 2026-12-29 · euid 501 (interactive user) · leg-hash c7f0965e7efe
+**macOS** — captured: macos macOS 27.3.1 arm64 · bare-metal · 2026-12-29 · euid 501 (interactive user) · leg-hash cad6c59bcfec
 
 ```
 == action=state
@@ -137,7 +136,7 @@ encryption|disk3s5|encrypted|-
 [result_status] OK / FULL
 ```
 
-**Linux** — captured: linux Ubuntu 26.04.1 LTS aarch64 · container · 2026-12-29 · packaged account (uid 12345, CAP_DAC_READ_SEARCH and CAP_SYS_PTRACE) · leg-hash c7f0965e7efe
+**Linux** — captured: linux Ubuntu 26.04.1 LTS aarch64 · container · 2026-12-29 · packaged account (uid 12345, CAP_DAC_READ_SEARCH and CAP_SYS_PTRACE) · leg-hash cad6c59bcfec
 
 ```
 == action=state

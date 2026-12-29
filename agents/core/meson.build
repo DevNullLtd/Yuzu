@@ -36,8 +36,6 @@ if host_machine.system() == 'linux'
     message('libsystemd not used (systemd_guard != enabled, and not found) — Linux '
           + 'systemd service guard built as a no-op stub')
   endif
-  # luks_scan_read.cpp: libblkid (util-linux), a system pkg-config library, not vcpkg.
-  agent_platform_deps += dependency('blkid', required: true)
 elif host_machine.system() == 'darwin'
   # macOS agent-owned mTLS client identity (roadmap 1.20): --cert-store
   # keychain identity is intentionally NOT implemented here. The macOS agent

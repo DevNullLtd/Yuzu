@@ -202,7 +202,7 @@ package conflict that aborts `dnf`. The script adds `curl` only when no `curl` b
 | `bison`, `flex` | vcpkg's `libpq` port builds PostgreSQL from source and cannot auto-acquire these on Linux. |
 | `perl` + `perl-IPC-Cmd`, `perl-FindBin`, `perl-File-Compare`, `perl-Pod-Html` | vcpkg's `openssl` port is a Perl-driven build. A minimal RHEL install has no `perl` at all. |
 | `systemd-devel` | `agents/core/meson.build` takes a **required** `libsystemd` dependency (`systemd_guard` defaults to `enabled` in `meson.options`). The RHEL name for CI's `libsystemd-dev`. Opt out with `-Dsystemd_guard=disabled` if you must. |
-| `libblkid-devel` | `agents/core/meson.build` takes a **required** `blkid` dependency on Linux (the bitlocker plugin's LUKS scan, util-linux). The RHEL name for CI's `libblkid-dev`; not pulled in transitively. |
+| `libblkid-devel` | No Yuzu target links `blkid`. The package stays in this list with CI's `libblkid-dev`. |
 | `autoconf`, `automake`, `libtool` | Needed by several vcpkg ports (grpc/c-ares, xmlsec, libpq's autoreconf path). |
 | `glibc-devel`, `kernel-headers` | RHEL equivalent of CI's `linux-libc-dev`. |
 | `ccache` | **Optional, EPEL-only.** `CC`/`CXX` are set to `ccache gcc` / `ccache g++` when present (matching CI), plain `gcc`/`g++` otherwise. |

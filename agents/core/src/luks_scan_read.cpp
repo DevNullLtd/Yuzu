@@ -9,16 +9,12 @@
 #include <utility>
 
 #ifdef __linux__
-#include <blkid/blkid.h>
 #include <fcntl.h>
 #include <unistd.h>
 
 #include <cerrno>
 #include <filesystem>
-#include <memory>
-#include <string_view>
 #include <system_error>
-#include <type_traits>
 
 #include <yuzu/agent/scoped_fd.hpp>
 #endif
@@ -92,30 +88,14 @@ LuksProbe probe_block_device(const std::string& name) {
     if (!fd)
         return {LuksProbeResult::unread, open_error};
 
-    // One read first: it carries the errno libblkid does not, and a drive with no medium or a
-    // device of size 0 (an unattached loop device) holds nothing to probe.
-    char first[512];
-    const ssize_t got = ::pread(fd.get(), first, sizeof first, 0);
-    if (got == 0 || (got < 0 && errno == ENOMEDIUM))
-        return {LuksProbeResult::not_luks, 0};
-    if (got < 0)
-        return {LuksProbeResult::unread, errno};
-
-    const std::unique_ptr<std::remove_pointer_t<blkid_probe>, decltype(&blkid_free_probe)> probe{
-        blkid_new_probe(), &blkid_free_probe};
-    if (!probe || blkid_probe_set_device(probe.get(), fd.get(), 0, 0) != 0 ||
-        blkid_probe_enable_superblocks(probe.get(), 1) != 0 ||
-        blkid_probe_set_superblocks_flags(probe.get(), BLKID_SUBLKS_TYPE) != 0)
-        return {LuksProbeResult::unread, 0};
-    const int found = blkid_do_safeprobe(probe.get());
-    if (found == 1) // no superblock this library knows
-        return {LuksProbeResult::not_luks, 0};
-    const char* type = nullptr;
-    if (found != 0 || blkid_probe_lookup_value(probe.get(), "TYPE", &type, nullptr) != 0 || !type)
-        return {LuksProbeResult::unread, 0}; // failed, or two signatures (ambivalent)
-    return {std::string_view{type} == "crypto_LUKS" ? LuksProbeResult::luks
-                                                    : LuksProbeResult::not_luks,
-            0};
+    return detail::probe_luks_signature(
+        [&fd](std::uint64_t offset, unsigned char* out, std::size_t size) -> long {
+            const ssize_t got = ::pread(fd.get(), out, size, static_cast<off_t>(offset));
+            if (got >= 0)
+                return static_cast<long>(got);
+            // A drive with no medium holds nothing to read.
+            return errno == ENOMEDIUM ? 0 : -static_cast<long>(errno);
+        });
 }
 
 #endif

@@ -85,10 +85,9 @@ TEST_CASE("record_unread: every part of the scan that did not complete is its ow
         return constraint.reason();
     };
     CHECK(reason_of(true, {}) == "bitlocker:block_listing_failed");
-    CHECK(reason_of(false, {0}) == "bitlocker:blkid_probe_failed");
     // A listed device with no /dev node is a device not read.
     CHECK(reason_of(false, {ENOENT}) == "bitlocker:device_open_failed");
     CHECK(reason_of(false, {EIO, ENXIO}) == "bitlocker:device_open_failed");
-    CHECK(reason_of(true, {EBUSY, 0}) == "bitlocker:block_listing_failed,"
-                                         "bitlocker:device_open_failed,bitlocker:blkid_probe_failed");
+    CHECK(reason_of(true, {EBUSY}) ==
+          "bitlocker:block_listing_failed,bitlocker:device_open_failed");
 }

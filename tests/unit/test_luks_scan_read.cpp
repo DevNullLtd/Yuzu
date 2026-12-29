@@ -18,9 +18,13 @@
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <array>
+#include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <future>
+#include <map>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -42,6 +46,28 @@ LuksScanOps ops_over(std::vector<std::string> names) {
             },
             [](const std::string&) { return LuksProbe{LuksProbeResult::not_luks, 0}; },
             [](const std::string&) { return true; }};
+}
+
+using Header = std::array<unsigned char, yuzu::agent::detail::kLuksHeaderBytes>;
+
+Header luks_header(const char* magic, unsigned char version, std::uint64_t named_offset) {
+    Header h{};
+    std::memcpy(h.data(), magic, 6);
+    h[7] = version;
+    for (int i = 0; i < 8; ++i)
+        h[256 + i] = static_cast<unsigned char>(named_offset >> (8 * (7 - i)));
+    return h;
+}
+
+/// A device of @p size bytes, zero everywhere but the headers given.
+LuksProbe probe_device(std::uint64_t size, const std::map<std::uint64_t, Header>& headers) {
+    return yuzu::agent::detail::probe_luks_signature(
+        [&](std::uint64_t offset, unsigned char* out, std::size_t n) -> long {
+            const std::uint64_t got = offset >= size ? 0 : std::min<std::uint64_t>(n, size - offset);
+            const Header bytes = headers.contains(offset) ? headers.at(offset) : Header{};
+            std::memcpy(out, bytes.data(), got);
+            return static_cast<long>(got);
+        });
 }
 
 /// True once the process-wide slot admits and completes a call again.
@@ -71,6 +97,50 @@ TEST_CASE("luks scan: the sysfs listing drops only an entry whose hidden attribu
     std::vector<std::string> none;
     CHECK_FALSE(yuzu::agent::detail::list_sysfs_block(sys.path / "absent", none));
     CHECK(none.empty());
+}
+
+TEST_CASE("luks signature: the primary header, or a LUKS2 secondary where the primary is gone",
+          "[luks_scan_read][agent]") {
+    constexpr std::uint64_t big = 64 << 20;
+    const char* primary = "LUKS\xba\xbe";
+    const char* secondary = "SKUL\xba\xbe";
+    const auto is = [](LuksProbe p, LuksProbeResult want) { return p.result == want && p.error == 0; };
+
+    CHECK(is(probe_device(big, {{0, luks_header(primary, 1, 0x1234)}}), LuksProbeResult::luks));
+    CHECK(is(probe_device(big, {{0, luks_header(primary, 2, 0)}}), LuksProbeResult::luks));
+    for (const std::uint64_t at : yuzu::agent::detail::kLuks2SecondaryOffsets) {
+        CAPTURE(at);
+        CHECK(is(probe_device(big, {{at, luks_header(secondary, 2, at)}}), LuksProbeResult::luks));
+    }
+
+    CHECK(is(probe_device(big, {}), LuksProbeResult::not_luks));
+    // a version 2 header that names another offset is a copy of one, not one
+    CHECK(is(probe_device(big, {{0x4000, luks_header(secondary, 2, 0x8000)}}),
+             LuksProbeResult::not_luks));
+    // each magic counts only in its own place
+    CHECK(is(probe_device(big, {{0, luks_header(secondary, 2, 0)}}), LuksProbeResult::not_luks));
+    CHECK(is(probe_device(big, {{0x4000, luks_header(primary, 2, 0x4000)}}),
+             LuksProbeResult::not_luks));
+
+    // a short read is past the end of the device: nothing is there
+    CHECK(is(probe_device(100, {{0, luks_header(primary, 1, 0)}}), LuksProbeResult::not_luks));
+    CHECK(is(probe_device(0x4000 + 100, {{0x4000, luks_header(secondary, 2, 0x4000)}}),
+             LuksProbeResult::not_luks));
+}
+
+TEST_CASE("luks signature: a failed read is unread with its errno", "[luks_scan_read][agent]") {
+    for (const std::uint64_t failing : {std::uint64_t{0}, std::uint64_t{0x8000}}) {
+        CAPTURE(failing);
+        const auto probe = yuzu::agent::detail::probe_luks_signature(
+            [&](std::uint64_t offset, unsigned char* out, std::size_t n) -> long {
+                if (offset == failing)
+                    return -EIO;
+                std::memset(out, 0, n);
+                return static_cast<long>(n);
+            });
+        CHECK(probe.result == LuksProbeResult::unread);
+        CHECK(probe.error == EIO);
+    }
 }
 
 TEST_CASE("luks scan: every listed device is probed, and each one not probed is reported",
