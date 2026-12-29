@@ -33,9 +33,10 @@ metadata:
     inactive (Windows, protection off), installed (files found, no running
     process) or unknown. On Windows the state is decoded from the Security
     Center productState. On Linux ClamAV, CrowdStrike Falcon or Sophos is
-    active when its process runs and an install path exists, and unknown when
-    the process runs without one; install paths alone mark those, SentinelOne
-    and ESET installed; no vendor binary is run. On macOS the
+    active when its process runs as root or a system account and an install
+    path exists, and unknown when such a process runs without one; install
+    paths alone mark those, SentinelOne and ESET installed; no vendor binary
+    is run. On macOS the
     XProtect definition bundle (unknown when it is unreadable, never assumed
     active; the status row is then constrained with
     xprotect:bundle_unreadable), the endpoint-security system extensions and the same
