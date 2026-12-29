@@ -1522,29 +1522,27 @@ bool AuthRoutes::require_permission_impl(const httplib::Request& req, httplib::R
     // The label does nothing else here.
     const RbacEnforcementLabel enforcement = rbac_enforcement_label(rbac_store_);
     if (rbac_store_ && enforcement != RbacEnforcementLabel::kDisabled) {
-        if (after_enforcement_label_for_test_)
-            after_enforcement_label_for_test_();
-        const auto checked =
-            rbac_store_->check_permission_checked(session->username, securable_type, operation);
-        if (!checked && degrade == RbacDegradeMapping::UnavailableAs503) {
-            // Opt-in only (probe_permission_unavailable_aware): a read that could not be completed
-            // is a retryable outage, not a missing grant. Every other route takes the 403 below.
-            respond_rbac_unavailable(req, res, securable_type, operation, "RBAC");
+        const bool opt_in = degrade == RbacDegradeMapping::UnavailableAs503;
+        // Opt-in only: a definitive "no grant" is a missing grant only when the view read right
+        // after the check says RBAC enforcement is on and is fresh, and the cached generation did
+        // not move across the check (`RbacStore::check_permission_confirmed`). A view that is
+        // stale, that recovered to "disabled" while the request ran, or whose generation kept
+        // moving is the retryable outage it is, never a refusal. The default mapping reads the
+        // permission exactly as it always has.
+        const auto checked = opt_in ? rbac_store_->check_permission_confirmed(
+                                          session->username, securable_type, operation)
+                                    : rbac_store_->check_permission_checked(
+                                          session->username, securable_type, operation);
+        if (!checked && opt_in) {
+            // A read that could not be completed is a retryable outage, not a missing grant,
+            // and so is a "no grant" the enforcement state does not support. Every other route
+            // takes the 403 below.
+            respond_rbac_unavailable(req, res, securable_type, operation,
+                                     std::string_view{checked.error()} ==
+                                             kRbacErrEnforcementUnconfirmed
+                                         ? "RBAC enforcement unconfirmed"
+                                         : "RBAC");
             return false;
-        }
-        if (checked && !*checked && degrade == RbacDegradeMapping::UnavailableAs503) {
-            // Opt-in only. A definitive "no grant" read is a missing grant only when ONE snapshot
-            // of the cached flag and its freshness, taken now, after the check, says RBAC is on
-            // and the view is current. The check refreshes the view when it is due, so a healthy
-            // server gets its definitive answer here, and a view that did not refresh (stale), or
-            // that recovered to "disabled" while the request ran, is the retryable outage it is
-            // and never a refusal. A grant that is found admits, below.
-            const auto view = rbac_store_->enforcement_view();
-            if (!view.enabled || view.stale) {
-                respond_rbac_unavailable(req, res, securable_type, operation,
-                                         "RBAC enforcement unconfirmed");
-                return false;
-            }
         }
         if (!checked.value_or(false)) {
             audit_log(req, "auth.permission_required", "denied", "", "",

@@ -1086,9 +1086,9 @@ TEST_CASE("rbac_enforcement_label maps exactly onto rbac_enforcement_in_effect, 
 
 // The pure derivation of the label from the first read and one snapshot of the flag and its
 // freshness (`rbac_enforcement_label_of`). It needs no database: every input combination is
-// given. The row that matters is a first read of false with a snapshot that is enabled, or that
-// is disabled and fresh: a refresh landed between the two reads, and a derivation from the first
-// read alone would call the store disabled.
+// given. After a first read of false a stale snapshot is kDegraded whatever flag it holds, an
+// enabled and fresh one is kEnabled (a refresh landed between the two reads, and a derivation from
+// the first read alone would call the store disabled), and a disabled and fresh one is kDisabled.
 TEST_CASE("rbac_enforcement_label_of derives the label from the first read and one snapshot",
           "[rbac_store][visibility][enforcement_view]") {
     using View = RbacStore::EnforcementView;
@@ -1100,10 +1100,12 @@ TEST_CASE("rbac_enforcement_label_of derives the label from the first read and o
             for (const bool stale : {false, true}) {
                 INFO("first=" << first << " enabled=" << enabled << " stale=" << stale);
                 const auto got = rbac_enforcement_label_of(first, View{enabled, stale});
-                if (first || enabled)
+                if (first)
                     CHECK(got == kEn);
                 else if (stale)
                     CHECK(got == kDeg);
+                else if (enabled)
+                    CHECK(got == kEn);
                 else
                     CHECK(got == kDis);
             }
@@ -1113,8 +1115,14 @@ TEST_CASE("rbac_enforcement_label_of derives the label from the first read and o
     CHECK(rbac_enforcement_label_of(false, View{true, false}) == kEn);
     // A first read of false with a snapshot that is disabled and fresh is the one kDisabled.
     CHECK(rbac_enforcement_label_of(false, View{false, false}) == kDis);
-    // A first read of false with a stale view never reads as disabled.
+    // A first read of false with a stale view never reads as disabled, and a stale snapshot is
+    // kDegraded whatever flag it holds.
     CHECK(rbac_enforcement_label_of(false, View{false, true}) == kDeg);
+    CHECK(rbac_enforcement_label_of(false, View{true, true}) == kDeg);
+    // The snapshot only ever moves an answer from kDisabled to an enforcing one: a first read of
+    // true is kEnabled whatever the snapshot says.
+    CHECK(rbac_enforcement_label_of(true, View{false, true}) == kEn);
+    CHECK(rbac_enforcement_label_of(true, View{false, false}) == kEn);
 }
 
 TEST_CASE("RbacStore::enforcement_view reports the flag and the staleness it holds, without "
@@ -1128,6 +1136,7 @@ TEST_CASE("RbacStore::enforcement_view reports the flag and the staleness it hol
         const auto view = broken.enforcement_view();
         CHECK_FALSE(view.enabled);
         CHECK(view.stale);
+        CHECK(view.generation == 0);
     }
     SECTION("an open store reports its cached flag and the staleness of the same moment") {
         RBAC_STORE(store);
@@ -1146,6 +1155,90 @@ TEST_CASE("RbacStore::enforcement_view reports the flag and the staleness it hol
         CHECK(again.enabled);
         CHECK(again.stale);
         CHECK(again.stale == store.rbac_enabled_view_degraded());
+    }
+    SECTION("a local write moves the generation and leaves the flag and the staleness alone") {
+        RBAC_STORE(store);
+        store.set_rbac_enabled(true);
+        store.age_refresh_state_for_test(std::chrono::milliseconds(5200));
+        const auto before = store.enforcement_view();
+        REQUIRE(before.stale);
+        // A role write clears the permission cache and moves the cached generation. It does not
+        // read the flag, so the view is as stale as it was: the clock is not advanced.
+        REQUIRE(store.create_role({"ev_local_write", "", false, 0}).has_value());
+        const auto after = store.enforcement_view();
+        CHECK(after.generation > before.generation);
+        CHECK(after.enabled == before.enabled);
+        CHECK(after.stale);
+        CHECK(store.rbac_enabled_view_degraded());
+        // A toggle published by this store is the other way the clock advances: it publishes the
+        // flag the view stands for.
+        REQUIRE(store.set_rbac_enabled(true).has_value());
+        const auto toggled = store.enforcement_view();
+        CHECK(toggled.generation > after.generation);
+        CHECK(toggled.enabled);
+        CHECK_FALSE(toggled.stale);
+    }
+}
+
+// check_permission_confirmed returns a failed read and a found grant exactly as
+// check_permission_checked does, and a "no grant" only on a confirmed enforcement state.
+TEST_CASE("RbacStore::check_permission_confirmed: a missing grant needs a confirmed view, a "
+          "found grant and a failed read do not",
+          "[rbac_store][visibility][enforcement_view][pg]") {
+    SECTION("a not-open store is the same failed read") {
+        PgPool bad{{.conninfo = "host=127.0.0.1 port=1 dbname=nope user=nope connect_timeout=1",
+                    .size = 1}};
+        RbacStore broken{bad};
+        REQUIRE_FALSE(broken.is_open());
+        const auto got = broken.check_permission_confirmed("bob", "Infrastructure", "Read");
+        REQUIRE_FALSE(got.has_value());
+        CHECK(std::string_view{got.error()} == kRbacErrStoreNotOpen);
+    }
+    SECTION("enabled and fresh: a grant is true, no grant is a definitive false") {
+        RBAC_STORE(store);
+        store.set_rbac_enabled(true);
+        REQUIRE(store.assign_role({"user", "bob", "Administrator"}).has_value());
+        const auto granted = store.check_permission_confirmed("bob", "Infrastructure", "Read");
+        REQUIRE(granted.has_value());
+        CHECK(*granted);
+        const auto missing = store.check_permission_confirmed("nobody", "Infrastructure", "Read");
+        REQUIRE(missing.has_value());
+        CHECK_FALSE(*missing);
+    }
+    SECTION("RBAC off: a missing grant is unconfirmed, never a definitive false") {
+        RBAC_STORE(store);
+        REQUIRE_FALSE(store.is_rbac_enabled());
+        const auto off = store.check_permission_confirmed("nobody", "Infrastructure", "Read");
+        REQUIRE_FALSE(off.has_value());
+        CHECK(std::string_view{off.error()} == kRbacErrEnforcementUnconfirmed);
+    }
+    SECTION("the generation moves once: the check runs again and confirms; it moves on every "
+            "attempt: unconfirmed") {
+        RBAC_STORE(store);
+        store.set_rbac_enabled(true);
+        int writes = 0;
+        int names = 0; // role names stay unique across the two runs below
+        const auto write_role = [&] {
+            ++writes;
+            REQUIRE(store.create_role({"cc_moving_" + std::to_string(++names), "", false, 0})
+                        .has_value());
+        };
+        // Once.
+        store.set_confirmed_check_hooks_for_test({}, [&] {
+            if (writes == 0)
+                write_role();
+        });
+        const auto once = store.check_permission_confirmed("nobody", "Infrastructure", "Read");
+        REQUIRE(once.has_value());
+        CHECK_FALSE(*once);
+        CHECK(writes == 1);
+        // On every attempt.
+        writes = 0;
+        store.set_confirmed_check_hooks_for_test({}, write_role);
+        const auto always = store.check_permission_confirmed("nobody", "Infrastructure", "Read");
+        REQUIRE_FALSE(always.has_value());
+        CHECK(std::string_view{always.error()} == kRbacErrEnforcementUnconfirmed);
+        CHECK(writes == 2); // two attempts, never a third
     }
 }
 

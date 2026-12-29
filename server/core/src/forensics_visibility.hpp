@@ -115,9 +115,12 @@ note_forensics_unknown(yuzu::MetricsRegistry* metrics, ForensicsUnknown why);
 ///   in ONE way: a refusal that could not be settled answers 503 instead of the 403 of a
 ///   definitive refusal, so the two can be told apart. Three things are not settled: an RBAC
 ///   read that could not be completed (store not open, breaker open, pool acquire timeout, a
-///   failed role or permission query); a missing grant while this server cannot confirm that
-///   RBAC enforcement is on (enforcement unconfirmed); and, with RBAC off, a refusal for lack of
-///   the admin role where the role of the token's owner could not be read. A 503 =>
+///   failed role or permission query); in the ordinary RBAC branch, a missing grant while this
+///   server cannot confirm that RBAC enforcement is on (enforcement unconfirmed); and, with RBAC
+///   off, a refusal for lack of the admin role where the role of the token's owner could not be
+///   read. An engine principal takes none of the second: its grant read is
+///   `engine_grant_checked`, and its refusal on a cached-on, stale view is definitive (it holds
+///   nothing with RBAC off). A 503 =>
 ///   Unknown(RbacUnavailable) for
 ///   sessions, API tokens, MCP tokens and engine principals. A service-scoped token never proves
 ///   Forensics and is default-denied (403) under a degraded store, so it stays Denied and does not

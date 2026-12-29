@@ -552,12 +552,15 @@ public:
     /// retryable 503 (`retry_after_ms`, no `permission` field) instead of the fail-closed 403 that
     /// `require_permission` gives every route (ADR-0041). Three things count as not completed:
     /// an RBAC read that failed (store not open, circuit breaker open, pool acquire timeout, a
-    /// failed role or permission query); a definitive "no grant" read while this server could
-    /// not confirm that RBAC is on (one snapshot of the cached flag and its freshness, taken after
-    /// the check, is not enabled-and-fresh): with RBAC off an administrator holds the permission
-    /// without a grant row, so the missing grant is not yet a refusal; and, when RBAC is off, a
-    /// refusal for lack of the admin role where the token owner's role could not be read
-    /// (`Session::role_unread`).
+    /// failed role or permission query); in the ordinary RBAC branch, a "no grant" read that
+    /// `RbacStore::check_permission_confirmed` cannot confirm (the cached flag, read right
+    /// after the check, is not enabled and fresh, or the cached generation kept moving across the
+    /// check): with RBAC off an administrator holds the permission without a grant row, so the
+    /// missing grant is not yet a refusal; and, when RBAC is off, a refusal for lack of the admin
+    /// role where the token owner's role could not be read (`Session::role_unread`). An engine
+    /// principal is not in the second case: its grant read is `engine_grant_checked`, and with the
+    /// flag cached on and a stale view it reads the grant, and its refusal is definitive (an engine
+    /// holds nothing with RBAC off).
     /// A grant that is found still admits. Same decision path otherwise (elevation, engine
     /// principals, MCP tier, service scope, RBAC, legacy floor), same `AuditProbeScope`. NOT a
     /// parallel evaluator and NOT a gate: it exists for the consumers
@@ -1556,14 +1559,6 @@ public:
         after_recheck_gate_for_test_ = std::move(after);
     }
 
-    /// Run `fn` in `require_permission_impl`'s RBAC branch, after the label has chosen the branch
-    /// and before the permission check, so a test can change the enforcement view in the span the
-    /// single snapshot after the check covers. Test-only seam, same shape as
-    /// `set_after_first_provider_check_for_test`; never set in production.
-    void set_after_enforcement_label_for_test(std::function<void()> fn) {
-        after_enforcement_label_for_test_ = std::move(fn);
-    }
-
     /// Run `fn` each time a stream recheck has read its credential. Test-only seam; never set in
     /// production.
     void set_after_stream_credential_read_for_test(std::function<void()> fn) {
@@ -1603,8 +1598,8 @@ private:
 
     /// The body of `require_permission`. `degrade` only changes the answer for a read that could
     /// not be completed: a failed RBAC read (the engine branch and the ordinary RBAC branch), a
-    /// definitive "no grant" read while RBAC enforcement is unconfirmed (the ordinary RBAC branch),
-    /// and a refusal of an account whose role could not be read (the legacy fallback). The
+    /// "no grant" read that `check_permission_confirmed` cannot confirm (the ordinary RBAC branch
+    /// only), and a refusal of an account whose role could not be read (the legacy fallback). The
     /// service-scoped branch and every definitive outcome are identical in both modes.
     bool require_permission_impl(const httplib::Request& req, httplib::Response& res,
                                  const std::string& securable_type, const std::string& operation,
@@ -1619,7 +1614,6 @@ private:
     std::function<void()> before_recheck_gate_for_test_;
     std::function<void()> after_recheck_gate_for_test_;
     std::function<void()> after_stream_credential_read_for_test_;
-    std::function<void()> after_enforcement_label_for_test_;
     /// The scope half of `stream_authorities`: the fleet-read gate on one pair, with the
     /// stale-view samples around it. Writes `out.scope` and `out.narrowed_on_stale_view`.
     void read_stream_scope(const httplib::Request& req, const auth::Session& session,

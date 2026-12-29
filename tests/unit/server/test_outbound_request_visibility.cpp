@@ -34,6 +34,7 @@
 #include "pg/pg_pool.hpp"
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include <httplib.h>
 #include <libpq-fe.h>
 #include <yuzu/metrics.hpp>
@@ -517,24 +518,27 @@ void make_enforcement_view_unconfirmed(RbacStore& rbac, const std::string& dsn) 
 }
 
 // Stores the enforcement flag `enabled` under a higher generation (the row may have been deleted),
-// makes a refresh due and lets it complete: the view is fresh afterwards and has adopted the flag.
-// Run from the gate's test seam, it is a refresh that lands between the gate's branch choice and
-// its permission check.
+// the way another server's toggle would: the store under test is not told.
+void change_flag_elsewhere(const std::string& dsn, bool enabled) {
+    yuzu::server::pg::PgConn c{PQconnectdb(dsn.c_str())};
+    REQUIRE(PQstatus(c.get()) == CONNECTION_OK);
+    const std::string put = std::string{"INSERT INTO rbac_store.rbac_meta (key, value) VALUES "
+                                        "('rbac_enabled', '"} +
+                            (enabled ? "true" : "false") +
+                            "') ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value";
+    yuzu::server::pg::PgResult flag{PQexec(c.get(), put.c_str())};
+    REQUIRE(flag.ok());
+    yuzu::server::pg::PgResult gen{
+        PQexec(c.get(), "UPDATE rbac_store.rbac_meta SET value = (value::bigint + 5)::text "
+                        "WHERE key = 'write_generation'")};
+    REQUIRE(gen.ok());
+}
+
+// Changes the flag elsewhere, makes a refresh due and lets it complete: the view is fresh
+// afterwards and has adopted the flag. Run from a test seam of the confirmed check, it is a
+// refresh that lands between the gate's branch choice and its permission check.
 void heal_enforcement_view(RbacStore& rbac, const std::string& dsn, bool enabled) {
-    {
-        yuzu::server::pg::PgConn c{PQconnectdb(dsn.c_str())};
-        REQUIRE(PQstatus(c.get()) == CONNECTION_OK);
-        const std::string put = std::string{"INSERT INTO rbac_store.rbac_meta (key, value) VALUES "
-                                            "('rbac_enabled', '"} +
-                                (enabled ? "true" : "false") +
-                                "') ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value";
-        yuzu::server::pg::PgResult flag{PQexec(c.get(), put.c_str())};
-        REQUIRE(flag.ok());
-        yuzu::server::pg::PgResult gen{
-            PQexec(c.get(), "UPDATE rbac_store.rbac_meta SET value = (value::bigint + 5)::text "
-                            "WHERE key = 'write_generation'")};
-        REQUIRE(gen.ok());
-    }
+    change_flag_elsewhere(dsn, enabled);
     rbac.age_refresh_state_for_test(std::chrono::milliseconds(5200));
     REQUIRE(rbac.is_rbac_enabled() == enabled); // this read is the refresh
     REQUIRE_FALSE(rbac.rbac_enabled_view_degraded());
@@ -703,10 +707,10 @@ TEST_CASE("request read scope: a refresh that lands between the label and the ch
           "answer from one snapshot",
           "[pg][outbound_request_visibility][unconfirmed_view][race]") {
     // The cached flag says RBAC is on and its view could not be refreshed, so the label chooses the
-    // RBAC branch. The gate's test seam runs between that choice and the permission check, and
-    // lets a refresh land there. The view is fresh when the check answers "no grant"; whether that
-    // answer is a refusal depends on the flag the refresh adopted. A gate that decides from the
-    // view alone, or from a view read before the seam, gets the wrong one of the two answers.
+    // RBAC branch. The confirmed check's first test hook runs between that choice and its first
+    // snapshot, and lets a refresh land there. The view is fresh when the check answers "no
+    // grant"; whether that answer is a refusal depends on the flag the refresh adopted. A gate that
+    // decides from the view alone gets the wrong one of the two answers.
     VisibilityRig rig;
     rig.rbac.set_rbac_enabled(true);
     const std::string dsn = rig.rbac_bundle.dsn();
@@ -723,10 +727,12 @@ TEST_CASE("request read scope: a refresh that lands between the label and the ch
         REQUIRE(rbac_enforcement_label(&rig.rbac) == RbacEnforcementLabel::kEnabled);
         REQUIRE(rig.rbac.rbac_enabled_view_degraded());
         int seam_runs = 0;
-        rig.ar->set_after_enforcement_label_for_test([&] {
-            ++seam_runs;
-            heal_enforcement_view(rig.rbac, dsn, /*enabled=*/false);
-        });
+        rig.rbac.set_confirmed_check_hooks_for_test(
+            [&] {
+                ++seam_runs;
+                heal_enforcement_view(rig.rbac, dsn, /*enabled=*/false);
+            },
+            nullptr);
         CHECK(is_unavailable(rig.resolve(token, "admin_t1")));
         CHECK(seam_runs == 1);
         const auto rows = permission_row_details(*rig.audit);
@@ -734,7 +740,7 @@ TEST_CASE("request read scope: a refresh that lands between the label and the ch
         CHECK(rows[0] == kUnconfirmedRow);
 
         // The view is fresh and RBAC is off now: the same administrator reads all.
-        rig.ar->set_after_enforcement_label_for_test(nullptr);
+        rig.rbac.set_confirmed_check_hooks_for_test(nullptr, nullptr);
         REQUIRE(rbac_enforcement_label(&rig.rbac) == RbacEnforcementLabel::kDisabled);
         CHECK(is_all(rig.resolve(token, "admin_t1")));
     }
@@ -747,10 +753,232 @@ TEST_CASE("request read scope: a refresh that lands between the label and the ch
         make_enforcement_view_unconfirmed(rig.rbac, dsn);
         REQUIRE(rbac_enforcement_label(&rig.rbac) == RbacEnforcementLabel::kEnabled);
         REQUIRE(rig.rbac.rbac_enabled_view_degraded());
-        rig.ar->set_after_enforcement_label_for_test(
-            [&] { heal_enforcement_view(rig.rbac, dsn, /*enabled=*/true); });
+        rig.rbac.set_confirmed_check_hooks_for_test(
+            [&] { heal_enforcement_view(rig.rbac, dsn, /*enabled=*/true); }, nullptr);
         CHECK(is_own(rig.resolve(token, "plain_t2"), "plain_t2"));
         CHECK(permission_row_details(*rig.audit) == std::vector<std::string>{kPlainRbacRow});
+    }
+}
+
+// ---- a local write does not make an unconfirmed enforcement flag look fresh -----------
+//
+// A role, grant or group write made on this server changes the permission cache and the cached
+// generation. It does not read the enforcement flag, so it must neither pair an old flag with a
+// new freshness nor put the next refresh off. The flag is changed elsewhere (the helpers write the
+// durable row the way another server's toggle does), the view is aged past its bound, and one
+// local write is made here with no refresh in between.
+
+namespace {
+
+// A token of a legacy administrator (no grant row), and of a plain user.
+struct LocalWriteAccounts {
+    httplib::Request admin;
+    httplib::Request plain;
+};
+
+LocalWriteAccounts local_write_accounts(VisibilityRig& rig, const std::string& tag) {
+    LocalWriteAccounts a;
+    REQUIRE(rig.auth_mgr.upsert_user("lw_admin_" + tag, "password1234", auth::Role::admin));
+    REQUIRE(rig.auth_mgr.upsert_user("lw_plain_" + tag, "password1234", auth::Role::user));
+    auto admin_raw = rig.api_tokens->create_token("plain", "lw_admin_" + tag, now_seconds() + 3600);
+    auto plain_raw = rig.api_tokens->create_token("plain", "lw_plain_" + tag, now_seconds() + 3600);
+    REQUIRE(admin_raw.has_value());
+    REQUIRE(plain_raw.has_value());
+    a.admin = rig.bearer_request(*admin_raw);
+    a.plain = rig.bearer_request(*plain_raw);
+    return a;
+}
+
+// One local write of the kind the case is run for: a role write, or a membership-changing
+// reconcile of an identity provider's groups. Each moves the cached generation.
+void make_local_write(RbacStore& rbac, int kind) {
+    if (kind == 0) {
+        REQUIRE(rbac.create_role({"LocalWriteRole", "", false, 0}).has_value());
+    } else {
+        const auto reconciled = rbac.reconcile_idp_memberships(
+            "oidc:https://idp.example.com/#local-write", "entra", {{"g1", "G1"}});
+        REQUIRE(reconciled.has_value());
+        REQUIRE(reconciled->added == 1);
+    }
+}
+
+} // namespace
+
+TEST_CASE("request read scope: a local write leaves a cached RBAC-on flag stale, never own",
+          "[pg][outbound_request_visibility][unconfirmed_view][local_write]") {
+    const int kind = GENERATE(0, 1);
+    CAPTURE(kind);
+    VisibilityRig rig;
+    const std::string dsn = rig.rbac_bundle.dsn();
+    rig.rbac.set_rbac_enabled(true);
+    auto accounts = local_write_accounts(rig, "a1");
+
+    SECTION("RBAC was turned off elsewhere and this server's refresh can read it: once "
+            "refreshed, a legacy administrator reads all") {
+        change_flag_elsewhere(dsn, false);
+        rig.rbac.age_refresh_state_for_test(std::chrono::milliseconds(5200));
+        make_local_write(rig.rbac, kind);
+        // The write did not read the flag: the cached "on" is as stale as it was.
+        const auto view = rig.rbac.enforcement_view();
+        CHECK(view.enabled);
+        CHECK(view.stale);
+        CHECK(rig.rbac.rbac_enabled_view_degraded());
+        // The next read refreshes (the write did not put it off) and finds RBAC off.
+        CHECK(is_all(rig.resolve(accounts.admin, "lw_admin_a1")));
+        CHECK(rbac_enforcement_label(&rig.rbac) == RbacEnforcementLabel::kDisabled);
+        CHECK_FALSE(rig.rbac.rbac_enabled_view_degraded());
+    }
+
+    SECTION("this server cannot read the flag: the view stays stale, the label stays enabled "
+            "and a legacy administrator is Unavailable, never own") {
+        make_enforcement_view_unconfirmed(rig.rbac, dsn);
+        make_local_write(rig.rbac, kind);
+        const auto view = rig.rbac.enforcement_view();
+        CHECK(view.enabled);
+        CHECK(view.stale);
+        CHECK(rbac_enforcement_label(&rig.rbac) == RbacEnforcementLabel::kEnabled);
+        CHECK(is_unavailable(rig.resolve(accounts.admin, "lw_admin_a1")));
+        CHECK(is_unavailable(rig.resolve(accounts.plain, "lw_plain_a1")));
+        // The refresh that the label's read attempted could not confirm the flag either.
+        CHECK(rig.rbac.rbac_enabled_view_degraded());
+    }
+}
+
+TEST_CASE("request read scope: a local write leaves a cached RBAC-off flag stale, never kDisabled",
+          "[pg][outbound_request_visibility][unconfirmed_view][local_write]") {
+    const int kind = GENERATE(0, 1);
+    CAPTURE(kind);
+    VisibilityRig rig;
+    const std::string dsn = rig.rbac_bundle.dsn();
+    REQUIRE_FALSE(rig.rbac.is_rbac_enabled());
+    auto accounts = local_write_accounts(rig, "a2");
+
+    SECTION("RBAC was turned on elsewhere and this server's refresh can read it: once "
+            "refreshed, a legacy administrator without the grant reads own") {
+        change_flag_elsewhere(dsn, true);
+        rig.rbac.age_refresh_state_for_test(std::chrono::milliseconds(5200));
+        make_local_write(rig.rbac, kind);
+        const auto view = rig.rbac.enforcement_view();
+        CHECK_FALSE(view.enabled);
+        CHECK(view.stale);
+        // The label's first read refreshes and adopts the flag.
+        CHECK(rbac_enforcement_label(&rig.rbac) == RbacEnforcementLabel::kEnabled);
+        CHECK(is_own(rig.resolve(accounts.admin, "lw_admin_a2"), "lw_admin_a2"));
+    }
+
+    SECTION("this server cannot read the flag: the label is degraded, never disabled, and a "
+            "legacy administrator is Unavailable, never all") {
+        make_enforcement_view_unconfirmed(rig.rbac, dsn);
+        make_local_write(rig.rbac, kind);
+        const auto view = rig.rbac.enforcement_view();
+        CHECK_FALSE(view.enabled);
+        CHECK(view.stale);
+        CHECK(rbac_enforcement_label(&rig.rbac) == RbacEnforcementLabel::kDegraded);
+        CHECK(is_unavailable(rig.resolve(accounts.admin, "lw_admin_a2")));
+        CHECK(is_unavailable(rig.resolve(accounts.plain, "lw_plain_a2")));
+    }
+}
+
+// ---- one confirmed "no grant" (RbacStore::check_permission_confirmed) -----------------
+
+TEST_CASE("request read scope: a grant and an enable that land between the check and the second "
+          "view read are never a refusal",
+          "[pg][outbound_request_visibility][unconfirmed_view][race][confirmed]") {
+    // The view cannot be confirmed and RBAC is off here, so the label is degraded and the
+    // permission check runs. It finds no grant for the account. Before the check's second view
+    // read, a grant for that account commits and RBAC is enabled and published on this server:
+    // the second view is enabled and fresh, but no single moment had RBAC on without the grant.
+    VisibilityRig rig;
+    const std::string dsn = rig.rbac_bundle.dsn();
+    REQUIRE(rig.auth_mgr.upsert_user("plain_b1", "password1234", auth::Role::user));
+    auto raw = rig.api_tokens->create_token("plain", "plain_b1", now_seconds() + 3600);
+    REQUIRE(raw.has_value());
+    auto token = rig.bearer_request(*raw);
+    make_enforcement_view_unconfirmed(rig.rbac, dsn);
+    REQUIRE(rbac_enforcement_label(&rig.rbac) == RbacEnforcementLabel::kDegraded);
+    int after_check_runs = 0;
+    rig.rbac.set_confirmed_check_hooks_for_test(nullptr, [&] {
+        if (++after_check_runs > 1)
+            return;
+        REQUIRE(rig.rbac.assign_role({"user", "plain_b1", "OutboundAllReader"}).has_value());
+        REQUIRE(rig.rbac.set_rbac_enabled(true).has_value());
+    });
+    // The second attempt reads the grant: all. The first answer must not have been a refusal.
+    const auto scope = rig.resolve(token, "plain_b1");
+    CHECK(after_check_runs == 1);
+    CHECK_FALSE(is_own(scope, "plain_b1"));
+    CHECK(is_all(scope));
+    CHECK(permission_row_details(*rig.audit).empty());
+}
+
+TEST_CASE("request read scope: a generation that moves once reads again, one that keeps moving is "
+          "Unavailable",
+          "[pg][outbound_request_visibility][unconfirmed_view][confirmed]") {
+    VisibilityRig rig;
+    rig.rbac.set_rbac_enabled(true);
+    REQUIRE(rig.auth_mgr.upsert_user("plain_b2", "password1234", auth::Role::user));
+    auto raw = rig.api_tokens->create_token("plain", "plain_b2", now_seconds() + 3600);
+    REQUIRE(raw.has_value());
+    auto token = rig.bearer_request(*raw);
+    REQUIRE(rbac_enforcement_label(&rig.rbac) == RbacEnforcementLabel::kEnabled);
+    REQUIRE_FALSE(rig.rbac.rbac_enabled_view_degraded());
+    int writes = 0;
+    const auto write_unrelated_role = [&] {
+        REQUIRE(rig.rbac.create_role({"Unrelated" + std::to_string(++writes), "", false, 0})
+                    .has_value());
+    };
+
+    SECTION("it moves once, RBAC stays on and the account has no grant: own, no 503") {
+        rig.rbac.set_confirmed_check_hooks_for_test(nullptr, [&] {
+            if (writes == 0)
+                write_unrelated_role();
+        });
+        CHECK(is_own(rig.resolve(token, "plain_b2"), "plain_b2"));
+        CHECK(writes == 1);
+        CHECK(permission_row_details(*rig.audit) == std::vector<std::string>{kPlainRbacRow});
+    }
+
+    SECTION("it moves on every attempt: Unavailable, with the unconfirmed row") {
+        rig.rbac.set_confirmed_check_hooks_for_test(nullptr, write_unrelated_role);
+        CHECK(is_unavailable(rig.resolve(token, "plain_b2")));
+        CHECK(writes == 2); // two attempts, never a third
+        CHECK(permission_row_details(*rig.audit) == std::vector<std::string>{kUnconfirmedRow});
+    }
+}
+
+TEST_CASE("request read scope: a view the check itself refreshes gives a definitive answer, and "
+          "one it cannot refresh does not",
+          "[pg][outbound_request_visibility][unconfirmed_view][confirmed]") {
+    VisibilityRig rig;
+    rig.rbac.set_rbac_enabled(true);
+    REQUIRE(rig.auth_mgr.upsert_user("plain_b5", "password1234", auth::Role::user));
+    auto raw = rig.api_tokens->create_token("plain", "plain_b5", now_seconds() + 3600);
+    REQUIRE(raw.has_value());
+    auto token = rig.bearer_request(*raw);
+    const std::string dsn = rig.rbac_bundle.dsn();
+
+    SECTION("a refresh that is due when the check starts and lands during it: own, no 503") {
+        // The label is read on a fresh view; the view goes stale only after it, so the refresh is
+        // the check's own, and the second view read sees the refreshed view.
+        rig.rbac.set_confirmed_check_hooks_for_test(
+            [&] { rig.rbac.age_refresh_state_for_test(std::chrono::milliseconds(5200)); }, nullptr);
+        CHECK(is_own(rig.resolve(token, "plain_b5"), "plain_b5"));
+        CHECK(permission_row_details(*rig.audit) == std::vector<std::string>{kPlainRbacRow});
+    }
+
+    SECTION("a refresh that was claimed and has not landed: two requests in a row are "
+            "Unavailable, never all") {
+        // The first request's refresh attempt fails and claims the refresh interval, which is
+        // the state a second request finds while another thread's refresh is still running.
+        make_enforcement_view_unconfirmed(rig.rbac, dsn);
+        REQUIRE(rig.auth_mgr.upsert_user("admin_b5", "password1234", auth::Role::admin));
+        auto admin_raw = rig.api_tokens->create_token("plain", "admin_b5", now_seconds() + 3600);
+        REQUIRE(admin_raw.has_value());
+        auto admin = rig.bearer_request(*admin_raw);
+        CHECK(is_unavailable(rig.resolve(token, "plain_b5")));
+        CHECK(is_unavailable(rig.resolve(token, "plain_b5")));
+        CHECK(is_unavailable(rig.resolve(admin, "admin_b5")));
+        CHECK(rig.rbac.rbac_enabled_view_degraded());
     }
 }
 

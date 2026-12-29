@@ -1465,11 +1465,16 @@ void RbacStore::maybe_refresh_generation() const {
 void RbacStore::apply_local_generation(std::uint64_t new_gen) const {
     std::lock_guard lock(cache_mtx_);
     perm_cache_.clear();
-    cached_generation_ = new_gen;
+    // Never move the cached generation back: a refresh may already have adopted a later one.
+    if (new_gen > cached_generation_)
+        cached_generation_ = new_gen;
     generation_valid_ = true;
-    // A locally-committed write is genuinely fresh data as of now — both
-    // timestamps earn the update (fjarvis F3, #2703).
-    refresh_started_ms_ = last_successful_refresh_ms_ = now_ms();
+    // Neither timestamp is touched. A locally committed role, grant or group write changes what
+    // the permission cache may hold; it does not read the enforcement flag, so it says nothing
+    // about whether the cached flag is current. The freshness clock advances only where the flag
+    // was read from the database (the constructor's load, a refresh that confirmed it) or
+    // published by its own toggle (`publish_local_toggle`), and the refresh gate is not put off
+    // by a write: the next read refreshes when it is due.
 }
 
 // A1: generation-gated publication. DB serialization does not serialize
@@ -1502,16 +1507,22 @@ void RbacStore::apply_local_generation(std::uint64_t new_gen) const {
 // sibling half of this fix.
 void RbacStore::publish_local_toggle(std::uint64_t new_gen, bool enabled) const {
     std::lock_guard lock(cache_mtx_);
+    // The clock advances only when this toggle's own flag is published below: a toggle that is
+    // behind the flag this replica already holds confirms nothing.
+    bool advance_clock = false;
     if (!generation_valid_ || new_gen >= cached_generation_) {
         perm_cache_.clear();
-        cached_generation_ = new_gen;
+        if (new_gen > cached_generation_)
+            cached_generation_ = new_gen;
         generation_valid_ = true;
-        refresh_started_ms_ = last_successful_refresh_ms_ = now_ms();
+        advance_clock = true;
     }
     if (new_gen < flag_generation_.load(std::memory_order_relaxed))
         return;
     rbac_enabled_.store(enabled, std::memory_order_relaxed);
     flag_generation_.store(new_gen, std::memory_order_relaxed);
+    if (advance_clock)
+        refresh_started_ms_ = last_successful_refresh_ms_ = now_ms();
 }
 
 void RbacStore::publish_enforcement_gauge() const noexcept {
@@ -1638,12 +1649,41 @@ bool RbacStore::rbac_enabled_view_degraded() const {
 }
 
 RbacStore::EnforcementView RbacStore::enforcement_view() const {
-    // One hold of cache_mtx_ for both values. A refresh adopts the flag and advances the freshness
-    // clock under this same mutex, so a snapshot cannot pair a flag with a freshness that no
-    // single moment had. It reads only; it never starts a refresh.
+    // One hold of cache_mtx_ for the three values. A refresh adopts the flag and advances the
+    // freshness clock under this same mutex, and no other writer advances the clock without
+    // publishing the flag it stands for, so a snapshot never pairs a flag with a freshness that
+    // no single moment confirmed. It reads only; it never starts a refresh.
     std::lock_guard lock(cache_mtx_);
     return EnforcementView{rbac_enabled_.load(std::memory_order_relaxed),
-                           generation_view_stale_locked()};
+                           generation_view_stale_locked(), cached_generation_};
+}
+
+std::expected<bool, std::string>
+RbacStore::check_permission_confirmed(const std::string& username,
+                                      const std::string& securable_type,
+                                      const std::string& operation) const {
+    // At most two attempts: a generation that moves once is a write that landed during the check
+    // (the second attempt reads against it); one that moves again is not settled, and is reported
+    // as unconfirmed rather than waited out.
+    constexpr int kAttempts = 2;
+    for (int attempt = 0; attempt < kAttempts; ++attempt) {
+        if (before_first_view_for_test_)
+            before_first_view_for_test_();
+        const EnforcementView before = enforcement_view();
+        const auto held = check_permission_checked(username, securable_type, operation);
+        if (!held || *held)
+            return held; // a failed read, or a grant that was found: exactly as read
+        if (after_check_for_test_)
+            after_check_for_test_();
+        // The check refreshed the view when it was due, so this second snapshot is of the view
+        // the answer was read against, or a later one.
+        const EnforcementView after = enforcement_view();
+        if (!after.enabled || after.stale)
+            return std::unexpected(std::string(kRbacErrEnforcementUnconfirmed));
+        if (after.generation == before.generation)
+            return false;
+    }
+    return std::unexpected(std::string(kRbacErrEnforcementUnconfirmed));
 }
 
 std::expected<void, std::string> RbacStore::set_rbac_enabled(bool enabled) {
@@ -1756,9 +1796,10 @@ RbacEnforcementLabel rbac_enforcement_label(const RbacStore* store) noexcept {
     // `is_rbac_enabled()` just made may not have landed, and a failed refresh deliberately never
     // touches a stale cached flag, so a replica that never observed a remote enable stays cached
     // `false` through an outage. The disabled arm therefore takes ONE snapshot of the flag and
-    // its freshness and derives the label from that, so a refresh that lands after the first
-    // read still decides it (enabled, or a fresh disabled view), and a view that did not refresh
-    // reads as kDegraded and never as kDisabled. This is the one place the distinction is
+    // its freshness and derives the label from that: a stale snapshot is kDegraded whatever flag
+    // it holds, a fresh one is kEnabled or kDisabled as its flag says. A refresh that lands after
+    // the first read still decides it, and a view that did not refresh reads as kDegraded and
+    // never as kDisabled. This is the one place the distinction is
     // security-relevant, unlike the raw is_rbac_enabled() accessor that non-confinement callers
     // use. The enabled path above takes no further lock.
     //
@@ -1770,9 +1811,11 @@ RbacEnforcementLabel rbac_enforcement_label(const RbacStore* store) noexcept {
 RbacEnforcementLabel
 rbac_enforcement_label_of(bool first_read_enabled,
                           const RbacStore::EnforcementView& snapshot) noexcept {
-    if (first_read_enabled || snapshot.enabled)
+    if (first_read_enabled)
         return RbacEnforcementLabel::kEnabled;
-    return snapshot.stale ? RbacEnforcementLabel::kDegraded : RbacEnforcementLabel::kDisabled;
+    if (snapshot.stale)
+        return RbacEnforcementLabel::kDegraded;
+    return snapshot.enabled ? RbacEnforcementLabel::kEnabled : RbacEnforcementLabel::kDisabled;
 }
 
 bool rbac_enforcement_in_effect(const RbacStore* store) noexcept {

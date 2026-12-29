@@ -103,6 +103,9 @@ GROUPS = {
     "seed": (("rbac_store.cpp",), _tests("test_rbac_store.cpp")),
     "gate": (("auth_routes.cpp", "forensics_visibility.cpp"),
              _tests("test_outbound_request_visibility.cpp")),
+    # the one confirmed "no grant" rule of the store: its cases are the visibility test's
+    "confirmed": (("rbac_store.cpp", "forensics_visibility.cpp"),
+                  _tests("test_outbound_request_visibility.cpp")),
 }
 RUNNER = "tests/unit/test_runner_main.cpp"
 # Postgres cases are left out of the filter when there is no database; with one, every case runs.
@@ -287,20 +290,35 @@ MUTANTS = [
             "        if (!scope) {\n            answer_unavailable(res, /*counted=*/false);\n"
             "            return std::nullopt;\n        }",
             "        if (!scope)\n            return ob::RequestReadScope::all();"))]),
-    # --- the permission gate's two Unavailable answers
-    ("25-gate-snapshot-ignores-a-stale-view", ("gate",), [
+    # --- the one confirmed "no grant" (RbacStore::check_permission_confirmed) and the gate that
+    # asks for it
+    ("25-confirmed-check-ignores-a-stale-view", ("confirmed",), [
+        ("rbac_store.cpp", replace_once(
+            "if (!after.enabled || after.stale)", "if (!after.enabled)"))]),
+    ("28-confirmed-check-ignores-the-enabled-flag", ("confirmed",), [
+        ("rbac_store.cpp", replace_once(
+            "if (!after.enabled || after.stale)", "if (after.stale)"))]),
+    ("32-confirmed-check-second-view-is-the-first", ("confirmed",), [
+        ("rbac_store.cpp", replace_once(
+            "const EnforcementView after = enforcement_view();",
+            "const EnforcementView after = before;"))]),
+    ("33-local-write-advances-the-freshness-clock", ("confirmed",), [
+        ("rbac_store.cpp", in_region(
+            "void RbacStore::apply_local_generation(std::uint64_t new_gen) const {", FN_END,
+            "    generation_valid_ = true;\n",
+            "    generation_valid_ = true;\n"
+            "    refresh_started_ms_ = last_successful_refresh_ms_ = now_ms();\n"))]),
+    ("34-confirmed-check-drops-the-generation-comparison", ("confirmed",), [
+        ("rbac_store.cpp", replace_once(
+            "if (after.generation == before.generation)\n            return false;",
+            "return false;"))]),
+    ("35-confirmed-check-drops-the-second-attempt", ("confirmed",), [
+        ("rbac_store.cpp", replace_once(
+            "constexpr int kAttempts = 2;", "constexpr int kAttempts = 1;"))]),
+    ("37-gate-opt-in-uses-the-plain-check", ("gate",), [
         ("auth_routes.cpp", replace_once(
-            "if (!view.enabled || view.stale) {", "if (!view.enabled) {"))]),
-    ("28-gate-snapshot-ignores-the-enabled-flag", ("gate",), [
-        ("auth_routes.cpp", replace_once(
-            "if (!view.enabled || view.stale) {", "if (view.stale) {"))]),
-    ("32-gate-snapshot-taken-before-the-check", ("gate",), [
-        ("auth_routes.cpp", replace_once(
-            "        if (after_enforcement_label_for_test_)\n",
-            "        const auto view = rbac_store_->enforcement_view();\n"
-            "        if (after_enforcement_label_for_test_)\n")),
-        ("auth_routes.cpp", replace_once(
-            "            const auto view = rbac_store_->enforcement_view();\n", ""))]),
+            "opt_in ? rbac_store_->check_permission_confirmed(",
+            "opt_in ? rbac_store_->check_permission_checked("))]),
     ("26-gate-ignores-an-unread-account-role", ("gate",), [
         ("auth_routes.cpp", replace_once(
             "if (degrade == RbacDegradeMapping::UnavailableAs503 && session->role_unread) {",
@@ -318,12 +336,12 @@ MUTANTS = [
             "return RbacEnforcementLabel::kDisabled;"))]),
     ("30-label-derivation-ignores-an-enabled-snapshot", ("seed",), [
         ("rbac_store.cpp", replace_once(
-            "if (first_read_enabled || snapshot.enabled)", "if (first_read_enabled)"))]),
-    ("31-label-derivation-ignores-a-stale-snapshot", ("seed",), [
-        ("rbac_store.cpp", replace_once(
-            "return snapshot.stale ? RbacEnforcementLabel::kDegraded : "
+            "return snapshot.enabled ? RbacEnforcementLabel::kEnabled : "
             "RbacEnforcementLabel::kDisabled;",
             "return RbacEnforcementLabel::kDisabled;"))]),
+    ("31-label-derivation-ignores-a-stale-snapshot", ("seed",), [
+        ("rbac_store.cpp", replace_once(
+            "    if (snapshot.stale)\n        return RbacEnforcementLabel::kDegraded;\n", ""))]),
 ]
 ALL_GROUPS = tuple(GROUPS)
 
