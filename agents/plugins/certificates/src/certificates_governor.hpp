@@ -254,9 +254,9 @@ enum class Outcome : std::size_t {
     gapped,         ///< answered `ok` with at least one gap
     busy_slot,      ///< `busy`, the family slot was held
     busy_device,    ///< `busy`, the device-load check refused the call
-    invalid,        ///< `invalid` (a refused request or cursor)
+    invalid,        ///< `invalid` (a refused request or cursor) or `refused` (a delete that changed nothing)
     secret_refused, ///< `invalid`, a keystore password the server did not deliver
-    failed,         ///< `internal_error`
+    failed,         ///< `internal_error`, or `failed` (a delete that was asked of the OS and did not end as asked)
     load_yield,     ///< a walk slice ended early because the device stayed busy
 };
 
@@ -282,7 +282,9 @@ inline constexpr std::array<const char*, kOutcomeCount> kHeartbeatKeys = {
     }
     if (status == "invalid")
         return reason == "secret_not_delivered" ? Outcome::secret_refused : Outcome::invalid;
-    if (status == "internal_error")
+    if (status == "refused")
+        return Outcome::invalid;
+    if (status == "internal_error" || status == "failed")
         return Outcome::failed;
     return std::nullopt;
 }

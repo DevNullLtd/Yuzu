@@ -11,6 +11,9 @@
 #include <yuzu/agent/confined_fs.hpp>
 #include <yuzu/agent/scoped_fd.hpp>
 
+#include <fs_read.hpp>
+#include <fs_walk_posix.hpp>
+
 #include "test_helpers.hpp"
 
 #include <catch2/catch_test_macros.hpp>
@@ -429,6 +432,128 @@ TEST_CASE("unlink_at cannot be made to delete a file swapped in after measuremen
     // And no capture-prefixed orphan was left behind.
     for (const auto& e : fs::directory_iterator(root_dir))
         CHECK(e.path().filename().string().rfind(".yuzu_cfs_capture_", 0) != 0);
+}
+
+// ── the optional expected stamp (POSIX `unlink_at`) ─────────────────────────────────────────────────────────
+// The caller judged a file by its stamp; the entry captured for the removal must still be that file.
+
+namespace {
+
+yuzu::shared::fs_read::FileStamp stamp_of(const fs::path& p) {
+    const int fd = ::open(p.c_str(), O_RDONLY | O_NOFOLLOW);
+    REQUIRE(fd >= 0);
+    yuzu::agent::ScopedFd owner{fd};
+    const auto stamp = yuzu::shared::fs_walk::content_stamp(fd);
+    REQUIRE(stamp.has_value());
+    return *stamp;
+}
+
+std::string slurp(const fs::path& p) {
+    std::ifstream in(p, std::ios::binary);
+    return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+}
+
+bool has_capture_leftover(const fs::path& dir) {
+    for (const auto& e : fs::directory_iterator(dir))
+        if (e.path().filename().string().rfind(".yuzu_cfs_capture_", 0) == 0)
+            return true;
+    return false;
+}
+
+} // namespace
+
+TEST_CASE("unlink_at with the stamp of the file removes it", "[confined_fs]") {
+    yuzu::test::TempDir tmp{"yuzu_test_confined_posix_stamp_ok_"};
+    const fs::path root_dir = tmp.path / "root";
+    fs::create_directories(root_dir);
+    write_file(root_dir / "one.pem", "one certificate");
+    const auto expect = stamp_of(root_dir / "one.pem");
+
+    OpenRootResult opened = open_root(root_dir);
+    REQUIRE(opened.root.has_value());
+    const UnlinkOutcome outcome =
+        unlink_at(opened.root->fd_.get(), "one.pem", UnlinkKind::File, expect.size, &expect);
+
+    CHECK(outcome.status == EntryStatus::Deleted);
+    CHECK(outcome.reason == Reason::None);
+    CHECK(outcome.bytes == expect.size);
+    CHECK_FALSE(fs::exists(root_dir / "one.pem"));
+    CHECK_FALSE(has_capture_leftover(root_dir));
+}
+
+TEST_CASE("unlink_at with a stamp that is not the entry's puts the entry back untouched", "[confined_fs]") {
+    yuzu::test::TempDir tmp{"yuzu_test_confined_posix_stamp_no_"};
+    const fs::path root_dir = tmp.path / "root";
+    fs::create_directories(root_dir);
+    write_file(root_dir / "one.pem", "the file that was read");
+    const auto expect = stamp_of(root_dir / "one.pem");
+    // Another file takes the name between the caller's own check and the removal: a smaller bundle that
+    // the caller's checks never saw, so its size, inode and modification time are not the stamped ones.
+    const std::string intruder = "intruder, another file";
+    write_file(root_dir / "swap.tmp", intruder);
+    fs::rename(root_dir / "swap.tmp", root_dir / "one.pem");
+
+    OpenRootResult opened = open_root(root_dir);
+    REQUIRE(opened.root.has_value());
+    const UnlinkOutcome outcome = unlink_at(opened.root->fd_.get(), "one.pem", UnlinkKind::File,
+                                            std::numeric_limits<std::uint64_t>::max(), &expect);
+
+    CHECK(outcome.status == EntryStatus::Skipped);
+    CHECK(outcome.reason == Reason::StampMismatch);
+    CHECK(outcome.bytes == 0);
+    CHECK(slurp(root_dir / "one.pem") == intruder);
+    CHECK_FALSE(has_capture_leftover(root_dir));
+}
+
+TEST_CASE("unlink_at with a stamp refuses an entry that is not a regular file", "[confined_fs]") {
+    yuzu::test::TempDir tmp{"yuzu_test_confined_posix_stamp_dir_"};
+    const fs::path root_dir = tmp.path / "root";
+    fs::create_directories(root_dir);
+    write_file(root_dir / "one.pem", "a file");
+    const auto expect = stamp_of(root_dir / "one.pem");
+    fs::remove(root_dir / "one.pem");
+    fs::create_directory(root_dir / "one.pem");
+
+    OpenRootResult opened = open_root(root_dir);
+    REQUIRE(opened.root.has_value());
+    const UnlinkOutcome outcome = unlink_at(opened.root->fd_.get(), "one.pem", UnlinkKind::File,
+                                            std::numeric_limits<std::uint64_t>::max(), &expect);
+
+    CHECK(outcome.status == EntryStatus::Skipped);
+    CHECK(outcome.reason == Reason::StampMismatch);
+    CHECK(fs::is_directory(root_dir / "one.pem"));
+    CHECK_FALSE(has_capture_leftover(root_dir));
+}
+
+TEST_CASE("unlink_at with a stamp that does not match reports the orphan when the put-back fails",
+          "[confined_fs]") {
+    yuzu::test::TempDir tmp{"yuzu_test_confined_posix_stamp_orphan_"};
+    const fs::path root_dir = tmp.path / "root";
+    fs::create_directories(root_dir);
+    write_file(root_dir / "one.pem", "the file that was read");
+    auto expect = stamp_of(root_dir / "one.pem");
+    expect.size += 1; // the entry is not the stamped file
+
+    OpenRootResult opened = open_root(root_dir);
+    REQUIRE(opened.root.has_value());
+    static fs::path s_root;
+    s_root = root_dir;
+    UnlinkOutcome outcome{};
+    {
+        // While the entry is captured aside another file takes its name, so the put-back has nowhere to go.
+        FstatatSeamGuard guard{[](int dirfd, const char* nm, struct stat* st, int flags) -> int {
+            std::ofstream f(s_root / "one.pem");
+            f << "ATTACKER-DATA";
+            return ::fstatat(dirfd, nm, st, flags);
+        }};
+        outcome = unlink_at(opened.root->fd_.get(), "one.pem", UnlinkKind::File,
+                            std::numeric_limits<std::uint64_t>::max(), &expect);
+    }
+
+    CHECK(outcome.status == EntryStatus::Failed);
+    CHECK(outcome.reason == Reason::CaptureOrphaned);
+    CHECK(slurp(root_dir / "one.pem") == "ATTACKER-DATA");
+    CHECK(has_capture_leftover(root_dir)); // the stamped bytes are kept, never deleted
 }
 
 TEST_CASE("unlink_at refuses to delete when it cannot measure the entry", "[confined_fs]") {

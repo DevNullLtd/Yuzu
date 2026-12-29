@@ -57,14 +57,15 @@ constexpr ContractRow kTwoRows[] = {
 
 } // namespace
 
-TEST_CASE("registry: the version is 5 and every enum is closed at its pinned size",
+TEST_CASE("registry: the version is 6 and every enum is closed at its pinned size",
           "[outbound_registry]") {
-    STATIC_REQUIRE(kOutboundRegistryVersion == 5);
+    STATIC_REQUIRE(kOutboundRegistryVersion == 6);
     STATIC_REQUIRE(count_of<Effect>() == 2);
     STATIC_REQUIRE(count_of<HttpMethod>() == 6);
     STATIC_REQUIRE(count_of<AuthScheme>() == 5);
     STATIC_REQUIRE(count_of<BodyEncoding>() == 1);
-    STATIC_REQUIRE(count_of<GuaranteeClass>() == 2);
+    STATIC_REQUIRE(count_of<GuaranteeClass>() == 3);
+    STATIC_REQUIRE(count_of<OnAbsent>() == 1);
     STATIC_REQUIRE(count_of<KeyCarrier>() == 2);
     STATIC_REQUIRE(count_of<DedupScope>() == 3);
     STATIC_REQUIRE(count_of<SameKeyDifferentPayload>() == 3);
@@ -85,7 +86,8 @@ TEST_CASE("registry: every enumerator has one stable snake_case name", "[outboun
     check_names<AuthScheme>(
         {"none", "basic", "bearer_static", "api_key_header", "oauth2_client_credentials"});
     check_names<BodyEncoding>({"json"});
-    check_names<GuaranteeClass>({"receiver_dedup", "none"});
+    check_names<GuaranteeClass>({"receiver_dedup", "none", "probe_reconcile"});
+    check_names<OnAbsent>({"hold"});
     check_names<KeyCarrier>({"header", "body_pointer"});
     check_names<DedupScope>({"credential", "account", "endpoint"});
     check_names<SameKeyDifferentPayload>({"refused", "returns_original", "undocumented"});
@@ -229,4 +231,8 @@ TEST_CASE("registry: bounds are the pinned numbers", "[outbound_registry]") {
     // Registry version 5 includes the throttle declaration bounds.
     STATIC_REQUIRE(kMaxThrottleHeaderNameBytes == 64);
     STATIC_REQUIRE(kMaxBudgetCount == 1'000'000'000);
+    // Registry version 6 includes the probe settle delay bounds.
+    STATIC_REQUIRE(kMinProbeSettleDelay == std::chrono::seconds{1});
+    STATIC_REQUIRE(kMaxProbeSettleDelay == std::chrono::seconds{3600});
+    STATIC_REQUIRE(kMinProbeSettleDelay < kMaxProbeSettleDelay);
 }

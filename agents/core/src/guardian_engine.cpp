@@ -2206,6 +2206,18 @@ std::uint64_t GuardianEngine::io_ceiling_rejections() const {
     return spark_runtime_ ? spark_runtime_->io_ceiling_rejections() : 0;
 }
 
+std::array<std::uint64_t, 3> GuardianEngine::io_arm_capacity_refusals() const {
+    std::lock_guard lock(mtx_);
+    return spark_runtime_ ? spark_runtime_->arm_capacity_refusals()
+                          : std::array<std::uint64_t, 3>{};
+}
+
+std::array<std::uint64_t, 3> GuardianEngine::io_disarm_capacity_refusals() const {
+    std::lock_guard lock(mtx_);
+    return spark_runtime_ ? spark_runtime_->disarm_capacity_refusals()
+                          : std::array<std::uint64_t, 3>{};
+}
+
 std::uint64_t GuardianEngine::baseline_persist_failures() const {
     // Takes no lock by design (never mtx_): see baseline_persister_published_. The heartbeat
     // tick's OTHER GuardianEngine getters do take mtx_; this one just never adds to the wait.
