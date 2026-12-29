@@ -132,7 +132,7 @@ std::string host_dir(std::string posix) {
 
 } // namespace
 
-TEST_CASE("imprint db: a fresh open creates schema v3 with the ruled defaults, owner-only",
+TEST_CASE("imprint db: a fresh open creates schema v4 with the ruled defaults, owner-only",
           "[imprint][db][open]") {
     ScratchDir dir{"yuzu_test_imprint_open_"};
     const auto path = dir.path / "imprint.db";
@@ -148,7 +148,7 @@ TEST_CASE("imprint db: a fresh open creates schema v3 with the ruled defaults, o
         CHECK(s->free_disk_floor_bytes == 1073741824LL);
     }
     auto d = raw_open(path);
-    CHECK(raw_text(d.get(), "SELECT value FROM config WHERE key='schema_version'") == "3");
+    CHECK(raw_text(d.get(), "SELECT value FROM config WHERE key='schema_version'") == "4");
 #ifndef _WIN32
     // POSIX mode 0600: the owner reads and writes, nobody else does.
     struct stat st {};
@@ -987,7 +987,7 @@ TEST_CASE("imprint db: a store without the progress table gains it on open and k
     CHECK(kept.budget_bytes == 321 * kMiB); // a stored setting is not put back to its default
     CHECK_FALSE(kept.enabled);
     auto raw = raw_open(path);
-    CHECK(raw_text(raw.get(), "SELECT value FROM config WHERE key='schema_version'") == "3");
+    CHECK(raw_text(raw.get(), "SELECT value FROM config WHERE key='schema_version'") == "4");
 }
 
 TEST_CASE("imprint db: coverage rows are one per volume, scope, kind and reason", "[imprint][db][schema]") {
@@ -4596,6 +4596,52 @@ TEST_CASE("imprint db: a refused change batch write keeps the position, the entr
         CHECK(write(fence, many) == EnumerationStore::no_space);
     }
     CHECK(held() == "at a 3");
+}
+
+TEST_CASE("imprint db: held names stay until their removal, drop by listing and go with lost records",
+          "[imprint][db][notify]") {
+    Store s{"yuzu_test_imprint_held_names_"};
+    const auto stale = fence_now(*s.db);
+    SettingsChange list;
+    list.excluded_dirs = std::vector<std::string>{host_dir("/srv/x")};
+    REQUIRE(s.db->update_settings(list).has_value());
+    const auto fence = fence_now(*s.db);
+    REQUIRE(*s.db->apply_enumeration(fence, s.volume,
+                                     std::vector{enumerated("d", "a", 1, 1), enumerated("d", "b", 2, 1),
+                                                 enumerated("d/e", "c", 3, 1)},
+                                     {}, position(fence, "c"), 10) == EnumerationStore::stored);
+    const auto absent = *s.db->absent_in_range(s.volume, "d", {}, {}, 10);
+    REQUIRE(absent.size() == 3); // the names a and b, then the directory e
+    const auto hold = [&](const std::vector<AbsentName>& names, int64_t listing) {
+        NotifyWrite write;
+        write.hold_for = listing;
+        REQUIRE(*s.db->apply_enumeration(fence, s.volume, {}, {}, position(fence, "c"), 20, names, {}, {}, &write) ==
+                EnumerationStore::stored);
+    };
+    hold({absent[0]}, 0);
+    hold({absent[1], absent[2]}, 1);
+    hold({absent[0]}, 1); // held already: it stays the first listing's
+    CHECK(*s.db->entry_count() == 3); // holding removes nothing
+    CHECK(s.db->held_names(s.volume, 10)->size() == 3);
+    CHECK(s.db->held_names(s.volume, 2)->size() == 2);
+    CHECK(s.db->absent_in_range(s.volume, "d", {}, {}, 10, true)->empty());
+    CHECK(s.db->absent_in_range(s.volume, "d", {}, {}, 10)->size() == 3); // the walk skips none
+
+    CHECK(*s.db->drop_held(stale, s.volume, 1) == FencedWrite::stale);
+    CHECK(*s.db->drop_held(fence, s.volume, 1) == FencedWrite::stored);
+    const auto left = *s.db->held_names(s.volume, 10);
+    REQUIRE(left.size() == 1);
+    CHECK(left[0].name == "a");
+    const NotifyWrite apply{"p"};
+    REQUIRE(*s.db->apply_enumeration(fence, s.volume, {}, {}, position(fence, "c"), 30, left, {}, {}, &apply) ==
+            EnumerationStore::stored);
+    CHECK(*s.db->entry_count() == 2);
+    CHECK(s.db->held_names(s.volume, 10)->empty());
+    CHECK(s.db->volume(s.volume)->notify_position == "p");
+
+    hold({absent[1]}, 0);
+    REQUIRE(*s.db->record_notify_gap(fence, s.volume, "/srv", 40) == FencedWrite::stored);
+    CHECK(s.db->held_names(s.volume, 10)->empty());
 }
 
 TEST_CASE("imprint db: a write replaces the counts of each directory it names as listed, and no other",

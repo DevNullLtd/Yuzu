@@ -45,7 +45,7 @@ namespace yuzu::imprint {
 
 /// The store's schema version, in the config table. The store is derived state with one build per
 /// deployment: a file carrying another version is refused, not migrated.
-inline constexpr int kSchemaVersion = 3;
+inline constexpr int kSchemaVersion = 4;
 /// How long a statement waits for another connection to release the file.
 inline constexpr int kBusyTimeoutMs = 2000;
 /// Quarantined copies kept beside the store: the newest three.
@@ -472,6 +472,9 @@ struct VolumeSynced {
 /// What makes a write a change batch's rather than a walk's: it ends no pass.
 struct NotifyWrite {
     std::string position; ///< stored with the batch; empty leaves the stored one (more of the batch is to be listed)
+    /// Set: the write's removals are not applied but held for this listing of the batch in hand. Unset: each removal
+    /// is applied, and a held name goes with it.
+    std::optional<int64_t> hold_for{};
 };
 
 /// What apply_enumeration did. `no_space` is the store's own page ceiling (SQLITE_FULL): nothing was
@@ -775,10 +778,17 @@ public:
     /// the root) inside `range` that `listed` (sorted by name bytes) does not hold, in name order within each
     /// kind, at most `limit + 1` of them: one more than `limit` says the range holds more. A stored name is
     /// absent when the listing holds no file of that name, a stored child directory when it holds no directory of
-    /// that name; a directory already marked as being removed is not answered. Reads only.
+    /// that name; a directory already marked as being removed is not answered. With `skip_held`, a name already held
+    /// (`held_names`) is not answered either. Reads only.
     [[nodiscard]] std::expected<std::vector<AbsentName>, std::string>
     absent_in_range(int64_t volume_id, std::string_view rel_dir, const NameRange& range,
-                    std::span<const ListedName> listed, std::size_t limit);
+                    std::span<const ListedName> listed, std::size_t limit, bool skip_held = false);
+    /// Up to `limit` of the names held for the volume's change batch.
+    [[nodiscard]] std::expected<std::vector<AbsentName>, std::string> held_names(int64_t volume_id, std::size_t limit);
+    /// Drops the volume's held names, or those of one listing of the batch in hand; nothing is written when the
+    /// volume holds none. A stale fence drops nothing.
+    [[nodiscard]] std::expected<FencedWrite, std::string>
+    drop_held(const WriteFence& fence, int64_t volume_id, std::optional<int64_t> listing = std::nullopt);
     /// Removes what the store holds in `dir_row` and everything below it, by row, a bounded batch per
     /// call in one transaction: it descends to a directory with no directory below it, removes up to
     /// `batch_rows` of its names (a file goes with its last name, a file with a name outside the scope
