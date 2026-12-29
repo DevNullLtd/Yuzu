@@ -187,7 +187,7 @@ call together.
 ### D5. The plugin boundary
 
 - Of the headers this decision adds, a plugin includes `bounded_status.hpp`, `binary_version_read.hpp`,
-  `process_detail_read.hpp`, `account_name_read.hpp`, `open_descriptor_read.hpp`, `macos_firmlinks_read.hpp` and `added_time_read.hpp` (each of which itself includes only `bounded_status.hpp` of this decision's headers),
+  `process_detail_read.hpp`, `account_name_read.hpp`, `open_descriptor_read.hpp` and `macos_firmlinks_read.hpp` (each of which itself includes only `bounded_status.hpp` of this decision's headers),
   `file_content_read.hpp`, `file_content_write.hpp`, `efi_variable_read.hpp`, `walk_read.hpp`, `action_slot.hpp` and the `win_*.hpp` headers only (among them
   `win_profile_list_read.hpp`, read by the certificates `discover` and `scan` Windows shells). It does not include
   `bounded_single_flight.hpp`. `action_slot.hpp` is not a bounded read: it keeps one process-wide slot per certificates
@@ -660,21 +660,6 @@ the call reads `TimedOut`. The page, stamp and hash reads below have one slot pe
 | `read_free_space` | `kWalkSpaceDeadline` | 5000 ms | `g_space_slot` | one free-space query of the volume holding one directory |
 | `walk_thread_scope` | none | none | none | the calling thread's priority and cloud-file settings; no file or device is read |
 | `walk_hash_kind_of` (Windows) | none | none | none | maps a finished hash's answer; no OS call |
-
-The added-time read of `installed_apps` (`added_time_read.hpp`, macOS; off macOS every path answers `not_stored`)
-runs on the driver on its own slot:
-
-| Function (`yuzu::agent`) | Header | Constant | Deadline | Slot | One deadline covers |
-|---|---|---|---|---|---|
-| `read_added_times` | `added_time_read.hpp` | `kAddedTimeDeadline` | 10000 ms | `g_added_time_slot` | the wait for the slot and one pass over at most 5,000 paths, one `getattrlist` for `ATTR_CMN_ADDEDTIME` per path, the final component not followed |
-
-Measurement for `read_added_times` (2026-12-29, one Mac, macOS 27.3.1, arm64, 10 cores, a debug build of
-agent-core, a load average of about 45 from other builds, an ordinary user (not root), a warm cache; a throwaway
-program calling the exported function, not committed): three processes of 50 calls each over the 405 application
-paths `system_profiler` listed; every call answered `Completed` and every path `read`. A pass took 0.80 ms at the
-fastest and 4.4 ms at the slowest. `kAddedTimeDeadline` holds only if the worst healthy time is 2,500 ms or less
-(4x, D6): it is, by a factor of more than 500, so the constant stays at 10000 ms. Not measured: a network mount,
-a cold cache, a release build and a root daemon.
 
 Measurement for the walk reads (2026-12-15, one Mac, macOS 27.2.1, arm64, 10 cores, debug build, warm file
 cache, not guaranteed idle; a temporary test case, not committed): `read_walk_page` of a directory of 50,000
