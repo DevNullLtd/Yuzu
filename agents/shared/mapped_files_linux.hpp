@@ -11,6 +11,7 @@
 
 #include <mapped_files.hpp>
 #include <open_descriptors_linux.hpp>
+#include <proc_net_sockets.hpp> // whole_number, on every OS
 
 #include <cstddef>
 #include <cstdint>
