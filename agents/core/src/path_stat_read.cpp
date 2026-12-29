@@ -21,7 +21,7 @@ namespace {
 SingleFlightSlot& g_path_stat_slot = bounded_run::new_slot();
 SingleFlightSlot& g_path_stat_test_slot = bounded_run::new_slot();
 
-PathStat stat_now(const std::string& path) {
+PathStat stat_now([[maybe_unused]] const std::string& path) { // unused on Windows
     PathStat out;
 #ifndef _WIN32
     struct stat st{};
