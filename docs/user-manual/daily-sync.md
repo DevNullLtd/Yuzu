@@ -747,7 +747,9 @@ this is the agent's side.
   keeps the rows it already holds for that section and shows them with the status, so a plugin
   that fails one day does not erase the last good answer. One section failing does not stop the
   others when each plugin call answered. A call that gets no answer within 60 seconds, or whose run was cut short by a deadline, a cancellation or a signal, skips the
-  whole cycle (`skip_backoff`, a retry one hour later), and the skip is counted on
+  whole cycle (`skip_backoff`, a retry one hour later). An `antivirus` path check that does not answer
+  within its deadline does the same, and one that stays blocked skips every cycle, the `encryption`
+  section included, until the agent restarts. The skip is counted on
   `yuzu_fleet_inventory_sync_skipping{source="protection"}`. A plugin that is not loaded is not a
   skip: its section reads `unavailable` and the report is still sent.
 - **Where it runs.** Where the `antivirus` and `bitlocker` plugins are loaded. A plugin that is not
