@@ -935,11 +935,13 @@ default daily interval), so a device whose group collects less often than every 
 (`last_confirmed_at`, or `component_last_confirmed_at`), next to `last_seen`. The hourly
 component totals pick a silent device up at their next refresh.
 
-The device list and record (`/api/v1/hardware`, `list_hardware_ci`, `get_hardware_ci`) carry a
-`status` of `current` or `unconfirmed` with the same window, counted from when the device was
+The Hardware list and record (`/api/v1/hardware`, `list_hardware_ci`, `get_hardware_ci`) carry
+a `status` of `current` or `unconfirmed` with the same window, counted from when the device was
 last heard from; `last_seen` is its last-confirmed time. The amber `stale` mark after 48 hours
 is a separate, earlier signal and does not change the status. The installed-software list
-inside a device record carries no per-row status: read the record's `status`.
+inside a device record carries no per-row status, and the record's `status` is about contact
+with the device only: the list is unconfirmed when the record's `software_last_seen` is `0`,
+`null` or more than 72 hours old.
 
 
 The data lands in the Postgres schema **`software_inventory_store`**:
